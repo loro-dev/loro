@@ -2777,6 +2777,13 @@ delegate_wasm!(LoroText {
         self.handler.update_by_line(&js_str_to_string_checked(text)?, parse_update_options(options)?).map_err(update_error_to_js);
 
     /// Insert the string at the given index (utf-16 index).
+    ///
+    /// The new text takes, for each style key, what its two displayed
+    /// neighbours imply: the value both share, else the left one's if its
+    /// style expands after, else the right one's if it expands before, else
+    /// nothing. Hidden style anchors do not change the result; when needed,
+    /// the insert also writes the mark or unmark that gives exactly those
+    /// styles.
     fn insert(&self, index: usize, content: JsStrArg) -> JsResult<()> => {
         with_js_str_checked(content, |content| self.handler.insert(index, content, PosType::Utf16))??;
         Ok(())

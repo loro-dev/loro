@@ -136,8 +136,9 @@ over graceful degradation.
   full state to a node that kept its own:
   [../../context/undo-tree-revive.md](../../context/undo-tree-revive.md).
 - `src/container/richtext/`: text state with style anchors. Where local inserts
-  go next to anchors, the insert cursor cache, delete `start_id`s, and offset
-  lookup within a large `TextChunk`. Align partial-character style selections
+  go next to anchors (styles from the displayed neighbours, never inside an
+  empty pair), the insert cursor cache, delete `start_id`s, and offset lookup
+  within a large `TextChunk`. Align partial-character style selections
   in `prepare_mark_params` for both direct and batched marks. The operation
   and event must use the same selection. On import, preserve both anchors
   of [legacy empty marks](../../context/internal-encoding.md#legacy-empty-text-marks)

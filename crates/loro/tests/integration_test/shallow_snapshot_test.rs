@@ -568,11 +568,7 @@ fn hl_style_cfg(expand: ExpandType) -> StyleConfigMap {
     map
 }
 
-fn assert_collapsed_style_roundtrip(
-    expand: ExpandType,
-    style_val: &str,
-    expect_kept: bool,
-) -> anyhow::Result<()> {
+fn assert_collapsed_style_redacted(expand: ExpandType, style_val: &str) -> anyhow::Result<()> {
     let a = peer(1);
     a.config_text_style(hl_style_cfg(expand));
     let ta = a.get_text("text");
@@ -583,18 +579,16 @@ fn assert_collapsed_style_roundtrip(
     a.commit();
 
     let bytes = a.export(ExportMode::shallow_snapshot(&a.oplog_frontiers()))?;
-    if !expect_kept {
-        assert!(
-            !bytes_contain(&bytes, style_val),
-            "expand={expand:?}: dead style value must be redacted"
-        );
-    }
+    assert!(
+        !bytes_contain(&bytes, style_val),
+        "expand={expand:?}: dead style value must be redacted"
+    );
 
     let b = LoroDoc::new();
     b.config_text_style(hl_style_cfg(expand));
     b.import(&bytes)?;
 
-    // Typing into the collapsed range picks up live styles (or stays clean when redacted).
+    // Typing at the collapsed position stays clean on both replicas.
     ta.insert(1, "x")?;
     a.commit();
     send(&a, &b);
@@ -602,18 +596,57 @@ fn assert_collapsed_style_roundtrip(
     let rendered_a = format!("{:?}", ta.get_richtext_value());
     let rendered_b = format!("{:?}", b.get_text("text").get_richtext_value());
     assert_eq!(rendered_a, rendered_b, "expand={expand:?}");
-    if expect_kept {
-        assert!(rendered_b.contains(style_val));
-    }
+    assert!(!rendered_a.contains(style_val), "expand={expand:?}");
     Ok(())
 }
 
-/// An empty both-expand style pair still captures future inserts, so its value is
-/// live data: redacting it would diverge from full-history replicas. It must be
+/// An empty both-expand style pair still captures inserts placed inside it, so
+/// its value is live data: redacting it would diverge from full-history
+/// replicas. It must be
 /// kept, and both replicas must agree after typing into the collapsed range.
 #[test]
 fn shallow_snapshot_keeps_live_both_expand_style_value() -> anyhow::Result<()> {
-    assert_collapsed_style_roundtrip(ExpandType::Both, "BOTH-EXPAND-VALUE", true)
+    let a = peer(1);
+    a.config_text_style(hl_style_cfg(ExpandType::Both));
+    let ta = a.get_text("text");
+    ta.insert(0, "abcd")?;
+    ta.mark(1..3, "hl", LoroValue::String("BOTH-EXPAND-VALUE".into()))?;
+    a.commit();
+    ta.delete(1, 2)?;
+    a.commit();
+
+    let bytes = a.export(ExportMode::shallow_snapshot(&a.oplog_frontiers()))?;
+
+    // The value's survival is asserted semantically below: after an insert
+    // into the collapsed range, the shallow replica must re-apply it.
+    let b = LoroDoc::new();
+    b.config_text_style(hl_style_cfg(ExpandType::Both));
+    b.import(&bytes)?;
+
+    // An insert op whose entity position lies inside the empty pair (entities:
+    // a=0, start anchor=1, end anchor=2, d=3) takes the style on every replica,
+    // so the shallow replica must still know its value. Local typing no longer
+    // writes such an op (it follows the displayed neighbours, loro-dev/loro#1240),
+    // but older clients do, so forge one from a local insert.
+    let c = a.fork();
+    c.set_peer_id(3)?;
+    let vv = c.oplog_vv();
+    c.get_text("text").insert(1, "x")?;
+    c.commit();
+    let mut json = serde_json::to_value(c.export_json_updates(&vv, &c.oplog_vv())?)?;
+    let op = &mut json["changes"][0]["ops"][0]["content"];
+    assert_eq!(op["type"], "insert");
+    assert_eq!(op["pos"], 1, "local typing stays out of the dead pair");
+    op["pos"] = 2.into();
+    let forged = serde_json::to_string(&json)?;
+    a.import_json_updates(forged.as_str())?;
+    b.import_json_updates(forged.as_str())?;
+
+    let rendered_a = format!("{:?}", ta.get_richtext_value());
+    let rendered_b = format!("{:?}", b.get_text("text").get_richtext_value());
+    assert_eq!(rendered_a, rendered_b);
+    assert!(rendered_b.contains("BOTH-EXPAND-VALUE"));
+    Ok(())
 }
 
 /// A style that is alive at the requested shallow root and only dies in the
@@ -677,7 +710,7 @@ fn state_only_snapshot_redacts_dead_style_values() -> anyhow::Result<()> {
 #[test]
 fn shallow_snapshot_redacts_dead_styles_for_all_non_both_expands() -> anyhow::Result<()> {
     for expand in [ExpandType::After, ExpandType::Before, ExpandType::None] {
-        assert_collapsed_style_roundtrip(expand, "SECRET-EXP-11", false)?;
+        assert_collapsed_style_redacted(expand, "SECRET-EXP-11")?;
     }
     Ok(())
 }

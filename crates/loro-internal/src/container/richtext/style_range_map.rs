@@ -602,6 +602,31 @@ impl StyleRangeMap {
         }
     }
 
+    /// The winning style of each key covering the element at entity `index`
+    /// (Level A only keeps winners; see [`Self::highest_covering_below`]).
+    pub(crate) fn styles_at(&self, index: usize) -> &Styles {
+        if !self.has_style() {
+            return &EMPTY_STYLES;
+        }
+
+        let cursor = self.tree.query::<LengthFinder>(&index).unwrap().cursor;
+        &self.tree.get_elem(cursor.leaf).unwrap().styles
+    }
+
+    /// The highest-priority active style of `key` below `op` that covers the
+    /// element at entity `pos` (start anchor before `pos`, end anchor after
+    /// it), from the Level B index. Lets callers walk past a winner that
+    /// Level A hides the rest behind.
+    pub(super) fn highest_covering_below(
+        &self,
+        key: &StyleKey,
+        op: &StyleOp,
+        pos: usize,
+        tree: &impl EntityTree,
+    ) -> Option<Arc<StyleOp>> {
+        self.find_highest_covering_below(key, StylePriority::from(op), pos, tree)
+    }
+
     pub(crate) fn range_contains_key(&self, range: Range<usize>, key: &StyleKey) -> bool {
         if range.is_empty() || !self.has_style() {
             return false;
