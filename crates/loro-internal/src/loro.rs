@@ -2237,6 +2237,8 @@ impl LoroDoc {
             element_remap,
             container_remap,
         )?;
+        // The remaining writes decide what undo shows (context/undo-log.md)
+        crate::undo::movable_list::let_remaining_sets_decide(self, &mut inverse_lists, &step);
         let mut movable_plans = crate::undo::movable_list::prepare(
             self,
             &mut diff,

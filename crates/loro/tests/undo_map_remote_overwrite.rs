@@ -959,3 +959,77 @@ fn undo_checks_the_winner_on_a_recreated_child_map() {
         json!({"m": {"c": {"k": "blue"}}})
     );
 }
+
+#[test]
+fn undo_lets_a_concurrent_losing_movable_list_set_decide() {
+    for b_writes_after_undo in [false, true] {
+        let a = peer(3);
+        let b = peer(2);
+        let list = a.get_movable_list("l");
+        list.push(0).unwrap();
+        a.commit();
+        sync(&a, &b);
+        let mut undo = undo_manager(&a);
+        list.set(0, 3).unwrap();
+        a.commit();
+        b.get_movable_list("l").set(0, 1).unwrap();
+        b.commit();
+        sync(&b, &a);
+        sync(&a, &b);
+        assert_eq!(list_values(&a), json!([3]));
+
+        undo.undo().unwrap();
+        assert_eq!(list_values(&a), json!([1]));
+        sync(&a, &b);
+        assert_eq!(a.get_deep_value(), b.get_deep_value());
+        if b_writes_after_undo {
+            b.get_movable_list("l").set(0, 2).unwrap();
+            b.commit();
+            sync(&b, &a);
+        }
+        undo.redo().unwrap();
+        let expected = if b_writes_after_undo { 2 } else { 3 };
+        assert_eq!(list_values(&a), json!([expected]));
+    }
+}
+
+#[test]
+fn undo_lets_a_concurrent_losing_child_container_decide() {
+    // B's losing value is a child map (with a nested list). A map op can only
+    // hold the child it creates, so the key gets a copy with B's contents
+    // (context/undo-log.md, "What undo shows").
+    let a = peer(3);
+    let b = peer(2);
+    let mut undo = undo_manager(&a);
+    a.get_map("m").insert("k", "red").unwrap();
+    a.commit();
+    let child = b
+        .get_map("m")
+        .insert_container("k", LoroMap::new())
+        .unwrap();
+    child.insert("x", 1).unwrap();
+    let nested = child
+        .insert_container("list", loro::LoroList::new())
+        .unwrap();
+    nested.push("n").unwrap();
+    b.commit();
+    sync(&b, &a);
+    sync(&a, &b);
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "red"}})
+    );
+
+    undo.undo().unwrap();
+    let theirs = json!({"m": {"k": {"x": 1, "list": ["n"]}}});
+    assert_eq!(a.get_deep_value().to_json_value(), theirs);
+    sync(&a, &b);
+    assert_eq!(b.get_deep_value().to_json_value(), theirs);
+    undo.redo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "red"}})
+    );
+    undo.undo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), theirs);
+}

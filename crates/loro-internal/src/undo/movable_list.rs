@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    provenance::{Provenance, StepOps},
+    provenance::{for_each_possible_loser, Provenance, StepOps},
     DiffBatch,
 };
 
@@ -868,6 +868,62 @@ fn remap_value(value: &LoroValue, containers: &FxHashMap<ContainerID, ContainerI
     match value {
         LoroValue::Container(cid) => LoroValue::Container(remap(cid, containers)),
         value => value.clone(),
+    }
+}
+
+/// Rule addition 1 for movable-list values (context/undo-log.md, "What undo
+/// shows"): undo removes this peer's winning `Set` and the remaining writes
+/// decide. For each element whose value the span changed or that it removed,
+/// a `Set` of another peer that was concurrent with the span and lost to it
+/// replaces the value the span started from when it outranks it; the identity
+/// plan then restores (and records) that value. A losing child container is not
+/// restored (the value before the span stays).
+pub(crate) fn let_remaining_sets_decide(doc: &LoroDoc, inverses: &mut [Inverse], step: &StepOps) {
+    for inv in inverses.iter_mut() {
+        let after: FxHashMap<_, _> = inv
+            .after
+            .elements
+            .iter()
+            .map(|e| (e.id, e.value_id))
+            .collect();
+        let wanted: FxHashMap<CompactIdLp, usize> = inv
+            .before
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| inv.before.targets.contains(&e.id))
+            .filter(|(_, e)| after.get(&e.id) != Some(&e.value_id))
+            .map(|(i, e)| (e.id, i))
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        let Some(idx) = doc.arena.id_to_idx(&inv.cid) else {
+            continue;
+        };
+        let mut best: FxHashMap<usize, (IdLp, LoroValue)> = FxHashMap::default();
+        for_each_possible_loser(&doc.oplog.lock(), step, &inv.before_frontiers, |id, op| {
+            if op.container != idx {
+                return;
+            }
+            let InnerContent::List(InnerListOp::Set(set)) = &op.content else {
+                return;
+            };
+            let Some(&i) = wanted.get(&set.elem_id.compact()) else {
+                return;
+            };
+            if best.get(&i).is_none_or(|(b, _)| id > *b) {
+                best.insert(i, (id, set.value.clone()));
+            }
+        });
+        for (i, (id, value)) in best {
+            let e = &mut inv.before.elements[i];
+            if e.value_id > id || matches!(value, LoroValue::Container(_)) {
+                continue;
+            }
+            e.value = value;
+            e.value_id = id;
+        }
     }
 }
 

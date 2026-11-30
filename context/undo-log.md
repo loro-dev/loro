@@ -124,7 +124,7 @@ the undo, that write wins and the redo leaves it alone
 | Container | Target | Winner compared ("in effect") | What undo restores |
 | --- | --- | --- | --- |
 | Map, tree node metadata (a map) | key | `MapState::get_map_value(key).idlp()` (LWW), on the container written (through `container_remap`) | the highest of: the value at the step's deps, and other peers' writes that lost to the step (`let_remaining_writes_decide`) |
-| MovableList | element value | the element's `value_id` (last `Set`, or its insert) | the value before the step |
+| MovableList | element value | the element's `value_id` (last `Set`, or its insert) | the highest of: the value before the step, and other peers' `Set`s that lost to it (`movable_list::let_remaining_sets_decide`) |
 | MovableList | element identity/position | element id and its move op; loro-dev/loro#1353 | (#1353) |
 | Rich text | style key on each character | the covering style op that wins; loro-dev/loro#1357 | the remaining covering style ops decide (#1357) |
 
@@ -169,7 +169,15 @@ the stacks as remote changes, so the map rebase below still leaves them alone.
   writes, &step, deps)` replaces the restored value with a losing concurrent
   write that outranks it; `record_map_restores(doc, writes, &mut provenance)`
   runs after the step applied.
-- MovableList: `movable_list::prepare(.., &step)` passes the step to
+- `for_each_possible_loser(&OpLog, &StepOps, deps: &Frontiers, f: FnMut(IdLp, &Op))`:
+  the shared scan for rule addition 1. Map keys and movable-list values use
+  it; any other target kind should too.
+- MovableList: `movable_list::let_remaining_sets_decide(doc, &mut inverses,
+  &step)` runs on the identity inverses before `prepare` (in `loro.rs`): an
+  element whose value the span changed or removed starts from the highest
+  losing concurrent `Set` when it outranks the value before the span, so the
+  plan's `Set` or recreating `Place` writes (and records) that value.
+  `movable_list::prepare(.., &step)` passes the step to
   `Model::undo`, which checks `is_own_effective_op(step, element.value_id)`
   before a `Set`; `Plan::apply_native` (`Set`, recreating `Place`) and
   `Plan::apply` (recreated lists) call `record_restore`.
@@ -207,10 +215,24 @@ ops in the window (the worst case) the undo takes 0.86 ms instead of 0.07 ms
 (about 8 ns per scanned op). With 100k ops before the step's deps or after the
 step, the difference is within noise (at most 0.01 ms).
 
-Limits: a losing value that is a child container is not restored (the deps
-value stays; restoring it would mean recreating that child). And when an undo's
-inverse for a key is empty, because the deps value equals the current one, no
-diff entry exists for the key and a losing concurrent write is not consulted.
+**A losing child container comes back as a copy.** A map op can only hold the
+child it creates: the binary encoding writes a container value as its type
+(`encoding/value.rs`, `LoroValue::Container`), every replica derives the
+child's id from the writing op's id, and JSON import rejects any other id
+(`validate_json_created_container_id`). A new op therefore cannot point a
+key at B's original child, and a map's replaced child never becomes its
+value again ([dead-container-cache.md](dead-container-cache.md)). So the key
+gets a new child holding the loser's current contents
+(`DocState::full_states_below`, parents first, appended to the step's
+diff), and `container_remap` maps the loser to the copy, as undo does when it
+recreates a deleted child (`undo_lets_a_concurrent_losing_child_container_decide`).
+Keeping the original id would need a format change.
+
+Limits: mergeable children, and movable-list values that are child
+containers, are not restored this way (the deps value stays). And when an
+undo's inverse for a key is empty, because the deps value equals the current
+one, no diff entry exists for the key and a losing concurrent write is not
+consulted.
 
 ### The transform still picks the value
 
@@ -233,9 +255,8 @@ Before 2026-11-26 maps used the same `left_prior = true` as text, so undoing
 `set("k")` deleted a peer's later write to `k`, and redo wrote the undone value
 back over one.
 
-A concurrent write that lost to the undone op is brought back for maps and
-tree metadata (rule addition 1, `let_remaining_writes_decide` above). Movable
-list values still restore the value before the step. Tests:
+A concurrent write that lost to the undone op is brought back for maps, tree
+metadata and movable-list values (rule addition 1, above). Tests:
 `crates/loro/tests/undo_map_remote_overwrite.rs` (cases a, b and c per
 container kind, both rule additions) and `undo::provenance::tests`.
 
