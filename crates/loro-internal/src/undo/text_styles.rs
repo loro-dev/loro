@@ -9,13 +9,17 @@
 //! character keeps the style ops that cover it. See
 //! `context/undo-text-styles.md`.
 
-use loro_common::{ContainerID, IdSpan, Lamport, LoroResult};
+use std::ops::Range;
+
+use loro_common::{ContainerID, IdLp, IdSpan, InternalString, LoroResult};
 use loro_delta::DeltaItem;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 
 use super::provenance::{Provenance, StepOps};
 use crate::{
     container::{
+        idx::ContainerIdx,
         list::list_op::InnerListOp,
         richtext::{richtext_state::StyleMark, StyleOp},
     },
@@ -27,15 +31,19 @@ use crate::{
     LoroDoc,
 };
 
+type KeptKeys = SmallVec<[InternalString; 2]>;
+
 /// The style writes a step makes besides its positional diff, from
 /// [`restyle_text_diffs`]: applied by [`apply_style_marks`] in the step's
 /// transaction, then recorded by [`record_style_restores`].
+#[derive(Default)]
 pub(crate) struct StyleWrites {
     /// Per text (the container actually written, after `container_remap`),
     /// the marks that write values back.
     texts: Vec<(ContainerID, Vec<StyleMark>)>,
-    /// Ops at or above this lamport are the step's own new writes.
-    next_lamport: Lamport,
+    /// `(new op, restored op)` for each mark that wrote an op, filled by
+    /// [`apply_style_marks`].
+    restores: Vec<(IdLp, IdLp)>,
 }
 
 /// Decide the text styles of `diff`, the undo/redo step of `span` about to be
@@ -44,13 +52,13 @@ pub(crate) struct StyleWrites {
 /// `container_remap`, per character and style key, with `winner` the key's
 /// winning op there:
 ///
-/// - not [`Provenance::is_own_effective_op`]: another peer's op is in effect;
-///   the diff's write of the key is dropped;
 /// - one of the step's ops: the step's op is removed and the remaining ops
 ///   decide: the key is set to the latest covering op outside the step, or to
 ///   no style. That write is a separate mark per restored op (adjacent ranges
 ///   restoring different peers' ops must stay separate ops, each with its own
 ///   provenance), and the diff's write of the key is dropped;
+/// - not [`Provenance::is_own_effective_op`]: another peer's op is in effect;
+///   the diff's write of the key is dropped;
 /// - otherwise (another op of this peer, e.g. on text an earlier undo/redo
 ///   re-inserted, which the step's ops do not cover) the diff's write stands.
 ///
@@ -68,36 +76,37 @@ pub(crate) fn restyle_text_diffs(
     provenance: &Provenance,
     container_remap: &FxHashMap<ContainerID, ContainerID>,
 ) -> StyleWrites {
-    let mut writes = StyleWrites {
-        texts: Vec::new(),
-        next_lamport: Lamport::MAX,
-    };
-    let mut texts = if has_style_ops {
-        marked_texts(doc, span)
-    } else {
-        Vec::new()
-    };
-    let styled: FxHashSet<ContainerID> = diff
-        .cid_to_events
-        .iter()
-        .filter(|(_, d)| matches!(d, Diff::Text(t) if writes_styles(t)))
-        .map(|(cid, _)| cid.clone())
-        .collect();
+    let mut writes = StyleWrites::default();
+    // Per text: the event ranges the diff writes styles on (the rule's
+    // "another peer wins" check), and how many style ops of the step mark it.
+    let mut texts: Vec<(ContainerID, Vec<Range<usize>>, usize)> = Vec::new();
+    let mut index: FxHashMap<ContainerID, usize> = FxHashMap::default();
+    if has_style_ops {
+        for (cid, n) in marked_texts(doc, span) {
+            index.insert(cid.clone(), texts.len());
+            texts.push((cid, Vec::new(), n));
+        }
+    }
     for cid in diff.order.iter() {
-        if styled.contains(cid) && !texts.contains(cid) {
-            texts.push(cid.clone());
+        let Some(Diff::Text(t)) = diff.cid_to_events.get(cid) else {
+            continue;
+        };
+        let styled = styled_ranges(t);
+        if styled.is_empty() {
+            continue;
+        }
+        match index.get(cid) {
+            Some(&i) => texts[i].1 = styled,
+            None => texts.push((cid.clone(), styled, 0)),
         }
     }
     if texts.is_empty() {
         return writes;
     }
-    writes.next_lamport = {
-        let oplog = doc.oplog.lock();
-        oplog.dag.frontiers_to_next_lamport(oplog.frontiers())
-    };
     let in_step = |op: &StyleOp| step.contains(op.idlp());
     let may_revert = |op: &StyleOp| provenance.is_own_effective_op(step, op.idlp());
-    for cid in texts {
+    let mut kept = Vec::new();
+    for (cid, styled, step_ops) in texts {
         let mut target = &cid;
         while let Some(next) = container_remap.get(target) {
             target = next;
@@ -108,37 +117,41 @@ pub(crate) fn restyle_text_diffs(
         let overrides = {
             let mut state = doc.state.lock();
             // A deleted text keeps its state, but the step does not touch it.
-            if !state.get_reachable(target) {
+            if state.is_deleted(idx) {
                 continue;
             }
             state.with_state_mut(idx, |state| {
                 state.as_richtext_state_mut().and_then(|text| {
-                    text.undo_style_overrides(&in_step, &may_revert, styled.contains(&cid))
+                    text.undo_style_overrides(in_step, may_revert, &styled, step_ops)
                 })
             })
         };
         let Some(overrides) = overrides else {
             continue;
         };
-        if let Some(Diff::Text(text)) = diff.cid_to_events.get_mut(&cid) {
-            *text = without_kept_keys(text, &overrides.keep);
+        kept.push((cid.clone(), overrides.keep));
+        if !overrides.marks.is_empty() {
+            writes.texts.push((target.clone(), overrides.marks));
         }
-        writes.texts.push((target.clone(), overrides.marks));
+    }
+    for (cid, keep) in kept {
+        if let Some(Diff::Text(text)) = diff.cid_to_events.get_mut(&cid) {
+            *text = without_kept_keys(text, &keep);
+        }
     }
     writes
 }
 
 /// Apply the step's own style writes in its transaction, before its positional
-/// diff (marks do not move event positions, so the diff still applies).
+/// diff (marks do not move event positions, so the diff still applies). A mark
+/// that writes an op makes it the winner of its key on its range; remember
+/// which op it restored.
 pub(crate) fn apply_style_marks(
     doc: &LoroDoc,
     txn: &mut Transaction,
-    writes: &StyleWrites,
+    writes: &mut StyleWrites,
 ) -> LoroResult<()> {
     for (cid, marks) in &writes.texts {
-        if marks.is_empty() {
-            continue;
-        }
         let Some(text) = doc
             .get_handler(cid.clone())
             .and_then(|h| h.into_text().ok())
@@ -146,6 +159,7 @@ pub(crate) fn apply_style_marks(
             continue;
         };
         for m in marks {
+            let lamport = txn.next_lamport();
             text.mark_with_txn(
                 txn,
                 m.start,
@@ -154,44 +168,30 @@ pub(crate) fn apply_style_marks(
                 m.value.clone(),
                 PosType::Event,
             )?;
+            // A mark's first op is its `StyleStart`, the style's op id.
+            if let Some(restored) = m.restored.filter(|_| txn.next_lamport() > lamport) {
+                writes
+                    .restores
+                    .push((IdLp::new(*txn.peer(), lamport), restored));
+            }
         }
     }
     Ok(())
 }
 
-/// After the step applied: where a new op of the step now wins a key that one
-/// of the step's ops won before, it wrote back the latest op outside the step;
-/// remember it. Walks the restyled texts' style ranges, not their text.
-pub(crate) fn record_style_restores(
-    doc: &LoroDoc,
-    writes: StyleWrites,
-    step: &StepOps,
-    provenance: &mut Provenance,
-) {
-    let in_step = |op: &StyleOp| step.contains(op.idlp());
-    let is_new = |op: &StyleOp| op.lamport >= writes.next_lamport;
-    for (cid, marks) in writes.texts {
-        if marks.is_empty() {
-            continue;
-        }
-        let Some(idx) = doc.arena.id_to_idx(&cid) else {
-            continue;
-        };
-        let pairs = doc.state.lock().with_state_mut(idx, |state| {
-            state
-                .as_richtext_state_mut()
-                .map(|text| text.restored_style_winners(&in_step, &is_new))
-                .unwrap_or_default()
-        });
-        for (written, restored) in pairs {
-            provenance.record_restore(written, restored);
-        }
+/// After the step applied: each op the step's marks wrote restored a value's
+/// op; remember it.
+pub(crate) fn record_style_restores(writes: StyleWrites, provenance: &mut Provenance) {
+    for (written, restored) in writes.restores {
+        provenance.record_restore(written, restored);
     }
 }
 
-/// The texts the style ops in `span` mark, in first-seen order.
-fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<ContainerID> {
-    let mut texts: Vec<ContainerID> = Vec::new();
+/// The texts the style ops in `span` mark, in first-seen order, each with how
+/// many style ops of the span mark it.
+fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<(ContainerID, usize)> {
+    let mut texts: Vec<(ContainerID, usize)> = Vec::new();
+    let mut seen: FxHashMap<ContainerIdx, usize> = FxHashMap::default();
     let oplog = doc.oplog.lock();
     for op in oplog.iter_ops(span) {
         if !matches!(
@@ -200,59 +200,77 @@ fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<ContainerID> {
         ) {
             continue;
         }
-        let Some(cid) = doc.arena.get_container_id(op.container()) else {
-            continue;
-        };
-        if !texts.contains(&cid) {
-            texts.push(cid);
+        if let Some(&i) = seen.get(&op.container()) {
+            texts[i].1 += 1;
+        } else if let Some(cid) = doc.arena.get_container_id(op.container()) {
+            seen.insert(op.container(), texts.len());
+            texts.push((cid, 1));
         }
     }
     texts
 }
 
-fn writes_styles(diff: &TextDiff) -> bool {
-    diff.iter()
-        .any(|item| matches!(item, DeltaItem::Retain { attr, .. } if !attr.0.is_empty()))
+/// The event ranges (in the text before the step) whose retains in `diff`
+/// write a style.
+fn styled_ranges(diff: &TextDiff) -> Vec<Range<usize>> {
+    let mut ans: Vec<Range<usize>> = Vec::new();
+    let mut pos = 0;
+    for item in diff.iter() {
+        match item {
+            DeltaItem::Retain { len, attr } => {
+                if !attr.0.is_empty() {
+                    match ans.last_mut() {
+                        Some(last) if last.end == pos => last.end = pos + len,
+                        _ => ans.push(pos..pos + len),
+                    }
+                }
+                pos += len;
+            }
+            DeltaItem::Replace { delete, .. } => pos += delete,
+        }
+    }
+    ans
 }
 
-/// `diff` with the keys of `keep` removed from its retains. `keep` covers the
-/// text `diff` applies to, in event lengths.
-fn without_kept_keys(diff: &TextDiff, keep: &[(usize, FxHashSet<String>)]) -> TextDiff {
-    let mut runs = keep.iter().filter(|(len, _)| *len > 0).peekable();
+/// `diff` with the keys of `keep` removed from its retains. `keep` is sorted,
+/// disjoint event ranges of the text `diff` applies to.
+fn without_kept_keys(diff: &TextDiff, keep: &[(Range<usize>, KeptKeys)]) -> TextDiff {
     let mut ans = TextDiff::new();
-    // How much of the front run is used up.
-    let mut used = 0;
+    let mut ranges = keep.iter().peekable();
+    // Position in the text before the step (retains and deletes advance it).
+    let mut pos = 0;
     for item in diff.iter() {
-        let (mut len, attr) = match item {
-            DeltaItem::Retain { len, attr } => (*len, Some(attr)),
+        let (len, attr) = match item {
+            DeltaItem::Retain { len, attr } => (*len, attr),
             DeltaItem::Replace {
                 value,
                 attr,
                 delete,
             } => {
                 ans.push_replace(value.clone(), attr.clone(), *delete);
-                (*delete, None)
+                pos += delete;
+                continue;
             }
         };
-        while len > 0 {
-            let Some((run_len, keys)) = runs.peek() else {
-                // A diff longer than the text: keep it as it is.
-                if let Some(attr) = attr {
-                    ans.push_retain(len, attr.clone());
-                }
-                break;
-            };
-            let n = (run_len - used).min(len);
-            if let Some(attr) = attr {
-                let mut attr = attr.clone();
-                attr.0.retain(|key, _| !keys.contains(key));
-                ans.push_retain(n, attr);
+        let end = pos + len;
+        while pos < end {
+            while ranges.peek().is_some_and(|(r, _)| r.end <= pos) {
+                ranges.next();
             }
-            used += n;
-            len -= n;
-            if used == *run_len {
-                runs.next();
-                used = 0;
+            match ranges.peek() {
+                Some((r, keys)) if r.start <= pos => {
+                    let n = r.end.min(end) - pos;
+                    let mut attr = attr.clone();
+                    attr.0
+                        .retain(|key, _| !keys.iter().any(|k| k.as_str() == key));
+                    ans.push_retain(n, attr);
+                    pos += n;
+                }
+                next => {
+                    let n = next.map_or(end, |(r, _)| r.start.min(end)) - pos;
+                    ans.push_retain(n, attr.clone());
+                    pos += n;
+                }
             }
         }
     }
@@ -275,8 +293,8 @@ mod tests {
         )
     }
 
-    fn keys(names: &[&str]) -> FxHashSet<String> {
-        names.iter().map(|k| k.to_string()).collect()
+    fn keys(names: &[&str]) -> KeptKeys {
+        names.iter().map(|k| InternalString::from(*k)).collect()
     }
 
     #[test]
@@ -290,10 +308,9 @@ mod tests {
         diff.push_insert("xy".into(), attrs(&[("color", true.into())]));
         diff.push_delete(1);
         let keep = vec![
-            (2, keys(&[])),
-            (1, keys(&[("color")])),
-            (1, keys(&[("bold"), ("color")])),
-            (3, keys(&[("color")])),
+            (2..3, keys(&["color"])),
+            (3..4, keys(&["bold", "color"])),
+            (4..7, keys(&["color"])),
         ];
         let ans = without_kept_keys(&diff, &keep);
         let mut expected = TextDiff::new();

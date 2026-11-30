@@ -16,7 +16,6 @@ use rustc_hash::FxHashMap;
 use once_cell::sync::Lazy;
 
 use crate::delta::StyleMeta;
-use loro_common::IdLp;
 
 use super::{AnchorType, StyleKey, StyleOp};
 
@@ -115,37 +114,19 @@ impl StyleValue {
     /// The latest op covering this key that `undone` does not select; the key's
     /// value without the selected ops is its value, or `Null` (no style) when
     /// there is none.
+    /// The ops covering this key that `sel` selects.
+    pub(crate) fn ops_where<'a>(
+        &'a self,
+        sel: &'a dyn Fn(&StyleOp) -> bool,
+    ) -> impl Iterator<Item = &'a Arc<StyleOp>> + 'a {
+        self.set.iter().filter(move |op| sel(op))
+    }
+
     pub(crate) fn latest_without(
         &self,
         undone: &dyn Fn(&StyleOp) -> bool,
     ) -> Option<&Arc<StyleOp>> {
         self.set.iter().rev().find(|op| !undone(op))
-    }
-
-    /// After an undo/redo step applied: `(new winner, restored)` when a new op
-    /// (`is_new`) wins this key, the previous winner was one of the step's ops
-    /// (`in_step`), and the new op therefore wrote back the value of the latest
-    /// op outside the step, `restored`. `None` otherwise, also when no op is
-    /// left outside the step (the step removed the style).
-    pub(crate) fn restore_by_step(
-        &self,
-        in_step: &dyn Fn(&StyleOp) -> bool,
-        is_new: &dyn Fn(&StyleOp) -> bool,
-    ) -> Option<(IdLp, IdLp)> {
-        let winner = self.get()?;
-        if !is_new(winner) {
-            return None;
-        }
-        let mut old = self.set.iter().rev().filter(|op| !is_new(op));
-        if !in_step(old.next()?) {
-            return None;
-        }
-        let restored = old.find(|op| !in_step(op))?;
-        Some((winner.idlp(), restored.idlp()))
-    }
-
-    pub(crate) fn contains_any(&self, undone: &dyn Fn(&StyleOp) -> bool) -> bool {
-        self.set.iter().any(|op| undone(op))
     }
 }
 
@@ -420,6 +401,42 @@ impl StyleRangeMap {
                 ControlFlow::Continue(_) => {}
                 ControlFlow::Break(_) => {
                     break;
+                }
+            }
+        }
+    }
+
+    /// Visit the elements from the one at entity index `pos`, forward or
+    /// backward, each with its entity range, while `f` returns true.
+    pub(crate) fn walk_from(
+        &self,
+        pos: usize,
+        forward: bool,
+        mut f: impl FnMut(Range<usize>, &Styles) -> bool,
+    ) {
+        let Some(q) = self.tree.query::<LengthFinder>(&pos) else {
+            return;
+        };
+        let mut cursor = q.cursor;
+        let mut start = pos - cursor.offset;
+        loop {
+            let elem = self.tree.get_elem(cursor.leaf).unwrap();
+            if !f(start..start + elem.len, &elem.styles) {
+                return;
+            }
+            if forward {
+                start += elem.len;
+                match self.tree.next_elem(cursor) {
+                    Some(c) => cursor = c,
+                    None => return,
+                }
+            } else {
+                match self.tree.prev_elem(cursor) {
+                    Some(c) => {
+                        cursor = c;
+                        start -= self.tree.get_elem(c.leaf).unwrap().len;
+                    }
+                    None => return,
                 }
             }
         }

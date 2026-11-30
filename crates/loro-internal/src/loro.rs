@@ -2190,7 +2190,7 @@ impl LoroDoc {
         }
         // Text styles follow the same rule per character and style key
         // (context/undo-text-styles.md); the step's style ops say which texts.
-        let style_writes = crate::undo::text_styles::restyle_text_diffs(
+        let mut style_writes = crate::undo::text_styles::restyle_text_diffs(
             self,
             &mut diff,
             id_span,
@@ -2330,7 +2330,7 @@ impl LoroDoc {
             diff.order.retain(|id| diff.cid_to_events.contains_key(id));
             // Text styles the step writes back, one op per restored op
             // (context/undo-text-styles.md)
-            crate::undo::text_styles::apply_style_marks(self, transaction, &style_writes)?;
+            crate::undo::text_styles::apply_style_marks(self, transaction, &mut style_writes)?;
             Ok(())
         })();
         drop(txn);
@@ -2370,9 +2370,7 @@ impl LoroDoc {
             &mut element_remap.provenance,
         );
         crate::undo::text_styles::record_style_restores(
-            self,
             style_writes,
-            &step,
             &mut element_remap.provenance,
         );
         if let Some(event_a) = &last_event_a {
