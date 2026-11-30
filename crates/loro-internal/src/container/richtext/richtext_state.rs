@@ -3,7 +3,9 @@ use generic_btree::{
     rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
     BTree, BTreeTrait, Cursor, LeafIndex,
 };
-use loro_common::{Counter, IdFull, IdLp, IdSpan, LoroError, LoroResult, LoroValue, ID};
+use loro_common::{
+    Counter, IdFull, IdLp, IdSpan, InternalString, LoroError, LoroResult, LoroValue, ID,
+};
 use query::{ByteQuery, ByteQueryT};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{ser::SerializeStruct, Serialize};
@@ -37,10 +39,29 @@ use super::{
 
 pub(crate) use crate::cursor::PosType;
 
-/// Event-length runs of the text, each with what an undo step does to its style
-/// keys: `Some` sets the key to that value, `None` leaves it alone. See
+/// What an undo/redo step does to a text's styles, from
 /// [`RichtextState::undo_style_overrides`].
-pub(crate) type UndoStyleOverrides = Vec<(usize, FxHashMap<String, Option<LoroValue>>)>;
+#[derive(Debug, Default)]
+pub(crate) struct UndoStyleOverrides {
+    /// Event-length runs of the text, each with the style keys the step's
+    /// positional diff must not write there. Adjacent equal runs are joined.
+    pub(crate) keep: Vec<(usize, FxHashSet<String>)>,
+    /// Style writes the step makes instead, in event positions. Each comes from
+    /// one restored op (or none, for no style), so each becomes its own op and
+    /// keeps its own provenance.
+    pub(crate) marks: Vec<StyleMark>,
+}
+
+/// Set `key` to `value` on `start..end` (event positions; `Null` unmarks).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StyleMark {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) key: InternalString,
+    pub(crate) value: LoroValue,
+    /// The op whose value it writes back.
+    pub(crate) restored: Option<IdLp>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RichtextState {
@@ -2580,55 +2601,83 @@ impl RichtextState {
         })
     }
 
-    /// The text as runs of event length, each with what an undo step should do
-    /// to its style keys (see `undo::text_styles`). For a key whose winning op
-    /// `may_revert` rejects: `None`, leave it alone. For a key whose winning op
-    /// `in_step` selects: `Some` of the value of the latest covering op outside
-    /// the step, or `Null`. Other keys are not listed. Adjacent runs with equal
-    /// entries are joined.
+    /// What an undo/redo step does to this text's styles (see
+    /// `undo::text_styles`), per character and style key with `winner` the
+    /// key's winning op there:
     ///
-    /// Returns `None` when no style op of the text is in the step.
+    /// - `may_revert(winner)` false: another peer's op is in effect; the
+    ///   positional diff must not write the key (`keep`);
+    /// - `in_step(winner)`: the step writes back the latest covering op outside
+    ///   the step, or no style (`marks`, one per restored op and range), and
+    ///   the positional diff must not write the key (`keep`);
+    /// - otherwise the positional diff decides.
+    ///
+    /// Returns `None` when there is nothing to decide: no style op of the text
+    /// is in the step and `diff_styles` (the positional diff writes styles on
+    /// this text) is false.
     pub(crate) fn undo_style_overrides(
         &self,
         in_step: &dyn Fn(&StyleOp) -> bool,
         may_revert: &dyn Fn(&StyleOp) -> bool,
+        diff_styles: bool,
     ) -> Option<UndoStyleOverrides> {
         let style_ranges = self.style_ranges.as_ref()?;
-        if !style_ranges
-            .iter()
-            .any(|(_, styles)| styles.values().any(|v| v.contains_any(in_step)))
+        if !diff_styles
+            && !style_ranges
+                .iter()
+                .any(|(_, styles)| styles.values().any(|v| v.contains_any(in_step)))
         {
             return None;
         }
 
-        let mut runs: UndoStyleOverrides = Vec::new();
+        let mut ans = UndoStyleOverrides::default();
+        // The mark being extended for each key.
+        let mut open: FxHashMap<InternalString, StyleMark> = FxHashMap::default();
+        let mut pos = 0;
         self.for_each_text_chunk_styles(|text, styles| {
-            let mut attrs = FxHashMap::default();
+            let len = text.event_len() as usize;
+            let mut keep = FxHashSet::default();
             for (key, value) in styles.into_iter().flat_map(|s| s.iter()) {
                 let Some(winner) = value.get() else {
                     continue;
                 };
-                let entry = if !may_revert(winner) {
-                    None
-                } else if in_step(winner) {
-                    Some(
-                        value
-                            .latest_without(in_step)
-                            .map_or(LoroValue::Null, |op| op.value.clone()),
-                    )
-                } else {
-                    continue;
-                };
                 let StyleKey::Key(key) = key;
-                attrs.insert(key.to_string(), entry);
+                if !may_revert(winner) {
+                    keep.insert(key.to_string());
+                } else if in_step(winner) {
+                    keep.insert(key.to_string());
+                    let restored = value.latest_without(in_step);
+                    let mark = StyleMark {
+                        start: pos,
+                        end: pos + len,
+                        key: key.clone(),
+                        value: restored.map_or(LoroValue::Null, |op| op.value.clone()),
+                        restored: restored.map(|op| op.idlp()),
+                    };
+                    match open.get_mut(key) {
+                        Some(last)
+                            if last.end == pos
+                                && last.value == mark.value
+                                && last.restored == mark.restored =>
+                        {
+                            last.end = mark.end;
+                        }
+                        Some(last) => ans.marks.push(std::mem::replace(last, mark)),
+                        None => {
+                            open.insert(key.clone(), mark);
+                        }
+                    }
+                }
             }
-            let len = text.event_len() as usize;
-            match runs.last_mut() {
-                Some((last_len, last)) if *last == attrs => *last_len += len,
-                _ => runs.push((len, attrs)),
+            pos += len;
+            match ans.keep.last_mut() {
+                Some((last_len, last)) if *last == keep => *last_len += len,
+                _ => ans.keep.push((len, keep)),
             }
         });
-        Some(runs)
+        ans.marks.extend(open.into_values());
+        ans.marks.sort_by_key(|m| m.start);
+        Some(ans)
     }
 
     /// After an undo/redo step applied: the `(new op, restored op)` pairs where

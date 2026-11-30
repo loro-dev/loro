@@ -285,10 +285,11 @@ impl RichtextState {
         &mut self,
         in_step: &dyn Fn(&StyleOp) -> bool,
         may_revert: &dyn Fn(&StyleOp) -> bool,
+        diff_styles: bool,
     ) -> Option<crate::container::richtext::richtext_state::UndoStyleOverrides> {
         self.state
             .get_mut()
-            .undo_style_overrides(in_step, may_revert)
+            .undo_style_overrides(in_step, may_revert, diff_styles)
     }
 
     /// See [`InnerState::restored_style_winners`].

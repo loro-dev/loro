@@ -376,3 +376,143 @@ fn undo_leaves_a_restored_collaborator_style_alone() {
     sync(&a, &b);
     assert_eq!(delta(&b), delta(&a));
 }
+
+/// Adjacent ranges that an undo writes back to the same value from different
+/// peers' ops stay separate writes, each with its own writer: A marks `x`
+/// blue, B marks `y` blue, A marks `xy` red. The first undo brings both blues
+/// back; the second removes only A's blue.
+#[test]
+fn undo_keeps_writers_of_adjacent_restored_styles_apart() {
+    let a = styled_doc(1, "color", ExpandType::None);
+    let b = styled_doc(2, "color", ExpandType::None);
+    a.get_text("text").insert(0, "xy").unwrap();
+    a.commit();
+    sync(&a, &b);
+    let mut undo = UndoManager::new(&a);
+    undo.set_merge_interval(0);
+    a.get_text("text").mark(0..1, "color", "blue").unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_text("text").mark(1..2, "color", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+    a.get_text("text").mark(0..2, "color", "red").unwrap();
+    a.commit();
+
+    assert!(undo.undo().unwrap());
+    assert_eq!(
+        delta(&a),
+        json!([{ "insert": "xy", "attributes": { "color": "blue" } }])
+    );
+    assert!(undo.undo().unwrap());
+    let expected = json!([
+        { "insert": "x" },
+        { "insert": "y", "attributes": { "color": "blue" } },
+    ]);
+    assert_eq!(delta(&a), expected);
+    sync(&a, &b);
+    assert_eq!(delta(&b), expected);
+}
+
+/// Redo brings back this peer's own write that its undo removed, although the
+/// undo wrote another peer's value back: B blue, A red, A undo (blue), A redo
+/// (red).
+#[test]
+fn redo_reapplies_own_style_over_a_value_its_undo_restored() {
+    let a = styled_doc(1, "color", ExpandType::After);
+    let b = styled_doc(2, "color", ExpandType::After);
+    a.get_text("text").insert(0, "xy").unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_text("text").mark(0..2, "color", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+    let mut undo = UndoManager::new(&a);
+    undo.set_merge_interval(0);
+    a.get_text("text").mark(0..2, "color", "red").unwrap();
+    a.commit();
+
+    assert!(undo.undo().unwrap());
+    assert_eq!(
+        delta(&a),
+        json!([{ "insert": "xy", "attributes": { "color": "blue" } }])
+    );
+    assert!(undo.redo().unwrap());
+    assert_eq!(
+        delta(&a),
+        json!([{ "insert": "xy", "attributes": { "color": "red" } }])
+    );
+}
+
+/// ... unless the other peer wrote again after the undo: then redo keeps theirs.
+#[test]
+fn redo_keeps_a_style_another_peer_wrote_after_the_undo() {
+    let a = styled_doc(1, "color", ExpandType::After);
+    let b = styled_doc(2, "color", ExpandType::After);
+    a.get_text("text").insert(0, "xy").unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_text("text").mark(0..2, "color", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+    let mut undo = UndoManager::new(&a);
+    undo.set_merge_interval(0);
+    a.get_text("text").mark(0..2, "color", "red").unwrap();
+    a.commit();
+    assert!(undo.undo().unwrap());
+    sync(&a, &b);
+    b.get_text("text").mark(0..2, "color", "green").unwrap();
+    b.commit();
+    sync(&b, &a);
+
+    undo.redo().unwrap();
+    let green = json!([{ "insert": "xy", "attributes": { "color": "green" } }]);
+    assert_eq!(delta(&a), green);
+    sync(&a, &b);
+    assert_eq!(delta(&b), green);
+}
+
+fn child_text(doc: &LoroDoc) -> loro::LoroText {
+    match doc.get_map("m").get("t") {
+        Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) => t,
+        other => panic!("no child text: {other:?}"),
+    }
+}
+
+/// A text an earlier undo recreated (a new container, `container_remap`) is
+/// checked as it is now: A's older undo leaves the blue B wrote on the copy.
+#[test]
+fn undo_on_a_recreated_text_keeps_a_style_written_on_the_copy() {
+    let a = styled_doc(1, "color", ExpandType::After);
+    let b = styled_doc(2, "color", ExpandType::After);
+    let mut undo = UndoManager::new(&a);
+    undo.set_merge_interval(0);
+    let text = a
+        .get_map("m")
+        .insert_container("t", loro::LoroText::new())
+        .unwrap();
+    text.insert(0, "xy").unwrap();
+    a.commit();
+    child_text(&a).mark(0..2, "color", "red").unwrap();
+    a.commit();
+    a.get_map("m").delete("t").unwrap();
+    a.commit();
+    // Brings the text back as a new container.
+    assert!(undo.undo().unwrap());
+    assert_eq!(
+        child_text(&a).get_richtext_value().to_json_value(),
+        json!([{ "insert": "xy", "attributes": { "color": "red" } }])
+    );
+    sync(&a, &b);
+    child_text(&b).mark(0..2, "color", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+
+    // Undo A's red: it was written on the old container; the copy's color is
+    // B's now.
+    undo.undo().unwrap();
+    let blue = json!([{ "insert": "xy", "attributes": { "color": "blue" } }]);
+    assert_eq!(child_text(&a).get_richtext_value().to_json_value(), blue);
+    sync(&a, &b);
+    assert_eq!(child_text(&b).get_richtext_value().to_json_value(), blue);
+}

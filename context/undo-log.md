@@ -158,13 +158,17 @@ the stacks as remote changes, so the map rebase below still leaves them alone.
   before a `Set`; `Plan::apply_native` (`Set`, recreating `Place`) and
   `Plan::apply` (recreated lists) call `record_restore`.
 - Rich text: `text_styles::restyle_text_diffs(.., &step, &provenance, ..)` runs
-  on the step's final diff for every text the step's style ops mark. A key
-  whose winner fails the rule is left alone; a winner in the step is replaced
-  by the latest covering op outside it (or no style), and
-  `record_style_restores` records the new op as restoring that op (found
-  from the style ranges after applying, `RichtextState::restored_style_winners`). A winner that is
-  another op of this peer keeps the transformed attribute (text an earlier
-  undo/redo re-inserted). See [undo-text-styles.md](undo-text-styles.md).
+  on the step's final diff for every text the step's style ops mark or the
+  diff styles, on the container actually written (after `container_remap`).
+  A key whose winner fails the rule is left alone; a winner in the step is
+  removed and the remaining ops decide (the latest covering op outside the
+  step, or no style), written as one mark per range and restored op
+  (`apply_style_marks`, so adjacent restores of different writers stay
+  separate ops), and `record_style_restores` records each new op as
+  restoring its op (found from the style ranges after applying,
+  `RichtextState::restored_style_winners`). A winner that is another op of
+  this peer keeps the transformed attribute (text an earlier undo/redo
+  re-inserted). See [undo-text-styles.md](undo-text-styles.md).
 - The `Provenance` lives in `ElementRemap::provenance` (`UndoManager::element_remap`),
   so a failed step rolls it back with the element ids. It grows by one entry
   per restored value, like the element id map.

@@ -1,7 +1,7 @@
 // Undo/redo of text marks next to a collaborator's edits (loro-dev/loro#1229,
 // loro-dev/loro#1009). See context/undo-text-styles.md.
 import { describe, expect, test } from "vitest";
-import { LoroDoc, UndoManager } from "../bundler/index";
+import { LoroDoc, LoroText, UndoManager } from "../bundler/index";
 
 function styledDoc(peer: number, key: string): LoroDoc {
   const doc = new LoroDoc();
@@ -143,6 +143,90 @@ describe("undo of text marks next to collaborators", () => {
     while (undo.canRedo()) undo.redo();
     expect(a.getText("text").toDelta()).toEqual([
       { insert: "😀y", attributes: { color: "red" } },
+    ]);
+  });
+
+  test("adjacent restored styles keep their own writers", () => {
+    const a = styledDoc(1, "color");
+    const b = styledDoc(2, "color");
+    a.getText("text").insert(0, "😀y");
+    a.commit();
+    sync(a, b);
+    const undo = new UndoManager(a, { mergeInterval: 0 });
+    a.getText("text").mark({ start: 0, end: 2 }, "color", "blue");
+    a.commit();
+    sync(a, b);
+    b.getText("text").mark({ start: 2, end: 3 }, "color", "blue");
+    b.commit();
+    sync(b, a);
+    a.getText("text").mark({ start: 0, end: 3 }, "color", "red");
+    a.commit();
+
+    expect(undo.undo()).toBe(true);
+    expect(a.getText("text").toDelta()).toEqual([
+      { insert: "😀y", attributes: { color: "blue" } },
+    ]);
+    expect(undo.undo()).toBe(true);
+    expect(a.getText("text").toDelta()).toEqual([
+      { insert: "😀" },
+      { insert: "y", attributes: { color: "blue" } },
+    ]);
+  });
+
+  test("redo re-applies own style over a value its undo restored", () => {
+    for (const remarkAfterUndo of [false, true]) {
+      const a = styledDoc(1, "color");
+      const b = styledDoc(2, "color");
+      a.getText("text").insert(0, "😀y");
+      a.commit();
+      sync(a, b);
+      b.getText("text").mark({ start: 0, end: 3 }, "color", "blue");
+      b.commit();
+      sync(b, a);
+      const undo = new UndoManager(a, { mergeInterval: 0 });
+      a.getText("text").mark({ start: 0, end: 3 }, "color", "red");
+      a.commit();
+      expect(undo.undo()).toBe(true);
+      expect(a.getText("text").toDelta()).toEqual([
+        { insert: "😀y", attributes: { color: "blue" } },
+      ]);
+      if (remarkAfterUndo) {
+        sync(a, b);
+        b.getText("text").mark({ start: 0, end: 3 }, "color", "green");
+        b.commit();
+        sync(b, a);
+      }
+      undo.redo();
+      expect(a.getText("text").toDelta()).toEqual([
+        {
+          insert: "😀y",
+          attributes: { color: remarkAfterUndo ? "green" : "red" },
+        },
+      ]);
+    }
+  });
+
+  test("undo on a recreated text keeps a style written on the copy", () => {
+    const a = styledDoc(1, "color");
+    const b = styledDoc(2, "color");
+    const undo = new UndoManager(a, { mergeInterval: 0 });
+    const text = a.getMap("m").setContainer("t", new LoroText());
+    text.insert(0, "😀y");
+    a.commit();
+    const child = (doc: LoroDoc) => doc.getMap("m").get("t") as LoroText;
+    child(a).mark({ start: 0, end: 3 }, "color", "red");
+    a.commit();
+    a.getMap("m").delete("t");
+    a.commit();
+    expect(undo.undo()).toBe(true);
+    sync(a, b);
+    child(b).mark({ start: 0, end: 3 }, "color", "blue");
+    b.commit();
+    sync(b, a);
+
+    undo.undo();
+    expect(child(a).toDelta()).toEqual([
+      { insert: "😀y", attributes: { color: "blue" } },
     ]);
   });
 });

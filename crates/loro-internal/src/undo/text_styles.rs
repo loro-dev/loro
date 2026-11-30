@@ -9,48 +9,56 @@
 //! character keeps the style ops that cover it. See
 //! `context/undo-text-styles.md`.
 
-use loro_common::{ContainerID, IdSpan, Lamport, LoroValue};
+use loro_common::{ContainerID, IdSpan, Lamport, LoroResult};
 use loro_delta::DeltaItem;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::provenance::{Provenance, StepOps};
 use crate::{
     container::{
         list::list_op::InnerListOp,
-        richtext::{richtext_state::UndoStyleOverrides, StyleOp},
+        richtext::{richtext_state::StyleMark, StyleOp},
     },
-    event::{Diff, TextDiff, TextMeta},
+    cursor::PosType,
+    event::{Diff, TextDiff},
     op::InnerContent,
+    txn::Transaction,
     undo::DiffBatch,
     LoroDoc,
 };
 
-/// The texts a step restyles, for [`record_style_restores`].
+/// The style writes a step makes besides its positional diff, from
+/// [`restyle_text_diffs`]: applied by [`apply_style_marks`] in the step's
+/// transaction, then recorded by [`record_style_restores`].
 pub(crate) struct StyleWrites {
-    texts: Vec<ContainerID>,
+    /// Per text (the container actually written, after `container_remap`),
+    /// the marks that write values back.
+    texts: Vec<(ContainerID, Vec<StyleMark>)>,
     /// Ops at or above this lamport are the step's own new writes.
     next_lamport: Lamport,
 }
 
-/// Correct the text styles of `diff`, the undo/redo step of `span` about to be
-/// applied to the latest state. For each text the step's style ops mark, and
-/// for each character and style key, with `winner` the key's winning op there:
+/// Decide the text styles of `diff`, the undo/redo step of `span` about to be
+/// applied to the latest state. Texts looked at: those the step's style ops
+/// mark, and those whose diff writes a style. On each, after
+/// `container_remap`, per character and style key, with `winner` the key's
+/// winning op there:
 ///
 /// - not [`Provenance::is_own_effective_op`]: another peer's op is in effect;
-///   the key is left alone;
-/// - one of the step's ops: the key gets the value of the latest covering op
-///   outside the step, or `Null` if none is left;
+///   the diff's write of the key is dropped;
+/// - one of the step's ops: the step's op is removed and the remaining ops
+///   decide: the key is set to the latest covering op outside the step, or to
+///   no style. That write is a separate mark per restored op (adjacent ranges
+///   restoring different peers' ops must stay separate ops, each with its own
+///   provenance), and the diff's write of the key is dropped;
 /// - otherwise (another op of this peer, e.g. on text an earlier undo/redo
-///   re-inserted, which the step's ops do not cover) the transformed attribute
-///   stands.
+///   re-inserted, which the step's ops do not cover) the diff's write stands.
 ///
-/// The texts come from the step's style ops, not from `diff`: when a
-/// collaborator deleted everything the step marked except text they typed
-/// inside it, the positional diff has nothing left to unstyle.
-///
-/// A step served by a recorded inverse has no style ops (marks are never
-/// recorded, `txn.rs` `local_op_inverse_diff`); `has_style_ops = false` skips
-/// reading its history.
+/// The texts the step's style ops mark matter even when `diff` has nothing
+/// there: a collaborator may have deleted everything the step marked except
+/// text they typed inside it. A step served by a recorded inverse has no style
+/// ops (marks are never recorded, `txn.rs` `local_op_inverse_diff`);
+/// `has_style_ops = false` skips reading its history.
 pub(crate) fn restyle_text_diffs(
     doc: &LoroDoc,
     diff: &mut DiffBatch,
@@ -64,10 +72,22 @@ pub(crate) fn restyle_text_diffs(
         texts: Vec::new(),
         next_lamport: Lamport::MAX,
     };
-    if !has_style_ops {
-        return writes;
+    let mut texts = if has_style_ops {
+        marked_texts(doc, span)
+    } else {
+        Vec::new()
+    };
+    let styled: FxHashSet<ContainerID> = diff
+        .cid_to_events
+        .iter()
+        .filter(|(_, d)| matches!(d, Diff::Text(t) if writes_styles(t)))
+        .map(|(cid, _)| cid.clone())
+        .collect();
+    for cid in diff.order.iter() {
+        if styled.contains(cid) && !texts.contains(cid) {
+            texts.push(cid.clone());
+        }
     }
-    let texts = marked_texts(doc, span);
     if texts.is_empty() {
         return writes;
     }
@@ -85,36 +105,58 @@ pub(crate) fn restyle_text_diffs(
         let Some(idx) = doc.arena.id_to_idx(target) else {
             continue;
         };
-        let (overrides, reachable) = {
+        let overrides = {
             let mut state = doc.state.lock();
-            let reachable = state.get_reachable(target);
-            let overrides = state.with_state_mut(idx, |state| {
-                state
-                    .as_richtext_state_mut()
-                    .and_then(|text| text.undo_style_overrides(&in_step, &may_revert))
-            });
-            (overrides, reachable)
+            // A deleted text keeps its state, but the step does not touch it.
+            if !state.get_reachable(target) {
+                continue;
+            }
+            state.with_state_mut(idx, |state| {
+                state.as_richtext_state_mut().and_then(|text| {
+                    text.undo_style_overrides(&in_step, &may_revert, styled.contains(&cid))
+                })
+            })
         };
-        let Some(runs) = overrides else {
+        let Some(overrides) = overrides else {
             continue;
         };
-        match diff.cid_to_events.get_mut(&cid) {
-            Some(Diff::Text(text)) => *text = with_style_overrides(text, runs),
-            Some(_) => continue,
-            // A deleted text keeps its state, but the step does not touch it.
-            None if !reachable => continue,
-            None => {
-                let text = with_style_overrides(&TextDiff::new(), runs);
-                if text.is_empty() {
-                    continue;
-                }
-                diff.cid_to_events.insert(cid.clone(), Diff::Text(text));
-                diff.order.push(cid.clone());
-            }
+        if let Some(Diff::Text(text)) = diff.cid_to_events.get_mut(&cid) {
+            *text = without_kept_keys(text, &overrides.keep);
         }
-        writes.texts.push(target.clone());
+        writes.texts.push((target.clone(), overrides.marks));
     }
     writes
+}
+
+/// Apply the step's own style writes in its transaction, before its positional
+/// diff (marks do not move event positions, so the diff still applies).
+pub(crate) fn apply_style_marks(
+    doc: &LoroDoc,
+    txn: &mut Transaction,
+    writes: &StyleWrites,
+) -> LoroResult<()> {
+    for (cid, marks) in &writes.texts {
+        if marks.is_empty() {
+            continue;
+        }
+        let Some(text) = doc
+            .get_handler(cid.clone())
+            .and_then(|h| h.into_text().ok())
+        else {
+            continue;
+        };
+        for m in marks {
+            text.mark_with_txn(
+                txn,
+                m.start,
+                m.end,
+                m.key.clone(),
+                m.value.clone(),
+                PosType::Event,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// After the step applied: where a new op of the step now wins a key that one
@@ -128,7 +170,10 @@ pub(crate) fn record_style_restores(
 ) {
     let in_step = |op: &StyleOp| step.contains(op.idlp());
     let is_new = |op: &StyleOp| op.lamport >= writes.next_lamport;
-    for cid in writes.texts {
+    for (cid, marks) in writes.texts {
+        if marks.is_empty() {
+            continue;
+        }
         let Some(idx) = doc.arena.id_to_idx(&cid) else {
             continue;
         };
@@ -165,28 +210,15 @@ fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<ContainerID> {
     texts
 }
 
-type Overrides = FxHashMap<String, Option<LoroValue>>;
-
-fn overridden(attr: &TextMeta, overrides: &Overrides) -> TextMeta {
-    let mut attr = attr.clone();
-    for (key, value) in overrides {
-        match value {
-            Some(value) => {
-                attr.0.insert(key.clone(), value.clone());
-            }
-            None => {
-                attr.0.remove(key);
-            }
-        }
-    }
-    attr
+fn writes_styles(diff: &TextDiff) -> bool {
+    diff.iter()
+        .any(|item| matches!(item, DeltaItem::Retain { attr, .. } if !attr.0.is_empty()))
 }
 
-/// `diff` with `runs` applied to its retains (`Some` sets a key, `None` removes
-/// it). `runs` cover the text `diff` applies to; past the end of `diff`, retains
-/// are added where a run sets a key.
-fn with_style_overrides(diff: &TextDiff, runs: UndoStyleOverrides) -> TextDiff {
-    let mut runs = runs.into_iter().filter(|(len, _)| *len > 0).peekable();
+/// `diff` with the keys of `keep` removed from its retains. `keep` covers the
+/// text `diff` applies to, in event lengths.
+fn without_kept_keys(diff: &TextDiff, keep: &[(usize, FxHashSet<String>)]) -> TextDiff {
+    let mut runs = keep.iter().filter(|(len, _)| *len > 0).peekable();
     let mut ans = TextDiff::new();
     // How much of the front run is used up.
     let mut used = 0;
@@ -203,7 +235,7 @@ fn with_style_overrides(diff: &TextDiff, runs: UndoStyleOverrides) -> TextDiff {
             }
         };
         while len > 0 {
-            let Some((run_len, overrides)) = runs.peek() else {
+            let Some((run_len, keys)) = runs.peek() else {
                 // A diff longer than the text: keep it as it is.
                 if let Some(attr) = attr {
                     ans.push_retain(len, attr.clone());
@@ -212,7 +244,9 @@ fn with_style_overrides(diff: &TextDiff, runs: UndoStyleOverrides) -> TextDiff {
             };
             let n = (run_len - used).min(len);
             if let Some(attr) = attr {
-                ans.push_retain(n, overridden(attr, overrides));
+                let mut attr = attr.clone();
+                attr.0.retain(|key, _| !keys.contains(key));
+                ans.push_retain(n, attr);
             }
             used += n;
             len -= n;
@@ -222,13 +256,6 @@ fn with_style_overrides(diff: &TextDiff, runs: UndoStyleOverrides) -> TextDiff {
             }
         }
     }
-    let empty = TextMeta::default();
-    if let Some((run_len, overrides)) = runs.next() {
-        ans.push_retain(run_len - used, overridden(&empty, &overrides));
-    }
-    for (run_len, overrides) in runs {
-        ans.push_retain(run_len, overridden(&empty, &overrides));
-    }
     ans.chop();
     ans
 }
@@ -236,6 +263,8 @@ fn with_style_overrides(diff: &TextDiff, runs: UndoStyleOverrides) -> TextDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::TextMeta;
+    use loro_common::LoroValue;
 
     fn attrs(pairs: &[(&str, LoroValue)]) -> TextMeta {
         TextMeta(
@@ -246,30 +275,27 @@ mod tests {
         )
     }
 
-    fn overrides(pairs: &[(&str, Option<LoroValue>)]) -> Overrides {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect()
+    fn keys(names: &[&str]) -> FxHashSet<String> {
+        names.iter().map(|k| k.to_string()).collect()
     }
 
     #[test]
-    fn overrides_apply_to_retains_and_past_the_end() {
+    fn kept_keys_are_dropped_from_retains_only() {
         let mut diff = TextDiff::new();
         diff.push_retain(1, attrs(&[("bold", LoroValue::Null)]));
         diff.push_retain(
             2,
             attrs(&[("bold", LoroValue::Null), ("color", LoroValue::Null)]),
         );
-        diff.push_insert("xy".into(), attrs(&[("i", true.into())]));
+        diff.push_insert("xy".into(), attrs(&[("color", true.into())]));
         diff.push_delete(1);
-        let runs = vec![
-            (2, overrides(&[("bold", Some(LoroValue::Null))])),
-            (2, overrides(&[("color", None)])),
-            (3, overrides(&[("color", Some("red".into()))])),
-            (2, overrides(&[("color", None)])),
+        let keep = vec![
+            (2, keys(&[])),
+            (1, keys(&[("color")])),
+            (1, keys(&[("bold"), ("color")])),
+            (3, keys(&[("color")])),
         ];
-        let ans = with_style_overrides(&diff, runs);
+        let ans = without_kept_keys(&diff, &keep);
         let mut expected = TextDiff::new();
         expected.push_retain(1, attrs(&[("bold", LoroValue::Null)]));
         expected.push_retain(
@@ -277,9 +303,8 @@ mod tests {
             attrs(&[("bold", LoroValue::Null), ("color", LoroValue::Null)]),
         );
         expected.push_retain(1, attrs(&[("bold", LoroValue::Null)]));
-        expected.push_insert("xy".into(), attrs(&[("i", true.into())]));
+        expected.push_insert("xy".into(), attrs(&[("color", true.into())]));
         expected.push_delete(1);
-        expected.push_retain(3, attrs(&[("color", "red".into())]));
         assert_eq!(ans, expected);
     }
 }

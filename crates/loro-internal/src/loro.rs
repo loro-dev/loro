@@ -2321,6 +2321,9 @@ impl LoroDoc {
                 diff.cid_to_events.remove(&cid);
             }
             diff.order.retain(|id| diff.cid_to_events.contains_key(id));
+            // Text styles the step writes back, one op per restored op
+            // (context/undo-text-styles.md)
+            crate::undo::text_styles::apply_style_marks(self, transaction, &style_writes)?;
             Ok(())
         })();
         drop(txn);
