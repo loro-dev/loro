@@ -1669,8 +1669,9 @@ fn undo_collab_list_move() -> LoroResult<()> {
     doc_b.get_movable_list("list").mov(0, 1)?;
     sync(&doc, &doc_b);
     assert_eq!(list.get_value().to_json_value(), json!(["1", "0", "2"]));
-    undo.undo()?;
-    assert_eq!(list.get_value().to_json_value(), json!(["0", "1", "2"]));
+    // Peer 2's concurrent move won, so peer 1's undo leaves it alone.
+    assert!(!undo.undo()?);
+    assert_eq!(list.get_value().to_json_value(), json!(["1", "0", "2"]));
     Ok(())
 }
 

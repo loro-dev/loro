@@ -31,12 +31,16 @@ use super::{
 ///   so remote imports only inspect remaps for lists they actually touched,
 /// - `provenance`: which values undo/redo restored, for every container kind
 ///   ([`super::provenance`]), kept here so a failed step rolls it back with
-///   the element ids.
+///   the element ids,
+/// - `position_provenance`: which move/position ops undo/redo restored for
+///   movable-list elements (separate from `provenance` because an `Insert` op
+///   shares one `IdLp` for both its initial value and position).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ElementRemap {
     ids: FxHashMap<CompactIdLp, CompactIdLp>,
     by_list: FxHashMap<ContainerID, FxHashSet<CompactIdLp>>,
     pub(crate) provenance: Provenance,
+    pub(crate) position_provenance: Provenance,
 }
 
 impl ElementRemap {
@@ -48,6 +52,7 @@ impl ElementRemap {
         self.ids.clear();
         self.by_list.clear();
         self.provenance = Provenance::default();
+        self.position_provenance = Provenance::default();
     }
 
     pub(crate) fn resolve(&self, mut id: CompactIdLp) -> CompactIdLp {
@@ -979,9 +984,247 @@ enum Edit {
         right: Option<CompactIdLp>,
         /// The value id an inserted copy restores.
         value_id: IdLp,
+        /// The move/position op id this placement restores.
+        position: IdLp,
     },
     /// Element, value, and the value id it restores.
     Set(CompactIdLp, LoroValue, IdLp),
+}
+
+struct FallbackMove {
+    position: IdLp,
+    left: Option<CompactIdLp>,
+    right: Option<CompactIdLp>,
+}
+
+fn idlp_key(id: IdLp) -> (u32, u64) {
+    (id.lamport, id.peer)
+}
+
+/// When undoing this peer's winning move on an element, check if another
+/// concurrent move on the same element lost to this peer's move
+/// (`before.position < move < current.position`, not in `step`). If so,
+/// removing this peer's move lets the highest remaining move win, and we
+/// anchor the element at that losing move's position instead of `before`.
+fn find_losing_concurrent_moves(
+    doc: &LoroDoc,
+    current_cid: &ContainerID,
+    inverses: &[Inverse],
+    current: &mut Snapshot,
+    remapped: &ElementRemap,
+    step: &StepOps,
+) -> LoroResult<FxHashMap<(usize, CompactIdLp), FallbackMove>> {
+    let mut result = FxHashMap::default();
+    let Some(container_idx) = doc.arena.id_to_idx(current_cid) else {
+        return Ok(result);
+    };
+    let current_by_id: FxHashMap<CompactIdLp, &Element> =
+        current.elements.iter().map(|e| (e.id, e)).collect();
+
+    // Collect only moves that are actually owned and in effect.
+    struct MoveCandidate {
+        inverse_idx: usize,
+        orig_id: CompactIdLp,
+        resolved_id: CompactIdLp,
+        before_pos: IdLp,
+        current_pos: IdLp,
+        before_frontiers: Frontiers,
+    }
+    let mut candidates = Vec::new();
+    for (inverse_idx, inverse) in inverses.iter().enumerate() {
+        let after: FxHashMap<_, _> = inverse.after.elements.iter().map(|e| (e.id, e)).collect();
+        for e in &inverse.before.elements {
+            if !inverse.before.targets.contains(&e.id) {
+                continue;
+            }
+            let Some(other) = after.get(&e.id) else {
+                continue;
+            };
+            if e.position == other.position {
+                continue;
+            }
+            let resolved_id = remapped.resolve(e.id);
+            let Some(cur) = current_by_id.get(&resolved_id) else {
+                continue;
+            };
+            if !remapped
+                .position_provenance
+                .is_own_effective_op(step, cur.position)
+            {
+                continue;
+            }
+            candidates.push(MoveCandidate {
+                inverse_idx,
+                orig_id: e.id,
+                resolved_id,
+                before_pos: e.position,
+                current_pos: cur.position,
+                before_frontiers: inverse.before_frontiers.clone(),
+            });
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(result);
+    }
+
+    // Find the highest losing concurrent move in the oplog for each candidate.
+    let mut winners: Vec<(usize, CompactIdLp, CompactIdLp, IdLp, ID)> = Vec::new();
+    {
+        let oplog = doc.oplog.lock();
+        let latest_vv = oplog.vv();
+        for c in &candidates {
+            let Some(before_vv) = oplog.dag.frontiers_to_vv(&c.before_frontiers) else {
+                continue;
+            };
+            let mut best: Option<(IdLp, ID)> = None;
+            for (&peer, &latest_end) in latest_vv.iter() {
+                // Only another peer's op can be concurrent with this peer's move.
+                if peer == c.current_pos.peer {
+                    continue;
+                }
+                let before_end = before_vv
+                    .get(&peer)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(oplog.shallow_since_vv().get(&peer).copied().unwrap_or(0));
+                if before_end >= latest_end {
+                    continue;
+                }
+                for op in oplog.iter_ops(IdSpan::new(peer, before_end, latest_end)) {
+                    let move_idlp = op.idlp();
+                    if move_idlp.lamport > c.current_pos.lamport {
+                        break;
+                    }
+                    if op.container() != container_idx {
+                        continue;
+                    }
+                    let InnerContent::List(InnerListOp::Move { elem_id, .. }) = &op.op().content
+                    else {
+                        continue;
+                    };
+                    let moved_id = elem_id.compact();
+                    if moved_id != c.resolved_id && moved_id != c.orig_id {
+                        continue;
+                    }
+                    if step.contains(move_idlp) {
+                        continue;
+                    }
+                    if idlp_key(move_idlp) > idlp_key(c.before_pos)
+                        && idlp_key(move_idlp) < idlp_key(c.current_pos)
+                        && best.is_none_or(|(b, _)| idlp_key(move_idlp) > idlp_key(b))
+                    {
+                        best = Some((move_idlp, ID::new(op.peer, op.counter())));
+                    }
+                }
+            }
+            if let Some((move_idlp, move_id)) = best {
+                winners.push((c.inverse_idx, c.orig_id, c.resolved_id, move_idlp, move_id));
+            }
+        }
+    }
+
+    if winners.is_empty() {
+        return Ok(result);
+    }
+
+    let latest_frontiers = doc.state_frontiers();
+    let mut anchor_cands: Vec<(
+        usize,
+        CompactIdLp,
+        CompactIdLp,
+        IdLp,
+        Vec<CompactIdLp>,
+        Vec<CompactIdLp>,
+    )> = Vec::with_capacity(winners.len());
+
+    for (inverse_idx, orig_id, resolved_id, move_idlp, move_id) in winners {
+        doc._checkout_without_emitting(&Frontiers::from_id(move_id), false, false)?;
+        let (left_cands, right_cands) = {
+            let mut state = doc.state.lock();
+            state.with_state(container_idx, |s| {
+                let list = s.as_movable_list_state().unwrap();
+                let mut left_cands = Vec::new();
+                let mut right_cands = Vec::new();
+                if let Some(elem) =
+                    element_by_id(list, resolved_id).or_else(|| element_by_id(list, orig_id))
+                {
+                    if elem.index > 0 {
+                        list.walk_user(elem.index - 1, -1, |_, id, _| {
+                            if id != resolved_id && id != orig_id {
+                                left_cands.push(id);
+                            }
+                            true
+                        });
+                    }
+                    if elem.index + 1 < list.len() {
+                        list.walk_user(elem.index + 1, 1, |_, id, _| {
+                            if id != resolved_id && id != orig_id {
+                                right_cands.push(id);
+                            }
+                            true
+                        });
+                    }
+                }
+                (left_cands, right_cands)
+            })
+        };
+        anchor_cands.push((
+            inverse_idx,
+            orig_id,
+            resolved_id,
+            move_idlp,
+            left_cands,
+            right_cands,
+        ));
+    }
+
+    doc._checkout_without_emitting(&latest_frontiers, false, false)?;
+    doc.set_detached(false);
+
+    // Resolve the nearest surviving left/right anchor in the live state and
+    // include them in `current.elements` so `Model` knows their relative order.
+    let mut state = doc.state.lock();
+    state.with_state(container_idx, |s| {
+        let list = s.as_movable_list_state().unwrap();
+        let mut added_any = false;
+        for (inverse_idx, orig_id, resolved_id, move_idlp, left_cands, right_cands) in anchor_cands
+        {
+            let left = left_cands.into_iter().find_map(|cand| {
+                let id = remapped.resolve(cand);
+                if id == resolved_id {
+                    return None;
+                }
+                let e = element_by_id(list, id)?;
+                current.elements.push(e);
+                added_any = true;
+                Some(id)
+            });
+            let right = right_cands.into_iter().find_map(|cand| {
+                let id = remapped.resolve(cand);
+                if id == resolved_id {
+                    return None;
+                }
+                let e = element_by_id(list, id)?;
+                current.elements.push(e);
+                added_any = true;
+                Some(id)
+            });
+            result.insert(
+                (inverse_idx, orig_id),
+                FallbackMove {
+                    position: move_idlp,
+                    left,
+                    right,
+                },
+            );
+        }
+        if added_any {
+            current.elements.sort_by_key(|e| e.index);
+            current.elements.dedup_by_key(|e| e.id);
+        }
+    });
+
+    Ok(result)
 }
 
 pub(crate) struct Plan {
@@ -1165,12 +1408,14 @@ impl Model {
 
     fn undo(
         &mut self,
+        inverse_idx: usize,
         inverse: &Inverse,
         remapped: &ElementRemap,
         containers: &FxHashMap<ContainerID, ContainerID>,
         edits: &mut Vec<Edit>,
         preflight: &mut NativePreflight,
         step: &StepOps,
+        fallback_moves: &FxHashMap<(usize, CompactIdLp), FallbackMove>,
     ) {
         let before: FxHashMap<_, _> = inverse.before.elements.iter().map(|e| (e.id, e)).collect();
         let after: FxHashMap<_, _> = inverse.after.elements.iter().map(|e| (e.id, e)).collect();
@@ -1186,6 +1431,16 @@ impl Model {
             }
         }
 
+        let is_own_effective_move = |keys: &FxHashMap<CompactIdLp, FractionalIndex>,
+                                     order: &BTreeMap<FractionalIndex, Element>,
+                                     id: CompactIdLp| {
+            keys.get(&id).is_some_and(|key| {
+                remapped
+                    .position_provenance
+                    .is_own_effective_op(step, order[key].position)
+            })
+        };
+
         let repositioned: FxHashSet<_> = inverse
             .before
             .elements
@@ -1195,7 +1450,10 @@ impl Model {
                 let id = remapped.resolve(e.id);
                 match after.get(&e.id) {
                     None if !self.keys.contains_key(&id) => Some(id),
-                    Some(other) if e.position != other.position && self.keys.contains_key(&id) => {
+                    Some(other)
+                        if e.position != other.position
+                            && is_own_effective_move(&self.keys, &self.order, id) =>
+                    {
                         Some(id)
                     }
                     _ => None,
@@ -1227,12 +1485,24 @@ impl Model {
             // must not turn a missing move into a restoration.
             let place = match after.get(&e.id) {
                 None => !self.keys.contains_key(&id),
-                Some(other) => e.position != other.position && self.keys.contains_key(&id),
+                Some(other) => {
+                    e.position != other.position
+                        && is_own_effective_move(&self.keys, &self.order, id)
+                }
             };
             if place {
                 let insert =
                     (!after.contains_key(&e.id)).then(|| remap_value(&e.value, containers));
-                let element = match (self.remove(id), insert.as_ref()) {
+                let (place_left, place_right, restored_position) = if insert.is_none() {
+                    if let Some(fb) = fallback_moves.get(&(inverse_idx, e.id)) {
+                        (fb.left, fb.right, fb.position)
+                    } else {
+                        (left, right[i], e.position)
+                    }
+                } else {
+                    (left, right[i], e.position)
+                };
+                let mut element = match (self.remove(id), insert.as_ref()) {
                     (Some(element), _) => element,
                     (None, Some(value)) => Element {
                         id,
@@ -1245,16 +1515,18 @@ impl Model {
                     // still must not be recreated.
                     (None, None) => continue,
                 };
+                element.position = restored_position;
                 if let Some(LoroValue::Container(cid)) = &insert {
                     preflight.creates.insert(cid.clone());
                 }
-                self.place(element, left, right[i]);
+                self.place(element, place_left, place_right);
                 edits.push(Edit::Place {
                     id,
                     insert,
-                    left,
-                    right: right[i],
+                    left: place_left,
+                    right: place_right,
                     value_id: e.value_id,
+                    position: restored_position,
                 });
             }
             if let Some(other) = after.get(&e.id) {
@@ -1300,7 +1572,7 @@ pub(crate) fn prepare(
     containers: &FxHashMap<ContainerID, ContainerID>,
     remapped: &ElementRemap,
     step: &StepOps,
-) -> FxHashMap<ContainerID, Plan> {
+) -> LoroResult<FxHashMap<ContainerID, Plan>> {
     let mut grouped: FxHashMap<ContainerID, Vec<Inverse>> = FxHashMap::default();
     for inverse in inverses.into_iter().rev() {
         grouped
@@ -1309,6 +1581,7 @@ pub(crate) fn prepare(
             .push(inverse);
     }
     let mut plans = FxHashMap::default();
+    let empty_fallbacks = FxHashMap::default();
     for (cid, (span_index, source)) in revivals {
         let old_cid = remap(&cid, containers);
         let mut elements = source.elements;
@@ -1318,14 +1591,20 @@ pub(crate) fn prepare(
         }
         let mut model = Model::new(&elements);
         if let Some(inverses) = grouped.get(&cid) {
-            for inverse in inverses.iter().filter(|i| i.span_index < span_index) {
+            for (inverse_idx, inverse) in inverses
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.span_index < span_index)
+            {
                 model.undo(
+                    inverse_idx,
                     inverse,
                     remapped,
                     containers,
                     &mut Vec::new(),
                     &mut NativePreflight::default(),
                     step,
+                    &empty_fallbacks,
                 );
             }
         }
@@ -1341,7 +1620,7 @@ pub(crate) fn prepare(
     }
     for (cid, inverses) in grouped {
         let current_id = remap(&cid, containers);
-        let current = if inverses.iter().any(|i| i.before.full || i.after.full) {
+        let mut current = if inverses.iter().any(|i| i.before.full || i.after.full) {
             Snapshot::capture(doc, &current_id)
         } else {
             let scope = Scope {
@@ -1370,17 +1649,27 @@ pub(crate) fn prepare(
                 continue;
             }
         }
+        let fallback_moves = find_losing_concurrent_moves(
+            doc,
+            &current_id,
+            &inverses,
+            &mut current,
+            remapped,
+            step,
+        )?;
         let mut model = Model::new(&current.elements);
         let mut edits = Vec::new();
         let mut preflight = NativePreflight::default();
-        for inverse in &inverses {
+        for (inverse_idx, inverse) in inverses.iter().enumerate() {
             model.undo(
+                inverse_idx,
                 inverse,
                 remapped,
                 containers,
                 &mut edits,
                 &mut preflight,
                 step,
+                &fallback_moves,
             );
         }
         // This private entry advertises possible child creations to the batch
@@ -1406,7 +1695,7 @@ pub(crate) fn prepare(
             },
         );
     }
-    plans
+    Ok(plans)
 }
 
 impl Plan {
@@ -1455,21 +1744,29 @@ impl Plan {
                     let state = s.as_movable_list_state().unwrap();
                     Ok(state
                         .iter_with_last_move_id_and_elem_id()
-                        .map(|(_, id, value)| (id, value.clone(), state.elements()[&id].value_id))
+                        .map(|(_, id, value)| {
+                            let elem = &state.elements()[&id];
+                            (id, value.clone(), elem.value_id, elem.pos)
+                        })
                         .collect::<Vec<_>>())
                 })?;
                 if current.len() == target.len()
                     && current
                         .iter()
                         .zip(&target)
-                        .all(|((_, value, _), e)| *value == remap_value(&e.value, containers))
+                        .all(|((_, value, _, _), e)| *value == remap_value(&e.value, containers))
                 {
-                    for ((new_id, _, written), e) in current.into_iter().zip(target) {
+                    for ((new_id, _, written_val, written_pos), e) in
+                        current.into_iter().zip(target)
+                    {
                         let old_id = remapped.resolve(e.id);
                         if old_id != new_id {
                             remapped.insert(old_cid.clone(), old_id, new_id);
-                            // A recreated element's value is this step's write.
-                            remapped.provenance.record_restore(written, e.value_id);
+                            // A recreated element's value and position are this step's writes.
+                            remapped.provenance.record_restore(written_val, e.value_id);
+                            remapped
+                                .position_provenance
+                                .record_restore(written_pos, e.position);
                         }
                     }
                 }
@@ -1510,6 +1807,7 @@ impl Plan {
                     left,
                     right,
                     value_id,
+                    position,
                 } => {
                     let gap = if let Some(left) = left {
                         index(left, remapped)?.ok_or_else(missing)? + 1
@@ -1535,19 +1833,36 @@ impl Plan {
                             }
                             value => list.insert_with_txn(txn, gap, value)?,
                         }
-                        let (new_id, written) = list.with_state(|s| {
+                        let (new_id, written_val, written_pos) = list.with_state(|s| {
                             let state = s.as_movable_list_state().unwrap();
                             let new_id = state
                                 .get_elem_id_at(gap, IndexType::ForUser)
                                 .ok_or_else(missing)?;
-                            Ok((new_id, state.elements()[&new_id].value_id))
+                            let elem = &state.elements()[&new_id];
+                            Ok((new_id, elem.value_id, elem.pos))
                         })?;
                         let old_id = remapped.resolve(id);
                         remapped.insert(list.id(), old_id, new_id);
-                        remapped.provenance.record_restore(written, value_id);
+                        remapped.provenance.record_restore(written_val, value_id);
+                        remapped
+                            .position_provenance
+                            .record_restore(written_pos, position);
                     } else {
                         let from = index(id, remapped)?.ok_or_else(missing)?;
+                        let elem = remapped.resolve(id);
+                        let pos_id = || {
+                            list.with_state(|s| {
+                                Ok(s.as_movable_list_state().unwrap().elements()[&elem].pos)
+                            })
+                        };
+                        let before = pos_id()?;
                         list.move_with_txn(txn, from, gap - usize::from(from < gap))?;
+                        let written = pos_id()?;
+                        if written != before {
+                            remapped
+                                .position_provenance
+                                .record_restore(written, position);
+                        }
                     }
                 }
                 Edit::Set(id, value, restored) => {

@@ -28,7 +28,17 @@ The private plan reverses spans newest first against the current list. It
 deletes inserted elements by identity wherever they moved, restores removed
 elements with fresh ids, and issues native moves/sets for surviving elements.
 `UndoManager::element_remap` links removed ids to their recreated ids so older
-steps, redo, and saved neighbour references can find them. A move/set whose
+steps, redo, and saved neighbour references can find them, and also holds
+`provenance` (element values) and `position_provenance` (element moves). Moves
+follow the same provenance rule as values ([undo-log.md](undo-log.md)): a move
+is undone only when this peer's move op is currently in effect
+(`Provenance::is_own_effective_op` on `element.position`); if another peer's
+later or concurrent winning move is in effect, undo leaves the element's
+position alone. When removing this peer's winning move exposes a losing
+concurrent move on the same element (`find_losing_concurrent_moves`), undo
+moves the element to that remaining move's position and records its restore in
+`position_provenance`; redo may still re-apply this peer's own move unless
+another peer moved the element again after the undo. A move/set whose
 element was remotely deleted does not recreate it. A consumed no-op returns
 `false` and leaves other items for later calls, following #1202's
 [history boundary rule](undo-history-boundaries.md). Undoing an insertion

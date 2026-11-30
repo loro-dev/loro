@@ -144,6 +144,9 @@ fn removal_searches_past_deleted_neighbours_without_losing_a_moved_anchor() {
 
 #[test]
 fn undo_same_element_concurrent_move() {
+    // Peer 1 (A) moves 0 -> 2, peer 2 (B) concurrently moves 0 -> 1.
+    // B's concurrent move wins (higher peer id), so under the provenance rule
+    // A's undo leaves B's winning position [1, 0, 2, 3] alone.
     let (a, b) = pair(&[0, 1, 2, 3]);
     let mut u = undo(&a);
     a.get_movable_list("list").mov(0, 2).unwrap();
@@ -152,28 +155,15 @@ fn undo_same_element_concurrent_move() {
     b.commit();
     sync(&a, &b);
     let before = list(&a);
-    let r = u.undo();
-    assert_eq!(r, Ok(true));
-    let after = list(&a);
-    println!("CASE1 before={before} undo={r:?} after={after}");
     assert_eq!(before, json!([1, 0, 2, 3]));
-    assert_eq!(after, json!([0, 1, 2, 3]));
-    sync(&a, &b);
-    assert_eq!(state(&a), state(&b));
-    for _ in 0..3 {
-        assert!(u.redo().unwrap());
-        assert_eq!(list(&a), before);
-        converge(&a, &b);
-        assert!(u.undo().unwrap());
-        assert_eq!(list(&a), json!([0, 1, 2, 3]));
-        converge(&a, &b);
-    }
-    // This set still names the original element on B. Undo must have moved it,
-    // rather than deleting it and inserting an equal value with a new identity.
-    b.get_movable_list("list").set(0, 99).unwrap();
+    assert_eq!(u.undo(), Ok(false));
+    assert_eq!(list(&a), json!([1, 0, 2, 3]));
+    converge(&a, &b);
+    // B's set still names the original element 0 at index 1.
+    b.get_movable_list("list").set(1, 99).unwrap();
     b.commit();
     converge(&a, &b);
-    assert_eq!(list(&a), json!([99, 1, 2, 3]));
+    assert_eq!(list(&a), json!([1, 99, 2, 3]));
 }
 
 #[test]
@@ -325,7 +315,19 @@ fn undo_removal_does_not_duplicate_element_rescued_by_concurrent_move() {
 
 #[test]
 fn undo_move_distinguishes_equal_scalar_identities() {
-    let (a, b) = pair(&[7, 7, 7]);
+    // A has higher peer id than B so A's concurrent move wins; undoing A's
+    // move lets B's losing move decide (moving element 0 from index 2 to 1)
+    // while preserving its identity so B's set on element 0 still lands on it.
+    let a = LoroDoc::new();
+    a.set_peer_id(2).unwrap();
+    for x in [7, 7, 7] {
+        a.get_movable_list("list").push(x).unwrap();
+    }
+    a.commit();
+    let b = LoroDoc::new();
+    b.set_peer_id(1).unwrap();
+    send(&a, &b);
+
     let mut u = undo(&a);
     a.get_movable_list("list").mov(0, 2).unwrap();
     a.commit();
@@ -333,10 +335,11 @@ fn undo_move_distinguishes_equal_scalar_identities() {
     b.commit();
     sync(&a, &b);
     assert!(u.undo().unwrap());
-    b.get_movable_list("list").set(1, 99).unwrap();
+    // Before receiving A's undo, element 0 is at index 2 on B.
+    b.get_movable_list("list").set(2, 99).unwrap();
     b.commit();
     converge(&a, &b);
-    assert_eq!(list(&a), json!([99, 7, 7]));
+    assert_eq!(list(&a), json!([7, 99, 7]));
 }
 
 #[test]
@@ -398,12 +401,14 @@ fn concurrent_move_undo_after_parent_recreation_keeps_identity() {
     remote.mov(2, 1).unwrap();
     b.commit();
     sync(&a, &b);
-    assert!(u.undo().unwrap());
-    assert_eq!(state(&a), json!({"root":{"list":[0,1,2,3]}}));
+    // B moved the recreated element 0 after syncing, so B's later move is in
+    // effect and A's undo leaves element 0 at index 1 while preserving identity.
+    assert!(!u.undo().unwrap());
+    assert_eq!(state(&a), json!({"root":{"list":[1,0,2,3]}}));
     remote.set(1, 99).unwrap();
     b.commit();
     converge(&a, &b);
-    assert_eq!(state(&a), json!({"root":{"list":[99,1,2,3]}}));
+    assert_eq!(state(&a), json!({"root":{"list":[1,99,2,3]}}));
 }
 
 #[test]
@@ -437,13 +442,22 @@ fn undo_group_spanning_remote_changes_keeps_identity_and_anchors() {
 
 #[test]
 fn undo_concurrent_child_move_preserves_child_identity_and_content() {
-    let (a, b) = pair(&[0, 1, 2]);
+    // A has higher peer id than B so A's concurrent move wins; undoing A's
+    // move lets B's losing move decide (index 1) while preserving the child
+    // container's identity and content.
+    let a = LoroDoc::new();
+    a.set_peer_id(2).unwrap();
+    for x in [0, 1, 2] {
+        a.get_movable_list("list").push(x).unwrap();
+    }
     let child = a
         .get_movable_list("list")
         .insert_container(0, LoroText::new())
         .unwrap();
     child.insert(0, "content").unwrap();
     a.commit();
+    let b = LoroDoc::new();
+    b.set_peer_id(1).unwrap();
     converge(&a, &b);
     let mut u = undo(&a);
     a.get_movable_list("list").mov(0, 2).unwrap();
@@ -451,10 +465,11 @@ fn undo_concurrent_child_move_preserves_child_identity_and_content() {
     b.get_movable_list("list").mov(0, 1).unwrap();
     b.commit();
     converge(&a, &b);
+    assert_eq!(state(&a), json!({"list":[0,1,"content",2]}));
     assert!(u.undo().unwrap());
     assert_eq!(
         a.get_movable_list("list")
-            .get(0)
+            .get(1)
             .unwrap()
             .into_container()
             .unwrap()
@@ -462,7 +477,7 @@ fn undo_concurrent_child_move_preserves_child_identity_and_content() {
         child.id()
     );
     assert_eq!(child.to_string(), "content");
-    assert_eq!(state(&a), json!({"list":["content",0,1,2]}));
+    assert_eq!(state(&a), json!({"list":[0,"content",1,2]}));
     converge(&a, &b);
 }
 
@@ -1421,4 +1436,120 @@ fn undo_set_on_revived_original_respects_provenance_rule() {
         assert_eq!(list(&a), json!(["remote_copy", "b", "a"]));
         converge(&a, &b);
     }
+}
+
+#[test]
+fn undo_move_leaves_later_remote_move_alone() {
+    // A moves element 0 -> 2; B syncs and moves element 0 -> 1.
+    // B's later move is in effect, so A's undo must leave [1, 0, 2, 3] alone.
+    let (a, b) = pair(&[0, 1, 2, 3]);
+    let mut u = undo(&a);
+    a.get_movable_list("list").mov(0, 2).unwrap();
+    a.commit();
+    send(&a, &b);
+
+    b.get_movable_list("list").mov(2, 1).unwrap();
+    b.commit();
+    converge(&a, &b);
+    assert_eq!(list(&a), json!([1, 0, 2, 3]));
+
+    assert!(!u.undo().unwrap());
+    assert_eq!(list(&a), json!([1, 0, 2, 3]));
+    converge(&a, &b);
+}
+
+#[test]
+fn undo_winning_move_falls_back_to_losing_concurrent_move_and_redo_rules() {
+    // Rule additions (1) & (2) for MovableList positions:
+    // - A (peer 2) moves 0 -> 2; B (peer 1) concurrently moves 0 -> 1.
+    //   A's move wins ([1, 2, 0, 3]).
+    // - A undoes: removing A's winning move lets B's losing move win ([1, 0, 2, 3]).
+    // - Redo without B writing in between re-applies A's move ([1, 2, 0, 3]).
+    // - Undo again returns to B's [1, 0, 2, 3]; if B then moves 0 -> 3, redo
+    //   leaves B's new move ([1, 2, 3, 0]) alone.
+    let a = LoroDoc::new();
+    a.set_peer_id(2).unwrap();
+    for x in [0, 1, 2, 3] {
+        a.get_movable_list("list").push(x).unwrap();
+    }
+    a.commit();
+    let b = LoroDoc::new();
+    b.set_peer_id(1).unwrap();
+    send(&a, &b);
+
+    let mut u = undo(&a);
+    // Earlier move by A (0 -> 3 -> 0? No: move 0 -> 3, then move 3 -> 2).
+    // Start with a single move 0 -> 2 to test undo -> redo round-trip first.
+    a.get_movable_list("list").mov(0, 2).unwrap();
+    a.commit();
+    b.get_movable_list("list").mov(0, 1).unwrap();
+    b.commit();
+    converge(&a, &b);
+    assert_eq!(list(&a), json!([1, 2, 0, 3]));
+
+    // (1) Undo removes A's winning move and shows B's losing move [1, 0, 2, 3].
+    assert!(u.undo().unwrap());
+    assert_eq!(list(&a), json!([1, 0, 2, 3]));
+    converge(&a, &b);
+
+    // (2a) Redo without B writing in between re-applies A's move [1, 2, 0, 3].
+    assert!(u.redo().unwrap());
+    assert_eq!(list(&a), json!([1, 2, 0, 3]));
+    converge(&a, &b);
+
+    // Undo again returns to [1, 0, 2, 3], then B moves 0 -> 3 in between.
+    assert!(u.undo().unwrap());
+    assert_eq!(list(&a), json!([1, 0, 2, 3]));
+    converge(&a, &b);
+
+    b.get_movable_list("list").mov(1, 3).unwrap();
+    b.commit();
+    converge(&a, &b);
+    assert_eq!(list(&a), json!([1, 2, 3, 0]));
+
+    // (2b) Redo after B wrote again leaves B's [1, 2, 3, 0] alone.
+    assert!(!u.redo().unwrap());
+    assert_eq!(list(&a), json!([1, 2, 3, 0]));
+    converge(&a, &b);
+}
+
+#[test]
+fn earlier_undo_respects_restored_remote_move_provenance() {
+    // A (peer 2) moves 0 -> 3 (step 1), syncs to B (peer 1), then A moves
+    // 3 -> 2 (step 2) concurrently with B moving 3 -> 1. A's step 2 wins.
+    // Undo #1 removes step 2 and restores B's move ([1, 0, 2, 3], recording
+    // provenance -> B's move). Undo #2 (for step 1) must see B's restored move
+    // as B's and leave [1, 0, 2, 3] alone!
+    let a = LoroDoc::new();
+    a.set_peer_id(2).unwrap();
+    for x in [0, 1, 2, 3] {
+        a.get_movable_list("list").push(x).unwrap();
+    }
+    a.commit();
+    let b = LoroDoc::new();
+    b.set_peer_id(1).unwrap();
+    send(&a, &b);
+
+    let mut u = undo(&a);
+    a.get_movable_list("list").mov(0, 3).unwrap();
+    a.commit();
+    send(&a, &b);
+    assert_eq!(list(&a), json!([1, 2, 3, 0]));
+
+    a.get_movable_list("list").mov(3, 2).unwrap();
+    a.commit();
+    b.get_movable_list("list").mov(3, 1).unwrap();
+    b.commit();
+    converge(&a, &b);
+    assert_eq!(list(&a), json!([1, 2, 0, 3]));
+
+    // Undo #1 restores B's losing move [1, 0, 2, 3].
+    assert!(u.undo().unwrap());
+    assert_eq!(list(&a), json!([1, 0, 2, 3]));
+    converge(&a, &b);
+
+    // Undo #2 (step 1) must NOT overwrite B's restored move!
+    assert!(!u.undo().unwrap());
+    assert_eq!(list(&a), json!([1, 0, 2, 3]));
+    converge(&a, &b);
 }

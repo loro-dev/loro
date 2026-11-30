@@ -2247,7 +2247,7 @@ impl LoroDoc {
             container_remap,
             element_remap,
             &step,
-        );
+        )?;
         self.order_mergeable_removals(&mut diff, container_remap);
         // A step that would recreate an unknown container is rejected as a
         // whole, before anything is applied
