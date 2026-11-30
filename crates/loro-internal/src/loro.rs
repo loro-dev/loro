@@ -2212,6 +2212,11 @@ impl LoroDoc {
             self._checkout_without_emitting(&latest_frontiers, false, false)?;
             self.set_detached(false);
         }
+        // The containers earlier steps recreated, as this step follows them:
+        // only while the original is dead (`undo::remap`). The stored remap
+        // is written when the step succeeds.
+        let mut view = crate::undo::remap::ContainerView::new(container_remap, id_span);
+        view.cover_diff(self, &diff);
         // Text styles follow the same rule per character and style key
         // (context/undo-text-styles.md); the step's style ops say which texts.
         let mut style_writes = crate::undo::text_styles::restyle_text_diffs(
@@ -2221,22 +2226,30 @@ impl LoroDoc {
             !recorded_used.get(),
             &step,
             &element_remap.provenance,
-            container_remap,
+            &mut view,
         );
         let mut map_writes = crate::undo::provenance::keep_own_effective_map_writes(
             self,
             &mut diff,
             &step,
             &element_remap.provenance,
-            container_remap,
+            &view.map,
         );
         let mut inverse_lists = inverse_lists.take();
+        let revived_lists = revived_lists.take();
+        crate::undo::movable_list::cover_remaps(self, &mut view, &inverse_lists, &revived_lists);
         if let Some(inv) = recorded.filter(|_| recorded_used.get()) {
             let mut from_records: Vec<_> = inv
                 .movable
                 .iter()
                 .map(|r| r.to_inverse(&inv.deps))
                 .collect();
+            crate::undo::movable_list::cover_remaps(
+                self,
+                &mut view,
+                &from_records,
+                &Default::default(),
+            );
             if verify && !from_records.is_empty() {
                 // `inverse_lists` holds what the checkout captured.
                 for lists in [&mut inverse_lists, &mut from_records] {
@@ -2246,7 +2259,8 @@ impl LoroDoc {
                         &latest_frontiers,
                         &all_scopes,
                         element_remap,
-                        container_remap,
+                        &view.map,
+                        &step,
                     )?;
                 }
                 crate::undo::movable_list::assert_same_inverses(
@@ -2263,7 +2277,8 @@ impl LoroDoc {
             &latest_frontiers,
             &all_scopes,
             element_remap,
-            container_remap,
+            &view.map,
+            &step,
         )?;
         // The remaining writes decide what undo shows (context/undo-log.md)
         crate::undo::provenance::let_remaining_writes_decide(
@@ -2273,26 +2288,28 @@ impl LoroDoc {
             &mut inverse_lists,
             &step,
             &spans[0].1,
-            container_remap,
+            &view.map,
             element_remap,
         );
+        // The losing containers that come back as copies.
+        view.cover_diff(self, &diff);
         let mut movable_plans = crate::undo::movable_list::prepare(
             self,
             &mut diff,
             inverse_lists,
-            revived_lists.take(),
-            container_remap,
+            revived_lists,
+            &view.map,
             element_remap,
             &step,
         );
-        self.order_mergeable_removals(&mut diff, container_remap);
+        self.order_mergeable_removals(&mut diff, &view.map);
         // The document is back at its latest version here: a node another peer
         // has moved since is not deleted (context/undo-tree-revive.md).
         crate::undo::tree_revive::keep_own_effective_deletes(
             self,
             &mut diff,
             id_span.peer,
-            container_remap,
+            &view.map,
         );
         // A step that would recreate an unknown container is rejected as a
         // whole, before anything is applied
@@ -2300,7 +2317,7 @@ impl LoroDoc {
             .check_apply_diff_creates_no_unknown_container(
                 &diff,
                 None,
-                container_remap,
+                &view.map,
                 true,
                 &movable_plans,
             )
@@ -2321,7 +2338,6 @@ impl LoroDoc {
         // Native identity edits must use the same transaction lock that
         // protected capture/preparation. Releasing it here lets a waiting
         // writer delete elements or anchors before the plan uses them.
-        let remap_before = container_remap.clone();
         let elements_before = element_remap.clone();
         let mut undo_scope = None;
         let native_result: LoroResult<()> = (|| {
@@ -2349,14 +2365,14 @@ impl LoroDoc {
                 let Some(plan) = movable_plans.remove(&cid) else {
                     continue;
                 };
-                let (id, _) = resolve_container_remap(cid.clone(), container_remap);
+                let (id, _) = resolve_container_remap(cid.clone(), &view.map);
                 let list = self
                     .get_handler(id)
                     .and_then(|h| h.into_movable_list().ok())
                     .ok_or_else(|| {
                         LoroError::NotFoundError("MovableList undo container disappeared".into())
                     })?;
-                plan.apply_with_txn(&list, transaction, container_remap, element_remap)?;
+                plan.apply_with_txn(&list, transaction, &mut view.map, element_remap)?;
                 #[cfg(test)]
                 if RUN_APPLY_DIFF_HOOK_AFTER_NATIVE_PLAN.with(|flag| flag.replace(false)) {
                     after_apply_diff_handler()?;
@@ -2378,7 +2394,7 @@ impl LoroDoc {
                 debug_assert_eq!(diff.mode(), crate::undo::DiffBatchMode::Changes);
                 self.apply_diff_with_movable_undo(
                     diff,
-                    container_remap,
+                    &mut view.map,
                     true,
                     &mut movable_plans,
                     element_remap,
@@ -2398,10 +2414,11 @@ impl LoroDoc {
             return Err(e);
         }
         if let Err(e) = applied {
-            *container_remap = remap_before;
             *element_remap = elements_before;
             return Err(e);
         }
+        let followed = view.into_entries();
+        container_remap.extend(followed);
         crate::undo::provenance::record_map_restores(
             self,
             map_writes,
@@ -7463,11 +7480,6 @@ impl GlobalMemoryPool {
 }
 
 impl LoroDocInner {
-    #[inline(always)]
-    pub(crate) fn is_detached(&self) -> bool {
-        self.detached.load(Acquire)
-    }
-
     /// On the inner document, so the registry can arm a scope without creating a
     /// temporary `LoroDoc` handle while it holds the transaction lock.
     pub(crate) fn arm_budget_scope_on_txn(&self, txn: &mut Transaction) {

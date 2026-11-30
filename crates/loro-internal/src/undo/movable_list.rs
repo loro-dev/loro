@@ -10,11 +10,11 @@ use rle::HasLength;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    container::{idx::ContainerIdx, list::list_op::InnerListOp},
+    container::list::list_op::InnerListOp,
     event::{Diff, ListDeltaMeta},
     handler::{Handler, MovableListHandler, ValueOrHandler},
     op::InnerContent,
-    state::{IndexType, MovableListState},
+    state::{DocState, IndexType, MovableListState},
     txn::Transaction,
     version::Frontiers,
     HandlerTrait, LoroDoc,
@@ -27,22 +27,19 @@ use super::{
 
 /// What the undo manager's earlier steps changed in movable lists:
 /// - `ids`: owning list container -> (removed element id -> the element an
-///   undo/redo recreated for it), so remote imports only inspect remaps for
-///   lists they actually touched,
+///   undo/redo recreated for it), followed only while the original is gone
+///   ([`Self::resolve`]),
 /// - `provenance`: which values undo/redo restored, for every container kind
 ///   ([`super::provenance`]), kept here so a failed step rolls it back with
 ///   the element ids,
 /// - `position_provenance`: which move/position ops undo/redo restored for
 ///   movable-list elements (separate from `provenance` because an `Insert` op
-///   shares one `IdLp` for both its initial value and position),
-/// - `needs_reconcile`: whether a paused historical checkout happened and live
-///   state must be reconciled once the document returns to latest.
+///   shares one `IdLp` for both its initial value and position).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ElementRemap {
     ids: FxHashMap<ContainerID, FxHashMap<CompactIdLp, CompactIdLp>>,
     pub(crate) provenance: Provenance,
     pub(crate) position_provenance: Provenance,
-    pub(crate) needs_reconcile: bool,
 }
 
 impl ElementRemap {
@@ -54,18 +51,49 @@ impl ElementRemap {
         self.ids.clear();
         self.provenance = Provenance::default();
         self.position_provenance = Provenance::default();
-        self.needs_reconcile = false;
     }
 
+    /// `id`, an element of `list_cid`, as it is now: through the elements
+    /// earlier steps recreated for it, and into the copies of its list
+    /// (`containers`, a step's [`super::remap::ContainerView`]).
+    ///
+    /// An entry is followed only while its original is gone, and only by a
+    /// step older than the copy (`step`, the step that names `id`). A
+    /// concurrent remote move or set can bring a removed element back; the
+    /// original and its copy then both live, and the id means the original
+    /// (loro-dev/loro#1234). A step recorded after the copy was made saw the
+    /// original alive again, so it means the original even when that is
+    /// deleted now (it is what the step deleted). A deleted list still holds
+    /// its elements in the state, so there only the step's age counts.
     pub(crate) fn resolve<'a>(
         &self,
+        state: &mut DocState,
+        step: &StepOps,
         mut list_cid: &'a ContainerID,
         containers: &'a FxHashMap<ContainerID, ContainerID>,
         mut id: CompactIdLp,
     ) -> CompactIdLp {
+        if self.ids.is_empty() {
+            return id;
+        }
         loop {
-            if let Some(table) = self.ids.get(list_cid) {
+            if let Some(table) = self.ids.get(list_cid).filter(|t| t.contains_key(&id)) {
+                let list = state
+                    .arena
+                    .id_to_idx(list_cid)
+                    .filter(|idx| !state.is_deleted(*idx));
                 while let Some(&next) = table.get(&id) {
+                    if !step.is_before(next.to_id()) {
+                        return id;
+                    }
+                    let alive = list.is_some_and(|idx| {
+                        state.with_state(idx, |s| {
+                            is_live_element(s.as_movable_list_state().unwrap(), id)
+                        })
+                    });
+                    if alive {
+                        return id;
+                    }
                     id = next;
                 }
             }
@@ -74,6 +102,21 @@ impl ElementRemap {
                 None => return id,
             }
         }
+    }
+
+    /// [`Self::resolve`] for a caller that does not hold the state lock.
+    pub(crate) fn resolve_in(
+        &self,
+        doc: &LoroDoc,
+        step: &StepOps,
+        list_cid: &ContainerID,
+        containers: &FxHashMap<ContainerID, ContainerID>,
+        id: CompactIdLp,
+    ) -> CompactIdLp {
+        if self.ids.is_empty() {
+            return id;
+        }
+        self.resolve(&mut doc.state.lock(), step, list_cid, containers, id)
     }
 
     pub(crate) fn insert(
@@ -86,218 +129,9 @@ impl ElementRemap {
     }
 }
 
-/// Drop remapped element ids (and any revived descendant container/element
-/// remaps across the entire revived subtree) when a remote import brings the
-/// original element back to life in its MovableList.
-///
-/// Without this, `resolve()` keeps following `original -> replacement` even
-/// after the original and replacement coexist as distinct live items, causing a
-/// later delete-undo of the revived original to see the replacement as still
-/// present (no-op) and causing move/redo anchors naming the original to target
-/// the copy instead (loro-dev/loro#1234).
-pub(crate) fn prune_revived_remaps(
-    doc: &crate::LoroDocInner,
-    events: &[&crate::event::ContainerDiff],
-    remapped: &mut ElementRemap,
-    containers: &mut FxHashMap<ContainerID, ContainerID>,
-) {
-    if remapped.is_empty() {
-        return;
-    }
-    let mut pending_lists: Vec<(ContainerID, ContainerIdx)> = Vec::new();
-    for e in events {
-        if e.id.container_type() == loro_common::ContainerType::MovableList
-            && remapped.ids.contains_key(&e.id)
-        {
-            pending_lists.push((e.id.clone(), e.idx));
-        }
-    }
-    if pending_lists.is_empty() {
-        return;
-    }
-    prune_pending_lists(doc, pending_lists, remapped, containers);
-}
-
-/// Reconcile all lists currently tracked in `ElementRemap` against live state
-/// (used when a paused `UndoManager` reaches the latest version after a
-/// detached checkout during which remote imports may have revived elements
-/// without firing `EventTriggerKind::Import`).
-pub(crate) fn prune_all_revived_remaps(
-    doc: &crate::LoroDocInner,
-    remapped: &mut ElementRemap,
-    containers: &mut FxHashMap<ContainerID, ContainerID>,
-) {
-    if remapped.is_empty() {
-        return;
-    }
-    let pending_lists: Vec<(ContainerID, ContainerIdx)> = remapped
-        .ids
-        .keys()
-        .filter_map(|cid| doc.arena.id_to_idx(cid).map(|idx| (cid.clone(), idx)))
-        .collect();
-    if pending_lists.is_empty() {
-        return;
-    }
-    prune_pending_lists(doc, pending_lists, remapped, containers);
-}
-
-/// Whether `idx` is one of `revived_roots` or reachable from one through live
-/// logical parent edges (including mergeable child markers). Memoized so deep
-/// chains stay O(N); for `Tree` parents, live nodes are collected once top-down
-/// so checking many node metadata maps in a deep tree stays O(N) rather than
-/// calling `TreeState::is_node_deleted` per node.
-fn is_under_revived(
-    idx: ContainerIdx,
-    revived_roots: &FxHashSet<ContainerIdx>,
-    cache: &mut FxHashMap<ContainerIdx, bool>,
-    live_tree_children: &mut FxHashMap<ContainerIdx, FxHashSet<ContainerID>>,
-    state: &mut crate::state::DocState,
-    arena: &crate::arena::SharedArena,
-) -> bool {
-    if revived_roots.contains(&idx) {
-        return true;
-    }
-    if let Some(&ans) = cache.get(&idx) {
-        return ans;
-    }
-    let mut path = Vec::new();
-    let mut cur = idx;
-    let ans = loop {
-        if revived_roots.contains(&cur) {
-            break true;
-        }
-        if let Some(&cached) = cache.get(&cur) {
-            break cached;
-        }
-        path.push(cur);
-        let Some(parent) = arena.get_parent(cur) else {
-            break false;
-        };
-        let Some(cur_id) = arena.idx_to_id(cur) else {
-            break false;
-        };
-        let is_live_child = if parent.get_type() == loro_common::ContainerType::Tree {
-            live_tree_children
-                .entry(parent)
-                .or_insert_with(|| {
-                    let mut live = FxHashSet::default();
-                    state.with_state(parent, |s| {
-                        let tree = s.as_tree_state().unwrap();
-                        let mut stack = vec![crate::state::TreeParentId::Root];
-                        while let Some(p) = stack.pop() {
-                            if let Some(children) = tree.get_children(&p) {
-                                for node in children {
-                                    stack.push(crate::state::TreeParentId::Node(node));
-                                    live.insert(node.associated_meta_container());
-                                }
-                            }
-                        }
-                    });
-                    live
-                })
-                .contains(&cur_id)
-        } else {
-            state.contains_logical_child(parent, &cur_id)
-        };
-        if !is_live_child {
-            break false;
-        }
-        cur = parent;
-    };
-    for node in path {
-        cache.insert(node, ans);
-    }
-    ans
-}
-
-fn prune_pending_lists(
-    doc: &crate::LoroDocInner,
-    mut pending_lists: Vec<(ContainerID, ContainerIdx)>,
-    remapped: &mut ElementRemap,
-    containers: &mut FxHashMap<ContainerID, ContainerID>,
-) {
-    let mut state = doc.state.lock();
-    let mut revived_roots: FxHashSet<ContainerIdx> = FxHashSet::default();
-    let mut live_tree_children: FxHashMap<ContainerIdx, FxHashSet<ContainerID>> =
-        FxHashMap::default();
-
-    loop {
-        let prev_roots_len = revived_roots.len();
-        while let Some((list_cid, idx)) = pending_lists.pop() {
-            // A deleted list can still retain its old elements in state; skip
-            // dead containers so a history round-trip never treats them as revived.
-            if state.is_deleted(idx) {
-                continue;
-            }
-            let Some(mut ids) = remapped.ids.remove(&list_cid) else {
-                continue;
-            };
-            state.with_state(idx, |s| {
-                let list = s.as_movable_list_state().unwrap();
-                ids.retain(|&orig_id, _| {
-                    let Some(index) = list.get_index_of_elem(orig_id) else {
-                        return true;
-                    };
-                    let Some((id, elem)) = list.get_elem_at_given_pos(index, IndexType::ForUser)
-                    else {
-                        return true;
-                    };
-                    if id != orig_id {
-                        return true;
-                    }
-                    if let LoroValue::Container(child_cid) = &elem.value {
-                        if let Some(child_idx) = doc.arena.id_to_idx(child_cid) {
-                            revived_roots.insert(child_idx);
-                        }
-                    }
-                    false
-                });
-            });
-            if !ids.is_empty() {
-                remapped.ids.insert(list_cid, ids);
-            }
-        }
-
-        if revived_roots.len() == prev_roots_len || remapped.ids.is_empty() {
-            break;
-        }
-        let mut cache = FxHashMap::default();
-        for list_cid in remapped.ids.keys() {
-            let Some(idx) = doc.arena.id_to_idx(list_cid) else {
-                continue;
-            };
-            if is_under_revived(
-                idx,
-                &revived_roots,
-                &mut cache,
-                &mut live_tree_children,
-                &mut state,
-                &doc.arena,
-            ) {
-                pending_lists.push((list_cid.clone(), idx));
-            }
-        }
-        if pending_lists.is_empty() {
-            break;
-        }
-    }
-
-    if !revived_roots.is_empty() && !containers.is_empty() {
-        let mut cache = FxHashMap::default();
-        containers.retain(|cid, _| {
-            let Some(idx) = doc.arena.id_to_idx(cid) else {
-                return true;
-            };
-            !is_under_revived(
-                idx,
-                &revived_roots,
-                &mut cache,
-                &mut live_tree_children,
-                &mut state,
-                &doc.arena,
-            )
-        });
-    }
+fn is_live_element(list: &MovableListState, id: CompactIdLp) -> bool {
+    list.get_index_of_elem(id)
+        .is_some_and(|index| list.get_elem_id_at(index, IndexType::ForUser) == Some(id))
 }
 
 #[derive(Clone, Debug)]
@@ -979,21 +813,37 @@ pub(crate) fn complete_anchors(
     scopes: &Scopes,
     remapped: &ElementRemap,
     containers: &FxHashMap<ContainerID, ContainerID>,
+    step: &StepOps,
 ) -> LoroResult<()> {
     for inverse in inverses {
         loop {
             {
                 let mut state = doc.state.lock();
                 if let Some(idx) = doc.arena.id_to_idx(resolve_remap(containers, &inverse.cid)) {
+                    // Where each candidate is now, read before the list is borrowed.
+                    let mut now = FxHashMap::default();
+                    if !remapped.is_empty() {
+                        for search in inverse.before.searches.iter().filter(|s| !s.done) {
+                            for e in &search.candidates {
+                                let id = remapped.resolve(
+                                    &mut state,
+                                    step,
+                                    &inverse.cid,
+                                    containers,
+                                    e.id,
+                                );
+                                if id != e.id {
+                                    now.insert(e.id, id);
+                                }
+                            }
+                        }
+                    }
                     state.with_state(idx, |s| {
                         let list = s.as_movable_list_state().unwrap();
                         for search in inverse.before.searches.iter_mut().filter(|s| !s.done) {
                             if let Some(e) = search.candidates.iter().find(|e| {
-                                element_by_id(
-                                    list,
-                                    remapped.resolve(&inverse.cid, containers, e.id),
-                                )
-                                .is_some()
+                                element_by_id(list, now.get(&e.id).copied().unwrap_or(e.id))
+                                    .is_some()
                             }) {
                                 inverse.before.elements.push(e.clone());
                                 search.done = true;
@@ -1027,6 +877,32 @@ pub(crate) fn complete_anchors(
     }
     doc.set_detached(false);
     Ok(())
+}
+
+/// The containers `inverses` and `revivals` name (lists, and the child
+/// containers their elements hold), for the step's remap view.
+pub(crate) fn cover_remaps(
+    doc: &LoroDoc,
+    view: &mut super::remap::ContainerView,
+    inverses: &[Inverse],
+    revivals: &Revivals,
+) {
+    if view.follows_nothing() {
+        return;
+    }
+    let mut state = doc.state.lock();
+    let snapshots = inverses
+        .iter()
+        .flat_map(|i| [(&i.cid, &i.before), (&i.cid, &i.after)])
+        .chain(revivals.iter().map(|(cid, (_, source))| (cid, source)));
+    for (cid, snapshot) in snapshots {
+        view.cover(&mut state, cid);
+        for e in &snapshot.elements {
+            if let LoroValue::Container(child) = &e.value {
+                view.cover(&mut state, child);
+            }
+        }
+    }
 }
 
 enum Edit {
@@ -1098,12 +974,30 @@ fn resolve_losing_moves(
         .collect();
 
     let mut state = doc.state.lock();
+    // Where each element is now, read before the list is borrowed.
+    let losing: Vec<(usize, CompactIdLp, IdLp, CompactIdLp)> = inverses
+        .iter()
+        .enumerate()
+        .flat_map(|(n, inverse)| {
+            inverse
+                .losing_moves
+                .iter()
+                .map(move |(&id, &op)| (n, &inverse.cid, id, op))
+        })
+        .map(|(n, cid, id, op)| {
+            (
+                n,
+                id,
+                op,
+                remapped.resolve(&mut state, step, cid, containers, id),
+            )
+        })
+        .collect();
     state.with_state(container_idx, |s| {
         let list = s.as_movable_list_state().unwrap();
         let mut added_any = false;
-        for (inverse_idx, inverse) in inverses.iter().enumerate() {
-            for (&orig_id, &move_idlp) in &inverse.losing_moves {
-                let resolved_id = remapped.resolve(&inverse.cid, containers, orig_id);
+        {
+            for (inverse_idx, orig_id, move_idlp, resolved_id) in losing {
                 let Some(&cur_pos) = current_by_id.get(&resolved_id) else {
                     continue;
                 };
@@ -1156,6 +1050,8 @@ fn resolve_losing_moves(
 
 pub(crate) struct Plan {
     kind: PlanKind,
+    /// The step the plan undoes: decides which remaps it follows.
+    step: StepOps,
 }
 
 enum PlanKind {
@@ -1246,6 +1142,7 @@ pub(crate) fn want_losing_list_ops(
     inverses: &[Inverse],
     containers: &FxHashMap<ContainerID, ContainerID>,
     remapped: &ElementRemap,
+    step: &StepOps,
     scan: &mut LoserScan,
 ) -> WantedListOps {
     let mut sets = Vec::new();
@@ -1275,7 +1172,7 @@ pub(crate) fn want_losing_list_ops(
             }
             if let (Some(idx), Some(&(_, after_pos))) = (current_idx, after_entry) {
                 if after_pos != e.position {
-                    let resolved_id = remapped.resolve(&inv.cid, containers, e.id);
+                    let resolved_id = remapped.resolve_in(doc, step, &inv.cid, containers, e.id);
                     let slot = scan.want_list_move(idx, resolved_id);
                     let alt_slot = (resolved_id != e.id).then(|| scan.want_list_move(idx, e.id));
                     moves.push((n, i, slot, alt_slot));
@@ -1367,8 +1264,10 @@ impl Model {
         assert!(self.order.insert(key, element).is_none());
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn undo(
         &mut self,
+        doc: &LoroDoc,
         inverse_idx: usize,
         inverse: &Inverse,
         remapped: &ElementRemap,
@@ -1382,7 +1281,7 @@ impl Model {
         let after: FxHashMap<_, _> = inverse.after.elements.iter().map(|e| (e.id, e)).collect();
         for e in &inverse.after.elements {
             if inverse.after.targets.contains(&e.id) && !before.contains_key(&e.id) {
-                let id = remapped.resolve(&inverse.cid, containers, e.id);
+                let id = remapped.resolve_in(doc, step, &inverse.cid, containers, e.id);
                 if let Some(removed) = self.remove(id) {
                     if let LoroValue::Container(cid) = removed.value {
                         preflight.removes.insert(cid);
@@ -1408,7 +1307,7 @@ impl Model {
             .iter()
             .filter(|e| inverse.before.targets.contains(&e.id))
             .filter_map(|e| {
-                let id = remapped.resolve(&inverse.cid, containers, e.id);
+                let id = remapped.resolve_in(doc, step, &inverse.cid, containers, e.id);
                 match after.get(&e.id) {
                     None if !self.keys.contains_key(&id) => Some(id),
                     Some(other)
@@ -1427,14 +1326,14 @@ impl Model {
         let mut next = None;
         for (i, e) in inverse.before.elements.iter().enumerate().rev() {
             right[i] = next;
-            let id = remapped.resolve(&inverse.cid, containers, e.id);
+            let id = remapped.resolve_in(doc, step, &inverse.cid, containers, e.id);
             if !repositioned.contains(&id) && self.keys.contains_key(&id) {
                 next = Some(id);
             }
         }
         let mut left = None;
         for (i, e) in inverse.before.elements.iter().enumerate() {
-            let id = remapped.resolve(&inverse.cid, containers, e.id);
+            let id = remapped.resolve_in(doc, step, &inverse.cid, containers, e.id);
             if !inverse.before.targets.contains(&e.id) {
                 if self.keys.contains_key(&id) {
                     left = Some(id);
@@ -1545,7 +1444,7 @@ pub(crate) fn prepare(
         let old_cid = resolve_remap(containers, &cid).clone();
         let mut elements = source.elements;
         for e in &mut elements {
-            e.id = remapped.resolve(&cid, containers, e.id);
+            e.id = remapped.resolve_in(doc, step, &cid, containers, e.id);
             e.value = remap_value(&e.value, containers);
         }
         let mut model = Model::new(&elements);
@@ -1556,6 +1455,7 @@ pub(crate) fn prepare(
                 .filter(|(_, i)| i.span_index < span_index)
             {
                 model.undo(
+                    doc,
                     inverse_idx,
                     inverse,
                     remapped,
@@ -1574,6 +1474,7 @@ pub(crate) fn prepare(
                     old_cid,
                     target: model.order.into_values().collect(),
                 },
+                step: *step,
             },
         );
     }
@@ -1586,7 +1487,7 @@ pub(crate) fn prepare(
                 ids: inverses
                     .iter()
                     .flat_map(|i| i.before.elements.iter().chain(&i.after.elements))
-                    .map(|e| remapped.resolve(&cid, containers, e.id))
+                    .map(|e| remapped.resolve_in(doc, step, &cid, containers, e.id))
                     .collect(),
                 full: false,
             };
@@ -1601,7 +1502,8 @@ pub(crate) fn prepare(
         if current_id != cid {
             let current_ids: FxHashSet<_> = current.elements.iter().map(|e| e.id).collect();
             if inverses.iter().flat_map(|i| &i.after.elements).any(|e| {
-                remapped.resolve(&cid, containers, e.id) == e.id && !current_ids.contains(&e.id)
+                remapped.resolve_in(doc, step, &cid, containers, e.id) == e.id
+                    && !current_ids.contains(&e.id)
             }) {
                 continue;
             }
@@ -1620,6 +1522,7 @@ pub(crate) fn prepare(
         let mut preflight = NativePreflight::default();
         for (inverse_idx, inverse) in inverses.iter().enumerate() {
             model.undo(
+                doc,
                 inverse_idx,
                 inverse,
                 remapped,
@@ -1650,6 +1553,7 @@ pub(crate) fn prepare(
             cid,
             Plan {
                 kind: PlanKind::Native { edits, preflight },
+                step: *step,
             },
         );
     }
@@ -1680,7 +1584,7 @@ impl Plan {
                 "expected native MovableList undo plan".into(),
             ));
         };
-        Self::apply_native(edits, list, txn, containers, remapped)
+        Self::apply_native(edits, list, txn, containers, remapped, self.step)
     }
 
     pub(crate) fn apply(
@@ -1690,6 +1594,7 @@ impl Plan {
         containers: &mut FxHashMap<ContainerID, ContainerID>,
         remapped: &mut ElementRemap,
     ) -> LoroResult<()> {
+        let step = self.step;
         match self.kind {
             PlanKind::Recreated { old_cid, target } => {
                 Handler::MovableList(list.clone()).apply_diff(
@@ -1714,10 +1619,11 @@ impl Plan {
                         .zip(&target)
                         .all(|((_, value, _, _), e)| *value == remap_value(&e.value, containers))
                 {
+                    let doc = attached_doc(list)?;
                     for ((new_id, _, written_val, written_pos), e) in
                         current.into_iter().zip(target)
                     {
-                        let old_id = remapped.resolve(&old_cid, containers, e.id);
+                        let old_id = remapped.resolve_in(&doc, &step, &old_cid, containers, e.id);
                         if old_id != new_id {
                             remapped.insert(old_cid.clone(), old_id, new_id);
                             // A recreated element's value and position are this step's writes.
@@ -1742,12 +1648,14 @@ impl Plan {
         txn: &mut Transaction,
         containers: &mut FxHashMap<ContainerID, ContainerID>,
         remapped: &mut ElementRemap,
+        step: StepOps,
     ) -> LoroResult<()> {
         let list_cid = list.id();
+        let doc = attached_doc(list)?;
         let index = |id: CompactIdLp,
                      remapped: &ElementRemap,
                      containers: &FxHashMap<ContainerID, ContainerID>| {
-            let id = remapped.resolve(&list_cid, containers, id);
+            let id = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
             list.with_state(|s| {
                 let state = s.as_movable_list_state().unwrap();
                 Ok(state
@@ -1804,7 +1712,7 @@ impl Plan {
                             let elem = &state.elements()[&new_id];
                             Ok((new_id, elem.value_id, elem.pos))
                         })?;
-                        let old_id = remapped.resolve(&list_cid, containers, id);
+                        let old_id = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
                         remapped.insert(list_cid.clone(), old_id, new_id);
                         remapped.provenance.record_restore(written_val, value_id);
                         remapped
@@ -1812,7 +1720,7 @@ impl Plan {
                             .record_restore(written_pos, position);
                     } else {
                         let from = index(id, remapped, containers)?.ok_or_else(missing)?;
-                        let elem = remapped.resolve(&list_cid, containers, id);
+                        let elem = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
                         let pos_id = || {
                             list.with_state(|s| {
                                 Ok(s.as_movable_list_state().unwrap().elements()[&elem].pos)
@@ -1830,7 +1738,7 @@ impl Plan {
                 }
                 Edit::Set(id, value, restored) => {
                     let index = index(id, remapped, containers)?.ok_or_else(missing)?;
-                    let elem = remapped.resolve(&list_cid, containers, id);
+                    let elem = remapped.resolve_in(&doc, &step, &list_cid, containers, id);
                     let value_id = || {
                         list.with_state(|s| {
                             Ok(s.as_movable_list_state().unwrap().elements()[&elem].value_id)
@@ -1859,6 +1767,12 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+fn attached_doc(list: &MovableListHandler) -> LoroResult<LoroDoc> {
+    list.doc().ok_or_else(|| {
+        LoroError::TransactionError("MovableList undo needs an attached list".into())
+    })
 }
 
 #[cfg(test)]

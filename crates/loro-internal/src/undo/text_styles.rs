@@ -74,7 +74,7 @@ pub(crate) fn restyle_text_diffs(
     has_style_ops: bool,
     step: &StepOps,
     provenance: &Provenance,
-    container_remap: &FxHashMap<ContainerID, ContainerID>,
+    view: &mut super::remap::ContainerView,
 ) -> StyleWrites {
     let mut writes = StyleWrites::default();
     // Per text: the event ranges the diff writes styles on (the rule's
@@ -107,7 +107,9 @@ pub(crate) fn restyle_text_diffs(
     let may_revert = |op: &StyleOp| provenance.is_own_effective_op(step, op.idlp());
     let mut kept = Vec::new();
     for (cid, styled, step_ops) in texts {
-        let target = resolve_remap(container_remap, &cid);
+        // The step's style ops may mark a text its diff does not name.
+        view.cover(&mut doc.state.lock(), &cid);
+        let target = resolve_remap(&view.map, &cid);
         let Some(idx) = doc.arena.id_to_idx(target) else {
             continue;
         };

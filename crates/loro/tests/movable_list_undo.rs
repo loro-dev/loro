@@ -1614,3 +1614,73 @@ fn undo_winning_move_after_remote_neighbour_move_matches_list_without_it() {
         converge(&a, &b);
     }
 }
+
+/// A remote move revives the original element while its list is deleted here
+/// (its tree node is), so no import event names the list, and the node comes
+/// back by a local undo. The original is alive again: an edit of its child
+/// must undo on the original, not on the copy an earlier undo made.
+#[test]
+fn remap_of_an_element_revived_while_its_list_was_deleted_is_not_followed() {
+    let a = LoroDoc::new();
+    a.set_peer_id(1).unwrap();
+    let tree = a.get_tree("tree");
+    let node = tree.create(loro::TreeParentId::Root).unwrap();
+    let list = tree
+        .get_meta(node)
+        .unwrap()
+        .insert_container("list", loro::LoroMovableList::new())
+        .unwrap();
+    list.push(-1).unwrap();
+    let child = list.insert_container(1, loro::LoroMap::new()).unwrap();
+    child.insert("value", 7).unwrap();
+    list.push(1).unwrap();
+    a.commit();
+    let b = LoroDoc::new();
+    b.set_peer_id(2).unwrap();
+    send(&a, &b);
+    let items = |doc: &LoroDoc| {
+        doc.get_tree("tree")
+            .get_meta(node)
+            .unwrap()
+            .get("list")
+            .unwrap()
+            .into_container()
+            .unwrap()
+            .into_movable_list()
+            .unwrap()
+            .get_deep_value()
+            .to_json_value()
+    };
+
+    let mut u = undo(&a);
+    list.delete(1, 1).unwrap();
+    a.commit();
+    assert!(u.undo().unwrap());
+    assert_eq!(items(&a), json!([-1, {"value": 7}, 1]));
+    tree.delete(node).unwrap();
+    a.commit();
+
+    // B has seen neither the deletion nor its undo.
+    b.get_tree("tree")
+        .get_meta(node)
+        .unwrap()
+        .get("list")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_movable_list()
+        .unwrap()
+        .mov(1, 0)
+        .unwrap();
+    b.commit();
+    send(&b, &a);
+    assert!(u.undo().unwrap());
+    assert_eq!(items(&a), json!([{"value": 7}, -1, {"value": 7}, 1]));
+
+    child.insert("value", 99).unwrap();
+    a.commit();
+    assert_eq!(items(&a), json!([{"value": 99}, -1, {"value": 7}, 1]));
+    assert!(u.undo().unwrap());
+    assert_eq!(items(&a), json!([{"value": 7}, -1, {"value": 7}, 1]));
+    converge(&a, &b);
+}

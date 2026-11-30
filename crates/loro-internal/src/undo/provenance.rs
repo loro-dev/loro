@@ -54,6 +54,11 @@ impl StepOps {
     pub(crate) fn contains(&self, op: IdLp) -> bool {
         op.peer == self.peer && self.first <= op.lamport && op.lamport <= self.last
     }
+
+    /// Whether `op`, a later op of this peer, came after all of the step's.
+    pub(crate) fn is_before(&self, op: IdLp) -> bool {
+        op.peer == self.peer && self.last < op.lamport
+    }
 }
 
 /// For each op an undo/redo wrote to restore a value, the op that wrote that
@@ -357,8 +362,14 @@ pub(crate) fn let_remaining_writes_decide(
         .iter()
         .map(|w| scan.want_map_key(w.idx, &w.key))
         .collect();
-    let list_slots =
-        movable_list::want_losing_list_ops(doc, lists, container_remap, element_remap, &mut scan);
+    let list_slots = movable_list::want_losing_list_ops(
+        doc,
+        lists,
+        container_remap,
+        element_remap,
+        step,
+        &mut scan,
+    );
     let found = scan.run(&doc.oplog.lock(), step, deps);
     if found.is_empty() {
         return;
