@@ -95,7 +95,7 @@ fn undo_of_deleting_a_list_holding_unknown_fails_without_changes() {
 }
 
 #[test]
-fn recreating_a_deleted_tree_node_with_unknown_meta_is_rejected_atomically() {
+fn a_deleted_tree_node_with_unknown_meta_is_never_recreated() {
     let doc = forge(|doc| {
         let tree = doc.get_tree("tree");
         let node = tree.create(None).unwrap();
@@ -105,8 +105,11 @@ fn recreating_a_deleted_tree_node_with_unknown_meta_is_rejected_atomically() {
     });
     let mut undo = UndoManager::new(&doc);
     let v0 = doc.state_frontiers();
+    let before = state(&doc).0["tree"].clone();
     let tree = doc.get_tree("tree");
     let node = tree.roots()[0];
+    let unknown = tree.get_meta(node).unwrap().get("u").unwrap();
+    let unknown = unknown.as_container().unwrap().id();
     doc.get_text("t").insert(0, "x").unwrap();
     tree.delete(node).unwrap();
     doc.commit();
@@ -114,7 +117,15 @@ fn recreating_a_deleted_tree_node_with_unknown_meta_is_rejected_atomically() {
 
     assert!(atomic(&doc, |d| d.apply_diff(d.diff(&v1, &v0)?)));
     assert!(atomic(&doc, |d| d.revert_to(&v0)));
-    assert!(atomic(&doc, |_| undo.undo()));
+    // Undo moves the node back as it is (context/undo-tree-revive.md), so the
+    // unknown container is not recreated: it is the one the node kept.
+    assert!(undo.undo().unwrap());
+    assert_eq!(state(&doc).0["tree"], before);
+    assert_eq!(doc.get_text("t").to_string(), "");
+    let meta = tree.get_meta(node).unwrap();
+    assert_eq!(meta.get("u").unwrap().as_container().unwrap().id(), unknown);
+    assert!(undo.redo().unwrap());
+    assert!(tree.is_node_deleted(&node).unwrap());
 }
 
 #[test]

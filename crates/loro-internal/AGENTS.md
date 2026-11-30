@@ -76,6 +76,10 @@ over graceful degradation.
   [../../context/tree-checkout-window.md](../../context/tree-checkout-window.md).
   Which tree diff modes carry raw ops, and how tree events are built for each:
   [../../context/tree-events.md](../../context/tree-events.md).
+- `src/undo/tree_revive.rs`, `txn.rs` `tree_op_inverse`, the tree arm of
+  `Handler::apply_diff`: a deleted tree node comes back as it is; never append a
+  full state to a node that kept its own:
+  [../../context/undo-tree-revive.md](../../context/undo-tree-revive.md).
 - `src/container/richtext/`: text state with style anchors. Where local inserts
   go next to anchors, the insert cursor cache, and delete `start_id`s:
   [../../context/richtext-insert-positions.md](../../context/richtext-insert-positions.md).

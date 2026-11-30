@@ -813,6 +813,11 @@ impl TreeState {
         }
     }
 
+    /// Every node the tree has, deleted ones included.
+    pub(crate) fn node_count(&self) -> usize {
+        self.trees.len()
+    }
+
     pub(crate) fn is_node_unexist(&self, target: &TreeID) -> bool {
         !self.trees.contains_key(target)
     }

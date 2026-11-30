@@ -1583,6 +1583,12 @@ impl Handler {
                                 // So when we redo the delete operation, we should check if the target is still alive.
                                 // If it's alive, we should move it back instead of creating new one.
                                 x.move_at_with_target_for_apply_diff(parent, position, target)?;
+                                // A `Create` comes with the full state of the node's
+                                // metadata, and this node kept its own: align, don't
+                                // append. These are also the nodes below a node this
+                                // batch moved back, which came back with it
+                                // (loro-dev/loro#1361).
+                                revived_full_state.insert(target.associated_meta_container());
                             } else {
                                 if !x.is_node_unexist(&target) {
                                     // The node was deleted: bring it back so it keeps its id,
@@ -1622,13 +1628,11 @@ impl Handler {
                                 // create the target node, we should use the new target id
                                 if !x.is_node_unexist(&target) {
                                     // The node was deleted: bring it back so it keeps its id,
-                                    // metadata and children (loro-dev/loro#1212).
-                                    if x.revive_for_apply_diff(parent, position, target)? {
-                                        // It still holds its metadata, and the batch's
-                                        // entry for it is a full state: align, don't append.
-                                        revived_full_state
-                                            .insert(target.associated_meta_container());
-                                    }
+                                    // metadata and children (loro-dev/loro#1212). A `Move`
+                                    // says the node was alive on both sides, so the batch's
+                                    // entry for its metadata, if any, is a change to the
+                                    // state the node kept, not a full state.
+                                    x.revive_for_apply_diff(parent, position, target)?;
                                 } else {
                                     let new_target = x.__internal__next_tree_id();
                                     if x.create_at_with_target_for_apply_diff(

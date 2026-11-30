@@ -3204,7 +3204,7 @@ fn is_mergeable(arena: &SharedArena, idx: ContainerIdx) -> bool {
     arena.idx_to_id(idx).is_some_and(|id| id.is_mergeable())
 }
 
-fn trigger_on_new_container(
+pub(crate) fn trigger_on_new_container(
     state_diff: &Diff,
     mut listener: impl FnMut(ContainerIdx),
     arena: &SharedArena,

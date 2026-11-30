@@ -1,6 +1,6 @@
 # Tree Events
 
-Verified against code 2026-11-18.
+Verified against code 2026-11-30.
 
 Tree events (`TreeExternalDiff::{Create, Move, Delete}`) describe only the
 alive tree, the nodes reachable from the root. Applied in order, the events of
@@ -110,12 +110,20 @@ a deleted ancestor. It moves that node back
 node keeps its id, its metadata map and its children. When the destination
 parent is deleted it does nothing, since the node would stay deleted.
 
-The batch's entries for those metadata maps are full states (a checkout sends
-the whole metadata of each node it creates), but the maps still hold their old
-state. `LoroDoc::apply_diff_with_movable_undo` collects them in
-`revived_full_state` and aligns each entry with the current state
-(`align_full_state`, as for revived mergeable children) instead of appending
-it; a map or kept child with no entry is cleared. The local event carries the
+The batch's entries for the metadata maps of its `Create` targets are full
+states (a checkout sends the whole metadata of each node it creates), but the
+maps of nodes this doc has still hold their own state.
+`LoroDoc::apply_diff_with_movable_undo` collects them in `revived_full_state`
+and aligns each entry with the current state (`align_full_state`, as for
+revived mergeable children) instead of appending it; a map or kept child with
+no entry is cleared. That holds for the node that is moved back and for every
+node below it that the batch creates: those are alive again once their
+ancestor is back, so their `Create` is a no-op move, and until 2026-11-30
+their entries were appended to the state they kept (lists doubled, child
+containers got new ids; loro-dev/loro#1361). A `Move` of a node that is
+deleted now moves it back too, but carries no full state: its metadata keeps
+what it has. An undo that uses a recorded inverse does not align at all, see
+[undo-tree-revive.md](undo-tree-revive.md). The local event carries the
 metadata (`EventHint::TreeRevive`), so a doc that applies the events, which may
 hold the same deleted node, gets the same state
 (`undo_event_of_revived_node_carries_its_data` in

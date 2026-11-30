@@ -103,6 +103,12 @@ before it. The other edits of a rejected step can't be undone any more. With a
 merge interval, the step is every edit merged into it (loro-crdt's default is
 1 s).
 
+- Undoing the deletion of a tree node whose metadata holds an unknown
+  container is not such a step: the recorded inverse moves the node back as it
+  is and recreates nothing ([undo-tree-revive.md](undo-tree-revive.md),
+  `a_deleted_tree_node_with_unknown_meta_is_never_recreated`). `apply_diff`,
+  `revert_to` and an undo that falls back to a checkout get the node's full
+  state and are still rejected.
 - The step's `before_diff` (which rebases the manager's other steps over this
   one) runs only once the step is accepted.
 - The rejected step's own changes stay in the doc, so `undo_internal_with`

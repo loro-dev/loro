@@ -2046,6 +2046,12 @@ impl LoroDoc {
         let mut recorded = inverse
             .and_then(|inv| inv.seal())
             .filter(|inv| spans.len() == 1 && inv.span == spans[0].0 && inv.deps == spans[0].1);
+        // A recorded inverse that does not fit the current state (see
+        // `undo::tree_revive`) is not used.
+        let recorded_full = recorded.as_ref().and_then(|inv| inv.full_diff(self));
+        if recorded_full.is_none() {
+            recorded = None;
+        }
         // Every movable-list op of a recorded span is recorded, so its records
         // name the elements `scopes` would find by reading history.
         let scopes = match &recorded {
@@ -2079,12 +2085,22 @@ impl LoroDoc {
             });
         }
         let recorded = recorded.as_ref();
-        let recorded_diff = std::cell::RefCell::new(recorded.map(|inv| inv.full_diff(self)));
+        let recorded_diff = std::cell::RefCell::new(recorded_full.filter(|_| recorded.is_some()));
+        // With `verify`: the recorded inverse in the form the checkout reports
+        // it, built while the document is at the step's last op.
+        let checkout_form = std::cell::RefCell::new(None);
         let recorded_used = std::cell::Cell::new(false);
         let checked_out = std::cell::Cell::new(false);
         let checkout_calc_diff = |from: &Frontiers, to: &Frontiers| {
             checked_out.set(true);
             self._checkout_without_emitting(from, false, false).unwrap();
+            if let (true, Some(inv), Some(full)) =
+                (verify, recorded, recorded_diff.borrow().as_ref())
+            {
+                if *from == Frontiers::from_id(inv.span.id_last()) && *to == inv.deps {
+                    *checkout_form.borrow_mut() = Some(inv.checkout_form(self, full));
+                }
+            }
             let inverse_index = spans
                 .iter()
                 .position(|(span, deps)| Frontiers::from_id(span.id_last()) == *from && deps == to);
@@ -2149,17 +2165,23 @@ impl LoroDoc {
         };
         let calc_diff = |from: &Frontiers, to: &Frontiers| {
             if let Some(inv) = recorded {
-                if *from == Frontiers::from_id(inv.span.id_last()) && *to == inv.deps {
-                    if let Some(diff) = recorded_diff.borrow_mut().take() {
-                        if verify {
-                            let from_checkout = checkout_calc_diff(from, to);
-                            crate::undo::assert_same_undo_diff(&from_checkout, &diff);
+                if *from == Frontiers::from_id(inv.span.id_last())
+                    && *to == inv.deps
+                    && recorded_diff.borrow().is_some()
+                {
+                    if verify {
+                        let from_checkout = checkout_calc_diff(from, to);
+                        // `None`: other peers changed what the step brings
+                        // back, which the checkout does not see.
+                        if let Some(Some(recorded)) = checkout_form.borrow_mut().take() {
+                            crate::undo::assert_same_undo_diff(&from_checkout, &recorded);
                         }
-                        #[cfg(test)]
-                        crate::undo::RECORDED_INVERSES_USED.with(|n| n.set(n.get() + 1));
-                        recorded_used.set(true);
-                        return diff;
                     }
+                    let diff = recorded_diff.borrow_mut().take().unwrap();
+                    #[cfg(test)]
+                    crate::undo::RECORDED_INVERSES_USED.with(|n| n.set(n.get() + 1));
+                    recorded_used.set(true);
+                    return diff;
                 }
             }
             checkout_calc_diff(from, to)
@@ -2299,6 +2321,15 @@ impl LoroDoc {
         })();
         drop(txn);
         self.start_auto_commit();
+        // The nodes a recorded inverse moves back keep their metadata as it is.
+        let mut kept_revivals = recorded
+            .filter(|_| recorded_used.get())
+            .map(|inv| inv.tree.kept_metas())
+            .unwrap_or_default();
+        for id in kept_revivals.clone() {
+            let (mapped, _) = resolve_container_remap(id, container_remap);
+            kept_revivals.insert(mapped);
+        }
         let applied = native_result.and_then(|()| {
             if rejected.is_none() {
                 self.apply_diff_with_movable_undo(
@@ -2308,6 +2339,7 @@ impl LoroDoc {
                     false,
                     &mut movable_plans,
                     element_remap,
+                    &kept_revivals,
                 )
             } else {
                 Ok(())
@@ -2787,9 +2819,15 @@ impl LoroDoc {
             align_revived_mergeable,
             &mut Default::default(),
             &mut Default::default(),
+            &Default::default(),
         )
     }
 
+    /// `kept_revivals`: the metadata maps of tree nodes that a recorded inverse
+    /// moves back (`undo::tree_revive`). Unlike a checkout's batch, it has no
+    /// full state for them: they keep the state they have, and its entries for
+    /// them are changes to it.
+    #[allow(clippy::too_many_arguments)]
     fn apply_diff_with_movable_undo(
         &self,
         mut diff: DiffBatch,
@@ -2798,6 +2836,7 @@ impl LoroDoc {
         align_revived_mergeable: bool,
         movable_plans: &mut FxHashMap<ContainerID, crate::undo::movable_list::Plan>,
         element_remap: &mut crate::undo::movable_list::ElementRemap,
+        kept_revivals: &FxHashSet<ContainerID>,
     ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
@@ -2940,12 +2979,16 @@ impl LoroDoc {
                 };
                 movable.apply(list, diff, container_remap, element_remap)
             } else {
-                h.apply_diff(
+                let result = h.apply_diff(
                     diff,
                     container_remap,
                     &mut full_state_targets,
                     &mut revived_full_state,
-                )
+                );
+                if !kept_revivals.is_empty() {
+                    revived_full_state.retain(|id| !kept_revivals.contains(id));
+                }
+                result
             };
             // Fault injection after real operations exercises rollback.
             #[cfg(test)]

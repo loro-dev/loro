@@ -25,6 +25,7 @@ mod atomicity_tests;
 pub(crate) mod movable_list;
 #[cfg(test)]
 mod split_span_tests;
+pub(crate) mod tree_revive;
 
 /// A batch of diffs.
 ///
@@ -441,6 +442,9 @@ pub(crate) struct CommitInverse {
     /// Each counter increment of the span, in op order (see
     /// [`counter_inverses`]).
     pub(crate) counter_ops: Vec<(ContainerID, f64)>,
+    /// The tree items that move a deleted node back or delete it again (see
+    /// [`tree_revive`]).
+    pub(crate) tree: tree_revive::Marks,
 }
 
 /// The counter part of the inverse of `commits` (oldest first) over `span`:
@@ -578,6 +582,7 @@ impl CommitInverse {
                 .map_or(0, |(cid, ..)| container_id_estimated_bytes(cid))
             + map_bytes
             + self.counter_ops.len() * std::mem::size_of::<(ContainerID, f64)>()
+            + self.tree.estimated_bytes()
             + self
                 .movable
                 .iter()
@@ -610,6 +615,7 @@ pub(crate) struct SealedInverse {
     pub(crate) deps: Frontiers,
     pub(crate) diff: DiffBatch,
     pub(crate) movable: Vec<movable_list::RecordedInverse>,
+    pub(crate) tree: tree_revive::Marks,
 }
 
 impl LocalInverse {
@@ -671,6 +677,7 @@ impl LocalInverse {
                 deps: self.deps.clone(),
                 diff,
                 movable: only.movable.clone(),
+                tree: only.tree.clone(),
             });
         }
         if let Some((cid, pos, len)) = self.coalesced_compact_insert() {
@@ -697,6 +704,7 @@ impl LocalInverse {
                 deps: self.deps.clone(),
                 diff,
                 movable: Vec::new(),
+                tree: Default::default(),
             });
         }
         let mut sealed = CommitInverse {
@@ -706,6 +714,7 @@ impl LocalInverse {
             map_values_after: FxHashMap::default(),
             movable: Vec::new(),
             counter_ops: Vec::new(),
+            tree: Default::default(),
         };
         // Each list's records cover one commit; a list edited by two cannot
         // combine them.
@@ -722,6 +731,7 @@ impl LocalInverse {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone())),
             );
+            sealed.tree.extend(&commit.tree);
         }
         // Newest first: undoing the run undoes its last commit first.
         for commit in self.commits.iter().rev() {
@@ -741,6 +751,7 @@ impl LocalInverse {
             deps: self.deps.clone(),
             diff: sealed.diff,
             movable: sealed.movable,
+            tree: sealed.tree,
         })
     }
 
@@ -778,17 +789,59 @@ impl LocalInverse {
 }
 
 impl SealedInverse {
-    /// The full event-level inverse: the recorded diffs and the movable lists'
-    /// positional diffs, built now ([`movable_list::RecordedInverse::positional_diff`]).
-    pub(crate) fn full_diff(&self, doc: &LoroDoc) -> DiffBatch {
+    /// The full event-level inverse: the recorded diffs, fitted to the
+    /// document's state where they bring tree nodes back
+    /// ([`tree_revive::Marks::resolve`]), and the movable lists' positional
+    /// diffs, built now ([`movable_list::RecordedInverse::positional_diff`]).
+    /// `None` when the step has to check out instead.
+    pub(crate) fn full_diff(&self, doc: &LoroDoc) -> Option<DiffBatch> {
         let mut diff = self.diff.clone();
+        if !self
+            .tree
+            .resolve(doc, &mut diff, &self.movable_cids(), None)
+        {
+            return None;
+        }
         for record in &self.movable {
             if let Some(d) = record.positional_diff(doc) {
                 diff.order.push(record.cid.clone());
                 diff.cid_to_events.insert(record.cid.clone(), d);
             }
         }
-        diff
+        Some(diff)
+    }
+
+    fn movable_cids(&self) -> Vec<ContainerID> {
+        if self.tree.is_empty() {
+            return Vec::new();
+        }
+        self.movable.iter().map(|r| r.cid.clone()).collect()
+    }
+
+    /// For verification, with the document checked out at the step's last op:
+    /// the inverse in the form a checkout from there to its deps reports, to
+    /// compare with it. `full` is [`Self::full_diff`], whose movable-list
+    /// entries are taken as they are. `None` when other peers' later changes
+    /// make the two forms differ, so there is nothing to compare.
+    pub(crate) fn checkout_form(&self, doc: &LoroDoc, full: &DiffBatch) -> Option<DiffBatch> {
+        if self.tree.is_empty() {
+            return Some(full.clone());
+        }
+        let step = tree_revive::Step::new(doc, self.span)?;
+        let mut diff = self.diff.clone();
+        if !self
+            .tree
+            .resolve(doc, &mut diff, &self.movable_cids(), Some(step))
+        {
+            return None;
+        }
+        for record in &self.movable {
+            if let Some(d) = full.cid_to_events.get(&record.cid) {
+                diff.order.push(record.cid.clone());
+                diff.cid_to_events.insert(record.cid.clone(), d.clone());
+            }
+        }
+        Some(diff)
     }
 }
 
@@ -2743,7 +2796,9 @@ pub(crate) fn verify_recorded_inverses() -> bool {
 }
 
 /// Panics unless the two batches mean the same changes: map entries in any
-/// order, empty diffs ignored, and each text/list delta compared as its
+/// order, empty diffs ignored (a delta that only retains too: an element a
+/// step inserted and deleted again composes to one), and each text/list delta
+/// compared as its
 /// sequence of retains, deletes and inserts with adjacent items of the same
 /// kind merged. A checkout splits inserted text at chunk boundaries and may
 /// keep a delete and the insert after it apart; both apply and transform the
@@ -2797,7 +2852,7 @@ pub(crate) fn assert_same_undo_diff(from_checkout: &DiffBatch, recorded: &DiffBa
             .cid_to_events
             .iter()
             .filter(|(_, d)| !d.is_empty())
-            .map(|(cid, d)| {
+            .filter_map(|(cid, d)| {
                 let s = match d {
                     Diff::Map(m) => {
                         let entries: std::collections::BTreeMap<_, _> = m
@@ -2838,7 +2893,7 @@ pub(crate) fn assert_same_undo_diff(from_checkout: &DiffBatch, recorded: &DiffBa
                     ),
                     d => format!("{d:?}"),
                 };
-                (format!("{cid:?}"), s)
+                (s != "Text([])" && s != "List([])").then(|| (format!("{cid:?}"), s))
             })
             .collect()
     }
@@ -2861,7 +2916,8 @@ thread_local! {
 #[cfg(test)]
 mod recorded_inverse_tests {
     use super::*;
-    use crate::{cursor::PosType, loro::ExportMode, LoroDoc};
+    use crate::{cursor::PosType, handler::TextHandler, loro::ExportMode, LoroDoc};
+    use loro_common::TreeID;
 
     fn text_batch(diff: crate::event::TextDiff) -> DiffBatch {
         let mut batch = DiffBatch::default();
@@ -2990,6 +3046,137 @@ mod recorded_inverse_tests {
                 roots(&original) + 2,
                 "two remote roots stay"
             );
+        }
+    }
+
+    /// Tree deletions and the moves that bring the nodes back undo and redo
+    /// from recorded inverses on a document opened from a snapshot (whose
+    /// metadata maps are not loaded yet): a subtree with metadata, a node
+    /// deleted again after an undo, an ungroup, an edit followed by the
+    /// deletion of its subtree, and a merged item that creates, moves and
+    /// deletes a node (loro-dev/loro#1361). Each undo and redo is one tree op
+    /// plus what the step itself changed.
+    #[test]
+    fn tree_deletions_undo_from_recorded_inverses() {
+        use crate::TreeParentId;
+        type Step = fn(&LoroDoc, &UndoManager, &[TreeID]);
+        let subtree: Step = |doc, _, n| {
+            doc.get_tree("tree").delete(n[1]).unwrap();
+            doc.commit_then_renew();
+        };
+        let leaf: Step = |doc, _, n| {
+            doc.get_tree("tree").delete(n[9]).unwrap();
+            doc.commit_then_renew();
+        };
+        let deleted_again: Step = |doc, undo, n| {
+            doc.get_tree("tree").delete(n[1]).unwrap();
+            doc.commit_then_renew();
+            assert!(undo.undo().unwrap());
+            doc.get_tree("tree").delete(n[1]).unwrap();
+            doc.commit_then_renew();
+        };
+        let ungroup: Step = |doc, _, n| {
+            let tree = doc.get_tree("tree");
+            for child in tree.children(&TreeParentId::Node(n[1])).unwrap() {
+                tree.mov(child, TreeParentId::Node(n[2])).unwrap();
+            }
+            tree.delete(n[1]).unwrap();
+            doc.commit_then_renew();
+        };
+        let edit_then_delete: Step = |doc, _, n| {
+            let tree = doc.get_tree("tree");
+            let child = tree.children(&TreeParentId::Node(n[1])).unwrap()[0];
+            let meta = tree.get_meta(child).unwrap();
+            meta.insert("name", "z").unwrap();
+            meta.insert("fresh", 1).unwrap();
+            meta.delete("old").unwrap();
+            tree.get_meta(n[1]).unwrap().insert("name", "y").unwrap();
+            tree.delete(n[1]).unwrap();
+            doc.commit_then_renew();
+        };
+        let created_and_deleted: Step = |doc, undo, n| {
+            let tree = doc.get_tree("tree");
+            undo.group_start().unwrap();
+            let copy = tree.create(TreeParentId::Node(n[1])).unwrap();
+            tree.get_meta(copy).unwrap().insert("name", "copy").unwrap();
+            doc.commit_then_renew();
+            tree.mov(copy, TreeParentId::Node(n[2])).unwrap();
+            doc.commit_then_renew();
+            tree.delete(copy).unwrap();
+            tree.get_meta(n[3])
+                .unwrap()
+                .insert("name", "moved")
+                .unwrap();
+            doc.commit_then_renew();
+            undo.group_end();
+        };
+        // The ops of the first undo, of each later undo, and of each redo.
+        let steps: [(&str, Step, [usize; 3]); 6] = [
+            ("subtree", subtree, [1, 1, 1]),
+            ("leaf", leaf, [1, 1, 1]),
+            ("deleted again", deleted_again, [1, 1, 1]),
+            ("ungroup", ungroup, [4, 4, 4]),
+            // The redo deletes the subtree without writing the edits again, so
+            // the next undo finds them undone already.
+            ("edit then delete", edit_then_delete, [5, 1, 1]),
+            ("created and deleted", created_and_deleted, [4, 4, 4]),
+        ];
+
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(1).unwrap();
+        let tree = src.get_tree("tree");
+        let mut nodes = vec![tree.create(TreeParentId::Root).unwrap()];
+        for i in 1..40 {
+            nodes.push(tree.create(TreeParentId::Node(nodes[(i - 1) / 3])).unwrap());
+        }
+        for (i, node) in nodes.iter().enumerate() {
+            let meta = tree.get_meta(*node).unwrap();
+            meta.insert("name", format!("n{i}")).unwrap();
+            meta.insert("old", i as i64).unwrap();
+            let text = meta
+                .insert_container("text", TextHandler::new_detached())
+                .unwrap();
+            text.insert(0, "words", PosType::Unicode).unwrap();
+        }
+        src.commit_then_renew();
+        let snapshot = src.export(ExportMode::Snapshot).unwrap();
+
+        for (name, step, [first_undo, later_undo, redo_ops]) in steps {
+            for verify in [true, false] {
+                let doc = LoroDoc::new_auto_commit();
+                doc.import(&snapshot).unwrap();
+                doc.set_peer_id(9).unwrap();
+                let undo = UndoManager::new(&doc);
+                undo.set_merge_interval(0);
+                let original = doc.get_deep_value();
+                SKIP_VERIFY.with(|s| s.set(!verify));
+                step(&doc, &undo, &nodes);
+                let edited = doc.get_deep_value();
+                RECORDED_INVERSES_USED.with(|n| n.set(0));
+                crate::diff_calc::DIFF_CALCS.with(|n| n.set(0));
+                for round in 0..2 {
+                    let ops = doc.len_ops();
+                    assert!(undo.undo().unwrap());
+                    doc.commit_then_renew();
+                    let undo_ops = if round == 0 { first_undo } else { later_undo };
+                    assert_eq!(doc.len_ops() - ops, undo_ops, "{name} {verify} {round}");
+                    assert_eq!(doc.get_deep_value(), original, "{name} {verify} {round}");
+                    let ops = doc.len_ops();
+                    assert!(undo.redo().unwrap());
+                    doc.commit_then_renew();
+                    assert_eq!(doc.len_ops() - ops, redo_ops, "{name} {verify} {round}");
+                    assert_eq!(doc.get_deep_value(), edited, "{name} {verify} {round}");
+                }
+                SKIP_VERIFY.with(|s| s.set(false));
+                assert_eq!(
+                    RECORDED_INVERSES_USED.with(|n| n.get()),
+                    4,
+                    "{name}, verify {verify}"
+                );
+                if !verify {
+                    assert_eq!(crate::diff_calc::DIFF_CALCS.with(|n| n.get()), 0, "{name}");
+                }
+            }
         }
     }
 

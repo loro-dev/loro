@@ -1,6 +1,6 @@
 # Undo Without Checkouts: Recorded Inverses
 
-Verified against code 2026-11-18.
+Verified against code 2026-11-30.
 
 The hot-path optimization stores a text or list insertion run's inverse as
 container ID, event position and length (`CommitInverse::compact_insert`), and
@@ -41,8 +41,10 @@ snapshot (`crates/loro/examples/undo_cold_bench.rs`, before this change):
    (`slice_delta` by entity range); list deletes the values; map writes the
    previous `MapValue`; counters negate. Trees: a new node's creation becomes a
    `Delete` at its parent and index; a move between live parents a `Move` back
-   with the node's previous fractional index; deleting a leaf whose metadata is
-   empty a `Create` at its previous place. Movable lists: see below.
+   with the node's previous fractional index; deleting a node, with or without
+   children and metadata, a `Create` at its previous place, and the move that
+   brings a deleted node back a `Delete`
+   ([undo-tree-revive.md](undo-tree-revive.md)). Movable lists: see below.
 2. On commit, `build_local_inverse` composes them, newest op first, into a
    `crate::undo::CommitInverse`, wrapped in a `LocalInverse { span, deps,
    commits }` attached to the commit's `InternalDocDiff`/`DocDiff`
@@ -58,6 +60,9 @@ snapshot (`crates/loro/examples/undo_cold_bench.rs`, before this change):
    newest first, and apply the rules below once to the whole span) and uses
    the result instead of the two checkouts when the item is one run
    (`split_span_based_on_deps` gives one span) and its span and deps match.
+   A recorded inverse that brings tree nodes back is first fitted to the
+   current state (`SealedInverse::full_diff`, `tree_revive::Marks::resolve`);
+   when it does not fit, the step checks out.
    The movable-list scopes then come from the records
    (`movable_list::scopes_from_records`) instead of reading the deleted
    elements' history (`movable_list::scopes`). The rest (the transform
@@ -79,6 +84,10 @@ The inverse must equal what the checkout reports. Rules found by that check:
   Unset entries (the key did not exist) always stay.
 - Deltas are normalized (`normalize_deltas`): adjacent items merged and
   same-attribute text inserts joined.
+- A checkout retreats tree ops one by one, so composed tree items stay as
+  they are, in order. Around a node that comes back it adds the subtree's
+  `Create`s and full states; the recorded inverse does not carry them
+  ([undo-tree-revive.md](undo-tree-revive.md)).
 - Counter increments are kept as they are (`CommitInverse::counter_ops`) and
   summed when sealed as the checkout's counter calculator does: from 0,
   subtracting each in op order (`counter_inverses`). Float addition is not
@@ -139,15 +148,21 @@ map values it compares against included, is part of `undo_bytes` (so
 
 ## Not recorded yet (undo checks out, as before)
 
-Mixed text inverses containing both inserted and deleted text in one container
-(including those composed across a group), text marks, movable-list steps outside
-the shapes above, tree deletions of a subtree or of a node with
-metadata, moves out of a deleted parent, writes that would revive a child
-container (restoring a deleted container value), map binary values (mergeable markers),
-anything touching a mergeable container,
-rolled-back transaction batches, a movable list edited by two commits of one
-merged item, and items whose ops are interleaved with other
-peers' ops (more than one span).
+Each of these makes the step's first use pay for the whole history
+([undo-tree-revive.md](undo-tree-revive.md), "Cost"). By shape, with where the
+decision is taken:
+
+| Shape | Where | Why it is not recorded |
+| --- | --- | --- |
+| A text with both inserted and deleted text in one step, also composed across a group | `DiffBatch::has_mixed_text_edits` in `build_local_inverse` and `LocalInverse::seal` | The composed delta is correct but a checkout may split it differently around styles; the comparison is not modelled |
+| Text marks and unmarks | `local_op_inverse` has no arm for `EventHint::Mark` | The inverse is the previous style of each character in the range, per style key |
+| Movable list: several kinds of op on one list in a step, more than `MAX_RECORDED_DELETE` (64) deleted elements, deleting or setting a child container, a list edited by two commits of a merged item | `movable_list_op_inverse`, `build_local_inverse`, `LocalInverse::seal` | The identity plan's snapshots are taken around one op |
+| Deleting a map key or list item that holds a child container | `plain_op_inverse_diff` (`Container`/`Binary` values) | The undo would revive the child with its full state; unlike a tree node, a regular child is recreated under a new id |
+| Anything touching a mergeable container, or a mergeable marker | `build_local_inverse`, `build_compact_local_inverse` | Whether a checkout reports a mergeable child depends on its parent's marker |
+| A tree move into or out of a deleted parent | `tree_op_inverse` | The node is deleted or revived by the move; its event shape differs from a move |
+| A movable list, counter, nested tree or unknown container edited inside a subtree that the same step deletes | `tree_revive::Marks::resolve` | See undo-tree-revive.md |
+| Rolled-back transaction batches | `Transaction` rollback sets `LocalInverseRecorder::Off` | The recorded ops no longer match the committed ones |
+| Items whose ops are interleaved with other peers' ops (more than one span) | `undo_internal_with` (`spans.len() == 1`) | `undo::undo` transforms each span over the ops between spans, which it reads by checkout |
 
 ## Verification
 
