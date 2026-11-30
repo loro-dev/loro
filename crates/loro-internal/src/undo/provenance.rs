@@ -67,7 +67,14 @@ impl Provenance {
 
     /// The rule. `winner` is the op currently in effect for the target the
     /// step would write. True when the step may write it: `winner`, or an op
-    /// it was restored from, is one of the step's ops.
+    /// it was restored from, is one of the step's ops, or the chain ends at an
+    /// op of the step's peer. False when it ends at another peer's op, also
+    /// when this peer's undo wrote it back.
+    ///
+    /// Why this peer's other ops count: an undo whose inverse changes nothing
+    /// visible (a delete of a deleted key, a set to the same value) writes no
+    /// op, so its item's op keeps winning after the item was undone, and the
+    /// next undo must still revert the target.
     ///
     /// Cost: one hash probe per restore in `winner`'s chain (usually zero or one).
     pub(crate) fn is_own_effective_op(&self, step: &StepOps, winner: IdLp) -> bool {
@@ -78,7 +85,7 @@ impl Provenance {
             }
             match self.restored_from.get(&op) {
                 Some(&from) => op = from,
-                None => return false,
+                None => return op.peer == step.peer,
             }
         }
     }
@@ -90,8 +97,7 @@ impl Provenance {
 pub(crate) struct MapWrite {
     cid: ContainerID,
     key: InternalString,
-    /// The op whose value the step writes back; `None` when it unsets a key
-    /// that has a value.
+    /// The op whose value the step writes back; `None` when it unsets the key.
     restored: Option<IdLp>,
     /// The key's winner before the step.
     before: Option<IdLp>,
@@ -131,21 +137,11 @@ pub(crate) fn keep_own_effective_map_writes(
                 return;
             };
             map.updated.retain(|key, value| {
-                let winner = current.get_map_value(key);
-                let before = winner.map(|v| v.idlp());
+                let before = current.get_map_value(key).map(|v| v.idlp());
                 if before.is_some_and(|w| !provenance.is_own_effective_op(step, w)) {
                     return false;
                 }
-                let restored = if value.idlp.lamport != Lamport::MAX {
-                    Some(value.idlp)
-                } else {
-                    // Unsetting a key that is already deleted leaves the
-                    // tombstone visible: the new delete stands for it. Without
-                    // this, redoing the step changes nothing, the redundant
-                    // delete stays the winner, and the next step does not
-                    // recognise it.
-                    winner.filter(|w| w.value.is_none()).map(|w| w.idlp())
-                };
+                let restored = (value.idlp.lamport != Lamport::MAX).then_some(value.idlp);
                 writes.push(MapWrite {
                     cid: cid.clone(),
                     key: key.clone(),
@@ -206,8 +202,11 @@ mod tests {
         p.record_restore(undo_write, theirs);
         p.record_restore(redo_write, undo_write);
 
-        // The step that wrote `mine` no longer owns the target.
+        // The step that wrote `mine` no longer owns the target: the undo wrote
+        // their value back.
         assert!(!p.is_own_effective_op(&step(1, 3, 3), undo_write));
+        // An op of this peer outside the step still counts as its own.
+        assert!(p.is_own_effective_op(&step(1, 3, 3), IdLp::new(1, 7)));
         // The undo step that wrote `undo_write` does (redo reverts it).
         assert!(p.is_own_effective_op(&step(1, 9, 9), undo_write));
         assert!(p.is_own_effective_op(&step(1, 9, 9), redo_write));

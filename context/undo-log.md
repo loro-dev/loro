@@ -116,11 +116,20 @@ movable-list `Set`, a recreated movable-list element), the new op is recorded
 as restoring the op that wrote the value. Without it the second of two undos
 saw its own undo's op as the winner: A sets a1, B sets b, A sets a2 (or
 deletes the element), A undoes twice, and the second undo wrote the pre-a1
-value over B's `b`. A delete written over a key that is already deleted
-records the tombstone's op as what it restores: redoing that step leaves the
-value unchanged, so no op replaces the redundant delete, and the next redo
-must still recognise it (`redo_after_an_undo_that_deleted_an_already_deleted_key`,
-found by `local_edit_fast_path::randomized_grouped_undo_redo_matches_oracle_without_checkout_regression`).
+value over B's `b`.
+
+**This peer's other ops count as in effect.** An undo whose inverse changes
+nothing visible (a delete of a deleted key, a set to the value the key already
+has) writes no op, so the undone item's op keeps winning. An identity-only
+check ("the winner is in the step") then made the next undo a no-op, and
+dropped a redo item (`local_edit_fast_path::randomized_grouped_undo_redo_matches_oracle_without_checkout_regression`
+with `counter`; `undo_after_an_undo_that_changed_nothing_still_reverts_my_earlier_write`,
+`undo_of_a_delete_over_a_tombstone_still_records_a_step`). So the winner's
+restore chain is followed to its end: the step may write when an op of the
+chain is in the step, or the chain ends at an op of the step's peer. It may
+not when the chain ends at another peer's op, including when this peer's undo
+wrote that value back. Paused and excluded-origin local edits are composed into
+the stacks as remote changes, so the map rebase below still leaves them alone.
 
 ### The helper: `undo::provenance` (`crates/loro-internal/src/undo/provenance.rs`)
 
@@ -129,8 +138,9 @@ found by `local_edit_fast_path::randomized_grouped_undo_redo_matches_oracle_with
   its counters, so the step is that peer's lamport range from its first to its
   last op. Two lamport lookups per step, no history scan.
 - `Provenance::is_own_effective_op(&self, &StepOps, winner: IdLp) -> bool`:
-  the rule. True when `winner`, or an op in its restore chain, is in the step.
-  One hash probe per restore in the chain.
+  the rule. True when `winner`, or an op in its restore chain, is in the step,
+  or the chain ends at an op of the step's peer; false when it ends at another
+  peer's op. One hash probe per restore in the chain.
 - `Provenance::record_restore(&mut self, written: IdLp, restored: IdLp)`: call
   only when the step's write changed the target's winner (a new op). A new op's
   lamport is above everything it restores, so chains descend and terminate.

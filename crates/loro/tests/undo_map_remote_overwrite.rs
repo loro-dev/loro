@@ -710,3 +710,64 @@ fn redo_after_an_undo_that_deleted_an_already_deleted_key() {
     undo.redo().unwrap();
     assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {"k": 5}}));
 }
+
+#[test]
+fn undo_of_a_delete_over_a_tombstone_still_records_a_step() {
+    // Undoing the last delete (of a deleted key) changes nothing and leaves
+    // no op, so the key's winner stays the delete that undoing the `insert`
+    // wrote. Undoing the first delete must still write its redundant delete:
+    // it can clobber nothing, and dropping it lost that step's redo item.
+    let a = peer(1);
+    let mut undo = undo_manager(&a);
+    let map = a.get_map("m");
+    map.delete("k").unwrap();
+    a.commit();
+    map.insert("k", 1).unwrap();
+    a.commit();
+    map.delete("k").unwrap();
+    a.commit();
+    map.delete("k").unwrap();
+    a.commit();
+
+    let mut undone = 0;
+    while undo.can_undo() {
+        undo.undo().unwrap();
+        undone += 1;
+    }
+    assert_eq!(undone, 4);
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
+    let mut redone = 0;
+    while undo.can_redo() {
+        undo.redo().unwrap();
+        redone += 1;
+    }
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
+    // Every undo but the no-op one left a redo item.
+    assert_eq!(redone, 3);
+}
+
+#[test]
+fn undo_after_an_undo_that_changed_nothing_still_reverts_my_earlier_write() {
+    // Setting the same value twice: undoing the second set changes nothing
+    // and writes no op, so its op keeps winning. Undoing the first set must
+    // still revert, for maps and movable lists alike.
+    let a = peer(1);
+    let map = a.get_map("m");
+    let list = a.get_movable_list("l");
+    map.insert("k", "old").unwrap();
+    list.push("old").unwrap();
+    a.commit();
+    let mut undo = undo_manager(&a);
+    for _ in 0..2 {
+        map.insert("k", "a").unwrap();
+        list.set(0, "a").unwrap();
+        a.commit();
+    }
+
+    undo.undo().unwrap();
+    undo.undo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "old"}, "l": ["old"]})
+    );
+}
