@@ -1,6 +1,6 @@
 # Undo application failures
 
-Verified against code 2026-10-18 (including #1202 and #1209).
+Verified against code 2026-10-18 (including #1202 and #1209); identity-map rollback 2026-11-30.
 
 `UndoManager::undo` and `redo` process at most one recorded item. An application
 error returns `Err` after rolling back the inverse: document values, text styles,
@@ -48,8 +48,13 @@ rollback path; the port does not restore the old plan `expect`s.
 
 History transformation runs only after successful application. An error restores
 the item to its original remote-diff row, keeping its transform base and metadata.
-Both container and element identity maps are restored, so ids of discarded
-operations cannot leak into a later retry.
+Neither identity map keeps anything of a failed step, so ids of discarded
+operations cannot leak into a later retry: the container remap is only extended
+after the step succeeded (the step works on its own `ContainerView`,
+`undo/remap.rs`), the element ids a step adds are journaled and taken back
+(`ElementRemap::end_step`), and provenance comes from the transaction's restore
+log, which a rolled-back scope truncates (`Transaction::roll_back_scope`). Until
+2026-11-30 both maps were cloned before every step and written back on failure.
 
 ## Deleted remap targets are skipped, not retried
 

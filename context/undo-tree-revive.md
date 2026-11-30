@@ -1,6 +1,6 @@
 # Undo of Tree Deletions: Bringing a Subtree Back As It Is
 
-Verified against code 2026-11-30. Issue: loro-dev/loro#1361.
+Verified against code 2026-11-30 (collaboration rule: after the ownership-stage refactor). Issue: loro-dev/loro#1361.
 
 A deleted tree node is only moved under the deleted root. The state keeps its
 id, its metadata map, the containers in it and its children. So undoing a
@@ -111,20 +111,37 @@ ops an undo may revert").
   list items, a new child node) comes back with it, whether the step uses its
   recorded inverse or checks out
   (`undo_of_a_subtree_deletion_keeps_a_peers_writes_on_both_paths`).
-- A `Delete` is applied only while the node's winning move is this peer's
-  (`tree_revive::keep_own_effective_deletes`, `TreeState::get_last_move_idlp`,
-  run in `undo_internal_with` on the step's final diff; the rule itself is
-  `is_own_effective_move`, to be replaced by loro-dev/loro#1358's
-  `Provenance::is_own_effective_op`). A deletes a subtree
-  and undoes that; B then moves the node that came back. A's redo is "delete
-  it again", but the node is where B put it now, so the redo leaves it and
-  everything below it alone
-  (`redo_of_a_deletion_leaves_a_node_a_peer_moved_since`). This peer's own
-  later moves do not protect a node, and neither do a peer's edits of the
-  node's metadata or moves of other nodes. Only `Delete` items are checked: a
-  `Create` or `Move` that moves a node back over another peer's later move or
-  deletion is still applied (loro-dev/loro#1345 keeps its metadata;
-  whether it should be applied at all is open).
+- The step's items for a node (`Delete`, `Create` or `Move`) are applied only
+  while the node's winning move is an op the step may revert
+  (`ownership::keep_owned_tree_positions`, `TreeState::get_last_move_idlp`,
+  `Ownership::owns_position`, run by `ownership::decide` on the step's final
+  diff). A deletes a subtree and undoes that; B then moves the node that came
+  back. A's redo is "delete it again", but the node is where B put it now, so
+  the redo leaves it and everything below it alone
+  (`redo_of_a_deletion_leaves_a_node_a_peer_moved_since`). The same holds for
+  an undo that would move a node back (`undo_of_a_move_leaves_a_node_a_peer_moved_since`),
+  bring it back to its old place after a peer moved it elsewhere
+  (`undo_of_a_deletion_leaves_a_node_a_peer_moved_since`), or revive it after a
+  peer deleted it (`undo_of_a_move_of_a_node_a_peer_deleted_leaves_it_deleted`;
+  a deletion is a move too). This peer's own later moves do not protect a
+  node, and neither do a peer's edits of the node's metadata or moves of other
+  nodes. All of a node's items in the step go together: its first item sees
+  the state as it is now.
+- A move that puts a node back restores an earlier op's placement, and is
+  recorded as restoring it (context/undo-log.md, "Tree positions"): B moves a
+  node to P, A moves it to Q, A undoes that. The node is at P by an op of A,
+  but that place is still B's, so A's undo of an earlier move, or of the node's
+  creation, leaves it there
+  (`undo_leaves_a_position_an_earlier_undo_restored_for_a_peer`,
+  `undo_of_a_move_leaves_a_position_an_earlier_undo_restored_for_a_peer`).
+  The redo of the undo that restored P is A's own move to Q again.
+
+Until 2026-11-30 only `Delete` items were checked, by the winner's peer id
+(`is_own_effective_move`), and a `Create` or `Move` was applied over another
+peer's later move or deletion. Undo of a move of a node a peer had deleted
+since therefore revived the node (loro-dev/loro#1311 and #1345 are about its
+metadata in that case); now the peer's deletion stands. `LoroDoc::apply_diff`
+with such a batch still revives it.
 
 ## Verification
 
