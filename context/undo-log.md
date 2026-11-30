@@ -198,9 +198,8 @@ the stacks as remote changes, so the map rebase below still leaves them alone.
   removed and the remaining ops decide (the latest covering op outside the
   step, or no style), written as one mark per range and restored op
   (`apply_style_marks`, so adjacent restores of different writers stay
-  separate ops), and `record_style_restores` records each new op as
-  restoring its op (found from the style ranges after applying,
-  `RichtextState::restored_style_winners`). A winner that is another op of
+  separate ops); each mark that writes an op is recorded as restoring its op
+  (`record_style_restores`, ids taken when the mark is applied). A winner that is another op of
   this peer keeps the transformed attribute (text an earlier undo/redo
   re-inserted). See [undo-text-styles.md](undo-text-styles.md).
 - The `Provenance` lives in `ElementRemap::provenance` (`UndoManager::element_remap`),

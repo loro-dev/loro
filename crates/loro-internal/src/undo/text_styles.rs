@@ -16,7 +16,7 @@ use loro_delta::DeltaItem;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::provenance::{Provenance, StepOps};
+use super::provenance::{resolve_remap, Provenance, StepOps};
 use crate::{
     container::{
         idx::ContainerIdx,
@@ -107,10 +107,7 @@ pub(crate) fn restyle_text_diffs(
     let may_revert = |op: &StyleOp| provenance.is_own_effective_op(step, op.idlp());
     let mut kept = Vec::new();
     for (cid, styled, step_ops) in texts {
-        let mut target = &cid;
-        while let Some(next) = container_remap.get(target) {
-            target = next;
-        }
+        let target = resolve_remap(container_remap, &cid);
         let Some(idx) = doc.arena.id_to_idx(target) else {
             continue;
         };

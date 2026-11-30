@@ -94,51 +94,61 @@ impl<'a> Decider<'a> {
             return;
         }
         let mut keep: SmallVec<[InternalString; 2]> = SmallVec::new();
-        let mut writes: SmallVec<[(InternalString, Option<&Arc<StyleOp>>); 1]> = SmallVec::new();
+        // The range in event positions, computed on the first decision.
+        let mut event: Option<Range<usize>> = None;
         for (key, value) in styles.iter() {
             let Some(winner) = value.get() else {
                 continue;
             };
             let StyleKey::Key(key) = key;
-            if (self.in_step)(winner) {
-                keep.push(key.clone());
-                writes.push((key.clone(), value.latest_without(self.in_step)));
-            } else if check_others && !(self.may_revert)(winner) {
-                keep.push(key.clone());
+            let writes = (self.in_step)(winner);
+            // Another peer's op in effect, where the diff styles the text.
+            let others = !writes && check_others && !(self.may_revert)(winner);
+            if !writes && !others {
+                continue;
+            }
+            let ev = event.get_or_insert_with(|| {
+                self.text.entity_index_to_event_index(range.start)
+                    ..self.text.entity_index_to_event_index(range.end)
+            });
+            if ev.start >= ev.end {
+                return;
+            }
+            keep.push(key.clone());
+            if writes {
+                let restored = value.latest_without(self.in_step);
+                self.push_mark(StyleMark {
+                    start: ev.start,
+                    end: ev.end,
+                    key: key.clone(),
+                    value: restored.map_or(LoroValue::Null, |op| op.value.clone()),
+                    restored: restored.map(|op| op.idlp()),
+                });
             }
         }
-        if keep.is_empty() {
+        let Some(ev) = event else {
             return;
-        }
-        let start = self.text.entity_index_to_event_index(range.start);
-        let end = self.text.entity_index_to_event_index(range.end);
-        if start >= end {
-            return;
-        }
+        };
         match self.ans.keep.last_mut() {
-            Some((last, keys)) if last.end == start && *keys == keep => last.end = end,
-            _ => self.ans.keep.push((start..end, keep)),
+            Some((last, keys)) if last.end == ev.start && *keys == keep => last.end = ev.end,
+            _ => self.ans.keep.push((ev, keep)),
         }
-        for (key, restored) in writes {
-            let mark = StyleMark {
-                start,
-                end,
-                value: restored.map_or(LoroValue::Null, |op| op.value.clone()),
-                restored: restored.map(|op| op.idlp()),
-                key,
-            };
-            match self.open.get_mut(&mark.key) {
-                Some(last)
-                    if last.end == start
-                        && last.value == mark.value
-                        && last.restored == mark.restored =>
-                {
-                    last.end = end;
-                }
-                Some(last) => self.ans.marks.push(std::mem::replace(last, mark)),
-                None => {
-                    self.open.insert(mark.key.clone(), mark);
-                }
+    }
+
+    /// Extend the open mark of `mark.key` when `mark` continues it, else start
+    /// a new one.
+    fn push_mark(&mut self, mark: StyleMark) {
+        match self.open.get_mut(&mark.key) {
+            Some(last)
+                if last.end == mark.start
+                    && last.value == mark.value
+                    && last.restored == mark.restored =>
+            {
+                last.end = mark.end;
+            }
+            Some(last) => self.ans.marks.push(std::mem::replace(last, mark)),
+            None => {
+                self.open.insert(mark.key.clone(), mark);
             }
         }
     }

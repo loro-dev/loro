@@ -1,6 +1,6 @@
 # Undo/Redo of Text Styles Next to Collaborators' Edits
 
-Verified against code 2026-11-30 (with loro-dev/loro#1358 at 5a87cc26).
+Verified against code 2026-11-30 (with loro-dev/loro#1358 at 1cd9447a).
 
 ## Rule
 
@@ -71,18 +71,26 @@ state, before anything is applied. The texts include the containers of the
 only the texts whose diff has a styled retain: a collaborator may have deleted
 everything the step marked except text they typed inside it, which leaves the
 positional diff with nothing to unstyle (and `undo()` used to return `false`).
-For each such text still reachable it reads
-`RichtextState::undo_style_overrides` (`container/richtext/richtext_state.rs`),
-which walks the text chunks with the style ranges
-(`StyleValue::latest_without`, `style_range_map.rs`), and rewrites the text's
-retains (`without_kept_keys`) and returns the marks to write. After the step applied,
-`record_style_restores` walks those texts' style ranges
-(`RichtextState::restored_style_winners`, `StyleValue::restore_by_step`): where
-a new op (lamport at or above the op log's next lamport before the step) wins a
-key whose previous winner was a step op, it wrote back the latest op outside
-the step, the same op the first pass read, so it is recorded as restoring it.
-No character positions are needed, so moved text does not matter. Inserts and deletes of the
-step are kept as they are.
+For each such text that is not deleted (`DocState::is_deleted`, cached) it
+reads `RichtextState::undo_style_overrides`
+(`container/richtext/richtext_state.rs`). That reads style ranges, not the
+text: it starts from the event ranges the diff styles (`styled_ranges`),
+converts them to entity ranges, and widens each over the neighbouring style
+ranges that carry a step op (`StyleRangeMap::walk_from`). The step's style
+ops each cover one contiguous entity range, so the windows hold all of them
+unless one lies away from what the diff styles (e.g. only text a collaborator
+typed inside is left); then every style range is read. Which case applies is
+known by counting: `marked_texts` counts the step's style ops per text, and
+the walk counts the ones it met. Debug builds compare the windowed answer with
+the full walk (`debug_assert_eq!`). Only style ranges with a decision are
+converted to event positions (one tree query per boundary). The caller drops
+the kept keys from the diff's retains (`without_kept_keys`, over the sparse
+ranges) and applies the marks in the step's transaction
+(`apply_style_marks`). A mark that writes an op makes its `StyleStart` the new
+winner on its range, whose id is the transaction's peer and next lamport
+before the call, so the restore is recorded right there, kept until the step
+succeeds (`record_style_restores`); there is no pass after applying. Inserts
+and deletes of the step are kept as they are.
 
 A step served by its recorded inverse ([undo-log.md](undo-log.md)) has no
 style ops: marks are never recorded (`txn.rs` `local_op_inverse_diff` returns
@@ -122,31 +130,25 @@ separate, public `loro-delta` change.
 ## Cost
 
 A step with style ops reads its own ops once (`iter_ops`, history already
-loaded by the checkouts such a step does), walks each marked text's style
-ranges once to see if the step's ops are there, then its text chunks once
-(one provenance probe per chunk and key), and after applying walks its style
-ranges once more: O(ops + chunks + style ranges), on top of the checkouts mark
-undo already does. A step served by a recorded inverse (typing) skips all of
-it.
+loaded by the checkouts such a step does). Per text: one tree query per
+styled-range boundary, a walk over the style ranges in the windows, and one
+tree query per decided range. The full walk (O(style ranges)) only runs when
+a step op lies outside the windows. A step served by a recorded inverse
+(typing) skips all of it.
 
-Measured 2026-11-30, after splitting restoring writes per restored op
-(release, one undo+redo pair of a 1000-char mark with a concurrent remote
-insert, averaged over 40 steps, three runs, same binary with
+Measured 2026-11-30 (release, one undo+redo pair of a 1000-char mark with a
+concurrent remote insert, averaged over 40 steps, four runs, same binary with
 `restyle_text_diffs` switched off for comparison; shared machine, noisy):
 
 | Document | With | Without |
 | --- | --- | --- |
-| 100k chars / 1k marks, mean per step | 0.73-0.95 ms | 0.78-1.04 ms (noise) |
-| 1M chars / 10k marks, mean per step | 2.80-3.67 ms | 1.52-1.57 ms |
-| 1M chars / 10k marks, steady step (last) | 1.8-2.4 ms | 0.65-0.78 ms |
-| typing undo/redo | 0.008 ms | 0.007 ms |
+| 1M chars / 10k marks, mean per step | 1.55-1.61 ms | 1.52-1.65 ms |
+| 1M chars / 10k marks, steady step (last) | 0.81-0.82 ms | 0.64-0.76 ms |
+| typing undo/redo | 0.008 ms | 0.008 ms |
 
-On the 1M-char text the chunk walk is about 1.3 ms and the post-apply style
-range walk about 0.4 ms. A first post-apply pass that walked the text and
-matched restores per chunk cost 4-6.6 ms per step; walking style ranges only
-fixed that. Possible next step: confine both walks to the entity window of the
-step's style ops plus the transformed diff's styled retains (rule 1 must still
-see the latter).
+History: walking every text chunk and then every style range again after
+applying cost +1.5-2.5 ms per step on this document; a per-chunk restore match
+cost 4-6.6 ms; reading every style range once (no chunk walk) +0.6 ms.
 
 Tests: `crates/loro/tests/undo_text_style_concurrent.rs`,
 `crates/loro-internal/src/undo/text_styles.rs`, and
