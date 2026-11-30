@@ -237,6 +237,49 @@ pub struct Transaction {
     budget_scope_linear_bytes: u64,
     /// The inverse of each op, for undo managers; see [`LocalInverseRecorder`].
     local_inverse: LocalInverseRecorder,
+    /// Set while an undo/redo step writes into this transaction; see
+    /// [`RestoreRecorder`].
+    restores: Option<Box<RestoreRecorder>>,
+}
+
+/// The earlier ops whose value and position the next op of an undo/redo step
+/// writes back (context/undo-log.md, "Provenance on restore"). One op can
+/// restore both: an insert into a movable list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Restores {
+    pub(crate) value: Option<IdLp>,
+    pub(crate) position: Option<IdLp>,
+}
+
+impl Restores {
+    pub(crate) fn value(op: Option<IdLp>) -> Self {
+        Self {
+            value: op,
+            position: None,
+        }
+    }
+
+    pub(crate) fn position(op: Option<IdLp>) -> Self {
+        Self {
+            value: None,
+            position: op,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.value.is_none() && self.position.is_none()
+    }
+}
+
+/// Which earlier op each op of an undo/redo step restores, recorded where the
+/// op is written ([`Transaction::apply_local_op`]): the writer announces what
+/// its next op restores, and the op that is emitted takes it. A write that
+/// emits nothing (the value is already there) records nothing, and a
+/// rolled-back batch takes its records with it.
+#[derive(Debug, Default)]
+struct RestoreRecorder {
+    next: Option<Restores>,
+    log: Vec<(IdLp, Restores)>,
 }
 
 #[derive(Debug)]
@@ -686,7 +729,47 @@ impl Transaction {
             doc_budget_limit: None,
             budget_scope_linear_bytes: crate::memory::wasm_linear_memory_bytes(),
             local_inverse: LocalInverseRecorder::Unknown,
+            restores: None,
         })
+    }
+
+    /// Start recording what this transaction's ops restore, for an undo/redo step.
+    pub(crate) fn record_restores(&mut self) {
+        self.restores.get_or_insert_with(Default::default);
+    }
+
+    /// Announce what the next op restores, or with `None` that the write is
+    /// over. Ignored unless an undo/redo step records ([`Self::record_restores`]).
+    pub(crate) fn set_restores(&mut self, restores: Option<Restores>) {
+        if let Some(recorder) = &mut self.restores {
+            recorder.next = restores.filter(|r| !r.is_empty());
+        }
+    }
+
+    /// Run `write`; the first op it emits restores `restores`.
+    pub(crate) fn with_restores<R>(
+        &mut self,
+        restores: Restores,
+        write: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.set_restores(Some(restores));
+        let ans = write(self);
+        self.set_restores(None);
+        ans
+    }
+
+    /// Record that `written`, an op this transaction already holds, restores
+    /// `restores`. For ops written through a diff, whose ids are read back.
+    pub(crate) fn push_restore(&mut self, written: IdLp, restores: Restores) {
+        if let Some(recorder) = &mut self.restores {
+            recorder.log.push((written, restores));
+        }
+    }
+
+    /// End the recording and return `(op, what it restores)` for each
+    /// recorded op.
+    pub(crate) fn take_restore_log(&mut self) -> Vec<(IdLp, Restores)> {
+        self.restores.take().map_or_else(Vec::new, |r| r.log)
     }
 
     pub fn set_origin(&mut self, origin: InternalString) {
@@ -722,11 +805,6 @@ impl Transaction {
 
     pub fn lamport(&self) -> &Lamport {
         &self.start_lamport
-    }
-
-    /// The lamport the transaction's next op gets.
-    pub(crate) fn next_lamport(&self) -> Lamport {
-        self.next_lamport
     }
 
     pub(crate) fn take_emit_on_commit(&mut self) -> bool {
@@ -1092,6 +1170,10 @@ impl Transaction {
             self.local_inverse = LocalInverseRecorder::Off;
         }
         let scope = self.rollback_scopes.pop().unwrap();
+        if let Some(recorder) = &mut self.restores {
+            recorder.next = None;
+            recorder.log.retain(|(op, _)| op.lamport < scope.lamport);
+        }
         if self.budget_base_scope == Some(id) {
             self.budget_base_scope = None;
         }
@@ -1278,6 +1360,13 @@ impl Transaction {
             .is_active()
             .then(|| local_op_inverse(&mut state, container, &raw_op, &event, &doc.inner));
         state.apply_local_op(&raw_op, &op)?;
+        if let Some(recorder) = &mut self.restores {
+            if let Some(restores) = recorder.next.take() {
+                recorder
+                    .log
+                    .push((IdLp::new(self.peer, self.next_lamport), restores));
+            }
+        }
         if let Some(inverse) = inverse {
             let inverse = match inverse {
                 // An op on a list's elements does not change whether the list

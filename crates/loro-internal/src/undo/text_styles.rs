@@ -11,7 +11,7 @@
 
 use std::ops::Range;
 
-use loro_common::{ContainerID, IdLp, IdSpan, InternalString, LoroResult};
+use loro_common::{ContainerID, IdSpan, InternalString, LoroResult};
 use loro_delta::DeltaItem;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -26,7 +26,7 @@ use crate::{
     cursor::PosType,
     event::{Diff, TextDiff},
     op::InnerContent,
-    txn::Transaction,
+    txn::{Restores, Transaction},
     undo::DiffBatch,
     LoroDoc,
 };
@@ -35,15 +35,12 @@ type KeptKeys = SmallVec<[InternalString; 2]>;
 
 /// The style writes a step makes besides its positional diff, from
 /// [`restyle_text_diffs`]: applied by [`apply_style_marks`] in the step's
-/// transaction, then recorded by [`record_style_restores`].
+/// transaction.
 #[derive(Default)]
 pub(crate) struct StyleWrites {
     /// Per text (the container actually written, after `container_remap`),
     /// the marks that write values back.
     texts: Vec<(ContainerID, Vec<StyleMark>)>,
-    /// `(new op, restored op)` for each mark that wrote an op, filled by
-    /// [`apply_style_marks`].
-    restores: Vec<(IdLp, IdLp)>,
 }
 
 /// Decide the text styles of `diff`, the undo/redo step of `span` about to be
@@ -143,12 +140,13 @@ pub(crate) fn restyle_text_diffs(
 
 /// Apply the step's own style writes in its transaction, before its positional
 /// diff (marks do not move event positions, so the diff still applies). A mark
-/// that writes an op makes it the winner of its key on its range; remember
-/// which op it restored.
+/// that writes an op makes it the winner of its key on its range: the
+/// transaction records which op it restored (a mark's first op is its
+/// `StyleStart`, the style's op id).
 pub(crate) fn apply_style_marks(
     doc: &LoroDoc,
     txn: &mut Transaction,
-    writes: &mut StyleWrites,
+    writes: &StyleWrites,
 ) -> LoroResult<()> {
     for (cid, marks) in &writes.texts {
         let Some(text) = doc
@@ -158,32 +156,19 @@ pub(crate) fn apply_style_marks(
             continue;
         };
         for m in marks {
-            let lamport = txn.next_lamport();
-            text.mark_with_txn(
-                txn,
-                m.start,
-                m.end,
-                m.key.clone(),
-                m.value.clone(),
-                PosType::Event,
-            )?;
-            // A mark's first op is its `StyleStart`, the style's op id.
-            if let Some(restored) = m.restored.filter(|_| txn.next_lamport() > lamport) {
-                writes
-                    .restores
-                    .push((IdLp::new(*txn.peer(), lamport), restored));
-            }
+            txn.with_restores(Restores::value(m.restored), |txn| {
+                text.mark_with_txn(
+                    txn,
+                    m.start,
+                    m.end,
+                    m.key.clone(),
+                    m.value.clone(),
+                    PosType::Event,
+                )
+            })?;
         }
     }
     Ok(())
-}
-
-/// After the step applied: each op the step's marks wrote restored a value's
-/// op; remember it.
-pub(crate) fn record_style_restores(writes: StyleWrites, provenance: &mut Provenance) {
-    for (written, restored) in writes.restores {
-        provenance.record_restore(written, restored);
-    }
 }
 
 /// The texts the style ops in `span` mark, in first-seen order, each with how

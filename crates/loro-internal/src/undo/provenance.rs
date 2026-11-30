@@ -70,9 +70,8 @@ pub(crate) struct Provenance {
 
 impl Provenance {
     /// `written`, an op an undo/redo step just applied, restored the value
-    /// `restored` had written. Call it only when `written` is a new op (the
-    /// target's winner changed), never for an existing winner; see
-    /// [`Self::record_restore_if_changed`].
+    /// `restored` had written. Only for a new op (the target's winner
+    /// changed), which is what the transaction logs ([`Self::record_log`]).
     pub(crate) fn record_restore(&mut self, written: IdLp, restored: IdLp) {
         // A new op's lamport is above every op it can restore, so chains
         // strictly descend and `is_own_effective_op` terminates.
@@ -83,16 +82,21 @@ impl Provenance {
         self.restored_from.insert(written, restored);
     }
 
-    /// The step wrote a target whose winner was `before` and is now `after`,
-    /// to restore `restored`: record it when the step's write is the new winner.
-    pub(crate) fn record_restore_if_changed(
-        &mut self,
-        before: Option<IdLp>,
-        after: IdLp,
-        restored: IdLp,
+    /// Record what a finished step's transaction logged
+    /// (`Transaction::take_restore_log`): values in `values`, movable-list and
+    /// tree positions in `positions`.
+    pub(crate) fn record_log(
+        values: &mut Self,
+        positions: &mut Self,
+        log: Vec<(IdLp, crate::txn::Restores)>,
     ) {
-        if before != Some(after) {
-            self.record_restore(after, restored);
+        for (written, restores) in log {
+            if let Some(restored) = restores.value {
+                values.record_restore(written, restored);
+            }
+            if let Some(restored) = restores.position {
+                positions.record_restore(written, restored);
+            }
         }
     }
 
@@ -124,7 +128,7 @@ impl Provenance {
 
 /// A map key an undo/redo step writes (a map container, or a tree node's
 /// metadata map), kept by [`keep_own_effective_map_writes`] for
-/// [`record_map_restores`].
+/// [`let_remaining_writes_decide`].
 pub(crate) struct MapWrite {
     /// The container the step writes: the diff's, through `container_remap`.
     idx: ContainerIdx,
@@ -133,8 +137,6 @@ pub(crate) struct MapWrite {
     key: InternalString,
     /// The op whose value the step writes back; `None` when it unsets the key.
     restored: Option<IdLp>,
-    /// The key's winner before the step.
-    before: Option<IdLp>,
 }
 
 /// Apply the rule to the map entries of a step's final diff: drop each key
@@ -181,7 +183,6 @@ pub(crate) fn keep_own_effective_map_writes(
                     diff_idx,
                     key: key.clone(),
                     restored,
-                    before,
                 });
                 true
             });
@@ -420,38 +421,45 @@ pub(crate) fn let_remaining_writes_decide(
     }
 }
 
-/// After the step applied: each key whose winner changed now holds a new op
-/// that restored `restored`; remember it.
-pub(crate) fn record_map_restores(
-    doc: &LoroDoc,
-    writes: Vec<MapWrite>,
-    provenance: &mut Provenance,
-) {
-    if writes.is_empty() {
-        return;
-    }
-    let mut state = doc.state.lock();
-    for w in writes {
-        let Some(restored) = w.restored else {
-            continue;
-        };
-        let after = state.with_state(w.idx, |s| {
-            s.as_map_state()
-                .and_then(|m| m.get_map_value(&w.key))
-                .map(|v| v.idlp())
-        });
-        if let Some(after) = after {
-            provenance.record_restore_if_changed(w.before, after, restored);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn step(peer: PeerID, first: Lamport, last: Lamport) -> StepOps {
         StepOps { peer, first, last }
+    }
+
+    /// An op an undo/redo step writes while a restore is announced is logged
+    /// with it by the transaction; nothing else is.
+    #[test]
+    fn an_op_written_while_restoring_is_recorded() {
+        use crate::txn::Restores;
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        let map = doc.get_map("m");
+        map.insert("k", 1).unwrap();
+        let theirs = Restores {
+            value: Some(IdLp::new(2, 0)),
+            position: None,
+        };
+        // Not a recording transaction yet: announcing does nothing.
+        doc.with_undo_restores(theirs, || map.insert("k", 2))
+            .unwrap();
+        doc.txn.lock().as_mut().unwrap().record_restores();
+        doc.with_undo_restores(theirs, || map.insert("k", 3))
+            .unwrap();
+        // A write that emits no op leaves nothing for the next op to take.
+        doc.with_undo_restores(theirs, || Ok(())).unwrap();
+        map.insert("j", 4).unwrap();
+        let log = doc.txn.lock().as_mut().unwrap().take_restore_log();
+        assert_eq!(log, vec![(IdLp::new(1, 2), theirs)]);
+
+        let mut provenance = (Provenance::default(), Provenance::default());
+        Provenance::record_log(&mut provenance.0, &mut provenance.1, log);
+        assert!(!provenance
+            .0
+            .is_own_effective_op(&step(1, 0, 0), IdLp::new(1, 2)));
+        assert_eq!(provenance.1, Provenance::default());
     }
 
     #[test]

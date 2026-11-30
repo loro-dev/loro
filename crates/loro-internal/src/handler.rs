@@ -1473,17 +1473,21 @@ impl Handler {
                         ));
                     }
                 };
+                // In an undo/redo step each write restores what the entry's
+                // op wrote, and is recorded so (`txn::RestoreRecorder`). Only
+                // such a step applies changes with a recording transaction.
+                let doc = revived_full_state.is_none().then(|| x.doc()).flatten();
                 for (key, value) in diff.updated.into_iter() {
-                    match value.value {
-                        Some(ValueOrHandler::Handler(h)) => {
-                            Self::apply_map_container_diff_value(
-                                x,
-                                &key,
-                                h.id(),
-                                on_container_remap,
-                                full_state_targets,
-                            )?;
-                        }
+                    let restored =
+                        (value.idlp.lamport != loro_common::Lamport::MAX).then_some(value.idlp);
+                    let write = || match value.value {
+                        Some(ValueOrHandler::Handler(h)) => Self::apply_map_container_diff_value(
+                            x,
+                            &key,
+                            h.id(),
+                            on_container_remap,
+                            full_state_targets,
+                        ),
                         Some(ValueOrHandler::Value(LoroValue::Container(old_id))) => {
                             Self::apply_map_container_diff_value(
                                 x,
@@ -1491,14 +1495,16 @@ impl Handler {
                                 old_id,
                                 on_container_remap,
                                 full_state_targets,
-                            )?;
+                            )
                         }
-                        Some(ValueOrHandler::Value(v)) => {
-                            x.insert_without_skipping(&key, v)?;
+                        Some(ValueOrHandler::Value(v)) => x.insert_without_skipping(&key, v),
+                        None => x.delete(&key),
+                    };
+                    match (&doc, restored) {
+                        (Some(doc), Some(_)) => {
+                            doc.with_undo_restores(crate::txn::Restores::value(restored), write)?
                         }
-                        None => {
-                            x.delete(&key)?;
-                        }
+                        _ => write()?,
                     }
                 }
             }

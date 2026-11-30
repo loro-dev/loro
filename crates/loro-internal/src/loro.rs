@@ -2219,7 +2219,7 @@ impl LoroDoc {
         view.cover_diff(self, &diff);
         // Text styles follow the same rule per character and style key
         // (context/undo-text-styles.md); the step's style ops say which texts.
-        let mut style_writes = crate::undo::text_styles::restyle_text_diffs(
+        let style_writes = crate::undo::text_styles::restyle_text_diffs(
             self,
             &mut diff,
             id_span,
@@ -2338,7 +2338,6 @@ impl LoroDoc {
         // Native identity edits must use the same transaction lock that
         // protected capture/preparation. Releasing it here lets a waiting
         // writer delete elements or anchors before the plan uses them.
-        let elements_before = element_remap.clone();
         let mut undo_scope = None;
         let native_result: LoroResult<()> = (|| {
             if rejected.is_some() {
@@ -2355,6 +2354,9 @@ impl LoroDoc {
                 self.begin_apply_diff_scope_with_txn(transaction)
                     .expect("undo must own its rollback scope"),
             );
+            // Each op the step writes to restore a value is logged with the
+            // op it restores (context/undo-log.md, "Provenance on restore").
+            transaction.record_restores();
             let ids: Vec<_> = diff
                 .order
                 .iter()
@@ -2382,7 +2384,7 @@ impl LoroDoc {
             diff.order.retain(|id| diff.cid_to_events.contains_key(id));
             // Text styles the step writes back, one op per restored op
             // (context/undo-text-styles.md)
-            crate::undo::text_styles::apply_style_marks(self, transaction, &mut style_writes)?;
+            crate::undo::text_styles::apply_style_marks(self, transaction, &style_writes)?;
             Ok(())
         })();
         drop(txn);
@@ -2413,20 +2415,22 @@ impl LoroDoc {
         if let Some(e) = rejected {
             return Err(e);
         }
-        if let Err(e) = applied {
-            *element_remap = elements_before;
-            return Err(e);
-        }
+        // What the step recorded is kept only if it succeeded: the element
+        // ids it recreated, the containers it recreated, and which op each of
+        // its ops restores.
+        let restored = self
+            .txn
+            .lock()
+            .as_mut()
+            .map_or_else(Vec::new, |txn| txn.take_restore_log());
+        element_remap.end_step(applied.is_ok());
+        applied?;
         let followed = view.into_entries();
         container_remap.extend(followed);
-        crate::undo::provenance::record_map_restores(
-            self,
-            map_writes,
+        crate::undo::provenance::Provenance::record_log(
             &mut element_remap.provenance,
-        );
-        crate::undo::text_styles::record_style_restores(
-            style_writes,
-            &mut element_remap.provenance,
+            &mut element_remap.position_provenance,
+            restored,
         );
         if let Some(event_a) = &last_event_a {
             before_diff(event_a);
@@ -2615,6 +2619,37 @@ impl LoroDoc {
     /// Undo owns the writer gate and a fresh transaction. Losing its rollback
     /// scope or failing to restore state is an invariant failure, not a normal
     /// error that callers could safely retry on a partly changed document.
+    /// Run `write`, one write of an undo/redo step: the op it emits is
+    /// recorded as restoring `restores` (see `txn::RestoreRecorder`). Does
+    /// nothing more than `write` outside such a step.
+    pub(crate) fn with_undo_restores<R>(
+        &self,
+        restores: crate::txn::Restores,
+        write: impl FnOnce() -> LoroResult<R>,
+    ) -> LoroResult<R> {
+        let announce = |restores| {
+            if let Some(txn) = self.txn.lock().as_mut() {
+                txn.set_restores(restores);
+            }
+        };
+        announce(Some(restores));
+        let ans = write();
+        announce(None);
+        ans
+    }
+
+    /// Record that ops an undo/redo step already wrote restore earlier ops.
+    pub(crate) fn push_undo_restores(
+        &self,
+        restored: Vec<(loro_common::IdLp, crate::txn::Restores)>,
+    ) {
+        if let Some(txn) = self.txn.lock().as_mut() {
+            for (written, restores) in restored {
+                txn.push_restore(written, restores);
+            }
+        }
+    }
+
     fn finish_undo_rollback(&self, scope: u64, succeeded: bool) {
         if succeeded {
             self.end_apply_diff_scope(scope);
