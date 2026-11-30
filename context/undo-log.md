@@ -1,6 +1,6 @@
 # Undo Without Checkouts: Recorded Inverses
 
-Verified against code 2026-11-28.
+Verified against code 2026-11-30.
 
 The hot-path optimization stores a text or list insertion run's inverse as
 container ID, event position and length (`CommitInverse::compact_insert`), and
@@ -85,47 +85,105 @@ The inverse must equal what the checkout reports. Rules found by that check:
   associative: composing per-op negations newest first turned
   `[1e16, -1e16, 1]` into an undo that changed nothing.
 
-## Map keys written after the step
+## Which ops an undo may revert
+
+**Rule.** An undo or redo step may revert an op only if this peer wrote it
+in the step, and it is in effect now (the winning op of its target). If
+another peer's op wins the target, the step leaves the target alone (a no-op
+for it, not an error). An op an undo/redo wrote to restore an earlier value
+keeps that value's provenance, so later steps still treat another peer's
+restored value as that peer's. Decided by the repo owner on 2026-11-30 for
+every container kind; loro-dev/loro#1358 implements it for maps, tree
+metadata and movable-list values.
+
+**"Own".** The ops of the step's `IdSpan`: the counter span of the peer that
+recorded the item (`UndoManager::peer` at record time). Changing the peer id
+clears both stacks (`subscribe_peer_id_change` in `UndoManager::new`), so a
+step never mixes peers; ops written under an older peer id are another peer's
+from then on (`own_ops_are_those_of_the_peer_that_recorded_the_step`).
+
+**"In effect"**, per target:
+
+| Container | Target | Winner compared |
+| --- | --- | --- |
+| Map, tree node metadata (a map) | key | `MapState::get_map_value(key).idlp()` (LWW) |
+| MovableList | element value | the element's `value_id` (last `Set`, or its insert) |
+| MovableList | element identity/position | element id and its move op; loro-dev/loro#1353 |
+| Rich text | style key on each character | the covering style op that wins; loro-dev/loro#1357 |
+
+**Provenance on restore.** When a step writes a value back (a map key, a
+movable-list `Set`, a recreated movable-list element), the new op is recorded
+as restoring the op that wrote the value. Without it the second of two undos
+saw its own undo's op as the winner: A sets a1, B sets b, A sets a2 (or
+deletes the element), A undoes twice, and the second undo wrote the pre-a1
+value over B's `b`. A delete written over a key that is already deleted
+records the tombstone's op as what it restores: redoing that step leaves the
+value unchanged, so no op replaces the redundant delete, and the next redo
+must still recognise it (`redo_after_an_undo_that_deleted_an_already_deleted_key`,
+found by `local_edit_fast_path::randomized_grouped_undo_redo_matches_oracle_without_checkout_regression`).
+
+### The helper: `undo::provenance` (`crates/loro-internal/src/undo/provenance.rs`)
+
+- `StepOps::new(&OpLog, IdSpan) -> Option<StepOps>` and
+  `StepOps::contains(IdLp) -> bool`. A peer's lamports strictly increase with
+  its counters, so the step is that peer's lamport range from its first to its
+  last op. Two lamport lookups per step, no history scan.
+- `Provenance::is_own_effective_op(&self, &StepOps, winner: IdLp) -> bool`:
+  the rule. True when `winner`, or an op in its restore chain, is in the step.
+  One hash probe per restore in the chain.
+- `Provenance::record_restore(&mut self, written: IdLp, restored: IdLp)`: call
+  only when the step's write changed the target's winner (a new op). A new op's
+  lamport is above everything it restores, so chains descend and terminate.
+- Map glue: `keep_own_effective_map_writes(doc, &mut diff, &step, &provenance,
+  container_remap) -> Vec<MapWrite>`, called in
+  `LoroDoc::undo_internal_with` (`loro.rs`) on the step's final diff after
+  returning to the latest version. It drops a key whose winner fails the rule
+  and remembers the rest. `record_map_restores(doc, writes, &mut provenance)` runs
+  after the step applied.
+- MovableList: `movable_list::prepare(.., &step)` passes the step to
+  `Model::undo`, which checks `is_own_effective_op(step, element.value_id)`
+  before a `Set`; `Plan::apply_native` (`Set`, recreating `Place`) and
+  `Plan::apply` (recreated lists) call `record_restore`.
+- The `Provenance` lives in `ElementRemap::provenance` (`UndoManager::element_remap`),
+  so a failed step rolls it back with the element ids. It grows by one entry
+  per restored value, like the element id map.
+
+Text styles (loro-dev/loro#1357, `undo::text_styles`) and movable-list
+element identity (loro-dev/loro#1353) must use the same `StepOps` and
+`Provenance` instead of their own comparisons.
+
+Skipped by the map check: containers that are deleted now (a removed child
+map, a deleted tree node's metadata) and containers earlier steps recreated
+(`container_remap`). The step restores those whole: it reverts the deletion it
+wrote, and the contents return with it, whoever wrote them
+(`undo_of_a_tree_node_deletion_restores_remote_meta`).
+
+### The transform still picks the value
 
 Step 3 of `undo::undo` rebases the inverse over what happened after the span
 (`DiffBatch::transform_inverse`): later ops between spans, then the stack's
 composed remote diff. Text, list and tree inverses take priority there, but a
-map inverse drops every key the later diff wrote. That key's winner is no
-longer an undone op, so writing it would clobber someone else's value (the
-rule loro-dev/loro#1357 gives text styles: if the winning op is another
-peer's, leave it alone). Before 2026-11-26 maps used the same
-`left_prior = true` as text, so undoing `set("k")` deleted a peer's later
-write to `k`, and redo wrote the undone value back over one.
+map inverse drops every key the later diff wrote. The helper decides *whether*
+a key is written; this rebase decides *which value*. In a grouped item where B
+wrote `k` between two of A's spans and the second span wrote `k` again,
+undoing the item must restore B's value, which only the rebase provides. The
+rebase of the stack's remote diff over a step just applied
+(`transform_remote_over_step`) keeps map keys: `before_diff` passes the step's
+untransformed inverse, and dropping a key both wrote let the next item in the
+same stack row clobber the remote value. Paused and excluded-origin local
+edits are composed into the stacks as remote changes, so for maps every case
+known so far is also caught by the rebase. The helper is the authoritative
+check, and the provenance record is what later steps need.
 
-The rebase of the stack's remote diff over a step just applied
-(`transform_remote_over_step`) keeps map keys for the same reason: `before_diff`
-passes the step's untransformed inverse, and dropping a key both wrote let the
-next item in the same stack row clobber the remote value.
-
-Movable-list `set` follows the same rule in `movable_list::Model::undo`, but
-it compares writers, not value ids. An undo that restores another peer's value
-(a `Set`, or a `Place` that recreates a deleted element) writes it with a new
-op of this peer, so the current value id alone would make that value look like
-this peer's own and the next undo would overwrite it (A sets a1, B sets b, A
-sets a2 or deletes the element, A undoes twice: the second undo wrote the
-pre-a1 value back). `ElementRemap::value_origins` maps each value id an
-undo/redo wrote to the value id it restored (resolved, so lookups are one hash
-probe), recorded in `Plan::apply_native` and for recreated lists in
-`Plan::apply`. The undone value is restored only when the current value's
-origin is the step's own (`value_origin(after.value_id)`) or another op of this
-peer. The map lives with the element id map in `UndoManager::element_remap`,
-grows by one entry per restored value, and is rolled back with it when a step
-fails.
-
-Maps need no such record: they decide from the stack rows' remote diffs (which
-keys another peer wrote), not from who wrote the current value, and an undo's
-own writes never enter those diffs. Tree metadata is a map, so it is covered
-by the map rule.
+Before 2026-11-26 maps used the same `left_prior = true` as text, so undoing
+`set("k")` deleted a peer's later write to `k`, and redo wrote the undone value
+back over one.
 
 Limit: a concurrent write that *lost* to the undone op is not brought back.
 The undo restores the value at the step's deps (or deletes the key), since the
 map state keeps only winners; reading the loser would need the history the
-recorded inverses avoid. Tests: `crates/loro/tests/undo_map_remote_overwrite.rs`.
+recorded inverses avoid. Tests: `crates/loro/tests/undo_map_remote_overwrite.rs`
+(cases a, b and c per container kind) and `undo::provenance::tests`.
 
 ## Movable lists
 

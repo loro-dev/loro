@@ -423,7 +423,7 @@ fn one_register_collaborative_undo() -> Result<(), LoroError> {
     undo.record_new_checkpoint()?;
     // B's later write wins the register, so A's undo leaves it alone: undo
     // cannot revert changes made by other peers. This used to write "black"
-    // back over "green" (context/undo-log.md, "Map keys written after the step").
+    // back over "green" (context/undo-log.md, "Which ops an undo may revert").
     undo.undo()?;
     assert_eq!(
         doc_a.get_deep_value().to_json_value(),

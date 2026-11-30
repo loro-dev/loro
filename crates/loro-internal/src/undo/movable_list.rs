@@ -4,9 +4,7 @@
 use std::{collections::BTreeMap, ops::Bound};
 
 use fractional_index::FractionalIndex;
-use loro_common::{
-    CompactIdLp, ContainerID, IdLp, IdSpan, LoroError, LoroResult, LoroValue, PeerID, ID,
-};
+use loro_common::{CompactIdLp, ContainerID, IdLp, IdSpan, LoroError, LoroResult, LoroValue, ID};
 use loro_delta::DeltaRopeBuilder;
 use rle::HasLength;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -22,7 +20,10 @@ use crate::{
     HandlerTrait, LoroDoc,
 };
 
-use super::DiffBatch;
+use super::{
+    provenance::{Provenance, StepOps},
+    DiffBatch,
+};
 
 /// What the undo manager's earlier steps changed in movable lists. Derefs to
 /// the element id map, which most of this module reads.
@@ -30,10 +31,10 @@ use super::DiffBatch;
 pub(crate) struct ElementRemap {
     /// Removed element id -> the element an undo/redo recreated for it.
     ids: FxHashMap<CompactIdLp, CompactIdLp>,
-    /// Value id an undo/redo wrote -> value id of the write it restored, so
-    /// a restored value keeps its writer: a later step must still see another
-    /// peer's value as that peer's (context/undo-log.md).
-    value_origins: FxHashMap<IdLp, IdLp>,
+    /// Which values undo/redo restored, for every container kind
+    /// ([`super::provenance`]). Kept here so a failed step rolls it back with
+    /// the element ids.
+    pub(crate) provenance: Provenance,
 }
 
 impl std::ops::Deref for ElementRemap {
@@ -47,24 +48,6 @@ impl std::ops::Deref for ElementRemap {
 impl std::ops::DerefMut for ElementRemap {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.ids
-    }
-}
-
-impl ElementRemap {
-    /// The write a value id stands for: itself, unless an undo/redo wrote it
-    /// to restore an earlier one.
-    fn value_origin(&self, value_id: IdLp) -> IdLp {
-        self.value_origins
-            .get(&value_id)
-            .copied()
-            .unwrap_or(value_id)
-    }
-
-    fn record_value(&mut self, written: IdLp, restored: IdLp) {
-        let origin = self.value_origin(restored);
-        if written != origin {
-            self.value_origins.insert(written, origin);
-        }
     }
 }
 
@@ -938,7 +921,7 @@ impl Model {
         containers: &FxHashMap<ContainerID, ContainerID>,
         edits: &mut Vec<Edit>,
         preflight: &mut NativePreflight,
-        local_peer: PeerID,
+        step: &StepOps,
     ) {
         let before: FxHashMap<_, _> = inverse.before.elements.iter().map(|e| (e.id, e)).collect();
         let after: FxHashMap<_, _> = inverse.after.elements.iter().map(|e| (e.id, e)).collect();
@@ -1029,15 +1012,12 @@ impl Model {
                 if e.value_id != other.value_id {
                     if let Some(key) = self.keys.get(&id) {
                         let element = self.order.get_mut(key).unwrap();
-                        // Another peer's set after this step won: keep it, as
-                        // map undo keeps a key written after the step
-                        // (context/undo-log.md). Compare writers, not value
-                        // ids: an undo that restored or recreated a value wrote
-                        // it with a new op of this peer.
-                        let current = remapped.value_origin(element.value_id);
-                        let remote_won = current != remapped.value_origin(other.value_id)
-                            && current.peer != local_peer;
-                        if !remote_won {
+                        // Only a value this step wrote and that is still in
+                        // effect is undone; another peer's later set stays.
+                        if remapped
+                            .provenance
+                            .is_own_effective_op(step, element.value_id)
+                        {
                             let value = remap_value(&e.value, containers);
                             if value != element.value {
                                 if let LoroValue::Container(cid) = &element.value {
@@ -1070,6 +1050,7 @@ pub(crate) fn prepare(
     revivals: Revivals,
     containers: &FxHashMap<ContainerID, ContainerID>,
     remapped: &ElementRemap,
+    step: &StepOps,
 ) -> FxHashMap<ContainerID, Plan> {
     let mut grouped: FxHashMap<ContainerID, Vec<Inverse>> = FxHashMap::default();
     for inverse in inverses.into_iter().rev() {
@@ -1094,7 +1075,7 @@ pub(crate) fn prepare(
                     containers,
                     &mut Vec::new(),
                     &mut NativePreflight::default(),
-                    doc.peer_id(),
+                    step,
                 );
             }
         }
@@ -1146,7 +1127,7 @@ pub(crate) fn prepare(
                 containers,
                 &mut edits,
                 &mut preflight,
-                doc.peer_id(),
+                step,
             );
         }
         // This private entry advertises possible child creations to the batch
@@ -1235,7 +1216,7 @@ impl Plan {
                         if old_id != new_id {
                             remapped.insert(old_id, new_id);
                             // A recreated element's value is this step's write.
-                            remapped.record_value(written, e.value_id);
+                            remapped.provenance.record_restore(written, e.value_id);
                         }
                     }
                 }
@@ -1310,7 +1291,7 @@ impl Plan {
                         })?;
                         let old_id = remap(&id, remapped);
                         remapped.insert(old_id, new_id);
-                        remapped.record_value(written, value_id);
+                        remapped.provenance.record_restore(written, value_id);
                     } else {
                         let from = index(id, remapped)?.ok_or_else(missing)?;
                         list.move_with_txn(txn, from, gap - usize::from(from < gap))?;
@@ -1340,7 +1321,7 @@ impl Plan {
                     }
                     let written = value_id()?;
                     if written != before {
-                        remapped.record_value(written, restored);
+                        remapped.provenance.record_restore(written, restored);
                     }
                 }
             }

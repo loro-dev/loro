@@ -23,6 +23,7 @@ use crate::{
 #[cfg(test)]
 mod atomicity_tests;
 pub(crate) mod movable_list;
+pub(crate) mod provenance;
 #[cfg(test)]
 mod split_span_tests;
 
@@ -197,7 +198,7 @@ impl DiffBatch {
     /// after the span it undoes. Text, list and tree inverses take priority. A
     /// map key `later` wrote no longer holds the undone value, so the inverse
     /// leaves it alone: undo must not clobber another peer's write.
-    /// See context/undo-log.md, "Map keys written after the step".
+    /// See context/undo-log.md, "The transform still picks the value".
     fn transform_inverse(&mut self, later: &Self) {
         self.transform_with(later, |diff| !matches!(diff, Diff::Map(_)));
     }

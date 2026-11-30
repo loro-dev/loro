@@ -485,3 +485,228 @@ fn undo_twice_keeps_a_remote_map_value_an_undo_restored() {
         assert!(!undo.can_undo());
     }
 }
+
+// The rule per container kind (context/undo-log.md, "Which ops an undo may
+// revert"): (a) another peer's later write wins -> no-op, (b) my write still
+// wins -> reverted, (c) consecutive undos/redos keep provenance. Map (a)/(b)
+// and MovableList (a)/(c) are above.
+
+#[test]
+fn undo_reverts_a_movable_list_set_that_still_wins() {
+    let a = peer(1);
+    let b = peer(2);
+    let list = a.get_movable_list("l");
+    list.push("old").unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_movable_list("l").set(0, "b").unwrap();
+    b.commit();
+    sync(&b, &a);
+    let mut undo = undo_manager(&a);
+    list.set(0, "a").unwrap();
+    a.commit();
+
+    undo.undo().unwrap();
+    assert_eq!(list_values(&a), json!(["b"]));
+    undo.redo().unwrap();
+    assert_eq!(list_values(&a), json!(["a"]));
+}
+
+#[test]
+fn undo_twice_reverts_my_map_value_an_undo_restored() {
+    let a = peer(1);
+    let map = a.get_map("m");
+    map.insert("k", "old").unwrap();
+    a.commit();
+    let mut undo = undo_manager(&a);
+    map.insert("k", "a").unwrap();
+    a.commit();
+    map.delete("k").unwrap();
+    a.commit();
+
+    undo.undo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {"k": "a"}}));
+    // The restored value is my own `a`, still in effect: undo it.
+    undo.undo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "old"}})
+    );
+    undo.redo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {"k": "a"}}));
+    undo.redo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
+}
+
+fn meta(doc: &LoroDoc, node: loro::TreeID) -> serde_json::Value {
+    doc.get_tree("t")
+        .get_meta(node)
+        .unwrap()
+        .get_value()
+        .to_json_value()
+}
+
+#[test]
+fn undo_reverts_tree_meta_that_still_wins() {
+    let a = peer(1);
+    let b = peer(2);
+    let tree = a.get_tree("t");
+    let node = tree.create(None).unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_tree("t")
+        .get_meta(node)
+        .unwrap()
+        .insert("k", "b")
+        .unwrap();
+    b.commit();
+    sync(&b, &a);
+    let mut undo = undo_manager(&a);
+    tree.get_meta(node).unwrap().insert("k", "a").unwrap();
+    a.commit();
+
+    undo.undo().unwrap();
+    assert_eq!(meta(&a, node), json!({"k": "b"}));
+    undo.redo().unwrap();
+    assert_eq!(meta(&a, node), json!({"k": "a"}));
+}
+
+#[test]
+fn undo_twice_keeps_remote_tree_meta_an_undo_restored() {
+    let a = peer(1);
+    let b = peer(2);
+    let tree = a.get_tree("t");
+    let node = tree.create(None).unwrap();
+    a.commit();
+    let mut undo = undo_manager(&a);
+    tree.get_meta(node).unwrap().insert("k", "a1").unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_tree("t")
+        .get_meta(node)
+        .unwrap()
+        .insert("k", "b")
+        .unwrap();
+    b.commit();
+    sync(&b, &a);
+    tree.get_meta(node).unwrap().insert("k", "a2").unwrap();
+    a.commit();
+
+    undo.undo().unwrap();
+    assert_eq!(meta(&a, node), json!({"k": "b"}));
+    undo.undo().unwrap();
+    assert_eq!(meta(&a, node), json!({"k": "b"}));
+    undo.redo().unwrap();
+    assert_eq!(meta(&a, node), json!({"k": "a2"}));
+    undo.undo().unwrap();
+    assert_eq!(meta(&a, node), json!({"k": "b"}));
+}
+
+#[test]
+fn own_ops_are_those_of_the_peer_that_recorded_the_step() {
+    // Changing the peer id clears the stacks; the new peer's steps own the ops
+    // they recorded, and may restore a value the old peer id wrote.
+    let a = peer(1);
+    let map = a.get_map("m");
+    map.insert("k", "first").unwrap();
+    a.commit();
+    let mut undo = undo_manager(&a);
+    a.set_peer_id(3).unwrap();
+    assert!(!undo.can_undo());
+    map.insert("k", "second").unwrap();
+    a.commit();
+
+    undo.undo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "first"}})
+    );
+    undo.redo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "second"}})
+    );
+}
+
+#[test]
+fn undo_of_a_deletion_restores_remote_keys_of_the_deleted_child() {
+    // The child's own keys are restored with it, whoever wrote them: the step
+    // reverts the deletion it wrote, which is in effect.
+    let a = peer(1);
+    let b = peer(2);
+    let child = a
+        .get_map("m")
+        .insert_container("c", LoroMap::new())
+        .unwrap();
+    child.insert("mine", 1).unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_map("m")
+        .get("c")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_map()
+        .unwrap()
+        .insert("theirs", 2)
+        .unwrap();
+    b.commit();
+    sync(&b, &a);
+    let mut undo = undo_manager(&a);
+    a.get_map("m").delete("c").unwrap();
+    a.commit();
+
+    undo.undo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"c": {"mine": 1, "theirs": 2}}})
+    );
+}
+
+#[test]
+fn undo_of_a_tree_node_deletion_restores_remote_meta() {
+    let a = peer(1);
+    let b = peer(2);
+    let tree = a.get_tree("t");
+    let node = tree.create(None).unwrap();
+    tree.get_meta(node).unwrap().insert("mine", 1).unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_tree("t")
+        .get_meta(node)
+        .unwrap()
+        .insert("theirs", 2)
+        .unwrap();
+    b.commit();
+    sync(&b, &a);
+    let mut undo = undo_manager(&a);
+    tree.delete(node).unwrap();
+    a.commit();
+
+    undo.undo().unwrap();
+    let nodes = a.get_tree("t").nodes();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(meta(&a, nodes[0]), json!({"mine": 1, "theirs": 2}));
+}
+
+#[test]
+fn redo_after_an_undo_that_deleted_an_already_deleted_key() {
+    // Undoing the first item writes a delete over a tombstone; redoing that
+    // undo changes nothing, so its delete stays the winner. The next redo must
+    // still recognise the key as its own.
+    let a = peer(1);
+    let mut undo = undo_manager(&a);
+    let map = a.get_map("m");
+    map.delete("k").unwrap();
+    a.commit();
+    map.insert("k", 5).unwrap();
+    a.commit();
+
+    undo.undo().unwrap();
+    undo.undo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
+    undo.redo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
+    undo.redo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {"k": 5}}));
+}
