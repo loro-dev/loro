@@ -104,7 +104,7 @@ undo edits of the original's children on the copy.
 
 Nothing watches for revivals. The entries stay as they are, and each step
 decides which ones it follows (`crates/loro-internal/src/undo/remap.rs`). A step
-follows `original -> copy` only if both hold:
+follows `original -> copy` only if all of these hold:
 
 1. **The original is dead now**: `DocState::is_deleted` for a container (it
    walks up, so a child of a revived element or tree node is alive with it); for
@@ -117,6 +117,16 @@ follows `original -> copy` only if both hold:
    been deleted since: A deletes `x`, undoes (`x -> x'`), a remote move revives
    `x`, A deletes `x` again. Undo of that last step must restore `x`, not find
    `x'` and do nothing (`undo_deleting_revived_original_element_restores_it`).
+
+3. **The copy sits where the original's holder leads** (containers,
+   `ContainerView::follows`): in the same container as the original, or in
+   the copy of it that the step follows. A copied container's children are
+   copies too. When the container itself came back, those belong to its copy:
+   a tree node a peer deletes in a revived tree is dead (rule 1 holds), but
+   its copy is a node of the *other* tree. Following it made an older step's
+   move fail with `TreeNodeNotExist` on every retry, or create a stray node
+   (`undo_of_an_old_tree_move_after_the_original_tree_was_revived`). Holders
+   are decided first, in a loop (containers can nest deeply).
 
 Where it is decided:
 

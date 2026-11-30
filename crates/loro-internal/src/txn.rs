@@ -280,10 +280,11 @@ impl Restores {
 struct RestoreRecorder {
     next: Option<Restores>,
     log: Vec<(IdLp, Restores)>,
-    /// Per tree node the step puts back: the op whose placement that
-    /// restores. A tree diff item does not carry it, so the step hands it
-    /// over up front and the tree handler announces it per node.
-    tree_placements: FxHashMap<(ContainerIdx, TreeID), IdLp>,
+    /// Per tree node the step puts back (as its diff names the node): the op
+    /// whose placement that restores. A tree diff item does not carry it, so
+    /// the step hands it over up front and the tree handler announces it per
+    /// node.
+    tree_placements: FxHashMap<TreeID, IdLp>,
 }
 
 #[derive(Debug)]
@@ -739,18 +740,15 @@ impl Transaction {
 
     /// Start recording what this transaction's ops restore, for an undo/redo
     /// step. `tree_placements`: see [`Self::tree_restores`].
-    pub(crate) fn record_restores(
-        &mut self,
-        tree_placements: FxHashMap<(ContainerIdx, TreeID), IdLp>,
-    ) {
+    pub(crate) fn record_restores(&mut self, tree_placements: FxHashMap<TreeID, IdLp>) {
         self.restores
             .get_or_insert_with(Default::default)
             .tree_placements = tree_placements;
     }
 
-    /// What a move of `node` in `tree` restores in the recording step.
-    pub(crate) fn tree_restores(&self, tree: ContainerIdx, node: TreeID) -> Option<Restores> {
-        let by = self.restores.as_ref()?.tree_placements.get(&(tree, node))?;
+    /// What a move or creation of `node` restores in the recording step.
+    pub(crate) fn tree_restores(&self, node: TreeID) -> Option<Restores> {
+        let by = self.restores.as_ref()?.tree_placements.get(&node)?;
         Some(Restores::position(Some(*by)))
     }
 

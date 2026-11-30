@@ -142,6 +142,8 @@ mod tests {
         use crate::txn::Restores;
         let doc = crate::LoroDoc::new_auto_commit();
         doc.set_peer_id(1).unwrap();
+        // Restores are only announced while an undo manager is attached.
+        let _undo = crate::UndoManager::new(&doc);
         let map = doc.get_map("m");
         map.insert("k", 1).unwrap();
         let theirs = Restores {

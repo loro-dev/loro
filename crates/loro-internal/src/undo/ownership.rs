@@ -95,9 +95,10 @@ pub(crate) struct Step<'a> {
     pub(crate) tree_placed_by: &'a tree_revive::Placements,
 }
 
-/// Per tree (as written) and node: the op whose placement the step's move of
-/// the node restores. For `Transaction::record_restores`.
-pub(crate) type TreeRestores = FxHashMap<(ContainerIdx, TreeID), IdLp>;
+/// Per tree node, as the step's diff names it: the op whose placement the
+/// step's move or creation of the node restores. For
+/// `Transaction::record_restores`.
+pub(crate) type TreeRestores = FxHashMap<TreeID, IdLp>;
 
 /// What [`decide`] leaves for applying the step, besides the diff and the
 /// inverses it edited.
@@ -447,9 +448,14 @@ fn append_copies(doc: &LoroDoc, diff: &mut DiffBatch, copies: Vec<ContainerID>) 
 /// (context/undo-tree-revive.md). This peer's own later moves do not protect
 /// a node, and neither do a peer's edits of its metadata.
 ///
+/// A tree that is deleted now comes back whole, like a deleted map: the step
+/// reverts the deletion it wrote and recreates every node, whoever placed it.
+///
 /// Returns, per node the step puts back, the op whose placement that
-/// restores (rule 2): `placed_by` has it for the step's deps, and the last
-/// item of a node is the one that restores that placement.
+/// restores (rule 2). For a live tree `placed_by` has it for the step's deps,
+/// and the last item of a node is the one that restores that placement. For
+/// a tree that is recreated it is the placement the dead original still has
+/// in the state.
 fn keep_owned_tree_positions(
     doc: &LoroDoc,
     diff: &mut DiffBatch,
@@ -474,6 +480,7 @@ fn keep_owned_tree_positions(
         let Some(idx) = doc.arena.id_to_idx(resolve(container_remap, cid)) else {
             continue;
         };
+        let comes_back_whole = state.is_deleted(idx);
         let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
             continue;
         };
@@ -482,22 +489,29 @@ fn keep_owned_tree_positions(
             let meta = target.associated_meta_container();
             TreeID::from_meta_container(resolve(container_remap, &meta)).unwrap_or(target)
         };
-        // A node's winner is read once: its first item sees the state as it
-        // is now, and the step's later items for it follow that one.
-        let mut owned: FxHashMap<TreeID, bool> = FxHashMap::default();
-        items.diff.retain(|item| {
-            *owned.entry(item.target).or_insert_with(|| {
-                tree.get_last_move_idlp(&node_now(item.target))
-                    .is_none_or(|winner| rule.owns_position(winner))
-            })
-        });
+        if !comes_back_whole {
+            // A node's winner is read once: its first item sees the state as
+            // it is now, and the step's later items for it follow that one.
+            let mut owned: FxHashMap<TreeID, bool> = FxHashMap::default();
+            items.diff.retain(|item| {
+                *owned.entry(item.target).or_insert_with(|| {
+                    tree.get_last_move_idlp(&node_now(item.target))
+                        .is_none_or(|winner| rule.owns_position(winner))
+                })
+            });
+        }
         let mut seen = FxHashSet::default();
         for item in items.iter().rev() {
             if !seen.insert(item.target) || matches!(item.action, TreeExternalDiff::Delete { .. }) {
                 continue;
             }
-            if let Some(by) = placed_by.get(&(cid.clone(), item.target)) {
-                restores.insert((idx, node_now(item.target)), *by);
+            let by = if comes_back_whole {
+                tree.get_last_move_idlp(&node_now(item.target))
+            } else {
+                placed_by.get(&(cid.clone(), item.target)).copied()
+            };
+            if let Some(by) = by {
+                restores.insert(item.target, by);
             }
         }
         if items.is_empty() {

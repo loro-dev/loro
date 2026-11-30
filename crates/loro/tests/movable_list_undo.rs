@@ -1684,3 +1684,63 @@ fn remap_of_an_element_revived_while_its_list_was_deleted_is_not_followed() {
     assert_eq!(items(&a), json!([{"value": 7}, -1, {"value": 7}, 1]));
     converge(&a, &b);
 }
+
+/// A remote move revives a tree an undo had copied; a peer then deletes a node
+/// in the original. An older step names that node: its copy lives in the
+/// copied tree, so its remap must not be followed into the original.
+#[test]
+fn undo_of_an_old_tree_move_after_the_original_tree_was_revived() {
+    for delete_parent in [true, false] {
+        let (a, b) = pair(&[0]);
+        let tree = a
+            .get_movable_list("list")
+            .insert_container(1, loro::LoroTree::new())
+            .unwrap();
+        let p = tree.create(loro::TreeParentId::Root).unwrap();
+        let n = if delete_parent {
+            tree.create(p).unwrap()
+        } else {
+            tree.create(loro::TreeParentId::Root).unwrap()
+        };
+        a.commit();
+        converge(&a, &b);
+
+        let mut u = undo(&a);
+        // Older than the copy made below.
+        if delete_parent {
+            tree.mov(n, loro::TreeParentId::Root).unwrap();
+        } else {
+            tree.mov(n, p).unwrap();
+        }
+        a.commit();
+        send(&a, &b);
+        // Delete the element and undo: the tree and its nodes become copies.
+        a.get_movable_list("list").delete(1, 1).unwrap();
+        a.commit();
+        assert!(u.undo().unwrap());
+        // B has not seen that: its move revives the original element and tree.
+        b.get_movable_list("list").mov(1, 0).unwrap();
+        b.commit();
+        sync(&a, &b);
+        assert!(!tree.is_deleted());
+        b.get_tree(tree.id())
+            .delete(if delete_parent { p } else { n })
+            .unwrap();
+        b.commit();
+        send(&b, &a);
+
+        // The old move names the original tree, which is alive.
+        u.undo().unwrap();
+        assert!(
+            tree.roots().iter().all(|id| *id == p || *id == n),
+            "delete_parent {delete_parent}: undo made a new node in the original tree: {:?}",
+            tree.roots()
+        );
+        if delete_parent {
+            assert_eq!(tree.roots(), vec![n]);
+        } else {
+            assert!(tree.is_node_deleted(&n).unwrap());
+        }
+        converge(&a, &b);
+    }
+}

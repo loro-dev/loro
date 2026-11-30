@@ -353,7 +353,7 @@ fn transform_cursor(
     span: IdSpan,
 ) {
     // The container an undo recreated, if the item means that one.
-    let cid = remap::resolve_live(
+    let cid = &remap::resolve_live(
         doc,
         container_remap,
         span,

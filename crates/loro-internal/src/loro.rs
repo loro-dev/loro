@@ -2182,10 +2182,13 @@ impl LoroDoc {
                     let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
                         continue;
                     };
-                    for item in items.iter() {
-                        // Only a node that is there at the deps has a place
-                        // to go back to.
-                        if tree.is_node_deleted(&item.target) != Some(false) {
+                    // A node's last item says what it is at the deps: only
+                    // a node that is there has a place to go back to.
+                    let mut seen = FxHashSet::default();
+                    for item in items.iter().rev() {
+                        if !seen.insert(item.target)
+                            || matches!(item.action, crate::delta::TreeExternalDiff::Delete { .. })
+                        {
                             continue;
                         }
                         let Some(by) = tree.get_last_move_idlp(&item.target) else {
@@ -2659,9 +2662,15 @@ impl LoroDoc {
         result
     }
 
-    /// Undo owns the writer gate and a fresh transaction. Losing its rollback
-    /// scope or failing to restore state is an invariant failure, not a normal
-    /// error that callers could safely retry on a partly changed document.
+    /// Whether an undo/redo step can be recording what its ops restore: only
+    /// an undo manager keeps that. One atomic load, so batches applied without
+    /// one (`revert_to`) take no lock for it.
+    fn may_record_undo_restores(&self) -> bool {
+        self.active_undo_managers
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+
     /// Run `write`, one write of an undo/redo step: the op it emits is
     /// recorded as restoring `restores` (see `txn::RestoreRecorder`). Does
     /// nothing more than `write` outside such a step.
@@ -2670,6 +2679,9 @@ impl LoroDoc {
         restores: crate::txn::Restores,
         write: impl FnOnce() -> LoroResult<R>,
     ) -> LoroResult<R> {
+        if !self.may_record_undo_restores() {
+            return write();
+        }
         let announce = |restores| {
             if let Some(txn) = self.txn.lock().as_mut() {
                 txn.set_restores(restores);
@@ -2681,19 +2693,22 @@ impl LoroDoc {
         ans
     }
 
-    /// [`Self::with_undo_restores`] for a move of `node` in `tree`: the step
-    /// said up front whose placement it restores (`Transaction::record_restores`).
+    /// [`Self::with_undo_restores`] for a move or creation of `node`, as the
+    /// step's diff names it: the step said up front whose placement it
+    /// restores (`Transaction::record_restores`).
     pub(crate) fn with_undo_tree_restores<R>(
         &self,
-        tree: ContainerIdx,
         node: loro_common::TreeID,
         write: impl FnOnce() -> LoroResult<R>,
     ) -> LoroResult<R> {
+        if !self.may_record_undo_restores() {
+            return write();
+        }
         let restores = self
             .txn
             .lock()
             .as_ref()
-            .and_then(|txn| txn.tree_restores(tree, node));
+            .and_then(|txn| txn.tree_restores(node));
         match restores {
             Some(restores) => self.with_undo_restores(restores, write),
             None => write(),
@@ -2712,6 +2727,9 @@ impl LoroDoc {
         }
     }
 
+    /// Undo owns the writer gate and a fresh transaction. Losing its rollback
+    /// scope or failing to restore state is an invariant failure, not a normal
+    /// error that callers could safely retry on a partly changed document.
     fn finish_undo_rollback(&self, scope: u64, succeeded: bool) {
         if succeeded {
             self.end_apply_diff_scope(scope);

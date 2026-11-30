@@ -1119,3 +1119,151 @@ fn a_losing_child_container_comes_back_with_its_writers_later_edits() {
         assert_eq!(b.get_deep_value(), a.get_deep_value());
     }
 }
+
+/// A tree that undo recreates (its holder was deleted) comes back whole, with
+/// the nodes other peers made: the rule is about a live tree's nodes.
+#[test]
+fn undo_of_deleting_a_tree_container_keeps_other_peers_nodes() {
+    use loro::{ContainerTrait, LoroTree, TreeParentId};
+    let a = peer(1);
+    let b = peer(2);
+    let tree = a
+        .get_map("m")
+        .insert_container("t", LoroTree::new())
+        .unwrap();
+    let mine = tree.create(TreeParentId::Root).unwrap();
+    tree.get_meta(mine).unwrap().insert("name", "mine").unwrap();
+    a.commit();
+    sync(&a, &b);
+    let tree_b = b.get_tree(tree.id());
+    let theirs = tree_b.create(TreeParentId::Root).unwrap();
+    tree_b
+        .get_meta(theirs)
+        .unwrap()
+        .insert("name", "theirs")
+        .unwrap();
+    b.commit();
+    sync(&b, &a);
+
+    let mut undo = undo_manager(&a);
+    a.get_map("m").delete("t").unwrap();
+    a.commit();
+    undo.undo().unwrap();
+
+    let restored = a
+        .get_map("m")
+        .get("t")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_tree()
+        .unwrap();
+    let mut names: Vec<String> = restored
+        .roots()
+        .into_iter()
+        .map(|n| {
+            restored
+                .get_meta(n)
+                .unwrap()
+                .get_deep_value()
+                .to_json_value()
+                .to_string()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, [r#"{"name":"mine"}"#, r#"{"name":"theirs"}"#]);
+    sync(&a, &b);
+    assert_eq!(a.get_deep_value(), b.get_deep_value());
+}
+
+#[test]
+fn undo_of_deleting_a_tree_container_with_my_node_under_a_peers_node() {
+    use loro::{ContainerTrait, LoroTree, TreeParentId};
+    let a = peer(1);
+    let b = peer(2);
+    let tree = a
+        .get_map("m")
+        .insert_container("t", LoroTree::new())
+        .unwrap();
+    a.commit();
+    sync(&a, &b);
+    let theirs = b.get_tree(tree.id()).create(TreeParentId::Root).unwrap();
+    b.commit();
+    sync(&b, &a);
+    tree.create(theirs).unwrap();
+    a.commit();
+
+    let mut undo = undo_manager(&a);
+    a.get_map("m").delete("t").unwrap();
+    a.commit();
+    undo.undo().unwrap();
+    let restored = a
+        .get_map("m")
+        .get("t")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_tree()
+        .unwrap();
+    assert_eq!(restored.roots().len(), 1);
+    assert_eq!(restored.children(restored.roots()[0]).unwrap().len(), 1);
+}
+
+/// A place a peer gave a node stays theirs through a recreation of the whole
+/// tree: the copy's nodes are made by this peer's ops, each recorded as
+/// restoring the op that had placed the original.
+#[test]
+fn undo_keeps_a_peers_position_inside_a_recreated_tree() {
+    use loro::{ContainerTrait, LoroTree, TreeParentId};
+    let a = peer(1);
+    let b = peer(2);
+    let tree = a
+        .get_map("m")
+        .insert_container("t", LoroTree::new())
+        .unwrap();
+    let p = tree.create(TreeParentId::Root).unwrap();
+    let q = tree.create(TreeParentId::Root).unwrap();
+    let n = tree.create(TreeParentId::Root).unwrap();
+    for (node, name) in [(p, "p"), (q, "q"), (n, "n")] {
+        tree.get_meta(node).unwrap().insert("name", name).unwrap();
+    }
+    a.commit();
+    sync(&a, &b);
+    let mut undo = undo_manager(&a);
+    tree.mov(n, q).unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_tree(tree.id()).mov(n, p).unwrap();
+    b.commit();
+    sync(&b, &a);
+    a.get_map("m").delete("t").unwrap();
+    a.commit();
+    undo.undo().unwrap();
+    // The old move: the node is where B put it.
+    undo.undo().unwrap();
+    let t = a
+        .get_map("m")
+        .get("t")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_tree()
+        .unwrap();
+    let name = |id| {
+        t.get_meta(id)
+            .unwrap()
+            .get("name")
+            .unwrap()
+            .into_value()
+            .unwrap()
+    };
+    let under_p: Vec<_> = t
+        .roots()
+        .into_iter()
+        .filter(|r| name(*r) == "p".into())
+        .flat_map(|r| t.children(r).unwrap_or_default())
+        .collect();
+    assert_eq!(under_p.len(), 1, "n stays under p");
+    sync(&a, &b);
+    assert_eq!(a.get_deep_value(), b.get_deep_value());
+}

@@ -126,7 +126,8 @@ ops an undo may revert").
   a deletion is a move too). This peer's own later moves do not protect a
   node, and neither do a peer's edits of the node's metadata or moves of other
   nodes. All of a node's items in the step go together: its first item sees
-  the state as it is now.
+  the state as it is now. A tree that is deleted now (the step recreates it
+  because its holder was deleted) is not checked: it comes back whole.
 - A move that puts a node back restores an earlier op's placement, and is
   recorded as restoring it (context/undo-log.md, "Tree positions"): B moves a
   node to P, A moves it to Q, A undoes that. The node is at P by an op of A,

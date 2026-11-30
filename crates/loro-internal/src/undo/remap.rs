@@ -1,8 +1,9 @@
 //! Containers that earlier undo/redo steps recreated under a new id
 //! (`original -> copy`), as a later step sees them.
 //!
-//! A step follows an entry only while the original is dead, and only if the
-//! copy was made after the step's own ops ([`follows`]). A remote edit can
+//! A step follows an entry only while the original is dead, only if the copy
+//! was made after the step's own ops, and only inside the copy of the
+//! original's holder (`ContainerView::follows`). A remote edit can
 //! bring an original back (a concurrent move revives a movable-list element
 //! and its child, a tree node returns with everything below it); the original
 //! and the copy then both live, and a step that names the original means the
@@ -31,34 +32,20 @@ pub(crate) fn is_dead(state: &mut DocState, cid: &ContainerID) -> bool {
     }
 }
 
-/// Whether the step of `span` follows `original -> copy`: the copy was made
-/// after the step's ops (a local container's id is its creating op's), and
-/// the original is dead. A mergeable copy has a derived id and no age.
-fn follows(state: &mut DocState, span: IdSpan, original: &ContainerID, copy: &ContainerID) -> bool {
-    let newer = match copy {
-        ContainerID::Normal { peer, counter, .. } => {
-            *peer == span.peer && *counter > span.id_last().counter
-        }
-        ContainerID::Root { .. } => true,
-    };
-    newer && is_dead(state, original)
-}
-
 /// `id` as the step of `span` means it, through `remap`. For a single lookup
 /// outside a step (a cursor's container).
-pub(crate) fn resolve_live<'a>(
+pub(crate) fn resolve_live(
     doc: &LoroDoc,
-    remap: &'a FxHashMap<ContainerID, ContainerID>,
+    remap: &FxHashMap<ContainerID, ContainerID>,
     span: IdSpan,
-    mut id: &'a ContainerID,
-) -> &'a ContainerID {
-    while let Some(next) = remap.get(id) {
-        if !follows(&mut doc.state.lock(), span, id, next) {
-            break;
-        }
-        id = next;
+    id: &ContainerID,
+) -> ContainerID {
+    if !remap.contains_key(id) {
+        return id.clone();
     }
-    id
+    let mut view = ContainerView::new(remap, span);
+    view.cover(&mut doc.state.lock(), id);
+    resolve(&view.map, id).clone()
 }
 
 /// `id` through `remap`, a step's [`ContainerView::map`]: the container an
@@ -105,14 +92,73 @@ impl<'a> ContainerView<'a> {
 
     /// Follow `id`'s stored chain as far as the step does.
     pub(crate) fn cover(&mut self, state: &mut DocState, id: &ContainerID) {
-        let mut cur = id;
-        while let Some(next) = self.stored.get(cur) {
-            if self.map.contains_key(cur) || !follows(state, self.span, cur, next) {
-                break;
-            }
-            self.map.insert(cur.clone(), next.clone());
-            cur = next;
+        if !self.stored.contains_key(id) || self.map.contains_key(id) {
+            return;
         }
+        // Holders first, outermost first ([`Self::follows`] reads where they
+        // lead). A loop, not recursion: containers can nest deeply.
+        let mut pending = vec![id.clone()];
+        while let Some(holder) = self.undecided_holder(state, pending.last().unwrap()) {
+            pending.push(holder);
+        }
+        while let Some(id) = pending.pop() {
+            let mut cur = &id;
+            while let Some(next) = self.stored.get(cur) {
+                if self.map.contains_key(cur) || !self.follows(state, cur, next) {
+                    break;
+                }
+                self.map.insert(cur.clone(), next.clone());
+                cur = next;
+            }
+        }
+    }
+
+    /// The container that holds `id`, if it has a stored entry this view has
+    /// not followed (yet).
+    fn undecided_holder(&self, state: &DocState, id: &ContainerID) -> Option<ContainerID> {
+        let arena = &state.arena;
+        let holder = arena.idx_to_id(arena.get_parent(arena.id_to_idx(id)?)?)?;
+        (self.stored.contains_key(&holder) && !self.map.contains_key(&holder)).then_some(holder)
+    }
+
+    /// Whether the step follows `original -> copy`:
+    ///
+    /// - the copy was made after the step's ops (a local container's id is
+    ///   its creating op's; a mergeable copy has a derived id and no age);
+    /// - the original is dead;
+    /// - the copy sits where the original's holder leads: in the same
+    ///   container, or in the copy of it that this view follows. When a
+    ///   container is copied, so is everything below it. If the container
+    ///   itself came back, the copies below belong to its copy: a tree node
+    ///   that a peer deletes in the revived tree is dead, but its copy is a
+    ///   node of the other tree
+    ///   (`undo_of_an_old_tree_move_after_the_original_tree_was_revived`).
+    fn follows(&self, state: &mut DocState, original: &ContainerID, copy: &ContainerID) -> bool {
+        let newer = match copy {
+            ContainerID::Normal { peer, counter, .. } => {
+                *peer == self.span.peer && *counter > self.span.id_last().counter
+            }
+            ContainerID::Root { .. } => true,
+        };
+        newer && is_dead(state, original) && self.holder_leads_to(state, original, copy)
+    }
+
+    fn holder_leads_to(
+        &self,
+        state: &DocState,
+        original: &ContainerID,
+        copy: &ContainerID,
+    ) -> bool {
+        let arena = &state.arena;
+        let holder = |id| arena.get_parent(arena.id_to_idx(id)?);
+        // An unknown holder (not loaded, or a root) decides nothing.
+        let (Some(of_original), Some(of_copy)) = (holder(original), holder(copy)) else {
+            return true;
+        };
+        of_original == of_copy
+            || arena
+                .idx_to_id(of_original)
+                .is_some_and(|id| arena.id_to_idx(resolve(&self.map, &id)) == Some(of_copy))
     }
 
     /// [`Self::cover`] for every container `diff` names: its entries, the

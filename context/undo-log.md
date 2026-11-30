@@ -226,11 +226,15 @@ The pieces:
   diff are read back and pushed (`LoroDoc::push_undo_restores`). After the step
   succeeded, `Provenance::record_log` stores the log. Until 2026-11-30 each
   kind read the state after applying and compared winners before and after.
-- Every map value a step restores is logged, also inside a container the step
-  recreates (one entry per restored key). The winner check still skips
-  containers that are deleted when the step starts; see below.
+- Every value a step restores is logged, also inside a container the step
+  recreates: one entry per restored map key, list element, and tree node. The
+  winner check still skips containers that are deleted when the step starts;
+  see below.
 - The `Provenance` tables live in `ElementRemap` (`UndoManager::element_remap`).
-  They grow by one entry per restored value.
+  They grow by one entry per restored value and are not part of `undo_bytes`;
+  only a checkout while the manager is not paused clears them. Undoing and
+  redoing the deletion of a large container many times adds its size each
+  time (known, not bounded yet).
 
 **Tree positions.** A tree diff item says where a node goes, not which op put
 it there before. So the op that placed a node is noted when the inverse is
@@ -239,7 +243,17 @@ the op (O(1), kept in `tree_revive::Marks`), and a step that checks out reads
 it at the span's deps (`placed_at_deps` in `undo_internal_with`); verification
 compares the two. The last item of a node in a step's diff is the one that
 puts it where it was at the step's deps, and gets that op as what it restores.
-For a step of several spans the oldest span's deps are used.
+For a step of several spans the oldest span's deps are used. The stage hands
+the transaction a table per node as the diff names it
+(`ownership::TreeRestores`, `Transaction::record_restores`), and the tree arm
+of `Handler::apply_diff` announces it for the node's move, revival or creation.
+
+A tree that is deleted when the step starts (its holder was deleted) comes back
+whole, like a deleted map: no item is dropped, whoever placed the node
+(`undo_of_deleting_a_tree_container_keeps_other_peers_nodes`). Its nodes are
+made anew, by this peer's ops; each is recorded as restoring the placement the
+dead original still has in the state, so a peer's place stays theirs through
+the recreation (`undo_keeps_a_peers_position_inside_a_recreated_tree`).
 
 The map check reads the winner on the container the write lands on. When an
 earlier undo recreated a deleted child map, the diff names the original and
