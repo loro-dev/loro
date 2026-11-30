@@ -103,11 +103,25 @@ container and undo a visibility or `deleted` field instead of deleting its map k
 
 ## Debugging the Wasm build
 
-The standard build pipeline (`deno run -A ./scripts/build.ts dev|release`) now keeps DWARF debugging information through `wasm-bindgen` and emits two helper files alongside every `loro_wasm_bg.wasm` artifact:
+The standard build pipeline (`deno run -A ./scripts/build.ts dev|release`) keeps DWARF debugging information through `wasm-bindgen` and derives a v3 source map (`loro_wasm_bg.wasm.map`) so Chrome, Edge, and Firefox DevTools can map instructions back to original Rust source files and line numbers without inflating the shipped `.wasm`:
 
-- `loro_wasm_bg.wasm.map` &mdash; a v3 source map derived from DWARF so that Chrome, Edge, and Firefox can show original Rust locations when inspecting stack traces.
+- In `dev` builds, `loro_wasm_bg.wasm.map` is emitted alongside `loro_wasm_bg.wasm` and referenced as `./loro_wasm_bg.wasm.map`.
+- In `release` builds (`loro-crdt`), DWARF and `name` sections are stripped from `loro_wasm_bg.wasm`, the `.wasm.map` files are published separately in the [`loro-crdt-map`](https://www.npmjs.com/package/loro-crdt-map) package, and each `.wasm` embeds a `sourceMappingURL` custom section pointing to `https://unpkg.com/loro-crdt-map@<version>/<target>/loro_wasm_bg.wasm.map` (including `loro-crdt/base64`, which inlines `bundler/loro_wasm_bg.wasm`).
 
-Load the source map in browser devtools; when devtools fetches the debug companion it can map instructions back to Rust source files and line numbers without inflating the shipped `.wasm`.
+### Content Security Policy (CSP) and unpkg.com
+
+Browsers only fetch the source map when DevTools is open. On applications with a strict `connect-src` CSP that does not allow `https://unpkg.com`, the browser blocks that DevTools request and may send CSP violation reports (for example, to Sentry), though `loro-crdt` runtime behavior is unaffected.
+
+To avoid those reports:
+
+- Allow `https://unpkg.com` in `connect-src`, or filter/ignore DevTools-triggered `unpkg.com/loro-crdt-map` reports in your CSP reporting pipeline.
+- Strip the `sourceMappingURL` custom section from the shipped `loro_wasm_bg.wasm` asset during your production build (note that `loro-crdt/base64` inlines the WASM binary inside JS rather than emitting a separate `.wasm` file):
+
+```sh
+wasm-tools strip -d '^sourceMappingURL$' path/to/loro_wasm_bg.wasm -o path/to/loro_wasm_bg.wasm
+```
+
+(`wasm-strip` from WABT also removes all custom sections.)
 
 ## Bundler entries
 
@@ -247,6 +261,10 @@ document.
 A child made with `setContainer` comes back under a new container ID when undo
 restores its key. One made with `ensureMergeable*` keeps its ID. See
 [Undo and map child identity](#undo-and-map-child-identity).
+
+## Browser DevTools may request unpkg.com for WASM source maps
+
+Published `loro_wasm_bg.wasm` files embed a `sourceMappingURL` custom section pointing to `https://unpkg.com/loro-crdt-map@<version>/<target>/loro_wasm_bg.wasm.map` (which `loro-crdt/base64` also inlines from the `bundler` build). Under a strict `connect-src` CSP without `https://unpkg.com`, opening browser DevTools blocks that source map fetch and can trigger CSP violation reports without affecting runtime execution. See [Debugging the Wasm build](#debugging-the-wasm-build) for options to configure CSP or strip `sourceMappingURL`.
 
 # Blog
 
