@@ -3,7 +3,9 @@ use generic_btree::{
     rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
     BTree, BTreeTrait, Cursor, LeafIndex,
 };
-use loro_common::{Counter, IdFull, IdSpan, LoroError, LoroResult, LoroValue, ID};
+use loro_common::{
+    Counter, IdFull, IdLp, IdSpan, InternalString, LoroError, LoroResult, LoroValue, ID,
+};
 use query::{ByteQuery, ByteQueryT};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{ser::SerializeStruct, Serialize};
@@ -36,6 +38,132 @@ use super::{
 };
 
 pub(crate) use crate::cursor::PosType;
+
+/// What an undo/redo step does to a text's styles, from
+/// [`RichtextState::undo_style_overrides`].
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct UndoStyleOverrides {
+    /// Sorted, disjoint event ranges, each with the style keys the step's
+    /// positional diff must not write there. Text outside them is not listed.
+    pub(crate) keep: Vec<(Range<usize>, SmallVec<[InternalString; 2]>)>,
+    /// Style writes the step makes instead, in event positions. Each comes from
+    /// one restored op (or none, for no style), so each becomes its own op and
+    /// keeps its own provenance.
+    pub(crate) marks: Vec<StyleMark>,
+}
+
+/// Set `key` to `value` on `start..end` (event positions; `Null` unmarks).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct StyleMark {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) key: InternalString,
+    pub(crate) value: LoroValue,
+    /// The op whose value it writes back.
+    pub(crate) restored: Option<IdLp>,
+}
+
+/// Accumulates [`UndoStyleOverrides`] style range by style range, in entity
+/// order.
+struct Decider<'a> {
+    text: &'a RichtextState,
+    in_step: &'a dyn Fn(&StyleOp) -> bool,
+    may_revert: &'a dyn Fn(&StyleOp) -> bool,
+    ans: UndoStyleOverrides,
+    /// The mark being extended for each key.
+    open: FxHashMap<InternalString, StyleMark>,
+}
+
+impl<'a> Decider<'a> {
+    fn new(
+        text: &'a RichtextState,
+        in_step: &'a dyn Fn(&StyleOp) -> bool,
+        may_revert: &'a dyn Fn(&StyleOp) -> bool,
+    ) -> Self {
+        Self {
+            text,
+            in_step,
+            may_revert,
+            ans: UndoStyleOverrides::default(),
+            open: FxHashMap::default(),
+        }
+    }
+
+    fn range(&mut self, range: Range<usize>, styles: &Styles, check_others: bool) {
+        if range.is_empty() {
+            return;
+        }
+        let mut keep: SmallVec<[InternalString; 2]> = SmallVec::new();
+        // The range in event positions, computed on the first decision.
+        let mut event: Option<Range<usize>> = None;
+        for (key, value) in styles.iter() {
+            let Some(winner) = value.get() else {
+                continue;
+            };
+            let StyleKey::Key(key) = key;
+            let writes = (self.in_step)(winner);
+            // Another peer's op in effect, where the diff styles the text.
+            let others = !writes && check_others && !(self.may_revert)(winner);
+            if !writes && !others {
+                continue;
+            }
+            let ev = event.get_or_insert_with(|| {
+                self.text.entity_index_to_event_index(range.start)
+                    ..self.text.entity_index_to_event_index(range.end)
+            });
+            if ev.start >= ev.end {
+                return;
+            }
+            keep.push(key.clone());
+            if writes {
+                let restored = value.latest_without(self.in_step);
+                self.push_mark(StyleMark {
+                    start: ev.start,
+                    end: ev.end,
+                    key: key.clone(),
+                    value: restored.map_or(LoroValue::Null, |op| op.value.clone()),
+                    restored: restored.map(|op| op.idlp()),
+                });
+            }
+        }
+        let Some(ev) = event else {
+            return;
+        };
+        match self.ans.keep.last_mut() {
+            Some((last, keys)) if last.end == ev.start && *keys == keep => last.end = ev.end,
+            _ => self.ans.keep.push((ev, keep)),
+        }
+    }
+
+    /// Extend the open mark of `mark.key` when `mark` continues it, else start
+    /// a new one.
+    fn push_mark(&mut self, mark: StyleMark) {
+        match self.open.get_mut(&mark.key) {
+            Some(last)
+                if last.end == mark.start
+                    && last.value == mark.value
+                    && last.restored == mark.restored =>
+            {
+                last.end = mark.end;
+            }
+            Some(last) => self.ans.marks.push(std::mem::replace(last, mark)),
+            None => {
+                self.open.insert(mark.key.clone(), mark);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Option<UndoStyleOverrides> {
+        self.ans.marks.extend(self.open.into_values());
+        if self.ans.keep.is_empty() {
+            return None;
+        }
+        self.ans
+            .marks
+            .sort_by(|a, b| (a.start, &a.key).cmp(&(b.start, &b.key)));
+        Some(self.ans)
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RichtextState {
@@ -2573,6 +2701,116 @@ impl RichtextState {
                 None
             }
         })
+    }
+
+    /// What an undo/redo step does to this text's styles (see
+    /// `undo::text_styles`), per style range and key, with `winner` the key's
+    /// winning op there:
+    ///
+    /// - `in_step(winner)`: the step writes back the latest covering op outside
+    ///   the step, or no style (`marks`, one per restored op and range), and
+    ///   the positional diff must not write the key (`keep`);
+    /// - `!may_revert(winner)` where the diff styles the text (`diff_styled`,
+    ///   event ranges): another peer's op is in effect; the positional diff
+    ///   must not write the key (`keep`);
+    /// - otherwise the positional diff decides.
+    ///
+    /// Reads only the style ranges around `diff_styled`, extended over the
+    /// ranges the step's ops cover, when that finds all `step_ops` style ops
+    /// of the step in this text; otherwise every style range. Only ranges with
+    /// a decision are converted to event positions. Returns `None` when there
+    /// is no decision anywhere.
+    pub(crate) fn undo_style_overrides(
+        &self,
+        in_step: impl Fn(&StyleOp) -> bool,
+        may_revert: impl Fn(&StyleOp) -> bool,
+        diff_styled: &[Range<usize>],
+        step_ops: usize,
+    ) -> Option<UndoStyleOverrides> {
+        let style_ranges = self.style_ranges.as_ref()?;
+        let len = self.len_entity();
+        let in_step: &dyn Fn(&StyleOp) -> bool = &in_step;
+        let has_step_op = |styles: &Styles| {
+            styles
+                .values()
+                .any(|v| v.ops_where(in_step).next().is_some())
+        };
+
+        // Entity windows: each styled range, widened while the neighbouring
+        // style ranges carry an op of the step.
+        let mut windows: Vec<Range<usize>> = Vec::new();
+        for r in diff_styled {
+            let mut lo = self.event_index_to_index(r.start, PosType::Entity);
+            let mut hi = self
+                .event_index_to_index(r.end, PosType::Entity)
+                .max(lo + 1);
+            style_ranges.walk_from(lo, false, |range, styles| {
+                if has_step_op(styles) {
+                    lo = lo.min(range.start);
+                    true
+                } else {
+                    false
+                }
+            });
+            style_ranges.walk_from(hi - 1, true, |range, styles| {
+                if range.start < hi || has_step_op(styles) {
+                    hi = hi.max(range.end);
+                    true
+                } else {
+                    false
+                }
+            });
+            windows.push(lo.min(len)..hi.min(len));
+        }
+        windows.sort_by_key(|w| w.start);
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for w in windows {
+            match merged.last_mut() {
+                Some(last) if w.start <= last.end => last.end = last.end.max(w.end),
+                _ => merged.push(w),
+            }
+        }
+
+        let mut decide = Decider::new(self, in_step, &may_revert);
+        let mut found: FxHashSet<ID> = FxHashSet::default();
+        for w in &merged {
+            let mut done = w.start;
+            style_ranges.walk_from(w.start, true, |range, styles| {
+                if range.start >= w.end {
+                    return false;
+                }
+                if range.end > done {
+                    let range = range.start.max(done)..range.end.min(len);
+                    done = range.end;
+                    for value in styles.values() {
+                        found.extend(value.ops_where(in_step).map(|op| op.id()));
+                    }
+                    decide.range(range, styles, true);
+                }
+                true
+            });
+        }
+        let full = || {
+            let mut decide = Decider::new(self, in_step, &may_revert);
+            for (range, styles) in style_ranges.iter() {
+                let range = range.start.min(len)..range.end.min(len);
+                let check_others = merged
+                    .iter()
+                    .any(|w| w.start < range.end && range.start < w.end);
+                decide.range(range, styles, check_others);
+            }
+            decide.finish()
+        };
+        if found.len() < step_ops {
+            // A step op the windows missed (e.g. a collaborator deleted all
+            // the text it marked except text typed inside it): read them all.
+            return full();
+        }
+        let ans = decide.finish();
+        if cfg!(debug_assertions) {
+            debug_assert_eq!(ans, full(), "the windows missed a style range");
+        }
+        ans
     }
 
     #[inline]

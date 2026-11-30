@@ -722,6 +722,11 @@ impl Transaction {
         &self.start_lamport
     }
 
+    /// The lamport the transaction's next op gets.
+    pub(crate) fn next_lamport(&self) -> Lamport {
+        self.next_lamport
+    }
+
     pub(crate) fn take_emit_on_commit(&mut self) -> bool {
         std::mem::replace(&mut self.emit_on_commit, false)
     }

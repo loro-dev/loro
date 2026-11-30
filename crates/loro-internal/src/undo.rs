@@ -26,6 +26,7 @@ pub(crate) mod movable_list;
 pub(crate) mod provenance;
 #[cfg(test)]
 mod split_span_tests;
+pub(crate) mod text_styles;
 
 /// A batch of diffs.
 ///

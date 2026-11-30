@@ -110,6 +110,24 @@ impl StyleValue {
     pub fn get(&self) -> Option<&Arc<StyleOp>> {
         self.set.last()
     }
+
+    /// The latest op covering this key that `undone` does not select; the key's
+    /// value without the selected ops is its value, or `Null` (no style) when
+    /// there is none.
+    /// The ops covering this key that `sel` selects.
+    pub(crate) fn ops_where<'a>(
+        &'a self,
+        sel: &'a dyn Fn(&StyleOp) -> bool,
+    ) -> impl Iterator<Item = &'a Arc<StyleOp>> + 'a {
+        self.set.iter().filter(move |op| sel(op))
+    }
+
+    pub(crate) fn latest_without(
+        &self,
+        undone: &dyn Fn(&StyleOp) -> bool,
+    ) -> Option<&Arc<StyleOp>> {
+        self.set.iter().rev().find(|op| !undone(op))
+    }
 }
 
 impl Default for StyleRangeMap {
@@ -383,6 +401,42 @@ impl StyleRangeMap {
                 ControlFlow::Continue(_) => {}
                 ControlFlow::Break(_) => {
                     break;
+                }
+            }
+        }
+    }
+
+    /// Visit the elements from the one at entity index `pos`, forward or
+    /// backward, each with its entity range, while `f` returns true.
+    pub(crate) fn walk_from(
+        &self,
+        pos: usize,
+        forward: bool,
+        mut f: impl FnMut(Range<usize>, &Styles) -> bool,
+    ) {
+        let Some(q) = self.tree.query::<LengthFinder>(&pos) else {
+            return;
+        };
+        let mut cursor = q.cursor;
+        let mut start = pos - cursor.offset;
+        loop {
+            let elem = self.tree.get_elem(cursor.leaf).unwrap();
+            if !f(start..start + elem.len, &elem.styles) {
+                return;
+            }
+            if forward {
+                start += elem.len;
+                match self.tree.next_elem(cursor) {
+                    Some(c) => cursor = c,
+                    None => return,
+                }
+            } else {
+                match self.tree.prev_elem(cursor) {
+                    Some(c) => {
+                        cursor = c;
+                        start -= self.tree.get_elem(c.leaf).unwrap().len;
+                    }
+                    None => return,
                 }
             }
         }

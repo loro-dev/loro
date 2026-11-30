@@ -63,6 +63,9 @@ snapshot (`crates/loro/examples/undo_cold_bench.rs`, before this change):
    elements' history (`movable_list::scopes`). The rest (the transform
    against the stack's composed remote diff, applying it as new ops) is
    unchanged. No checkout happens, so none is undone afterwards.
+   Text styles of a step are then decided per character and style key by
+   the rule below ([undo-text-styles.md](undo-text-styles.md)); a recorded
+   step has no style ops and skips this.
 
 Sealing borrows stored commit diffs. Only a container's first diff is cloned into
 the result; later diffs compose by reference. Compact text insertion inverses
@@ -126,7 +129,7 @@ the undo, that write wins and the redo leaves it alone
 | Map, tree node metadata (a map) | key | `MapState::get_map_value(key).idlp()` (LWW), on the container written (through `container_remap`) | the highest of: the value at the step's deps, and other peers' writes that lost to the step (`let_remaining_writes_decide`) |
 | MovableList | element value | the element's `value_id` (last `Set`, or its insert) | the highest of: the value before the step, and other peers' `Set`s that lost to it (`let_remaining_writes_decide`, via `movable_list::want_losing_sets`/`take_losing_sets`) |
 | MovableList | element identity/position | element id and its move op; loro-dev/loro#1353 | (#1353) |
-| Rich text | style key on each character | the covering style op that wins; loro-dev/loro#1357 | the remaining covering style ops decide (#1357) |
+| Rich text | style key on each character | the covering style op that wins (`StyleValue::get`), on the text written (through `container_remap`); `undo::text_styles`, loro-dev/loro#1357 | the remaining covering style ops decide (the latest one outside the step, including a concurrent write that lost), one mark per restored op |
 
 **Provenance on restore.** When a step writes a value back (a map key, a
 movable-list `Set`, a recreated movable-list element), the new op is recorded
@@ -188,13 +191,23 @@ the stacks as remote changes, so the map rebase below still leaves them alone.
   `Model::undo`, which checks `is_own_effective_op(step, element.value_id)`
   before a `Set`; `Plan::apply_native` (`Set`, recreating `Place`) and
   `Plan::apply` (recreated lists) call `record_restore`.
+- Rich text: `text_styles::restyle_text_diffs(.., &step, &provenance, ..)` runs
+  on the step's final diff for every text the step's style ops mark or the
+  diff styles, on the container actually written (after `container_remap`).
+  A key whose winner fails the rule is left alone; a winner in the step is
+  removed and the remaining ops decide (the latest covering op outside the
+  step, or no style), written as one mark per range and restored op
+  (`apply_style_marks`, so adjacent restores of different writers stay
+  separate ops); each mark that writes an op is recorded as restoring its op
+  (`record_style_restores`, ids taken when the mark is applied). A winner that is another op of
+  this peer keeps the transformed attribute (text an earlier undo/redo
+  re-inserted). See [undo-text-styles.md](undo-text-styles.md).
 - The `Provenance` lives in `ElementRemap::provenance` (`UndoManager::element_remap`),
   so a failed step rolls it back with the element ids. It grows by one entry
   per restored value, like the element id map.
 
-Text styles (loro-dev/loro#1357, `undo::text_styles`) and movable-list
-element identity (loro-dev/loro#1353) must use the same `StepOps` and
-`Provenance` instead of their own comparisons.
+Movable-list element identity (loro-dev/loro#1353) must use the same
+`StepOps` and `Provenance` instead of its own comparisons.
 
 The map check reads the winner on the container the write lands on. When an
 earlier undo recreated a deleted child map, the diff names the original and
