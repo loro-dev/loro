@@ -1567,6 +1567,21 @@ impl Handler {
                         ));
                     }
                 };
+                // In an undo/redo step a move that puts a node back restores
+                // an earlier op's placement, and is recorded so.
+                let undo_doc = revived_full_state.is_none().then(|| x.doc()).flatten();
+                let tree_idx = self.container_idx();
+                fn placing<R>(
+                    doc: &Option<LoroDoc>,
+                    tree: ContainerIdx,
+                    node: TreeID,
+                    write: impl FnOnce() -> LoroResult<R>,
+                ) -> LoroResult<R> {
+                    match doc {
+                        Some(doc) => doc.with_undo_tree_restores(tree, node, write),
+                        None => write(),
+                    }
+                }
                 for diff in tree_diff.diff {
                     let mut target = diff.target;
                     match diff.action {
@@ -1592,7 +1607,9 @@ impl Handler {
                                 // However, the concurrent operation has moved the child to another parent. It's still alive.
                                 // So when we redo the delete operation, we should check if the target is still alive.
                                 // If it's alive, we should move it back instead of creating new one.
-                                x.move_at_with_target_for_apply_diff(parent, position, target)?;
+                                placing(&undo_doc, tree_idx, target, || {
+                                    x.move_at_with_target_for_apply_diff(parent, position, target)
+                                })?;
                                 // A `Create` comes with the full state of the node's
                                 // metadata, and this node kept its own: align, don't
                                 // append. These are also the nodes below a node this
@@ -1605,7 +1622,9 @@ impl Handler {
                                 if !x.is_node_unexist(&target) {
                                     // The node was deleted: bring it back so it keeps its id,
                                     // metadata and children (loro-dev/loro#1212).
-                                    if x.revive_for_apply_diff(parent, position, target)? {
+                                    if placing(&undo_doc, tree_idx, target, || {
+                                        x.revive_for_apply_diff(parent, position, target)
+                                    })? {
                                         // It still holds its metadata, and the batch's
                                         // entry for it is a full state: align, don't append.
                                         if let Some(metas) = revived_full_state.as_deref_mut() {
@@ -1650,7 +1669,9 @@ impl Handler {
                                     // a move left a live node with empty data after a remote
                                     // delete (loro-dev/loro#1311). A `Create` still marks
                                     // the map, because a checkout sends its full state.
-                                    x.revive_for_apply_diff(parent, position, target)?;
+                                    placing(&undo_doc, tree_idx, target, || {
+                                        x.revive_for_apply_diff(parent, position, target)
+                                    })?;
                                 } else {
                                     let new_target = x.__internal__next_tree_id();
                                     if x.create_at_with_target_for_apply_diff(
@@ -1663,7 +1684,9 @@ impl Handler {
                                     }
                                 }
                             } else {
-                                x.move_at_with_target_for_apply_diff(parent, position, target)?;
+                                placing(&undo_doc, tree_idx, target, || {
+                                    x.move_at_with_target_for_apply_diff(parent, position, target)
+                                })?;
                             }
                         }
                         TreeExternalDiff::Delete { .. } => {

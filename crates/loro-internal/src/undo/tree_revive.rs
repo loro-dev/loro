@@ -11,7 +11,7 @@
 //! subtree as well, and nothing for containers that end below a deleted node.
 //! [`Marks::resolve`] brings the recorded inverse to that form.
 
-use loro_common::{ContainerID, ContainerType, TreeID};
+use loro_common::{ContainerID, ContainerType, IdLp, TreeID};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -33,37 +33,86 @@ pub(crate) enum Role {
     Retire(TreeID),
 }
 
-/// The [`Role`]s of a recorded inverse's tree items, with their trees. One
+/// What recording a tree op notes besides its inverse item.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Note {
+    pub(crate) role: Option<Role>,
+    /// The item's node, and for an item that puts it back where it was the
+    /// op that had placed it there (the node's winning move before the op):
+    /// the undo's move restores that op's placement (context/undo-log.md,
+    /// "Provenance on restore"). `None` inside for an item that deletes the
+    /// node: it was not there before the op.
+    pub(crate) placed_by: Option<(TreeID, Option<IdLp>)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MarksInner {
+    roles: Vec<(ContainerID, Role)>,
+    /// In op order, oldest first.
+    placed_by: Vec<(ContainerID, TreeID, Option<IdLp>)>,
+}
+
+/// The [`Note`]s of a recorded inverse's tree items, with their trees. One
 /// pointer when there are none, as in most commits: a commit's record is kept
 /// for every undo step and counted in the undo byte budget.
 #[derive(Debug, Clone, Default)]
-#[allow(clippy::box_collection)]
-pub(crate) struct Marks(Option<Box<Vec<(ContainerID, Role)>>>);
+pub(crate) struct Marks(Option<Box<MarksInner>>);
+
+/// Per tree and node an inverse puts back: the op that placed the node at the
+/// step's deps.
+pub(crate) type Placements = FxHashMap<(ContainerID, TreeID), IdLp>;
 
 impl Marks {
-    pub(crate) fn push(&mut self, tree: ContainerID, role: Role) {
-        self.0
-            .get_or_insert_with(Default::default)
-            .push((tree, role));
+    pub(crate) fn push(&mut self, tree: ContainerID, note: Note) {
+        if note.role.is_none() && note.placed_by.is_none() {
+            return;
+        }
+        let inner = self.0.get_or_insert_with(Default::default);
+        if let Some((node, by)) = note.placed_by {
+            inner.placed_by.push((tree.clone(), node, by));
+        }
+        if let Some(role) = note.role {
+            inner.roles.push((tree, role));
+        }
     }
 
+    /// No item moves a deleted node back or deletes it again: nothing for
+    /// [`Self::resolve`] to fit.
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.0.as_ref().is_none_or(|m| m.roles.is_empty())
     }
 
+    /// Adds the marks of `other`, a later commit.
     pub(crate) fn extend(&mut self, other: &Self) {
         if let Some(other) = &other.0 {
-            self.0
-                .get_or_insert_with(Default::default)
-                .extend(other.iter().cloned());
+            let inner = self.0.get_or_insert_with(Default::default);
+            inner.roles.extend(other.roles.iter().cloned());
+            inner.placed_by.extend(other.placed_by.iter().cloned());
         }
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |roles| {
-            std::mem::size_of::<Vec<(ContainerID, Role)>>()
-                + roles.capacity() * std::mem::size_of::<(ContainerID, Role)>()
+        self.0.as_ref().map_or(0, |m| {
+            std::mem::size_of::<MarksInner>()
+                + m.roles.capacity() * std::mem::size_of::<(ContainerID, Role)>()
+                + m.placed_by.capacity()
+                    * std::mem::size_of::<(ContainerID, TreeID, Option<IdLp>)>()
         })
+    }
+
+    /// The op that placed each node before the span's first op on it: what
+    /// the inverse's last item for the node restores. Nodes that were not
+    /// there before the span (it created them, or brought them back) have
+    /// none.
+    pub(crate) fn placements(&self) -> Placements {
+        let mut first: FxHashMap<(&ContainerID, TreeID), Option<IdLp>> = FxHashMap::default();
+        for (tree, node, by) in self.0.iter().flat_map(|m| m.placed_by.iter()) {
+            first.entry((tree, *node)).or_insert(*by);
+        }
+        first
+            .into_iter()
+            .filter_map(|((tree, node), by)| Some(((tree.clone(), node), by?)))
+            .collect()
     }
 
     /// Fits `diff`, a composed inverse with these marks, to the document's
@@ -89,7 +138,7 @@ impl Marks {
         movable: &[ContainerID],
         expand: bool,
     ) -> bool {
-        let Some(roles) = &self.0 else {
+        let Some(roles) = self.0.as_ref().map(|m| &m.roles).filter(|r| !r.is_empty()) else {
             return true;
         };
         let mut state = doc.app_state().lock();

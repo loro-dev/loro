@@ -6,7 +6,7 @@ use std::{
 
 use enum_as_inner::EnumAsInner;
 use generic_btree::rle::{HasLength as RleHasLength, Mergeable as GBSliceable};
-use loro_common::{ContainerType, IdLp, IdSpan, LoroResult};
+use loro_common::{ContainerType, IdLp, IdSpan, LoroResult, TreeID};
 use loro_delta::{array_vec::ArrayVec, DeltaRopeBuilder};
 use rle::{HasLength, Mergable, RleVec, Sliceable};
 use rustc_hash::FxHashMap;
@@ -280,6 +280,10 @@ impl Restores {
 struct RestoreRecorder {
     next: Option<Restores>,
     log: Vec<(IdLp, Restores)>,
+    /// Per tree node the step puts back: the op whose placement that
+    /// restores. A tree diff item does not carry it, so the step hands it
+    /// over up front and the tree handler announces it per node.
+    tree_placements: FxHashMap<(ContainerIdx, TreeID), IdLp>,
 }
 
 #[derive(Debug)]
@@ -295,8 +299,8 @@ enum RecordedOp {
         diff: Diff,
         /// For a map op, its key and the value it wrote.
         map_written: Option<(InternalString, Option<LoroValue>)>,
-        /// For a tree op that deletes a node or moves a deleted one back.
-        tree: Option<crate::undo::tree_revive::Role>,
+        /// For a tree op: what its inverse item does to the node.
+        tree: crate::undo::tree_revive::Note,
     },
     /// A movable-list op: what its identity undo plan reads. Its positional
     /// inverse is built from it when used.
@@ -733,9 +737,21 @@ impl Transaction {
         })
     }
 
-    /// Start recording what this transaction's ops restore, for an undo/redo step.
-    pub(crate) fn record_restores(&mut self) {
-        self.restores.get_or_insert_with(Default::default);
+    /// Start recording what this transaction's ops restore, for an undo/redo
+    /// step. `tree_placements`: see [`Self::tree_restores`].
+    pub(crate) fn record_restores(
+        &mut self,
+        tree_placements: FxHashMap<(ContainerIdx, TreeID), IdLp>,
+    ) {
+        self.restores
+            .get_or_insert_with(Default::default)
+            .tree_placements = tree_placements;
+    }
+
+    /// What a move of `node` in `tree` restores in the recording step.
+    pub(crate) fn tree_restores(&self, tree: ContainerIdx, node: TreeID) -> Option<Restores> {
+        let by = self.restores.as_ref()?.tree_placements.get(&(tree, node))?;
+        Some(Restores::position(Some(*by)))
     }
 
     /// Announce what the next op restores, or with `None` that the write is
@@ -1969,9 +1985,7 @@ fn build_local_inverse(
                 if let Some((key, value)) = map_written {
                     map_values_after.insert((cid.clone(), key), value);
                 }
-                if let Some(role) = tree {
-                    tree_marks.push(cid.clone(), role);
-                }
+                tree_marks.push(cid.clone(), tree);
                 inverses.push((cid, diff));
             }
             // One op per movable list, so its snapshots are those of the span's
@@ -2136,11 +2150,12 @@ fn local_op_inverse_diff(
     raw_op: &RawOp,
     hint: &EventHint,
     doc: &Arc<LoroDocInner>,
-) -> Option<(Diff, Option<crate::undo::tree_revive::Role>)> {
+) -> Option<(Diff, crate::undo::tree_revive::Note)> {
     if container.get_type() == ContainerType::Tree {
         return tree_op_inverse(state, container, hint);
     }
-    plain_op_inverse_diff(state, container, raw_op, hint, doc).map(|diff| (diff, None))
+    plain_op_inverse_diff(state, container, raw_op, hint, doc)
+        .map(|diff| (diff, Default::default()))
 }
 
 fn plain_op_inverse_diff(
@@ -2242,9 +2257,9 @@ fn tree_op_inverse(
     state: &mut DocState,
     container: ContainerIdx,
     hint: &EventHint,
-) -> Option<(Diff, Option<crate::undo::tree_revive::Role>)> {
+) -> Option<(Diff, crate::undo::tree_revive::Note)> {
     use crate::delta::TreeExternalDiff;
-    use crate::undo::tree_revive::Role;
+    use crate::undo::tree_revive::{Note, Role};
     let tree = state.container_state_mut(container).as_tree_state_mut()?;
     let (target, action, role) = match hint {
         EventHint::Tree(items) if items.len() == 1 => {
@@ -2337,7 +2352,15 @@ fn tree_op_inverse(
         }
         _ => return None,
     };
+    // An item that puts the node back restores the placement it has now.
+    let placed_by = Some((
+        target,
+        match &action {
+            TreeExternalDiff::Delete { .. } => None,
+            _ => tree.get_last_move_idlp(&target),
+        },
+    ));
     let mut diff = TreeDiff::default();
     diff.diff.push(TreeDiffItem { target, action });
-    Some((Diff::Tree(diff), role))
+    Some((Diff::Tree(diff), Note { role, placed_by }))
 }

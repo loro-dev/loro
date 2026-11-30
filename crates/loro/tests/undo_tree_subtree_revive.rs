@@ -543,17 +543,20 @@ fn undo_of_repeated_deletions() {
     }
 }
 
-/// A peer deletes a node this peer moved; undoing the move brings the node
-/// back with its metadata.
+/// A peer deletes a node this peer moved. The deletion is the op in effect on
+/// the node's position, so undoing the move leaves the node deleted, as undo
+/// of a movable-list move leaves a remotely deleted element (context/undo-log.md,
+/// "Which ops an undo may revert"). Until tree positions followed that rule
+/// the undo moved the node back, alive (loro-dev/loro#1311 was about its
+/// metadata then).
 #[test]
-fn undo_of_a_move_of_a_node_a_peer_deleted_keeps_its_metadata() {
+fn undo_of_a_move_of_a_node_a_peer_deleted_leaves_it_deleted() {
     let a = peer(1);
     let tree = a.get_tree("t");
     let node = tree.create(TreeParentId::Root).unwrap();
     let target = tree.create(TreeParentId::Root).unwrap();
     fill(&a, node);
     a.commit();
-    let before = read(&a, node);
     let b = peer(2);
     sync(&a, &b);
 
@@ -566,10 +569,10 @@ fn undo_of_a_move_of_a_node_a_peer_deleted_keeps_its_metadata() {
     sync(&b, &a);
     assert!(tree.is_node_deleted(&node).unwrap());
 
-    assert!(undo.undo().unwrap());
-    if !tree.is_node_deleted(&node).unwrap() {
-        assert_eq!(read(&a, node), before);
-    }
+    let ops = a.len_ops();
+    assert!(!undo.undo().unwrap());
+    assert!(tree.is_node_deleted(&node).unwrap());
+    assert_eq!(a.len_ops(), ops, "the undo wrote nothing");
     sync(&a, &b);
     assert_eq!(a.get_deep_value(), b.get_deep_value());
 }
@@ -817,5 +820,199 @@ fn random_tree_undo_with_a_concurrent_peer_converges() {
         assert_eq!(a.get_deep_value(), b.get_deep_value(), "seed {seed}");
         a.check_state_correctness_slow();
         b.check_state_correctness_slow();
+    }
+}
+
+/// Forces the step that holds the next ops to check out (a mergeable
+/// container is not recorded), so both undo paths are tested.
+fn force_checkout(doc: &LoroDoc, node: TreeID) {
+    doc.get_tree("t")
+        .get_meta(node)
+        .unwrap()
+        .ensure_mergeable_list("log")
+        .unwrap()
+        .push(1)
+        .unwrap();
+}
+
+/// B moves the node to P, A moves it to Q, A undoes that: the node is at P
+/// again, where B put it, by an op of A. That place is still B's: A's undo of
+/// the earlier creation must not delete the node (context/undo-log.md, "a
+/// value an undo restored keeps its writer").
+#[test]
+fn undo_leaves_a_position_an_earlier_undo_restored_for_a_peer() {
+    for by_checkout in [false, true] {
+        let a = peer(1);
+        let tree = a.get_tree("t");
+        let p = tree.create(TreeParentId::Root).unwrap();
+        let q = tree.create(TreeParentId::Root).unwrap();
+        let other = tree.create(TreeParentId::Root).unwrap();
+        a.commit();
+        let b = peer(2);
+        sync(&a, &b);
+
+        let mut undo = undo_manager(&a);
+        if by_checkout {
+            force_checkout(&a, other);
+        }
+        let node = tree.create(TreeParentId::Root).unwrap();
+        a.commit();
+        sync(&a, &b);
+        b.get_tree("t").mov(node, p).unwrap();
+        b.commit();
+        sync(&b, &a);
+        if by_checkout {
+            force_checkout(&a, other);
+        }
+        tree.mov(node, q).unwrap();
+        a.commit();
+
+        assert!(undo.undo().unwrap());
+        assert_eq!(tree.parent(node), Some(TreeParentId::Node(p)));
+        undo.undo().unwrap();
+        assert!(
+            !tree.is_node_deleted(&node).unwrap(),
+            "by_checkout {by_checkout}"
+        );
+        assert_eq!(tree.parent(node), Some(TreeParentId::Node(p)));
+        sync(&a, &b);
+        sync(&b, &a);
+        assert_eq!(a.get_deep_value(), b.get_deep_value());
+        assert_eq!(b.get_tree("t").parent(node), Some(TreeParentId::Node(p)));
+    }
+}
+
+/// The same with an earlier move instead of the creation: its undo is a move
+/// back, which must not take the node from where B put it.
+#[test]
+fn undo_of_a_move_leaves_a_position_an_earlier_undo_restored_for_a_peer() {
+    for by_checkout in [false, true] {
+        let a = peer(1);
+        let tree = a.get_tree("t");
+        let p = tree.create(TreeParentId::Root).unwrap();
+        let q = tree.create(TreeParentId::Root).unwrap();
+        let r = tree.create(TreeParentId::Root).unwrap();
+        let node = tree.create(TreeParentId::Root).unwrap();
+        a.commit();
+        let b = peer(2);
+        sync(&a, &b);
+
+        let mut undo = undo_manager(&a);
+        if by_checkout {
+            force_checkout(&a, r);
+        }
+        tree.mov(node, r).unwrap();
+        a.commit();
+        sync(&a, &b);
+        b.get_tree("t").mov(node, p).unwrap();
+        b.commit();
+        sync(&b, &a);
+        if by_checkout {
+            force_checkout(&a, r);
+        }
+        tree.mov(node, q).unwrap();
+        a.commit();
+
+        assert!(undo.undo().unwrap());
+        assert_eq!(tree.parent(node), Some(TreeParentId::Node(p)));
+        undo.undo().unwrap();
+        assert_eq!(
+            tree.parent(node),
+            Some(TreeParentId::Node(p)),
+            "by_checkout {by_checkout}"
+        );
+        // The redo of the first undo is this peer's own move again.
+        while undo.can_redo() {
+            undo.redo().unwrap();
+        }
+        assert_eq!(tree.parent(node), Some(TreeParentId::Node(q)));
+        sync(&a, &b);
+        sync(&b, &a);
+        assert_eq!(a.get_deep_value(), b.get_deep_value());
+    }
+}
+
+/// A deletes a node; B, who has not seen that, moves it elsewhere with a later
+/// op, which wins and brings it back. Undoing the deletion would move it to
+/// its old place: B's move is in effect, so the undo leaves the node where B
+/// put it.
+#[test]
+fn undo_of_a_deletion_leaves_a_node_a_peer_moved_since() {
+    for by_checkout in [false, true] {
+        let a = peer(1);
+        let tree = a.get_tree("t");
+        let p = tree.create(TreeParentId::Root).unwrap();
+        let home = tree.create(TreeParentId::Root).unwrap();
+        let node = tree.create(home).unwrap();
+        a.commit();
+        let b = peer(2);
+        sync(&a, &b);
+
+        let mut undo = undo_manager(&a);
+        if by_checkout {
+            force_checkout(&a, p);
+        }
+        tree.delete(node).unwrap();
+        a.commit();
+        // Later than the deletion: the highest lamport wins.
+        let meta = b.get_tree("t").get_meta(p).unwrap();
+        for i in 0..8 {
+            meta.insert("n", i).unwrap();
+        }
+        b.get_tree("t").mov(node, p).unwrap();
+        b.commit();
+        sync(&b, &a);
+        assert_eq!(tree.parent(node), Some(TreeParentId::Node(p)));
+
+        undo.undo().unwrap();
+        assert_eq!(
+            tree.parent(node),
+            Some(TreeParentId::Node(p)),
+            "by_checkout {by_checkout}"
+        );
+        sync(&a, &b);
+        assert_eq!(a.get_deep_value(), b.get_deep_value());
+    }
+}
+
+/// B moves a node after A did: undoing A's move would take it from where B
+/// put it, so the undo leaves it. Without B's move the undo moves it back.
+#[test]
+fn undo_of_a_move_leaves_a_node_a_peer_moved_since() {
+    for peer_moves in [false, true] {
+        let a = peer(1);
+        let tree = a.get_tree("t");
+        let p = tree.create(TreeParentId::Root).unwrap();
+        let q = tree.create(TreeParentId::Root).unwrap();
+        let node = tree.create(TreeParentId::Root).unwrap();
+        a.commit();
+        let b = peer(2);
+        sync(&a, &b);
+
+        let mut undo = undo_manager(&a);
+        tree.mov(node, q).unwrap();
+        a.commit();
+        sync(&a, &b);
+        if peer_moves {
+            b.get_tree("t").mov(node, p).unwrap();
+        } else {
+            b.get_tree("t")
+                .get_meta(node)
+                .unwrap()
+                .insert("name", "b")
+                .unwrap();
+        }
+        b.commit();
+        sync(&b, &a);
+
+        undo.undo().unwrap();
+        let expected = if peer_moves {
+            TreeParentId::Node(p)
+        } else {
+            TreeParentId::Root
+        };
+        assert_eq!(tree.parent(node), Some(expected), "peer_moves {peer_moves}");
+        sync(&a, &b);
+        assert_eq!(a.get_deep_value(), b.get_deep_value());
     }
 }

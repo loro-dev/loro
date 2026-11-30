@@ -2084,6 +2084,12 @@ impl LoroDoc {
         };
         let inverse_lists = std::cell::RefCell::new(Vec::new());
         let revived_lists = std::cell::RefCell::new(Default::default());
+        // Per tree node a checked-out inverse puts back: the op that placed it
+        // at the deps of the oldest span that touches it (with that span's
+        // index). A recorded inverse has it in its marks.
+        let placed_at_deps: std::cell::RefCell<
+            FxHashMap<(ContainerID, loro_common::TreeID), (usize, loro_common::IdLp)>,
+        > = Default::default();
         if verify {
             // What production takes from the records must be what history says
             // (a shallow root trimming the deleted elements' history aside).
@@ -2163,6 +2169,35 @@ impl LoroDoc {
             state.stop_and_clear_recording();
             // Applied to this doc, which kept the state of re-activated mergeable children.
             let diff = DiffBatch::from_changes(e);
+            if let Some(i) = inverse_index {
+                // The state is at the span's deps: who placed the nodes there.
+                let mut placed = placed_at_deps.borrow_mut();
+                for (cid, d) in diff.cid_to_events.iter() {
+                    let crate::event::Diff::Tree(items) = d else {
+                        continue;
+                    };
+                    let Some(idx) = self.arena.id_to_idx(cid) else {
+                        continue;
+                    };
+                    let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
+                        continue;
+                    };
+                    for item in items.iter() {
+                        // Only a node that is there at the deps has a place
+                        // to go back to.
+                        if tree.is_node_deleted(&item.target) != Some(false) {
+                            continue;
+                        }
+                        let Some(by) = tree.get_last_move_idlp(&item.target) else {
+                            continue;
+                        };
+                        let entry = placed.entry((cid.clone(), item.target)).or_insert((i, by));
+                        if i < entry.0 {
+                            *entry = (i, by);
+                        }
+                    }
+                }
+            }
             drop(state);
             if let Some(i) = inverse_index {
                 crate::undo::movable_list::capture_revivals(
@@ -2264,15 +2299,41 @@ impl LoroDoc {
         )?;
         // The one place the step is held to the collaboration rule: what it
         // may revert, and what it restores (`undo::ownership`).
-        let (style_writes, mut movable_plans) = {
+        let tree_placed_by = match recorded.filter(|_| recorded_used.get()) {
+            Some(inv) => {
+                let recorded = inv.tree.placements();
+                if verify {
+                    // What the checkout read at the step's deps. It also has
+                    // the nodes below a node that comes back, which the
+                    // recorded inverse does not name.
+                    let from_checkout = placed_at_deps.borrow();
+                    for (node, by) in recorded.iter() {
+                        if let Some((_, at_deps)) = from_checkout.get(node) {
+                            assert_eq!(
+                                by, at_deps,
+                                "the recorded placement of {node:?} differs from the checkout's"
+                            );
+                        }
+                    }
+                }
+                recorded
+            }
+            None => placed_at_deps
+                .take()
+                .into_iter()
+                .map(|(node, (_, by))| (node, by))
+                .collect(),
+        };
+        let (mut decided, mut movable_plans) = {
             let rule = crate::undo::ownership::Ownership::new(step, element_remap);
-            let style_writes = crate::undo::ownership::decide(
+            let decided = crate::undo::ownership::decide(
                 self,
                 &crate::undo::ownership::Step {
                     rule,
                     span: id_span,
                     deps: &spans[0].1,
                     has_style_ops: !recorded_used.get(),
+                    tree_placed_by: &tree_placed_by,
                 },
                 &mut diff,
                 &mut inverse_lists,
@@ -2288,7 +2349,7 @@ impl LoroDoc {
                 element_remap,
                 &rule,
             );
-            (style_writes, movable_plans)
+            (decided, movable_plans)
         };
         self.order_mergeable_removals(&mut diff, &view.map);
         // A step that would recreate an unknown container is rejected as a
@@ -2319,6 +2380,7 @@ impl LoroDoc {
         // protected capture/preparation. Releasing it here lets a waiting
         // writer delete elements or anchors before the plan uses them.
         let mut undo_scope = None;
+        let mut tree_restores = std::mem::take(&mut decided.tree_restores);
         let native_result: LoroResult<()> = (|| {
             if rejected.is_some() {
                 return Ok(());
@@ -2336,7 +2398,7 @@ impl LoroDoc {
             );
             // Each op the step writes to restore a value is logged with the
             // op it restores (context/undo-log.md, "Provenance on restore").
-            transaction.record_restores();
+            transaction.record_restores(std::mem::take(&mut tree_restores));
             let ids: Vec<_> = diff
                 .order
                 .iter()
@@ -2364,7 +2426,7 @@ impl LoroDoc {
             diff.order.retain(|id| diff.cid_to_events.contains_key(id));
             // Text styles the step writes back, one op per restored op
             // (context/undo-text-styles.md)
-            crate::undo::text_styles::apply_style_marks(self, transaction, &style_writes)?;
+            crate::undo::text_styles::apply_style_marks(self, transaction, &decided.styles)?;
             Ok(())
         })();
         drop(txn);
@@ -2616,6 +2678,25 @@ impl LoroDoc {
         let ans = write();
         announce(None);
         ans
+    }
+
+    /// [`Self::with_undo_restores`] for a move of `node` in `tree`: the step
+    /// said up front whose placement it restores (`Transaction::record_restores`).
+    pub(crate) fn with_undo_tree_restores<R>(
+        &self,
+        tree: ContainerIdx,
+        node: loro_common::TreeID,
+        write: impl FnOnce() -> LoroResult<R>,
+    ) -> LoroResult<R> {
+        let restores = self
+            .txn
+            .lock()
+            .as_ref()
+            .and_then(|txn| txn.tree_restores(tree, node));
+        match restores {
+            Some(restores) => self.with_undo_restores(restores, write),
+            None => write(),
+        }
     }
 
     /// Record that ops an undo/redo step already wrote restore earlier ops.

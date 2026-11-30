@@ -26,7 +26,7 @@
 //! | map key (also tree node metadata) | `MapState::get_map_value(key).idlp()` ([`keep_owned_map_keys`]) | history: [`Target::match_loser`], one [`LoserScan`] |
 //! | movable-list element value | the element's `value_id` (`movable_list::Model`) | history, the same scan |
 //! | movable-list element position | the element's `pos` (`movable_list::Model`) | history, the same scan |
-//! | tree node position | `TreeState::get_last_move_idlp` ([`keep_owned_tree_positions`]) | none: a losing move is not replayed (its parent may be deleted or below the node by now) |
+//! | tree node position (`Delete`, `Create` and `Move` items) | `TreeState::get_last_move_idlp` ([`keep_owned_tree_positions`]) | none: a losing move is not replayed (its parent may be deleted or below the node by now) |
 //! | text style key on a character | the covering style op that wins (`text_styles`) | the state: every character keeps its covering style ops, so no history is read |
 
 use loro_common::{
@@ -38,11 +38,11 @@ use super::{
     movable_list,
     provenance::{Provenance, StepOps},
     remap::{resolve, ContainerView},
-    text_styles, DiffBatch,
+    text_styles, tree_revive, DiffBatch,
 };
 use crate::{
     container::{idx::ContainerIdx, list::list_op::InnerListOp},
-    delta::ResolvedMapValue,
+    delta::{ResolvedMapValue, TreeExternalDiff},
     event::Diff,
     handler::ValueOrHandler,
     op::{InnerContent, Op},
@@ -90,10 +90,24 @@ pub(crate) struct Step<'a> {
     /// Whether the step may hold style ops (not when it is served by a
     /// recorded inverse, which never holds marks).
     pub(crate) has_style_ops: bool,
+    /// The op that placed each tree node the step's inverse puts back, at
+    /// the step's deps.
+    pub(crate) tree_placed_by: &'a tree_revive::Placements,
+}
+
+/// Per tree (as written) and node: the op whose placement the step's move of
+/// the node restores. For `Transaction::record_restores`.
+pub(crate) type TreeRestores = FxHashMap<(ContainerIdx, TreeID), IdLp>;
+
+/// What [`decide`] leaves for applying the step, besides the diff and the
+/// inverses it edited.
+pub(crate) struct Decided {
+    /// The text style writes the step makes besides its diff.
+    pub(crate) styles: text_styles::StyleWrites,
+    pub(crate) tree_restores: TreeRestores,
 }
 
 /// Hold `diff` and `lists`, what the step is about to apply, to the rule.
-/// Returns the text style writes the step makes besides its diff.
 pub(crate) fn decide(
     doc: &LoroDoc,
     step: &Step,
@@ -101,7 +115,7 @@ pub(crate) fn decide(
     lists: &mut [movable_list::Inverse],
     view: &mut ContainerView,
     elements: &movable_list::ElementRemap,
-) -> text_styles::StyleWrites {
+) -> Decided {
     let rule = &step.rule;
     // Rule 1, per kind. (Movable-list elements are checked by their identity
     // plan, `movable_list::prepare`, which follows each element through the
@@ -109,7 +123,7 @@ pub(crate) fn decide(
     let styles =
         text_styles::restyle_text_diffs(doc, diff, step.span, step.has_style_ops, rule, view);
     let mut keys = keep_owned_map_keys(doc, diff, rule, &view.map);
-    keep_owned_tree_positions(doc, diff, rule, &view.map);
+    let tree_restores = keep_owned_tree_positions(doc, diff, rule, &view.map, step.tree_placed_by);
 
     // Rule 3: one scan of the ops that may have lost to the step, for every
     // kind whose losers are in history.
@@ -128,7 +142,10 @@ pub(crate) fn decide(
         // The losing containers that come back as copies.
         view.cover_diff(doc, diff);
     }
-    styles
+    Decided {
+        styles,
+        tree_restores,
+    }
 }
 
 /// A target whose losing writes are read from history.
@@ -416,26 +433,31 @@ fn append_copies(doc: &LoroDoc, diff: &mut DiffBatch, copies: Vec<ContainerID>) 
     }
 }
 
-/// Rule 1 for tree node positions: a `Delete` is applied only while the
-/// node's winning move is one the step owns. A deleted a subtree and undid
-/// that; B then moved the node that came back. A's redo is "delete the node
-/// again", but the node is where B put it now, so the redo leaves it, and
-/// everything below it, alone (context/undo-tree-revive.md). This peer's own
-/// later moves do not protect a node.
+/// Rule 1 for tree node positions: the step's items for a node (`Delete`,
+/// `Create` or `Move`) are applied only while the node's winning move is one
+/// the step owns. A deleted a subtree and undid that; B then moved the node
+/// that came back. A's redo is "delete the node again", but the node is where
+/// B put it now, so the redo leaves it, and everything below it, alone
+/// (context/undo-tree-revive.md). This peer's own later moves do not protect
+/// a node, and neither do a peer's edits of its metadata.
+///
+/// Returns, per node the step puts back, the op whose placement that
+/// restores (rule 2): `placed_by` has it for the step's deps, and the last
+/// item of a node is the one that restores that placement.
 fn keep_owned_tree_positions(
     doc: &LoroDoc,
     diff: &mut DiffBatch,
     rule: &Ownership,
     container_remap: &FxHashMap<ContainerID, ContainerID>,
-) {
-    use crate::delta::{TreeDiffItem, TreeExternalDiff};
-    let is_delete = |item: &TreeDiffItem| matches!(item.action, TreeExternalDiff::Delete { .. });
+    placed_by: &tree_revive::Placements,
+) -> TreeRestores {
+    let mut restores = TreeRestores::default();
     if !diff
         .cid_to_events
         .values()
-        .any(|d| matches!(d, Diff::Tree(items) if items.iter().any(is_delete)))
+        .any(|d| matches!(d, Diff::Tree(_)))
     {
-        return;
+        return restores;
     }
     let mut state = doc.app_state().lock();
     let mut emptied = Vec::new();
@@ -443,33 +465,41 @@ fn keep_owned_tree_positions(
         let Diff::Tree(items) = d else {
             continue;
         };
-        if !items.iter().any(is_delete) {
-            continue;
-        }
-        let Some(tree) = doc
-            .arena
-            .id_to_idx(resolve(container_remap, cid))
-            .and_then(|idx| state.container_state_mut(idx).as_tree_state().map(|t| &**t))
-        else {
+        let Some(idx) = doc.arena.id_to_idx(resolve(container_remap, cid)) else {
             continue;
         };
-        // Only a node's first item sees the state as it is now.
-        let mut seen = FxHashSet::default();
+        let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
+            continue;
+        };
+        // The node as it is in this tree now, through the remap.
+        let node_now = |target: TreeID| {
+            let meta = target.associated_meta_container();
+            TreeID::from_meta_container(resolve(container_remap, &meta)).unwrap_or(target)
+        };
+        // A node's winner is read once: its first item sees the state as it
+        // is now, and the step's later items for it follow that one.
+        let mut owned: FxHashMap<TreeID, bool> = FxHashMap::default();
         items.diff.retain(|item| {
-            if !seen.insert(item.target) || !is_delete(item) {
-                return true;
-            }
-            let meta = item.target.associated_meta_container();
-            let node =
-                TreeID::from_meta_container(resolve(container_remap, &meta)).unwrap_or(item.target);
-            tree.get_last_move_idlp(&node)
-                .is_none_or(|winner| rule.owns_position(winner))
+            *owned.entry(item.target).or_insert_with(|| {
+                tree.get_last_move_idlp(&node_now(item.target))
+                    .is_none_or(|winner| rule.owns_position(winner))
+            })
         });
+        let mut seen = FxHashSet::default();
+        for item in items.iter().rev() {
+            if !seen.insert(item.target) || matches!(item.action, TreeExternalDiff::Delete { .. }) {
+                continue;
+            }
+            if let Some(by) = placed_by.get(&(cid.clone(), item.target)) {
+                restores.insert((idx, node_now(item.target)), *by);
+            }
+        }
         if items.is_empty() {
             emptied.push(cid.clone());
         }
     }
     diff.remove_containers(&emptied);
+    restores
 }
 
 #[cfg(test)]

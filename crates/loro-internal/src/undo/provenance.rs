@@ -151,7 +151,11 @@ mod tests {
         // Not a recording transaction yet: announcing does nothing.
         doc.with_undo_restores(theirs, || map.insert("k", 2))
             .unwrap();
-        doc.txn.lock().as_mut().unwrap().record_restores();
+        doc.txn
+            .lock()
+            .as_mut()
+            .unwrap()
+            .record_restores(Default::default());
         doc.with_undo_restores(theirs, || map.insert("k", 3))
             .unwrap();
         // A write that emits no op leaves nothing for the next op to take.
