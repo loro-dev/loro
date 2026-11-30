@@ -141,3 +141,52 @@ fn revive_deep_chain_tree_under_movable_list() {
         );
     }
 }
+
+#[test]
+#[ignore]
+fn concurrent_move_undo_in_a_large_list() {
+    use loro::ExportMode;
+
+    const N: usize = 100_000;
+    let mut timings = Vec::new();
+    for _ in 0..5 {
+        let a = LoroDoc::new();
+        a.set_peer_id(2).unwrap();
+        let list_a = a.get_movable_list("list");
+        for i in 0..N {
+            list_a.push(i as i64).unwrap();
+        }
+        a.commit();
+
+        let b = LoroDoc::new();
+        b.set_peer_id(1).unwrap();
+        b.import(&a.export(ExportMode::Snapshot).unwrap()).unwrap();
+
+        let mut undo_a = UndoManager::new(&a);
+        undo_a.set_merge_interval(0);
+
+        // Concurrent moves of element 0: A (peer 2) wins over B (peer 1).
+        list_a.mov(0, N - 1).unwrap();
+        a.commit();
+
+        let from_b = b.oplog_vv();
+        b.get_movable_list("list").mov(0, N / 2).unwrap();
+        b.commit();
+        a.import(&b.export(ExportMode::updates(&from_b)).unwrap())
+            .unwrap();
+
+        let start = Instant::now();
+        assert!(undo_a.undo().unwrap());
+        timings.push(start.elapsed());
+        assert_eq!(list_a.get(N / 2).unwrap().into_value().unwrap(), 0.into());
+    }
+    timings.sort();
+    let median = timings[2];
+    println!("concurrent move undo (fallback to losing move) n={N}: median={median:?}");
+    if !cfg!(debug_assertions) {
+        assert!(
+            median < Duration::from_millis(2),
+            "concurrent move undo n={N} took {median:?}"
+        );
+    }
+}

@@ -2135,6 +2135,7 @@ impl LoroDoc {
                         before,
                         after,
                         before_frontiers: to.clone(),
+                        losing_moves: Default::default(),
                     });
             }
             let mut state = self.state.lock();
@@ -2238,6 +2239,8 @@ impl LoroDoc {
             &mut inverse_lists,
             &step,
             &spans[0].1,
+            container_remap,
+            element_remap,
         );
         let mut movable_plans = crate::undo::movable_list::prepare(
             self,
@@ -2247,7 +2250,7 @@ impl LoroDoc {
             container_remap,
             element_remap,
             &step,
-        )?;
+        );
         self.order_mergeable_removals(&mut diff, container_remap);
         // A step that would recreate an unknown container is rejected as a
         // whole, before anything is applied
@@ -7409,6 +7412,11 @@ impl GlobalMemoryPool {
 }
 
 impl LoroDocInner {
+    #[inline(always)]
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached.load(Acquire)
+    }
+
     /// On the inner document, so the registry can arm a scope without creating a
     /// temporary `LoroDoc` handle while it holds the transaction lock.
     pub(crate) fn arm_budget_scope_on_txn(&self, txn: &mut Transaction) {

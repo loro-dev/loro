@@ -1,6 +1,6 @@
 # Movable List `apply_diff` and Undo
 
-Verified against code 2026-11-26.
+Verified against code 2026-11-30.
 
 `MovableListHandler::apply_delta`
 (`crates/loro-internal/src/handler/movable_list_apply_delta.rs`) turns a list
@@ -35,11 +35,14 @@ is undone only when this peer's move op is currently in effect
 (`Provenance::is_own_effective_op` on `element.position`); if another peer's
 later or concurrent winning move is in effect, undo leaves the element's
 position alone. When removing this peer's winning move exposes a losing
-concurrent move on the same element (`find_losing_concurrent_moves`), undo
-moves the element to that remaining move's position and records its restore in
-`position_provenance`; redo may still re-apply this peer's own move unless
-another peer moved the element again after the undo. A move/set whose
-element was remotely deleted does not recreate it. A consumed no-op returns
+concurrent move on the same element (found in the step's single `LoserScan` via
+`want_losing_list_ops` / `take_losing_list_ops`, with live anchors resolved
+without checkouts via `MovableListState::get_list_item_index` in
+`resolve_losing_moves`), undo moves the element to that remaining move's
+position and records its restore in `position_provenance`; redo may still
+re-apply this peer's own move unless another peer moved the element again after
+the undo. A move/set whose element was remotely deleted does not recreate it. A
+consumed no-op returns
 `false` and leaves other items for later calls, following #1202's
 [history boundary rule](undo-history-boundaries.md). Undoing an insertion
 whose element moved remotely is now a real identity delete, not a no-op.
@@ -74,15 +77,15 @@ element or anchor in the former unlock/relock window. Stale-plan errors are
 returned as `LoroError`, without an `expect` or successful partial-undo log.
 
 A remotely revived original can coexist with its undo-created replacement.
-`UndoManager::element_remap` indexes remapped element ids by their owning
-list container so `EventTriggerKind::Import` checks only lists touched by the
-import (`movable_list::prune_revived_remaps`). When a remote import revives an
+`UndoManager::element_remap` stores remapped element ids per owning list
+container (`FxHashMap<ContainerID, FxHashMap<CompactIdLp, CompactIdLp>>`) so
+`EventTriggerKind::Import` checks only lists touched by the import
+(`movable_list::prune_revived_remaps`). When a remote import revives an
 original element, `prune_revived_remaps` drops its entry from `element_remap`
-and walks the entire revived subtree across all container kinds (`Map`,
-including mergeable children resolved from binary markers, `List`,
-`MovableList`, and `Tree` walked once top-down from live roots so deep chains
-stay O(N)) to remove revived descendant container ids from `container_remap`
-and revived child-list elements from `element_remap` (loro-dev/loro#1234).
+and prunes revived descendant container/list remaps by walking up from the
+remap keys through live logical parent edges (`SharedArena::get_parent` +
+`DocState::contains_logical_child`, which covers all container kinds including
+mergeable child markers, memoized so deep chains stay O(N)) (loro-dev/loro#1234).
 Without pruning, `resolve()` would keep redirecting the revived original to
 its undo copy, causing a subsequent delete-undo of the revived original to
 treat the copy as still present (no-op), causing move/redo anchors naming the
