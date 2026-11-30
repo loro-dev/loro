@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    provenance::{for_each_possible_loser, Provenance, StepOps},
+    provenance::{Loser, LoserScan, Provenance, StepOps},
     DiffBatch,
 };
 
@@ -872,58 +872,53 @@ fn remap_value(value: &LoroValue, containers: &FxHashMap<ContainerID, ContainerI
 }
 
 /// Rule addition 1 for movable-list values (context/undo-log.md, "What undo
-/// shows"): undo removes this peer's winning `Set` and the remaining writes
-/// decide. For each element whose value the span changed or that it removed,
-/// a `Set` of another peer that was concurrent with the span and lost to it
-/// replaces the value the span started from when it outranks it; the identity
-/// plan then restores (and records) that value. A losing child container is not
-/// restored (the value before the span stays).
-pub(crate) fn let_remaining_sets_decide(doc: &LoroDoc, inverses: &mut [Inverse], step: &StepOps) {
-    for inv in inverses.iter_mut() {
+/// shows"), with [`super::provenance::let_remaining_writes_decide`]: undo
+/// removes this peer's winning `Set` and the remaining writes decide. Wants,
+/// in `scan`, each element whose value a span changed or that it removed.
+/// Returns (inverse, element, slot) for [`take_losing_sets`].
+pub(crate) fn want_losing_sets(
+    doc: &LoroDoc,
+    inverses: &[Inverse],
+    scan: &mut LoserScan,
+) -> Vec<(usize, usize, usize)> {
+    let mut wanted = Vec::new();
+    for (n, inv) in inverses.iter().enumerate() {
+        let Some(idx) = doc.arena.id_to_idx(&inv.cid) else {
+            continue;
+        };
         let after: FxHashMap<_, _> = inv
             .after
             .elements
             .iter()
             .map(|e| (e.id, e.value_id))
             .collect();
-        let wanted: FxHashMap<CompactIdLp, usize> = inv
-            .before
-            .elements
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| inv.before.targets.contains(&e.id))
-            .filter(|(_, e)| after.get(&e.id) != Some(&e.value_id))
-            .map(|(i, e)| (e.id, i))
-            .collect();
-        if wanted.is_empty() {
-            continue;
+        for (i, e) in inv.before.elements.iter().enumerate() {
+            if inv.before.targets.contains(&e.id) && after.get(&e.id) != Some(&e.value_id) {
+                wanted.push((n, i, scan.want_list_elem(idx, e.id)));
+            }
         }
-        let Some(idx) = doc.arena.id_to_idx(&inv.cid) else {
+    }
+    wanted
+}
+
+/// A losing concurrent `Set` that outranks the value a span started from
+/// replaces it; the identity plan then restores (and records) that value. A
+/// losing child container is not restored (the value before the span stays).
+pub(crate) fn take_losing_sets(
+    inverses: &mut [Inverse],
+    wanted: Vec<(usize, usize, usize)>,
+    found: &[Loser],
+) {
+    for (n, i, slot) in wanted {
+        let Some((id, Some(value))) = &found[slot] else {
             continue;
         };
-        let mut best: FxHashMap<usize, (IdLp, LoroValue)> = FxHashMap::default();
-        for_each_possible_loser(&doc.oplog.lock(), step, &inv.before_frontiers, |id, op| {
-            if op.container != idx {
-                return;
-            }
-            let InnerContent::List(InnerListOp::Set(set)) = &op.content else {
-                return;
-            };
-            let Some(&i) = wanted.get(&set.elem_id.compact()) else {
-                return;
-            };
-            if best.get(&i).is_none_or(|(b, _)| id > *b) {
-                best.insert(i, (id, set.value.clone()));
-            }
-        });
-        for (i, (id, value)) in best {
-            let e = &mut inv.before.elements[i];
-            if e.value_id > id || matches!(value, LoroValue::Container(_)) {
-                continue;
-            }
-            e.value = value;
-            e.value_id = id;
+        let e = &mut inverses[n].before.elements[i];
+        if e.value_id > *id || matches!(value, LoroValue::Container(_)) {
+            continue;
         }
+        e.value = value.clone();
+        e.value_id = *id;
     }
 }
 
@@ -1376,9 +1371,9 @@ impl Plan {
                         value => list.set_with_txn(txn, index, value)?,
                     }
                     let written = value_id()?;
-                    if written != before {
-                        remapped.provenance.record_restore(written, restored);
-                    }
+                    remapped
+                        .provenance
+                        .record_restore_if_changed(Some(before), written, restored);
                 }
             }
         }
