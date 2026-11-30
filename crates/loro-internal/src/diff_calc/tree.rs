@@ -8,7 +8,9 @@ use crate::{
     container::{idx::ContainerIdx, tree::tree_op::TreeOp},
     delta::{TreeDelta, TreeDeltaItem, TreeInternalDiff},
     event::InternalDiff,
+    history_cache::TreeOpGroup,
     state::TreeParentId,
+    sync::MutexGuard,
     version::Frontiers,
     OpLog, VersionVector,
 };
@@ -163,42 +165,9 @@ impl TreeDiffCalculator {
         oplog.with_history_cache(|h| {
             let mark = h.ensure_importing_caches_exist();
             let tree_ops = h.get_tree(&self.container, mark).unwrap();
-            let mut tree_cache = tree_ops.tree().lock();
-            tree_cache.init_current_vv(oplog);
-            let s = format!("checkout current {:?} to {:?}", &tree_cache.current_vv, &to);
-            let s = tracing::span!(tracing::Level::INFO, "checkout", s = s);
-            let _e = s.enter();
-            if to == &tree_cache.current_vv {
-                return;
-            }
-            let Some(min_lamport) = min_lamport_of_version_diff(&tree_cache.current_vv, to, oplog)
-            else {
-                tree_cache.current_vv = to.clone();
-                return;
-            };
-
-            let ops = tree_ops.ops();
-            let retreat = tree_cache.retreat_range(min_lamport);
-            for (idlp, op) in retreat.map(|r| ops.range(r)).into_iter().flatten() {
-                tree_cache.take(IdFull::new(idlp.peer, op.counter, idlp.lamport), &op.value);
-            }
-            tree_cache.retreated_from(min_lamport);
-
-            let max_lamport = self
-                .get_max_lamport_by_frontiers(to_frontiers, oplog)
-                .max(min_lamport);
-            for (idlp, op) in
-                ops.range(IdLp::new(0, min_lamport)..=IdLp::new(PeerID::MAX, max_lamport))
-            {
-                if to.includes_id(ID::new(idlp.peer, op.counter)) {
-                    tree_cache.apply(MoveLamportAndID {
-                        id: IdFull::new(idlp.peer, op.counter, idlp.lamport),
-                        op: op.value.clone(),
-                        effected: false,
-                    });
-                }
-            }
-            tree_cache.current_vv = to.clone();
+            drop(tree_ops.checkout(oplog, to, || {
+                self.get_max_lamport_by_frontiers(to_frontiers, oplog)
+            }));
         });
     }
 
@@ -344,6 +313,50 @@ impl TreeDiffCalculator {
             .map(|id| oplog.get_max_lamport_at(id))
             .max()
             .unwrap_or(Lamport::MAX)
+    }
+}
+
+impl TreeOpGroup {
+    /// Move the shared replay cache to an exact version without producing events.
+    pub(crate) fn checkout(
+        &self,
+        oplog: &OpLog,
+        to: &VersionVector,
+        max_lamport: impl FnOnce() -> Lamport,
+    ) -> MutexGuard<'_, TreeCacheForDiff> {
+        let mut tree_cache = self.tree().lock();
+        tree_cache.init_current_vv(oplog);
+        let s = tracing::info_span!("checkout", from = ?tree_cache.current_vv, ?to);
+        let _e = s.enter();
+        if to == &tree_cache.current_vv {
+            return tree_cache;
+        }
+        let Some(min_lamport) = min_lamport_of_version_diff(&tree_cache.current_vv, to, oplog)
+        else {
+            tree_cache.current_vv = to.clone();
+            return tree_cache;
+        };
+
+        let ops = self.ops();
+        let retreat = tree_cache.retreat_range(min_lamport);
+        for (idlp, op) in retreat.map(|r| ops.range(r)).into_iter().flatten() {
+            tree_cache.take(IdFull::new(idlp.peer, op.counter, idlp.lamport), &op.value);
+        }
+        tree_cache.retreated_from(min_lamport);
+
+        let max_lamport = max_lamport().max(min_lamport);
+        for (idlp, op) in ops.range(IdLp::new(0, min_lamport)..=IdLp::new(PeerID::MAX, max_lamport))
+        {
+            if to.includes_id(ID::new(idlp.peer, op.counter)) {
+                tree_cache.apply(MoveLamportAndID {
+                    id: IdFull::new(idlp.peer, op.counter, idlp.lamport),
+                    op: op.value.clone(),
+                    effected: false,
+                });
+            }
+        }
+        tree_cache.current_vv = to.clone();
+        tree_cache
     }
 }
 
@@ -494,7 +507,10 @@ impl TreeCacheForDiff {
         }
     }
 
-    fn is_ancestor_of(&self, maybe_ancestor: &TreeID, node_id: &TreeParentId) -> bool {
+    pub(crate) fn is_ancestor_of(&self, maybe_ancestor: &TreeID, node_id: &TreeParentId) -> bool {
+        if *node_id == TreeParentId::Node(*maybe_ancestor) {
+            return true;
+        }
         if !self.tree.contains_key(maybe_ancestor) {
             return false;
         }

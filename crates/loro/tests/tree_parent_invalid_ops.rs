@@ -993,3 +993,34 @@ fn deletes_of_known_nodes_are_accepted() {
         editor.get_tree("tree").get_value()
     );
 }
+
+#[test]
+fn concurrent_moves_that_compete_for_parent_are_accepted() {
+    let left = LoroDoc::new();
+    left.set_peer_id(1).unwrap();
+    let tree = left.get_tree("tree");
+    let a = tree.create(None).unwrap();
+    let b = tree.create(None).unwrap();
+    left.commit();
+    let base = left.oplog_vv();
+    let right = left.fork();
+    right.set_peer_id(2).unwrap();
+    let _left_sub = left.subscribe_root(Arc::new(|_| {}));
+    let _right_sub = right.subscribe_root(Arc::new(|_| {}));
+
+    tree.mov(a, b).unwrap();
+    right.get_tree("tree").mov(b, a).unwrap();
+    let left_update = left.export(ExportMode::updates(&base)).unwrap();
+    let right_update = right.export(ExportMode::updates(&base)).unwrap();
+    left.import(&right_update).unwrap();
+    right.import(&left_update).unwrap();
+    assert_eq!(tree.roots(), vec![b]);
+    assert_eq!(tree.parent(a), Some(TreeParentId::Node(b)));
+    assert_eq!(left.get_deep_value(), right.get_deep_value());
+
+    let fresh = LoroDoc::new();
+    fresh
+        .import(&left.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    assert_eq!(fresh.get_deep_value(), left.get_deep_value());
+}
