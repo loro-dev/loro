@@ -2053,6 +2053,12 @@ impl LoroDoc {
         let mut recorded = inverse
             .and_then(|inv| inv.seal())
             .filter(|inv| spans.len() == 1 && inv.span == spans[0].0 && inv.deps == spans[0].1);
+        // A recorded inverse that does not fit the current state (see
+        // `undo::tree_revive`) is not used.
+        let recorded_full = recorded.as_ref().and_then(|inv| inv.full_diff(self));
+        if recorded_full.is_none() {
+            recorded = None;
+        }
         // Every movable-list op of a recorded span is recorded, so its records
         // name the elements `scopes` would find by reading history.
         let scopes = match &recorded {
@@ -2086,12 +2092,25 @@ impl LoroDoc {
             });
         }
         let recorded = recorded.as_ref();
-        let recorded_diff = std::cell::RefCell::new(recorded.map(|inv| inv.full_diff(self)));
+        // Only read while `recorded` is set.
+        let recorded_diff = std::cell::RefCell::new(recorded_full);
+        // With `verify`: the recorded inverse in the form the checkout reports
+        // it, built while the document is at the step's last op. `None` also
+        // when other peers changed what the step brings back, which the
+        // checkout does not see: there is nothing to compare then.
+        let checkout_form = std::cell::RefCell::new(None);
         let recorded_used = std::cell::Cell::new(false);
         let checked_out = std::cell::Cell::new(false);
         let checkout_calc_diff = |from: &Frontiers, to: &Frontiers| {
             checked_out.set(true);
             self._checkout_without_emitting(from, false, false).unwrap();
+            if let (true, Some(inv), Some(full)) =
+                (verify, recorded, recorded_diff.borrow().as_ref())
+            {
+                if *from == Frontiers::from_id(inv.span.id_last()) && *to == inv.deps {
+                    *checkout_form.borrow_mut() = inv.checkout_form(self, full);
+                }
+            }
             let inverse_index = spans
                 .iter()
                 .position(|(span, deps)| Frontiers::from_id(span.id_last()) == *from && deps == to);
@@ -2157,17 +2176,21 @@ impl LoroDoc {
         };
         let calc_diff = |from: &Frontiers, to: &Frontiers| {
             if let Some(inv) = recorded {
-                if *from == Frontiers::from_id(inv.span.id_last()) && *to == inv.deps {
-                    if let Some(diff) = recorded_diff.borrow_mut().take() {
-                        if verify {
-                            let from_checkout = checkout_calc_diff(from, to);
-                            crate::undo::assert_same_undo_diff(&from_checkout, &diff);
+                if *from == Frontiers::from_id(inv.span.id_last())
+                    && *to == inv.deps
+                    && recorded_diff.borrow().is_some()
+                {
+                    if verify {
+                        let from_checkout = checkout_calc_diff(from, to);
+                        if let Some(recorded) = checkout_form.borrow_mut().take() {
+                            crate::undo::assert_same_undo_diff(&from_checkout, &recorded);
                         }
-                        #[cfg(test)]
-                        crate::undo::RECORDED_INVERSES_USED.with(|n| n.set(n.get() + 1));
-                        recorded_used.set(true);
-                        return diff;
                     }
+                    let diff = recorded_diff.borrow_mut().take().unwrap();
+                    #[cfg(test)]
+                    crate::undo::RECORDED_INVERSES_USED.with(|n| n.set(n.get() + 1));
+                    recorded_used.set(true);
+                    return diff;
                 }
             }
             checkout_calc_diff(from, to)
@@ -2263,6 +2286,14 @@ impl LoroDoc {
             &step,
         );
         self.order_mergeable_removals(&mut diff, container_remap);
+        // The document is back at its latest version here: a node another peer
+        // has moved since is not deleted (context/undo-tree-revive.md).
+        crate::undo::tree_revive::keep_own_effective_deletes(
+            self,
+            &mut diff,
+            id_span.peer,
+            container_remap,
+        );
         // A step that would recreate an unknown container is rejected as a
         // whole, before anything is applied
         let rejected = self
@@ -2342,11 +2373,13 @@ impl LoroDoc {
         self.start_auto_commit();
         let applied = native_result.and_then(|()| {
             if rejected.is_none() {
+                // Recorded inverses and changes-only checkouts both carry what
+                // the step changed, not full states.
+                debug_assert_eq!(diff.mode(), crate::undo::DiffBatchMode::Changes);
                 self.apply_diff_with_movable_undo(
                     diff,
                     container_remap,
                     true,
-                    false,
                     &mut movable_plans,
                     element_remap,
                 )
@@ -2397,12 +2430,12 @@ impl LoroDoc {
         // TODO: test when the doc is detached but enabled editing
         let f = self.state_frontiers();
         let diff = self.diff_events(&f, target, true)?;
-        // This doc kept the state of the mergeable children the target re-activates, so apply
-        // their actual changes rather than the full states `diff` reports.
+        // This doc kept the state of the mergeable children and of the tree nodes the
+        // target re-activates, so apply their actual changes rather than the full states
+        // `diff` reports.
         self.apply_diff_all_or_nothing(
             DiffBatch::from_changes(diff),
             &mut Default::default(),
-            false,
             false,
         )
     }
@@ -2499,8 +2532,7 @@ impl LoroDoc {
     /// before the call, and uncommitted edits made before it are kept. See
     /// `context/apply-diff-atomicity.md`.
     pub fn apply_diff(&self, diff: DiffBatch) -> LoroResult<()> {
-        let align = diff.full_state;
-        self.apply_diff_all_or_nothing(diff, &mut Default::default(), true, align)
+        self.apply_diff_all_or_nothing(diff, &mut Default::default(), true)
     }
 
     /// [`Self::_apply_diff`], rolled back when it fails (loro-dev/loro#1154).
@@ -2510,7 +2542,6 @@ impl LoroDoc {
         diff: DiffBatch,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
-        align_revived_mergeable: bool,
     ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
@@ -2527,12 +2558,7 @@ impl LoroDoc {
         self.touch_access_tick();
         let linear_before = wasm_linear_memory_bytes();
         let scope = self.begin_apply_diff_scope();
-        let mut result = self._apply_diff(
-            diff,
-            container_remap,
-            skip_unreachable,
-            align_revived_mergeable,
-        );
+        let mut result = self._apply_diff(diff, container_remap, skip_unreachable);
         if result.is_ok() {
             let guard = self.txn.lock();
             if let Some(txn) = guard.as_ref() {
@@ -2818,23 +2844,28 @@ impl LoroDoc {
     /// Mergeable children instead restore a deterministic parent/key/type marker;
     /// their identity is preserved only when the parent identity is preserved.
     ///
-    /// With `align_revived_mergeable` (a [`DiffBatch::full_state`] batch), a mergeable child the
-    /// batch re-activates carries its full state (no entry means empty), which is aligned with
-    /// whatever hidden state this doc has at its deterministic cid. Otherwise entries are
-    /// increments; revert and undo pass batches of actual changes ([`DiffBatch::from_changes`]).
-    /// See context/mergeable-containers.md.
+    /// What the batch's entries mean for containers that already hold state here is its
+    /// [`DiffBatch::mode`]:
+    ///
+    /// - With [`DiffBatch::full_state`], a mergeable child the batch re-activates carries its
+    ///   full state (no entry means empty), which is aligned with whatever hidden state this
+    ///   doc has at its deterministic cid. See context/mergeable-containers.md.
+    /// - Unless the batch is [`DiffBatch::changes_only`], a tree `Create` comes with the full
+    ///   state of the node's metadata, which is aligned with what a node this doc already has
+    ///   kept. See context/undo-tree-revive.md.
+    /// - Revert and undo pass batches of actual changes ([`DiffBatch::from_changes`], recorded
+    ///   inverses): every entry is an increment, and a tree node they bring back keeps the
+    ///   metadata it has.
     pub(crate) fn _apply_diff(
         &self,
         diff: DiffBatch,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
-        align_revived_mergeable: bool,
     ) -> LoroResult<()> {
         self.apply_diff_with_movable_undo(
             diff,
             container_remap,
             skip_unreachable,
-            align_revived_mergeable,
             &mut Default::default(),
             &mut Default::default(),
         )
@@ -2845,13 +2876,14 @@ impl LoroDoc {
         mut diff: DiffBatch,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
-        align_revived_mergeable: bool,
         movable_plans: &mut FxHashMap<ContainerID, crate::undo::movable_list::Plan>,
         element_remap: &mut crate::undo::movable_list::ElementRemap,
     ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
         }
+        let mode = diff.mode();
+        let align_revived_mergeable = mode == crate::undo::DiffBatchMode::FullState;
 
         self.order_mergeable_removals(&mut diff, container_remap);
 
@@ -2994,7 +3026,8 @@ impl LoroDoc {
                     diff,
                     container_remap,
                     &mut full_state_targets,
-                    &mut revived_full_state,
+                    (mode != crate::undo::DiffBatchMode::Changes)
+                        .then_some(&mut revived_full_state),
                 )
             };
             // Fault injection after real operations exercises rollback.
@@ -8928,7 +8961,7 @@ impl LoroDoc {
 
 // Helpers of `LoroDoc::check_apply_diff_creates_no_unknown_container`
 
-fn resolve_container_remap(
+pub(crate) fn resolve_container_remap(
     mut id: ContainerID,
     container_remap: &FxHashMap<ContainerID, ContainerID>,
 ) -> (ContainerID, bool) {

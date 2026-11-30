@@ -73,7 +73,7 @@ container (`handler::is_unknown_container_creation_err`).
 ## Full-state batches
 
 A batch with `full_state` set (from `LoroDoc::diff`; JS `applyDiff(diff, {
-fullState: true })`) is applied with `align_revived_mergeable`: the full state
+fullState: true })`) is applied in `DiffBatchMode::FullState` (`align_revived_mergeable` in the loop): the full state
 of a re-activated mergeable child, and of the children that alignment keeps,
 becomes an edit of the state this doc kept for it (`handler/full_state.rs`).
 Keeping an unknown container there creates nothing, so the raw full state must
@@ -103,6 +103,13 @@ before it. The other edits of a rejected step can't be undone any more. With a
 merge interval, the step is every edit merged into it (loro-crdt's default is
 1 s).
 
+- Undoing the deletion of a tree node whose metadata holds an unknown
+  container is not such a step, and neither is a `revert_to` across it: the
+  node is moved back as it is and nothing is recreated
+  ([undo-tree-revive.md](undo-tree-revive.md),
+  `a_deleted_tree_node_with_unknown_meta_is_never_recreated`,
+  `revival_under_a_recreated_parent_is_rejected_atomically`). `apply_diff`
+  with a batch of full states (`LoroDoc::diff`, events) is still rejected.
 - The step's `before_diff` (which rebases the manager's other steps over this
   one) runs only once the step is accepted.
 - The rejected step's own changes stay in the doc, so `undo_internal_with`

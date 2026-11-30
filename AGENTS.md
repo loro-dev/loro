@@ -70,6 +70,9 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   versions, not the replay base: [context/tree-checkout-window.md](context/tree-checkout-window.md).
 - Tree event invariants (revived subtrees get `Create`s) and the two event
   paths, diff-calculator vs raw ops: [context/tree-events.md](context/tree-events.md).
+- Undo/redo of tree deletions: the subtree comes back as it is with one move,
+  recorded in O(1); the `Create`/`Move` rules of `apply_diff` for nodes a doc
+  already has: [context/undo-tree-revive.md](context/undo-tree-revive.md).
 - Deep tree traversal, snapshot order, and iterative result disposal:
   [context/tree-depth.md](context/tree-depth.md).
 - Fractional indexes with jitter (random trailing bytes) and the `new_between`

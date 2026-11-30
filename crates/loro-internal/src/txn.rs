@@ -252,6 +252,8 @@ enum RecordedOp {
         diff: Diff,
         /// For a map op, its key and the value it wrote.
         map_written: Option<(InternalString, Option<LoroValue>)>,
+        /// For a tree op that deletes a node or moves a deleted one back.
+        tree: Option<crate::undo::tree_revive::Role>,
     },
     /// A movable-list op: what its identity undo plan reads. Its positional
     /// inverse is built from it when used.
@@ -1797,6 +1799,7 @@ fn build_compact_local_inverse(
             map_values_after: FxHashMap::default(),
             movable: Vec::new(),
             counter_ops: Vec::new(),
+            tree: Default::default(),
         },
         deps,
     ))
@@ -1839,6 +1842,7 @@ fn build_local_inverse(
     let mut movable: Vec<crate::undo::movable_list::RecordedInverse> = Vec::new();
     #[allow(unused_mut)]
     let mut counter_ops: Vec<(loro_common::ContainerID, f64)> = Vec::new();
+    let mut tree_marks = crate::undo::tree_revive::Marks::default();
     let mut inverses =
         smallvec::SmallVec::<[(loro_common::ContainerID, Diff); 1]>::with_capacity(ops.len());
     for op in ops {
@@ -1870,10 +1874,14 @@ fn build_local_inverse(
                 container,
                 diff,
                 map_written,
+                tree,
             } => {
                 let cid = cid_of(container);
                 if let Some((key, value)) = map_written {
                     map_values_after.insert((cid.clone(), key), value);
+                }
+                if let Some(role) = tree {
+                    tree_marks.push(cid.clone(), role);
                 }
                 inverses.push((cid, diff));
             }
@@ -1921,6 +1929,7 @@ fn build_local_inverse(
         map_values_after,
         movable,
         counter_ops,
+        tree: tree_marks,
     };
     // One op's delta is built normalized; only composing splits items.
     commit.finish(!single_op);
@@ -1971,7 +1980,7 @@ fn local_op_inverse(
         }
         _ => {}
     }
-    let diff = local_op_inverse_diff(state, container, raw_op, hint, doc)?;
+    let (diff, tree) = local_op_inverse_diff(state, container, raw_op, hint, doc)?;
     let map_written = match hint {
         EventHint::Map { key, value } => Some((key.clone(), value.clone())),
         _ => None,
@@ -1980,6 +1989,7 @@ fn local_op_inverse(
         container,
         diff,
         map_written,
+        tree,
     })
 }
 
@@ -2032,6 +2042,19 @@ fn movable_list_op_inverse(
 }
 
 fn local_op_inverse_diff(
+    state: &mut DocState,
+    container: ContainerIdx,
+    raw_op: &RawOp,
+    hint: &EventHint,
+    doc: &Arc<LoroDocInner>,
+) -> Option<(Diff, Option<crate::undo::tree_revive::Role>)> {
+    if container.get_type() == ContainerType::Tree {
+        return tree_op_inverse(state, container, hint);
+    }
+    plain_op_inverse_diff(state, container, raw_op, hint, doc).map(|diff| (diff, None))
+}
+
+fn plain_op_inverse_diff(
     state: &mut DocState,
     container: ContainerIdx,
     raw_op: &RawOp,
@@ -2116,22 +2139,40 @@ fn local_op_inverse_diff(
                 ResolvedMapDelta::new().with_entry(key.clone(), old),
             ))
         }
-        // A node created new, or moved between live parents. Deleting a node, or
-        // moving it out of a deleted parent, revives (or retires) a subtree and
-        // its metadata; those steps still check out.
-        (ContainerType::Tree, EventHint::Tree(items)) if items.len() == 1 => {
-            use crate::delta::TreeExternalDiff;
+        _ => None,
+    }
+}
+
+/// A tree op's inverse. A node created new becomes a `Delete`; a move between
+/// live parents a `Move` back; a deletion a `Create` at the node's place, which
+/// stands for the whole subtree: the deleted nodes keep their ids, metadata and
+/// children in the state, so nothing of them is copied here and undo moves the
+/// node back as it is (`undo::tree_revive`). The move that brings a deleted
+/// node back (an undo's or redo's own op) becomes a `Delete` again.
+fn tree_op_inverse(
+    state: &mut DocState,
+    container: ContainerIdx,
+    hint: &EventHint,
+) -> Option<(Diff, Option<crate::undo::tree_revive::Role>)> {
+    use crate::delta::TreeExternalDiff;
+    use crate::undo::tree_revive::Role;
+    let tree = state.container_state_mut(container).as_tree_state_mut()?;
+    let (target, action, role) = match hint {
+        EventHint::Tree(items) if items.len() == 1 => {
             let item = &items[0];
-            let tree = state.container_state_mut(container).as_tree_state_mut()?;
-            let action = match &item.action {
+            match &item.action {
                 TreeExternalDiff::Create { parent, index, .. } => {
                     if !tree.is_node_unexist(&item.target) {
                         return None;
                     }
-                    TreeExternalDiff::Delete {
-                        old_parent: *parent,
-                        old_index: *index,
-                    }
+                    (
+                        item.target,
+                        TreeExternalDiff::Delete {
+                            old_parent: *parent,
+                            old_index: *index,
+                        },
+                        None,
+                    )
                 }
                 TreeExternalDiff::Move {
                     parent,
@@ -2140,9 +2181,9 @@ fn local_op_inverse_diff(
                     old_index,
                     ..
                 } => {
-                    // Into a deleted parent the node is deleted too; undo then
-                    // revives it (a new node with its metadata), as a checkout
-                    // reports.
+                    // Into a deleted parent the node is deleted too, and out of
+                    // one it comes back with its subtree; those steps still
+                    // check out.
                     let into_deleted = match parent {
                         crate::TreeParentId::Node(p) => tree.is_node_deleted(p) != Some(false),
                         _ => false,
@@ -2153,50 +2194,61 @@ fn local_op_inverse_diff(
                     {
                         return None;
                     }
-                    TreeExternalDiff::Move {
-                        parent: *old_parent,
-                        index: *old_index,
-                        position: tree.get_position(&item.target)?,
-                        old_parent: *parent,
-                        old_index: *index,
-                    }
+                    (
+                        item.target,
+                        TreeExternalDiff::Move {
+                            parent: *old_parent,
+                            index: *old_index,
+                            position: tree.get_position(&item.target)?,
+                            old_parent: *parent,
+                            old_index: *index,
+                        },
+                        None,
+                    )
                 }
-                // A leaf with empty metadata comes back with one `Create`; a
-                // subtree or metadata would be revived with their full state.
                 TreeExternalDiff::Delete {
                     old_parent,
                     old_index,
                 } => {
                     if tree.parent(&item.target) != Some(*old_parent)
                         || tree.is_node_deleted(&item.target) != Some(false)
-                        || tree
-                            .children_num(&crate::TreeParentId::Node(item.target))
-                            .unwrap_or(0)
-                            > 0
                     {
                         return None;
                     }
-                    let position = tree.get_position(&item.target)?;
-                    let meta = item.target.associated_meta_container();
-                    if let Some(meta_idx) = state.arena.id_to_idx(&meta) {
-                        if !state.is_container_state_empty(meta_idx) {
-                            return None;
-                        }
-                    }
-                    TreeExternalDiff::Create {
-                        parent: *old_parent,
-                        index: *old_index,
-                        position,
-                    }
+                    (
+                        item.target,
+                        TreeExternalDiff::Create {
+                            parent: *old_parent,
+                            index: *old_index,
+                            position: tree.get_position(&item.target)?,
+                        },
+                        Some(Role::Revive(item.target)),
+                    )
                 }
-            };
-            let mut diff = TreeDiff::default();
-            diff.diff.push(TreeDiffItem {
-                target: item.target,
-                action,
-            });
-            Some(Diff::Tree(diff))
+            }
         }
-        _ => None,
-    }
+        // `TreeHandler::revive_for_apply_diff`: the first item is the node the
+        // op moved back, the rest its subtree.
+        EventHint::TreeRevive { items, .. } => {
+            let item = items.first()?;
+            let TreeExternalDiff::Create { parent, index, .. } = &item.action else {
+                return None;
+            };
+            if tree.is_node_deleted(&item.target) != Some(true) {
+                return None;
+            }
+            (
+                item.target,
+                TreeExternalDiff::Delete {
+                    old_parent: *parent,
+                    old_index: *index,
+                },
+                Some(Role::Retire(item.target)),
+            )
+        }
+        _ => return None,
+    };
+    let mut diff = TreeDiff::default();
+    diff.diff.push(TreeDiffItem { target, action });
+    Some((Diff::Tree(diff), role))
 }

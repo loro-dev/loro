@@ -1,6 +1,6 @@
 # Tree Events
 
-Verified against code 2026-11-18.
+Verified against code 2026-11-23.
 
 Tree events (`TreeExternalDiff::{Create, Move, Delete}`) describe only the
 alive tree, the nodes reachable from the root. Applied in order, the events of
@@ -66,10 +66,10 @@ map of every tree `Create` as kept (`KeptChange`, see
 the full state. The undo manager transforms its steps against the actual
 change (`ContainerDiff::change`), so the re-sent text no longer shifts a
 local step's positions (loro-dev/loro#1310). Checkout diffs that are
-applied as new ops (`revert_to`, undo) keep the full state: a `Create` there
-either makes a node this doc has never seen, which needs all of it, or moves
-a deleted node back, whose metadata is aligned with it (see "Undo brings
-deleted nodes back" below).
+applied to the same doc as new ops (`revert_to`, undo; `record_changes_only`)
+mark those maps as kept as well: the node is moved back with the state it has,
+so only what changed between the two versions is applied to it
+([undo-tree-revive.md](undo-tree-revive.md)).
 
 ## Local events are different
 
@@ -110,19 +110,37 @@ a deleted ancestor. It moves that node back
 node keeps its id, its metadata map and its children. When the destination
 parent is deleted it does nothing, since the node would stay deleted.
 
-The batch's entries for those metadata maps are full states (a checkout sends
-the whole metadata of each node it creates), but the maps still hold their old
-state. `LoroDoc::apply_diff_with_movable_undo` collects them in
-`revived_full_state` and aligns each entry with the current state
-(`align_full_state`, as for revived mergeable children) instead of appending
-it; a map or kept child with no entry is cleared. The local event carries the
-metadata (`EventHint::TreeRevive`), so a doc that applies the events, which may
-hold the same deleted node, gets the same state
+A `Create` that brings a deleted node back carries the metadata as a full
+state (a checkout sends the whole metadata of each node it creates), but the
+map still holds its old state. `Handler::apply_diff` records that map in
+`revived_full_state`. `LoroDoc::apply_diff_with_movable_undo` aligns each entry
+with the current state (`align_full_state`, as for revived mergeable children)
+instead of appending it; a map or kept child with no entry is cleared. The
+local event carries the metadata (`EventHint::TreeRevive`), so a doc that
+applies the events, which may hold the same deleted node, gets the same state
 (`undo_event_of_revived_node_carries_its_data` in
 `crates/loro/tests/undo_tree_node_identity.rs`).
+
+A `Move` that brings a deleted node back does not. The inverse of a move
+between live parents is only that move (`local_op_inverse_diff` in `txn.rs`);
+the metadata never changed, so the batch has no map entry. The map still holds
+what the node had when a later remote delete removed it. Treating that missing
+entry as an empty full state cleared the map and left the node live with no
+data (`crates/loro/tests/undo_tree_empty_node.rs`, loro-dev/loro#1311). The
+move keeps the stored metadata.
 
 Before 2026-11-18 it created a new node with a new id and remapped the old
 metadata container to it. Apps that key data by `TreeID` then lost it on
 undo or redo (loro-dev/loro#938), undo of a move into or out of a deleted
 parent left a copy (#1212), and a node deleted by a remote undo came back as
 an empty copy (#1311). A node this doc has never seen still gets a new id.
+
+The same holds for every other `Create` of a node this doc has (verified
+2026-11-30): the nodes below a node that is moved back are alive again once
+their ancestor is, so their `Create` is a no-op move, and the batch still has
+the full state of their metadata. `Handler::apply_diff` records those maps in
+`revived_full_state` too. Until then their entries were appended to the state
+the nodes had kept, so lists doubled and child containers got new ids
+(loro-dev/loro#1361). That is how a batch of full states is applied (events,
+`LoroDoc::diff`). Undo and `revert_to` apply changes instead and align
+nothing: [undo-tree-revive.md](undo-tree-revive.md).

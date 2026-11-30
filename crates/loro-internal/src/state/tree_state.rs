@@ -813,6 +813,11 @@ impl TreeState {
         }
     }
 
+    /// Every node the tree has, deleted ones included.
+    pub(crate) fn node_count(&self) -> usize {
+        self.trees.len()
+    }
+
     pub(crate) fn is_node_unexist(&self, target: &TreeID) -> bool {
         !self.trees.contains_key(target)
     }
@@ -1098,6 +1103,11 @@ impl TreeState {
 
     pub fn get_last_move_id(&self, id: &TreeID) -> Option<ID> {
         self.trees.get(id).map(|x| x.last_move_op.id())
+    }
+
+    /// The move that places the node now.
+    pub(crate) fn get_last_move_idlp(&self, id: &TreeID) -> Option<IdLp> {
+        self.trees.get(id).map(|x| x.last_move_op.idlp())
     }
 }
 

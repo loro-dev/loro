@@ -1276,6 +1276,15 @@ impl TreeID {
     pub fn associated_meta_container(&self) -> ContainerID {
         ContainerID::new_normal(self.id(), ContainerType::Map)
     }
+
+    /// The node whose [`Self::associated_meta_container`] is `id`. `None` for a
+    /// root container, which is no node's metadata.
+    pub fn from_meta_container(id: &ContainerID) -> Option<Self> {
+        match id {
+            ContainerID::Normal { peer, counter, .. } => Some(Self::new(*peer, *counter)),
+            ContainerID::Root { .. } => None,
+        }
+    }
 }
 
 impl Display for TreeID {

@@ -1,0 +1,171 @@
+import { describe, expect, it } from "vitest";
+import {
+  LoroDoc,
+  LoroList,
+  LoroMap,
+  LoroMovableList,
+  LoroText,
+  TreeID,
+  UndoManager,
+} from "../bundler/index";
+
+// Undo and redo of a tree deletion bring the whole subtree back as it is:
+// every node, metadata map and child container keeps its id and content
+// (loro-dev/loro#1361). See context/undo-tree-revive.md.
+
+const KEYS = [
+  "list",
+  "movable",
+  "text",
+  "map",
+  "mergeableList",
+  "mergeableMovable",
+  "mergeableText",
+  "mergeableMap",
+];
+
+/** One container of each kind, regular and mergeable, in `node`'s metadata. */
+function fill(doc: LoroDoc, node: TreeID) {
+  const data = doc.getTree("t").getNodeByID(node)!.data;
+  const list = data.setContainer("list", new LoroList());
+  const movable = data.setContainer("movable", new LoroMovableList());
+  const text = data.setContainer("text", new LoroText());
+  const map = data.setContainer("map", new LoroMap());
+  const mList = data.ensureMergeableList("mergeableList");
+  const mMovable = data.ensureMergeableMovableList("mergeableMovable");
+  const mText = data.ensureMergeableText("mergeableText");
+  const mMap = data.ensureMergeableMap("mergeableMap");
+  for (const l of [list, movable, mList, mMovable]) {
+    l.push("a");
+    l.push("b");
+  }
+  text.insert(0, "ab");
+  mText.insert(0, "ab");
+  map.set("k", 1);
+  mMap.set("k", 1);
+}
+
+/** The id and value of each container in `node`'s metadata. */
+function read(doc: LoroDoc, node: TreeID) {
+  const meta = doc.getTree("t").getNodeByID(node)!.data;
+  return KEYS.map((k) => {
+    const c = meta.get(k) as LoroMap | undefined;
+    return [k, c?.id, c?.toJSON()];
+  });
+}
+
+function sync(from: LoroDoc, to: LoroDoc) {
+  to.import(from.export({ mode: "update", from: to.oplogVersion() }));
+}
+
+describe("undo of a tree deletion", () => {
+  it("keeps the containers in the metadata of the nodes below it", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId(1n);
+    const tree = doc.getTree("t");
+    const parent = tree.createNode();
+    const child = parent.createNode();
+    const grandchild = child.createNode();
+    fill(doc, child.id);
+    fill(doc, grandchild.id);
+    doc.commit();
+    const before = [read(doc, child.id), read(doc, grandchild.id)];
+    const value = doc.toJSON();
+    const peer = new LoroDoc();
+    peer.setPeerId(2n);
+    sync(doc, peer);
+
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    tree.delete(parent.id);
+    doc.commit();
+    const deleted = doc.toJSON();
+    for (let round = 0; round < 3; round++) {
+      let ops = doc.opCount();
+      expect(undo.undo()).toBe(true);
+      // One move brings the subtree back.
+      expect(doc.opCount() - ops).toBe(1);
+      expect([read(doc, child.id), read(doc, grandchild.id)]).toStrictEqual(
+        before,
+      );
+      expect(doc.toJSON()).toStrictEqual(value);
+      sync(doc, peer);
+      expect(peer.toJSON()).toStrictEqual(value);
+      expect([read(peer, child.id), read(peer, grandchild.id)]).toStrictEqual(
+        before,
+      );
+
+      ops = doc.opCount();
+      expect(undo.redo()).toBe(true);
+      expect(doc.opCount() - ops).toBe(1);
+      expect(doc.toJSON()).toStrictEqual(deleted);
+      sync(doc, peer);
+      expect(peer.toJSON()).toStrictEqual(deleted);
+    }
+  });
+
+  it("keeps the metadata of a leaf opened from a snapshot", () => {
+    const src = new LoroDoc();
+    src.setPeerId(1n);
+    const root = src.getTree("t").createNode();
+    const leaf = root.createNode();
+    leaf.data.set("name", "leaf");
+    src.commit();
+    const doc = new LoroDoc();
+    doc.import(src.export({ mode: "snapshot" }));
+    doc.setPeerId(2n);
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    const tree = doc.getTree("t");
+    tree.delete(leaf.id);
+    doc.commit();
+
+    for (let round = 0; round < 2; round++) {
+      const ops = doc.opCount();
+      expect(undo.undo()).toBe(true);
+      expect(doc.opCount() - ops).toBe(1);
+      expect(tree.getNodeByID(leaf.id)!.data.toJSON()).toStrictEqual({
+        name: "leaf",
+      });
+      expect(undo.redo()).toBe(true);
+      expect(tree.getNodeByID(leaf.id)!.isDeleted()).toBe(true);
+    }
+  });
+
+  it("does not build history caches on a document opened from a snapshot", () => {
+    const src = new LoroDoc();
+    src.setPeerId(1n);
+    const tree = src.getTree("t");
+    const all = [tree.createNode()];
+    for (let i = 1; i < 200; i++) {
+      all.push(all[Math.floor((i - 1) / 8)].createNode());
+    }
+    for (let c = 0; c < 20; c++) {
+      for (const [i, node] of all.entries()) node.data.set("name", `n${c}.${i}`);
+      src.commit();
+    }
+    const doc = new LoroDoc();
+    doc.import(src.export({ mode: "snapshot" }));
+    doc.setPeerId(2n);
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    const value = doc.toJSON();
+    // A node with children, whose metadata this session never read.
+    doc.getTree("t").delete(all[1].id);
+    doc.commit();
+    const deleted = doc.toJSON();
+    const cache = () => {
+      const stats = doc.memoryStats();
+      return stats.historyCacheBytes + stats.diffCalcBytes;
+    };
+    const before = cache();
+    for (let round = 0; round < 2; round++) {
+      expect(undo.undo()).toBe(true);
+      expect(doc.toJSON()).toStrictEqual(value);
+      expect(undo.redo()).toBe(true);
+      expect(doc.toJSON()).toStrictEqual(deleted);
+    }
+    // Verifying recorded inverses (`LORO_VERIFY_UNDO_LOG`, debug builds)
+    // checks the document out for each step, which builds those caches.
+    if (!process.env.LORO_VERIFY_UNDO_LOG) {
+      expect(cache()).toBe(before);
+    }
+  });
+});
