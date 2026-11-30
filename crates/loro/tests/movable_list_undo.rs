@@ -1553,3 +1553,64 @@ fn earlier_undo_respects_restored_remote_move_provenance() {
     assert_eq!(list(&a), json!([1, 0, 2, 3]));
     converge(&a, &b);
 }
+
+/// Undoing A's winning concurrent move lets B's losing move decide, even when B
+/// moved a neighbour of that element afterwards. The result must equal the list
+/// B would see if A's move had never happened (pre-merge review of #1353: the
+/// old history-based anchor search put the element on the wrong side of the
+/// neighbour B moved).
+#[test]
+fn undo_winning_move_after_remote_neighbour_move_matches_list_without_it() {
+    // (A's target, B's losing target) for element 0; afterwards B moves element
+    // 1 to just after element 2.
+    for (a_to, b_to) in [(4, 2), (3, 2), (4, 1), (3, 1)] {
+        let a = LoroDoc::new();
+        a.set_peer_id(2).unwrap(); // A wins ties against B (peer 1)
+        for x in 0..5 {
+            a.get_movable_list("list").push(x).unwrap();
+        }
+        a.commit();
+        let b = LoroDoc::new();
+        b.set_peer_id(1).unwrap();
+        send(&a, &b);
+
+        let mut u = undo(&a);
+        a.get_movable_list("list").mov(0, a_to).unwrap();
+        a.commit();
+        b.get_movable_list("list").mov(0, b_to).unwrap();
+        b.commit();
+        sync(&a, &b);
+
+        // B moves element 1 to just after element 2.
+        let bl = b.get_movable_list("list");
+        let values: Vec<i64> = serde_json::from_value(list(&b)).unwrap();
+        let from = values.iter().position(|&v| v == 1).unwrap();
+        let after_two = values.iter().position(|&v| v == 2).unwrap();
+        let to = if from < after_two {
+            after_two
+        } else {
+            after_two + 1
+        };
+        bl.mov(from, to).unwrap();
+        b.commit();
+        converge(&a, &b);
+        let before_undo = list(&a);
+
+        // Oracle: B's two moves on the original list, without A's move.
+        let mut expected: Vec<i64> = (0..5).collect();
+        let e = expected.remove(0);
+        expected.insert(b_to, e);
+        let one = expected.iter().position(|&v| v == 1).unwrap();
+        let e = expected.remove(one);
+        let two = expected.iter().position(|&v| v == 2).unwrap();
+        expected.insert(two + 1, e);
+
+        assert!(u.undo().unwrap(), "a_to={a_to} b_to={b_to}");
+        assert_eq!(list(&a), json!(expected), "a_to={a_to} b_to={b_to}");
+        converge(&a, &b);
+
+        assert!(u.redo().unwrap(), "a_to={a_to} b_to={b_to}");
+        assert_eq!(list(&a), before_undo, "a_to={a_to} b_to={b_to}");
+        converge(&a, &b);
+    }
+}
