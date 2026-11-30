@@ -3038,11 +3038,8 @@ impl LoroDoc {
             order.push(cid.clone());
             cid_to_events.insert(cid, diff);
         }
-        self.doc.apply_diff(DiffBatch {
-            cid_to_events,
-            order,
-            full_state,
-        })?;
+        self.doc
+            .apply_diff(DiffBatch::from_parts(cid_to_events, order, full_state))?;
         Ok(())
     }
 

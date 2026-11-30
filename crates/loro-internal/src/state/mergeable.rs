@@ -37,7 +37,7 @@ impl DocState {
             .and_then(|parent_state| parent_state.get_child_index(child_id))
     }
 
-    pub(super) fn contains_logical_child(
+    pub(crate) fn contains_logical_child(
         &mut self,
         parent_idx: ContainerIdx,
         child_id: &ContainerID,

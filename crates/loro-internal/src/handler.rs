@@ -1445,12 +1445,16 @@ impl Handler {
         }
     }
 
+    /// `revived_full_state`: gets the metadata map of each node a tree `Create`
+    /// finds in this doc, whose entry in the batch is then a full state to
+    /// align with what the node kept. `None` for a batch of changes
+    /// (`DiffBatchMode::Changes`), where such a node keeps its metadata as it is.
     pub(crate) fn apply_diff(
         &self,
         diff: Diff,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         full_state_targets: &mut FxHashSet<ContainerID>,
-        revived_full_state: &mut FxHashSet<ContainerID>,
+        mut revived_full_state: Option<&mut FxHashSet<ContainerID>>,
     ) -> LoroResult<()> {
         // In this method we will not clone the values of the containers if
         // they are remapped. It's the caller's duty to do so
@@ -1583,6 +1587,14 @@ impl Handler {
                                 // So when we redo the delete operation, we should check if the target is still alive.
                                 // If it's alive, we should move it back instead of creating new one.
                                 x.move_at_with_target_for_apply_diff(parent, position, target)?;
+                                // A `Create` comes with the full state of the node's
+                                // metadata, and this node kept its own: align, don't
+                                // append. These are also the nodes below a node this
+                                // batch moved back, which came back with it
+                                // (loro-dev/loro#1361).
+                                if let Some(metas) = revived_full_state.as_deref_mut() {
+                                    metas.insert(target.associated_meta_container());
+                                }
                             } else {
                                 if !x.is_node_unexist(&target) {
                                     // The node was deleted: bring it back so it keeps its id,
@@ -1590,8 +1602,9 @@ impl Handler {
                                     if x.revive_for_apply_diff(parent, position, target)? {
                                         // It still holds its metadata, and the batch's
                                         // entry for it is a full state: align, don't append.
-                                        revived_full_state
-                                            .insert(target.associated_meta_container());
+                                        if let Some(metas) = revived_full_state.as_deref_mut() {
+                                            metas.insert(target.associated_meta_container());
+                                        }
                                     }
                                 } else {
                                     let new_target = x.__internal__next_tree_id();
@@ -1623,12 +1636,15 @@ impl Handler {
                                 if !x.is_node_unexist(&target) {
                                     // The node was deleted: bring it back so it keeps its id,
                                     // metadata and children (loro-dev/loro#1212).
-                                    if x.revive_for_apply_diff(parent, position, target)? {
-                                        // It still holds its metadata, and the batch's
-                                        // entry for it is a full state: align, don't append.
-                                        revived_full_state
-                                            .insert(target.associated_meta_container());
-                                    }
+                                    // A `Move` does not carry metadata. The map already holds
+                                    // what the node had when it was deleted, and a recorded
+                                    // move inverse has no map entry. Marking it as a full
+                                    // state would clear that map
+                                    // (`apply_diff_with_movable_undo`), which is how undo of
+                                    // a move left a live node with empty data after a remote
+                                    // delete (loro-dev/loro#1311). A `Create` still marks
+                                    // the map, because a checkout sends its full state.
+                                    x.revive_for_apply_diff(parent, position, target)?;
                                 } else {
                                     let new_target = x.__internal__next_tree_id();
                                     if x.create_at_with_target_for_apply_diff(

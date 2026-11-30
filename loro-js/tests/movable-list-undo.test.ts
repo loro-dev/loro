@@ -115,7 +115,9 @@ for (const [name, engine] of [
       remote.set(1, 99);
       b.commit();
       sync(a, b);
-      expect(list.toArray()).toEqual([99, 7, 7]);
+      // In Rust, B's concurrent move won (peer 2 > peer 1), so A's undo leaves
+      // element 0 at index 1; loro.js has not adopted the provenance rule yet.
+      expect(list.toArray()).toEqual(name === "Rust" ? [7, 99, 7] : [99, 7, 7]);
     });
 
     test.each(["moved", "deleted", "crossed", "inserted"] as const)(
@@ -330,8 +332,11 @@ for (const [name, engine] of [
       b.commit();
       sync(a, b);
       undo.undo();
-      expect((list.get(0) as js.LoroText).id).toBe(child.id);
-      expect(list.toJSON()).toEqual(["content", 0, 1]);
+      const expectedIndex = name === "Rust" ? 1 : 0;
+      expect((list.get(expectedIndex) as js.LoroText).id).toBe(child.id);
+      expect(list.toJSON()).toEqual(
+        name === "Rust" ? [0, "content", 1] : ["content", 0, 1],
+      );
       sync(a, b);
     });
   });

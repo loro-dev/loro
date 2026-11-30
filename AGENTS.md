@@ -26,8 +26,12 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - Rust undo failure rollback and transaction writer serialization:
   [context/undo-atomicity.md](context/undo-atomicity.md).
 - Undo without checkouts: inverses recorded at local commit, the rules they
-  follow to match a checkout, fallbacks and the verification switch:
+  follow to match a checkout, fallbacks, the verification switch, and the
+  rule for which ops an undo may revert (`undo::provenance`):
   [context/undo-log.md](context/undo-log.md).
+- Undo/redo of text styles next to collaborators' marks and concurrent inserts
+  (styles read from the state's style ops):
+  [context/undo-text-styles.md](context/undo-text-styles.md).
 - Encoding/import/export modes, current vs outdated formats, shallow snapshots:
   [context/internal-encoding.md](context/internal-encoding.md).
 - Mergeable container model, marker/cid rules, tests, and common pitfalls:
@@ -66,6 +70,9 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   versions, not the replay base: [context/tree-checkout-window.md](context/tree-checkout-window.md).
 - Tree event invariants (revived subtrees get `Create`s) and the two event
   paths, diff-calculator vs raw ops: [context/tree-events.md](context/tree-events.md).
+- Undo/redo of tree deletions: the subtree comes back as it is with one move,
+  recorded in O(1); the `Create`/`Move` rules of `apply_diff` for nodes a doc
+  already has: [context/undo-tree-revive.md](context/undo-tree-revive.md).
 - Deep tree traversal, snapshot order, and iterative result disposal:
   [context/tree-depth.md](context/tree-depth.md).
 - Fractional indexes with jitter (random trailing bytes) and the `new_between`

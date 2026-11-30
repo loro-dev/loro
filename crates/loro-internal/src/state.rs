@@ -1039,16 +1039,20 @@ impl DocState {
                                 };
                                 let arena = &self.arena;
                                 let changes_only = self.record_changes_only;
-                                // An import's tree `Create` names a node's metadata map,
-                                // whose id is the node's and whose state outlives the node
-                                // being deleted, or deleted and re-created by the import's
-                                // diff (loro-dev/loro#1310). A node new to the import has no
-                                // state yet, or its own diff, which is then the change.
-                                // Checkout diffs (revert, undo) are applied as new ops that
-                                // re-create the node under a new id, which needs the full
-                                // state, so they keep it.
-                                let creates_tree_meta =
-                                    by_import && matches!(external_diff, Diff::Tree(_));
+                                // A tree `Create` names a node's metadata map, whose id
+                                // is the node's and whose state outlives the node being
+                                // deleted, or deleted and re-created by an import's diff
+                                // (loro-dev/loro#1310). A node that is new has no state
+                                // yet, or its own diff, which is then the change.
+                                // The same holds for a checkout whose diff is applied to
+                                // this doc as new ops (`record_changes_only`: undo,
+                                // `revert_to`): the node is moved back with the state it
+                                // has, so only what changed between the two versions is
+                                // applied to it. Its full state would overwrite what other
+                                // peers wrote while the node was deleted, which neither
+                                // version contains (loro-dev/loro#1361).
+                                let creates_tree_meta = (by_import || changes_only)
+                                    && matches!(external_diff, Diff::Tree(_));
                                 trigger_on_new_container(
                                     &external_diff,
                                     |cid| {
@@ -3204,7 +3208,7 @@ fn is_mergeable(arena: &SharedArena, idx: ContainerIdx) -> bool {
     arena.idx_to_id(idx).is_some_and(|id| id.is_mergeable())
 }
 
-fn trigger_on_new_container(
+pub(crate) fn trigger_on_new_container(
     state_diff: &Diff,
     mut listener: impl FnMut(ContainerIdx),
     arena: &SharedArena,

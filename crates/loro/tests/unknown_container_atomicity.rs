@@ -94,27 +94,49 @@ fn undo_of_deleting_a_list_holding_unknown_fails_without_changes() {
     assert_eq!(state(&doc).0, serde_json::json!({"m": {}, "t": "ab"}));
 }
 
+/// A deleted tree node keeps its metadata, so bringing it back on the doc that
+/// deleted it recreates nothing: undo and `revert_to` move it back as it is
+/// (context/undo-tree-revive.md), with the unknown container it kept. A batch
+/// of full states (`diff` given to `apply_diff`) would write that container
+/// again and is still rejected.
 #[test]
-fn recreating_a_deleted_tree_node_with_unknown_meta_is_rejected_atomically() {
-    let doc = forge(|doc| {
+fn a_deleted_tree_node_with_unknown_meta_is_never_recreated() {
+    for by_revert in [false, true] {
+        let doc = forge(|doc| {
+            let tree = doc.get_tree("tree");
+            let node = tree.create(None).unwrap();
+            let meta = tree.get_meta(node).unwrap();
+            meta.insert("a", 1).unwrap();
+            edited_counter(meta.insert_container("u", counter()).unwrap());
+        });
+        let mut undo = UndoManager::new(&doc);
+        let v0 = doc.state_frontiers();
+        let before = state(&doc).0["tree"].clone();
         let tree = doc.get_tree("tree");
-        let node = tree.create(None).unwrap();
-        let meta = tree.get_meta(node).unwrap();
-        meta.insert("a", 1).unwrap();
-        edited_counter(meta.insert_container("u", counter()).unwrap());
-    });
-    let mut undo = UndoManager::new(&doc);
-    let v0 = doc.state_frontiers();
-    let tree = doc.get_tree("tree");
-    let node = tree.roots()[0];
-    doc.get_text("t").insert(0, "x").unwrap();
-    tree.delete(node).unwrap();
-    doc.commit();
-    let v1 = doc.state_frontiers();
+        let node = tree.roots()[0];
+        let unknown = tree.get_meta(node).unwrap().get("u").unwrap();
+        let unknown = unknown.as_container().unwrap().id();
+        doc.get_text("t").insert(0, "x").unwrap();
+        tree.delete(node).unwrap();
+        doc.commit();
+        let v1 = doc.state_frontiers();
 
-    assert!(atomic(&doc, |d| d.apply_diff(d.diff(&v1, &v0)?)));
-    assert!(atomic(&doc, |d| d.revert_to(&v0)));
-    assert!(atomic(&doc, |_| undo.undo()));
+        assert!(atomic(&doc, |d| d.apply_diff(d.diff(&v1, &v0)?)));
+        if by_revert {
+            doc.revert_to(&v0).unwrap();
+            doc.commit();
+        } else {
+            assert!(undo.undo().unwrap());
+        }
+        assert_eq!(state(&doc).0["tree"], before, "by_revert {by_revert}");
+        assert_eq!(doc.get_text("t").to_string(), "");
+        let meta = tree.get_meta(node).unwrap();
+        assert_eq!(meta.get("u").unwrap().as_container().unwrap().id(), unknown);
+        if !by_revert {
+            assert!(undo.redo().unwrap());
+            assert!(tree.is_node_deleted(&node).unwrap());
+        }
+    }
 }
 
 #[test]
@@ -600,7 +622,8 @@ fn as_moves(batch: &DiffBatch) -> DiffBatch {
 /// Recreating a container recreates its mergeable children under new ids.
 /// Aligning such a child's full state with the new, empty child can't keep
 /// U, even though the doc kept U in the old child. Used to write the parent
-/// before failing.
+/// before failing. A tree node is not recreated by `revert_to`: it is moved
+/// back with the metadata it kept, U included.
 #[test]
 fn revival_under_a_recreated_parent_is_rejected_atomically() {
     for host in ["map", "list", "tree"] {
@@ -626,6 +649,7 @@ fn revival_under_a_recreated_parent_is_rejected_atomically() {
             edited_counter(k.insert_container(1, counter()).unwrap());
         });
         let v0 = doc.state_frontiers();
+        let at_v0 = state(&doc).0;
         match host {
             "map" => doc.get_map("r").delete("m").unwrap(),
             "list" => doc.get_list("l").delete(0, 1).unwrap(),
@@ -645,7 +669,12 @@ fn revival_under_a_recreated_parent_is_rejected_atomically() {
             assert_rejected_atomically(&doc, |d| d.apply_diff(batch));
             assert_rejected_atomically(&doc, |d| d.apply_diff(moves));
         }
-        assert_rejected_atomically(&doc, |d| d.revert_to(&v0));
+        if host == "tree" {
+            doc.revert_to(&v0).unwrap();
+            assert_eq!(state(&doc).0, at_v0);
+        } else {
+            assert_rejected_atomically(&doc, |d| d.revert_to(&v0));
+        }
     }
 }
 
@@ -824,10 +853,11 @@ enum RemappedHost {
 
 /// One step moves U inside `k` and hides `k`; the next deletes the host. Undo
 /// recreates a list host under a new id (a tree host comes back with its own) (the undo manager remaps it), and a
-/// remote peer fills the new host's `k`. Undoing the first step writes `k`'s
+/// remote peer may fill the new host's `k`. Undoing the first step writes `k`'s
 /// marker on the new host, where U is not: it would create U. The check used
 /// to look into the old hidden `k`, accept the move, and undo returned
-/// `Ok(true)` half applied.
+/// `Ok(true)` half applied. When the remote filled `k`, its write wins that key
+/// on the new host and the undo is a no-op instead.
 #[test]
 fn undo_into_a_host_the_undo_manager_recreated_is_rejected() {
     for host in [
@@ -919,6 +949,14 @@ fn undo_into_a_host_the_undo_manager_recreated_is_rejected() {
                         .import(&doc.export(loro::ExportMode::all_updates()).unwrap())
                         .unwrap();
                     assert_eq!(replay.get_deep_value(), doc.get_deep_value());
+                }
+                // The remote peer's `k` now wins on the recreated host, so the
+                // step leaves that key alone (context/undo-log.md, "Which ops
+                // an undo may revert"): a no-op that creates nothing.
+                _ if remote_fill => {
+                    let before = state(&doc);
+                    assert!(!undo.undo().unwrap());
+                    assert_eq!(state(&doc), before);
                 }
                 _ => assert_rejected_atomically(&doc, |_| undo.undo()),
             }

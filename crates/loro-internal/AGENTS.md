@@ -18,6 +18,12 @@ over graceful degradation.
 - Undo steps use the inverse recorded at commit (`txn.rs` `local_op_inverse`,
   `undo::LocalInverse`) instead of checkouts; `LORO_VERIFY_UNDO_LOG` compares
   both: [../../context/undo-log.md](../../context/undo-log.md).
+- `src/undo/provenance.rs`: the one rule for which ops an undo/redo may revert
+  (own op still in effect; restored values keep their writer). Map, tree meta
+  and movable-list undo call it; text styles and movable-list identity must too:
+  [../../context/undo-log.md](../../context/undo-log.md), "Which ops an undo may revert".
+- `src/undo/text_styles.rs`: text-style undo applies that rule per character
+  and style key: [../../context/undo-text-styles.md](../../context/undo-text-styles.md).
 - `src/loro.rs`: document-level orchestration for commit, import/export,
   checkout, barriers, state/oplog coordination, and event emission.
   `apply_diff`/`revert_to` roll a failed batch back:
@@ -76,6 +82,10 @@ over graceful degradation.
   [../../context/tree-checkout-window.md](../../context/tree-checkout-window.md).
   Which tree diff modes carry raw ops, and how tree events are built for each:
   [../../context/tree-events.md](../../context/tree-events.md).
+- `src/undo/tree_revive.rs`, `txn.rs` `tree_op_inverse`, the tree arm of
+  `Handler::apply_diff`: a deleted tree node comes back as it is; never append a
+  full state to a node that kept its own:
+  [../../context/undo-tree-revive.md](../../context/undo-tree-revive.md).
 - `src/container/richtext/`: text state with style anchors. Where local inserts
   go next to anchors, the insert cursor cache, and delete `start_id`s:
   [../../context/richtext-insert-positions.md](../../context/richtext-insert-positions.md).

@@ -280,6 +280,19 @@ impl RichtextState {
         None
     }
 
+    /// See [`InnerState::undo_style_overrides`]; positions are event positions.
+    pub(crate) fn undo_style_overrides(
+        &mut self,
+        in_step: impl Fn(&StyleOp) -> bool,
+        may_revert: impl Fn(&StyleOp) -> bool,
+        diff_styled: &[std::ops::Range<usize>],
+        step_ops: usize,
+    ) -> Option<crate::container::richtext::richtext_state::UndoStyleOverrides> {
+        self.state
+            .get_mut()
+            .undo_style_overrides(in_step, may_revert, diff_styled, step_ops)
+    }
+
     pub(crate) fn get_delta(&mut self) -> Vec<TextDelta> {
         let mut delta = Vec::new();
         for span in self.state.get_mut().iter() {
