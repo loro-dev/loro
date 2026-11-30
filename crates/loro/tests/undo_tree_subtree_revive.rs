@@ -467,9 +467,10 @@ fn random_edit(doc: &LoroDoc, rng: &mut Rng, mergeable: bool) {
         }
         7 => {
             let meta = tree.get_meta(pick(rng)).unwrap();
-            let text = meta
-                .get_or_create_container("text", LoroText::new())
-                .unwrap();
+            let text = match meta.get("text") {
+                Some(text) => text.into_container().unwrap().into_text().unwrap(),
+                None => meta.insert_container("text", LoroText::new()).unwrap(),
+            };
             let len = text.len_unicode();
             if len > 2 && rng.next(2) == 0 {
                 text.delete(rng.next(len - 1), 1).unwrap();
@@ -479,9 +480,10 @@ fn random_edit(doc: &LoroDoc, rng: &mut Rng, mergeable: bool) {
         }
         8 => {
             let meta = tree.get_meta(pick(rng)).unwrap();
-            let list = meta
-                .get_or_create_container("list", LoroList::new())
-                .unwrap();
+            let list = match meta.get("list") {
+                Some(list) => list.into_container().unwrap().into_list().unwrap(),
+                None => meta.insert_container("list", LoroList::new()).unwrap(),
+            };
             if list.len() > 1 && rng.next(2) == 0 {
                 list.delete(rng.next(list.len()), 1).unwrap();
             } else {
