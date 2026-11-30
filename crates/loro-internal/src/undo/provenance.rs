@@ -211,10 +211,12 @@ pub(crate) fn resolve_remap<'a>(
 pub(crate) struct LoserScan {
     map_keys: FxHashMap<ContainerIdx, FxHashMap<InternalString, usize>>,
     list_elems: FxHashMap<(ContainerIdx, CompactIdLp), usize>,
+    list_moves: FxHashMap<(ContainerIdx, CompactIdLp), usize>,
     slots: usize,
 }
 
-/// A target's highest losing op and the value it wrote (`None`: a map delete).
+/// A target's highest losing op and the value it wrote (`None`: a map delete
+/// or a movable-list move).
 pub(crate) type Loser = Option<(IdLp, Option<LoroValue>)>;
 
 impl LoserScan {
@@ -239,12 +241,24 @@ impl LoserScan {
         })
     }
 
+    pub(crate) fn want_list_move(&mut self, idx: ContainerIdx, elem: CompactIdLp) -> usize {
+        let slots = &mut self.slots;
+        *self.list_moves.entry((idx, elem)).or_insert_with(|| {
+            *slots += 1;
+            *slots - 1
+        })
+    }
+
     fn slot(&self, op: &Op) -> Option<usize> {
         match &op.content {
             InnerContent::Map(set) => self.map_keys.get(&op.container)?.get(&set.key).copied(),
             InnerContent::List(InnerListOp::Set(set)) => self
                 .list_elems
                 .get(&(op.container, set.elem_id.compact()))
+                .copied(),
+            InnerContent::List(InnerListOp::Move { elem_id, .. }) => self
+                .list_moves
+                .get(&(op.container, elem_id.compact()))
                 .copied(),
             _ => None,
         }
@@ -254,7 +268,8 @@ impl LoserScan {
         match &op.content {
             InnerContent::Map(set) => set.value.clone(),
             InnerContent::List(InnerListOp::Set(set)) => Some(set.value.clone()),
-            _ => unreachable!("only map and list set ops fill a slot"),
+            InnerContent::List(InnerListOp::Move { .. }) => None,
+            _ => unreachable!("only map, list set, and list move ops fill a slot"),
         }
     }
 
@@ -334,18 +349,21 @@ pub(crate) fn let_remaining_writes_decide(
     lists: &mut [movable_list::Inverse],
     step: &StepOps,
     deps: &Frontiers,
+    container_remap: &FxHashMap<ContainerID, ContainerID>,
+    element_remap: &movable_list::ElementRemap,
 ) {
     let mut scan = LoserScan::default();
     let map_slots: Vec<usize> = writes
         .iter()
         .map(|w| scan.want_map_key(w.idx, &w.key))
         .collect();
-    let list_slots = movable_list::want_losing_sets(doc, lists, &mut scan);
+    let list_slots =
+        movable_list::want_losing_list_ops(doc, lists, container_remap, element_remap, &mut scan);
     let found = scan.run(&doc.oplog.lock(), step, deps);
     if found.is_empty() {
         return;
     }
-    movable_list::take_losing_sets(lists, list_slots, &found);
+    movable_list::take_losing_list_ops(lists, list_slots, &found);
     let mut copies = Vec::new();
     for (w, slot) in writes.iter_mut().zip(map_slots) {
         let Some((id, value)) = &found[slot] else {
