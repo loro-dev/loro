@@ -2206,13 +2206,6 @@ impl LoroDoc {
             &element_remap.provenance,
             container_remap,
         );
-        crate::undo::provenance::let_remaining_writes_decide(
-            self,
-            &mut diff,
-            &mut map_writes,
-            &step,
-            &spans[0].1,
-        );
         let mut inverse_lists = inverse_lists.take();
         if let Some(inv) = recorded.filter(|_| recorded_used.get()) {
             let mut from_records: Vec<_> = inv
@@ -2248,6 +2241,15 @@ impl LoroDoc {
             element_remap,
             container_remap,
         )?;
+        // The remaining writes decide what undo shows (context/undo-log.md)
+        crate::undo::provenance::let_remaining_writes_decide(
+            self,
+            &mut diff,
+            &mut map_writes,
+            &mut inverse_lists,
+            &step,
+            &spans[0].1,
+        );
         let mut movable_plans = crate::undo::movable_list::prepare(
             self,
             &mut diff,

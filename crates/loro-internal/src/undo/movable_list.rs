@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    provenance::{Provenance, StepOps},
+    provenance::{Loser, LoserScan, Provenance, StepOps},
     DiffBatch,
 };
 
@@ -871,6 +871,57 @@ fn remap_value(value: &LoroValue, containers: &FxHashMap<ContainerID, ContainerI
     }
 }
 
+/// Rule addition 1 for movable-list values (context/undo-log.md, "What undo
+/// shows"), with [`super::provenance::let_remaining_writes_decide`]: undo
+/// removes this peer's winning `Set` and the remaining writes decide. Wants,
+/// in `scan`, each element whose value a span changed or that it removed.
+/// Returns (inverse, element, slot) for [`take_losing_sets`].
+pub(crate) fn want_losing_sets(
+    doc: &LoroDoc,
+    inverses: &[Inverse],
+    scan: &mut LoserScan,
+) -> Vec<(usize, usize, usize)> {
+    let mut wanted = Vec::new();
+    for (n, inv) in inverses.iter().enumerate() {
+        let Some(idx) = doc.arena.id_to_idx(&inv.cid) else {
+            continue;
+        };
+        let after: FxHashMap<_, _> = inv
+            .after
+            .elements
+            .iter()
+            .map(|e| (e.id, e.value_id))
+            .collect();
+        for (i, e) in inv.before.elements.iter().enumerate() {
+            if inv.before.targets.contains(&e.id) && after.get(&e.id) != Some(&e.value_id) {
+                wanted.push((n, i, scan.want_list_elem(idx, e.id)));
+            }
+        }
+    }
+    wanted
+}
+
+/// A losing concurrent `Set` that outranks the value a span started from
+/// replaces it; the identity plan then restores (and records) that value. A
+/// losing child container is not restored (the value before the span stays).
+pub(crate) fn take_losing_sets(
+    inverses: &mut [Inverse],
+    wanted: Vec<(usize, usize, usize)>,
+    found: &[Loser],
+) {
+    for (n, i, slot) in wanted {
+        let Some((id, Some(value))) = &found[slot] else {
+            continue;
+        };
+        let e = &mut inverses[n].before.elements[i];
+        if e.value_id > *id || matches!(value, LoroValue::Container(_)) {
+            continue;
+        }
+        e.value = value.clone();
+        e.value_id = *id;
+    }
+}
+
 // The ordered model contains only affected elements and their anchors. Relative
 // keys avoid shifting the rest of the list while planning each identity edit.
 struct Model {
@@ -1320,9 +1371,9 @@ impl Plan {
                         value => list.set_with_txn(txn, index, value)?,
                     }
                     let written = value_id()?;
-                    if written != before {
-                        remapped.provenance.record_restore(written, restored);
-                    }
+                    remapped
+                        .provenance
+                        .record_restore_if_changed(Some(before), written, restored);
                 }
             }
         }
