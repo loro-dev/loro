@@ -453,10 +453,6 @@ impl From<DiffBatch> for InnerDiffBatch {
             map.insert(id.clone(), diff.into());
         }
 
-        InnerDiffBatch {
-            cid_to_events: map,
-            order: value.order,
-            full_state: value.full_state,
-        }
+        InnerDiffBatch::from_parts(map, value.order, value.full_state)
     }
 }

@@ -1148,7 +1148,7 @@ impl Plan {
                     diff,
                     containers,
                     &mut Default::default(),
-                    &mut Default::default(),
+                    None,
                 )?;
                 let current = list.with_state(|s| {
                     Ok(s.as_movable_list_state()

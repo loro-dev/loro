@@ -73,7 +73,7 @@ container (`handler::is_unknown_container_creation_err`).
 ## Full-state batches
 
 A batch with `full_state` set (from `LoroDoc::diff`; JS `applyDiff(diff, {
-fullState: true })`) is applied with `align_revived_mergeable`: the full state
+fullState: true })`) is applied in `DiffBatchMode::FullState` (`align_revived_mergeable` in the loop): the full state
 of a re-activated mergeable child, and of the children that alignment keeps,
 becomes an edit of the state this doc kept for it (`handler/full_state.rs`).
 Keeping an unknown container there creates nothing, so the raw full state must

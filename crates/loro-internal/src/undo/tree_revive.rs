@@ -11,12 +11,14 @@
 //! subtree as well, and nothing for containers that end below a deleted node.
 //! [`Marks::resolve`] brings the recorded inverse to that form.
 
-use loro_common::{ContainerID, ContainerType, PeerID, TreeID};
+use loro_common::{ContainerID, ContainerType, IdLp, PeerID, TreeID};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    delta::TreeExternalDiff,
+    container::idx::ContainerIdx,
+    delta::{TreeDiffItem, TreeExternalDiff},
     event::Diff,
+    loro::resolve_container_remap,
     state::{DocState, TreeParentId, TreeState},
     LoroDoc,
 };
@@ -32,24 +34,18 @@ pub(crate) enum Role {
     Retire(TreeID),
 }
 
-/// The [`Role`]s of a recorded inverse's tree items, by tree. One pointer when
-/// there are none, as in most commits.
+/// The [`Role`]s of a recorded inverse's tree items, with their trees. One
+/// pointer when there are none, as in most commits: a commit's record is kept
+/// for every undo step and counted in the undo byte budget.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Marks(Option<Box<Roles>>);
-
-#[derive(Debug, Clone, Default)]
-struct Roles {
-    revive: Vec<(ContainerID, TreeID)>,
-    retire: Vec<(ContainerID, TreeID)>,
-}
+#[allow(clippy::box_collection)]
+pub(crate) struct Marks(Option<Box<Vec<(ContainerID, Role)>>>);
 
 impl Marks {
     pub(crate) fn push(&mut self, tree: ContainerID, role: Role) {
-        let roles = self.0.get_or_insert_with(Default::default);
-        match role {
-            Role::Revive(node) => roles.revive.push((tree, node)),
-            Role::Retire(node) => roles.retire.push((tree, node)),
-        }
+        self.0
+            .get_or_insert_with(Default::default)
+            .push((tree, role));
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -57,19 +53,17 @@ impl Marks {
     }
 
     pub(crate) fn extend(&mut self, other: &Self) {
-        let Some(other) = &other.0 else {
-            return;
-        };
-        let roles = self.0.get_or_insert_with(Default::default);
-        roles.revive.extend(other.revive.iter().cloned());
-        roles.retire.extend(other.retire.iter().cloned());
+        if let Some(other) = &other.0 {
+            self.0
+                .get_or_insert_with(Default::default)
+                .extend(other.iter().cloned());
+        }
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {
         self.0.as_ref().map_or(0, |roles| {
-            std::mem::size_of::<Roles>()
-                + (roles.revive.capacity() + roles.retire.capacity())
-                    * std::mem::size_of::<(ContainerID, TreeID)>()
+            std::mem::size_of::<Vec<(ContainerID, Role)>>()
+                + roles.capacity() * std::mem::size_of::<(ContainerID, Role)>()
         })
     }
 
@@ -101,59 +95,52 @@ impl Marks {
         };
         let mut state = doc.app_state().lock();
         let state = &mut *state;
-        let mut revive: FxHashMap<&ContainerID, FxHashSet<TreeID>> = FxHashMap::default();
-        for (tree, node) in &roles.revive {
-            revive.entry(tree).or_default().insert(*node);
-        }
         // Where each node ends after the inverse, for the trees it brings
         // nodes back to or deletes them from again.
-        let mut moves: Moves = FxHashMap::default();
-        for (tree_id, _) in roles.revive.iter().chain(roles.retire.iter()) {
-            if moves.contains_key(tree_id) {
+        let mut ends = Ends::default();
+        for (tree_id, _) in roles.iter() {
+            let Some(tree) = state.arena.id_to_idx(tree_id) else {
+                return false;
+            };
+            if ends.moved.contains_key(&tree) {
                 continue;
             }
             let Some(Diff::Tree(items)) = diff.cid_to_events.get(tree_id) else {
                 return false;
             };
-            let ends = moves.entry(tree_id.clone()).or_default();
+            let moved = ends.moved.entry(tree).or_default();
             for item in items.iter() {
                 let parent = match &item.action {
                     TreeExternalDiff::Create { parent, .. }
                     | TreeExternalDiff::Move { parent, .. } => *parent,
                     TreeExternalDiff::Delete { .. } => TreeParentId::Deleted,
                 };
-                ends.insert(item.target, parent);
+                moved.insert(item.target, parent);
             }
         }
 
         let hidden: Vec<ContainerID> = diff
             .cid_to_events
             .keys()
-            .filter(|cid| !moves.contains_key(*cid) && ends_hidden(state, cid, &moves))
+            .filter(|cid| !ends.is_tree(state, cid) && ends.hides(state, cid))
             .cloned()
             .collect();
-        if !hidden.is_empty() {
-            for cid in &hidden {
-                diff.cid_to_events.remove(cid);
-            }
-            diff.order
-                .retain(|cid| diff.cid_to_events.contains_key(cid));
-        }
+        diff.remove_containers(&hidden);
         // A movable list's identity plan is applied before the tree items, and
         // the other kinds have their own rules for what a checkout reports:
         // they are only recorded where they are visible on both sides.
         if movable
             .iter()
-            .any(|cid| ends_hidden(state, cid, &moves) || !state.get_reachable(cid))
+            .any(|cid| ends.hides(state, cid) || is_deleted(state, cid))
         {
             return false;
         }
         for (cid, d) in diff.cid_to_events.iter() {
-            if moves.contains_key(cid) || matches!(d, Diff::Map(_) | Diff::Text(_) | Diff::List(_))
+            if ends.is_tree(state, cid) || matches!(d, Diff::Map(_) | Diff::Text(_) | Diff::List(_))
             {
                 continue;
             }
-            if !state.get_reachable(cid) {
+            if is_deleted(state, cid) {
                 return false;
             }
         }
@@ -161,23 +148,26 @@ impl Marks {
         if !expand {
             return true;
         }
-        for (tree_id, revive) in revive.iter() {
-            let Some(idx) = state.arena.id_to_idx(tree_id) else {
+        let mut revived: FxHashMap<&ContainerID, FxHashSet<TreeID>> = FxHashMap::default();
+        for (tree, role) in roles.iter() {
+            if let Role::Revive(node) = role {
+                revived.entry(tree).or_default().insert(*node);
+            }
+        }
+        for (tree_id, revived) in revived {
+            let Some(Diff::Tree(items)) = diff.cid_to_events.get_mut(tree_id) else {
                 return false;
             };
-            let Some(Diff::Tree(items)) = diff.cid_to_events.get_mut(*tree_id) else {
-                return false;
-            };
-            let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
+            let Some(tree) = tree_state(state, tree_id) else {
                 return false;
             };
             let mut expanded = Vec::with_capacity(items.len());
             for item in items.drain(..) {
                 let target = item.target;
-                let revived = revive.contains(&target)
+                let comes_back = revived.contains(&target)
                     && matches!(item.action, TreeExternalDiff::Create { .. });
                 expanded.push(item);
-                if revived {
+                if comes_back {
                     tree.push_subtree_creation(target, &mut expanded);
                 }
             }
@@ -207,12 +197,6 @@ pub(crate) fn keep_own_effective_deletes(
         return;
     }
     let mut state = doc.app_state().lock();
-    let remapped = |mut id: ContainerID| {
-        while let Some(next) = container_remap.get(&id) {
-            id = next.clone();
-        }
-        id
-    };
     let mut emptied = Vec::new();
     for (cid, d) in diff.cid_to_events.iter_mut() {
         let Diff::Tree(items) = d else {
@@ -221,7 +205,8 @@ pub(crate) fn keep_own_effective_deletes(
         if !items.iter().any(is_delete) {
             continue;
         }
-        let Some(tree) = tree_state(&mut state, &remapped(cid.clone())) else {
+        let (tree_id, _) = resolve_container_remap(cid.clone(), container_remap);
+        let Some(tree) = tree_state(&mut state, &tree_id) else {
             continue;
         };
         // Only a node's first item sees the state as it is now.
@@ -230,27 +215,30 @@ pub(crate) fn keep_own_effective_deletes(
             if !seen.insert(item.target) || !is_delete(item) {
                 return true;
             }
-            let node = match remapped(item.target.associated_meta_container()) {
-                ContainerID::Normal { peer, counter, .. } => TreeID::new(peer, counter),
-                ContainerID::Root { .. } => item.target,
-            };
-            tree.get_last_move_id(&node)
-                .is_none_or(|winner| winner.peer == peer)
+            let (meta, _) =
+                resolve_container_remap(item.target.associated_meta_container(), container_remap);
+            let node = TreeID::from_meta_container(&meta).unwrap_or(item.target);
+            tree.get_last_move_idlp(&node)
+                .is_none_or(|winner| is_own_effective_move(peer, winner))
         });
         if items.is_empty() {
             emptied.push(cid.clone());
         }
     }
-    if !emptied.is_empty() {
-        for cid in &emptied {
-            diff.cid_to_events.remove(cid);
-        }
-        diff.order
-            .retain(|cid| diff.cid_to_events.contains_key(cid));
-    }
+    diff.remove_containers(&emptied);
 }
 
-fn is_delete(item: &crate::delta::TreeDiffItem) -> bool {
+/// Whether `winner`, the move that places a node now, is one an undo or redo
+/// step of `peer` may revert.
+// TODO(loro-dev/loro#1358): take that PR's `StepOps` and `Provenance` instead
+// of `peer` and return `provenance.is_own_effective_op(step, winner)`. That
+// also follows a move this peer's undo wrote back to the peer whose placement
+// it restored.
+fn is_own_effective_move(peer: PeerID, winner: IdLp) -> bool {
+    winner.peer == peer
+}
+
+fn is_delete(item: &TreeDiffItem) -> bool {
     matches!(item.action, TreeExternalDiff::Delete { .. })
 }
 
@@ -262,52 +250,90 @@ fn tree_state<'a>(state: &'a mut DocState, tree: &ContainerID) -> Option<&'a Tre
         .map(|tree| &**tree)
 }
 
-/// Where the nodes of each tree end after an inverse's tree items.
-type Moves = FxHashMap<ContainerID, FxHashMap<TreeID, TreeParentId>>;
-
-/// Whether `node` is deleted, directly or below a deleted node, once the nodes
-/// in `ends` are where the inverse puts them.
-fn ends_deleted(tree: &TreeState, ends: &FxHashMap<TreeID, TreeParentId>, node: TreeID) -> bool {
-    let mut node = node;
-    // Bounded like `TreeState::is_node_deleted`, against a cycle.
-    let mut remaining = tree.node_count() + ends.len();
-    loop {
-        let parent = match ends.get(&node) {
-            Some(parent) => Some(*parent),
-            None => tree.parent(&node),
-        };
-        match parent {
-            Some(TreeParentId::Root) => return false,
-            Some(TreeParentId::Node(parent)) => node = parent,
-            Some(TreeParentId::Deleted | TreeParentId::Unexist) | None => return true,
-        }
-        if remaining == 0 {
-            return true;
-        }
-        remaining -= 1;
+/// Whether `cid` is deleted, by the cached check when the container is
+/// registered.
+fn is_deleted(state: &mut DocState, cid: &ContainerID) -> bool {
+    match state.arena.id_to_idx(cid) {
+        Some(idx) => state.is_deleted(idx),
+        None => !state.get_reachable(cid),
     }
 }
 
-/// Whether `cid` ends below a deleted node of one of the trees in `moves`: in
-/// the metadata of such a node, at any depth.
-fn ends_hidden(state: &mut DocState, cid: &ContainerID, moves: &Moves) -> bool {
-    let Some(mut idx) = state.arena.id_to_idx(cid) else {
-        return false;
-    };
-    while let Some(parent) = state.arena.get_parent(idx) {
-        if parent.get_type() == ContainerType::Tree && idx.get_type() == ContainerType::Map {
-            let tree_id = state.arena.idx_to_id(parent).unwrap();
-            if let (Some(ends), Some(ContainerID::Normal { peer, counter, .. })) =
-                (moves.get(&tree_id), state.arena.idx_to_id(idx))
-            {
-                let node = TreeID::new(peer, counter);
-                match state.container_state_mut(parent).as_tree_state() {
-                    Some(tree) if !ends_deleted(tree, ends, node) => {}
-                    _ => return true,
+/// Where the nodes of each tree end after an inverse's tree items, and which
+/// nodes are deleted then.
+#[derive(Default)]
+struct Ends {
+    moved: FxHashMap<ContainerIdx, FxHashMap<TreeID, TreeParentId>>,
+    /// Answers of [`Self::deleted`]: several entries of a batch are usually
+    /// below the same node.
+    deleted: FxHashMap<(ContainerIdx, TreeID), bool>,
+}
+
+impl Ends {
+    fn is_tree(&self, state: &DocState, cid: &ContainerID) -> bool {
+        state
+            .arena
+            .id_to_idx(cid)
+            .is_some_and(|idx| self.moved.contains_key(&idx))
+    }
+
+    /// Whether `node` is deleted, directly or below a deleted node, once the
+    /// moved nodes are where the inverse puts them.
+    fn deleted(&mut self, state: &mut DocState, tree_idx: ContainerIdx, node: TreeID) -> bool {
+        if let Some(&known) = self.deleted.get(&(tree_idx, node)) {
+            return known;
+        }
+        let Some(moved) = self.moved.get(&tree_idx) else {
+            return false;
+        };
+        let ans = match state.container_state_mut(tree_idx).as_tree_state() {
+            None => true,
+            Some(tree) => {
+                let mut at = node;
+                // Bounded like `TreeState::is_node_deleted`, against a cycle.
+                let mut remaining = tree.node_count() + moved.len();
+                loop {
+                    let parent = match moved.get(&at) {
+                        Some(parent) => Some(*parent),
+                        None => tree.parent(&at),
+                    };
+                    match parent {
+                        Some(TreeParentId::Root) => break false,
+                        Some(TreeParentId::Node(parent)) => at = parent,
+                        Some(TreeParentId::Deleted | TreeParentId::Unexist) | None => break true,
+                    }
+                    if remaining == 0 {
+                        break true;
+                    }
+                    remaining -= 1;
                 }
             }
-        }
-        idx = parent;
+        };
+        self.deleted.insert((tree_idx, node), ans);
+        ans
     }
-    false
+
+    /// Whether `cid` ends below a deleted node of one of the trees: in the
+    /// metadata of such a node, at any depth.
+    fn hides(&mut self, state: &mut DocState, cid: &ContainerID) -> bool {
+        let Some(mut idx) = state.arena.id_to_idx(cid) else {
+            return false;
+        };
+        while let Some(parent) = state.arena.get_parent(idx) {
+            if parent.get_type() == ContainerType::Tree
+                && idx.get_type() == ContainerType::Map
+                && self.moved.contains_key(&parent)
+            {
+                let node = state
+                    .arena
+                    .idx_to_id(idx)
+                    .and_then(|meta| TreeID::from_meta_container(&meta));
+                if node.is_some_and(|node| self.deleted(state, parent, node)) {
+                    return true;
+                }
+            }
+            idx = parent;
+        }
+        false
+    }
 }

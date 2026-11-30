@@ -45,10 +45,11 @@ three produced ops, so the damage reached every peer.
 
 That is for batches of full states: events, and `LoroDoc::diff` given to
 `apply_diff`. Undo and `revert_to` apply a batch computed on the same document,
-which is told apart with `revived_nodes_keep_state`
-(`apply_diff_with_movable_undo`): there a node that comes back keeps the
-metadata it has and the batch's entries are changes to it, see the next two
-sections.
+which is told apart by the batch itself (`DiffBatch::changes_only`, read as
+`DiffBatchMode::Changes` in `apply_diff_with_movable_undo`, which then gives
+`Handler::apply_diff` no set to collect those metadata maps in): there a node
+that comes back keeps the metadata it has and the batch's entries are changes
+to it, see the next two sections.
 
 ## The checkout fallback and `revert_to` report changes, not full states
 
@@ -92,7 +93,7 @@ Before applying, `Marks::resolve` fits the composed inverse to the current
 state:
 
 - It drops entries of containers that end below a deleted node
-  (`ends_hidden`, which follows where the inverse's own tree items put each
+  (`Ends::hides`, which follows where the inverse's own tree items put each
   node). Example: undo of "rename a child, delete its parent" writes the old
   name; the redo of that undo deletes the parent again and does not write the
   new name first.
@@ -111,8 +112,10 @@ ops an undo may revert").
   recorded inverse or checks out
   (`undo_of_a_subtree_deletion_keeps_a_peers_writes_on_both_paths`).
 - A `Delete` is applied only while the node's winning move is this peer's
-  (`tree_revive::keep_own_effective_deletes`, `TreeState::get_last_move_id`,
-  run in `undo_internal_with` on the step's final diff). A deletes a subtree
+  (`tree_revive::keep_own_effective_deletes`, `TreeState::get_last_move_idlp`,
+  run in `undo_internal_with` on the step's final diff; the rule itself is
+  `is_own_effective_move`, to be replaced by loro-dev/loro#1358's
+  `Provenance::is_own_effective_op`). A deletes a subtree
   and undoes that; B then moves the node that came back. A's redo is "delete
   it again", but the node is where B put it now, so the redo leaves it and
   everything below it alone

@@ -20,8 +20,6 @@ use crate::{
     ContainerDiff, DiffEvent, DocDiff, LoroDoc, Subscription,
 };
 
-// Apart from the modules below, so that a branch adding one next to them
-// does not touch this line.
 pub(crate) mod tree_revive;
 
 #[cfg(test)]
@@ -46,9 +44,67 @@ pub struct DiffBatch {
     /// checkout events do carry full states for revived children, so they may be set. See
     /// context/mergeable-containers.md.
     pub full_state: bool,
+    /// Set on batches computed on a doc for the state they are applied to:
+    /// [`DiffBatch::from_changes`] (undo's checkouts, `revert_to`) and recorded undo inverses.
+    /// Every entry is a change to the state the doc has, also for a tree node the batch moves
+    /// back: the node keeps its metadata. Never set together with `full_state`. See
+    /// [`DiffBatchMode`].
+    pub(crate) changes_only: bool,
+}
+
+/// How `LoroDoc::apply_diff` reads a batch's entries for containers that keep an id which
+/// already holds state in the doc. See context/undo-tree-revive.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiffBatchMode {
+    /// Events and hand-built batches: entries are increments, except that a tree `Create`
+    /// comes with the full state of the node's metadata, which is aligned with what a node
+    /// this doc already has kept.
+    Events,
+    /// [`DiffBatch::full_state`]: a mergeable child the batch re-activates carries its full
+    /// state as well.
+    FullState,
+    /// [`DiffBatch::changes_only`]: nothing is aligned.
+    Changes,
 }
 
 impl DiffBatch {
+    /// A batch as events report it, or as [`crate::LoroDoc::diff`] does with `full_state`.
+    pub fn from_parts(
+        cid_to_events: FxHashMap<ContainerID, Diff>,
+        order: Vec<ContainerID>,
+        full_state: bool,
+    ) -> Self {
+        Self {
+            cid_to_events,
+            order,
+            full_state,
+            changes_only: false,
+        }
+    }
+
+    pub(crate) fn mode(&self) -> DiffBatchMode {
+        debug_assert!(!(self.full_state && self.changes_only));
+        if self.changes_only {
+            DiffBatchMode::Changes
+        } else if self.full_state {
+            DiffBatchMode::FullState
+        } else {
+            DiffBatchMode::Events
+        }
+    }
+
+    /// Removes the entries of `containers`.
+    pub(crate) fn remove_containers(&mut self, containers: &[ContainerID]) {
+        if containers.is_empty() {
+            return;
+        }
+        for cid in containers {
+            self.cid_to_events.remove(cid);
+        }
+        self.order
+            .retain(|cid| self.cid_to_events.contains_key(cid));
+    }
+
     pub fn new(diff: Vec<DocDiff>) -> Self {
         let mut map: FxHashMap<ContainerID, Diff> = Default::default();
         let mut order: Vec<ContainerID> = Vec::with_capacity(diff.len());
@@ -64,6 +120,7 @@ impl DiffBatch {
             cid_to_events: map,
             order,
             full_state: false,
+            changes_only: false,
         }
     }
 
@@ -90,6 +147,7 @@ impl DiffBatch {
             cid_to_events: map,
             order,
             full_state: false,
+            changes_only: true,
         }
     }
 
@@ -112,6 +170,7 @@ impl DiffBatch {
         }
         if self.cid_to_events.is_empty() {
             self.full_state = other.full_state;
+            self.changes_only = other.changes_only;
         }
         assert_eq!(
             self.full_state, other.full_state,
@@ -169,6 +228,7 @@ impl DiffBatch {
         }
         if self.cid_to_events.is_empty() {
             self.full_state = other.full_state;
+            self.changes_only = other.changes_only;
         }
         assert_eq!(
             self.full_state, other.full_state,
@@ -209,6 +269,7 @@ impl DiffBatch {
         self.cid_to_events.clear();
         self.order.clear();
         self.full_state = false;
+        self.changes_only = false;
     }
 
     pub(crate) fn has_mixed_text_edits(&self) -> bool {
@@ -798,27 +859,7 @@ impl SealedInverse {
     /// diffs, built now ([`movable_list::RecordedInverse::positional_diff`]).
     /// `None` when the step has to check out instead.
     pub(crate) fn full_diff(&self, doc: &LoroDoc) -> Option<DiffBatch> {
-        let mut diff = self.diff.clone();
-        if !self
-            .tree
-            .resolve(doc, &mut diff, &self.movable_cids(), false)
-        {
-            return None;
-        }
-        for record in &self.movable {
-            if let Some(d) = record.positional_diff(doc) {
-                diff.order.push(record.cid.clone());
-                diff.cid_to_events.insert(record.cid.clone(), d);
-            }
-        }
-        Some(diff)
-    }
-
-    fn movable_cids(&self) -> Vec<ContainerID> {
-        if self.tree.is_empty() {
-            return Vec::new();
-        }
-        self.movable.iter().map(|r| r.cid.clone()).collect()
+        self.fitted(doc, false, |record| record.positional_diff(doc))
     }
 
     /// For verification, with the document checked out at the step's last op:
@@ -827,20 +868,32 @@ impl SealedInverse {
     /// entries are taken as they are. `None` when other peers' later changes
     /// make the two forms differ, so there is nothing to compare.
     pub(crate) fn checkout_form(&self, doc: &LoroDoc, full: &DiffBatch) -> Option<DiffBatch> {
-        if self.tree.is_empty() {
-            return Some(full.clone());
-        }
+        self.fitted(doc, true, |record| {
+            full.cid_to_events.get(&record.cid).cloned()
+        })
+    }
+
+    /// The recorded diffs, fitted to the document's state
+    /// ([`tree_revive::Marks::resolve`], with its `expand`), followed by each
+    /// movable list's positional diff as `positional` gives it.
+    fn fitted(
+        &self,
+        doc: &LoroDoc,
+        expand: bool,
+        positional: impl Fn(&movable_list::RecordedInverse) -> Option<Diff>,
+    ) -> Option<DiffBatch> {
         let mut diff = self.diff.clone();
-        if !self
-            .tree
-            .resolve(doc, &mut diff, &self.movable_cids(), true)
-        {
-            return None;
+        diff.changes_only = true;
+        if !self.tree.is_empty() {
+            let movable: Vec<ContainerID> = self.movable.iter().map(|r| r.cid.clone()).collect();
+            if !self.tree.resolve(doc, &mut diff, &movable, expand) {
+                return None;
+            }
         }
         for record in &self.movable {
-            if let Some(d) = full.cid_to_events.get(&record.cid) {
+            if let Some(d) = positional(record) {
                 diff.order.push(record.cid.clone());
-                diff.cid_to_events.insert(record.cid.clone(), d.clone());
+                diff.cid_to_events.insert(record.cid.clone(), d);
             }
         }
         Some(diff)
@@ -2864,23 +2917,28 @@ pub(crate) fn assert_same_undo_diff(from_checkout: &DiffBatch, recorded: &DiffBa
                             .collect();
                         format!("Map({entries:?})")
                     }
-                    Diff::Text(t) => format!(
-                        "Text({:?})",
-                        delta_ops(t.iter().map(|item| match item {
-                            loro_delta::DeltaItem::Retain { len, attr } =>
-                                (Some(*len), 0, String::new(), attr.clone()),
+                    Diff::Text(t) => {
+                        let ops = delta_ops(t.iter().map(|item| match item {
+                            loro_delta::DeltaItem::Retain { len, attr } => {
+                                (Some(*len), 0, String::new(), attr.clone())
+                            }
                             loro_delta::DeltaItem::Replace {
                                 value,
                                 attr,
                                 delete,
                             } => (None, *delete, value.as_str().to_string(), attr.clone()),
-                        }))
-                    ),
-                    Diff::List(l) => format!(
-                        "List({:?})",
-                        delta_ops(l.iter().map(|item| match item {
-                            loro_delta::DeltaItem::Retain { len, attr } =>
-                                (Some(*len), 0, String::new(), *attr),
+                        }));
+                        // Only plain retains: nothing changes.
+                        if ops.is_empty() {
+                            return None;
+                        }
+                        format!("Text({ops:?})")
+                    }
+                    Diff::List(l) => {
+                        let ops = delta_ops(l.iter().map(|item| match item {
+                            loro_delta::DeltaItem::Retain { len, attr } => {
+                                (Some(*len), 0, String::new(), *attr)
+                            }
                             loro_delta::DeltaItem::Replace {
                                 value,
                                 attr,
@@ -2891,11 +2949,15 @@ pub(crate) fn assert_same_undo_diff(from_checkout: &DiffBatch, recorded: &DiffBa
                                 value.iter().map(|v| format!("{v:?};")).collect::<String>(),
                                 *attr,
                             ),
-                        }))
-                    ),
+                        }));
+                        if ops.is_empty() {
+                            return None;
+                        }
+                        format!("List({ops:?})")
+                    }
                     d => format!("{d:?}"),
                 };
-                (s != "Text([])" && s != "List([])").then(|| (format!("{cid:?}"), s))
+                Some((format!("{cid:?}"), s))
             })
             .collect()
     }
