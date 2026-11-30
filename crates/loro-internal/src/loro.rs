@@ -2297,8 +2297,7 @@ impl LoroDoc {
             &view.map,
             &step,
         )?;
-        // The one place the step is held to the collaboration rule: what it
-        // may revert, and what it restores (`undo::ownership`).
+        // Who placed each tree node the step puts back, at the step's deps.
         let tree_placed_by = match recorded.filter(|_| recorded_used.get()) {
             Some(inv) => {
                 let recorded = inv.tree.placements();
@@ -2324,6 +2323,8 @@ impl LoroDoc {
                 .map(|(node, (_, by))| (node, by))
                 .collect(),
         };
+        // The one place the step is held to the collaboration rule: what it
+        // may revert, and what it restores (`undo::ownership`).
         let (mut decided, mut movable_plans) = {
             let rule = crate::undo::ownership::Ownership::new(step, element_remap);
             let decided = crate::undo::ownership::decide(

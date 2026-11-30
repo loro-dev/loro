@@ -1218,21 +1218,29 @@ pub(crate) fn want_losing_list_ops(
 
 /// Apply losing concurrent `Set`s and `Move`s found by [`LoserScan::run`].
 /// A losing concurrent `Set` that outranks the value a span started from
-/// replaces it (except child containers). A losing concurrent `Move` that
-/// outranks the position a span started from is stored in `inv.losing_moves`
-/// so [`resolve_losing_moves`] anchors the element there instead of `before`.
+/// replaces it. A losing concurrent `Move` that outranks the position a span
+/// started from is stored in `inv.losing_moves` so [`resolve_losing_moves`]
+/// anchors the element there instead of `before`.
+///
+/// Returns the losing values that are child containers: the plan's `Set` (or
+/// recreating `Place`) makes a new child for each, and the caller appends
+/// their contents (`ownership::append_copies`).
 pub(crate) fn take_losing_list_ops(
     inverses: &mut [Inverse],
     wanted: WantedListOps,
     found: &[Loser],
-) {
+) -> Vec<ContainerID> {
+    let mut copies = Vec::new();
     for (n, i, slot) in wanted.sets {
         let Some((id, Some(value))) = &found[slot] else {
             continue;
         };
         let e = &mut inverses[n].before.elements[i];
-        if e.value_id > *id || matches!(value, LoroValue::Container(_)) {
+        if e.value_id > *id {
             continue;
+        }
+        if let LoroValue::Container(child) = value {
+            copies.push(child.clone());
         }
         e.value = value.clone();
         e.value_id = *id;
@@ -1252,6 +1260,7 @@ pub(crate) fn take_losing_list_ops(
             inv.losing_moves.insert(e.id, move_idlp);
         }
     }
+    copies
 }
 
 // The ordered model contains only affected elements and their anchors. Relative

@@ -136,10 +136,16 @@ pub(crate) fn decide(
         movable_list::want_losing_list_ops(doc, lists, &view.map, elements, &rule.step, &mut scan);
     let found = scan.run(&doc.oplog.lock(), &rule.step, step.deps);
     if !found.is_empty() {
-        movable_list::take_losing_list_ops(lists, list_slots, &found);
-        let copies = take_losing_map_writes(doc, diff, &mut keys, key_slots, &found);
+        let mut copies = movable_list::take_losing_list_ops(lists, list_slots, &found);
+        copies.extend(take_losing_map_writes(
+            doc, diff, &mut keys, key_slots, &found,
+        ));
+        // The losing containers come back as copies; an earlier step may
+        // have copied them before.
+        for child in &copies {
+            view.cover(&mut doc.state.lock(), child);
+        }
         append_copies(doc, diff, copies);
-        // The losing containers that come back as copies.
         view.cover_diff(doc, diff);
     }
     Decided {
