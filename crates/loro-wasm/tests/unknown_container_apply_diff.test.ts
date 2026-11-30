@@ -394,7 +394,7 @@ describe("applyDiff with unknown container types", () => {
   });
 
   // Third review of #1142
-  it("rejects an undo into a host the undo manager recreated, without trapping", () => {
+  const recreateHost = () => {
     const doc = loadReviewDoc("recreatedHost");
     const undo = new UndoManager(doc, { mergeInterval: 0 });
     const l = doc.getList("L");
@@ -407,6 +407,19 @@ describe("applyDiff with unknown container types", () => {
     doc.commit();
     // Recreates the map under a new id
     expect(undo.undo()).toBe(true);
+    return { doc, undo };
+  };
+
+  it("rejects an undo into a host the undo manager recreated, without trapping", () => {
+    const { doc, undo } = recreateHost();
+    const before = state(doc);
+    // Used to trap (debug build) or return true half applied
+    expect(() => undo.undo()).toThrowError(/Unknown\(9\)/);
+    expect(state(doc)).toStrictEqual(before);
+  });
+
+  it("leaves a key another peer wrote on the recreated host alone", () => {
+    const { doc, undo } = recreateHost();
     const remote = doc.fork();
     remote.setPeerId(3);
     const k2 = (remote.getList("L").get(0) as LoroMap).ensureMergeableMovableList("k");
@@ -415,8 +428,10 @@ describe("applyDiff with unknown container types", () => {
     remote.commit();
     doc.import(remote.export({ mode: "update", from: doc.oplogVersion() }));
     const before = state(doc);
-    // Used to trap (debug build) or return true half applied
-    expect(() => undo.undo()).toThrowError(/Unknown\(9\)/);
+    // The remote's `k` wins on the new host, so the step leaves it alone: a
+    // no-op that creates nothing (context/undo-log.md, "Which ops an undo may
+    // revert"). It used to trap or return true half applied.
+    expect(undo.undo()).toBe(false);
     expect(state(doc)).toStrictEqual(before);
   });
 });

@@ -421,10 +421,13 @@ fn one_register_collaborative_undo() -> Result<(), LoroError> {
     doc_b.get_map("map").insert("color", "green")?;
     sync(&doc_a, &doc_b);
     undo.record_new_checkpoint()?;
+    // B's later write wins the register, so A's undo leaves it alone: undo
+    // cannot revert changes made by other peers. This used to write "black"
+    // back over "green" (context/undo-log.md, "Which ops an undo may revert").
     undo.undo()?;
     assert_eq!(
         doc_a.get_deep_value().to_json_value(),
-        json!({"map": {"color": "black"}})
+        json!({"map": {"color": "green"}})
     );
     undo.redo()?;
     assert_eq!(
@@ -1666,8 +1669,9 @@ fn undo_collab_list_move() -> LoroResult<()> {
     doc_b.get_movable_list("list").mov(0, 1)?;
     sync(&doc, &doc_b);
     assert_eq!(list.get_value().to_json_value(), json!(["1", "0", "2"]));
-    undo.undo()?;
-    assert_eq!(list.get_value().to_json_value(), json!(["0", "1", "2"]));
+    // Peer 2's concurrent move won, so peer 1's undo leaves it alone.
+    assert!(!undo.undo()?);
+    assert_eq!(list.get_value().to_json_value(), json!(["1", "0", "2"]));
     Ok(())
 }
 

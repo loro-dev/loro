@@ -2031,6 +2031,13 @@ impl LoroDoc {
             self.renew_txn_if_auto_commit(options);
             return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
         }
+        // The ops this step may revert (context/undo-log.md, "Which ops an
+        // undo may revert").
+        let Some(step) = crate::undo::provenance::StepOps::new(&self.oplog().lock(), id_span)
+        else {
+            self.renew_txn_if_auto_commit(options);
+            return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
+        };
 
         let (was_recording, latest_frontiers) = {
             let mut state = self.state.lock();
@@ -2147,6 +2154,7 @@ impl LoroDoc {
                         before,
                         after,
                         before_frontiers: to.clone(),
+                        losing_moves: Default::default(),
                     });
             }
             let mut state = self.state.lock();
@@ -2204,6 +2212,24 @@ impl LoroDoc {
             self._checkout_without_emitting(&latest_frontiers, false, false)?;
             self.set_detached(false);
         }
+        // Text styles follow the same rule per character and style key
+        // (context/undo-text-styles.md); the step's style ops say which texts.
+        let mut style_writes = crate::undo::text_styles::restyle_text_diffs(
+            self,
+            &mut diff,
+            id_span,
+            !recorded_used.get(),
+            &step,
+            &element_remap.provenance,
+            container_remap,
+        );
+        let mut map_writes = crate::undo::provenance::keep_own_effective_map_writes(
+            self,
+            &mut diff,
+            &step,
+            &element_remap.provenance,
+            container_remap,
+        );
         let mut inverse_lists = inverse_lists.take();
         if let Some(inv) = recorded.filter(|_| recorded_used.get()) {
             let mut from_records: Vec<_> = inv
@@ -2239,6 +2265,17 @@ impl LoroDoc {
             element_remap,
             container_remap,
         )?;
+        // The remaining writes decide what undo shows (context/undo-log.md)
+        crate::undo::provenance::let_remaining_writes_decide(
+            self,
+            &mut diff,
+            &mut map_writes,
+            &mut inverse_lists,
+            &step,
+            &spans[0].1,
+            container_remap,
+            element_remap,
+        );
         let mut movable_plans = crate::undo::movable_list::prepare(
             self,
             &mut diff,
@@ -2246,6 +2283,7 @@ impl LoroDoc {
             revived_lists.take(),
             container_remap,
             element_remap,
+            &step,
         );
         self.order_mergeable_removals(&mut diff, container_remap);
         // The document is back at its latest version here: a node another peer
@@ -2326,6 +2364,9 @@ impl LoroDoc {
                 diff.cid_to_events.remove(&cid);
             }
             diff.order.retain(|id| diff.cid_to_events.contains_key(id));
+            // Text styles the step writes back, one op per restored op
+            // (context/undo-text-styles.md)
+            crate::undo::text_styles::apply_style_marks(self, transaction, &mut style_writes)?;
             Ok(())
         })();
         drop(txn);
@@ -2361,6 +2402,15 @@ impl LoroDoc {
             *element_remap = elements_before;
             return Err(e);
         }
+        crate::undo::provenance::record_map_restores(
+            self,
+            map_writes,
+            &mut element_remap.provenance,
+        );
+        crate::undo::text_styles::record_style_restores(
+            style_writes,
+            &mut element_remap.provenance,
+        );
         if let Some(event_a) = &last_event_a {
             before_diff(event_a);
         }
@@ -7413,6 +7463,11 @@ impl GlobalMemoryPool {
 }
 
 impl LoroDocInner {
+    #[inline(always)]
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached.load(Acquire)
+    }
+
     /// On the inner document, so the registry can arm a scope without creating a
     /// temporary `LoroDoc` handle while it holds the transaction lock.
     pub(crate) fn arm_budget_scope_on_txn(&self, txn: &mut Transaction) {

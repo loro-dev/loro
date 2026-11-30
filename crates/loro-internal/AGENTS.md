@@ -18,6 +18,12 @@ over graceful degradation.
 - Undo steps use the inverse recorded at commit (`txn.rs` `local_op_inverse`,
   `undo::LocalInverse`) instead of checkouts; `LORO_VERIFY_UNDO_LOG` compares
   both: [../../context/undo-log.md](../../context/undo-log.md).
+- `src/undo/provenance.rs`: the one rule for which ops an undo/redo may revert
+  (own op still in effect; restored values keep their writer). Map, tree meta
+  and movable-list undo call it; text styles and movable-list identity must too:
+  [../../context/undo-log.md](../../context/undo-log.md), "Which ops an undo may revert".
+- `src/undo/text_styles.rs`: text-style undo applies that rule per character
+  and style key: [../../context/undo-text-styles.md](../../context/undo-text-styles.md).
 - `src/loro.rs`: document-level orchestration for commit, import/export,
   checkout, barriers, state/oplog coordination, and event emission.
   `apply_diff`/`revert_to` roll a failed batch back:

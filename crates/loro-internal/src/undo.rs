@@ -25,8 +25,10 @@ pub(crate) mod tree_revive;
 #[cfg(test)]
 mod atomicity_tests;
 pub(crate) mod movable_list;
+pub(crate) mod provenance;
 #[cfg(test)]
 mod split_span_tests;
+pub(crate) mod text_styles;
 
 /// A batch of diffs.
 ///
@@ -254,13 +256,34 @@ impl DiffBatch {
     }
 
     pub fn transform(&mut self, other: &Self, left_priority: bool) {
+        self.transform_with(other, |_| left_priority);
+    }
+
+    /// Step 3 of [`undo`]: rebase an inverse over `later`, the changes made
+    /// after the span it undoes. Text, list and tree inverses take priority. A
+    /// map key `later` wrote no longer holds the undone value, so the inverse
+    /// leaves it alone: undo must not clobber another peer's write.
+    /// See context/undo-log.md, "The transform still picks the value".
+    fn transform_inverse(&mut self, later: &Self) {
+        self.transform_with(later, |diff| !matches!(diff, Diff::Map(_)));
+    }
+
+    /// Rebase a stack's remote diff over the inverse of an undo/redo step just
+    /// applied. Map keys stay: the step left a key the remote also wrote to
+    /// the remote ([`Self::transform_inverse`]), so it is still the remote's
+    /// write for the items below in the same row.
+    fn transform_remote_over_step(&mut self, step: &Self) {
+        self.transform_with(step, |diff| matches!(diff, Diff::Map(_)));
+    }
+
+    fn transform_with(&mut self, other: &Self, left_priority: impl Fn(&Diff) -> bool) {
         if other.cid_to_events.is_empty() || self.cid_to_events.is_empty() {
             return;
         }
 
         for (idx, diff) in self.cid_to_events.iter_mut() {
             if let Some(b_diff) = other.cid_to_events.get(idx) {
-                diff.transform(b_diff, left_priority);
+                diff.transform(b_diff, left_priority(diff));
             }
         }
     }
@@ -383,6 +406,22 @@ fn transform_cursor(
     }
 }
 
+fn reconcile_revived_remaps_if_needed(
+    doc: &crate::LoroDocInner,
+    container_remap: &Mutex<FxHashMap<ContainerID, ContainerID>>,
+    element_remap: &Mutex<movable_list::ElementRemap>,
+) {
+    if doc.is_detached() {
+        return;
+    }
+    let mut remap = container_remap.lock();
+    let mut elem_remap = element_remap.lock();
+    if elem_remap.needs_reconcile && !doc.is_detached() {
+        movable_list::prune_all_revived_remaps(doc, &mut elem_remap, &mut remap);
+        elem_remap.needs_reconcile = false;
+    }
+}
+
 /// UndoManager is responsible for managing undo/redo from the current peer's perspective.
 ///
 /// Undo/local is local: it cannot be used to undone the changes made by other peers.
@@ -392,7 +431,7 @@ fn transform_cursor(
 pub struct UndoManager {
     peer: Arc<AtomicU64>,
     container_remap: Arc<Mutex<FxHashMap<ContainerID, ContainerID>>>,
-    element_remap: Mutex<movable_list::ElementRemap>,
+    element_remap: Arc<Mutex<movable_list::ElementRemap>>,
     inner: Arc<parking_lot::ReentrantMutex<RefCell<UndoManagerInner>>>,
     _peer_id_change_sub: Subscription,
     _undo_sub: Subscription,
@@ -1432,7 +1471,7 @@ impl Stack {
         }
         self.cached_bytes = None;
         let remote_diff = &mut self.stack.back_mut().unwrap().1;
-        remote_diff.lock().transform(diff, false);
+        remote_diff.lock().transform_remote_over_step(diff);
     }
 
     pub fn clear(&mut self) {
@@ -1874,8 +1913,17 @@ impl UndoManager {
         let remap_containers = Arc::new(Mutex::new(FxHashMap::default()));
         let remap_containers_local = remap_containers.clone();
         let remap_containers_clone = remap_containers.clone();
+        let element_remap = Arc::new(Mutex::new(movable_list::ElementRemap::default()));
+        let element_remap_clone = element_remap.clone();
         let undo_sub = doc.subscribe_root(Arc::new(move |event| match event.event_meta.by {
             EventTriggerKind::Local => {
+                if let Some(doc) = doc_weak.upgrade() {
+                    reconcile_revived_remaps_if_needed(
+                        &doc,
+                        &remap_containers_clone,
+                        &element_remap_clone,
+                    );
+                }
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                 if lock.borrow().processing_undo {
                     // The undo/redo's own commit: its inverse is the opposite
@@ -1919,6 +1967,20 @@ impl UndoManager {
                 }
             }
             EventTriggerKind::Import => {
+                // Keep the same lock order as `perform` (`container_remap` ->
+                // `element_remap` -> `doc.state`) and drop them before locking
+                // `inner`.
+                if let Some(doc) = doc_weak.upgrade() {
+                    let mut remap = remap_containers_clone.lock();
+                    let mut elem_remap = element_remap_clone.lock();
+                    movable_list::prune_revived_remaps(
+                        &doc,
+                        event.events,
+                        &mut elem_remap,
+                        &mut remap,
+                    );
+                }
+
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                 let mut inner = lock.borrow_mut();
 
@@ -1953,16 +2015,53 @@ impl UndoManager {
                     let peer = peer_clone.load(std::sync::atomic::Ordering::Relaxed);
                     doc.oplog.lock().vv().get(&peer).cloned().unwrap_or(0)
                 });
-                let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
-                if lock.borrow().paused {
-                    return;
-                }
-                let mut inner = lock.borrow_mut();
-                inner.undo_stack.clear();
-                inner.redo_stack.clear();
-                inner.group = None;
-                if let Some(next_counter) = next_counter {
-                    inner.next_counter = next_counter;
+                let paused = {
+                    let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
+                    if lock.borrow().paused {
+                        true
+                    } else {
+                        let mut inner = lock.borrow_mut();
+                        inner.undo_stack.clear();
+                        inner.redo_stack.clear();
+                        inner.group = None;
+                        if let Some(next_counter) = next_counter {
+                            inner.next_counter = next_counter;
+                        }
+                        false
+                    }
+                };
+                if !paused {
+                    let mut remap = remap_containers_clone.lock();
+                    let mut elem_remap = element_remap_clone.lock();
+                    remap.clear();
+                    elem_remap.clear();
+                } else if let Some(doc) = doc_weak.upgrade() {
+                    // Reconcile once the state reaches the latest oplog
+                    // frontiers (including a detached `checkout(&oplog_frontiers())`
+                    // that a subsequent `attach()` short-circuits without another
+                    // checkout event). A historical checkout marks reconciliation
+                    // pending until the doc is next observed at latest.
+                    let at_latest = !doc.is_detached() || {
+                        let latest = doc.oplog.lock().frontiers().clone();
+                        doc.state.lock().frontiers == latest
+                    };
+                    let mut remap = remap_containers_clone.lock();
+                    let mut elem_remap = element_remap_clone.lock();
+                    if at_latest {
+                        movable_list::prune_all_revived_remaps(&doc, &mut elem_remap, &mut remap);
+                        for e in event.events {
+                            if let Diff::Tree(tree) = &e.diff {
+                                for item in &tree.diff {
+                                    if let TreeExternalDiff::Create { .. } = &item.action {
+                                        remap.remove(&item.target.associated_meta_container());
+                                    }
+                                }
+                            }
+                        }
+                        elem_remap.needs_reconcile = false;
+                    } else {
+                        elem_remap.needs_reconcile = true;
+                    }
                 }
             }
         }));
@@ -1993,7 +2092,7 @@ impl UndoManager {
         UndoManager {
             peer,
             container_remap: remap_containers,
-            element_remap: Mutex::new(FxHashMap::default()),
+            element_remap,
             inner,
             _peer_id_change_sub: sub,
             _undo_sub: undo_sub,
@@ -2178,6 +2277,11 @@ impl UndoManager {
         // Because users may change the selections during the undo/redo loop, it's
         // more stable to keep the selection stored in the last stack item
         // rather than using the current selection directly.
+        reconcile_revived_remaps_if_needed(
+            &self.doc.inner,
+            &self.container_remap,
+            &self.element_remap,
+        );
         self.record_new_checkpoint()?;
         let end_counter = get_counter_end(doc, self.peer());
         let top = {
@@ -2428,6 +2532,11 @@ impl UndoManager {
     /// Resume the UndoManager after a [`Self::pause`].
     pub fn resume(&self) {
         self.lock_inner().borrow_mut().paused = false;
+        reconcile_revived_remaps_if_needed(
+            &self.doc.inner,
+            &self.container_remap,
+            &self.element_remap,
+        );
     }
 
     /// Returns whether the UndoManager is currently paused.
@@ -2540,7 +2649,7 @@ pub(crate) fn undo(
             // 3. Transform event A'_i based on B_i, call it C_i
             // --------------------------------------------------
             if let Some(event_b_i) = event_b_i {
-                event_a_prime.transform(event_b_i, true);
+                event_a_prime.transform_inverse(event_b_i);
             }
 
             // println!("event_a_prime: {:?}", event_a_prime);

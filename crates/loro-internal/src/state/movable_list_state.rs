@@ -1083,6 +1083,10 @@ impl MovableListState {
         self.inner.walk_user(start, direction, f)
     }
 
+    pub(crate) fn get_list_item_index(&self, id: IdLp, kind: IndexType) -> Option<usize> {
+        self.inner.get_list_item_index(id, kind)
+    }
+
     pub(crate) fn get_elem_at_given_pos(
         &self,
         index: usize,
