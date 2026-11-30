@@ -21,7 +21,9 @@ use crate::{
 };
 
 use super::{
-    provenance::{resolve_remap, Loser, LoserScan, Provenance, StepOps},
+    ownership::{Loser, LoserScan, Ownership, Target},
+    provenance::{Provenance, StepOps},
+    remap::resolve as resolve_remap,
     DiffBatch,
 };
 
@@ -979,7 +981,7 @@ fn nearest_live(
 }
 
 /// Resolve live left/right anchors for each losing concurrent move found by
-/// [`super::provenance::let_remaining_writes_decide`].
+/// [`super::ownership::decide`].
 ///
 /// `MovableListState` retains every move's list item in its B-tree
 /// (`get_list_item_index`), so we read the losing move's slot directly from
@@ -991,8 +993,9 @@ fn resolve_losing_moves(
     current: &mut Snapshot,
     containers: &FxHashMap<ContainerID, ContainerID>,
     remapped: &ElementRemap,
-    step: &StepOps,
+    rule: &Ownership,
 ) -> FxHashMap<(usize, CompactIdLp), FallbackMove> {
+    let step = &rule.step;
     let mut result = FxHashMap::default();
     if inverses.iter().all(|inv| inv.losing_moves.is_empty()) {
         return result;
@@ -1034,11 +1037,7 @@ fn resolve_losing_moves(
                 let Some(&cur_pos) = current_by_id.get(&resolved_id) else {
                     continue;
                 };
-                if move_idlp >= cur_pos
-                    || !remapped
-                        .position_provenance
-                        .is_own_effective_op(step, cur_pos)
-                {
+                if move_idlp >= cur_pos || !rule.owns_position(cur_pos) {
                     continue;
                 }
                 let Some(slot) = list.get_list_item_index(move_idlp, IndexType::ForUser) else {
@@ -1167,7 +1166,7 @@ pub(crate) struct WantedListOps {
 
 /// Rule addition 1 for movable-list values and move positions
 /// (context/undo-log.md, "What undo shows"), with
-/// [`super::provenance::let_remaining_writes_decide`]: undo removes this peer's
+/// [`super::ownership::decide`]: undo removes this peer's
 /// winning `Set`/`Move` and the remaining writes decide. Registers wanted
 /// elements in `scan` for one combined history scan.
 pub(crate) fn want_losing_list_ops(
@@ -1200,14 +1199,15 @@ pub(crate) fn want_losing_list_ops(
             let after_entry = after.get(&e.id);
             if let Some(idx) = orig_idx {
                 if after_entry.map(|(v, _)| *v) != Some(e.value_id) {
-                    sets.push((n, i, scan.want_list_elem(idx, e.id)));
+                    sets.push((n, i, scan.want(Target::ListValue(idx, e.id))));
                 }
             }
             if let (Some(idx), Some(&(_, after_pos))) = (current_idx, after_entry) {
                 if after_pos != e.position {
                     let resolved_id = remapped.resolve_in(doc, step, &inv.cid, containers, e.id);
-                    let slot = scan.want_list_move(idx, resolved_id);
-                    let alt_slot = (resolved_id != e.id).then(|| scan.want_list_move(idx, e.id));
+                    let slot = scan.want(Target::ListPosition(idx, resolved_id));
+                    let alt_slot =
+                        (resolved_id != e.id).then(|| scan.want(Target::ListPosition(idx, e.id)));
                     moves.push((n, i, slot, alt_slot));
                 }
             }
@@ -1307,9 +1307,10 @@ impl Model {
         containers: &FxHashMap<ContainerID, ContainerID>,
         edits: &mut Vec<Edit>,
         preflight: &mut NativePreflight,
-        step: &StepOps,
+        rule: &Ownership,
         fallback_moves: &FxHashMap<(usize, CompactIdLp), FallbackMove>,
     ) {
+        let step = &rule.step;
         let before: FxHashMap<_, _> = inverse.before.elements.iter().map(|e| (e.id, e)).collect();
         let after: FxHashMap<_, _> = inverse.after.elements.iter().map(|e| (e.id, e)).collect();
         for e in &inverse.after.elements {
@@ -1327,11 +1328,8 @@ impl Model {
         let is_own_effective_move = |keys: &FxHashMap<CompactIdLp, FractionalIndex>,
                                      order: &BTreeMap<FractionalIndex, Element>,
                                      id: CompactIdLp| {
-            keys.get(&id).is_some_and(|key| {
-                remapped
-                    .position_provenance
-                    .is_own_effective_op(step, order[key].position)
-            })
+            keys.get(&id)
+                .is_some_and(|key| rule.owns_position(order[key].position))
         };
 
         let repositioned: FxHashSet<_> = inverse
@@ -1426,10 +1424,7 @@ impl Model {
                         let element = self.order.get_mut(key).unwrap();
                         // Only a value this step wrote and that is still in
                         // effect is undone; another peer's later set stays.
-                        if remapped
-                            .provenance
-                            .is_own_effective_op(step, element.value_id)
-                        {
+                        if rule.owns_value(element.value_id) {
                             let value = remap_value(&e.value, containers);
                             if value != element.value {
                                 if let LoroValue::Container(cid) = &element.value {
@@ -1462,8 +1457,9 @@ pub(crate) fn prepare(
     revivals: Revivals,
     containers: &FxHashMap<ContainerID, ContainerID>,
     remapped: &ElementRemap,
-    step: &StepOps,
+    rule: &Ownership,
 ) -> FxHashMap<ContainerID, Plan> {
+    let step = &rule.step;
     let mut grouped: FxHashMap<ContainerID, Vec<Inverse>> = FxHashMap::default();
     for inverse in inverses.into_iter().rev() {
         grouped
@@ -1495,7 +1491,7 @@ pub(crate) fn prepare(
                     containers,
                     &mut Vec::new(),
                     &mut NativePreflight::default(),
-                    step,
+                    rule,
                     &empty_fallbacks,
                 );
             }
@@ -1548,7 +1544,7 @@ pub(crate) fn prepare(
             &mut current,
             containers,
             remapped,
-            step,
+            rule,
         );
         let mut model = Model::new(&current.elements);
         let mut edits = Vec::new();
@@ -1562,7 +1558,7 @@ pub(crate) fn prepare(
                 containers,
                 &mut edits,
                 &mut preflight,
-                step,
+                rule,
                 &fallback_moves,
             );
         }

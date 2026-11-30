@@ -11,14 +11,13 @@
 //! subtree as well, and nothing for containers that end below a deleted node.
 //! [`Marks::resolve`] brings the recorded inverse to that form.
 
-use loro_common::{ContainerID, ContainerType, IdLp, PeerID, TreeID};
+use loro_common::{ContainerID, ContainerType, TreeID};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     container::idx::ContainerIdx,
-    delta::{TreeDiffItem, TreeExternalDiff},
+    delta::TreeExternalDiff,
     event::Diff,
-    loro::resolve_container_remap,
     state::{DocState, TreeParentId, TreeState},
     LoroDoc,
 };
@@ -175,71 +174,6 @@ impl Marks {
         }
         true
     }
-}
-
-/// Drops each `Delete` of a node whose winning move is another peer's: an undo
-/// or redo may revert an op only while it is in effect (context/undo-log.md,
-/// "Which ops an undo may revert"). A deleted a subtree and undid that; B then
-/// moved the node that came back. A's redo is "delete the node again", but the
-/// node is where B put it now, so the redo leaves it, and everything below it,
-/// alone. This peer's own later moves do not protect a node.
-pub(crate) fn keep_own_effective_deletes(
-    doc: &LoroDoc,
-    diff: &mut DiffBatch,
-    peer: PeerID,
-    container_remap: &FxHashMap<ContainerID, ContainerID>,
-) {
-    if !diff
-        .cid_to_events
-        .values()
-        .any(|d| matches!(d, Diff::Tree(items) if items.iter().any(is_delete)))
-    {
-        return;
-    }
-    let mut state = doc.app_state().lock();
-    let mut emptied = Vec::new();
-    for (cid, d) in diff.cid_to_events.iter_mut() {
-        let Diff::Tree(items) = d else {
-            continue;
-        };
-        if !items.iter().any(is_delete) {
-            continue;
-        }
-        let (tree_id, _) = resolve_container_remap(cid.clone(), container_remap);
-        let Some(tree) = tree_state(&mut state, &tree_id) else {
-            continue;
-        };
-        // Only a node's first item sees the state as it is now.
-        let mut seen = FxHashSet::default();
-        items.diff.retain(|item| {
-            if !seen.insert(item.target) || !is_delete(item) {
-                return true;
-            }
-            let (meta, _) =
-                resolve_container_remap(item.target.associated_meta_container(), container_remap);
-            let node = TreeID::from_meta_container(&meta).unwrap_or(item.target);
-            tree.get_last_move_idlp(&node)
-                .is_none_or(|winner| is_own_effective_move(peer, winner))
-        });
-        if items.is_empty() {
-            emptied.push(cid.clone());
-        }
-    }
-    diff.remove_containers(&emptied);
-}
-
-/// Whether `winner`, the move that places a node now, is one an undo or redo
-/// step of `peer` may revert.
-// TODO(loro-dev/loro#1358): take that PR's `StepOps` and `Provenance` instead
-// of `peer` and return `provenance.is_own_effective_op(step, winner)`. That
-// also follows a move this peer's undo wrote back to the peer whose placement
-// it restored.
-fn is_own_effective_move(peer: PeerID, winner: IdLp) -> bool {
-    winner.peer == peer
-}
-
-fn is_delete(item: &TreeDiffItem) -> bool {
-    matches!(item.action, TreeExternalDiff::Delete { .. })
 }
 
 fn tree_state<'a>(state: &'a mut DocState, tree: &ContainerID) -> Option<&'a TreeState> {

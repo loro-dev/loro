@@ -61,6 +61,18 @@ pub(crate) fn resolve_live<'a>(
     id
 }
 
+/// `id` through `remap`, a step's [`ContainerView::map`]: the container an
+/// earlier undo recreated in its place, if the step follows it there.
+pub(crate) fn resolve<'a>(
+    remap: &'a FxHashMap<ContainerID, ContainerID>,
+    mut id: &'a ContainerID,
+) -> &'a ContainerID {
+    while let Some(next) = remap.get(id) {
+        id = next;
+    }
+    id
+}
+
 /// One step's container remap: the stored entries it follows, then the ones
 /// it adds itself.
 ///

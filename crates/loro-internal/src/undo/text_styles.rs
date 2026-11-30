@@ -1,6 +1,6 @@
 //! Text styles of an undo/redo step, decided per character and style key by
-//! the rule in `undo::provenance` (context/undo-log.md, "Which ops an undo may
-//! revert").
+//! the rule (context/undo-log.md, "Which ops an undo may revert"), as one kind
+//! of target of `undo::ownership::decide`.
 //!
 //! The transformed inverse of a step is positional: it cannot tell which style
 //! keys a collaborator changed after the step (import events report a run's
@@ -16,7 +16,7 @@ use loro_delta::DeltaItem;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::provenance::{resolve_remap, Provenance, StepOps};
+use super::{ownership::Ownership, remap::resolve as resolve_remap};
 use crate::{
     container::{
         idx::ContainerIdx,
@@ -54,7 +54,7 @@ pub(crate) struct StyleWrites {
 ///   no style. That write is a separate mark per restored op (adjacent ranges
 ///   restoring different peers' ops must stay separate ops, each with its own
 ///   provenance), and the diff's write of the key is dropped;
-/// - not [`Provenance::is_own_effective_op`]: another peer's op is in effect;
+/// - not [`Ownership::owns_value`]: another peer's op is in effect;
 ///   the diff's write of the key is dropped;
 /// - otherwise (another op of this peer, e.g. on text an earlier undo/redo
 ///   re-inserted, which the step's ops do not cover) the diff's write stands.
@@ -69,8 +69,7 @@ pub(crate) fn restyle_text_diffs(
     diff: &mut DiffBatch,
     span: IdSpan,
     has_style_ops: bool,
-    step: &StepOps,
-    provenance: &Provenance,
+    rule: &Ownership,
     view: &mut super::remap::ContainerView,
 ) -> StyleWrites {
     let mut writes = StyleWrites::default();
@@ -100,8 +99,8 @@ pub(crate) fn restyle_text_diffs(
     if texts.is_empty() {
         return writes;
     }
-    let in_step = |op: &StyleOp| step.contains(op.idlp());
-    let may_revert = |op: &StyleOp| provenance.is_own_effective_op(step, op.idlp());
+    let in_step = |op: &StyleOp| rule.step.contains(op.idlp());
+    let may_revert = |op: &StyleOp| rule.owns_value(op.idlp());
     let mut kept = Vec::new();
     for (cid, styled, step_ops) in texts {
         // The step's style ops may mark a text its diff does not name.

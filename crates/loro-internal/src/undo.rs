@@ -24,6 +24,7 @@ pub(crate) mod tree_revive;
 #[cfg(test)]
 mod atomicity_tests;
 pub(crate) mod movable_list;
+pub(crate) mod ownership;
 pub(crate) mod provenance;
 pub(crate) mod remap;
 #[cfg(test)]

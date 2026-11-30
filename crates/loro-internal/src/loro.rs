@@ -2217,24 +2217,6 @@ impl LoroDoc {
         // is written when the step succeeds.
         let mut view = crate::undo::remap::ContainerView::new(container_remap, id_span);
         view.cover_diff(self, &diff);
-        // Text styles follow the same rule per character and style key
-        // (context/undo-text-styles.md); the step's style ops say which texts.
-        let style_writes = crate::undo::text_styles::restyle_text_diffs(
-            self,
-            &mut diff,
-            id_span,
-            !recorded_used.get(),
-            &step,
-            &element_remap.provenance,
-            &mut view,
-        );
-        let mut map_writes = crate::undo::provenance::keep_own_effective_map_writes(
-            self,
-            &mut diff,
-            &step,
-            &element_remap.provenance,
-            &view.map,
-        );
         let mut inverse_lists = inverse_lists.take();
         let revived_lists = revived_lists.take();
         crate::undo::movable_list::cover_remaps(self, &mut view, &inverse_lists, &revived_lists);
@@ -2280,37 +2262,35 @@ impl LoroDoc {
             &view.map,
             &step,
         )?;
-        // The remaining writes decide what undo shows (context/undo-log.md)
-        crate::undo::provenance::let_remaining_writes_decide(
-            self,
-            &mut diff,
-            &mut map_writes,
-            &mut inverse_lists,
-            &step,
-            &spans[0].1,
-            &view.map,
-            element_remap,
-        );
-        // The losing containers that come back as copies.
-        view.cover_diff(self, &diff);
-        let mut movable_plans = crate::undo::movable_list::prepare(
-            self,
-            &mut diff,
-            inverse_lists,
-            revived_lists,
-            &view.map,
-            element_remap,
-            &step,
-        );
+        // The one place the step is held to the collaboration rule: what it
+        // may revert, and what it restores (`undo::ownership`).
+        let (style_writes, mut movable_plans) = {
+            let rule = crate::undo::ownership::Ownership::new(step, element_remap);
+            let style_writes = crate::undo::ownership::decide(
+                self,
+                &crate::undo::ownership::Step {
+                    rule,
+                    span: id_span,
+                    deps: &spans[0].1,
+                    has_style_ops: !recorded_used.get(),
+                },
+                &mut diff,
+                &mut inverse_lists,
+                &mut view,
+                element_remap,
+            );
+            let movable_plans = crate::undo::movable_list::prepare(
+                self,
+                &mut diff,
+                inverse_lists,
+                revived_lists,
+                &view.map,
+                element_remap,
+                &rule,
+            );
+            (style_writes, movable_plans)
+        };
         self.order_mergeable_removals(&mut diff, &view.map);
-        // The document is back at its latest version here: a node another peer
-        // has moved since is not deleted (context/undo-tree-revive.md).
-        crate::undo::tree_revive::keep_own_effective_deletes(
-            self,
-            &mut diff,
-            id_span.peer,
-            &view.map,
-        );
         // A step that would recreate an unknown container is rejected as a
         // whole, before anything is applied
         let rejected = self
