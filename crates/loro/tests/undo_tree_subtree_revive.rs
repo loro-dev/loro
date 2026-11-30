@@ -265,6 +265,169 @@ fn undo_of_a_subtree_deletion_keeps_what_a_peer_wrote_inside_it() {
     assert_eq!(a.get_deep_value(), b.get_deep_value());
 }
 
+/// The same on both paths: `grouped` puts the deletion in one undo item with a
+/// later edit, split by the peer's change, which undo handles by checking the
+/// document out. A checkout of this peer's own versions does not see what the
+/// other peer wrote, and it used to write the subtree's old state over it
+/// (the name back to `base`, `added` deleted), for every peer.
+#[test]
+fn undo_of_a_subtree_deletion_keeps_a_peers_writes_on_both_paths() {
+    for grouped in [false, true] {
+        let a = peer(1);
+        let tree = a.get_tree("t");
+        let parent = tree.create(TreeParentId::Root).unwrap();
+        let child = tree.create(parent).unwrap();
+        let meta = tree.get_meta(child).unwrap();
+        meta.insert("name", "base").unwrap();
+        meta.insert_container("list", LoroList::new())
+            .unwrap()
+            .push("a")
+            .unwrap();
+        a.commit();
+        let b = peer(2);
+        sync(&a, &b);
+
+        let mut undo = undo_manager(&a);
+        if grouped {
+            undo.group_start().unwrap();
+        }
+        tree.delete(parent).unwrap();
+        a.commit();
+        // B has not seen the deletion yet.
+        let b_meta = b.get_tree("t").get_meta(child).unwrap();
+        b_meta.insert("name", "remote").unwrap();
+        b_meta.insert("added", true).unwrap();
+        b_meta
+            .get("list")
+            .unwrap()
+            .into_container()
+            .unwrap()
+            .into_list()
+            .unwrap()
+            .push("b")
+            .unwrap();
+        b.commit();
+        sync(&b, &a);
+        if grouped {
+            a.get_map("other").insert("k", 1).unwrap();
+            a.commit();
+            undo.group_end();
+        }
+        assert_eq!(undo.undo_count(), 1, "grouped {grouped}");
+
+        let expected = json!({"name": "remote", "added": true, "list": ["a", "b"]});
+        for round in 0..2 {
+            assert!(undo.undo().unwrap());
+            assert!(!tree.is_node_deleted(&child).unwrap());
+            assert_eq!(
+                meta_json(&a, child),
+                expected,
+                "grouped {grouped} round {round}"
+            );
+            if grouped {
+                // The later edit of the same item is undone with it.
+                assert_eq!(
+                    a.get_map("other").get_deep_value().to_json_value(),
+                    json!({})
+                );
+                b.get_map("other");
+            }
+            sync(&a, &b);
+            assert_eq!(
+                meta_json(&b, child),
+                expected,
+                "grouped {grouped} round {round}"
+            );
+            assert_eq!(a.get_deep_value(), b.get_deep_value());
+            assert!(undo.redo().unwrap());
+            assert!(tree.is_node_deleted(&child).unwrap());
+        }
+    }
+}
+
+/// A deletes a subtree and undoes it; B then moves the node that came back.
+/// A's redo would delete the node B has just placed, with everything below
+/// it. B's move is the node's winning op now, not A's, so the redo leaves the
+/// node alone. `by_checkout`: the step also edits a mergeable list, which
+/// makes undo and redo check the document out.
+#[test]
+fn redo_of_a_deletion_leaves_a_node_a_peer_moved_since() {
+    for by_checkout in [false, true] {
+        let a = peer(1);
+        let tree = a.get_tree("t");
+        let parent = tree.create(TreeParentId::Root).unwrap();
+        let child = tree.create(parent).unwrap();
+        let elsewhere = tree.create(TreeParentId::Root).unwrap();
+        tree.get_meta(child).unwrap().insert("name", "c").unwrap();
+        a.commit();
+        let b = peer(2);
+        sync(&a, &b);
+
+        let mut undo = undo_manager(&a);
+        if by_checkout {
+            tree.get_meta(elsewhere)
+                .unwrap()
+                .ensure_mergeable_list("log")
+                .unwrap()
+                .push(1)
+                .unwrap();
+        }
+        tree.delete(parent).unwrap();
+        a.commit();
+        assert!(undo.undo().unwrap());
+        assert!(!tree.is_node_deleted(&parent).unwrap());
+        sync(&a, &b);
+        b.get_tree("t").mov(parent, elsewhere).unwrap();
+        b.commit();
+        sync(&b, &a);
+
+        undo.redo().unwrap();
+        assert!(
+            !tree.is_node_deleted(&parent).unwrap(),
+            "by_checkout {by_checkout}"
+        );
+        assert!(!tree.is_node_deleted(&child).unwrap());
+        assert_eq!(tree.parent(parent), Some(TreeParentId::Node(elsewhere)));
+        assert_eq!(meta_json(&a, child), json!({"name": "c"}));
+        sync(&a, &b);
+        assert_eq!(a.get_deep_value(), b.get_deep_value());
+        assert!(!b.get_tree("t").is_node_deleted(&parent).unwrap());
+    }
+}
+
+/// Without a later move by anyone else the redo deletes the node, also when
+/// another peer edited other nodes in between.
+#[test]
+fn redo_of_a_deletion_still_deletes_when_no_peer_moved_the_node() {
+    let a = peer(1);
+    let tree = a.get_tree("t");
+    let parent = tree.create(TreeParentId::Root).unwrap();
+    let child = tree.create(parent).unwrap();
+    let elsewhere = tree.create(TreeParentId::Root).unwrap();
+    a.commit();
+    let b = peer(2);
+    sync(&a, &b);
+    let mut undo = undo_manager(&a);
+    tree.delete(parent).unwrap();
+    a.commit();
+    assert!(undo.undo().unwrap());
+    sync(&a, &b);
+    // B moves another node and renames the child; neither is the node's move.
+    b.get_tree("t").mov(elsewhere, parent).unwrap();
+    b.get_tree("t")
+        .get_meta(child)
+        .unwrap()
+        .insert("name", "b")
+        .unwrap();
+    b.commit();
+    sync(&b, &a);
+
+    assert!(undo.redo().unwrap());
+    assert!(tree.is_node_deleted(&parent).unwrap());
+    sync(&a, &b);
+    assert_eq!(a.get_deep_value(), b.get_deep_value());
+}
+
 /// A step that edits a node and then deletes its parent: the undo brings the
 /// subtree back and reverts the edit, and the redo is one deletion again.
 #[test]

@@ -7,17 +7,15 @@
 //! back as it is. The move that brings a node back is recorded as a `Delete`
 //! again ([`Role::Retire`]), so its redo needs no checkout either.
 //!
-//! A checkout reports the same step as a `Create` for every node of the
-//! subtree and the full state of every container below them. [`Marks::resolve`]
-//! builds that form from the state when the recorded inverse is verified, and
-//! rejects the few shapes whose checkout form is not modelled.
+//! A checkout reports the same step with a `Create` for every node of the
+//! subtree as well, and nothing for containers that end below a deleted node.
+//! [`Marks::resolve`] brings the recorded inverse to that form.
 
-use loro_common::{ContainerID, ContainerType, HasId, HasIdSpan, IdSpan, Lamport, TreeID};
+use loro_common::{ContainerID, ContainerType, PeerID, TreeID};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    container::idx::ContainerIdx,
-    delta::{ResolvedMapValue, TreeExternalDiff},
+    delta::TreeExternalDiff,
     event::Diff,
     state::{DocState, TreeParentId, TreeState},
     LoroDoc,
@@ -43,30 +41,6 @@ pub(crate) struct Marks(Option<Box<Roles>>);
 struct Roles {
     revive: Vec<(ContainerID, TreeID)>,
     retire: Vec<(ContainerID, TreeID)>,
-}
-
-/// A step's ops: its id span, and its lamports (a peer's lamports grow with
-/// its counters).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Step {
-    span: IdSpan,
-    start: Lamport,
-    end: Lamport,
-}
-
-impl Step {
-    pub(crate) fn new(doc: &LoroDoc, span: IdSpan) -> Option<Self> {
-        let oplog = doc.oplog().lock();
-        Some(Self {
-            span,
-            start: oplog.get_lamport_at(span.id_start())?,
-            end: oplog.get_lamport_at(span.id_last())?,
-        })
-    }
-
-    fn wrote(&self, idlp: loro_common::IdLp) -> bool {
-        idlp.peer == self.span.peer && (self.start..=self.end).contains(&idlp.lamport)
-    }
 }
 
 impl Marks {
@@ -99,38 +73,28 @@ impl Marks {
         })
     }
 
-    /// The metadata maps of the nodes this inverse moves back. They keep the
-    /// state they have, and the inverse's entries for them are changes to it.
-    pub(crate) fn kept_metas(&self) -> FxHashSet<ContainerID> {
-        self.0
-            .iter()
-            .flat_map(|roles| roles.revive.iter())
-            .map(|(_, node)| node.associated_meta_container())
-            .collect()
-    }
-
     /// Fits `diff`, a composed inverse with these marks, to the document's
     /// current state. Returns `false` for a shape whose checkout form is not
     /// modelled here; undo then checks out.
     ///
     /// A checkout retreats the step op by op, so its tree items are the
-    /// recorded ones in the same order. What differs is what it leaves out and
-    /// adds around them:
+    /// recorded ones in the same order, and for a node that kept its state it
+    /// reports what the step changed in its metadata, as the recorded inverse
+    /// does (`DocState::apply_diff`, `record_changes_only`). Two things differ:
     ///
     /// - It reports nothing for a container that ends below a deleted node, so
     ///   those entries are dropped: the edits an undo made inside a subtree
     ///   that its redo deletes again, for example.
     /// - It follows the `Create` of a node that comes back with a `Create` for
-    ///   every node below it and the full state of every container below them.
-    ///   With `expand` (verification, on the state at the step's last op) those
-    ///   are added, with the inverse's own entries for such containers applied
-    ///   on top. `false` then also means the two cannot be compared.
+    ///   every node below it. With `expand` (verification, on the state at the
+    ///   step's last op) those are added. Applying them changes nothing: the
+    ///   nodes come back with their ancestor.
     pub(crate) fn resolve(
         &self,
         doc: &LoroDoc,
         diff: &mut DiffBatch,
         movable: &[ContainerID],
-        expand: Option<Step>,
+        expand: bool,
     ) -> bool {
         let Some(roles) = &self.0 else {
             return true;
@@ -194,11 +158,9 @@ impl Marks {
             }
         }
 
-        let Some(step) = expand else {
+        if !expand {
             return true;
-        };
-        // The metadata maps of the nodes a checkout creates, in order.
-        let mut created_metas: Vec<ContainerID> = Vec::new();
+        }
         for (tree_id, revive) in revive.iter() {
             let Some(idx) = state.arena.id_to_idx(tree_id) else {
                 return false;
@@ -209,7 +171,6 @@ impl Marks {
             let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
                 return false;
             };
-            let ends = &moves[*tree_id];
             let mut expanded = Vec::with_capacity(items.len());
             for item in items.drain(..) {
                 let target = item.target;
@@ -217,20 +178,88 @@ impl Marks {
                     && matches!(item.action, TreeExternalDiff::Create { .. });
                 expanded.push(item);
                 if revived {
-                    let from = expanded.len() - 1;
                     tree.push_subtree_creation(target, &mut expanded);
-                    created_metas.extend(
-                        expanded[from..]
-                            .iter()
-                            .filter(|item| !ends_deleted(tree, ends, item.target))
-                            .map(|item| item.target.associated_meta_container()),
-                    );
                 }
             }
             items.diff = expanded;
         }
-        expand_full_states(state, diff, created_metas, step)
+        true
     }
+}
+
+/// Drops each `Delete` of a node whose winning move is another peer's: an undo
+/// or redo may revert an op only while it is in effect (context/undo-log.md,
+/// "Which ops an undo may revert"). A deleted a subtree and undid that; B then
+/// moved the node that came back. A's redo is "delete the node again", but the
+/// node is where B put it now, so the redo leaves it, and everything below it,
+/// alone. This peer's own later moves do not protect a node.
+pub(crate) fn keep_own_effective_deletes(
+    doc: &LoroDoc,
+    diff: &mut DiffBatch,
+    peer: PeerID,
+    container_remap: &FxHashMap<ContainerID, ContainerID>,
+) {
+    if !diff
+        .cid_to_events
+        .values()
+        .any(|d| matches!(d, Diff::Tree(items) if items.iter().any(is_delete)))
+    {
+        return;
+    }
+    let mut state = doc.app_state().lock();
+    let remapped = |mut id: ContainerID| {
+        while let Some(next) = container_remap.get(&id) {
+            id = next.clone();
+        }
+        id
+    };
+    let mut emptied = Vec::new();
+    for (cid, d) in diff.cid_to_events.iter_mut() {
+        let Diff::Tree(items) = d else {
+            continue;
+        };
+        if !items.iter().any(is_delete) {
+            continue;
+        }
+        let Some(tree) = tree_state(&mut state, &remapped(cid.clone())) else {
+            continue;
+        };
+        // Only a node's first item sees the state as it is now.
+        let mut seen = FxHashSet::default();
+        items.diff.retain(|item| {
+            if !seen.insert(item.target) || !is_delete(item) {
+                return true;
+            }
+            let node = match remapped(item.target.associated_meta_container()) {
+                ContainerID::Normal { peer, counter, .. } => TreeID::new(peer, counter),
+                ContainerID::Root { .. } => item.target,
+            };
+            tree.get_last_move_id(&node)
+                .is_none_or(|winner| winner.peer == peer)
+        });
+        if items.is_empty() {
+            emptied.push(cid.clone());
+        }
+    }
+    if !emptied.is_empty() {
+        for cid in &emptied {
+            diff.cid_to_events.remove(cid);
+        }
+        diff.order
+            .retain(|cid| diff.cid_to_events.contains_key(cid));
+    }
+}
+
+fn is_delete(item: &crate::delta::TreeDiffItem) -> bool {
+    matches!(item.action, TreeExternalDiff::Delete { .. })
+}
+
+fn tree_state<'a>(state: &'a mut DocState, tree: &ContainerID) -> Option<&'a TreeState> {
+    let idx = state.arena.id_to_idx(tree)?;
+    state
+        .container_state_mut(idx)
+        .as_tree_state()
+        .map(|tree| &**tree)
 }
 
 /// Where the nodes of each tree end after an inverse's tree items.
@@ -281,94 +310,4 @@ fn ends_hidden(state: &mut DocState, cid: &ContainerID, moves: &Moves) -> bool {
         idx = parent;
     }
     false
-}
-
-/// Adds the full state of `metas` and of every container below them, as a
-/// checkout that creates their nodes reports it: the state at the step's deps.
-/// An entry `diff` already has for one of them is a change recorded before the
-/// node was deleted; it is applied on top of the state they have now.
-fn expand_full_states(
-    state: &mut DocState,
-    diff: &mut DiffBatch,
-    metas: Vec<ContainerID>,
-    step: Step,
-) -> bool {
-    let arena = state.arena.clone();
-    let mut stack: Vec<ContainerIdx> = metas
-        .iter()
-        .rev()
-        .map(|id| arena.register_container(id))
-        .collect();
-    let mut seen = FxHashSet::default();
-    let mut inserted: Vec<ContainerID> = Vec::new();
-    while let Some(idx) = stack.pop() {
-        if !seen.insert(idx) {
-            continue;
-        }
-        let cid = arena.idx_to_id(idx).unwrap();
-        // A container the step created does not exist at its deps.
-        if super::created_in(&cid, step.span) {
-            continue;
-        }
-        let change = diff.cid_to_events.remove(&cid);
-        let mut full = if state.is_container_state_empty(idx) {
-            None
-        } else {
-            Some(state.container_full_diff(idx))
-        };
-        if let Some(Diff::Map(map)) = &full {
-            // A key the step wrote and then set back to its old value has no
-            // recorded entry, and the state only has the step's own op for it.
-            let unknown = map.updated.iter().any(|(key, value)| {
-                step.wrote(value.idlp)
-                    && !matches!(&change, Some(Diff::Map(c)) if c.updated.contains_key(key))
-            });
-            if unknown {
-                return false;
-            }
-        }
-        if let Some(change) = change {
-            match (&mut full, change) {
-                (None, Diff::Map(change)) => {
-                    let mut map = change;
-                    map.updated.retain(|_, v| !is_unset(v));
-                    full = Some(Diff::Map(map));
-                }
-                (Some(Diff::Map(map)), Diff::Map(change)) => {
-                    for (key, value) in change.updated {
-                        if is_unset(&value) {
-                            map.updated.remove(&key);
-                        } else {
-                            map.updated.insert(key, value);
-                        }
-                    }
-                }
-                (None, change @ (Diff::Text(_) | Diff::List(_))) => full = Some(change),
-                (Some(full @ Diff::Text(_)), change @ Diff::Text(_))
-                | (Some(full @ Diff::List(_)), change @ Diff::List(_)) => full.compose_ref(&change),
-                _ => return false,
-            }
-        }
-        let Some(full) = full else {
-            continue;
-        };
-        if full.is_empty() {
-            continue;
-        }
-        let mut children = Vec::new();
-        crate::state::trigger_on_new_container(&full, |c| children.push(c), &arena);
-        stack.extend(children.into_iter().rev());
-        diff.cid_to_events.insert(cid.clone(), full);
-        inserted.push(cid);
-    }
-    // Parents first, after the tree that creates their nodes.
-    let moved: FxHashSet<&ContainerID> = inserted.iter().collect();
-    diff.order
-        .retain(|cid| !moved.contains(cid) && diff.cid_to_events.contains_key(cid));
-    diff.order.extend(inserted);
-    true
-}
-
-fn is_unset(value: &ResolvedMapValue) -> bool {
-    value.value.is_none() && value.idlp == ResolvedMapValue::new_unset().idlp
 }

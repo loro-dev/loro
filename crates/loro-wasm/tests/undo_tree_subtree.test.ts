@@ -162,6 +162,10 @@ describe("undo of a tree deletion", () => {
       expect(undo.redo()).toBe(true);
       expect(doc.toJSON()).toStrictEqual(deleted);
     }
-    expect(cache()).toBe(before);
+    // Verifying recorded inverses (`LORO_VERIFY_UNDO_LOG`, debug builds)
+    // checks the document out for each step, which builds those caches.
+    if (!process.env.LORO_VERIFY_UNDO_LOG) {
+      expect(cache()).toBe(before);
+    }
   });
 });

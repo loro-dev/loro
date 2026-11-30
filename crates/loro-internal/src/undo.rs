@@ -20,12 +20,15 @@ use crate::{
     ContainerDiff, DiffEvent, DocDiff, LoroDoc, Subscription,
 };
 
+// Apart from the modules below, so that a branch adding one next to them
+// does not touch this line.
+pub(crate) mod tree_revive;
+
 #[cfg(test)]
 mod atomicity_tests;
 pub(crate) mod movable_list;
 #[cfg(test)]
 mod split_span_tests;
-pub(crate) mod tree_revive;
 
 /// A batch of diffs.
 ///
@@ -798,7 +801,7 @@ impl SealedInverse {
         let mut diff = self.diff.clone();
         if !self
             .tree
-            .resolve(doc, &mut diff, &self.movable_cids(), None)
+            .resolve(doc, &mut diff, &self.movable_cids(), false)
         {
             return None;
         }
@@ -827,11 +830,10 @@ impl SealedInverse {
         if self.tree.is_empty() {
             return Some(full.clone());
         }
-        let step = tree_revive::Step::new(doc, self.span)?;
         let mut diff = self.diff.clone();
         if !self
             .tree
-            .resolve(doc, &mut diff, &self.movable_cids(), Some(step))
+            .resolve(doc, &mut diff, &self.movable_cids(), true)
         {
             return None;
         }

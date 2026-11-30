@@ -43,7 +43,35 @@ three produced ops, so the damage reached every peer.
 - `Move` of a node that is deleted now: the node is moved back, and the entry
   for its metadata, if any, is an increment.
 
-`revert_to`, `apply_diff` and the checkout fallback of undo all go through it.
+That is for batches of full states: events, and `LoroDoc::diff` given to
+`apply_diff`. Undo and `revert_to` apply a batch computed on the same document,
+which is told apart with `revived_nodes_keep_state`
+(`apply_diff_with_movable_undo`): there a node that comes back keeps the
+metadata it has and the batch's entries are changes to it, see the next two
+sections.
+
+## The checkout fallback and `revert_to` report changes, not full states
+
+A checkout between two versions of this peer's history cannot see what other
+peers wrote later. For a subtree that was deleted in between it is worse: those
+writes produced no event either, so the undo stack's remote diff has nothing to
+rebase the step over. Aligning a revived node with its full state at the
+step's deps therefore wrote the old state over them: A deletes a parent; B, who
+has not seen that yet, renames a child and adds a key; A imports that and then
+undoes an item that also holds a later edit (two spans, so undo checks out).
+The name went back and the key was deleted, on every peer.
+
+`DocState::apply_diff` now treats the metadata map of each tree `Create` as
+kept (`creates_tree_meta`, `KeptChange`) for checkouts with
+`record_changes_only` too, which is what undo's `checkout_calc_diff` and
+`revert_to` use, as it already did for imports. `DiffBatch::from_changes` then
+carries what changed in that map and in the containers below it between the
+two versions, and nothing when nothing did. Applied to the current state, that
+reverts the step's own edits and leaves everyone else's.
+
+For `revert_to` the first of the two versions is the current state, so the
+changes are the whole difference and the result is the target state, as
+before.
 
 ## Recorded inverses (`txn.rs` `tree_op_inverse`, `undo/tree_revive.rs`)
 
@@ -55,11 +83,10 @@ three produced ops, so the damage reached every peer.
 Recording is O(1): the node's place. Nothing of the subtree is copied, so a
 step's memory does not grow with what it deletes.
 
-Undo applies the recorded `Create` as one move. The metadata maps of the nodes
-it brings back are passed to `apply_diff_with_movable_undo` as `kept_revivals`
-and taken out of `revived_full_state`: they keep the state they have, and the
-inverse's other entries for containers in the subtree (a rename made earlier in
-the same step) are applied as the increments they are.
+Undo applies the recorded `Create` as one move. The nodes it brings back keep
+the state they have, and the inverse's other entries for containers in the
+subtree (a rename made earlier in the same step) are applied as the increments
+they are.
 
 Before applying, `Marks::resolve` fits the composed inverse to the current
 state:
@@ -76,38 +103,44 @@ state:
 
 ### What it means for collaboration
 
-The step reverts this peer's deletion and nothing else. What another peer
-wrote inside the subtree while it was deleted here (a key, list items, a new
-child node) comes back with it
-(`undo_of_a_subtree_deletion_keeps_what_a_peer_wrote_inside_it`). The checkout
-fallback instead aligns the subtree with its state at the step's deps and so
-reverts such writes: a checkout of two versions of this peer's history cannot
-see them, and no event was emitted for them while the subtree was hidden. The
-two paths differ only there.
+A step reverts this peer's ops and nothing else (context/undo-log.md, "Which
+ops an undo may revert").
+
+- What another peer wrote inside the subtree while it was deleted here (a key,
+  list items, a new child node) comes back with it, whether the step uses its
+  recorded inverse or checks out
+  (`undo_of_a_subtree_deletion_keeps_a_peers_writes_on_both_paths`).
+- A `Delete` is applied only while the node's winning move is this peer's
+  (`tree_revive::keep_own_effective_deletes`, `TreeState::get_last_move_id`,
+  run in `undo_internal_with` on the step's final diff). A deletes a subtree
+  and undoes that; B then moves the node that came back. A's redo is "delete
+  it again", but the node is where B put it now, so the redo leaves it and
+  everything below it alone
+  (`redo_of_a_deletion_leaves_a_node_a_peer_moved_since`). This peer's own
+  later moves do not protect a node, and neither do a peer's edits of the
+  node's metadata or moves of other nodes. Only `Delete` items are checked: a
+  `Create` or `Move` that moves a node back over another peer's later move or
+  deletion is still applied (loro-dev/loro#1345 keeps its metadata;
+  whether it should be applied at all is open).
 
 ## Verification
 
 A checkout retreats a step op by op, so its tree items are the recorded ones
 in the same order: `[Create copy, Move copy, Delete copy]` for a group that
-creates, moves and deletes a node. It then adds, after each `Create` of a node
-that comes back and ends alive, a `Create` for every node below it and the
-full state of every container below them at the step's deps.
+creates, moves and deletes a node. After each `Create` of a node that comes
+back it adds a `Create` for every node below it. For the containers of those
+nodes it reports what the step changed, as the recorded inverse does (previous
+section but one), and nothing for a container that ends below a deleted node.
 
 With `verify_recorded_inverses()` on, `undo_internal_with` builds that form
 from the recorded inverse while the document is checked out at the step's last
-op (`SealedInverse::checkout_form`, `Marks::resolve` with `expand`):
-`TreeState::push_subtree_creation` for the nodes, and each container's current
-full state with the inverse's own entry applied on top (`expand_full_states`;
-maps, texts and lists). Containers the step created are left out, as they do
-not exist at its deps. It is compared with the checkout's diff as before.
+op (`SealedInverse::checkout_form`, `Marks::resolve` with `expand`:
+`TreeState::push_subtree_creation` for the nodes). It is compared with the
+checkout's diff as before.
 
-Two cases are not compared (`checkout_form` returns `None`):
-
-- A map key the step wrote and then set back to its old value has no recorded
-  entry (`prune_unchanged_map_entries`), and the state only knows the step's
-  own op id for it, not the one a checkout reports.
-- Another peer changed the subtree's shape after the step, so the state at the
-  step's last op no longer leads to the decision taken on the current state.
+One case is not compared (`checkout_form` returns `None`): another peer
+changed the subtree's shape after the step, so the state at the step's last op
+does not lead to the decision taken on the current state.
 
 ## Cost
 
@@ -147,7 +180,9 @@ varied between runs, so it was not traced further.
 
 ## Tests
 
-- `crates/loro/tests/undo_tree_subtree_revive.rs`: one container of each kind,
+- `crates/loro/tests/undo_tree_subtree_revive.rs`: a peer's writes inside the
+  deleted subtree on the recorded and on the checkout path; the redo after a
+  peer moved the revived node, and after a peer did other things; one container of each kind,
   regular and mergeable, in a child's and a grandchild's metadata; ids, values
   and op counts over three undo/redo rounds, and on a peer that imports them;
   the checkout fallback (an item split by another peer's change) and

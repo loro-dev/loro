@@ -2247,6 +2247,14 @@ impl LoroDoc {
             element_remap,
         );
         self.order_mergeable_removals(&mut diff, container_remap);
+        // The document is back at its latest version here: a node another peer
+        // has moved since is not deleted (context/undo-tree-revive.md).
+        crate::undo::tree_revive::keep_own_effective_deletes(
+            self,
+            &mut diff,
+            id_span.peer,
+            container_remap,
+        );
         // A step that would recreate an unknown container is rejected as a
         // whole, before anything is applied
         let rejected = self
@@ -2321,15 +2329,6 @@ impl LoroDoc {
         })();
         drop(txn);
         self.start_auto_commit();
-        // The nodes a recorded inverse moves back keep their metadata as it is.
-        let mut kept_revivals = recorded
-            .filter(|_| recorded_used.get())
-            .map(|inv| inv.tree.kept_metas())
-            .unwrap_or_default();
-        for id in kept_revivals.clone() {
-            let (mapped, _) = resolve_container_remap(id, container_remap);
-            kept_revivals.insert(mapped);
-        }
         let applied = native_result.and_then(|()| {
             if rejected.is_none() {
                 self.apply_diff_with_movable_undo(
@@ -2339,7 +2338,9 @@ impl LoroDoc {
                     false,
                     &mut movable_plans,
                     element_remap,
-                    &kept_revivals,
+                    // Recorded inverses and changes-only checkouts both carry
+                    // what the step changed, not full states.
+                    true,
                 )
             } else {
                 Ok(())
@@ -2379,13 +2380,15 @@ impl LoroDoc {
         // TODO: test when the doc is detached but enabled editing
         let f = self.state_frontiers();
         let diff = self.diff_events(&f, target, true)?;
-        // This doc kept the state of the mergeable children the target re-activates, so apply
-        // their actual changes rather than the full states `diff` reports.
+        // This doc kept the state of the mergeable children and of the tree nodes the
+        // target re-activates, so apply their actual changes rather than the full states
+        // `diff` reports.
         self.apply_diff_all_or_nothing(
             DiffBatch::from_changes(diff),
             &mut Default::default(),
             false,
             false,
+            true,
         )
     }
 
@@ -2482,17 +2485,19 @@ impl LoroDoc {
     /// `context/apply-diff-atomicity.md`.
     pub fn apply_diff(&self, diff: DiffBatch) -> LoroResult<()> {
         let align = diff.full_state;
-        self.apply_diff_all_or_nothing(diff, &mut Default::default(), true, align)
+        self.apply_diff_all_or_nothing(diff, &mut Default::default(), true, align, false)
     }
 
     /// [`Self::_apply_diff`], rolled back when it fails (loro-dev/loro#1154).
     /// Undo uses the same scope with its identity plans; see `context/undo-atomicity.md`.
+    /// `revived_nodes_keep_state`: see [`Self::apply_diff_with_movable_undo`].
     pub(crate) fn apply_diff_all_or_nothing(
         &self,
         diff: DiffBatch,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
         align_revived_mergeable: bool,
+        revived_nodes_keep_state: bool,
     ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
@@ -2514,6 +2519,7 @@ impl LoroDoc {
             container_remap,
             skip_unreachable,
             align_revived_mergeable,
+            revived_nodes_keep_state,
         );
         if result.is_ok() {
             let guard = self.txn.lock();
@@ -2805,12 +2811,15 @@ impl LoroDoc {
     /// whatever hidden state this doc has at its deterministic cid. Otherwise entries are
     /// increments; revert and undo pass batches of actual changes ([`DiffBatch::from_changes`]).
     /// See context/mergeable-containers.md.
+    ///
+    /// `revived_nodes_keep_state`: see [`Self::apply_diff_with_movable_undo`].
     pub(crate) fn _apply_diff(
         &self,
         diff: DiffBatch,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
         align_revived_mergeable: bool,
+        revived_nodes_keep_state: bool,
     ) -> LoroResult<()> {
         self.apply_diff_with_movable_undo(
             diff,
@@ -2819,14 +2828,18 @@ impl LoroDoc {
             align_revived_mergeable,
             &mut Default::default(),
             &mut Default::default(),
-            &Default::default(),
+            revived_nodes_keep_state,
         )
     }
 
-    /// `kept_revivals`: the metadata maps of tree nodes that a recorded inverse
-    /// moves back (`undo::tree_revive`). Unlike a checkout's batch, it has no
-    /// full state for them: they keep the state they have, and its entries for
-    /// them are changes to it.
+    /// `revived_nodes_keep_state`: the batch was computed on this doc for the
+    /// state it is applied to (a recorded undo inverse, or a changes-only
+    /// checkout for undo and `revert_to`; [`DiffBatch::from_changes`]). A tree
+    /// node it brings back keeps the metadata it has, and the batch's entries
+    /// for that metadata are changes to it. Otherwise (events, [`Self::diff`])
+    /// a `Create` comes with the full state of the node's metadata, which is
+    /// aligned with what a node this doc already has kept. See
+    /// context/undo-tree-revive.md.
     #[allow(clippy::too_many_arguments)]
     fn apply_diff_with_movable_undo(
         &self,
@@ -2836,7 +2849,7 @@ impl LoroDoc {
         align_revived_mergeable: bool,
         movable_plans: &mut FxHashMap<ContainerID, crate::undo::movable_list::Plan>,
         element_remap: &mut crate::undo::movable_list::ElementRemap,
-        kept_revivals: &FxHashSet<ContainerID>,
+        revived_nodes_keep_state: bool,
     ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
@@ -2985,8 +2998,8 @@ impl LoroDoc {
                     &mut full_state_targets,
                     &mut revived_full_state,
                 );
-                if !kept_revivals.is_empty() {
-                    revived_full_state.retain(|id| !kept_revivals.contains(id));
+                if revived_nodes_keep_state {
+                    revived_full_state.clear();
                 }
                 result
             };

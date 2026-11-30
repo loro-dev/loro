@@ -66,10 +66,10 @@ map of every tree `Create` as kept (`KeptChange`, see
 the full state. The undo manager transforms its steps against the actual
 change (`ContainerDiff::change`), so the re-sent text no longer shifts a
 local step's positions (loro-dev/loro#1310). Checkout diffs that are
-applied as new ops (`revert_to`, undo) keep the full state: a `Create` there
-either makes a node this doc has never seen, which needs all of it, or moves
-a deleted node back, whose metadata is aligned with it (see "Undo brings
-deleted nodes back" below).
+applied to the same doc as new ops (`revert_to`, undo; `record_changes_only`)
+mark those maps as kept as well: the node is moved back with the state it has,
+so only what changed between the two versions is applied to it
+([undo-tree-revive.md](undo-tree-revive.md)).
 
 ## Local events are different
 
@@ -141,5 +141,6 @@ their ancestor is, so their `Create` is a no-op move, and the batch still has
 the full state of their metadata. `Handler::apply_diff` records those maps in
 `revived_full_state` too. Until then their entries were appended to the state
 the nodes had kept, so lists doubled and child containers got new ids
-(loro-dev/loro#1361). An undo that uses a recorded inverse does not align at
-all: [undo-tree-revive.md](undo-tree-revive.md).
+(loro-dev/loro#1361). That is how a batch of full states is applied (events,
+`LoroDoc::diff`). Undo and `revert_to` apply changes instead and align
+nothing: [undo-tree-revive.md](undo-tree-revive.md).

@@ -85,8 +85,9 @@ The inverse must equal what the checkout reports. Rules found by that check:
 - Deltas are normalized (`normalize_deltas`): adjacent items merged and
   same-attribute text inserts joined.
 - A checkout retreats tree ops one by one, so composed tree items stay as
-  they are, in order. Around a node that comes back it adds the subtree's
-  `Create`s and full states; the recorded inverse does not carry them
+  they are, in order. After a node that comes back it adds a `Create` for each
+  node below it, which the recorded inverse does not carry. For the metadata
+  of those nodes both have what the step changed, not full states
   ([undo-tree-revive.md](undo-tree-revive.md)).
 - Counter increments are kept as they are (`CommitInverse::counter_ops`) and
   summed when sealed as the checkout's counter calculator does: from 0,
