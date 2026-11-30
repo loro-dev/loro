@@ -1,6 +1,6 @@
 # Movable List `apply_diff` and Undo
 
-Verified against code 2026-11-12.
+Verified against code 2026-11-30.
 
 `MovableListHandler::apply_delta`
 (`crates/loro-internal/src/handler/movable_list_apply_delta.rs`) turns a list
@@ -28,8 +28,21 @@ The private plan reverses spans newest first against the current list. It
 deletes inserted elements by identity wherever they moved, restores removed
 elements with fresh ids, and issues native moves/sets for surviving elements.
 `UndoManager::element_remap` links removed ids to their recreated ids so older
-steps, redo, and saved neighbour references can find them. A move/set whose
-element was remotely deleted does not recreate it. A consumed no-op returns
+steps, redo, and saved neighbour references can find them, and also holds
+`provenance` (element values) and `position_provenance` (element moves). Moves
+follow the same provenance rule as values ([undo-log.md](undo-log.md)): a move
+is undone only when this peer's move op is currently in effect
+(`Provenance::is_own_effective_op` on `element.position`); if another peer's
+later or concurrent winning move is in effect, undo leaves the element's
+position alone. When removing this peer's winning move exposes a losing
+concurrent move on the same element (found in the step's single `LoserScan` via
+`want_losing_list_ops` / `take_losing_list_ops`, with live anchors resolved
+without checkouts via `MovableListState::get_list_item_index` in
+`resolve_losing_moves`), undo moves the element to that remaining move's
+position and records its restore in `position_provenance`; redo may still
+re-apply this peer's own move unless another peer moved the element again after
+the undo. A move/set whose element was remotely deleted does not recreate it. A
+consumed no-op returns
 `false` and leaves other items for later calls, following #1202's
 [history boundary rule](undo-history-boundaries.md). Undoing an insertion
 whose element moved remotely is now a real identity delete, not a no-op.
@@ -64,9 +77,32 @@ element or anchor in the former unlock/relock window. Stale-plan errors are
 returned as `LoroError`, without an `expect` or successful partial-undo log.
 
 A remotely revived original can coexist with its undo-created replacement.
-Several historical ids may therefore resolve to one current alias. Placement
-is classified per original entry; a missing move/set without an insertion
-value is skipped, never unwrapped or revived.
+`UndoManager::element_remap` stores remapped element ids per owning list
+container (`FxHashMap<ContainerID, FxHashMap<CompactIdLp, CompactIdLp>>`) so
+`EventTriggerKind::Import` checks only lists touched by the import
+(`movable_list::prune_revived_remaps`). When a remote import revives an
+original element, `prune_revived_remaps` drops its entry from `element_remap`
+and prunes revived descendant container/list remaps by walking up from the
+remap keys through live logical parent edges (`SharedArena::get_parent` +
+`DocState::contains_logical_child`, which covers all container kinds including
+mergeable child markers, memoized so deep chains stay O(N)) (loro-dev/loro#1234).
+Without pruning, `resolve()` would keep redirecting the revived original to
+its undo copy, causing a subsequent delete-undo of the revived original to
+treat the copy as still present (no-op), causing move/redo anchors naming the
+original to target the copy instead, and causing edits to nested containers
+under the revived original to undo against the copy.
+`EventTriggerKind::Checkout` clears `container_remap` and `element_remap`
+alongside the undo/redo stacks when not paused. While paused, the invariant is:
+reconcile revived identities whenever `UndoManager` observes the doc at the
+latest oplog frontiers (or next observes it attached at latest — on checkout
+reaching latest frontiers even if still detached before a short-circuiting
+`try_attach()`, or via `needs_reconcile` on `resume()`, `perform()`, or local
+commit), always skipping dead containers (`DocState::is_deleted`) so deleted
+lists that still retain old elements in state are never misclassified as
+revived. Historical checkouts behind latest never prune, preserving mappings
+still needed by older undo items. Placement is still classified per original
+entry; a missing move/set without an insertion value is skipped, never
+unwrapped or revived.
 Lists whose parent changes their lifetime retain the existing child revival
 diff path. The saved full-state source, adjusted for earlier spans of the same
 undo group, supplies aliases for the cloned elements after that replay. This
