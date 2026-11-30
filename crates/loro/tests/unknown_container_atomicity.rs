@@ -824,10 +824,11 @@ enum RemappedHost {
 
 /// One step moves U inside `k` and hides `k`; the next deletes the host. Undo
 /// recreates a list host under a new id (a tree host comes back with its own) (the undo manager remaps it), and a
-/// remote peer fills the new host's `k`. Undoing the first step writes `k`'s
+/// remote peer may fill the new host's `k`. Undoing the first step writes `k`'s
 /// marker on the new host, where U is not: it would create U. The check used
 /// to look into the old hidden `k`, accept the move, and undo returned
-/// `Ok(true)` half applied.
+/// `Ok(true)` half applied. When the remote filled `k`, its write wins that key
+/// on the new host and the undo is a no-op instead.
 #[test]
 fn undo_into_a_host_the_undo_manager_recreated_is_rejected() {
     for host in [
@@ -919,6 +920,14 @@ fn undo_into_a_host_the_undo_manager_recreated_is_rejected() {
                         .import(&doc.export(loro::ExportMode::all_updates()).unwrap())
                         .unwrap();
                     assert_eq!(replay.get_deep_value(), doc.get_deep_value());
+                }
+                // The remote peer's `k` now wins on the recreated host, so the
+                // step leaves that key alone (context/undo-log.md, "Which ops
+                // an undo may revert"): a no-op that creates nothing.
+                _ if remote_fill => {
+                    let before = state(&doc);
+                    assert!(!undo.undo().unwrap());
+                    assert_eq!(state(&doc), before);
                 }
                 _ => assert_rejected_atomically(&doc, |_| undo.undo()),
             }

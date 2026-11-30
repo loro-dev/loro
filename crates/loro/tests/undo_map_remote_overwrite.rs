@@ -771,3 +771,191 @@ fn undo_after_an_undo_that_changed_nothing_still_reverts_my_earlier_write() {
         json!({"m": {"k": "old"}, "l": ["old"]})
     );
 }
+
+// Rule additions (owner, 2026-11-30; context/undo-log.md): undo removes this
+// peer's winning write and the remaining writes re-decide the value; redo may
+// re-apply the write its undo removed unless another peer wrote again.
+
+/// A (peer 3) and B (peer 2) write `k` concurrently at the same lamport, so A
+/// wins the tie.
+fn concurrent_red_beats_blue(base: Option<&str>) -> (LoroDoc, LoroDoc, UndoManager) {
+    let a = peer(3);
+    let b = peer(2);
+    if let Some(base) = base {
+        a.get_map("m").insert("k", base).unwrap();
+        a.commit();
+        sync(&a, &b);
+    }
+    let undo = undo_manager(&a);
+    a.get_map("m").insert("k", "red").unwrap();
+    a.commit();
+    b.get_map("m").insert("k", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+    sync(&a, &b);
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "red"}})
+    );
+    (a, b, undo)
+}
+
+#[test]
+fn undo_lets_a_concurrent_losing_write_decide() {
+    for base in [None, Some("old")] {
+        let (a, b, mut undo) = concurrent_red_beats_blue(base);
+        undo.undo().unwrap();
+        assert_eq!(
+            a.get_deep_value().to_json_value(),
+            json!({"m": {"k": "blue"}})
+        );
+        sync(&a, &b);
+        assert_eq!(a.get_deep_value(), b.get_deep_value());
+        undo.redo().unwrap();
+        assert_eq!(
+            a.get_deep_value().to_json_value(),
+            json!({"m": {"k": "red"}})
+        );
+    }
+}
+
+#[test]
+fn undo_lets_a_concurrent_losing_delete_decide() {
+    let a = peer(3);
+    let b = peer(2);
+    a.get_map("m").insert("k", "old").unwrap();
+    a.commit();
+    sync(&a, &b);
+    let mut undo = undo_manager(&a);
+    a.get_map("m").insert("k", "red").unwrap();
+    a.commit();
+    b.get_map("m").delete("k").unwrap();
+    b.commit();
+    sync(&b, &a);
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "red"}})
+    );
+
+    undo.undo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
+}
+
+#[test]
+fn undo_lets_concurrent_losing_tree_meta_decide() {
+    let a = peer(3);
+    let b = peer(2);
+    let tree = a.get_tree("t");
+    let node = tree.create(None).unwrap();
+    a.commit();
+    sync(&a, &b);
+    let mut undo = undo_manager(&a);
+    tree.get_meta(node).unwrap().insert("k", "red").unwrap();
+    a.commit();
+    b.get_tree("t")
+        .get_meta(node)
+        .unwrap()
+        .insert("k", "blue")
+        .unwrap();
+    b.commit();
+    sync(&b, &a);
+    assert_eq!(meta(&a, node), json!({"k": "red"}));
+
+    undo.undo().unwrap();
+    assert_eq!(meta(&a, node), json!({"k": "blue"}));
+    undo.redo().unwrap();
+    assert_eq!(meta(&a, node), json!({"k": "red"}));
+}
+
+#[test]
+fn redo_reapplies_my_write_its_undo_removed() {
+    let a = peer(1);
+    let b = peer(2);
+    b.get_map("m").insert("k", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+    let mut undo = undo_manager(&a);
+    a.get_map("m").insert("k", "red").unwrap();
+    a.commit();
+
+    undo.undo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "blue"}})
+    );
+    undo.redo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "red"}})
+    );
+}
+
+#[test]
+fn redo_leaves_a_write_another_peer_made_after_the_undo() {
+    let a = peer(1);
+    let b = peer(2);
+    b.get_map("m").insert("k", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+    let mut undo = undo_manager(&a);
+    a.get_map("m").insert("k", "red").unwrap();
+    a.commit();
+    undo.undo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "blue"}})
+    );
+    sync(&a, &b);
+    b.get_map("m").insert("k", "green").unwrap();
+    b.commit();
+    sync(&b, &a);
+
+    undo.redo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"k": "green"}})
+    );
+}
+
+#[test]
+fn undo_checks_the_winner_on_a_recreated_child_map() {
+    // A edits a child map, deletes it, and undoes the delete: the child comes
+    // back as a copy (container_remap). B then writes the copy. Undoing A's
+    // older edit lands on the copy, so B's value there must stay.
+    let a = peer(1);
+    let b = peer(2);
+    let child = a
+        .get_map("m")
+        .insert_container("c", LoroMap::new())
+        .unwrap();
+    child.insert("k", "base").unwrap();
+    a.commit();
+    let mut undo = undo_manager(&a);
+    child.insert("k", "a").unwrap();
+    a.commit();
+    a.get_map("m").delete("c").unwrap();
+    a.commit();
+    undo.undo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"c": {"k": "a"}}})
+    );
+    sync(&a, &b);
+    let copy = b
+        .get_map("m")
+        .get("c")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_map()
+        .unwrap();
+    copy.insert("k", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+
+    undo.undo().unwrap();
+    assert_eq!(
+        a.get_deep_value().to_json_value(),
+        json!({"m": {"c": {"k": "blue"}}})
+    );
+}
