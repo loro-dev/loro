@@ -20,9 +20,36 @@ use crate::{
     HandlerTrait, LoroDoc,
 };
 
-use super::DiffBatch;
+use super::{
+    provenance::{Provenance, StepOps},
+    DiffBatch,
+};
 
-pub(crate) type ElementRemap = FxHashMap<CompactIdLp, CompactIdLp>;
+/// What the undo manager's earlier steps changed in movable lists. Derefs to
+/// the element id map, which most of this module reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ElementRemap {
+    /// Removed element id -> the element an undo/redo recreated for it.
+    ids: FxHashMap<CompactIdLp, CompactIdLp>,
+    /// Which values undo/redo restored, for every container kind
+    /// ([`super::provenance`]). Kept here so a failed step rolls it back with
+    /// the element ids.
+    pub(crate) provenance: Provenance,
+}
+
+impl std::ops::Deref for ElementRemap {
+    type Target = FxHashMap<CompactIdLp, CompactIdLp>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ids
+    }
+}
+
+impl std::ops::DerefMut for ElementRemap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ids
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Element {
@@ -755,8 +782,11 @@ enum Edit {
         insert: Option<LoroValue>,
         left: Option<CompactIdLp>,
         right: Option<CompactIdLp>,
+        /// The value id an inserted copy restores.
+        value_id: IdLp,
     },
-    Set(CompactIdLp, LoroValue),
+    /// Element, value, and the value id it restores.
+    Set(CompactIdLp, LoroValue, IdLp),
 }
 
 pub(crate) struct Plan {
@@ -891,6 +921,7 @@ impl Model {
         containers: &FxHashMap<ContainerID, ContainerID>,
         edits: &mut Vec<Edit>,
         preflight: &mut NativePreflight,
+        step: &StepOps,
     ) {
         let before: FxHashMap<_, _> = inverse.before.elements.iter().map(|e| (e.id, e)).collect();
         let after: FxHashMap<_, _> = inverse.after.elements.iter().map(|e| (e.id, e)).collect();
@@ -974,24 +1005,32 @@ impl Model {
                     insert,
                     left,
                     right: right[i],
+                    value_id: e.value_id,
                 });
             }
             if let Some(other) = after.get(&e.id) {
                 if e.value_id != other.value_id {
                     if let Some(key) = self.keys.get(&id) {
                         let element = self.order.get_mut(key).unwrap();
-                        let value = remap_value(&e.value, containers);
-                        if value != element.value {
-                            if let LoroValue::Container(cid) = &element.value {
-                                preflight.removes.insert(cid.clone());
+                        // Only a value this step wrote and that is still in
+                        // effect is undone; another peer's later set stays.
+                        if remapped
+                            .provenance
+                            .is_own_effective_op(step, element.value_id)
+                        {
+                            let value = remap_value(&e.value, containers);
+                            if value != element.value {
+                                if let LoroValue::Container(cid) = &element.value {
+                                    preflight.removes.insert(cid.clone());
+                                }
+                                if let LoroValue::Container(cid) = &value {
+                                    preflight.creates.insert(cid.clone());
+                                }
                             }
-                            if let LoroValue::Container(cid) = &value {
-                                preflight.creates.insert(cid.clone());
-                            }
+                            element.value = value;
+                            element.value_id = e.value_id;
+                            edits.push(Edit::Set(id, element.value.clone(), e.value_id));
                         }
-                        element.value = value;
-                        element.value_id = e.value_id;
-                        edits.push(Edit::Set(id, element.value.clone()));
                     }
                 }
             }
@@ -1011,6 +1050,7 @@ pub(crate) fn prepare(
     revivals: Revivals,
     containers: &FxHashMap<ContainerID, ContainerID>,
     remapped: &ElementRemap,
+    step: &StepOps,
 ) -> FxHashMap<ContainerID, Plan> {
     let mut grouped: FxHashMap<ContainerID, Vec<Inverse>> = FxHashMap::default();
     for inverse in inverses.into_iter().rev() {
@@ -1035,6 +1075,7 @@ pub(crate) fn prepare(
                     containers,
                     &mut Vec::new(),
                     &mut NativePreflight::default(),
+                    step,
                 );
             }
         }
@@ -1080,7 +1121,14 @@ pub(crate) fn prepare(
         let mut edits = Vec::new();
         let mut preflight = NativePreflight::default();
         for inverse in &inverses {
-            model.undo(inverse, remapped, containers, &mut edits, &mut preflight);
+            model.undo(
+                inverse,
+                remapped,
+                containers,
+                &mut edits,
+                &mut preflight,
+                step,
+            );
         }
         // This private entry advertises possible child creations to the batch
         // preflight. Positions/removals come from NativePreflight, and actual
@@ -1151,22 +1199,24 @@ impl Plan {
                     &mut Default::default(),
                 )?;
                 let current = list.with_state(|s| {
-                    Ok(s.as_movable_list_state()
-                        .unwrap()
+                    let state = s.as_movable_list_state().unwrap();
+                    Ok(state
                         .iter_with_last_move_id_and_elem_id()
-                        .map(|(_, id, value)| (id, value.clone()))
+                        .map(|(_, id, value)| (id, value.clone(), state.elements()[&id].value_id))
                         .collect::<Vec<_>>())
                 })?;
                 if current.len() == target.len()
                     && current
                         .iter()
                         .zip(&target)
-                        .all(|((_, value), e)| *value == remap_value(&e.value, containers))
+                        .all(|((_, value, _), e)| *value == remap_value(&e.value, containers))
                 {
-                    for ((new_id, _), e) in current.into_iter().zip(target) {
+                    for ((new_id, _, written), e) in current.into_iter().zip(target) {
                         let old_id = remap(&e.id, remapped);
                         if old_id != new_id {
                             remapped.insert(old_id, new_id);
+                            // A recreated element's value is this step's write.
+                            remapped.provenance.record_restore(written, e.value_id);
                         }
                     }
                 }
@@ -1206,6 +1256,7 @@ impl Plan {
                     insert,
                     left,
                     right,
+                    value_id,
                 } => {
                     let gap = if let Some(left) = left {
                         index(left, remapped)?.ok_or_else(missing)? + 1
@@ -1231,20 +1282,30 @@ impl Plan {
                             }
                             value => list.insert_with_txn(txn, gap, value)?,
                         }
-                        let new_id = list.with_state(|s| {
-                            s.as_movable_list_state()
-                                .unwrap()
+                        let (new_id, written) = list.with_state(|s| {
+                            let state = s.as_movable_list_state().unwrap();
+                            let new_id = state
                                 .get_elem_id_at(gap, IndexType::ForUser)
-                                .ok_or_else(missing)
+                                .ok_or_else(missing)?;
+                            Ok((new_id, state.elements()[&new_id].value_id))
                         })?;
-                        remapped.insert(remap(&id, remapped), new_id);
+                        let old_id = remap(&id, remapped);
+                        remapped.insert(old_id, new_id);
+                        remapped.provenance.record_restore(written, value_id);
                     } else {
                         let from = index(id, remapped)?.ok_or_else(missing)?;
                         list.move_with_txn(txn, from, gap - usize::from(from < gap))?;
                     }
                 }
-                Edit::Set(id, value) => {
+                Edit::Set(id, value, restored) => {
                     let index = index(id, remapped)?.ok_or_else(missing)?;
+                    let elem = remap(&id, remapped);
+                    let value_id = || {
+                        list.with_state(|s| {
+                            Ok(s.as_movable_list_state().unwrap().elements()[&elem].value_id)
+                        })
+                    };
+                    let before = value_id()?;
                     match remap_value(&value, containers) {
                         LoroValue::Container(cid) => {
                             if list.get(index) != Some(LoroValue::Container(cid.clone())) {
@@ -1257,6 +1318,10 @@ impl Plan {
                             }
                         }
                         value => list.set_with_txn(txn, index, value)?,
+                    }
+                    let written = value_id()?;
+                    if written != before {
+                        remapped.provenance.record_restore(written, restored);
                     }
                 }
             }

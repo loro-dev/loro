@@ -338,3 +338,41 @@ fn typing_undo_next_to_styles_is_unchanged() {
         json!([{ "insert": "abcde", "attributes": { "bold": true } }])
     );
 }
+
+/// A style value an undo wrote back keeps its writer (the shared provenance
+/// rule): A marks red, B marks blue, A marks red again. Undoing A's second red
+/// writes B's blue back; undoing A's first red must leave that blue alone.
+#[test]
+fn undo_leaves_a_restored_collaborator_style_alone() {
+    let a = styled_doc(1, "color", ExpandType::After);
+    let b = styled_doc(2, "color", ExpandType::After);
+    a.get_text("text").insert(0, "xy").unwrap();
+    a.commit();
+    sync(&a, &b);
+    let mut undo = UndoManager::new(&a);
+    undo.set_merge_interval(0);
+    a.get_text("text").mark(0..2, "color", "red").unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_text("text").mark(0..2, "color", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+    a.get_text("text").mark(0..2, "color", "red").unwrap();
+    a.commit();
+
+    let blue = json!([{ "insert": "xy", "attributes": { "color": "blue" } }]);
+    assert!(undo.undo().unwrap());
+    assert_eq!(delta(&a), blue);
+    undo.undo().unwrap();
+    assert_eq!(delta(&a), blue);
+    // Redoing everything brings A's own red back.
+    while undo.can_redo() {
+        undo.redo().unwrap();
+    }
+    assert_eq!(
+        delta(&a),
+        json!([{ "insert": "xy", "attributes": { "color": "red" } }])
+    );
+    sync(&a, &b);
+    assert_eq!(delta(&b), delta(&a));
+}

@@ -2031,6 +2031,13 @@ impl LoroDoc {
             self.renew_txn_if_auto_commit(options);
             return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
         }
+        // The ops this step may revert (context/undo-log.md, "Which ops an
+        // undo may revert").
+        let Some(step) = crate::undo::provenance::StepOps::new(&self.oplog().lock(), id_span)
+        else {
+            self.renew_txn_if_auto_commit(options);
+            return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
+        };
 
         let (was_recording, latest_frontiers) = {
             let mut state = self.state.lock();
@@ -2181,14 +2188,22 @@ impl LoroDoc {
             self._checkout_without_emitting(&latest_frontiers, false, false)?;
             self.set_detached(false);
         }
-        // Styles come from the state's style ops, not from the positional
-        // transform (loro-dev/loro#1229, #1009)
-        let undone_spans: Vec<IdSpan> = spans.iter().map(|(span, _)| *span).collect();
-        crate::undo::text_styles::restyle_text_diffs(
+        // Text styles follow the same rule per character and style key
+        // (context/undo-text-styles.md); the step's style ops say which texts.
+        let style_writes = crate::undo::text_styles::restyle_text_diffs(
             self,
             &mut diff,
-            &undone_spans,
+            id_span,
             !recorded_used.get(),
+            &step,
+            &element_remap.provenance,
+            container_remap,
+        );
+        let map_writes = crate::undo::provenance::keep_own_effective_map_writes(
+            self,
+            &mut diff,
+            &step,
+            &element_remap.provenance,
             container_remap,
         );
         let mut inverse_lists = inverse_lists.take();
@@ -2233,6 +2248,7 @@ impl LoroDoc {
             revived_lists.take(),
             container_remap,
             element_remap,
+            &step,
         );
         self.order_mergeable_removals(&mut diff, container_remap);
         // A step that would recreate an unknown container is rejected as a
@@ -2338,6 +2354,17 @@ impl LoroDoc {
             *element_remap = elements_before;
             return Err(e);
         }
+        crate::undo::provenance::record_map_restores(
+            self,
+            map_writes,
+            &mut element_remap.provenance,
+        );
+        crate::undo::text_styles::record_style_restores(
+            self,
+            style_writes,
+            &step,
+            &mut element_remap.provenance,
+        );
         if let Some(event_a) = &last_event_a {
             before_diff(event_a);
         }

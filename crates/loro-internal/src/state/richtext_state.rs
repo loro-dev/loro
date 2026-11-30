@@ -283,12 +283,21 @@ impl RichtextState {
     /// See [`InnerState::undo_style_overrides`]; lengths are event lengths.
     pub(crate) fn undo_style_overrides(
         &mut self,
-        undone: &dyn Fn(&StyleOp) -> bool,
-        local_peer: loro_common::PeerID,
+        in_step: &dyn Fn(&StyleOp) -> bool,
+        may_revert: &dyn Fn(&StyleOp) -> bool,
     ) -> Option<crate::container::richtext::richtext_state::UndoStyleOverrides> {
         self.state
             .get_mut()
-            .undo_style_overrides(undone, local_peer)
+            .undo_style_overrides(in_step, may_revert)
+    }
+
+    /// See [`InnerState::restored_style_winners`].
+    pub(crate) fn restored_style_winners(
+        &mut self,
+        in_step: &dyn Fn(&StyleOp) -> bool,
+        is_new: &dyn Fn(&StyleOp) -> bool,
+    ) -> Vec<(loro_common::IdLp, loro_common::IdLp)> {
+        self.state.get_mut().restored_style_winners(in_step, is_new)
     }
 
     pub(crate) fn get_delta(&mut self) -> Vec<TextDelta> {

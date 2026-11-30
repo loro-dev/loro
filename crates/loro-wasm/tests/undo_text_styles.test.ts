@@ -117,4 +117,32 @@ describe("undo of text marks next to collaborators", () => {
       ]);
     }
   });
+
+  test("undo leaves a collaborator's style that an undo wrote back alone", () => {
+    const a = styledDoc(1, "color");
+    const b = styledDoc(2, "color");
+    a.getText("text").insert(0, "😀y");
+    a.commit();
+    sync(a, b);
+    const undo = new UndoManager(a, { mergeInterval: 0 });
+    const end = a.getText("text").length; // 3: the emoji counts 2
+    a.getText("text").mark({ start: 0, end }, "color", "red");
+    a.commit();
+    sync(a, b);
+    b.getText("text").mark({ start: 0, end }, "color", "blue");
+    b.commit();
+    sync(b, a);
+    a.getText("text").mark({ start: 0, end }, "color", "red");
+    a.commit();
+
+    const blue = [{ insert: "😀y", attributes: { color: "blue" } }];
+    expect(undo.undo()).toBe(true);
+    expect(a.getText("text").toDelta()).toEqual(blue);
+    undo.undo();
+    expect(a.getText("text").toDelta()).toEqual(blue);
+    while (undo.canRedo()) undo.redo();
+    expect(a.getText("text").toDelta()).toEqual([
+      { insert: "😀y", attributes: { color: "red" } },
+    ]);
+  });
 });

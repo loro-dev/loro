@@ -16,6 +16,7 @@ use rustc_hash::FxHashMap;
 use once_cell::sync::Lazy;
 
 use crate::delta::StyleMeta;
+use loro_common::IdLp;
 
 use super::{AnchorType, StyleKey, StyleOp};
 
@@ -111,17 +112,36 @@ impl StyleValue {
         self.set.last()
     }
 
-    /// The value this key takes without the ops `undone` selects: the value of
-    /// the latest op left, or `Null` (no style) if none is.
-    pub(crate) fn value_without(
+    /// The latest op covering this key that `undone` does not select; the key's
+    /// value without the selected ops is its value, or `Null` (no style) when
+    /// there is none.
+    pub(crate) fn latest_without(
         &self,
         undone: &dyn Fn(&StyleOp) -> bool,
-    ) -> loro_common::LoroValue {
-        self.set
-            .iter()
-            .rev()
-            .find(|op| !undone(op))
-            .map_or(loro_common::LoroValue::Null, |op| op.value.clone())
+    ) -> Option<&Arc<StyleOp>> {
+        self.set.iter().rev().find(|op| !undone(op))
+    }
+
+    /// After an undo/redo step applied: `(new winner, restored)` when a new op
+    /// (`is_new`) wins this key, the previous winner was one of the step's ops
+    /// (`in_step`), and the new op therefore wrote back the value of the latest
+    /// op outside the step, `restored`. `None` otherwise, also when no op is
+    /// left outside the step (the step removed the style).
+    pub(crate) fn restore_by_step(
+        &self,
+        in_step: &dyn Fn(&StyleOp) -> bool,
+        is_new: &dyn Fn(&StyleOp) -> bool,
+    ) -> Option<(IdLp, IdLp)> {
+        let winner = self.get()?;
+        if !is_new(winner) {
+            return None;
+        }
+        let mut old = self.set.iter().rev().filter(|op| !is_new(op));
+        if !in_step(old.next()?) {
+            return None;
+        }
+        let restored = old.find(|op| !in_step(op))?;
+        Some((winner.idlp(), restored.idlp()))
     }
 
     pub(crate) fn contains_any(&self, undone: &dyn Fn(&StyleOp) -> bool) -> bool {

@@ -26,7 +26,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - Rust undo failure rollback and transaction writer serialization:
   [context/undo-atomicity.md](context/undo-atomicity.md).
 - Undo without checkouts: inverses recorded at local commit, the rules they
-  follow to match a checkout, fallbacks and the verification switch:
+  follow to match a checkout, fallbacks, the verification switch, and the
+  rule for which ops an undo may revert (`undo::provenance`):
   [context/undo-log.md](context/undo-log.md).
 - Undo/redo of text styles next to collaborators' marks and concurrent inserts
   (styles read from the state's style ops):

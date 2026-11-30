@@ -1,4 +1,6 @@
-//! Text styles of an undo/redo step, corrected from the state's style ops.
+//! Text styles of an undo/redo step, decided per character and style key by
+//! the rule in `undo::provenance` (context/undo-log.md, "Which ops an undo may
+//! revert").
 //!
 //! The transformed inverse of a step is positional: it cannot tell which style
 //! keys a collaborator changed after the step (import events report a run's
@@ -7,54 +9,74 @@
 //! character keeps the style ops that cover it. See
 //! `context/undo-text-styles.md`.
 
-use loro_common::{ContainerID, IdSpan, LoroValue, ID};
+use loro_common::{ContainerID, IdSpan, Lamport, LoroValue};
 use loro_delta::DeltaItem;
 use rustc_hash::FxHashMap;
 
+use super::provenance::{Provenance, StepOps};
 use crate::{
-    container::list::list_op::InnerListOp,
-    container::richtext::{richtext_state::UndoStyleOverrides, StyleOp},
+    container::{
+        list::list_op::InnerListOp,
+        richtext::{richtext_state::UndoStyleOverrides, StyleOp},
+    },
     event::{Diff, TextDiff, TextMeta},
     op::InnerContent,
     undo::DiffBatch,
     LoroDoc,
 };
 
-/// Correct the text styles of `diff`, an undo step about to be applied to the
-/// latest state. `spans` are the ops being undone, all written by one peer.
-/// For each text the step's ops mark, and for each character and style key:
+/// The texts a step restyles, for [`record_style_restores`].
+pub(crate) struct StyleWrites {
+    texts: Vec<ContainerID>,
+    /// Ops at or above this lamport are the step's own new writes.
+    next_lamport: Lamport,
+}
+
+/// Correct the text styles of `diff`, the undo/redo step of `span` about to be
+/// applied to the latest state. For each text the step's style ops mark, and
+/// for each character and style key, with `winner` the key's winning op there:
 ///
-/// - if the winning op is in `spans`, the key gets the value of the latest op
-///   covering the character that is not, or `Null` if none is left;
-/// - if the winning op is another peer's, the key is left as it is;
-/// - otherwise (the step's own peer wrote it later, e.g. text an earlier
-///   undo/redo re-inserted) the transformed attribute stands.
+/// - not [`Provenance::is_own_effective_op`]: another peer's op is in effect;
+///   the key is left alone;
+/// - one of the step's ops: the key gets the value of the latest covering op
+///   outside the step, or `Null` if none is left;
+/// - otherwise (another op of this peer, e.g. on text an earlier undo/redo
+///   re-inserted, which the step's ops do not cover) the transformed attribute
+///   stands.
 ///
-/// The texts come from the style ops in `spans`, not from `diff`: when a
-/// collaborator deleted the whole marked range, the positional diff has nothing
-/// left to unstyle, but text they inserted inside it still has the style.
+/// The texts come from the step's style ops, not from `diff`: when a
+/// collaborator deleted everything the step marked except text they typed
+/// inside it, the positional diff has nothing left to unstyle.
 ///
 /// A step served by a recorded inverse has no style ops (marks are never
-/// recorded, `txn.rs` `local_op_inverse`); pass `has_style_ops = false` to skip
+/// recorded, `txn.rs` `local_op_inverse_diff`); `has_style_ops = false` skips
 /// reading its history.
 pub(crate) fn restyle_text_diffs(
     doc: &LoroDoc,
     diff: &mut DiffBatch,
-    spans: &[IdSpan],
+    span: IdSpan,
     has_style_ops: bool,
+    step: &StepOps,
+    provenance: &Provenance,
     container_remap: &FxHashMap<ContainerID, ContainerID>,
-) {
-    let Some(local_peer) = spans.first().map(|s| s.peer) else {
-        return;
+) -> StyleWrites {
+    let mut writes = StyleWrites {
+        texts: Vec::new(),
+        next_lamport: Lamport::MAX,
     };
     if !has_style_ops {
-        return;
+        return writes;
     }
-    let texts = marked_texts(doc, spans);
+    let texts = marked_texts(doc, span);
     if texts.is_empty() {
-        return;
+        return writes;
     }
-    let undone = |op: &StyleOp| spans.iter().any(|s| s.contains(ID::new(op.peer, op.cnt)));
+    writes.next_lamport = {
+        let oplog = doc.oplog.lock();
+        oplog.dag.frontiers_to_next_lamport(oplog.frontiers())
+    };
+    let in_step = |op: &StyleOp| step.contains(op.idlp());
+    let may_revert = |op: &StyleOp| provenance.is_own_effective_op(step, op.idlp());
     for cid in texts {
         let mut target = &cid;
         while let Some(next) = container_remap.get(target) {
@@ -63,53 +85,81 @@ pub(crate) fn restyle_text_diffs(
         let Some(idx) = doc.arena.id_to_idx(target) else {
             continue;
         };
-        let (runs, reachable) = {
+        let (overrides, reachable) = {
             let mut state = doc.state.lock();
             let reachable = state.get_reachable(target);
-            let runs = state.with_state_mut(idx, |state| {
+            let overrides = state.with_state_mut(idx, |state| {
                 state
                     .as_richtext_state_mut()
-                    .and_then(|text| text.undo_style_overrides(&undone, local_peer))
+                    .and_then(|text| text.undo_style_overrides(&in_step, &may_revert))
             });
-            (runs, reachable)
+            (overrides, reachable)
         };
-        let Some(runs) = runs else {
+        let Some(runs) = overrides else {
             continue;
         };
         match diff.cid_to_events.get_mut(&cid) {
             Some(Diff::Text(text)) => *text = with_style_overrides(text, runs),
-            Some(_) => {}
+            Some(_) => continue,
             // A deleted text keeps its state, but the step does not touch it.
-            None if !reachable => {}
+            None if !reachable => continue,
             None => {
                 let text = with_style_overrides(&TextDiff::new(), runs);
-                if !text.is_empty() {
-                    diff.cid_to_events.insert(cid.clone(), Diff::Text(text));
-                    diff.order.push(cid);
+                if text.is_empty() {
+                    continue;
                 }
+                diff.cid_to_events.insert(cid.clone(), Diff::Text(text));
+                diff.order.push(cid.clone());
             }
+        }
+        writes.texts.push(target.clone());
+    }
+    writes
+}
+
+/// After the step applied: where a new op of the step now wins a key that one
+/// of the step's ops won before, it wrote back the latest op outside the step;
+/// remember it. Walks the restyled texts' style ranges, not their text.
+pub(crate) fn record_style_restores(
+    doc: &LoroDoc,
+    writes: StyleWrites,
+    step: &StepOps,
+    provenance: &mut Provenance,
+) {
+    let in_step = |op: &StyleOp| step.contains(op.idlp());
+    let is_new = |op: &StyleOp| op.lamport >= writes.next_lamport;
+    for cid in writes.texts {
+        let Some(idx) = doc.arena.id_to_idx(&cid) else {
+            continue;
+        };
+        let pairs = doc.state.lock().with_state_mut(idx, |state| {
+            state
+                .as_richtext_state_mut()
+                .map(|text| text.restored_style_winners(&in_step, &is_new))
+                .unwrap_or_default()
+        });
+        for (written, restored) in pairs {
+            provenance.record_restore(written, restored);
         }
     }
 }
 
-/// The texts the style ops in `spans` mark, in first-seen order.
-fn marked_texts(doc: &LoroDoc, spans: &[IdSpan]) -> Vec<ContainerID> {
+/// The texts the style ops in `span` mark, in first-seen order.
+fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<ContainerID> {
     let mut texts: Vec<ContainerID> = Vec::new();
     let oplog = doc.oplog.lock();
-    for span in spans {
-        for op in oplog.iter_ops(*span) {
-            if !matches!(
-                op.op().content,
-                InnerContent::List(InnerListOp::StyleStart { .. })
-            ) {
-                continue;
-            }
-            let Some(cid) = doc.arena.get_container_id(op.container()) else {
-                continue;
-            };
-            if !texts.contains(&cid) {
-                texts.push(cid);
-            }
+    for op in oplog.iter_ops(span) {
+        if !matches!(
+            op.op().content,
+            InnerContent::List(InnerListOp::StyleStart { .. })
+        ) {
+            continue;
+        }
+        let Some(cid) = doc.arena.get_container_id(op.container()) else {
+            continue;
+        };
+        if !texts.contains(&cid) {
+            texts.push(cid);
         }
     }
     texts

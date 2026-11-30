@@ -3,7 +3,7 @@ use generic_btree::{
     rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
     BTree, BTreeTrait, Cursor, LeafIndex,
 };
-use loro_common::{Counter, IdFull, IdSpan, LoroError, LoroResult, LoroValue, PeerID, ID};
+use loro_common::{Counter, IdFull, IdLp, IdSpan, LoroError, LoroResult, LoroValue, ID};
 use query::{ByteQuery, ByteQueryT};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{ser::SerializeStruct, Serialize};
@@ -2581,28 +2581,93 @@ impl RichtextState {
     }
 
     /// The text as runs of event length, each with what an undo step should do
-    /// to its style keys (see `undo::text_styles`): for a key whose winning op
-    /// `undone` selects, `Some` of the value the key takes without those ops
-    /// (`Null` when none is left); for a key whose winning op another peer than
-    /// `local_peer` wrote and `undone` does not select, `None` (leave the key as
-    /// it is). Other keys are not listed. Adjacent runs with equal entries are
-    /// joined.
+    /// to its style keys (see `undo::text_styles`). For a key whose winning op
+    /// `may_revert` rejects: `None`, leave it alone. For a key whose winning op
+    /// `in_step` selects: `Some` of the value of the latest covering op outside
+    /// the step, or `Null`. Other keys are not listed. Adjacent runs with equal
+    /// entries are joined.
     ///
-    /// Returns `None` when no style op of this text is selected.
+    /// Returns `None` when no style op of the text is in the step.
     pub(crate) fn undo_style_overrides(
         &self,
-        undone: &dyn Fn(&StyleOp) -> bool,
-        local_peer: PeerID,
+        in_step: &dyn Fn(&StyleOp) -> bool,
+        may_revert: &dyn Fn(&StyleOp) -> bool,
     ) -> Option<UndoStyleOverrides> {
         let style_ranges = self.style_ranges.as_ref()?;
         if !style_ranges
             .iter()
-            .any(|(_, styles)| styles.values().any(|v| v.contains_any(undone)))
+            .any(|(_, styles)| styles.values().any(|v| v.contains_any(in_step)))
         {
             return None;
         }
 
         let mut runs: UndoStyleOverrides = Vec::new();
+        self.for_each_text_chunk_styles(|text, styles| {
+            let mut attrs = FxHashMap::default();
+            for (key, value) in styles.into_iter().flat_map(|s| s.iter()) {
+                let Some(winner) = value.get() else {
+                    continue;
+                };
+                let entry = if !may_revert(winner) {
+                    None
+                } else if in_step(winner) {
+                    Some(
+                        value
+                            .latest_without(in_step)
+                            .map_or(LoroValue::Null, |op| op.value.clone()),
+                    )
+                } else {
+                    continue;
+                };
+                let StyleKey::Key(key) = key;
+                attrs.insert(key.to_string(), entry);
+            }
+            let len = text.event_len() as usize;
+            match runs.last_mut() {
+                Some((last_len, last)) if *last == attrs => *last_len += len,
+                _ => runs.push((len, attrs)),
+            }
+        });
+        Some(runs)
+    }
+
+    /// After an undo/redo step applied: the `(new op, restored op)` pairs where
+    /// a new op (`is_new`) took over a key from one of the step's ops
+    /// (`in_step`), writing back the latest op outside the step. Walks the style
+    /// ranges only, not the text.
+    pub(crate) fn restored_style_winners(
+        &self,
+        in_step: &dyn Fn(&StyleOp) -> bool,
+        is_new: &dyn Fn(&StyleOp) -> bool,
+    ) -> Vec<(IdLp, IdLp)> {
+        let mut ans: Vec<(IdLp, IdLp)> = Vec::new();
+        let Some(style_ranges) = self.style_ranges.as_ref() else {
+            return ans;
+        };
+        let mut seen: FxHashSet<(IdLp, IdLp)> = FxHashSet::default();
+        for (_, styles) in style_ranges.iter() {
+            for value in styles.values() {
+                if let Some(pair) = value.restore_by_step(in_step, is_new) {
+                    if seen.insert(pair) {
+                        ans.push(pair);
+                    }
+                }
+            }
+        }
+        ans
+    }
+
+    /// Each text chunk with the styles on it (`None` for none). A text chunk lies
+    /// inside one style range: ranges only change at anchors.
+    fn for_each_text_chunk_styles(&self, mut f: impl FnMut(&TextChunk, Option<&Styles>)) {
+        let Some(style_ranges) = self.style_ranges.as_ref() else {
+            for chunk in self.tree.iter() {
+                if let RichtextStateChunk::Text(text) = chunk {
+                    f(text, None);
+                }
+            }
+            return;
+        };
         let mut entity_index = 0;
         let mut style_iter = style_ranges.iter();
         let mut cur_style = style_iter.next();
@@ -2614,40 +2679,19 @@ impl RichtextState {
                     continue;
                 }
             };
-            // A text chunk lies inside one style range: ranges only change at anchors.
             while cur_style
                 .as_ref()
                 .is_some_and(|(range, _)| range.end <= entity_index)
             {
                 cur_style = style_iter.next();
             }
-            let mut attrs = FxHashMap::default();
-            if let Some((range, styles)) = &cur_style {
-                if range.start <= entity_index {
-                    for (key, value) in styles.iter() {
-                        let Some(winner) = value.get() else {
-                            continue;
-                        };
-                        let entry = if undone(winner) {
-                            Some(value.value_without(undone))
-                        } else if winner.peer != local_peer {
-                            None
-                        } else {
-                            continue;
-                        };
-                        let StyleKey::Key(key) = key;
-                        attrs.insert(key.to_string(), entry);
-                    }
-                }
-            }
+            let styles = cur_style
+                .as_ref()
+                .filter(|(range, _)| range.start <= entity_index)
+                .map(|(_, styles)| *styles);
+            f(text, styles);
             entity_index += text.rle_len();
-            let len = text.event_len() as usize;
-            match runs.last_mut() {
-                Some((last_len, last)) if *last == attrs => *last_len += len,
-                _ => runs.push((len, attrs)),
-            }
         }
-        Some(runs)
     }
 
     #[inline]
