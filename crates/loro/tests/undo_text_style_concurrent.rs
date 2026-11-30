@@ -516,3 +516,37 @@ fn undo_on_a_recreated_text_keeps_a_style_written_on_the_copy() {
     sync(&a, &b);
     assert_eq!(child_text(&b).get_richtext_value().to_json_value(), blue);
 }
+
+/// Undo removes this peer's winning write and the remaining writes decide: A
+/// marks red while B concurrently marks blue, red wins (same lamport, higher
+/// peer); undoing red shows B's blue, not the text before red.
+#[test]
+fn undo_lets_a_concurrent_losing_style_decide() {
+    let a = styled_doc(2, "color", ExpandType::After);
+    let b = styled_doc(1, "color", ExpandType::After);
+    a.get_text("text").insert(0, "xy").unwrap();
+    a.commit();
+    sync(&a, &b);
+    let mut undo = UndoManager::new(&a);
+    undo.set_merge_interval(0);
+    a.get_text("text").mark(0..2, "color", "red").unwrap();
+    a.commit();
+    b.get_text("text").mark(0..2, "color", "blue").unwrap();
+    b.commit();
+    sync(&b, &a);
+    assert_eq!(
+        delta(&a),
+        json!([{ "insert": "xy", "attributes": { "color": "red" } }])
+    );
+
+    assert!(undo.undo().unwrap());
+    let blue = json!([{ "insert": "xy", "attributes": { "color": "blue" } }]);
+    assert_eq!(delta(&a), blue);
+    sync(&a, &b);
+    assert_eq!(delta(&b), blue);
+    assert!(undo.redo().unwrap());
+    assert_eq!(
+        delta(&a),
+        json!([{ "insert": "xy", "attributes": { "color": "red" } }])
+    );
+}

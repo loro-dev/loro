@@ -2199,12 +2199,19 @@ impl LoroDoc {
             &element_remap.provenance,
             container_remap,
         );
-        let map_writes = crate::undo::provenance::keep_own_effective_map_writes(
+        let mut map_writes = crate::undo::provenance::keep_own_effective_map_writes(
             self,
             &mut diff,
             &step,
             &element_remap.provenance,
             container_remap,
+        );
+        crate::undo::provenance::let_remaining_writes_decide(
+            self,
+            &mut diff,
+            &mut map_writes,
+            &step,
+            &spans[0].1,
         );
         let mut inverse_lists = inverse_lists.take();
         if let Some(inv) = recorded.filter(|_| recorded_used.get()) {

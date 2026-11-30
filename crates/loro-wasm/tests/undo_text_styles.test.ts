@@ -229,4 +229,25 @@ describe("undo of text marks next to collaborators", () => {
       { insert: "😀y", attributes: { color: "blue" } },
     ]);
   });
+
+  test("undo lets a concurrent losing style decide", () => {
+    const a = styledDoc(2, "color");
+    const b = styledDoc(1, "color");
+    a.getText("text").insert(0, "😀y");
+    a.commit();
+    sync(a, b);
+    const undo = new UndoManager(a, { mergeInterval: 0 });
+    a.getText("text").mark({ start: 0, end: 3 }, "color", "red");
+    a.commit();
+    b.getText("text").mark({ start: 0, end: 3 }, "color", "blue");
+    b.commit();
+    sync(b, a);
+    expect(a.getText("text").toDelta()).toEqual([
+      { insert: "😀y", attributes: { color: "red" } },
+    ]);
+    expect(undo.undo()).toBe(true);
+    expect(a.getText("text").toDelta()).toEqual([
+      { insert: "😀y", attributes: { color: "blue" } },
+    ]);
+  });
 });

@@ -1,6 +1,6 @@
 # Undo/Redo of Text Styles Next to Collaborators' Edits
 
-Verified against code 2026-11-30.
+Verified against code 2026-11-30 (with loro-dev/loro#1358 at 5a87cc26).
 
 ## Rule
 
@@ -49,6 +49,11 @@ So:
   loses it with the rest of the range (the undo half of loro-dev/loro#1009),
   also when nothing the step marked is left;
 - a collaborator's own style next to the undone range stays;
+- a concurrent mark that lost to the undone one decides after the undo (rule
+  addition 1, as for maps): A red and B blue concurrently, red wins, undo
+  shows blue (`undo_lets_a_concurrent_losing_style_decide`). Text needs no
+  history scan for this: the covering set of each character keeps the losing
+  op;
 - a collaborator's value an undo wrote back is theirs: A red, B blue, A red,
   two undos leave blue (`undo_leaves_a_restored_collaborator_style_alone`);
 - redo re-applies this peer's write its undo removed, although that undo wrote
