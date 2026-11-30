@@ -26,7 +26,8 @@ three produced ops, so the damage reached every peer.
    from a snapshot a metadata map is not registered until it is read. Undo then
    took the recorded `Create`, found no entry for the metadata, and cleared it
    ("a revived node's metadata with no entry in the batch is empty").
-3. **Metadata erased, move of a deleted node.** A `Move` item for a node that
+3. **Metadata erased, move of a deleted node** (loro-dev/loro#1311, also fixed
+   by loro-dev/loro#1345 with the same change). A `Move` item for a node that
    is deleted now (another peer deleted it after this peer moved it) revived
    the node and marked its metadata as a full state. A `Move` never carries a
    full state, so the map was cleared.
@@ -156,7 +157,8 @@ varied between runs, so it was not traced further.
 - The same file's randomized tests (`UNDO_TREE_SEEDS=3000` for a wider sweep):
   one peer, where every undo must return to the state recorded before its step
   and every redo to the one after it (main fails this at seed 0); and two
-  peers with undo and redo between syncs, which must converge.
+  peers with undo and redo between syncs, which must converge. The second
+  tolerates `CyclicMoveError` from an undo (loro-dev/loro#1359).
 - `undo::recorded_inverse_tests::tree_deletions_undo_from_recorded_inverses`
   (`undo.rs`): the same shapes on a snapshot, compared with the checkout, and
   with no diff computed when the comparison is off.

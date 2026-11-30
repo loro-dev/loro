@@ -590,9 +590,9 @@ fn random_tree_steps_undo_and_redo_to_the_recorded_states() {
     }
 }
 
-/// Whether an undo or redo went through. Moving a node back can be refused
-/// when a peer has since moved its old parent below it; the step then stays on
-/// its stack (one seed in 3000 here, before this change too).
+/// Whether an undo or redo went through. Moving a node back is refused when a
+/// peer has since moved its old parent below it, and the step then stays on
+/// its stack (loro-dev/loro#1359; one seed in 3000 here).
 fn step(seed: u64, result: loro::LoroResult<bool>) -> bool {
     match result {
         Ok(_) => true,
