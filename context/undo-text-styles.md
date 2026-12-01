@@ -1,27 +1,30 @@
 # Undo/Redo of Text Styles Next to Collaborators' Edits
 
-Verified against code 2026-11-30 (with loro-dev/loro#1358 at 1cd9447a).
+Verified against code 2026-11-30 (after the ownership-stage refactor).
 
 ## Rule
 
 Text styles follow the shared undo rule ([undo-log.md](undo-log.md), "Which
 ops an undo may revert": a step reverts only an op of this peer that is in
 effect; restored values keep their writer), applied per character and style
-key. The texts: those the step's own style ops mark, plus those whose
+key. They are one kind of target of the single ownership stage
+(`undo::ownership::decide`), which calls `text_styles::restyle_text_diffs`;
+their losing writes are read from the state instead of the op log. The texts: those the step's own style ops mark, plus those whose
 transformed diff writes a style, each checked as the container actually
 written (after `container_remap`). With `winner` the key's winning style op
 on the character (`StyleValue::get`: highest lamport, then peer):
 
-1. `!Provenance::is_own_effective_op(step, winner)`: another peer's op is in
-   effect, directly or through a value an undo wrote back for it. The diff's
+1. `!Ownership::owns_value(winner)` (`Provenance::is_own_effective_op`):
+   another peer's op is in effect, directly or through a value an undo wrote back for it. The diff's
    write of the key there is dropped.
 2. `step.contains(winner)`: the step's op is removed and the remaining ops
    decide: the key is set to the latest covering op outside the step, or to no
    style. This write is not left to the diff: it is a separate mark per range
    and restored op (`StyleMark`, applied in the step's transaction by
    `apply_style_marks` before the diff), and the diff's write of the key is
-   dropped. After the step, each new op is recorded as restoring its op
-   (`record_style_restores`).
+   dropped. Each mark is applied with its restored op announced to the
+   transaction (`Transaction::with_restores`), so the `StyleStart` it writes is
+   logged as restoring that op.
 3. Otherwise (another op of this peer is in effect): the diff's write stands.
    Undo/redo of deletes re-inserts text as new elements: a redo of a mark can
    target such copies, which the original style ops do not cover, and only the
@@ -64,7 +67,8 @@ So:
 
 ## Where
 
-`LoroDoc::undo_internal_with` (`loro.rs`) calls
+`undo::ownership::decide` (called once per step by
+`LoroDoc::undo_internal_with`, `loro.rs`) calls
 `undo::text_styles::restyle_text_diffs` on the transformed step, at the latest
 state, before anything is applied. The texts include the containers of the
 `StyleStart` ops in the step's spans (`marked_texts`, `OpLog::iter_ops`), not
@@ -87,10 +91,11 @@ converted to event positions (one tree query per boundary). The caller drops
 the kept keys from the diff's retains (`without_kept_keys`, over the sparse
 ranges) and applies the marks in the step's transaction
 (`apply_style_marks`). A mark that writes an op makes its `StyleStart` the new
-winner on its range, whose id is the transaction's peer and next lamport
-before the call, so the restore is recorded right there, kept until the step
-succeeds (`record_style_restores`); there is no pass after applying. Inserts
-and deletes of the step are kept as they are.
+winner on its range. That is the first op the mark emits, so it takes the
+restore the caller announced (`txn::RestoreRecorder`); a mark that writes
+nothing records nothing, and the log reaches `Provenance` only when the step
+succeeds. There is no pass after applying. Inserts and deletes of the step are
+kept as they are.
 
 A step served by its recorded inverse ([undo-log.md](undo-log.md)) has no
 style ops: marks are never recorded (`txn.rs` `local_op_inverse_diff` returns

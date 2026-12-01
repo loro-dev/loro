@@ -190,3 +190,87 @@ fn concurrent_move_undo_in_a_large_list() {
         );
     }
 }
+
+/// An import that changes nothing visible (a concurrent move that loses)
+/// emits no event, but it moves the document's version. The undo manager must
+/// not take that for a stretch of changes it missed and read history for it:
+/// the undo after it has to cost the same whatever the size of the history.
+#[test]
+#[ignore]
+fn undo_after_an_import_with_no_visible_change_on_a_large_history() {
+    use loro::ExportMode;
+
+    const N: usize = 100_000;
+    const ROUNDS: usize = 7;
+    let mut medians = Vec::new();
+    for history_ops in [0, 1_200_000, 2_400_000] {
+        let a = LoroDoc::new();
+        a.set_peer_id(2).unwrap();
+        let list_a = a.get_movable_list("list");
+        for i in 0..N {
+            list_a.push(i as i64).unwrap();
+        }
+        a.commit();
+        // History that has nothing to do with the list.
+        let other = a.get_map("other");
+        for commit in 0..history_ops / 1_000 {
+            for k in 0..1_000 {
+                other.insert("name", (commit * 1_000 + k) as i64).unwrap();
+            }
+            a.commit();
+        }
+
+        let b = LoroDoc::new();
+        b.set_peer_id(1).unwrap();
+        b.import(&a.export(ExportMode::Snapshot).unwrap()).unwrap();
+        let mut undo_a = UndoManager::new(&a);
+        undo_a.set_merge_interval(0);
+
+        let mut timings = Vec::new();
+        for round in 0..ROUNDS {
+            b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+                .unwrap();
+            // Concurrent moves of one element: A (peer 2) wins over B (peer 1),
+            // so importing B's move changes nothing A can see.
+            let from = round * 10;
+            list_a.mov(from, N - 1).unwrap();
+            a.commit();
+            let before = a.get_movable_list("list").get(N / 2).unwrap();
+            let from_b = b.oplog_vv();
+            b.get_movable_list("list").mov(from, N / 2).unwrap();
+            b.commit();
+            a.import(&b.export(ExportMode::updates(&from_b)).unwrap())
+                .unwrap();
+            assert_eq!(
+                a.get_movable_list("list")
+                    .get(N / 2)
+                    .unwrap()
+                    .into_value()
+                    .unwrap(),
+                before.into_value().unwrap()
+            );
+
+            let start = Instant::now();
+            assert!(undo_a.undo().unwrap());
+            timings.push(start.elapsed());
+        }
+        timings.sort();
+        let median = timings[ROUNDS / 2];
+        println!(
+            "undo after an invisible import, {history_ops} history ops: median={median:?}, max={:?}",
+            timings[ROUNDS - 1]
+        );
+        medians.push(median);
+    }
+    if !cfg!(debug_assertions) {
+        for median in &medians {
+            assert!(
+                *median < Duration::from_millis(1),
+                "undo after an invisible import took {median:?}"
+            );
+        }
+        // No growth with the history: the largest is within a small factor of
+        // the smallest (both are tens of microseconds).
+        assert!(medians[2] < medians[0] * 4 + Duration::from_micros(200));
+    }
+}

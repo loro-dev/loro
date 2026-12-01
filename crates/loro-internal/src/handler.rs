@@ -1473,17 +1473,21 @@ impl Handler {
                         ));
                     }
                 };
+                // In an undo/redo step each write restores what the entry's
+                // op wrote, and is recorded so (`txn::RestoreRecorder`). Only
+                // such a step applies changes with a recording transaction.
+                let doc = revived_full_state.is_none().then(|| x.doc()).flatten();
                 for (key, value) in diff.updated.into_iter() {
-                    match value.value {
-                        Some(ValueOrHandler::Handler(h)) => {
-                            Self::apply_map_container_diff_value(
-                                x,
-                                &key,
-                                h.id(),
-                                on_container_remap,
-                                full_state_targets,
-                            )?;
-                        }
+                    let restored =
+                        (value.idlp.lamport != loro_common::Lamport::MAX).then_some(value.idlp);
+                    let write = || match value.value {
+                        Some(ValueOrHandler::Handler(h)) => Self::apply_map_container_diff_value(
+                            x,
+                            &key,
+                            h.id(),
+                            on_container_remap,
+                            full_state_targets,
+                        ),
                         Some(ValueOrHandler::Value(LoroValue::Container(old_id))) => {
                             Self::apply_map_container_diff_value(
                                 x,
@@ -1491,14 +1495,16 @@ impl Handler {
                                 old_id,
                                 on_container_remap,
                                 full_state_targets,
-                            )?;
+                            )
                         }
-                        Some(ValueOrHandler::Value(v)) => {
-                            x.insert_without_skipping(&key, v)?;
+                        Some(ValueOrHandler::Value(v)) => x.insert_without_skipping(&key, v),
+                        None => x.delete(&key),
+                    };
+                    match (&doc, restored) {
+                        (Some(doc), Some(_)) => {
+                            doc.with_undo_restores(crate::txn::Restores::value(restored), write)?
                         }
-                        None => {
-                            x.delete(&key)?;
-                        }
+                        _ => write()?,
                     }
                 }
             }
@@ -1561,7 +1567,22 @@ impl Handler {
                         ));
                     }
                 };
+                // In an undo/redo step a move that puts a node back restores
+                // an earlier op's placement, and is recorded so.
+                let undo_doc = revived_full_state.is_none().then(|| x.doc()).flatten();
+                fn placing<R>(
+                    doc: &Option<LoroDoc>,
+                    node: TreeID,
+                    write: impl FnOnce() -> LoroResult<R>,
+                ) -> LoroResult<R> {
+                    match doc {
+                        Some(doc) => doc.with_undo_tree_restores(node, write),
+                        None => write(),
+                    }
+                }
                 for diff in tree_diff.diff {
+                    // The node as the batch names it; `target` may become its copy.
+                    let named = diff.target;
                     let mut target = diff.target;
                     match diff.action {
                         TreeExternalDiff::Create {
@@ -1586,7 +1607,9 @@ impl Handler {
                                 // However, the concurrent operation has moved the child to another parent. It's still alive.
                                 // So when we redo the delete operation, we should check if the target is still alive.
                                 // If it's alive, we should move it back instead of creating new one.
-                                x.move_at_with_target_for_apply_diff(parent, position, target)?;
+                                placing(&undo_doc, named, || {
+                                    x.move_at_with_target_for_apply_diff(parent, position, target)
+                                })?;
                                 // A `Create` comes with the full state of the node's
                                 // metadata, and this node kept its own: align, don't
                                 // append. These are also the nodes below a node this
@@ -1599,7 +1622,9 @@ impl Handler {
                                 if !x.is_node_unexist(&target) {
                                     // The node was deleted: bring it back so it keeps its id,
                                     // metadata and children (loro-dev/loro#1212).
-                                    if x.revive_for_apply_diff(parent, position, target)? {
+                                    if placing(&undo_doc, named, || {
+                                        x.revive_for_apply_diff(parent, position, target)
+                                    })? {
                                         // It still holds its metadata, and the batch's
                                         // entry for it is a full state: align, don't append.
                                         if let Some(metas) = revived_full_state.as_deref_mut() {
@@ -1608,9 +1633,11 @@ impl Handler {
                                     }
                                 } else {
                                     let new_target = x.__internal__next_tree_id();
-                                    if x.create_at_with_target_for_apply_diff(
-                                        parent, position, new_target,
-                                    )? {
+                                    if placing(&undo_doc, named, || {
+                                        x.create_at_with_target_for_apply_diff(
+                                            parent, position, new_target,
+                                        )
+                                    })? {
                                         container_remap.insert(
                                             target.associated_meta_container(),
                                             new_target.associated_meta_container(),
@@ -1644,12 +1671,16 @@ impl Handler {
                                     // a move left a live node with empty data after a remote
                                     // delete (loro-dev/loro#1311). A `Create` still marks
                                     // the map, because a checkout sends its full state.
-                                    x.revive_for_apply_diff(parent, position, target)?;
+                                    placing(&undo_doc, named, || {
+                                        x.revive_for_apply_diff(parent, position, target)
+                                    })?;
                                 } else {
                                     let new_target = x.__internal__next_tree_id();
-                                    if x.create_at_with_target_for_apply_diff(
-                                        parent, position, new_target,
-                                    )? {
+                                    if placing(&undo_doc, named, || {
+                                        x.create_at_with_target_for_apply_diff(
+                                            parent, position, new_target,
+                                        )
+                                    })? {
                                         container_remap.insert(
                                             target.associated_meta_container(),
                                             new_target.associated_meta_container(),
@@ -1657,7 +1688,9 @@ impl Handler {
                                     }
                                 }
                             } else {
-                                x.move_at_with_target_for_apply_diff(parent, position, target)?;
+                                placing(&undo_doc, named, || {
+                                    x.move_at_with_target_for_apply_diff(parent, position, target)
+                                })?;
                             }
                         }
                         TreeExternalDiff::Delete { .. } => {

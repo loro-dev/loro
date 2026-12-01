@@ -7,23 +7,15 @@
 //! alone. An op that an undo/redo wrote to restore an earlier value keeps that
 //! value's provenance, so later steps still see another peer's restored value
 //! as that peer's. See context/undo-log.md, "Which ops an undo may revert".
+//!
+//! This module holds the rule's two facts, a step's ops ([`StepOps`]) and
+//! what was restored from what ([`Provenance`]). `undo::ownership` applies
+//! the rule to a step.
 
-use loro_common::{
-    CompactIdLp, ContainerID, HasIdSpan, IdLp, IdSpan, InternalString, Lamport, LoroValue, PeerID,
-    ID,
-};
+use loro_common::{HasIdSpan, IdLp, IdSpan, Lamport, PeerID, ID};
 use rustc_hash::FxHashMap;
 
-use super::{movable_list, DiffBatch};
-use crate::{
-    container::{idx::ContainerIdx, list::list_op::InnerListOp},
-    delta::ResolvedMapValue,
-    event::Diff,
-    handler::ValueOrHandler,
-    op::{InnerContent, Op},
-    version::Frontiers,
-    LoroDoc, OpLog,
-};
+use crate::OpLog;
 
 /// The ops of one undo/redo step: a counter span of the peer that recorded it.
 ///
@@ -54,6 +46,20 @@ impl StepOps {
     pub(crate) fn contains(&self, op: IdLp) -> bool {
         op.peer == self.peer && self.first <= op.lamport && op.lamport <= self.last
     }
+
+    /// Whether `op`, a later op of this peer, came after all of the step's.
+    pub(crate) fn is_before(&self, op: IdLp) -> bool {
+        op.peer == self.peer && self.last < op.lamport
+    }
+
+    pub(crate) fn is_own_peer(&self, peer: PeerID) -> bool {
+        peer == self.peer
+    }
+
+    /// Whether an op with `lamport` is too late to have lost to an op of the step.
+    pub(crate) fn ends_before(&self, lamport: Lamport) -> bool {
+        self.last < lamport
+    }
 }
 
 /// For each op an undo/redo wrote to restore a value, the op that wrote that
@@ -65,9 +71,8 @@ pub(crate) struct Provenance {
 
 impl Provenance {
     /// `written`, an op an undo/redo step just applied, restored the value
-    /// `restored` had written. Call it only when `written` is a new op (the
-    /// target's winner changed), never for an existing winner; see
-    /// [`Self::record_restore_if_changed`].
+    /// `restored` had written. Only for a new op (the target's winner
+    /// changed), which is what the transaction logs ([`Self::record_log`]).
     pub(crate) fn record_restore(&mut self, written: IdLp, restored: IdLp) {
         // A new op's lamport is above every op it can restore, so chains
         // strictly descend and `is_own_effective_op` terminates.
@@ -78,31 +83,44 @@ impl Provenance {
         self.restored_from.insert(written, restored);
     }
 
-    /// The step wrote a target whose winner was `before` and is now `after`,
-    /// to restore `restored`: record it when the step's write is the new winner.
-    pub(crate) fn record_restore_if_changed(
-        &mut self,
-        before: Option<IdLp>,
-        after: IdLp,
-        restored: IdLp,
+    /// Record what a finished step's transaction logged
+    /// (`Transaction::take_restore_log`): values in `values`, movable-list and
+    /// tree positions in `positions`.
+    pub(crate) fn record_log(
+        values: &mut Self,
+        positions: &mut Self,
+        log: Vec<(IdLp, crate::txn::Restores)>,
     ) {
-        if before != Some(after) {
-            self.record_restore(after, restored);
+        for (written, restores) in log {
+            if let Some(restored) = restores.value {
+                values.record_restore(written, restored);
+            }
+            if let Some(restored) = restores.position {
+                positions.record_restore(written, restored);
+            }
         }
     }
 
-    /// The rule. `winner` is the op currently in effect for the target the
-    /// step would write. True when the step may write it: `winner`, or an op
-    /// it was restored from, is one of the step's ops, or the chain ends at an
-    /// op of the step's peer. False when it ends at another peer's op, also
-    /// when this peer's undo wrote it back.
+    /// Rule 1 (context/undo-log.md, "Which ops an undo may revert"): whether
+    /// `step` may revert `winner`, the op in effect now on a target it would
+    /// write.
+    ///
+    /// Walks `winner`'s restore chain: `winner`, the op it was written to
+    /// restore, the op that one restored, and so on (the chain descends in
+    /// lamport, so it ends).
+    ///
+    /// - `true` as soon as an op of the chain is one of `step`'s ops;
+    /// - otherwise `true` if the chain ends at an op of `step`'s peer (an op
+    ///   that restores nothing): this peer's other ops count as in effect;
+    /// - `false` if it ends at another peer's op, also when this peer's undo
+    ///   or redo wrote that value back.
     ///
     /// Why this peer's other ops count: an undo whose inverse changes nothing
     /// visible (a delete of a deleted key, a set to the same value) writes no
     /// op, so its item's op keeps winning after the item was undone, and the
     /// next undo must still revert the target.
     ///
-    /// Cost: one hash probe per restore in `winner`'s chain (usually zero or one).
+    /// Cost: one hash probe per restore in the chain (usually zero or one).
     pub(crate) fn is_own_effective_op(&self, step: &StepOps, winner: IdLp) -> bool {
         let mut op = winner;
         loop {
@@ -117,330 +135,51 @@ impl Provenance {
     }
 }
 
-/// A map key an undo/redo step writes (a map container, or a tree node's
-/// metadata map), kept by [`keep_own_effective_map_writes`] for
-/// [`record_map_restores`].
-pub(crate) struct MapWrite {
-    /// The container the step writes: the diff's, through `container_remap`.
-    idx: ContainerIdx,
-    /// The diff's container.
-    diff_idx: ContainerIdx,
-    key: InternalString,
-    /// The op whose value the step writes back; `None` when it unsets the key.
-    restored: Option<IdLp>,
-    /// The key's winner before the step.
-    before: Option<IdLp>,
-}
-
-/// Apply the rule to the map entries of a step's final diff: drop each key
-/// whose winner is not the step's own effective op. Reads one state entry per
-/// key, on the container the write lands on: an earlier step may have
-/// recreated the diff's container as a copy (`container_remap`), and another
-/// peer may have written the copy since. Containers that are deleted now are
-/// restored whole and skipped.
-pub(crate) fn keep_own_effective_map_writes(
-    doc: &LoroDoc,
-    diff: &mut DiffBatch,
-    step: &StepOps,
-    provenance: &Provenance,
-    container_remap: &FxHashMap<ContainerID, ContainerID>,
-) -> Vec<MapWrite> {
-    let mut writes = Vec::new();
-    let mut state = doc.state.lock();
-    for (cid, d) in diff.cid_to_events.iter_mut() {
-        let Diff::Map(map) = d else {
-            continue;
-        };
-        let Some(idx) = doc.arena.id_to_idx(resolve_remap(container_remap, cid)) else {
-            continue;
-        };
-        let diff_idx = doc.arena.register_container(cid);
-        // A deleted container (a removed child map, a deleted tree node's
-        // metadata) comes back whole: the step reverts the deletion it wrote,
-        // and the contents return with it, whoever wrote them.
-        if state.is_deleted(idx) {
-            continue;
-        }
-        state.with_state(idx, |s| {
-            let Some(current) = s.as_map_state() else {
-                return;
-            };
-            map.updated.retain(|key, value| {
-                let before = current.get_map_value(key).map(|v| v.idlp());
-                if before.is_some_and(|w| !provenance.is_own_effective_op(step, w)) {
-                    return false;
-                }
-                let restored = (value.idlp.lamport != Lamport::MAX).then_some(value.idlp);
-                writes.push(MapWrite {
-                    idx,
-                    diff_idx,
-                    key: key.clone(),
-                    restored,
-                    before,
-                });
-                true
-            });
-        });
-    }
-    writes
-}
-
-/// `id` through `container_remap`: the container an earlier undo recreated
-/// in its place, if any.
-pub(crate) fn resolve_remap<'a>(
-    container_remap: &'a FxHashMap<ContainerID, ContainerID>,
-    mut id: &'a ContainerID,
-) -> &'a ContainerID {
-    while let Some(next) = container_remap.get(id) {
-        id = next;
-    }
-    id
-}
-
-/// Rule addition 1 (context/undo-log.md, "What undo shows"): for each wanted
-/// target (a map key, a movable-list element's value), the highest op of
-/// another peer that may have lost to an op of the step.
-///
-/// Such an op is outside the step's deps, and has a lower lamport than the op
-/// it lost to. Each peer's lamports grow with its counters, so per peer these
-/// are a prefix of its ops after `deps`: one scan for all targets, which stops
-/// at the first op past the step, and skips a peer whose first op after `deps`
-/// already is. Nothing is read when no other peer wrote in that window. Only
-/// ids are kept during the scan; [`Self::run`] reads each winner's value once.
-#[derive(Default)]
-pub(crate) struct LoserScan {
-    map_keys: FxHashMap<ContainerIdx, FxHashMap<InternalString, usize>>,
-    list_elems: FxHashMap<(ContainerIdx, CompactIdLp), usize>,
-    list_moves: FxHashMap<(ContainerIdx, CompactIdLp), usize>,
-    slots: usize,
-}
-
-/// A target's highest losing op and the value it wrote (`None`: a map delete
-/// or a movable-list move).
-pub(crate) type Loser = Option<(IdLp, Option<LoroValue>)>;
-
-impl LoserScan {
-    pub(crate) fn want_map_key(&mut self, idx: ContainerIdx, key: &InternalString) -> usize {
-        let slots = &mut self.slots;
-        *self
-            .map_keys
-            .entry(idx)
-            .or_default()
-            .entry(key.clone())
-            .or_insert_with(|| {
-                *slots += 1;
-                *slots - 1
-            })
-    }
-
-    pub(crate) fn want_list_elem(&mut self, idx: ContainerIdx, elem: CompactIdLp) -> usize {
-        let slots = &mut self.slots;
-        *self.list_elems.entry((idx, elem)).or_insert_with(|| {
-            *slots += 1;
-            *slots - 1
-        })
-    }
-
-    pub(crate) fn want_list_move(&mut self, idx: ContainerIdx, elem: CompactIdLp) -> usize {
-        let slots = &mut self.slots;
-        *self.list_moves.entry((idx, elem)).or_insert_with(|| {
-            *slots += 1;
-            *slots - 1
-        })
-    }
-
-    fn slot(&self, op: &Op) -> Option<usize> {
-        match &op.content {
-            InnerContent::Map(set) => self.map_keys.get(&op.container)?.get(&set.key).copied(),
-            InnerContent::List(InnerListOp::Set(set)) => self
-                .list_elems
-                .get(&(op.container, set.elem_id.compact()))
-                .copied(),
-            InnerContent::List(InnerListOp::Move { elem_id, .. }) => self
-                .list_moves
-                .get(&(op.container, elem_id.compact()))
-                .copied(),
-            _ => None,
-        }
-    }
-
-    fn value(op: &Op) -> Option<LoroValue> {
-        match &op.content {
-            InnerContent::Map(set) => set.value.clone(),
-            InnerContent::List(InnerListOp::Set(set)) => Some(set.value.clone()),
-            InnerContent::List(InnerListOp::Move { .. }) => None,
-            _ => unreachable!("only map, list set, and list move ops fill a slot"),
-        }
-    }
-
-    /// The highest losing op per slot, indexed by slot.
-    pub(crate) fn run(&self, oplog: &OpLog, step: &StepOps, deps: &Frontiers) -> Vec<Loser> {
-        let mut best: Vec<Option<(IdLp, ID)>> = vec![None; self.slots];
-        if self.slots == 0 {
-            return Vec::new();
-        }
-        let Some(deps_vv) = oplog.dag().frontiers_to_vv(deps) else {
-            return vec![None; self.slots];
-        };
-        for (&peer, &end) in oplog.vv().iter() {
-            let start = deps_vv
-                .get(&peer)
-                .copied()
-                .unwrap_or(0)
-                .max(oplog.shallow_since_vv().get(&peer).copied().unwrap_or(0));
-            if peer == step.peer
-                || start >= end
-                || oplog
-                    .dag()
-                    .get_lamport(&ID::new(peer, start))
-                    .is_none_or(|lamport| lamport > step.last)
-            {
-                continue;
-            }
-            'changes: for change in oplog.iter_changes(IdSpan::new(peer, start, end)) {
-                for op in change.ops().iter() {
-                    if op.counter < start {
-                        continue;
-                    }
-                    let lamport = change.lamport + (op.counter - change.id.counter) as Lamport;
-                    if lamport > step.last {
-                        break 'changes;
-                    }
-                    let Some(slot) = self.slot(op) else {
-                        continue;
-                    };
-                    let id = IdLp::new(peer, lamport);
-                    if best[slot].is_none_or(|(b, _)| id > b) {
-                        best[slot] = Some((id, ID::new(peer, op.counter)));
-                    }
-                }
-            }
-        }
-        best.into_iter()
-            .map(|found| {
-                let (idlp, id) = found?;
-                let change = oplog.get_change_at(id)?;
-                let op = change.ops().iter().find(|op| op.counter == id.counter)?;
-                Some((idlp, Self::value(op)))
-            })
-            .collect()
-    }
-}
-
-/// Rule addition 1 for map keys (and tree metadata) and movable-list values,
-/// with one [`LoserScan`] for the whole step: undo removes this peer's winning
-/// write and the remaining writes decide, as if the undone write had never
-/// happened. The diff (or, for a movable list, its identity inverse) restores
-/// the value at the step's deps; a write of another peer that was concurrent
-/// with the step and lost to it may outrank that value, and then it wins
-/// instead (A writes red, B concurrently blue, red wins; undoing red shows
-/// blue).
-///
-/// A losing map child container comes back as a copy: a map op can only hold
-/// the child it creates (the encodings carry a child's type, and its id is the
-/// op's id), so the key gets a new child with the loser's current contents,
-/// and `container_remap` maps the loser to it, as undo does for a deleted
-/// child it recreates. Mergeable children, and child containers as list
-/// values, are not restored (the deps value stays).
-pub(crate) fn let_remaining_writes_decide(
-    doc: &LoroDoc,
-    diff: &mut DiffBatch,
-    writes: &mut [MapWrite],
-    lists: &mut [movable_list::Inverse],
-    step: &StepOps,
-    deps: &Frontiers,
-    container_remap: &FxHashMap<ContainerID, ContainerID>,
-    element_remap: &movable_list::ElementRemap,
-) {
-    let mut scan = LoserScan::default();
-    let map_slots: Vec<usize> = writes
-        .iter()
-        .map(|w| scan.want_map_key(w.idx, &w.key))
-        .collect();
-    let list_slots =
-        movable_list::want_losing_list_ops(doc, lists, container_remap, element_remap, &mut scan);
-    let found = scan.run(&doc.oplog.lock(), step, deps);
-    if found.is_empty() {
-        return;
-    }
-    movable_list::take_losing_list_ops(lists, list_slots, &found);
-    let mut copies = Vec::new();
-    for (w, slot) in writes.iter_mut().zip(map_slots) {
-        let Some((id, value)) = &found[slot] else {
-            continue;
-        };
-        // The deps value (or nothing) outranks the losing write.
-        if w.restored.is_some_and(|r| r > *id) {
-            continue;
-        }
-        if let Some(LoroValue::Container(child)) = value {
-            if child.is_mergeable() {
-                continue;
-            }
-            copies.push(child.clone());
-        }
-        let Some(Diff::Map(map)) = doc
-            .arena
-            .idx_to_id(w.diff_idx)
-            .and_then(|cid| diff.cid_to_events.get_mut(&cid))
-        else {
-            continue;
-        };
-        map.updated.insert(
-            w.key.clone(),
-            ResolvedMapValue {
-                value: value.clone().map(ValueOrHandler::Value),
-                idlp: *id,
-            },
-        );
-        w.restored = Some(*id);
-    }
-    if copies.is_empty() {
-        return;
-    }
-    // The copies' contents, parents first, after the maps that hold them.
-    for (idx, child_diff) in doc.state.lock().full_states_below(copies) {
-        let cid = doc.arena.idx_to_id(idx).unwrap();
-        if diff.cid_to_events.contains_key(&cid) {
-            continue;
-        }
-        diff.cid_to_events.insert(cid.clone(), child_diff);
-        diff.order.push(cid);
-    }
-}
-
-/// After the step applied: each key whose winner changed now holds a new op
-/// that restored `restored`; remember it.
-pub(crate) fn record_map_restores(
-    doc: &LoroDoc,
-    writes: Vec<MapWrite>,
-    provenance: &mut Provenance,
-) {
-    if writes.is_empty() {
-        return;
-    }
-    let mut state = doc.state.lock();
-    for w in writes {
-        let Some(restored) = w.restored else {
-            continue;
-        };
-        let after = state.with_state(w.idx, |s| {
-            s.as_map_state()
-                .and_then(|m| m.get_map_value(&w.key))
-                .map(|v| v.idlp())
-        });
-        if let Some(after) = after {
-            provenance.record_restore_if_changed(w.before, after, restored);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn step(peer: PeerID, first: Lamport, last: Lamport) -> StepOps {
         StepOps { peer, first, last }
+    }
+
+    /// An op an undo/redo step writes while a restore is announced is logged
+    /// with it by the transaction; nothing else is.
+    #[test]
+    fn an_op_written_while_restoring_is_recorded() {
+        use crate::txn::Restores;
+        let doc = crate::LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        // Restores are only announced while an undo manager is attached.
+        let _undo = crate::UndoManager::new(&doc);
+        let map = doc.get_map("m");
+        map.insert("k", 1).unwrap();
+        let theirs = Restores {
+            value: Some(IdLp::new(2, 0)),
+            position: None,
+        };
+        // Not a recording transaction yet: announcing does nothing.
+        doc.with_undo_restores(theirs, || map.insert("k", 2))
+            .unwrap();
+        doc.txn
+            .lock()
+            .as_mut()
+            .unwrap()
+            .record_restores(Default::default());
+        doc.with_undo_restores(theirs, || map.insert("k", 3))
+            .unwrap();
+        // A write that emits no op leaves nothing for the next op to take.
+        doc.with_undo_restores(theirs, || Ok(())).unwrap();
+        map.insert("j", 4).unwrap();
+        let log = doc.txn.lock().as_mut().unwrap().take_restore_log();
+        assert_eq!(log, vec![(IdLp::new(1, 2), theirs)]);
+
+        let mut provenance = (Provenance::default(), Provenance::default());
+        Provenance::record_log(&mut provenance.0, &mut provenance.1, log);
+        assert!(!provenance
+            .0
+            .is_own_effective_op(&step(1, 0, 0), IdLp::new(1, 2)));
+        assert_eq!(provenance.1, Provenance::default());
     }
 
     #[test]

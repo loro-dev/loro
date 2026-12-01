@@ -21,13 +21,23 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - Experimental hot-path allocation changes and their invariants:
   [context/hot-path-prototypes.md](context/hot-path-prototypes.md).
 
+- Undo/redo invariant: the result is as if this peer's undone writes never
+  happened — only this peer's writes that are still in effect are reverted, the
+  remaining writes (including other peers' concurrent ones) re-decide each
+  target, nothing another peer's op currently decides is overwritten, deleted
+  or revived, and a value an undo restored keeps its original writer.
+  One exception: a tree node's losing concurrent move is not replayed; the node
+  returns to its place at the step's deps.
+  Stated with its four rules in `crates/loro-internal/src/undo/ownership.rs`
+  and [context/undo-log.md](context/undo-log.md), "Which ops an undo may revert".
 - Undo/redo item boundaries when remote edits make an inverse a no-op:
   [context/undo-history-boundaries.md](context/undo-history-boundaries.md).
 - Rust undo failure rollback and transaction writer serialization:
   [context/undo-atomicity.md](context/undo-atomicity.md).
 - Undo without checkouts: inverses recorded at local commit, the rules they
   follow to match a checkout, fallbacks, the verification switch, and the
-  rule for which ops an undo may revert (`undo::provenance`):
+  rule for which ops an undo may revert, applied in one stage
+  (`undo::ownership`):
   [context/undo-log.md](context/undo-log.md).
 - Undo/redo of text styles next to collaborators' marks and concurrent inserts
   (styles read from the state's style ops):
@@ -72,7 +82,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   paths, diff-calculator vs raw ops: [context/tree-events.md](context/tree-events.md).
 - Undo/redo of tree deletions: the subtree comes back as it is with one move,
   recorded in O(1); the `Create`/`Move` rules of `apply_diff` for nodes a doc
-  already has: [context/undo-tree-revive.md](context/undo-tree-revive.md).
+  already has; which tree items an undo applies next to a peer's moves:
+  [context/undo-tree-revive.md](context/undo-tree-revive.md).
 - Deep tree traversal, snapshot order, and iterative result disposal:
   [context/tree-depth.md](context/tree-depth.md).
 - Fractional indexes with jitter (random trailing bytes) and the `new_between`
@@ -113,7 +124,9 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - Which deletions `DocState::is_deleted` caches, and how tree/movable-list
   children are revived: [context/dead-container-cache.md](context/dead-container-cache.md).
 - Movable-list `apply_diff`/undo: delete + re-insert of a child becomes a move,
-  cursor invariant, pitfalls: [context/movable-list-apply-diff.md](context/movable-list-apply-diff.md).
+  cursor invariant, pitfalls; undo's remaps of recreated containers and
+  elements, followed lazily (`undo::remap`):
+  [context/movable-list-apply-diff.md](context/movable-list-apply-diff.md).
 - Unknown container types (newer-version containers): never created locally,
   `apply_diff`/undo pre-check, events, test forging:
   [context/unknown-containers.md](context/unknown-containers.md).

@@ -10,15 +10,27 @@
 //! A checkout reports the same step with a `Create` for every node of the
 //! subtree as well, and nothing for containers that end below a deleted node.
 //! [`Marks::resolve`] brings the recorded inverse to that form.
+//!
+//! How a tree follows the undo invariant (context/undo-log.md, "Which ops an
+//! undo may revert"; the check is `ownership::keep_owned_tree_positions`): the
+//! target is a node's position, and its winner is the node's last effective
+//! move, which a deletion is too. A step's `Delete`, `Create` and `Move`
+//! items for a node are applied only while that winner is this peer's own
+//! effective op. So an undo or redo does not move a node from where another
+//! peer put it, does not delete a node another peer moved since, and does not
+//! revives a node another peer deleted. A move that puts a node back is
+//! recorded as restoring the op that had placed it there ([`Note::placed_by`]),
+//! so that place stays its writer's. Another peer's concurrent move that lost
+//! to an undone move is not replayed: the node goes back to its place at the
+//! step's deps.
 
-use loro_common::{ContainerID, ContainerType, IdLp, PeerID, TreeID};
+use loro_common::{ContainerID, ContainerType, IdLp, TreeID};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     container::idx::ContainerIdx,
-    delta::{TreeDiffItem, TreeExternalDiff},
+    delta::TreeExternalDiff,
     event::Diff,
-    loro::resolve_container_remap,
     state::{DocState, TreeParentId, TreeState},
     LoroDoc,
 };
@@ -34,37 +46,86 @@ pub(crate) enum Role {
     Retire(TreeID),
 }
 
-/// The [`Role`]s of a recorded inverse's tree items, with their trees. One
+/// What recording a tree op notes besides its inverse item.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Note {
+    pub(crate) role: Option<Role>,
+    /// The item's node, and for an item that puts it back where it was the
+    /// op that had placed it there (the node's winning move before the op):
+    /// the undo's move restores that op's placement (context/undo-log.md,
+    /// "Provenance on restore"). `None` inside for an item that deletes the
+    /// node: it was not there before the op.
+    pub(crate) placed_by: Option<(TreeID, Option<IdLp>)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MarksInner {
+    roles: Vec<(ContainerID, Role)>,
+    /// In op order, oldest first.
+    placed_by: Vec<(ContainerID, TreeID, Option<IdLp>)>,
+}
+
+/// The [`Note`]s of a recorded inverse's tree items, with their trees. One
 /// pointer when there are none, as in most commits: a commit's record is kept
 /// for every undo step and counted in the undo byte budget.
 #[derive(Debug, Clone, Default)]
-#[allow(clippy::box_collection)]
-pub(crate) struct Marks(Option<Box<Vec<(ContainerID, Role)>>>);
+pub(crate) struct Marks(Option<Box<MarksInner>>);
+
+/// Per tree and node an inverse puts back: the op that placed the node at the
+/// step's deps.
+pub(crate) type Placements = FxHashMap<(ContainerID, TreeID), IdLp>;
 
 impl Marks {
-    pub(crate) fn push(&mut self, tree: ContainerID, role: Role) {
-        self.0
-            .get_or_insert_with(Default::default)
-            .push((tree, role));
+    pub(crate) fn push(&mut self, tree: ContainerID, note: Note) {
+        if note.role.is_none() && note.placed_by.is_none() {
+            return;
+        }
+        let inner = self.0.get_or_insert_with(Default::default);
+        if let Some((node, by)) = note.placed_by {
+            inner.placed_by.push((tree.clone(), node, by));
+        }
+        if let Some(role) = note.role {
+            inner.roles.push((tree, role));
+        }
     }
 
+    /// No item moves a deleted node back or deletes it again: nothing for
+    /// [`Self::resolve`] to fit.
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.0.as_ref().is_none_or(|m| m.roles.is_empty())
     }
 
+    /// Adds the marks of `other`, a later commit.
     pub(crate) fn extend(&mut self, other: &Self) {
         if let Some(other) = &other.0 {
-            self.0
-                .get_or_insert_with(Default::default)
-                .extend(other.iter().cloned());
+            let inner = self.0.get_or_insert_with(Default::default);
+            inner.roles.extend(other.roles.iter().cloned());
+            inner.placed_by.extend(other.placed_by.iter().cloned());
         }
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {
-        self.0.as_ref().map_or(0, |roles| {
-            std::mem::size_of::<Vec<(ContainerID, Role)>>()
-                + roles.capacity() * std::mem::size_of::<(ContainerID, Role)>()
+        self.0.as_ref().map_or(0, |m| {
+            std::mem::size_of::<MarksInner>()
+                + m.roles.capacity() * std::mem::size_of::<(ContainerID, Role)>()
+                + m.placed_by.capacity()
+                    * std::mem::size_of::<(ContainerID, TreeID, Option<IdLp>)>()
         })
+    }
+
+    /// The op that placed each node before the span's first op on it: what
+    /// the inverse's last item for the node restores. Nodes that were not
+    /// there before the span (it created them, or brought them back) have
+    /// none.
+    pub(crate) fn placements(&self) -> Placements {
+        let mut first: FxHashMap<(&ContainerID, TreeID), Option<IdLp>> = FxHashMap::default();
+        for (tree, node, by) in self.0.iter().flat_map(|m| m.placed_by.iter()) {
+            first.entry((tree, *node)).or_insert(*by);
+        }
+        first
+            .into_iter()
+            .filter_map(|((tree, node), by)| Some(((tree.clone(), node), by?)))
+            .collect()
     }
 
     /// Fits `diff`, a composed inverse with these marks, to the document's
@@ -90,7 +151,7 @@ impl Marks {
         movable: &[ContainerID],
         expand: bool,
     ) -> bool {
-        let Some(roles) = &self.0 else {
+        let Some(roles) = self.0.as_ref().map(|m| &m.roles).filter(|r| !r.is_empty()) else {
             return true;
         };
         let mut state = doc.app_state().lock();
@@ -175,71 +236,6 @@ impl Marks {
         }
         true
     }
-}
-
-/// Drops each `Delete` of a node whose winning move is another peer's: an undo
-/// or redo may revert an op only while it is in effect (context/undo-log.md,
-/// "Which ops an undo may revert"). A deleted a subtree and undid that; B then
-/// moved the node that came back. A's redo is "delete the node again", but the
-/// node is where B put it now, so the redo leaves it, and everything below it,
-/// alone. This peer's own later moves do not protect a node.
-pub(crate) fn keep_own_effective_deletes(
-    doc: &LoroDoc,
-    diff: &mut DiffBatch,
-    peer: PeerID,
-    container_remap: &FxHashMap<ContainerID, ContainerID>,
-) {
-    if !diff
-        .cid_to_events
-        .values()
-        .any(|d| matches!(d, Diff::Tree(items) if items.iter().any(is_delete)))
-    {
-        return;
-    }
-    let mut state = doc.app_state().lock();
-    let mut emptied = Vec::new();
-    for (cid, d) in diff.cid_to_events.iter_mut() {
-        let Diff::Tree(items) = d else {
-            continue;
-        };
-        if !items.iter().any(is_delete) {
-            continue;
-        }
-        let (tree_id, _) = resolve_container_remap(cid.clone(), container_remap);
-        let Some(tree) = tree_state(&mut state, &tree_id) else {
-            continue;
-        };
-        // Only a node's first item sees the state as it is now.
-        let mut seen = FxHashSet::default();
-        items.diff.retain(|item| {
-            if !seen.insert(item.target) || !is_delete(item) {
-                return true;
-            }
-            let (meta, _) =
-                resolve_container_remap(item.target.associated_meta_container(), container_remap);
-            let node = TreeID::from_meta_container(&meta).unwrap_or(item.target);
-            tree.get_last_move_idlp(&node)
-                .is_none_or(|winner| is_own_effective_move(peer, winner))
-        });
-        if items.is_empty() {
-            emptied.push(cid.clone());
-        }
-    }
-    diff.remove_containers(&emptied);
-}
-
-/// Whether `winner`, the move that places a node now, is one an undo or redo
-/// step of `peer` may revert.
-// TODO(loro-dev/loro#1358): take that PR's `StepOps` and `Provenance` instead
-// of `peer` and return `provenance.is_own_effective_op(step, winner)`. That
-// also follows a move this peer's undo wrote back to the peer whose placement
-// it restored.
-fn is_own_effective_move(peer: PeerID, winner: IdLp) -> bool {
-    winner.peer == peer
-}
-
-fn is_delete(item: &TreeDiffItem) -> bool {
-    matches!(item.action, TreeExternalDiff::Delete { .. })
 }
 
 fn tree_state<'a>(state: &'a mut DocState, tree: &ContainerID) -> Option<&'a TreeState> {

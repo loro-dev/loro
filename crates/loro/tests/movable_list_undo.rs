@@ -1614,3 +1614,647 @@ fn undo_winning_move_after_remote_neighbour_move_matches_list_without_it() {
         converge(&a, &b);
     }
 }
+
+/// A remote move revives the original element while its list is deleted here
+/// (its tree node is), so no import event names the list, and the node comes
+/// back by a local undo. The original is alive again: an edit of its child
+/// must undo on the original, not on the copy an earlier undo made.
+#[test]
+fn remap_of_an_element_revived_while_its_list_was_deleted_is_not_followed() {
+    let a = LoroDoc::new();
+    a.set_peer_id(1).unwrap();
+    let tree = a.get_tree("tree");
+    let node = tree.create(loro::TreeParentId::Root).unwrap();
+    let list = tree
+        .get_meta(node)
+        .unwrap()
+        .insert_container("list", loro::LoroMovableList::new())
+        .unwrap();
+    list.push(-1).unwrap();
+    let child = list.insert_container(1, loro::LoroMap::new()).unwrap();
+    child.insert("value", 7).unwrap();
+    list.push(1).unwrap();
+    a.commit();
+    let b = LoroDoc::new();
+    b.set_peer_id(2).unwrap();
+    send(&a, &b);
+    let items = |doc: &LoroDoc| {
+        doc.get_tree("tree")
+            .get_meta(node)
+            .unwrap()
+            .get("list")
+            .unwrap()
+            .into_container()
+            .unwrap()
+            .into_movable_list()
+            .unwrap()
+            .get_deep_value()
+            .to_json_value()
+    };
+
+    let mut u = undo(&a);
+    list.delete(1, 1).unwrap();
+    a.commit();
+    assert!(u.undo().unwrap());
+    assert_eq!(items(&a), json!([-1, {"value": 7}, 1]));
+    tree.delete(node).unwrap();
+    a.commit();
+
+    // B has seen neither the deletion nor its undo.
+    b.get_tree("tree")
+        .get_meta(node)
+        .unwrap()
+        .get("list")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_movable_list()
+        .unwrap()
+        .mov(1, 0)
+        .unwrap();
+    b.commit();
+    send(&b, &a);
+    assert!(u.undo().unwrap());
+    assert_eq!(items(&a), json!([{"value": 7}, -1, {"value": 7}, 1]));
+
+    child.insert("value", 99).unwrap();
+    a.commit();
+    assert_eq!(items(&a), json!([{"value": 99}, -1, {"value": 7}, 1]));
+    assert!(u.undo().unwrap());
+    assert_eq!(items(&a), json!([{"value": 7}, -1, {"value": 7}, 1]));
+    converge(&a, &b);
+}
+
+/// A remote move revives a tree an undo had copied; a peer then deletes a node
+/// in the original. An older step names that node: its copy lives in the
+/// copied tree, so its remap must not be followed into the original.
+#[test]
+fn undo_of_an_old_tree_move_after_the_original_tree_was_revived() {
+    for delete_parent in [true, false] {
+        let (a, b) = pair(&[0]);
+        let tree = a
+            .get_movable_list("list")
+            .insert_container(1, loro::LoroTree::new())
+            .unwrap();
+        let p = tree.create(loro::TreeParentId::Root).unwrap();
+        let n = if delete_parent {
+            tree.create(p).unwrap()
+        } else {
+            tree.create(loro::TreeParentId::Root).unwrap()
+        };
+        a.commit();
+        converge(&a, &b);
+
+        let mut u = undo(&a);
+        // Older than the copy made below.
+        if delete_parent {
+            tree.mov(n, loro::TreeParentId::Root).unwrap();
+        } else {
+            tree.mov(n, p).unwrap();
+        }
+        a.commit();
+        send(&a, &b);
+        // Delete the element and undo: the tree and its nodes become copies.
+        a.get_movable_list("list").delete(1, 1).unwrap();
+        a.commit();
+        assert!(u.undo().unwrap());
+        // B has not seen that: its move revives the original element and tree.
+        b.get_movable_list("list").mov(1, 0).unwrap();
+        b.commit();
+        sync(&a, &b);
+        assert!(!tree.is_deleted());
+        b.get_tree(tree.id())
+            .delete(if delete_parent { p } else { n })
+            .unwrap();
+        b.commit();
+        send(&b, &a);
+
+        // The old move names the original tree, which is alive.
+        u.undo().unwrap();
+        assert!(
+            tree.roots().iter().all(|id| *id == p || *id == n),
+            "delete_parent {delete_parent}: undo made a new node in the original tree: {:?}",
+            tree.roots()
+        );
+        if delete_parent {
+            assert_eq!(tree.roots(), vec![n]);
+        } else {
+            assert!(tree.is_node_deleted(&n).unwrap());
+        }
+        converge(&a, &b);
+    }
+}
+
+/// A edits a value inside an element's child map, deletes the element and
+/// undoes that (the child is a copy now). B's concurrent move brings the
+/// original back, and B then deletes it. A's undo of the old edit means the
+/// copy again, as it does for a scalar element: what B's revival reported for
+/// the original says nothing about the copy.
+#[test]
+fn undo_of_an_old_child_edit_reaches_the_copy_after_the_original_came_and_went() {
+    for kind in ["scalar", "map", "nested map", "mergeable map"] {
+        let (a, b) = pair(&[-1, 1]);
+        let list = a.get_movable_list("list");
+        // The map that holds `v`, if the element is not a scalar.
+        let holder = match kind {
+            "scalar" => {
+                list.insert(1, 7).unwrap();
+                None
+            }
+            "map" => Some(list.insert_container(1, loro::LoroMap::new()).unwrap()),
+            "nested map" => Some(
+                list.insert_container(1, loro::LoroMap::new())
+                    .unwrap()
+                    .insert_container("inner", loro::LoroMap::new())
+                    .unwrap(),
+            ),
+            _ => Some(
+                list.insert_container(1, loro::LoroMap::new())
+                    .unwrap()
+                    .ensure_mergeable_map("inner")
+                    .unwrap(),
+            ),
+        };
+        if let Some(map) = &holder {
+            map.insert("v", 7).unwrap();
+        }
+        a.commit();
+        converge(&a, &b);
+        let with_v = |v: i32| match kind {
+            "scalar" => json!({"list": [-1, v, 1]}),
+            "map" => json!({"list": [-1, {"v": v}, 1]}),
+            _ => json!({"list": [-1, {"inner": {"v": v}}, 1]}),
+        };
+
+        let mut u = undo(&a);
+        match &holder {
+            Some(map) => map.insert("v", 99).unwrap(),
+            None => list.set(1, 99).unwrap(),
+        }
+        a.commit();
+        send(&a, &b);
+        list.delete(1, 1).unwrap();
+        a.commit();
+        assert!(u.undo().unwrap(), "{kind}");
+        assert_eq!(state(&a), with_v(99), "{kind}");
+
+        // B has not seen the deletion: its move revives the original, which
+        // B then deletes.
+        b.get_movable_list("list").mov(1, 0).unwrap();
+        b.commit();
+        sync(&a, &b);
+        b.get_movable_list("list").delete(0, 1).unwrap();
+        b.commit();
+        send(&b, &a);
+        assert_eq!(state(&a), with_v(99), "{kind}");
+
+        assert!(
+            u.undo().unwrap(),
+            "{kind}: the old edit is undone on the copy"
+        );
+        assert_eq!(state(&a), with_v(7), "{kind}");
+        converge(&a, &b);
+    }
+}
+
+/// The same with a text child: the old edit's positions are rebased over what
+/// happened to the copy, not over the revival of the original (whose event is
+/// its whole content).
+#[test]
+fn undo_of_an_old_text_edit_reaches_the_copy_after_the_original_came_and_went() {
+    let (a, b) = pair(&[-1, 1]);
+    let list = a.get_movable_list("list");
+    let text = list.insert_container(1, LoroText::new()).unwrap();
+    text.insert(0, "hello").unwrap();
+    a.commit();
+    converge(&a, &b);
+
+    let mut u = undo(&a);
+    text.insert(5, " world").unwrap();
+    a.commit();
+    send(&a, &b);
+    list.delete(1, 1).unwrap();
+    a.commit();
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a), json!({"list": [-1, "hello world", 1]}));
+
+    b.get_movable_list("list").mov(1, 0).unwrap();
+    b.commit();
+    sync(&a, &b);
+    // B types into the copy, then deletes the original it revived.
+    let copy = b
+        .get_movable_list("list")
+        .get(2)
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    copy.insert(0, ">> ").unwrap();
+    b.get_movable_list("list").delete(0, 1).unwrap();
+    b.commit();
+    send(&b, &a);
+    assert_eq!(state(&a), json!({"list": [-1, ">> hello world", 1]}));
+
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a), json!({"list": [-1, ">> hello", 1]}));
+    converge(&a, &b);
+}
+
+/// A paused manager, a checkout to an old version, detached editing: the
+/// original map is alive there, so an edit of it is undone on it. (When
+/// remaps were pruned on import instead of followed lazily, the stale
+/// `original -> copy` entry sent the undo to the copy, which does not exist at
+/// that version: `undo()` returned false and the edit stayed.)
+#[test]
+fn undo_in_detached_editing_means_the_original_that_is_alive_there() {
+    let a = LoroDoc::new();
+    a.set_peer_id(1).unwrap();
+    let list = a.get_movable_list("list");
+    let map = list.insert_container(0, loro::LoroMap::new()).unwrap();
+    map.insert("k", 1).unwrap();
+    a.commit();
+    let initial = a.oplog_frontiers();
+
+    let mut u = undo(&a);
+    // Delete the element and undo: the map is a copy now, with a remap.
+    list.delete(0, 1).unwrap();
+    a.commit();
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a), json!({"list": [{"k": 1}]}));
+
+    u.pause();
+    a.checkout(&initial).unwrap();
+    a.set_detached_editing(true);
+    u.resume();
+    assert_eq!(state(&a), json!({"list": [{"k": 1}]}));
+    map.insert("k", 4).unwrap();
+    a.commit();
+    assert_eq!(state(&a), json!({"list": [{"k": 4}]}));
+
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a), json!({"list": [{"k": 1}]}));
+}
+
+/// What a child of a list element looks like in these tests: `a`, `b` with
+/// this peer's `X` and another peer's `P` in front.
+#[derive(Clone, Copy, Debug)]
+enum Child {
+    Text,
+    List,
+    Movable,
+}
+
+impl Child {
+    fn make(self, list: &loro::LoroMovableList) -> loro::Container {
+        match self {
+            Child::Text => {
+                let t = list.insert_container(1, LoroText::new()).unwrap();
+                t.insert(0, "ab").unwrap();
+                loro::Container::Text(t)
+            }
+            Child::List => {
+                let l = list.insert_container(1, loro::LoroList::new()).unwrap();
+                l.push("a").unwrap();
+                l.push("b").unwrap();
+                loro::Container::List(l)
+            }
+            Child::Movable => {
+                let l = list
+                    .insert_container(1, loro::LoroMovableList::new())
+                    .unwrap();
+                l.push("a").unwrap();
+                l.push("b").unwrap();
+                loro::Container::MovableList(l)
+            }
+        }
+    }
+
+    fn insert_front(child: &loro::Container, s: &str) {
+        match child {
+            loro::Container::Text(t) => t.insert(0, s).unwrap(),
+            loro::Container::List(l) => l.insert(0, s).unwrap(),
+            loro::Container::MovableList(l) => l.insert(0, s).unwrap(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn expect(self, items: &[&str]) -> Value {
+        let child = match self {
+            Child::Text => json!(items.concat()),
+            _ => json!(items),
+        };
+        json!({"list": [-1, child, 1]})
+    }
+}
+
+/// The copy of the element's child on `doc` (the only container in the list).
+fn only_child(doc: &LoroDoc) -> loro::Container {
+    doc.get_movable_list("list")
+        .get(1)
+        .unwrap()
+        .into_container()
+        .unwrap()
+}
+
+/// A's old insert of `X` lives on a copy (the element was deleted and that
+/// was undone). B then inserts `P` in front of it on the copy. However A
+/// learns of that, attached, or while its manager is paused and the document
+/// is checked out elsewhere, A's undo removes `X`, not `P`: the step is
+/// rebased over the copy's history, not over the import events the manager
+/// happened to see.
+#[test]
+fn undo_on_a_copy_is_rebased_over_changes_that_arrived_while_paused_and_detached() {
+    for child_kind in [Child::Text, Child::List, Child::Movable] {
+        for grouped in [false, true] {
+            for detached in [false, true] {
+                let case = format!("{child_kind:?} grouped {grouped} detached {detached}");
+                let (a, b) = pair(&[-1, 1]);
+                let list = a.get_movable_list("list");
+                let child = child_kind.make(&list);
+                a.commit();
+                converge(&a, &b);
+                let initial = a.oplog_frontiers();
+
+                let mut u = undo(&a);
+                if grouped {
+                    u.group_start().unwrap();
+                    a.get_map("other").insert("k", 1).unwrap();
+                    a.commit();
+                }
+                Child::insert_front(&child, "X");
+                a.commit();
+                if grouped {
+                    u.group_end();
+                }
+                list.delete(1, 1).unwrap();
+                a.commit();
+                assert!(u.undo().unwrap(), "{case}");
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["X", "a", "b"])["list"]
+                );
+                send(&a, &b);
+
+                Child::insert_front(&only_child(&b), "P");
+                b.commit();
+                if detached {
+                    u.pause();
+                    a.checkout(&initial).unwrap();
+                    send(&b, &a);
+                    a.checkout_to_latest();
+                    u.resume();
+                } else {
+                    send(&b, &a);
+                }
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "X", "a", "b"])["list"],
+                    "{case}"
+                );
+
+                assert!(u.undo().unwrap(), "{case}");
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "a", "b"])["list"],
+                    "{case}"
+                );
+                converge(&a, &b);
+            }
+        }
+    }
+}
+
+/// B's insert in front of A's `X` happens on the original, before A deletes
+/// the element and undoes that. The copy is born with it, and A's undo of the
+/// old insert still removes `X`.
+#[test]
+fn undo_on_a_copy_is_rebased_over_changes_made_to_the_original_before_it_was_copied() {
+    for child_kind in [Child::Text, Child::List, Child::Movable] {
+        let (a, b) = pair(&[-1, 1]);
+        let list = a.get_movable_list("list");
+        let child = child_kind.make(&list);
+        a.commit();
+        converge(&a, &b);
+
+        let mut u = undo(&a);
+        Child::insert_front(&child, "X");
+        a.commit();
+        send(&a, &b);
+        Child::insert_front(&only_child(&b), "Q");
+        b.commit();
+        send(&b, &a);
+        list.delete(1, 1).unwrap();
+        a.commit();
+        assert!(u.undo().unwrap(), "{child_kind:?}");
+        assert_eq!(
+            state(&a)["list"],
+            child_kind.expect(&["Q", "X", "a", "b"])["list"]
+        );
+
+        assert!(u.undo().unwrap(), "{child_kind:?}");
+        assert_eq!(
+            state(&a)["list"],
+            child_kind.expect(&["Q", "a", "b"])["list"],
+            "{child_kind:?}"
+        );
+        converge(&a, &b);
+    }
+}
+
+/// The same reconnect with a container that was never copied: what arrived
+/// while the manager was paused and the document checked out elsewhere still
+/// counts when the step is rebased.
+#[test]
+fn undo_is_rebased_over_changes_that_arrived_while_paused_and_detached() {
+    for child_kind in [Child::Text, Child::List, Child::Movable] {
+        let (a, b) = pair(&[-1, 1]);
+        let list = a.get_movable_list("list");
+        let child = child_kind.make(&list);
+        a.commit();
+        converge(&a, &b);
+        let initial = a.oplog_frontiers();
+
+        let mut u = undo(&a);
+        Child::insert_front(&child, "X");
+        a.commit();
+        send(&a, &b);
+        Child::insert_front(&only_child(&b), "P");
+        b.commit();
+        u.pause();
+        a.checkout(&initial).unwrap();
+        send(&b, &a);
+        a.checkout_to_latest();
+        u.resume();
+        assert_eq!(
+            state(&a)["list"],
+            child_kind.expect(&["P", "X", "a", "b"])["list"]
+        );
+
+        assert!(u.undo().unwrap(), "{child_kind:?}");
+        assert_eq!(
+            state(&a)["list"],
+            child_kind.expect(&["P", "a", "b"])["list"],
+            "{child_kind:?}"
+        );
+        converge(&a, &b);
+    }
+}
+
+/// How the document got out of sync with the undo manager's events.
+#[derive(Clone, Copy, Debug)]
+enum Away {
+    /// `detach()`: no checkout, no event.
+    Detach,
+    /// A checkout to an old version.
+    Checkout,
+}
+
+/// Whatever way changes reached the document without an event the manager
+/// composed (`detach()` emits none at all), an undo afterwards is rebased
+/// over them: A's `X` goes, B's `P` in front of it stays. With `resume`
+/// before or after the document is attached again.
+#[test]
+fn undo_catches_up_with_changes_it_got_no_event_for() {
+    for away in [Away::Detach, Away::Checkout] {
+        for resume_while_away in [false, true] {
+            for child_kind in [Child::Text, Child::List, Child::Movable] {
+                let case = format!("{away:?} resume_while_away {resume_while_away} {child_kind:?}");
+                let (a, b) = pair(&[-1, 1]);
+                let list = a.get_movable_list("list");
+                let child = child_kind.make(&list);
+                a.commit();
+                converge(&a, &b);
+                let initial = a.oplog_frontiers();
+
+                let mut u = undo(&a);
+                Child::insert_front(&child, "X");
+                a.commit();
+                send(&a, &b);
+                Child::insert_front(&only_child(&b), "P");
+                b.commit();
+
+                u.pause();
+                match away {
+                    Away::Detach => a.detach(),
+                    Away::Checkout => a.checkout(&initial).unwrap(),
+                }
+                send(&b, &a);
+                if resume_while_away {
+                    // The manager is paused again before the document moves.
+                    u.resume();
+                    u.pause();
+                }
+                a.checkout_to_latest();
+                u.resume();
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "X", "a", "b"])["list"],
+                    "{case}"
+                );
+
+                assert!(u.undo().unwrap(), "{case}");
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "a", "b"])["list"],
+                    "{case}"
+                );
+                assert!(u.redo().unwrap(), "{case}");
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "X", "a", "b"])["list"],
+                    "{case}"
+                );
+                converge(&a, &b);
+            }
+        }
+    }
+}
+
+/// An import into a detached document does not change its state, so it is
+/// nothing to catch up with: an edit made there in detached editing is undone
+/// as it stands, and the import shows only after the document is attached.
+#[test]
+fn undo_in_detached_editing_ignores_an_import_that_did_not_reach_the_state() {
+    let (a, b) = pair(&[-1, 1]);
+    let child = Child::Text.make(&a.get_movable_list("list"));
+    a.commit();
+    converge(&a, &b);
+
+    a.detach();
+    a.set_detached_editing(true);
+    let mut u = undo(&a);
+    Child::insert_front(&child, "X");
+    a.commit();
+    Child::insert_front(&only_child(&b), "P");
+    b.commit();
+    send(&b, &a);
+    assert_eq!(
+        state(&a)["list"],
+        Child::Text.expect(&["X", "a", "b"])["list"]
+    );
+
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a)["list"], Child::Text.expect(&["a", "b"])["list"]);
+    a.checkout_to_latest();
+    assert_eq!(
+        state(&a)["list"],
+        Child::Text.expect(&["P", "a", "b"])["list"]
+    );
+}
+
+/// An import whose changes all lose (a concurrent move by the peer that loses
+/// the tie) changes nothing visible and emits no event, but it moves the
+/// document's version. That is not a stretch of changes the undo manager
+/// missed: the undo after it must not check the document out to read history.
+/// (`movable_list_undo_perf.rs` has the timing guard on a large history.)
+#[test]
+fn undo_after_an_import_with_no_visible_change_reads_no_history() {
+    // What a checkout leaves behind: the diff calculator's trackers. With
+    // `LORO_VERIFY_UNDO_LOG` every undo checks out to compare, so only the
+    // result is checked then.
+    let verifying = std::env::var_os("LORO_VERIFY_UNDO_LOG").is_some();
+    let diff_trackers = |doc: &LoroDoc| doc.memory_stats().diff_calc_bytes;
+    let a = LoroDoc::new();
+    a.set_peer_id(2).unwrap();
+    for i in 0..6 {
+        a.get_movable_list("list").push(i).unwrap();
+    }
+    a.commit();
+    let b = LoroDoc::new();
+    b.set_peer_id(1).unwrap();
+    b.import(&a.export(ExportMode::Snapshot).unwrap()).unwrap();
+    let mut u = UndoManager::new(&a);
+    u.set_merge_interval(0);
+
+    for round in 0..3 {
+        b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+            .unwrap();
+        // A (peer 2) wins the tie over B (peer 1).
+        a.get_movable_list("list").mov(0, 5).unwrap();
+        a.commit();
+        let before = list(&a);
+        let from_b = b.oplog_vv();
+        b.get_movable_list("list").mov(0, 2).unwrap();
+        b.commit();
+        let version = a.state_frontiers();
+        a.import(&b.export(ExportMode::updates(&from_b)).unwrap())
+            .unwrap();
+        assert_eq!(list(&a), before, "round {round}: the import is invisible");
+        assert_ne!(a.state_frontiers(), version);
+
+        let cached = diff_trackers(&a);
+        assert!(u.undo().unwrap(), "round {round}");
+        assert_ne!(list(&a), before, "round {round}");
+        if !verifying {
+            assert_eq!(
+                diff_trackers(&a),
+                cached,
+                "round {round}: the undo checked out"
+            );
+        }
+    }
+    b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+        .unwrap();
+    assert_eq!(state(&a), state(&b));
+}

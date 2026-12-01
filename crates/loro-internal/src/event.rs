@@ -130,6 +130,11 @@ pub struct DiffEvent<'a> {
 #[derive(Debug, Clone)]
 pub struct DocDiff {
     pub from: Frontiers,
+    /// The state's version right before the first change of this event.
+    /// `from` is the version after the previous event; the two differ when
+    /// the state moved in between without an event (a move that changed
+    /// nothing visible, a checkout nobody recorded).
+    pub(crate) state_from: Frontiers,
     pub to: Frontiers,
     pub origin: InternalString,
     pub by: EventTriggerKind,

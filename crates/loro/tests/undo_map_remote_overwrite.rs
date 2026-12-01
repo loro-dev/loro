@@ -1033,3 +1033,237 @@ fn undo_lets_a_concurrent_losing_child_container_decide() {
     undo.undo().unwrap();
     assert_eq!(a.get_deep_value().to_json_value(), theirs);
 }
+
+#[test]
+fn undo_lets_a_concurrent_losing_list_child_container_decide() {
+    // B's losing value of a movable-list element is a child map (with a nested
+    // list). An op can only hold the child it creates, so the element gets a
+    // copy with B's contents, as a map key does.
+    let a = peer(3);
+    let b = peer(2);
+    a.get_movable_list("l").push("base").unwrap();
+    a.commit();
+    sync(&a, &b);
+    let mut undo = undo_manager(&a);
+    a.get_movable_list("l").set(0, "red").unwrap();
+    a.commit();
+    let child = b
+        .get_movable_list("l")
+        .set_container(0, LoroMap::new())
+        .unwrap();
+    child.insert("x", 1).unwrap();
+    let nested = child
+        .insert_container("list", loro::LoroList::new())
+        .unwrap();
+    nested.push("n").unwrap();
+    b.commit();
+    sync(&b, &a);
+    sync(&a, &b);
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"l": ["red"]}));
+
+    undo.undo().unwrap();
+    let theirs = json!({"l": [{"x": 1, "list": ["n"]}]});
+    assert_eq!(a.get_deep_value().to_json_value(), theirs);
+    sync(&a, &b);
+    assert_eq!(b.get_deep_value().to_json_value(), theirs);
+    undo.redo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), json!({"l": ["red"]}));
+    undo.undo().unwrap();
+    assert_eq!(a.get_deep_value().to_json_value(), theirs);
+    sync(&a, &b);
+    assert_eq!(b.get_deep_value().to_json_value(), theirs);
+}
+
+#[test]
+fn a_losing_child_container_comes_back_with_its_writers_later_edits() {
+    // B keeps editing its child before it learns that A's write won. What A
+    // has imported of that by the time it undoes comes back with the copy.
+    for in_list in [false, true] {
+        let a = peer(3);
+        let b = peer(2);
+        a.get_movable_list("l").push("base").unwrap();
+        a.commit();
+        sync(&a, &b);
+        let mut undo = undo_manager(&a);
+        if in_list {
+            a.get_movable_list("l").set(0, "red").unwrap();
+        } else {
+            a.get_map("m").insert("k", "red").unwrap();
+        }
+        a.commit();
+        let child = if in_list {
+            b.get_movable_list("l")
+                .set_container(0, LoroMap::new())
+                .unwrap()
+        } else {
+            b.get_map("m")
+                .insert_container("k", LoroMap::new())
+                .unwrap()
+        };
+        child.insert("x", 1).unwrap();
+        b.commit();
+        sync(&b, &a);
+        child.insert("y", 2).unwrap();
+        b.commit();
+        sync(&b, &a);
+
+        undo.undo().unwrap();
+        let value = a.get_deep_value().to_json_value();
+        let restored = if in_list {
+            &value["l"][0]
+        } else {
+            &value["m"]["k"]
+        };
+        assert_eq!(restored, &json!({"x": 1, "y": 2}), "in_list {in_list}");
+        sync(&a, &b);
+        assert_eq!(b.get_deep_value(), a.get_deep_value());
+    }
+}
+
+/// A tree that undo recreates (its holder was deleted) comes back whole, with
+/// the nodes other peers made: the rule is about a live tree's nodes.
+#[test]
+fn undo_of_deleting_a_tree_container_keeps_other_peers_nodes() {
+    use loro::{ContainerTrait, LoroTree, TreeParentId};
+    let a = peer(1);
+    let b = peer(2);
+    let tree = a
+        .get_map("m")
+        .insert_container("t", LoroTree::new())
+        .unwrap();
+    let mine = tree.create(TreeParentId::Root).unwrap();
+    tree.get_meta(mine).unwrap().insert("name", "mine").unwrap();
+    a.commit();
+    sync(&a, &b);
+    let tree_b = b.get_tree(tree.id());
+    let theirs = tree_b.create(TreeParentId::Root).unwrap();
+    tree_b
+        .get_meta(theirs)
+        .unwrap()
+        .insert("name", "theirs")
+        .unwrap();
+    b.commit();
+    sync(&b, &a);
+
+    let mut undo = undo_manager(&a);
+    a.get_map("m").delete("t").unwrap();
+    a.commit();
+    undo.undo().unwrap();
+
+    let restored = a
+        .get_map("m")
+        .get("t")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_tree()
+        .unwrap();
+    let mut names: Vec<String> = restored
+        .roots()
+        .into_iter()
+        .map(|n| {
+            restored
+                .get_meta(n)
+                .unwrap()
+                .get_deep_value()
+                .to_json_value()
+                .to_string()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, [r#"{"name":"mine"}"#, r#"{"name":"theirs"}"#]);
+    sync(&a, &b);
+    assert_eq!(a.get_deep_value(), b.get_deep_value());
+}
+
+#[test]
+fn undo_of_deleting_a_tree_container_with_my_node_under_a_peers_node() {
+    use loro::{ContainerTrait, LoroTree, TreeParentId};
+    let a = peer(1);
+    let b = peer(2);
+    let tree = a
+        .get_map("m")
+        .insert_container("t", LoroTree::new())
+        .unwrap();
+    a.commit();
+    sync(&a, &b);
+    let theirs = b.get_tree(tree.id()).create(TreeParentId::Root).unwrap();
+    b.commit();
+    sync(&b, &a);
+    tree.create(theirs).unwrap();
+    a.commit();
+
+    let mut undo = undo_manager(&a);
+    a.get_map("m").delete("t").unwrap();
+    a.commit();
+    undo.undo().unwrap();
+    let restored = a
+        .get_map("m")
+        .get("t")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_tree()
+        .unwrap();
+    assert_eq!(restored.roots().len(), 1);
+    assert_eq!(restored.children(restored.roots()[0]).unwrap().len(), 1);
+}
+
+/// A place a peer gave a node stays theirs through a recreation of the whole
+/// tree: the copy's nodes are made by this peer's ops, each recorded as
+/// restoring the op that had placed the original.
+#[test]
+fn undo_keeps_a_peers_position_inside_a_recreated_tree() {
+    use loro::{ContainerTrait, LoroTree, TreeParentId};
+    let a = peer(1);
+    let b = peer(2);
+    let tree = a
+        .get_map("m")
+        .insert_container("t", LoroTree::new())
+        .unwrap();
+    let p = tree.create(TreeParentId::Root).unwrap();
+    let q = tree.create(TreeParentId::Root).unwrap();
+    let n = tree.create(TreeParentId::Root).unwrap();
+    for (node, name) in [(p, "p"), (q, "q"), (n, "n")] {
+        tree.get_meta(node).unwrap().insert("name", name).unwrap();
+    }
+    a.commit();
+    sync(&a, &b);
+    let mut undo = undo_manager(&a);
+    tree.mov(n, q).unwrap();
+    a.commit();
+    sync(&a, &b);
+    b.get_tree(tree.id()).mov(n, p).unwrap();
+    b.commit();
+    sync(&b, &a);
+    a.get_map("m").delete("t").unwrap();
+    a.commit();
+    undo.undo().unwrap();
+    // The old move: the node is where B put it.
+    undo.undo().unwrap();
+    let t = a
+        .get_map("m")
+        .get("t")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_tree()
+        .unwrap();
+    let name = |id| {
+        t.get_meta(id)
+            .unwrap()
+            .get("name")
+            .unwrap()
+            .into_value()
+            .unwrap()
+    };
+    let under_p: Vec<_> = t
+        .roots()
+        .into_iter()
+        .filter(|r| name(*r) == "p".into())
+        .flat_map(|r| t.children(r).unwrap_or_default())
+        .collect();
+    assert_eq!(under_p.len(), 1, "n stays under p");
+    sync(&a, &b);
+    assert_eq!(a.get_deep_value(), b.get_deep_value());
+}

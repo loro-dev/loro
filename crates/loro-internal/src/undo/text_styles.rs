@@ -1,6 +1,15 @@
 //! Text styles of an undo/redo step, decided per character and style key by
-//! the rule in `undo::provenance` (context/undo-log.md, "Which ops an undo may
-//! revert").
+//! the rule (context/undo-log.md, "Which ops an undo may revert"), as one kind
+//! of target of `undo::ownership::decide`.
+//!
+//! How a style follows the undo invariant: the target is one style key on one
+//! character, and its winner is the covering style op that wins there. Where
+//! another peer's op wins, the step's write of the key is dropped. Where an
+//! op of the step wins, it is removed and the remaining covering ops decide:
+//! the key gets the latest one outside the step (another peer's concurrent
+//! mark that lost, for example), or no style, written as one mark per
+//! restored op so each keeps its writer. Inserted and deleted text is not
+//! affected.
 //!
 //! The transformed inverse of a step is positional: it cannot tell which style
 //! keys a collaborator changed after the step (import events report a run's
@@ -11,12 +20,12 @@
 
 use std::ops::Range;
 
-use loro_common::{ContainerID, IdLp, IdSpan, InternalString, LoroResult};
+use loro_common::{ContainerID, IdSpan, InternalString, LoroResult};
 use loro_delta::DeltaItem;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::provenance::{resolve_remap, Provenance, StepOps};
+use super::{ownership::Ownership, remap::resolve as resolve_remap};
 use crate::{
     container::{
         idx::ContainerIdx,
@@ -26,7 +35,7 @@ use crate::{
     cursor::PosType,
     event::{Diff, TextDiff},
     op::InnerContent,
-    txn::Transaction,
+    txn::{Restores, Transaction},
     undo::DiffBatch,
     LoroDoc,
 };
@@ -35,15 +44,12 @@ type KeptKeys = SmallVec<[InternalString; 2]>;
 
 /// The style writes a step makes besides its positional diff, from
 /// [`restyle_text_diffs`]: applied by [`apply_style_marks`] in the step's
-/// transaction, then recorded by [`record_style_restores`].
+/// transaction.
 #[derive(Default)]
 pub(crate) struct StyleWrites {
     /// Per text (the container actually written, after `container_remap`),
     /// the marks that write values back.
     texts: Vec<(ContainerID, Vec<StyleMark>)>,
-    /// `(new op, restored op)` for each mark that wrote an op, filled by
-    /// [`apply_style_marks`].
-    restores: Vec<(IdLp, IdLp)>,
 }
 
 /// Decide the text styles of `diff`, the undo/redo step of `span` about to be
@@ -57,7 +63,7 @@ pub(crate) struct StyleWrites {
 ///   no style. That write is a separate mark per restored op (adjacent ranges
 ///   restoring different peers' ops must stay separate ops, each with its own
 ///   provenance), and the diff's write of the key is dropped;
-/// - not [`Provenance::is_own_effective_op`]: another peer's op is in effect;
+/// - not [`Ownership::owns_value`]: another peer's op is in effect;
 ///   the diff's write of the key is dropped;
 /// - otherwise (another op of this peer, e.g. on text an earlier undo/redo
 ///   re-inserted, which the step's ops do not cover) the diff's write stands.
@@ -72,9 +78,8 @@ pub(crate) fn restyle_text_diffs(
     diff: &mut DiffBatch,
     span: IdSpan,
     has_style_ops: bool,
-    step: &StepOps,
-    provenance: &Provenance,
-    container_remap: &FxHashMap<ContainerID, ContainerID>,
+    rule: &Ownership,
+    view: &mut super::remap::ContainerView,
 ) -> StyleWrites {
     let mut writes = StyleWrites::default();
     // Per text: the event ranges the diff writes styles on (the rule's
@@ -103,11 +108,13 @@ pub(crate) fn restyle_text_diffs(
     if texts.is_empty() {
         return writes;
     }
-    let in_step = |op: &StyleOp| step.contains(op.idlp());
-    let may_revert = |op: &StyleOp| provenance.is_own_effective_op(step, op.idlp());
+    let in_step = |op: &StyleOp| rule.step.contains(op.idlp());
+    let may_revert = |op: &StyleOp| rule.owns_value(op.idlp());
     let mut kept = Vec::new();
     for (cid, styled, step_ops) in texts {
-        let target = resolve_remap(container_remap, &cid);
+        // The step's style ops may mark a text its diff does not name.
+        view.cover(&mut doc.state.lock(), &cid);
+        let target = resolve_remap(&view.map, &cid);
         let Some(idx) = doc.arena.id_to_idx(target) else {
             continue;
         };
@@ -141,12 +148,13 @@ pub(crate) fn restyle_text_diffs(
 
 /// Apply the step's own style writes in its transaction, before its positional
 /// diff (marks do not move event positions, so the diff still applies). A mark
-/// that writes an op makes it the winner of its key on its range; remember
-/// which op it restored.
+/// that writes an op makes it the winner of its key on its range: the
+/// transaction records which op it restored (a mark's first op is its
+/// `StyleStart`, the style's op id).
 pub(crate) fn apply_style_marks(
     doc: &LoroDoc,
     txn: &mut Transaction,
-    writes: &mut StyleWrites,
+    writes: &StyleWrites,
 ) -> LoroResult<()> {
     for (cid, marks) in &writes.texts {
         let Some(text) = doc
@@ -156,32 +164,19 @@ pub(crate) fn apply_style_marks(
             continue;
         };
         for m in marks {
-            let lamport = txn.next_lamport();
-            text.mark_with_txn(
-                txn,
-                m.start,
-                m.end,
-                m.key.clone(),
-                m.value.clone(),
-                PosType::Event,
-            )?;
-            // A mark's first op is its `StyleStart`, the style's op id.
-            if let Some(restored) = m.restored.filter(|_| txn.next_lamport() > lamport) {
-                writes
-                    .restores
-                    .push((IdLp::new(*txn.peer(), lamport), restored));
-            }
+            txn.with_restores(Restores::value(m.restored), |txn| {
+                text.mark_with_txn(
+                    txn,
+                    m.start,
+                    m.end,
+                    m.key.clone(),
+                    m.value.clone(),
+                    PosType::Event,
+                )
+            })?;
         }
     }
     Ok(())
-}
-
-/// After the step applied: each op the step's marks wrote restored a value's
-/// op; remember it.
-pub(crate) fn record_style_restores(writes: StyleWrites, provenance: &mut Provenance) {
-    for (written, restored) in writes.restores {
-        provenance.record_restore(written, restored);
-    }
 }
 
 /// The texts the style ops in `span` mark, in first-seen order, each with how

@@ -281,6 +281,15 @@ pub struct DocState {
     doc: Weak<LoroDocInner>,
     // txn related stuff
     in_txn: bool,
+    /// The versions of the last run of moves of `frontiers` that changed
+    /// nothing visible, so no event reported them: the state was at each of
+    /// them, one after the other, with the same content. An import whose
+    /// changes all lose (a concurrent move or map write that does not win) is
+    /// such a move. A consumer that follows the state by its events (the undo
+    /// manager) reads this to tell such a move from changes it missed
+    /// ([`Self::moved_without_visible_change`]). At most
+    /// [`UNREPORTED_MOVES`] versions; the oldest go first.
+    unreported_moves: std::collections::VecDeque<Frontiers>,
     changed_idx_in_txn: ChangedIdxSet,
 
     // diff related stuff
@@ -703,6 +712,7 @@ impl DocState {
                 doc,
                 config,
                 in_txn: false,
+                unreported_moves: Default::default(),
                 changed_idx_in_txn: ChangedIdxSet::default(),
                 event_recorder: Default::default(),
                 dead_containers_cache: Default::default(),
@@ -731,6 +741,7 @@ impl DocState {
             config,
             doc,
             in_txn: false,
+            unreported_moves: Default::default(),
             changed_idx_in_txn: ChangedIdxSet::default(),
             event_recorder: Default::default(),
             dead_containers_cache: Default::default(),
@@ -784,9 +795,14 @@ impl DocState {
     ///
     /// Panic when the diff cannot be merged with the previous diff.
     /// Caller should call [pre_txn] before calling this to avoid panic.
-    fn record_diff(&mut self, diff: InternalDocDiff) {
+    ///
+    /// `state_before`: the state's version before `diff` was applied.
+    fn record_diff(&mut self, diff: InternalDocDiff, state_before: Frontiers) {
         if !self.event_recorder.recording_diff || diff.diff.is_empty() {
             return;
+        }
+        if self.event_recorder.diffs.is_empty() {
+            self.event_recorder.batch_state_start = Some(state_before);
         }
 
         let Some(last_diff) = self.event_recorder.diffs.last_mut() else {
@@ -830,7 +846,11 @@ impl DocState {
         let diffs = std::mem::take(&mut recorder.diffs);
         let start = recorder.diff_start_version.take().unwrap();
         recorder.diff_start_version = Some((*diffs.last().unwrap().new_version).to_owned());
-        let event = self.diffs_to_event(diffs, start);
+        let state_start = recorder
+            .batch_state_start
+            .take()
+            .unwrap_or_else(|| start.clone());
+        let event = self.diffs_to_event(diffs, start, state_start);
         self.event_recorder.events.push(event);
     }
 
@@ -1123,12 +1143,45 @@ impl DocState {
         }
 
         diff.diff = diffs.into();
-        self.frontiers = diff.new_version.clone().into_owned();
+        let new_frontiers = diff.new_version.clone().into_owned();
+        let before = std::mem::replace(&mut self.frontiers, new_frontiers);
+        if diff.diff.is_empty() {
+            self.note_unreported_move(&before, &diff.new_version);
+        }
 
         if self.is_recording() {
-            self.record_diff(diff)
+            self.record_diff(diff, before)
         }
         Ok(())
+    }
+
+    /// The state's version goes from `from` to `to`, and nothing visible
+    /// changes: no event will say so. Extends the current run of such moves,
+    /// or starts one.
+    fn note_unreported_move(&mut self, from: &Frontiers, to: &Frontiers) {
+        if from == to {
+            return;
+        }
+        if self.unreported_moves.back() != Some(from) {
+            self.unreported_moves.clear();
+            self.unreported_moves.push_back(from.clone());
+        }
+        self.unreported_moves.push_back(to.clone());
+        if self.unreported_moves.len() > UNREPORTED_MOVES {
+            self.unreported_moves.pop_front();
+        }
+    }
+
+    /// Whether the state went from the version `from` to the version `to`
+    /// without a visible change: both are versions of the last run of moves
+    /// that changed nothing ([`Self::unreported_moves`]), `to` the later one.
+    /// The state had the same content at every version of the run, so there
+    /// is nothing between two of them. A version that merely lies between two
+    /// of them does not count: the state may never have been there (it was
+    /// checked out past it), and its content may differ.
+    pub(crate) fn moved_without_visible_change(&self, from: &Frontiers, to: &Frontiers) -> bool {
+        let at = |v: &Frontiers| self.unreported_moves.iter().position(|x| x == v);
+        matches!((at(from), at(to)), (Some(a), Some(b)) if a < b)
     }
 
     /// Registers the tree as the parent of the meta map of every node a tree diff in this batch
@@ -1483,13 +1536,23 @@ impl DocState {
         is_mergeable && self.get_reachable(id)
     }
 
-    pub(crate) fn commit_txn(&mut self, new_frontiers: Frontiers, diff: Option<InternalDocDiff>) {
+    /// `txn_start`: the state's version when the transaction began. The
+    /// transaction's ops have moved `frontiers` since.
+    pub(crate) fn commit_txn(
+        &mut self,
+        txn_start: &Frontiers,
+        new_frontiers: Frontiers,
+        diff: Option<InternalDocDiff>,
+    ) {
         self.in_txn = false;
         self.clear_local_rollback_stack();
+        if diff.as_ref().is_none_or(|d| d.diff.is_empty()) {
+            self.note_unreported_move(txn_start, &new_frontiers);
+        }
         self.frontiers = new_frontiers;
         if let Some(diff) = diff {
             if self.is_recording() {
-                self.record_diff(diff);
+                self.record_diff(diff, txn_start.clone());
             }
         }
     }
@@ -1717,13 +1780,17 @@ impl DocState {
                 })
                 .collect();
 
-            self.record_diff(InternalDocDiff {
-                origin,
-                by: EventTriggerKind::Import,
-                diff: diff.into(),
-                new_version: Cow::Borrowed(&frontiers),
-                local_inverse: None,
-            });
+            let before = self.frontiers.clone();
+            self.record_diff(
+                InternalDocDiff {
+                    origin,
+                    by: EventTriggerKind::Import,
+                    diff: diff.into(),
+                    new_version: Cow::Borrowed(&frontiers),
+                    local_inverse: None,
+                },
+                before,
+            );
         }
 
         self.frontiers = frontiers;
@@ -2524,7 +2591,12 @@ impl DocState {
 
     // Because we need to calculate path based on [DocState], so we cannot extract
     // the event recorder to a separate module.
-    fn diffs_to_event(&mut self, diffs: Vec<InternalDocDiff<'_>>, from: Frontiers) -> DocDiff {
+    fn diffs_to_event(
+        &mut self,
+        diffs: Vec<InternalDocDiff<'_>>,
+        from: Frontiers,
+        state_from: Frontiers,
+    ) -> DocDiff {
         if diffs.is_empty() {
             panic!("diffs is empty");
         }
@@ -2540,6 +2612,7 @@ impl DocState {
                 let container_diff = diff0.diff.into_owned().into_iter().next().unwrap();
                 return DocDiff {
                     from,
+                    state_from,
                     to: diff0.new_version.into_owned(),
                     origin: diff0.origin,
                     by: diff0.by,
@@ -2666,6 +2739,7 @@ impl DocState {
         });
         DocDiff {
             from,
+            state_from,
             to,
             origin,
             by: triggered_by,
@@ -3208,6 +3282,10 @@ fn is_mergeable(arena: &SharedArena, idx: ContainerIdx) -> bool {
     arena.idx_to_id(idx).is_some_and(|id| id.is_mergeable())
 }
 
+/// How many versions of a run of moves without a visible change are kept
+/// ([`DocState::unreported_moves`]).
+const UNREPORTED_MOVES: usize = 32;
+
 pub(crate) fn trigger_on_new_container(
     state_diff: &Diff,
     mut listener: impl FnMut(ContainerIdx),
@@ -3264,6 +3342,9 @@ pub(crate) struct EventRecorder {
     diffs: Vec<InternalDocDiff<'static>>,
     events: Vec<DocDiff>,
     diff_start_version: Option<Frontiers>,
+    /// The state's version before the first diff of the current batch
+    /// ([`DocDiff::state_from`]).
+    batch_state_start: Option<Frontiers>,
 }
 
 impl EventRecorder {
