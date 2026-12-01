@@ -1016,6 +1016,8 @@ impl Transaction {
         };
 
         let last_id = change.id_last();
+        // The state's version when the transaction began.
+        let txn_start = change.deps.clone();
         let change_deps = self.local_inverse.is_active().then(|| change.deps.clone());
         let encode_update =
             (emit_here || take_events_for_caller) && !doc.local_update_subs.inner().is_empty_fast();
@@ -1051,6 +1053,7 @@ impl Transaction {
             _ => None,
         };
         state.commit_txn(
+            &txn_start,
             Frontiers::from_id(last_id),
             diff.map(|arr| InternalDocDiff {
                 local_inverse,

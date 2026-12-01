@@ -380,7 +380,8 @@ state version its stacks are in sync with (`UndoManagerInner::in_sync_with`):
 each local-commit and import event moves it (`UndoManagerInner::observe`), and
 it is compared with where the state actually is
 
-- when an event arrives whose `from` is not that version, and
+- when an event arrives that starts from another version (its `state_from`,
+  see "Where an event starts" below), and
 - before every undo/redo and on `resume()` (`UndoManager::catch_up`).
 
 If the state is *ahead* of it (it holds everything it held then), the stretch
@@ -413,27 +414,43 @@ is emitted, and the version comparison alone would take it for a stretch to
 read from history on every such import, at a cost that grows with the history
 (measured before this was handled: 5 ms per undo at 1.2M ops, 10 ms at 2.4M).
 
-`DocState` therefore remembers the last run of moves of its version whose
-diff was empty (`DocState::unreported_move`, noted in `apply_diff` and
-`commit_txn`; a run is extended while the next such move starts where it
-ended). When the manager finds its version behind, it first asks whether the
-way from there to the state's version lies inside that run
-(`moved_without_visible_change`: an equality check in the common case, two
-version comparisons otherwise). If so it is in sync again with nothing to
-read. Tests: `undo_after_an_import_with_no_visible_change_reads_no_history`
-(the diff calculator stays untouched) and the ignored timing guard
-`undo_after_an_import_with_no_visible_change_on_a_large_history`
-(`movable_list_undo_perf.rs`: under 1 ms and flat from 0 to 2.4M history ops).
+`DocState` therefore remembers the versions of the last run of moves whose
+diff was empty (`DocState::unreported_moves`, noted in `apply_diff` and
+`commit_txn`; a run goes on while the next such move starts where the last one
+ended, and keeps at most 32 versions). The state was at each of those
+versions, with the same content. When the manager finds its version behind, it
+first asks whether its version and the state's are both versions of that run,
+in that order (`DocState::moved_without_visible_change`). If so there is
+nothing between them, and it is in sync again without reading anything.
 
-What a stretch holds: the changes-only diff between its two state versions.
-It is not filtered by peer. In practice it holds what was imported while the
-document was detached, since every local commit reaches the manager as an
-event. A state that is not ahead (a paused manager's document sits at an old
-version) notes nothing and leaves `in_sync_with` alone; the stretch is noted
-when the state is ahead again. In detached editing a commit's event reports
-the op log's version as `to`, so the state's own version is read there
-(`state_after_event`); an import that has not reached the state is nothing to
-catch up with.
+Only exact versions of the run count. A version that merely lies between two
+of them is not one: A inserts `X` (the manager is in sync at `XPab`), pauses
+and checks out the older `Pab`; B deletes `X`; A reconnects. The checkout
+back goes from `Pab` to `Pab` with an empty diff, and `XPab` lies between
+those two versions, but the state was never there in that move. The stretch
+from `XPab` to now holds B's deletion and has to be read; skipping it made the
+undo delete `P`
+(`undo_catches_up_when_the_state_returns_to_content_it_had_before`).
+
+**Where an event starts.** A stretch that was missed before an event has to
+be noted when the event arrives, so the manager compares its version with the
+state's version *right before the event's first change*
+(`DocDiff::state_from`: the version before the applied diff, or a
+transaction's start). `DocDiff::from` is not that: it is the version after the
+previous recorded event, so a silent move in between (the empty checkout
+above) left it equal to the manager's version, and a local or remote edit
+right after a reconnect hid the stretch for good.
+
+Tests: `undo_after_an_import_with_no_visible_change_reads_no_history` (the
+diff calculator stays untouched), the ignored timing guard
+`undo_after_an_import_with_no_visible_change_on_a_large_history`
+(`movable_list_undo_perf.rs`: under 1 ms and flat from 0 to 2.4M history ops),
+and `crates/loro/tests/undo_catch_up.rs`: the case above with nothing, a
+remote edit, a paused local edit or a recorded local edit after the
+reconnect, and `two_managers_catch_up_each_on_its_own` (two managers on one
+document, one resumed and undoing before the other; with
+`LORO_VERIFY_UNDO_LOG` every undo also checks the document out and back, which
+adds versions to the run).
 
 Why a step is not rebased over a plain version diff from its last op to the
 current version instead: that diff also holds this peer's own later undo/redo

@@ -435,28 +435,18 @@ fn missed_changes(
     !moved_without_visible_change(doc, seen, now) && is_ahead(doc, now, seen)
 }
 
-/// Whether the state went from `from` to `to` inside a run of moves that
-/// changed nothing visible (`DocState::unreported_move`): an import whose
-/// changes all lose reports no event, and there is nothing in it to catch up
-/// with. `from` and `to` may lie anywhere in the run, `to` not before `from`.
+/// Whether the state went from the version `from` to the version `to` in
+/// moves that changed nothing visible (`DocState::moved_without_visible_change`):
+/// an import whose changes all lose reports no event, and there is nothing in
+/// it to catch up with. Both versions must be ones the state was at in that
+/// run; lying between two of them is not enough.
 fn moved_without_visible_change(
     doc: &std::sync::Weak<crate::LoroDocInner>,
     from: &Frontiers,
     to: &Frontiers,
 ) -> bool {
-    let Some(inner) = doc.upgrade() else {
-        return false;
-    };
-    let Some((start, end)) = inner.state.lock().unreported_move().cloned() else {
-        return false;
-    };
-    if start == *from && end == *to {
-        return true;
-    }
-    let within = |v: &Frontiers| {
-        (*v == start || is_ahead(doc, v, &start)) && (*v == end || is_ahead(doc, &end, v))
-    };
-    within(from) && within(to) && is_ahead(doc, to, from)
+    doc.upgrade()
+        .is_some_and(|doc| doc.state.lock().moved_without_visible_change(from, to))
 }
 
 /// Whether the version `later` holds everything `earlier` does.
@@ -2034,7 +2024,7 @@ impl UndoManager {
     /// is noted once the state is ahead of it again.
     ///
     /// A way that changed nothing visible (an import whose changes all lose
-    /// emits no event) is not a stretch: `DocState::unreported_move` tells,
+    /// emits no event) is not a stretch: `DocState::moved_without_visible_change` tells,
     /// and nothing is read for it.
     ///
     /// On an error nothing is lost: a stretch found here is not noted and
@@ -2142,10 +2132,11 @@ impl UndoManager {
             EventTriggerKind::Local => {
                 let state_after = state_after_event(&doc_weak, event.event_meta);
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
-                lock.borrow_mut()
-                    .observe(&event.event_meta.from, state_after, |seen, from| {
-                        missed_changes(&doc_weak, seen, from)
-                    });
+                lock.borrow_mut().observe(
+                    &event.event_meta.state_from,
+                    state_after,
+                    |seen, from| missed_changes(&doc_weak, seen, from),
+                );
                 if lock.borrow().processing_undo {
                     // The undo/redo's own commit: its inverse is the opposite
                     // stack's next item (see `perform`).
@@ -2195,7 +2186,7 @@ impl UndoManager {
                 let state_after = state_after_event(&doc_weak, event.event_meta);
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                 let mut inner = lock.borrow_mut();
-                inner.observe(&event.event_meta.from, state_after, |seen, from| {
+                inner.observe(&event.event_meta.state_from, state_after, |seen, from| {
                     missed_changes(&doc_weak, seen, from)
                 });
 
