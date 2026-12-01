@@ -19,13 +19,13 @@
 //! are, and each step decides against the state it starts from
 //! ([`ContainerView`]; for list elements, `movable_list::ElementRemap::resolve`).
 //!
-//! A step that follows a copy is rebased over the remote changes of the
-//! container it writes: the original's until it was copied, then the copy's
-//! ([`copy_remote_changes`], [`ContainerView::later_as_the_step_meets_it`]).
-//! Changes that arrived while the undo manager was paused and the document
-//! checked out emit no import event; the manager reads that stretch from
-//! history and adds it to its stacks before the next step
-//! (`undo::Stack::missed`), so they are included too.
+//! A step that follows a copy is rebased over the changes its undo stack
+//! recorded for the container it writes: the original's until it was copied,
+//! then the copy's ([`copy_recorded_changes`],
+//! [`ContainerView::later_as_the_step_meets_it`]). What reached the document
+//! state without an event (an import while the document was detached) is
+//! read from history and added to the stacks before the next step
+//! (`UndoManager::catch_up`), so it is included too.
 
 use loro_common::{ContainerID, HasIdSpan, IdSpan};
 use rustc_hash::FxHashMap;
@@ -73,20 +73,23 @@ pub(crate) fn resolve<'a>(
     id
 }
 
-/// A step made `copies` (`original -> copy`): in `remote`, the remote changes
-/// an undo stack row recorded, the copy starts with the original's. The copy
+/// A step made `copies` (`original -> copy`): in `recorded`, the changes an
+/// undo stack row recorded, the copy starts with the original's. The copy
 /// holds the original's content, so what happened to the original since the
 /// row's items is what a step that follows the copy must be rebased over;
 /// what is recorded for the copy later composes onto it. The original keeps
 /// its entry, for a step that means the original once it is alive again.
-pub(crate) fn copy_remote_changes(copies: &[(ContainerID, ContainerID)], remote: &mut DiffBatch) {
+pub(crate) fn copy_recorded_changes(
+    copies: &[(ContainerID, ContainerID)],
+    recorded: &mut DiffBatch,
+) {
     for (original, copy) in copies {
-        if remote.cid_to_events.contains_key(copy) {
+        if recorded.cid_to_events.contains_key(copy) {
             continue;
         }
-        if let Some(diff) = remote.cid_to_events.get(original).cloned() {
-            remote.cid_to_events.insert(copy.clone(), diff);
-            remote.order.push(copy.clone());
+        if let Some(diff) = recorded.cid_to_events.get(original).cloned() {
+            recorded.cid_to_events.insert(copy.clone(), diff);
+            recorded.order.push(copy.clone());
         }
     }
 }
@@ -255,11 +258,11 @@ impl<'a> ContainerView<'a> {
             .collect()
     }
 
-    /// `later`, the remote changes made after the step, as the step's inverse
-    /// meets them. The inverse names originals, and both diffs are keyed by
+    /// `later`, the changes the stack recorded after the step, as the step's
+    /// inverse meets them. The inverse names originals, and both diffs are keyed by
     /// container. For a container the step follows to a copy (`followed`),
     /// what counts is `later`'s entry for the copy: it holds what happened to
-    /// the original until it was copied ([`copy_remote_changes`]) and to the
+    /// the original until it was copied ([`copy_recorded_changes`]) and to the
     /// copy since. The original's own entry is about another container once
     /// a copy exists: a remote revival reports the original's whole content
     /// there, which made the rebase drop every map key of the inverse and

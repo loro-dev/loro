@@ -2100,3 +2100,105 @@ fn undo_is_rebased_over_changes_that_arrived_while_paused_and_detached() {
         converge(&a, &b);
     }
 }
+
+/// How the document got out of sync with the undo manager's events.
+#[derive(Clone, Copy, Debug)]
+enum Away {
+    /// `detach()`: no checkout, no event.
+    Detach,
+    /// A checkout to an old version.
+    Checkout,
+}
+
+/// Whatever way changes reached the document without an event the manager
+/// composed (`detach()` emits none at all), an undo afterwards is rebased
+/// over them: A's `X` goes, B's `P` in front of it stays. With `resume`
+/// before or after the document is attached again.
+#[test]
+fn undo_catches_up_with_changes_it_got_no_event_for() {
+    for away in [Away::Detach, Away::Checkout] {
+        for resume_while_away in [false, true] {
+            for child_kind in [Child::Text, Child::List, Child::Movable] {
+                let case = format!("{away:?} resume_while_away {resume_while_away} {child_kind:?}");
+                let (a, b) = pair(&[-1, 1]);
+                let list = a.get_movable_list("list");
+                let child = child_kind.make(&list);
+                a.commit();
+                converge(&a, &b);
+                let initial = a.oplog_frontiers();
+
+                let mut u = undo(&a);
+                Child::insert_front(&child, "X");
+                a.commit();
+                send(&a, &b);
+                Child::insert_front(&only_child(&b), "P");
+                b.commit();
+
+                u.pause();
+                match away {
+                    Away::Detach => a.detach(),
+                    Away::Checkout => a.checkout(&initial).unwrap(),
+                }
+                send(&b, &a);
+                if resume_while_away {
+                    // The manager is paused again before the document moves.
+                    u.resume();
+                    u.pause();
+                }
+                a.checkout_to_latest();
+                u.resume();
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "X", "a", "b"])["list"],
+                    "{case}"
+                );
+
+                assert!(u.undo().unwrap(), "{case}");
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "a", "b"])["list"],
+                    "{case}"
+                );
+                assert!(u.redo().unwrap(), "{case}");
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "X", "a", "b"])["list"],
+                    "{case}"
+                );
+                converge(&a, &b);
+            }
+        }
+    }
+}
+
+/// An import into a detached document does not change its state, so it is
+/// nothing to catch up with: an edit made there in detached editing is undone
+/// as it stands, and the import shows only after the document is attached.
+#[test]
+fn undo_in_detached_editing_ignores_an_import_that_did_not_reach_the_state() {
+    let (a, b) = pair(&[-1, 1]);
+    let child = Child::Text.make(&a.get_movable_list("list"));
+    a.commit();
+    converge(&a, &b);
+
+    a.detach();
+    a.set_detached_editing(true);
+    let mut u = undo(&a);
+    Child::insert_front(&child, "X");
+    a.commit();
+    Child::insert_front(&only_child(&b), "P");
+    b.commit();
+    send(&b, &a);
+    assert_eq!(
+        state(&a)["list"],
+        Child::Text.expect(&["X", "a", "b"])["list"]
+    );
+
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a)["list"], Child::Text.expect(&["a", "b"])["list"]);
+    a.checkout_to_latest();
+    assert_eq!(
+        state(&a)["list"],
+        Child::Text.expect(&["P", "a", "b"])["list"]
+    );
+}

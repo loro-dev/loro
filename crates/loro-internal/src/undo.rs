@@ -410,6 +410,36 @@ fn transform_cursor(
     }
 }
 
+/// The state's version after `event`, a local commit or an import. An
+/// attached document's state is at the event's `to`. A commit made in detached
+/// editing reports the op log's version there, which also has what was
+/// imported since the document was detached; the state is at its own version.
+fn state_after_event(
+    doc: &std::sync::Weak<crate::LoroDocInner>,
+    event: &crate::event::DocDiff,
+) -> Frontiers {
+    match doc.upgrade().map(LoroDoc::from_inner) {
+        Some(doc) if doc.is_detached() => doc.state_frontiers(),
+        _ => event.to.clone(),
+    }
+}
+
+/// Whether the version `later` holds everything `earlier` does.
+fn is_ahead(
+    doc: &std::sync::Weak<crate::LoroDocInner>,
+    later: &Frontiers,
+    earlier: &Frontiers,
+) -> bool {
+    let Some(doc) = doc.upgrade() else {
+        return false;
+    };
+    let oplog = doc.oplog.lock();
+    oplog
+        .dag()
+        .frontiers_to_vv(later)
+        .is_some_and(|vv| earlier.iter().all(|id| vv.includes_id(id)))
+}
+
 /// UndoManager is responsible for managing undo/redo from the current peer's perspective.
 ///
 /// Undo/local is local: it cannot be used to undone the changes made by other peers.
@@ -474,11 +504,19 @@ pub(crate) struct UndoManagerInner {
     /// was missing.
     processing_inverses: Option<Vec<Arc<LocalInverse>>>,
     paused: bool,
-    /// The op log's version when a paused manager last saw a checkout: an
-    /// import into a checked-out document emits no event, so a later checkout
-    /// with another version means the stacks missed the changes between the
-    /// two ([`Stack::missed`]).
-    oplog_at_paused_checkout: Option<Frontiers>,
+    /// The document state's version that the stacks are in sync with: every
+    /// change of the state up to it reached them as an event (a local commit,
+    /// an import). `None`: nothing is claimed yet; the next event or undo/redo
+    /// sets it.
+    ///
+    /// The state can move without such an event: an import into a detached
+    /// document shows up when the document is attached again, and a paused
+    /// manager keeps its stacks through checkouts without composing them.
+    /// So this is compared with where the state actually is, by
+    /// [`Self::observe`] for each event and by `UndoManager::catch_up` before
+    /// each undo/redo and on resume; a difference is a stretch the stacks
+    /// missed ([`Stack::missed`]). No entry point has to report it.
+    in_sync_with: Option<Frontiers>,
     last_undo_time: i64,
     merge_interval_in_ms: i64,
     max_stack_size: usize,
@@ -1092,12 +1130,11 @@ struct Stack {
     stack: VecDeque<(VecDeque<StackItem>, Arc<Mutex<DiffBatch>>)>,
     size: usize,
     cached_bytes: Option<usize>,
-    /// Rows whose remote diff lacks a stretch of history, `(row, from, to)`:
-    /// an import into a checked-out document emits no event, so a paused
-    /// manager (which keeps its stacks through a checkout) never saw those
-    /// changes. `UndoManager::perform` reads the stretch from history and
-    /// composes it onto the row before it uses the stacks
-    /// (`UndoManager::add_missed_changes`).
+    /// Rows whose recorded changes lack a stretch of the state's history,
+    /// `(row, from, to)`: the state moved from `from` to `to` without an
+    /// event the manager composed (`UndoManagerInner::in_sync_with`).
+    /// `UndoManager::catch_up` reads the stretch from history and composes it
+    /// onto the row before the stacks are used.
     missed: Vec<(Arc<Mutex<DiffBatch>>, Frontiers, Frontiers)>,
 }
 
@@ -1466,10 +1503,10 @@ impl Stack {
         }
     }
 
-    /// The changes between `from` and `to` reached the document without an
-    /// event (see [`Self::missed`]). They belong after everything the last
-    /// row has recorded and before whatever comes next, so the row is closed:
-    /// later remote changes and items go to a new row.
+    /// The state moved from `from` to `to` without an event (see
+    /// [`Self::missed`]). That belongs after everything the last row has
+    /// recorded and before whatever comes next, so the row is closed: later
+    /// changes and items go to a new row.
     fn seal_missed_changes(&mut self, from: &Frontiers, to: &Frontiers) {
         if self.size == 0 {
             return;
@@ -1481,12 +1518,12 @@ impl Stack {
             .push_back((VecDeque::new(), Arc::new(Mutex::new(Default::default()))));
     }
 
-    /// A step recreated containers: each copy starts with the remote changes
-    /// recorded for its original (`remap::copy_remote_changes`).
-    fn copy_remote_changes(&mut self, copies: &[(ContainerID, ContainerID)]) {
+    /// A step recreated containers: each copy starts with the changes
+    /// recorded for its original (`remap::copy_recorded_changes`).
+    fn copy_recorded_changes(&mut self, copies: &[(ContainerID, ContainerID)]) {
         self.cached_bytes = None;
-        for (_, remote) in self.stack.iter() {
-            remap::copy_remote_changes(copies, &mut remote.lock());
+        for (_, recorded) in self.stack.iter() {
+            remap::copy_recorded_changes(copies, &mut recorded.lock());
         }
     }
 
@@ -1676,7 +1713,7 @@ impl UndoManagerInner {
             processing_undo: false,
             processing_inverses: None,
             paused: false,
-            oplog_at_paused_checkout: None,
+            in_sync_with: None,
             merge_interval_in_ms: 0,
             last_undo_time: 0,
             max_stack_size: usize::MAX,
@@ -1859,6 +1896,28 @@ impl UndoManagerInner {
         }
     }
 
+    /// An event that moves the state `from -> to` is about to be recorded in
+    /// the stacks. If the state was not at `from` when the stacks were last
+    /// in sync, it moved in between without an event: note that stretch
+    /// before the event is recorded, so it keeps its place in time.
+    ///
+    /// Only a stretch that leads forward is noted (`is_ahead(later, earlier)`):
+    /// see `UndoManager::catch_up`.
+    fn observe(
+        &mut self,
+        from: &Frontiers,
+        to: Frontiers,
+        is_ahead: impl Fn(&Frontiers, &Frontiers) -> bool,
+    ) {
+        if let Some(seen) = self.in_sync_with.take().filter(|seen| seen != from) {
+            if is_ahead(from, &seen) {
+                self.undo_stack.seal_missed_changes(&seen, from);
+                self.redo_stack.seal_missed_changes(&seen, from);
+            }
+        }
+        self.in_sync_with = Some(to);
+    }
+
     fn compose_remote_event(
         &mut self,
         diff: &[&ContainerDiff],
@@ -1917,44 +1976,91 @@ fn get_counter_end(doc: &LoroDoc, peer: PeerID) -> Counter {
 }
 
 impl UndoManager {
-    /// Composes onto the stacks the changes they missed while this manager
-    /// was paused and the document checked out ([`Stack::missed`]): each
-    /// stretch is read from history once (a checkout there and back).
-    fn add_missed_changes(&self) -> LoroResult<()> {
-        let missed: Vec<_> = {
+    /// Brings the stacks in sync with the document state
+    /// ([`UndoManagerInner::in_sync_with`]): if the state is ahead of where
+    /// the last event left it, that stretch is noted, and every noted stretch
+    /// is read from history and composed onto the row that was current when
+    /// it happened ([`Stack::missed`]). Runs before every undo/redo and on
+    /// resume.
+    ///
+    /// Each distinct stretch is read once, as the changes-only diff between
+    /// its two versions (`LoroDoc::diff_events`: a checkout there and back).
+    /// The diff is not filtered by peer: a stretch holds whatever moved the
+    /// state without an event this manager composed, which is what was
+    /// imported while the document was detached or checked out and reached
+    /// the state when it was attached again.
+    ///
+    /// Only a stretch that leads forward is noted (the state holds everything
+    /// it held at the last event). While a paused manager's document sits at
+    /// an older or another version, nothing is noted and `in_sync_with` stays:
+    /// a way back and forth does not cancel out in a positional diff, and the
+    /// stacks are still about the version they were in sync with. The stretch
+    /// is noted once the state is ahead of it again.
+    ///
+    /// On an error nothing is lost: the stretches stay noted for the next call.
+    fn catch_up(&self) -> LoroResult<()> {
+        let now = self.doc.state_frontiers();
+        let read = |from: &Frontiers, to: &Frontiers| {
+            Ok::<_, LoroError>(DiffBatch::from_changes(
+                self.doc.diff_events(from, to, true)?,
+            ))
+        };
+        let seen = self.lock_inner().borrow().in_sync_with.clone();
+        // Nothing is noted before its stretch could be read, so an error
+        // (a transaction is open, say) leaves the manager as it was.
+        let ahead = match &seen {
+            Some(seen) if *seen != now => is_ahead(&Arc::downgrade(&self.doc.inner), &now, seen),
+            _ => false,
+        };
+        let newly_missed = match &seen {
+            Some(seen) if ahead => Some((seen.clone(), now.clone(), read(seen, &now)?)),
+            _ => None,
+        };
+        let noted: Vec<_> = {
             let lock = self.lock_inner();
-            let mut inner = lock.borrow_mut();
-            let inner = &mut *inner;
-            if inner.undo_stack.missed.is_empty() && inner.redo_stack.missed.is_empty() {
-                return Ok(());
-            }
+            let inner = lock.borrow();
             inner
                 .undo_stack
                 .missed
-                .drain(..)
-                .chain(inner.redo_stack.missed.drain(..))
+                .iter()
+                .chain(inner.redo_stack.missed.iter())
+                .cloned()
                 .collect()
         };
-        // Both stacks missed the same stretches.
+        // Both stacks note the same stretches: each is read once.
         let mut stretches: Vec<(Frontiers, Frontiers, DiffBatch)> = Vec::new();
-        for (row, from, to) in missed {
-            let i = match stretches
+        for (_, from, to) in noted.iter() {
+            if !stretches.iter().any(|(f, t, _)| f == from && t == to) {
+                stretches.push((from.clone(), to.clone(), read(from, to)?));
+            }
+        }
+        for (row, from, to) in noted {
+            let (_, _, changes) = stretches
                 .iter()
-                .position(|(f, t, _)| *f == from && *t == to)
-            {
-                Some(i) => i,
-                None => {
-                    let changes = DiffBatch::from_changes(self.doc.diff_events(&from, &to, true)?);
-                    stretches.push((from, to, changes));
-                    stretches.len() - 1
-                }
-            };
-            row.lock().compose(&stretches[i].2);
+                .find(|(f, t, _)| *f == from && *t == to)
+                .unwrap();
+            row.lock().compose(changes);
         }
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
-        inner.undo_stack.cached_bytes = None;
-        inner.redo_stack.cached_bytes = None;
+        let inner = &mut *inner;
+        for stack in [&mut inner.undo_stack, &mut inner.redo_stack] {
+            stack.missed.clear();
+            stack.cached_bytes = None;
+            // The stretch up to where the state is now comes after the ones
+            // noted before. It goes onto the last row; nothing has been
+            // recorded after it yet.
+            if let Some((_, _, changes)) = &newly_missed {
+                if stack.size > 0 {
+                    stack.stack.back().unwrap().1.lock().compose(changes);
+                }
+            }
+        }
+        // A state that is not ahead (a paused manager's document sits at an
+        // older version) leaves the claim as it is.
+        if seen.as_ref().is_none_or(|seen| *seen == now) || ahead {
+            inner.in_sync_with = Some(now);
+        }
         Ok(())
     }
 
@@ -1985,7 +2091,12 @@ impl UndoManager {
         let element_remap_clone = element_remap.clone();
         let undo_sub = doc.subscribe_root(Arc::new(move |event| match event.event_meta.by {
             EventTriggerKind::Local => {
+                let state_after = state_after_event(&doc_weak, event.event_meta);
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
+                lock.borrow_mut()
+                    .observe(&event.event_meta.from, state_after, |later, earlier| {
+                        is_ahead(&doc_weak, later, earlier)
+                    });
                 if lock.borrow().processing_undo {
                     // The undo/redo's own commit: its inverse is the opposite
                     // stack's next item (see `perform`).
@@ -2032,8 +2143,12 @@ impl UndoManager {
                 // step recreated. Nothing is done about that here: each step
                 // follows a remap only while its original is dead
                 // (`undo::remap`).
+                let state_after = state_after_event(&doc_weak, event.event_meta);
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                 let mut inner = lock.borrow_mut();
+                inner.observe(&event.event_meta.from, state_after, |later, earlier| {
+                    is_ahead(&doc_weak, later, earlier)
+                });
 
                 {
                     let remap = remap_containers_clone.lock();
@@ -2053,31 +2168,17 @@ impl UndoManager {
                     let peer = peer_clone.load(std::sync::atomic::Ordering::Relaxed);
                     doc.oplog.lock().vv().get(&peer).cloned().unwrap_or(0)
                 });
-                let oplog_now = doc_weak
-                    .upgrade()
-                    .map(|doc| doc.oplog.lock().frontiers().clone());
                 let paused = {
                     let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                     if lock.borrow().paused {
-                        // The stacks stay. What was imported while the document
-                        // was checked out reached them through no event: note
-                        // the stretch, to be read from history.
-                        let mut inner = lock.borrow_mut();
-                        let before = inner.oplog_at_paused_checkout.take();
-                        if let (Some(from), Some(to)) = (&before, &oplog_now) {
-                            if from != to {
-                                inner.undo_stack.seal_missed_changes(from, to);
-                                inner.redo_stack.seal_missed_changes(from, to);
-                            }
-                        }
-                        // Back at the latest version, events report every
-                        // change again.
-                        let at_latest = oplog_now.as_ref() == Some(&event.event_meta.to);
-                        inner.oplog_at_paused_checkout = oplog_now.filter(|_| !at_latest);
+                        // The stacks stay, and the checkout is not composed
+                        // into them (a round trip would not cancel out).
+                        // Where the state ends up is compared with
+                        // `in_sync_with` later.
                         true
                     } else {
                         let mut inner = lock.borrow_mut();
-                        inner.oplog_at_paused_checkout = None;
+                        inner.in_sync_with = None;
                         inner.undo_stack.clear();
                         inner.redo_stack.clear();
                         inner.group = None;
@@ -2099,6 +2200,7 @@ impl UndoManager {
         let sub = doc.subscribe_peer_id_change(Box::new(move |id| {
             let lock = MarkedUndoGuard::lock(&inner_clone2, &dirty2);
             let mut inner = lock.borrow_mut();
+            inner.in_sync_with = None;
             inner.undo_stack.clear();
             inner.redo_stack.clear();
             inner.next_counter = id.counter;
@@ -2227,8 +2329,9 @@ impl UndoManager {
     ///
     /// The step only reverts this peer's writes that are still in effect, and
     /// leaves what another peer's op decides now (`undo::ownership`,
-    /// context/undo-log.md, "Which ops an undo may revert"). `false` therefore
-    /// also means that nothing of the item was still this peer's to revert.
+    /// context/undo-log.md, "Which ops an undo may revert"). `false` means no
+    /// local op was generated: nothing of the item was still this peer's to
+    /// revert, or everything it would restore is already there.
     #[instrument(skip_all)]
     pub fn undo(&self) -> LoroResult<bool> {
         self.perform(
@@ -2316,7 +2419,7 @@ impl UndoManager {
         // more stable to keep the selection stored in the last stack item
         // rather than using the current selection directly.
         self.record_new_checkpoint()?;
-        self.add_missed_changes()?;
+        self.catch_up()?;
         let end_counter = get_counter_end(doc, self.peer());
         let top = {
             let lock = self.lock_inner();
@@ -2404,8 +2507,8 @@ impl UndoManager {
                 let copies = self.element_remap.lock().take_new_copies();
                 if !copies.is_empty() {
                     let mut inner = inner.borrow_mut();
-                    inner.undo_stack.copy_remote_changes(&copies);
-                    inner.redo_stack.copy_remote_changes(&copies);
+                    inner.undo_stack.copy_recorded_changes(&copies);
+                    inner.redo_stack.copy_recorded_changes(&copies);
                 }
                 let mut is_some = false;
 
@@ -2578,6 +2681,9 @@ impl UndoManager {
     /// Resume the UndoManager after a [`Self::pause`].
     pub fn resume(&self) {
         self.lock_inner().borrow_mut().paused = false;
+        // What moved the state while paused and reached the stacks through no
+        // event. If it cannot be read now, the next undo/redo tries again.
+        let _ = self.catch_up();
     }
 
     /// Returns whether the UndoManager is currently paused.

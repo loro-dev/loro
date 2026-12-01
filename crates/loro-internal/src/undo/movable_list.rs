@@ -47,7 +47,7 @@ pub(crate) struct ElementRemap {
     journal: Vec<(ContainerID, CompactIdLp, Option<CompactIdLp>)>,
     /// The containers the last successful step recreated (`original, copy`),
     /// until the undo manager has handed the copies their originals' remote
-    /// changes (`remap::copy_remote_changes`).
+    /// changes (`remap::copy_recorded_changes`).
     new_copies: Vec<(ContainerID, ContainerID)>,
 }
 
@@ -863,6 +863,9 @@ pub(crate) fn complete_anchors(
     containers: &FxHashMap<ContainerID, ContainerID>,
     step: &StepOps,
 ) -> LoroResult<()> {
+    // The checkouts below mark the document detached; it is back where it
+    // was at the end (attached, or detached with detached editing).
+    let was_detached = doc.is_detached();
     for inverse in inverses {
         loop {
             {
@@ -923,7 +926,7 @@ pub(crate) fn complete_anchors(
         inverse.before.elements.dedup_by_key(|e| e.id);
         inverse.before.searches.clear();
     }
-    doc.set_detached(false);
+    doc.set_detached(was_detached);
     Ok(())
 }
 

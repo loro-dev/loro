@@ -2018,6 +2018,9 @@ impl LoroDoc {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
         }
+        // The checkouts a step may do mark the document detached; afterwards it
+        // is where it was (attached, or detached with detached editing).
+        let was_detached = self.is_detached();
 
         let (options, mut txn) = self.implicit_commit_then_stop();
         // Undo checks out earlier versions, which `checkout` refuses while a manual
@@ -2260,7 +2263,7 @@ impl LoroDoc {
                 if checked_out.replace(false) {
                     self._checkout_without_emitting(&latest_frontiers, false, false)
                         .unwrap();
-                    self.set_detached(false);
+                    self.set_detached(was_detached);
                 }
                 view.cover_diff(self, inverse);
                 followed_copies = view.followed(inverse);
@@ -2273,7 +2276,7 @@ impl LoroDoc {
 
         if checked_out.get() {
             self._checkout_without_emitting(&latest_frontiers, false, false)?;
-            self.set_detached(false);
+            self.set_detached(was_detached);
         }
         view.cover_diff(self, &diff);
         let mut inverse_lists = inverse_lists.take();
@@ -2394,7 +2397,7 @@ impl LoroDoc {
                 changes.compose(&calc_diff(deps, &span.id_last().into()));
             }
             self._checkout_without_emitting(&latest_frontiers, false, false)?;
-            self.set_detached(false);
+            self.set_detached(was_detached);
             *rejected_step = Some(changes);
         }
 
@@ -2494,7 +2497,7 @@ impl LoroDoc {
         applied?;
         let followed = view.into_entries();
         // The containers this step recreated. The undo manager hands each
-        // copy the remote changes its stacks recorded for the original.
+        // copy the changes its stacks recorded for the original.
         let mut recreated = Vec::new();
         for (original, copy) in followed.iter() {
             if container_remap.get(original) != Some(copy) {
@@ -2509,11 +2512,11 @@ impl LoroDoc {
             restored,
         );
         if let Some(mut event_a) = last_event_a {
-            // The stacks' remote changes are rebased over the step on the
+            // The stacks' recorded changes are rebased over the step on the
             // containers it wrote.
             crate::undo::remap::ContainerView::onto_copies(&followed_copies, &mut event_a);
             // For a container the step recreated, the inverse is its whole
-            // content: nothing its earlier remote changes are rebased over.
+            // content: nothing its earlier recorded changes are rebased over.
             event_a.remove_containers(&recreated);
             before_diff(&event_a);
         }
@@ -2586,6 +2589,13 @@ impl LoroDoc {
         }
 
         let (options, txn) = self.implicit_commit_then_stop();
+        // A checkout is refused while a manual transaction is open. Say so
+        // before anything changes.
+        if self.state.lock().is_in_txn() {
+            drop(txn);
+            self.renew_txn_if_auto_commit(options);
+            return Err(LoroError::DuplicatedTransactionError);
+        }
         let was_detached = self.is_detached();
         let old_frontiers = self.state_frontiers();
         let was_recording = {
