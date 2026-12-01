@@ -281,6 +281,13 @@ pub struct DocState {
     doc: Weak<LoroDocInner>,
     // txn related stuff
     in_txn: bool,
+    /// The last run of moves of `frontiers` that changed nothing visible, so
+    /// no event reported them: `(from, to)`. An import whose changes all lose
+    /// (a concurrent move or map write that does not win) is one. A consumer
+    /// that follows the state by its events (the undo manager) reads this to
+    /// tell such a move from changes it missed
+    /// ([`Self::moved_without_visible_change`]).
+    unreported_move: Option<(Frontiers, Frontiers)>,
     changed_idx_in_txn: ChangedIdxSet,
 
     // diff related stuff
@@ -703,6 +710,7 @@ impl DocState {
                 doc,
                 config,
                 in_txn: false,
+                unreported_move: None,
                 changed_idx_in_txn: ChangedIdxSet::default(),
                 event_recorder: Default::default(),
                 dead_containers_cache: Default::default(),
@@ -731,6 +739,7 @@ impl DocState {
             config,
             doc,
             in_txn: false,
+            unreported_move: None,
             changed_idx_in_txn: ChangedIdxSet::default(),
             event_recorder: Default::default(),
             dead_containers_cache: Default::default(),
@@ -1123,12 +1132,33 @@ impl DocState {
         }
 
         diff.diff = diffs.into();
-        self.frontiers = diff.new_version.clone().into_owned();
+        let new_frontiers = diff.new_version.clone().into_owned();
+        if diff.diff.is_empty() {
+            self.note_unreported_move(&new_frontiers);
+        }
+        self.frontiers = new_frontiers;
 
         if self.is_recording() {
             self.record_diff(diff)
         }
         Ok(())
+    }
+
+    /// `frontiers` is about to become `to`, and nothing visible changes: no
+    /// event will say so. Extends the current run of such moves, or starts one.
+    fn note_unreported_move(&mut self, to: &Frontiers) {
+        if self.frontiers == *to {
+            return;
+        }
+        match &mut self.unreported_move {
+            Some((_, end)) if *end == self.frontiers => *end = to.clone(),
+            run => *run = Some((self.frontiers.clone(), to.clone())),
+        }
+    }
+
+    /// The last run of state moves that changed nothing visible, `(from, to)`.
+    pub(crate) fn unreported_move(&self) -> Option<&(Frontiers, Frontiers)> {
+        self.unreported_move.as_ref()
     }
 
     /// Registers the tree as the parent of the meta map of every node a tree diff in this batch
@@ -1486,6 +1516,9 @@ impl DocState {
     pub(crate) fn commit_txn(&mut self, new_frontiers: Frontiers, diff: Option<InternalDocDiff>) {
         self.in_txn = false;
         self.clear_local_rollback_stack();
+        if diff.as_ref().is_none_or(|d| d.diff.is_empty()) {
+            self.note_unreported_move(&new_frontiers);
+        }
         self.frontiers = new_frontiers;
         if let Some(diff) = diff {
             if self.is_recording() {

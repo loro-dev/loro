@@ -397,8 +397,33 @@ onto the stack row that was current when it happened:
   stretch onto the closed row later.
 
 Two separate periods away are two stretches; each distinct one is read once.
-A stretch that cannot be read (a manual transaction is open) is not noted;
-the call returns the error and the next one tries again.
+
+When a read fails (a manual transaction is open: `diff_events` returns
+`DuplicatedTransactionError`), nothing is lost. A stretch found by `catch_up`
+itself is not noted and `in_sync_with` stays, so the next call finds it again.
+A stretch an event had queued in `Stack::missed` stays queued. An undo/redo
+returns the error; `resume()` ignores it and leaves the stretch for the next
+undo/redo to retry.
+
+**An import that changes nothing visible is not a missed stretch.** In
+ordinary online collaboration an import can move the state's version and
+change nothing: every op in it loses (a concurrent move by the peer that loses
+the tie, a map write below the current one). Its diff is empty, so no event
+is emitted, and the version comparison alone would take it for a stretch to
+read from history on every such import, at a cost that grows with the history
+(measured before this was handled: 5 ms per undo at 1.2M ops, 10 ms at 2.4M).
+
+`DocState` therefore remembers the last run of moves of its version whose
+diff was empty (`DocState::unreported_move`, noted in `apply_diff` and
+`commit_txn`; a run is extended while the next such move starts where it
+ended). When the manager finds its version behind, it first asks whether the
+way from there to the state's version lies inside that run
+(`moved_without_visible_change`: an equality check in the common case, two
+version comparisons otherwise). If so it is in sync again with nothing to
+read. Tests: `undo_after_an_import_with_no_visible_change_reads_no_history`
+(the diff calculator stays untouched) and the ignored timing guard
+`undo_after_an_import_with_no_visible_change_on_a_large_history`
+(`movable_list_undo_perf.rs`: under 1 ms and flat from 0 to 2.4M history ops).
 
 What a stretch holds: the changes-only diff between its two state versions.
 It is not filtered by peer. In practice it holds what was imported while the

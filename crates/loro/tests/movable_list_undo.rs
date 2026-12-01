@@ -2202,3 +2202,59 @@ fn undo_in_detached_editing_ignores_an_import_that_did_not_reach_the_state() {
         Child::Text.expect(&["P", "a", "b"])["list"]
     );
 }
+
+/// An import whose changes all lose (a concurrent move by the peer that loses
+/// the tie) changes nothing visible and emits no event, but it moves the
+/// document's version. That is not a stretch of changes the undo manager
+/// missed: the undo after it must not check the document out to read history.
+/// (`movable_list_undo_perf.rs` has the timing guard on a large history.)
+#[test]
+fn undo_after_an_import_with_no_visible_change_reads_no_history() {
+    // What a checkout leaves behind: the diff calculator's trackers. With
+    // `LORO_VERIFY_UNDO_LOG` every undo checks out to compare, so only the
+    // result is checked then.
+    let verifying = std::env::var_os("LORO_VERIFY_UNDO_LOG").is_some();
+    let diff_trackers = |doc: &LoroDoc| doc.memory_stats().diff_calc_bytes;
+    let a = LoroDoc::new();
+    a.set_peer_id(2).unwrap();
+    for i in 0..6 {
+        a.get_movable_list("list").push(i).unwrap();
+    }
+    a.commit();
+    let b = LoroDoc::new();
+    b.set_peer_id(1).unwrap();
+    b.import(&a.export(ExportMode::Snapshot).unwrap()).unwrap();
+    let mut u = UndoManager::new(&a);
+    u.set_merge_interval(0);
+
+    for round in 0..3 {
+        b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+            .unwrap();
+        // A (peer 2) wins the tie over B (peer 1).
+        a.get_movable_list("list").mov(0, 5).unwrap();
+        a.commit();
+        let before = list(&a);
+        let from_b = b.oplog_vv();
+        b.get_movable_list("list").mov(0, 2).unwrap();
+        b.commit();
+        let version = a.state_frontiers();
+        a.import(&b.export(ExportMode::updates(&from_b)).unwrap())
+            .unwrap();
+        assert_eq!(list(&a), before, "round {round}: the import is invisible");
+        assert_ne!(a.state_frontiers(), version);
+
+        let cached = diff_trackers(&a);
+        assert!(u.undo().unwrap(), "round {round}");
+        assert_ne!(list(&a), before, "round {round}");
+        if !verifying {
+            assert_eq!(
+                diff_trackers(&a),
+                cached,
+                "round {round}: the undo checked out"
+            );
+        }
+    }
+    b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+        .unwrap();
+    assert_eq!(state(&a), state(&b));
+}

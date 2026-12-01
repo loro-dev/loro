@@ -424,6 +424,41 @@ fn state_after_event(
     }
 }
 
+/// Whether the state's way from `seen` to `now` holds changes the undo stacks
+/// did not get as events and have to catch up with: `now` is ahead of `seen`,
+/// and the way is not one that changed nothing visible.
+fn missed_changes(
+    doc: &std::sync::Weak<crate::LoroDocInner>,
+    seen: &Frontiers,
+    now: &Frontiers,
+) -> bool {
+    !moved_without_visible_change(doc, seen, now) && is_ahead(doc, now, seen)
+}
+
+/// Whether the state went from `from` to `to` inside a run of moves that
+/// changed nothing visible (`DocState::unreported_move`): an import whose
+/// changes all lose reports no event, and there is nothing in it to catch up
+/// with. `from` and `to` may lie anywhere in the run, `to` not before `from`.
+fn moved_without_visible_change(
+    doc: &std::sync::Weak<crate::LoroDocInner>,
+    from: &Frontiers,
+    to: &Frontiers,
+) -> bool {
+    let Some(inner) = doc.upgrade() else {
+        return false;
+    };
+    let Some((start, end)) = inner.state.lock().unreported_move().cloned() else {
+        return false;
+    };
+    if start == *from && end == *to {
+        return true;
+    }
+    let within = |v: &Frontiers| {
+        (*v == start || is_ahead(doc, v, &start)) && (*v == end || is_ahead(doc, &end, v))
+    };
+    within(from) && within(to) && is_ahead(doc, to, from)
+}
+
 /// Whether the version `later` holds everything `earlier` does.
 fn is_ahead(
     doc: &std::sync::Weak<crate::LoroDocInner>,
@@ -1901,16 +1936,17 @@ impl UndoManagerInner {
     /// in sync, it moved in between without an event: note that stretch
     /// before the event is recorded, so it keeps its place in time.
     ///
-    /// Only a stretch that leads forward is noted (`is_ahead(later, earlier)`):
-    /// see `UndoManager::catch_up`.
+    /// `missed(earlier, later)` says whether that stretch holds changes the
+    /// stacks have to catch up with: it leads forward, and something visible
+    /// changed in it (see `UndoManager::catch_up`).
     fn observe(
         &mut self,
         from: &Frontiers,
         to: Frontiers,
-        is_ahead: impl Fn(&Frontiers, &Frontiers) -> bool,
+        missed: impl Fn(&Frontiers, &Frontiers) -> bool,
     ) {
         if let Some(seen) = self.in_sync_with.take().filter(|seen| seen != from) {
-            if is_ahead(from, &seen) {
+            if missed(&seen, from) {
                 self.undo_stack.seal_missed_changes(&seen, from);
                 self.redo_stack.seal_missed_changes(&seen, from);
             }
@@ -1997,7 +2033,14 @@ impl UndoManager {
     /// stacks are still about the version they were in sync with. The stretch
     /// is noted once the state is ahead of it again.
     ///
-    /// On an error nothing is lost: the stretches stay noted for the next call.
+    /// A way that changed nothing visible (an import whose changes all lose
+    /// emits no event) is not a stretch: `DocState::unreported_move` tells,
+    /// and nothing is read for it.
+    ///
+    /// On an error nothing is lost: a stretch found here is not noted and
+    /// `in_sync_with` stays, and the stretches events had noted stay noted.
+    /// The next call tries again (`resume()` ignores the error; an undo/redo
+    /// returns it).
     fn catch_up(&self) -> LoroResult<()> {
         let now = self.doc.state_frontiers();
         let read = |from: &Frontiers, to: &Frontiers| {
@@ -2008,8 +2051,14 @@ impl UndoManager {
         let seen = self.lock_inner().borrow().in_sync_with.clone();
         // Nothing is noted before its stretch could be read, so an error
         // (a transaction is open, say) leaves the manager as it was.
+        let doc = Arc::downgrade(&self.doc.inner);
+        // The state moved, and nothing visible changed on the way (an import
+        // whose changes all lose): in sync again without reading anything.
+        let nothing_changed = seen
+            .as_ref()
+            .is_some_and(|seen| *seen != now && moved_without_visible_change(&doc, seen, &now));
         let ahead = match &seen {
-            Some(seen) if *seen != now => is_ahead(&Arc::downgrade(&self.doc.inner), &now, seen),
+            Some(seen) if *seen != now && !nothing_changed => is_ahead(&doc, &now, seen),
             _ => false,
         };
         let newly_missed = match &seen {
@@ -2058,7 +2107,7 @@ impl UndoManager {
         }
         // A state that is not ahead (a paused manager's document sits at an
         // older version) leaves the claim as it is.
-        if seen.as_ref().is_none_or(|seen| *seen == now) || ahead {
+        if seen.as_ref().is_none_or(|seen| *seen == now) || ahead || nothing_changed {
             inner.in_sync_with = Some(now);
         }
         Ok(())
@@ -2094,8 +2143,8 @@ impl UndoManager {
                 let state_after = state_after_event(&doc_weak, event.event_meta);
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                 lock.borrow_mut()
-                    .observe(&event.event_meta.from, state_after, |later, earlier| {
-                        is_ahead(&doc_weak, later, earlier)
+                    .observe(&event.event_meta.from, state_after, |seen, from| {
+                        missed_changes(&doc_weak, seen, from)
                     });
                 if lock.borrow().processing_undo {
                     // The undo/redo's own commit: its inverse is the opposite
@@ -2146,8 +2195,8 @@ impl UndoManager {
                 let state_after = state_after_event(&doc_weak, event.event_meta);
                 let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                 let mut inner = lock.borrow_mut();
-                inner.observe(&event.event_meta.from, state_after, |later, earlier| {
-                    is_ahead(&doc_weak, later, earlier)
+                inner.observe(&event.event_meta.from, state_after, |seen, from| {
+                    missed_changes(&doc_weak, seen, from)
                 });
 
                 {
