@@ -1895,3 +1895,208 @@ fn undo_in_detached_editing_means_the_original_that_is_alive_there() {
     assert!(u.undo().unwrap());
     assert_eq!(state(&a), json!({"list": [{"k": 1}]}));
 }
+
+/// What a child of a list element looks like in these tests: `a`, `b` with
+/// this peer's `X` and another peer's `P` in front.
+#[derive(Clone, Copy, Debug)]
+enum Child {
+    Text,
+    List,
+    Movable,
+}
+
+impl Child {
+    fn make(self, list: &loro::LoroMovableList) -> loro::Container {
+        match self {
+            Child::Text => {
+                let t = list.insert_container(1, LoroText::new()).unwrap();
+                t.insert(0, "ab").unwrap();
+                loro::Container::Text(t)
+            }
+            Child::List => {
+                let l = list.insert_container(1, loro::LoroList::new()).unwrap();
+                l.push("a").unwrap();
+                l.push("b").unwrap();
+                loro::Container::List(l)
+            }
+            Child::Movable => {
+                let l = list
+                    .insert_container(1, loro::LoroMovableList::new())
+                    .unwrap();
+                l.push("a").unwrap();
+                l.push("b").unwrap();
+                loro::Container::MovableList(l)
+            }
+        }
+    }
+
+    fn insert_front(child: &loro::Container, s: &str) {
+        match child {
+            loro::Container::Text(t) => t.insert(0, s).unwrap(),
+            loro::Container::List(l) => l.insert(0, s).unwrap(),
+            loro::Container::MovableList(l) => l.insert(0, s).unwrap(),
+            _ => unreachable!(),
+        }
+    }
+
+    fn expect(self, items: &[&str]) -> Value {
+        let child = match self {
+            Child::Text => json!(items.concat()),
+            _ => json!(items),
+        };
+        json!({"list": [-1, child, 1]})
+    }
+}
+
+/// The copy of the element's child on `doc` (the only container in the list).
+fn only_child(doc: &LoroDoc) -> loro::Container {
+    doc.get_movable_list("list")
+        .get(1)
+        .unwrap()
+        .into_container()
+        .unwrap()
+}
+
+/// A's old insert of `X` lives on a copy (the element was deleted and that
+/// was undone). B then inserts `P` in front of it on the copy. However A
+/// learns of that, attached, or while its manager is paused and the document
+/// is checked out elsewhere, A's undo removes `X`, not `P`: the step is
+/// rebased over the copy's history, not over the import events the manager
+/// happened to see.
+#[test]
+fn undo_on_a_copy_is_rebased_over_changes_that_arrived_while_paused_and_detached() {
+    for child_kind in [Child::Text, Child::List, Child::Movable] {
+        for grouped in [false, true] {
+            for detached in [false, true] {
+                let case = format!("{child_kind:?} grouped {grouped} detached {detached}");
+                let (a, b) = pair(&[-1, 1]);
+                let list = a.get_movable_list("list");
+                let child = child_kind.make(&list);
+                a.commit();
+                converge(&a, &b);
+                let initial = a.oplog_frontiers();
+
+                let mut u = undo(&a);
+                if grouped {
+                    u.group_start().unwrap();
+                    a.get_map("other").insert("k", 1).unwrap();
+                    a.commit();
+                }
+                Child::insert_front(&child, "X");
+                a.commit();
+                if grouped {
+                    u.group_end();
+                }
+                list.delete(1, 1).unwrap();
+                a.commit();
+                assert!(u.undo().unwrap(), "{case}");
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["X", "a", "b"])["list"]
+                );
+                send(&a, &b);
+
+                Child::insert_front(&only_child(&b), "P");
+                b.commit();
+                if detached {
+                    u.pause();
+                    a.checkout(&initial).unwrap();
+                    send(&b, &a);
+                    a.checkout_to_latest();
+                    u.resume();
+                } else {
+                    send(&b, &a);
+                }
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "X", "a", "b"])["list"],
+                    "{case}"
+                );
+
+                assert!(u.undo().unwrap(), "{case}");
+                assert_eq!(
+                    state(&a)["list"],
+                    child_kind.expect(&["P", "a", "b"])["list"],
+                    "{case}"
+                );
+                converge(&a, &b);
+            }
+        }
+    }
+}
+
+/// B's insert in front of A's `X` happens on the original, before A deletes
+/// the element and undoes that. The copy is born with it, and A's undo of the
+/// old insert still removes `X`.
+#[test]
+fn undo_on_a_copy_is_rebased_over_changes_made_to_the_original_before_it_was_copied() {
+    for child_kind in [Child::Text, Child::List, Child::Movable] {
+        let (a, b) = pair(&[-1, 1]);
+        let list = a.get_movable_list("list");
+        let child = child_kind.make(&list);
+        a.commit();
+        converge(&a, &b);
+
+        let mut u = undo(&a);
+        Child::insert_front(&child, "X");
+        a.commit();
+        send(&a, &b);
+        Child::insert_front(&only_child(&b), "Q");
+        b.commit();
+        send(&b, &a);
+        list.delete(1, 1).unwrap();
+        a.commit();
+        assert!(u.undo().unwrap(), "{child_kind:?}");
+        assert_eq!(
+            state(&a)["list"],
+            child_kind.expect(&["Q", "X", "a", "b"])["list"]
+        );
+
+        assert!(u.undo().unwrap(), "{child_kind:?}");
+        assert_eq!(
+            state(&a)["list"],
+            child_kind.expect(&["Q", "a", "b"])["list"],
+            "{child_kind:?}"
+        );
+        converge(&a, &b);
+    }
+}
+
+/// The same reconnect with a container that was never copied: what arrived
+/// while the manager was paused and the document checked out elsewhere still
+/// counts when the step is rebased.
+#[test]
+fn undo_is_rebased_over_changes_that_arrived_while_paused_and_detached() {
+    for child_kind in [Child::Text, Child::List, Child::Movable] {
+        let (a, b) = pair(&[-1, 1]);
+        let list = a.get_movable_list("list");
+        let child = child_kind.make(&list);
+        a.commit();
+        converge(&a, &b);
+        let initial = a.oplog_frontiers();
+
+        let mut u = undo(&a);
+        Child::insert_front(&child, "X");
+        a.commit();
+        send(&a, &b);
+        Child::insert_front(&only_child(&b), "P");
+        b.commit();
+        u.pause();
+        a.checkout(&initial).unwrap();
+        send(&b, &a);
+        a.checkout_to_latest();
+        u.resume();
+        assert_eq!(
+            state(&a)["list"],
+            child_kind.expect(&["P", "X", "a", "b"])["list"]
+        );
+
+        assert!(u.undo().unwrap(), "{child_kind:?}");
+        assert_eq!(
+            state(&a)["list"],
+            child_kind.expect(&["P", "a", "b"])["list"],
+            "{child_kind:?}"
+        );
+        converge(&a, &b);
+    }
+}

@@ -1,18 +1,31 @@
 //! Containers that earlier undo/redo steps recreated under a new id
-//! (`original -> copy`), as a later step sees them.
+//! (`original -> copy`), as a later step sees them. See
+//! context/movable-list-apply-diff.md, "Remaps are followed lazily".
 //!
-//! A step follows an entry only while the original is dead, only if the copy
-//! was made after the step's own ops, and only inside the copy of the
-//! original's holder (`ContainerView::follows`). A remote edit can
-//! bring an original back (a concurrent move revives a movable-list element
-//! and its child, a tree node returns with everything below it); the original
-//! and the copy then both live, and a step that names the original means the
-//! original. A step recorded after the copy was made saw the original alive
-//! again, so it means the original even when that has been deleted since.
-//! Nothing watches for revivals: the entries stay as they are and each step
-//! decides, against the state it starts from, which ones it follows
-//! ([`ContainerView`]; for elements, `movable_list::ElementRemap::resolve`).
-//! See context/movable-list-apply-diff.md, "Remaps are followed lazily".
+//! A step follows `original -> copy` only if all of these hold
+//! (`ContainerView::follows`):
+//!
+//! - the original is dead now;
+//! - the copy was made after the step's own ops;
+//! - the copy sits where the original's holder leads: in the same container,
+//!   or in the copy of it that the step follows.
+//!
+//! Why: a remote edit can bring an original back (a concurrent move revives a
+//! movable-list element and its child, a tree node returns with everything
+//! below it). The original and the copy then both live, and a step that names
+//! the original means the original. A step recorded after the copy was made
+//! saw the original alive again, so it means the original even when that has
+//! been deleted since. Nothing watches for revivals: the entries stay as they
+//! are, and each step decides against the state it starts from
+//! ([`ContainerView`]; for list elements, `movable_list::ElementRemap::resolve`).
+//!
+//! A step that follows a copy is rebased over the remote changes of the
+//! container it writes: the original's until it was copied, then the copy's
+//! ([`copy_remote_changes`], [`ContainerView::later_as_the_step_meets_it`]).
+//! Changes that arrived while the undo manager was paused and the document
+//! checked out emit no import event; the manager reads that stretch from
+//! history and adds it to its stacks before the next step
+//! (`undo::Stack::missed`), so they are included too.
 
 use loro_common::{ContainerID, HasIdSpan, IdSpan};
 use rustc_hash::FxHashMap;
@@ -58,6 +71,24 @@ pub(crate) fn resolve<'a>(
         id = next;
     }
     id
+}
+
+/// A step made `copies` (`original -> copy`): in `remote`, the remote changes
+/// an undo stack row recorded, the copy starts with the original's. The copy
+/// holds the original's content, so what happened to the original since the
+/// row's items is what a step that follows the copy must be rebased over;
+/// what is recorded for the copy later composes onto it. The original keeps
+/// its entry, for a step that means the original once it is alive again.
+pub(crate) fn copy_remote_changes(copies: &[(ContainerID, ContainerID)], remote: &mut DiffBatch) {
+    for (original, copy) in copies {
+        if remote.cid_to_events.contains_key(copy) {
+            continue;
+        }
+        if let Some(diff) = remote.cid_to_events.get(original).cloned() {
+            remote.cid_to_events.insert(copy.clone(), diff);
+            remote.order.push(copy.clone());
+        }
+    }
 }
 
 /// One step's container remap: the stored entries it follows, then the ones
@@ -224,13 +255,15 @@ impl<'a> ContainerView<'a> {
             .collect()
     }
 
-    /// `later`, the changes made after the step, as the step's inverse meets
-    /// them. The inverse names originals, and both diffs are keyed by
+    /// `later`, the remote changes made after the step, as the step's inverse
+    /// meets them. The inverse names originals, and both diffs are keyed by
     /// container. For a container the step follows to a copy (`followed`),
-    /// what counts is what happened to the copy: the original's own entry is
-    /// about another container (a remote revival reports the original's full
-    /// state, which made the rebase drop every map key of the inverse and
-    /// shift its text positions). `None` when nothing is followed.
+    /// what counts is `later`'s entry for the copy: it holds what happened to
+    /// the original until it was copied ([`copy_remote_changes`]) and to the
+    /// copy since. The original's own entry is about another container once
+    /// a copy exists: a remote revival reports the original's whole content
+    /// there, which made the rebase drop every map key of the inverse and
+    /// shift its text positions. `None` when nothing is followed.
     pub(crate) fn later_as_the_step_meets_it(
         followed: &[(ContainerID, ContainerID)],
         later: &DiffBatch,

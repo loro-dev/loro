@@ -2493,6 +2493,15 @@ impl LoroDoc {
         element_remap.end_step(applied.is_ok());
         applied?;
         let followed = view.into_entries();
+        // The containers this step recreated. The undo manager hands each
+        // copy the remote changes its stacks recorded for the original.
+        let mut recreated = Vec::new();
+        for (original, copy) in followed.iter() {
+            if container_remap.get(original) != Some(copy) {
+                recreated.push(original.clone());
+                element_remap.note_copy(original.clone(), copy.clone());
+            }
+        }
         container_remap.extend(followed);
         crate::undo::provenance::Provenance::record_log(
             &mut element_remap.provenance,
@@ -2503,6 +2512,9 @@ impl LoroDoc {
             // The stacks' remote changes are rebased over the step on the
             // containers it wrote.
             crate::undo::remap::ContainerView::onto_copies(&followed_copies, &mut event_a);
+            // For a container the step recreated, the inverse is its whole
+            // content: nothing its earlier remote changes are rebased over.
+            event_a.remove_containers(&recreated);
             before_diff(&event_a);
         }
         Ok(CommitWhenDrop {
@@ -2544,7 +2556,7 @@ impl LoroDoc {
 
     /// With `changes_only`, only [`DiffBatch::from_changes`] of the result is meaningful.
     // Both callers return a `Result`, so a history that cannot be parsed is rejected here.
-    fn diff_events(
+    pub(crate) fn diff_events(
         &self,
         a: &Frontiers,
         b: &Frontiers,

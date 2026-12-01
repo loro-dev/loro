@@ -45,6 +45,10 @@ pub(crate) struct ElementRemap {
     /// The entries the running step added, with what they replaced: taken
     /// back if the step fails ([`Self::end_step`]).
     journal: Vec<(ContainerID, CompactIdLp, Option<CompactIdLp>)>,
+    /// The containers the last successful step recreated (`original, copy`),
+    /// until the undo manager has handed the copies their originals' remote
+    /// changes (`remap::copy_remote_changes`).
+    new_copies: Vec<(ContainerID, ContainerID)>,
 }
 
 impl ElementRemap {
@@ -57,6 +61,15 @@ impl ElementRemap {
         self.provenance = Provenance::default();
         self.position_provenance = Provenance::default();
         self.journal.clear();
+        self.new_copies.clear();
+    }
+
+    pub(crate) fn note_copy(&mut self, original: ContainerID, copy: ContainerID) {
+        self.new_copies.push((original, copy));
+    }
+
+    pub(crate) fn take_new_copies(&mut self) -> Vec<(ContainerID, ContainerID)> {
+        std::mem::take(&mut self.new_copies)
     }
 
     /// Ends a step: keeps the element ids it added, or with `ok == false`
@@ -1459,6 +1472,20 @@ impl Model {
 
 /// Replace only lists that keep the same container lifetime. Parent-driven
 /// recreation still uses the existing full-child diff and container remapping.
+///
+/// How a movable list follows the undo invariant (context/undo-log.md, "Which
+/// ops an undo may revert"): each element the step touched is followed by id
+/// through the step's inverses (`Model::undo`), and for each one
+/// - its value is set back only if `rule` owns its `value_id`, and its
+///   position only if `rule` owns its `pos`; an element whose value or
+///   position another peer's op decides now is left as it is;
+/// - an element another peer deleted is not recreated by undoing a move or a
+///   set of it; only the undo of this peer's own removal recreates one;
+/// - what is set back is the value/position from before the step, or another
+///   peer's concurrent `Set`/move that lost to the step
+///   ([`take_losing_list_ops`]);
+/// - each op the plan writes is recorded as restoring the op it puts back
+///   ([`Plan::apply_native`], `Transaction::with_restores`).
 pub(crate) fn prepare(
     doc: &LoroDoc,
     diff: &mut DiffBatch,

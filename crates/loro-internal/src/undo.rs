@@ -474,6 +474,11 @@ pub(crate) struct UndoManagerInner {
     /// was missing.
     processing_inverses: Option<Vec<Arc<LocalInverse>>>,
     paused: bool,
+    /// The op log's version when a paused manager last saw a checkout: an
+    /// import into a checked-out document emits no event, so a later checkout
+    /// with another version means the stacks missed the changes between the
+    /// two ([`Stack::missed`]).
+    oplog_at_paused_checkout: Option<Frontiers>,
     last_undo_time: i64,
     merge_interval_in_ms: i64,
     max_stack_size: usize,
@@ -1087,6 +1092,13 @@ struct Stack {
     stack: VecDeque<(VecDeque<StackItem>, Arc<Mutex<DiffBatch>>)>,
     size: usize,
     cached_bytes: Option<usize>,
+    /// Rows whose remote diff lacks a stretch of history, `(row, from, to)`:
+    /// an import into a checked-out document emits no event, so a paused
+    /// manager (which keeps its stacks through a checkout) never saw those
+    /// changes. `UndoManager::perform` reads the stretch from history and
+    /// composes it onto the row before it uses the stacks
+    /// (`UndoManager::add_missed_changes`).
+    missed: Vec<(Arc<Mutex<DiffBatch>>, Frontiers, Frontiers)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1182,6 +1194,7 @@ impl Stack {
             stack,
             size: 0,
             cached_bytes: None,
+            missed: Vec::new(),
         }
     }
 
@@ -1453,6 +1466,30 @@ impl Stack {
         }
     }
 
+    /// The changes between `from` and `to` reached the document without an
+    /// event (see [`Self::missed`]). They belong after everything the last
+    /// row has recorded and before whatever comes next, so the row is closed:
+    /// later remote changes and items go to a new row.
+    fn seal_missed_changes(&mut self, from: &Frontiers, to: &Frontiers) {
+        if self.size == 0 {
+            return;
+        }
+        self.cached_bytes = None;
+        let row = self.stack.back().unwrap().1.clone();
+        self.missed.push((row, from.clone(), to.clone()));
+        self.stack
+            .push_back((VecDeque::new(), Arc::new(Mutex::new(Default::default()))));
+    }
+
+    /// A step recreated containers: each copy starts with the remote changes
+    /// recorded for its original (`remap::copy_remote_changes`).
+    fn copy_remote_changes(&mut self, copies: &[(ContainerID, ContainerID)]) {
+        self.cached_bytes = None;
+        for (_, remote) in self.stack.iter() {
+            remap::copy_remote_changes(copies, &mut remote.lock());
+        }
+    }
+
     pub fn transform_based_on_this_delta(&mut self, diff: &DiffBatch) {
         if self.stack.is_empty() {
             return;
@@ -1470,6 +1507,7 @@ impl Stack {
         {
             return;
         }
+        self.missed.clear();
         self.stack.truncate(1);
         if let Some((items, diff)) = self.stack.front_mut() {
             items.clear();
@@ -1638,6 +1676,7 @@ impl UndoManagerInner {
             processing_undo: false,
             processing_inverses: None,
             paused: false,
+            oplog_at_paused_checkout: None,
             merge_interval_in_ms: 0,
             last_undo_time: 0,
             max_stack_size: usize::MAX,
@@ -1878,6 +1917,47 @@ fn get_counter_end(doc: &LoroDoc, peer: PeerID) -> Counter {
 }
 
 impl UndoManager {
+    /// Composes onto the stacks the changes they missed while this manager
+    /// was paused and the document checked out ([`Stack::missed`]): each
+    /// stretch is read from history once (a checkout there and back).
+    fn add_missed_changes(&self) -> LoroResult<()> {
+        let missed: Vec<_> = {
+            let lock = self.lock_inner();
+            let mut inner = lock.borrow_mut();
+            let inner = &mut *inner;
+            if inner.undo_stack.missed.is_empty() && inner.redo_stack.missed.is_empty() {
+                return Ok(());
+            }
+            inner
+                .undo_stack
+                .missed
+                .drain(..)
+                .chain(inner.redo_stack.missed.drain(..))
+                .collect()
+        };
+        // Both stacks missed the same stretches.
+        let mut stretches: Vec<(Frontiers, Frontiers, DiffBatch)> = Vec::new();
+        for (row, from, to) in missed {
+            let i = match stretches
+                .iter()
+                .position(|(f, t, _)| *f == from && *t == to)
+            {
+                Some(i) => i,
+                None => {
+                    let changes = DiffBatch::from_changes(self.doc.diff_events(&from, &to, true)?);
+                    stretches.push((from, to, changes));
+                    stretches.len() - 1
+                }
+            };
+            row.lock().compose(&stretches[i].2);
+        }
+        let lock = self.lock_inner();
+        let mut inner = lock.borrow_mut();
+        inner.undo_stack.cached_bytes = None;
+        inner.redo_stack.cached_bytes = None;
+        Ok(())
+    }
+
     fn lock_inner(&self) -> MarkedUndoGuard<'_> {
         MarkedUndoGuard::lock(&self.inner, &self.doc.stats_dirty)
     }
@@ -1973,12 +2053,31 @@ impl UndoManager {
                     let peer = peer_clone.load(std::sync::atomic::Ordering::Relaxed);
                     doc.oplog.lock().vv().get(&peer).cloned().unwrap_or(0)
                 });
+                let oplog_now = doc_weak
+                    .upgrade()
+                    .map(|doc| doc.oplog.lock().frontiers().clone());
                 let paused = {
                     let lock = MarkedUndoGuard::lock(&inner_clone, &dirty);
                     if lock.borrow().paused {
+                        // The stacks stay. What was imported while the document
+                        // was checked out reached them through no event: note
+                        // the stretch, to be read from history.
+                        let mut inner = lock.borrow_mut();
+                        let before = inner.oplog_at_paused_checkout.take();
+                        if let (Some(from), Some(to)) = (&before, &oplog_now) {
+                            if from != to {
+                                inner.undo_stack.seal_missed_changes(from, to);
+                                inner.redo_stack.seal_missed_changes(from, to);
+                            }
+                        }
+                        // Back at the latest version, events report every
+                        // change again.
+                        let at_latest = oplog_now.as_ref() == Some(&event.event_meta.to);
+                        inner.oplog_at_paused_checkout = oplog_now.filter(|_| !at_latest);
                         true
                     } else {
                         let mut inner = lock.borrow_mut();
+                        inner.oplog_at_paused_checkout = None;
                         inner.undo_stack.clear();
                         inner.redo_stack.clear();
                         inner.group = None;
@@ -2123,7 +2222,13 @@ impl UndoManager {
 
     /// Consume at most one undo item, even if its transformed inverse is a no-op.
     /// Returns whether local operations were generated; use `can_undo` to check
-    /// whether history remains after a `false` result.
+    /// whether history remains after a `false` result
+    /// (context/undo-history-boundaries.md).
+    ///
+    /// The step only reverts this peer's writes that are still in effect, and
+    /// leaves what another peer's op decides now (`undo::ownership`,
+    /// context/undo-log.md, "Which ops an undo may revert"). `false` therefore
+    /// also means that nothing of the item was still this peer's to revert.
     #[instrument(skip_all)]
     pub fn undo(&self) -> LoroResult<bool> {
         self.perform(
@@ -2135,6 +2240,8 @@ impl UndoManager {
 
     /// Consume at most one redo item, including a no-op. A `false` result means
     /// no local operations were generated, not necessarily an empty redo stack.
+    /// Held to the same rule as [`Self::undo`]: redo puts back this peer's
+    /// writes its undo removed, unless another peer wrote the target since.
     #[instrument(skip_all)]
     pub fn redo(&self) -> LoroResult<bool> {
         self.perform(
@@ -2209,6 +2316,7 @@ impl UndoManager {
         // more stable to keep the selection stored in the last stack item
         // rather than using the current selection directly.
         self.record_new_checkpoint()?;
+        self.add_missed_changes()?;
         let end_counter = get_counter_end(doc, self.peer());
         let top = {
             let lock = self.lock_inner();
@@ -2291,6 +2399,14 @@ impl UndoManager {
                 }
                 drop(commit);
                 let inner = self.lock_inner();
+                // The containers the step recreated start with what the
+                // stacks recorded for their originals.
+                let copies = self.element_remap.lock().take_new_copies();
+                if !copies.is_empty() {
+                    let mut inner = inner.borrow_mut();
+                    inner.undo_stack.copy_remote_changes(&copies);
+                    inner.redo_stack.copy_remote_changes(&copies);
+                }
                 let mut is_some = false;
 
                 if let Some(on_pop) = inner.borrow().on_pop.as_ref() {
