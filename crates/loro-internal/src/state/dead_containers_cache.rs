@@ -11,6 +11,25 @@ pub(super) struct DeadContainersCache {
     final_deletions: FxHashSet<ContainerIdx>,
     /// Cut off at a Tree or MovableList edge: a later move can revive them.
     revivable: FxHashSet<ContainerIdx>,
+    /// While set, queries add nothing: a read-only pass over the document
+    /// (`undo::dead_steps`) leaves the cache as it found it.
+    frozen: bool,
+}
+
+/// Whether a container is in the document, and if not, whether it can come
+/// back under its own id ([`DocState::presence`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presence {
+    /// Reachable from a root.
+    Alive,
+    /// Not reachable now, but a later change can make it reachable again
+    /// with the same id: it was cut off at a Tree or MovableList edge (a
+    /// move brings a deleted node or element back), its chain passes a
+    /// mergeable container (the parent map's marker can be written again),
+    /// or its parent is not known.
+    Hidden,
+    /// Removed from a Map or List: no later version gives it back.
+    Gone,
 }
 
 impl DeadContainersCache {
@@ -46,6 +65,41 @@ impl DocState {
     /// See `context/failed-import-arena-indices.md`.
     pub(crate) fn forget_parent_link_caches_after_failed_import(&mut self) {
         self.dead_containers_cache.clear();
+    }
+
+    /// Stop (or resume) adding to the dead-container cache; returns the
+    /// previous setting. For passes that must not change what the document
+    /// holds, such as the dry run of an undo step.
+    pub(crate) fn freeze_dead_container_cache(&mut self, frozen: bool) -> bool {
+        std::mem::replace(&mut self.dead_containers_cache.frozen, frozen)
+    }
+
+    /// Whether `idx` is in the document, and if not, whether it can come
+    /// back with its own id. The same walk as [`Self::is_deleted`], reading
+    /// and writing no cache.
+    pub(crate) fn presence(&mut self, idx: ContainerIdx) -> Presence {
+        let mut idx = idx;
+        let mut passes_mergeable = false;
+        loop {
+            let id = self.arena.idx_to_id(idx).unwrap();
+            passes_mergeable |= id.is_mergeable();
+            let Some(parent) = self.arena.get_parent(idx) else {
+                // A top-level root is always there. Anything else without a
+                // known parent may still be attached by a later op.
+                return if id.is_root() && !id.is_mergeable() {
+                    Presence::Alive
+                } else {
+                    Presence::Hidden
+                };
+            };
+            if !self.contains_logical_child(parent, &id) {
+                return match parent.get_type() {
+                    ContainerType::Map | ContainerType::List if !passes_mergeable => Presence::Gone,
+                    _ => Presence::Hidden,
+                };
+            }
+            idx = parent;
+        }
     }
 
     pub(crate) fn is_deleted(&mut self, idx: ContainerIdx) -> bool {
@@ -97,7 +151,7 @@ impl DocState {
         // A mergeable ancestor can be deleted and later reactivated by changing the parent map's
         // marker. Do not cache deletion for any descendant whose liveness depends on that
         // logical edge, including ordinary children nested inside a mergeable map.
-        if is_deleted && !depends_on_mergeable_edge {
+        if is_deleted && !depends_on_mergeable_edge && !self.dead_containers_cache.frozen {
             match cut_at.map(|parent| parent.get_type()) {
                 Some(ContainerType::Map | ContainerType::List) => {
                     self.dead_containers_cache.final_deletions.extend(visited)
@@ -110,6 +164,13 @@ impl DocState {
         }
 
         is_deleted
+    }
+
+    /// How many containers the cache holds.
+    #[cfg(test)]
+    pub(crate) fn dead_cache_len(&self) -> usize {
+        self.dead_containers_cache.final_deletions.len()
+            + self.dead_containers_cache.revivable.len()
     }
 
     #[cfg(test)]

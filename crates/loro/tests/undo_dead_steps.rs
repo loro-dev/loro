@@ -670,3 +670,194 @@ fn steps_die_with_a_removed_child_map() {
     // step that created the child would delete it again: nothing either.
     assert_eq!(undo.undo_count(), 0);
 }
+
+/// A container that is only hidden can come back with its own id, and a step
+/// inside it with it: the step is kept while the container is away
+/// (context/mergeable-containers.md, context/dead-container-cache.md). Here
+/// a plain text under a mergeable map: the collaborator deletes the map's key
+/// (the map is hidden) and ensures the same map again.
+#[test]
+fn a_step_under_a_hidden_mergeable_map_is_kept() {
+    for import_at_once in [false, true] {
+        let a = peer(1);
+        let text = a
+            .get_map("m")
+            .ensure_mergeable_map("box")
+            .unwrap()
+            .insert_container("t", LoroText::new())
+            .unwrap();
+        text.insert(0, "P").unwrap();
+        a.commit();
+        let b = peer(2);
+        sync(&a, &b);
+        let mut undo = manager(&a);
+        step(&a, |_| text.insert(1, "X").unwrap());
+        assert_eq!(undo.undo_count(), 1);
+
+        sync(&a, &b);
+        b.get_map("m").delete("box").unwrap();
+        b.commit();
+        if !import_at_once {
+            sync(&b, &a);
+            assert_eq!(value(&a), json!({"m": {}}));
+            // Undoing now would write nothing, but the map can come back.
+            assert_eq!(undo.undo_count(), 1);
+        }
+        b.get_map("m").ensure_mergeable_map("box").unwrap();
+        b.commit();
+        sync(&b, &a);
+        assert_eq!(value(&a), json!({"m": {"box": {"t": "PX"}}}));
+        assert_eq!(undo.undo_count(), 1);
+        assert!(undo.undo().unwrap(), "at once: {import_at_once}");
+        assert_eq!(value(&a), json!({"m": {"box": {"t": "P"}}}));
+    }
+}
+
+/// The same for a text below a tree node and below a movable-list element:
+/// another peer deletes the node or element, and a third peer's concurrent
+/// move brings it back with everything in it. The step is kept while its
+/// text is hidden. (After a movable-list element comes back, undoing a text
+/// edit inside it fails with `OutOfBound`, with or without dropping: the
+/// revival's event is the text's whole content. Only the tree case is undone
+/// here.)
+#[test]
+fn a_step_under_a_deleted_node_or_element_is_kept_and_works_after_a_revival() {
+    for in_tree in [true, false] {
+        let a = peer(1);
+        let node = a.get_tree("tree").create(None).unwrap();
+        let other = a.get_tree("tree").create(None).unwrap();
+        a.get_movable_list("ml").insert(0, "first").unwrap();
+        let text = if in_tree {
+            a.get_tree("tree")
+                .get_meta(node)
+                .unwrap()
+                .insert_container("t", LoroText::new())
+                .unwrap()
+        } else {
+            a.get_movable_list("ml")
+                .insert_container(1, LoroText::new())
+                .unwrap()
+        };
+        text.insert(0, "P").unwrap();
+        a.commit();
+        let (b, c) = (peer(2), peer(3));
+        sync(&a, &b);
+        sync(&a, &c);
+        let mut undo = manager(&a);
+        step(&a, |_| text.insert(1, "X").unwrap());
+        sync(&a, &b);
+        sync(&a, &c);
+
+        // B deletes; C, which has not seen that, moves (with later ops).
+        if in_tree {
+            b.get_tree("tree").delete(node).unwrap();
+        } else {
+            b.get_movable_list("ml").delete(1, 1).unwrap();
+        }
+        b.commit();
+        for i in 0..4 {
+            c.get_map("bump").insert("k", i).unwrap();
+        }
+        if in_tree {
+            c.get_tree("tree").mov(node, other).unwrap();
+        } else {
+            c.get_movable_list("ml").mov(1, 0).unwrap();
+        }
+        c.commit();
+
+        sync(&b, &a);
+        assert!(text.is_deleted(), "tree: {in_tree}");
+        // The text is hidden, not gone: its step stays.
+        assert_eq!(undo.undo_count(), 1, "tree: {in_tree}");
+        sync(&c, &a);
+        assert!(!text.is_deleted(), "tree: {in_tree}");
+        assert_eq!(text.to_string(), "PX");
+        assert_eq!(undo.undo_count(), 1, "tree: {in_tree}");
+        if in_tree {
+            assert!(undo.undo().unwrap());
+            assert_eq!(text.to_string(), "P");
+        }
+    }
+}
+
+/// One import that kills many steps drops a bounded number of them
+/// (`MAX_JUDGED_STEPS_PER_EVENT`, 16); the following imports go on, and an
+/// undo finishes the job before it picks its step.
+#[test]
+fn one_import_drops_a_bounded_number_of_steps() {
+    let (a, mut undo, b) = pair(|a| a.get_map("m").insert("base", 1).unwrap());
+    for i in 0..50 {
+        step(&a, |a| a.get_text("t").insert(i, "x").unwrap());
+    }
+    assert_eq!(undo.undo_count(), 51);
+    remote(&a, &b, |b| b.get_text("t").delete(0, 50).unwrap());
+    assert_eq!(undo.undo_count(), 51 - 16);
+    // Until the rest is judged, `can_undo` does not know they are dead.
+    assert!(undo.can_undo());
+
+    // An import that has nothing to do with them goes on.
+    remote(&a, &b, |b| b.get_map("other").insert("k", 1).unwrap());
+    assert_eq!(undo.undo_count(), 51 - 32);
+
+    // The undo drops the rest and performs the step that has an effect.
+    assert!(undo.undo().unwrap());
+    assert_eq!(value(&a)["m"], json!({}));
+    assert!(!undo.can_undo());
+    assert_eq!(undo.redo_count(), 1);
+}
+
+/// Deletions of other elements of the list do not use up the judging of a
+/// movable-list step: the watch looks at the step's own elements.
+#[test]
+fn many_unrelated_deletes_do_not_hide_the_death_of_a_movable_list_step() {
+    let (a, mut undo, b) = pair(|a| {
+        let list = a.get_movable_list("l");
+        for i in 0..100 {
+            list.insert(i, i as i64).unwrap();
+        }
+    });
+    step(&a, |a| a.get_movable_list("l").mov(0, 99).unwrap());
+    assert_eq!(undo.undo_count(), 2);
+    for _ in 0..70 {
+        remote(&a, &b, |b| b.get_movable_list("l").delete(0, 1).unwrap());
+    }
+    assert_eq!(undo.undo_count(), 2);
+    // The moved element, now the last one.
+    remote(&a, &b, |b| {
+        let list = b.get_movable_list("l");
+        list.delete(list.len() - 1, 1).unwrap();
+    });
+    assert_eq!(undo.undo_count(), 1);
+    assert!(undo.undo().unwrap());
+    assert!(!undo.can_undo());
+}
+
+/// Nothing is dropped while the document is detached: its state is behind,
+/// so it cannot tell a container that is gone from one that was created
+/// after its version. A paused local edit in detached editing leaves the
+/// step where it is; `undo` consumes it with `false`, as before.
+#[test]
+fn nothing_is_dropped_while_the_document_is_detached() {
+    let a = peer(1);
+    a.set_detached_editing(true);
+    a.get_text("t").insert(0, "base").unwrap();
+    a.commit();
+    let old = a.oplog_frontiers();
+    a.get_text("t").insert(4, "!").unwrap();
+    a.commit();
+    a.checkout(&old).unwrap();
+    assert!(a.is_detached());
+
+    let mut undo = manager(&a);
+    step(&a, |a| a.get_text("t").insert(0, "X").unwrap());
+    assert_eq!(undo.undo_count(), 1);
+    undo.pause();
+    step(&a, |a| a.get_text("t").delete(0, 1).unwrap());
+    assert_eq!(a.get_text("t").to_string(), "base");
+    assert_eq!(undo.undo_count(), 1);
+    undo.resume();
+    assert_eq!(undo.undo_count(), 1);
+    assert!(!undo.undo().unwrap());
+    assert_eq!(a.get_text("t").to_string(), "base");
+    assert!(!undo.can_undo());
+}

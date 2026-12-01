@@ -1,6 +1,6 @@
 # Dead Container Cache
 
-Verified against code 2026-11-23.
+Verified against code 2026-11-23; `presence` and the freeze 2026-12-01.
 
 `DocState::is_deleted` (`crates/loro-internal/src/state/dead_containers_cache.rs`)
 answers whether a container is unreachable from a root: it walks the arena
@@ -96,3 +96,20 @@ like any other internal assertion under that lock.
   regression that measures three repeats at 32k and 128k deleted nodes, with
   one deletion query per local tree move and a moves-only control. It asserts
   a median `time(4n)/time(n)` ratio below 8, not a wall-clock limit.
+
+## Asking without caching: `DocState::presence`
+
+`DocState::presence(idx)` does the same walk and answers `Alive`, `Hidden` or
+`Gone` (`Presence`), reading and writing no cache. `Gone` is what
+`final_deletions` holds (cut at a Map or List edge, no mergeable container on
+the chain); `Hidden` is everything else that is unreachable: cut at a Tree or
+MovableList edge, a chain through a mergeable container, or an unknown parent.
+The undo manager uses it to tell a step whose container can come back with
+its own id from one whose container never will
+([undo-history-boundaries.md](undo-history-boundaries.md), "Hidden is not
+gone"). Like the cache, `Gone` is only final for a state at the latest
+version.
+
+`DocState::freeze_dead_container_cache` stops `is_deleted` from adding
+entries. The undo manager's dry run of a step (`undo::dead_steps::ReadOnly`)
+holds it, so judging a step leaves the document as it found it.

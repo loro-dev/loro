@@ -4622,7 +4622,9 @@ impl UndoManager {
     /// it inserted, another peer's write won every key it set, the node or
     /// element it moved was deleted or moved again by another peer) is
     /// removed from the stack when those changes arrive, not by a call to
-    /// `undo`. [`Self::can_undo`] reflects that.
+    /// `undo`. [`Self::can_undo`] reflects that, within the limits listed
+    /// there; whatever an import left unchecked is checked by this call
+    /// before it picks its step.
     ///
     /// Consumes at most one history item, as defined by grouping and the merge
     /// interval. Returns whether local operations were generated. `Ok(false)`
@@ -4677,9 +4679,34 @@ impl UndoManager {
     /// The step on top of the undo stack is one whose undo changes the
     /// document: a step that remote changes left with no effect is removed
     /// when the changes are imported, so this can turn `false` without a
-    /// call to [`Self::undo`]. Steps Loro cannot check in advance stay (see
-    /// [`Self::undo`]). Changes imported while the document was detached are
-    /// taken into account on [`Self::resume`] or the next undo/redo.
+    /// call to [`Self::undo`].
+    ///
+    /// This is exact once the top step has been checked. A step with no
+    /// effect can still be on top, so this is `true` although only such steps
+    /// are left, when:
+    ///
+    /// - one import left more than 16 steps with no effect (or more than
+    ///   64 KiB of recorded steps): it removes 16, the following imports
+    ///   remove 16 more each, and the next `undo`/`redo`/[`Self::resume`]
+    ///   finishes;
+    /// - other peers changed an element of the top step's movable list more
+    ///   than 64 times without leaving the step dead, or the step touched
+    ///   more than 32 containers: Loro stops re-checking it on import;
+    /// - the document is detached (checked out, or in detached editing):
+    ///   nothing is removed until it is attached again, also not by local
+    ///   edits the manager does not record;
+    /// - the step is one Loro cannot check in advance (see [`Self::undo`]).
+    ///
+    /// In the first two cases the next [`Self::undo`] checks first and performs a
+    /// step that has an effect. While the document is detached, and for a
+    /// step that cannot be checked, it consumes the step and returns
+    /// `Ok(false)`, as before.
+    ///
+    /// A step inside a container that is only hidden is kept, because the
+    /// container can come back with the same id: below a deleted tree node
+    /// or movable-list element (a concurrent move revives it), or below a
+    /// mergeable map whose key was deleted (ensuring it again restores it).
+    /// Undoing such a step while the container is away returns `Ok(false)`.
     pub fn can_undo(&self) -> bool {
         self.0.can_undo()
     }

@@ -390,7 +390,53 @@ fn invisible(history_ops: usize) -> (f64, f64, f64) {
     (imports[imports.len() / 2], undos[undos.len() / 2], after_40)
 }
 
+/// One import that leaves `n` steps with no effect: this peer typed `n`
+/// characters, one step each, and the collaborator deletes them all.
+/// Returns the median milliseconds of that import and of the undo after it,
+/// and how many steps the import left on the stack.
+fn kill_all(n: usize) -> (f64, f64, usize) {
+    let mut imports = Vec::new();
+    let mut undos = Vec::new();
+    let mut left = 0;
+    for _ in 0..7 {
+        let a = doc(1);
+        let mut undo = UndoManager::new(&a);
+        undo.set_merge_interval(0);
+        undo.set_max_undo_steps(n + 1);
+        a.get_map("m").insert("base", 1).unwrap();
+        a.commit();
+        for i in 0..n {
+            a.get_text("t").insert(i, "x").unwrap();
+            a.commit();
+        }
+        let b = doc(2);
+        b.import(&a.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
+        let from = b.oplog_vv();
+        b.get_text("t").delete(0, n).unwrap();
+        b.commit();
+        let update = b.export(ExportMode::updates(&from)).unwrap();
+        let start = Instant::now();
+        a.import(&update).unwrap();
+        imports.push(start.elapsed().as_secs_f64() * 1e3);
+        left = undo.undo_count();
+        let start = Instant::now();
+        let _ = undo.undo().unwrap();
+        undos.push(start.elapsed().as_secs_f64() * 1e3);
+    }
+    imports.sort_by(|x, y| x.total_cmp(y));
+    undos.sort_by(|x, y| x.total_cmp(y));
+    (imports[imports.len() / 2], undos[undos.len() / 2], left)
+}
+
 fn main() {
+    for n in [100, 1_000, 10_000] {
+        let (import, undo, left) = kill_all(n);
+        println!(
+            "one import kills {n} steps: import {import:.3} ms (median), {left} steps left on \
+             the stack, the undo after it {undo:.3} ms"
+        );
+    }
     println!("us per import: no manager | with manager | undo steps left");
     for s in scenarios() {
         let (plain, managed, left) = run(&s);

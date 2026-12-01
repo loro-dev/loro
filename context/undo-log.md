@@ -111,7 +111,10 @@ one step that still has an effect; steps that lost all effect to remote
 changes are removed from the stacks when those changes arrive
 (`undo/dead_steps.rs`,
 [undo-history-boundaries.md](undo-history-boundaries.md), "Dead steps are
-dropped").
+dropped"). There: only the top step of a stack is judged; one import judges at
+most 16 steps and the rest follows on later imports or the next undo/redo; a
+step inside a container that is only hidden (it can come back with its own
+id) is kept; nothing is judged while the document is detached.
 
 `undo()`/`redo()` return `false` when the step generated no local op. A step
 of which nothing is still this peer's to revert is dropped before a call can

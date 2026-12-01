@@ -3060,8 +3060,9 @@ impl LoroDoc {
     /// with `ContainerDeleted`, so it is skipped like any other unreachable
     /// container.
     ///
-    /// `undo::dead_steps` asks the same question to tell whether a step would
-    /// still write anything.
+    /// A skipped entry does not by itself make a step dead: `undo::dead_steps`
+    /// keeps a step whose container is only hidden and can come back with
+    /// its own id (`DocState::presence`).
     pub(crate) fn undo_skips_unreachable(&self, id: &ContainerID, remapped: bool) -> bool {
         let mut state = self.state.lock();
         if remapped {

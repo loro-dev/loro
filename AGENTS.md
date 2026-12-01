@@ -35,7 +35,7 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   and [context/undo-log.md](context/undo-log.md), "Which ops an undo may revert".
 - Undo/redo item boundaries, and dropping steps that remote edits left with no
   effect (`undo/dead_steps.rs`: top step only, judged by the undo pipeline, no
-  `on_pop`):
+  `on_pop`, 16 steps per import, hidden containers keep their steps):
   [context/undo-history-boundaries.md](context/undo-history-boundaries.md).
 - Rust undo failure rollback and transaction writer serialization:
   [context/undo-atomicity.md](context/undo-atomicity.md).

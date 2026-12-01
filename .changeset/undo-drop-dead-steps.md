@@ -14,3 +14,9 @@ What changes for callers:
 - Local edits the manager does not record (excluded origins, edits while paused) count like remote changes here.
 
 Steps are checked when the change is imported, after `resume()` catches up, and when a step becomes the top of its stack. Steps Loro cannot check cheaply (text style marks, some mixed or very large steps) behave as before: `undo()` consumes them and returns `false`.
+
+Limits, so that an import stays cheap and no history is lost:
+
+- One import removes at most 16 steps (and reads at most 64 KiB of recorded steps). If it left more steps without effect, the following imports remove 16 more each, and the next `undo()` / `redo()` / `resume()` finishes before it picks its step. Until then `canUndo()` can still be `true` with only such steps left.
+- A step inside a container that is only hidden is kept, because the container can come back with the same id: below a deleted tree node or movable-list element (a concurrent move revives it), or below a mergeable map whose key was deleted and ensured again. Undoing it while the container is away returns `false`, as before.
+- Nothing is removed while the document is detached (checked out, or in detached editing mode), also not by local edits the manager does not record. It happens once the document is attached again.

@@ -59,13 +59,33 @@ effect that undo would change. Per kind:
 | Tree node created or moved | another peer moved or deleted the node |
 | Movable-list insert, move, set | another peer deleted the element, moved it again (for a move), set it again (for a set) |
 | Counter increment; a deletion (undo puts content back) | never, while the container is there |
-| Anything | its container was removed with its holder, and no step recreated it |
+| Anything | its container is gone for good: a map or a list no longer holds it (or its holder), and no step recreated it |
 
 A step with several parts is dead only when all are; a partly dead step stays
-and undoes what is left. A step is judged against the document as it is when
-the change arrives. If a later remote change brings the target back (a
-concurrent move that revives a deleted tree node or list element and arrives
-after the deletion), the dropped step does not come back.
+and undoes what is left.
+
+**Hidden is not gone.** A container can be unreachable and still come back
+with its own id: below a deleted tree node or movable-list element (a
+concurrent move with a greater lamport revives it), or below a mergeable map
+whose key was deleted (another peer ensures the same map again). Undoing a
+step inside it writes nothing while it is away, but the step is **kept**:
+dropping it lost undo history when the container returned (a text under a
+mergeable map: `P` to `PX`, the collaborator deletes and re-ensures the map,
+undo must give `P`). Only a container cut off at a Map or List edge, with no
+mergeable container on the way, counts as gone (`DocState::presence`,
+`Presence::{Alive, Hidden, Gone}`, the same classes as the dead-container
+cache's `revivable` and `final_deletions`,
+[dead-container-cache.md](dead-container-cache.md),
+[mergeable-containers.md](mergeable-containers.md)). A step about the node or
+element itself (its move, its value) is different: once another peer's op
+decides it, rule 1 makes the step dead whether the node is there or not.
+
+"Gone" is only true of a state at the latest version: a state that is behind
+(a checkout, detached editing) also lacks the containers created after its
+version. So **nothing is judged while the document is detached**; a change
+composed then (also a paused or excluded local edit in detached editing)
+leaves the stacks due, and they are judged once the document is attached
+again (`resume()`, or the next import or undo/redo).
 
 **The judge reuses the undo pipeline.** `dead_steps::dead_step_inverse`
 computes what `LoroDoc::undo_internal_with` would apply for the step, from
@@ -75,9 +95,13 @@ the row's recorded changes, rule 1 of the ownership stage
 (`ownership::keep_owned`, which `ownership::decide` also starts with), and the
 movable-list identity plan (`movable_list::prepare`). The step is dead only if
 every entry of the result writes no op: an empty diff, an identity plan with
-no edit (`Plan::writes_nothing`), or a container `apply_diff` would skip
-(`LoroDoc::undo_skips_unreachable`, shared with the apply loop). It reads the
-state and two lamports; no history, no checkout. A false "dead" would lose
+no edit (`Plan::writes_nothing`), or a container that is gone for good
+(above). Map keys are judged by rule 1 alone, not by the rebase: the event of
+a container that came back is its whole content, which the rebase takes for a
+remote write of every key. It reads the state and two lamports; no history,
+no checkout. It is a dry run: no op, event or version, and
+`dead_steps::ReadOnly` keeps it from adding to the dead-container cache
+(`judging_leaves_the_dead_container_cache_alone`). A false "dead" would lose
 undo history, so everything undecided keeps the step:
 
 - no recorded inverse ([undo-log.md](undo-log.md), "Not recorded yet": text
@@ -106,7 +130,38 @@ one; the top never is one (when decidable). Judging happens:
    dead (it restored another peer's losing write, which the step below does
    not own).
 
-When the top is dead it is dropped and the next one judged, until one stays.
+When the top is dead it is dropped and the next one judged, until one stays
+or the budget runs out.
+
+**Budget.** One remote change (case 1) judges at most
+`MAX_JUDGED_STEPS_PER_EVENT` (16) steps and reads at most
+`MAX_JUDGED_BYTES_PER_EVENT` (64 KiB) of recorded inverses, for both stacks
+together (`dead_steps::Budget`). An import that kills more steps than that
+drops 16 and leaves the stack due; every following remote change drops up to
+16 more, whatever it is about. Cases 2 and 3 have no budget: an undo/redo or
+`resume()` finishes what is due before a step is picked. Without the budget
+one import judged the whole stack (8.7 ms for 10,000 dead steps).
+
+**What `can_undo()` knows.** It is `true` iff the stack is not empty, so it is
+exact when the top step has been judged. It can be `true` with only dead
+steps left when:
+
+- the budget left dead steps to judge (more than 16 died in one import);
+- the watch gave up on the top step: it has more than
+  `MAX_WATCHED_CONTAINERS` (32) containers, or other peers changed a
+  movable-list element it touched (or the copy of a recreated container) more
+  than `MAX_OPAQUE_JUDGES` (64) times without killing it
+  (`TopWatch::gave_up`);
+- the document is detached, or changes arrived while it was;
+- the step cannot be judged (list below), or its container is hidden.
+
+In the first two cases the next `undo()` judges first (`catch_up` runs the
+judging that is due, without a budget) and performs a step that has an effect
+or finds the stack empty. After a detached period that happens once the
+document is attached again; an `undo()` in detached editing consumes a dead
+step with `false`, like a step that cannot be judged and a step in a hidden
+container.
+
 Case 3 also removes a step that never had an effect (a commit whose edits
 cancel out, or the redo of an undo that wrote the value a key already had: its
 recorded inverse is empty). Such a step is not judged when it is recorded; it
@@ -114,9 +169,8 @@ goes when it becomes the top after an undo/redo or when a remote change
 touches its containers, and until then `undo()` consumes it with `false`.
 A step is judged only while the stacks are in sync with the state
 (`in_sync_with` equals the state's version, no `Stack::missed` stretch
-pending); otherwise the stack stays due (`Stack::judge_due`) until case 1 or 2
-finds it in sync. While a paused manager's document is detached nothing is
-dropped; `resume()` does it.
+pending) and the document is attached; otherwise the stack stays due
+(`Stack::judge_due`) until case 1 or 2 finds it in sync and attached.
 
 **What a drop does.** The same as performing the step as a no-op did to its
 stack, minus what belongs to the user popping it: the row's recorded changes
@@ -139,16 +193,21 @@ step's inserted ranges over the event (O(event + inverse)) and tick off the
 map keys and tree nodes the event names whose winner is no longer this peer's
 (rule 1, one state read each). The judge runs only when nothing of the step
 is known to be alive (all ranges deleted, all keys and nodes lost), or one of
-the step's containers became dead, so normally once per step, when it dies. Events on movable lists and on copies of recreated
-containers do not name elements; they ask for the judge at most
-`MAX_OPAQUE_JUDGES` (64) times per top step. Steps with more than
-`MAX_WATCHED_CONTAINERS` (32) containers are not watched on import (they are
-still judged in cases 2 and 3). The watch only filters: it can leave a dead
-step on the stack, never drop one. Measurements:
+the step's containers became dead, so normally once per step, when it dies. Events on a movable list do not name elements, so the watch keeps, per
+element the step touched, the ops that place it and decide its value
+(`movable_list::element_marks`), and asks for the judge when an event changed
+one of them: other peers' edits elsewhere in the list cost a few lookups.
+Such a change that leaves the step alive, and an event on the copy of a
+recreated container, may ask at most `MAX_OPAQUE_JUDGES` (64) times per top
+step. Steps with more than `MAX_WATCHED_CONTAINERS` (32) containers are not
+watched on import. Where the watch gives up, the step is judged before the
+next undo/redo picks it. The watch only filters: it can leave a dead step on
+the stack, never drop one. Measurements:
 `crates/loro/examples/undo_dead_steps_bench.rs` (table below); bounded
 tests, which count judge runs instead of timing them:
 `a_live_step_is_not_judged_on_every_import`,
-`judging_a_movable_list_step_is_bounded`, `a_large_step_is_not_judged`
+`judging_a_movable_list_step_is_bounded`, `a_large_step_is_not_judged`,
+`one_import_judges_a_bounded_number_of_steps`
 (`src/undo/dead_steps_tests.rs`).
 
 Per import with a manager attached, release build, best of 3, two runs each
@@ -159,25 +218,55 @@ noise:
 
 | Scenario (a collaborator's small updates, imported one by one) | No manager | Main | With dropping |
 | --- | --- | --- | --- |
-| Text of 10k chars, 50 typed steps; remote types and deletes all over | 7.6-9.1 µs | 9.7-9.9 µs | 10.4-10.6 µs |
-| Text: the top step typed 5000 chars; remote deletes inside it | 4.2-4.4 | 8.1-8.2 | 8.9-9.1 |
-| List of 100k; the top step inserted 10 items; remote inserts and deletes | 5.0-5.5 | 8.5-9.1 | 9.9 |
-| Text of 1M chars with 10k marks; remote types and deletes | 8.2-9.7 | 8.8-10.0 | 10.3-10.7 |
-| Tree of 50k nodes; the top step moved a node; remote moves, creates, deletes | 22-26 | 23-27 | 25 |
-| Map; the top step set 20 keys; remote writes other keys | 2.0-2.2 | 3.1 | 3.1-3.3 |
-| Movable list of 10k; the top step moved an item; remote moves and deletes | 13.5-14.8 | 14.8-15.6 | 16.1-16.4 |
-| 10k recreated containers (remaps); remote edits the copies | | 628-639 | 614-624 |
-| Import with no visible change, 1.2M-op history | | 163-170 | 163 |
+| Text of 10k chars, 50 typed steps; remote types and deletes all over | 6.3-7.8 µs | 9.2-9.4 µs | 9.9-10.4 µs |
+| Text: the top step typed 5000 chars; remote deletes inside it | 4.3 | 7.8-8.2 | 8.5-8.6 |
+| List of 100k; the top step inserted 10 items; remote inserts and deletes | 5.1-5.5 | 8.8-8.9 | 9.6-10.4 |
+| Text of 1M chars with 10k marks; remote types and deletes | 8.7-9.6 | 9.3-9.6 | 9.6-10.5 |
+| Tree of 50k nodes; the top step moved a node; remote moves, creates, deletes | 23-24 | 23.6-24.2 | 24.1-25.3 |
+| Map; the top step set 20 keys; remote writes other keys | 2.0 | 3.0 | 3.2 |
+| Movable list of 10k; the top step moved an item; remote moves and deletes | 13.3-14.4 | 15.2-15.5 | 15.9-17.6 |
+| 10k recreated containers (remaps); remote edits the copies | | 626-642 | 617-622 |
+| Import with no visible change, 1.2M-op history | | 162-165 | 175-235 (noisy run) |
 
 So about 1 µs per import where the events touch the top step's containers
-(the watch rebases the step's ranges over each event), and nothing measurable
-elsewhere. The undo after such an invisible import is unchanged (60-68 µs).
+(the watch rebases the step's ranges over each event, or looks up the step's
+list elements), and nothing measurable elsewhere. The undo after such an
+invisible import is unchanged (61-64 µs).
 
-**Tests.** `crates/loro/tests/undo_dead_steps.rs` (each kind, partly dead
-steps, groups, redo, paused/detached catch-up, two managers, callbacks),
-`crates/loro-internal/src/undo/dead_steps_tests.rs` (a manager that drops
-against one that keeps every step, on random edits: same documents after each
-"undo until something changes"), `crates/loro-wasm/tests/undo.test.ts`.
+One import that leaves N steps with no effect (N characters typed one step
+each, the collaborator deletes them all; median of 7):
+
+| N | Main | Without a budget (09d13dfd) | With the budget | Left on the stack | The undo that finishes |
+| --- | --- | --- | --- | --- | --- |
+| 100 | 0.06 ms | 0.22-0.51 ms | 0.06-0.18 ms | 85 | 0.17-0.46 ms |
+| 1,000 | 0.11 | 1.8-2.6 | 0.09-0.11 | 985 | 1.8 |
+| 10,000 | 0.80-0.85 | 18.5-21.2 | 0.94-0.95 | 9,985 | 18 |
+
+The import is back at main's cost. The work that is left, about 1.8 µs per
+dead step, is done 16 steps at a time by the following imports, or all at
+once by the next undo/redo or `resume()` (with the default limit of 100 undo
+steps that is under 0.5 ms).
+
+**Tests.** `crates/loro/tests/undo_dead_steps.rs`: each kind, partly dead
+steps, groups, redo, paused/detached catch-up, two managers, callbacks; steps
+under a hidden mergeable map and under a deleted tree node or movable-list
+element are kept; the per-import budget; nothing dropped while detached.
+`crates/loro-internal/src/undo/dead_steps_tests.rs`: a manager that drops
+against one that keeps every step, on random edits of three peers (same
+documents after each "undo until something changes"), once on all kinds and
+once mostly on containers that are hidden and come back (treating "hidden" as
+"gone" fails it); how often the judge runs; the dead-container cache after
+judging. `crates/loro-wasm/tests/undo.test.ts`.
+
+Two things the random test steers around, found while writing it and not
+about dropping. A local step that deletes a map key which is already deleted,
+or that writes a mergeable map's marker key next to another edit, trips
+`LORO_VERIFY_UNDO_LOG`: the step's recorded inverse and its checkout name
+different ops for the deleted key (`assert_same_undo_diff`, which compares
+the two for one step and does not look at the stacks). And undoing a text
+edit inside a movable-list element that a concurrent move revived returns
+`OutOfBound`, with dropping on or off: the revival's event is the text's
+whole content. Both are listed in [CONTEXT-GAPS.md](CONTEXT-GAPS.md).
 
 loro.js does not drop dead steps: `loro-js/src/runtime/undo.ts` keeps every
 item until an undo/redo consumes it, with `false` for a no-op (a known

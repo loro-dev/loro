@@ -12,7 +12,18 @@
 //! changes recorded after it, nothing in it is still this peer's op in effect
 //! that undo would change. All the text it inserted was deleted by others,
 //! every map key it wrote is won by another peer, the node or element it
-//! moved was deleted or moved again by another peer, its container is gone.
+//! moved was deleted or moved again by another peer, its container is gone
+//! for good.
+//!
+//! **Hidden is not gone.** A container that a map or a list no longer holds
+//! never comes back (`Presence::Gone`), and a step inside it is dead. A
+//! container that is only hidden can come back with its own id: below a
+//! deleted tree node or movable-list element (a concurrent move revives it),
+//! or below a mergeable map whose marker was removed (another peer ensures it
+//! again). A step inside one is kept, although undoing it right now would
+//! write nothing (`DocState::presence`, context/dead-container-cache.md).
+//! For the same reason nothing is judged on a detached document: a state
+//! that is behind also lacks the containers created after its version.
 //!
 //! **Which step is judged.** The top step of each stack, as CodeMirror's
 //! history does: only for it are "the changes recorded after it" at hand (its
@@ -27,7 +38,15 @@
 //!   down to it.
 //!
 //! When the top step is dead it is dropped and the next one is judged, until
-//! one is kept. Dropping does what a no-op undo of the step did to the
+//! one is kept or the budget runs out: one remote change judges at most
+//! [`MAX_JUDGED_STEPS_PER_EVENT`] steps and reads at most
+//! [`MAX_JUDGED_BYTES_PER_EVENT`] of recorded inverses ([`Budget`]). What it
+//! leaves is judged on the following remote changes, and an undo/redo or
+//! `resume()` finishes it before a step is picked. So `can_undo()` can lag
+//! behind (it is `true` while only dead steps that were not judged yet are
+//! left), but a call does not consume a dead step that could be judged.
+//!
+//! Dropping does what a no-op undo of the step did to the
 //! stacks, except that the user did not pop anything: the row's diff is
 //! rebased over the step's inverse for the steps below, the step's metadata
 //! goes with it, and **`on_pop` is not called**, nothing is pushed on the
@@ -55,15 +74,23 @@
 //! whose edits cancel out) is judged dead like any other, at the same three
 //! places; it is not judged when it is recorded.
 //!
+//! **Judging is a dry run.** It changes nothing in the document: no op, no
+//! event, no version, and no entry of the dead-container cache
+//! ([`ReadOnly`]).
+//!
 //! **Cost.** Nothing runs without an `UndoManager`. With one, an import whose
 //! events do not touch the top step's containers costs one hash probe per
 //! event container (and, when it writes a map key or removes list elements or
 //! tree nodes, one cached liveness check per container of the step). For the
 //! others, [`TopWatch`] keeps what is cheap to know about the top step (the
 //! ranges it inserted, rebased over each event; the map keys and tree nodes
-//! it wrote and still owns) and asks for the exact judge only when nothing
-//! of it is known to be alive any more, so a step is normally judged once,
-//! when it dies. The watch only ever leaves a dead step on the stack; it
+//! it wrote and still owns; the ops that place and set the movable-list
+//! elements it touched) and asks for the exact judge only when nothing of it
+//! is known to be alive any more, so a step is normally judged once, when it
+//! dies. Where the watch cannot follow (a step with more than
+//! [`MAX_WATCHED_CONTAINERS`] containers, more than [`MAX_OPAQUE_JUDGES`]
+//! unsettled events) it asks for no judge on import, and the step is judged
+//! before the next undo/redo picks it. The watch only ever leaves a dead step on the stack; it
 //! never decides that one is dead.
 
 use std::cell::RefCell;
@@ -77,13 +104,13 @@ use super::{
     movable_list::{self, ElementRemap},
     ownership::{self, Ownership},
     provenance::StepOps,
-    remap::{self, ContainerView},
+    remap::ContainerView,
     DiffBatch, LocalInverse, StackItem,
 };
 use crate::{
-    delta::TreeExternalDiff,
     event::{ContainerDiff, Diff},
     loro::resolve_container_remap,
+    state::Presence,
     LoroDoc,
 };
 
@@ -97,10 +124,90 @@ pub(crate) const MAX_JUDGED_INVERSE_BYTES: usize = 64 * 1024;
 /// an undo/redo and after a catch-up.
 const MAX_WATCHED_CONTAINERS: usize = 32;
 
-/// How many times events on a container the watch cannot look into (a movable
-/// list, the copy of a recreated container) may ask for the exact judge, per
-/// top step.
+/// How many times events the watch cannot settle may ask for the exact judge,
+/// per top step: events on the copy of a recreated container, and changes to
+/// a movable-list element the step touched that leave the step alive.
 const MAX_OPAQUE_JUDGES: u32 = 64;
+
+/// How much judging one remote change may cause: an import that kills many
+/// steps at once drops this many, and the following imports go on (the next
+/// undo/redo or `resume()` finishes). Without it one import judged the whole
+/// stack: 8.7 ms for 10,000 dead steps.
+pub(crate) const MAX_JUDGED_STEPS_PER_EVENT: usize = 16;
+
+/// The same bound in bytes of recorded inverses read.
+pub(crate) const MAX_JUDGED_BYTES_PER_EVENT: usize = MAX_JUDGED_INVERSE_BYTES;
+
+/// How many steps a round of judging may still judge, and how many bytes of
+/// recorded inverses it may still read.
+pub(crate) struct Budget {
+    steps: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    /// For a remote change: bounded, so that an import stays cheap.
+    pub(crate) fn per_event() -> Self {
+        Self {
+            steps: MAX_JUDGED_STEPS_PER_EVENT,
+            bytes: MAX_JUDGED_BYTES_PER_EVENT,
+        }
+    }
+
+    /// For an undo/redo call or `resume()`: the user asked for the stacks to
+    /// be used, so the judging that is due is finished.
+    pub(crate) fn unlimited() -> Self {
+        Self {
+            steps: usize::MAX,
+            bytes: usize::MAX,
+        }
+    }
+
+    /// Takes the cost of judging `item`; `false` when nothing is left.
+    pub(super) fn take(&mut self, item: &StackItem) -> bool {
+        if self.steps == 0 || self.bytes == 0 {
+            return false;
+        }
+        self.steps -= 1;
+        let bytes = item.inverse.as_ref().map_or(0, |inv| inv.estimated_bytes());
+        self.bytes = self.bytes.saturating_sub(bytes.max(1));
+        true
+    }
+}
+
+/// While this lives, reads of the document add nothing to its dead-container
+/// cache: judging a step is a dry run and leaves the document as it found it.
+pub(super) struct ReadOnly<'a> {
+    doc: &'a LoroDoc,
+    was_frozen: bool,
+}
+
+impl<'a> ReadOnly<'a> {
+    pub(super) fn new(doc: &'a LoroDoc) -> Self {
+        let was_frozen = doc.state.lock().freeze_dead_container_cache(true);
+        Self { doc, was_frozen }
+    }
+}
+
+impl Drop for ReadOnly<'_> {
+    fn drop(&mut self) {
+        self.doc
+            .state
+            .lock()
+            .freeze_dead_container_cache(self.was_frozen);
+    }
+}
+
+/// Whether `cid` is in the document, hidden (it can come back with its own
+/// id), or gone for good. A container this document has not registered is
+/// taken as hidden: nothing is known about it.
+fn presence(doc: &LoroDoc, cid: &ContainerID) -> Presence {
+    match doc.arena.id_to_idx(cid) {
+        Some(idx) => doc.state.lock().presence(idx),
+        None if cid.is_root() && !cid.is_mergeable() => Presence::Alive,
+        None => Presence::Hidden,
+    }
+}
 
 /// Whether undoing (or redoing) the step `id_span` now would write nothing,
 /// given `later`, the changes its stack row recorded after it. Returns the
@@ -133,7 +240,11 @@ pub(crate) fn dead_step_inverse(
 ) -> Option<DiffBatch> {
     #[cfg(test)]
     super::dead_steps_tests::JUDGED.with(|n| n.set(n.get() + 1));
-    if inverse.estimated_bytes() > MAX_JUDGED_INVERSE_BYTES || !doc.can_edit() {
+    // Only on an attached document: its state is at the latest version, so
+    // a container that a map or a list no longer holds is gone for good.
+    // A state that is behind (a checkout, detached editing) also lacks the
+    // containers that were created after its version.
+    if inverse.estimated_bytes() > MAX_JUDGED_INVERSE_BYTES || doc.is_detached() {
         return None;
     }
     let (step, spans) = {
@@ -154,19 +265,17 @@ pub(crate) fn dead_step_inverse(
     let sealed = inverse
         .seal()
         .filter(|inv| inv.span == *span && inv.deps == *deps)?;
+    let _read_only = ReadOnly::new(doc);
     // Content the step puts back is written wherever its position ends up
     // (and a counter always changes): nothing to compute while the container
-    // is there.
-    {
-        let mut state = doc.state.lock();
-        for (cid, d) in sealed.diff.cid_to_events.iter() {
-            let always_writes = match d {
-                Diff::Map(_) | Diff::Tree(_) => false,
-                d => matches!(Entry::of(d), Entry::Writes),
-            };
-            if always_writes && !remap::is_dead(&mut state, cid) {
-                return None;
-            }
+    // is there, or can come back.
+    for (cid, d) in sealed.diff.cid_to_events.iter() {
+        let always_writes = match d {
+            Diff::Map(_) | Diff::Tree(_) => false,
+            d => matches!(Entry::of(d), Entry::Writes),
+        };
+        if always_writes && presence(doc, cid) != Presence::Gone {
+            return None;
         }
     }
     let full = sealed.full_diff(doc)?;
@@ -260,16 +369,17 @@ pub(crate) fn dead_step_inverse(
             continue;
         }
         // An entry that would write is left out when its container cannot be
-        // written, as `apply_diff` does for an undo batch. A container that
-        // is unknown altogether is an error there: keep the step.
-        let (target, remapped) = resolve_container_remap(cid.clone(), &view.map);
-        if matches!(target, ContainerID::Normal { .. })
-            && doc.arena.id_to_idx(&target).is_none()
-            && !doc.state.lock().does_container_exist(&target)
-        {
-            return None;
-        }
-        if !doc.undo_skips_unreachable(&target, remapped) {
+        // written, as `apply_diff` does for an undo batch
+        // (`LoroDoc::undo_skips_unreachable`). That only makes the step dead
+        // when the container is gone for good: removed from a map or a list.
+        // One that is merely hidden can come back with its own id, and the
+        // step with it: a mergeable map whose marker another peer removes
+        // and writes again, a tree node or movable-list element that a
+        // concurrent move revives (context/dead-container-cache.md,
+        // context/mergeable-containers.md). Undoing right now would write
+        // nothing there either, but the step is kept.
+        let (target, _) = resolve_container_remap(cid.clone(), &view.map);
+        if presence(doc, &target) != Presence::Gone {
             return None;
         }
     }
@@ -346,10 +456,15 @@ pub(super) struct TopWatch {
     /// Copies of the step's containers that earlier steps recreated: events
     /// arrive on these ids.
     copies: FxHashSet<ContainerID>,
-    /// How many of the step's containers were dead at the last look.
+    /// How many of the step's containers were gone for good at the last
+    /// look.
     dead_containers: usize,
     parts: Option<Parts>,
     opaque_judges_left: u32,
+    /// The watch could not settle an event and asked for no judge (the step
+    /// is not watched, or [`MAX_OPAQUE_JUDGES`] ran out): the step is judged
+    /// before the next undo/redo picks it.
+    gave_up: bool,
 }
 
 /// The step's inverse, by what can still be alive of it.
@@ -370,9 +485,17 @@ struct Parts {
     keys: FxHashMap<ContainerID, FxHashSet<InternalString>>,
     /// Per tree: the nodes the step placed whose winning move it still owns.
     nodes: FxHashMap<ContainerID, FxHashSet<TreeID>>,
-    /// Movable lists: their events do not name elements.
-    opaque: FxHashSet<ContainerID>,
+    /// Per movable list (its events do not name elements): the elements the
+    /// step touched, and the ops that placed each and decided its value at
+    /// the last look (`movable_list::element_marks`). Only a change of those
+    /// can take the step's effect on an element away.
+    lists: FxHashMap<ContainerID, ListMarks>,
 }
+
+type ListMarks = (
+    Vec<loro_common::CompactIdLp>,
+    Vec<Option<(loro_common::IdLp, loro_common::IdLp)>>,
+);
 
 /// Rule 1 for one map key, as `ownership::keep_owned_map_keys` reads it.
 fn owns_key(doc: &LoroDoc, rule: &Ownership, cid: &ContainerID, key: &InternalString) -> bool {
@@ -427,7 +550,15 @@ impl Parts {
             ranges: Default::default(),
             keys: Default::default(),
             nodes: Default::default(),
-            opaque: sealed.movable.iter().map(|r| r.cid.clone()).collect(),
+            lists: sealed
+                .movable
+                .iter()
+                .map(|r| {
+                    let ids = r.target_ids();
+                    let marks = movable_list::element_marks(doc, &r.cid, &ids);
+                    (r.cid.clone(), (ids, marks))
+                })
+                .collect(),
         };
         for (cid, d) in sealed.diff.cid_to_events.iter() {
             match d {
@@ -500,6 +631,7 @@ impl Parts {
                 let Some(ranges) = self.ranges.get_mut(cid) else {
                     return false;
                 };
+                debug_assert!(!self.lists.contains_key(cid));
                 ranges.transform(change, true);
                 if matches!(Entry::of(ranges), Entry::Nothing) {
                     self.ranges.remove(cid);
@@ -508,6 +640,18 @@ impl Parts {
                 false
             }
         }
+    }
+
+    /// A change to the movable list `cid`: whether it placed, set or removed
+    /// an element the step touched.
+    fn touched_elements(&mut self, doc: &LoroDoc, cid: &ContainerID) -> bool {
+        let Some((ids, marks)) = self.lists.get_mut(cid) else {
+            return false;
+        };
+        let now = movable_list::element_marks(doc, cid, ids);
+        let changed = now != *marks;
+        *marks = now;
+        changed
     }
 
     /// Nothing of the step is known to be alive.
@@ -535,18 +679,15 @@ fn may_kill(change: &Diff) -> bool {
     }
 }
 
-/// Whether a change may delete a child container: a map key written, list
-/// elements removed, a tree node deleted.
-fn may_delete_containers(change: &Diff) -> bool {
+/// Whether a change may remove a child container for good: a map key
+/// written, list elements removed. (A deleted tree node or movable-list
+/// element only hides what it holds.)
+fn may_remove_containers(change: &Diff) -> bool {
     match change {
         Diff::List(l) => l
             .iter()
             .any(|item| matches!(item, DeltaItem::Replace { delete, .. } if *delete > 0)),
         Diff::Map(m) => !m.updated.is_empty(),
-        Diff::Tree(t) => t
-            .diff
-            .iter()
-            .any(|item| matches!(item.action, TreeExternalDiff::Delete { .. })),
         _ => false,
     }
 }
@@ -577,11 +718,18 @@ impl TopWatch {
             span: item.span,
             watched,
             copies,
-            // The first look counts every container that is dead by then.
+            // The first look counts every container that is gone by then.
             dead_containers: 0,
             parts: None,
             opaque_judges_left: MAX_OPAQUE_JUDGES,
+            // An event arrived for a step the watch does not follow.
+            gave_up: !watched && item.inverse.is_some(),
         }
+    }
+
+    /// See [`Self::gave_up`].
+    pub(super) fn gave_up(&self) -> bool {
+        self.gave_up
     }
 
     /// `events` were composed into the stack whose top step is `item`;
@@ -599,6 +747,7 @@ impl TopWatch {
         if !self.watched {
             return false;
         }
+        let _read_only = ReadOnly::new(doc);
         let mut due = false;
         if events.iter().any(|e| item.affected_cids.contains(&e.id)) {
             match &mut self.parts {
@@ -612,8 +761,11 @@ impl TopWatch {
                             continue;
                         };
                         struck |= parts.strike(doc, elements, &e.id, change);
-                        if parts.opaque.contains(&e.id) && may_kill(change) {
-                            struck |= take_opaque_judge(&mut self.opaque_judges_left);
+                        // What another peer did to an element of the step
+                        // may have killed it or not: only the judge can say.
+                        if parts.touched_elements(doc, &e.id) {
+                            struck |=
+                                take_opaque_judge(&mut self.opaque_judges_left, &mut self.gave_up);
                         }
                     }
                     due |= struck && parts.may_be_dead();
@@ -637,8 +789,8 @@ impl TopWatch {
                         return false;
                     };
                     due |= parts.may_be_dead()
-                        && (parts.opaque.is_empty()
-                            || take_opaque_judge(&mut self.opaque_judges_left));
+                        && (parts.lists.is_empty()
+                            || take_opaque_judge(&mut self.opaque_judges_left, &mut self.gave_up));
                     self.parts = Some(parts);
                 }
             }
@@ -650,29 +802,30 @@ impl TopWatch {
                 .iter()
                 .any(|e| self.copies.contains(&e.id) && e.change().is_some_and(may_kill))
         {
-            due |= take_opaque_judge(&mut self.opaque_judges_left);
+            due |= take_opaque_judge(&mut self.opaque_judges_left, &mut self.gave_up);
         }
-        // A container of the step may have been deleted with its holder:
-        // that shows in an event of the holder, not of the container.
+        // A container of the step may have been removed with its holder:
+        // that shows in an event of the holder, not of the container. Only a
+        // container that is gone for good can make the step dead.
         if events
             .iter()
-            .any(|e| e.change().is_some_and(may_delete_containers))
+            .any(|e| e.change().is_some_and(may_remove_containers))
         {
-            let mut state = doc.state.lock();
-            let dead = item
+            let gone = item
                 .affected_cids
                 .iter()
-                .filter(|cid| remap::is_dead(&mut state, cid))
+                .filter(|cid| presence(doc, cid) == Presence::Gone)
                 .count();
-            due |= dead > self.dead_containers;
-            self.dead_containers = dead;
+            due |= gone > self.dead_containers;
+            self.dead_containers = gone;
         }
         due
     }
 }
 
-fn take_opaque_judge(left: &mut u32) -> bool {
+fn take_opaque_judge(left: &mut u32, gave_up: &mut bool) -> bool {
     if *left == 0 {
+        *gave_up = true;
         return false;
     }
     *left -= 1;

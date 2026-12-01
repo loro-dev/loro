@@ -15,7 +15,9 @@ over graceful degradation.
   `src/undo/dead_steps.rs`: each `undo()`/`redo()` call performs one step that
   still has an effect; steps that lost all effect to remote changes are removed
   from the stacks when those changes arrive (the top step of each stack, judged
-  by the undo pipeline without applying it; no `on_pop`; undecided steps stay):
+  by the undo pipeline without applying it; no `on_pop`; undecided steps stay;
+  at most 16 steps per import; a step in a container that can come back with
+  its id is kept; nothing is judged while detached):
   [../../context/undo-history-boundaries.md](../../context/undo-history-boundaries.md).
 - Undo transaction rollback and writer gate:
   [../../context/undo-atomicity.md](../../context/undo-atomicity.md).
