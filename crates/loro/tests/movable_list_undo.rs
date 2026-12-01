@@ -1744,3 +1744,154 @@ fn undo_of_an_old_tree_move_after_the_original_tree_was_revived() {
         converge(&a, &b);
     }
 }
+
+/// A edits a value inside an element's child map, deletes the element and
+/// undoes that (the child is a copy now). B's concurrent move brings the
+/// original back, and B then deletes it. A's undo of the old edit means the
+/// copy again, as it does for a scalar element: what B's revival reported for
+/// the original says nothing about the copy.
+#[test]
+fn undo_of_an_old_child_edit_reaches_the_copy_after_the_original_came_and_went() {
+    for kind in ["scalar", "map", "nested map", "mergeable map"] {
+        let (a, b) = pair(&[-1, 1]);
+        let list = a.get_movable_list("list");
+        // The map that holds `v`, if the element is not a scalar.
+        let holder = match kind {
+            "scalar" => {
+                list.insert(1, 7).unwrap();
+                None
+            }
+            "map" => Some(list.insert_container(1, loro::LoroMap::new()).unwrap()),
+            "nested map" => Some(
+                list.insert_container(1, loro::LoroMap::new())
+                    .unwrap()
+                    .insert_container("inner", loro::LoroMap::new())
+                    .unwrap(),
+            ),
+            _ => Some(
+                list.insert_container(1, loro::LoroMap::new())
+                    .unwrap()
+                    .ensure_mergeable_map("inner")
+                    .unwrap(),
+            ),
+        };
+        if let Some(map) = &holder {
+            map.insert("v", 7).unwrap();
+        }
+        a.commit();
+        converge(&a, &b);
+        let with_v = |v: i32| match kind {
+            "scalar" => json!({"list": [-1, v, 1]}),
+            "map" => json!({"list": [-1, {"v": v}, 1]}),
+            _ => json!({"list": [-1, {"inner": {"v": v}}, 1]}),
+        };
+
+        let mut u = undo(&a);
+        match &holder {
+            Some(map) => map.insert("v", 99).unwrap(),
+            None => list.set(1, 99).unwrap(),
+        }
+        a.commit();
+        send(&a, &b);
+        list.delete(1, 1).unwrap();
+        a.commit();
+        assert!(u.undo().unwrap(), "{kind}");
+        assert_eq!(state(&a), with_v(99), "{kind}");
+
+        // B has not seen the deletion: its move revives the original, which
+        // B then deletes.
+        b.get_movable_list("list").mov(1, 0).unwrap();
+        b.commit();
+        sync(&a, &b);
+        b.get_movable_list("list").delete(0, 1).unwrap();
+        b.commit();
+        send(&b, &a);
+        assert_eq!(state(&a), with_v(99), "{kind}");
+
+        assert!(
+            u.undo().unwrap(),
+            "{kind}: the old edit is undone on the copy"
+        );
+        assert_eq!(state(&a), with_v(7), "{kind}");
+        converge(&a, &b);
+    }
+}
+
+/// The same with a text child: the old edit's positions are rebased over what
+/// happened to the copy, not over the revival of the original (whose event is
+/// its whole content).
+#[test]
+fn undo_of_an_old_text_edit_reaches_the_copy_after_the_original_came_and_went() {
+    let (a, b) = pair(&[-1, 1]);
+    let list = a.get_movable_list("list");
+    let text = list.insert_container(1, LoroText::new()).unwrap();
+    text.insert(0, "hello").unwrap();
+    a.commit();
+    converge(&a, &b);
+
+    let mut u = undo(&a);
+    text.insert(5, " world").unwrap();
+    a.commit();
+    send(&a, &b);
+    list.delete(1, 1).unwrap();
+    a.commit();
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a), json!({"list": [-1, "hello world", 1]}));
+
+    b.get_movable_list("list").mov(1, 0).unwrap();
+    b.commit();
+    sync(&a, &b);
+    // B types into the copy, then deletes the original it revived.
+    let copy = b
+        .get_movable_list("list")
+        .get(2)
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    copy.insert(0, ">> ").unwrap();
+    b.get_movable_list("list").delete(0, 1).unwrap();
+    b.commit();
+    send(&b, &a);
+    assert_eq!(state(&a), json!({"list": [-1, ">> hello world", 1]}));
+
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a), json!({"list": [-1, ">> hello", 1]}));
+    converge(&a, &b);
+}
+
+/// A paused manager, a checkout to an old version, detached editing: the
+/// original map is alive there, so an edit of it is undone on it. (When
+/// remaps were pruned on import instead of followed lazily, the stale
+/// `original -> copy` entry sent the undo to the copy, which does not exist at
+/// that version: `undo()` returned false and the edit stayed.)
+#[test]
+fn undo_in_detached_editing_means_the_original_that_is_alive_there() {
+    let a = LoroDoc::new();
+    a.set_peer_id(1).unwrap();
+    let list = a.get_movable_list("list");
+    let map = list.insert_container(0, loro::LoroMap::new()).unwrap();
+    map.insert("k", 1).unwrap();
+    a.commit();
+    let initial = a.oplog_frontiers();
+
+    let mut u = undo(&a);
+    // Delete the element and undo: the map is a copy now, with a remap.
+    list.delete(0, 1).unwrap();
+    a.commit();
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a), json!({"list": [{"k": 1}]}));
+
+    u.pause();
+    a.checkout(&initial).unwrap();
+    a.set_detached_editing(true);
+    u.resume();
+    assert_eq!(state(&a), json!({"list": [{"k": 1}]}));
+    map.insert("k", 4).unwrap();
+    a.commit();
+    assert_eq!(state(&a), json!({"list": [{"k": 4}]}));
+
+    assert!(u.undo().unwrap());
+    assert_eq!(state(&a), json!({"list": [{"k": 1}]}));
+}

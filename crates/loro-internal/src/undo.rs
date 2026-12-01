@@ -2487,6 +2487,8 @@ impl UndoManager {
 ///   - `Frontiers`: Represents the deps of the given id_span
 /// - `last_frontiers_or_last_bi`: The latest frontiers, or the precomputed final forward diff
 /// - `calc_diff`: A closure that takes two `Frontiers` and calculates the difference between them, returning a `DiffBatch`.
+/// - `on_last_event_a`: Called once with the composed inverse before it is rebased over the changes made
+///   after the last span, and with those changes. It may return other changes to rebase over instead.
 ///
 /// # Returns
 ///
@@ -2495,7 +2497,7 @@ pub(crate) fn undo(
     spans: Vec<(IdSpan, Frontiers)>,
     last_frontiers_or_last_bi: Either<&Frontiers, &DiffBatch>,
     calc_diff: impl Fn(&Frontiers, &Frontiers) -> DiffBatch,
-    on_last_event_a: &mut dyn FnMut(&DiffBatch),
+    on_last_event_a: &mut dyn FnMut(&DiffBatch, Option<&DiffBatch>) -> Option<DiffBatch>,
 ) -> DiffBatch {
     // The process of performing undo is:
     //
@@ -2567,8 +2569,17 @@ pub(crate) fn undo(
             } else {
                 event_a_i
             };
+            // The caller sees the whole inverse before it is rebased, and may
+            // replace what it is rebased over: for a container the step
+            // follows to a copy, "later" is what happened to the copy
+            // (`remap::ContainerView::later_as_the_step_meets_it`).
+            let later_for_the_step;
+            let mut event_b_i = event_b_i;
             if i == spans.len() - 1 {
-                on_last_event_a(&event_a_prime);
+                if let Some(later) = on_last_event_a(&event_a_prime, event_b_i) {
+                    later_for_the_step = later;
+                    event_b_i = Some(&later_for_the_step);
+                }
             }
             // --------------------------------------------------
             // 3. Transform event A'_i based on B_i, call it C_i

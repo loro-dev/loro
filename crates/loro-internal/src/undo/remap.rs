@@ -208,6 +208,70 @@ impl<'a> ContainerView<'a> {
         }
     }
 
+    /// The containers of `inverse` that the step follows to a copy, with the
+    /// copy.
+    pub(crate) fn followed(&self, inverse: &DiffBatch) -> Vec<(ContainerID, ContainerID)> {
+        if self.map.is_empty() {
+            return Vec::new();
+        }
+        inverse
+            .cid_to_events
+            .keys()
+            .filter_map(|cid| {
+                let copy = resolve(&self.map, cid);
+                (copy != cid).then(|| (cid.clone(), copy.clone()))
+            })
+            .collect()
+    }
+
+    /// `later`, the changes made after the step, as the step's inverse meets
+    /// them. The inverse names originals, and both diffs are keyed by
+    /// container. For a container the step follows to a copy (`followed`),
+    /// what counts is what happened to the copy: the original's own entry is
+    /// about another container (a remote revival reports the original's full
+    /// state, which made the rebase drop every map key of the inverse and
+    /// shift its text positions). `None` when nothing is followed.
+    pub(crate) fn later_as_the_step_meets_it(
+        followed: &[(ContainerID, ContainerID)],
+        later: &DiffBatch,
+    ) -> Option<DiffBatch> {
+        if followed.is_empty() {
+            return None;
+        }
+        let mut ans = later.clone();
+        for (original, copy) in followed {
+            match later.cid_to_events.get(copy) {
+                Some(diff) => {
+                    if ans
+                        .cid_to_events
+                        .insert(original.clone(), diff.clone())
+                        .is_none()
+                    {
+                        ans.order.push(original.clone());
+                    }
+                }
+                None => ans.remove_containers(std::slice::from_ref(original)),
+            }
+        }
+        Some(ans)
+    }
+
+    /// `inverse` keyed by the containers the step wrote: for rebasing the
+    /// changes recorded on those containers over the step.
+    pub(crate) fn onto_copies(followed: &[(ContainerID, ContainerID)], inverse: &mut DiffBatch) {
+        for (original, copy) in followed {
+            if inverse.cid_to_events.contains_key(copy) {
+                continue;
+            }
+            if let Some(diff) = inverse.cid_to_events.remove(original) {
+                inverse.cid_to_events.insert(copy.clone(), diff);
+                for id in inverse.order.iter_mut().filter(|id| *id == original) {
+                    *id = copy.clone();
+                }
+            }
+        }
+    }
+
     /// The entries to keep after the step succeeded.
     pub(crate) fn into_entries(self) -> FxHashMap<ContainerID, ContainerID> {
         self.map

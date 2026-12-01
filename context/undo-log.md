@@ -173,8 +173,9 @@ at the latest version, before anything is applied:
 
 ```text
 undo_internal_with
-├─ undo::undo                    inverse of the step, rebased over later changes
 ├─ remap::ContainerView          which recreated containers the step follows
+├─ undo::undo                    inverse of the step, rebased over the later
+│                                changes of the containers it writes
 ├─ movable_list::complete_anchors
 ├─ ownership::decide             the rule, once
 │   ├─ rule 1, per kind: text_styles::restyle_text_diffs,
@@ -327,6 +328,21 @@ same stack row clobber the remote value. Paused and excluded-origin local
 edits are composed into the stacks as remote changes, so for maps every case
 known so far is also caught by the rebase. The helper is the authoritative
 check, and the provenance record is what later steps need.
+
+**Rebased over what happened to the container the step writes.** Both diffs
+are keyed by container, and the inverse names originals. When the step follows
+an original to a copy ([movable-list-apply-diff.md](movable-list-apply-diff.md),
+"Remaps are followed lazily"), the last rebase uses the later changes of the
+*copy* (`ContainerView::later_as_the_step_meets_it`, handed to `undo::undo`
+through `on_last_event_a`, so it is decided before the rebase and before the
+ownership stage). The original's own entry is about another container: a remote
+move that revives it reports its whole content, which dropped every map key of
+the inverse (undo did nothing and returned `false`, while a scalar element in
+the same place was undone) and shifted text positions. The same pairs re-key
+the inverse that the stacks' remote rows are rebased over afterwards
+(`ContainerView::onto_copies`).
+Tests: `undo_of_an_old_child_edit_reaches_the_copy_after_the_original_came_and_went`
+(scalar, map, nested map, mergeable map) and `..._old_text_edit_...`.
 
 Before 2026-11-26 maps used the same `left_prior = true` as text, so undoing
 `set("k")` deleted a peer's later write to `k`, and redo wrote the undone value

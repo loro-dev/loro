@@ -2236,6 +2236,12 @@ impl LoroDoc {
         // `before_diff` rebases the undo manager's other steps over this one,
         // so it only runs once the step is accepted
         let mut last_event_a = None;
+        // The containers earlier steps recreated, as this step follows them:
+        // only while the original is dead (`undo::remap`). The stored remap
+        // is written when the step succeeds.
+        let mut view = crate::undo::remap::ContainerView::new(container_remap, id_span);
+        // The containers of the inverse that the step follows to a copy.
+        let mut followed_copies = Vec::new();
         let mut diff = crate::undo::undo(
             spans.clone(),
             match post_transform_base {
@@ -2243,17 +2249,32 @@ impl LoroDoc {
                 None => Either::Left(&latest_frontiers),
             },
             calc_diff,
-            &mut |d| last_event_a = Some(d.clone()),
+            &mut |inverse, later| {
+                last_event_a = Some(inverse.clone());
+                if view.follows_nothing() {
+                    return None;
+                }
+                // Which copies the step follows is read from the latest
+                // state, and decided before the inverse is rebased: it is
+                // rebased over what happened to the containers it writes.
+                if checked_out.replace(false) {
+                    self._checkout_without_emitting(&latest_frontiers, false, false)
+                        .unwrap();
+                    self.set_detached(false);
+                }
+                view.cover_diff(self, inverse);
+                followed_copies = view.followed(inverse);
+                crate::undo::remap::ContainerView::later_as_the_step_meets_it(
+                    &followed_copies,
+                    later?,
+                )
+            },
         );
 
         if checked_out.get() {
             self._checkout_without_emitting(&latest_frontiers, false, false)?;
             self.set_detached(false);
         }
-        // The containers earlier steps recreated, as this step follows them:
-        // only while the original is dead (`undo::remap`). The stored remap
-        // is written when the step succeeds.
-        let mut view = crate::undo::remap::ContainerView::new(container_remap, id_span);
         view.cover_diff(self, &diff);
         let mut inverse_lists = inverse_lists.take();
         let revived_lists = revived_lists.take();
@@ -2478,8 +2499,11 @@ impl LoroDoc {
             &mut element_remap.position_provenance,
             restored,
         );
-        if let Some(event_a) = &last_event_a {
-            before_diff(event_a);
+        if let Some(mut event_a) = last_event_a {
+            // The stacks' remote changes are rebased over the step on the
+            // containers it wrote.
+            crate::undo::remap::ContainerView::onto_copies(&followed_copies, &mut event_a);
+            before_diff(&event_a);
         }
         Ok(CommitWhenDrop {
             doc: self,

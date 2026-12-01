@@ -143,6 +143,15 @@ Where it is decided:
   lookup. The ids a step adds are journaled and taken back if it fails
   (`ElementRemap::end_step`).
 - Cursors of a popped item: `remap::resolve_live`, with the item's span.
+- The rebase of a step's inverse over later changes uses the copy's changes
+  for a container the step follows ([undo-log.md](undo-log.md), "Rebased over
+  what happened to the container the step writes").
+
+A checkout to an old version with detached editing is the same rule at work:
+an original that is alive at that version is not followed, so an edit of it
+made there is undone on it
+(`undo_in_detached_editing_means_the_original_that_is_alive_there`; with the
+pruned form the stale entry sent the undo to a copy that does not exist there).
 
 Until 2026-11-30 the entries were pruned instead: on `Import` events for the
 touched lists, by a walk over live parent edges for nested containers, and with
