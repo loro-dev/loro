@@ -34,8 +34,10 @@ fn undo_keeps_a_later_remote_overwrite() {
     b.commit();
     sync(&b, &a);
 
-    assert!(undo.can_undo());
-    undo.undo().unwrap();
+    // B's write decides the key: the step has nothing to revert, and is gone
+    // (context/undo-history-boundaries.md, "Dead steps are dropped").
+    assert!(!undo.can_undo());
+    assert!(!undo.undo().unwrap());
     assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {"k": "b"}}));
     sync(&a, &b);
     assert_eq!(a.get_deep_value(), b.get_deep_value());
@@ -116,8 +118,10 @@ fn redo_keeps_a_remote_write_made_after_the_undo() {
     b.commit();
     sync(&b, &a);
 
-    assert!(undo.can_redo());
-    undo.redo().unwrap();
+    // B wrote the key after the undo: the redo has nothing to put back, and
+    // is gone.
+    assert!(!undo.can_redo());
+    assert!(!undo.redo().unwrap());
     assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {"k": "b"}}));
 }
 

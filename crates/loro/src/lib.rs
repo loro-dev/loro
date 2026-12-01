@@ -4617,12 +4617,19 @@ impl UndoManager {
     /// shows the collaborator's value; a tree node is the exception and goes
     /// back to where it was before this peer's move.
     ///
+    /// Each call performs one step that still has an effect: a step that
+    /// lost all effect to remote changes (collaborators deleted all the text
+    /// it inserted, another peer's write won every key it set, the node or
+    /// element it moved was deleted or moved again by another peer) is
+    /// removed from the stack when those changes arrive, not by a call to
+    /// `undo`. [`Self::can_undo`] reflects that.
+    ///
     /// Consumes at most one history item, as defined by grouping and the merge
-    /// interval. Returns whether local operations were generated. An item that
-    /// generates none (nothing of it is still this peer's to revert, or what
-    /// it would restore is already there) is consumed and returns `Ok(false)`
-    /// without undoing earlier items. Use [`Self::can_undo`] to check whether
-    /// history remains.
+    /// interval. Returns whether local operations were generated. `Ok(false)`
+    /// means the stack was empty, or the item is one Loro could not check in
+    /// advance (text style marks, some mixed or very large steps; or what it
+    /// would restore is already there): it is consumed without undoing
+    /// earlier items. Use [`Self::can_undo`] to check whether history remains.
     ///
     /// An application error rolls back the inverse and preserves the item for
     /// retry, without emitting events or changing either stack. Pending user
@@ -4643,6 +4650,10 @@ impl UndoManager {
     /// [`Self::undo`]: what a collaborator changed after the undo is left as
     /// it is.
     ///
+    /// Like [`Self::undo`], each call performs one step that still has an
+    /// effect: a redo step that remote changes left with nothing to put back
+    /// is removed from the stack when they arrive.
+    ///
     /// Consumes at most one history item, including a no-op. Returns whether
     /// local operations were generated; `Ok(false)` does not imply the redo
     /// stack is empty. See [`Self::can_redo`].
@@ -4662,21 +4673,31 @@ impl UndoManager {
     }
 
     /// Whether the undo manager can undo.
+    ///
+    /// The step on top of the undo stack is one whose undo changes the
+    /// document: a step that remote changes left with no effect is removed
+    /// when the changes are imported, so this can turn `false` without a
+    /// call to [`Self::undo`]. Steps Loro cannot check in advance stay (see
+    /// [`Self::undo`]). Changes imported while the document was detached are
+    /// taken into account on [`Self::resume`] or the next undo/redo.
     pub fn can_undo(&self) -> bool {
         self.0.can_undo()
     }
 
-    /// Whether the undo manager can redo.
+    /// Whether the undo manager can redo. Like [`Self::can_undo`], for the
+    /// redo stack.
     pub fn can_redo(&self) -> bool {
         self.0.can_redo()
     }
 
-    /// How many times the undo manager can undo.
+    /// How many steps are on the undo stack. A step with no effect that
+    /// lies under one that has an effect is counted until it reaches the top,
+    /// where it is removed.
     pub fn undo_count(&self) -> usize {
         self.0.undo_count()
     }
 
-    /// How many times the undo manager can redo.
+    /// How many steps are on the redo stack. See [`Self::undo_count`].
     pub fn redo_count(&self) -> usize {
         self.0.redo_count()
     }
@@ -4726,6 +4747,10 @@ impl UndoManager {
 
     /// Set the listener for pop events.
     /// The listener will be called when an undo/redo item is popped from the stack.
+    ///
+    /// It is not called for an item that leaves the stack without an
+    /// undo/redo call: one evicted by the stack limits, or one removed
+    /// because remote changes left it with no effect (see [`Self::undo`]).
     pub fn set_on_pop(&mut self, on_pop: Option<OnPop>) {
         self.0.set_on_pop(on_pop);
     }

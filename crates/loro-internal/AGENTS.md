@@ -11,7 +11,11 @@ over graceful degradation.
   and compact text/list inverse optimizations:
   [../../context/hot-path-prototypes.md](../../context/hot-path-prototypes.md).
 
-- `src/undo.rs`: one recorded item per undo/redo call, including no-ops:
+- `src/undo.rs`: one recorded item per undo/redo call, including no-ops.
+  `src/undo/dead_steps.rs`: each `undo()`/`redo()` call performs one step that
+  still has an effect; steps that lost all effect to remote changes are removed
+  from the stacks when those changes arrive (the top step of each stack, judged
+  by the undo pipeline without applying it; no `on_pop`; undecided steps stay):
   [../../context/undo-history-boundaries.md](../../context/undo-history-boundaries.md).
 - Undo transaction rollback and writer gate:
   [../../context/undo-atomicity.md](../../context/undo-atomicity.md).
@@ -26,6 +30,9 @@ over graceful degradation.
   or revived, and a value an undo restored keeps its original writer.
   One exception: a tree node's losing concurrent move is not replayed; the node
   returns to its place at the step's deps.
+  Each `undo()`/`redo()` call performs one step that still has an effect; steps
+  that lost all effect to remote changes are removed from the stacks when those
+  changes arrive.
   `decide` runs once per step for every kind of target; `provenance.rs` holds a step's ops and the restore chains, and
   `txn.rs` `RestoreRecorder` logs what each undo op restores when it is written:
   [../../context/undo-log.md](../../context/undo-log.md), "Which ops an undo may revert".

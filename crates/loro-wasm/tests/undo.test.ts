@@ -37,7 +37,7 @@ describe("undo", () => {
   );
 
   test.each([false, true])(
-    "no-op undo preserves an earlier item (parent=%s)",
+    "a step a remote delete left with no effect is dropped; undo reaches the earlier item (parent=%s)",
     (parent) => {
       const doc = new LoroDoc();
       doc.setPeerId(1);
@@ -63,19 +63,21 @@ describe("undo", () => {
       remote.commit();
       doc.import(remote.export({ mode: "update" }));
 
+      // The inserted element is gone, and its step went with it when the
+      // deletion was imported: one call undoes the item before it.
       const before = doc.toJSON();
-      expect(undo.undo()).toBe(false);
-      expect(doc.toJSON()).toEqual(before);
       expect(undo.canUndo()).toBe(true);
       expect(undo.canRedo()).toBe(false);
       expect(undo.undo()).toBe(true);
       expect(root.get("prior")).toBeUndefined();
+      expect(undo.canUndo()).toBe(false);
       expect(undo.redo()).toBe(true);
       expect(doc.toJSON()).toEqual(before);
+      expect(undo.canRedo()).toBe(false);
     },
   );
 
-  test("no-op redo preserves a later parent creation", () => {
+  test("a redo step a remote delete left with no effect is dropped; redo reaches the parent creation", () => {
     const doc = new LoroDoc();
     doc.setPeerId(1);
     const list = doc.getMovableList("list");
@@ -97,15 +99,152 @@ describe("undo", () => {
     remote.commit();
     doc.import(remote.export({ mode: "update" }));
 
+    // Redoing the move has nothing to move any more: that step is gone, and
+    // one call redoes the parent creation.
     const before = doc.toJSON();
-    expect(undo.redo()).toBe(false);
-    expect(doc.toJSON()).toEqual(before);
     expect(undo.canRedo()).toBe(true);
     expect(undo.canUndo()).toBe(false);
     expect(undo.redo()).toBe(true);
     expect(root.get("parent")).toBeDefined();
+    expect(undo.canRedo()).toBe(false);
     expect(undo.undo()).toBe(true);
     expect(doc.toJSON()).toEqual(before);
+  });
+
+  describe("steps that remote changes left with no effect", () => {
+    const pair = () => {
+      const a = new LoroDoc();
+      a.setPeerId(1);
+      const b = new LoroDoc();
+      b.setPeerId(2);
+      return { a, b };
+    };
+    const send = (from: LoroDoc, to: LoroDoc) => {
+      to.import(from.export({ mode: "update", from: to.oplogVersion() }));
+    };
+
+    test("deleted text: canUndo turns false without an undo call, and onPop is not called", () => {
+      const { a, b } = pair();
+      let pushed = 0;
+      const popped: unknown[] = [];
+      const undo = new UndoManager(a, {
+        mergeInterval: 0,
+        onPush: () => ({ value: ++pushed, cursors: [] }),
+        onPop: (_isUndo, meta) => {
+          popped.push(meta.value);
+        },
+      });
+      a.getText("text").insert(0, "mine");
+      a.commit();
+      expect(pushed).toBe(1);
+      send(a, b);
+
+      // Part of it is deleted: the step still has an effect.
+      b.getText("text").delete(0, 2);
+      b.commit();
+      send(b, a);
+      expect(undo.canUndo()).toBe(true);
+
+      // All of it is deleted: the step is removed when the change arrives.
+      b.getText("text").delete(0, 2);
+      b.commit();
+      send(b, a);
+      expect(a.getText("text").toString()).toBe("");
+      expect(undo.canUndo()).toBe(false);
+      expect(popped).toEqual([]);
+      expect(pushed).toBe(1);
+      expect(undo.undo()).toBe(false);
+      expect(popped).toEqual([]);
+      expect(undo.canRedo()).toBe(false);
+      undo.free();
+    });
+
+    test("one undo call performs the previous step that has an effect", () => {
+      const { a, b } = pair();
+      const popped: unknown[] = [];
+      let pushed = 0;
+      const undo = new UndoManager(a, {
+        mergeInterval: 0,
+        onPush: () => ({ value: ++pushed, cursors: [] }),
+        onPop: (_isUndo, meta) => {
+          popped.push(meta.value);
+        },
+      });
+      a.getMap("map").set("kept", 1);
+      a.commit();
+      a.getMap("map").set("color", "red");
+      a.commit();
+      send(a, b);
+      b.getMap("map").set("color", "blue");
+      b.commit();
+      send(b, a);
+
+      // Another peer's write decides `color` now: undoing mine would change
+      // nothing, so that step is gone.
+      expect(undo.canUndo()).toBe(true);
+      expect(undo.undo()).toBe(true);
+      expect(a.toJSON()).toStrictEqual({ map: { color: "blue" } });
+      // Only the step that was performed is reported.
+      expect(popped).toEqual([1]);
+      expect(undo.canUndo()).toBe(false);
+      expect(undo.redo()).toBe(true);
+      expect(a.toJSON()).toStrictEqual({ map: { kept: 1, color: "blue" } });
+      undo.free();
+    });
+
+    test("a partly dead step stays and undoes what is left", () => {
+      const { a, b } = pair();
+      const undo = new UndoManager(a, { mergeInterval: 0 });
+      a.getMap("map").set("x", 1);
+      a.getMap("map").set("y", 1);
+      a.commit();
+      send(a, b);
+      b.getMap("map").set("x", 2);
+      b.commit();
+      send(b, a);
+      expect(undo.canUndo()).toBe(true);
+      expect(undo.undo()).toBe(true);
+      expect(a.toJSON()).toStrictEqual({ map: { x: 2 } });
+      undo.free();
+    });
+
+    test("a tree move dies when another peer deletes the node", () => {
+      const { a, b } = pair();
+      const tree = a.getTree("tree");
+      const parent = tree.createNode();
+      const node = tree.createNode();
+      a.commit();
+      const undo = new UndoManager(a, { mergeInterval: 0 });
+      tree.move(node.id, parent.id);
+      a.commit();
+      expect(undo.canUndo()).toBe(true);
+      send(a, b);
+      b.getTree("tree").delete(node.id);
+      b.commit();
+      send(b, a);
+      expect(undo.canUndo()).toBe(false);
+      expect(undo.undo()).toBe(false);
+      undo.free();
+    });
+
+    test("a redo step dies when another peer overwrites what the undo restored", () => {
+      const { a, b } = pair();
+      a.getMap("map").set("k", 0);
+      a.commit();
+      const undo = new UndoManager(a, { mergeInterval: 0 });
+      a.getMap("map").set("k", 1);
+      a.commit();
+      expect(undo.undo()).toBe(true);
+      expect(undo.canRedo()).toBe(true);
+      send(a, b);
+      b.getMap("map").set("k", 2);
+      b.commit();
+      send(b, a);
+      expect(undo.canRedo()).toBe(false);
+      expect(undo.redo()).toBe(false);
+      expect(a.toJSON()).toStrictEqual({ map: { k: 2 } });
+      undo.free();
+    });
   });
 
   test("basic text undo", () => {

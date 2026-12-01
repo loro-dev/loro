@@ -243,10 +243,11 @@ fn undo_move_does_not_revive_remotely_deleted_element() {
     b.commit();
     converge(&a, &b);
     let version = a.oplog_vv();
-    assert_eq!(u.undo_count(), 1);
+    // The moved element is gone: the step went with it when the deletion
+    // arrived (context/undo-history-boundaries.md, "Dead steps are dropped").
+    assert_eq!(u.undo_count(), 0);
     assert!(!u.undo().unwrap());
     assert_eq!(a.oplog_vv(), version);
-    assert_eq!(u.undo_count(), 0);
     assert_eq!(list(&a), json!([1, 2, 3]));
     converge(&a, &b);
 }

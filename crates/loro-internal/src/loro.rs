@@ -3049,6 +3049,30 @@ impl LoroDoc {
         )
     }
 
+    /// Whether an undo/redo batch leaves the entry of `id` out because the
+    /// container cannot be written (`skip_unreachable` in
+    /// [`Self::apply_diff_with_movable_undo`]); `remapped`: the batch names
+    /// another container that an earlier step recreated as `id`.
+    ///
+    /// A remapped target is normally recreated by this batch and is applied
+    /// even before it is attached. An earlier undo may have recreated it,
+    /// though, and it may have been deleted since: writing to it would fail
+    /// with `ContainerDeleted`, so it is skipped like any other unreachable
+    /// container.
+    ///
+    /// `undo::dead_steps` asks the same question to tell whether a step would
+    /// still write anything.
+    pub(crate) fn undo_skips_unreachable(&self, id: &ContainerID, remapped: bool) -> bool {
+        let mut state = self.state.lock();
+        if remapped {
+            self.arena
+                .id_to_idx(id)
+                .is_some_and(|idx| state.is_deleted(idx))
+        } else {
+            !state.get_reachable(id)
+        }
+    }
+
     fn apply_diff_with_movable_undo(
         &self,
         mut diff: DiffBatch,
@@ -3122,23 +3146,11 @@ impl LoroDoc {
 
             // A revived node's metadata can be deleted again later in the same
             // batch, so it is checked like any other container.
-            if skip_unreachable && (!is_full_state || from_revival) {
-                let mut state = self.state.lock();
-                // A remapped target is normally recreated by this batch and is
-                // applied even before it is attached. An earlier undo may have
-                // recreated it, though, and it may have been deleted since:
-                // writing to it would fail with `ContainerDeleted`, so skip it
-                // like any other unreachable container.
-                let skip = if remapped {
-                    self.arena
-                        .id_to_idx(&id)
-                        .is_some_and(|idx| state.is_deleted(idx))
-                } else {
-                    !state.get_reachable(&id)
-                };
-                if skip {
-                    continue;
-                }
+            if skip_unreachable
+                && (!is_full_state || from_revival)
+                && self.undo_skips_unreachable(&id, remapped)
+            {
+                continue;
             }
             debug_assert!(
                 !predicted_skips.contains(&batch_id),

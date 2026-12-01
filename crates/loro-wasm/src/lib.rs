@@ -6410,12 +6410,20 @@ impl UndoManager {
     /// shows the collaborator's value; a tree node is the exception and goes
     /// back to where it was before this peer's move.
     ///
+    /// Each call performs one step that still has an effect: a step that lost
+    /// all effect to remote changes (collaborators deleted all the text it
+    /// inserted, another peer's write won every key it set, the node or
+    /// element it moved was deleted or moved again by another peer) is removed
+    /// from the stack when those changes are imported, not by a call to
+    /// `undo()`. `canUndo()` reflects that, and `onPop` is not called for a
+    /// step removed this way.
+    ///
     /// Consumes at most one history item, as defined by grouping and the merge
-    /// interval. Returns whether local operations were generated. An item that
-    /// generates none (nothing of it is still this peer's to revert, or what
-    /// it would restore is already there) is consumed and returns false
-    /// without undoing earlier items. Use `canUndo()` to check whether history
-    /// remains.
+    /// interval. Returns whether local operations were generated. `false`
+    /// means the stack was empty, or the item is one Loro could not check in
+    /// advance (text style marks, some mixed or very large steps; or what it
+    /// would restore is already there): it is consumed without undoing earlier
+    /// items. Use `canUndo()` to check whether history remains.
     ///
     /// Throws without changing the doc if the step would have to recreate a
     /// container of a type unknown to this version (created by a newer
@@ -6431,6 +6439,10 @@ impl UndoManager {
     ///
     /// Redo puts back the changes its undo removed, under the same rule as
     /// `undo()`: what a collaborator changed after the undo is left as it is.
+    ///
+    /// Like `undo()`, each call performs one step that still has an effect: a
+    /// redo step that remote changes left with nothing to put back is removed
+    /// from the stack when they are imported.
     ///
     /// Consumes at most one history item, including a no-op. Returns whether
     /// local operations were generated. A false result does not imply that the
@@ -6463,11 +6475,16 @@ impl UndoManager {
     }
 
     /// Can undo the last operation.
+    ///
+    /// The step on top of the undo stack is one whose undo changes the
+    /// document: a step that remote changes left with no effect is removed
+    /// when the changes are imported, so this can turn `false` without a call
+    /// to `undo()`. Steps Loro cannot check in advance stay (see `undo()`).
     pub fn canUndo(&self) -> bool {
         self.undo.lock().can_undo()
     }
 
-    /// Can redo the last operation.
+    /// Can redo the last operation. Like `canUndo()`, for the redo stack.
     pub fn canRedo(&self) -> bool {
         self.undo.lock().can_redo()
     }
@@ -6647,6 +6664,10 @@ impl UndoManager {
     /// Set the on pop event listener.
     ///
     /// Every time an undo step or redo step is popped, the on pop event listener will be called.
+    ///
+    /// It is not called for a step that leaves the stack without an undo/redo
+    /// call: one evicted by `maxUndoSteps`, or one removed because remote
+    /// changes left it with no effect (see `undo()`).
     #[wasm_bindgen(skip_typescript)]
     pub fn setOnPop(&mut self, on_pop: JsValue) {
         let on_pop = on_pop.dyn_into::<js_sys::Function>().ok();
@@ -7566,6 +7587,11 @@ export type UndoConfig = {
     maxUndoBytes?: number,
     excludeOriginPrefixes?: string[],
     onPush?: (isUndo: boolean, counterRange: { start: number, end: number }, event?: LoroEventBatch) => { value: Value, cursors: Cursor[] },
+    /**
+     * Called when `undo()`/`redo()` pops a step. Not called for a step that
+     * leaves the stack without such a call: one evicted by `maxUndoSteps`, or
+     * one removed because remote changes left it with nothing to undo.
+     */
     onPop?: (isUndo: boolean, value: { value: Value, cursors: Cursor[] }, counterRange: { start: number, end: number }) => void
 };
 

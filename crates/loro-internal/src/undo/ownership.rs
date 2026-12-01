@@ -155,13 +155,11 @@ pub(crate) fn decide(
     elements: &movable_list::ElementRemap,
 ) -> Decided {
     let rule = &step.rule;
-    // Rule 1, per kind. (Movable-list elements are checked by their identity
-    // plan, `movable_list::prepare`, which follows each element through the
-    // step's inverses.)
-    let styles =
-        text_styles::restyle_text_diffs(doc, diff, step.span, step.has_style_ops, rule, view);
-    let mut keys = keep_owned_map_keys(doc, diff, rule, &view.map);
-    let tree_restores = keep_owned_tree_positions(doc, diff, rule, &view.map, step.tree_placed_by);
+    let Owned {
+        styles,
+        mut keys,
+        tree_restores,
+    } = keep_owned(doc, step, diff, view);
 
     // Rule 3: one scan of the ops that may have lost to the step, for every
     // kind whose losers are in history.
@@ -188,6 +186,44 @@ pub(crate) fn decide(
     }
     Decided {
         styles,
+        tree_restores,
+    }
+}
+
+/// What rule 1 leaves of a step's diff ([`keep_owned`]).
+pub(crate) struct Owned {
+    /// The text style writes the step makes besides its diff.
+    pub(crate) styles: text_styles::StyleWrites,
+    /// The map keys the step still writes.
+    keys: Vec<MapWrite>,
+    pub(crate) tree_restores: TreeRestores,
+}
+
+/// Rule 1 for every kind of target the diff names: each write whose target's
+/// winner the step does not own is removed from `diff` (text style keys, map
+/// keys, a tree node's items). Reads the state only, no history.
+/// (Movable-list elements are checked by their identity plan,
+/// `movable_list::prepare`, which follows each element through the step's
+/// inverses.)
+///
+/// [`decide`] starts with this. It is also all that
+/// `undo::dead_steps::dead_step_inverse` needs to tell whether a step would
+/// still write anything: rule 3 changes which value a remaining write
+/// restores, never whether there is one.
+pub(crate) fn keep_owned(
+    doc: &LoroDoc,
+    step: &Step,
+    diff: &mut DiffBatch,
+    view: &mut ContainerView,
+) -> Owned {
+    let rule = &step.rule;
+    let styles =
+        text_styles::restyle_text_diffs(doc, diff, step.span, step.has_style_ops, rule, view);
+    let keys = keep_owned_map_keys(doc, diff, rule, &view.map);
+    let tree_restores = keep_owned_tree_positions(doc, diff, rule, &view.map, step.tree_placed_by);
+    Owned {
+        styles,
+        keys,
         tree_restores,
     }
 }

@@ -1633,6 +1633,18 @@ impl Plan {
         matches!(self.kind, PlanKind::Native { .. })
     }
 
+    /// Applying the plan writes no op: an identity plan with no edit. (The
+    /// anchors of an edit say where it goes, not whether there is one, so
+    /// this holds for a plan prepared before `complete_anchors`.)
+    pub(crate) fn writes_nothing(&self) -> bool {
+        match &self.kind {
+            PlanKind::Native { edits, preflight } => {
+                edits.is_empty() && preflight.creates.is_empty()
+            }
+            PlanKind::Recreated { .. } => false,
+        }
+    }
+
     pub(crate) fn preflight(&self) -> Option<&NativePreflight> {
         match &self.kind {
             PlanKind::Native { preflight, .. } => Some(preflight),

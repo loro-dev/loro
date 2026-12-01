@@ -52,6 +52,13 @@ pub(crate) struct StyleWrites {
     texts: Vec<(ContainerID, Vec<StyleMark>)>,
 }
 
+impl StyleWrites {
+    /// No mark to write.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.texts.is_empty()
+    }
+}
+
 /// Decide the text styles of `diff`, the undo/redo step of `span` about to be
 /// applied to the latest state. Texts looked at: those the step's style ops
 /// mark, and those whose diff writes a style. On each, after

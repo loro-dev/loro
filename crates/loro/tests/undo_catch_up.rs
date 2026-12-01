@@ -184,9 +184,11 @@ fn two_managers_catch_up_each_on_its_own() {
             "12yPDpLSaAaRb",
             "a:true:Pab A:true:PabY a:true:Pab b:false:Pab",
         ),
-        ("12xyPDpLSaRb", "a:true:PXab b:false:PXab"),
-        // Manager 2's second undo removes its `X`, not a `P`.
-        ("p12yxPDpLSaRbb", "a:true:PPabY b:false:PPabY b:true:PPab"),
+        // Manager 1 removed Y, so manager 2's step for it has no effect and
+        // is dropped when manager 2 catches up: its undo removes its `X`.
+        ("12xyPDpLSaRb", "a:true:PXab b:true:Pab"),
+        // The same for X; manager 2's undo removes its `Y`, not a `P`.
+        ("p12yxPDpLSaRbb", "a:true:PPabY b:true:PPab b:false:PPab"),
         // Both resumed before either undoes: each undoes the other's undo.
         (
             "12yxPDpLRabab",
