@@ -4609,10 +4609,19 @@ impl UndoManager {
 
     /// Undo the last change made by the peer.
     ///
+    /// Undo only reverts this peer's own changes that are still in effect. It
+    /// never overwrites, deletes or revives what another peer's change decides
+    /// now: if a collaborator has since set the same map key, list element,
+    /// text style or tree node position, or deleted the element or node, that
+    /// part of the item is left as it is. Where this peer's change had won
+    /// over a collaborator's concurrent one, undoing it shows the
+    /// collaborator's value.
+    ///
     /// Consumes at most one history item, as defined by grouping and the merge
     /// interval. Returns whether local operations were generated. An item that
-    /// has become a no-op is consumed and returns `Ok(false)` without undoing
-    /// earlier items. Use [`Self::can_undo`] to check whether history remains.
+    /// has become a no-op (nothing of it is still this peer's to revert) is
+    /// consumed and returns `Ok(false)` without undoing earlier items. Use
+    /// [`Self::can_undo`] to check whether history remains.
     ///
     /// An application error rolls back the inverse and preserves the item for
     /// retry, without emitting events or changing either stack. Pending user
@@ -4628,6 +4637,10 @@ impl UndoManager {
     }
 
     /// Redo the last change made by the peer.
+    ///
+    /// Redo puts back the changes its undo removed, under the same rule as
+    /// [`Self::undo`]: what a collaborator changed after the undo is left as
+    /// it is.
     ///
     /// Consumes at most one history item, including a no-op. Returns whether
     /// local operations were generated; `Ok(false)` does not imply the redo

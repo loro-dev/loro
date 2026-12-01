@@ -101,18 +101,26 @@ impl Provenance {
         }
     }
 
-    /// The rule. `winner` is the op currently in effect for the target the
-    /// step would write. True when the step may write it: `winner`, or an op
-    /// it was restored from, is one of the step's ops, or the chain ends at an
-    /// op of the step's peer. False when it ends at another peer's op, also
-    /// when this peer's undo wrote it back.
+    /// Rule 1 (context/undo-log.md, "Which ops an undo may revert"): whether
+    /// `step` may revert `winner`, the op in effect now on a target it would
+    /// write.
+    ///
+    /// Walks `winner`'s restore chain: `winner`, the op it was written to
+    /// restore, the op that one restored, and so on (the chain descends in
+    /// lamport, so it ends).
+    ///
+    /// - `true` as soon as an op of the chain is one of `step`'s ops;
+    /// - otherwise `true` if the chain ends at an op of `step`'s peer (an op
+    ///   that restores nothing): this peer's other ops count as in effect;
+    /// - `false` if it ends at another peer's op, also when this peer's undo
+    ///   or redo wrote that value back.
     ///
     /// Why this peer's other ops count: an undo whose inverse changes nothing
     /// visible (a delete of a deleted key, a set to the same value) writes no
     /// op, so its item's op keeps winning after the item was undone, and the
     /// next undo must still revert the target.
     ///
-    /// Cost: one hash probe per restore in `winner`'s chain (usually zero or one).
+    /// Cost: one hash probe per restore in the chain (usually zero or one).
     pub(crate) fn is_own_effective_op(&self, step: &StepOps, winner: IdLp) -> bool {
         let mut op = winner;
         loop {

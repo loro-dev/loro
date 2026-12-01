@@ -271,11 +271,21 @@ impl Restores {
     }
 }
 
-/// Which earlier op each op of an undo/redo step restores, recorded where the
-/// op is written ([`Transaction::apply_local_op`]): the writer announces what
-/// its next op restores, and the op that is emitted takes it. A write that
-/// emits nothing (the value is already there) records nothing, and a
-/// rolled-back batch takes its records with it.
+/// Rule 2 of undo (context/undo-log.md, "Which ops an undo may revert"): a
+/// value an undo/redo restored keeps its original writer.
+///
+/// What is recorded: `(new op, the op whose value or position it restores)`.
+///
+/// When: only while an undo/redo step writes into this transaction
+/// ([`Transaction::record_restores`]), and only when an op is emitted. The
+/// writer announces what its next op restores ([`Transaction::set_restores`]),
+/// and [`Transaction::apply_local_op`] logs it for the op it emits. A write
+/// that emits nothing (the value is already there) records nothing, and a
+/// rolled-back batch takes its records with it. The step moves the log into
+/// `undo::provenance::Provenance` after it succeeded.
+///
+/// Why: the restoring op is this peer's, and would otherwise look like this
+/// peer's own write to every later undo/redo step.
 #[derive(Debug, Default)]
 struct RestoreRecorder {
     next: Option<Restores>,

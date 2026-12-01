@@ -2,6 +2,15 @@
 //! the rule (context/undo-log.md, "Which ops an undo may revert"), as one kind
 //! of target of `undo::ownership::decide`.
 //!
+//! How a style follows the undo invariant: the target is one style key on one
+//! character, and its winner is the covering style op that wins there. Where
+//! another peer's op wins, the step's write of the key is dropped. Where an
+//! op of the step wins, it is removed and the remaining covering ops decide:
+//! the key gets the latest one outside the step (another peer's concurrent
+//! mark that lost, for example), or no style, written as one mark per
+//! restored op so each keeps its writer. Inserted and deleted text is not
+//! affected.
+//!
 //! The transformed inverse of a step is positional: it cannot tell which style
 //! keys a collaborator changed after the step (import events report a run's
 //! whole style set), nor which concurrently inserted text took the step's style

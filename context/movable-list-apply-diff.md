@@ -143,9 +143,10 @@ Where it is decided:
   lookup. The ids a step adds are journaled and taken back if it fails
   (`ElementRemap::end_step`).
 - Cursors of a popped item: `remap::resolve_live`, with the item's span.
-- The rebase of a step's inverse over later changes uses the copy's changes
-  for a container the step follows ([undo-log.md](undo-log.md), "Rebased over
-  what happened to the container the step writes").
+- The rebase of a step's inverse over later remote changes uses, for a
+  container the step follows, the copy's recorded changes, which start with
+  the original's from when the copy was made ([undo-log.md](undo-log.md),
+  "Rebased over what happened to the container the step writes").
 
 A checkout to an old version with detached editing is the same rule at work:
 an original that is alive at that version is not followed, so an edit of it

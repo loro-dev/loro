@@ -10,6 +10,19 @@
 //! A checkout reports the same step with a `Create` for every node of the
 //! subtree as well, and nothing for containers that end below a deleted node.
 //! [`Marks::resolve`] brings the recorded inverse to that form.
+//!
+//! How a tree follows the undo invariant (context/undo-log.md, "Which ops an
+//! undo may revert"; the check is `ownership::keep_owned_tree_positions`): the
+//! target is a node's position, and its winner is the node's last effective
+//! move, which a deletion is too. A step's `Delete`, `Create` and `Move`
+//! items for a node are applied only while that winner is this peer's own
+//! effective op. So an undo or redo never moves a node from where another
+//! peer put it, never deletes a node another peer moved since, and never
+//! revives a node another peer deleted. A move that puts a node back is
+//! recorded as restoring the op that had placed it there ([`Note::placed_by`]),
+//! so that place stays its writer's. Another peer's concurrent move that lost
+//! to an undone move is not replayed: the node goes back to its place at the
+//! step's deps.
 
 use loro_common::{ContainerID, ContainerType, IdLp, TreeID};
 use rustc_hash::{FxHashMap, FxHashSet};

@@ -1,33 +1,44 @@
-//! The one place an undo/redo step is held to the collaboration rule
-//! (context/undo-log.md, "Which ops an undo may revert"):
+//! The one place an undo/redo step is held to the collaboration rule.
+//! See context/undo-log.md, "Which ops an undo may revert".
 //!
-//! 1. a step reverts an op only if this peer wrote it and it is in effect
-//!    (the winning op of its target);
-//! 2. a value a step restores keeps the provenance of the op that wrote it;
-//! 3. undo removes this peer's winning write, and the remaining writes decide
-//!    the value;
-//! 4. redo re-applies this peer's write its undo removed, unless another peer
-//!    wrote since.
+//! **Undo/redo invariant:** the result is as if this peer's undone writes
+//! never happened. Only this peer's writes that are still in effect are
+//! reverted, the remaining writes (including other peers' concurrent ones)
+//! re-decide each target, nothing another peer's op currently decides is
+//! overwritten, deleted or revived, and a value an undo restored keeps its
+//! original writer.
 //!
-//! [`decide`] runs once per step, on its final diff and movable-list inverses,
-//! at the latest version, before anything is applied. For every target the
-//! step would write it reads the *winner*, the op in effect now, and drops
-//! the write unless [`Ownership`] says the step may revert that op (rule 1).
-//! For the writes that stay it looks for a *loser*, a write of another peer
-//! that lost to the step's op and outranks the value the step would restore;
-//! that one is written instead (rule 3). Rules 2 and 4 need no code here: the
-//! transaction records which op each written op restores
-//! (`txn::RestoreRecorder`), and [`Ownership`] follows those records.
+//! As four rules, for each target a step would write:
 //!
-//! Each kind of target supplies the two reads:
+//! 1. **Own and in effect.** The step writes the target only if the op in
+//!    effect on it now (its *winner*) is this peer's: an op of the step, or
+//!    any other op of this peer, unless that op was written by an undo/redo
+//!    to restore another peer's value. Otherwise the step leaves the target
+//!    alone ([`Ownership`], `Provenance::is_own_effective_op`).
+//! 2. **Provenance on restore.** An op a step writes to put a value back is
+//!    recorded as restoring the op that wrote that value, so rule 1 still
+//!    sees another peer's restored value as theirs (`txn::RestoreRecorder`).
+//! 3. **The remaining writes decide.** Undo removes this peer's winning
+//!    write; if a write of another peer lost to it and outranks the value
+//!    from before the step, that one is restored ([`LoserScan`]).
+//! 4. **Redo.** Redo puts back this peer's write that its undo removed, also
+//!    when that undo restored another peer's value: the restoring op belongs
+//!    to the undo, which is the step being redone. If another peer wrote the
+//!    target after the undo, their op is the winner and rule 1 leaves it.
 //!
-//! | Kind | Winner | Losers |
-//! | --- | --- | --- |
-//! | map key (also tree node metadata) | `MapState::get_map_value(key).idlp()` ([`keep_owned_map_keys`]) | history: [`Target::match_loser`], one [`LoserScan`] |
-//! | movable-list element value | the element's `value_id` (`movable_list::Model`) | history, the same scan |
-//! | movable-list element position | the element's `pos` (`movable_list::Model`) | history, the same scan |
-//! | tree node position (`Delete`, `Create` and `Move` items) | `TreeState::get_last_move_idlp` ([`keep_owned_tree_positions`]) | none: a losing move is not replayed (its parent may be deleted or below the node by now) |
-//! | text style key on a character | the covering style op that wins (`text_styles`) | the state: every character keeps its covering style ops, so no history is read |
+//! [`decide`] applies rules 1 and 3 once per step. Per kind of target:
+//!
+//! | Kind | Winner (the op in effect) | What the step restores | Losing writes read from |
+//! | --- | --- | --- | --- |
+//! | map key, tree node metadata key | `MapState::get_map_value(key).idlp()` ([`keep_owned_map_keys`]) | the value at the step's deps, or a losing write that outranks it | history: [`Target::match_loser`], one [`LoserScan`] |
+//! | movable-list element value | the element's `value_id` (`movable_list::Model`) | the value before the step, or a losing `Set` that outranks it | history, the same scan |
+//! | movable-list element position | the element's `pos` (`movable_list::Model`) | the position before the step, or a losing move that outranks it | history, the same scan |
+//! | tree node position (`Delete`, `Create` and `Move` items) | `TreeState::get_last_move_idlp`; a deletion is a move too ([`keep_owned_tree_positions`]) | the node's place at the step's deps | none: a losing move is not replayed (its parent may be deleted or below the node by now) |
+//! | text style key on a character | the covering style op that wins (`text_styles`) | the latest covering style op outside the step, or no style | the state: every character keeps its covering style ops |
+//!
+//! A container that is deleted when the step starts and that the step brings
+//! back (a map, a tree) is restored whole and not checked per target: the
+//! step reverts the deletion it wrote.
 
 use loro_common::{
     CompactIdLp, ContainerID, IdLp, IdSpan, InternalString, Lamport, LoroValue, TreeID, ID,
@@ -50,7 +61,8 @@ use crate::{
     LoroDoc, OpLog,
 };
 
-/// The rule for one step: which winners it may revert.
+/// Rule 1 for one step: which winners it may revert. Values and positions
+/// have separate provenance, so there are two questions.
 #[derive(Clone, Copy)]
 pub(crate) struct Ownership<'a> {
     pub(crate) step: StepOps,
@@ -108,7 +120,26 @@ pub(crate) struct Decided {
     pub(crate) tree_restores: TreeRestores,
 }
 
-/// Hold `diff` and `lists`, what the step is about to apply, to the rule.
+/// Hold what the step is about to apply to the rule (module docs).
+///
+/// Input: `diff`, the step's inverse after it was rebased over later changes,
+/// and `lists`, its movable-list inverses; the document is at the version the
+/// step is applied on, and nothing has been applied.
+///
+/// Effect, in this order:
+/// - rule 1: every write whose target's winner the step does not own is
+///   removed from `diff` (text style keys, map keys, a tree node's items);
+/// - rule 3: for the map keys that stay and the elements of `lists`, one scan
+///   of the ops that may have lost to the step; a loser that outranks the
+///   value the step would restore replaces it in `diff` or in the list
+///   inverse. A losing child container is appended to `diff` as a copy.
+///
+/// Movable-list elements are held to rule 1 by `movable_list::prepare`, which
+/// runs next with the same [`Ownership`].
+///
+/// Returns what applying the step needs besides `diff` and `lists`: the text
+/// style marks to write, and per tree node whose placement its move restores
+/// (rule 2).
 pub(crate) fn decide(
     doc: &LoroDoc,
     step: &Step,

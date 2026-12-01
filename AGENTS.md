@@ -21,6 +21,13 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - Experimental hot-path allocation changes and their invariants:
   [context/hot-path-prototypes.md](context/hot-path-prototypes.md).
 
+- Undo/redo invariant: the result is as if this peer's undone writes never
+  happened — only this peer's writes that are still in effect are reverted, the
+  remaining writes (including other peers' concurrent ones) re-decide each
+  target, nothing another peer's op currently decides is overwritten, deleted
+  or revived, and a value an undo restored keeps its original writer.
+  Stated with its four rules in `crates/loro-internal/src/undo/ownership.rs`
+  and [context/undo-log.md](context/undo-log.md), "Which ops an undo may revert".
 - Undo/redo item boundaries when remote edits make an inverse a no-op:
   [context/undo-history-boundaries.md](context/undo-history-boundaries.md).
 - Rust undo failure rollback and transaction writer serialization:

@@ -19,9 +19,12 @@ over graceful degradation.
   `undo::LocalInverse`) instead of checkouts; `LORO_VERIFY_UNDO_LOG` compares
   both: [../../context/undo-log.md](../../context/undo-log.md).
 - `src/undo/ownership.rs`: the one place an undo/redo step is held to the
-  collaboration rule (own op still in effect; restored values keep their
-  writer; remaining writes decide). `decide` runs once per step for every kind
-  of target; `provenance.rs` holds a step's ops and the restore chains, and
+  collaboration rule. Undo/redo invariant: the result is as if this peer's undone writes never
+  happened — only this peer's writes that are still in effect are reverted, the
+  remaining writes (including other peers' concurrent ones) re-decide each
+  target, nothing another peer's op currently decides is overwritten, deleted
+  or revived, and a value an undo restored keeps its original writer.
+  `decide` runs once per step for every kind of target; `provenance.rs` holds a step's ops and the restore chains, and
   `txn.rs` `RestoreRecorder` logs what each undo op restores when it is written:
   [../../context/undo-log.md](../../context/undo-log.md), "Which ops an undo may revert".
 - `src/undo/remap.rs`: containers and list elements an earlier undo recreated

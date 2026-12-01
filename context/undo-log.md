@@ -100,16 +100,25 @@ The inverse must equal what the checkout reports. Rules found by that check:
 
 ## Which ops an undo may revert
 
+**Undo/redo invariant:** the result is as if this peer's undone writes never
+happened — only this peer's writes that are still in effect are reverted, the
+remaining writes (including other peers' concurrent ones) re-decide each
+target, nothing another peer's op currently decides is overwritten, deleted or
+revived, and a value an undo restored keeps its original writer.
+
 **Rule.** An undo or redo step may revert an op only if this peer wrote it
-in the step, and it is in effect now (the winning op of its target). If
+and it is in effect now (the winning op of its target). Any op of this peer
+counts, not only the ops of the step, unless its restore chain ends at another
+peer's op (an undo/redo wrote it to put another peer's value back). If
 another peer's op wins the target, the step leaves the target alone (a no-op
 for it, not an error). An op an undo/redo wrote to restore an earlier value
 keeps that value's provenance, so later steps still treat another peer's
 restored value as that peer's. Decided by the repo owner on 2026-11-30 for
 every container kind. It is applied in one place, the ownership stage
-(`crates/loro-internal/src/undo/ownership.rs`, below).
+(`crates/loro-internal/src/undo/ownership.rs`, below), whose module docs state
+the same invariant, rules and per-kind table.
 
-**"Own".** The ops of the step's `IdSpan`: the counter span of the peer that
+**The step's ops.** The ops of the step's `IdSpan`: the counter span of the peer that
 recorded the item (`UndoManager::peer` at record time). Changing the peer id
 clears both stacks (`subscribe_peer_id_change` in `UndoManager::new`), so a
 step never mixes peers; ops written under an older peer id are another peer's
@@ -332,17 +341,50 @@ check, and the provenance record is what later steps need.
 **Rebased over what happened to the container the step writes.** Both diffs
 are keyed by container, and the inverse names originals. When the step follows
 an original to a copy ([movable-list-apply-diff.md](movable-list-apply-diff.md),
-"Remaps are followed lazily"), the last rebase uses the later changes of the
-*copy* (`ContainerView::later_as_the_step_meets_it`, handed to `undo::undo`
-through `on_last_event_a`, so it is decided before the rebase and before the
-ownership stage). The original's own entry is about another container: a remote
-move that revives it reports its whole content, which dropped every map key of
-the inverse (undo did nothing and returned `false`, while a scalar element in
-the same place was undone) and shifted text positions. The same pairs re-key
-the inverse that the stacks' remote rows are rebased over afterwards
-(`ContainerView::onto_copies`).
+"Remaps are followed lazily"), the last rebase uses the stack's remote changes
+of the *copy* (`ContainerView::later_as_the_step_meets_it`, handed to
+`undo::undo` through `on_last_event_a`, so it is decided before the rebase and
+before the ownership stage). The copy's entry holds what happened to the
+original until it was copied and to the copy since: when a step recreates a
+container, `UndoManager::perform` gives the copy the remote changes every
+stack row has for the original (`remap::copy_remote_changes`,
+`ElementRemap::take_new_copies`), and later events on the copy compose onto
+them. The step that makes the copy does not rebase those rows over its
+inverse of the original, which is the original's whole content
+(`recreated` in `undo_internal_with`).
+
+The original's own entry is about another container once a copy exists: a
+remote move that revives the original reports its whole content, which dropped
+every map key of the inverse (undo did nothing and returned `false`, while a
+scalar element in the same place was undone) and shifted text positions. The
+followed pairs also re-key the inverse that the stacks' remote rows are rebased
+over afterwards (`ContainerView::onto_copies`).
+
+**Changes a paused manager did not see.** An import into a checked-out
+document emits no import event; the changes show up in the checkout back to
+the latest version, which a paused manager does not compose into its stacks
+(an unpaused one clears them). So when a paused manager sees a checkout and
+the op log's version differs from the one at its previous paused checkout
+(`UndoManagerInner::oplog_at_paused_checkout`), both stacks note the stretch
+and close their last row (`Stack::seal_missed_changes`, `Stack::missed`):
+what comes later goes to a new row. Before the next undo/redo,
+`UndoManager::add_missed_changes` reads each stretch from history once
+(`LoroDoc::diff_events(from, to)`, a checkout there and back) and composes it
+onto the closed row, where it belongs in time. A paused preview that imports
+nothing notes nothing.
+
+Why not rebase a step over a plain version diff from its last op to the
+latest version: that diff also holds this peer's own later undo/redo pairs,
+and a deletion followed by its re-insertion does not cancel in a positional
+diff (`undo_sub_sub_container` then redid a deletion as nothing). The stacks'
+rows hold remote changes only, and are rebased over own steps one by one.
+
 Tests: `undo_of_an_old_child_edit_reaches_the_copy_after_the_original_came_and_went`
-(scalar, map, nested map, mergeable map) and `..._old_text_edit_...`.
+(scalar, map, nested map, mergeable map), `..._old_text_edit_...`,
+`undo_on_a_copy_is_rebased_over_changes_that_arrived_while_paused_and_detached`
+(text, list, movable list; grouped; attached and paused+detached),
+`undo_on_a_copy_is_rebased_over_changes_made_to_the_original_before_it_was_copied`,
+`undo_is_rebased_over_changes_that_arrived_while_paused_and_detached`.
 
 Before 2026-11-26 maps used the same `left_prior = true` as text, so undoing
 `set("k")` deleted a peer's later write to `k`, and redo wrote the undone value
