@@ -16,8 +16,8 @@
 //! target is a node's position, and its winner is the node's last effective
 //! move, which a deletion is too. A step's `Delete`, `Create` and `Move`
 //! items for a node are applied only while that winner is this peer's own
-//! effective op. So an undo or redo never moves a node from where another
-//! peer put it, never deletes a node another peer moved since, and never
+//! effective op. So an undo or redo does not move a node from where another
+//! peer put it, does not delete a node another peer moved since, and does not
 //! revives a node another peer deleted. A move that puts a node back is
 //! recorded as restoring the op that had placed it there ([`Note::placed_by`]),
 //! so that place stays its writer's. Another peer's concurrent move that lost

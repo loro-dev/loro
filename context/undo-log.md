@@ -104,7 +104,14 @@ The inverse must equal what the checkout reports. Rules found by that check:
 happened — only this peer's writes that are still in effect are reverted, the
 remaining writes (including other peers' concurrent ones) re-decide each
 target, nothing another peer's op currently decides is overwritten, deleted or
-revived, and a value an undo restored keeps its original writer.
+revived, and a value an undo restored keeps its original writer. One
+exception: a tree node's losing concurrent move is not replayed; the node
+returns to its place at the step's deps.
+
+`undo()`/`redo()` return `false` when the step generated no local op. That is
+the case when nothing of the item is still this peer's to revert, and also
+when everything it would restore is already there (a delete of a key that is
+already deleted, a set to the value the target already has).
 
 **Rule.** An undo or redo step may revert an op only if this peer wrote it
 and it is in effect now (the winning op of its target). Any op of this peer
@@ -341,13 +348,13 @@ check, and the provenance record is what later steps need.
 **Rebased over what happened to the container the step writes.** Both diffs
 are keyed by container, and the inverse names originals. When the step follows
 an original to a copy ([movable-list-apply-diff.md](movable-list-apply-diff.md),
-"Remaps are followed lazily"), the last rebase uses the stack's remote changes
-of the *copy* (`ContainerView::later_as_the_step_meets_it`, handed to
+"Remaps are followed lazily"), the last rebase uses the stack's recorded
+changes of the *copy* (`ContainerView::later_as_the_step_meets_it`, handed to
 `undo::undo` through `on_last_event_a`, so it is decided before the rebase and
 before the ownership stage). The copy's entry holds what happened to the
 original until it was copied and to the copy since: when a step recreates a
-container, `UndoManager::perform` gives the copy the remote changes every
-stack row has for the original (`remap::copy_remote_changes`,
+container, `UndoManager::perform` gives the copy the changes every stack row
+has recorded for the original (`remap::copy_recorded_changes`,
 `ElementRemap::take_new_copies`), and later events on the copy compose onto
 them. The step that makes the copy does not rebase those rows over its
 inverse of the original, which is the original's whole content
@@ -360,31 +367,67 @@ scalar element in the same place was undone) and shifted text positions. The
 followed pairs also re-key the inverse that the stacks' remote rows are rebased
 over afterwards (`ContainerView::onto_copies`).
 
-**Changes a paused manager did not see.** An import into a checked-out
-document emits no import event; the changes show up in the checkout back to
-the latest version, which a paused manager does not compose into its stacks
-(an unpaused one clears them). So when a paused manager sees a checkout and
-the op log's version differs from the one at its previous paused checkout
-(`UndoManagerInner::oplog_at_paused_checkout`), both stacks note the stretch
-and close their last row (`Stack::seal_missed_changes`, `Stack::missed`):
-what comes later goes to a new row. Before the next undo/redo,
-`UndoManager::add_missed_changes` reads each stretch from history once
-(`LoroDoc::diff_events(from, to)`, a checkout there and back) and composes it
-onto the closed row, where it belongs in time. A paused preview that imports
-nothing notes nothing.
+**Changes that reached the state without an event.** The stacks learn of
+changes from events: local commits and imports. The state can also move with
+no such event. An import into a detached document (`detach()`, or a checkout
+to an old version) emits none and shows up when the document is attached
+again, in a checkout event that an unpaused manager answers by clearing its
+stacks and a paused one ignores (composing a way there and a way back would
+not cancel out).
 
-Why not rebase a step over a plain version diff from its last op to the
-latest version: that diff also holds this peer's own later undo/redo pairs,
-and a deletion followed by its re-insertion does not cancel in a positional
-diff (`undo_sub_sub_container` then redid a deletion as nothing). The stacks'
-rows hold remote changes only, and are rebased over own steps one by one.
+So the manager does not rely on any entry point to report this. It keeps the
+state version its stacks are in sync with (`UndoManagerInner::in_sync_with`):
+each local-commit and import event moves it (`UndoManagerInner::observe`), and
+it is compared with where the state actually is
+
+- when an event arrives whose `from` is not that version, and
+- before every undo/redo and on `resume()` (`UndoManager::catch_up`).
+
+If the state is *ahead* of it (it holds everything it held then), the stretch
+in between was missed, and it is read from history once
+(`LoroDoc::diff_events(from, to)`, a checkout there and back) and composed
+onto the stack row that was current when it happened:
+
+- found before an undo/redo or on resume, that is the last row, and it is
+  composed right away;
+- found when an event arrives, the event must not be recorded before it, but
+  history cannot be read inside an event callback. Both stacks note the stretch
+  and close their last row (`Stack::seal_missed_changes`, `Stack::missed`), so
+  the event and what follows go to a new row, and `catch_up` composes the
+  stretch onto the closed row later.
+
+Two separate periods away are two stretches; each distinct one is read once.
+A stretch that cannot be read (a manual transaction is open) is not noted;
+the call returns the error and the next one tries again.
+
+What a stretch holds: the changes-only diff between its two state versions.
+It is not filtered by peer. In practice it holds what was imported while the
+document was detached, since every local commit reaches the manager as an
+event. A state that is not ahead (a paused manager's document sits at an old
+version) notes nothing and leaves `in_sync_with` alone; the stretch is noted
+when the state is ahead again. In detached editing a commit's event reports
+the op log's version as `to`, so the state's own version is read there
+(`state_after_event`); an import that has not reached the state is nothing to
+catch up with.
+
+Why a step is not rebased over a plain version diff from its last op to the
+current version instead: that diff also holds this peer's own later undo/redo
+pairs, and a deletion followed by its re-insertion does not cancel in a
+positional diff (`undo_sub_sub_container` then redid a deletion as nothing).
+A row holds the changes after its items that are not this manager's own
+steps: import events, local commits it does not record (paused, or an excluded
+origin), and caught-up stretches. It is rebased over own undo/redo steps one
+by one.
 
 Tests: `undo_of_an_old_child_edit_reaches_the_copy_after_the_original_came_and_went`
 (scalar, map, nested map, mergeable map), `..._old_text_edit_...`,
 `undo_on_a_copy_is_rebased_over_changes_that_arrived_while_paused_and_detached`
 (text, list, movable list; grouped; attached and paused+detached),
 `undo_on_a_copy_is_rebased_over_changes_made_to_the_original_before_it_was_copied`,
-`undo_is_rebased_over_changes_that_arrived_while_paused_and_detached`.
+`undo_is_rebased_over_changes_that_arrived_while_paused_and_detached`,
+`undo_catches_up_with_changes_it_got_no_event_for` (`detach()` and checkout,
+`resume` before and after attaching),
+`undo_in_detached_editing_ignores_an_import_that_did_not_reach_the_state`.
 
 Before 2026-11-26 maps used the same `left_prior = true` as text, so undoing
 `set("k")` deleted a peer's later write to `k`, and redo wrote the undone value

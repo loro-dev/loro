@@ -26,6 +26,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   remaining writes (including other peers' concurrent ones) re-decide each
   target, nothing another peer's op currently decides is overwritten, deleted
   or revived, and a value an undo restored keeps its original writer.
+  One exception: a tree node's losing concurrent move is not replayed; the node
+  returns to its place at the step's deps.
   Stated with its four rules in `crates/loro-internal/src/undo/ownership.rs`
   and [context/undo-log.md](context/undo-log.md), "Which ops an undo may revert".
 - Undo/redo item boundaries when remote edits make an inverse a no-op:

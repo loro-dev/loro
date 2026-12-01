@@ -6,7 +6,13 @@
 //! reverted, the remaining writes (including other peers' concurrent ones)
 //! re-decide each target, nothing another peer's op currently decides is
 //! overwritten, deleted or revived, and a value an undo restored keeps its
-//! original writer.
+//! original writer. One exception: a tree node's losing concurrent move is
+//! not replayed; the node returns to its place at the step's deps.
+//!
+//! The rules are enforced for the kinds of target in the table below. Text
+//! and list content has no winner: an undo removes the content this peer
+//! inserted and re-inserts what it deleted, at positions rebased over later
+//! changes.
 //!
 //! As four rules, for each target a step would write:
 //!

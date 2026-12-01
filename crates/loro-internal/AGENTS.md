@@ -24,6 +24,8 @@ over graceful degradation.
   remaining writes (including other peers' concurrent ones) re-decide each
   target, nothing another peer's op currently decides is overwritten, deleted
   or revived, and a value an undo restored keeps its original writer.
+  One exception: a tree node's losing concurrent move is not replayed; the node
+  returns to its place at the step's deps.
   `decide` runs once per step for every kind of target; `provenance.rs` holds a step's ops and the restore chains, and
   `txn.rs` `RestoreRecorder` logs what each undo op restores when it is written:
   [../../context/undo-log.md](../../context/undo-log.md), "Which ops an undo may revert".

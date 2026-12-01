@@ -6402,19 +6402,20 @@ impl UndoManager {
 
     /// Undo the last operation.
     ///
-    /// Undo only reverts this peer's own changes that are still in effect. It
-    /// never overwrites, deletes or revives what another peer's change decides
-    /// now: if a collaborator has since set the same map key, list element,
-    /// text style or tree node position, or deleted the element or node, that
-    /// part of the item is left as it is. Where this peer's change had won
-    /// over a collaborator's concurrent one, undoing it shows the
-    /// collaborator's value.
+    /// Undo reverts this peer's own changes that are still in effect. Where a
+    /// collaborator's change now decides a map key, a movable-list element's
+    /// value or position, a text style or a tree node's position (or deleted
+    /// that element or node), undo leaves that part as it is. Where this
+    /// peer's change had won over a collaborator's concurrent one, undoing it
+    /// shows the collaborator's value; a tree node is the exception and goes
+    /// back to where it was before this peer's move.
     ///
     /// Consumes at most one history item, as defined by grouping and the merge
-    /// interval. Returns whether local operations were generated. A no-op item
-    /// (nothing of it is still this peer's to revert) is consumed and returns
-    /// false without undoing earlier items. Use `canUndo()` to check whether
-    /// history remains.
+    /// interval. Returns whether local operations were generated. An item that
+    /// generates none (nothing of it is still this peer's to revert, or what
+    /// it would restore is already there) is consumed and returns false
+    /// without undoing earlier items. Use `canUndo()` to check whether history
+    /// remains.
     ///
     /// Throws without changing the doc if the step would have to recreate a
     /// container of a type unknown to this version (created by a newer
