@@ -603,6 +603,161 @@ fn one_import_judges_a_bounded_number_of_steps() {
     assert_eq!(undo.undo_count(), 0);
 }
 
+/// A step is only judged when its recorded inverse still fits in the bytes
+/// the remote change has left: two steps of about 40 KiB each are not both
+/// judged by one import (the budget is 64 KiB).
+#[test]
+fn the_byte_budget_is_checked_before_a_step_is_judged() {
+    let a = LoroDoc::new_auto_commit();
+    let b = LoroDoc::new_auto_commit();
+    a.set_peer_id(1).unwrap();
+    b.set_peer_id(2).unwrap();
+    let big = "x".repeat(40_000);
+    a.get_map("map").insert("k1", big.as_str()).unwrap();
+    a.get_map("map").insert("k2", big.as_str()).unwrap();
+    a.commit_then_renew();
+    let undo = UndoManager::new(&a);
+    undo.set_merge_interval(0);
+    // Each step's inverse holds the 40 KiB value it replaced.
+    for key in ["k1", "k2"] {
+        a.get_map("map").insert(key, 1).unwrap();
+        a.commit_then_renew();
+    }
+    assert!(undo.used_bytes() > 80_000);
+    send(&a, &b);
+    b.get_map("map").insert("k1", 2).unwrap();
+    b.get_map("map").insert("k2", 2).unwrap();
+    b.commit_then_renew();
+    JUDGED.with(|n| n.set(0));
+    send(&b, &a);
+    // Both steps are dead; the second one's inverse does not fit any more.
+    assert_eq!(JUDGED.with(|n| n.get()), 1);
+    assert_eq!(undo.undo_count(), 1);
+    // The next remote change that reaches the manager goes on.
+    b.get_map("other").insert("k", 1).unwrap();
+    b.commit_then_renew();
+    send(&b, &a);
+    assert_eq!(JUDGED.with(|n| n.get()), 2);
+    assert_eq!(undo.undo_count(), 0);
+}
+
+/// The budget is one per remote change for all undo managers of the
+/// document, not one per manager.
+#[test]
+fn all_managers_of_a_document_share_one_budget_per_import() {
+    let a = LoroDoc::new_auto_commit();
+    let b = LoroDoc::new_auto_commit();
+    a.set_peer_id(1).unwrap();
+    b.set_peer_id(2).unwrap();
+    let managers: Vec<_> = (0..8)
+        .map(|_| {
+            let undo = UndoManager::new(&a);
+            undo.set_merge_interval(0);
+            undo
+        })
+        .collect();
+    for i in 0..100 {
+        a.get_text("text").insert(i, "x", PosType::Unicode).unwrap();
+        a.commit_then_renew();
+    }
+    send(&a, &b);
+    b.get_text("text").delete(0, 100, PosType::Unicode).unwrap();
+    b.commit_then_renew();
+    JUDGED.with(|n| n.set(0));
+    send(&b, &a);
+    let per_event = dead_steps::MAX_JUDGED_STEPS_PER_EVENT;
+    assert_eq!(JUDGED.with(|n| n.get()), per_event);
+    let dropped: usize = managers.iter().map(|m| m.dropped_dead_steps()).sum();
+    assert_eq!(dropped, per_event);
+    // Each manager finishes its own stack when it is used.
+    for undo in &managers {
+        assert!(!undo.undo().unwrap());
+        assert!(!undo.can_undo());
+    }
+}
+
+/// Two managers judge at the same time (`resume()` on two threads): the
+/// document's dead-container cache is as usable afterwards as without any
+/// manager. (A switch that the dry run turned off and on again was left off
+/// by such a race.)
+#[test]
+fn concurrent_judges_leave_the_dead_container_cache_usable() {
+    let run = |managers: usize| {
+        let a = LoroDoc::new_auto_commit();
+        let b = LoroDoc::new_auto_commit();
+        a.set_peer_id(1).unwrap();
+        b.set_peer_id(2).unwrap();
+        let managers: Vec<_> = (0..managers)
+            .map(|_| {
+                let undo = UndoManager::new(&a);
+                undo.set_merge_interval(0);
+                undo
+            })
+            .collect();
+        let texts: Vec<_> = ["x", "y"]
+            .into_iter()
+            .map(|key| {
+                let text = a
+                    .get_map("map")
+                    .insert_container(key, TextHandler::new_detached())
+                    .unwrap();
+                a.commit_then_renew();
+                text.insert(0, "mine", PosType::Unicode).unwrap();
+                a.commit_then_renew();
+                text
+            })
+            .collect();
+        send(&a, &b);
+        // The changes arrive while the document is detached: the managers
+        // learn of them, and judge, in `resume()`.
+        for undo in &managers {
+            undo.pause();
+        }
+        a.detach();
+        b.get_map("map").insert("x", 0).unwrap();
+        b.get_map("map").insert("y", 0).unwrap();
+        b.commit_then_renew();
+        send(&b, &a);
+        a.checkout_to_latest();
+        let barrier = std::sync::Barrier::new(managers.len().max(1));
+        let managers: Vec<UndoManager> = std::thread::scope(|scope| {
+            let handles: Vec<_> = managers
+                .into_iter()
+                .map(|undo| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        undo.resume();
+                        undo
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(!a.is_detached(), "a resume left the document detached");
+        let after_judging = a.state.lock().dead_cache_len();
+        // Ordinary queries cache what they find.
+        for text in &texts {
+            assert!(text.is_deleted());
+        }
+        let after_queries = a.state.lock().dead_cache_len();
+        let left: Vec<_> = managers.iter().map(|m| m.undo_count()).collect();
+        (after_judging, after_queries, left)
+    };
+    let (plain_before, plain_after, _) = run(0);
+    assert!(plain_after > plain_before);
+    for round in 0..24 {
+        let (before, after, left) = run(2);
+        assert_eq!(
+            (before, after),
+            (plain_before, plain_after),
+            "round {round}"
+        );
+        // Both managers caught up and dropped their four dead steps.
+        assert_eq!(left, vec![0, 0], "round {round}");
+    }
+}
+
 /// Judging is a dry run: it adds nothing to the document's dead-container
 /// cache. Two replicas get the same edits and imports; only one has an undo
 /// manager, whose steps are judged when their container goes away.

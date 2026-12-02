@@ -250,7 +250,7 @@ fn tree_state<'a>(state: &'a mut DocState, tree: &ContainerID) -> Option<&'a Tre
 /// registered.
 fn is_deleted(state: &mut DocState, cid: &ContainerID) -> bool {
     match state.arena.id_to_idx(cid) {
-        Some(idx) => state.is_deleted(idx),
+        Some(idx) => state.is_deleted_uncached(idx),
         None => !state.get_reachable(cid),
     }
 }

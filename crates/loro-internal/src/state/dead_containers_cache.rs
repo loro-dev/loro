@@ -11,9 +11,6 @@ pub(super) struct DeadContainersCache {
     final_deletions: FxHashSet<ContainerIdx>,
     /// Cut off at a Tree or MovableList edge: a later move can revive them.
     revivable: FxHashSet<ContainerIdx>,
-    /// While set, queries add nothing: a read-only pass over the document
-    /// (`undo::dead_steps`) leaves the cache as it found it.
-    frozen: bool,
 }
 
 /// Whether a container is in the document, and if not, whether it can come
@@ -67,11 +64,12 @@ impl DocState {
         self.dead_containers_cache.clear();
     }
 
-    /// Stop (or resume) adding to the dead-container cache; returns the
-    /// previous setting. For passes that must not change what the document
-    /// holds, such as the dry run of an undo step.
-    pub(crate) fn freeze_dead_container_cache(&mut self, frozen: bool) -> bool {
-        std::mem::replace(&mut self.dead_containers_cache.frozen, frozen)
+    /// [`Self::is_deleted`] without the cache: reads none and adds nothing.
+    /// The undo manager asks this way, also when it only tries a step out
+    /// (`undo::dead_steps`): such a dry run must leave the document as it
+    /// found it, whatever other threads do meanwhile.
+    pub(crate) fn is_deleted_uncached(&mut self, idx: ContainerIdx) -> bool {
+        self.presence(idx) != Presence::Alive
     }
 
     /// Whether `idx` is in the document, and if not, whether it can come
@@ -151,7 +149,7 @@ impl DocState {
         // A mergeable ancestor can be deleted and later reactivated by changing the parent map's
         // marker. Do not cache deletion for any descendant whose liveness depends on that
         // logical edge, including ordinary children nested inside a mergeable map.
-        if is_deleted && !depends_on_mergeable_edge && !self.dead_containers_cache.frozen {
+        if is_deleted && !depends_on_mergeable_edge {
             match cut_at.map(|parent| parent.get_type()) {
                 Some(ContainerType::Map | ContainerType::List) => {
                     self.dead_containers_cache.final_deletions.extend(visited)

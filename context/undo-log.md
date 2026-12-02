@@ -112,7 +112,8 @@ changes are removed from the stacks when those changes arrive
 (`undo/dead_steps.rs`,
 [undo-history-boundaries.md](undo-history-boundaries.md), "Dead steps are
 dropped"). There: only the top step of a stack is judged; one import judges at
-most 16 steps and the rest follows on later imports or the next undo/redo; a
+most 16 steps (64 KiB of inverses) for all managers of the document, and the
+rest follows on later changes that emit an event or on the next undo/redo; a
 step inside a container that is only hidden (it can come back with its own
 id) is kept; nothing is judged while the document is detached.
 
@@ -417,6 +418,15 @@ onto the stack row that was current when it happened:
   stretch onto the closed row later.
 
 Two separate periods away are two stretches; each distinct one is read once.
+
+The read checks the document out and back, so it runs under the writer gate
+(`LoroMutex::lock_exclusive`, [undo-atomicity.md](undo-atomicity.md)): an
+undo/redo holds it already, and `resume()` takes it for the catch-up. Without
+it two managers resumed on two threads could leave the document detached (the
+second `diff_events` started between the first one's release of the
+transaction lock and its re-attaching, and took the document for a detached
+one); `concurrent_judges_leave_the_dead_container_cache_usable`
+(`undo/dead_steps_tests.rs`) runs that.
 
 When a read fails (a manual transaction is open: `diff_events` returns
 `DuplicatedTransactionError`), nothing is lost. A stretch found by `catch_up`

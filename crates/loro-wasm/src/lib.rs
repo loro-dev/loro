@@ -6487,10 +6487,12 @@ impl UndoManager {
     /// effect can still be on top, so this is `true` although only such steps
     /// are left, when:
     ///
-    /// - one import left more than 16 steps with no effect (or more than
-    ///   64 KiB of recorded steps): it removes 16, the following imports
-    ///   remove 16 more each, and the next `undo()`/`redo()`/`resume()`
-    ///   finishes;
+    /// - one import left more steps with no effect than it may check: at
+    ///   most 16 steps and 64 KiB of recorded steps per import, for all undo
+    ///   managers of the document together. The following imports that
+    ///   change something visible each check as many again (an import that
+    ///   changes nothing visible does not), and the next
+    ///   `undo()`/`redo()`/`resume()` finishes for its manager;
     /// - other peers changed an element of the top step's movable list more
     ///   than 64 times without leaving the step dead, or the step touched
     ///   more than 32 containers: Loro stops re-checking it on import;
@@ -6499,9 +6501,10 @@ impl UndoManager {
     ///   edits the manager does not record;
     /// - the step is one Loro cannot check in advance (see `undo()`).
     ///
-    /// In the first two cases the next `undo()` checks first and performs a
-    /// step that has an effect. While the document is detached, and for a
-    /// step that cannot be checked, it consumes the step and returns
+    /// In the first two cases the next `undo()` checks first and performs
+    /// the first step that has an effect; if none is left it returns
+    /// `false` and this turns `false`. While the document is detached, and
+    /// for a step that cannot be checked, it consumes the step and returns
     /// `false`, as before.
     ///
     /// A step inside a container that is only hidden is kept, because the

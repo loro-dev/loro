@@ -423,7 +423,7 @@ fn keep_owned_map_keys(
         // A deleted container (a removed child map, a deleted tree node's
         // metadata) comes back whole: the step reverts the deletion it wrote,
         // and the contents return with it, whoever wrote them.
-        if state.is_deleted(idx) {
+        if state.is_deleted_uncached(idx) {
             continue;
         }
         state.with_state(idx, |s| {
@@ -553,7 +553,7 @@ fn keep_owned_tree_positions(
         let Some(idx) = doc.arena.id_to_idx(resolve(container_remap, cid)) else {
             continue;
         };
-        let comes_back_whole = state.is_deleted(idx);
+        let comes_back_whole = state.is_deleted_uncached(idx);
         let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
             continue;
         };

@@ -40,11 +40,15 @@
 //! When the top step is dead it is dropped and the next one is judged, until
 //! one is kept or the budget runs out: one remote change judges at most
 //! [`MAX_JUDGED_STEPS_PER_EVENT`] steps and reads at most
-//! [`MAX_JUDGED_BYTES_PER_EVENT`] of recorded inverses ([`Budget`]). What it
-//! leaves is judged on the following remote changes, and an undo/redo or
-//! `resume()` finishes it before a step is picked. So `can_undo()` can lag
-//! behind (it is `true` while only dead steps that were not judged yet are
-//! left), but a call does not consume a dead step that could be judged.
+//! [`MAX_JUDGED_BYTES_PER_EVENT`] of recorded inverses, for all undo managers
+//! of the document together ([`Budget`], [`EventBudget`]). A step is only
+//! judged when its inverse still fits in the bytes that are left. What a
+//! change leaves is judged on the following remote changes that reach the
+//! manager as an event (an import that changes nothing visible emits none),
+//! and an undo/redo or `resume()` finishes it before a step is picked. So
+//! `can_undo()` can lag behind (it is `true` while only dead steps that were
+//! not judged yet are left), but a call does not consume a dead step that
+//! could be judged.
 //!
 //! Dropping does what a no-op undo of the step did to the
 //! stacks, except that the user did not pop anything: the row's diff is
@@ -75,8 +79,10 @@
 //! places; it is not judged when it is recorded.
 //!
 //! **Judging is a dry run.** It changes nothing in the document: no op, no
-//! event, no version, and no entry of the dead-container cache
-//! ([`ReadOnly`]).
+//! event, no version, and no entry of the dead-container cache. Everything
+//! on its way asks for liveness without that cache (`DocState::presence`,
+//! `DocState::is_deleted_uncached`); there is no switch to turn off and on
+//! again, so judges on several threads cannot get in each other's way.
 //!
 //! **Cost.** Nothing runs without an `UndoManager`. With one, an import whose
 //! events do not touch the top step's containers costs one hash probe per
@@ -111,6 +117,7 @@ use crate::{
     event::{ContainerDiff, Diff},
     loro::resolve_container_remap,
     state::Presence,
+    version::Frontiers,
     LoroDoc,
 };
 
@@ -129,17 +136,22 @@ const MAX_WATCHED_CONTAINERS: usize = 32;
 /// a movable-list element the step touched that leave the step alive.
 const MAX_OPAQUE_JUDGES: u32 = 64;
 
-/// How much judging one remote change may cause: an import that kills many
-/// steps at once drops this many, and the following imports go on (the next
-/// undo/redo or `resume()` finishes). Without it one import judged the whole
+/// How much judging one remote change may cause, for all undo managers of
+/// the document together: an import that kills many steps at once drops this
+/// many, and the following remote changes go on (an undo/redo or `resume()`
+/// finishes its own manager's). Without it one import judged the whole
 /// stack: 8.7 ms for 10,000 dead steps.
 pub(crate) const MAX_JUDGED_STEPS_PER_EVENT: usize = 16;
 
-/// The same bound in bytes of recorded inverses read.
+/// The same bound in bytes of recorded inverses read by the judge. A step is
+/// only judged when its inverse still fits; one that does not waits for the
+/// next remote change. (Any step that is judged at all fits a fresh budget:
+/// [`MAX_JUDGED_INVERSE_BYTES`] is the same number.)
 pub(crate) const MAX_JUDGED_BYTES_PER_EVENT: usize = MAX_JUDGED_INVERSE_BYTES;
 
 /// How many steps a round of judging may still judge, and how many bytes of
 /// recorded inverses it may still read.
+#[derive(Debug)]
 pub(crate) struct Budget {
     steps: usize,
     bytes: usize,
@@ -147,11 +159,15 @@ pub(crate) struct Budget {
 
 impl Budget {
     /// For a remote change: bounded, so that an import stays cheap.
-    pub(crate) fn per_event() -> Self {
+    fn per_event() -> Self {
         Self {
             steps: MAX_JUDGED_STEPS_PER_EVENT,
             bytes: MAX_JUDGED_BYTES_PER_EVENT,
         }
+    }
+
+    fn empty() -> Self {
+        Self { steps: 0, bytes: 0 }
     }
 
     /// For an undo/redo call or `resume()`: the user asked for the stacks to
@@ -163,38 +179,61 @@ impl Budget {
         }
     }
 
-    /// Takes the cost of judging `item`; `false` when nothing is left.
+    /// Takes the cost of judging `item`, before it is judged; `false` when
+    /// it does not fit in what is left (the step then waits).
+    ///
+    /// A step whose inverse is over [`MAX_JUDGED_INVERSE_BYTES`] costs a
+    /// step and no bytes: the judge keeps it without reading it.
     pub(super) fn take(&mut self, item: &StackItem) -> bool {
-        if self.steps == 0 || self.bytes == 0 {
+        let bytes = item.inverse.as_ref().map_or(0, |inv| inv.estimated_bytes());
+        let bytes = if bytes > MAX_JUDGED_INVERSE_BYTES {
+            0
+        } else {
+            bytes
+        };
+        if self.steps == 0 || bytes > self.bytes {
             return false;
         }
         self.steps -= 1;
-        let bytes = item.inverse.as_ref().map_or(0, |inv| inv.estimated_bytes());
-        self.bytes = self.bytes.saturating_sub(bytes.max(1));
+        self.bytes -= bytes;
         true
     }
 }
 
-/// While this lives, reads of the document add nothing to its dead-container
-/// cache: judging a step is a dry run and leaves the document as it found it.
-pub(super) struct ReadOnly<'a> {
-    doc: &'a LoroDoc,
-    was_frozen: bool,
+/// The judging budget of the remote change a document is delivering, shared
+/// by its undo managers (`LoroDocInner::dead_step_budget`): each manager's
+/// callback takes what is left and gives the rest back.
+#[derive(Debug, Default)]
+pub(crate) struct EventBudget {
+    /// The change the budget is for: the state's version before and after.
+    event: Option<(Frontiers, Frontiers)>,
+    left: Option<Budget>,
 }
 
-impl<'a> ReadOnly<'a> {
-    pub(super) fn new(doc: &'a LoroDoc) -> Self {
-        let was_frozen = doc.state.lock().freeze_dead_container_cache(true);
-        Self { doc, was_frozen }
+impl EventBudget {
+    /// What is left for the change `from -> to`; a new change starts with a
+    /// full budget.
+    pub(crate) fn take(&mut self, from: &Frontiers, to: &Frontiers) -> Budget {
+        if !self.is_for(from, to) {
+            self.event = Some((from.clone(), to.clone()));
+            self.left = Some(Budget::per_event());
+        }
+        self.left
+            .replace(Budget::empty())
+            .unwrap_or_else(Budget::empty)
     }
-}
 
-impl Drop for ReadOnly<'_> {
-    fn drop(&mut self) {
-        self.doc
-            .state
-            .lock()
-            .freeze_dead_container_cache(self.was_frozen);
+    /// What a manager did not use of the budget of `from -> to`.
+    pub(crate) fn give_back(&mut self, from: &Frontiers, to: &Frontiers, left: Budget) {
+        if self.is_for(from, to) {
+            self.left = Some(left);
+        }
+    }
+
+    fn is_for(&self, from: &Frontiers, to: &Frontiers) -> bool {
+        self.event
+            .as_ref()
+            .is_some_and(|(f, t)| f == from && t == to)
     }
 }
 
@@ -265,7 +304,6 @@ pub(crate) fn dead_step_inverse(
     let sealed = inverse
         .seal()
         .filter(|inv| inv.span == *span && inv.deps == *deps)?;
-    let _read_only = ReadOnly::new(doc);
     // Content the step puts back is written wherever its position ends up
     // (and a counter always changes): nothing to compute while the container
     // is there, or can come back.
@@ -747,7 +785,6 @@ impl TopWatch {
         if !self.watched {
             return false;
         }
-        let _read_only = ReadOnly::new(doc);
         let mut due = false;
         if events.iter().any(|e| item.affected_cids.contains(&e.id)) {
             match &mut self.parts {

@@ -231,6 +231,7 @@ impl LoroDoc {
                 first_commit_from_peer_subs: SubscriberSetWithQueue::new(),
                 undo_managers: crate::sync::Mutex::new(Vec::new()),
                 active_undo_managers: std::sync::atomic::AtomicUsize::new(0),
+                dead_step_budget: Default::default(),
                 memory_budget: crate::sync::Mutex::new(MemoryBudget::default()),
                 budget_flags: std::sync::atomic::AtomicU8::new(0),
                 kv_block_cache,

@@ -1879,10 +1879,14 @@ impl UndoManagerInner {
     /// `events`, changes that are not this manager's steps (an import, or a
     /// local commit it does not record), were composed into the stacks. A
     /// top step they left with no effect is dropped (`dead_steps`).
+    ///
+    /// `event` is the change, for its judging budget: all undo managers of
+    /// the document share one budget per change (`dead_steps::EventBudget`).
     fn after_remote_events(
         &mut self,
         doc: &std::sync::Weak<crate::LoroDocInner>,
         peer: PeerID,
+        event: &crate::event::DocDiff,
         events: &[&ContainerDiff],
         container_remap: &FxHashMap<ContainerID, ContainerID>,
         element_remap: &Mutex<movable_list::ElementRemap>,
@@ -1908,15 +1912,13 @@ impl UndoManagerInner {
             stack.watch_remote_events(&doc, peer, events, container_remap, &element_remap);
         }
         if self.undo_stack.judge_due || self.redo_stack.judge_due {
-            // Bounded per remote change: an import that kills many steps at
-            // once drops some of them, and the next ones go on.
-            self.drop_dead_steps(
-                &doc,
-                peer,
-                container_remap,
-                &element_remap,
-                dead_steps::Budget::per_event(),
-            );
+            // Bounded per remote change, for all managers of the document
+            // together: an import that kills many steps at once drops some
+            // of them, and the next changes go on.
+            let (from, to) = (&event.state_from, &event.to);
+            let mut budget = doc.dead_step_budget.lock().take(from, to);
+            self.drop_dead_steps(&doc, peer, container_remap, &element_remap, &mut budget);
+            doc.dead_step_budget.lock().give_back(from, to, budget);
         }
     }
 
@@ -1944,7 +1946,7 @@ impl UndoManagerInner {
         peer: PeerID,
         container_remap: &FxHashMap<ContainerID, ContainerID>,
         element_remap: &movable_list::ElementRemap,
-        mut budget: dead_steps::Budget,
+        budget: &mut dead_steps::Budget,
     ) {
         if !self.drop_dead_steps {
             self.undo_stack.judge_due = false;
@@ -1977,7 +1979,7 @@ impl UndoManagerInner {
         };
         for stack in [&mut self.undo_stack, &mut self.redo_stack] {
             if stack.judge_due {
-                self.dropped_dead_steps += stack.drop_dead_top_steps(&mut judge, &mut budget);
+                self.dropped_dead_steps += stack.drop_dead_top_steps(&mut judge, budget);
             }
         }
     }
@@ -2349,7 +2351,7 @@ impl UndoManager {
             self.peer(),
             &self.container_remap.lock(),
             &self.element_remap.lock(),
-            dead_steps::Budget::unlimited(),
+            &mut dead_steps::Budget::unlimited(),
         );
         Ok(())
     }
@@ -2373,7 +2375,7 @@ impl UndoManager {
             self.peer(),
             &self.container_remap.lock(),
             &self.element_remap.lock(),
-            dead_steps::Budget::unlimited(),
+            &mut dead_steps::Budget::unlimited(),
         );
     }
 
@@ -2466,6 +2468,7 @@ impl UndoManager {
                         inner.after_remote_events(
                             &doc_weak,
                             peer_clone.load(std::sync::atomic::Ordering::Relaxed),
+                            event.event_meta,
                             event.events,
                             &remap,
                             &element_remap_clone,
@@ -2504,6 +2507,7 @@ impl UndoManager {
                     inner.after_remote_events(
                         &doc_weak,
                         peer_clone.load(std::sync::atomic::Ordering::Relaxed),
+                        event.event_meta,
                         event.events,
                         &remap,
                         &element_remap_clone,
@@ -2961,14 +2965,16 @@ impl UndoManager {
     /// arrive (`dead_steps`), so this turns `false` without a call to `undo`.
     ///
     /// Exact once the top step has been judged. It is `true` with only dead
-    /// steps left when a remote change's budget ran out
-    /// (`dead_steps::MAX_JUDGED_STEPS_PER_EVENT`), the watch gave up on the
+    /// steps left when a remote change's budget ran out (16 steps and 64 KiB
+    /// per change for all managers of the document, `dead_steps::Budget`;
+    /// only changes that emit an event continue), the watch gave up on the
     /// top step (`dead_steps::TopWatch`), the document is detached (nothing
     /// is judged then), or the step cannot be judged without reading
-    /// history. In the first two cases [`Self::undo`] judges first; while
-    /// detached and for a step that cannot be judged it consumes the step
-    /// with `false` (context/undo-history-boundaries.md, "What `can_undo()`
-    /// knows").
+    /// history. In the first two cases [`Self::undo`] judges first and
+    /// performs the first step with an effect, or returns `false` when none
+    /// is left; while detached and for a step that cannot be judged it
+    /// consumes the step with `false` (context/undo-history-boundaries.md,
+    /// "What `can_undo()` knows").
     ///
     /// A step inside a container that is hidden but can come back with its
     /// own id (below a deleted tree node or movable-list element, or a
@@ -3071,6 +3077,13 @@ impl UndoManager {
     /// Resume the UndoManager after a [`Self::pause`].
     pub fn resume(&self) {
         self.lock_inner().borrow_mut().paused = false;
+        // Reading what was missed checks the document out and back
+        // (`LoroDoc::diff_events`), so other threads' writers are kept out
+        // as they are during an undo. Without this, two managers resumed on
+        // two threads could leave the document detached: the second read
+        // started between the first one's release of the transaction lock
+        // and its re-attaching, and took the document for a detached one.
+        let _exclusive = self.doc.txn.lock_exclusive();
         // What moved the state while paused and reached the stacks through no
         // event. If it cannot be read now, the next undo/redo tries again.
         let _ = self.catch_up();

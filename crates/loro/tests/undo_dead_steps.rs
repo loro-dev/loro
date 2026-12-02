@@ -861,3 +861,53 @@ fn nothing_is_dropped_while_the_document_is_detached() {
     assert_eq!(a.get_text("t").to_string(), "base");
     assert!(!undo.can_undo());
 }
+
+/// What a budget left is only picked up by a remote change that reaches the
+/// manager as an event. An import that changes nothing visible emits none:
+/// the stack stays as it is until the next visible change or the next
+/// undo/redo, which drops the rest before it picks its step.
+#[test]
+fn an_import_with_no_visible_change_does_not_continue_dropping() {
+    for all_dead in [false, true] {
+        let a = peer(1);
+        // History before the manager: a key this peer wrote with a high
+        // lamport, so that the third peer's write to it loses.
+        a.get_text("pad").insert(0, "0123456789").unwrap();
+        a.get_map("m2").insert("k", "a").unwrap();
+        a.commit();
+        let c = peer(3);
+        c.get_map("m2").insert("k", "c").unwrap();
+        c.commit();
+        let invisible = c.export(ExportMode::all_updates()).unwrap();
+
+        let mut undo = manager(&a);
+        if !all_dead {
+            step(&a, |a| a.get_map("m").insert("base", 1).unwrap());
+        }
+        let live = usize::from(!all_dead);
+        for i in 0..50 {
+            step(&a, |a| a.get_text("t").insert(i, "x").unwrap());
+        }
+        let b = peer(2);
+        remote(&a, &b, |b| b.get_text("t").delete(0, 50).unwrap());
+        assert_eq!(undo.undo_count(), live + 50 - 16);
+
+        let before = value(&a);
+        a.import(&invisible).unwrap();
+        assert_eq!(value(&a), before, "the import changed nothing visible");
+        assert_eq!(undo.undo_count(), live + 50 - 16, "and dropped nothing");
+        assert!(undo.can_undo());
+
+        // The undo drops the 34 dead steps first.
+        assert_eq!(undo.undo().unwrap(), !all_dead, "all dead: {all_dead}");
+        assert_eq!(undo.undo_count(), 0);
+        assert!(!undo.can_undo());
+        if all_dead {
+            // Nothing with an effect was left: the call changed nothing.
+            assert_eq!(value(&a), before);
+            assert!(!undo.can_redo());
+        } else {
+            assert_eq!(value(&a)["m"], json!({}));
+        }
+    }
+}

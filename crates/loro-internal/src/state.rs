@@ -1941,7 +1941,7 @@ impl DocState {
         if was_recording {
             self.start_recording();
         }
-        self.dead_containers_cache.clear();
+        self.dead_containers_cache = Default::default();
         self.alive_containers_cache = None;
     }
 
