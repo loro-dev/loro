@@ -290,7 +290,10 @@ export class UndoManager {
       previous.range.end === item.range.start &&
       !conflictsWithRemote &&
       (this.#groupDepth > 0 ||
-        (this.#mergeInterval > 0 && now - previous.timestamp < this.#mergeInterval));
+        // A backwards wall clock must not merge otherwise separate items.
+        (this.#mergeInterval > 0 &&
+          now >= previous.timestamp &&
+          now - previous.timestamp < this.#mergeInterval));
     if (merge) {
       previous.range = { start: previous.range.start, end: item.range.end };
       previous.meta = item.meta;
