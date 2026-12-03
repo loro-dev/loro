@@ -409,7 +409,7 @@ impl InnerStore {
             let container = match self.kv.get(&key) {
                 Some(bytes) => {
                     loaded_from_kv = true;
-                    ContainerWrapper::new_from_bytes(bytes)
+                    ContainerWrapper::new_resident_from_bytes(bytes)
                 }
                 None => {
                     if let Some(journal) = self.created_journal_stack.last_mut() {
@@ -442,7 +442,7 @@ impl InnerStore {
         let id = self.arena.get_container_id(idx).unwrap();
         let key = id.to_bytes();
         if let Some(v) = self.kv.get(&key) {
-            let c = ContainerWrapper::new_from_bytes(v);
+            let c = ContainerWrapper::new_resident_from_bytes(v);
             Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, c);
             self.note_state_loaded_from_kv(idx);
             return;
@@ -509,7 +509,7 @@ impl InnerStore {
             let id = self.arena.get_container_id(idx).unwrap();
             let key = id.to_bytes();
             if let Some(v) = self.kv.get(&key) {
-                let c = ContainerWrapper::new_from_bytes(v);
+                let c = ContainerWrapper::new_resident_from_bytes(v);
                 Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, c);
                 loaded_from_kv = true;
             }
@@ -560,6 +560,9 @@ impl InnerStore {
             let mut container = ContainerWrapper::new_from_bytes(v);
             let ans = f(&mut container);
             if container.has_cached_value() {
+                // Only a wrapper that stays resident copies its bytes; a read that keeps
+                // nothing drops the slice with the temporary wrapper.
+                container.detach_small_kv_bytes();
                 let now_materialized = container.is_materialized_state();
                 if now_materialized {
                     container.set_last_access_epoch(epoch);
@@ -1058,6 +1061,8 @@ impl InnerStore {
                     continue;
                 }
 
+                // Zero-copy on purpose: a full load keeps every entry of every block, so
+                // copying them would free nothing and add one allocation per container.
                 let container = ContainerWrapper::new_from_bytes(v);
                 Self::insert_entry(pages, live_pages, idx, container);
             }

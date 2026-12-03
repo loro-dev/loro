@@ -662,6 +662,23 @@ impl ContainerWrapper {
         Self::try_new_from_bytes(bytes).unwrap()
     }
 
+    /// A wrapper for `bytes` read from the KV store that stays resident in the store's
+    /// pages. A small value is copied out of its decoded KV block so that this wrapper does
+    /// not keep the whole block alive; see `crate::utils::detach_small_kv_value`.
+    pub(crate) fn new_resident_from_bytes(bytes: Bytes) -> Self {
+        Self::new_from_bytes(crate::utils::detach_small_kv_value(bytes))
+    }
+
+    /// Copy small lazy bytes out of their KV block, for a temporary wrapper that is about
+    /// to become resident. Offsets into the bytes stay valid: the copy is identical.
+    pub(crate) fn detach_small_kv_bytes(&mut self) {
+        if let ContainerData::Lazy(lazy) = &mut self.data {
+            if let Some(bytes) = lazy.bytes.take() {
+                lazy.bytes = Some(crate::utils::detach_small_kv_value(bytes));
+            }
+        }
+    }
+
     pub fn try_new_from_bytes(bytes: Bytes) -> LoroResult<Self> {
         let header = Self::decode_header(&bytes)?;
         Ok(Self {
