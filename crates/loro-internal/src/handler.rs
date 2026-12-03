@@ -2591,6 +2591,8 @@ impl TextHandler {
         value: LoroValue,
         pos_type: PosType,
     ) -> LoroResult<()> {
+        self.validate_text_boundary(start, pos_type)?;
+        self.validate_text_boundary(end, pos_type)?;
         match &self.inner {
             MaybeDetached::Detached(t) => {
                 let mut g = t.lock();
@@ -2675,6 +2677,8 @@ impl TextHandler {
         key: impl Into<InternalString>,
         pos_type: PosType,
     ) -> LoroResult<()> {
+        self.validate_text_boundary(start, pos_type)?;
+        self.validate_text_boundary(end, pos_type)?;
         match &self.inner {
             MaybeDetached::Detached(t) => self.mark_for_detached(
                 &mut t.lock().value,
