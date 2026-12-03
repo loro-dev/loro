@@ -529,7 +529,13 @@ impl MemKvStore {
 
             let block = table.read_block(block_idx);
             if !overlaps_mem {
-                builder.add_new_block(block);
+                if !builder.should_repack_block(&block)
+                    && meta.compression_type == self.compression_type
+                {
+                    table.with_raw_block(block_idx, |raw| builder.add_raw_block(meta, raw));
+                } else {
+                    builder.add_new_block(block);
+                }
                 continue;
             }
 

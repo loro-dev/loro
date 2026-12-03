@@ -333,29 +333,19 @@ impl SsTableBuilder {
         self.add_new_block_inner(&block);
     }
 
-    pub(crate) fn add_new_block(&mut self, block: Arc<Block>) {
-        let mut should_push_one_by_one =
-            self.block_builder.estimated_size() + block.data().len() + block.len() * 8
-                < self.block_size;
-        if !should_push_one_by_one && !self.include_none {
-            for (_, v) in BlockIter::new(block.clone()) {
-                if v.is_empty() {
-                    should_push_one_by_one = true;
-                }
-            }
-        }
+    pub(crate) fn should_repack_block(&self, block: &Block) -> bool {
+        self.block_builder.estimated_size() + block.data().len() + block.len() * 8 < self.block_size
+            || (!self.include_none && block.has_empty_value())
+    }
 
-        if should_push_one_by_one {
-            // data is small, push one by one
+    pub(crate) fn add_new_block(&mut self, block: Arc<Block>) {
+        if self.should_repack_block(&block) {
+            // data is small or has tombstones to strip, push one by one
             for (k, v) in BlockIter::new(block) {
                 self.add(k, v);
             }
         } else {
             self.finish_current_block();
-            if self.first_key.is_empty() {
-                self.first_key = block.first_key();
-            }
-
             self.first_key = block.first_key();
             self.last_key = block.last_key();
             self.add_new_block_inner(&block);
@@ -380,16 +370,20 @@ impl SsTableBuilder {
         let offset = self.data.len();
         let real_compression_type = block.encode(&mut self.data, self.compression_type);
         let is_large = block.is_large();
+        // Detach boundary keys once per block so metadata never pins external buffers.
+        let first_key = Bytes::copy_from_slice(&std::mem::take(&mut self.first_key));
+        let last_key = if is_large {
+            self.last_key = Bytes::new();
+            None
+        } else {
+            Some(Bytes::copy_from_slice(&std::mem::take(&mut self.last_key)))
+        };
         let meta = BlockMeta {
             offset,
             is_large,
             compression_type: real_compression_type,
-            first_key: std::mem::take(&mut self.first_key),
-            last_key: if is_large {
-                None
-            } else {
-                Some(std::mem::take(&mut self.last_key))
-            },
+            first_key,
+            last_key,
         };
         self.meta.push(meta);
     }
@@ -428,6 +422,7 @@ impl SsTableBuilder {
             .unwrap_or_default();
         let meta: Arc<[BlockMeta]> = Arc::from(self.meta);
         let meta_bytes = calc_meta_bytes(&meta);
+        let cached_blocks = CachedBlockSet::new(meta.len());
         let bloom = self
             .bloom_hashes
             .filter(|hashes| !hashes.is_empty())
@@ -441,6 +436,7 @@ impl SsTableBuilder {
             meta_bytes,
             meta_offset: meta_offset as usize,
             block_cache: SharedBlockCache::default_per_doc(),
+            cached_blocks,
             bloom,
         }
     }
@@ -466,6 +462,91 @@ fn calc_meta_bytes(meta: &[BlockMeta]) -> usize {
                 + m.last_key.as_ref().map_or(0, Bytes::len)
         })
         .sum()
+}
+
+#[derive(Debug)]
+pub(crate) enum CachedBlockSet {
+    Inline(AtomicU64),
+    Heap(Box<[AtomicU64]>),
+}
+
+impl CachedBlockSet {
+    fn new(num_blocks: usize) -> Self {
+        if num_blocks <= 64 {
+            Self::Inline(AtomicU64::new(0))
+        } else {
+            let words = num_blocks.div_ceil(64);
+            Self::Heap(
+                (0..words)
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            )
+        }
+    }
+
+    #[inline]
+    fn mark(&self, block_idx: usize) {
+        let bit = 1u64 << (block_idx & 63);
+        match self {
+            Self::Inline(word) => {
+                word.fetch_or(bit, Ordering::Relaxed);
+            }
+            Self::Heap(words) => {
+                words[block_idx >> 6].fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn has_any(&self) -> bool {
+        match self {
+            Self::Inline(word) => word.load(Ordering::Relaxed) != 0,
+            Self::Heap(words) => words.iter().any(|w| w.load(Ordering::Relaxed) != 0),
+        }
+    }
+
+    fn clear(&self) {
+        match self {
+            Self::Inline(word) => word.store(0, Ordering::Relaxed),
+            Self::Heap(words) => {
+                for word in words.iter() {
+                    word.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn drain_marked(&self, mut f: impl FnMut(usize)) {
+        match self {
+            Self::Inline(word) => {
+                let mut bits = word.swap(0, Ordering::Relaxed);
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    f(tz);
+                    bits &= bits - 1;
+                }
+            }
+            Self::Heap(words) => {
+                for (word_idx, word) in words.iter().enumerate() {
+                    let mut bits = word.swap(0, Ordering::Relaxed);
+                    let base = word_idx << 6;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        f(base + tz);
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline(_) => 0,
+            Self::Heap(words) => words.len() * std::mem::size_of::<AtomicU64>(),
+        }
+    }
 }
 
 type BlockCache = quick_cache::sync::Cache<(u64, usize), Arc<Block>, BlockDataWeighter>;
@@ -532,12 +613,12 @@ impl SharedBlockCache {
     }
 
     pub fn used_bytes(&self) -> usize {
-        let guard = self.inner.cache.read().unwrap();
+        let guard = self.inner.cache.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map_or(0, |c| c.weight() as usize)
     }
 
     pub fn clear(&self) {
-        let mut guard = self.inner.cache.write().unwrap();
+        let mut guard = self.inner.cache.write().unwrap_or_else(|e| e.into_inner());
         *guard = None;
     }
 
@@ -577,7 +658,7 @@ impl SharedBlockCache {
             .map(|p| p.inner.clone());
         let has_parent = parent_arc.is_some();
         {
-            let mut guard = self.inner.parent.write().unwrap();
+            let mut guard = self.inner.parent.write().unwrap_or_else(|e| e.into_inner());
             *guard = parent_arc;
         }
         self.inner.has_parent.store(has_parent, Ordering::Release);
@@ -609,7 +690,13 @@ impl SharedBlockCache {
         decode: impl FnOnce() -> Arc<Block>,
     ) -> Arc<Block> {
         if self.is_delegating_to_parent() {
-            let parent_arc = { self.inner.parent.read().unwrap().clone() };
+            let parent_arc = {
+                self.inner
+                    .parent
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            };
             if let Some(parent) = parent_arc {
                 return Self::get_or_insert_on_inner(
                     &parent,
@@ -623,6 +710,40 @@ impl SharedBlockCache {
         Self::get_or_insert_on_inner(&self.inner, table_id, block_idx, table_blocks_hint, decode)
     }
 
+    pub(crate) fn evict_table_blocks(&self, table_id: u64, cached_blocks: &CachedBlockSet) {
+        if !cached_blocks.has_any() {
+            return;
+        }
+        let parent_arc = if self.inner.has_parent.load(Ordering::Acquire) {
+            self.inner
+                .parent
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            None
+        };
+        let local_guard = self.inner.cache.read().unwrap_or_else(|e| e.into_inner());
+        let parent_guard = parent_arc
+            .as_ref()
+            .map(|p| p.cache.read().unwrap_or_else(|e| e.into_inner()));
+        let local_cache = local_guard.as_ref();
+        let parent_cache = parent_guard.as_ref().and_then(|g| g.as_ref());
+        if local_cache.is_none() && parent_cache.is_none() {
+            cached_blocks.clear();
+            return;
+        }
+        cached_blocks.drain_marked(|block_idx| {
+            let key = (table_id, block_idx);
+            if let Some(cache) = local_cache {
+                cache.remove(&key);
+            }
+            if let Some(cache) = parent_cache {
+                cache.remove(&key);
+            }
+        });
+    }
+
     fn get_or_insert_on_inner(
         inner: &SharedBlockCacheInner,
         table_id: u64,
@@ -634,16 +755,19 @@ impl SharedBlockCache {
         if max_bytes == 0 {
             return decode();
         }
-        {
-            let guard = inner.cache.read().unwrap();
-            if let Some(cache) = guard.as_ref() {
-                return cache
-                    .get_or_insert_with(&(table_id, block_idx), || Ok::<_, LoroError>(decode()))
-                    .expect("validated SSTable block cache insert should succeed");
+        let mut decode = Some(decode);
+        loop {
+            {
+                let guard = inner.cache.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(cache) = guard.as_ref() {
+                    return cache
+                        .get_or_insert_with(&(table_id, block_idx), || {
+                            Ok::<_, LoroError>((decode.take().unwrap())())
+                        })
+                        .expect("validated SSTable block cache insert should succeed");
+                }
             }
-        }
-        {
-            let mut guard = inner.cache.write().unwrap();
+            let mut guard = inner.cache.write().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 let max_blocks = (max_bytes / crate::MemKvStore::DEFAULT_BLOCK_SIZE).max(1);
                 let estimated_blocks = table_blocks_hint.clamp(1, max_blocks);
@@ -653,11 +777,6 @@ impl SharedBlockCache {
                     BlockDataWeighter,
                 ));
             }
-            guard
-                .as_ref()
-                .unwrap()
-                .get_or_insert_with(&(table_id, block_idx), || Ok::<_, LoroError>(decode()))
-                .expect("validated SSTable block cache insert should succeed")
         }
     }
 }
@@ -774,6 +893,7 @@ pub struct SsTable {
     meta_bytes: usize,
     pub(crate) meta_offset: usize,
     block_cache: SharedBlockCache,
+    cached_blocks: CachedBlockSet,
     /// Optional in-memory Bloom filter (not serialized on wire) for fast negative
     /// point lookups on incremental L0/delta SSTables.
     bloom: Option<Arc<BloomFilter>>,
@@ -782,7 +902,7 @@ pub struct SsTable {
 impl Clone for SsTable {
     fn clone(&self) -> Self {
         Self {
-            id: self.id,
+            id: next_table_id(),
             backing: self.backing.clone(),
             first_key: self.first_key.clone(),
             last_key: self.last_key.clone(),
@@ -790,8 +910,16 @@ impl Clone for SsTable {
             meta_bytes: self.meta_bytes,
             meta_offset: self.meta_offset,
             block_cache: SharedBlockCache::new(self.block_cache.max_bytes()),
+            cached_blocks: CachedBlockSet::new(self.meta.len()),
             bloom: self.bloom.clone(),
         }
+    }
+}
+
+impl Drop for SsTable {
+    fn drop(&mut self) {
+        self.block_cache
+            .evict_table_blocks(self.id, &self.cached_blocks);
     }
 }
 
@@ -813,6 +941,11 @@ impl SsTable {
     }
 
     pub fn set_block_cache(&mut self, block_cache: SharedBlockCache) {
+        if Arc::ptr_eq(&self.block_cache.inner, &block_cache.inner) {
+            return;
+        }
+        self.block_cache
+            .evict_table_blocks(self.id, &self.cached_blocks);
         self.block_cache = block_cache;
     }
 
@@ -826,7 +959,11 @@ impl SsTable {
             .bloom
             .as_ref()
             .map_or(0, |b| b.heap_bytes() + std::mem::size_of::<BloomFilter>());
-        backing_bytes + self.meta_bytes + bloom_bytes + std::mem::size_of::<Self>()
+        backing_bytes
+            + self.meta_bytes
+            + self.cached_blocks.heap_bytes()
+            + bloom_bytes
+            + std::mem::size_of::<Self>()
     }
 
     pub fn spilled_disk_bytes(&self) -> usize {
@@ -948,6 +1085,7 @@ impl SsTable {
             })
             .unwrap_or_default();
         let meta_bytes = calc_meta_bytes(&meta);
+        let cached_blocks = CachedBlockSet::new(meta.len());
         let ans = Self {
             id: next_table_id(),
             backing: SsTableBacking::Memory(bytes),
@@ -957,6 +1095,7 @@ impl SsTable {
             meta_bytes,
             meta_offset,
             block_cache,
+            cached_blocks,
             bloom: None,
         };
         Ok(ans)
@@ -987,9 +1126,8 @@ impl SsTable {
         for i in 0..meta.len() {
             let offset = meta[i].offset;
             let offset_end = meta.get(i + 1).map_or(meta_offset, |m| m.offset);
-            let raw_block_and_check = bytes.slice(offset..offset_end);
-            let block = Block::try_decode(
-                raw_block_and_check,
+            let block = Block::try_decode_slice(
+                &bytes[offset..offset_end],
                 meta[i].is_large,
                 meta[i].first_key.clone(),
                 meta[i].compression_type,
@@ -1078,34 +1216,22 @@ impl SsTable {
     pub(crate) fn read_block(&self, block_idx: usize) -> Arc<Block> {
         #[cfg(test)]
         TEST_BLOCK_READS.with(|n| n.set(n.get() + 1));
-        let offset = self.meta[block_idx].offset;
-        let offset_end = self
-            .meta
-            .get(block_idx + 1)
-            .map_or(self.meta_offset, |m| m.offset);
-        let raw_block_and_check = match &self.backing {
-            SsTableBacking::Memory(data) => data.slice(offset..offset_end),
-            #[cfg(not(target_arch = "wasm32"))]
-            SsTableBacking::File(file) => {
-                let raw = file
-                    .read_slice(offset, offset_end - offset)
-                    .expect("spilled SSTable block should be readable");
-                assert!(spilled_block_checksum_ok(&raw), "{SPILLED_BLOCK_CORRUPT}");
-                Bytes::from(raw)
-            }
-        };
-        Arc::new(Block::decode(
-            raw_block_and_check,
-            self.meta[block_idx].is_large,
-            self.meta[block_idx].first_key.clone(),
-            self.meta[block_idx].compression_type,
-        ))
+        self.with_raw_block(block_idx, |raw| {
+            Arc::new(Block::decode_slice(
+                raw,
+                self.meta[block_idx].is_large,
+                self.meta[block_idx].first_key.clone(),
+                self.meta[block_idx].compression_type,
+            ))
+        })
     }
 
     pub(crate) fn read_block_cached(&self, block_idx: usize) -> Arc<Block> {
         self.block_cache
             .get_or_insert_with(self.id, block_idx, self.meta.len(), || {
-                self.read_block(block_idx)
+                let block = self.read_block(block_idx);
+                self.cached_blocks.mark(block_idx);
+                block
             })
     }
 
@@ -2066,5 +2192,69 @@ mod test {
         assert!(SsTable::import_all(bytes.clone(), false).is_err());
         // Only the explicit unchecked fast path skips the check.
         assert!(SsTable::import_all_unchecked(bytes).is_ok());
+    }
+
+    #[test]
+    fn cached_blocks_do_not_retain_sstable_buffer_and_evict_on_drop() {
+        struct OwnedBytes(Vec<u8>, Arc<AtomicBool>);
+        impl AsRef<[u8]> for OwnedBytes {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl Drop for OwnedBytes {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Build >64 blocks (plus a large block) so the Heap `CachedBlockSet` path
+        // and both `Block::Normal` and `Block::Large` decode paths are exercised.
+        let mut builder = SsTableBuilder::new(128, CompressionType::LZ4, false);
+        for i in 0..80_u32 {
+            let key = format!("k-{i:04}");
+            let val = format!("value-{i:04}-{}", "x".repeat(96));
+            builder.add(Bytes::from(key), Bytes::from(val));
+        }
+        builder.add(
+            Bytes::from_static(b"z-large"),
+            Bytes::from(vec![b'L'; 1024]),
+        );
+        let raw_table = builder.build().export_all().to_vec();
+
+        let parent_cache = SharedBlockCache::new(4 * 1024 * 1024);
+        let doc_cache = SharedBlockCache::default_per_doc();
+        doc_cache.set_parent(Some(&parent_cache));
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let owned = Bytes::from_owner(OwnedBytes(raw_table, dropped.clone()));
+        let table = SsTable::import_all_with_cache(owned, false, true, doc_cache.clone()).unwrap();
+        assert!(
+            table.meta_len() > 64,
+            "expected >64 blocks, got {}",
+            table.meta_len()
+        );
+
+        // Read both a normal block and a large block into the shared parent cache,
+        // and also hold onto a decoded `Arc<Block>` past table drop.
+        assert!(table.get(b"k-0070").is_some());
+        assert_eq!(table.get(b"z-large").unwrap().len(), 1024);
+        let held_block = table.read_block_cached(0);
+        assert!(parent_cache.used_bytes() > 0);
+
+        drop(table);
+
+        // Even while `held_block` stays alive, the SSTable backing buffer must be
+        // freed immediately, and `parent_cache` must have zero zombie entries left.
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "decoded/cached Block retained the SSTable input buffer after table drop"
+        );
+        assert_eq!(
+            parent_cache.used_bytes(),
+            0,
+            "dropping SsTable should evict its blocks from SharedBlockCache"
+        );
+        assert!(!held_block.is_empty());
     }
 }

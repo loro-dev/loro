@@ -10,7 +10,7 @@ use loro_common::{LoroError, LoroResult};
 use once_cell::sync::OnceCell;
 
 use crate::{
-    compress::{compress, decompress, CompressionType},
+    compress::{compress, decompress_slice, CompressionType},
     iter::KvIterator,
     sstable::{get_common_prefix_len_and_strip, SIZE_OF_U32, XXH_SEED},
 };
@@ -24,6 +24,8 @@ const MAX_NORMAL_BLOCK_ENTRIES: usize = u16::MAX as usize;
 pub struct LargeValueBlock {
     // without checksum
     pub value_bytes: Bytes,
+    /// Kept empty (`OnceCell::new()`) on decode so blocks never retain slices of an
+    /// `SsTable` backing buffer. Retained as a field for public API compatibility.
     pub encoded_bytes: OnceCell<(Bytes, CompressionType)>,
     pub key: Bytes,
 }
@@ -57,16 +59,23 @@ impl LargeValueBlock {
         compression_type
     }
 
-    fn decode(bytes: Bytes, key: Bytes, compression_type: CompressionType) -> LoroResult<Self> {
+    fn decode_slice(
+        raw_block_and_check: &[u8],
+        key: Bytes,
+        compression_type: CompressionType,
+    ) -> LoroResult<Self> {
+        let Some(compressed_len) = raw_block_and_check.len().checked_sub(SIZE_OF_U32) else {
+            return Err(LoroError::DecodeError("Invalid bytes".into()));
+        };
         let mut value_bytes = vec![];
-        decompress(
+        decompress_slice(
             &mut value_bytes,
-            bytes.slice(..bytes.len() - SIZE_OF_U32),
+            &raw_block_and_check[..compressed_len],
             compression_type,
         )?;
         Ok(LargeValueBlock {
-            value_bytes: Bytes::from(value_bytes),
-            encoded_bytes: OnceCell::with_value((bytes, compression_type)),
+            value_bytes: Bytes::from(value_bytes.into_boxed_slice()),
+            encoded_bytes: OnceCell::new(),
             key,
         })
     }
@@ -75,6 +84,8 @@ impl LargeValueBlock {
 #[derive(Debug, Clone)]
 pub struct NormalBlock {
     pub data: Bytes,
+    /// Kept empty (`OnceCell::new()`) on decode so blocks never retain slices of an
+    /// `SsTable` backing buffer. Retained as a field for public API compatibility.
     pub encoded_data: OnceCell<(Bytes, CompressionType)>,
     pub first_key: Bytes,
     pub offsets: Vec<u16>,
@@ -116,18 +127,21 @@ impl NormalBlock {
         compression_type
     }
 
-    fn decode(
-        raw_block_and_check: Bytes,
+    fn decode_slice(
+        raw_block_and_check: &[u8],
         first_key: Bytes,
         compression_type: CompressionType,
     ) -> LoroResult<NormalBlock> {
-        if raw_block_and_check.len() < SIZE_OF_U32 {
+        let Some(compressed_len) = raw_block_and_check.len().checked_sub(SIZE_OF_U32) else {
             return Err(LoroError::DecodeError("Invalid bytes".into()));
-        }
+        };
 
-        let buf = raw_block_and_check.slice(..raw_block_and_check.len() - SIZE_OF_U32);
         let mut data = vec![];
-        decompress(&mut data, buf, compression_type)?;
+        decompress_slice(
+            &mut data,
+            &raw_block_and_check[..compressed_len],
+            compression_type,
+        )?;
         if data.len() < SIZE_OF_U16 {
             return Err(LoroError::DecodeError("Invalid bytes".into()));
         }
@@ -158,7 +172,7 @@ impl NormalBlock {
         data.truncate(data_end);
         Ok(NormalBlock {
             data: Bytes::from(data.into_boxed_slice()),
-            encoded_data: OnceCell::with_value((raw_block_and_check, compression_type)),
+            encoded_data: OnceCell::new(),
             offsets,
             first_key,
         })
@@ -275,8 +289,8 @@ impl Block {
         }
     }
 
-    pub(crate) fn try_decode(
-        raw_block_and_check: Bytes,
+    pub(crate) fn try_decode_slice(
+        raw_block_and_check: &[u8],
         is_large: bool,
         key: Bytes,
         compression_type: CompressionType,
@@ -286,10 +300,21 @@ impl Block {
         }
 
         if is_large {
-            return LargeValueBlock::decode(raw_block_and_check, key, compression_type)
+            return LargeValueBlock::decode_slice(raw_block_and_check, key, compression_type)
                 .map(Block::Large);
         }
-        NormalBlock::decode(raw_block_and_check, key, compression_type).map(Block::Normal)
+        NormalBlock::decode_slice(raw_block_and_check, key, compression_type).map(Block::Normal)
+    }
+
+    pub(crate) fn decode_slice(
+        raw_block_and_check: &[u8],
+        is_large: bool,
+        key: Bytes,
+        compression_type: CompressionType,
+    ) -> Self {
+        // The caller is responsible for validating SSTable integrity before lazy block reads.
+        Self::try_decode_slice(raw_block_and_check, is_large, key, compression_type)
+            .expect("validated SSTable block should decode")
     }
 
     pub fn decode(
@@ -298,9 +323,36 @@ impl Block {
         key: Bytes,
         compression_type: CompressionType,
     ) -> Self {
-        // The caller is responsible for validating SSTable integrity before lazy block reads.
-        Self::try_decode(raw_block_and_check, is_large, key, compression_type)
-            .expect("validated SSTable block should decode")
+        Self::decode_slice(&raw_block_and_check, is_large, key, compression_type)
+    }
+
+    pub(crate) fn has_empty_value(&self) -> bool {
+        match self {
+            Block::Large(block) => block.value_bytes.is_empty(),
+            Block::Normal(block) => {
+                for (idx, &offset) in block.offsets.iter().enumerate() {
+                    let offset = offset as usize;
+                    let end = block
+                        .offsets
+                        .get(idx + 1)
+                        .map_or(block.data.len(), |&next| next as usize);
+                    let value_start = if idx == 0 {
+                        offset
+                    } else {
+                        let key_suffix_len = u16::from_le_bytes(
+                            block.data[offset + SIZE_OF_U8..offset + SIZE_OF_U8 + SIZE_OF_U16]
+                                .try_into()
+                                .unwrap(),
+                        ) as usize;
+                        offset + SIZE_OF_U8 + SIZE_OF_U16 + key_suffix_len
+                    };
+                    if value_start == end {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
     }
 
     pub fn len(&self) -> usize {

@@ -404,4 +404,53 @@ mod tests {
         assert_eq!(reloaded.get(b"base-0005"), None);
         assert_eq!(reloaded.len(), 415);
     }
+
+    #[test]
+    fn spilling_a_warm_table_releases_in_memory_buffer_while_keeping_cached_blocks() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        struct OwnedBytes(Vec<u8>, Arc<AtomicBool>);
+        impl AsRef<[u8]> for OwnedBytes {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl Drop for OwnedBytes {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let mut source = MemKvStore::new(MemKvConfig::default());
+        for i in 0..100_u32 {
+            source.set(
+                format!("k-{i:04}").as_bytes(),
+                Bytes::from(format!("v-{i:04}-{}", "p".repeat(128))),
+            );
+        }
+        let raw = source.export_all().to_vec();
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut mem = MemKvStore::new(MemKvConfig::default());
+        mem.import_all(Bytes::from_owner(OwnedBytes(raw, dropped.clone())))
+            .unwrap();
+
+        // Warm the shared block cache *before* spilling to disk.
+        assert!(mem.get(b"k-0050").is_some());
+        assert!(mem.block_cache().used_bytes() > 0);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        let temp = TempDir::new("warm-spill");
+        mem.spill_tables_to_dir(&temp.0).unwrap();
+
+        // Spilling must release the in-memory SSTable buffer immediately even though
+        // the warm block remains in `SharedBlockCache`.
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "warm block cache pinned the SSTable memory buffer across spill_tables_to_dir"
+        );
+        assert!(mem.block_cache().used_bytes() > 0);
+        assert!(mem.get(b"k-0050").is_some());
+    }
 }
