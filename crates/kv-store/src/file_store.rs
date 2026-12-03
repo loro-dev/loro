@@ -24,10 +24,8 @@ pub struct FileKvStore {
 
 impl Clone for FileKvStore {
     fn clone(&self) -> Self {
-        let mut inner = self.inner.clone();
-        inner.set_block_cache(SharedBlockCache::new(self.inner.block_cache().max_bytes()));
         Self {
-            inner,
+            inner: self.inner.clone(),
             spill_dir: self.spill_dir.clone(),
             spill_error: None,
         }
@@ -265,23 +263,11 @@ mod tests {
 
     #[test]
     fn spilling_releases_import_buffer_and_keeps_files_private() {
-        struct OwnedBytes(Vec<u8>, std::sync::Arc<std::sync::atomic::AtomicBool>);
-        impl AsRef<[u8]> for OwnedBytes {
-            fn as_ref(&self) -> &[u8] {
-                &self.0
-            }
-        }
-        impl Drop for OwnedBytes {
-            fn drop(&mut self) {
-                self.1.store(true, Ordering::SeqCst);
-            }
-        }
         let temp = TempDir::new("owned-spill");
         let mut source = MemKvStore::new(MemKvConfig::default());
         source.set(b"large", Bytes::from(vec![7; 128 * 1024]));
         source.set(b"small", Bytes::from_static(b"value"));
-        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let input = Bytes::from_owner(OwnedBytes(source.export_all().to_vec(), dropped.clone()));
+        let (input, dropped) = crate::sstable::tracked_bytes(source.export_all().to_vec());
         let mut store = FileKvStore::new(&temp.0, MemKvConfig::default()).unwrap();
         store.import_all(input).unwrap();
         assert!(
@@ -407,21 +393,6 @@ mod tests {
 
     #[test]
     fn spilling_a_warm_table_releases_in_memory_buffer_while_keeping_cached_blocks() {
-        use std::sync::atomic::AtomicBool;
-        use std::sync::Arc;
-
-        struct OwnedBytes(Vec<u8>, Arc<AtomicBool>);
-        impl AsRef<[u8]> for OwnedBytes {
-            fn as_ref(&self) -> &[u8] {
-                &self.0
-            }
-        }
-        impl Drop for OwnedBytes {
-            fn drop(&mut self) {
-                self.1.store(true, Ordering::SeqCst);
-            }
-        }
-
         let mut source = MemKvStore::new(MemKvConfig::default());
         for i in 0..100_u32 {
             source.set(
@@ -431,10 +402,9 @@ mod tests {
         }
         let raw = source.export_all().to_vec();
 
-        let dropped = Arc::new(AtomicBool::new(false));
+        let (owned, dropped) = crate::sstable::tracked_bytes(raw);
         let mut mem = MemKvStore::new(MemKvConfig::default());
-        mem.import_all(Bytes::from_owner(OwnedBytes(raw, dropped.clone())))
-            .unwrap();
+        mem.import_all(owned).unwrap();
 
         // Warm the shared block cache *before* spilling to disk.
         assert!(mem.get(b"k-0050").is_some());
@@ -456,7 +426,7 @@ mod tests {
 
     #[test]
     fn spilled_incremental_export_reads_each_untouched_block_once() {
-        use crate::sstable::{reset_test_spill_reads, test_spill_reads};
+        use crate::sstable::{reset_test_block_reads, test_block_reads};
 
         let temp = TempDir::new("spill-single-read-export");
         let mut store = FileKvStore::new(
@@ -474,19 +444,18 @@ mod tests {
         }
         // Export once so `store` has a single multi-block spilled base SSTable.
         let _ = store.export_all();
-        let block_count = store.inner.ss_table_count();
-        assert_eq!(block_count, 1);
+        assert_eq!(store.inner.ss_table_count(), 1);
 
         // Mutate one tail key so `export_all()` takes `export_with_encoded_block`.
         store.set(b"z-tail", Bytes::from_static(b"delta"));
-        reset_test_spill_reads();
+        reset_test_block_reads();
         let exported = store.export_all();
-        let spill_reads = test_spill_reads();
+        let block_reads = test_block_reads();
         assert!(!exported.is_empty());
 
         let mut reloaded = MemKvStore::new(MemKvConfig::default().block_size(256));
         reloaded.import_all(exported).unwrap();
-        // Every untouched block in the base table must be read at most once from disk
+        // Every untouched block in the base table must be read once from disk
         // (not once for decode and a second time for raw copy).
         let total_blocks = crate::sstable::SsTable::import_all(reloaded.export_all(), false)
             .unwrap()
@@ -496,8 +465,8 @@ mod tests {
             "expected multi-block SSTable, got {total_blocks}"
         );
         assert!(
-            spill_reads <= total_blocks,
-            "expected at most 1 spill file read per block ({total_blocks}), got {spill_reads}"
+            block_reads <= total_blocks,
+            "expected at most 1 block read per block ({total_blocks}), got {block_reads}"
         );
     }
 }

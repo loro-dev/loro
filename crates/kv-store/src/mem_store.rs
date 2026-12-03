@@ -27,11 +27,7 @@ impl Clone for MemKvStore {
         let ss_table = self
             .ss_table
             .iter()
-            .map(|t| {
-                let mut cloned = t.clone();
-                cloned.set_block_cache(block_cache.clone());
-                cloned
-            })
+            .map(|t| t.clone_with_cache(block_cache.clone()))
             .collect();
         Self {
             mem_table: self.mem_table.clone(),
@@ -449,6 +445,10 @@ impl MemKvStore {
             builder.add(k, v);
         }
 
+        self.finish_export_builder(builder)
+    }
+
+    fn finish_export_builder(&mut self, builder: SsTableBuilder) -> Bytes {
         if builder.is_empty() {
             if !self.should_encode_none {
                 self.mem_table.clear();
@@ -516,27 +516,9 @@ impl MemKvStore {
             let overlaps_mem = mem_iter
                 .peek()
                 .is_some_and(|(mem_k, _)| mem_k.as_ref() <= block_last.as_ref());
-            let compression_compatible = meta.compression_type == self.compression_type
-                || (self.compression_type == CompressionType::LZ4
-                    && meta.compression_type == CompressionType::None);
-
-            // Large blocks cannot be coalesced. Normal blocks must go through
-            // add_new_block for tombstone removal and small-block coalescing.
-            if !overlaps_mem && compression_compatible && meta.is_large {
-                table.with_raw_block(block_idx, |raw| builder.add_raw_block(meta, raw));
-                continue;
-            }
 
             if !overlaps_mem {
-                table.with_decoded_and_raw_block(block_idx, |block, raw| {
-                    if !builder.should_repack_block(&block)
-                        && meta.compression_type == self.compression_type
-                    {
-                        builder.add_raw_block(meta, raw);
-                    } else {
-                        builder.add_new_block(block);
-                    }
-                });
+                builder.copy_block_from_table(table, block_idx);
                 continue;
             }
 
@@ -585,21 +567,7 @@ impl MemKvStore {
             builder.add(mem_k.clone(), mem_v.clone());
         }
 
-        if builder.is_empty() {
-            if !self.should_encode_none {
-                self.mem_table.clear();
-                self.mem_table_bytes = 0;
-                self.ss_table.clear();
-            }
-            return Bytes::new();
-        }
-
-        self.mem_table.clear();
-        self.mem_table_bytes = 0;
-        let ss = builder.build_with_cache(self.block_cache.clone());
-        let ans = ss.export_all();
-        let _ = std::mem::replace(&mut self.ss_table, vec![ss]);
-        ans
+        self.finish_export_builder(builder)
     }
 
     #[allow(unused)]
