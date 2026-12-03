@@ -323,7 +323,17 @@ impl Block {
         key: Bytes,
         compression_type: CompressionType,
     ) -> Self {
-        Self::decode_slice(&raw_block_and_check, is_large, key, compression_type)
+        let owned = Bytes::copy_from_slice(&raw_block_and_check);
+        let block = Self::decode_slice(&owned, is_large, key, compression_type);
+        match &block {
+            Block::Normal(b) => {
+                let _ = b.encoded_data.set((owned, compression_type));
+            }
+            Block::Large(b) => {
+                let _ = b.encoded_bytes.set((owned, compression_type));
+            }
+        }
+        block
     }
 
     pub(crate) fn has_empty_value(&self) -> bool {

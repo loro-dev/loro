@@ -58,14 +58,37 @@ fn snapshot_exports_after_edits_do_not_retain_replaced_tables() {
     let turns_in_doc = doc.get_movable_list("turns");
     let mut idx = 0usize;
     let mut round = || {
-        // Also touch a cold turn in `DocState` so `read_block_cached` is exercised
-        // on every round in `--release` builds as well as debug builds.
-        let turn_idx = idx % turns_in_doc.len();
+        // Materialize a distinct cold turn's child text in `DocState` on every round
+        // so `read_block_cached` is genuinely exercised in `--release` as well as debug.
+        let turn_map = turns_in_doc
+            .get(idx % turns_in_doc.len())
+            .unwrap()
+            .into_container()
+            .unwrap()
+            .into_map()
+            .unwrap();
         idx += 1;
-        let _ = turns_in_doc.get(turn_idx);
+        let turn_text = turn_map
+            .get("content")
+            .unwrap()
+            .into_container()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert!(!turn_text.to_string().is_empty());
+        assert!(
+            doc.memory_stats().block_cache_bytes > 0,
+            "cold turn read should populate kv_block_cache before export"
+        );
         edits.insert(0, "a").unwrap();
         doc.commit();
-        doc.export(ExportMode::Snapshot).unwrap()
+        let out = doc.export(ExportMode::Snapshot).unwrap();
+        assert_eq!(
+            doc.memory_stats().block_cache_bytes,
+            0,
+            "replaced SSTables left stale blocks in kv_block_cache"
+        );
+        out
     };
     round();
     let baseline = LIVE.load(Ordering::Relaxed);

@@ -453,4 +453,51 @@ mod tests {
         assert!(mem.block_cache().used_bytes() > 0);
         assert!(mem.get(b"k-0050").is_some());
     }
+
+    #[test]
+    fn spilled_incremental_export_reads_each_untouched_block_once() {
+        use crate::sstable::{reset_test_spill_reads, test_spill_reads};
+
+        let temp = TempDir::new("spill-single-read-export");
+        let mut store = FileKvStore::new(
+            &temp.0,
+            MemKvConfig::default()
+                .block_size(256)
+                .should_encode_none(false),
+        )
+        .unwrap();
+        for i in 0..80_u32 {
+            store.set(
+                format!("k-{i:04}").as_bytes(),
+                Bytes::from(format!("value-{i:04}-{}", "x".repeat(64))),
+            );
+        }
+        // Export once so `store` has a single multi-block spilled base SSTable.
+        let _ = store.export_all();
+        let block_count = store.inner.ss_table_count();
+        assert_eq!(block_count, 1);
+
+        // Mutate one tail key so `export_all()` takes `export_with_encoded_block`.
+        store.set(b"z-tail", Bytes::from_static(b"delta"));
+        reset_test_spill_reads();
+        let exported = store.export_all();
+        let spill_reads = test_spill_reads();
+        assert!(!exported.is_empty());
+
+        let mut reloaded = MemKvStore::new(MemKvConfig::default().block_size(256));
+        reloaded.import_all(exported).unwrap();
+        // Every untouched block in the base table must be read at most once from disk
+        // (not once for decode and a second time for raw copy).
+        let total_blocks = crate::sstable::SsTable::import_all(reloaded.export_all(), false)
+            .unwrap()
+            .meta_len();
+        assert!(
+            total_blocks > 10,
+            "expected multi-block SSTable, got {total_blocks}"
+        );
+        assert!(
+            spill_reads <= total_blocks,
+            "expected at most 1 spill file read per block ({total_blocks}), got {spill_reads}"
+        );
+    }
 }

@@ -43,6 +43,21 @@ pub(crate) fn test_block_reads() -> usize {
     TEST_BLOCK_READS.with(|n| n.get())
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static TEST_SPILL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn reset_test_spill_reads() {
+    TEST_SPILL_READS.with(|n| n.set(0));
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn test_spill_reads() -> usize {
+    TEST_SPILL_READS.with(|n| n.get())
+}
+
 /// ```log
 /// ┌──────────────────────────────────────────────────────────────────────────────────────────┐
 /// │ Block Meta                                                                               │
@@ -623,9 +638,10 @@ impl SharedBlockCache {
     }
 
     pub fn set_max_bytes(&self, max_bytes: usize) {
+        let mut guard = self.inner.cache.write().unwrap_or_else(|e| e.into_inner());
         let old = self.inner.max_bytes.swap(max_bytes, Ordering::Relaxed);
         if max_bytes == 0 || old != max_bytes {
-            self.clear();
+            *guard = None;
         }
     }
 
@@ -641,11 +657,12 @@ impl SharedBlockCache {
                 self.set_max_bytes(bytes);
             }
             None => {
+                let mut guard = self.inner.cache.write().unwrap_or_else(|e| e.into_inner());
                 self.inner.has_explicit_max.store(false, Ordering::Release);
                 self.inner
                     .max_bytes
                     .store(BLOCK_CACHE_MAX_BYTES as usize, Ordering::Relaxed);
-                self.clear();
+                *guard = None;
             }
         }
     }
@@ -751,8 +768,7 @@ impl SharedBlockCache {
         table_blocks_hint: usize,
         decode: impl FnOnce() -> Arc<Block>,
     ) -> Arc<Block> {
-        let max_bytes = inner.max_bytes.load(Ordering::Relaxed);
-        if max_bytes == 0 {
+        if inner.max_bytes.load(Ordering::Relaxed) == 0 {
             return decode();
         }
         let mut decode = Some(decode);
@@ -767,15 +783,23 @@ impl SharedBlockCache {
                         .expect("validated SSTable block cache insert should succeed");
                 }
             }
-            let mut guard = inner.cache.write().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                let max_blocks = (max_bytes / crate::MemKvStore::DEFAULT_BLOCK_SIZE).max(1);
-                let estimated_blocks = table_blocks_hint.clamp(1, max_blocks);
-                *guard = Some(BlockCache::with_weighter(
-                    estimated_blocks,
-                    max_bytes as u64,
-                    BlockDataWeighter,
-                ));
+            {
+                let mut guard = inner.cache.write().unwrap_or_else(|e| e.into_inner());
+                let max_bytes = inner.max_bytes.load(Ordering::Relaxed);
+                if max_bytes == 0 {
+                    *guard = None;
+                    drop(guard);
+                    return (decode.take().unwrap())();
+                }
+                if guard.is_none() {
+                    let max_blocks = (max_bytes / crate::MemKvStore::DEFAULT_BLOCK_SIZE).max(1);
+                    let estimated_blocks = table_blocks_hint.clamp(1, max_blocks);
+                    *guard = Some(BlockCache::with_weighter(
+                        estimated_blocks,
+                        max_bytes as u64,
+                        BlockDataWeighter,
+                    ));
+                }
             }
         }
     }
@@ -852,6 +876,8 @@ impl SpillFile {
     }
 
     fn read_slice(&self, offset: usize, len: usize) -> std::io::Result<Vec<u8>> {
+        #[cfg(test)]
+        TEST_SPILL_READS.with(|n| n.set(n.get() + 1));
         let mut buf = vec![0u8; len];
         #[cfg(unix)]
         {
@@ -1213,17 +1239,26 @@ impl SsTable {
         }
     }
 
-    pub(crate) fn read_block(&self, block_idx: usize) -> Arc<Block> {
+    pub(crate) fn with_decoded_and_raw_block<R>(
+        &self,
+        block_idx: usize,
+        f: impl FnOnce(Arc<Block>, &[u8]) -> R,
+    ) -> R {
         #[cfg(test)]
         TEST_BLOCK_READS.with(|n| n.set(n.get() + 1));
         self.with_raw_block(block_idx, |raw| {
-            Arc::new(Block::decode_slice(
+            let block = Arc::new(Block::decode_slice(
                 raw,
                 self.meta[block_idx].is_large,
                 self.meta[block_idx].first_key.clone(),
                 self.meta[block_idx].compression_type,
-            ))
+            ));
+            f(block, raw)
         })
+    }
+
+    pub(crate) fn read_block(&self, block_idx: usize) -> Arc<Block> {
+        self.with_decoded_and_raw_block(block_idx, |block, _| block)
     }
 
     pub(crate) fn read_block_cached(&self, block_idx: usize) -> Arc<Block> {

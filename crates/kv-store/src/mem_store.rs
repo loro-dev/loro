@@ -527,17 +527,20 @@ impl MemKvStore {
                 continue;
             }
 
-            let block = table.read_block(block_idx);
             if !overlaps_mem {
-                if !builder.should_repack_block(&block)
-                    && meta.compression_type == self.compression_type
-                {
-                    table.with_raw_block(block_idx, |raw| builder.add_raw_block(meta, raw));
-                } else {
-                    builder.add_new_block(block);
-                }
+                table.with_decoded_and_raw_block(block_idx, |block, raw| {
+                    if !builder.should_repack_block(&block)
+                        && meta.compression_type == self.compression_type
+                    {
+                        builder.add_raw_block(meta, raw);
+                    } else {
+                        builder.add_new_block(block);
+                    }
+                });
                 continue;
             }
+
+            let block = table.read_block(block_idx);
 
             let mut iter = BlockIter::new(block);
             while let Some(k) = iter.peek_next_key() {
