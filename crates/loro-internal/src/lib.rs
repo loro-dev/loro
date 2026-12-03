@@ -225,9 +225,6 @@ pub struct LoroDocInner {
         >,
     >,
     pub(crate) active_undo_managers: std::sync::atomic::AtomicUsize,
-    /// How much judging of undo steps the remote change being delivered may
-    /// still cause, for all undo managers together (`undo::dead_steps`).
-    pub(crate) dead_step_budget: crate::sync::Mutex<undo::dead_steps::EventBudget>,
     pub(crate) memory_budget: crate::sync::Mutex<memory::MemoryBudget>,
     pub(crate) budget_flags: std::sync::atomic::AtomicU8,
     pub(crate) kv_block_cache: kv_store::SharedBlockCache,

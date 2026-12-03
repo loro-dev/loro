@@ -64,14 +64,6 @@ impl DocState {
         self.dead_containers_cache.clear();
     }
 
-    /// [`Self::is_deleted`] without the cache: reads none and adds nothing.
-    /// The undo manager asks this way, also when it only tries a step out
-    /// (`undo::dead_steps`): such a dry run must leave the document as it
-    /// found it, whatever other threads do meanwhile.
-    pub(crate) fn is_deleted_uncached(&mut self, idx: ContainerIdx) -> bool {
-        self.presence(idx) != Presence::Alive
-    }
-
     /// Whether `idx` is in the document, and if not, whether it can come
     /// back with its own id. The same walk as [`Self::is_deleted`], reading
     /// and writing no cache.
@@ -162,13 +154,6 @@ impl DocState {
         }
 
         is_deleted
-    }
-
-    /// How many containers the cache holds.
-    #[cfg(test)]
-    pub(crate) fn dead_cache_len(&self) -> usize {
-        self.dead_containers_cache.final_deletions.len()
-            + self.dead_containers_cache.revivable.len()
     }
 
     #[cfg(test)]

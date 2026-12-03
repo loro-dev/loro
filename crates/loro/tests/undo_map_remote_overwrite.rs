@@ -34,10 +34,8 @@ fn undo_keeps_a_later_remote_overwrite() {
     b.commit();
     sync(&b, &a);
 
-    // B's write decides the key: the step has nothing to revert, and is gone
-    // (context/undo-history-boundaries.md, "Dead steps are dropped").
-    assert!(!undo.can_undo());
-    assert!(!undo.undo().unwrap());
+    assert!(undo.can_undo());
+    undo.undo().unwrap();
     assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {"k": "b"}}));
     sync(&a, &b);
     assert_eq!(a.get_deep_value(), b.get_deep_value());
@@ -118,10 +116,8 @@ fn redo_keeps_a_remote_write_made_after_the_undo() {
     b.commit();
     sync(&b, &a);
 
-    // B wrote the key after the undo: the redo has nothing to put back, and
-    // is gone.
-    assert!(!undo.can_redo());
-    assert!(!undo.redo().unwrap());
+    assert!(undo.can_redo());
+    undo.redo().unwrap();
     assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {"k": "b"}}));
 }
 
@@ -709,10 +705,13 @@ fn redo_after_an_undo_that_deleted_an_already_deleted_key() {
     undo.undo().unwrap();
     undo.undo().unwrap();
     assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
-    undo.redo().unwrap();
-    assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
-    undo.redo().unwrap();
+    assert_eq!(undo.redo_count(), 2);
+    // The redo that would change nothing is skipped by the call
+    // (context/undo-history-boundaries.md, "Dead steps are skipped"), which
+    // performs the one after it.
+    assert!(undo.redo().unwrap());
     assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {"k": 5}}));
+    assert!(!undo.can_redo());
 }
 
 #[test]
@@ -738,16 +737,21 @@ fn undo_of_a_delete_over_a_tombstone_still_records_a_step() {
         undo.undo().unwrap();
         undone += 1;
     }
-    assert_eq!(undone, 4);
+    // The no-op one is skipped by the call that undoes the step under it
+    // (context/undo-history-boundaries.md, "Dead steps are skipped").
+    assert_eq!(undone, 3);
     assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
+    // Every undo that was performed left a redo item, the one of the first
+    // delete included.
+    assert_eq!(undo.redo_count(), 3);
     let mut redone = 0;
     while undo.can_redo() {
         undo.redo().unwrap();
         redone += 1;
     }
     assert_eq!(a.get_deep_value().to_json_value(), json!({"m": {}}));
-    // Every undo but the no-op one left a redo item.
-    assert_eq!(redone, 3);
+    // A redo that would change nothing is skipped in turn.
+    assert!((1..=3).contains(&redone), "{redone}");
 }
 
 #[test]

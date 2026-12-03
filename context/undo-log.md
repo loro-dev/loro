@@ -1,6 +1,6 @@
 # Undo Without Checkouts: Recorded Inverses
 
-Verified against code 2026-11-30; dead steps and the skip window 2026-12-01.
+Verified against code 2026-11-30; dead steps and the skip window 2026-12-03.
 
 The hot-path optimization stores a text or list insertion run's inverse as
 container ID, event position and length (`CommitInverse::compact_insert`), and
@@ -106,24 +106,22 @@ remaining writes (including other peers' concurrent ones) re-decide each
 target, nothing another peer's op currently decides is overwritten, deleted or
 revived, and a value an undo restored keeps its original writer. One
 exception: a tree node's losing concurrent move is not replayed; the node
-returns to its place at the step's deps. Each `undo()`/`redo()` call performs
-one step that still has an effect; steps that lost all effect to remote
-changes are removed from the stacks when those changes arrive
+returns to its place at the step's deps. Each `undo()`/`redo()` call skips
+steps that would change nothing (judged by the ownership rule; undecidable
+steps are never skipped) and performs the first step that has an effect;
+`can_undo()` reports whether any step remains, which may all be dead
 (`undo/dead_steps.rs`,
 [undo-history-boundaries.md](undo-history-boundaries.md), "Dead steps are
-dropped"). There: only the top step of a stack is judged; one import judges at
-most 16 steps (64 KiB of inverses) for all managers of the document, and the
-rest follows on later changes that emit an event or on the next undo/redo; a
-step inside a container that is only hidden (it can come back with its own
-id) is kept; nothing is judged while the document is detached.
+skipped").
 
-`undo()`/`redo()` return `false` when the step generated no local op. A step
-of which nothing is still this peer's to revert is dropped before a call can
-reach it, when that can be decided without reading history
-(`dead_steps::dead_step_inverse`, which runs rule 1 below through
-`ownership::keep_owned`). `false` is left for the steps that cannot be judged
-that way, and for a step whose restore is already there (a delete of a key
-that is already deleted, a set to the value the target already has).
+`undo()`/`redo()` return `false` when no local op was generated. A step of
+which nothing is still this peer's to revert is skipped by the call when that
+can be decided without reading history (`dead_steps::dead_step_inverse`, which
+runs rule 1 below through `ownership::keep_owned`), and the call goes on to
+the next step. So `false` means that only such steps were left, or that the
+step performed is one that cannot be judged that way, or one whose restore is
+already there (a delete of a key that is already deleted, a set to the value
+the target already has).
 
 **Rule.** An undo or redo step may revert an op only if this peer wrote it
 and it is in effect now (the winning op of its target). Any op of this peer
@@ -225,7 +223,7 @@ it (and `movable_list::prepare`) on a step's rebased inverse without applying
 anything, to tell whether the step would still write: a second use of the same
 stage, not a second rule
 ([undo-history-boundaries.md](undo-history-boundaries.md), "Dead steps are
-dropped").
+skipped").
 
 The pieces:
 
@@ -425,7 +423,7 @@ undo/redo holds it already, and `resume()` takes it for the catch-up. Without
 it two managers resumed on two threads could leave the document detached (the
 second `diff_events` started between the first one's release of the
 transaction lock and its re-attaching, and took the document for a detached
-one); `concurrent_judges_leave_the_dead_container_cache_usable`
+one); `concurrent_resumes_leave_the_document_attached`
 (`undo/dead_steps_tests.rs`) runs that.
 
 When a read fails (a manual transaction is open: `diff_events` returns

@@ -1,13 +1,17 @@
-//! What an attached `UndoManager` adds to an import now that it removes the
-//! steps a remote change left with no effect
-//! (context/undo-history-boundaries.md, "Dead steps are dropped").
+//! What skipping dead undo steps costs
+//! (context/undo-history-boundaries.md, "Dead steps are skipped").
 //!
 //! `cargo run --release -p loro --example undo_dead_steps_bench`
 //!
-//! Each scenario builds a document, records a few undo steps, and imports
-//! small updates of a collaborator one by one. Printed: microseconds per
-//! import without an undo manager and with one. Only public API is used, so
-//! the same file runs on a build without dead-step dropping for comparison.
+//! - One `undo()` with N steps on top that would change nothing: it skips
+//!   them all and performs the step below.
+//! - Imports with an undo manager attached, which skipping does not touch:
+//!   each scenario builds a document, records a few undo steps, and imports
+//!   small updates of a collaborator one by one. Printed: microseconds per
+//!   import without an undo manager and with one.
+//!
+//! Only public API is used, so the same file runs on a build without
+//! skipping for comparison.
 use std::time::Instant;
 
 use loro::{ExportMode, LoroDoc, TreeID, UndoManager};
@@ -390,14 +394,15 @@ fn invisible(history_ops: usize) -> (f64, f64, f64) {
     (imports[imports.len() / 2], undos[undos.len() / 2], after_40)
 }
 
-/// One import that leaves `n` steps with no effect: this peer typed `n`
-/// characters, one step each, and the collaborator deletes them all.
-/// Returns the median milliseconds of that import and of the undo after it,
-/// and how many steps the import left on the stack.
-fn kill_all(n: usize) -> (f64, f64, usize) {
+/// `n` steps with no effect on top of one that has an effect: this peer
+/// typed `n` characters, one step each, and the collaborator deleted them
+/// all. Returns the median milliseconds of the import that kills them and of
+/// the undo after it, how many steps the import left on the stack, and how
+/// many that undo left.
+fn dead_on_top(n: usize) -> (f64, f64, usize, usize) {
     let mut imports = Vec::new();
     let mut undos = Vec::new();
-    let mut left = 0;
+    let mut left = (0, 0);
     for _ in 0..7 {
         let a = doc(1);
         let mut undo = UndoManager::new(&a);
@@ -419,22 +424,29 @@ fn kill_all(n: usize) -> (f64, f64, usize) {
         let start = Instant::now();
         a.import(&update).unwrap();
         imports.push(start.elapsed().as_secs_f64() * 1e3);
-        left = undo.undo_count();
+        left.0 = undo.undo_count();
         let start = Instant::now();
         let _ = undo.undo().unwrap();
         undos.push(start.elapsed().as_secs_f64() * 1e3);
+        left.1 = undo.undo_count();
     }
     imports.sort_by(|x, y| x.total_cmp(y));
     undos.sort_by(|x, y| x.total_cmp(y));
-    (imports[imports.len() / 2], undos[undos.len() / 2], left)
+    (
+        imports[imports.len() / 2],
+        undos[undos.len() / 2],
+        left.0,
+        left.1,
+    )
 }
 
 fn main() {
     for n in [100, 1_000, 10_000] {
-        let (import, undo, left) = kill_all(n);
+        let (import, undo, after_import, after_undo) = dead_on_top(n);
         println!(
-            "one import kills {n} steps: import {import:.3} ms (median), {left} steps left on \
-             the stack, the undo after it {undo:.3} ms"
+            "{n} dead steps on top: the import that kills them {import:.3} ms (median), \
+             {after_import} steps on the stack after it; one undo {undo:.3} ms, \
+             {after_undo} steps left"
         );
     }
     println!("us per import: no manager | with manager | undo steps left");

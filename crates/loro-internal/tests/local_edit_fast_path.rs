@@ -462,11 +462,10 @@ fn randomized_grouped_undo_redo_matches_oracle_without_checkout_regression() {
 
     let max_depth = undo.undo_count();
     let final_snapshot = doc.get_deep_value();
-    // The depth of a stack says which step the document is at. A step that
-    // has nothing to write once the step above it was undone or redone is
-    // removed without a call of its own (context/undo-history-boundaries.md,
-    // "Dead steps are dropped"); the document is then at the snapshot before
-    // and after it, which are the same.
+    // The depth of a stack says which step the document is at. A call skips
+    // the steps that have nothing to write before it performs one
+    // (context/undo-history-boundaries.md, "Dead steps are skipped"); the
+    // snapshots before and after a skipped step are the same.
     while undo.can_undo() {
         let _ = undo.undo().unwrap();
         let rem = undo.undo_count();

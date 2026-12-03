@@ -231,7 +231,6 @@ impl LoroDoc {
                 first_commit_from_peer_subs: SubscriberSetWithQueue::new(),
                 undo_managers: crate::sync::Mutex::new(Vec::new()),
                 active_undo_managers: std::sync::atomic::AtomicUsize::new(0),
-                dead_step_budget: Default::default(),
                 memory_budget: crate::sync::Mutex::new(MemoryBudget::default()),
                 budget_flags: std::sync::atomic::AtomicU8::new(0),
                 kv_block_cache,
@@ -3050,31 +3049,6 @@ impl LoroDoc {
         )
     }
 
-    /// Whether an undo/redo batch leaves the entry of `id` out because the
-    /// container cannot be written (`skip_unreachable` in
-    /// [`Self::apply_diff_with_movable_undo`]); `remapped`: the batch names
-    /// another container that an earlier step recreated as `id`.
-    ///
-    /// A remapped target is normally recreated by this batch and is applied
-    /// even before it is attached. An earlier undo may have recreated it,
-    /// though, and it may have been deleted since: writing to it would fail
-    /// with `ContainerDeleted`, so it is skipped like any other unreachable
-    /// container.
-    ///
-    /// A skipped entry does not by itself make a step dead: `undo::dead_steps`
-    /// keeps a step whose container is only hidden and can come back with
-    /// its own id (`DocState::presence`).
-    pub(crate) fn undo_skips_unreachable(&self, id: &ContainerID, remapped: bool) -> bool {
-        let mut state = self.state.lock();
-        if remapped {
-            self.arena
-                .id_to_idx(id)
-                .is_some_and(|idx| state.is_deleted(idx))
-        } else {
-            !state.get_reachable(id)
-        }
-    }
-
     fn apply_diff_with_movable_undo(
         &self,
         mut diff: DiffBatch,
@@ -3148,11 +3122,23 @@ impl LoroDoc {
 
             // A revived node's metadata can be deleted again later in the same
             // batch, so it is checked like any other container.
-            if skip_unreachable
-                && (!is_full_state || from_revival)
-                && self.undo_skips_unreachable(&id, remapped)
-            {
-                continue;
+            if skip_unreachable && (!is_full_state || from_revival) {
+                let mut state = self.state.lock();
+                // A remapped target is normally recreated by this batch and is
+                // applied even before it is attached. An earlier undo may have
+                // recreated it, though, and it may have been deleted since:
+                // writing to it would fail with `ContainerDeleted`, so skip it
+                // like any other unreachable container.
+                let skip = if remapped {
+                    self.arena
+                        .id_to_idx(&id)
+                        .is_some_and(|idx| state.is_deleted(idx))
+                } else {
+                    !state.get_reachable(&id)
+                };
+                if skip {
+                    continue;
+                }
             }
             debug_assert!(
                 !predicted_skips.contains(&batch_id),

@@ -4,12 +4,12 @@ use loro_internal::{
     cursor::PosType, handler::UpdateOptions, loro::ExportMode, LoroDoc, UndoManager,
 };
 
-/// Items that remote edits left with no effect are removed when the edits
-/// arrive, without a pop callback (context/undo-history-boundaries.md, "Dead
-/// steps are dropped"). The top item is judged at once, the one below when it
-/// becomes the top.
+/// Items that remote edits left with no effect are skipped by the undo call
+/// that meets them, without a pop callback, and the call performs the first
+/// item that has an effect (context/undo-history-boundaries.md, "Dead steps
+/// are skipped"). Nothing happens to them before that.
 #[test]
-fn dead_items_are_dropped_without_pop_callbacks() {
+fn dead_items_are_skipped_without_pop_callbacks() {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -31,7 +31,6 @@ fn dead_items_are_dropped_without_pop_callbacks() {
     doc.commit_then_renew();
     text.insert(1, "b", PosType::Unicode).unwrap();
     doc.commit_then_renew();
-    assert_eq!(undo.undo_count(), 3);
 
     let other = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
     other.set_peer_id(2).unwrap();
@@ -42,22 +41,25 @@ fn dead_items_are_dropped_without_pop_callbacks() {
     doc.import(&other.export(ExportMode::all_updates()).unwrap())
         .unwrap();
     let before = doc.get_deep_value();
-    // Both text items are dead: the top one, then the one under it.
-    assert_eq!(undo.undo_count(), 1);
+    // The import leaves the stack as it is.
+    assert_eq!(undo.undo_count(), 3);
     assert_eq!(pops.load(Ordering::Relaxed), 0);
-    assert_eq!(doc.get_deep_value(), before);
 
+    // One call skips both text items and undoes the map edit.
     assert!(undo.undo().unwrap());
+    assert!(doc.get_map("map").get("prior").is_none());
     assert_eq!(pops.load(Ordering::Relaxed), 1);
     assert!(!undo.can_undo());
+    assert_eq!(undo.redo_count(), 1);
     assert!(!undo.undo().unwrap());
     assert_eq!(pops.load(Ordering::Relaxed), 1);
     assert!(undo.redo().unwrap());
     assert_eq!(doc.get_deep_value(), before);
 }
 
-/// Items that cannot be judged without reading history stay, and each undo
-/// consumes one of them with one pop callback (text marks are not recorded).
+/// Items that cannot be judged without reading history are never skipped:
+/// each undo performs one of them, with one pop callback, also when it
+/// writes nothing (text marks are not recorded).
 #[test]
 fn consecutive_noops_consume_one_item_and_notify_once() {
     use std::sync::{

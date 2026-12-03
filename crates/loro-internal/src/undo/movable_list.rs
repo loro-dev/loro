@@ -124,7 +124,7 @@ impl ElementRemap {
                 let list = state
                     .arena
                     .id_to_idx(list_cid)
-                    .filter(|idx| !state.is_deleted_uncached(*idx));
+                    .filter(|idx| !state.is_deleted(*idx));
                 while let Some(&next) = table.get(&id) {
                     if !step.is_before(next.to_id()) {
                         return id;
@@ -761,35 +761,6 @@ impl RecordedInverse {
 /// records name the same elements that [`scopes`] finds by reading the ops
 /// (and, for deletes, the history of each deleted element), so a recorded
 /// undo reads no history.
-impl RecordedInverse {
-    /// The elements the recorded op touched.
-    pub(crate) fn target_ids(&self) -> Vec<CompactIdLp> {
-        self.targets.iter().copied().collect()
-    }
-}
-
-/// For each of `ids` in the list `cid`: the ops that place the element and
-/// decide its value now, or `None` when it is not in the list. A change of
-/// this is what can take a recorded step's effect on the element away
-/// (`dead_steps::TopWatch`); reads the state only.
-pub(crate) fn element_marks(
-    doc: &LoroDoc,
-    cid: &ContainerID,
-    ids: &[CompactIdLp],
-) -> Vec<Option<(IdLp, IdLp)>> {
-    let Some(idx) = doc.arena.id_to_idx(cid) else {
-        return vec![None; ids.len()];
-    };
-    doc.state.lock().with_state(idx, |s| {
-        let Some(list) = s.as_movable_list_state() else {
-            return vec![None; ids.len()];
-        };
-        ids.iter()
-            .map(|id| element_by_id(list, *id).map(|e| (e.position, e.value_id)))
-            .collect()
-    })
-}
-
 pub(crate) fn scopes_from_records(records: &[RecordedInverse]) -> Scopes {
     records
         .iter()

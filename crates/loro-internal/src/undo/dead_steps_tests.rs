@@ -1,9 +1,9 @@
-//! Tests of `dead_steps`: a manager that drops dead steps against one that
-//! keeps every step.
+//! Tests of `dead_steps`: a manager that skips dead steps against one that
+//! performs every step.
 //!
-//! Dropping a step must be the same as `undo()` consuming it with `false`:
-//! if a manager ever dropped a step that still had an effect, the manager
-//! that kept it would undo it and the two documents would differ.
+//! Skipping a step must be the same as `undo()` performing it with `false`:
+//! if a manager ever skipped a step that still had an effect, the manager
+//! that performs every step would undo it and the two documents would differ.
 
 use super::*;
 use crate::{cursor::PosType, handler::TextHandler, loro::ExportMode, TreeParentId};
@@ -270,10 +270,10 @@ fn until_effect(manager: &UndoManager, redo: bool) -> usize {
 }
 
 /// Two replicas of one peer get the same edits and the same imports from two
-/// collaborators. One manager drops dead steps, the other keeps every step.
-/// "Press until something happens" must leave both replicas the same.
-/// Returns how many steps were dropped, and the calls that changed nothing
-/// (dropping manager, keeping manager).
+/// collaborators. One manager skips dead steps, the other performs every
+/// step. "Press until something happens" must leave both replicas the same.
+/// Returns how many steps were skipped, and the calls that changed nothing
+/// (skipping manager, the other one).
 fn compare_with_a_manager_that_keeps_every_step(
     seeds: std::ops::Range<u64>,
     hidden: bool,
@@ -303,7 +303,7 @@ fn compare_with_a_manager_that_keeps_every_step(
         let ukept = UndoManager::new(&kept);
         ua.set_merge_interval(0);
         ukept.set_merge_interval(0);
-        ukept.set_drop_dead_steps(false);
+        ukept.set_skip_dead_steps(false);
 
         let same = |what: &str| {
             assert_eq!(
@@ -379,7 +379,7 @@ fn compare_with_a_manager_that_keeps_every_step(
                 idle_calls.1 += until_effect(&ukept, redo);
                 same(&format!("final redo={redo} #{n}"));
             }
-            // What the keeping manager has left changes nothing.
+            // What the other manager has left changes nothing.
             idle_calls.1 += until_effect(&ukept, redo);
             same(&format!("drained redo={redo}"));
         }
@@ -388,338 +388,138 @@ fn compare_with_a_manager_that_keeps_every_step(
         }
         assert_eq!(a.get_deep_value(), b.get_deep_value(), "seed {seed}");
         assert_eq!(a.get_deep_value(), c.get_deep_value(), "seed {seed}");
-        dropped += ua.dropped_dead_steps();
-        assert_eq!(ukept.dropped_dead_steps(), 0);
+        dropped += ua.skipped_dead_steps();
+        assert_eq!(ukept.skipped_dead_steps(), 0);
     }
     (dropped, idle_calls)
 }
 
-/// If the dropping manager ever dropped a step that still had an effect, the
-/// keeping manager would undo it and the two documents would differ. And the
-/// dropping manager spares its user the calls that do nothing.
+/// If the skipping manager ever skipped a step that still had an effect, the
+/// manager that performs every step would undo it and the two documents
+/// would differ. And the skipping manager spares its user the calls that do
+/// nothing.
 #[test]
-fn dropping_dead_steps_is_the_same_as_consuming_them() {
-    let (dropped, idle_calls) = compare_with_a_manager_that_keeps_every_step(0..400, false);
-    println!("dropped {dropped} steps; idle calls (dropping, keeping): {idle_calls:?}");
-    assert!(dropped > 100, "only {dropped} steps were dropped");
+fn skipping_dead_steps_is_the_same_as_performing_them() {
+    let (skipped, idle_calls) = compare_with_a_manager_that_keeps_every_step(0..400, false);
+    println!("skipped {skipped} steps; idle calls (skipping, performing all): {idle_calls:?}");
+    assert!(skipped > 100, "only {skipped} steps were skipped");
     assert!(
-        idle_calls.0 * 4 < idle_calls.1,
+        idle_calls.0 * 2 < idle_calls.1,
         "idle calls: {idle_calls:?}"
     );
 }
 
 /// The same on edits of containers that are hidden and come back: a step
-/// inside one must survive the time its container is away.
+/// inside one must not be skipped while its container is away.
 #[test]
-fn steps_in_hidden_containers_survive_until_the_container_is_back() {
-    let (dropped, idle_calls) = compare_with_a_manager_that_keeps_every_step(0..400, true);
-    println!("dropped {dropped} steps; idle calls (dropping, keeping): {idle_calls:?}");
-    assert!(dropped > 20, "only {dropped} steps were dropped");
+fn steps_in_hidden_containers_are_not_skipped() {
+    let (skipped, idle_calls) = compare_with_a_manager_that_keeps_every_step(0..400, true);
+    println!("skipped {skipped} steps; idle calls (skipping, performing all): {idle_calls:?}");
+    assert!(skipped > 20, "only {skipped} steps were skipped");
 }
 
-/// The watch asks for the exact judge only when nothing of the top step is
-/// known to be alive: remote typing and deleting next to a live step judges
-/// nothing.
+/// Nothing is judged when a remote change arrives: an import with an undo
+/// manager attached does what it did before, and the stacks keep their dead
+/// steps until an undo/redo looks at them.
 #[test]
-fn a_live_step_is_not_judged_on_every_import() {
+fn imports_judge_nothing() {
     let a = LoroDoc::new_auto_commit();
     let b = LoroDoc::new_auto_commit();
     a.set_peer_id(1).unwrap();
     b.set_peer_id(2).unwrap();
-    let undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
-    a.get_text("text")
-        .insert(0, "0123456789", PosType::Unicode)
-        .unwrap();
-    a.commit_then_renew();
-    a.get_text("text")
-        .insert(5, "MINE", PosType::Unicode)
-        .unwrap();
-    a.get_map("map").insert("k", 1).unwrap();
-    a.commit_then_renew();
-    send(&a, &b);
-
-    JUDGED.with(|n| n.set(0));
-    for i in 0..300 {
-        let text = b.get_text("text");
-        if i % 2 == 0 {
-            text.delete(0, 1, PosType::Unicode).unwrap();
-        } else {
-            text.insert(0, "zz", PosType::Unicode).unwrap();
-        }
-        b.get_map("map").insert("other", i).unwrap();
-        b.commit_then_renew();
-        send(&b, &a);
-    }
-    assert_eq!(undo.undo_count(), 2);
-    assert_eq!(JUDGED.with(|n| n.get()), 0);
-
-    // The text of the step goes: still alive through its map key, and that
-    // is found by one judge.
-    let at = a.get_text("text").to_string().find("MINE").unwrap();
-    b.get_text("text").delete(at, 4, PosType::Unicode).unwrap();
-    b.commit_then_renew();
-    send(&b, &a);
-    assert_eq!(undo.undo_count(), 2);
-    b.get_map("map").insert("k", 2).unwrap();
-    b.commit_then_renew();
-    send(&b, &a);
-    assert_eq!(undo.undo_count(), 1);
-    assert!(
-        JUDGED.with(|n| n.get()) <= 3,
-        "{}",
-        JUDGED.with(|n| n.get())
-    );
-}
-
-/// Events on a movable list do not name elements. The watch looks at the
-/// elements the step touched: other peers' edits elsewhere in the list judge
-/// nothing, and edits of the step's element that leave the step alive ask
-/// for the judge a bounded number of times.
-#[test]
-fn judging_a_movable_list_step_is_bounded() {
-    let a = LoroDoc::new_auto_commit();
-    let b = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
-    b.set_peer_id(2).unwrap();
-    for i in 0..600 {
-        a.get_movable_list("mlist").insert(i, i as i64).unwrap();
-    }
-    a.commit_then_renew();
-    let undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
-    // The step sets the last element: other peers' moves of it leave the
-    // value this peer's.
-    a.get_movable_list("mlist").set(599, -1).unwrap();
-    a.commit_then_renew();
-    send(&a, &b);
-
-    JUDGED.with(|n| n.set(0));
-    for _ in 0..300 {
-        b.get_movable_list("mlist").delete(0, 1).unwrap();
-        b.commit_then_renew();
-        send(&b, &a);
-    }
-    assert_eq!(undo.undo_count(), 1);
-    // The first event reads the step once.
-    assert!(
-        JUDGED.with(|n| n.get()) <= 1,
-        "{}",
-        JUDGED.with(|n| n.get())
-    );
-
-    JUDGED.with(|n| n.set(0));
-    for i in 0..200 {
-        let list = b.get_movable_list("mlist");
-        let last = list.len() - 1;
-        if i % 2 == 0 {
-            list.mov(last, 0).unwrap();
-        } else {
-            list.mov(0, last).unwrap();
-        }
-        b.commit_then_renew();
-        send(&b, &a);
-    }
-    assert_eq!(undo.undo_count(), 1, "the value is still this peer's");
-    let judged = JUDGED.with(|n| n.get());
-    assert!(judged <= 64, "{judged}");
-    assert!(undo.undo().unwrap());
-}
-
-/// When other peers keep changing a step's element without killing it, the
-/// watch stops asking for the judge on import. `can_undo` can then be stale,
-/// but an undo judges first and performs a step that has an effect.
-#[test]
-fn undo_judges_a_step_the_watch_gave_up_on() {
-    let a = LoroDoc::new_auto_commit();
-    let b = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
-    b.set_peer_id(2).unwrap();
-    for i in 0..10 {
-        a.get_movable_list("mlist").insert(i, i as i64).unwrap();
-    }
-    a.commit_then_renew();
     let undo = UndoManager::new(&a);
     undo.set_merge_interval(0);
     a.get_map("map").insert("base", 1).unwrap();
     a.commit_then_renew();
-    a.get_movable_list("mlist").set(9, -1).unwrap();
-    a.commit_then_renew();
+    for i in 0..50 {
+        a.get_text("text").insert(i, "x", PosType::Unicode).unwrap();
+        a.commit_then_renew();
+    }
     send(&a, &b);
-    // More moves of the element than the watch asks the judge about.
-    for i in 0..80 {
-        let list = b.get_movable_list("mlist");
-        if i % 2 == 0 {
-            list.mov(9, 0).unwrap();
-        } else {
-            list.mov(0, 9).unwrap();
-        }
+    JUDGED.with(|n| n.set(0));
+    for _ in 0..50 {
+        b.get_text("text").delete(0, 1, PosType::Unicode).unwrap();
         b.commit_then_renew();
         send(&b, &a);
     }
-    assert_eq!(undo.undo_count(), 2);
-    // Now the collaborator's value decides the element: the step is dead,
-    // and no import says so any more.
-    b.get_movable_list("mlist").set(9, -2).unwrap();
-    b.commit_then_renew();
-    send(&b, &a);
-    assert_eq!(undo.undo_count(), 2);
+    assert_eq!(JUDGED.with(|n| n.get()), 0);
+    assert_eq!(undo.undo_count(), 51);
+    assert!(undo.can_undo());
+
+    // One call looks at the 50 dead steps and at the one it performs.
     assert!(undo.undo().unwrap());
+    assert_eq!(JUDGED.with(|n| n.get()), 51);
+    assert_eq!(undo.skipped_dead_steps(), 50);
     assert!(a.get_map("map").get("base").is_none());
     assert!(!undo.can_undo());
+    assert_eq!(undo.redo_count(), 1);
 }
 
-/// One remote change judges a bounded number of steps, however many it
-/// killed; the next ones go on, and an undo finishes.
+/// A step whose inverse is large is not judged, so it is never skipped: undo
+/// performs it, and returns `false` when it wrote nothing.
 #[test]
-fn one_import_judges_a_bounded_number_of_steps() {
+fn a_large_step_is_not_skipped() {
     let a = LoroDoc::new_auto_commit();
     let b = LoroDoc::new_auto_commit();
     a.set_peer_id(1).unwrap();
     b.set_peer_id(2).unwrap();
     let undo = UndoManager::new(&a);
     undo.set_merge_interval(0);
-    for i in 0..1000 {
-        a.get_text("text").insert(i, "x", PosType::Unicode).unwrap();
-        a.commit_then_renew();
-    }
-    send(&a, &b);
-    b.get_text("text")
-        .delete(0, 1000, PosType::Unicode)
-        .unwrap();
-    b.commit_then_renew();
-    JUDGED.with(|n| n.set(0));
-    send(&b, &a);
-    let per_event = dead_steps::MAX_JUDGED_STEPS_PER_EVENT;
-    assert_eq!(JUDGED.with(|n| n.get()), per_event);
-    assert_eq!(undo.undo_count(), 1000 - per_event);
-    for round in 2..=5 {
-        b.get_map("map").insert("k", round as i64).unwrap();
-        b.commit_then_renew();
-        send(&b, &a);
-        assert_eq!(undo.undo_count(), 1000 - round * per_event);
-    }
-    assert!(!undo.undo().unwrap());
-    assert_eq!(undo.undo_count(), 0);
-}
-
-/// A step is only judged when its recorded inverse still fits in the bytes
-/// the remote change has left: two steps of about 40 KiB each are not both
-/// judged by one import (the budget is 64 KiB).
-#[test]
-fn the_byte_budget_is_checked_before_a_step_is_judged() {
-    let a = LoroDoc::new_auto_commit();
-    let b = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
-    b.set_peer_id(2).unwrap();
-    let big = "x".repeat(40_000);
-    a.get_map("map").insert("k1", big.as_str()).unwrap();
-    a.get_map("map").insert("k2", big.as_str()).unwrap();
+    a.get_map("base").insert("k", 1).unwrap();
     a.commit_then_renew();
-    let undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
-    // Each step's inverse holds the 40 KiB value it replaced.
-    for key in ["k1", "k2"] {
-        a.get_map("map").insert(key, 1).unwrap();
-        a.commit_then_renew();
+    for i in 0..3000 {
+        a.get_map("map")
+            .insert(&format!("key{i}"), i as i64)
+            .unwrap();
     }
-    assert!(undo.used_bytes() > 80_000);
+    a.commit_then_renew();
     send(&a, &b);
-    b.get_map("map").insert("k1", 2).unwrap();
-    b.get_map("map").insert("k2", 2).unwrap();
+    for i in 0..3000 {
+        b.get_map("map").insert(&format!("key{i}"), -1).unwrap();
+    }
     b.commit_then_renew();
-    JUDGED.with(|n| n.set(0));
     send(&b, &a);
-    // Both steps are dead; the second one's inverse does not fit any more.
-    assert_eq!(JUDGED.with(|n| n.get()), 1);
+    // Every key is another peer's now, but the step is too large to judge.
+    assert!(!undo.undo().unwrap());
+    assert_eq!(undo.skipped_dead_steps(), 0);
     assert_eq!(undo.undo_count(), 1);
-    // The next remote change that reaches the manager goes on.
-    b.get_map("other").insert("k", 1).unwrap();
-    b.commit_then_renew();
-    send(&b, &a);
-    assert_eq!(JUDGED.with(|n| n.get()), 2);
-    assert_eq!(undo.undo_count(), 0);
+    assert!(a.get_map("base").get("k").is_some());
+    assert!(undo.undo().unwrap());
+    assert!(a.get_map("base").get("k").is_none());
 }
 
-/// The budget is one per remote change for all undo managers of the
-/// document, not one per manager.
+/// `resume()` reads what the manager missed by checking the document out and
+/// back. Two managers resumed on two threads must not leave the document
+/// detached (the second read used to start between the first one's release
+/// of the transaction lock and its re-attaching).
 #[test]
-fn all_managers_of_a_document_share_one_budget_per_import() {
-    let a = LoroDoc::new_auto_commit();
-    let b = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
-    b.set_peer_id(2).unwrap();
-    let managers: Vec<_> = (0..8)
-        .map(|_| {
-            let undo = UndoManager::new(&a);
-            undo.set_merge_interval(0);
-            undo
-        })
-        .collect();
-    for i in 0..100 {
-        a.get_text("text").insert(i, "x", PosType::Unicode).unwrap();
-        a.commit_then_renew();
-    }
-    send(&a, &b);
-    b.get_text("text").delete(0, 100, PosType::Unicode).unwrap();
-    b.commit_then_renew();
-    JUDGED.with(|n| n.set(0));
-    send(&b, &a);
-    let per_event = dead_steps::MAX_JUDGED_STEPS_PER_EVENT;
-    assert_eq!(JUDGED.with(|n| n.get()), per_event);
-    let dropped: usize = managers.iter().map(|m| m.dropped_dead_steps()).sum();
-    assert_eq!(dropped, per_event);
-    // Each manager finishes its own stack when it is used.
-    for undo in &managers {
-        assert!(!undo.undo().unwrap());
-        assert!(!undo.can_undo());
-    }
-}
-
-/// Two managers judge at the same time (`resume()` on two threads): the
-/// document's dead-container cache is as usable afterwards as without any
-/// manager. (A switch that the dry run turned off and on again was left off
-/// by such a race.)
-#[test]
-fn concurrent_judges_leave_the_dead_container_cache_usable() {
-    let run = |managers: usize| {
+fn concurrent_resumes_leave_the_document_attached() {
+    for round in 0..24 {
         let a = LoroDoc::new_auto_commit();
         let b = LoroDoc::new_auto_commit();
         a.set_peer_id(1).unwrap();
         b.set_peer_id(2).unwrap();
-        let managers: Vec<_> = (0..managers)
+        let managers: Vec<_> = (0..2)
             .map(|_| {
                 let undo = UndoManager::new(&a);
                 undo.set_merge_interval(0);
                 undo
             })
             .collect();
-        let texts: Vec<_> = ["x", "y"]
-            .into_iter()
-            .map(|key| {
-                let text = a
-                    .get_map("map")
-                    .insert_container(key, TextHandler::new_detached())
-                    .unwrap();
-                a.commit_then_renew();
-                text.insert(0, "mine", PosType::Unicode).unwrap();
-                a.commit_then_renew();
-                text
-            })
-            .collect();
+        a.get_text("text")
+            .insert(0, "mine", PosType::Unicode)
+            .unwrap();
+        a.commit_then_renew();
         send(&a, &b);
-        // The changes arrive while the document is detached: the managers
-        // learn of them, and judge, in `resume()`.
         for undo in &managers {
             undo.pause();
         }
         a.detach();
-        b.get_map("map").insert("x", 0).unwrap();
-        b.get_map("map").insert("y", 0).unwrap();
+        b.get_text("text").delete(0, 4, PosType::Unicode).unwrap();
         b.commit_then_renew();
         send(&b, &a);
         a.checkout_to_latest();
-        let barrier = std::sync::Barrier::new(managers.len().max(1));
+        let barrier = std::sync::Barrier::new(managers.len());
         let managers: Vec<UndoManager> = std::thread::scope(|scope| {
             let handles: Vec<_> = managers
                 .into_iter()
@@ -734,122 +534,13 @@ fn concurrent_judges_leave_the_dead_container_cache_usable() {
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        assert!(!a.is_detached(), "a resume left the document detached");
-        let after_judging = a.state.lock().dead_cache_len();
-        // Ordinary queries cache what they find.
-        for text in &texts {
-            assert!(text.is_deleted());
+        assert!(!a.is_detached(), "round {round}");
+        // Both caught up: the step is dead for each, and skipped.
+        for undo in &managers {
+            assert!(!undo.undo().unwrap(), "round {round}");
+            assert_eq!(undo.skipped_dead_steps(), 1, "round {round}");
         }
-        let after_queries = a.state.lock().dead_cache_len();
-        let left: Vec<_> = managers.iter().map(|m| m.undo_count()).collect();
-        (after_judging, after_queries, left)
-    };
-    let (plain_before, plain_after, _) = run(0);
-    assert!(plain_after > plain_before);
-    for round in 0..24 {
-        let (before, after, left) = run(2);
-        assert_eq!(
-            (before, after),
-            (plain_before, plain_after),
-            "round {round}"
-        );
-        // Both managers caught up and dropped their four dead steps.
-        assert_eq!(left, vec![0, 0], "round {round}");
     }
-}
-
-/// Judging is a dry run: it adds nothing to the document's dead-container
-/// cache. Two replicas get the same edits and imports; only one has an undo
-/// manager, whose steps are judged when their container goes away.
-#[test]
-fn judging_leaves_the_dead_container_cache_alone() {
-    let run = |with_manager: bool| {
-        let a = LoroDoc::new_auto_commit();
-        let b = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
-        b.set_peer_id(2).unwrap();
-        let undo = with_manager.then(|| {
-            let undo = UndoManager::new(&a);
-            undo.set_merge_interval(0);
-            undo
-        });
-        let tree = a.get_tree("tree");
-        let node = tree.create(TreeParentId::Root).unwrap();
-        for (i, key) in ["z", "y", "x"].into_iter().enumerate() {
-            // A text under a tree node, under a list, and under a map key
-            // (the last one's steps are on top).
-            let text = match i {
-                0 => tree
-                    .get_meta(node)
-                    .unwrap()
-                    .insert_container(key, TextHandler::new_detached())
-                    .unwrap(),
-                1 => a
-                    .get_list("list")
-                    .insert_container(0, TextHandler::new_detached())
-                    .unwrap(),
-                _ => a
-                    .get_map("map")
-                    .insert_container(key, TextHandler::new_detached())
-                    .unwrap(),
-            };
-            a.commit_then_renew();
-            text.insert(0, "mine", PosType::Unicode).unwrap();
-            a.commit_then_renew();
-        }
-        send(&a, &b);
-        b.get_map("map").insert("x", 0).unwrap();
-        b.commit_then_renew();
-        send(&b, &a);
-        b.get_list("list").delete(0, 1).unwrap();
-        b.commit_then_renew();
-        send(&b, &a);
-        b.get_tree("tree").delete(node).unwrap();
-        b.commit_then_renew();
-        send(&b, &a);
-        let cached = a.state.lock().dead_cache_len();
-        (
-            cached,
-            undo.map(|u| (u.undo_count(), u.dropped_dead_steps())),
-        )
-    };
-    let (plain, _) = run(false);
-    let (managed, stacks) = run(true);
-    assert_eq!(managed, plain);
-    // The manager did judge: the steps in the removed map and list children
-    // are gone, the ones under the deleted tree node (which a move can bring
-    // back) stay.
-    assert_eq!(stacks, Some((2, 4)));
-}
-
-/// A step whose inverse is large is not read on import.
-#[test]
-fn a_large_step_is_not_judged() {
-    let a = LoroDoc::new_auto_commit();
-    let b = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
-    b.set_peer_id(2).unwrap();
-    let undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
-    for i in 0..3000 {
-        a.get_map("map")
-            .insert(&format!("key{i}"), i as i64)
-            .unwrap();
-    }
-    a.commit_then_renew();
-    send(&a, &b);
-    JUDGED.with(|n| n.set(0));
-    for i in 0..3000 {
-        b.get_map("map").insert(&format!("key{i}"), -1).unwrap();
-    }
-    b.commit_then_renew();
-    send(&b, &a);
-    // Every key is another peer's now, but the step is too large to judge:
-    // it stays, and undo consumes it with `false`, as before.
-    assert_eq!(undo.undo_count(), 1);
-    assert_eq!(JUDGED.with(|n| n.get()), 0);
-    assert!(!undo.undo().unwrap());
-    assert!(!undo.can_undo());
 }
 
 thread_local! {

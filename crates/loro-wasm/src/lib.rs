@@ -6410,22 +6410,28 @@ impl UndoManager {
     /// shows the collaborator's value; a tree node is the exception and goes
     /// back to where it was before this peer's move.
     ///
-    /// Each call performs one step that still has an effect: a step that lost
-    /// all effect to remote changes (collaborators deleted all the text it
+    /// Each call skips steps that would change nothing and performs the first
+    /// step that has an effect. A step changes nothing when remote changes
+    /// left none of it to undo: collaborators deleted all the text it
     /// inserted, another peer's write won every key it set, the node or
-    /// element it moved was deleted or moved again by another peer) is removed
-    /// from the stack when those changes are imported, not by a call to
-    /// `undo()`. `canUndo()` reflects that, within the limits listed there
-    /// (whatever an import left unchecked is checked by this call before it
-    /// picks its step), and `onPop` is not called for a step removed this
-    /// way.
+    /// element it moved was deleted or moved again by another peer. Such a
+    /// step is dropped by the call, and `onPop` is not called for it.
     ///
-    /// Consumes at most one history item, as defined by grouping and the merge
-    /// interval. Returns whether local operations were generated. `false`
-    /// means the stack was empty, or the item is one Loro could not check in
-    /// advance (text style marks, some mixed or very large steps; or what it
-    /// would restore is already there): it is consumed without undoing earlier
-    /// items. Use `canUndo()` to check whether history remains.
+    /// A step is only skipped when Loro can tell in advance that it would
+    /// change nothing. It cannot for text style marks, a text with inserted
+    /// and deleted text in one step, a step that deletes a child container, a
+    /// step in a container that is hidden but can come back (below a deleted
+    /// tree node or movable-list element, or a mergeable map whose key was
+    /// deleted), a very large step, and any step while the document is
+    /// detached. Those are never skipped.
+    ///
+    /// Performs at most one history item, as defined by grouping and the
+    /// merge interval. Returns whether local operations were generated.
+    /// `false` means that only steps without effect were left (the stack is
+    /// empty now), that the stack was empty, or that the step performed is
+    /// one that cannot be checked in advance and generated none (it is
+    /// consumed without undoing earlier items). Use `canUndo()` to check
+    /// whether history remains.
     ///
     /// Throws without changing the doc if the step would have to recreate a
     /// container of a type unknown to this version (created by a newer
@@ -6442,11 +6448,10 @@ impl UndoManager {
     /// Redo puts back the changes its undo removed, under the same rule as
     /// `undo()`: what a collaborator changed after the undo is left as it is.
     ///
-    /// Like `undo()`, each call performs one step that still has an effect: a
-    /// redo step that remote changes left with nothing to put back is removed
-    /// from the stack when they are imported.
+    /// Like `undo()`, each call skips redo steps that would change nothing and
+    /// performs the first one that has an effect.
     ///
-    /// Consumes at most one history item, including a no-op. Returns whether
+    /// Performs at most one history item, including a no-op. Returns whether
     /// local operations were generated. A false result does not imply that the
     /// redo stack is empty; use `canRedo()` to check for remaining history.
     ///
@@ -6476,47 +6481,17 @@ impl UndoManager {
         self.undo.lock().group_end()
     }
 
-    /// Can undo the last operation.
+    /// Whether any step is on the undo stack.
     ///
-    /// The step on top of the undo stack is one whose undo changes the
-    /// document: a step that remote changes left with no effect is removed
-    /// when the changes are imported, so this can turn `false` without a call
-    /// to `undo()`.
-    ///
-    /// This is exact once the top step has been checked. A step with no
-    /// effect can still be on top, so this is `true` although only such steps
-    /// are left, when:
-    ///
-    /// - one import left more steps with no effect than it may check: at
-    ///   most 16 steps and 64 KiB of recorded steps per import, for all undo
-    ///   managers of the document together. The following imports that
-    ///   change something visible each check as many again (an import that
-    ///   changes nothing visible does not), and the next
-    ///   `undo()`/`redo()`/`resume()` finishes for its manager;
-    /// - other peers changed an element of the top step's movable list more
-    ///   than 64 times without leaving the step dead, or the step touched
-    ///   more than 32 containers: Loro stops re-checking it on import;
-    /// - the document is detached (checked out, or in detached editing):
-    ///   nothing is removed until it is attached again, also not by local
-    ///   edits the manager does not record;
-    /// - the step is one Loro cannot check in advance (see `undo()`).
-    ///
-    /// In the first two cases the next `undo()` checks first and performs
-    /// the first step that has an effect; if none is left it returns
-    /// `false` and this turns `false`. While the document is detached, and
-    /// for a step that cannot be checked, it consumes the step and returns
-    /// `false`, as before.
-    ///
-    /// A step inside a container that is only hidden is kept, because the
-    /// container can come back with the same id: below a deleted tree node or
-    /// movable-list element (a concurrent move revives it), or below a
-    /// mergeable map whose key was deleted (ensuring it again restores it).
-    /// Undoing such a step while the container is away returns `false`.
+    /// The steps may all be without effect (remote changes left them nothing
+    /// to undo): nothing is removed from the stack when changes are imported.
+    /// `undo()` then skips them and returns `false`, and this is `false`
+    /// afterwards.
     pub fn canUndo(&self) -> bool {
         self.undo.lock().can_undo()
     }
 
-    /// Can redo the last operation. Like `canUndo()`, for the redo stack.
+    /// Whether any step is on the redo stack. Like `canUndo()`.
     pub fn canRedo(&self) -> bool {
         self.undo.lock().can_redo()
     }
@@ -6697,9 +6672,10 @@ impl UndoManager {
     ///
     /// Every time an undo step or redo step is popped, the on pop event listener will be called.
     ///
-    /// It is not called for a step that leaves the stack without an undo/redo
-    /// call: one evicted by `maxUndoSteps`, or one removed because remote
-    /// changes left it with no effect (see `undo()`).
+    /// It is called for the step an `undo()`/`redo()` call performs. It is not
+    /// called for a step that leaves the stack another way: one evicted by
+    /// `maxUndoSteps`, or one the call skipped because it would change nothing
+    /// (see `undo()`).
     #[wasm_bindgen(skip_typescript)]
     pub fn setOnPop(&mut self, on_pop: JsValue) {
         let on_pop = on_pop.dyn_into::<js_sys::Function>().ok();
@@ -7620,9 +7596,9 @@ export type UndoConfig = {
     excludeOriginPrefixes?: string[],
     onPush?: (isUndo: boolean, counterRange: { start: number, end: number }, event?: LoroEventBatch) => { value: Value, cursors: Cursor[] },
     /**
-     * Called when `undo()`/`redo()` pops a step. Not called for a step that
-     * leaves the stack without such a call: one evicted by `maxUndoSteps`, or
-     * one removed because remote changes left it with nothing to undo.
+     * Called for the step an `undo()`/`redo()` call performs. Not called for a
+     * step that leaves the stack another way: one evicted by `maxUndoSteps`,
+     * or one the call skipped because it would change nothing.
      */
     onPop?: (isUndo: boolean, value: { value: Value, cursors: Cursor[] }, counterRange: { start: number, end: number }) => void
 };

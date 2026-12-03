@@ -36,12 +36,11 @@ use crate::{
     LoroValue, TreeParentId,
 };
 
-/// Whether `cid` is deleted. Asked without the dead-container cache: a step
-/// is also tried out without being applied (`undo::dead_steps`), and that must
-/// not change what the document holds.
+/// Whether `cid` is deleted, by the cached check when the container is
+/// registered.
 pub(crate) fn is_dead(state: &mut DocState, cid: &ContainerID) -> bool {
     match state.arena.id_to_idx(cid) {
-        Some(idx) => state.is_deleted_uncached(idx),
+        Some(idx) => state.is_deleted(idx),
         None => !state.get_reachable(cid),
     }
 }

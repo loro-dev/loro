@@ -517,9 +517,9 @@ impl UndoOrRedo {
 pub type OnPush = Box<
     dyn for<'a> Fn(UndoOrRedo, CounterSpan, Option<DiffEvent<'a>>) -> UndoItemMeta + Send + Sync,
 >;
-/// Called when an undo/redo call pops an item. Not called for an item that is
-/// removed without a call: evicted by the stack limits, or dropped because
-/// remote changes left it with no effect (`dead_steps`).
+/// Called when an undo/redo call performs an item. Not called for an item
+/// that leaves the stack another way: evicted by the stack limits, or skipped
+/// by an undo/redo call because it would change nothing (`dead_steps`).
 pub type OnPop = Box<dyn Fn(UndoOrRedo, CounterSpan, UndoItemMeta) + Send + Sync>;
 
 pub(crate) struct UndoManagerInner {
@@ -557,12 +557,12 @@ pub(crate) struct UndoManagerInner {
     on_push: Option<OnPush>,
     on_pop: Option<OnPop>,
     group: Option<UndoGroup>,
-    /// Whether steps that lost all effect to remote changes are dropped
+    /// Whether undo/redo skips the steps that would change nothing
     /// (`dead_steps`). Always on outside this crate's tests, which turn it
-    /// off to compare against a manager that keeps every step.
-    drop_dead_steps: bool,
-    /// How many dead steps were dropped so far.
-    dropped_dead_steps: usize,
+    /// off to compare against a manager that performs every step.
+    skip_dead_steps: bool,
+    /// How many dead steps were skipped so far.
+    skipped_dead_steps: usize,
 }
 
 impl std::fmt::Debug for UndoManagerInner {
@@ -1173,13 +1173,6 @@ struct Stack {
     /// `UndoManager::catch_up` reads the stretch from history and composes it
     /// onto the row before the stacks are used.
     missed: Vec<(Arc<Mutex<DiffBatch>>, Frontiers, Frontiers)>,
-    /// What is cheap to know about the top step, for telling from a remote
-    /// event whether it may have died of it (`dead_steps::TopWatch`).
-    watch: Option<dead_steps::TopWatch>,
-    /// The top step has to be judged ([`Self::drop_dead_top_steps`]): a
-    /// remote change may have left it with no effect, or it has just become
-    /// the top. Stays set while the stacks are not in sync with the state.
-    judge_due: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1276,90 +1269,31 @@ impl Stack {
             size: 0,
             cached_bytes: None,
             missed: Vec::new(),
-            watch: None,
-            judge_due: false,
         }
     }
 
-    /// The step the next undo/redo performs.
+    /// The step the next undo/redo looks at first.
     fn top_item(&self) -> Option<&StackItem> {
         self.stack.iter().rev().find_map(|(items, _)| items.back())
     }
 
-    /// The changes recorded after the top step, oldest first: its row's diff
-    /// and those of the empty rows after it ([`Self::pop`] composes them).
-    fn rows_after_top(&self) -> Vec<Arc<Mutex<DiffBatch>>> {
-        let Some(top) = self.stack.iter().rposition(|(items, _)| !items.is_empty()) else {
-            return Vec::new();
-        };
-        self.stack
-            .iter()
-            .skip(top)
-            .map(|(_, recorded)| recorded.clone())
-            .collect()
-    }
-
-    /// `events`, changes that are not this manager's steps, were composed
-    /// into this stack: note whether the top step may have died of them
-    /// ([`Self::judge_due`]). Cheap; the judging is
-    /// [`Self::drop_dead_top_steps`].
-    fn watch_remote_events(
-        &mut self,
-        doc: &LoroDoc,
-        peer: PeerID,
-        events: &[&ContainerDiff],
-        remap: &FxHashMap<ContainerID, ContainerID>,
-        element_remap: &movable_list::ElementRemap,
-    ) {
-        if self.judge_due {
-            return;
-        }
-        let watch = self.watch.take();
-        let Some(top) = self.top_item() else {
-            return;
-        };
-        let mut watch = match watch {
-            Some(watch) if watch.is_for(top) => watch,
-            _ => dead_steps::TopWatch::new(top, remap),
-        };
-        let due = watch.note(
-            doc,
-            peer,
-            top,
-            events,
-            || self.rows_after_top(),
-            element_remap,
-        );
-        self.watch = Some(watch);
-        self.judge_due = due;
-    }
-
-    /// Drops the top steps that have no effect any more, until one is kept
-    /// (see `dead_steps`). `judge` returns a dead step's inverse.
+    /// Drops the top steps that would change nothing, until one is kept (see
+    /// `dead_steps`). `judge` gets a step and the changes recorded after it,
+    /// and returns a dead step's inverse.
     ///
     /// Dropping a step does to this stack what performing it as a no-op did:
     /// the changes recorded after it are rebased over its inverse, for the
-    /// steps below. Its metadata goes with it. The caller fires no `on_pop`:
-    /// nothing was popped by the user.
-    ///
-    /// `budget` bounds the judging. When it runs out with the top step not
-    /// judged yet, the stack stays due ([`Self::judge_due`]) and the next
-    /// round goes on from there.
+    /// steps below. Its metadata goes with it. No `on_pop` is fired: the
+    /// user did not undo the step.
     fn drop_dead_top_steps(
         &mut self,
         judge: &mut dyn FnMut(&StackItem, &DiffBatch) -> Option<DiffBatch>,
-        budget: &mut dead_steps::Budget,
     ) -> usize {
         debug_assert!(self.missed.is_empty());
-        self.judge_due = false;
         let mut dropped = 0;
         // A step with no recorded inverse is never judged: leave the rows as
         // they are.
-        while let Some(top) = self.top_item().filter(|top| top.inverse.is_some()) {
-            if !budget.take(top) {
-                self.judge_due = true;
-                break;
-            }
+        while self.top_item().is_some_and(|top| top.inverse.is_some()) {
             let Some((item, recorded)) = self.pop() else {
                 break;
             };
@@ -1367,7 +1301,6 @@ impl Stack {
             match verdict {
                 Some(inverse) => {
                     recorded.lock().transform_remote_over_step(&inverse);
-                    self.watch = None;
                     dropped += 1;
                 }
                 None => {
@@ -1686,12 +1619,8 @@ impl Stack {
             && self.stack[0].0.is_empty()
             && self.stack[0].1.lock().cid_to_events.is_empty()
         {
-            self.watch = None;
-            self.judge_due = false;
             return;
         }
-        self.watch = None;
-        self.judge_due = false;
         self.missed.clear();
         self.stack.truncate(1);
         if let Some((items, diff)) = self.stack.front_mut() {
@@ -1871,116 +1800,8 @@ impl UndoManagerInner {
             on_pop: None,
             on_push: None,
             group: None,
-            drop_dead_steps: true,
-            dropped_dead_steps: 0,
-        }
-    }
-
-    /// `events`, changes that are not this manager's steps (an import, or a
-    /// local commit it does not record), were composed into the stacks. A
-    /// top step they left with no effect is dropped (`dead_steps`).
-    ///
-    /// `event` is the change, for its judging budget: all undo managers of
-    /// the document share one budget per change (`dead_steps::EventBudget`).
-    fn after_remote_events(
-        &mut self,
-        doc: &std::sync::Weak<crate::LoroDocInner>,
-        peer: PeerID,
-        event: &crate::event::DocDiff,
-        events: &[&ContainerDiff],
-        container_remap: &FxHashMap<ContainerID, ContainerID>,
-        element_remap: &Mutex<movable_list::ElementRemap>,
-    ) {
-        if !self.drop_dead_steps || (self.undo_stack.is_empty() && self.redo_stack.is_empty()) {
-            return;
-        }
-        let Some(doc) = doc.upgrade().map(LoroDoc::from_inner) else {
-            return;
-        };
-        if doc.is_detached() {
-            // Nothing is judged on a detached document (see
-            // `Self::drop_dead_steps`); what this change did to the top steps
-            // is found out once the document is attached again.
-            for stack in [&mut self.undo_stack, &mut self.redo_stack] {
-                stack.watch = None;
-                stack.judge_due = true;
-            }
-            return;
-        }
-        let element_remap = element_remap.lock();
-        for stack in [&mut self.undo_stack, &mut self.redo_stack] {
-            stack.watch_remote_events(&doc, peer, events, container_remap, &element_remap);
-        }
-        if self.undo_stack.judge_due || self.redo_stack.judge_due {
-            // Bounded per remote change, for all managers of the document
-            // together: an import that kills many steps at once drops some
-            // of them, and the next changes go on.
-            let (from, to) = (&event.state_from, &event.to);
-            let mut budget = doc.dead_step_budget.lock().take(from, to);
-            self.drop_dead_steps(&doc, peer, container_remap, &element_remap, &mut budget);
-            doc.dead_step_budget.lock().give_back(from, to, budget);
-        }
-    }
-
-    /// Judges the top step of each stack that is due
-    /// ([`Stack::judge_due`]) and drops the dead ones (`dead_steps`).
-    ///
-    /// Only on an attached document whose state the stacks are in sync with.
-    /// A step is judged against the changes its row recorded and against the
-    /// state, and the two must be about the same version; and only at the
-    /// latest version is a container that a map or a list no longer holds
-    /// gone for good (in a checkout or in detached editing the state also
-    /// lacks what was created after its version). Otherwise the stacks stay
-    /// due, until the next event that finds them in sync and attached, or
-    /// the next `UndoManager::catch_up`.
-    ///
-    /// `on_pop` is not called for a dropped step, and nothing else of the
-    /// manager changes: the group, the merge window and the cursors of the
-    /// last popped step stay as they are.
-    ///
-    /// `budget` bounds how many steps are judged (both stacks together); a
-    /// stack it leaves unfinished stays due.
-    fn drop_dead_steps(
-        &mut self,
-        doc: &LoroDoc,
-        peer: PeerID,
-        container_remap: &FxHashMap<ContainerID, ContainerID>,
-        element_remap: &movable_list::ElementRemap,
-        budget: &mut dead_steps::Budget,
-    ) {
-        if !self.drop_dead_steps {
-            self.undo_stack.judge_due = false;
-            self.redo_stack.judge_due = false;
-            return;
-        }
-        if !(self.undo_stack.judge_due || self.redo_stack.judge_due)
-            || doc.is_detached()
-            || !self.undo_stack.missed.is_empty()
-            || !self.redo_stack.missed.is_empty()
-            || self
-                .in_sync_with
-                .as_ref()
-                .is_none_or(|seen| *seen != doc.state_frontiers())
-        {
-            return;
-        }
-        let mut judge = |item: &StackItem, later: &DiffBatch| {
-            dead_steps::dead_step_inverse(
-                doc,
-                IdSpan {
-                    peer,
-                    counter: item.span,
-                },
-                item.inverse.as_deref()?,
-                later,
-                container_remap,
-                element_remap,
-            )
-        };
-        for stack in [&mut self.undo_stack, &mut self.redo_stack] {
-            if stack.judge_due {
-                self.dropped_dead_steps += stack.drop_dead_top_steps(&mut judge, budget);
-            }
+            skip_dead_steps: true,
+            skipped_dead_steps: 0,
         }
     }
 
@@ -2306,26 +2127,17 @@ impl UndoManager {
                 stretches.push((from.clone(), to.clone(), read(from, to)?));
             }
         }
-        for (row, from, to) in noted.iter() {
+        for (row, from, to) in noted {
             let (_, _, changes) = stretches
                 .iter()
-                .find(|(f, t, _)| f == from && t == to)
+                .find(|(f, t, _)| *f == from && *t == to)
                 .unwrap();
             row.lock().compose(changes);
         }
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
         let inner = &mut *inner;
-        let caught_up = newly_missed.is_some() || !noted.is_empty();
         for stack in [&mut inner.undo_stack, &mut inner.redo_stack] {
-            // A top step whose watch asked for no judge although an event
-            // may have killed it is judged now, before a call picks it.
-            if caught_up || stack.watch.as_ref().is_some_and(|w| w.gave_up()) {
-                // What was composed may have left the top step with no
-                // effect; the watch did not see it.
-                stack.watch = None;
-                stack.judge_due = true;
-            }
             stack.missed.clear();
             stack.cached_bytes = None;
             // The stretch up to where the state is now comes after the ones
@@ -2342,55 +2154,74 @@ impl UndoManager {
         if seen.as_ref().is_none_or(|seen| *seen == now) || ahead || nothing_changed {
             inner.in_sync_with = Some(now);
         }
-        // The steps that the caught-up changes left with no effect, and the
-        // ones an earlier event left to judge (it found the stacks out of
-        // sync, or its budget ran out). An undo/redo or `resume()` is about
-        // to use the stacks, so this finishes the job.
-        inner.drop_dead_steps(
-            &self.doc,
-            self.peer(),
-            &self.container_remap.lock(),
-            &self.element_remap.lock(),
-            &mut dead_steps::Budget::unlimited(),
-        );
         Ok(())
     }
 
-    /// The step that `kind`'s stack performs next has just become its top:
-    /// the changes recorded after the step above it were passed down to it.
-    /// Drop it if they leave it with no effect, and so on (`dead_steps`).
-    fn judge_new_top(&self, kind: UndoOrRedo) {
+    /// Before an undo/redo picks its step: drop the steps on top of its
+    /// stack that would change nothing, so that the call performs the first
+    /// step that has an effect (`dead_steps`).
+    ///
+    /// A step is tried out without being applied
+    /// (`dead_steps::dead_step_inverse`) and dropped only if it would write
+    /// no op. A step that cannot be decided that way is never skipped: the
+    /// call performs it as before, and returns `false` if it wrote nothing.
+    /// That is what keeps a no-op from taking an unrelated earlier step with
+    /// it (loro-dev/loro#1183).
+    ///
+    /// Runs after [`Self::catch_up`], on an attached document whose state
+    /// the stacks are in sync with: a step is judged against the changes its
+    /// row recorded and against the state, and the two must be about the
+    /// same version. Otherwise nothing is skipped.
+    ///
+    /// `on_pop` is not called for a skipped step, and nothing else of the
+    /// manager changes: the group, the merge window and the cursors of the
+    /// last popped step stay as they are.
+    fn skip_dead_steps(&self, get_stack: &impl Fn(&mut UndoManagerInner) -> &mut Stack) {
         let lock = self.lock_inner();
         let mut inner = lock.borrow_mut();
         let inner = &mut *inner;
-        // The step may have added remaps and changed the rows.
-        inner.undo_stack.watch = None;
-        inner.redo_stack.watch = None;
-        match kind {
-            UndoOrRedo::Undo => inner.undo_stack.judge_due = true,
-            UndoOrRedo::Redo => inner.redo_stack.judge_due = true,
+        if !inner.skip_dead_steps
+            || self.doc.is_detached()
+            || !inner.undo_stack.missed.is_empty()
+            || !inner.redo_stack.missed.is_empty()
+            || inner
+                .in_sync_with
+                .as_ref()
+                .is_none_or(|seen| *seen != self.doc.state_frontiers())
+        {
+            return;
         }
-        inner.drop_dead_steps(
-            &self.doc,
-            self.peer(),
-            &self.container_remap.lock(),
-            &self.element_remap.lock(),
-            &mut dead_steps::Budget::unlimited(),
-        );
+        let container_remap = self.container_remap.lock();
+        let element_remap = self.element_remap.lock();
+        let peer = self.peer();
+        let mut judge = |item: &StackItem, later: &DiffBatch| {
+            dead_steps::dead_step_inverse(
+                &self.doc,
+                IdSpan {
+                    peer,
+                    counter: item.span,
+                },
+                item.inverse.as_deref()?,
+                later,
+                &container_remap,
+                &element_remap,
+            )
+        };
+        let skipped = get_stack(inner).drop_dead_top_steps(&mut judge);
+        inner.skipped_dead_steps += skipped;
     }
 
-    /// Test switch: with `false` this manager keeps every step, as before
-    /// dead steps were dropped.
+    /// Test switch: with `false` this manager performs every step, as before
+    /// dead steps were skipped.
     #[cfg(test)]
-    pub(crate) fn set_drop_dead_steps(&self, on: bool) {
-        self.lock_inner().borrow_mut().drop_dead_steps = on;
+    pub(crate) fn set_skip_dead_steps(&self, on: bool) {
+        self.lock_inner().borrow_mut().skip_dead_steps = on;
     }
 
-    /// How many steps were dropped because remote changes left them with no
-    /// effect.
+    /// How many steps undo/redo skipped because they would change nothing.
     #[cfg(test)]
-    pub(crate) fn dropped_dead_steps(&self) -> usize {
-        self.lock_inner().borrow().dropped_dead_steps
+    pub(crate) fn skipped_dead_steps(&self) -> usize {
+        self.lock_inner().borrow().skipped_dead_steps
     }
 
     fn lock_inner(&self) -> MarkedUndoGuard<'_> {
@@ -2463,16 +2294,6 @@ impl UndoManager {
                         let remap = remap_containers_local.lock();
                         inner.compose_remote_event(event.events, &remap);
                         inner.next_counter = id.counter + 1;
-                        // For the stacks this is a change like a remote one:
-                        // a step it left with no effect is dropped.
-                        inner.after_remote_events(
-                            &doc_weak,
-                            peer_clone.load(std::sync::atomic::Ordering::Relaxed),
-                            event.event_meta,
-                            event.events,
-                            &remap,
-                            &element_remap_clone,
-                        );
                     } else {
                         UndoManagerInner::record_checkpoint(&lock, id.counter + 1, Some(event));
                     }
@@ -2501,17 +2322,6 @@ impl UndoManager {
                     if !is_import_disjoint {
                         inner.group = None;
                     }
-                    // The stacks are rebased over the import now: a top step
-                    // it left with no effect is dropped here, when the change
-                    // arrives (`dead_steps`).
-                    inner.after_remote_events(
-                        &doc_weak,
-                        peer_clone.load(std::sync::atomic::Ordering::Relaxed),
-                        event.event_meta,
-                        event.events,
-                        &remap,
-                        &element_remap_clone,
-                    );
                 }
             }
             EventTriggerKind::Checkout => {
@@ -2673,21 +2483,18 @@ impl UndoManager {
         Ok(())
     }
 
-    /// Consume at most one undo item, even if its transformed inverse is a no-op.
+    /// Perform at most one undo item, even if its transformed inverse is a no-op.
     /// Returns whether local operations were generated; use `can_undo` to check
     /// whether history remains after a `false` result
     /// (context/undo-history-boundaries.md).
     ///
-    /// **Invariant:** each `undo()`/`redo()` call performs one step that still
-    /// has an effect; steps that lost all effect to remote changes are removed
-    /// from the stacks when those changes arrive (`dead_steps`). A remote
-    /// change judges a bounded number of steps; this call first finishes
-    /// what is due, so it finds a step that changes the document. `false` is
-    /// left for an empty stack, for the steps that cannot be judged without
-    /// reading history (consumed one per call as before), and for a step
-    /// whose container is hidden but can come back (kept on the stack until
-    /// a call consumes it). Removing a step calls no `on_pop`. Nothing is
-    /// removed while the document is detached.
+    /// **Invariant:** each `undo()`/`redo()` call skips steps that would
+    /// change nothing (judged by the ownership rule; undecidable steps are
+    /// never skipped) and performs the first step that has an effect;
+    /// `can_undo()` reports whether any step remains, which may all be dead
+    /// (`dead_steps`). So `false` means: only dead steps were left (they are
+    /// gone now), the stack was empty, or the step performed is one that
+    /// cannot be judged and wrote nothing. A skipped step gets no `on_pop`.
     ///
     /// The step only reverts this peer's writes that are still in effect, and
     /// leaves what another peer's op decides now (`undo::ownership`,
@@ -2703,12 +2510,13 @@ impl UndoManager {
         )
     }
 
-    /// Consume at most one redo item, including a no-op. A `false` result means
+    /// Perform at most one redo item, including a no-op. A `false` result means
     /// no local operations were generated, not necessarily an empty redo stack.
     /// Held to the same rule as [`Self::undo`]: redo puts back this peer's
     /// writes its undo removed, unless another peer wrote the target since.
-    /// The same invariant as for [`Self::undo`] holds: a redo step that remote
-    /// changes left with no effect is removed when they arrive.
+    /// The invariant of [`Self::undo`] holds here too: redo steps that would
+    /// change nothing are skipped, and the first one with an effect is
+    /// performed.
     #[instrument(skip_all)]
     pub fn redo(&self) -> LoroResult<bool> {
         self.perform(
@@ -2784,6 +2592,9 @@ impl UndoManager {
         // rather than using the current selection directly.
         self.record_new_checkpoint()?;
         self.catch_up()?;
+        // The steps on top that would change nothing are dropped, so this
+        // call performs the first one that has an effect.
+        self.skip_dead_steps(&get_stack);
         let end_counter = get_counter_end(doc, self.peer());
         let top = {
             let lock = self.lock_inner();
@@ -2948,55 +2759,30 @@ impl UndoManager {
                 inner.next_counter = new_counter;
                 executed = true;
             }
-            // The step below the one just performed is the top now, and the
-            // changes recorded after the performed step were passed down to
-            // it: if they leave it with no effect, it is dropped, so the next
-            // call performs a step that has one.
-            self.judge_new_top(kind);
         }
 
         Ok(executed)
     }
 
-    /// Whether [`Self::undo`] has a step to perform.
-    ///
-    /// The top step of the stack is one that still has an effect: a step
-    /// that remote changes left with nothing to undo is removed when they
-    /// arrive (`dead_steps`), so this turns `false` without a call to `undo`.
-    ///
-    /// Exact once the top step has been judged. It is `true` with only dead
-    /// steps left when a remote change's budget ran out (16 steps and 64 KiB
-    /// per change for all managers of the document, `dead_steps::Budget`;
-    /// only changes that emit an event continue), the watch gave up on the
-    /// top step (`dead_steps::TopWatch`), the document is detached (nothing
-    /// is judged then), or the step cannot be judged without reading
-    /// history. In the first two cases [`Self::undo`] judges first and
-    /// performs the first step with an effect, or returns `false` when none
-    /// is left; while detached and for a step that cannot be judged it
-    /// consumes the step with `false` (context/undo-history-boundaries.md,
-    /// "What `can_undo()` knows").
-    ///
-    /// A step inside a container that is hidden but can come back with its
-    /// own id (below a deleted tree node or movable-list element, or a
-    /// mergeable map whose marker was removed) is kept.
+    /// Whether any step is on the undo stack. The steps may all be dead
+    /// (remote changes left them with nothing to undo): nothing is removed
+    /// from the stack before [`Self::undo`] is called, which then skips them
+    /// and returns `false` (`dead_steps`).
     pub fn can_undo(&self) -> bool {
         !self.lock_inner().borrow().undo_stack.is_empty()
     }
 
-    /// Whether [`Self::redo`] has a step to perform. Like [`Self::can_undo`],
-    /// for the redo stack.
+    /// Whether any step is on the redo stack. Like [`Self::can_undo`].
     pub fn can_redo(&self) -> bool {
         !self.lock_inner().borrow().redo_stack.is_empty()
     }
 
-    /// The number of steps on the undo stack. Only the top step is known to
-    /// have an effect: a dead step under a live one is counted until it
-    /// becomes the top, where it is removed (`dead_steps`).
+    /// The number of steps on the undo stack, dead ones included.
     pub fn undo_count(&self) -> usize {
         self.lock_inner().borrow().undo_stack.len()
     }
 
-    /// The number of steps on the redo stack. See [`Self::undo_count`].
+    /// The number of steps on the redo stack, dead ones included.
     pub fn redo_count(&self) -> usize {
         self.lock_inner().borrow().redo_stack.len()
     }
