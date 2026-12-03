@@ -200,15 +200,20 @@ field. One 80-byte container shell or change block per block pinned about 5 KiB.
 `DETACH_KV_VALUE_MAX_LEN` (3072) bytes. It runs only where the value outlives the read:
 
 - `ChangesBlock::from_bytes` (`change_store.rs`): all its callers insert the block
-  into `mem_parsed_kv`. `compact_parsed_blocks_in` no longer copies again; the old
-  `ChangesBlockBytes::detached_clone` ran only there, after the block had been
-  pinned since its first parse.
-- `InnerStore::{get_or_insert_with, ensure_container, get_mut}` build the resident
-  wrapper with `ContainerWrapper::new_resident_from_bytes`, and
-  `with_container_for_read` calls `ContainerWrapper::detach_small_kv_bytes` only when
-  it keeps the wrapper.
+  into `mem_parsed_kv`. It copies after the header and ranges are validated, so a
+  corrupt block fails without a copy. `compact_parsed_blocks_in` no longer copies
+  again; the old `ChangesBlockBytes::detached_clone` ran only there, after the block
+  had been pinned since its first parse.
+- `InnerStore::ensure_container` (a handler for a root container only registers its
+  lazy wrapper) and the cold KV branch of `with_container_for_read` when it keeps the
+  wrapper as a cached value. Both call `ContainerWrapper::detach_small_kv_bytes` after
+  `new_from_bytes` has validated the header.
 
 These stay zero-copy on purpose:
+
+- `InnerStore::get_or_insert_with` and `get_mut`: their callers (`get_or_create_mut`,
+  `get_or_create_imm`, `get_container_mut`, `get_container`) decode the state at
+  once, and `decode_state` drops the lazy bytes, so a copy would be freed right away.
 
 - Reads that drop the value: `try_get_value_ephemeral`,
   `try_with_container_for_ephemeral_read`, the `*_ephemeral` parent/value probes,
@@ -224,8 +229,12 @@ A value from the memtable is already exact, so its copy is a small waste. `kv-st
 is unchanged: it cannot tell a long-lived read from a temporary one.
 
 `crates/loro/tests/small_kv_value_retention.rs` reads 75 small entries from 75
-different blocks with a zero-byte block cache and counts live heap bytes. Containers:
-394 KB before, 103 KB after. Change blocks: 365 KB before, 73 KB after. Reading 20,000
+different blocks with a zero-byte block cache and counts live heap bytes. Root
+containers (`ensure_container`): 394 KB before, 103 KB after. Child containers (the cold
+branch of `with_container_for_read`): 385 KB without the copy. Change blocks: 365 KB
+before, 73 KB after. `only_resident_lazy_wrappers_copy_small_kv_values`
+(`state/container_store.rs`) compares wrapper and KV byte addresses: the two resident
+paths copy, while `get_mut`, `load_all` and `get_value_ephemeral` make no copy. Reading 20,000
 containers or change blocks after a cold import took the same time before and after
 (release build, best of 7, within 1%).
 

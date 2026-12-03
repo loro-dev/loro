@@ -26,9 +26,12 @@ Verified against code 2026-11-24.
 - **`total_bytes`**: exact sum of the 12 RAM component fields above.
 - **`spilled_disk_bytes`**: out-of-core spilled bytes (0 when using in-memory stores; intentionally excluded from `total_bytes`).
 - **Decoded KV blocks pinned by kept values are in no field.** A small value kept by a
-  lazy wrapper in `InnerStore` pages or by a block in `mem_parsed_kv` is copied out of its
-  decoded block, so the length these fields count is what is held. `load_all` shells and
-  values above 3 KiB still share their blocks: [memory-analysis.md](memory-analysis.md),
+  resident lazy wrapper in `InnerStore` pages or by a block in `mem_parsed_kv` is copied
+  out of its decoded block, so it no longer keeps the surrounding ~4 KiB block alive.
+  This does not make the fields count those bytes: `change_cache_bytes` counts a
+  block's length, but `state_bytes` counts materialized states and `value_cache_bytes`
+  counts decoded values, not a lazy wrapper's `bytes`. `load_all` shells and values
+  above 3 KiB still share their blocks: [memory-analysis.md](memory-analysis.md),
   "Small KV values are copied when retained".
 
 ## Stage 1 & Stage 2 Soft Reclamation (Hysteresis, Clock Demotion & Anti-Thrashing)

@@ -23,8 +23,40 @@ pub(crate) const DETACH_KV_VALUE_MAX_LEN: usize = 3072;
 /// "Small KV values are copied when retained".
 pub(crate) fn detach_small_kv_value(bytes: Bytes) -> Bytes {
     if bytes.len() <= DETACH_KV_VALUE_MAX_LEN {
+        #[cfg(test)]
+        DETACHED_KV_COPIES.with(|n| n.set(n.get() + 1));
         Bytes::copy_from_slice(&bytes)
     } else {
         bytes
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Copies made by [`detach_small_kv_value`] on this thread, so tests can check that
+    /// a read which keeps nothing makes none.
+    pub(crate) static DETACHED_KV_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn detach_copies_values_up_to_the_limit_and_shares_larger_ones() {
+        let block = Bytes::from(vec![7u8; 4096]);
+
+        let small = block.slice(..DETACH_KV_VALUE_MAX_LEN);
+        let detached = detach_small_kv_value(small.clone());
+        assert_ne!(
+            detached.as_ptr(),
+            small.as_ptr(),
+            "a 3072-byte value is copied"
+        );
+        assert_eq!(detached, small);
+
+        let large = block.slice(..DETACH_KV_VALUE_MAX_LEN + 1);
+        let kept = detach_small_kv_value(large.clone());
+        assert_eq!(kept.as_ptr(), large.as_ptr(), "a 3073-byte value is shared");
     }
 }

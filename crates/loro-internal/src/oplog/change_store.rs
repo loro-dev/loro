@@ -2888,7 +2888,7 @@ mod mut_inner_kv {
                         continue;
                     }
 
-                    let block = match ChangesBlock::from_bytes(bytes.clone()) {
+                    let block = match ChangesBlock::from_bytes(bytes) {
                         Ok(block) => block,
                         Err(err) => {
                             warn!(?id, ?err, "failed to decode external change block");
@@ -3014,11 +3014,11 @@ impl BlockOpRef {
 }
 
 impl ChangesBlock {
-    /// Every caller keeps the block in `mem_parsed_kv`, so a small block is copied out
-    /// of the KV block it was read from (`detach_small_kv_value`).
+    /// Every caller keeps the block in `mem_parsed_kv`, so once the header is valid a
+    /// small block is copied out of the KV block it was read from (`detach_small_kv_value`).
     fn from_bytes(bytes: Bytes) -> LoroResult<Self> {
         let len = bytes.len();
-        let bytes = ChangesBlockBytes::new(crate::utils::detach_small_kv_value(bytes));
+        let mut bytes = ChangesBlockBytes::new(bytes);
         bytes.ensure_header()?;
         let header = bytes
             .header
@@ -3056,6 +3056,8 @@ impl ChangesBlock {
                     LoroError::DecodeError("Decode block error: lamport overflow".into())
                 })?,
         );
+        // The decoded header owns its data, so it does not borrow the bytes being replaced.
+        bytes.bytes = crate::utils::detach_small_kv_value(std::mem::take(&mut bytes.bytes));
         let content = ChangesBlockContent::Bytes(bytes);
         Ok(Self {
             peer,

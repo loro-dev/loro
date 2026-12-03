@@ -1,7 +1,7 @@
 //! A small value read from a KV block and kept by a long-lived structure must not
 //! keep the whole decoded ~4 KiB block alive after the block cache drops it.
 //! See `context/memory-analysis.md`, "Small KV values are copied when retained".
-use loro::{LoroDoc, MemoryBudget, ID};
+use loro::{LoroDoc, LoroList, LoroMap, MemoryBudget, ID};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
@@ -85,6 +85,59 @@ fn sparse_small_container_reads_do_not_pin_kv_blocks() {
     assert!(
         retained < READS as isize * MAX_RETAINED_PER_READ,
         "{READS} sparse reads of small containers retained {retained} bytes"
+    );
+}
+
+/// Child containers are not loaded when their handler is created, so their first read
+/// takes the store's cold KV path and keeps the wrapper as a cached value.
+#[test]
+fn sparse_small_child_container_reads_do_not_pin_kv_blocks() {
+    let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let source = LoroDoc::new();
+    let list = source.get_list("list");
+    for i in 0..CONTAINERS {
+        let map = list.insert_container(i, LoroMap::new()).unwrap();
+        map.insert("v", i as i64).unwrap();
+        map.insert("pad", "x".repeat(48)).unwrap();
+    }
+    source.commit();
+    let snapshot = source.export(loro::ExportMode::Snapshot).unwrap();
+    drop(source);
+
+    let doc = open_without_block_cache(&snapshot);
+    let list: LoroList = doc.get_list("list");
+    // Read the root list once, outside the measurement, to get the child handlers.
+    let children: Vec<LoroMap> = (0..READS)
+        .map(|r| {
+            list.get(r * STRIDE)
+                .unwrap()
+                .into_container()
+                .unwrap()
+                .into_map()
+                .unwrap()
+        })
+        .collect();
+    let _ = list
+        .get(1)
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_map()
+        .unwrap()
+        .get_value();
+
+    let before = LIVE.load(Relaxed);
+    for (r, map) in children.iter().enumerate() {
+        let value = map.get_value();
+        assert_eq!(
+            value.into_map().unwrap().get("v").unwrap(),
+            &((r * STRIDE) as i64).into()
+        );
+    }
+    let retained = LIVE.load(Relaxed) - before;
+    assert!(
+        retained < READS as isize * MAX_RETAINED_PER_READ,
+        "{READS} sparse reads of small child containers retained {retained} bytes"
     );
 }
 

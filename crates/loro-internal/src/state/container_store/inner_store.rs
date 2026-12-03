@@ -409,7 +409,9 @@ impl InnerStore {
             let container = match self.kv.get(&key) {
                 Some(bytes) => {
                     loaded_from_kv = true;
-                    ContainerWrapper::new_resident_from_bytes(bytes)
+                    // Zero-copy: every caller (`get_or_create_mut`/`_imm`) decodes the
+                    // state right away, which drops these bytes.
+                    ContainerWrapper::new_from_bytes(bytes)
                 }
                 None => {
                     if let Some(journal) = self.created_journal_stack.last_mut() {
@@ -442,7 +444,10 @@ impl InnerStore {
         let id = self.arena.get_container_id(idx).unwrap();
         let key = id.to_bytes();
         if let Some(v) = self.kv.get(&key) {
-            let c = ContainerWrapper::new_resident_from_bytes(v);
+            // This lazy wrapper stays in `pages` (a handler only registers it), so a
+            // small value must not keep its whole decoded KV block alive.
+            let mut c = ContainerWrapper::new_from_bytes(v);
+            c.detach_small_kv_bytes();
             Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, c);
             self.note_state_loaded_from_kv(idx);
             return;
@@ -509,7 +514,9 @@ impl InnerStore {
             let id = self.arena.get_container_id(idx).unwrap();
             let key = id.to_bytes();
             if let Some(v) = self.kv.get(&key) {
-                let c = ContainerWrapper::new_resident_from_bytes(v);
+                // Zero-copy: the production callers (`get_container_mut`, `get_container`)
+                // decode the state right away, which drops these bytes.
+                let c = ContainerWrapper::new_from_bytes(v);
                 Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, c);
                 loaded_from_kv = true;
             }
@@ -1107,6 +1114,18 @@ impl InnerStore {
     /// Number of wrappers currently holding an evictable cached decoded value.
     /// Must stay bounded by the configured limit no matter how many
     /// containers have been read (loro-dev/loro#1092).
+    /// Address of the lazy bytes a resident wrapper keeps, to tell a copy from a slice of
+    /// the KV store's block.
+    #[cfg(test)]
+    pub(super) fn lazy_bytes_ptr_for_test(&self, idx: ContainerIdx) -> Option<*const u8> {
+        Self::get_entry_in(&self.pages, idx)?.lazy_bytes_ptr_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn kv_get_for_test(&self, key: &[u8]) -> Option<Bytes> {
+        self.kv.get(key)
+    }
+
     #[cfg(test)]
     pub(super) fn cached_value_count_for_test(&self) -> usize {
         self.iter_entries()
