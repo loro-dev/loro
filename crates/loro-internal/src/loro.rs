@@ -1465,7 +1465,15 @@ impl LoroDoc {
             // The preflight enables rollback whenever the imported or unlocked
             // pending changes hold movable-list or text ops, so other imports skip the scan.
             if rollback_enabled {
-                if let Err(e) = oplog.validate_op_refs_in_import_scope() {
+                if oplog.has_tree_parent_refs_in_import_scope() {
+                    let mut state = self.state.lock();
+                    let live_state = (state.frontiers == old_frontiers)
+                        .then_some((&mut *state, old_vv.as_ref()));
+                    if let Err(e) = oplog.validate_op_refs_in_import_scope_with_state(live_state) {
+                        oplog.rollback_import(&mut state);
+                        return Err(e);
+                    }
+                } else if let Err(e) = oplog.validate_op_refs_in_import_scope() {
                     oplog.rollback_import(&mut self.state.lock());
                     return Err(e);
                 }

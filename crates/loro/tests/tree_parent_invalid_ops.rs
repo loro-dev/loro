@@ -1024,3 +1024,128 @@ fn concurrent_moves_that_compete_for_parent_are_accepted() {
         .unwrap();
     assert_eq!(fresh.get_deep_value(), left.get_deep_value());
 }
+
+/// Sequential move validation on a large tree history hits the live-state `O(depth)`
+/// fast path (avoiding cold `history_cache` replay) while still rejecting cycles.
+#[test]
+fn sequential_move_on_large_history_validates_fast_and_rejects_cycles() {
+    let source = LoroDoc::new();
+    source.set_peer_id(1).unwrap();
+    let tree = source.get_tree("tree");
+    let root = tree.create(None).unwrap();
+    let mut parent = root;
+    let mut last_child = root;
+    for i in 0..10_000 {
+        let node = tree.create(parent).unwrap();
+        if i < 16 {
+            parent = node;
+        }
+        last_child = node;
+    }
+    source.commit();
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+
+    // Replica loads snapshot and warms the tree container.
+    let replica = LoroDoc::new();
+    replica.set_peer_id(2).unwrap();
+    replica.import(&snapshot).unwrap();
+    let _ = replica.get_tree("tree").nodes();
+    let base_vv = replica.oplog_vv();
+
+    // Valid sequential move of `last_child` under `root`.
+    source.get_tree("tree").mov(last_child, root).unwrap();
+    source.commit();
+    let valid_update = source.export(ExportMode::updates(&base_vv)).unwrap();
+    replica.import(&valid_update).unwrap();
+    assert_eq!(
+        replica.get_tree("tree").parent(last_child),
+        Some(TreeParentId::Node(root))
+    );
+
+    // Forged sequential cyclic move (`root` moved under its descendant `parent`).
+    let next_counter = replica.oplog_vv().get(&1).copied().unwrap_or(0);
+    let prev_counter = next_counter - 1;
+    let cyclic_move = forged(
+        vec!["1"],
+        &format!("{next_counter}@0"),
+        (next_counter as u64) + 100,
+        vec![&format!("{prev_counter}@0")],
+        vec![tree_op(
+            next_counter as u32,
+            json!({
+                "type": "move",
+                "target": format!("{}@0", root.counter),
+                "parent": format!("{}@0", parent.counter),
+                "fractional_index": "80"
+            }),
+        )],
+    );
+    let vv_before = replica.oplog_vv();
+    let err = replica.import_json_updates(cyclic_move).unwrap_err();
+    assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
+    assert_eq!(replica.oplog_vv(), vv_before);
+}
+
+/// Concurrent/out-of-order cyclic moves (where `before != live_vv`) still fall back to
+/// history-cache checkout and are rejected accurately, while forged `Create` ops with
+/// `target != op_id` cannot bypass cycle validation.
+#[test]
+fn concurrent_and_forged_create_cycles_are_rejected_via_fallback() {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).unwrap();
+    let tree = doc.get_tree("tree");
+    let a = tree.create(None).unwrap(); // 0@1
+    let b = tree.create(a).unwrap(); // 1@1
+    doc.commit();
+    let base_snapshot = doc.export(ExportMode::Snapshot).unwrap();
+
+    // Advance replica with a concurrent local op so live_vv != hostile op's `before`.
+    let replica = LoroDoc::new();
+    replica.set_peer_id(3).unwrap();
+    replica.import(&base_snapshot).unwrap();
+    replica.get_tree("tree").create(None).unwrap();
+    replica.commit();
+    let before_vv = replica.oplog_vv();
+
+    // Peer 2 (depends only on 1@1, concurrent to peer 3) tries to move `a` under `b`.
+    let concurrent_cycle = forged(
+        vec!["1", "2"],
+        "0@1",
+        5,
+        vec!["1@0"],
+        vec![tree_op(
+            0,
+            json!({
+                "type": "move",
+                "target": format!("{}@0", a.counter),
+                "parent": format!("{}@0", b.counter),
+                "fractional_index": "80"
+            }),
+        )],
+    );
+    let err = replica.import_json_updates(concurrent_cycle).unwrap_err();
+    assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
+    assert_eq!(replica.oplog_vv(), before_vv);
+
+    // Forged `Create` whose target != op_id (`target = a`, `parent = b`, `op_id = 0@2`).
+    let forged_create_cycle = forged(
+        vec!["1", "2"],
+        "0@1",
+        5,
+        vec!["1@0"],
+        vec![tree_op(
+            0,
+            json!({
+                "type": "create",
+                "target": format!("{}@0", a.counter),
+                "parent": format!("{}@0", b.counter),
+                "fractional_index": "80"
+            }),
+        )],
+    );
+    let err = replica
+        .import_json_updates(forged_create_cycle)
+        .unwrap_err();
+    assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
+    assert_eq!(replica.oplog_vv(), before_vv);
+}
