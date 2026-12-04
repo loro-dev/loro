@@ -65,7 +65,8 @@ over graceful degradation.
   `ChangeStore` is also read without the op log lock, so keep its lock order:
   [../../context/arena-parent-links.md](../../context/arena-parent-links.md).
 - Retained memory by component, what forces a full history parse, explicit parsed-cache
-  release versus ordinary flushing, and why replay callers must pass a `from`
+  release versus ordinary flushing, which kept KV values are copied out of their
+  decoded blocks (`utils::detach_small_kv_value`), and why replay callers must pass a `from`
   that is exactly the vv of `from_frontiers`:
   [../../context/memory-analysis.md](../../context/memory-analysis.md).
 - `src/fork.rs` owns `fork_at_inner`; both fork paths copy the local memory
@@ -109,7 +110,8 @@ over graceful degradation.
   full state to a node that kept its own:
   [../../context/undo-tree-revive.md](../../context/undo-tree-revive.md).
 - `src/container/richtext/`: text state with style anchors. Where local inserts
-  go next to anchors, the insert cursor cache, and delete `start_id`s:
+  go next to anchors, the insert cursor cache, delete `start_id`s, and offset
+  lookup within a large `TextChunk`:
   [../../context/richtext-insert-positions.md](../../context/richtext-insert-positions.md).
   `tracker/`: one big op is one rope leaf but many id-to-cursor fragments; keep
   checkout linear in its length:

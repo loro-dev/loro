@@ -31,6 +31,63 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
+/// Paste once, then backspace one Unicode scalar per commit. Time the edits
+/// and commits together. Check the entire remaining text outside the timer.
+#[test]
+#[ignore]
+fn perf_backspace_after_paste() {
+    use loro::cursor::PosType;
+
+    const EDITS: usize = 256;
+    for scalars in [1024, 65_536, 1_048_576] {
+        for (alphabet, pattern, coordinates) in [
+            ("ascii", "Loro", PosType::Unicode),
+            ("mixed", "aé文😀", PosType::Unicode),
+            ("mixed", "aé文😀", PosType::Utf16),
+            ("mixed", "aé文😀", PosType::Bytes),
+        ] {
+            let input = pattern.repeat(scalars / 4);
+            let doc = LoroDoc::new();
+            doc.set_peer_id(1).unwrap();
+            let text = doc.get_text("note");
+            let paste_start = Instant::now();
+            text.insert(0, &input).unwrap();
+            doc.commit();
+            let paste_ms = ms(paste_start);
+
+            let mut end = match coordinates {
+                PosType::Unicode => text.len_unicode(),
+                PosType::Utf16 => text.len_utf16(),
+                PosType::Bytes => text.len_utf8(),
+                _ => unreachable!(),
+            };
+            let start = Instant::now();
+            for c in input.chars().rev().take(EDITS) {
+                let width = match coordinates {
+                    PosType::Unicode => 1,
+                    PosType::Utf16 => c.len_utf16(),
+                    PosType::Bytes => c.len_utf8(),
+                    _ => unreachable!(),
+                };
+                end -= width;
+                match coordinates {
+                    PosType::Unicode => text.delete(end, width),
+                    PosType::Utf16 => text.delete_utf16(end, width),
+                    PosType::Bytes => text.delete_utf8(end, width),
+                    _ => unreachable!(),
+                }
+                .unwrap();
+                doc.commit();
+            }
+            let elapsed = ms(start);
+            assert_eq!(text.to_string(), pattern.repeat((scalars - EDITS) / 4));
+            println!(
+                "backspace {scalars} {alphabet} {coordinates:?} {EDITS} {elapsed:.4} ms, paste {paste_ms:.4} ms"
+            );
+        }
+    }
+}
+
 /// A doc with a little text, then `n` bytes inserted in one commit.
 fn doc_with_insert(n: usize) -> (LoroDoc, loro::Frontiers, loro::Frontiers) {
     let doc = LoroDoc::new();

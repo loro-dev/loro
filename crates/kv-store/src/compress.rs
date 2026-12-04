@@ -56,13 +56,21 @@ pub fn decompress(
     data: Bytes,
     compression_type: CompressionType,
 ) -> Result<(), LoroError> {
+    decompress_slice(out, &data, compression_type)
+}
+
+pub(crate) fn decompress_slice(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    compression_type: CompressionType,
+) -> Result<(), LoroError> {
     match compression_type {
         CompressionType::None => {
-            out.write_all(&data).unwrap();
+            out.write_all(data).unwrap();
             Ok(())
         }
         CompressionType::LZ4 => {
-            let mut decoder = lz4_flex::frame::FrameDecoder::new(data.as_ref());
+            let mut decoder = lz4_flex::frame::FrameDecoder::new(data);
             io::copy(&mut decoder, out)
                 .map_err(|e| LoroError::DecodeError(e.to_string().into()))?;
             Ok(())

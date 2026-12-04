@@ -1465,6 +1465,73 @@ mod test {
         );
     }
 
+    /// Only a lazy wrapper that stays resident copies its small KV value out of the decoded
+    /// block; every other read shares the block's bytes. See `context/memory-analysis.md`,
+    /// "Small KV values are copied when retained".
+    #[test]
+    fn only_resident_lazy_wrappers_copy_small_kv_values() {
+        use crate::utils::DETACHED_KV_COPIES;
+        let source = doc_with_many_child_maps(5);
+        let mut store = decode_container_store(export_container_store(&source));
+        let list_idx = store
+            .arena
+            .register_container(&ContainerID::new_root("list", ContainerType::List));
+        let children: Vec<ContainerIdx> = (0..5)
+            .map(|i| {
+                let value = store.list_get(list_idx, i).unwrap();
+                store
+                    .arena
+                    .register_container(value.as_container().unwrap())
+            })
+            .collect();
+        // The block cache keeps the decoded block, so every KV read of a key returns a
+        // slice at the same address.
+        let kv_ptr = |store: &ContainerStore, idx: ContainerIdx| {
+            let key = store.arena.get_container_id(idx).unwrap().to_bytes();
+            store.store.kv_get_for_test(&key).unwrap().as_ptr()
+        };
+        let copies = || DETACHED_KV_COPIES.with(|n| n.get());
+
+        let before = copies();
+        let value = store.get_value_ephemeral(children[0]).unwrap();
+        assert_eq!(value.as_map().unwrap().get("key"), Some(&0i64.into()));
+        assert_eq!(
+            copies(),
+            before,
+            "an ephemeral read keeps nothing and copies nothing"
+        );
+        assert!(store.store.lazy_bytes_ptr_for_test(children[0]).is_none());
+
+        assert!(store.get_value(children[0]).is_some());
+        let resident = store.store.lazy_bytes_ptr_for_test(children[0]).unwrap();
+        assert_ne!(
+            resident,
+            kv_ptr(&store, children[0]),
+            "a cached cold read copies"
+        );
+
+        let id = store.arena.get_container_id(children[1]).unwrap();
+        store.ensure_container(&id);
+        let resident = store.store.lazy_bytes_ptr_for_test(children[1]).unwrap();
+        assert_ne!(
+            resident,
+            kv_ptr(&store, children[1]),
+            "ensure_container copies"
+        );
+        assert_eq!(copies(), before + 2);
+
+        // `get_mut` callers decode the state at once, so the wrapper shares the block.
+        store.store.get_mut(children[2]).unwrap();
+        let shared = store.store.lazy_bytes_ptr_for_test(children[2]).unwrap();
+        assert_eq!(shared, kv_ptr(&store, children[2]));
+
+        // A full load holds every entry of the block anyway.
+        store.store.load_all();
+        let shared = store.store.lazy_bytes_ptr_for_test(children[3]).unwrap();
+        assert_eq!(shared, kv_ptr(&store, children[3]));
+        assert_eq!(copies(), before + 2);
+    }
+
     /// Evicted containers are pure KV caches: re-reading and editing them after
     /// eviction must return and preserve the correct values.
     #[test]
