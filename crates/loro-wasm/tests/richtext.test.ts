@@ -737,3 +737,132 @@ describe.each(["none", "after", "before", "both"] as const)(
     });
   },
 );
+
+describe("mark and unmark range property reads", () => {
+  it("reads start and end getters once and short-circuits end on invalid start", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    text.insert(0, "abc");
+
+    let startReads = 0;
+    let endReads = 0;
+    text.mark(
+      {
+        get start() {
+          startReads += 1;
+          return startReads === 1 ? 0 : 1;
+        },
+        get end() {
+          endReads += 1;
+          return 3;
+        },
+      },
+      "bold",
+      true,
+    );
+    expect(startReads).toBe(1);
+    expect(endReads).toBe(1);
+    expect(text.toDelta()).toEqual([{ insert: "abc", attributes: { bold: true } }]);
+
+    let unmarkStartReads = 0;
+    let unmarkEndReads = 0;
+    text.unmark(
+      {
+        get start() {
+          unmarkStartReads += 1;
+          return unmarkStartReads === 1 ? 0 : 1;
+        },
+        get end() {
+          unmarkEndReads += 1;
+          return 3;
+        },
+      },
+      "bold",
+    );
+    expect(unmarkStartReads).toBe(1);
+    expect(unmarkEndReads).toBe(1);
+    expect(text.toDelta()).toEqual([{ insert: "abc" }]);
+
+    let badStartReads = 0;
+    expect(() =>
+      text.mark(
+        {
+          get start() {
+            badStartReads += 1;
+            return -1;
+          },
+          end: 3,
+        },
+        "bold",
+        true,
+      ),
+    ).toThrow();
+    expect(badStartReads).toBe(1);
+
+    let endGetterCalled = false;
+    const badRange = {
+      start: -1,
+      get end(): number {
+        endGetterCalled = true;
+        throw new Error("end getter");
+      },
+    };
+    expect(() => text.mark(badRange, "bold", true)).toThrow();
+    expect(() => text.unmark(badRange, "bold")).toThrow();
+    expect(endGetterCalled).toBe(false);
+  });
+
+  it("preserves serde diagnostics for missing and explicit-undefined start fields", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    text.insert(0, "abc");
+
+    expect(() => text.mark({ end: 3 } as any, "bold", true)).toThrow(/missing field `start`/);
+    expect(() => text.unmark({ end: 3 } as any, "bold")).toThrow(/missing field `start`/);
+
+    let undefEndCalled = false;
+    expect(() =>
+      text.mark(
+        {
+          start: undefined as any,
+          get end(): number {
+            undefEndCalled = true;
+            return 3;
+          },
+        },
+        "bold",
+        true,
+      ),
+    ).toThrow(/invalid type: unit value/);
+    expect(undefEndCalled).toBe(false);
+  });
+
+  it("supports Proxy get traps without getOwnPropertyDescriptor and BigInt range fields", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    text.insert(0, "abc");
+
+    const remappedProxy = new Proxy(
+      { start: 0, end: 3 },
+      {
+        get(target, prop, receiver) {
+          if (prop === "start") return 1;
+          return Reflect.get(target, prop, receiver);
+        },
+        getOwnPropertyDescriptor() {
+          throw new Error("getOwnPropertyDescriptor should not be called");
+        },
+      },
+    );
+    text.mark(remappedProxy, "bold", true);
+    expect(text.toDelta()).toEqual([
+      { insert: "a" },
+      { insert: "bc", attributes: { bold: true } },
+    ]);
+    text.unmark(remappedProxy, "bold");
+    expect(text.toDelta()).toEqual([{ insert: "abc" }]);
+
+    text.mark({ start: BigInt(0) as any, end: BigInt(3) as any }, "bold", true);
+    expect(text.toDelta()).toEqual([{ insert: "abc", attributes: { bold: true } }]);
+  });
+});

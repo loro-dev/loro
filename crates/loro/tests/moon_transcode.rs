@@ -510,7 +510,7 @@ fn apply_random_ops_with_peers(
             }
             5 => {
                 let target = &lists[rng.gen_range(0..lists.len())];
-                if target.len() > 0 {
+                if !target.is_empty() {
                     let index = rng.gen_range(0..target.len());
                     let max_len = (target.len() - index).min(3);
                     let len = rng.gen_range(1..=max_len);
@@ -572,7 +572,7 @@ fn apply_random_ops_with_peers(
             10 => {
                 // MovableList delete
                 let target = &mlists[rng.gen_range(0..mlists.len())];
-                if target.len() > 0 {
+                if !target.is_empty() {
                     let index = rng.gen_range(0..target.len());
                     let max_len = (target.len() - index).min(3);
                     let len = rng.gen_range(1..=max_len);
@@ -582,7 +582,7 @@ fn apply_random_ops_with_peers(
             11 => {
                 // MovableList set
                 let target = &mlists[rng.gen_range(0..mlists.len())];
-                if target.len() > 0 {
+                if !target.is_empty() {
                     let index = rng.gen_range(0..target.len());
                     target.set(index, rng.gen::<i32>())?;
                 }
@@ -849,7 +849,7 @@ fn apply_curated_ops(doc: &LoroDoc) -> anyhow::Result<()> {
     let list_child_text = list.insert_container(2, loro::LoroText::new())?;
     list_child_text.insert(0, "t")?;
     let _ = list.pop()?;
-    if list.len() > 0 {
+    if !list.is_empty() {
         list.delete(0, 1)?;
     }
     list.clear()?;
@@ -870,7 +870,7 @@ fn apply_curated_ops(doc: &LoroDoc) -> anyhow::Result<()> {
     let ml_set_text = mlist.set_container(0, loro::LoroText::new())?;
     ml_set_text.insert(0, "set")?;
     let _ = mlist.pop()?;
-    if mlist.len() > 0 {
+    if !mlist.is_empty() {
         mlist.delete(0, 1)?;
     }
     mlist.clear()?;
@@ -1333,14 +1333,13 @@ fn moon_export_jsonschema_text_insert() -> anyhow::Result<()> {
             if op.container.to_string() != expected_container {
                 continue;
             }
-            match &op.content {
-                loro::JsonOpContent::Text(loro::JsonTextOp::Insert { pos, text }) => {
-                    if *pos == 0 && text == "123" {
-                        found = true;
-                        break;
-                    }
-                }
-                _ => {}
+            if matches!(
+                &op.content,
+                loro::JsonOpContent::Text(loro::JsonTextOp::Insert { pos: 0, text })
+                    if text == "123"
+            ) {
+                found = true;
+                break;
             }
         }
     }

@@ -6,7 +6,7 @@ use generic_btree::{
 };
 use itertools::Itertools;
 use loro_common::{Counter, HasCounter, HasCounterSpan, HasIdSpan, IdSpan, Lamport, ID};
-use smallvec::{smallvec, SmallVec};
+use smallvec::SmallVec;
 
 use crate::container::richtext::{
     fugue_span::{DiffStatus, OptionalStatus, UNKNOWN_REAL_ID_UNSET},
@@ -113,7 +113,7 @@ impl CrdtRope {
         let pos = pos as i32;
         let start = self.tree.query::<ActiveLenQueryPreferLeft>(&pos).unwrap();
 
-        let parent_right_leaf = {
+        let (parent_right_leaf, has_future) = {
             // calculate origin_left and origin_right
             // origin_left is the alive op at `pos-1`, origin_right is the first non-future op between `pos-1` and `pos`.
 
@@ -139,7 +139,7 @@ impl CrdtRope {
                 Some(left_node.elem().id.id().inc(start.offset() as Counter - 1))
             };
 
-            let right = self.first_non_future_at_or_after(start.cursor);
+            let (right, has_future) = self.first_non_future_at_or_after(start.cursor);
             let origin_right = right.map(|cursor| {
                 self.tree
                     .get_elem(cursor.leaf)
@@ -150,120 +150,141 @@ impl CrdtRope {
             });
             content.origin_left = origin_left.map(|id| id.try_into().unwrap());
             content.origin_right = origin_right.map(|id| id.try_into().unwrap());
-            right
+            let parent_right_leaf = right
                 .filter(|cursor| {
                     cursor.offset > 0
                         || self.tree.get_elem(cursor.leaf).unwrap().origin_left
                             == content.origin_left
                 })
-                .map(|cursor| cursor.leaf)
+                .map(|cursor| cursor.leaf);
+            (parent_right_leaf, has_future)
         };
 
         let mut insert_pos = start.cursor;
-        let mut scanning = false;
-        let mut visited: Option<SmallVec<[IdSpan; 4]>> = None;
-        let future = || {
-            self.tree
-                .iter_range(start.cursor..)
-                .filter(|entry| {
-                    entry
-                        .start
-                        .is_none_or(|offset| offset < entry.elem.rle_len())
-                })
-                .take_while(|entry| entry.elem.status.future)
-        };
-        let span = |elem: &FugueSpan| {
-            IdSpan::new(
-                elem.id.peer,
-                elem.id.counter,
-                elem.id.counter + elem.rle_len() as Counter,
-            )
-        };
-        for entry in future() {
-            #[cfg(test)]
-            crate::container::richtext::REPLAY_SCAN_STEPS.with(|c| c.set(c.get() + 1));
-            let other_leaf = entry.cursor().leaf;
-            let other_elem = entry.elem;
-            // tracing::info!("Visiting {}", &other_elem.id);
-            let other_origin_left = other_elem.origin_left;
-            if other_origin_left != content.origin_left {
-                let Some(left) = other_origin_left else {
-                    break;
-                };
-                // Track visited IDs only once a different left origin
-                // makes membership relevant. Same-origin runs need no list.
-                let preceding = visited.get_or_insert_with(|| {
-                    future()
-                        .take_while(|entry| entry.cursor().leaf != other_leaf)
-                        .map(|entry| span(entry.elem))
-                        .collect()
-                });
-                if preceding.iter().all(|past| !past.contains_id(left.to_id())) {
-                    break;
-                }
-            }
-            if let Some(visited) = &mut visited {
-                visited.push(span(other_elem));
-            }
-
-            if content.origin_left == other_origin_left {
-                if other_elem.origin_right == content.origin_right {
-                    // tracing::info!("Same right parent");
-                    // Same right parent
-                    if other_elem.id.peer > content.id.peer {
-                        // tracing::info!("Break on larger peer");
+        if has_future {
+            let mut scanning = false;
+            let mut last_visited_span: Option<IdSpan> = None;
+            let mut visited_leaves: Option<rustc_hash::FxHashSet<LeafIndex>> = None;
+            let future = || {
+                self.tree
+                    .iter_range(start.cursor..)
+                    .filter(|entry| {
+                        entry
+                            .start
+                            .is_none_or(|offset| offset < entry.elem.rle_len())
+                    })
+                    .take_while(|entry| entry.elem.status.future)
+            };
+            let span = |elem: &FugueSpan| {
+                IdSpan::new(
+                    elem.id.peer,
+                    elem.id.counter,
+                    elem.id.counter + elem.rle_len() as Counter,
+                )
+            };
+            for entry in future() {
+                #[cfg(test)]
+                crate::container::richtext::REPLAY_SCAN_STEPS.with(|c| c.set(c.get() + 1));
+                let other_leaf = entry.cursor().leaf;
+                let other_elem = entry.elem;
+                // tracing::info!("Visiting {}", &other_elem.id);
+                let other_origin_left = other_elem.origin_left;
+                if other_origin_left != content.origin_left {
+                    let Some(left) = other_origin_left else {
                         break;
-                    } else {
-                        scanning = false;
-                    }
-                } else {
-                    // tracing::info!("Different right parent");
-                    // Different right parent, we need to compare the right parents' position
-
-                    let other_parent_right_idx =
-                        if let Some(other_origin_right) = other_elem.origin_right {
-                            let elem_idx = find_elem(other_origin_right.to_id());
-                            let elem = self.tree.get_elem(elem_idx).unwrap();
-                            // It must be the start of the elem
-                            assert_eq!(elem.id.id(), other_origin_right.to_id());
-                            if elem.origin_left == content.origin_left {
-                                Some(elem_idx)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
+                    };
+                    let left_id = left.to_id();
+                    // Fast path: chain where each leaf's origin_left is in the immediately preceding leaf.
+                    let in_preceding =
+                        last_visited_span.is_some_and(|prev| prev.contains_id(left_id)) || {
+                            // Track visited LeafIndices lazily in an O(1) set only once a
+                            // non-adjacent different left origin makes membership relevant.
+                            // Equivalence invariant: the rope is read-only during this scan
+                            // and every `future` leaf is visited in full (no partial-leaf
+                            // prefix), so `find_elem(left_id)` landing in a previously visited
+                            // `LeafIndex` is identical to `left_id` falling inside a prior
+                            // visited span.
+                            let preceding = visited_leaves.get_or_insert_with(|| {
+                                future()
+                                    .take_while(|e| e.cursor().leaf != other_leaf)
+                                    .map(|e| e.cursor().leaf)
+                                    .collect()
+                            });
+                            let target_leaf = find_elem(left_id);
+                            preceding.contains(&target_leaf)
                         };
+                    if !in_preceding {
+                        break;
+                    }
+                }
+                last_visited_span = Some(span(other_elem));
+                if let Some(visited) = &mut visited_leaves {
+                    visited.insert(other_leaf);
+                }
 
-                    match self.cmp_pos(other_parent_right_idx, parent_right_leaf) {
-                        Ordering::Less => {
-                            // tracing::info!("Less");
-                            scanning = true;
-                        }
-                        Ordering::Equal if other_elem.id.peer > content.id.peer => {
-                            // tracing::info!("Break on eq");
+                if content.origin_left == other_origin_left {
+                    if other_elem.origin_right == content.origin_right {
+                        // tracing::info!("Same right parent");
+                        // Same right parent
+                        if other_elem.id.peer > content.id.peer {
+                            // tracing::info!("Break on larger peer");
                             break;
-                        }
-                        _ => {
-                            // tracing::info!("Scanning");
+                        } else {
                             scanning = false;
                         }
+                    } else {
+                        // tracing::info!("Different right parent");
+                        // Different right parent, we need to compare the right parents' position
+
+                        let other_parent_right_idx =
+                            if let Some(other_origin_right) = other_elem.origin_right {
+                                let elem_idx = find_elem(other_origin_right.to_id());
+                                let elem = self.tree.get_elem(elem_idx).unwrap();
+                                // It must be the start of the elem
+                                assert_eq!(elem.id.id(), other_origin_right.to_id());
+                                if elem.origin_left == content.origin_left {
+                                    Some(elem_idx)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                        match self.cmp_pos(other_parent_right_idx, parent_right_leaf) {
+                            Ordering::Less => {
+                                // tracing::info!("Less");
+                                scanning = true;
+                            }
+                            Ordering::Equal if other_elem.id.peer > content.id.peer => {
+                                // tracing::info!("Break on eq");
+                                break;
+                            }
+                            _ => {
+                                // tracing::info!("Scanning");
+                                scanning = false;
+                            }
+                        }
                     }
                 }
-            }
 
-            if !scanning {
-                insert_pos = Cursor {
-                    leaf: other_leaf,
-                    offset: other_elem.rle_len(),
-                };
-                // tracing::info!("updating insert pos {:?}", &insert_pos);
+                if !scanning {
+                    insert_pos = Cursor {
+                        leaf: other_leaf,
+                        offset: other_elem.rle_len(),
+                    };
+                    // tracing::info!("updating insert pos {:?}", &insert_pos);
+                }
             }
         }
 
         // tracing::info!("Inserting at {:?}", insert_pos);
         //
-        let (cursor, splitted) = self.tree.insert_by_path(insert_pos, content);
+        let (cursor, splitted) = self.tree.insert_by_path_with(
+            insert_pos,
+            content,
+            generic_btree::SplitBias::KeepLarger,
+        );
         InsertResult {
             content,
             leaf: cursor.leaf,
@@ -271,8 +292,8 @@ impl CrdtRope {
         }
     }
 
-    fn first_non_future_at_or_after(&self, start: Cursor) -> Option<Cursor> {
-        let next = self.first_non_future_at_or_after_inner(start);
+    fn first_non_future_at_or_after(&self, start: Cursor) -> (Option<Cursor>, bool) {
+        let (next, saw_future) = self.first_non_future_at_or_after_inner(start);
         debug_assert_eq!(
             next,
             self.tree
@@ -289,30 +310,61 @@ impl CrdtRope {
                     cursor
                 })
         );
-        next
+        debug_assert_eq!(
+            saw_future,
+            self.tree
+                .iter_range(start..)
+                .find(|entry| entry
+                    .start
+                    .is_none_or(|offset| offset < entry.elem.rle_len()))
+                .is_some_and(|entry| entry.elem.status.future)
+        );
+        (next, saw_future)
     }
 
     #[inline]
-    fn first_non_future_at_or_after_inner(&self, start: Cursor) -> Option<Cursor> {
+    fn first_non_future_at_or_after_inner(&self, start: Cursor) -> (Option<Cursor>, bool) {
+        let Some(elem) = self.tree.get_elem(start.leaf) else {
+            return (None, false);
+        };
         let total = self.tree.root_cache().non_future;
-        if total == 0 {
-            return None;
-        }
-        let elem = self.tree.get_elem(start.leaf)?;
-        if !elem.status.future && start.offset < elem.rle_len() {
-            return Some(start);
-        }
-
-        // Most real-world edits (e.g. C1.1) have 0..3 future leaves immediately after
-        // `start.leaf` or sit at the end of the rope. Probe a few adjacent leaves in O(1)
-        // before paying for a root-to-leaf B-tree rank query, while still jumping in
-        // O(log K) on long concurrent runs (e.g. B3.4 / B3.5).
-        let mut probe = start;
-        for _ in 0..4 {
-            let next = self.tree.next_elem(probe)?;
+        let first = if start.offset < elem.rle_len() {
+            if !elem.status.future {
+                return (Some(start), false);
+            }
+            // The entry at `start` itself is a future leaf.
+            if total == 0 {
+                return (None, true);
+            }
+            start
+        } else {
+            let Some(next) = self.tree.next_elem(start) else {
+                // Appending at EOF with no trailing future leaves.
+                return (None, false);
+            };
             let next_elem = self.tree.get_elem(next.leaf).unwrap();
             if !next_elem.status.future && next_elem.rle_len() > 0 {
-                return Some(next);
+                return (Some(next), false);
+            }
+            if total == 0 {
+                return (None, true);
+            }
+            next
+        };
+
+        // At least one future leaf was seen starting at `first`.
+        // Most real-world edits (e.g. C1.1) have 1..4 future leaves immediately after
+        // `start.leaf` or sit near the end of the rope. Probe a few adjacent leaves in O(1)
+        // before paying for a root-to-leaf B-tree rank query, while still jumping in
+        // O(log K) on long concurrent runs (e.g. B3.4 / B3.5).
+        let mut probe = first;
+        for _ in 0..4 {
+            let Some(next) = self.tree.next_elem(probe) else {
+                return (None, true);
+            };
+            let next_elem = self.tree.get_elem(next.leaf).unwrap();
+            if !next_elem.status.future && next_elem.rle_len() > 0 {
+                return (Some(next), true);
             }
             probe = next;
         }
@@ -334,16 +386,18 @@ impl CrdtRope {
                     }
                 }
             });
-        (rank < total).then(|| self.tree.query::<NonFutureQuery>(&rank).unwrap().cursor)
+        (
+            (rank < total).then(|| self.tree.query::<NonFutureQuery>(&rank).unwrap().cursor),
+            true,
+        )
     }
 
     /// Delete the span at `pos` with `len`.
     ///
     /// The `start_id` is used to mark the real_id in `unknown_real_ids`.
     ///
-    /// - If reversed is true, the deletion will be done in reversed order.
-    ///   But the start_id always refers to the first delete op's id.
-    /// - If reversed is true, the returned `SplittedLeaves` will be in reversed order.
+    /// If `reversed` is true, `notify_deleted_span` is invoked in reverse span
+    /// order while `start_id` still refers to the leftmost deleted target ID.
     pub(super) fn delete(
         &mut self,
         mut start_id: ID,
@@ -351,90 +405,75 @@ impl CrdtRope {
         len: usize,
         reversed: bool,
         notify_deleted_span: &mut dyn FnMut(&FugueSpan),
-    ) -> SmallVec<[SplittedLeaves; 1]> {
+    ) -> SplittedLeaves {
         if len == 0 {
-            return Default::default();
+            return SplittedLeaves::default();
         }
 
-        if reversed && len > 1 {
-            // TODO: PERF: optimize this
-            let mut ans = SmallVec::with_capacity(len);
-            for i in (0..len).rev() {
-                let a = self.delete(
-                    start_id.inc(i as i32),
-                    pos + i,
-                    1,
-                    false,
-                    notify_deleted_span,
-                );
-
-                ans.extend(a);
+        // Single-pass range delete handles both forward and reversed deletes in
+        // O(log N + touched spans). For reversed deletes, `start_id` still points
+        // to the leftmost target ID, so `unknown_real_ids` records the exact same
+        // offsets left-to-right; we collect copies of the pre-mutation deleted spans
+        // and invoke `notify_deleted_span` in reverse order afterward.
+        let mut reversed_spans: SmallVec<[FugueSpan; 4]> = SmallVec::new();
+        let unknown_real_ids = &mut self.unknown_real_ids;
+        let mut delete_elem = |elem: &mut FugueSpan| {
+            if reversed {
+                reversed_spans.push(*elem);
+            } else {
+                notify_deleted_span(elem);
             }
-
-            return ans;
-        }
+            elem.status.delete_times += 1;
+            if elem.id.peer == UNKNOWN_PEER_ID && elem.id.lamport == UNKNOWN_REAL_ID_UNSET {
+                let idx = u32::try_from(unknown_real_ids.len()).expect("unknown_real_ids overflow");
+                assert_ne!(idx, UNKNOWN_REAL_ID_UNSET);
+                unknown_real_ids.push((start_id, elem.id.counter));
+                elem.id.lamport = idx;
+            }
+            start_id = start_id.inc(elem.rle_len() as i32);
+        };
 
         let start = self
             .tree
             .query::<ActiveLenQueryPreferRight>(&(pos as i32))
-            .unwrap();
-        // avoid pointing to the end of the node
-        let start = start.cursor;
+            .unwrap()
+            .cursor;
         let elem_len = self.tree.get_elem(start.leaf).unwrap().rle_len();
-        if elem_len >= start.offset + len {
-            let tree = &mut self.tree;
-            let unknown_real_ids = &mut self.unknown_real_ids;
-            let (_, splitted) = tree.update_leaf(start.leaf, |elem| {
+        let splitted = if elem_len >= start.offset + len {
+            let (_, splitted) = self.tree.update_leaf(start.leaf, |elem| {
                 let (a, b) = elem.update_with_split(start.offset..start.offset + len, |elem| {
                     assert!(elem.is_activated());
                     debug_assert_eq!(len, elem.rle_len());
-                    notify_deleted_span(elem);
-                    elem.status.delete_times += 1;
-                    if elem.id.peer == UNKNOWN_PEER_ID && elem.id.lamport == UNKNOWN_REAL_ID_UNSET {
-                        let idx = u32::try_from(unknown_real_ids.len())
-                            .expect("unknown_real_ids overflow");
-                        assert_ne!(idx, UNKNOWN_REAL_ID_UNSET);
-                        unknown_real_ids.push((start_id, elem.id.counter));
-                        elem.id.lamport = idx;
-                    }
-
-                    start_id = start_id.inc(elem.rle_len() as i32);
+                    delete_elem(elem);
                 });
-
                 (true, a, b)
             });
-
-            return smallvec![splitted];
-        }
-
-        let end = self
-            .tree
-            .query::<ActiveLenQueryPreferLeft>(&((pos + len) as i32))
-            .unwrap();
-        let tree = &mut self.tree;
-        let unknown_real_ids = &mut self.unknown_real_ids;
-        smallvec![tree.update(start..end.cursor(), &mut |elem| {
-            if elem.is_activated() {
-                notify_deleted_span(elem);
-                elem.status.delete_times += 1;
-                if elem.id.peer == UNKNOWN_PEER_ID && elem.id.lamport == UNKNOWN_REAL_ID_UNSET {
-                    let idx =
-                        u32::try_from(unknown_real_ids.len()).expect("unknown_real_ids overflow");
-                    assert_ne!(idx, UNKNOWN_REAL_ID_UNSET);
-                    unknown_real_ids.push((start_id, elem.id.counter));
-                    elem.id.lamport = idx;
+            splitted
+        } else {
+            let end = self
+                .tree
+                .query::<ActiveLenQueryPreferLeft>(&((pos + len) as i32))
+                .unwrap();
+            self.tree.update(start..end.cursor(), &mut |elem| {
+                if elem.is_activated() {
+                    delete_elem(elem);
+                    Some(Cache {
+                        len: -(elem.rle_len() as i32),
+                        changed_num: 0,
+                        non_future: 0,
+                    })
+                } else {
+                    None
                 }
+            })
+        };
 
-                start_id = start_id.inc(elem.rle_len() as i32);
-                Some(Cache {
-                    len: -(elem.rle_len() as i32),
-                    changed_num: 0,
-                    non_future: 0,
-                })
-            } else {
-                None
+        if reversed {
+            for span in reversed_spans.iter().rev() {
+                notify_deleted_span(span);
             }
-        })]
+        }
+        splitted
     }
 
     #[allow(unused)]
@@ -1110,5 +1149,36 @@ mod test {
         );
         let vec: Vec<_> = rope.get_diff().collect();
         assert!(vec.is_empty());
+    }
+
+    #[test]
+    fn reversed_delete_on_unknown_spans_notifies_in_reverse_and_maps_real_ids_left_to_right() {
+        let mut rope = CrdtRope::new();
+        let left_unknown = FugueSpan::new(
+            IdFull::new(UNKNOWN_PEER_ID, 0, UNKNOWN_REAL_ID_UNSET),
+            RichtextChunk::new_unknown(4),
+        );
+        let right_unknown = FugueSpan::new(
+            IdFull::new(UNKNOWN_PEER_ID, 10, UNKNOWN_REAL_ID_UNSET),
+            RichtextChunk::new_unknown(6),
+        );
+        rope.insert(0, left_unknown, |_| panic!());
+        rope.insert(4, right_unknown, |_| panic!());
+        assert_eq!(rope.len(), 10);
+
+        let mut notified = Vec::new();
+        rope.delete(ID::new(42, 100), 1, 7, true, &mut |span| {
+            notified.push((span.id.counter, span.rle_len()));
+        });
+        assert_eq!(rope.len(), 3);
+
+        // `notify_deleted_span` receives spans right-to-left when `reversed = true`.
+        assert_eq!(notified, vec![(10, 4), (1, 3)]);
+
+        // `unknown_real_ids` maps leftmost-to-rightmost offsets from `start_id = (42, 100)`.
+        assert_eq!(
+            rope.unknown_real_ids,
+            vec![(ID::new(42, 100), 1), (ID::new(42, 103), 10)]
+        );
     }
 }

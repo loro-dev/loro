@@ -1337,9 +1337,12 @@ impl AppDag {
                     }
                 } else {
                     let mut all_deps_processed = true;
+                    let mut dep_nodes: SmallVec<[AppDagNode; 4]> = SmallVec::new();
+                    let mut needs_shallow = false;
                     for id in top_node.deps.iter() {
                         let Some(node) = self.try_get(id)? else {
                             if self.shallow_since_vv.includes_id(id) {
+                                needs_shallow = true;
                                 continue;
                             }
 
@@ -1352,30 +1355,48 @@ impl AppDag {
                             all_deps_processed = false;
                             stack.push(node);
                             continue;
-                        };
+                        }
+                        if all_deps_processed {
+                            dep_nodes.push(node);
+                        }
                     }
 
                     if !all_deps_processed {
                         continue;
                     }
 
-                    for id in top_node.deps.iter() {
-                        let Some(node) = self.try_get(id)? else {
-                            if self.shallow_since_vv.includes_id(id) {
-                                ans_vv.extend_to_include_vv(self.shallow_since_vv.iter());
-                                continue;
+                    if needs_shallow {
+                        ans_vv = self.shallow_since_vv.clone();
+                    }
+
+                    // Pick the largest dep_vv as the base to preserve HAMT structural sharing
+                    // and avoid O(P) insertions into a small map on multi-peer merges.
+                    if let Some((best_idx, _)) = dep_nodes
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, n)| n.vv.get().unwrap().len())
+                    {
+                        let best_vv = dep_nodes[best_idx].vv.get().unwrap();
+                        if best_vv.len() > ans_vv.len() {
+                            let prev = std::mem::replace(&mut ans_vv, best_vv.clone());
+                            if !prev.is_empty() {
+                                ans_vv.extend_to_include_vv(prev.iter());
                             }
-
-                            panic!("deps should be in the dag");
-                        };
-                        let dep_vv = node.vv.get().unwrap();
-                        if ans_vv.is_empty() {
-                            ans_vv = dep_vv.clone();
+                        } else if ans_vv.is_empty() {
+                            ans_vv = best_vv.clone();
                         } else {
-                            ans_vv.extend_to_include_vv(dep_vv.iter());
+                            ans_vv.extend_to_include_vv(best_vv.iter());
                         }
-
-                        ans_vv.insert(node.peer, node.ctr_end());
+                        for (i, node) in dep_nodes.iter().enumerate() {
+                            if i != best_idx {
+                                let dep_vv = node.vv.get().unwrap();
+                                ans_vv.extend_to_include_vv(dep_vv.iter());
+                            }
+                            let end = node.ctr_end();
+                            if ans_vv.get(&node.peer).copied().unwrap_or(0) < end {
+                                ans_vv.insert(node.peer, end);
+                            }
+                        }
                     }
                 }
 
@@ -1443,6 +1464,9 @@ impl AppDag {
     }
 
     pub fn try_frontiers_to_vv(&self, frontiers: &Frontiers) -> LoroResult<Option<VersionVector>> {
+        if frontiers.is_empty() {
+            return Ok(Some(VersionVector::default()));
+        }
         if frontiers == &self.shallow_root_frontiers_deps {
             let vv = VersionVector::from_im_vv(&self.shallow_since_vv);
             return Ok(Some(vv));

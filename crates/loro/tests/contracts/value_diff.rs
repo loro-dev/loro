@@ -27,7 +27,7 @@ fn text_retain(retain: usize, attributes: Option<FxHashMap<String, LoroValue>>) 
     TextDelta::Retain { retain, attributes }
 }
 
-fn mixed_doc() -> anyhow::Result<(
+type MixedDocFixture = (
     LoroDoc,
     LoroText,
     LoroList,
@@ -38,7 +38,9 @@ fn mixed_doc() -> anyhow::Result<(
     TreeID,
     Frontiers,
     Frontiers,
-)> {
+);
+
+fn mixed_doc() -> anyhow::Result<MixedDocFixture> {
     let doc = LoroDoc::new();
     doc.set_peer_id(44)?;
     doc.set_change_merge_interval(0);
@@ -516,9 +518,8 @@ fn jsonpath_value_length_and_invalid_function_errors_match_contract() -> anyhow:
         "$.root.items[?search(@.name, 'alpha') == true]",
     ] {
         let result = catch_unwind(AssertUnwindSafe(|| doc.jsonpath(panicky)));
-        match result {
-            Ok(Ok(_)) => panic!("{panicky} should not succeed until implemented"),
-            Ok(Err(_)) | Err(_) => {}
+        if let Ok(Ok(_)) = result {
+            panic!("{panicky} should not succeed until implemented");
         }
     }
 

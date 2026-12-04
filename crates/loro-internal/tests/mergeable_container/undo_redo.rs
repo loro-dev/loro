@@ -4,8 +4,7 @@
 //! boundaries. Applying those diffs must write the marker for the destination
 //! parent/key instead of recreating the child as a regular container.
 
-#[path = "common.rs"]
-mod common;
+use super::common;
 use common::doc;
 
 use loro_common::{ContainerID, LoroValue};

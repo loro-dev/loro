@@ -118,14 +118,6 @@ fn checked_range_end(
     Ok(end)
 }
 
-fn checked_delta_index_end(pos: usize, len: usize, container_len: usize) -> LoroResult<usize> {
-    pos.checked_add(len).ok_or_else(|| LoroError::OutOfBound {
-        pos: usize::MAX,
-        len: container_len,
-        info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
-    })
-}
-
 pub trait HandlerTrait: Clone + Sized {
     fn is_attached(&self) -> bool;
     fn attached_handler(&self) -> Option<&BasicHandler>;
@@ -1873,44 +1865,38 @@ impl TextHandler {
     }
 
     fn validate_text_boundary(&self, pos: usize, pos_type: PosType) -> LoroResult<()> {
-        let err = match pos_type {
-            PosType::Bytes => Some(LoroError::UTF8InUnicodeCodePoint { pos }),
-            PosType::Utf16 => Some(LoroError::UTF16InUnicodeCodePoint { pos }),
-            PosType::Event if cfg!(feature = "wasm") => {
-                Some(LoroError::UTF16InUnicodeCodePoint { pos })
+        match &self.inner {
+            MaybeDetached::Detached(t) => t.lock().value.validate_boundary(pos, pos_type),
+            MaybeDetached::Attached(a) if a.has_decoded_state() => a.with_state(|state| {
+                state
+                    .as_richtext_state_mut()
+                    .unwrap()
+                    .validate_boundary(pos, pos_type)
+            }),
+            MaybeDetached::Attached(_) => {
+                let err = match pos_type {
+                    PosType::Bytes => LoroError::UTF8InUnicodeCodePoint { pos },
+                    PosType::Utf16 => LoroError::UTF16InUnicodeCodePoint { pos },
+                    PosType::Event if cfg!(feature = "wasm") => {
+                        LoroError::UTF16InUnicodeCodePoint { pos }
+                    }
+                    _ => return Ok(()),
+                };
+
+                let len = self.len(pos_type);
+                if pos > len || len == self.len_unicode() {
+                    return Ok(());
+                }
+
+                let Some(unicode_pos) = self.convert_pos(pos, pos_type, PosType::Unicode) else {
+                    return Err(err);
+                };
+                if self.convert_pos(unicode_pos, PosType::Unicode, pos_type) != Some(pos) {
+                    return Err(err);
+                }
+
+                Ok(())
             }
-            _ => None,
-        };
-
-        let Some(err) = err else {
-            return Ok(());
-        };
-
-        let len = self.len(pos_type);
-        if pos > len {
-            return Ok(());
-        }
-
-        if self.all_text_positions_are_boundaries(pos_type, len) {
-            return Ok(());
-        }
-
-        let Some(unicode_pos) = self.convert_pos(pos, pos_type, PosType::Unicode) else {
-            return Err(err);
-        };
-        if self.convert_pos(unicode_pos, PosType::Unicode, pos_type) != Some(pos) {
-            return Err(err);
-        }
-
-        Ok(())
-    }
-
-    fn all_text_positions_are_boundaries(&self, pos_type: PosType, len: usize) -> bool {
-        match pos_type {
-            PosType::Bytes => len == self.len_unicode(),
-            PosType::Utf16 => len == self.len_unicode(),
-            PosType::Event if cfg!(feature = "wasm") => len == self.len_unicode(),
-            _ => false,
         }
     }
 
@@ -2178,7 +2164,8 @@ impl TextHandler {
     pub fn insert(&self, pos: usize, s: &str, pos_type: PosType) -> LoroResult<()> {
         match &self.inner {
             MaybeDetached::Detached(t) => {
-                let len = self.len(pos_type);
+                let mut t = t.lock();
+                let len = t.value.len(pos_type);
                 if pos > len {
                     return Err(LoroError::OutOfBound {
                         pos,
@@ -2186,9 +2173,7 @@ impl TextHandler {
                         info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
                     });
                 }
-                self.validate_text_boundary(pos, pos_type)?;
-
-                let mut t = t.lock();
+                t.value.validate_boundary(pos, pos_type)?;
                 let (index, _) = t
                     .value
                     .get_entity_index_for_text_insert(pos, pos_type)
@@ -2260,24 +2245,15 @@ impl TextHandler {
             return Ok(());
         }
 
-        if let MaybeDetached::Attached(a) = &self.inner {
-            if pos_type == PosType::Unicode {
-                // Unicode boundaries need no extra check. The length check is
-                // inside `delete_with_txn_inline`, under the state lock.
-                return a.with_txn(|txn| self.delete_with_txn_inline(txn, pos, len, pos_type));
-            }
-        }
-
-        let text_len = self.len(pos_type);
-        let end = checked_range_end(pos, len, text_len, || {
-            format!("Position: {}:{}", file!(), line!()).into_boxed_str()
-        })?;
-        self.validate_text_boundary(pos, pos_type)?;
-        self.validate_text_boundary(end, pos_type)?;
-
         match &self.inner {
             MaybeDetached::Detached(t) => {
                 let mut t = t.lock();
+                let text_len = t.value.len(pos_type);
+                let end = checked_range_end(pos, len, text_len, || {
+                    format!("Position: {}:{}", file!(), line!()).into_boxed_str()
+                })?;
+                t.value.validate_boundary(pos, pos_type)?;
+                t.value.validate_boundary(end, pos_type)?;
                 let ranges = t.value.get_text_entity_ranges(pos, len, pos_type)?;
                 for range in ranges.iter().rev() {
                     t.value
@@ -2322,84 +2298,22 @@ impl TextHandler {
             let rt = state.as_richtext_state_mut().unwrap();
 
             // Bounds check
-            match pos_type {
-                PosType::Event => {
-                    let len = rt.len_event();
-                    if pos > len {
-                        return Err(LoroError::OutOfBound {
-                            pos,
-                            len,
-                            info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
-                        });
-                    }
-                }
-                PosType::Bytes => {
-                    let len = rt.len_utf8();
-                    if pos > len {
-                        return Err(LoroError::OutOfBound {
-                            pos,
-                            len,
-                            info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
-                        });
-                    }
-                }
-                PosType::Unicode => {
-                    let len = rt.len_unicode();
-                    if pos > len {
-                        return Err(LoroError::OutOfBound {
-                            pos,
-                            len,
-                            info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
-                        });
-                    }
-                }
-                PosType::Entity => {}
-                PosType::Utf16 => {
-                    let len = rt.len_utf16();
-                    if pos > len {
-                        return Err(LoroError::OutOfBound {
-                            pos,
-                            len,
-                            info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
-                        });
-                    }
+            if pos_type != PosType::Entity {
+                let len = rt.len(pos_type);
+                if pos > len {
+                    return Err(LoroError::OutOfBound {
+                        pos,
+                        len,
+                        info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
+                    });
                 }
             }
 
             // Boundary validation inside the same lock
-            let boundary_err = match pos_type {
-                PosType::Bytes => Some(LoroError::UTF8InUnicodeCodePoint { pos }),
-                PosType::Utf16 => Some(LoroError::UTF16InUnicodeCodePoint { pos }),
-                PosType::Event if cfg!(feature = "wasm") => {
-                    Some(LoroError::UTF16InUnicodeCodePoint { pos })
-                }
-                _ => None,
-            };
-            if let Some(err) = boundary_err {
-                let len = rt.len(pos_type);
-                if pos <= len && len != rt.len_unicode() {
-                    let event_idx = if pos_type == PosType::Event {
-                        pos
-                    } else {
-                        rt.index_to_event_index(pos, pos_type)
-                    };
-                    let unicode_pos = rt.event_index_to_unicode_index(event_idx);
-                    let roundtrip_event = rt.index_to_event_index(unicode_pos, PosType::Unicode);
-                    let roundtrip_pos = if pos_type == PosType::Event {
-                        Some(roundtrip_event)
-                    } else if roundtrip_event <= rt.len_event() {
-                        Some(rt.event_index_to_index(roundtrip_event, pos_type))
-                    } else {
-                        None
-                    };
-                    if roundtrip_pos != Some(pos) {
-                        return Err(err);
-                    }
-                }
-            }
+            rt.validate_boundary(pos, pos_type)?;
 
             // Fast path: plain-text insert into a style-free document.
-            if attr.is_none() && !rt.has_styles() {
+            if attr.is_none_or(|a| a.is_empty()) && !rt.has_styles() {
                 if cfg!(not(feature = "wasm"))
                     && matches!(pos_type, PosType::Unicode | PosType::Event)
                 {
@@ -2505,42 +2419,42 @@ impl TextHandler {
         len: usize,
         pos_type: PosType,
     ) -> LoroResult<()> {
-        self.delete_with_txn_inline(txn, pos, len, pos_type)
-    }
-
-    fn delete_with_txn_inline(
-        &self,
-        txn: &mut Transaction,
-        pos: usize,
-        len: usize,
-        pos_type: PosType,
-    ) -> LoroResult<()> {
         if len == 0 {
             return Ok(());
         }
 
-        let text_len = self.len(pos_type);
-        let end = checked_range_end(pos, len, text_len, || {
-            format!("Position: {}:{}", file!(), line!()).into_boxed_str()
-        })
-        .inspect_err(|_| error!("pos={} len={} len={}", pos, len, text_len))?;
-        self.validate_text_boundary(pos, pos_type)?;
-        self.validate_text_boundary(end, pos_type)?;
-
         let inner = self.inner.try_attached_state()?;
-        let s = tracing::span!(tracing::Level::INFO, "delete", "pos={} len={}", pos, len);
-        let _e = s.enter();
+        let pre_validated = !inner.has_decoded_state();
+        if pre_validated {
+            let text_len = self.len(pos_type);
+            let end = checked_range_end(pos, len, text_len, || {
+                format!("Position: {}:{}", file!(), line!()).into_boxed_str()
+            })
+            .inspect_err(|_| error!("pos={} len={} len={}", pos, len, text_len))?;
+            self.validate_text_boundary(pos, pos_type)?;
+            self.validate_text_boundary(end, pos_type)?;
+        }
         let mut event_pos = 0;
         let mut event_len = 0;
         let ranges = inner.with_state(|state| {
             let richtext_state = state.as_richtext_state_mut().unwrap();
-            // Fast path: with no style anchors (non-wasm), the event index equals
-            // the unicode index, so the two index_to_event_index walks collapse to
-            // identity.
-            let fast = cfg!(not(feature = "wasm"))
-                && pos_type == PosType::Unicode
-                && !richtext_state.has_styles();
-            if fast {
+            let text_len = richtext_state.len(pos_type);
+            let end = checked_range_end(pos, len, text_len, || {
+                format!("Position: {}:{}", file!(), line!()).into_boxed_str()
+            })
+            .inspect_err(|_| error!("pos={} len={} len={}", pos, len, text_len))?;
+
+            if !pre_validated {
+                richtext_state.validate_boundary(pos, pos_type)?;
+                richtext_state.validate_boundary(end, pos_type)?;
+            }
+
+            // On non-wasm, Event == Unicode; on wasm, Event == Utf16.
+            // Style anchors have zero length in both coordinate systems.
+            let is_event_identity = pos_type == PosType::Event
+                || (cfg!(not(feature = "wasm")) && pos_type == PosType::Unicode)
+                || (cfg!(feature = "wasm") && pos_type == PosType::Utf16);
+            if is_event_identity {
                 event_pos = pos;
                 event_len = len;
             } else {
@@ -2642,9 +2556,8 @@ impl TextHandler {
             return Ok(());
         }
 
-        let has_target_style =
-            state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone()));
-        let missing_style_key = is_delete && !has_target_style;
+        let missing_style_key = is_delete
+            && !state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone()));
 
         if missing_style_key {
             return Ok(());
@@ -2746,11 +2659,11 @@ impl TextHandler {
                         &value,
                     ),
                 };
-                let has_target_style = state.has_style_key_in_entity_range(
-                    entity_range.clone(),
-                    &StyleKey::Key(key.clone()),
-                );
-                let missing_style_key = is_delete && !has_target_style;
+                let missing_style_key = is_delete
+                    && !state.has_style_key_in_entity_range(
+                        entity_range.clone(),
+                        &StyleKey::Key(key.clone()),
+                    );
 
                 (
                     entity_range,
@@ -2840,13 +2753,21 @@ impl TextHandler {
         txn: &mut Transaction,
         delta: &[TextDelta],
     ) -> LoroResult<()> {
-        let mut index = 0;
+        let mut index: usize = 0;
         struct PendingMark {
             start: usize,
             end: usize,
             attributes: FxHashMap<InternalString, LoroValue>,
         }
         let mut marks: Vec<PendingMark> = Vec::new();
+        let empty_attr: FxHashMap<String, LoroValue> = FxHashMap::default();
+        let checked_delta_index_end = |index: usize, len: usize| -> LoroResult<usize> {
+            index.checked_add(len).ok_or_else(|| LoroError::OutOfBound {
+                pos: usize::MAX,
+                len: self.len_event(),
+                info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
+            })
+        };
         for d in delta {
             match d {
                 TextDelta::Insert { insert, attributes } => {
@@ -2855,13 +2776,8 @@ impl TextHandler {
                         continue;
                     }
 
-                    let mut empty_attr = None;
-                    let attr_ref = attributes.as_ref().unwrap_or_else(|| {
-                        empty_attr = Some(FxHashMap::default());
-                        empty_attr.as_ref().unwrap()
-                    });
-
-                    let end = checked_delta_index_end(index, insert_len, self.len_event())?;
+                    let attr_ref = attributes.as_ref().unwrap_or(&empty_attr);
+                    let end = checked_delta_index_end(index, insert_len)?;
                     let override_styles = self.insert_with_txn_and_attr(
                         txn,
                         index,
@@ -2870,28 +2786,36 @@ impl TextHandler {
                         PosType::Event,
                     )?;
 
-                    let mut pending_mark = PendingMark {
-                        start: index,
-                        end,
-                        attributes: FxHashMap::default(),
-                    };
-                    for (key, value) in override_styles {
-                        pending_mark.attributes.insert(key, value);
+                    if !override_styles.is_empty() {
+                        let mut pending_mark = PendingMark {
+                            start: index,
+                            end,
+                            attributes: FxHashMap::with_capacity_and_hasher(
+                                override_styles.len(),
+                                Default::default(),
+                            ),
+                        };
+                        for (key, value) in override_styles {
+                            pending_mark.attributes.insert(key, value);
+                        }
+                        marks.push(pending_mark);
                     }
-                    marks.push(pending_mark);
                     index = end;
                 }
                 TextDelta::Delete { delete } => {
                     self.delete_with_txn(txn, index, *delete, PosType::Event)?;
                 }
                 TextDelta::Retain { attributes, retain } => {
-                    let end = checked_delta_index_end(index, *retain, self.len_event())?;
+                    let end = checked_delta_index_end(index, *retain)?;
                     match attributes {
                         Some(attr) if !attr.is_empty() => {
                             let mut pending_mark = PendingMark {
                                 start: index,
                                 end,
-                                attributes: FxHashMap::default(),
+                                attributes: FxHashMap::with_capacity_and_hasher(
+                                    attr.len(),
+                                    Default::default(),
+                                ),
                             };
                             for (key, value) in attr {
                                 pending_mark
@@ -2905,6 +2829,10 @@ impl TextHandler {
                     index = end;
                 }
             }
+        }
+
+        if marks.is_empty() {
+            return Ok(());
         }
 
         let mut len = match &self.inner {
@@ -3058,32 +2986,7 @@ impl TextHandler {
 
     pub fn get_delta(&self) -> Vec<TextDelta> {
         match &self.inner {
-            MaybeDetached::Detached(s) => {
-                let mut delta = Vec::new();
-                for span in s.lock().value.iter() {
-                    if span.text.as_str().is_empty() {
-                        continue;
-                    }
-
-                    // Compare effective styles here; incremental diffs must keep null removals.
-                    let next_attr = span.attributes.to_option_map_without_null_value();
-                    match delta.last_mut() {
-                        Some(TextDelta::Insert { insert, attributes })
-                            if &next_attr == attributes =>
-                        {
-                            insert.push_str(span.text.as_str());
-                            continue;
-                        }
-                        _ => {}
-                    }
-
-                    delta.push(TextDelta::Insert {
-                        insert: span.text.as_str().to_string(),
-                        attributes: next_attr,
-                    })
-                }
-                delta
-            }
+            MaybeDetached::Detached(s) => s.lock().value.to_text_delta(),
             MaybeDetached::Attached(_a) => self
                 .with_state(|state| {
                     let state = state.as_richtext_state_mut().unwrap();
@@ -3118,7 +3021,7 @@ impl TextHandler {
             }
             MaybeDetached::Attached(a) => a.with_txn(|txn| {
                 let len = a.with_state(|s| s.as_richtext_state_mut().unwrap().len_unicode());
-                self.delete_with_txn_inline(txn, 0, len, PosType::Unicode)
+                self.delete_with_txn(txn, 0, len, PosType::Unicode)
             }),
         }
     }
@@ -3438,24 +3341,42 @@ impl ListHandler {
         pos: usize,
         v: LoroValue,
     ) -> LoroResult<()> {
-        if pos > self.len() {
+        self.insert_batch_with_txn(txn, pos, vec![v])
+    }
+
+    fn insert_batch_with_txn(
+        &self,
+        txn: &mut Transaction,
+        pos: usize,
+        values: Vec<LoroValue>,
+    ) -> LoroResult<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let len = self.len();
+        if pos > len {
             return Err(LoroError::OutOfBound {
                 pos,
                 info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
-                len: self.len(),
+                len,
             });
         }
 
         let inner = self.inner.try_attached_state()?;
-        ensure_no_regular_container_value(&v)?;
-
+        for v in &values {
+            ensure_no_regular_container_value(v)?;
+        }
+        let batch_len = values.len() as u32;
         txn.apply_local_op(
             inner.container_idx,
             crate::op::RawOpContent::List(crate::container::list::list_op::ListOp::Insert {
-                slice: ListSlice::RawData(Cow::Owned(vec![v.clone()])),
+                slice: ListSlice::RawData(Cow::Owned(values)),
                 pos,
             }),
-            EventHint::InsertList { len: 1, pos },
+            EventHint::InsertList {
+                len: batch_len,
+                pos,
+            },
             &inner.doc,
         )
     }
@@ -3575,26 +3496,41 @@ impl ListHandler {
             return Ok(());
         }
 
-        let list_len = self.len();
-        let end = checked_range_end(pos, len, list_len, || {
-            format!("Position: {}:{}", file!(), line!()).into_boxed_str()
+        let inner = self.inner.try_attached_state()?;
+        let runs: smallvec::SmallVec<[(ID, usize); 4]> = inner.with_state(|state| {
+            let list = state.as_list_state().unwrap();
+            let list_len = list.len();
+            let end = checked_range_end(pos, len, list_len, || {
+                format!("Position: {}:{}", file!(), line!()).into_boxed_str()
+            })?;
+            let mut runs: smallvec::SmallVec<[(ID, usize); 4]> = smallvec::SmallVec::new();
+            for i in pos..end {
+                let id = list.get_id_at(i).unwrap().id();
+                match runs.last_mut() {
+                    Some((start_id, run_len))
+                        if start_id.peer == id.peer
+                            && start_id
+                                .counter
+                                .checked_add(*run_len as loro_common::Counter)
+                                == Some(id.counter) =>
+                    {
+                        *run_len += 1;
+                    }
+                    _ => runs.push((id, 1)),
+                }
+            }
+            Ok::<_, LoroError>(runs)
         })?;
 
-        let inner = self.inner.try_attached_state()?;
-        let ids: Vec<_> = inner.with_state(|state| {
-            let list = state.as_list_state().unwrap();
-            (pos..end).map(|i| list.get_id_at(i).unwrap()).collect()
-        });
-
-        for id in ids.into_iter() {
+        for (id_start, run_len) in runs {
             txn.apply_local_op(
                 inner.container_idx,
                 crate::op::RawOpContent::List(ListOp::Delete(DeleteSpanWithId::new(
-                    id.id(),
+                    id_start,
                     pos as isize,
-                    1,
+                    run_len as isize,
                 ))),
-                EventHint::DeleteList(DeleteSpan::new(pos as isize, 1)),
+                EventHint::DeleteList(DeleteSpan::new(pos as isize, run_len as isize)),
                 &inner.doc,
             )?;
         }
@@ -3726,11 +3662,11 @@ impl ListHandler {
             MaybeDetached::Attached(inner) => {
                 let mut shared = None;
                 let temp = inner.with_doc_state(|state| {
-                    state
-                        .get_list_values(inner.container_idx)
-                        .into_iter()
-                        .map(|value| value_to_shared_handler(inner, &mut shared, value))
-                        .collect::<Vec<_>>()
+                    let mut out = Vec::new();
+                    state.for_each_list_value(inner.container_idx, |value| {
+                        out.push(value_to_shared_handler(inner, &mut shared, value.clone()));
+                    });
+                    out
                 });
                 for v in temp.into_iter() {
                     f(v);
@@ -3791,8 +3727,9 @@ impl ListHandler {
     ) -> LoroResult<()> {
         match &self.inner {
             MaybeDetached::Detached(_) => unimplemented!(),
-            MaybeDetached::Attached(_) => {
+            MaybeDetached::Attached(a) => a.with_txn(|txn| {
                 let mut index = 0;
+                let mut scalar_batch: Vec<LoroValue> = Vec::new();
                 for item in delta.iter() {
                     match item {
                         loro_delta::DeltaItem::Retain { len, .. } => {
@@ -3800,42 +3737,56 @@ impl ListHandler {
                         }
                         loro_delta::DeltaItem::Replace { value, delete, .. } => {
                             if *delete > 0 {
-                                self.delete(index, *delete)?;
+                                self.delete_with_txn(txn, index, *delete)?;
                             }
 
+                            let mut batch_start = index;
                             for v in value.iter() {
-                                match v {
+                                let container_id = match v {
                                     ValueOrHandler::Value(LoroValue::Container(old_id)) => {
-                                        let new_h = self.insert_container(
-                                            index,
-                                            Handler::new_unattached(old_id.container_type())?,
+                                        Some(old_id.clone())
+                                    }
+                                    ValueOrHandler::Handler(h) => Some(h.id()),
+                                    ValueOrHandler::Value(_) => None,
+                                };
+                                if let Some(old_id) = container_id {
+                                    if !scalar_batch.is_empty() {
+                                        self.insert_batch_with_txn(
+                                            txn,
+                                            batch_start,
+                                            std::mem::take(&mut scalar_batch),
                                         )?;
-                                        let new_id = new_h.id();
-                                        on_container_remap(old_id.clone(), new_id);
                                     }
-                                    ValueOrHandler::Handler(h) => {
-                                        let old_id = h.id();
-                                        let new_h = self.insert_container(
-                                            index,
-                                            Handler::new_unattached(old_id.container_type())?,
-                                        )?;
-                                        let new_id = new_h.id();
-                                        on_container_remap(old_id, new_id);
+                                    let new_h = self.insert_container_with_txn(
+                                        txn,
+                                        index,
+                                        Handler::new_unattached(old_id.container_type())?,
+                                    )?;
+                                    let new_id = new_h.id();
+                                    on_container_remap(old_id, new_id);
+                                    index += 1;
+                                    batch_start = index;
+                                } else if let ValueOrHandler::Value(v) = v {
+                                    if scalar_batch.is_empty() {
+                                        batch_start = index;
                                     }
-                                    ValueOrHandler::Value(v) => {
-                                        self.insert(index, v.clone())?;
-                                    }
+                                    scalar_batch.push(v.clone());
+                                    index += 1;
                                 }
-
-                                index += 1;
+                            }
+                            if !scalar_batch.is_empty() {
+                                self.insert_batch_with_txn(
+                                    txn,
+                                    batch_start,
+                                    std::mem::take(&mut scalar_batch),
+                                )?;
                             }
                         }
                     }
                 }
-            }
+                Ok(())
+            }),
         }
-
-        Ok(())
     }
 
     pub fn is_deleted(&self) -> bool {
@@ -4443,11 +4394,11 @@ impl MovableListHandler {
             MaybeDetached::Attached(m) => {
                 let mut shared = None;
                 let temp = m.with_doc_state(|state| {
-                    state
-                        .get_list_values(m.container_idx)
-                        .into_iter()
-                        .map(|value| value_to_shared_handler(m, &mut shared, value))
-                        .collect::<Vec<_>>()
+                    let mut out = Vec::new();
+                    state.for_each_list_value(m.container_idx, |value| {
+                        out.push(value_to_shared_handler(m, &mut shared, value.clone()));
+                    });
+                    out
                 });
 
                 for v in temp.into_iter() {
@@ -4824,21 +4775,23 @@ impl MapHandler {
             MaybeDetached::Attached(inner) => {
                 let mut shared = None;
                 let temp = inner.with_doc_state(|state| {
-                    state
-                        .get_map_entries(inner.container_idx)
-                        .into_iter()
-                        .map(|(key, value)| {
-                            let translated = loro_common::translate_mergeable_marker_value(
+                    let mut out = Vec::new();
+                    state.for_each_map_entry(inner.container_idx, |key, value| {
+                        let translated = if matches!(value, LoroValue::Binary(_)) {
+                            loro_common::translate_mergeable_marker_value(
                                 &inner.id,
-                                key.as_ref(),
-                                value,
-                            );
-                            (
-                                key.to_string(),
-                                value_to_shared_handler(inner, &mut shared, translated),
+                                key,
+                                value.clone(),
                             )
-                        })
-                        .collect::<Vec<_>>()
+                        } else {
+                            value.clone()
+                        };
+                        out.push((
+                            key.to_string(),
+                            value_to_shared_handler(inner, &mut shared, translated),
+                        ));
+                    });
+                    out
                 });
 
                 for (k, v) in temp.into_iter() {
@@ -4861,18 +4814,20 @@ impl MapHandler {
             MaybeDetached::Attached(inner) => {
                 let mut shared = None;
                 let temp = inner.with_doc_state(|state| {
-                    state
-                        .get_map_entries(inner.container_idx)
-                        .into_iter()
-                        .map(|(key, value)| {
-                            let translated = loro_common::translate_mergeable_marker_value(
+                    let mut out = Vec::new();
+                    state.for_each_map_entry(inner.container_idx, |key, value| {
+                        let translated = if matches!(value, LoroValue::Binary(_)) {
+                            loro_common::translate_mergeable_marker_value(
                                 &inner.id,
-                                key.as_ref(),
-                                value,
-                            );
-                            value_to_shared_handler(inner, &mut shared, translated)
-                        })
-                        .collect::<Vec<_>>()
+                                key,
+                                value.clone(),
+                            )
+                        } else {
+                            value.clone()
+                        };
+                        out.push(value_to_shared_handler(inner, &mut shared, translated));
+                    });
+                    out
                 });
 
                 for value in temp.into_iter() {
@@ -5613,7 +5568,7 @@ mod test {
             &mut txn,
             &list_a,
             0,
-            (0..300).map(|i| LoroValue::I64(i)).collect(),
+            (0..300).map(LoroValue::I64).collect(),
         );
         txn.commit().unwrap();
 

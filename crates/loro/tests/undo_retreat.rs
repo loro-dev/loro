@@ -76,7 +76,7 @@ fn checkout_walks_back_through_list_history() {
         doc.checkout(frontiers).unwrap();
         assert_eq!(&doc.get_deep_value(), value);
     }
-    doc.checkout_to_latest();
+    doc.try_checkout_to_latest().unwrap();
     assert_matches_fresh_replica(&doc);
 }
 

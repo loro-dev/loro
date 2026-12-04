@@ -893,6 +893,16 @@ impl TreeHandler {
     }
 
     pub fn get_meta(&self, target: TreeID) -> LoroResult<MapHandler> {
+        if matches!(&self.inner, MaybeDetached::Attached(_)) && self.is_node_unexist(&target) {
+            return Err(LoroTreeError::TreeNodeNotExist(target).into());
+        }
+        self.get_meta_for_existing_node(target)
+    }
+
+    /// Return the metadata [`MapHandler`] for a node known to already exist in this tree
+    /// (for example, one returned by [`Self::get_all_hierarchy_nodes_under`]), avoiding a
+    /// redundant `DocState` lock to re-verify node existence.
+    pub fn get_meta_for_existing_node(&self, target: TreeID) -> LoroResult<MapHandler> {
         match &self.inner {
             MaybeDetached::Detached(d) => {
                 let d = d.lock();
@@ -903,9 +913,6 @@ impl TreeHandler {
                     .ok_or(LoroTreeError::TreeNodeNotExist(target).into())
             }
             MaybeDetached::Attached(a) => {
-                if self.is_node_unexist(&target) {
-                    return Err(LoroTreeError::TreeNodeNotExist(target).into());
-                }
                 let map_container_id = target.associated_meta_container();
                 let handler = create_handler(a, map_container_id);
                 handler.into_map().map_err(|_| {

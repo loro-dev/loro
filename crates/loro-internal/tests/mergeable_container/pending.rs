@@ -7,8 +7,7 @@
 //! to treat them as ordinary roots and eagerly build their state — but a mergeable container is a
 //! logical *child* whose depth cannot be resolved before its parent exists.
 
-#[path = "common.rs"]
-mod common;
+use super::common;
 use common::doc;
 
 use loro_internal::{cursor::PosType, handler::MapHandler, loro::ExportMode};

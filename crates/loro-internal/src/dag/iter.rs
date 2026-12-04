@@ -174,6 +174,40 @@ impl<T: DagNode> Iterator for DagIteratorVV<'_, T> {
     }
 }
 
+/// LIFO stack of unique `ID`s that keeps its membership set synchronized by construction.
+struct UniqueStack {
+    stack: Vec<ID>,
+    in_stack: FxHashSet<ID>,
+}
+
+impl UniqueStack {
+    fn from_sorted_unique(stack: Vec<ID>) -> Self {
+        let in_stack: FxHashSet<ID> = stack.iter().copied().collect();
+        debug_assert_eq!(in_stack.len(), stack.len());
+        Self { stack, in_stack }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, id: ID) {
+        if self.in_stack.insert(id) {
+            self.stack.push(id);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<ID> {
+        let id = self.stack.pop()?;
+        let removed = self.in_stack.remove(&id);
+        debug_assert!(removed);
+        Some(id)
+    }
+}
+
 /// Visit every span in the target IdSpanVector.
 /// It's guaranteed that the spans are visited in causal order, and each span is visited only once.
 /// When visiting a span, we will checkout to the version where the span was created
@@ -184,7 +218,7 @@ pub(crate) struct DagCausalIter<'a, Dag> {
     /// how many dependencies are inside target for each id
     out_degrees: FxHashMap<ID, usize>,
     succ: BTreeMap<ID, Vec<ID>>,
-    stack: Vec<ID>,
+    stack: UniqueStack,
 }
 
 #[derive(Debug)]
@@ -294,7 +328,7 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
             target,
             out_degrees,
             succ,
-            stack,
+            stack: UniqueStack::from_sorted_unique(stack),
         })
     }
 }
@@ -361,7 +395,7 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
             };
 
             if let Some(next_id) = next_same_peer {
-                if !self.out_degrees.contains_key(&next_id) && !self.stack.contains(&next_id) {
+                if !self.out_degrees.contains_key(&next_id) {
                     self.stack.push(next_id);
                 }
             }
@@ -392,7 +426,7 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
                 self.succ.remove(&k);
             });
             while let Some((_, std::cmp::Reverse(id))) = heap.pop() {
-                self.stack.push(id)
+                self.stack.push(id);
             }
 
             return Some(IterReturn {
@@ -617,7 +651,7 @@ mod tests {
             succ: BTreeMap::default(),
             // This models the stale iterator state after `new()` saw one large
             // node and queued only the first peer segment.
-            stack: vec![ID::new(1, 0)],
+            stack: UniqueStack::from_sorted_unique(vec![ID::new(1, 0)]),
         };
 
         let first = iter.next().expect("first segment should be yielded");
@@ -725,7 +759,7 @@ mod tests {
             target,
             out_degrees: Default::default(),
             succ: BTreeMap::default(),
-            stack: vec![ID::new(1, 0)],
+            stack: UniqueStack::from_sorted_unique(vec![ID::new(1, 0)]),
         };
 
         let item = iter.next().expect("target slice should be yielded");

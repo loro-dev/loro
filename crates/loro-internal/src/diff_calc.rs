@@ -319,6 +319,14 @@ impl DiffCalculator {
                     .binary_search_by(|op| op.ctr_last().cmp(&start_counter))
                     .unwrap_or_else(|e| e);
                 let mut visited = FxHashSet::default();
+                let change_peer = change.peer();
+                let before_peer_end = before.get(&change_peer).copied().unwrap_or(0);
+                let other_peers_include_before = {
+                    let vv_ref = vv.borrow();
+                    before.iter().all(|(&p, &end)| {
+                        p == change_peer || end <= 0 || vv_ref.get(&p).copied().unwrap_or(0) >= end
+                    })
+                };
                 for mut op in &change.ops.vec()[iter_start..] {
                     if op.counter >= end_counter {
                         break;
@@ -386,7 +394,10 @@ impl DiffCalculator {
                     // oplog proved which containers that missing history
                     // touches, only those calculators lose their op context;
                     // the others see exactly the state their ops were made in.
-                    if !vv.includes_vv(before)
+                    let vv_includes_before = other_peers_include_before
+                        && (before_peer_end <= 0
+                            || vv.get(&change_peer).copied().unwrap_or(0) >= before_peer_end);
+                    if !vv_includes_before
                         && concurrent_containers
                             .as_ref()
                             .is_none_or(|set| set.contains(&container))
@@ -844,7 +855,13 @@ impl DiffCalculatorTrait for MapDiffCalculator {
         &mut self,
         _idx: ContainerIdx,
         oplog: &super::oplog::OpLog,
-        DiffCalcVersionInfo { from_vv, to_vv, .. }: DiffCalcVersionInfo,
+        DiffCalcVersionInfo {
+            from_vv,
+            to_vv,
+            from_frontiers,
+            to_frontiers,
+            ..
+        }: DiffCalcVersionInfo,
         mut on_new_container: impl FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         match self.current_mode {
@@ -852,6 +869,14 @@ impl DiffCalculatorTrait for MapDiffCalculator {
                 h.ensure_shallow_map_seeded(self.container_idx);
                 let checkout_index = &h.get_checkout_index().map;
                 let keys = std::mem::take(&mut self.changed);
+                let from_bound = crate::history_cache::VersionLamportBound {
+                    vv: from_vv,
+                    max_lamport: max_lamport_for_frontiers(oplog, from_frontiers),
+                };
+                let to_bound = crate::history_cache::VersionLamportBound {
+                    vv: to_vv,
+                    max_lamport: max_lamport_for_frontiers(oplog, to_frontiers),
+                };
                 // Every key whose winning op differs is emitted, even when both
                 // winners carry the same value: the state keeps the winner's
                 // lamport/peer, and a shallow root state encoded from stale
@@ -862,8 +887,8 @@ impl DiffCalculatorTrait for MapDiffCalculator {
                 // is never fetched here.
                 let changed = checkout_index.changed_winners_for_keys(
                     self.container_idx,
-                    from_vv,
-                    to_vv,
+                    from_bound,
+                    to_bound,
                     keys.into_keys(),
                     oplog,
                 );
@@ -909,14 +934,115 @@ pub(crate) struct ListDiffCalculator {
     source_not_in_op_context: bool,
 }
 
+/// Thin wrapper allowing `SliceWithId` to live inside a B-tree `DeltaRope`
+/// for O(N log N) linear list diff composition instead of O(N^2) Vec compose.
+#[derive(Debug, Clone, Default)]
+struct LinearListSlice(Option<SliceWithId>);
+
+impl generic_btree::rle::HasLength for LinearListSlice {
+    fn rle_len(&self) -> usize {
+        match &self.0 {
+            Some(s) => s.length(),
+            None => 0,
+        }
+    }
+}
+
+impl generic_btree::rle::Sliceable for LinearListSlice {
+    fn _slice(&self, range: std::ops::Range<usize>) -> Self {
+        if range.start >= range.end {
+            return Self(None);
+        }
+        let Some(s) = &self.0 else {
+            return Self(None);
+        };
+        let len = s.length();
+        if range.start == 0 && range.end == len {
+            return Self(Some(s.clone()));
+        }
+        match &s.values {
+            Either::Left(v) => Self(Some(SliceWithId {
+                values: Either::Left(v.slice(range.start, range.end)),
+                id: s.id.inc(range.start as Counter),
+                elem_id: s.elem_id,
+            })),
+            Either::Right(_) => {
+                debug_assert_eq!(range, 0..1);
+                Self(Some(s.clone()))
+            }
+        }
+    }
+}
+
+impl generic_btree::rle::Mergeable for LinearListSlice {
+    fn can_merge(&self, rhs: &Self) -> bool {
+        match (&self.0, &rhs.0) {
+            (None, _) | (_, None) => true,
+            (Some(l), Some(r)) => {
+                if l.id.peer != r.id.peer
+                    || l.id.counter + l.length() as Counter != r.id.counter
+                    || l.id.lamport + l.length() as Lamport != r.id.lamport
+                {
+                    return false;
+                }
+                match (&l.values, &r.values) {
+                    (Either::Left(lv), Either::Left(rv)) => lv.is_followed_by(rv),
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    fn merge_right(&mut self, rhs: &Self) {
+        match (&mut self.0, &rhs.0) {
+            (_, None) => {}
+            (None, Some(r)) => self.0 = Some(r.clone()),
+            (Some(l), Some(r)) => {
+                let Either::Left(lv) = &mut l.values else {
+                    unreachable!()
+                };
+                let Either::Left(rv) = &r.values else {
+                    unreachable!()
+                };
+                let ok = lv.extend_if_adjacent(rv);
+                debug_assert!(ok);
+            }
+        }
+    }
+
+    fn merge_left(&mut self, left: &Self) {
+        let mut combined = left.clone();
+        combined.merge_right(self);
+        *self = combined;
+    }
+}
+
+impl generic_btree::rle::TryInsert for LinearListSlice {
+    fn try_insert(&mut self, _pos: usize, elem: Self) -> Result<(), Self>
+    where
+        Self: Sized,
+    {
+        if self.0.is_none() {
+            *self = elem;
+            Ok(())
+        } else if elem.0.is_none() {
+            Ok(())
+        } else {
+            Err(elem)
+        }
+    }
+}
+
+impl loro_delta::delta_trait::DeltaValue for LinearListSlice {}
+
 /// A list tracker and the values its chunks point into, replaced together.
 #[derive(Default)]
 struct ListTracker {
     tracker: RichtextTracker,
     values: TrackerValues,
-    /// Positional delta while `DiffMode::Linear`. `None` means the CRDT tracker is in use.
+    /// Positional B-tree delta while `DiffMode::Linear`. `None` means the CRDT tracker is in use.
     /// Movable lists never set this: their `start_tracking` does not call through to here.
-    linear: Option<Delta<SliceWithId>>,
+    linear: Option<loro_delta::DeltaRope<LinearListSlice, ()>>,
 }
 
 impl ListTracker {
@@ -1076,7 +1202,7 @@ impl DiffCalculatorTrait for ListDiffCalculator {
         self.source_not_in_op_context = false;
         if mode == DiffMode::Linear {
             // Stored positions are the document positions. Skip the tracker checkout.
-            self.tracker.linear = Some(Delta::new());
+            self.tracker.linear = Some(loro_delta::DeltaRope::new());
             return;
         }
         self.tracker.linear = None;
@@ -1095,24 +1221,24 @@ impl DiffCalculatorTrait for ListDiffCalculator {
         vv: Option<&crate::VersionVector>,
     ) {
         if let Some(acc) = self.tracker.linear.as_mut() {
-            let op_delta = match &op.op().content {
+            match &op.op().content {
                 InnerContent::List(InnerListOp::Insert { slice, pos }) => {
-                    Delta::new().retain(*pos as usize).insert(SliceWithId {
-                        values: Either::Left(slice.clone()),
-                        id: op.id_full(),
-                        elem_id: None,
-                    })
+                    acc.insert_value(
+                        *pos as usize,
+                        LinearListSlice(Some(SliceWithId {
+                            values: Either::Left(slice.clone()),
+                            id: op.id_full(),
+                            elem_id: None,
+                        })),
+                        (),
+                    );
                 }
                 InnerContent::List(InnerListOp::Delete(del)) => {
                     let start = usize::try_from(del.start()).unwrap_or(0);
-                    Delta::new()
-                        .retain(start)
-                        .delete(rle::HasLength::atom_len(del))
+                    acc.delete(start, rle::HasLength::atom_len(del));
                 }
                 _ => unreachable!(),
-            };
-            let taken = std::mem::take(acc);
-            *acc = taken.compose(op_delta);
+            }
             return;
         }
 
@@ -1132,21 +1258,33 @@ impl DiffCalculatorTrait for ListDiffCalculator {
         info: DiffCalcVersionInfo,
         mut on_new_container: impl FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
-        if let Some(delta) = self.tracker.linear.take() {
-            for item in delta.iter() {
-                if let DeltaItem::Insert { insert, .. } = item {
-                    match &insert.values {
-                        Either::Left(values) => {
-                            for value in values.as_slice() {
-                                if let LoroValue::Container(container) = value {
+        if let Some(rope) = self.tracker.linear.take() {
+            let mut delta = Delta::new();
+            for item in rope.iter() {
+                match item {
+                    loro_delta::DeltaItem::Retain { len, .. } => {
+                        delta = delta.retain(*len);
+                    }
+                    loro_delta::DeltaItem::Replace { value, delete, .. } => {
+                        if let Some(insert) = &value.0 {
+                            match &insert.values {
+                                Either::Left(values) => {
+                                    for v in values.as_slice() {
+                                        if let LoroValue::Container(container) = v {
+                                            on_new_container(container);
+                                        }
+                                    }
+                                }
+                                Either::Right(LoroValue::Container(container)) => {
                                     on_new_container(container);
                                 }
+                                Either::Right(_) => {}
                             }
+                            delta = delta.insert(insert.clone());
                         }
-                        Either::Right(LoroValue::Container(container)) => {
-                            on_new_container(container);
+                        if *delete > 0 {
+                            delta = delta.delete(*delete);
                         }
-                        Either::Right(_) => {}
                     }
                 }
             }
@@ -1332,14 +1470,86 @@ struct FullTracker {
     vv: VersionVector,
 }
 
+fn max_lamport_for_frontiers(oplog: &OpLog, frontiers: &Frontiers) -> Lamport {
+    if frontiers.is_empty() {
+        return 0;
+    }
+    if frontiers.len() > 32 {
+        return Lamport::MAX;
+    }
+    frontiers
+        .iter()
+        .map(|id| oplog.get_max_lamport_at(id))
+        .max()
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Default)]
+struct StyleTable {
+    entries: Vec<(Arc<StyleOp>, usize)>,
+    id_to_idx: FxHashMap<ID, usize>,
+}
+
+impl StyleTable {
+    #[inline]
+    fn get_idx(&self, id: ID) -> Option<usize> {
+        self.id_to_idx.get(&id).copied()
+    }
+
+    #[inline]
+    fn push(&mut self, op: Arc<StyleOp>, end_pos: usize) -> usize {
+        let idx = self.entries.len();
+        self.id_to_idx.insert(ID::new(op.peer, op.cnt), idx);
+        self.entries.push((op, end_pos));
+        idx
+    }
+
+    #[inline]
+    fn style(&self, idx: usize) -> &Arc<StyleOp> {
+        &self.entries[idx].0
+    }
+
+    #[inline]
+    fn end_pos(&self, idx: usize) -> usize {
+        self.entries[idx].1
+    }
+
+    #[inline]
+    fn set_end_pos(&mut self, idx: usize, end_pos: usize) {
+        self.entries[idx].1 = end_pos;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.id_to_idx.clear();
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(Arc<StyleOp>, usize)>()
+            + self.id_to_idx.capacity() * (std::mem::size_of::<ID>() + std::mem::size_of::<usize>())
+            + self
+                .entries
+                .iter()
+                .map(|(op, _)| {
+                    std::mem::size_of::<StyleOp>().saturating_add(
+                        op.value
+                            .estimated_heap_bytes()
+                            .saturating_sub(std::mem::size_of::<LoroValue>()),
+                    )
+                })
+                .sum::<usize>()
+    }
+}
+
 #[derive(Debug)]
 enum RichtextCalcMode {
     /// No tracker yet. `new` stays here so a linear import does not allocate a `RichtextTracker`.
     Uninitialized,
     Crdt {
         tracker: Box<RichtextTracker>,
-        /// (op, end_pos)
-        styles: Vec<(StyleOp, usize)>,
+        /// (op, end_pos) indexed by style id for O(1) lookup.
+        styles: StyleTable,
         /// The text the tracker's text chunks point into.
         texts: TrackerTexts,
         start_vv: VersionVector,
@@ -1367,7 +1577,7 @@ impl RichtextDiffCalculator {
     fn new_crdt_mode() -> RichtextCalcMode {
         RichtextCalcMode::Crdt {
             tracker: Box::new(RichtextTracker::new_with_unknown()),
-            styles: Vec::new(),
+            styles: StyleTable::default(),
             texts: TrackerTexts::default(),
             start_vv: VersionVector::new(),
             source_not_in_op_context: false,
@@ -1397,15 +1607,7 @@ impl RichtextDiffCalculator {
                 full,
                 ..
             } => {
-                let styles_bytes = styles.capacity() * std::mem::size_of::<(StyleOp, usize)>()
-                    + styles
-                        .iter()
-                        .map(|(op, _)| {
-                            op.value
-                                .estimated_heap_bytes()
-                                .saturating_sub(std::mem::size_of::<LoroValue>())
-                        })
-                        .sum::<usize>();
+                let styles_bytes = styles.estimated_bytes();
                 let full_bytes = full.as_ref().map_or(0, |f| {
                     std::mem::size_of::<FullTracker>().saturating_add(f.vv.len() * 16)
                 });
@@ -1439,9 +1641,11 @@ impl RichtextDiffCalculator {
     #[cfg(test)]
     pub(crate) fn tracked_style_ids(&self) -> Vec<ID> {
         match &*self.mode {
-            RichtextCalcMode::Crdt { styles, .. } => {
-                styles.iter().map(|(s, _)| ID::new(s.peer, s.cnt)).collect()
-            }
+            RichtextCalcMode::Crdt { styles, .. } => styles
+                .entries
+                .iter()
+                .map(|(s, _)| ID::new(s.peer, s.cnt))
+                .collect(),
             RichtextCalcMode::Linear { .. } => unreachable!(),
             RichtextCalcMode::Uninitialized => Vec::new(),
         }
@@ -1524,7 +1728,7 @@ impl RichtextDiffCalculator {
     fn apply_crdt_op_to_tracker(
         oplog: &OpLog,
         tracker: &mut RichtextTracker,
-        styles: &mut Vec<(StyleOp, usize)>,
+        styles: &mut StyleTable,
         texts: &mut TrackerTexts,
         op: RichOp,
     ) {
@@ -1627,30 +1831,23 @@ impl RichtextDiffCalculator {
                     // applied-vv membership is exact.
                     let id = op.id_start();
                     let existing_style_id = if tracker.all_vv().includes_id(id) {
-                        styles
-                            .iter()
-                            .rev()
-                            .position(|(s, _)| s.peer == id.peer && s.cnt == id.counter)
-                            .map(|pos| styles.len() - pos - 1)
+                        styles.get_idx(id)
                     } else {
                         None
                     };
                     let style_id = match existing_style_id {
                         Some(style_id) => style_id,
-                        None => {
-                            styles.push((
-                                StyleOp {
-                                    lamport: op.lamport(),
-                                    peer: id.peer,
-                                    cnt: id.counter,
-                                    key: style.key.clone(),
-                                    value: style.value.clone(),
-                                    info: style.info,
-                                },
-                                style.end as usize,
-                            ));
-                            styles.len() - 1
-                        }
+                        None => styles.push(
+                            Arc::new(StyleOp {
+                                lamport: op.lamport(),
+                                peer: id.peer,
+                                cnt: id.counter,
+                                key: style.key.clone(),
+                                value: style.value.clone(),
+                                info: style.info,
+                            }),
+                            style.end as usize,
+                        ),
                     };
                     let start =
                         Self::shallow_clamped_tracker_pos(oplog, tracker, style.start as usize);
@@ -1662,25 +1859,20 @@ impl RichtextDiffCalculator {
                 }
                 InnerListOp::StyleEnd => {
                     let id = op.id();
-                    if let Some(pos) = styles
-                        .iter()
-                        .rev()
-                        .position(|(op, _pos)| op.peer == id.peer && op.cnt == id.counter - 1)
-                    {
-                        let style_id = styles.len() - pos - 1;
-                        let (_start_op, end_pos) = &styles[style_id];
+                    let start_id = ID::new(id.peer, id.counter - 1);
+                    if let Some(style_id) = styles.get_idx(start_id) {
+                        let end_pos = styles.end_pos(style_id);
                         tracker.insert(
                             op.id_full(),
                             // need to shift 1 because we insert the start style anchor before this pos
-                            (*end_pos + 1).min(tracker.len()),
+                            (end_pos + 1).min(tracker.len()),
                             RichtextChunk::new_style_anchor(style_id as u32, AnchorType::End),
                         );
                     } else {
                         let Some((style, end)) = Self::style_for_end_anchor(oplog, &op) else {
                             panic!("Unhandled checkout case")
                         };
-                        styles.push((style, end));
-                        let style_id = styles.len() - 1;
+                        let style_id = styles.push(Arc::new(style), end);
                         tracker.insert(
                             op.id_full(),
                             // need to shift 1 because we insert the start style anchor before this pos
@@ -1700,7 +1892,7 @@ impl RichtextDiffCalculator {
         idx: ContainerIdx,
         oplog: &OpLog,
         tracker: &mut RichtextTracker,
-        styles: &mut Vec<(StyleOp, usize)>,
+        styles: &mut StyleTable,
         vv: &VersionVector,
     ) {
         if oplog.shallow_since_vv().is_empty() {
@@ -1759,7 +1951,6 @@ impl RichtextDiffCalculator {
         let chunks = oplog.with_history_cache(|h| h.find_text_chunks_in_shallow_root_order(idx));
         let mut pos = 0;
         let mut seed_items = Vec::new();
-        let mut style_id_to_index = FxHashMap::default();
         for chunk in chunks {
             match chunk {
                 RichtextStateChunk::Text(text) => {
@@ -1791,17 +1982,12 @@ impl RichtextDiffCalculator {
                         continue;
                     }
 
-                    let style_id = if let Some(id) = style_id_to_index.get(&style.id()) {
-                        *id
-                    } else {
-                        let id = styles.len();
-                        styles.push((style.as_ref().clone(), pos));
-                        style_id_to_index.insert(style.id(), id);
-                        id
-                    };
+                    let style_id = styles
+                        .get_idx(style.id())
+                        .unwrap_or_else(|| styles.push(style.clone(), pos));
 
                     if anchor_type == AnchorType::End {
-                        styles[style_id].1 = pos.saturating_sub(1);
+                        styles.set_end_pos(style_id, pos.saturating_sub(1));
                     }
 
                     seed_items.push(SeedItem {
@@ -1860,9 +2046,9 @@ impl RichtextDiffCalculator {
         idx: ContainerIdx,
         oplog: &OpLog,
         vv: &VersionVector,
-    ) -> (RichtextTracker, Vec<(StyleOp, usize)>, TrackerTexts) {
+    ) -> (RichtextTracker, StyleTable, TrackerTexts) {
         let mut tracker = RichtextTracker::new_with_unknown();
-        let mut styles = Vec::new();
+        let mut styles = StyleTable::default();
         let mut texts = TrackerTexts::default();
         if !oplog.shallow_since_vv().is_empty() {
             Self::seed_tracker_from_shallow_root(idx, oplog, &mut tracker, &mut styles, vv);
@@ -1883,7 +2069,7 @@ impl RichtextDiffCalculator {
 struct RichtextRebuildVisitor<'a> {
     oplog: &'a OpLog,
     tracker: &'a mut RichtextTracker,
-    styles: &'a mut Vec<(StyleOp, usize)>,
+    styles: &'a mut StyleTable,
     texts: &'a mut TrackerTexts,
 }
 
@@ -2093,7 +2279,7 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
             delta: &mut DeltaRope<RichtextStateChunk, ()>,
             idx: ContainerIdx,
             oplog: &OpLog,
-            styles: &[(StyleOp, usize)],
+            styles: &StyleTable,
             texts: &TrackerTexts,
             value: RichtextChunk,
             id: ID,
@@ -2119,7 +2305,7 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                 RichtextChunkValue::StyleAnchor { id, anchor_type } => {
                     delta.push_insert(
                         RichtextStateChunk::Style {
-                            style: Arc::new(styles[id as usize].0.clone()),
+                            style: styles.style(id as usize).clone(),
                             anchor_type,
                         },
                         (),
@@ -2179,7 +2365,7 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
             delta: &mut DeltaRope<RichtextStateChunk, ()>,
             idx: ContainerIdx,
             oplog: &OpLog,
-            styles: &[(StyleOp, usize)],
+            styles: &StyleTable,
             texts: &TrackerTexts,
             item: CrdtRopeDelta,
         ) {
@@ -2254,7 +2440,7 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                     #[cfg(test)]
                     FULL_TRACKER_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
                     **tracker = RichtextTracker::new_empty();
-                    *styles = Vec::new();
+                    *styles = StyleTable::default();
                     *texts = TrackerTexts::default();
                     let mut merged = info.from_vv.clone();
                     merged.merge(info.to_vv);
@@ -2563,6 +2749,8 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
         };
 
         if is_checkout {
+            let from_max_lamport = max_lamport_for_frontiers(oplog, info.from_frontiers);
+            let to_max_lamport = max_lamport_for_frontiers(oplog, info.to_frontiers);
             oplog.with_history_cache(|history_cache| {
                 let checkout_index = &history_cache.get_checkout_index().movable_list;
                 element_changes.retain(|id, change| {
@@ -2570,20 +2758,17 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
                     // It can be None if the target does not exist before the `to` version
                     // But we don't need to calc from, because the deletion is handled by the diff from list items
 
-                    // TODO: PERF: Provide the lamport of to version
-                    let Some(pos) = checkout_index.last_pos(id, info.to_vv, Lamport::MAX, oplog)
+                    let Some(pos) = checkout_index.last_pos(id, info.to_vv, to_max_lamport, oplog)
                     else {
                         return false;
                     };
-                    // TODO: PERF: Provide the lamport of to version
                     let value = checkout_index
-                        .last_value(id, info.to_vv, Lamport::MAX, oplog)
+                        .last_value(id, info.to_vv, to_max_lamport, oplog)
                         .unwrap();
-                    // TODO: PERF: Provide the lamport of to version
-                    let old_pos = checkout_index.last_pos(id, info.from_vv, Lamport::MAX, oplog);
-                    // TODO: PERF: Provide the lamport of to version
+                    let old_pos =
+                        checkout_index.last_pos(id, info.from_vv, from_max_lamport, oplog);
                     let old_value =
-                        checkout_index.last_value(id, info.from_vv, Lamport::MAX, oplog);
+                        checkout_index.last_value(id, info.from_vv, from_max_lamport, oplog);
                     if old_pos.is_none() && old_value.is_none() {
                         if let LoroValue::Container(c) = &value.value {
                             on_new_container(c);
@@ -2647,7 +2832,7 @@ impl MovableListDiffCalculator {
                         let last_pos = if is_checkout {
                             oplog.with_history_cache(|h| {
                                 let list = &h.get_checkout_index().movable_list;
-                                list.last_pos(*elem_id, tracker.current_vv(), Lamport::MAX, oplog)
+                                list.last_pos(*elem_id, tracker.current_vv(), op.lamport(), oplog)
                                     .expect("moved element should have a visible source position")
                                     .id()
                             })

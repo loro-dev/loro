@@ -579,4 +579,244 @@ describe("toJsonWithReplacer", () => {
       history: [{ output }],
     });
   });
+
+  it("handles __proto__ consistently as an own data property across fast and fallback toJSON paths", () => {
+    const cases: Array<{ label: string; value: Value }> = [
+      { label: "scalar", value: 1 },
+      { label: "object", value: { polluted: true, nested: 42 } },
+    ];
+    for (const { label, value } of cases) {
+      const doc = new LoroDoc();
+      const map = doc.getMap("m");
+      map.set("__proto__", value);
+      map.set("normal", "ok");
+      doc.commit();
+
+      const fastDocJson = doc.toJSON() as any;
+      const fastMapJson = map.toJSON() as any;
+      expect(Object.prototype.hasOwnProperty.call(fastDocJson.m, "__proto__"), `${label} fast doc`).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fastMapJson, "__proto__"), `${label} fast map`).toBe(true);
+      expect(Object.getPrototypeOf(fastDocJson.m), `${label} fast doc proto`).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(fastMapJson), `${label} fast map proto`).toBe(Object.prototype);
+      expect(Object.getOwnPropertyDescriptor(fastDocJson.m, "__proto__")?.value).toStrictEqual(value);
+      expect(Object.getOwnPropertyDescriptor(fastMapJson, "__proto__")?.value).toStrictEqual(value);
+
+      // Adding an unrelated Binary or non-finite Double forces the fallback builder;
+      // observable __proto__ ownership, descriptor, and prototype must stay identical.
+      for (const fallbackField of [new Uint8Array([1, 2, 3]), Number.NaN, Number.POSITIVE_INFINITY]) {
+        const doc2 = new LoroDoc();
+        const map2 = doc2.getMap("m");
+        map2.set("__proto__", value);
+        map2.set("normal", "ok");
+        map2.set("trigger", fallbackField);
+        doc2.commit();
+
+        const fbDocJson = doc2.toJSON() as any;
+        const fbMapJson = map2.toJSON() as any;
+        expect(Object.prototype.hasOwnProperty.call(fbDocJson.m, "__proto__"), `${label} fb doc`).toBe(true);
+        expect(Object.prototype.hasOwnProperty.call(fbMapJson, "__proto__"), `${label} fb map`).toBe(true);
+        expect(Object.getPrototypeOf(fbDocJson.m), `${label} fb doc proto`).toBe(Object.prototype);
+        expect(Object.getPrototypeOf(fbMapJson), `${label} fb map proto`).toBe(Object.prototype);
+        expect(Object.getOwnPropertyDescriptor(fbDocJson.m, "__proto__")?.value).toStrictEqual(value);
+        expect(Object.getOwnPropertyDescriptor(fbMapJson, "__proto__")?.value).toStrictEqual(value);
+      }
+
+      // Root container literally named "__proto__" must also be an own data property.
+      const rootProtoDoc = new LoroDoc();
+      rootProtoDoc.getMap("__proto__").set("k", 1);
+      rootProtoDoc.getMap("other").set("bin", new Uint8Array([9]));
+      rootProtoDoc.commit();
+      const rootJson = rootProtoDoc.toJSON() as any;
+      expect(Object.prototype.hasOwnProperty.call(rootJson, "__proto__")).toBe(true);
+      expect(Object.getPrototypeOf(rootJson)).toBe(Object.prototype);
+      expect(Object.getOwnPropertyDescriptor(rootJson, "__proto__")?.value).toStrictEqual({ k: 1 });
+    }
+  });
+
+  it("preserves identical Map key order across hot, cold, fast, and fallback doc/container toJSON paths", () => {
+    const doc = new LoroDoc();
+    const root = doc.getMap("root");
+    const nested = root.setContainer("nested", new LoroMap());
+    for (const k of ["b", "d", "a", "z", "q", "n", "gone"]) {
+      nested.set(k, k === "a" ? { x: 1, y: 2 } : k);
+    }
+    nested.delete("gone");
+    doc.commit();
+
+    const snapshot = doc.export({ mode: "snapshot" });
+    const coldDoc = new LoroDoc();
+    coldDoc.import(snapshot);
+
+    const fbDoc = new LoroDoc();
+    fbDoc.import(snapshot);
+    fbDoc.getMap("bin").set("bytes", new Uint8Array([1, 2]));
+    fbDoc.commit();
+
+    const expectedKeys = Object.keys((doc.getDeepValueWithID() as any).root.value.nested.value);
+    const hotDocJson = doc.toJSON() as any;
+    const coldDocJson = coldDoc.toJSON() as any;
+    const fbDocJson = fbDoc.toJSON() as any;
+    for (const obj of [hotDocJson.root.nested, nested.toJSON() as any, coldDocJson.root.nested, fbDocJson.root.nested]) {
+      expect(Object.keys(obj)).toStrictEqual(expectedKeys);
+    }
+    expect(Object.keys(hotDocJson.root.nested.a)).toStrictEqual(Object.keys(fbDocJson.root.nested.a));
+    expect(JSON.stringify(hotDocJson.root.nested)).toBe(JSON.stringify(fbDocJson.root.nested));
+  });
+
+  it("matches getDeepValueWithID() key order on independent container toJSON() at exact capacity boundaries (hot, cold, and fallback)", () => {
+    const fillMapWithChild = (m: LoroMap, withBinary: boolean) => {
+      for (const k of ["b", "d", "a", "z", "q", "gone"]) {
+        m.set(k, k);
+      }
+      m.delete("gone");
+      m.set(withBinary ? "bin" : "n", withBinary ? new Uint8Array([1, 2]) : "n");
+      m.setContainer("child", new LoroMap()).set("v", 1);
+    };
+
+    const doc = new LoroDoc();
+    fillMapWithChild(doc.getMap("rootMap"), false);
+    fillMapWithChild(doc.getMap("m7Fallback"), true);
+    const m3 = doc.getMap("m3");
+    m3.set("z", 1);
+    m3.set("a", 2);
+    m3.setContainer("child", new LoroMap()).set("y", 3);
+    fillMapWithChild(doc.getList("list").insertContainer(0, new LoroMap()), false);
+    fillMapWithChild(doc.getMovableList("movableList").insertContainer(0, new LoroMap()), false);
+    fillMapWithChild(doc.getTree("tree").createNode().data, false);
+    doc.commit();
+
+    const cold = new LoroDoc();
+    cold.import(doc.export({ mode: "snapshot" }));
+
+    const deep = doc.getDeepValueWithID() as any;
+    const expectedContainer7 = Object.keys(deep.rootMap.value);
+    const expectedFallback7 = Object.keys(deep.m7Fallback.value);
+    const expectedM3 = Object.keys(deep.m3.value);
+    const expectedDoc7 = Object.keys((doc.toJSON() as any).rootMap);
+    expect(expectedContainer7.length).toBe(7);
+    expect(expectedFallback7.length).toBe(7);
+    expect(expectedM3.length).toBe(3);
+
+    for (const d of [doc, cold]) {
+      const docJson = d.toJSON() as any;
+      expect(Object.keys(docJson.rootMap)).toStrictEqual(expectedDoc7);
+      expect(Object.keys(docJson.list[0])).toStrictEqual(expectedDoc7);
+      expect(Object.keys(docJson.movableList[0])).toStrictEqual(expectedDoc7);
+      expect(Object.keys(docJson.tree[0].meta)).toStrictEqual(expectedDoc7);
+
+      expect(Object.keys(d.getMap("rootMap").toJSON() as any)).toStrictEqual(expectedContainer7);
+      expect(Object.keys((d.getList("list").toJSON() as any)[0])).toStrictEqual(expectedContainer7);
+      expect(Object.keys((d.getMovableList("movableList").toJSON() as any)[0])).toStrictEqual(expectedContainer7);
+      expect(Object.keys((d.getTree("tree").toJSON() as any)[0].meta)).toStrictEqual(expectedContainer7);
+      expect(Object.keys(d.getMap("m7Fallback").toJSON() as any)).toStrictEqual(expectedFallback7);
+      expect(Object.keys(d.getMap("m3").toJSON() as any)).toStrictEqual(expectedM3);
+    }
+  });
+
+  it("defines own properties on fallback even when Object.prototype properties are non-writable", () => {
+    const origToStringDesc = Object.getOwnPropertyDescriptor(
+      Object.prototype,
+      "toString",
+    )!;
+    Object.defineProperty(Object.prototype, "toString", {
+      ...origToStringDesc,
+      writable: false,
+    });
+    try {
+      const docFast = new LoroDoc();
+      const mFast = docFast.getMap("m");
+      mFast.set("toString", "kept");
+      docFast.commit();
+
+      const docFb = new LoroDoc();
+      const mFb = docFb.getMap("m");
+      mFb.set("toString", "kept");
+      mFb.set("bin", new Uint8Array([1, 2, 3]));
+      docFb.commit();
+
+      const fastDocJson = docFast.toJSON() as any;
+      const fastMapJson = mFast.toJSON() as any;
+      const fbDocJson = docFb.toJSON() as any;
+      const fbMapJson = mFb.toJSON() as any;
+
+      expect(Object.prototype.hasOwnProperty.call(fastDocJson.m, "toString")).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fastMapJson, "toString")).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fbDocJson.m, "toString")).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fbMapJson, "toString")).toBe(true);
+      expect(fbDocJson.m.toString).toBe("kept");
+      expect(fbMapJson.toString).toBe("kept");
+    } finally {
+      Object.defineProperty(Object.prototype, "toString", origToStringDesc);
+    }
+  });
+
+  it("propagates JS exceptions from toJSON fallback instead of trapping WASM", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("__proto__", 1);
+    map.set("bin", new Uint8Array([7]));
+    const list = doc.getList("l");
+    list.push({ ["__proto__"]: 1, bin: new Uint8Array([8]) } as any);
+    const ml = doc.getMovableList("ml");
+    ml.push({ ["__proto__"]: 1, bin: new Uint8Array([9]) } as any);
+    const tree = doc.getTree("t");
+    const node = tree.createNode();
+    node.data.set("__proto__", 1);
+    node.data.set("bin", new Uint8Array([10]));
+    doc.commit();
+
+    const origDefineProperty = Object.defineProperty;
+    (Object as any).defineProperty = function (
+      target: any,
+      prop: PropertyKey,
+      descriptor: PropertyDescriptor,
+    ) {
+      if (prop === "__proto__") {
+        throw new Error("define denied");
+      }
+      return origDefineProperty.call(Object, target, prop, descriptor);
+    };
+    try {
+      expect(() => doc.toJSON()).toThrow("define denied");
+      expect(() => map.toJSON()).toThrow("define denied");
+      expect(() => list.toJSON()).toThrow("define denied");
+      expect(() => ml.toJSON()).toThrow("define denied");
+      expect(() => tree.toJSON()).toThrow("define denied");
+    } finally {
+      (Object as any).defineProperty = origDefineProperty;
+    }
+
+    // Instance stays usable after catching the JS exception.
+    expect((doc.toJSON() as any).m.bin).toStrictEqual(new Uint8Array([7]));
+    expect((map.toJSON() as any).bin).toStrictEqual(new Uint8Array([7]));
+  });
+
+  it("allows re-entrant doc reads from Object.defineProperty during toJSON fallback without deadlocking DocState", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("ordinary", "hello");
+    map.set("bin", new Uint8Array([1, 2, 3]));
+    doc.commit();
+
+    const origDefineProperty = Object.defineProperty;
+    let reentrantRead: unknown;
+    (Object as any).defineProperty = function (
+      target: any,
+      prop: PropertyKey,
+      descriptor: PropertyDescriptor,
+    ) {
+      if (prop === "ordinary") {
+        reentrantRead = map.get("ordinary");
+      }
+      return origDefineProperty.call(Object, target, prop, descriptor);
+    };
+    try {
+      const json = doc.toJSON() as any;
+      expect(json.m.ordinary).toBe("hello");
+      expect(json.m.bin).toStrictEqual(new Uint8Array([1, 2, 3]));
+      expect(reentrantRead).toBe("hello");
+    } finally {
+      (Object as any).defineProperty = origDefineProperty;
+    }
+  });
 });

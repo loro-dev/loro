@@ -292,7 +292,7 @@ fn apply_random_ops(
             }
             5 => {
                 let target = &lists[rng.gen_range(0..lists.len())];
-                if target.len() > 0 {
+                if !target.is_empty() {
                     let index = rng.gen_range(0..target.len());
                     let max_len = (target.len() - index).min(3);
                     let len = rng.gen_range(1..=max_len);
@@ -354,7 +354,7 @@ fn apply_random_ops(
             10 => {
                 // MovableList delete
                 let target = &mlists[rng.gen_range(0..mlists.len())];
-                if target.len() > 0 {
+                if !target.is_empty() {
                     let index = rng.gen_range(0..target.len());
                     let max_len = (target.len() - index).min(3);
                     let len = rng.gen_range(1..=max_len);
@@ -364,7 +364,7 @@ fn apply_random_ops(
             11 => {
                 // MovableList set
                 let target = &mlists[rng.gen_range(0..mlists.len())];
-                if target.len() > 0 {
+                if !target.is_empty() {
                     let index = rng.gen_range(0..target.len());
                     target.set(index, rng.gen::<i32>())?;
                 }

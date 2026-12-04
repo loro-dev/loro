@@ -581,6 +581,112 @@ fn decode_update_blocks(
     Ok(changes)
 }
 
+fn new_metadata_oplog() -> OpLog {
+    let oplog = OpLog::new(Arc::new(AtomicUsize::new(0)));
+    // Preserve the peer-ID draw made by the former temporary LoroDoc, including
+    // entropy failures and deterministic test/loom random sequences.
+    let _ = DefaultRandom.next_u64();
+    oplog
+}
+
+fn decode_snapshot_blob_meta_from_parts(
+    oplog_bytes: Bytes,
+    is_shallow: bool,
+) -> LoroResult<ImportBlobMetadata> {
+    let mode = if is_shallow {
+        EncodedBlobMode::ShallowSnapshot
+    } else {
+        EncodedBlobMode::Snapshot
+    };
+
+    let mut oplog = new_metadata_oplog();
+    oplog.decode_change_store(oplog_bytes)?;
+    let timestamp = oplog.get_greatest_timestamp(oplog.dag.frontiers());
+    let f = oplog.dag.shallow_since_frontiers().clone();
+    let start_timestamp = oplog.get_timestamp_of_version(&f);
+    let change_num = oplog.change_store().change_num() as u32;
+
+    Ok(ImportBlobMetadata {
+        mode,
+        partial_start_vv: oplog.dag.shallow_since_vv().to_vv(),
+        partial_end_vv: oplog.vv().clone(),
+        start_timestamp,
+        start_frontiers: f,
+        end_timestamp: timestamp,
+        change_num,
+    })
+}
+
+pub(crate) fn decode_snapshot_blob_meta(
+    parsed: ParsedHeaderAndBody,
+) -> LoroResult<ImportBlobMetadata> {
+    let (oplog_bytes, is_shallow) = _decode_snapshot_meta_partial(parsed.body)?;
+    decode_snapshot_blob_meta_from_parts(oplog_bytes.to_vec().into(), is_shallow)
+}
+
+pub(crate) fn decode_snapshot_blob_meta_bytes(
+    parsed: ParsedHeaderAndBodyBytes,
+) -> LoroResult<ImportBlobMetadata> {
+    let (oplog_bytes, is_shallow) = _decode_snapshot_meta_partial_bytes(parsed.body)?;
+    decode_snapshot_blob_meta_from_parts(oplog_bytes, is_shallow)
+}
+
+pub(crate) fn decode_updates_blob_meta(
+    parsed: ParsedHeaderAndBody,
+) -> LoroResult<ImportBlobMetadata> {
+    decode_updates_blob_meta_from_body(parsed.body.to_vec().into())
+}
+
+pub(crate) fn decode_updates_blob_meta_bytes(
+    parsed: ParsedHeaderAndBodyBytes,
+) -> LoroResult<ImportBlobMetadata> {
+    decode_updates_blob_meta_from_body(parsed.body)
+}
+
+fn decode_updates_blob_meta_from_body(body: Bytes) -> LoroResult<ImportBlobMetadata> {
+    let mut oplog = new_metadata_oplog();
+    let changes = decode_updates(&mut oplog, body)?;
+    let mut start_vv = VersionVector::new();
+    let mut end_vv = VersionVector::new();
+    for c in changes.iter() {
+        match start_vv.get(&c.id.peer).copied() {
+            Some(start) if start <= c.id.counter => {}
+            _ => {
+                start_vv.insert(c.id.peer, c.id.counter);
+            }
+        }
+        match end_vv.get(&c.id.peer).copied() {
+            Some(end) if end >= c.ctr_end() => {}
+            _ => {
+                end_vv.insert(c.id.peer, c.ctr_end());
+            }
+        }
+    }
+
+    let mut start_frontiers = Frontiers::new();
+    for c in changes.iter() {
+        for dep in c.deps().iter() {
+            if let Some(start_counter) = start_vv.get(&dep.peer) {
+                if *start_counter > dep.counter {
+                    start_frontiers.push(dep);
+                }
+            } else if end_vv.get(&dep.peer).is_none() {
+                start_frontiers.push(dep);
+            }
+        }
+    }
+
+    Ok(ImportBlobMetadata {
+        mode: EncodedBlobMode::Updates,
+        partial_start_vv: start_vv,
+        partial_end_vv: end_vv,
+        start_timestamp: changes.first().map(|x| x.timestamp).unwrap_or(0),
+        start_frontiers,
+        end_timestamp: changes.last().map(|x| x.timestamp).unwrap_or(0),
+        change_num: changes.len() as u32,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,110 +1328,4 @@ mod tests {
         let doc = LoroDoc::from_snapshot(&encoded).unwrap();
         assert_eq!(doc.get_deep_value(), src.get_deep_value());
     }
-}
-
-fn new_metadata_oplog() -> OpLog {
-    let oplog = OpLog::new(Arc::new(AtomicUsize::new(0)));
-    // Preserve the peer-ID draw made by the former temporary LoroDoc, including
-    // entropy failures and deterministic test/loom random sequences.
-    let _ = DefaultRandom.next_u64();
-    oplog
-}
-
-fn decode_snapshot_blob_meta_from_parts(
-    oplog_bytes: Bytes,
-    is_shallow: bool,
-) -> LoroResult<ImportBlobMetadata> {
-    let mode = if is_shallow {
-        EncodedBlobMode::ShallowSnapshot
-    } else {
-        EncodedBlobMode::Snapshot
-    };
-
-    let mut oplog = new_metadata_oplog();
-    oplog.decode_change_store(oplog_bytes)?;
-    let timestamp = oplog.get_greatest_timestamp(oplog.dag.frontiers());
-    let f = oplog.dag.shallow_since_frontiers().clone();
-    let start_timestamp = oplog.get_timestamp_of_version(&f);
-    let change_num = oplog.change_store().change_num() as u32;
-
-    Ok(ImportBlobMetadata {
-        mode,
-        partial_start_vv: oplog.dag.shallow_since_vv().to_vv(),
-        partial_end_vv: oplog.vv().clone(),
-        start_timestamp,
-        start_frontiers: f,
-        end_timestamp: timestamp,
-        change_num,
-    })
-}
-
-pub(crate) fn decode_snapshot_blob_meta(
-    parsed: ParsedHeaderAndBody,
-) -> LoroResult<ImportBlobMetadata> {
-    let (oplog_bytes, is_shallow) = _decode_snapshot_meta_partial(parsed.body)?;
-    decode_snapshot_blob_meta_from_parts(oplog_bytes.to_vec().into(), is_shallow)
-}
-
-pub(crate) fn decode_snapshot_blob_meta_bytes(
-    parsed: ParsedHeaderAndBodyBytes,
-) -> LoroResult<ImportBlobMetadata> {
-    let (oplog_bytes, is_shallow) = _decode_snapshot_meta_partial_bytes(parsed.body)?;
-    decode_snapshot_blob_meta_from_parts(oplog_bytes, is_shallow)
-}
-
-pub(crate) fn decode_updates_blob_meta(
-    parsed: ParsedHeaderAndBody,
-) -> LoroResult<ImportBlobMetadata> {
-    decode_updates_blob_meta_from_body(parsed.body.to_vec().into())
-}
-
-pub(crate) fn decode_updates_blob_meta_bytes(
-    parsed: ParsedHeaderAndBodyBytes,
-) -> LoroResult<ImportBlobMetadata> {
-    decode_updates_blob_meta_from_body(parsed.body)
-}
-
-fn decode_updates_blob_meta_from_body(body: Bytes) -> LoroResult<ImportBlobMetadata> {
-    let mut oplog = new_metadata_oplog();
-    let changes = decode_updates(&mut oplog, body)?;
-    let mut start_vv = VersionVector::new();
-    let mut end_vv = VersionVector::new();
-    for c in changes.iter() {
-        match start_vv.get(&c.id.peer).copied() {
-            Some(start) if start <= c.id.counter => {}
-            _ => {
-                start_vv.insert(c.id.peer, c.id.counter);
-            }
-        }
-        match end_vv.get(&c.id.peer).copied() {
-            Some(end) if end >= c.ctr_end() => {}
-            _ => {
-                end_vv.insert(c.id.peer, c.ctr_end());
-            }
-        }
-    }
-
-    let mut start_frontiers = Frontiers::new();
-    for c in changes.iter() {
-        for dep in c.deps().iter() {
-            if let Some(start_counter) = start_vv.get(&dep.peer) {
-                if *start_counter > dep.counter {
-                    start_frontiers.push(dep);
-                }
-            } else if end_vv.get(&dep.peer).is_none() {
-                start_frontiers.push(dep);
-            }
-        }
-    }
-
-    Ok(ImportBlobMetadata {
-        mode: EncodedBlobMode::Updates,
-        partial_start_vv: start_vv,
-        partial_end_vv: end_vv,
-        start_timestamp: changes.first().map(|x| x.timestamp).unwrap_or(0),
-        start_frontiers,
-        end_timestamp: changes.last().map(|x| x.timestamp).unwrap_or(0),
-        change_num: changes.len() as u32,
-    })
 }

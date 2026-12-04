@@ -156,7 +156,7 @@ fn assert_relay_keeps_prefix_with_json(
                 match &blob {
                     Some(blob) if batch => {
                         c.import_batch_with_history_mode(
-                            &[blob.clone()],
+                            std::slice::from_ref(blob),
                             ImportHistoryMode::JsonLossy,
                         )
                         .unwrap();

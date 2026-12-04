@@ -7,8 +7,8 @@
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 use crate::{
-    cursor::PosType, handler::HandlerTrait, loro::ExportMode, ContainerType, LoroDoc, LoroValue,
-    MemoryBudget, TreeParentId,
+    cursor::PosType, loro::ExportMode, ContainerType, LoroDoc, LoroValue, MemoryBudget,
+    TreeParentId,
 };
 
 fn random_edits(doc: &LoroDoc, rng: &mut StdRng, n: usize) {
@@ -208,7 +208,7 @@ fn a_rejected_import_undone_by_the_log_matches_a_fork_that_never_imported() {
             });
             let use_batch = rng.gen_bool(0.3);
             let res = if use_batch {
-                dst.import_batch(&[update.clone()]).map(|_| ())
+                dst.import_batch(std::slice::from_ref(&update)).map(|_| ())
             } else {
                 dst.import(&update).map(|_| ())
             };

@@ -2,19 +2,22 @@ use crate::{
     arena::SharedArena,
     configure::Configure,
     container::idx::ContainerIdx,
-    kv_store::{KvStore, SharedBlockCache},
+    kv_store::SharedBlockCache,
     state::{
         container_store::FRONTIERS_KEY, ContainerCreationContext, ContainerState,
         FractionalIndexSetting, State,
     },
-    sync::Mutex,
     utils::kv_wrapper::KvWrapper,
     version::Frontiers,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{kv_store::KvStore, sync::Mutex};
 use bytes::Bytes;
 use loro_common::{ContainerID, ContainerType, LoroResult, LoroValue};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::{collections::VecDeque, sync::Arc};
+use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 use super::ContainerWrapper;
 
@@ -758,6 +761,26 @@ impl InnerStore {
         Ok(None)
     }
 
+    pub(crate) fn try_get_shallow_value_shared_ephemeral(
+        &mut self,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext<'_>,
+    ) -> LoroResult<Option<crate::state::ContainerShallowValue>> {
+        if let Some(entry) = self.get_entry_mut(idx) {
+            return entry
+                .try_get_shallow_value_shared_ephemeral(idx, ctx)
+                .map(Some);
+        }
+
+        let id = self.arena.get_container_id(idx).unwrap();
+        let key = id.to_bytes();
+        if let Some(bytes) = self.kv.get(&key) {
+            return ContainerWrapper::shallow_value_from_cold_bytes(bytes, idx, ctx).map(Some);
+        }
+
+        Ok(None)
+    }
+
     /// Read a container's encoded parent and current value together without retaining a wrapper
     /// loaded only for this read.
     ///
@@ -851,12 +874,10 @@ impl InnerStore {
         for ty in [ContainerType::Tree, ContainerType::MovableList] {
             for root_bit in [0u8, 0b1000_0000] {
                 let lo = ty.to_u8() | root_bit;
-                keys.extend(
-                    self.kv
-                        .scan_range_entries(&[lo], &[lo + 1])
-                        .into_iter()
-                        .map(|(k, _)| k),
-                );
+                keys.extend(self.kv.scan_keys(
+                    std::ops::Bound::Included(&[lo]),
+                    std::ops::Bound::Excluded(&[lo + 1]),
+                ));
             }
         }
         let mut out: FxHashSet<ContainerIdx> = FxHashSet::default();
@@ -983,6 +1004,10 @@ impl InnerStore {
         self.kv.clone()
     }
 
+    pub(crate) fn kv(&self) -> &KvWrapper {
+        &self.kv
+    }
+
     pub(crate) fn decode(
         &mut self,
         bytes: bytes::Bytes,
@@ -1085,7 +1110,12 @@ impl InnerStore {
         }
 
         let arena = &self.arena;
-        let keys = self.kv.scan_all_keys();
+        // Root container keys all carry the high bit (`0b1000_0000`) on byte 0,
+        // while normal container keys and `FRONTIERS_KEY` start below `0x80`.
+        let keys = self.kv.scan_keys(
+            std::ops::Bound::Included(&[0x80]),
+            std::ops::Bound::Unbounded,
+        );
         arena.with_guards(|guards| {
             for k in keys {
                 let cid = ContainerID::from_bytes(&k);
@@ -1248,6 +1278,7 @@ impl InnerStore {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn fill_kv_backend(
         &self,
         new_backend: &Arc<Mutex<dyn KvStore>>,
@@ -1255,6 +1286,7 @@ impl InnerStore {
         self.kv.fill_backend(new_backend)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_kv_backend(&mut self, new_backend: Arc<Mutex<dyn KvStore>>) {
         self.kv.install_backend(new_backend);
         self.parent_resolver_installed = false;

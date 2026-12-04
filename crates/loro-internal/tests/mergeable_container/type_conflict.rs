@@ -6,8 +6,7 @@
 //! explicit `ensure_mergeable_<kind>` lookup (which rewrites the marker).
 //! See loro-dev/loro#759.
 
-#[path = "common.rs"]
-mod common;
+use super::common;
 use common::{doc, sync};
 
 use loro_internal::{cursor::PosType, event::Index, loro::ExportMode, HandlerTrait, ToJson};

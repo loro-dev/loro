@@ -118,10 +118,10 @@ fn every_import_entry_is_rejected_in_a_transaction() {
     assert_import_rejected(doc.import(&snapshot));
     assert_import_rejected(doc.import_json_updates(json));
     assert_import_rejected(doc.import_batch(&[updates.clone(), snapshot.clone()]));
-    assert_import_rejected(doc.import_batch(&[updates.clone()]));
+    assert_import_rejected(doc.import_batch(std::slice::from_ref(&updates)));
     // The detailed batch is refused as a call: no blob was tried, so there is no detail.
     assert_import_rejected(doc.import_batch_detailed(&[updates.clone(), snapshot.clone()]));
-    assert_import_rejected(doc.import_batch_detailed(&[updates.clone()]));
+    assert_import_rejected(doc.import_batch_detailed(std::slice::from_ref(&updates)));
     assert_import_rejected(doc.import_batch_detailed(&[updates.clone(), vec![1, 2, 3]]));
     doc.get_map("m")
         .insert_with_txn(&mut txn, "local", LoroValue::from(1))
@@ -158,7 +158,7 @@ fn import_in_a_transaction_of_an_auto_commit_doc_is_rejected() {
     assert_import_rejected(doc.import(&updates));
     assert_import_rejected(doc.import_batch(&[updates.clone(), updates.clone()]));
     assert_import_rejected(doc.import_batch_detailed(&[updates.clone(), updates.clone()]));
-    assert_import_rejected(doc.import_batch_detailed(&[updates.clone()]));
+    assert_import_rejected(doc.import_batch_detailed(std::slice::from_ref(&updates)));
     match doc.get_map("m").insert("k", 1) {
         Err(LoroError::DuplicatedTransactionError) => {}
         other => panic!("expected DuplicatedTransactionError, got {other:?}"),

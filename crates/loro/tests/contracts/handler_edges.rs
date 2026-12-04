@@ -925,7 +925,7 @@ fn detached_sequence_and_map_handlers_cover_lookup_bounds_and_iteration() -> Lor
 
     let movable = LoroMovableList::new();
     assert!(movable.is_empty());
-    assert!(matches!(movable.pop()?, None));
+    assert!(movable.pop()?.is_none());
     movable.push("a")?;
     let movable_child = movable.push_container(LoroText::new())?;
     movable_child.insert(0, "body")?;

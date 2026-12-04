@@ -185,7 +185,7 @@ fn out_of_bounds_text_ops_are_rejected_in_binary_imports() {
 
         let doc = base();
         let before = Snapshot::of(&doc);
-        doc.import_batch(&[update.clone()]).unwrap_err();
+        doc.import_batch(std::slice::from_ref(&update)).unwrap_err();
         assert!(!doc.is_detached());
         before.assert_unchanged(&doc);
         assert_usable(&doc);
@@ -326,7 +326,7 @@ fn malformed_binary_mark_start_length_overflow_is_rejected() {
         assert_usable(&doc);
 
         let before = Snapshot::of(&doc);
-        assert!(doc.import_batch(&[bytes.clone()]).is_err());
+        assert!(doc.import_batch(std::slice::from_ref(&bytes)).is_err());
         assert!(!doc.is_detached());
         before.assert_unchanged(&doc);
         assert_usable(&doc);
@@ -334,7 +334,7 @@ fn malformed_binary_mark_start_length_overflow_is_rejected() {
 
     let empty = LoroDoc::new();
     assert!(empty.import(&bytes).is_err());
-    assert!(empty.import_batch(&[bytes.clone()]).is_err());
+    assert!(empty.import_batch(std::slice::from_ref(&bytes)).is_err());
     assert_eq!(empty.get_deep_value(), LoroValue::Map(Default::default()));
     assert_usable(&empty);
 

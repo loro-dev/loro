@@ -121,3 +121,46 @@ fn failed_undo_does_not_discard_a_concurrent_writers_edit() {
     assert_eq!(undo.undo_count(), 2);
     assert_eq!(undo.redo_count(), 0);
 }
+
+#[test]
+fn failed_undo_preserves_active_subscribers() {
+    let doc = LoroDoc::new_auto_commit();
+    doc.set_peer_id(1).unwrap();
+    let text = doc.get_text("text");
+    text.insert(0, "abc", crate::cursor::PosType::Unicode)
+        .unwrap();
+    doc.commit_then_renew();
+
+    let undo = UndoManager::new(&doc);
+    undo.set_merge_interval(0);
+    text.delete(0, 1, crate::cursor::PosType::Unicode).unwrap();
+    doc.commit_then_renew();
+
+    let root_events = Arc::new(AtomicUsize::new(0));
+    let root_counter = root_events.clone();
+    let _root_sub = doc.subscribe_root(Arc::new(move |_| {
+        root_counter.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let container_events = Arc::new(AtomicUsize::new(0));
+    let container_counter = container_events.clone();
+    let _container_sub = doc.subscribe(
+        &crate::handler::HandlerTrait::id(&text),
+        Arc::new(move |_| {
+            container_counter.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+
+    // Force `undo_internal_with` to exit early via `?` while event recording is suspended.
+    FAIL_APPLY_DIFF_AFTER_HANDLER.with(|flag| flag.set(true));
+    assert!(undo.undo().is_err());
+    assert_eq!(root_events.load(Ordering::Relaxed), 0);
+    assert_eq!(container_events.load(Ordering::Relaxed), 0);
+
+    // Subsequent writes must still emit events to both root and container subscribers.
+    text.insert(0, "Z", crate::cursor::PosType::Unicode)
+        .unwrap();
+    doc.commit_then_renew();
+    assert_eq!(root_events.load(Ordering::Relaxed), 1);
+    assert_eq!(container_events.load(Ordering::Relaxed), 1);
+}

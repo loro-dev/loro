@@ -957,15 +957,13 @@ impl VersionVector {
         }
     }
 
+    #[inline]
     pub fn includes_vv(&self, other: &VersionVector) -> bool {
-        match self.partial_cmp(other) {
-            Some(ord) => match ord {
-                Ordering::Less => false,
-                Ordering::Equal => true,
-                Ordering::Greater => true,
-            },
-            None => false,
-        }
+        other.iter().all(|(peer, &other_end)| {
+            let other_end = normalize_vv_counter(other_end);
+            other_end == 0
+                || normalize_vv_counter(self.get(peer).copied().unwrap_or(0)) >= other_end
+        })
     }
 
     pub fn includes_id(&self, id: ID) -> bool {
@@ -1490,7 +1488,7 @@ mod tests {
             let mut ids = Frontiers::default();
             for (&peer, &count) in dag.vv().iter() {
                 random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-                if random % 4 != 0 {
+                if !random.is_multiple_of(4) {
                     ids.push(ID::new(peer, (random % count as u64) as i32));
                 }
             }

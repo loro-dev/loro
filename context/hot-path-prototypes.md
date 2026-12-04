@@ -1,6 +1,6 @@
 # Hot-path prototypes
 
-Verified against code 2026-11-18.
+Verified against code 2026-12-04.
 
 These are experimental changes on `2370ab89` plus the earlier candidate patch.
 They have not been merged. Benchmark results and validation limits belong to the
@@ -23,8 +23,9 @@ closure (`emit_on_commit: bool` calls `LoroDoc::emit_post_commit` directly, usin
 handle). `SubscriberSet::is_empty_fast` (`utils/subscription.rs`) exposes a
 lock-free `non_empty` atomic flag; when `pre_commit_subs` is empty, `_commit`
 skips allocating `ChangeModifier` and collapses three `OpLog` lock acquisitions
-into one. When only root subscribers exist (`!has_container_subs`), `Observer`
-skips `arena.with_ancestors` per container diff.
+into one. `Observer` splits `root_subs` and `container_subs` (sharing an
+`ObserverActivity` flag with `DocState`); when `container_subs` is empty,
+`Observer` skips `arena.with_ancestors` per container diff.
 
 `Transaction::commit` skips a document upgrade for budget admission only when
 both its captured document quota and its budget rollback scope are absent.
@@ -89,9 +90,11 @@ in `benchmarks/hot-paths-20261118/followup.md`.
 
 `RecordedOp::CompactInsert` (`txn.rs`) keeps the event-coordinate position and
 length without building a `DeltaRope` B-tree for both `Text` and `List`
-insertions. A one-operation commit stores them with its container ID in
-`CommitInverse::compact_insert` (`undo.rs`). Its full diff is materialized by
-`CommitInverse::materialize_diff` only when `LocalInverse::seal` needs it.
+insertions. A one-operation commit stores them via
+`CommitInverseKind::Compact(CompactInsert)` (mutually exclusive by type with
+`CommitInverseKind::General(Box<...>)` in `undo.rs`). Its full diff is
+materialized by `CommitInverse::materialize_diff` only when `LocalInverse::seal`
+needs it.
 
 Adjacent insertion records for the same text or list container coalesce when the
 next insert falls within the previously inserted run, including either boundary:
@@ -103,7 +106,7 @@ other containers, and insertions outside the run break that coalescing.
 
 `LocalInverse` caches `commits_bytes` incrementally as commits are chained, and
 `undo::Stack` maintains `cached_bytes: Option<usize>` incrementally across push,
-merge (`try_merge_top_from_events` / `push_with_merge_cids`), `pop_front_inner`,
+merge (`try_merge_top_item` / `push_with_merge_cids`), `pop_front_inner`,
 and `clear` (which is a zero-allocation no-op when already empty). Enforcing
 `max_undo_bytes` on every commit is therefore $O(1)$ amortized rather than
 re-walking the retained stack in $O(N^2)$.

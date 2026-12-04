@@ -175,7 +175,7 @@ fn map_contracts_cover_iteration_lookup_and_root_hiding() -> LoroResult<()> {
 fn imported_lazy_maps_iterate_in_key_order() -> LoroResult<()> {
     fn insert_entries(map: &LoroMap, entries: &[&str]) -> LoroResult<()> {
         for key in entries {
-            map.insert(*key, format!("{key}-value"))?;
+            map.insert(key, format!("{key}-value"))?;
         }
         Ok(())
     }

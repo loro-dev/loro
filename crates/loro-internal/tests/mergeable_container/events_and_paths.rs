@@ -1,7 +1,6 @@
 //! Path resolution, deep value, subscriptions, undo, and has_container.
 
-#[path = "common.rs"]
-mod common;
+use super::common;
 use common::doc;
 
 use std::sync::{Arc, Mutex};
@@ -202,7 +201,7 @@ fn top_level_root_enumeration_skips_mergeable_roots() {
         .expect("top-level doc value must be a JSON object");
     let keys: Vec<&str> = map.keys().map(|s| s.as_str()).collect();
     assert!(
-        keys.iter().any(|k| *k == "state"),
+        keys.contains(&"state"),
         "real parent root 'state' must appear in top-level enumeration; got {keys:?}"
     );
     assert!(

@@ -122,13 +122,13 @@ fn convert_pos_matches_prefix_reference_all_coords() {
     let mut uni_to_utf16 = Vec::with_capacity(unicode_len + 1);
     let mut uni_to_bytes = Vec::with_capacity(unicode_len + 1);
     let (mut u16acc, mut byteacc) = (0usize, 0usize);
-    for i in 0..=unicode_len {
+    uni_to_utf16.push(u16acc);
+    uni_to_bytes.push(byteacc);
+    for ch in &chars {
+        u16acc += ch.len_utf16();
+        byteacc += ch.len_utf8();
         uni_to_utf16.push(u16acc);
         uni_to_bytes.push(byteacc);
-        if i < unicode_len {
-            u16acc += chars[i].len_utf16();
-            byteacc += chars[i].len_utf8();
-        }
     }
 
     for u in 0..=unicode_len {
@@ -591,7 +591,7 @@ fn convert_pos_across_coord_systems() {
     );
 
     // Unicode -> Bytes
-    let utf8_len_before_emoji = "A".as_bytes().len();
+    let utf8_len_before_emoji = "A".len();
     assert_eq!(
         text.convert_pos(1, PosType::Unicode, PosType::Bytes),
         Some(utf8_len_before_emoji)

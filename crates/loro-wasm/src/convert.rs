@@ -720,10 +720,8 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
         return Ok(LoroValue::List(LoroListValue::from(vec)));
     } else if js.is_object() {
         if js.is_instance_of::<Uint8Array>() {
-            let typed_array = Uint8Array::new(js);
-            let mut buf = vec![0; typed_array.length() as usize];
-            typed_array.copy_to(&mut buf[..]);
-            return Ok(LoroValue::Binary(buf.into()));
+            let typed_array = js.unchecked_ref::<Uint8Array>();
+            return Ok(LoroValue::Binary(typed_array.to_vec().into()));
         }
 
         if let Some(map) = js.dyn_ref::<Map>() {

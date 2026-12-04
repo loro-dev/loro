@@ -342,14 +342,10 @@ impl RecordedOp {
         else {
             return false;
         };
-        if container != next_container || *next_pos < *pos || *next_pos > pos.saturating_add(*len) {
+        if container != next_container {
             return false;
         }
-        let Some(merged_len) = len.checked_add(*next_len) else {
-            return false;
-        };
-        *len = merged_len;
-        true
+        crate::undo::try_coalesce_compact_insert(*pos, len, *next_pos, *next_len)
     }
 
     /// What the record holds, for the transaction's memory estimate.
@@ -445,13 +441,9 @@ impl LocalInverseRecorder {
                 } = &op
                 {
                     if *container == *next_container
-                        && *next_pos >= *pos
-                        && *next_pos <= pos.saturating_add(*len)
+                        && crate::undo::try_coalesce_compact_insert(*pos, len, *next_pos, *next_len)
                     {
-                        if let Some(merged_len) = len.checked_add(*next_len) {
-                            *len = merged_len;
-                            return;
-                        }
+                        return;
                     }
                 }
                 let first = RecordedOp::CompactInsert {
@@ -1005,6 +997,7 @@ impl Transaction {
             (oplog, state, change)
         };
 
+        state.sync_subscriber_recording();
         let diff = if state.is_recording() {
             Some(change_to_diff(
                 &change,
@@ -1038,9 +1031,7 @@ impl Transaction {
                 pos,
                 len,
             } if diff.is_some() => build_compact_local_inverse(
-                container,
-                pos,
-                len,
+                &[(container, pos, len)],
                 self.id_span(),
                 change_deps.unwrap(),
                 &state.arena,
@@ -1863,60 +1854,24 @@ fn op_matches_hint(op: &Op, hint: &EventHint) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{cursor::PosType, version::Frontiers};
-
-    #[test]
-    fn txn_creation_rolls_back_in_txn_after_peer_conflict() {
-        let doc = LoroDoc::new();
-        doc.set_detached_editing(true);
-        doc.set_peer_id(7).unwrap();
-
-        let text = doc.get_text("text");
-        let mut txn = doc.txn().unwrap();
-        text.insert_with_txn(&mut txn, 0, "a", PosType::Unicode)
-            .unwrap();
-        txn.commit().unwrap();
-
-        doc.checkout(&Frontiers::default()).unwrap();
-        doc.set_peer_id(7).unwrap();
-
-        let err = doc
-            .txn()
-            .expect_err("stale detached frontiers should reject reusing the same peer");
-        assert!(matches!(
-            err,
-            LoroError::ConcurrentOpsWithSamePeerID { peer: 7, .. }
-        ));
-        assert!(!doc.app_state().lock().is_in_txn());
-    }
-}
-
 fn build_compact_local_inverse(
-    container: ContainerIdx,
-    pos: u32,
-    len: u32,
+    entries: &[(ContainerIdx, u32, u32)],
     span: IdSpan,
     deps: Frontiers,
     arena: &SharedArena,
 ) -> Option<crate::undo::LocalInverse> {
-    let cid = arena.idx_to_id(container)?;
-    if cid.is_mergeable() {
-        return None;
+    let mut compact_inserts = crate::undo::CompactInserts::None;
+    for &(container, pos, len) in entries {
+        let cid = arena.idx_to_id(container)?;
+        if cid.is_mergeable() {
+            return None;
+        }
+        if !crate::undo::created_in(&cid, span) {
+            compact_inserts.push(cid, pos, len);
+        }
     }
-    let compact_insert = (!crate::undo::created_in(&cid, span)).then_some((cid, pos, len));
     Some(crate::undo::LocalInverse::new(
-        crate::undo::CommitInverse {
-            span,
-            diff: crate::undo::DiffBatch::default(),
-            compact_insert,
-            map_values_after: FxHashMap::default(),
-            movable: Vec::new(),
-            counter_ops: Vec::new(),
-            tree: Default::default(),
-        },
+        crate::undo::CommitInverse::compact(span, compact_inserts),
         deps,
     ))
 }
@@ -1936,7 +1891,42 @@ fn build_local_inverse(
         len,
     }] = ops.as_slice()
     {
-        return build_compact_local_inverse(*container, *pos, *len, span, deps, &arena);
+        return build_compact_local_inverse(&[(*container, *pos, *len)], span, deps, &arena);
+    }
+    // Fast path: if every op in the transaction is a CompactInsert and per-container
+    // insertions are contiguous (up to `MAX_COMPACT_INSERT_CONTAINERS`), stay in compact form.
+    if ops
+        .iter()
+        .all(|op| matches!(op, RecordedOp::CompactInsert { .. }))
+    {
+        let mut by_idx: smallvec::SmallVec<[(ContainerIdx, u32, u32); 2]> =
+            smallvec::SmallVec::new();
+        let mut can_compact = true;
+        for op in &ops {
+            let RecordedOp::CompactInsert {
+                container,
+                pos,
+                len,
+            } = *op
+            else {
+                unreachable!()
+            };
+            if let Some((_, cur_pos, cur_len)) = by_idx.iter_mut().find(|(c, _, _)| *c == container)
+            {
+                if !crate::undo::try_coalesce_compact_insert(*cur_pos, cur_len, pos, len) {
+                    can_compact = false;
+                    break;
+                }
+            } else if by_idx.len() < crate::undo::MAX_COMPACT_INSERT_CONTAINERS {
+                by_idx.push((container, pos, len));
+            } else {
+                can_compact = false;
+                break;
+            }
+        }
+        if can_compact {
+            return build_compact_local_inverse(&by_idx, span, deps, &arena);
+        }
     }
     let single_op = ops.len() == 1;
     let mut cids: FxHashMap<ContainerIdx, loro_common::ContainerID> = FxHashMap::default();
@@ -2036,18 +2026,19 @@ fn build_local_inverse(
         let idx = arena.id_to_idx(&record.cid)?;
         record.refresh_after(state.container_state_mut(idx).as_movable_list_state()?);
     }
-    let mut commit = crate::undo::CommitInverse {
+    let mut commit = crate::undo::CommitInverse::general(
         span,
-        diff,
-        compact_insert: None,
-        map_values_after,
-        movable,
-        counter_ops,
-        tree: tree_marks,
-    };
+        crate::undo::GeneralCommitInverse {
+            diff,
+            map_values_after,
+            movable,
+            counter_ops,
+            tree: tree_marks,
+        },
+    );
     // One op's delta is built normalized; only composing splits items.
     commit.finish(!single_op);
-    if commit.diff.has_mixed_text_edits() {
+    if commit.has_mixed_text_edits() {
         return None;
     }
     Some(crate::undo::LocalInverse::new(commit, deps))
@@ -2374,4 +2365,35 @@ fn tree_op_inverse(
     let mut diff = TreeDiff::default();
     diff.diff.push(TreeDiffItem { target, action });
     Some((Diff::Tree(diff), Note { role, placed_by }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cursor::PosType, version::Frontiers};
+
+    #[test]
+    fn txn_creation_rolls_back_in_txn_after_peer_conflict() {
+        let doc = LoroDoc::new();
+        doc.set_detached_editing(true);
+        doc.set_peer_id(7).unwrap();
+
+        let text = doc.get_text("text");
+        let mut txn = doc.txn().unwrap();
+        text.insert_with_txn(&mut txn, 0, "a", PosType::Unicode)
+            .unwrap();
+        txn.commit().unwrap();
+
+        doc.checkout(&Frontiers::default()).unwrap();
+        doc.set_peer_id(7).unwrap();
+
+        let err = doc
+            .txn()
+            .expect_err("stale detached frontiers should reject reusing the same peer");
+        assert!(matches!(
+            err,
+            LoroError::ConcurrentOpsWithSamePeerID { peer: 7, .. }
+        ));
+        assert!(!doc.app_state().lock().is_in_txn());
+    }
 }

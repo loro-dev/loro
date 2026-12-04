@@ -859,26 +859,22 @@ mod inner {
                         insert_pos += 1;
                     }
                     EventPosInfo {
-                        activate_new_list_item: update.activate_new_list_item,
                         insert: Some(insert_pos),
                         delete: Some(del_pos),
                     }
                 } else {
                     EventPosInfo {
-                        activate_new_list_item: update.activate_new_list_item,
                         insert: Some(self.get_index_of(new, IndexType::ForUser) as usize),
                         delete: None,
                     }
                 }
             } else if let Some(del) = update.removed_old_list_item_leaf {
                 EventPosInfo {
-                    activate_new_list_item: update.activate_new_list_item,
                     insert: None,
                     delete: Some(self.get_index_of(del, IndexType::ForUser) as usize),
                 }
             } else {
                 EventPosInfo {
-                    activate_new_list_item: update.activate_new_list_item,
                     insert: None,
                     delete: None,
                 }
@@ -979,7 +975,6 @@ mod inner {
 
     /// This struct assumes we apply insert first and then delete.
     pub(super) struct EventPosInfo {
-        pub activate_new_list_item: bool,
         pub insert: Option<usize>,
         pub delete: Option<usize>,
     }
@@ -1169,8 +1164,12 @@ impl MovableListState {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &LoroValue> {
-        // PERF: can be optimized
-        (0..self.len()).map(move |i| self.get(i, IndexType::ForUser).unwrap())
+        self.inner.list().iter().filter_map(|list_item| {
+            list_item
+                .pointed_by
+                .as_ref()
+                .map(|elem_id| &self.inner.elements().get(elem_id).unwrap().value)
+        })
     }
 
     pub fn iter_with_last_move_id_and_elem_id(
@@ -1281,6 +1280,321 @@ impl MovableListState {
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
         self.inner.estimated_heap_bytes()
     }
+
+    /// Unified core for `apply_diff` (`NoEventDiffSink`, zero event overhead) and
+    /// `apply_diff_and_convert` (`EventDiffSink`).
+    fn apply_diff_with_sink<S: MovableListDiffSink>(
+        &mut self,
+        mut diff: crate::delta::MovableListInnerDelta,
+        mode: DiffMode,
+        sink: &mut S,
+    ) {
+        if cfg!(debug_assertions) {
+            self.inner.check_consistency();
+        }
+        let need_compare = matches!(mode, DiffMode::Import);
+
+        {
+            // Apply deletions and record drained elements that might reappear via a move.
+            let mut index = 0;
+            for delta_item in diff.list.iter() {
+                match delta_item {
+                    DeltaItem::Retain { retain, .. } => index += retain,
+                    DeltaItem::Insert { .. } => {}
+                    DeltaItem::Delete { delete, .. } => {
+                        let mut range_ctx = sink.on_delete_range_start(self, index, *delete);
+                        self.inner
+                            .list_drain(index..index + delete, |elem_id, elem| {
+                                sink.on_drained_elem(&mut range_ctx, elem_id, elem);
+                                if !matches!(mode, DiffMode::Checkout) {
+                                    if let Some(new_elem) = diff.elements.get_mut(&elem_id) {
+                                        if new_elem.value_id.is_none() {
+                                            new_elem.value = elem.value.clone();
+                                            new_elem.value_id = Some(elem.value_id);
+                                            new_elem.value_updated = false;
+                                        }
+                                        if new_elem.pos.is_none() {
+                                            new_elem.pos = Some(elem.pos);
+                                        }
+                                    }
+                                }
+                            });
+                        sink.on_delete_range_end(range_ctx);
+                    }
+                }
+            }
+        }
+
+        {
+            // Apply list item insertions.
+            let mut index = 0;
+            for delta_item in diff.list.into_iter() {
+                match delta_item {
+                    DeltaItem::Retain { retain, .. } => index += retain,
+                    DeltaItem::Insert { insert, .. } => {
+                        let len = insert.len();
+                        self.list_insert_batch(index, insert.into_iter());
+                        index += len;
+                    }
+                    DeltaItem::Delete { .. } => {}
+                }
+            }
+        }
+
+        // Apply element changes (value updates, moves, and newly created elements).
+        for (elem_id, delta_item) in diff.elements.into_iter() {
+            let crate::delta::ElementDelta {
+                pos,
+                value,
+                value_updated,
+                value_id,
+            } = delta_item;
+
+            match self.inner.elements().get(&elem_id).cloned() {
+                Some(elem) => {
+                    if let Some(value_id) =
+                        value_id.filter(|value_id| !need_compare || elem.value_id < *value_id)
+                    {
+                        if elem.value == value {
+                            // Only the winning set op may have changed (e.g. a checkout
+                            // past a later set of the same value): keep `value_id`
+                            // accurate without emitting an event, as for maps.
+                            if elem.value_id != value_id {
+                                self.inner.update_value(elem_id, value, value_id);
+                            }
+                        } else {
+                            sink.remove_maybe_moved(&elem_id);
+                            self.inner.update_value(elem_id, value, value_id);
+                            sink.on_value_updated(self, elem_id);
+                        }
+                    }
+
+                    if let Some(pos) = pos {
+                        if elem.pos != pos && (!need_compare || elem.pos < pos) {
+                            // Old list item is already handled by the list diff above.
+                            let result = self.inner.update_pos(elem_id, pos, false);
+                            let activate_new_list_item = result.activate_new_list_item;
+                            sink.on_pos_updated(self, elem_id, result, value_updated);
+                            if !activate_new_list_item {
+                                self.inner.remove_elem_by_id(&elem_id);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    // `validate_diff` rejects incomplete absent-element deltas.
+                    // For elements drained above, the deletion phase preserves
+                    // untouched fields before removing their state entry.
+                    let result = self.create_new_elem(
+                        elem_id,
+                        pos.expect("validated new movable-list element must have a position"),
+                        value,
+                        value_id.expect("validated new movable-list element must have a value id"),
+                    );
+                    let activate_new_list_item = result.activate_new_list_item;
+                    sink.on_pos_updated(self, elem_id, result, value_updated);
+                    if !activate_new_list_item {
+                        self.inner.remove_elem_by_id(&elem_id);
+                    }
+                }
+            }
+        }
+
+        // Any remaining drained elements were deleted rather than moved.
+        sink.for_each_redundant(|elem_id| {
+            self.inner.remove_elem_by_id(elem_id);
+        });
+    }
+}
+
+trait MovableListDiffSink {
+    type DeleteRangeCtx;
+
+    fn on_delete_range_start(
+        &mut self,
+        state: &MovableListState,
+        op_index: usize,
+        delete_len: usize,
+    ) -> Self::DeleteRangeCtx;
+
+    fn on_drained_elem(
+        &mut self,
+        ctx: &mut Self::DeleteRangeCtx,
+        elem_id: CompactIdLp,
+        elem: &Element,
+    );
+
+    fn on_delete_range_end(&mut self, ctx: Self::DeleteRangeCtx);
+    fn remove_maybe_moved(&mut self, elem_id: &CompactIdLp);
+    fn on_value_updated(&mut self, state: &MovableListState, elem_id: CompactIdLp);
+    fn on_pos_updated(
+        &mut self,
+        state: &MovableListState,
+        elem_id: CompactIdLp,
+        result: UpdateResultFromPosChange,
+        value_updated: bool,
+    );
+    fn for_each_redundant(&self, f: impl FnMut(&CompactIdLp));
+}
+
+#[derive(Default)]
+struct NoEventDiffSink {
+    maybe_moved: rustc_hash::FxHashSet<CompactIdLp>,
+}
+
+impl MovableListDiffSink for NoEventDiffSink {
+    type DeleteRangeCtx = ();
+
+    #[inline(always)]
+    fn on_delete_range_start(&mut self, _: &MovableListState, _: usize, _: usize) {}
+
+    #[inline(always)]
+    fn on_drained_elem(&mut self, _: &mut (), elem_id: CompactIdLp, _: &Element) {
+        self.maybe_moved.insert(elem_id);
+    }
+
+    #[inline(always)]
+    fn on_delete_range_end(&mut self, _: ()) {}
+
+    #[inline(always)]
+    fn remove_maybe_moved(&mut self, elem_id: &CompactIdLp) {
+        self.maybe_moved.remove(elem_id);
+    }
+
+    #[inline(always)]
+    fn on_value_updated(&mut self, _: &MovableListState, _: CompactIdLp) {}
+
+    #[inline(always)]
+    fn on_pos_updated(
+        &mut self,
+        _: &MovableListState,
+        elem_id: CompactIdLp,
+        result: UpdateResultFromPosChange,
+        _: bool,
+    ) {
+        if result.new_list_item_leaf.is_some() {
+            self.maybe_moved.remove(&elem_id);
+        }
+    }
+
+    #[inline(always)]
+    fn for_each_redundant(&self, mut f: impl FnMut(&CompactIdLp)) {
+        for elem_id in &self.maybe_moved {
+            f(elem_id);
+        }
+    }
+}
+
+struct EventDiffSink<'a> {
+    doc: &'a std::sync::Arc<crate::LoroDocInner>,
+    event: ListDiff,
+    maybe_moved: FxHashMap<CompactIdLp, LoroValue>,
+}
+
+impl<'a> EventDiffSink<'a> {
+    fn new(doc: &'a std::sync::Arc<crate::LoroDocInner>) -> Self {
+        Self {
+            doc,
+            event: DeltaRope::new(),
+            maybe_moved: FxHashMap::default(),
+        }
+    }
+}
+
+impl MovableListDiffSink for EventDiffSink<'_> {
+    type DeleteRangeCtx = (usize, usize);
+
+    fn on_delete_range_start(
+        &mut self,
+        state: &MovableListState,
+        op_index: usize,
+        delete_len: usize,
+    ) -> (usize, usize) {
+        let user_index = state
+            .convert_index(op_index, IndexType::ForOp, IndexType::ForUser)
+            .unwrap();
+        let user_index_end = state
+            .convert_index(op_index + delete_len, IndexType::ForOp, IndexType::ForUser)
+            .unwrap();
+        self.event.compose(
+            &DeltaRopeBuilder::new()
+                .retain(user_index, Default::default())
+                .delete(user_index_end - user_index)
+                .build(),
+        );
+        (user_index, user_index_end)
+    }
+
+    fn on_drained_elem(&mut self, ctx: &mut (usize, usize), elem_id: CompactIdLp, elem: &Element) {
+        self.maybe_moved.insert(elem_id, elem.value.clone());
+        ctx.0 += 1;
+    }
+
+    fn on_delete_range_end(&mut self, (user_index, user_index_end): (usize, usize)) {
+        assert_eq!(user_index, user_index_end);
+    }
+
+    fn remove_maybe_moved(&mut self, elem_id: &CompactIdLp) {
+        self.maybe_moved.remove(elem_id);
+    }
+
+    fn on_value_updated(&mut self, state: &MovableListState, elem_id: CompactIdLp) {
+        if let Some(index) = state.get_index_of_elem(elem_id) {
+            let value = state.elements().get(&elem_id).unwrap().value.clone();
+            self.event.compose(
+                &DeltaRopeBuilder::new()
+                    .retain(index, Default::default())
+                    .delete(1)
+                    .insert(
+                        ArrayVec::from([ValueOrHandler::from_value(value, self.doc)]),
+                        ListDeltaMeta { from_move: false },
+                    )
+                    .build(),
+            );
+        }
+    }
+
+    fn on_pos_updated(
+        &mut self,
+        state: &MovableListState,
+        elem_id: CompactIdLp,
+        result: UpdateResultFromPosChange,
+        value_updated: bool,
+    ) {
+        let result = state.inner.convert_update_to_event_pos(result);
+        if let Some(new_index) = result.insert {
+            let new_value = state.elements().get(&elem_id).unwrap().value.clone();
+            let from_delete = self
+                .maybe_moved
+                .remove(&elem_id)
+                .is_some_and(|old_value| old_value == new_value);
+            self.event.compose(
+                &DeltaRopeBuilder::new()
+                    .retain(new_index, Default::default())
+                    .insert(
+                        ArrayVec::from([ValueOrHandler::from_value(new_value, self.doc)]),
+                        ListDeltaMeta {
+                            from_move: (result.delete.is_some() && !value_updated) || from_delete,
+                        },
+                    )
+                    .build(),
+            );
+        }
+        if let Some(del_index) = result.delete {
+            self.event.compose(
+                &DeltaRopeBuilder::new()
+                    .retain(del_index, Default::default())
+                    .delete(1)
+                    .build(),
+            );
+        }
+    }
+
+    fn for_each_redundant(&self, mut f: impl FnMut(&CompactIdLp)) {
+        for elem_id in self.maybe_moved.keys() {
+            f(elem_id);
+        }
+    }
 }
 
 impl ContainerState for MovableListState {
@@ -1352,275 +1666,13 @@ impl ContainerState for MovableListState {
         diff: InternalDiff,
         DiffApplyContext { doc, mode }: DiffApplyContext,
     ) -> Diff {
-        let InternalDiff::MovableList(mut diff) = diff else {
+        let InternalDiff::MovableList(diff) = diff else {
             unreachable!()
         };
-
-        // let start_value = self.get_value();
-        if cfg!(debug_assertions) {
-            self.inner.check_consistency();
-        }
-
-        let mut event: ListDiff = DeltaRope::new();
-        let mut maybe_moved: FxHashMap<CompactIdLp, (usize, LoroValue)> = FxHashMap::default();
-        let need_compare = matches!(mode, DiffMode::Import);
-
-        {
-            // apply deletions and calculate `maybe_moved`
-            let mut index = 0;
-            for delta_item in diff.list.iter() {
-                match delta_item {
-                    DeltaItem::Retain {
-                        retain,
-                        attributes: _,
-                    } => {
-                        index += retain;
-                    }
-                    DeltaItem::Insert { .. } => {}
-                    DeltaItem::Delete {
-                        delete,
-                        attributes: _,
-                    } => {
-                        let mut user_index = self
-                            .convert_index(index, IndexType::ForOp, IndexType::ForUser)
-                            .unwrap();
-                        let user_index_end = self
-                            .convert_index(index + delete, IndexType::ForOp, IndexType::ForUser)
-                            .unwrap();
-                        event.compose(
-                            &DeltaRopeBuilder::new()
-                                .retain(user_index, Default::default())
-                                .delete(user_index_end - user_index)
-                                .build(),
-                        );
-                        self.inner
-                            .list_drain(index..index + delete, |elem_id, elem| {
-                                maybe_moved.insert(elem_id, (user_index, elem.value.clone()));
-                                if !matches!(mode, DiffMode::Checkout) {
-                                    if let Some(new_elem) = diff.elements.get_mut(&elem_id) {
-                                        if new_elem.value_id.is_none() {
-                                            new_elem.value = elem.value.clone();
-                                            new_elem.value_id = Some(elem.value_id);
-                                            new_elem.value_updated = false;
-                                        }
-
-                                        if new_elem.pos.is_none() {
-                                            new_elem.pos = Some(elem.pos);
-                                        }
-                                    }
-                                }
-
-                                user_index += 1;
-                            });
-                        assert_eq!(user_index, user_index_end);
-                    }
-                }
-            }
-        }
-
-        {
-            // apply list item changes
-            let mut index = 0;
-            for delta_item in diff.list.into_iter() {
-                match delta_item {
-                    DeltaItem::Retain {
-                        retain,
-                        attributes: _,
-                    } => {
-                        index += retain;
-                    }
-                    DeltaItem::Insert {
-                        insert,
-                        attributes: _,
-                    } => {
-                        let len = insert.len();
-                        self.list_insert_batch(index, insert.into_iter());
-                        index += len;
-                    }
-                    DeltaItem::Delete { .. } => {}
-                }
-            }
-        }
-
-        {
-            let doc = &doc.upgrade().unwrap();
-            // Apply element changes
-            //
-            // In this block, we need to handle the events generated from the following sources:
-            //
-            // - The change of elem's pos that activated the list item. This creates an insert event.
-            // - The change of elem's value. This create a deletion and an insert event.
-            //
-            // It doesn't need to worry about the deletion of the list item, because it's handled by the list diff.
-
-            for (elem_id, delta_item) in diff.elements.into_iter() {
-                let crate::delta::ElementDelta {
-                    pos,
-                    value,
-                    value_updated,
-                    value_id,
-                } = delta_item;
-                // Element may be dropped after snapshot encoding,
-                // so we need to check which kind of update we need to do
-
-                match self.inner.elements().get(&elem_id).cloned() {
-                    Some(elem) => {
-                        // Update value if needed
-                        if let Some(value_id) =
-                            value_id.filter(|value_id| !need_compare || elem.value_id < *value_id)
-                        {
-                            if elem.value == value {
-                                // Only the winning set op may have changed (e.g. a
-                                // checkout past a later set of the same value):
-                                // keep the value id accurate without an event, as
-                                // for maps.
-                                if elem.value_id != value_id {
-                                    self.inner.update_value(elem_id, value, value_id);
-                                }
-                            } else {
-                                maybe_moved.remove(&elem_id);
-                                self.inner.update_value(elem_id, value.clone(), value_id);
-                                let index = self.get_index_of_elem(elem_id);
-                                if let Some(index) = index {
-                                    event.compose(
-                                        &DeltaRopeBuilder::new()
-                                            .retain(index, Default::default())
-                                            .delete(1)
-                                            .insert(
-                                                ArrayVec::from([ValueOrHandler::from_value(
-                                                    value, doc,
-                                                )]),
-                                                ListDeltaMeta { from_move: false },
-                                            )
-                                            .build(),
-                                    )
-                                }
-                            }
-                        }
-
-                        // Update pos if needed
-                        if let Some(pos) = pos {
-                            if elem.pos != pos && (!need_compare || elem.pos < pos) {
-                                // don't need to update old list item, because it's handled by list diff already
-                                let result = self.inner.update_pos(elem_id, pos, false);
-                                let result = self.inner.convert_update_to_event_pos(result);
-                                if let Some(new_index) = result.insert {
-                                    let new_value =
-                                        self.elements().get(&elem_id).unwrap().value.clone();
-                                    let from_delete = if let Some((_elem_index, elem_old_value)) =
-                                        maybe_moved.remove(&elem_id)
-                                    {
-                                        elem_old_value == new_value
-                                    } else {
-                                        false
-                                    };
-                                    let new_delta: ListDiff = DeltaRopeBuilder::new()
-                                        .retain(new_index, Default::default())
-                                        .insert(
-                                            ArrayVec::from([ValueOrHandler::from_value(
-                                                new_value, doc,
-                                            )]),
-                                            ListDeltaMeta {
-                                                from_move: (result.delete.is_some()
-                                                    && !value_updated)
-                                                    || from_delete,
-                                            },
-                                        )
-                                        .build();
-                                    event.compose(&new_delta);
-                                }
-                                if let Some(del_index) = result.delete {
-                                    event.compose(
-                                        &DeltaRopeBuilder::new()
-                                            .retain(del_index, Default::default())
-                                            .delete(1)
-                                            .build(),
-                                    );
-                                }
-                                if !result.activate_new_list_item {
-                                    // not matched list item found, remove directly
-                                    self.inner.remove_elem_by_id(&elem_id);
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        // validate_diff rejects incomplete absent-element deltas.
-                        // For elements drained above, the deletion phase preserves
-                        // untouched fields before removing their state entry.
-                        let result = self.create_new_elem(
-                            elem_id,
-                            pos.expect("validated new movable-list element must have a position"),
-                            value.clone(),
-                            value_id
-                                .expect("validated new movable-list element must have a value id"),
-                        );
-                        // Composing events
-                        let result = self.inner.convert_update_to_event_pos(result);
-                        // Create event for pos change and value change
-                        if let Some(index) = result.insert {
-                            let from_delete = if let Some((_elem_index, elem_old_value)) =
-                                maybe_moved.remove(&elem_id)
-                            {
-                                elem_old_value == value
-                            } else {
-                                false
-                            };
-                            event.compose(
-                                &DeltaRopeBuilder::new()
-                                    .retain(index, Default::default())
-                                    .insert(
-                                        ArrayVec::from([ValueOrHandler::from_value(value, doc)]),
-                                        ListDeltaMeta {
-                                            from_move: (result.delete.is_some() && !value_updated)
-                                                || from_delete,
-                                        },
-                                    )
-                                    .build(),
-                            )
-                        }
-                        if let Some(index) = result.delete {
-                            event.compose(
-                                &DeltaRopeBuilder::new()
-                                    .retain(index, Default::default())
-                                    .delete(1)
-                                    .build(),
-                            );
-                        }
-                        if !result.activate_new_list_item {
-                            // not matched list item found, remove directly
-                            self.inner.remove_elem_by_id(&elem_id);
-                        }
-                    }
-                }
-            }
-        }
-
-        {
-            // Remove redundant elements
-
-            // We now know that the elements inside `maybe_moved` are actually deleted.
-            // So we can safely remove them.
-            let redundant = maybe_moved;
-            for (elem_id, _) in redundant.iter() {
-                self.inner.remove_elem_by_id(elem_id);
-            }
-        }
-
-        // if cfg!(debug_assertions) {
-        //     self.inner.check_consistency();
-        //     let mut end_value = start_value.clone();
-        //     end_value.apply_diff_shallow(&[Diff::List(event.clone())]);
-        //     let cur_value = self.get_value();
-        //     assert_eq!(
-        //         end_value, cur_value,
-        //         "start_value={:#?} event={:#?} new_state={:#?} but the end_value={:#?}",
-        //         start_value, event, cur_value, end_value
-        //     );
-        //     self.check_get_child_index_correctly();
-        // }
-
-        Diff::List(event)
+        let doc = doc.upgrade().unwrap();
+        let mut sink = EventDiffSink::new(&doc);
+        self.apply_diff_with_sink(diff, mode, &mut sink);
+        Diff::List(sink.event)
     }
 
     // How we apply the diff is coupled with the [DiffMode] we used to calculate the diff.
@@ -1648,7 +1700,11 @@ impl ContainerState for MovableListState {
     }
 
     fn apply_diff(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> LoroResult<()> {
-        let _ = self.apply_diff_and_convert(diff, ctx);
+        let InternalDiff::MovableList(diff) = diff else {
+            unreachable!()
+        };
+        let mut sink = NoEventDiffSink::default();
+        self.apply_diff_with_sink(diff, ctx.mode, &mut sink);
         Ok(())
     }
 

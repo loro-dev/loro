@@ -141,7 +141,7 @@ fn assert_same_result_on_every_import_path(json: String, expected: Value) {
     let docs = [base(), base(), base(), from_snapshot, detached];
     docs[0].import_json_updates(json.clone()).unwrap();
     docs[1].import(&update).unwrap();
-    docs[2].import_batch(&[update.clone()]).unwrap();
+    docs[2].import_batch(std::slice::from_ref(&update)).unwrap();
     docs[3].import_json_updates(json).unwrap();
     docs[4].import(&update).unwrap();
     docs[4].try_attach().unwrap();

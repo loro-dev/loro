@@ -28,19 +28,48 @@ pub const SIZE_OF_U32: usize = std::mem::size_of::<u32>();
 const BLOCK_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BLOCK_NUM: u32 = 10_000_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyStatus {
+    Live,
+    Tombstone,
+}
+
+impl KeyStatus {
+    #[inline]
+    pub(crate) fn from_non_empty(non_empty: bool) -> Self {
+        if non_empty {
+            Self::Live
+        } else {
+            Self::Tombstone
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_BLOCK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_BLOCK_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_test_block_reads() {
     TEST_BLOCK_READS.with(|n| n.set(0));
+    TEST_BLOCK_DECODES.with(|n| n.set(0));
 }
 
 #[cfg(test)]
 pub(crate) fn test_block_reads() -> usize {
     TEST_BLOCK_READS.with(|n| n.get())
+}
+
+#[cfg(test)]
+pub(crate) fn test_block_decodes() -> usize {
+    TEST_BLOCK_DECODES.with(|n| n.get())
 }
 
 /// ```log
@@ -1332,6 +1361,8 @@ impl SsTable {
     }
 
     fn decode_block_from_raw(&self, block_idx: usize, raw: &[u8]) -> Block {
+        #[cfg(test)]
+        TEST_BLOCK_DECODES.with(|n| n.set(n.get() + 1));
         // The caller is responsible for validating SSTable integrity before lazy block reads.
         Block::try_decode_slice(
             raw,
@@ -1354,18 +1385,138 @@ impl SsTable {
     }
 
     pub fn contains_key(&self, key: &[u8]) -> bool {
+        self.key_status(key).is_some()
+    }
+
+    fn large_block_status(&self, block_idx: usize) -> KeyStatus {
+        debug_assert!(self.meta[block_idx].is_large);
+        let compression = self.meta[block_idx].compression_type;
+        let fast = self.with_raw_block(block_idx, |raw| {
+            let payload_len = raw.len().checked_sub(SIZE_OF_U32)?;
+            match compression {
+                CompressionType::None => Some(payload_len > 0),
+                CompressionType::LZ4 => {
+                    crate::compress::lz4_frame_is_non_empty_fast(&raw[..payload_len])
+                }
+            }
+        });
+        let non_empty = match fast {
+            Some(non_empty) => non_empty,
+            None => !self.read_block_cached(block_idx).has_empty_value(),
+        };
+        KeyStatus::from_non_empty(non_empty)
+    }
+
+    /// Returns `None` if `key` is absent from this table, `Some(KeyStatus::Live)` if present with
+    /// a non-empty value, and `Some(KeyStatus::Tombstone)` if present with an empty value.
+    /// Avoids decompressing `LargeValueBlock` payloads while still validating LZ4 frame structure.
+    pub(crate) fn key_status(&self, key: &[u8]) -> Option<KeyStatus> {
         if self.first_key > key || self.last_key < key {
-            return false;
+            return None;
         }
         if let Some(bloom) = &self.bloom {
             if !bloom.may_contain(key) {
-                return false;
+                return None;
             }
         }
         let idx = self.find_block_idx(key);
+        if self.meta[idx].is_large {
+            return (self.meta[idx].first_key.as_ref() == key)
+                .then(|| self.large_block_status(idx));
+        }
         let block = self.read_block_cached(idx);
         let block_iter = BlockIter::new_seek_to_key(block, key);
-        block_iter.peek_next_curr_key() == Some(Bytes::copy_from_slice(key))
+        block_iter.peek_next_curr_key().and_then(|k| {
+            if k == key {
+                let non_empty = block_iter
+                    .peek_next_curr_value()
+                    .is_some_and(|v| !v.is_empty());
+                Some(KeyStatus::from_non_empty(non_empty))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Scans `(key, status)` pairs in `[start, end]` in sorted key order without
+    /// decompressing `LargeValueBlock` payloads.
+    pub(crate) fn scan_keys_with_status(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Vec<(Bytes, KeyStatus)> {
+        if self.meta.is_empty() {
+            return Vec::new();
+        }
+        match start {
+            Bound::Included(s) if self.last_key.as_ref() < s => return Vec::new(),
+            Bound::Excluded(s) if self.last_key.as_ref() <= s => return Vec::new(),
+            _ => {}
+        }
+        match end {
+            Bound::Included(e) if self.first_key.as_ref() > e => return Vec::new(),
+            Bound::Excluded(e) if self.first_key.as_ref() >= e => return Vec::new(),
+            _ => {}
+        }
+
+        let start_idx = match start {
+            Bound::Included(s) | Bound::Excluded(s) => self.find_block_idx(s),
+            Bound::Unbounded => 0,
+        };
+        let end_idx = match end {
+            Bound::Included(e) | Bound::Excluded(e) => self.find_back_block_idx(e),
+            Bound::Unbounded => self.meta.len() - 1,
+        };
+        if start_idx > end_idx {
+            return Vec::new();
+        }
+
+        let lo_ok = |key: &[u8]| match start {
+            Bound::Included(s) => key >= s,
+            Bound::Excluded(s) => key > s,
+            Bound::Unbounded => true,
+        };
+        let hi_ok = |key: &[u8]| match end {
+            Bound::Included(e) => key <= e,
+            Bound::Excluded(e) => key < e,
+            Bound::Unbounded => true,
+        };
+
+        let mut out = Vec::new();
+        for idx in start_idx..=end_idx {
+            let meta = &self.meta[idx];
+            if !hi_ok(&meta.first_key) {
+                break;
+            }
+            let block_last = meta.last_key.as_ref().unwrap_or(&meta.first_key);
+            if !lo_ok(block_last) {
+                continue;
+            }
+            if meta.is_large {
+                if lo_ok(&meta.first_key) && hi_ok(&meta.first_key) {
+                    out.push((meta.first_key.clone(), self.large_block_status(idx)));
+                }
+            } else {
+                let block = self.read_block_cached(idx);
+                let mut iter = match start {
+                    Bound::Included(s) | Bound::Excluded(s) if idx == start_idx => {
+                        BlockIter::new_seek_to_key(block, s)
+                    }
+                    _ => BlockIter::new(block),
+                };
+                while let Some(k) = iter.peek_next_curr_key() {
+                    if !hi_ok(&k) {
+                        break;
+                    }
+                    if lo_ok(&k) {
+                        let non_empty = iter.peek_next_curr_value().is_some_and(|v| !v.is_empty());
+                        out.push((k, KeyStatus::from_non_empty(non_empty)));
+                    }
+                    iter.next();
+                }
+            }
+        }
+        out
     }
 
     #[allow(unused)]
