@@ -2695,6 +2695,40 @@ fn test_rust_get_value_by_path() {
 
 #[test]
 #[parallel]
+fn get_by_path_resolves_tree_root_index() {
+    let doc = LoroDoc::new();
+    let tree = doc.get_tree("tree");
+    let first = tree.create(None).unwrap();
+    let second = tree.create(None).unwrap();
+    tree.create(first).unwrap();
+
+    // A path of the tree name and one index names a root node, like `tree/0/0`
+    // names a child and `tree/{id}` names a node by its id.
+    let by_index = doc
+        .get_by_str_path("tree/1")
+        .unwrap()
+        .into_container()
+        .unwrap();
+    let by_id = doc
+        .get_by_str_path(&format!("tree/{second}"))
+        .unwrap()
+        .into_container()
+        .unwrap();
+    assert_eq!(by_index.id(), by_id.id());
+    assert_eq!(by_index.id(), second.associated_meta_container());
+    assert_eq!(
+        doc.get_by_path(&[Index::Key("tree".into()), Index::Seq(0)])
+            .unwrap()
+            .into_container()
+            .unwrap()
+            .id(),
+        first.associated_meta_container()
+    );
+    assert!(doc.get_by_str_path("tree/2").is_none());
+}
+
+#[test]
+#[parallel]
 fn travel_before_commit() -> Result<(), Box<dyn std::error::Error>> {
     let doc = LoroDoc::new();
     let map = doc.get_map("metadata");
