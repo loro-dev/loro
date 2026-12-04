@@ -77,9 +77,14 @@ over graceful degradation.
   [../../context/callback-panics.md](../../context/callback-panics.md).
 - `src/state.rs` and `src/state/`: materialized document state, container stores,
   diff application, checkout/replay, deep value, dead-container tracking, and
-  mergeable container visibility. `EventRecorder` distinguishes explicit
-  `recording_diff` from `subscriber_recording` (`sync_subscriber_recording`) so
-  dropping all subscribers re-enables zero-diff commits and
+  mergeable container visibility. `Observer` (`src/subscription.rs`) splits
+  `root_subs` and `container_subs` and shares an `ObserverActivity`
+  (`Arc<AtomicBool>`) with `DocState` so adding/dropping subscribers converges
+  recording state immediately without lock nesting inside `emit_inner`.
+  `EventRecorder` tracks `RecordingFlags` (`explicit_recording`,
+  `subscriber_recording`, `suspended`) and exposes RAII `RecordingSuspendGuard`
+  so early `?` returns (e.g. `undo_internal_with`) never leak suspended event
+  recording; dropping all subscribers re-enables zero-diff commits and
   `src/state/direct_import.rs` (`try_apply`). `direct_import::try_apply`
   binary-searches merged changes' ops (`try_visit_ops`) and applies quiet
   attached linear causal appends (plain text, list, map, counter)
@@ -175,7 +180,9 @@ coverage under `crates/fuzz` and ask before running long fuzz targets.
   modes.
   `OpLog::iter_from_replay_base_causally` may bypass the DAG when the
   concurrency is register-only (`docs/diff_calc.md`, "Register-only
-  concurrency"); keep that check container-granular and history-based.
+  concurrency"); keep that check container-granular, history-based, and
+  fail-closed whenever history may contain unparsed/corrupt block bodies
+  (`may_have_unparsed_bodies` / `corrupt_block_error`).
 - Internal invariant violation should fail fast. Invalid external bytes or JSON
   should return `Err`.
 - Do not silently skip ops, containers, state entries, diffs, or pending changes.

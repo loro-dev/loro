@@ -772,17 +772,7 @@ impl InnerStore {
         let id = self.arena.get_container_id(idx).unwrap();
         let key = id.to_bytes();
         if let Some(bytes) = self.kv.get(&key) {
-            let kind = idx.get_type();
-            if matches!(
-                kind,
-                ContainerType::Map | ContainerType::List | ContainerType::MovableList
-            ) {
-                return ContainerWrapper::cold_postcard_from_bytes(bytes, kind).map(Some);
-            }
-            let mut container = ContainerWrapper::try_new_from_bytes(bytes)?;
-            return container
-                .try_get_value(idx, ctx)
-                .map(|v| Some(crate::state::ContainerShallowValue::Value(v)));
+            return ContainerWrapper::shallow_value_from_cold_bytes(bytes, idx, ctx).map(Some);
         }
 
         Ok(None)
@@ -881,7 +871,7 @@ impl InnerStore {
         for ty in [ContainerType::Tree, ContainerType::MovableList] {
             for root_bit in [0u8, 0b1000_0000] {
                 let lo = ty.to_u8() | root_bit;
-                keys.extend(self.kv.scan_keys_range(
+                keys.extend(self.kv.scan_keys(
                     std::ops::Bound::Included(&[lo]),
                     std::ops::Bound::Excluded(&[lo + 1]),
                 ));
@@ -1119,7 +1109,7 @@ impl InnerStore {
         let arena = &self.arena;
         // Root container keys all carry the high bit (`0b1000_0000`) on byte 0,
         // while normal container keys and `FRONTIERS_KEY` start below `0x80`.
-        let keys = self.kv.scan_keys_range(
+        let keys = self.kv.scan_keys(
             std::ops::Bound::Included(&[0x80]),
             std::ops::Bound::Unbounded,
         );

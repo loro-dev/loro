@@ -36,9 +36,22 @@ package logs:
 
 Any WASM-exposed API that can enqueue subscription events must flush pending
 events before returning control to JS. This is intentionally implemented as a
-small JS-side allowlist in `index.ts`. The empty drain uses an atomic
-nonempty flag before taking the queue lock. A callback can enqueue more calls
-during a drain, and the outer drain delivers them in queue order.
+small JS-side allowlist in `index.ts`. To avoid a WASM FFI round-trip on quiet
+mutations, `index.ts` shares a single-element `pendingFlagBox` (`{ active }`)
+with Rust (`setPendingFlag`):
+
+- `enqueue_pending_call` sets `pendingFlagBox.active = true` whenever the flag
+  transitions from inactive to active (including when a synchronous enqueue
+  arrives while a microtask check is already scheduled).
+- `callPendingEvents()` returns early on re-entrant nested calls
+  (`!try_enter_drain()`) without clearing the flag, and clears
+  `setPendingFlag(false)` only after `pop_or_finish_drain()` empties the queue
+  (with `IS_CALLING` cleared). A callback can enqueue more calls during a drain,
+  and the outer drain delivers them in queue order.
+- Hot-path JS wrappers (`fastCommit` on `LoroDoc.prototype.commit`, and
+  `callWithFastRange` for `LoroText.prototype.mark`/`unmark`) check
+  `pendingFlagBox.active` after the WASM call and only invoke
+  `callPendingEvents()` when active.
 
 When adding or changing a `#[wasm_bindgen]` API in `src/lib.rs`, check whether it
 can:
@@ -120,3 +133,25 @@ arguments. Required root selections preserve literal keys as optional properties
 The nodejs target must load without Node's `require(esm)` support. Convert
 wasm-bindgen snippets to CommonJS during the build and keep the package test's
 `--no-experimental-require-module` smoke check. Other targets retain ESM snippets.
+
+## `toJSON` Architecture & Invariants
+
+`src/to_json/{mod,budget,fast_json,js_fallback}.rs` implements `LoroDoc.toJSON()`
+and attached container `toJSON()` (`LoroMap`, `LoroList`, `LoroMovableList`,
+`LoroTree`):
+
+- **Fast JSON path (`fast_json.rs` + `budget.rs`)**: Streams UTF-8 JSON into a
+  `BudgetedJsonBuf` capped at `headroom / 8` before every reserve, write, escape,
+  and map key scan (`push_json_map_entries` checks `out.check_keys` **before**
+  `iter.collect()` so wide maps bail out without allocating a temporary `Vec`).
+  Drops `DocState` before calling `JSON.parse`.
+- **Two-phase fallback lock invariant (`js_fallback.rs`)**: Never hold a
+  `DocState` lock while constructing JS values or triggering re-entrant JS/GC
+  work. Every fallback entry strictly separates `collect_*_snapshot` (reads state
+  and drops `DocState` before returning) from `materialize_*_snapshot` (builds JS
+  objects iteratively from owned/shared snapshots and `ColdPostcard` bytes without
+  touching `DocState`).
+- **Key enumeration order**: Independent container `toJSON()` must match
+  `DocState::deep_value_of` key order without duplicating map key strings
+  (`SharedMap` exact-capacity reserve / `ColdPostcard::scan_container` single-pass
+  borrowed-offset rehash).

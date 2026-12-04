@@ -306,15 +306,26 @@ impl OpLog {
         count
     }
 
-    /// Incrementally bump the cached visible op count for newly applied *local*
-    /// ops. Local ops are always visible (never behind the shallow root), so the
-    /// visible count grows by exactly `delta`. This avoids a per-op full
-    /// recompute via [`Self::calc_visible_op_count`], which iterates the version
-    /// vectors and heap-allocates an `im::HashMap` iterator on every call.
+    /// Incrementally bump the cached visible op count for newly applied local or
+    /// remote ops. For local ops, every op is visible; for remote ops, callers pass
+    /// `new_vv_end - old_vv_end`, which is exact even on shallow docs because
+    /// `dag.vv()[peer] >= shallow_since_vv[peer]`. Avoids a full recompute via
+    /// [`Self::calc_visible_op_count`] on every change.
     #[inline]
     pub(crate) fn inc_visible_op_count(&self, delta: usize) {
         self.visible_op_count
             .fetch_add(delta, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn discard_pending_txn(
+        &mut self,
+        frontiers_at_start: Frontiers,
+        peer: PeerID,
+        txn_start_counter: Counter,
+    ) {
+        self.dag
+            .discard_pending_txn(frontiers_at_start, peer, txn_start_counter);
+        self.refresh_visible_op_count();
     }
 
     #[cfg(test)]
@@ -1227,14 +1238,29 @@ impl OpLog {
     /// dead containers, so the diff calculator is told to use the history
     /// cache for these containers, see `DiffCalculator::calc_diff_internal`.)
     ///
-    /// Returns the containers touched by the concurrent old history when the
-    /// overlap is register-only, `None` otherwise.
+    /// Returns `Some(containers)` when concurrent overlap is register-only
+    /// (`None` otherwise). Normally `containers` is the set touched by the
+    /// concurrent old history; when `all_new_are_registers && concurrent_old.len() > 8`
+    /// and history has no unparsed cold blocks or known corrupt blocks, it skips the
+    /// `O(|concurrent_old|)` scan and returns `new_containers` (a conservative
+    /// superset of `old_containers ∩ new_containers` so `MapDiffCalculator` resolves
+    /// those keys from the history cache).
     fn register_only_concurrency(
         &self,
         from: &VersionVector,
         to: &VersionVector,
         entry_parents: &[Frontiers],
     ) -> Result<Option<FxHashSet<ContainerIdx>>, LoroError> {
+        #[inline]
+        fn is_register_container(idx: ContainerIdx) -> bool {
+            match idx.get_type() {
+                ContainerType::Map => true,
+                #[cfg(feature = "counter")]
+                ContainerType::Counter => true,
+                _ => false,
+            }
+        }
+
         // ⋂ Events(parents) as a version vector: per-peer minimum.
         let mut causal_past = from.clone();
         for parents in entry_parents {
@@ -1272,27 +1298,18 @@ impl OpLog {
             return Ok(Some(new_containers));
         }
 
-        let all_new_are_registers = new_containers.iter().all(|idx| match idx.get_type() {
-            ContainerType::Map => true,
-            #[cfg(feature = "counter")]
-            ContainerType::Counter => true,
-            _ => false,
-        });
+        let all_new_are_registers = new_containers.iter().copied().all(is_register_container);
 
         let concurrent_old = causal_past.diff(from).forward;
         if concurrent_old.is_empty() {
             return Ok(Some(FxHashSet::default()));
         }
 
-        // When every container touched by the new region is already a register
-        // (`Map` / `Counter`), concurrency is guaranteed harmless regardless of
-        // which containers `concurrent_old` touched. For large concurrent peer
-        // sets with already-verified history (no unparsed cold blocks or known
-        // parse failures), skip the O(|concurrent_old|) ChangeStore scan and
-        // conservatively mark the touched register containers so
-        // `MapDiffCalculator` resolves their changed keys authoritatively from
-        // the history cache. When cold unparsed blocks exist, fall through to
-        // `try_containers_in_spans` so corrupt cold history still fails closed.
+        // Threshold (> 8 peers): for small concurrent peer sets, scanning
+        // `concurrent_old` avoids unnecessary `HistoryCache` reads when old and
+        // new edits touch disjoint maps. Above 8 peers with verified history,
+        // skip the O(|concurrent_old|) ChangeStore scan; when cold unparsed
+        // blocks exist, fall through so corrupt cold history still fails closed.
         if all_new_are_registers
             && concurrent_old.len() > 8
             && !self.change_store.may_have_unparsed_bodies()
@@ -1314,12 +1331,8 @@ impl OpLog {
             || old_containers
                 .iter()
                 .filter(|idx| new_containers.contains(idx))
-                .all(|idx| match idx.get_type() {
-                    ContainerType::Map => true,
-                    #[cfg(feature = "counter")]
-                    ContainerType::Counter => true,
-                    _ => false,
-                });
+                .copied()
+                .all(is_register_container);
         Ok(harmless.then_some(old_containers))
     }
 

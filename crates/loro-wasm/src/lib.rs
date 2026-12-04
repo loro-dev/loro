@@ -541,47 +541,18 @@ mod observer {
         }
 
         #[inline]
-        pub fn call1(&self, arg: &JsValue) -> JsResult<JsValue> {
+        fn with_fn(
+            &self,
+            f: impl FnOnce(&js_sys::Function) -> JsResult<JsValue>,
+        ) -> JsResult<JsValue> {
             #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
             {
-                self.inner.call1(&JsValue::NULL, arg)
+                f(&self.inner)
             }
             #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
             {
                 if std::thread::current().id() == self.inner.thread {
-                    self.inner.f.call1(&JsValue::NULL, arg)
-                } else {
-                    Err(JsValue::from_str("Observer called from different thread"))
-                }
-            }
-        }
-
-        #[inline]
-        pub fn call2(&self, arg1: &JsValue, arg2: &JsValue) -> JsResult<JsValue> {
-            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            {
-                self.inner.call2(&JsValue::NULL, arg1, arg2)
-            }
-            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-            {
-                if std::thread::current().id() == self.inner.thread {
-                    self.inner.f.call2(&JsValue::NULL, arg1, arg2)
-                } else {
-                    Err(JsValue::from_str("Observer called from different thread"))
-                }
-            }
-        }
-
-        #[inline]
-        pub fn call3(&self, arg1: &JsValue, arg2: &JsValue, arg3: &JsValue) -> JsResult<JsValue> {
-            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            {
-                self.inner.call3(&JsValue::NULL, arg1, arg2, arg3)
-            }
-            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-            {
-                if std::thread::current().id() == self.inner.thread {
-                    self.inner.f.call3(&JsValue::NULL, arg1, arg2, arg3)
+                    f(&self.inner.f)
                 } else {
                     Err(JsValue::from_str("Observer called from different thread"))
                 }
@@ -590,18 +561,22 @@ mod observer {
 
         #[inline]
         pub fn call0(&self) -> JsResult<JsValue> {
-            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            {
-                self.inner.call0(&JsValue::NULL)
-            }
-            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-            {
-                if std::thread::current().id() == self.inner.thread {
-                    self.inner.f.call0(&JsValue::NULL)
-                } else {
-                    Err(JsValue::from_str("Observer called from different thread"))
-                }
-            }
+            self.with_fn(|f| f.call0(&JsValue::NULL))
+        }
+
+        #[inline]
+        pub fn call1(&self, arg: &JsValue) -> JsResult<JsValue> {
+            self.with_fn(|f| f.call1(&JsValue::NULL, arg))
+        }
+
+        #[inline]
+        pub fn call2(&self, arg1: &JsValue, arg2: &JsValue) -> JsResult<JsValue> {
+            self.with_fn(|f| f.call2(&JsValue::NULL, arg1, arg2))
+        }
+
+        #[inline]
+        pub fn call3(&self, arg1: &JsValue, arg2: &JsValue, arg3: &JsValue) -> JsResult<JsValue> {
+            self.with_fn(|f| f.call3(&JsValue::NULL, arg1, arg2, arg3))
         }
     }
 
@@ -660,6 +635,9 @@ const pendingFlag = { active: false };
 export function getPendingFlagBox() {
     return pendingFlag;
 }
+export function setPendingFlag(active) {
+    pendingFlag.active = active;
+}
 export function schedulePendingCheck(onCheck) {
     pendingFlag.active = true;
     Promise.resolve(null).then(() => {
@@ -682,10 +660,12 @@ extern "C" {
     fn encode_short_text(value: &JsValue, target: &mut [u8]) -> i32;
     #[wasm_bindgen(js_name = getPendingFlagBox)]
     fn get_pending_flag_box() -> JsValue;
+    #[wasm_bindgen(js_name = setPendingFlag)]
+    fn set_pending_flag(active: bool);
     #[wasm_bindgen(js_name = schedulePendingCheck)]
     fn schedule_pending_check(on_check: &JsValue);
     #[wasm_bindgen(js_name = copyBytesToJs)]
-    fn copy_bytes_to_js(bytes: &[u8]) -> JsValue;
+    pub(crate) fn copy_bytes_to_js(bytes: &[u8]) -> JsValue;
     #[wasm_bindgen(js_name = makeTreeNodeObj)]
     fn make_tree_node_obj(
         id: &str,
@@ -3348,11 +3328,12 @@ mod pending_store {
     static IS_CALLING: SingleThread<Cell<bool>> = SingleThread(Cell::new(false));
 
     #[inline(always)]
-    pub(super) fn push(call: PendingCall) -> bool {
+    pub(super) fn push(call: PendingCall) -> (bool, bool) {
         let mut pending = PENDING.0.borrow_mut();
         pending.queue.push_back(call);
-        HAS_PENDING_EVENTS.0.set(true);
-        std::mem::replace(&mut pending.check_scheduled, true)
+        let was_active = HAS_PENDING_EVENTS.0.replace(true);
+        let was_scheduled = std::mem::replace(&mut pending.check_scheduled, true);
+        (was_scheduled, was_active)
     }
 
     #[inline(always)]
@@ -3401,11 +3382,12 @@ mod pending_store {
     static IS_CALLING: AtomicBool = AtomicBool::new(false);
 
     #[inline(always)]
-    pub(super) fn push(call: PendingCall) -> bool {
+    pub(super) fn push(call: PendingCall) -> (bool, bool) {
         let mut pending = GLOBAL_PENDING_EVENTS.lock().unwrap();
         pending.queue.push_back(call);
-        HAS_PENDING_EVENTS.store(true, atomic::Ordering::Release);
-        std::mem::replace(&mut pending.check_scheduled, true)
+        let was_active = HAS_PENDING_EVENTS.swap(true, atomic::Ordering::AcqRel);
+        let was_scheduled = std::mem::replace(&mut pending.check_scheduled, true);
+        (was_scheduled, was_active)
     }
 
     #[inline(always)]
@@ -3456,9 +3438,11 @@ fn schedule_pending_event_check() {
 }
 
 fn enqueue_pending_call(observer: observer::Observer, args: PendingArgs) {
-    let was_scheduled = pending_store::push(PendingCall { observer, args });
+    let (was_scheduled, was_active) = pending_store::push(PendingCall { observer, args });
     if !was_scheduled {
         schedule_pending_event_check();
+    } else if !was_active {
+        set_pending_flag(true);
     }
 }
 
@@ -3489,6 +3473,7 @@ pub fn callPendingEvents() {
             throw_error_after_micro_task(error);
         }
     }
+    set_pending_flag(false);
 }
 
 impl Default for LoroDoc {
@@ -4466,11 +4451,7 @@ impl LoroMap {
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
     pub fn to_json(&self) -> JsResult<JsValue> {
-        if let Some(doc) = self.handler.doc() {
-            to_json::container_to_json_js_value(&doc, &self.handler.id())
-        } else {
-            to_json::loro_value_to_js_fast(self.handler.get_deep_value())
-        }
+        to_json::handler_to_json_js_value(&self.handler)
     }
 
     /// Get the deep value of the map with its container id.
@@ -4900,11 +4881,7 @@ impl LoroList {
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
     pub fn to_json(&self) -> JsResult<JsValue> {
-        if let Some(doc) = self.handler.doc() {
-            to_json::container_to_json_js_value(&doc, &self.handler.id())
-        } else {
-            to_json::loro_value_to_js_fast(self.handler.get_deep_value())
-        }
+        to_json::handler_to_json_js_value(&self.handler)
     }
 
     /// Get the deep value of the list with its container id.
@@ -5345,11 +5322,7 @@ impl LoroMovableList {
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
     pub fn to_json(&self) -> JsResult<JsValue> {
-        if let Some(doc) = self.handler.doc() {
-            to_json::container_to_json_js_value(&doc, &self.handler.id())
-        } else {
-            to_json::loro_value_to_js_fast(self.handler.get_deep_value())
-        }
+        to_json::handler_to_json_js_value(&self.handler)
     }
 
     /// Get the deep value of the movable list with its container id.
@@ -6222,11 +6195,7 @@ impl LoroTree {
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
     pub fn to_json(&self) -> JsResult<JsValue> {
-        if let Some(doc) = self.handler.doc() {
-            to_json::container_to_json_js_value(&doc, &self.handler.id())
-        } else {
-            to_json::loro_value_to_js_fast(self.handler.get_deep_value())
-        }
+        to_json::handler_to_json_js_value(&self.handler)
     }
 
     /// Get the deep value of the tree with its container id.
@@ -7282,26 +7251,7 @@ fn js_to_export_mode(js_mode: JsExportMode) -> JsResult<ExportMode<'static>> {
 }
 
 fn subscription_to_js_function_callback(sub: Subscription) -> JsValue {
-    struct JsSubscription {
-        sub: Option<Subscription>,
-    }
-
-    impl Drop for JsSubscription {
-        fn drop(&mut self) {
-            if let Some(sub) = self.sub.take() {
-                sub.detach();
-            }
-        }
-    }
-
-    let mut sub: JsSubscription = JsSubscription { sub: Some(sub) };
-    let closure = Closure::wrap(Box::new(move || {
-        if let Some(sub) = sub.sub.take() {
-            sub.unsubscribe()
-        }
-    }) as Box<dyn FnMut()>);
-
-    closure.into_js_value()
+    subscription_to_js_function_callback_with_cleanup(sub, || {})
 }
 
 fn subscription_to_js_function_callback_with_cleanup(

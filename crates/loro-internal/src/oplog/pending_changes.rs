@@ -282,7 +282,59 @@ impl PendingChanges {
             .any(|existing| existing.id == change.id && existing.atom_len() == len)
     }
 
-    fn recompute_used_bytes(&mut self) {
+    fn push_slot(&mut self, missing_dep: ID, change: PendingChange) -> Option<usize> {
+        let delta = change.estimated_bytes;
+        let needs_recheck = change.predecessor_needs_recheck;
+        let tree = self.changes.entry(missing_dep.peer).or_default();
+        let pre_len = tree.get(&missing_dep.counter).map(Vec::len);
+        tree.entry(missing_dep.counter).or_default().push(change);
+        self.used_bytes = self.used_bytes.saturating_add(delta);
+        if needs_recheck {
+            self.unresolved_predecessor_count += 1;
+        }
+        pre_len
+    }
+
+    fn take_slots_below(
+        &mut self,
+        peer: PeerID,
+        upper_excl: Counter,
+        mut rollback: Option<&mut PendingChangesRollback>,
+    ) -> Vec<Vec<PendingChange>> {
+        let Some(tree) = self.changes.get_mut(&peer) else {
+            return Vec::new();
+        };
+        let to_remove: Vec<Counter> = tree.range(0..upper_excl).map(|(&cnt, _)| cnt).collect();
+        if to_remove.is_empty() {
+            return Vec::new();
+        }
+        let mut pending_set = Vec::with_capacity(to_remove.len());
+        for cnt in to_remove {
+            let slot = tree.remove(&cnt).unwrap();
+            let mut removed_bytes = 0usize;
+            let mut removed_unresolved = 0usize;
+            for c in &slot {
+                removed_bytes = removed_bytes.saturating_add(c.estimated_bytes);
+                if c.predecessor_needs_recheck {
+                    removed_unresolved += 1;
+                }
+            }
+            self.used_bytes = self.used_bytes.saturating_sub(removed_bytes);
+            self.unresolved_predecessor_count = self
+                .unresolved_predecessor_count
+                .saturating_sub(removed_unresolved);
+            if let Some(rb) = rollback.as_deref_mut() {
+                rb.record_removed(peer, cnt, &slot);
+            }
+            pending_set.push(slot);
+        }
+        if tree.is_empty() {
+            self.changes.remove(&peer);
+        }
+        pending_set
+    }
+
+    fn recompute_bookkeeping(&mut self) {
         let mut total = 0usize;
         let mut unresolved = 0usize;
         for tree in self.changes.values() {
@@ -405,11 +457,6 @@ impl PendingChanges {
         if claims.spans.is_empty() {
             self.claims.remove(&peer);
         }
-    }
-
-    /// Number of changes parked under `[peer][counter]`, or `None` if nothing is.
-    fn slot_len(&self, peer: PeerID, counter: Counter) -> Option<usize> {
-        Some(self.changes.get(&peer)?.get(&counter)?.len())
     }
 
     pub(crate) fn version_range(&self) -> VersionRange {
@@ -580,34 +627,15 @@ impl PendingChangesRollback {
                 }
             }
         }
-        pending_changes.recompute_used_bytes();
+        pending_changes.recompute_bookkeeping();
     }
 }
 
 impl OpLog {
     fn push_pending_change_unchecked(&mut self, missing_dep: ID, change: PendingChange) {
-        let Self {
-            pending_changes,
-            import_rollback,
-            ..
-        } = self;
-        let delta = change.estimated_bytes;
-        let needs_recheck = change.predecessor_needs_recheck;
-        if let Some(rollback) = import_rollback.as_mut() {
-            let pre_len = pending_changes.slot_len(missing_dep.peer, missing_dep.counter);
+        let pre_len = self.pending_changes.push_slot(missing_dep, change);
+        if let Some(rollback) = self.import_rollback.as_mut() {
             rollback.pending.record_added(missing_dep, pre_len);
-        }
-
-        pending_changes
-            .changes
-            .entry(missing_dep.peer)
-            .or_default()
-            .entry(missing_dep.counter)
-            .or_default()
-            .push(change);
-        pending_changes.used_bytes = pending_changes.used_bytes.saturating_add(delta);
-        if needs_recheck {
-            pending_changes.unresolved_predecessor_count += 1;
         }
     }
 
@@ -748,47 +776,13 @@ impl OpLog {
             if upper_excl <= 0 {
                 continue;
             }
-            let Some(tree) = self.pending_changes.changes.get_mut(&id.peer) else {
+            let pending_set = self.pending_changes.take_slots_below(
+                id.peer,
+                upper_excl,
+                self.import_rollback.as_mut().map(|r| &mut r.pending),
+            );
+            if pending_set.is_empty() {
                 continue;
-            };
-
-            let mut to_remove = Vec::new();
-            for (&cnt, _) in tree.range(0..upper_excl) {
-                to_remove.push(cnt);
-            }
-            if to_remove.is_empty() {
-                continue;
-            }
-
-            let mut pending_set = Vec::with_capacity(to_remove.len());
-            for cnt in to_remove {
-                let pending_changes = tree.remove(&cnt).unwrap();
-                let mut removed_bytes = 0usize;
-                let mut removed_unresolved = 0usize;
-                for c in &pending_changes {
-                    removed_bytes = removed_bytes.saturating_add(c.estimated_bytes);
-                    if c.predecessor_needs_recheck {
-                        removed_unresolved += 1;
-                    }
-                }
-                self.pending_changes.used_bytes = self
-                    .pending_changes
-                    .used_bytes
-                    .saturating_sub(removed_bytes);
-                self.pending_changes.unresolved_predecessor_count = self
-                    .pending_changes
-                    .unresolved_predecessor_count
-                    .saturating_sub(removed_unresolved);
-                if let Some(rollback) = self.import_rollback.as_mut() {
-                    rollback
-                        .pending
-                        .record_removed(id.peer, cnt, &pending_changes);
-                }
-                pending_set.push(pending_changes);
-            }
-
-            if tree.is_empty() {
-                self.pending_changes.changes.remove(&id.peer);
             }
 
             for pending_changes in pending_set {

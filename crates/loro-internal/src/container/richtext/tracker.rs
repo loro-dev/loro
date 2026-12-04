@@ -276,9 +276,7 @@ impl Tracker {
         }
 
         debug_assert_eq!(cur_id.counter - op_id.counter, len as Counter);
-        for s in split {
-            self.update_insert_by_split(&s.arr);
-        }
+        self.update_insert_by_split(&split.arr);
 
         let end_id = op_id.inc(len as Counter);
         self.current_vv.extend_to_include_end_id(end_id);
@@ -345,9 +343,7 @@ impl Tracker {
 
         self.deleted_unknown |= fake_delete_id.is_some_and(|id| id.peer == UNKNOWN_PEER_ID);
 
-        for s in split {
-            self.update_insert_by_split(&s.arr);
-        }
+        self.update_insert_by_split(&split.arr);
 
         let result = self.rope.insert(
             to_pos,

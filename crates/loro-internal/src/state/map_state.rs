@@ -19,6 +19,14 @@ use super::{ApplyLocalOpReturn, ContainerState, DiffApplyContext};
 
 const TINY_MAP_MAX: usize = 4;
 
+/// Returns `true` when a freshly allocated `FxHashMap::with_capacity_and_hasher(len, ..)`
+/// has `capacity() == len` (exact hashbrown load-factor boundary: 3, 7, 14, 28, ...), so a
+/// single subsequent `insert` (even on an existing key) triggers a 2x bucket rehash.
+#[inline]
+pub fn fx_map_at_exact_capacity(len: usize) -> bool {
+    len == 3 || (len >= 7 && len.is_multiple_of(7) && (len / 7).is_power_of_two())
+}
+
 /// Apply the mergeable marker → `Container` boundary translation when a parent cid is known.
 ///
 /// `MapState` is used both with and without a registered parent cid (e.g. during decode), so the
@@ -889,8 +897,7 @@ mod shared_map_order_tests {
     #[test]
     fn shared_map_reserve_matches_deep_value_insert_rehash_across_boundaries() {
         for len in 0..=4096usize {
-            let at_boundary =
-                len == 3 || (len >= 7 && len.is_multiple_of(7) && (len / 7).is_power_of_two());
+            let at_boundary = fx_map_at_exact_capacity(len);
             let cap =
                 FxHashMap::<String, LoroValue>::with_capacity_and_hasher(len, Default::default())
                     .capacity();

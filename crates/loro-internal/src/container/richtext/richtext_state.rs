@@ -11,7 +11,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{ser::SerializeStruct, Serialize};
 use smallvec::SmallVec;
 use std::{
-    collections::BTreeMap,
     fmt::{Display, Formatter},
     ops::{Bound, RangeBounds},
 };
@@ -34,10 +33,7 @@ use self::query::{
 };
 
 use super::{
-    style_range_map::{
-        ActiveStyle, Elem as StyleRangeElem, StartAnchor, StylePriority, StyleRangeMap, StyleValue,
-        Styles,
-    },
+    style_range_map::{EntityTree, StyleRangeMap, Styles},
     AnchorType, RichtextSpan, StyleKey, StyleOp,
 };
 
@@ -125,32 +121,27 @@ impl<'a> Decider<'a> {
                     style_key,
                     range.clone(),
                     self.in_step,
-                    &|leaf| tree_entity_index_of_leaf(&self.text.tree, leaf),
+                    &self.text.tree,
                 );
-                if patches.len() == 1 && patches[0].0 == range {
-                    let restored = patches[0].1.as_ref();
-                    self.push_mark(StyleMark {
-                        start: ev.start,
-                        end: ev.end,
-                        key: key.clone(),
-                        value: restored.map_or(LoroValue::Null, |op| op.value.clone()),
-                        restored: restored.map(|op| op.idlp()),
-                    });
-                } else {
-                    for (sub_range, restored) in patches {
-                        let sub_start = self.text.entity_index_to_event_index(sub_range.start);
-                        let sub_end = self.text.entity_index_to_event_index(sub_range.end);
-                        if sub_start < sub_end {
-                            self.push_mark(StyleMark {
-                                start: sub_start,
-                                end: sub_end,
-                                key: key.clone(),
-                                value: restored
-                                    .as_ref()
-                                    .map_or(LoroValue::Null, |op| op.value.clone()),
-                                restored: restored.as_ref().map(|op| op.idlp()),
-                            });
-                        }
+                for (sub_range, restored) in patches {
+                    let (sub_start, sub_end) = if sub_range == range {
+                        (ev.start, ev.end)
+                    } else {
+                        (
+                            self.text.entity_index_to_event_index(sub_range.start),
+                            self.text.entity_index_to_event_index(sub_range.end),
+                        )
+                    };
+                    if sub_start < sub_end {
+                        self.push_mark(StyleMark {
+                            start: sub_start,
+                            end: sub_end,
+                            key: key.clone(),
+                            value: restored
+                                .as_ref()
+                                .map_or(LoroValue::Null, |op| op.value.clone()),
+                            restored: restored.as_ref().map(|op| op.idlp()),
+                        });
                     }
                 }
             }
@@ -941,10 +932,6 @@ impl RichtextStateChunk {
         std::str::from_utf8(&s)?;
         Ok(RichtextStateChunk::Text(TextChunk::new(s, id)))
     }
-
-    pub fn from_style(style: Arc<StyleOp>, anchor_type: AnchorType) -> Self {
-        Self::Style { style, anchor_type }
-    }
 }
 
 impl HasLength for RichtextStateChunk {
@@ -1406,56 +1393,76 @@ fn insert_stays_before_anchor(style: &StyleOp, anchor_type: AnchorType) -> bool 
         || style.info.prefer_insert_before(anchor_type)
 }
 
-fn tree_leaf_at_entity(tree: &BTree<RichtextTreeTrait>, pos: usize) -> Option<LeafIndex> {
-    let q = tree.query::<EntityQuery>(&pos)?;
-    tree.prefer_right(q.cursor).map(|c| c.leaf)
-}
-
-fn tree_entity_index_of_leaf(tree: &BTree<RichtextTreeTrait>, leaf: LeafIndex) -> usize {
+fn tree_index_from_cursor(
+    tree: &BTree<RichtextTreeTrait>,
+    cursor: Cursor,
+    pos_type: PosType,
+) -> usize {
     let mut index = 0;
-    tree.visit_previous_caches(Cursor { leaf, offset: 0 }, |cache| match cache {
+    tree.visit_previous_caches(cursor, |cache| match cache {
         generic_btree::PreviousCache::NodeCache(c) => {
-            index += c.entity_len as usize;
+            index += c.get_len(pos_type) as usize;
         }
         generic_btree::PreviousCache::PrevSiblingElem(c) => {
-            index += c.rle_len();
+            index += c.len_with(pos_type);
         }
-        generic_btree::PreviousCache::ThisElemAndOffset { offset, .. } => {
-            index += offset;
+        generic_btree::PreviousCache::ThisElemAndOffset { elem, offset } => {
+            if offset != 0 {
+                index += entity_offset_to_pos_type_offset(pos_type, elem, offset);
+            }
         }
     });
     index
 }
 
-fn tree_scan_start_anchors_in_range(
-    tree: &BTree<RichtextTreeTrait>,
-    range: Range<usize>,
-    key: &StyleKey,
-    out: &mut Vec<StylePriority>,
-) {
-    if range.is_empty() || tree.is_empty() {
-        return;
+impl EntityTree for BTree<RichtextTreeTrait> {
+    fn leaf_at_entity(&self, pos: usize) -> Option<LeafIndex> {
+        let q = self.query::<EntityQuery>(&pos)?;
+        self.prefer_right(q.cursor).map(|c| c.leaf)
     }
-    let Some(start) = tree.query::<EntityQuery>(&range.start) else {
-        return;
-    };
-    let Some(end) = tree.query::<EntityQuery>(&range.end) else {
-        return;
-    };
-    for span in tree.iter_range(start.cursor..end.cursor) {
-        let s = span.start.unwrap_or(0);
-        let e = span.end.unwrap_or(span.elem.rle_len());
-        if e <= s {
-            continue;
+
+    fn entity_index_of_leaf(&self, leaf: LeafIndex) -> usize {
+        tree_index_from_cursor(self, Cursor { leaf, offset: 0 }, PosType::Entity)
+    }
+
+    fn visit_start_anchors_in_range(
+        &self,
+        range: Range<usize>,
+        key: &StyleKey,
+        f: &mut dyn FnMut(&StyleOp),
+    ) {
+        if range.is_empty() || self.is_empty() {
+            return;
         }
-        if let RichtextStateChunk::Style {
-            style,
-            anchor_type: AnchorType::Start,
-        } = span.elem
-        {
-            if style.key == *key.key() {
-                out.push(StylePriority::from(style.as_ref()));
+        let Some(start) = self.query::<EntityQuery>(&range.start) else {
+            return;
+        };
+        let Some(end) = self.query::<EntityQuery>(&range.end) else {
+            return;
+        };
+        for span in self.iter_range(start.cursor..end.cursor) {
+            let s = span.start.unwrap_or(0);
+            let e = span.end.unwrap_or(span.elem.rle_len());
+            if e <= s {
+                continue;
             }
+            if let RichtextStateChunk::Style {
+                style,
+                anchor_type: AnchorType::Start,
+            } = span.elem
+            {
+                if style.key == *key.key() {
+                    f(style.as_ref());
+                }
+            }
+        }
+    }
+
+    fn for_each_chunk(&self, f: &mut dyn FnMut(LeafIndex, &RichtextStateChunk)) {
+        let mut cursor = self.first_leaf().map(|leaf| Cursor { leaf, offset: 0 });
+        while let Some(c) = cursor {
+            f(c.leaf, self.get_elem(c.leaf).unwrap());
+            cursor = self.next_elem(c);
         }
     }
 }
@@ -1493,137 +1500,41 @@ impl RichtextState {
     pub(crate) fn from_chunks_with_styles<I: Iterator<Item = impl Into<RichtextStateChunk>>>(
         chunks: I,
         has_closed_styles: bool,
-        unclosed_start_ids: &FxHashMap<ID, usize>,
+        unclosed_start_ids: &FxHashSet<ID>,
     ) -> Self {
         let tree: BTree<RichtextTreeTrait> = chunks.collect();
-        if !has_closed_styles && unclosed_start_ids.is_empty() {
-            return Self {
-                tree,
-                style_ranges: None,
-                cached_cursor: None,
-            };
-        }
-
-        let mut active_sets: FxHashMap<StyleKey, BTreeMap<StylePriority, Arc<StyleOp>>> =
-            FxHashMap::default();
-        let mut cur_styles = Styles::default();
-        let mut elems: Vec<StyleRangeElem> = Vec::new();
-        let mut total_len: usize = 0;
-        let mut active_by_key: FxHashMap<StyleKey, BTreeMap<StylePriority, ActiveStyle>> =
-            FxHashMap::default();
-        let mut active_count: usize = 0;
-        let mut start_leaves: FxHashMap<ID, LeafIndex> = FxHashMap::default();
-        let mut unclosed_starts: FxHashMap<ID, LeafIndex> = FxHashMap::default();
-
-        #[inline]
-        fn push_run(elems: &mut Vec<StyleRangeElem>, len: usize, styles: &Styles) {
-            if len == 0 {
-                return;
-            }
-            if let Some(last) = elems.last_mut() {
-                if last.styles == *styles {
-                    last.len += len;
-                    return;
-                }
-            }
-            elems.push(StyleRangeElem {
-                styles: styles.clone(),
-                len,
-            });
-        }
-
-        let mut cursor = tree.first_leaf().map(|leaf| Cursor { leaf, offset: 0 });
-        while let Some(c) = cursor {
-            let chunk = tree.get_elem(c.leaf).unwrap();
-            match chunk {
-                RichtextStateChunk::Text(t) => {
-                    let len = t.rle_len();
-                    push_run(&mut elems, len, &cur_styles);
-                    total_len += len;
-                }
-                RichtextStateChunk::Style { style, anchor_type } => match anchor_type {
-                    AnchorType::Start => {
-                        let id = style.id();
-                        if unclosed_start_ids.contains_key(&id) {
-                            unclosed_starts.insert(id, c.leaf);
-                            push_run(&mut elems, 1, &cur_styles);
-                        } else {
-                            start_leaves.insert(id, c.leaf);
-                            let key = style.get_style_key();
-                            let prio = StylePriority::from(style.as_ref());
-                            let set = active_sets.entry(key.clone()).or_default();
-                            set.insert(prio, style.clone());
-                            match cur_styles.get_mut(&key) {
-                                Some(existing) => {
-                                    if style.as_ref() > existing.winner().as_ref() {
-                                        *existing = StyleValue::new(style.clone());
-                                    }
-                                }
-                                None => {
-                                    cur_styles.insert(key, StyleValue::new(style.clone()));
-                                }
-                            }
-                            push_run(&mut elems, 1, &cur_styles);
-                        }
-                        total_len += 1;
-                    }
-                    AnchorType::End => {
-                        // End anchor is still covered by its own style.
-                        push_run(&mut elems, 1, &cur_styles);
-                        total_len += 1;
-
-                        let id = style.id();
-                        let start_leaf = start_leaves
-                            .remove(&id)
-                            .expect("Style start not found during bulk load");
-                        let key = style.get_style_key();
-                        let prio = StylePriority::from(style.as_ref());
-                        let prev = active_by_key.entry(key.clone()).or_default().insert(
-                            prio,
-                            ActiveStyle {
-                                op: style.clone(),
-                                start: StartAnchor::Leaf(start_leaf),
-                                end_leaf: c.leaf,
-                            },
-                        );
-                        if prev.is_none() {
-                            active_count += 1;
-                        }
-                        if let Some(set) = active_sets.get_mut(&key) {
-                            set.remove(&prio);
-                            if let Some((_, new_winner)) = set.last_key_value() {
-                                cur_styles.insert(key, StyleValue::new(new_winner.clone()));
-                            } else {
-                                cur_styles.remove(&key);
-                                active_sets.remove(&key);
-                            }
-                        }
-                    }
-                },
-            }
-            cursor = tree.next_elem(c);
-        }
-
-        let style_ranges = StyleRangeMap::from_bulk_parts(
-            elems,
-            total_len,
-            active_by_key,
-            active_count,
-            unclosed_starts,
-        );
+        let style_ranges = if has_closed_styles || !unclosed_start_ids.is_empty() {
+            Some(Box::new(StyleRangeMap::from_content_tree(
+                &tree,
+                unclosed_start_ids,
+            )))
+        } else {
+            None
+        };
 
         Self {
             tree,
-            style_ranges: Some(Box::new(style_ranges)),
+            style_ranges,
             cached_cursor: None,
         }
     }
 
     pub(crate) fn unclosed_start_entity_and_event_index(&self, id: ID) -> Option<(usize, usize)> {
         let leaf = self.style_ranges.as_ref()?.unclosed_start_leaf(id)?;
-        let cursor = Cursor { leaf, offset: 0 };
-        let entity_index = self.get_index_from_cursor(cursor, PosType::Entity)?;
-        let event_index = self.get_index_from_cursor(cursor, PosType::Event)?;
+        let mut entity_index = 0usize;
+        let mut event_index = 0usize;
+        self.tree
+            .visit_previous_caches(Cursor { leaf, offset: 0 }, |cache| match cache {
+                generic_btree::PreviousCache::NodeCache(c) => {
+                    entity_index += c.entity_len as usize;
+                    event_index += c.get_len(PosType::Event) as usize;
+                }
+                generic_btree::PreviousCache::PrevSiblingElem(c) => {
+                    entity_index += c.rle_len();
+                    event_index += c.len_with(PosType::Event);
+                }
+                generic_btree::PreviousCache::ThisElemAndOffset { .. } => {}
+            });
         Some((entity_index, event_index))
     }
 
@@ -1716,6 +1627,15 @@ impl RichtextState {
             .unwrap_or(false)
     }
 
+    /// True if any closed active style OR unclosed `StyleStart` anchor is present.
+    /// Rebuilding the content tree from plain chunks (`from_chunks`) is only valid when
+    /// this is `false`, otherwise `unclosed_starts` LeafIndex entries would be dropped.
+    pub(crate) fn has_style_anchors(&self) -> bool {
+        self.style_ranges
+            .as_ref()
+            .is_some_and(|x| x.has_style_anchors())
+    }
+
     pub(crate) fn range_has_style_key(&mut self, range: Range<usize>, key: &StyleKey) -> bool {
         self.check_cache();
         let result = match self.style_ranges.as_ref() {
@@ -1792,15 +1712,10 @@ impl RichtextState {
                 return Default::default();
             }
 
-            let tree = &self.tree;
             self.style_ranges
                 .as_ref()
                 .unwrap()
-                .get_styles_for_insert_with_resolver(
-                    entity_index,
-                    |pos| tree_leaf_at_entity(tree, pos),
-                    |leaf| tree_entity_index_of_leaf(tree, leaf),
-                )
+                .get_styles_for_insert_with_resolver(entity_index, &self.tree)
         };
         self.check_cache();
         result
@@ -1817,13 +1732,7 @@ impl RichtextState {
         let result = {
             let elem = RichtextStateChunk::try_new(text, id).unwrap();
             if let Some(style_ranges) = self.style_ranges.as_mut() {
-                let tree = &self.tree;
-                style_ranges.insert_with_resolver(
-                    entity_index,
-                    elem.rle_len(),
-                    |pos| tree_leaf_at_entity(tree, pos),
-                    |leaf| tree_entity_index_of_leaf(tree, leaf),
-                );
+                style_ranges.insert_with_resolver(entity_index, elem.rle_len(), &self.tree);
             }
             let q = &entity_index;
             if let Some(c) = self.try_get_cached_cursor(entity_index, PosType::Entity) {
@@ -1853,110 +1762,88 @@ impl RichtextState {
         result
     }
 
-    /// This is used to accept changes from DiffCalculator.
-    ///
-    /// Return (event_index, styles)
-    pub(crate) fn insert_elem_at_entity_index(
+    /// Insert a text chunk from DiffCalculator at `entity_index`, returning
+    /// `(event_index, covering_styles)` without redundant `StyleRangeMap` lookups.
+    pub(crate) fn insert_text_at_entity_index(
         &mut self,
         entity_index: usize,
-        elem: RichtextStateChunk,
+        text: TextChunk,
     ) -> (usize, &Styles) {
         self.clear_cache();
-        let result = {
-            debug_assert!(
-                entity_index <= self.len_entity(),
-                "entity_index={} len={} self={:#?}",
-                entity_index,
-                self.len_entity(),
-                &self
-            );
+        debug_assert!(
+            entity_index <= self.len_entity(),
+            "entity_index={} len={} self={:#?}",
+            entity_index,
+            self.len_entity(),
+            &self
+        );
 
-            let (c, f) = self
-                .tree
-                .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&entity_index);
-            let cursor = c.map(|x| x.cursor);
-            let event_index = f.event_index;
-            self.clear_cache();
+        let (c, f) = self
+            .tree
+            .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&entity_index);
+        let cursor = c.map(|x| x.cursor);
+        let event_index = if cursor.is_some() { f.event_index } else { 0 };
+        let elem_len = text.rle_len();
+        let elem = RichtextStateChunk::Text(text);
 
-            let style_anchor_info = match &elem {
-                RichtextStateChunk::Style { style, anchor_type } => {
-                    Some((style.clone(), *anchor_type))
-                }
-                RichtextStateChunk::Text(_) => None,
-            };
-            let elem_len = elem.rle_len();
-
-            if let Some((style, anchor_type)) = style_anchor_info {
-                if let Some(style_ranges) = self.style_ranges.as_mut() {
-                    let tree = &self.tree;
-                    style_ranges.insert_with_resolver(
-                        entity_index,
-                        elem_len,
-                        |pos| tree_leaf_at_entity(tree, pos),
-                        |leaf| tree_entity_index_of_leaf(tree, leaf),
-                    );
-                }
-                let inserted_cursor = match cursor {
-                    Some(cursor) => self.tree.insert_by_path(cursor, elem).0,
-                    None => self.tree.push(elem),
-                };
-                debug_assert!(matches!(
-                    self.tree.get_elem(inserted_cursor.leaf),
-                    Some(RichtextStateChunk::Style { .. })
-                ));
-                let style_ranges = self.ensure_style_ranges_mut();
-                match anchor_type {
-                    AnchorType::Start => {
-                        style_ranges.record_start_anchor(&style, inserted_cursor.leaf);
-                    }
-                    AnchorType::End => {
-                        style_ranges.record_end_anchor(&style, inserted_cursor.leaf);
-                    }
-                }
-                let ev = if cursor.is_some() { event_index } else { 0 };
-                (ev, &*EMPTY_STYLES)
-            } else {
-                let styles_tree = &self.tree;
-                let style_ranges = &mut self.style_ranges;
-                let has_cursor = cursor.is_some();
-                match cursor {
-                    Some(cursor) => {
-                        let styles = style_ranges
-                            .as_mut()
-                            .map(|x| {
-                                x.insert_with_resolver(
-                                    entity_index,
-                                    elem_len,
-                                    |pos| tree_leaf_at_entity(styles_tree, pos),
-                                    |leaf| tree_entity_index_of_leaf(styles_tree, leaf),
-                                )
-                            })
-                            .unwrap_or(&EMPTY_STYLES);
-                        let _ = styles;
-                        self.tree.insert_by_path(cursor, elem);
-                    }
-                    None => {
-                        if let Some(x) = style_ranges.as_mut() {
-                            x.insert_with_resolver(
-                                entity_index,
-                                elem_len,
-                                |pos| tree_leaf_at_entity(styles_tree, pos),
-                                |leaf| tree_entity_index_of_leaf(styles_tree, leaf),
-                            );
-                        }
-                        self.tree.push(elem);
-                    }
-                }
-                let styles = if let Some(x) = self.style_ranges.as_ref().filter(|x| x.has_style()) {
-                    x.get_styles_of_range(entity_index..entity_index + elem_len)
-                        .unwrap_or(&EMPTY_STYLES)
-                } else {
-                    &EMPTY_STYLES
-                };
-                (if has_cursor { event_index } else { 0 }, styles)
-            }
+        let styles: &Styles = match self.style_ranges.as_mut() {
+            Some(sr) => sr.insert_with_resolver(entity_index, elem_len, &self.tree),
+            None => &EMPTY_STYLES,
         };
-        result
+        match cursor {
+            Some(cursor) => {
+                self.tree.insert_by_path(cursor, elem);
+            }
+            None => {
+                self.tree.push(elem);
+            }
+        }
+        (event_index, styles)
+    }
+
+    /// Insert a style anchor from DiffCalculator (or local mark) at `entity_index`,
+    /// returning `(event_index, inserted_leaf)`.
+    pub(crate) fn insert_style_anchor_at_entity_index(
+        &mut self,
+        entity_index: usize,
+        style: Arc<StyleOp>,
+        anchor_type: AnchorType,
+    ) -> (usize, LeafIndex) {
+        self.clear_cache();
+        debug_assert!(
+            entity_index <= self.len_entity(),
+            "entity_index={} len={} self={:#?}",
+            entity_index,
+            self.len_entity(),
+            &self
+        );
+
+        let (c, f) = self
+            .tree
+            .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&entity_index);
+        let cursor = c.map(|x| x.cursor);
+        let event_index = if cursor.is_some() { f.event_index } else { 0 };
+
+        if let Some(style_ranges) = self.style_ranges.as_mut() {
+            style_ranges.insert_with_resolver(entity_index, 1, &self.tree);
+        }
+        let elem = RichtextStateChunk::Style {
+            style: style.clone(),
+            anchor_type,
+        };
+        let inserted_cursor = match cursor {
+            Some(cursor) => self.tree.insert_by_path(cursor, elem).0,
+            None => self.tree.push(elem),
+        };
+        debug_assert!(matches!(
+            self.tree.get_elem(inserted_cursor.leaf),
+            Some(RichtextStateChunk::Style { .. })
+        ));
+        if anchor_type == AnchorType::Start {
+            self.ensure_style_ranges_mut()
+                .record_start_anchor(&style, inserted_cursor.leaf);
+        }
+        (event_index, inserted_cursor.leaf)
     }
 
     /// Convert cursor position to event index:
@@ -2001,10 +1888,15 @@ impl RichtextState {
 
     /// This method only updates `style_ranges`.
     /// When this method is called, the style start anchor and the style end anchor should already have been inserted.
-    pub(crate) fn annotate_style_range(&mut self, range: Range<usize>, style: Arc<StyleOp>) {
+    pub(crate) fn annotate_style_range(
+        &mut self,
+        range: Range<usize>,
+        style: Arc<StyleOp>,
+        end_leaf: LeafIndex,
+    ) {
         self.check_cache();
-        self.clear_cache();
-        self.ensure_style_ranges_mut().annotate(range, style, None);
+        self.ensure_style_ranges_mut()
+            .annotate(range, style, end_leaf, None);
         self.check_cache();
     }
 
@@ -2016,15 +1908,16 @@ impl RichtextState {
         &mut self,
         range: Range<usize>,
         style: Arc<StyleOp>,
+        end_leaf: LeafIndex,
     ) -> impl Iterator<Item = (StyleMeta, usize)> + '_ {
         self.check_cache();
-        self.clear_cache();
         let mut ranges_in_entity_index: Vec<(StyleMeta, Range<usize>)> = Vec::new();
         let mut start = range.start;
         let end = range.end;
         self.ensure_style_ranges_mut().annotate(
             range,
             style,
+            end_leaf,
             Some(&mut |s, len| {
                 let range = start..start + len;
                 start += len;
@@ -2051,15 +1944,7 @@ impl RichtextState {
 
     /// init style ranges if not initialized
     fn ensure_style_ranges_mut(&mut self) -> &mut StyleRangeMap {
-        self.clear_cache();
-        let result = {
-            if self.style_ranges.is_none() {
-                self.style_ranges = Some(Box::default());
-            }
-
-            self.style_ranges.as_mut().unwrap()
-        };
-        result
+        self.style_ranges.get_or_insert_with(Box::default)
     }
 
     pub(crate) fn get_char_by_event_index(&self, pos: usize) -> Result<char, ()> {
@@ -2172,23 +2057,42 @@ impl RichtextState {
         cursor: generic_btree::Cursor,
         pos_type: PosType,
     ) -> Option<usize> {
-        let mut index = 0;
-        self.tree
-            .visit_previous_caches(cursor, |cache| match cache {
-                generic_btree::PreviousCache::NodeCache(c) => {
-                    index += c.get_len(pos_type) as usize;
-                }
-                generic_btree::PreviousCache::PrevSiblingElem(c) => {
-                    index += c.len_with(pos_type);
-                }
-                generic_btree::PreviousCache::ThisElemAndOffset { elem, offset } => {
-                    if offset != 0 {
-                        index += entity_offset_to_pos_type_offset(pos_type, elem, offset)
-                    }
-                }
-            });
+        Some(tree_index_from_cursor(&self.tree, cursor, pos_type))
+    }
 
-        Some(index)
+    fn query_range_cursors(
+        &self,
+        start_index: usize,
+        end_index: usize,
+        pos_type: PosType,
+    ) -> (
+        Option<generic_btree::QueryResult>,
+        Option<generic_btree::QueryResult>,
+    ) {
+        match pos_type {
+            PosType::Bytes => (
+                self.tree.query::<ByteQuery>(&start_index),
+                self.tree.query::<query::EndQuery<ByteQueryT>>(&end_index),
+            ),
+            PosType::Unicode => (
+                self.tree.query::<UnicodeQuery>(&start_index),
+                self.tree
+                    .query::<query::EndQuery<UnicodeQueryT>>(&end_index),
+            ),
+            PosType::Utf16 => (
+                self.tree.query::<Utf16Query>(&start_index),
+                self.tree.query::<query::EndQuery<Utf16QueryT>>(&end_index),
+            ),
+            PosType::Entity => (
+                self.tree.query::<EntityQuery>(&start_index),
+                self.tree.query::<EntityQuery>(&end_index),
+            ),
+            PosType::Event => (
+                self.tree.query::<EventIndexQuery>(&start_index),
+                self.tree
+                    .query::<query::EndQuery<EventIndexQueryT>>(&end_index),
+            ),
+        }
     }
 
     pub(crate) fn get_text_entity_ranges(
@@ -2212,40 +2116,8 @@ impl RichtextState {
             }
 
             let mut ans: EntityRanges = SmallVec::new();
-            let (start, end) = match pos_type {
-                PosType::Bytes => (
-                    self.tree.query::<ByteQuery>(&pos).unwrap().cursor,
-                    self.tree
-                        .query::<query::EndQuery<ByteQueryT>>(&(pos + len))
-                        .unwrap()
-                        .cursor,
-                ),
-                PosType::Unicode => (
-                    self.tree.query::<UnicodeQuery>(&pos).unwrap().cursor,
-                    self.tree
-                        .query::<query::EndQuery<UnicodeQueryT>>(&(pos + len))
-                        .unwrap()
-                        .cursor,
-                ),
-                PosType::Utf16 => (
-                    self.tree.query::<Utf16Query>(&pos).unwrap().cursor,
-                    self.tree
-                        .query::<query::EndQuery<Utf16QueryT>>(&(pos + len))
-                        .unwrap()
-                        .cursor,
-                ),
-                PosType::Entity => (
-                    self.tree.query::<EntityQuery>(&pos).unwrap().cursor,
-                    self.tree.query::<EntityQuery>(&(pos + len)).unwrap().cursor,
-                ),
-                PosType::Event => (
-                    self.tree.query::<EventIndexQuery>(&pos).unwrap().cursor,
-                    self.tree
-                        .query::<query::EndQuery<EventIndexQueryT>>(&(pos + len))
-                        .unwrap()
-                        .cursor,
-                ),
-            };
+            let (start_q, end_q) = self.query_range_cursors(pos, pos + len, pos_type);
+            let (start, end) = (start_q.unwrap().cursor, end_q.unwrap().cursor);
 
             // TODO: assert end cursor is valid
             let mut entity_index = self.get_entity_index_from_path(start);
@@ -2369,30 +2241,8 @@ impl RichtextState {
         self.check_cache();
         let result = {
             // 1. Convert start/end pos to cursors
-            let (start_query, end_query) = match pos_type {
-                PosType::Event => (
-                    self.tree.query::<EventIndexQuery>(&start_index),
-                    self.tree
-                        .query::<query::EndQuery<EventIndexQueryT>>(&end_index),
-                ),
-                PosType::Bytes => (
-                    self.tree.query::<ByteQuery>(&start_index),
-                    self.tree.query::<query::EndQuery<ByteQueryT>>(&end_index),
-                ),
-                PosType::Unicode => (
-                    self.tree.query::<UnicodeQuery>(&start_index),
-                    self.tree
-                        .query::<query::EndQuery<UnicodeQueryT>>(&end_index),
-                ),
-                PosType::Utf16 => (
-                    self.tree.query::<Utf16Query>(&start_index),
-                    self.tree.query::<query::EndQuery<Utf16QueryT>>(&end_index),
-                ),
-                PosType::Entity => (
-                    self.tree.query::<EntityQuery>(&start_index),
-                    self.tree.query::<EntityQuery>(&end_index),
-                ),
-            };
+            let (start_query, end_query) =
+                self.query_range_cursors(start_index, end_index, pos_type);
 
             let start_cursor = start_query
                 .ok_or(LoroError::OutOfBound {
@@ -2540,10 +2390,11 @@ impl RichtextState {
             let start_cursor = start.unwrap().cursor();
             let elem = self.tree.get_elem(start_cursor.leaf).unwrap();
 
-            if elem.rle_len() >= start_cursor.offset + len {
+            let mut drained_starts: SmallVec<[Arc<StyleOp>; 2]> = SmallVec::new();
+            let mut drained_ends: SmallVec<[Arc<StyleOp>; 2]> = SmallVec::new();
+            let end_event_index = if elem.rle_len() >= start_cursor.offset + len {
                 // drop in place
                 let mut event_len = 0;
-                let mut drained_style: Option<(Arc<StyleOp>, AnchorType)> = None;
                 let text_leaf = matches!(elem, RichtextStateChunk::Text(_));
                 let (leaf_survived, _) =
                     self.tree.update_leaf(start_cursor.leaf, |elem| match elem {
@@ -2559,7 +2410,10 @@ impl RichtextState {
                             (true, next.map(RichtextStateChunk::Text), None)
                         }
                         RichtextStateChunk::Style { style, anchor_type } => {
-                            drained_style = Some((style.clone(), *anchor_type));
+                            match anchor_type {
+                                AnchorType::Start => drained_starts.push(style.clone()),
+                                AnchorType::End => drained_ends.push(style.clone()),
+                            }
                             if let Some(f) = f {
                                 let v = std::mem::replace(
                                     elem,
@@ -2572,31 +2426,6 @@ impl RichtextState {
                             (true, None, None)
                         }
                     });
-
-                let mut affected_range = None;
-                if let Some(s) = self.style_ranges.as_mut() {
-                    s.delete(pos..pos + len);
-                    if let Some((style, anchor_type)) = drained_style {
-                        let tree = &self.tree;
-                        let single = [style];
-                        affected_range = match anchor_type {
-                            AnchorType::Start => s.apply_drained_anchors(
-                                pos,
-                                &single,
-                                &[],
-                                |leaf| tree_entity_index_of_leaf(tree, leaf),
-                                |r, k, out| tree_scan_start_anchors_in_range(tree, r, k, out),
-                            ),
-                            AnchorType::End => s.apply_drained_anchors(
-                                pos,
-                                &[],
-                                &single,
-                                |leaf| tree_entity_index_of_leaf(tree, leaf),
-                                |r, k, out| tree_scan_start_anchors_in_range(tree, r, k, out),
-                            ),
-                        };
-                    }
-                }
 
                 // A partial deletion leaves the same text leaf at the same
                 // prefix. A whole-leaf deletion or anchor removal stays cold.
@@ -2616,23 +2445,11 @@ impl RichtextState {
                     self.check_cache();
                 }
 
-                DrainInfo {
-                    start_event_index: start_f.event_index,
-                    end_event_index: (start_f.event_index + event_len),
-                    affected_style_range: affected_range.map(|entity_range| {
-                        (
-                            entity_range.clone(),
-                            self.entity_index_to_event_index(entity_range.start)
-                                ..self.entity_index_to_event_index(entity_range.end),
-                        )
-                    }),
-                }
+                start_f.event_index + event_len
             } else {
                 let (end, end_f) = self
                     .tree
                     .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&range.end);
-                let mut drained_starts: Vec<Arc<StyleOp>> = Vec::new();
-                let mut drained_ends: Vec<Arc<StyleOp>> = Vec::new();
                 for iter in generic_btree::iter::Drain::new(&mut self.tree, start, end) {
                     if let RichtextStateChunk::Style { style, anchor_type } = &iter {
                         match anchor_type {
@@ -2644,33 +2461,23 @@ impl RichtextState {
                         f(iter)
                     }
                 }
+                end_f.event_index
+            };
 
-                let mut affected_range = None;
-                if let Some(s) = self.style_ranges.as_mut() {
-                    s.delete(pos..pos + len);
-                    if !drained_starts.is_empty() || !drained_ends.is_empty() {
-                        let tree = &self.tree;
-                        affected_range = s.apply_drained_anchors(
-                            pos,
-                            &drained_starts,
-                            &drained_ends,
-                            |leaf| tree_entity_index_of_leaf(tree, leaf),
-                            |r, k, out| tree_scan_start_anchors_in_range(tree, r, k, out),
-                        );
-                    }
-                }
+            let affected_range = self.style_ranges.as_mut().and_then(|s| {
+                s.apply_drain(pos..pos + len, &drained_starts, &drained_ends, &self.tree)
+            });
 
-                DrainInfo {
-                    start_event_index: start_f.event_index,
-                    end_event_index: end_f.event_index,
-                    affected_style_range: affected_range.map(|entity_range| {
-                        (
-                            entity_range.clone(),
-                            self.entity_index_to_event_index(entity_range.start)
-                                ..self.entity_index_to_event_index(entity_range.end),
-                        )
-                    }),
-                }
+            DrainInfo {
+                start_event_index: start_f.event_index,
+                end_event_index,
+                affected_style_range: affected_range.map(|entity_range| {
+                    (
+                        entity_range.clone(),
+                        self.entity_index_to_event_index(entity_range.start)
+                            ..self.entity_index_to_event_index(entity_range.end),
+                    )
+                }),
             }
         };
         result
@@ -2745,19 +2552,14 @@ impl RichtextState {
             panic!("Cannot mark an empty tree");
         }
 
-        self.insert_elem_at_entity_index(
-            range.end,
-            RichtextStateChunk::from_style(style.clone(), AnchorType::End),
-        );
-        self.insert_elem_at_entity_index(
-            range.start,
-            RichtextStateChunk::from_style(style.clone(), AnchorType::Start),
-        );
+        let (_, end_leaf) =
+            self.insert_style_anchor_at_entity_index(range.end, style.clone(), AnchorType::End);
+        self.insert_style_anchor_at_entity_index(range.start, style.clone(), AnchorType::Start);
         // end_entity_index + 2, because
         // 1. We inserted a start anchor before end_entity_index, so we need to +1
         // 2. We need to include the end anchor in the range, so we need to +1
         self.ensure_style_ranges_mut()
-            .annotate(range.start..range.end + 2, style, None);
+            .annotate(range.start..range.end + 2, style, end_leaf, None);
         self.check_cache();
     }
 
@@ -2808,7 +2610,7 @@ impl RichtextState {
         in_step: impl Fn(&StyleOp) -> bool,
         may_revert: impl Fn(&StyleOp) -> bool,
         diff_styled: &[Range<usize>],
-        step_ops: usize,
+        has_step_ops: bool,
     ) -> Option<UndoStyleOverrides> {
         let style_ranges = self.style_ranges.as_ref()?;
         if !style_ranges.has_style() {
@@ -2841,10 +2643,8 @@ impl RichtextState {
         let diff_merged = merge_ranges(diff_windows);
 
         let mut visit_windows = diff_merged.clone();
-        if step_ops > 0 {
-            let step_ranges = style_ranges.active_ranges_matching(in_step, &|leaf| {
-                tree_entity_index_of_leaf(&self.tree, leaf)
-            });
+        if has_step_ops {
+            let step_ranges = style_ranges.active_ranges_matching(in_step, &self.tree);
             for r in step_ranges {
                 visit_windows.push(r.start.min(len)..r.end.min(len));
             }
@@ -2858,7 +2658,7 @@ impl RichtextState {
                 continue;
             }
             let start_pos = w.start.max(done);
-            style_ranges.walk_from(start_pos, true, |range, styles| {
+            style_ranges.walk_forward_from(start_pos, |range, styles| {
                 if range.start >= w.end {
                     return false;
                 }
@@ -2940,6 +2740,33 @@ impl RichtextState {
         result
     }
 
+    pub(crate) fn to_text_delta(&self) -> Vec<crate::handler::TextDelta> {
+        let mut delta = Vec::new();
+        let mut last_meta: Option<StyleMeta> = None;
+        for span in self.iter() {
+            if span.text.as_str().is_empty() {
+                continue;
+            }
+            // Compare effective styles here; incremental diffs must keep null removals.
+            if last_meta
+                .as_ref()
+                .is_some_and(|m| m.same_effective_values(&span.attributes))
+            {
+                if let Some(crate::handler::TextDelta::Insert { insert, .. }) = delta.last_mut() {
+                    insert.push_str(span.text.as_str());
+                    continue;
+                }
+            }
+            let next_attr = span.attributes.to_option_map_without_null_value();
+            delta.push(crate::handler::TextDelta::Insert {
+                insert: span.text.as_str().to_string(),
+                attributes: next_attr,
+            });
+            last_meta = Some(span.attributes);
+        }
+        delta
+    }
+
     #[allow(unused)]
     pub fn to_vec(&self) -> Vec<RichtextSpan> {
         self.iter().collect()
@@ -2988,7 +2815,7 @@ impl RichtextState {
             self.tree.node_len(),
             self.style_ranges
                 .as_ref()
-                .map(|x| x.tree.node_len())
+                .map(|x| x.node_len())
                 .unwrap_or(0),
             self.tree.root_cache().bytes
         );
@@ -3002,151 +2829,9 @@ impl RichtextState {
             return;
         }
 
-        // A start anchor whose end is not in the state (a version that holds a
-        // mark's `StyleStart` but not its `StyleEnd`, loro-dev/loro#1165) styles
-        // nothing, so it has no style range.
-        let closed: FxHashSet<&Arc<StyleOp>> = self
-            .iter_chunk()
-            .filter_map(|c| match c {
-                RichtextStateChunk::Style {
-                    style,
-                    anchor_type: AnchorType::End,
-                } => Some(style),
-                _ => None,
-            })
-            .collect();
-
-        // Sweep the content tree to compute expected active styles (Level B)
-        // and expected winning style ranges (Level A).
-        let mut expected_active: FxHashMap<ID, (LeafIndex, LeafIndex, Arc<StyleOp>)> =
-            FxHashMap::default();
-        let mut expected_unclosed: FxHashMap<ID, LeafIndex> = FxHashMap::default();
-        let mut start_leaves: FxHashMap<ID, LeafIndex> = FxHashMap::default();
-        let mut active_sets: FxHashMap<StyleKey, BTreeMap<StylePriority, Arc<StyleOp>>> =
-            FxHashMap::default();
-        let mut cur_styles = Styles::default();
-        let mut expected_runs: Vec<(Range<usize>, Styles)> = Vec::new();
-        let mut entity_idx = 0usize;
-
-        let mut push_expected = |len: usize, styles: &Styles| {
-            if len == 0 || styles.is_empty() {
-                entity_idx += len;
-                return;
-            }
-            let r = entity_idx..entity_idx + len;
-            entity_idx += len;
-            if let Some((last_r, last_s)) = expected_runs.last_mut() {
-                if last_r.end == r.start && last_s == styles {
-                    last_r.end = r.end;
-                    return;
-                }
-            }
-            expected_runs.push((r, styles.clone()));
-        };
-
-        let mut cursor = self
-            .tree
-            .first_leaf()
-            .map(|leaf| Cursor { leaf, offset: 0 });
-        while let Some(c) = cursor {
-            let chunk = self.tree.get_elem(c.leaf).unwrap();
-            match chunk {
-                RichtextStateChunk::Text(t) => {
-                    push_expected(t.rle_len(), &cur_styles);
-                }
-                RichtextStateChunk::Style { style, anchor_type } => match anchor_type {
-                    AnchorType::Start => {
-                        if closed.contains(style) {
-                            start_leaves.insert(style.id(), c.leaf);
-                            let key = style.get_style_key();
-                            let prio = StylePriority::from(style.as_ref());
-                            active_sets
-                                .entry(key.clone())
-                                .or_default()
-                                .insert(prio, style.clone());
-                            match cur_styles.get_mut(&key) {
-                                Some(existing) => {
-                                    if style.as_ref() > existing.winner().as_ref() {
-                                        *existing = StyleValue::new(style.clone());
-                                    }
-                                }
-                                None => {
-                                    cur_styles.insert(key, StyleValue::new(style.clone()));
-                                }
-                            }
-                        } else {
-                            expected_unclosed.insert(style.id(), c.leaf);
-                        }
-                        push_expected(1, &cur_styles);
-                    }
-                    AnchorType::End => {
-                        push_expected(1, &cur_styles);
-                        let start_leaf = start_leaves
-                            .remove(&style.id())
-                            .expect("End anchor without Start anchor");
-                        expected_active.insert(style.id(), (start_leaf, c.leaf, style.clone()));
-                        let key = style.get_style_key();
-                        let prio = StylePriority::from(style.as_ref());
-                        if let Some(set) = active_sets.get_mut(&key) {
-                            set.remove(&prio);
-                            if let Some((_, w)) = set.last_key_value() {
-                                cur_styles.insert(key, StyleValue::new(w.clone()));
-                            } else {
-                                cur_styles.remove(&key);
-                                active_sets.remove(&key);
-                            }
-                        }
-                    }
-                },
-            }
-            cursor = self.tree.next_elem(c);
-        }
-
-        if let Some(s) = &self.style_ranges {
-            assert_eq!(
-                s.active_count(),
-                expected_active.len(),
-                "active_count mismatch"
-            );
-            assert_eq!(
-                s.unclosed_starts(),
-                &expected_unclosed,
-                "unclosed_starts mismatch"
-            );
-            for (key, map) in s.active_by_key() {
-                for (prio, active) in map {
-                    assert_eq!(*prio, StylePriority::from(active.op.as_ref()));
-                    assert_eq!(*key, active.op.get_style_key());
-                    let (exp_start, exp_end, exp_op) = expected_active
-                        .remove(&active.op.id())
-                        .expect("unexpected active style in StyleRangeMap");
-                    assert_eq!(active.start, StartAnchor::Leaf(exp_start));
-                    assert_eq!(active.end_leaf, exp_end);
-                    assert_eq!(active.op, exp_op);
-                }
-            }
-            assert!(
-                expected_active.is_empty(),
-                "missing active styles in StyleRangeMap"
-            );
-
-            let mut actual_runs: Vec<(Range<usize>, Styles)> = Vec::new();
-            for (r, styles) in s.iter() {
-                if let Some((last_r, last_s)) = actual_runs.last_mut() {
-                    if last_r.end == r.start && last_s == styles {
-                        last_r.end = r.end;
-                        continue;
-                    }
-                }
-                actual_runs.push((r, styles.clone()));
-            }
-            assert_eq!(
-                actual_runs, expected_runs,
-                "StyleRangeMap winning ranges mismatch"
-            );
-        } else {
-            assert!(expected_active.is_empty());
-            assert!(expected_unclosed.is_empty());
+        match &self.style_ranges {
+            Some(s) => s.verify_against_tree(&self.tree),
+            None => StyleRangeMap::assert_tree_has_no_styles(&self.tree),
         }
     }
 
@@ -3375,6 +3060,40 @@ impl RichtextState {
         };
         self.check_cache();
         result
+    }
+
+    /// Validates that `pos` lies on a Unicode scalar boundary in `pos_type`.
+    /// Out-of-bounds positions (`pos > len`) return `Ok(())` so callers handle
+    /// bounds checks independently.
+    pub(crate) fn validate_boundary(&self, pos: usize, pos_type: PosType) -> LoroResult<()> {
+        let err = match pos_type {
+            PosType::Bytes => LoroError::UTF8InUnicodeCodePoint { pos },
+            PosType::Utf16 => LoroError::UTF16InUnicodeCodePoint { pos },
+            PosType::Event if cfg!(feature = "wasm") => LoroError::UTF16InUnicodeCodePoint { pos },
+            _ => return Ok(()),
+        };
+        let len = self.len(pos_type);
+        if pos > len || len == self.len_unicode() {
+            return Ok(());
+        }
+        let event_idx = if pos_type == PosType::Event {
+            pos
+        } else {
+            self.index_to_event_index(pos, pos_type)
+        };
+        let unicode_pos = self.event_index_to_unicode_index(event_idx);
+        let roundtrip_event = self.index_to_event_index(unicode_pos, PosType::Unicode);
+        let roundtrip_pos = if pos_type == PosType::Event {
+            Some(roundtrip_event)
+        } else if roundtrip_event <= self.len_event() {
+            Some(self.event_index_to_index(roundtrip_event, pos_type))
+        } else {
+            None
+        };
+        if roundtrip_pos != Some(pos) {
+            return Err(err);
+        }
+        Ok(())
     }
 }
 

@@ -202,6 +202,7 @@ export class Awareness<T extends Value = Value> {
 
   destroy() {
     clearInterval(this.timer);
+    this.timer = undefined;
     this.listeners.clear();
   }
 
@@ -309,6 +310,7 @@ export class EphemeralStore<
 
   destroy() {
     clearInterval(this.timer);
+    this.timer = undefined;
   }
 
   subscribe(listener: EphemeralListener) {
@@ -552,12 +554,13 @@ function decorateMethod(prototype: object, method: PropertyKey) {
     return synthetic;
   }
 
-  const origTextMark = LoroText.prototype.mark;
-  LoroText.prototype.mark = function (
-    this: LoroText,
+  function callWithFastRange(
+    target: LoroText,
     range: { start: number; end: number },
     key: string,
-    value: Value,
+    value: Value | undefined,
+    hasValue: boolean,
+    origMethod: Function,
   ) {
     if (range != null && typeof range === "object" && typeof key === "string") {
       const startRaw = (range as any).start;
@@ -566,23 +569,37 @@ function decorateMethod(prototype: object, method: PropertyKey) {
         const endRaw = (range as any).end;
         const end = toFastU32(endRaw);
         if (end >= 0) {
-          return (this as any)._markRange(start, end, key, value);
+          return hasValue
+            ? (target as any)._markRange(start, end, key, value)
+            : (target as any)._unmarkRange(start, end, key);
         }
         const synthetic: Record<string, unknown> = Object.create(null);
         synthetic.start = start;
         if (endRaw !== undefined || "end" in range) {
           synthetic.end = endRaw;
         }
-        return origTextMark.call(this, synthetic as any, key, value);
+        return hasValue
+          ? origMethod.call(target, synthetic, key, value)
+          : origMethod.call(target, synthetic, key);
       }
-      return origTextMark.call(
-        this,
-        buildFallbackRange(range as any, startRaw) as any,
-        key,
-        value,
-      );
+      const fallback = buildFallbackRange(range as any, startRaw);
+      return hasValue
+        ? origMethod.call(target, fallback, key, value)
+        : origMethod.call(target, fallback, key);
     }
-    return origTextMark.call(this, range, key, value);
+    return hasValue
+      ? origMethod.call(target, range, key, value)
+      : origMethod.call(target, range, key);
+  }
+
+  const origTextMark = LoroText.prototype.mark;
+  LoroText.prototype.mark = function (
+    this: LoroText,
+    range: { start: number; end: number },
+    key: string,
+    value: Value,
+  ) {
+    return callWithFastRange(this, range, key, value, true, origTextMark);
   };
 
   const origTextUnmark = LoroText.prototype.unmark;
@@ -591,29 +608,7 @@ function decorateMethod(prototype: object, method: PropertyKey) {
     range: { start: number; end: number },
     key: string,
   ) {
-    if (range != null && typeof range === "object" && typeof key === "string") {
-      const startRaw = (range as any).start;
-      const start = toFastU32(startRaw);
-      if (start >= 0) {
-        const endRaw = (range as any).end;
-        const end = toFastU32(endRaw);
-        if (end >= 0) {
-          return (this as any)._unmarkRange(start, end, key);
-        }
-        const synthetic: Record<string, unknown> = Object.create(null);
-        synthetic.start = start;
-        if (endRaw !== undefined || "end" in range) {
-          synthetic.end = endRaw;
-        }
-        return origTextUnmark.call(this, synthetic as any, key);
-      }
-      return origTextUnmark.call(
-        this,
-        buildFallbackRange(range as any, startRaw) as any,
-        key,
-      );
-    }
-    return origTextUnmark.call(this, range, key);
+    return callWithFastRange(this, range, key, undefined, false, origTextUnmark);
   };
 }
 

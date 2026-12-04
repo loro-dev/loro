@@ -869,21 +869,14 @@ impl DiffCalculatorTrait for MapDiffCalculator {
                 h.ensure_shallow_map_seeded(self.container_idx);
                 let checkout_index = &h.get_checkout_index().map;
                 let keys = std::mem::take(&mut self.changed);
-                let max_lamport_for = |frontiers: &Frontiers| -> Lamport {
-                    if frontiers.is_empty() {
-                        return 0;
-                    }
-                    if frontiers.len() > 32 {
-                        return Lamport::MAX;
-                    }
-                    frontiers
-                        .iter()
-                        .map(|id| oplog.get_max_lamport_at(id))
-                        .max()
-                        .unwrap_or(0)
+                let from_bound = crate::history_cache::VersionLamportBound {
+                    vv: from_vv,
+                    max_lamport: max_lamport_for_frontiers(oplog, from_frontiers),
                 };
-                let from_max_lamport = max_lamport_for(from_frontiers);
-                let to_max_lamport = max_lamport_for(to_frontiers);
+                let to_bound = crate::history_cache::VersionLamportBound {
+                    vv: to_vv,
+                    max_lamport: max_lamport_for_frontiers(oplog, to_frontiers),
+                };
                 // Every key whose winning op differs is emitted, even when both
                 // winners carry the same value: the state keeps the winner's
                 // lamport/peer, and a shallow root state encoded from stale
@@ -894,10 +887,8 @@ impl DiffCalculatorTrait for MapDiffCalculator {
                 // is never fetched here.
                 let changed = checkout_index.changed_winners_for_keys(
                     self.container_idx,
-                    from_vv,
-                    to_vv,
-                    from_max_lamport,
-                    to_max_lamport,
+                    from_bound,
+                    to_bound,
                     keys.into_keys(),
                     oplog,
                 );
@@ -995,10 +986,7 @@ impl generic_btree::rle::Mergeable for LinearListSlice {
                     return false;
                 }
                 match (&l.values, &r.values) {
-                    (Either::Left(lv), Either::Left(rv)) => {
-                        let mut probe = lv.clone();
-                        probe.extend_if_adjacent(rv)
-                    }
+                    (Either::Left(lv), Either::Left(rv)) => lv.is_followed_by(rv),
                     _ => false,
                 }
             }
@@ -1482,6 +1470,20 @@ struct FullTracker {
     vv: VersionVector,
 }
 
+fn max_lamport_for_frontiers(oplog: &OpLog, frontiers: &Frontiers) -> Lamport {
+    if frontiers.is_empty() {
+        return 0;
+    }
+    if frontiers.len() > 32 {
+        return Lamport::MAX;
+    }
+    frontiers
+        .iter()
+        .map(|id| oplog.get_max_lamport_at(id))
+        .max()
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Default)]
 struct StyleTable {
     entries: Vec<(Arc<StyleOp>, usize)>,
@@ -1500,6 +1502,21 @@ impl StyleTable {
         self.id_to_idx.insert(ID::new(op.peer, op.cnt), idx);
         self.entries.push((op, end_pos));
         idx
+    }
+
+    #[inline]
+    fn style(&self, idx: usize) -> &Arc<StyleOp> {
+        &self.entries[idx].0
+    }
+
+    #[inline]
+    fn end_pos(&self, idx: usize) -> usize {
+        self.entries[idx].1
+    }
+
+    #[inline]
+    fn set_end_pos(&mut self, idx: usize, end_pos: usize) {
+        self.entries[idx].1 = end_pos;
     }
 
     #[inline]
@@ -1844,11 +1861,11 @@ impl RichtextDiffCalculator {
                     let id = op.id();
                     let start_id = ID::new(id.peer, id.counter - 1);
                     if let Some(style_id) = styles.get_idx(start_id) {
-                        let (_start_op, end_pos) = &styles.entries[style_id];
+                        let end_pos = styles.end_pos(style_id);
                         tracker.insert(
                             op.id_full(),
                             // need to shift 1 because we insert the start style anchor before this pos
-                            (*end_pos + 1).min(tracker.len()),
+                            (end_pos + 1).min(tracker.len()),
                             RichtextChunk::new_style_anchor(style_id as u32, AnchorType::End),
                         );
                     } else {
@@ -1934,7 +1951,6 @@ impl RichtextDiffCalculator {
         let chunks = oplog.with_history_cache(|h| h.find_text_chunks_in_shallow_root_order(idx));
         let mut pos = 0;
         let mut seed_items = Vec::new();
-        let mut style_id_to_index = FxHashMap::default();
         for chunk in chunks {
             match chunk {
                 RichtextStateChunk::Text(text) => {
@@ -1966,16 +1982,12 @@ impl RichtextDiffCalculator {
                         continue;
                     }
 
-                    let style_id = if let Some(id) = style_id_to_index.get(&style.id()) {
-                        *id
-                    } else {
-                        let id = styles.push(style.clone(), pos);
-                        style_id_to_index.insert(style.id(), id);
-                        id
-                    };
+                    let style_id = styles
+                        .get_idx(style.id())
+                        .unwrap_or_else(|| styles.push(style.clone(), pos));
 
                     if anchor_type == AnchorType::End {
-                        styles.entries[style_id].1 = pos.saturating_sub(1);
+                        styles.set_end_pos(style_id, pos.saturating_sub(1));
                     }
 
                     seed_items.push(SeedItem {
@@ -2293,7 +2305,7 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                 RichtextChunkValue::StyleAnchor { id, anchor_type } => {
                     delta.push_insert(
                         RichtextStateChunk::Style {
-                            style: styles.entries[id as usize].0.clone(),
+                            style: styles.style(id as usize).clone(),
                             anchor_type,
                         },
                         (),
@@ -2737,21 +2749,8 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
         };
 
         if is_checkout {
-            let max_lamport_for = |frontiers: &Frontiers| -> Lamport {
-                if frontiers.is_empty() {
-                    return 0;
-                }
-                if frontiers.len() > 32 {
-                    return Lamport::MAX;
-                }
-                frontiers
-                    .iter()
-                    .map(|id| oplog.get_max_lamport_at(id))
-                    .max()
-                    .unwrap_or(0)
-            };
-            let from_max_lamport = max_lamport_for(info.from_frontiers);
-            let to_max_lamport = max_lamport_for(info.to_frontiers);
+            let from_max_lamport = max_lamport_for_frontiers(oplog, info.from_frontiers);
+            let to_max_lamport = max_lamport_for_frontiers(oplog, info.to_frontiers);
             oplog.with_history_cache(|history_cache| {
                 let checkout_index = &history_cache.get_checkout_index().movable_list;
                 element_changes.retain(|id, change| {

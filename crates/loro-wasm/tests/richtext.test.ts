@@ -739,7 +739,7 @@ describe.each(["none", "after", "before", "both"] as const)(
 );
 
 describe("mark and unmark range property reads", () => {
-  it("reads start and end getters only once on both fast and fallback paths", () => {
+  it("reads start and end getters once and short-circuits end on invalid start", () => {
     const doc = new LoroDoc();
     const text = doc.getText("text");
     text.insert(0, "abc");
@@ -783,7 +783,6 @@ describe("mark and unmark range property reads", () => {
     expect(unmarkEndReads).toBe(1);
     expect(text.toDelta()).toEqual([{ insert: "abc" }]);
 
-    // Invalid range falling back to original serde binding also reads getters once.
     let badStartReads = 0;
     expect(() =>
       text.mark(
@@ -800,46 +799,27 @@ describe("mark and unmark range property reads", () => {
     ).toThrow();
     expect(badStartReads).toBe(1);
 
-    // Invalid start must not evaluate end's getter on mark or unmark.
     let endGetterCalled = false;
-    expect(() =>
-      text.mark(
-        {
-          start: -1,
-          get end(): number {
-            endGetterCalled = true;
-            throw new Error("end getter");
-          },
-        },
-        "bold",
-        true,
-      ),
-    ).toThrow();
+    const badRange = {
+      start: -1,
+      get end(): number {
+        endGetterCalled = true;
+        throw new Error("end getter");
+      },
+    };
+    expect(() => text.mark(badRange, "bold", true)).toThrow();
+    expect(() => text.unmark(badRange, "bold")).toThrow();
     expect(endGetterCalled).toBe(false);
+  });
 
-    expect(() =>
-      text.unmark(
-        {
-          start: -1,
-          get end(): number {
-            endGetterCalled = true;
-            throw new Error("end getter");
-          },
-        },
-        "bold",
-      ),
-    ).toThrow();
-    expect(endGetterCalled).toBe(false);
+  it("preserves serde diagnostics for missing and explicit-undefined start fields", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    text.insert(0, "abc");
 
-    // Missing start preserves serde's exact missing-field diagnostic.
-    expect(() => text.mark({ end: 3 } as any, "bold", true)).toThrow(
-      /missing field `start`/,
-    );
-    expect(() => text.unmark({ end: 3 } as any, "bold")).toThrow(
-      /missing field `start`/,
-    );
+    expect(() => text.mark({ end: 3 } as any, "bold", true)).toThrow(/missing field `start`/);
+    expect(() => text.unmark({ end: 3 } as any, "bold")).toThrow(/missing field `start`/);
 
-    // Explicit undefined start preserves unit-value diagnostic without reading end.
     let undefEndCalled = false;
     expect(() =>
       text.mark(
@@ -855,11 +835,13 @@ describe("mark and unmark range property reads", () => {
       ),
     ).toThrow(/invalid type: unit value/);
     expect(undefEndCalled).toBe(false);
+  });
 
-    // Proxy get trap and throwing getOwnPropertyDescriptor trap match baseline semantics.
-    const proxyDoc = new LoroDoc();
-    const proxyText = proxyDoc.getText("text");
-    proxyText.insert(0, "abc");
+  it("supports Proxy get traps without getOwnPropertyDescriptor and BigInt range fields", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    text.insert(0, "abc");
+
     const remappedProxy = new Proxy(
       { start: 0, end: 3 },
       {
@@ -872,18 +854,15 @@ describe("mark and unmark range property reads", () => {
         },
       },
     );
-    proxyText.mark(remappedProxy, "bold", true);
-    expect(proxyText.toDelta()).toEqual([
+    text.mark(remappedProxy, "bold", true);
+    expect(text.toDelta()).toEqual([
       { insert: "a" },
       { insert: "bc", attributes: { bold: true } },
     ]);
-    proxyText.unmark(remappedProxy, "bold");
-    expect(proxyText.toDelta()).toEqual([{ insert: "abc" }]);
+    text.unmark(remappedProxy, "bold");
+    expect(text.toDelta()).toEqual([{ insert: "abc" }]);
 
-    // BigInt range fields continue to work identically to serde_wasm_bindgen.
-    proxyText.mark({ start: BigInt(0) as any, end: BigInt(3) as any }, "bold", true);
-    expect(proxyText.toDelta()).toEqual([
-      { insert: "abc", attributes: { bold: true } },
-    ]);
+    text.mark({ start: BigInt(0) as any, end: BigInt(3) as any }, "bold", true);
+    expect(text.toDelta()).toEqual([{ insert: "abc", attributes: { bold: true } }]);
   });
 });

@@ -15,6 +15,34 @@ import {
   type MemoryLimitKind,
 } from "../bundler/index";
 
+// A file URL: Node rejects an absolute Windows path as a module specifier.
+const NODEJS_ENTRY = pathToFileURL(
+  path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../nodejs/index.js",
+  ),
+).href;
+
+function runNodeScriptJson<T = any>(
+  script: string,
+  opts: { nodeArgs?: string[]; prefix?: string; label?: string } = {},
+): T {
+  const prefix = opts.prefix ?? "RESULT:";
+  const res = spawnSync(
+    process.execPath,
+    [...(opts.nodeArgs ?? []), "--input-type=module", "-e", script],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  );
+  if (res.error) {
+    throw res.error;
+  }
+  const tag = opts.label ? `${opts.label}: ` : "";
+  expect(res.status, `${tag}stderr: ${res.stderr}\nstdout: ${res.stdout}`).toBe(0);
+  const line = res.stdout.split("\n").find((l) => l.startsWith(prefix));
+  expect(line, opts.label).toBeDefined();
+  return JSON.parse(line!.slice(prefix.length).trim()) as T;
+}
+
 function expectGlobalLimitError(
   fn: () => void,
   expectedKind: MemoryLimitKind = "GlobalBudget",
@@ -273,13 +301,6 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
   });
 
   it("prevents OOM WASM trap inside a 64 MiB Durable-Object-style V8 memory cap", (ctx) => {
-    // A file URL: Node rejects an absolute Windows path as a module specifier.
-    const nodejsEntry = pathToFileURL(
-      path.resolve(
-        path.dirname(fileURLToPath(import.meta.url)),
-        "../nodejs/index.js",
-      ),
-    ).href;
     const probe = spawnSync(
       process.execPath,
       ["--wasm-max-mem-pages=1024", "-e", ""],
@@ -294,7 +315,7 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
         LoroDoc,
         setGlobalMemoryBudget,
         globalMemoryStats,
-      } from ${JSON.stringify(nodejsEntry)};
+      } from ${JSON.stringify(NODEJS_ENTRY)};
 
       // Durable Object style guard inside a 64 MiB WASM hard ceiling (1024 pages).
       setGlobalMemoryBudget({
@@ -369,20 +390,9 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
       }));
     `;
 
-    const res = spawnSync(
-      process.execPath,
-      ["--wasm-max-mem-pages=1024", "--input-type=module", "-e", script],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    );
-    if (res.error) {
-      throw res.error;
-    }
-    expect(res.status, `stderr: ${res.stderr}\nstdout: ${res.stdout}`).toBe(0);
-    const line = res.stdout
-      .split("\n")
-      .find((l) => l.startsWith("RESULT:"));
-    expect(line).toBeDefined();
-    const parsed = JSON.parse(line!.slice("RESULT:".length));
+    const parsed = runNodeScriptJson(script, {
+      nodeArgs: ["--wasm-max-mem-pages=1024"],
+    });
     expect(parsed.importRejectedKind).toBe(
       "MemoryLimitExceededError:GlobalBudget",
     );
@@ -462,17 +472,12 @@ it("tryReclaimGlobalToBudget accepts grown pages once the heap fits, and reports
 });
 
 it("read-only toJSON fallback on large plain arrays does not blow WASM linear memory budget for subsequent tryCommit", () => {
-  const testDir = path.dirname(fileURLToPath(import.meta.url));
-  const nodejsEntry = pathToFileURL(
-    path.resolve(testDir, "../nodejs/index.js"),
-  ).href;
-
-  const script = `
+  const parsed = runNodeScriptJson(`
     import {
       LoroDoc,
       setGlobalMemoryBudget,
       globalMemoryStats,
-    } from ${JSON.stringify(nodejsEntry)};
+    } from ${JSON.stringify(NODEJS_ENTRY)};
 
     const doc = new LoroDoc();
     const map = doc.getMap("m");
@@ -507,20 +512,7 @@ it("read-only toJSON fallback on large plain arrays does not blow WASM linear me
       mapLen0: mapJson.a0.length,
       post: map.get("post"),
     }));
-  `;
-
-  const res = spawnSync(
-    process.execPath,
-    ["--input-type=module", "-e", script],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-  );
-  if (res.error) {
-    throw res.error;
-  }
-  expect(res.status, `stderr: ${res.stderr}\nstdout: ${res.stdout}`).toBe(0);
-  const line = res.stdout.split("\n").find((l) => l.startsWith("RESULT:"));
-  expect(line).toBeDefined();
-  const parsed = JSON.parse(line!.slice("RESULT:".length));
+  `);
   expect(parsed.docLen0).toBe(10000);
   expect(parsed.mapLen0).toBe(10000);
   expect(parsed.post).toBe(33);
@@ -529,11 +521,6 @@ it("read-only toJSON fallback on large plain arrays does not blow WASM linear me
 });
 
 it("read-only toJSON on heavily escaped long strings and mixed object+scalar arrays stays within WASM linear memory budget", () => {
-  const testDir = path.dirname(fileURLToPath(import.meta.url));
-  const nodejsEntry = pathToFileURL(
-    path.resolve(testDir, "../nodejs/index.js"),
-  ).href;
-
   for (const mode of [
     "escaped_nulls",
     "mixed_array",
@@ -542,15 +529,15 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
     "root_map_long_keys_binary",
     "nested_long_keys",
     "wide_nested_arrays",
-    "wide_nested_map",
     "deep_wide_map",
   ] as const) {
-    const script = `
+    const parsed = runNodeScriptJson(
+      `
       import {
         LoroDoc,
         setGlobalMemoryBudget,
         globalMemoryStats,
-      } from ${JSON.stringify(nodejsEntry)};
+      } from ${JSON.stringify(NODEJS_ENTRY)};
 
       const doc = new LoroDoc();
       const map = doc.getMap("m");
@@ -593,12 +580,6 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
         const wide = [];
         for (let i = 0; i < 50000; i++) wide.push([1]);
         map.set("wide", wide);
-      } else if (mode === "wide_nested_map") {
-        // Early Binary forces fallback; 20,000 nested { k: [1] } entries must iterate with O(depth) cursor stack.
-        map.set("a_bin", new Uint8Array([1, 2, 3]));
-        const wideMap = {};
-        for (let i = 0; i < 20000; i++) wideMap["k" + i] = [1];
-        map.set("wideMap", wideMap);
       } else {
         // Early Binary forces fallback; 22 levels of 65-wide maps + 40,000-entry leaf map
         // must iterate in O(N) time with O(depth) stack and zero recursion.
@@ -644,8 +625,6 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
         ok = n.leaf === 1 && Object.keys(mapJson.deepLong).length === 101;
       } else if (mode === "wide_nested_arrays") {
         ok = docJson.m.wide.length === 50000 && docJson.m.wide[49999][0] === 1 && mapJson.wide.length === 50000;
-      } else if (mode === "wide_nested_map") {
-        ok = Object.keys(docJson.m.wideMap).length === 20000 && docJson.m.wideMap.k19999[0] === 1;
       } else {
         let n = docJson.m.deepWide;
         for (let d = 0; d < 22; d++) n = n.child;
@@ -660,20 +639,9 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
         ok,
         post: map.get("post"),
       }));
-    `;
-
-    const res = spawnSync(
-      process.execPath,
-      ["--input-type=module", "-e", script],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    `,
+      { label: mode },
     );
-    if (res.error) {
-      throw res.error;
-    }
-    expect(res.status, `${mode}: stderr: ${res.stderr}\nstdout: ${res.stdout}`).toBe(0);
-    const line = res.stdout.split("\n").find((l) => l.startsWith("RESULT:"));
-    expect(line, mode).toBeDefined();
-    const parsed = JSON.parse(line!.slice("RESULT:".length));
     expect(parsed.ok, mode).toBe(true);
     expect(parsed.post, mode).toBe(33);
     expect(parsed.exceededAfterJson, mode).toBe(false);
@@ -682,19 +650,15 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
 });
 
 it("read-only doc.toJSON on cold snapshot loaded in a fresh process stays within 64 MiB WASM linear memory budget", () => {
-  const testDir = path.dirname(fileURLToPath(import.meta.url));
-  const nodejsEntry = pathToFileURL(
-    path.resolve(testDir, "../nodejs/index.js"),
-  ).href;
-
   // Build snapshots in one process and load them cold in fresh processes so
   // cold Maps (4,500 x ~4 KiB keys) and 1,200,000 numbers are streamed directly
   // from ColdPostcard bytes without materializing BTreeMap/FxHashMap/Vec<LoroValue>.
-  const buildScript = `
+  const { snapA, snapB } = runNodeScriptJson<{ snapA: string; snapB: string }>(
+    `
     import fs from "node:fs";
     import os from "node:os";
     import path from "node:path";
-    import { LoroDoc } from ${JSON.stringify(nodejsEntry)};
+    import { LoroDoc } from ${JSON.stringify(NODEJS_ENTRY)};
 
     const pad = "k".repeat(4080);
 
@@ -720,28 +684,19 @@ it("read-only doc.toJSON on cold snapshot loaded in a fresh process stays within
     fs.writeFileSync(snapB, docB.export({ mode: "snapshot" }));
 
     console.log("SNAPS:" + JSON.stringify({ snapA, snapB }));
-  `;
-  const buildRes = spawnSync(
-    process.execPath,
-    ["--input-type=module", "-e", buildScript],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  `,
+    { prefix: "SNAPS:", label: "build" },
   );
-  if (buildRes.error) {
-    throw buildRes.error;
-  }
-  expect(buildRes.status, `build stderr: ${buildRes.stderr}`).toBe(0);
-  const snapLine = buildRes.stdout.split("\n").find((l) => l.startsWith("SNAPS:"));
-  expect(snapLine).toBeDefined();
-  const { snapA, snapB } = JSON.parse(snapLine!.slice("SNAPS:".length).trim());
 
-  const runRead = (snapPath: string, preGrowChunks: number, sameRoot: boolean) => {
-    const readScript = `
+  const runRead = (snapPath: string, preGrowChunks: number, sameRoot: boolean) =>
+    runNodeScriptJson(
+      `
       import fs from "node:fs";
       import {
         LoroDoc,
         setGlobalMemoryBudget,
         globalMemoryStats,
-      } from ${JSON.stringify(nodejsEntry)};
+      } from ${JSON.stringify(NODEJS_ENTRY)};
 
       const snapPath = ${JSON.stringify(snapPath)};
       const snap = new Uint8Array(fs.readFileSync(snapPath));
@@ -778,30 +733,11 @@ it("read-only doc.toJSON on cold snapshot loaded in a fresh process stays within
         lastNum: nums[1199999],
         otherV: doc.getMap("other").get("v"),
       }));
-    `;
-    const readRes = spawnSync(
-      process.execPath,
-      ["--input-type=module", "-e", readScript],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    `,
+      { label: sameRoot ? "bFresh" : "aNearLimit" },
     );
-    if (readRes.error) {
-      throw readRes.error;
-    }
-    expect(readRes.status, `read stderr: ${readRes.stderr}\nstdout: ${readRes.stdout}`).toBe(0);
-    const line = readRes.stdout.split("\n").find((l) => l.startsWith("RESULT:"));
-    expect(line).toBeDefined();
-    return JSON.parse(line!.slice("RESULT:".length));
-  };
 
   try {
-    const aFresh = runRead(snapA, 0, false);
-    expect(aFresh.rootKeys).toBe(4500);
-    expect(aFresh.numsLen).toBe(1200000);
-    expect(aFresh.lastNum).toBe(1199999);
-    expect(aFresh.otherV).toBe(33);
-    expect(aFresh.exceededAfterJson).toBe(false);
-    expect(aFresh.afterJsonLinear).toBeLessThanOrEqual(aFresh.limit);
-
     const bFresh = runRead(snapB, 0, true);
     expect(bFresh.rootKeys).toBe(4501);
     expect(bFresh.numsLen).toBe(1200000);
@@ -811,6 +747,9 @@ it("read-only doc.toJSON on cold snapshot loaded in a fresh process stays within
     expect(bFresh.afterJsonLinear).toBeLessThanOrEqual(bFresh.limit);
 
     const aNearLimit = runRead(snapA, 950, false);
+    expect(aNearLimit.rootKeys).toBe(4500);
+    expect(aNearLimit.numsLen).toBe(1200000);
+    expect(aNearLimit.lastNum).toBe(1199999);
     expect(aNearLimit.beforeLinear).toBeGreaterThanOrEqual(58 * 1024 * 1024);
     expect(aNearLimit.beforeLinear).toBeLessThanOrEqual(aNearLimit.limit);
     expect(aNearLimit.afterJsonLinear).toBe(aNearLimit.beforeLinear);

@@ -96,22 +96,24 @@ fn collect_steps(
 ) -> Option<SmallVec<[Step; 1]>> {
     let mut cursor = oplog.frontiers().as_single()?;
     let mut seen: Option<FxHashSet<ID>> = None;
-    let mut first_id: Option<ID> = None;
     let mut steps: SmallVec<[Step; 1]> = SmallVec::new();
     let mut finished = false;
     for _ in 0..MAX_CHAIN_CHANGES {
         let change = oplog.get_change_at(cursor)?;
-        if let Some(first) = first_id {
-            let set = seen.get_or_insert_with(|| {
-                let mut s = FxHashSet::default();
-                s.insert(first);
-                s
-            });
+        if let Some(set) = seen.as_mut() {
             if !set.insert(change.id) {
                 return None;
             }
+        } else if steps.len() < 4 {
+            if steps.iter().any(|s| s.change.id == change.id) {
+                return None;
+            }
         } else {
-            first_id = Some(change.id);
+            let mut set: FxHashSet<ID> = steps.iter().map(|s| s.change.id).collect();
+            if !set.insert(change.id) {
+                return None;
+            }
+            seen = Some(set);
         }
         let old_end = old_vv.get(&change.id.peer).copied().unwrap_or(0);
         if change.ctr_end() <= old_end {
@@ -185,10 +187,7 @@ fn try_visit_ops(
         };
         for op in &ops[start_idx..] {
             let op_len = rle::HasLength::atom_len(op);
-            let op_end = op.counter.saturating_add(op_len as Counter);
-            if op_end <= step.from_counter {
-                continue;
-            }
+            debug_assert!(op.counter.saturating_add(op_len as Counter) > step.from_counter);
             if op.counter < step.from_counter {
                 let sliced =
                     rle::Sliceable::slice(op, (step.from_counter - op.counter) as usize, op_len);

@@ -254,38 +254,21 @@ fn many_concurrent_peers_register_only_import_detects_corrupt_cold_history() {
         ("same-container", &same_container_update),
         ("unrelated-container", &unrelated_container_update),
     ] {
-        // Single import
-        let doc = LoroDoc::new();
-        doc.import(&forged).unwrap();
-        let before_frontiers = doc.state_frontiers();
-        let before_value = doc.get_deep_value();
-        let err = doc.import(update).unwrap_err();
-        assert_decode(&err);
-        assert_eq!(doc.state_frontiers(), before_frontiers, "{label} import");
-        assert_eq!(doc.oplog_frontiers(), before_frontiers, "{label} import");
-        assert_eq!(doc.get_deep_value(), before_value, "{label} import");
-
-        // import_batch
-        let doc_batch = LoroDoc::new();
-        doc_batch.import(&forged).unwrap();
-        let before_frontiers = doc_batch.state_frontiers();
-        let before_value = doc_batch.get_deep_value();
-        let err = doc_batch.import_batch(&[update.clone()]).unwrap_err();
-        assert_decode(&err);
-        assert_eq!(
-            doc_batch.state_frontiers(),
-            before_frontiers,
-            "{label} import_batch"
-        );
-        assert_eq!(
-            doc_batch.oplog_frontiers(),
-            before_frontiers,
-            "{label} import_batch"
-        );
-        assert_eq!(
-            doc_batch.get_deep_value(),
-            before_value,
-            "{label} import_batch"
-        );
+        for via_batch in [false, true] {
+            let mode = if via_batch { "import_batch" } else { "import" };
+            let doc = LoroDoc::new();
+            doc.import(&forged).unwrap();
+            let before_frontiers = doc.state_frontiers();
+            let before_value = doc.get_deep_value();
+            let err = if via_batch {
+                doc.import_batch(&[update.clone()]).unwrap_err()
+            } else {
+                doc.import(update).unwrap_err()
+            };
+            assert_decode(&err);
+            assert_eq!(doc.state_frontiers(), before_frontiers, "{label} {mode}");
+            assert_eq!(doc.oplog_frontiers(), before_frontiers, "{label} {mode}");
+            assert_eq!(doc.get_deep_value(), before_value, "{label} {mode}");
+        }
     }
 }

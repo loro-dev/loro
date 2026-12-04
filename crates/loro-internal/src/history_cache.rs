@@ -811,8 +811,9 @@ impl MapHistoryCache {
         }
     }
 
-    /// For each key, the op that wins it at `to_vv` when that differs from the
-    /// op that wins it at `from_vv`; `None` when no op sets the key at `to_vv`.
+    /// Returns, for each candidate `key` in `container`, the winning op at `to`
+    /// whenever it differs from the winning op at `from` (`None` when no op sets
+    /// the key at `to`).
     ///
     /// Every key whose value can differ between two versions must have been
     /// written by an op inside the replayed span, so a diff only ever needs the
@@ -823,14 +824,11 @@ impl MapHistoryCache {
     /// fetched. A different winner can still carry an equal value; the caller's
     /// state has the `from` value and tells the two cases apart (see
     /// `MapDiffCalculator::calculate_diff`).
-    #[allow(clippy::too_many_arguments)]
     pub fn changed_winners_for_keys(
         &self,
         container: ContainerIdx,
-        from_vv: &VersionVector,
-        to_vv: &VersionVector,
-        from_max_lamport: Lamport,
-        to_max_lamport: Lamport,
+        from: VersionLamportBound<'_>,
+        to: VersionLamportBound<'_>,
         keys: impl Iterator<Item = InternalString>,
         oplog: &OpLog,
     ) -> Vec<(InternalString, Option<GroupedMapOpInfo>)> {
@@ -840,9 +838,9 @@ impl MapHistoryCache {
                 continue;
             };
             let key_idx = key_idx as u32;
-            let from = self.latest_entry_at_vv(container, key_idx, from_vv, from_max_lamport);
-            let to = self.latest_entry_at_vv(container, key_idx, to_vv, to_max_lamport);
-            match (from, to) {
+            let from_entry = self.latest_entry_at_vv(container, key_idx, from.vv, from.max_lamport);
+            let to_entry = self.latest_entry_at_vv(container, key_idx, to.vv, to.max_lamport);
+            match (from_entry, to_entry) {
                 (None, None) => {}
                 (Some(_), None) => ans.push((key, None)),
                 (Some(a), Some(b)) if a.lamport == b.lamport && a.peer == b.peer => {}
@@ -852,6 +850,14 @@ impl MapHistoryCache {
 
         ans
     }
+}
+
+/// A version vector paired with its upper-bound lamport timestamp for pruning
+/// checkout-index scans.
+#[derive(Clone, Copy)]
+pub struct VersionLamportBound<'a> {
+    pub vv: &'a VersionVector,
+    pub max_lamport: Lamport,
 }
 
 #[derive(Debug, Clone)]

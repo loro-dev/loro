@@ -747,15 +747,15 @@ impl TreeState {
             },
         );
         if old_deleted.is_some_and(|old| old != new_deleted) {
-            self.propagate_deleted(target, new_deleted);
+            self.propagate_deleted(TreeParentId::Node(target), new_deleted);
         }
 
         Ok(())
     }
 
-    fn propagate_deleted(&mut self, root: TreeID, deleted: bool) {
+    fn propagate_deleted(&mut self, root: TreeParentId, deleted: bool) {
         let mut stack = Vec::new();
-        if let Some(children) = self.children.get(&TreeParentId::Node(root)) {
+        if let Some(children) = self.children.get(&root) {
             stack.extend(children.iter().map(|(_, &id)| id));
         }
         while let Some(child) = stack.pop() {
@@ -775,21 +775,7 @@ impl TreeState {
         for node in self.trees.values_mut() {
             node.deleted = false;
         }
-        let mut stack = Vec::new();
-        if let Some(children) = self.children.get(&TreeParentId::Deleted) {
-            stack.extend(children.iter().map(|(_, &id)| id));
-        }
-        while let Some(child) = stack.pop() {
-            if let Some(node) = self.trees.get_mut(&child) {
-                if node.deleted {
-                    continue;
-                }
-                node.deleted = true;
-            }
-            if let Some(children) = self.children.get(&TreeParentId::Node(child)) {
-                stack.extend(children.iter().map(|(_, &id)| id));
-            }
-        }
+        self.propagate_deleted(TreeParentId::Deleted, true);
     }
 
     fn _init_push_tree_node_in_order(
@@ -846,23 +832,6 @@ impl TreeState {
     /// Get the parent of the node, if the node does not exist, return None
     pub fn parent(&self, target: &TreeID) -> Option<TreeParentId> {
         self.trees.get(target).map(|x| x.parent)
-    }
-
-    #[cfg(test)]
-    fn is_node_deleted_walk(&self, target: &TreeID) -> Option<bool> {
-        let mut node = *target;
-        let mut remaining = self.trees.len();
-        loop {
-            let parent = self.trees.get(&node)?.parent;
-            assert!(remaining > 0, "tree parent cycle");
-            remaining -= 1;
-            match parent {
-                TreeParentId::Deleted => return Some(true),
-                TreeParentId::Root => return Some(false),
-                TreeParentId::Node(parent) => node = parent,
-                TreeParentId::Unexist => unreachable!(),
-            }
-        }
     }
 
     /// If the node is unexist, return None. If the node is deleted, return true.
@@ -1795,9 +1764,81 @@ mod traversal_tests {
     }
 
     #[test]
-    #[should_panic(expected = "tree parent cycle")]
-    fn deletion_walk_fails_fast_on_an_internal_cycle() {
-        cyclic_parents().is_node_deleted_walk(&TreeID::new(1, 0));
+    fn cached_deleted_flags_match_parent_walk_across_moves_deletes_and_revives() {
+        let idx = ContainerIdx::from_index_and_type(0, ContainerType::Tree);
+        let mut tree = TreeState::new(idx, 1);
+        let n = |c: i32| TreeID::new(1, c);
+        for (counter, parent) in [
+            (0, TreeParentId::Root),
+            (1, TreeParentId::Node(n(0))),
+            (2, TreeParentId::Node(n(1))),
+            (3, TreeParentId::Root),
+        ] {
+            tree._init_push_tree_node_in_order(
+                n(counter),
+                parent,
+                IdFull::new(1, counter, counter as u32),
+                Some(FractionalIndex::default()),
+            )
+            .unwrap();
+        }
+        let assert_all_match_walk = |tree: &TreeState| {
+            for (&id, node) in &tree.trees {
+                let mut cur = id;
+                let walked = loop {
+                    match tree.trees[&cur].parent {
+                        TreeParentId::Deleted => break true,
+                        TreeParentId::Root => break false,
+                        TreeParentId::Node(p) => cur = p,
+                        TreeParentId::Unexist => unreachable!(),
+                    }
+                };
+                assert_eq!(node.deleted, walked, "mismatch for {id:?}");
+            }
+        };
+        assert_all_match_walk(&tree);
+
+        // Delete root 0 -> entire subtree (0, 1, 2) becomes deleted.
+        tree.mov(
+            n(0),
+            TreeParentId::Deleted,
+            IdFull::new(1, 4, 4),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_all_match_walk(&tree);
+        assert_eq!(tree.is_node_deleted(&n(2)), Some(true));
+
+        // Move node 1 under live node 3 -> 1 and 2 revive while 0 stays deleted.
+        tree.mov(
+            n(1),
+            TreeParentId::Node(n(3)),
+            IdFull::new(1, 5, 5),
+            Some(FractionalIndex::default()),
+            true,
+        )
+        .unwrap();
+        assert_all_match_walk(&tree);
+        assert_eq!(tree.is_node_deleted(&n(0)), Some(true));
+        assert_eq!(tree.is_node_deleted(&n(1)), Some(false));
+        assert_eq!(tree.is_node_deleted(&n(2)), Some(false));
+
+        // Move node 3 under deleted node 0 -> 3, 1, 2 all become deleted again.
+        tree.mov(
+            n(3),
+            TreeParentId::Node(n(0)),
+            IdFull::new(1, 6, 6),
+            Some(FractionalIndex::default()),
+            true,
+        )
+        .unwrap();
+        assert_all_match_walk(&tree);
+        assert_eq!(tree.is_node_deleted(&n(2)), Some(true));
+
+        // Recomputing from scratch matches incremental propagation.
+        tree.recompute_deleted_flags();
+        assert_all_match_walk(&tree);
     }
 
     #[test]

@@ -36,16 +36,15 @@ impl From<&Styles> for StyleMeta {
     fn from(styles: &Styles) -> Self {
         let mut map = FxHashMap::with_capacity_and_hasher(styles.len(), Default::default());
         for (key, value) in styles.iter() {
-            if let Some(value) = value.get() {
-                map.insert(
-                    key.key().clone(),
-                    StyleMetaItem {
-                        value: value.to_value(),
-                        lamport: value.lamport,
-                        peer: value.peer,
-                    },
-                );
-            }
+            let value = value.winner();
+            map.insert(
+                key.key().clone(),
+                StyleMetaItem {
+                    value: value.to_value(),
+                    lamport: value.lamport,
+                    peer: value.peer,
+                },
+            );
         }
         Self { map }
     }
@@ -315,5 +314,55 @@ mod tests {
         let json = left.to_json_value();
         let decoded = TextMeta::from_json(&json.to_string());
         assert_eq!(decoded.0, left.0);
+    }
+
+    #[test]
+    fn style_meta_same_effective_values_ignores_nulls_and_timestamps() {
+        let mut a = StyleMeta::default();
+        let mut b = StyleMeta::default();
+        assert!(a.same_effective_values(&b));
+
+        // Empty vs only-Null entries are effectively identical.
+        b.insert(key("bold"), style_item(1, 1, LoroValue::Null));
+        assert!(a.same_effective_values(&b));
+        assert!(b.same_effective_values(&a));
+
+        // Equal non-null values with different lamport/peer and asymmetric Nulls match.
+        a.insert(
+            key("color"),
+            style_item(1, 1, LoroValue::String("red".into())),
+        );
+        a.insert(key("italic"), style_item(2, 2, LoroValue::Null));
+        b.insert(
+            key("color"),
+            style_item(99, 77, LoroValue::String("red".into())),
+        );
+        assert!(a.same_effective_values(&b));
+        assert!(b.same_effective_values(&a));
+
+        // Different value for the same key diverges.
+        b.insert(
+            key("color"),
+            style_item(100, 1, LoroValue::String("blue".into())),
+        );
+        assert!(!a.same_effective_values(&b));
+        assert!(!b.same_effective_values(&a));
+
+        // Non-null vs Null for the same key diverges.
+        b.insert(key("color"), style_item(101, 1, LoroValue::Null));
+        assert!(!a.same_effective_values(&b));
+        assert!(!b.same_effective_values(&a));
+
+        // Extra non-null key on either side diverges.
+        b.insert(
+            key("color"),
+            style_item(102, 1, LoroValue::String("red".into())),
+        );
+        b.insert(
+            key("link"),
+            style_item(1, 1, LoroValue::String("https://loro.dev".into())),
+        );
+        assert!(!a.same_effective_values(&b));
+        assert!(!b.same_effective_values(&a));
     }
 }

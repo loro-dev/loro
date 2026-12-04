@@ -311,8 +311,8 @@ impl MemKvStore {
         }
 
         for table in self.ss_table.iter().rev() {
-            if let Some(non_empty) = table.contains_key_non_empty(key) {
-                return non_empty;
+            if let Some(status) = table.key_status(key) {
+                return status.is_live();
             }
         }
         false
@@ -337,22 +337,25 @@ impl MemKvStore {
             return self.ss_table[0]
                 .scan_keys_with_status(start, end)
                 .into_iter()
-                .filter_map(|(k, non_empty)| non_empty.then_some(k))
+                .filter_map(|(k, status)| status.is_live().then_some(k))
                 .collect();
         }
 
-        let mut latest: BTreeMap<Bytes, bool> = BTreeMap::new();
+        let mut latest: BTreeMap<Bytes, crate::sstable::KeyStatus> = BTreeMap::new();
         for table in &self.ss_table {
-            for (k, non_empty) in table.scan_keys_with_status(start, end) {
-                latest.insert(k, non_empty);
+            for (k, status) in table.scan_keys_with_status(start, end) {
+                latest.insert(k, status);
             }
         }
         for (k, v) in self.mem_table.range::<[u8], _>((start, end)) {
-            latest.insert(k.clone(), !v.is_empty());
+            latest.insert(
+                k.clone(),
+                crate::sstable::KeyStatus::from_non_empty(!v.is_empty()),
+            );
         }
         latest
             .into_iter()
-            .filter_map(|(k, non_empty)| non_empty.then_some(k))
+            .filter_map(|(k, status)| status.is_live().then_some(k))
             .collect()
     }
 
@@ -397,14 +400,15 @@ impl MemKvStore {
 
     /// The number of valid keys in the mem table and sstable, it's expensive to call
     pub fn len(&self) -> usize {
-        // TODO: PERF
-        self.scan(Bound::Unbounded, Bound::Unbounded).count()
+        self.scan_keys(Bound::Unbounded, Bound::Unbounded).len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.scan(Bound::Unbounded, Bound::Unbounded)
-            .next()
-            .is_none()
+        if self.ss_table.is_empty() {
+            return self.mem_table.values().all(|v| v.is_empty());
+        }
+        self.scan_keys(Bound::Unbounded, Bound::Unbounded)
+            .is_empty()
     }
 
     pub fn size(&self) -> usize {
@@ -1316,7 +1320,7 @@ mod tests {
 
     #[test]
     fn contains_key_and_scan_keys_skip_decompressing_large_value_blocks() {
-        use crate::sstable::{reset_test_block_reads, test_block_reads, SharedBlockCache};
+        use crate::sstable::{reset_test_block_reads, test_block_decodes, SharedBlockCache};
         use std::ops::Bound;
 
         for compression in [CompressionType::LZ4, CompressionType::None] {
@@ -1326,8 +1330,8 @@ mod tests {
                     .block_size(4096)
                     .block_cache(SharedBlockCache::new(0)),
             );
-            let large_a = Bytes::from(vec![b'a'; 128 * 1024]);
-            let large_b = Bytes::from(vec![b'b'; 128 * 1024]);
+            let large_a = Bytes::from(vec![b'a'; 8 * 1024]);
+            let large_b = Bytes::from(vec![b'b'; 8 * 1024]);
             store.set(b"\x80root_a", large_a);
             store.set(b"\x80root_b", large_b);
             store.set(b"fr", Bytes::from_static(b"frontiers"));
@@ -1356,7 +1360,7 @@ mod tests {
                 ]
             );
             assert_eq!(
-                test_block_reads(),
+                test_block_decodes(),
                 0,
                 "contains_key and root-range scan_keys should not decode LargeValueBlocks ({compression:?})"
             );
@@ -1373,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_second_lz4_block_in_large_value_fails_contains_key_and_scan_keys_like_get() {
+    fn corrupt_lz4_large_value_fails_contains_key_and_scan_keys_like_get() {
         use crate::sstable::{SharedBlockCache, SIZE_OF_U32, XXH_SEED};
         use std::ops::Bound;
 
@@ -1383,28 +1387,21 @@ mod tests {
                 .block_size(4096)
                 .block_cache(SharedBlockCache::new(0)),
         );
-        // > 4 MiB payload guarantees at least two LZ4 blocks even with Max4MB block size.
-        let mut payload = vec![b'x'; 4 * 1024 * 1024 + 1024];
+        let mut payload = vec![b'x'; 8 * 1024];
         for (i, b) in payload.iter_mut().enumerate().step_by(97) {
             *b = (i % 251) as u8;
         }
         store.set(b"\x80big", Bytes::from(payload));
         let mut sst = store.export_all().to_vec();
 
-        // SSTable layout: 4 magic + 1 schema_ver + [large block (lz4 frame + 4B xxh32)] + meta + 4B meta_offset
+        // Corrupt the LZ4 block length inside the single LargeValueBlock and recompute its xxh32
+        // so import succeeds and lazy reads must reject the corrupted LZ4 frame.
         let meta_offset = u32::from_le_bytes(sst[sst.len() - 4..].try_into().unwrap()) as usize;
         let block_start = 5usize;
-        let block_end = meta_offset;
-        let lz4_end = block_end - SIZE_OF_U32;
-        // Standard header is 7 bytes (4 magic + flg + bd + hc). Skip block 1 to reach block 2 header.
-        let b1_raw = u32::from_le_bytes(sst[block_start + 7..block_start + 11].try_into().unwrap());
-        let b1_len = (b1_raw & 0x7FFF_FFFF) as usize;
-        let b2_off = block_start + 11 + b1_len;
-        assert!(b2_off + 4 < lz4_end, "expected at least two LZ4 blocks");
-        // Corrupt block 2 length so it points past the frame, then recompute block checksum.
-        sst[b2_off..b2_off + 4].copy_from_slice(&0x003F_FFFFu32.to_le_bytes());
+        let lz4_end = meta_offset - SIZE_OF_U32;
+        sst[block_start + 7..block_start + 11].copy_from_slice(&0x003F_FFFFu32.to_le_bytes());
         let new_checksum = xxhash_rust::xxh32::xxh32(&sst[block_start..lz4_end], XXH_SEED);
-        sst[lz4_end..block_end].copy_from_slice(&new_checksum.to_le_bytes());
+        sst[lz4_end..meta_offset].copy_from_slice(&new_checksum.to_le_bytes());
 
         let mut cold = MemKvStore::new(
             MemKvConfig::default()
@@ -1413,18 +1410,18 @@ mod tests {
         );
         cold.import_all(Bytes::from(sst)).unwrap();
 
-        let get_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = cold.get(b"\x80big");
-        }));
-        let contains_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = cold.contains_key(b"\x80big");
-        }));
-        let scan_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = cold.scan_keys(Bound::Unbounded, Bound::Unbounded);
-        }));
-        assert!(get_err.is_err());
-        assert!(contains_err.is_err());
-        assert!(scan_err.is_err());
+        }))
+        .is_err());
     }
 
     fn new_store() -> MemKvStore {

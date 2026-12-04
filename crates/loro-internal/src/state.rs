@@ -59,6 +59,7 @@ pub(crate) use self::movable_list_state::{
 };
 pub(crate) use container_store::GcStore;
 pub(crate) use list_state::ListState;
+pub use map_state::fx_map_at_exact_capacity;
 pub(crate) use map_state::MapState;
 pub(crate) use richtext_state::{redact_dead_style_values, RichtextState};
 pub(crate) use tree_state::FiIfNotConfigured;
@@ -108,7 +109,9 @@ pub(crate) fn take_import_apply_failpoint(_origin: &str) -> bool {
     false
 }
 
-pub use value_decode::{scan_cold_postcard_container, ColdPostcardCursor, PostcardValueHeader};
+pub use value_decode::{
+    ColdCollectionKind, ColdMapEntryOffsets, ColdPostcard, ColdPostcardCursor, PostcardValueHeader,
+};
 
 /// Ephemeral shallow container value for read-only serialization.
 ///
@@ -121,11 +124,7 @@ pub use value_decode::{scan_cold_postcard_container, ColdPostcardCursor, Postcar
 pub enum ContainerShallowValue {
     Value(LoroValue),
     SharedMap(Box<FxHashMap<InternalString, LoroValue>>),
-    ColdPostcard {
-        bytes: bytes::Bytes,
-        value_offset: usize,
-        len: usize,
-    },
+    ColdPostcard(ColdPostcard),
 }
 
 fn visible_container_value_is_empty(kind: ContainerType, value: &LoroValue) -> bool {
@@ -145,7 +144,7 @@ fn visible_container_shallow_is_empty(kind: ContainerType, value: &ContainerShal
     match value {
         ContainerShallowValue::Value(v) => visible_container_value_is_empty(kind, v),
         ContainerShallowValue::SharedMap(map) => map.is_empty(),
-        ContainerShallowValue::ColdPostcard { len, .. } => *len == 0,
+        ContainerShallowValue::ColdPostcard(cold) => cold.is_empty(),
     }
 }
 
@@ -181,7 +180,7 @@ fn deleted_root_container_shallow_is_cleared(
     match value {
         ContainerShallowValue::Value(v) => deleted_root_container_value_is_cleared(kind, v),
         ContainerShallowValue::SharedMap(map) => map.is_empty(),
-        ContainerShallowValue::ColdPostcard { len, .. } => *len == 0,
+        ContainerShallowValue::ColdPostcard(cold) => cold.is_empty(),
     }
 }
 
@@ -333,6 +332,9 @@ pub struct DocState {
 
     // diff related stuff
     event_recorder: EventRecorder,
+    /// Lock-free view of whether the owning `LoroDoc`'s `Observer` still has any
+    /// active subscribers. `None` only for standalone unit-test `DocState`s.
+    observer_activity: Option<crate::subscription::ObserverActivity>,
 
     dead_containers_cache: DeadContainersCache,
     alive_containers_cache: Option<AliveContainersCache>,
@@ -722,6 +724,7 @@ impl DocState {
             config,
             lock_group,
             SharedBlockCache::default_per_doc(),
+            None,
         )
     }
 
@@ -732,6 +735,7 @@ impl DocState {
         config: Configure,
         lock_group: &LoroLockGroup,
         block_cache: SharedBlockCache,
+        observer_activity: Option<crate::subscription::ObserverActivity>,
     ) -> Arc<LoroMutex<Self>> {
         let peer = DefaultRandom.next_u64();
         // TODO: maybe we should switch to certain version in oplog?
@@ -754,6 +758,7 @@ impl DocState {
                 unreported_moves: Default::default(),
                 changed_idx_in_txn: ChangedIdxSet::default(),
                 event_recorder: Default::default(),
+                observer_activity,
                 dead_containers_cache: Default::default(),
                 alive_containers_cache: None,
                 record_changes_only: false,
@@ -783,6 +788,7 @@ impl DocState {
             unreported_moves: Default::default(),
             changed_idx_in_txn: ChangedIdxSet::default(),
             event_recorder: Default::default(),
+            observer_activity: None,
             dead_containers_cache: Default::default(),
             alive_containers_cache: None,
             record_changes_only: false,
@@ -805,11 +811,18 @@ impl DocState {
         }
     }
 
-    /// Turn off subscriber-only recording once the document's observer has no
-    /// remaining active subscriptions, restoring fast direct-import & commit paths.
+    #[inline(always)]
+    fn observer_has_subscribers(&self) -> bool {
+        self.observer_activity
+            .as_ref()
+            .is_none_or(crate::subscription::ObserverActivity::has_subscribers)
+    }
+
+    /// Reclaim subscriber-only recorder buffers once the document's observer has no
+    /// remaining active subscriptions.
     #[inline]
-    pub(crate) fn sync_subscriber_recording(&mut self, observer_has_subs: bool) {
-        if !observer_has_subs && self.event_recorder.subscriber_recording {
+    pub(crate) fn sync_subscriber_recording(&mut self) {
+        if self.event_recorder.subscriber_recording && !self.observer_has_subscribers() {
             self.event_recorder.subscriber_recording = false;
             if !self.event_recorder.recording_diff {
                 self.event_recorder = Default::default();
@@ -818,19 +831,19 @@ impl DocState {
     }
 
     #[inline(always)]
-    pub(crate) fn recording_flags(&self) -> (bool, bool) {
-        (
-            self.event_recorder.recording_diff,
-            self.event_recorder.subscriber_recording,
-        )
+    pub(crate) fn recording_flags(&self) -> RecordingFlags {
+        RecordingFlags {
+            explicit: self.event_recorder.recording_diff,
+            subscriber: self.event_recorder.subscriber_recording && self.observer_has_subscribers(),
+        }
     }
 
     #[inline]
-    pub(crate) fn restore_recording_flags(&mut self, (explicit, subscriber): (bool, bool)) {
-        if explicit {
+    pub(crate) fn restore_recording_flags(&mut self, flags: RecordingFlags) {
+        if flags.explicit {
             self.start_recording();
         }
-        if subscriber {
+        if flags.subscriber {
             self.start_subscriber_recording();
         }
     }
@@ -842,7 +855,8 @@ impl DocState {
 
     #[inline(always)]
     pub fn is_recording(&self) -> bool {
-        self.event_recorder.recording_diff || self.event_recorder.subscriber_recording
+        self.event_recorder.recording_diff
+            || (self.event_recorder.subscriber_recording && self.observer_has_subscribers())
     }
 
     pub fn refresh_peer_id(&mut self) {
@@ -1716,7 +1730,7 @@ impl DocState {
         self.store.map_with_value(container_idx, key, f)
     }
 
-    pub fn for_each_map_entry(
+    pub(crate) fn for_each_map_entry(
         &mut self,
         container_idx: ContainerIdx,
         f: impl FnMut(&str, &LoroValue),
@@ -2094,62 +2108,6 @@ impl DocState {
         LoroValue::Map(ans.into())
     }
 
-    /// Return `(name, idx, id, shallow_value)` for visible root containers,
-    /// checking visibility and deletion rules using only shallow values first.
-    pub fn visible_root_shallow_values(
-        &mut self,
-    ) -> LoroResult<Vec<(InternalString, ContainerIdx, ContainerID, LoroValue)>> {
-        let roots = self.preferred_root_containers();
-        let mut visible = Vec::with_capacity(roots.len());
-        let binding = self.config.deleted_root_containers.clone();
-        let deleted_root_container = binding.lock();
-        let should_hide_empty_root_container = self
-            .config
-            .hide_empty_root_containers
-            .load(Ordering::Relaxed);
-        for root_idx in roots {
-            let id = self
-                .arena
-                .idx_to_id(root_idx)
-                .ok_or_else(|| LoroError::DecodeError("Missing container ID".into()))?;
-            match &id {
-                loro_common::ContainerID::Root { name, .. } => {
-                    let kind = root_idx.get_type();
-                    let shallow = self
-                        .store
-                        .try_get_value_ephemeral(root_idx)?
-                        .unwrap_or_else(|| kind.default_value());
-                    if should_hide_empty_root_container
-                        && visible_container_value_is_empty(kind, &shallow)
-                    {
-                        continue;
-                    }
-                    if deleted_root_container.contains(&id)
-                        && deleted_root_container_value_is_cleared(kind, &shallow)
-                    {
-                        continue;
-                    }
-                    visible.push((name.clone(), root_idx, id, shallow));
-                }
-                loro_common::ContainerID::Normal { .. } => {
-                    unreachable!()
-                }
-            }
-        }
-        Ok(visible)
-    }
-
-    /// Get the shallow value of `idx` without retaining a decoded entry in `value_cache`.
-    pub fn try_get_container_shallow_value_ephemeral(
-        &mut self,
-        idx: ContainerIdx,
-    ) -> LoroResult<LoroValue> {
-        Ok(self
-            .store
-            .try_get_value_ephemeral(idx)?
-            .unwrap_or_else(|| idx.get_type().default_value()))
-    }
-
     /// Returns visible root containers along with an optional preloaded shallow value
     /// (loaded only when visibility filtering required inspecting the root's contents).
     /// Callers that stream one root at a time can avoid holding every cold root payload
@@ -2209,60 +2167,8 @@ impl DocState {
         Ok(visible)
     }
 
-    /// Like [`Self::visible_root_shallow_values`], but decoded `Map` roots share their
-    /// interned [`InternalString`] keys without copying key strings onto the heap.
-    pub fn visible_root_shallow_values_shared(
-        &mut self,
-    ) -> LoroResult<
-        Vec<(
-            InternalString,
-            ContainerIdx,
-            ContainerID,
-            ContainerShallowValue,
-        )>,
-    > {
-        let roots = self.try_preferred_root_containers()?;
-        let mut visible = Vec::with_capacity(roots.len());
-        let binding = self.config.deleted_root_containers.clone();
-        let deleted_root_container = binding.lock();
-        let should_hide_empty_root_container = self
-            .config
-            .hide_empty_root_containers
-            .load(Ordering::Relaxed);
-        for root_idx in roots {
-            let id = self
-                .arena
-                .idx_to_id(root_idx)
-                .ok_or_else(|| LoroError::DecodeError("Missing container ID".into()))?;
-            match &id {
-                loro_common::ContainerID::Root { name, .. } => {
-                    let kind = root_idx.get_type();
-                    let shallow = self
-                        .store
-                        .try_get_shallow_value_shared_ephemeral(root_idx)?
-                        .unwrap_or_else(|| ContainerShallowValue::Value(kind.default_value()));
-                    if should_hide_empty_root_container
-                        && visible_container_shallow_is_empty(kind, &shallow)
-                    {
-                        continue;
-                    }
-                    if deleted_root_container.contains(&id)
-                        && deleted_root_container_shallow_is_cleared(kind, &shallow)
-                    {
-                        continue;
-                    }
-                    visible.push((name.clone(), root_idx, id, shallow));
-                }
-                loro_common::ContainerID::Normal { .. } => {
-                    unreachable!()
-                }
-            }
-        }
-        Ok(visible)
-    }
-
-    /// Like [`Self::try_get_container_shallow_value_ephemeral`], sharing interned keys
-    /// for decoded `Map` containers without copying key strings onto the heap.
+    /// Get the shallow value of `idx` without retaining a decoded entry in `value_cache`,
+    /// sharing interned keys for decoded `Map` containers without copying key strings onto the heap.
     pub fn try_get_container_shallow_value_shared_ephemeral(
         &mut self,
         idx: ContainerIdx,
@@ -3558,6 +3464,12 @@ pub(crate) fn trigger_on_new_container(
         }
         _ => {}
     };
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RecordingFlags {
+    pub(crate) explicit: bool,
+    pub(crate) subscriber: bool,
 }
 
 #[derive(Default, Clone)]

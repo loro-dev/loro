@@ -220,7 +220,7 @@ impl<'a> Target<'a> {
 }
 
 /// Calls `f` with every op of another peer that may have lost to an op of
-/// `step`: with its lamport id and its op id.
+/// `step`: with its op and lamport id.
 ///
 /// Such an op is outside the step's deps, and has a lower lamport than the op
 /// it lost to. Each peer's lamports grow with its counters, so per peer these
@@ -231,7 +231,7 @@ pub(crate) fn for_each_possible_loser(
     oplog: &OpLog,
     step: &StepOps,
     deps: &Frontiers,
-    mut f: impl FnMut(&Op, IdLp, ID),
+    mut f: impl FnMut(&Op, IdLp),
 ) {
     if oplog.vv().iter().all(|(&peer, _)| step.is_own_peer(peer)) {
         return;
@@ -263,7 +263,7 @@ pub(crate) fn for_each_possible_loser(
                 if step.ends_before(lamport) {
                     break 'changes;
                 }
-                f(op, IdLp::new(peer, lamport), ID::new(peer, op.counter));
+                f(op, IdLp::new(peer, lamport));
             }
         }
     }
@@ -271,9 +271,8 @@ pub(crate) fn for_each_possible_loser(
 
 /// Rule 3 (context/undo-log.md, "What undo shows"): for each wanted
 /// [`Target`], the highest op of another peer that may have lost to an op of
-/// the step. One [`for_each_possible_loser`] pass for all of them; only ids
-/// are kept while scanning, and [`Self::run`] reads each found op's value
-/// once.
+/// the step. One [`for_each_possible_loser`] pass finds the winning loser per
+/// slot and extracts its value directly from the scanned op.
 #[derive(Default)]
 pub(crate) struct LoserScan {
     // Two levels, so matching a scanned map op clones no key.
@@ -335,7 +334,7 @@ impl LoserScan {
             return Vec::new();
         }
         let mut best: Vec<Loser> = vec![None; self.slots];
-        for_each_possible_loser(oplog, step, deps, |op, idlp, _id| {
+        for_each_possible_loser(oplog, step, deps, |op, idlp| {
             let Some(slot) = Target::match_loser(op).and_then(|t| self.slot(t)) else {
                 return;
             };
@@ -602,7 +601,7 @@ mod tests {
         let oplog = a.oplog.lock();
         let step = StepOps::new(&oplog, span).unwrap();
         let mut visited = 0;
-        for_each_possible_loser(&oplog, &step, &deps, |_, idlp, _| {
+        for_each_possible_loser(&oplog, &step, &deps, |_, idlp| {
             assert_eq!(idlp.peer, 1);
             visited += 1;
         });

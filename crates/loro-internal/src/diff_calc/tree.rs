@@ -436,7 +436,7 @@ impl TreeCacheForDiff {
                 .remove(&target)
                 .is_some_and(|(_, d)| d);
             if old_deleted {
-                self.propagate_deleted(target, false);
+                self.propagate_deleted(TreeParentId::Node(target), false);
             }
             return;
         }
@@ -453,16 +453,13 @@ impl TreeCacheForDiff {
                     .get_children(TreeParentId::Node(target))
                     .is_some())
         {
-            self.propagate_deleted(target, new_deleted);
+            self.propagate_deleted(TreeParentId::Node(target), new_deleted);
         }
     }
 
-    fn propagate_deleted(&mut self, root: TreeID, deleted: bool) {
+    fn propagate_deleted(&mut self, root: TreeParentId, deleted: bool) {
         let mut stack = Vec::new();
-        if let Some(children) = self
-            .parent_to_children
-            .get_children(TreeParentId::Node(root))
-        {
+        if let Some(children) = self.parent_to_children.get_children(root) {
             stack.extend(children.iter().copied());
         }
         while let Some(child) = stack.pop() {
@@ -558,7 +555,7 @@ impl TreeCacheForDiff {
                     if &id == maybe_ancestor {
                         return true;
                     }
-                    parent = self.compute_parent_only(id);
+                    parent = self.get_parent_only(id);
                 }
                 TreeParentId::Deleted | TreeParentId::Root | TreeParentId::Unexist => {
                     return false;
@@ -611,40 +608,7 @@ impl TreeCacheForDiff {
             }
         }
         // Propagate deleted flags from Deleted root once across the seeded tree.
-        let mut stack = Vec::new();
-        if let Some(children) = self.parent_to_children.get_children(TreeParentId::Deleted) {
-            stack.extend(children.iter().copied());
-        }
-        while let Some(child) = stack.pop() {
-            if let Some((_, d)) = self.effective_parent.get_mut(&child) {
-                if *d {
-                    continue;
-                }
-                *d = true;
-            }
-            if let Some(grandchildren) = self
-                .parent_to_children
-                .get_children(TreeParentId::Node(child))
-            {
-                stack.extend(grandchildren.iter().copied());
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn is_parent_deleted_walk(&self, mut parent: TreeParentId) -> bool {
-        let mut remaining = self.tree.len() + 1;
-        loop {
-            match parent {
-                TreeParentId::Deleted => return true,
-                TreeParentId::Node(id) => {
-                    assert!(remaining > 0, "tree diff cache parent cycle");
-                    remaining -= 1;
-                    parent = self.compute_parent_only(id);
-                }
-                TreeParentId::Root | TreeParentId::Unexist => return false,
-            }
-        }
+        self.propagate_deleted(TreeParentId::Deleted, true);
     }
 
     #[inline]
@@ -869,13 +833,52 @@ mod test {
             *parent = Some(TreeID::new(1, 1));
         }
         ops.insert(op);
+        cache.effective_parent.insert(
+            TreeID::new(1, 0),
+            (TreeParentId::Node(TreeID::new(1, 1)), false),
+        );
         cache
     }
 
     #[test]
-    #[should_panic(expected = "tree diff cache parent cycle")]
-    fn deletion_query_rejects_corrupt_parent_cycle() {
-        cyclic_cache().is_parent_deleted_walk(TreeParentId::Node(TreeID::new(1, 0)));
+    fn cached_effective_parent_and_deleted_match_walks_across_apply_and_take() {
+        let mut cache = chain_cache(4);
+        let n = |c: i32| TreeID::new(1, c);
+        let assert_cache_matches_walk = |cache: &super::TreeCacheForDiff| {
+            for &id in cache.tree.keys() {
+                let expected_parent = cache.compute_parent_only(id);
+                assert_eq!(cache.get_parent_only(id), expected_parent);
+                let mut cur = expected_parent;
+                let expected_deleted = loop {
+                    match cur {
+                        TreeParentId::Deleted => break true,
+                        TreeParentId::Root | TreeParentId::Unexist => break false,
+                        TreeParentId::Node(p) => cur = cache.compute_parent_only(p),
+                    }
+                };
+                assert_eq!(
+                    cache.is_parent_deleted(TreeParentId::Node(id)),
+                    expected_deleted,
+                    "deleted mismatch for {id:?}"
+                );
+            }
+        };
+        assert_cache_matches_walk(&cache);
+
+        let delete_op =
+            std::sync::Arc::new(crate::container::tree::tree_op::TreeOp::Delete { target: n(1) });
+        let delete_id = loro_common::IdFull::new(1, 10, 10);
+        assert!(cache.apply(super::MoveLamportAndID {
+            id: delete_id,
+            op: delete_op.clone(),
+            effected: false,
+        }));
+        assert_cache_matches_walk(&cache);
+        assert!(cache.is_parent_deleted(TreeParentId::Node(n(3))));
+
+        assert!(cache.take(delete_id, &delete_op).is_some());
+        assert_cache_matches_walk(&cache);
+        assert!(!cache.is_parent_deleted(TreeParentId::Node(n(3))));
     }
 
     #[test]

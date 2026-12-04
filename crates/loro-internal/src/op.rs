@@ -501,7 +501,7 @@ impl ValueSlice {
     }
 
     /// Whether `other` follows this slice in the same buffer.
-    fn is_followed_by(&self, other: &Self) -> bool {
+    pub(crate) fn is_followed_by(&self, other: &Self) -> bool {
         matches!(
             (&self.0, &other.0),
             (

@@ -342,14 +342,10 @@ impl RecordedOp {
         else {
             return false;
         };
-        if container != next_container || *next_pos < *pos || *next_pos > pos.saturating_add(*len) {
+        if container != next_container {
             return false;
         }
-        let Some(merged_len) = len.checked_add(*next_len) else {
-            return false;
-        };
-        *len = merged_len;
-        true
+        crate::undo::try_coalesce_compact_insert(*pos, len, *next_pos, *next_len)
     }
 
     /// What the record holds, for the transaction's memory estimate.
@@ -445,13 +441,9 @@ impl LocalInverseRecorder {
                 } = &op
                 {
                     if *container == *next_container
-                        && *next_pos >= *pos
-                        && *next_pos <= pos.saturating_add(*len)
+                        && crate::undo::try_coalesce_compact_insert(*pos, len, *next_pos, *next_len)
                     {
-                        if let Some(merged_len) = len.checked_add(*next_len) {
-                            *len = merged_len;
-                            return;
-                        }
+                        return;
                     }
                 }
                 let first = RecordedOp::CompactInsert {
@@ -1005,7 +997,7 @@ impl Transaction {
             (oplog, state, change)
         };
 
-        state.sync_subscriber_recording(!doc.observer.is_empty_fast());
+        state.sync_subscriber_recording();
         let diff = if state.is_recording() {
             Some(change_to_diff(
                 &change,
@@ -1039,9 +1031,7 @@ impl Transaction {
                 pos,
                 len,
             } if diff.is_some() => build_compact_local_inverse(
-                container,
-                pos,
-                len,
+                &[(container, pos, len)],
                 self.id_span(),
                 change_deps.unwrap(),
                 &state.arena,
@@ -1896,31 +1886,23 @@ mod tests {
 }
 
 fn build_compact_local_inverse(
-    container: ContainerIdx,
-    pos: u32,
-    len: u32,
+    entries: &[(ContainerIdx, u32, u32)],
     span: IdSpan,
     deps: Frontiers,
     arena: &SharedArena,
 ) -> Option<crate::undo::LocalInverse> {
-    let cid = arena.idx_to_id(container)?;
-    if cid.is_mergeable() {
-        return None;
-    }
     let mut compact_inserts = crate::undo::CompactInserts::None;
-    if !crate::undo::created_in(&cid, span) {
-        compact_inserts.push(cid, pos, len);
+    for &(container, pos, len) in entries {
+        let cid = arena.idx_to_id(container)?;
+        if cid.is_mergeable() {
+            return None;
+        }
+        if !crate::undo::created_in(&cid, span) {
+            compact_inserts.push(cid, pos, len);
+        }
     }
     Some(crate::undo::LocalInverse::new(
-        crate::undo::CommitInverse {
-            span,
-            diff: crate::undo::DiffBatch::default(),
-            compact_inserts,
-            map_values_after: FxHashMap::default(),
-            movable: Vec::new(),
-            counter_ops: Vec::new(),
-            tree: Default::default(),
-        },
+        crate::undo::CommitInverse::compact(span, compact_inserts),
         deps,
     ))
 }
@@ -1940,10 +1922,10 @@ fn build_local_inverse(
         len,
     }] = ops.as_slice()
     {
-        return build_compact_local_inverse(*container, *pos, *len, span, deps, &arena);
+        return build_compact_local_inverse(&[(*container, *pos, *len)], span, deps, &arena);
     }
     // Fast path: if every op in the transaction is a CompactInsert and per-container
-    // insertions are contiguous (up to 16 distinct containers), stay in compact form.
+    // insertions are contiguous (up to `MAX_COMPACT_INSERT_CONTAINERS`), stay in compact form.
     if ops
         .iter()
         .all(|op| matches!(op, RecordedOp::CompactInsert { .. }))
@@ -1962,15 +1944,11 @@ fn build_local_inverse(
             };
             if let Some((_, cur_pos, cur_len)) = by_idx.iter_mut().find(|(c, _, _)| *c == container)
             {
-                if pos >= *cur_pos && pos <= cur_pos.saturating_add(*cur_len) {
-                    if let Some(new_len) = cur_len.checked_add(len) {
-                        *cur_len = new_len;
-                        continue;
-                    }
+                if !crate::undo::try_coalesce_compact_insert(*cur_pos, cur_len, pos, len) {
+                    can_compact = false;
+                    break;
                 }
-                can_compact = false;
-                break;
-            } else if by_idx.len() < 16 {
+            } else if by_idx.len() < crate::undo::MAX_COMPACT_INSERT_CONTAINERS {
                 by_idx.push((container, pos, len));
             } else {
                 can_compact = false;
@@ -1978,28 +1956,7 @@ fn build_local_inverse(
             }
         }
         if can_compact {
-            let mut compact_inserts = crate::undo::CompactInserts::None;
-            for (container, pos, len) in by_idx {
-                let cid = arena.idx_to_id(container)?;
-                if cid.is_mergeable() {
-                    return None;
-                }
-                if !crate::undo::created_in(&cid, span) {
-                    compact_inserts.push(cid, pos, len);
-                }
-            }
-            return Some(crate::undo::LocalInverse::new(
-                crate::undo::CommitInverse {
-                    span,
-                    diff: crate::undo::DiffBatch::default(),
-                    compact_inserts,
-                    map_values_after: FxHashMap::default(),
-                    movable: Vec::new(),
-                    counter_ops: Vec::new(),
-                    tree: Default::default(),
-                },
-                deps,
-            ));
+            return build_compact_local_inverse(&by_idx, span, deps, &arena);
         }
     }
     let single_op = ops.len() == 1;
@@ -2100,18 +2057,19 @@ fn build_local_inverse(
         let idx = arena.id_to_idx(&record.cid)?;
         record.refresh_after(state.container_state_mut(idx).as_movable_list_state()?);
     }
-    let mut commit = crate::undo::CommitInverse {
+    let mut commit = crate::undo::CommitInverse::general(
         span,
-        diff,
-        compact_inserts: crate::undo::CompactInserts::None,
-        map_values_after,
-        movable,
-        counter_ops,
-        tree: tree_marks,
-    };
+        crate::undo::GeneralCommitInverse {
+            diff,
+            map_values_after,
+            movable,
+            counter_ops,
+            tree: tree_marks,
+        },
+    );
     // One op's delta is built normalized; only composing splits items.
     commit.finish(!single_op);
-    if commit.diff.has_mixed_text_edits() {
+    if commit.has_mixed_text_edits() {
         return None;
     }
     Some(crate::undo::LocalInverse::new(commit, deps))

@@ -885,22 +885,6 @@ where
 
         let mut spans = ids_to_ord_id_spans(ids, get)?.expect("meet candidates should be in dag");
         spans.sort_unstable();
-        if spans.len() <= 4 {
-            let mut frontiers = Vec::with_capacity(spans.len());
-            for id in spans.iter().rev() {
-                let mut should_insert = true;
-                for frontier in frontiers.iter().rev() {
-                    if contains_in_ancestors(get, *frontier, id)? {
-                        should_insert = false;
-                        break;
-                    }
-                }
-                if should_insert {
-                    frontiers.push(id.id_last());
-                }
-            }
-            return Ok(frontiers.into_iter().collect());
-        }
 
         // Single shared ancestor walk from the largest-lamport candidates down:
         // every ancestor node is expanded at most once across all kept heads.
@@ -1220,40 +1204,6 @@ where
         }
 
         Ok(true)
-    }
-
-    fn contains_in_ancestors<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>(
-        get: &'a F,
-        frontier: ID,
-        target: &OrdIdSpan<'_>,
-    ) -> LoroResult<bool> {
-        let mut visited = FxHashSet::default();
-        let mut pending = Vec::new();
-        let Some(node) = OrdIdSpan::from_dag_node(frontier, get)? else {
-            return Ok(false);
-        };
-        pending.push(node);
-        while let Some(node) = pending.pop() {
-            if node.contains_id(target.id_last()) {
-                return Ok(true);
-            }
-
-            if node.lamport_last() < target.lamport_last() {
-                continue;
-            }
-
-            if !visited.insert(node.id_start()) {
-                continue;
-            }
-
-            if let Some(deps) = deps_to_ord_id_spans(&node, get)? {
-                for dep in deps {
-                    pending.push(dep);
-                }
-            }
-        }
-
-        Ok(false)
     }
 
     // The third tuple item carries the dependency tips at which this path first

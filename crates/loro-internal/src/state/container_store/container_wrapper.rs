@@ -344,27 +344,35 @@ impl ContainerWrapper {
         }
     }
 
-    pub(crate) fn cold_postcard_from_bytes(
+    pub(crate) fn shallow_value_from_cold_bytes(
         bytes: Bytes,
-        expected_kind: ContainerType,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
     ) -> LoroResult<crate::state::ContainerShallowValue> {
-        let header = Self::decode_header(&bytes)?;
-        if header.kind != expected_kind {
-            return Err(LoroError::DecodeError(
-                "Decode container state failed: container kind mismatch"
-                    .to_string()
-                    .into_boxed_str(),
-            ));
+        let expected_kind = idx.get_type();
+        let cold_kind = match expected_kind {
+            ContainerType::Map => Some(crate::state::ColdCollectionKind::Map),
+            ContainerType::List | ContainerType::MovableList => {
+                Some(crate::state::ColdCollectionKind::List)
+            }
+            _ => None,
+        };
+        if let Some(cold_kind) = cold_kind {
+            let header = Self::decode_header(&bytes)?;
+            if header.kind != expected_kind {
+                return Err(LoroError::DecodeError(
+                    "Decode container state failed: container kind mismatch"
+                        .to_string()
+                        .into_boxed_str(),
+                ));
+            }
+            let cold = crate::state::ColdPostcard::parse(bytes, header.payload_offset, cold_kind)?;
+            return Ok(crate::state::ContainerShallowValue::ColdPostcard(cold));
         }
-        let value_offset = header.payload_offset;
-        let is_map = expected_kind == ContainerType::Map;
-        let len =
-            crate::state::value_decode::cold_postcard_root_len(&bytes[value_offset..], is_map)?;
-        Ok(crate::state::ContainerShallowValue::ColdPostcard {
-            bytes,
-            value_offset,
-            len,
-        })
+        let mut temporary = Self::try_new_from_bytes(bytes)?;
+        temporary
+            .try_get_value(idx, ctx)
+            .map(crate::state::ContainerShallowValue::Value)
     }
 
     pub(crate) fn try_get_shallow_value_shared_ephemeral(
@@ -397,16 +405,7 @@ impl ContainerWrapper {
                     }
                     return Ok(ContainerShallowValue::Value(self.kind.default_value()));
                 };
-                if matches!(
-                    self.kind,
-                    ContainerType::Map | ContainerType::List | ContainerType::MovableList
-                ) {
-                    return Self::cold_postcard_from_bytes(bytes, self.kind);
-                }
-                let mut temporary = Self::try_new_from_bytes(bytes)?;
-                temporary
-                    .try_get_value(idx, ctx)
-                    .map(ContainerShallowValue::Value)
+                Self::shallow_value_from_cold_bytes(bytes, idx, ctx)
             }
         }
     }

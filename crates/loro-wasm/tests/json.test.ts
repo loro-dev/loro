@@ -633,40 +633,12 @@ describe("toJsonWithReplacer", () => {
     }
   });
 
-  it("preserves identical Object.keys order across fast and fallback toJSON paths", () => {
-    const docFast = new LoroDoc();
-    const mFast = docFast.getMap("m");
-    mFast.set("b", 1);
-    mFast.set("a", { x: 1, y: 2 });
-    mFast.set("d", 3);
-    docFast.commit();
-
-    const docFallback = new LoroDoc();
-    const mFallback = docFallback.getMap("m");
-    mFallback.set("b", 1);
-    mFallback.set("a", { x: 1, y: 2 });
-    mFallback.set("d", 3);
-    docFallback.getMap("binRoot").set("bin", new Uint8Array([1]));
-    docFallback.commit();
-
-    const fastDocKeys = Object.keys((docFast.toJSON() as any).m);
-    const fbDocKeys = Object.keys((docFallback.toJSON() as any).m);
-    const fastMapKeys = Object.keys(mFast.toJSON() as any);
-    expect(fastDocKeys).toStrictEqual(fbDocKeys);
-    expect(fastMapKeys).toStrictEqual(fbDocKeys);
-    expect(fastDocKeys).toStrictEqual(["b", "d", "a"]);
-
-    const fastNestedKeys = Object.keys((docFast.toJSON() as any).m.a);
-    const fbNestedKeys = Object.keys((docFallback.toJSON() as any).m.a);
-    expect(fastNestedKeys).toStrictEqual(fbNestedKeys);
-  });
-
-  it("preserves identical nested Map key order across hot, cold, fast, and fallback paths after deletes", () => {
+  it("preserves identical Map key order across hot, cold, fast, and fallback doc/container toJSON paths", () => {
     const doc = new LoroDoc();
     const root = doc.getMap("root");
     const nested = root.setContainer("nested", new LoroMap());
     for (const k of ["b", "d", "a", "z", "q", "n", "gone"]) {
-      nested.set(k, k);
+      nested.set(k, k === "a" ? { x: 1, y: 2 } : k);
     }
     nested.delete("gone");
     doc.commit();
@@ -680,78 +652,65 @@ describe("toJsonWithReplacer", () => {
     fbDoc.getMap("bin").set("bytes", new Uint8Array([1, 2]));
     fbDoc.commit();
 
-    const hotFastKeys = Object.keys((doc.toJSON() as any).root.nested);
-    const hotMapKeys = Object.keys(nested.toJSON() as any);
-    const coldFastKeys = Object.keys((coldDoc.toJSON() as any).root.nested);
-    const fallbackKeys = Object.keys((fbDoc.toJSON() as any).root.nested);
-    expect(hotFastKeys).toStrictEqual(hotMapKeys);
-    expect(hotFastKeys).toStrictEqual(coldFastKeys);
-    expect(hotFastKeys).toStrictEqual(fallbackKeys);
-    expect(JSON.stringify((doc.toJSON() as any).root.nested)).toBe(
-      JSON.stringify((fbDoc.toJSON() as any).root.nested),
-    );
+    const expectedKeys = Object.keys((doc.getDeepValueWithID() as any).root.value.nested.value);
+    const hotDocJson = doc.toJSON() as any;
+    const coldDocJson = coldDoc.toJSON() as any;
+    const fbDocJson = fbDoc.toJSON() as any;
+    for (const obj of [hotDocJson.root.nested, nested.toJSON() as any, coldDocJson.root.nested, fbDocJson.root.nested]) {
+      expect(Object.keys(obj)).toStrictEqual(expectedKeys);
+    }
+    expect(Object.keys(hotDocJson.root.nested.a)).toStrictEqual(Object.keys(fbDocJson.root.nested.a));
+    expect(JSON.stringify(hotDocJson.root.nested)).toBe(JSON.stringify(fbDocJson.root.nested));
   });
 
-  it("preserves main's independent container toJSON() key order with child containers across Map, List, MovableList, and Tree meta", () => {
-    const fillMapWithChild = (m: LoroMap) => {
-      for (const k of ["b", "d", "a", "z", "q", "n", "gone"]) {
+  it("matches getDeepValueWithID() key order on independent container toJSON() at exact capacity boundaries (hot, cold, and fallback)", () => {
+    const fillMapWithChild = (m: LoroMap, withBinary: boolean) => {
+      for (const k of ["b", "d", "a", "z", "q", "gone"]) {
         m.set(k, k);
       }
       m.delete("gone");
-      const child = m.setContainer("child", new LoroMap());
-      child.set("v", 1);
+      m.set(withBinary ? "bin" : "n", withBinary ? new Uint8Array([1, 2]) : "n");
+      m.setContainer("child", new LoroMap()).set("v", 1);
     };
 
     const doc = new LoroDoc();
-    const rootMap = doc.getMap("rootMap");
-    fillMapWithChild(rootMap);
-    const list = doc.getList("list");
-    const listMap = list.insertContainer(0, new LoroMap());
-    fillMapWithChild(listMap);
-    const movableList = doc.getMovableList("movableList");
-    const mlMap = movableList.insertContainer(0, new LoroMap());
-    fillMapWithChild(mlMap);
-    const tree = doc.getTree("tree");
-    const node = tree.createNode();
-    fillMapWithChild(node.data);
+    fillMapWithChild(doc.getMap("rootMap"), false);
+    fillMapWithChild(doc.getMap("m7Fallback"), true);
+    const m3 = doc.getMap("m3");
+    m3.set("z", 1);
+    m3.set("a", 2);
+    m3.setContainer("child", new LoroMap()).set("y", 3);
+    fillMapWithChild(doc.getList("list").insertContainer(0, new LoroMap()), false);
+    fillMapWithChild(doc.getMovableList("movableList").insertContainer(0, new LoroMap()), false);
+    fillMapWithChild(doc.getTree("tree").createNode().data, false);
     doc.commit();
 
-    const expectedContainerOrder = ["b", "q", "a", "z", "d", "child", "n"];
-    const expectedDocOrder = ["n", "b", "d", "z", "child", "q", "a"];
-
-    expect(Object.keys(rootMap.toJSON() as any)).toStrictEqual(expectedContainerOrder);
-    expect(Object.keys((list.toJSON() as any)[0])).toStrictEqual(expectedContainerOrder);
-    expect(Object.keys((movableList.toJSON() as any)[0])).toStrictEqual(expectedContainerOrder);
-    expect(Object.keys((tree.toJSON() as any)[0].meta)).toStrictEqual(expectedContainerOrder);
-
-    const hotDocJson = doc.toJSON() as any;
-    expect(Object.keys(hotDocJson.rootMap)).toStrictEqual(expectedDocOrder);
-    expect(Object.keys(hotDocJson.list[0])).toStrictEqual(expectedDocOrder);
-    expect(Object.keys(hotDocJson.movableList[0])).toStrictEqual(expectedDocOrder);
-    expect(Object.keys(hotDocJson.tree[0].meta)).toStrictEqual(expectedDocOrder);
-
-    // Cold snapshot doc.toJSON() must keep the exact same order as hot doc.toJSON(),
-    // and cold container toJSON() must keep the exact same order as hot container toJSON().
-    const snap = doc.export({ mode: "snapshot" });
     const cold = new LoroDoc();
-    cold.import(snap);
-    const coldDocJson = cold.toJSON() as any;
-    expect(Object.keys(coldDocJson.rootMap)).toStrictEqual(expectedDocOrder);
-    expect(Object.keys(coldDocJson.list[0])).toStrictEqual(expectedDocOrder);
-    expect(Object.keys(coldDocJson.movableList[0])).toStrictEqual(expectedDocOrder);
-    expect(Object.keys(coldDocJson.tree[0].meta)).toStrictEqual(expectedDocOrder);
-    expect(Object.keys(cold.getMap("rootMap").toJSON() as any)).toStrictEqual(
-      expectedContainerOrder,
-    );
-    expect(Object.keys((cold.getList("list").toJSON() as any)[0])).toStrictEqual(
-      expectedContainerOrder,
-    );
-    expect(Object.keys((cold.getMovableList("movableList").toJSON() as any)[0])).toStrictEqual(
-      expectedContainerOrder,
-    );
-    expect(Object.keys((cold.getTree("tree").toJSON() as any)[0].meta)).toStrictEqual(
-      expectedContainerOrder,
-    );
+    cold.import(doc.export({ mode: "snapshot" }));
+
+    const deep = doc.getDeepValueWithID() as any;
+    const expectedContainer7 = Object.keys(deep.rootMap.value);
+    const expectedFallback7 = Object.keys(deep.m7Fallback.value);
+    const expectedM3 = Object.keys(deep.m3.value);
+    const expectedDoc7 = Object.keys((doc.toJSON() as any).rootMap);
+    expect(expectedContainer7.length).toBe(7);
+    expect(expectedFallback7.length).toBe(7);
+    expect(expectedM3.length).toBe(3);
+
+    for (const d of [doc, cold]) {
+      const docJson = d.toJSON() as any;
+      expect(Object.keys(docJson.rootMap)).toStrictEqual(expectedDoc7);
+      expect(Object.keys(docJson.list[0])).toStrictEqual(expectedDoc7);
+      expect(Object.keys(docJson.movableList[0])).toStrictEqual(expectedDoc7);
+      expect(Object.keys(docJson.tree[0].meta)).toStrictEqual(expectedDoc7);
+
+      expect(Object.keys(d.getMap("rootMap").toJSON() as any)).toStrictEqual(expectedContainer7);
+      expect(Object.keys((d.getList("list").toJSON() as any)[0])).toStrictEqual(expectedContainer7);
+      expect(Object.keys((d.getMovableList("movableList").toJSON() as any)[0])).toStrictEqual(expectedContainer7);
+      expect(Object.keys((d.getTree("tree").toJSON() as any)[0].meta)).toStrictEqual(expectedContainer7);
+      expect(Object.keys(d.getMap("m7Fallback").toJSON() as any)).toStrictEqual(expectedFallback7);
+      expect(Object.keys(d.getMap("m3").toJSON() as any)).toStrictEqual(expectedM3);
+    }
   });
 
   it("defines own properties on fallback even when Object.prototype properties are non-writable", () => {
@@ -858,36 +817,6 @@ describe("toJsonWithReplacer", () => {
       expect(reentrantRead).toBe("hello");
     } finally {
       (Object as any).defineProperty = origDefineProperty;
-    }
-  });
-
-  it("preserves deep-value key order on independent container toJSON in fallback and at len=3 boundary (hot and cold)", () => {
-    const doc = new LoroDoc();
-    // 7-key map with Binary (forces fallback) + child container -> hits len=7 boundary
-    const m7 = doc.getMap("m7");
-    for (const k of ["b", "d", "a", "z", "q", "gone"]) m7.set(k, k);
-    m7.delete("gone");
-    m7.set("bin", new Uint8Array([1, 2]));
-    m7.setContainer("child", new LoroMap()).set("x", 1);
-
-    // 3-key map with child container -> hits len=3 boundary
-    const m3 = doc.getMap("m3");
-    m3.set("z", 1);
-    m3.set("a", 2);
-    m3.setContainer("child", new LoroMap()).set("y", 3);
-    doc.commit();
-
-    const cold = new LoroDoc();
-    cold.import(doc.export({ mode: "snapshot" }));
-
-    const deepWithId = doc.getDeepValueWithID() as any;
-    const expectedM7 = Object.keys(deepWithId.m7.value);
-    const expectedM3 = Object.keys(deepWithId.m3.value);
-    expect(expectedM7.length).toBe(7);
-    expect(expectedM3.length).toBe(3);
-    for (const d of [doc, cold]) {
-      expect(Object.keys(d.getMap("m7").toJSON() as any)).toStrictEqual(expectedM7);
-      expect(Object.keys(d.getMap("m3").toJSON() as any)).toStrictEqual(expectedM3);
     }
   });
 });

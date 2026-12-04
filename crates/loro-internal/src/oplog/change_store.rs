@@ -2028,6 +2028,8 @@ mod mut_external_kv {
             // Because `ID::to_bytes()` is big-endian `(peer, counter)`, nonnegative IDs sorted
             // by `(peer, counter)` match the SSTable's byte-lexicographic key order, allowing one
             // sequential cursor pass instead of N binary searches (even when some peers have counter > 0).
+            // Trade-off: this scans every block between `(first_peer, 0)` and `last_id`, which wins
+            // on dense multi-peer frontiers while staying linear in the spanned block range.
             if inner.mem_parsed_kv.is_empty() && ids.len() >= 64 {
                 drop(inner);
                 let first_key = ID::new(ids.first().unwrap().peer, 0).to_bytes();

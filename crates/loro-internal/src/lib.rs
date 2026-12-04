@@ -39,8 +39,8 @@ use pre_commit::{
 };
 pub use rustc_hash::FxHashMap;
 pub use state::{
-    scan_cold_postcard_container, ColdPostcardCursor, ContainerShallowValue, DocState,
-    PostcardValueHeader,
+    fx_map_at_exact_capacity, ColdCollectionKind, ColdMapEntryOffsets, ColdPostcard,
+    ColdPostcardCursor, ContainerShallowValue, DocState, PostcardValueHeader,
 };
 pub use state::{TreeNode, TreeNodeWithChildren, TreeParentId};
 use subscription::{LocalUpdateCallback, Observer, PeerIdUpdateCallback};
