@@ -167,22 +167,12 @@ to both root and latest stores.
 
 ## Shallow root input buffer
 
-Verified against code 2026-11-16.
+Verified against code 2026-12-03.
 
-Snapshot sections are zero-copy slices of the import input. The shallow root
-keeps `encoded_state_bytes` (and its store) for the document's lifetime, and the
-latest state store keeps slices of the state section, so a shallow import used
-to keep the whole input allocated, op log section included, after the op log
-was rewritten or spilled; statistics counted only the kept sections. Reproduced
-by `rewritten_stores_release_the_snapshot_input_buffer` (`fast_snapshot.rs`): a
-full snapshot's input was released after an edit and `reclaim_memory`, a shallow
-one's was not. Both the shallow and state sections had to be copied (either copy
-alone still kept the input). `decode_snapshot_inner` now copies them
-(`copy_shallow_sections`) unless the op log section is under an eighth of them,
-keeping `from_snapshot_bytes` zero-copy where little could be pinned. Measured
-(`crates/loro/examples/shallow_import_bench.rs`, 197 KB shallow snapshot): heap
-left after an edit and `reclaim_memory` 1,270,822 → 1,181,430 bytes, import peak
-and time unchanged within noise. `pruned_root`'s cache is separate and untested.
+Snapshot sections from `Bytes` inputs are zero-copy slices (`_decode_snapshot_bytes` in `crates/loro-internal/src/encoding/fast_snapshot.rs`), whereas borrowed `&[u8]` imports (`encoding::decode_snapshot` -> `fast_snapshot::decode_snapshot_slice`) validate section lengths first via `parse_snapshot_section_ranges` and copy each section independently (`_decode_snapshot_slice`), avoiding a whole-body copy or cross-section pinning. For shared `Bytes` inputs, `decode_snapshot` calls `Snapshot::unpin_shared_sections` (while `decode_snapshot_inner` for `fork` / separate sections does zero extra copying):
+
+- **Shallow snapshots**: copies `shallow_root_state_bytes` and `state_bytes` (`copy_shallow_sections`) unless the op log section is under an eighth of them. When `copy_shallow_sections` is false, `unpin_shared_sections` still copies `shallow_root_state_bytes` whenever `should_copy_smaller_section(oplog_len + state_len, shallow_len)` holds (since `GcStore::encoded_state_bytes` keeps `shallow_root_state_bytes` for the document's lifetime even after edits and `reclaim_memory()`), and copies `oplog_bytes` when `state_bytes` is at least `MIN_UNPIN_SECTION_BYTES` (`4 KiB`) and `>= 8x` `oplog_len + shallow_len`. Measured (`crates/loro/examples/shallow_import_bench.rs`, 197 KB shallow snapshot): heap left after an edit and `reclaim_memory` 1,270,822 → 1,181,430 bytes, import peak and time unchanged within noise. `pruned_root`'s cache is separate and untested. Tests: `rewritten_stores_release_the_snapshot_input_buffer`, `shallow_snapshot_small_root_with_proportional_stores_releases_input_buffer`.
+- **Full snapshots (`shallow_root_state_bytes.is_empty()`)**: when only one store's base SSTable is compacted, rewritten, or spilled while the sibling store is untouched or only appends small L0 tables, a small sibling slice used to pin the large input buffer indefinitely (invisible to `memory_stats()`). `Snapshot::unpin_shared_sections` (`should_copy_smaller_section`) copies the smaller section only when the larger section is at least `MIN_UNPIN_SECTION_BYTES` (`4 KiB`) and at least 8x the smaller section, keeping proportional or tiny cold-start `from_snapshot_bytes` imports zero-copy (`full_snapshot_proportional_input_stays_zero_copy`, `crates/loro/tests/snapshot_import_allocation.rs`). Tests: `unpin_shared_sections_decisions`, `full_snapshot_rewriting_only_oplog_releases_input_buffer`, `full_snapshot_rewriting_only_state_releases_input_buffer`, and `decode_snapshot_slice_rejects_invalid_lengths_and_detaches_sections` (`fast_snapshot.rs`).
 
 ## Reclamation sweep and retained handler reads
 
