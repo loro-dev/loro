@@ -84,28 +84,80 @@ impl KeyCache {
 }
 
 #[inline]
-fn write_json_str(out: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
-        out.reserve(bytes.len() + 2);
-        out.push(b'"');
-        out.extend_from_slice(bytes);
-        out.push(b'"');
-    } else {
-        serde_json::to_writer(out, s).expect("writing JSON string to Vec<u8> cannot fail");
+fn capped_reserve(out: &mut Vec<u8>, extra: usize, max: usize) -> Result<(), ()> {
+    let needed = out.len().checked_add(extra).ok_or(())?;
+    if needed > max {
+        return Err(());
+    }
+    if out.capacity() < needed {
+        let target = out.capacity().saturating_mul(2).max(needed).min(max);
+        out.reserve_exact(target - out.len());
+    }
+    Ok(())
+}
+
+#[inline]
+fn push_byte_capped(out: &mut Vec<u8>, b: u8, max: usize) -> Result<(), ()> {
+    capped_reserve(out, 1, max)?;
+    out.push(b);
+    Ok(())
+}
+
+#[inline]
+fn extend_bytes_capped(out: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<(), ()> {
+    capped_reserve(out, bytes.len(), max)?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+struct CappedWriter<'a> {
+    out: &'a mut Vec<u8>,
+    max: usize,
+}
+
+impl std::io::Write for CappedWriter<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        capped_reserve(self.out, buf.len(), self.max)
+            .map_err(|()| std::io::Error::other("json buffer cap exceeded"))?;
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
 #[inline]
-fn write_json_i64(out: &mut Vec<u8>, v: i64) {
+fn write_json_str_capped(out: &mut Vec<u8>, s: &str, max: usize) -> Result<(), ()> {
+    let bytes = s.as_bytes();
+    let min_len = bytes.len().checked_add(2).ok_or(())?;
+    if min_len > max.saturating_sub(out.len()) {
+        return Err(());
+    }
+    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+        capped_reserve(out, min_len, max)?;
+        out.push(b'"');
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        Ok(())
+    } else {
+        let mut writer = CappedWriter { out, max };
+        serde_json::to_writer(&mut writer, s).map_err(|_| ())
+    }
+}
+
+#[inline]
+fn write_json_i64_capped(out: &mut Vec<u8>, v: i64, max: usize) -> Result<(), ()> {
     // Fast base-10 formatting into stack buffer without serde_json overhead.
     let mut buf = [0u8; 24];
     let mut i = buf.len();
     let neg = v < 0;
     let mut n = v.unsigned_abs();
     if n == 0 {
-        out.push(b'0');
-        return;
+        return push_byte_capped(out, b'0', max);
     }
     while n > 0 {
         i -= 1;
@@ -116,24 +168,25 @@ fn write_json_i64(out: &mut Vec<u8>, v: i64) {
         i -= 1;
         buf[i] = b'-';
     }
-    out.extend_from_slice(&buf[i..]);
+    extend_bytes_capped(out, &buf[i..], max)
 }
 
 #[inline]
-fn write_json_scalar(out: &mut Vec<u8>, value: &LoroValue) -> Result<bool, ()> {
+fn write_json_scalar_capped(out: &mut Vec<u8>, value: &LoroValue, max: usize) -> Result<bool, ()> {
     match value {
-        LoroValue::Null => out.extend_from_slice(b"null"),
-        LoroValue::Bool(true) => out.extend_from_slice(b"true"),
-        LoroValue::Bool(false) => out.extend_from_slice(b"false"),
-        LoroValue::I64(i) => write_json_i64(out, *i),
+        LoroValue::Null => extend_bytes_capped(out, b"null", max)?,
+        LoroValue::Bool(true) => extend_bytes_capped(out, b"true", max)?,
+        LoroValue::Bool(false) => extend_bytes_capped(out, b"false", max)?,
+        LoroValue::I64(i) => write_json_i64_capped(out, *i, max)?,
         LoroValue::Double(f) => {
             if !f.is_finite() {
                 return Err(());
             }
-            serde_json::to_writer(out, f).map_err(|_| ())?;
+            let mut writer = CappedWriter { out, max };
+            serde_json::to_writer(&mut writer, f).map_err(|_| ())?;
         }
-        LoroValue::String(s) => write_json_str(out, s),
-        LoroValue::Container(id) => write_json_str(out, &id.to_string()),
+        LoroValue::String(s) => write_json_str_capped(out, s, max)?,
+        LoroValue::Container(id) => write_json_str_capped(out, &id.to_string(), max)?,
         LoroValue::Binary(_) => return Err(()),
         LoroValue::List(_) | LoroValue::Map(_) => return Ok(false),
     }
@@ -163,7 +216,53 @@ enum JsonTask {
         shallow_preloaded: Option<LoroValue>,
     },
     Plain(LoroValue),
+    /// Cursor over remaining elements of a plain `LoroValue::List` (O(1) stack per list).
+    PlainListTail {
+        list: LoroListValue,
+        index: usize,
+    },
+    /// Cursor over remaining elements of a container `LoroValue::List` (O(1) stack per list).
+    ContainerListTail {
+        list: LoroListValue,
+        index: usize,
+    },
     TreeNodes(LoroValue),
+}
+
+#[inline]
+fn check_map_fast_budget(
+    map_len: usize,
+    out_len: usize,
+    stack_len: usize,
+    max_out_bytes: usize,
+) -> Result<(), ()> {
+    if max_out_bytes == usize::MAX {
+        return Ok(());
+    }
+    // Every map entry emits at least 5 bytes (`"":0,`) and pushes up to 3 tasks + key string.
+    let min_json_bytes = map_len.saturating_mul(5);
+    if min_json_bytes > max_out_bytes.saturating_sub(out_len) {
+        return Err(());
+    }
+    let est_stack_bytes = stack_len
+        .saturating_add(map_len.saturating_mul(3))
+        .saturating_mul(std::mem::size_of::<JsonTask>().saturating_add(24));
+    if est_stack_bytes > max_out_bytes {
+        return Err(());
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_list_fast_budget(list_len: usize, out_len: usize, max_out_bytes: usize) -> Result<(), ()> {
+    if max_out_bytes == usize::MAX {
+        return Ok(());
+    }
+    // Every non-empty list of length N emits at least 2*N bytes (`0,0,...`).
+    if list_len.saturating_mul(2) > max_out_bytes.saturating_sub(out_len) {
+        return Err(());
+    }
+    Ok(())
 }
 
 fn stream_tree_nodes(
@@ -171,9 +270,10 @@ fn stream_tree_nodes(
     state: &DocState,
     stack: &mut Vec<JsonTask>,
     out: &mut Vec<u8>,
+    max_out_bytes: usize,
 ) -> Result<(), JsonStreamErr> {
     let LoroValue::List(list) = nodes else {
-        match write_json_scalar(out, &nodes) {
+        match write_json_scalar_capped(out, &nodes, max_out_bytes) {
             Ok(true) => return Ok(()),
             Ok(false) => {
                 stack.push(JsonTask::Plain(nodes));
@@ -183,9 +283,21 @@ fn stream_tree_nodes(
         }
     };
 
-    out.push(b'[');
+    check_list_fast_budget(list.len(), out.len(), max_out_bytes)
+        .map_err(|()| JsonStreamErr::Fallback)?;
+    if max_out_bytes != usize::MAX {
+        let est_stack_bytes = stack
+            .len()
+            .saturating_add(list.len().saturating_mul(16))
+            .saturating_mul(std::mem::size_of::<JsonTask>().saturating_add(24));
+        if est_stack_bytes > max_out_bytes {
+            return Err(JsonStreamErr::Fallback);
+        }
+    }
+
+    push_byte_capped(out, b'[', max_out_bytes).map_err(|()| JsonStreamErr::Fallback)?;
     if list.is_empty() {
-        out.push(b']');
+        push_byte_capped(out, b']', max_out_bytes).map_err(|()| JsonStreamErr::Fallback)?;
         return Ok(());
     }
     stack.push(JsonTask::CloseArr);
@@ -237,6 +349,9 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
     if visible_roots.is_empty() {
         return Ok(Some("{}".to_string()));
     }
+    if check_map_fast_budget(visible_roots.len(), 1, 1, max_out_bytes).is_err() {
+        return Ok(None);
+    }
     visible_roots.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
 
     let mut out = Vec::with_capacity(256);
@@ -258,17 +373,25 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
 
     let res: Result<(), JsonStreamErr> = (|| {
         while let Some(task) = stack.pop() {
-            if out.len() > max_out_bytes {
+            if max_out_bytes != usize::MAX
+                && stack.len().saturating_mul(std::mem::size_of::<JsonTask>()) > max_out_bytes
+            {
                 return Err(JsonStreamErr::Fallback);
             }
             match task {
-                JsonTask::OpenObj => out.push(b'{'),
-                JsonTask::CloseObj => out.push(b'}'),
-                JsonTask::CloseArr => out.push(b']'),
-                JsonTask::Comma => out.push(b','),
+                JsonTask::OpenObj => push_byte_capped(&mut out, b'{', max_out_bytes)
+                    .map_err(|()| JsonStreamErr::Fallback)?,
+                JsonTask::CloseObj => push_byte_capped(&mut out, b'}', max_out_bytes)
+                    .map_err(|()| JsonStreamErr::Fallback)?,
+                JsonTask::CloseArr => push_byte_capped(&mut out, b']', max_out_bytes)
+                    .map_err(|()| JsonStreamErr::Fallback)?,
+                JsonTask::Comma => push_byte_capped(&mut out, b',', max_out_bytes)
+                    .map_err(|()| JsonStreamErr::Fallback)?,
                 JsonTask::Key(k) => {
-                    write_json_str(&mut out, &k);
-                    out.push(b':');
+                    write_json_str_capped(&mut out, &k, max_out_bytes)
+                        .map_err(|()| JsonStreamErr::Fallback)?;
+                    push_byte_capped(&mut out, b':', max_out_bytes)
+                        .map_err(|()| JsonStreamErr::Fallback)?;
                 }
                 JsonTask::Container {
                     idx,
@@ -285,7 +408,8 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                         && state.has_decoded_container_state(idx)
                     {
                         let mark = out.len();
-                        out.push(b'[');
+                        push_byte_capped(&mut out, b'[', max_out_bytes)
+                            .map_err(|()| JsonStreamErr::Fallback)?;
                         let mut first = true;
                         let mut need_worklist = false;
                         let mut fallback = false;
@@ -310,12 +434,12 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                                 }
                                 _ => {}
                             }
-                            if !first {
-                                out.push(b',');
+                            if !first && push_byte_capped(&mut out, b',', max_out_bytes).is_err() {
+                                fallback = true;
+                                return;
                             }
                             first = false;
-                            if write_json_scalar(&mut out, v).is_err() || out.len() > max_out_bytes
-                            {
+                            if write_json_scalar_capped(&mut out, v, max_out_bytes).is_err() {
                                 fallback = true;
                             }
                         });
@@ -323,35 +447,12 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                             return Err(JsonStreamErr::Fallback);
                         }
                         if !need_worklist {
-                            out.push(b']');
+                            push_byte_capped(&mut out, b']', max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
                             continue;
                         }
+                        // Fall through to cursor-based ContainerListTail via shallow value.
                         out.truncate(mark);
-                        out.push(b'[');
-                        stack.push(JsonTask::CloseArr);
-                        let mut items: Vec<LoroValue> = Vec::new();
-                        state.for_each_list_value(idx, |v| {
-                            items.push(v.clone());
-                        });
-                        for (i, v) in items.into_iter().enumerate().rev() {
-                            if let LoroValue::Container(child_cid) = v {
-                                let child_idx = state.register_container_id(&child_cid);
-                                stack.push(JsonTask::Container {
-                                    idx: child_idx,
-                                    id: child_cid,
-                                    shallow_preloaded: None,
-                                });
-                            } else {
-                                if matches!(v, LoroValue::Binary(_)) {
-                                    return Err(JsonStreamErr::Fallback);
-                                }
-                                stack.push(JsonTask::Plain(v));
-                            }
-                            if i > 0 {
-                                stack.push(JsonTask::Comma);
-                            }
-                        }
-                        continue;
                     }
 
                     let shallow = match shallow_preloaded {
@@ -360,11 +461,15 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                     };
                     match (shallow, kind) {
                         (LoroValue::Map(map), ContainerType::Map) => {
-                            out.push(b'{');
+                            push_byte_capped(&mut out, b'{', max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
                             if map.is_empty() {
-                                out.push(b'}');
+                                push_byte_capped(&mut out, b'}', max_out_bytes)
+                                    .map_err(|()| JsonStreamErr::Fallback)?;
                                 continue;
                             }
+                            check_map_fast_budget(map.len(), out.len(), stack.len(), max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
                             stack.push(JsonTask::CloseObj);
                             let entries: Vec<(&String, &LoroValue)> = map.iter().collect();
                             for (i, (k, v)) in entries.into_iter().enumerate().rev() {
@@ -386,7 +491,9 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                                         shallow_preloaded: None,
                                     });
                                 } else {
-                                    if matches!(v, LoroValue::Binary(_)) {
+                                    if matches!(v, LoroValue::Binary(_))
+                                        || matches!(v, LoroValue::Double(f) if !f.is_finite())
+                                    {
                                         return Err(JsonStreamErr::Fallback);
                                     }
                                     stack.push(JsonTask::Plain(v.clone()));
@@ -401,109 +508,156 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                             LoroValue::List(list),
                             ContainerType::List | ContainerType::MovableList,
                         ) => {
-                            out.push(b'[');
+                            check_list_fast_budget(list.len(), out.len(), max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
+                            push_byte_capped(&mut out, b'[', max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
                             if list.is_empty() {
-                                out.push(b']');
+                                push_byte_capped(&mut out, b']', max_out_bytes)
+                                    .map_err(|()| JsonStreamErr::Fallback)?;
                                 continue;
                             }
-                            stack.push(JsonTask::CloseArr);
-                            for (i, v) in list.iter().enumerate().rev() {
-                                if let LoroValue::Container(child_cid) = v {
-                                    let child_idx = state.register_container_id(child_cid);
-                                    stack.push(JsonTask::Container {
-                                        idx: child_idx,
-                                        id: child_cid.clone(),
-                                        shallow_preloaded: None,
-                                    });
-                                } else {
-                                    if matches!(v, LoroValue::Binary(_)) {
-                                        return Err(JsonStreamErr::Fallback);
-                                    }
-                                    stack.push(JsonTask::Plain(v.clone()));
-                                }
-                                if i > 0 {
-                                    stack.push(JsonTask::Comma);
-                                }
-                            }
+                            stack.push(JsonTask::ContainerListTail { list, index: 0 });
                         }
                         (nodes, ContainerType::Tree) => {
-                            stream_tree_nodes(nodes, &state, &mut stack, &mut out)?;
+                            stream_tree_nodes(nodes, &state, &mut stack, &mut out, max_out_bytes)?;
                         }
-                        (value, _) => match write_json_scalar(&mut out, &value) {
-                            Ok(true) => {}
-                            Ok(false) => stack.push(JsonTask::Plain(value)),
-                            Err(()) => return Err(JsonStreamErr::Fallback),
-                        },
+                        (value, _) => {
+                            match write_json_scalar_capped(&mut out, &value, max_out_bytes) {
+                                Ok(true) => {}
+                                Ok(false) => stack.push(JsonTask::Plain(value)),
+                                Err(()) => return Err(JsonStreamErr::Fallback),
+                            }
+                        }
                     }
                 }
-                JsonTask::Plain(value) => match write_json_scalar(&mut out, &value) {
-                    Ok(true) => {}
-                    Ok(false) => match value {
-                        LoroValue::List(list) => {
-                            out.push(b'[');
-                            if list.is_empty() {
-                                out.push(b']');
-                                continue;
-                            }
-                            // Stream consecutive scalar elements directly to avoid O(N)
-                            // worklist stack growth on large plain numeric/string arrays.
-                            let mut split_at = None;
-                            for (i, child) in list.iter().enumerate() {
-                                if i > 0 {
-                                    out.push(b',');
-                                }
-                                match write_json_scalar(&mut out, child) {
-                                    Ok(true) => {
-                                        if out.len() > max_out_bytes {
-                                            return Err(JsonStreamErr::Fallback);
-                                        }
-                                    }
-                                    Ok(false) => {
-                                        split_at = Some(i);
-                                        break;
-                                    }
-                                    Err(()) => return Err(JsonStreamErr::Fallback),
-                                }
-                            }
-                            if let Some(start) = split_at {
+                JsonTask::ContainerListTail { list, mut index } => {
+                    while index < list.len() {
+                        if index > 0 {
+                            push_byte_capped(&mut out, b',', max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
+                        }
+                        let v = &list[index];
+                        if let LoroValue::Container(child_cid) = v {
+                            let child_idx = state.register_container_id(child_cid);
+                            let child_id = child_cid.clone();
+                            let next = index + 1;
+                            if next < list.len() {
+                                stack.push(JsonTask::ContainerListTail { list, index: next });
+                            } else {
                                 stack.push(JsonTask::CloseArr);
-                                for (offset, child) in list[start..].iter().enumerate().rev() {
+                            }
+                            stack.push(JsonTask::Container {
+                                idx: child_idx,
+                                id: child_id,
+                                shallow_preloaded: None,
+                            });
+                            index = usize::MAX;
+                            break;
+                        }
+                        match write_json_scalar_capped(&mut out, v, max_out_bytes) {
+                            Ok(true) => index += 1,
+                            Ok(false) => {
+                                let child = v.clone();
+                                let next = index + 1;
+                                if next < list.len() {
+                                    stack.push(JsonTask::ContainerListTail { list, index: next });
+                                } else {
+                                    stack.push(JsonTask::CloseArr);
+                                }
+                                stack.push(JsonTask::Plain(child));
+                                index = usize::MAX;
+                                break;
+                            }
+                            Err(()) => return Err(JsonStreamErr::Fallback),
+                        }
+                    }
+                    if index != usize::MAX {
+                        push_byte_capped(&mut out, b']', max_out_bytes)
+                            .map_err(|()| JsonStreamErr::Fallback)?;
+                    }
+                }
+                JsonTask::PlainListTail { list, mut index } => {
+                    while index < list.len() {
+                        if index > 0 {
+                            push_byte_capped(&mut out, b',', max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
+                        }
+                        match write_json_scalar_capped(&mut out, &list[index], max_out_bytes) {
+                            Ok(true) => index += 1,
+                            Ok(false) => {
+                                let child = list[index].clone();
+                                let next = index + 1;
+                                if next < list.len() {
+                                    stack.push(JsonTask::PlainListTail { list, index: next });
+                                } else {
+                                    stack.push(JsonTask::CloseArr);
+                                }
+                                stack.push(JsonTask::Plain(child));
+                                index = usize::MAX;
+                                break;
+                            }
+                            Err(()) => return Err(JsonStreamErr::Fallback),
+                        }
+                    }
+                    if index != usize::MAX {
+                        push_byte_capped(&mut out, b']', max_out_bytes)
+                            .map_err(|()| JsonStreamErr::Fallback)?;
+                    }
+                }
+                JsonTask::Plain(value) => {
+                    match write_json_scalar_capped(&mut out, &value, max_out_bytes) {
+                        Ok(true) => {}
+                        Ok(false) => match value {
+                            LoroValue::List(list) => {
+                                check_list_fast_budget(list.len(), out.len(), max_out_bytes)
+                                    .map_err(|()| JsonStreamErr::Fallback)?;
+                                push_byte_capped(&mut out, b'[', max_out_bytes)
+                                    .map_err(|()| JsonStreamErr::Fallback)?;
+                                if list.is_empty() {
+                                    push_byte_capped(&mut out, b']', max_out_bytes)
+                                        .map_err(|()| JsonStreamErr::Fallback)?;
+                                    continue;
+                                }
+                                stack.push(JsonTask::PlainListTail { list, index: 0 });
+                            }
+                            LoroValue::Map(map) => {
+                                push_byte_capped(&mut out, b'{', max_out_bytes)
+                                    .map_err(|()| JsonStreamErr::Fallback)?;
+                                if map.is_empty() {
+                                    push_byte_capped(&mut out, b'}', max_out_bytes)
+                                        .map_err(|()| JsonStreamErr::Fallback)?;
+                                    continue;
+                                }
+                                check_map_fast_budget(
+                                    map.len(),
+                                    out.len(),
+                                    stack.len(),
+                                    max_out_bytes,
+                                )
+                                .map_err(|()| JsonStreamErr::Fallback)?;
+                                stack.push(JsonTask::CloseObj);
+                                let entries: Vec<(&String, &LoroValue)> = map.iter().collect();
+                                for (i, (k, child)) in entries.into_iter().enumerate().rev() {
+                                    if matches!(child, LoroValue::Binary(_))
+                                        || matches!(child, LoroValue::Double(f) if !f.is_finite())
+                                    {
+                                        return Err(JsonStreamErr::Fallback);
+                                    }
                                     stack.push(JsonTask::Plain(child.clone()));
-                                    if offset > 0 {
+                                    stack.push(JsonTask::Key(k.clone()));
+                                    if i > 0 {
                                         stack.push(JsonTask::Comma);
                                     }
                                 }
-                            } else {
-                                out.push(b']');
                             }
-                        }
-                        LoroValue::Map(map) => {
-                            out.push(b'{');
-                            if map.is_empty() {
-                                out.push(b'}');
-                                continue;
-                            }
-                            stack.push(JsonTask::CloseObj);
-                            let entries: Vec<(&String, &LoroValue)> = map.iter().collect();
-                            for (i, (k, child)) in entries.into_iter().enumerate().rev() {
-                                if matches!(child, LoroValue::Binary(_))
-                                    || matches!(child, LoroValue::Double(f) if !f.is_finite())
-                                {
-                                    return Err(JsonStreamErr::Fallback);
-                                }
-                                stack.push(JsonTask::Plain(child.clone()));
-                                stack.push(JsonTask::Key(k.clone()));
-                                if i > 0 {
-                                    stack.push(JsonTask::Comma);
-                                }
-                            }
-                        }
-                        _ => unreachable!("scalars already handled above"),
-                    },
-                    Err(()) => return Err(JsonStreamErr::Fallback),
-                },
+                            _ => unreachable!("scalars already handled above"),
+                        },
+                        Err(()) => return Err(JsonStreamErr::Fallback),
+                    }
+                }
                 JsonTask::TreeNodes(nodes) => {
-                    stream_tree_nodes(nodes, &state, &mut stack, &mut out)?;
+                    stream_tree_nodes(nodes, &state, &mut stack, &mut out, max_out_bytes)?;
                 }
             }
         }
@@ -733,63 +887,70 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
     stack.push(JsonTask::Plain(value.clone()));
     let ok = (|| -> Result<(), ()> {
         while let Some(task) = stack.pop() {
-            if out.len() > max_out_bytes {
+            if max_out_bytes != usize::MAX
+                && stack.len().saturating_mul(std::mem::size_of::<JsonTask>()) > max_out_bytes
+            {
                 return Err(());
             }
             match task {
-                JsonTask::OpenObj => out.push(b'{'),
-                JsonTask::CloseObj => out.push(b'}'),
-                JsonTask::CloseArr => out.push(b']'),
-                JsonTask::Comma => out.push(b','),
+                JsonTask::OpenObj => push_byte_capped(&mut out, b'{', max_out_bytes)?,
+                JsonTask::CloseObj => push_byte_capped(&mut out, b'}', max_out_bytes)?,
+                JsonTask::CloseArr => push_byte_capped(&mut out, b']', max_out_bytes)?,
+                JsonTask::Comma => push_byte_capped(&mut out, b',', max_out_bytes)?,
                 JsonTask::Key(k) => {
-                    write_json_str(&mut out, &k);
-                    out.push(b':');
+                    write_json_str_capped(&mut out, &k, max_out_bytes)?;
+                    push_byte_capped(&mut out, b':', max_out_bytes)?;
                 }
-                JsonTask::Plain(v) => match write_json_scalar(&mut out, &v) {
+                JsonTask::PlainListTail { list, mut index } => {
+                    while index < list.len() {
+                        if index > 0 {
+                            push_byte_capped(&mut out, b',', max_out_bytes)?;
+                        }
+                        match write_json_scalar_capped(&mut out, &list[index], max_out_bytes) {
+                            Ok(true) => index += 1,
+                            Ok(false) => {
+                                let child = list[index].clone();
+                                let next = index + 1;
+                                if next < list.len() {
+                                    stack.push(JsonTask::PlainListTail { list, index: next });
+                                } else {
+                                    stack.push(JsonTask::CloseArr);
+                                }
+                                stack.push(JsonTask::Plain(child));
+                                index = usize::MAX;
+                                break;
+                            }
+                            Err(()) => return Err(()),
+                        }
+                    }
+                    if index != usize::MAX {
+                        push_byte_capped(&mut out, b']', max_out_bytes)?;
+                    }
+                }
+                JsonTask::Plain(v) => match write_json_scalar_capped(&mut out, &v, max_out_bytes) {
                     Ok(true) => {}
                     Ok(false) => match v {
                         LoroValue::List(list) => {
-                            out.push(b'[');
+                            check_list_fast_budget(list.len(), out.len(), max_out_bytes)?;
+                            push_byte_capped(&mut out, b'[', max_out_bytes)?;
                             if list.is_empty() {
-                                out.push(b']');
+                                push_byte_capped(&mut out, b']', max_out_bytes)?;
                                 continue;
                             }
-                            let mut split_at = None;
-                            for (i, child) in list.iter().enumerate() {
-                                if i > 0 {
-                                    out.push(b',');
-                                }
-                                match write_json_scalar(&mut out, child) {
-                                    Ok(true) => {
-                                        if out.len() > max_out_bytes {
-                                            return Err(());
-                                        }
-                                    }
-                                    Ok(false) => {
-                                        split_at = Some(i);
-                                        break;
-                                    }
-                                    Err(()) => return Err(()),
-                                }
-                            }
-                            if let Some(start) = split_at {
-                                stack.push(JsonTask::CloseArr);
-                                for (offset, child) in list[start..].iter().enumerate().rev() {
-                                    stack.push(JsonTask::Plain(child.clone()));
-                                    if offset > 0 {
-                                        stack.push(JsonTask::Comma);
-                                    }
-                                }
-                            } else {
-                                out.push(b']');
-                            }
+                            stack.push(JsonTask::PlainListTail { list, index: 0 });
                         }
                         LoroValue::Map(map) => {
-                            out.push(b'{');
+                            push_byte_capped(&mut out, b'{', max_out_bytes)?;
                             if map.is_empty() {
-                                out.push(b'}');
+                                push_byte_capped(&mut out, b'}', max_out_bytes)?;
                                 continue;
                             }
+                            check_map_fast_budget(
+                                map.len(),
+                                out.len(),
+                                stack.len(),
+                                max_out_bytes,
+                            )?;
                             stack.push(JsonTask::CloseObj);
                             let entries: Vec<(&String, &LoroValue)> = map.iter().collect();
                             for (i, (k, child)) in entries.into_iter().enumerate().rev() {
@@ -809,7 +970,9 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
                     },
                     Err(()) => return Err(()),
                 },
-                JsonTask::Container { .. } | JsonTask::TreeNodes(_) => unreachable!(),
+                JsonTask::Container { .. }
+                | JsonTask::ContainerListTail { .. }
+                | JsonTask::TreeNodes(_) => unreachable!(),
             }
         }
         Ok(())

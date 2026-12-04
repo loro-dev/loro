@@ -526,3 +526,72 @@ it("read-only toJSON fallback on large plain arrays does not blow WASM linear me
   expect(parsed.exceededAfterJson).toBe(false);
   expect(parsed.afterJsonLinear).toBeLessThanOrEqual(parsed.limit);
 });
+
+it("read-only toJSON on heavily escaped long strings and mixed object+scalar arrays stays within WASM linear memory budget", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const nodejsEntry = pathToFileURL(
+    path.resolve(testDir, "../nodejs/index.js"),
+  ).href;
+
+  for (const mode of ["escaped_nulls", "mixed_array"] as const) {
+    const script = `
+      import {
+        LoroDoc,
+        setGlobalMemoryBudget,
+        globalMemoryStats,
+      } from ${JSON.stringify(nodejsEntry)};
+
+      const doc = new LoroDoc();
+      const map = doc.getMap("m");
+      if (${JSON.stringify(mode)} === "escaped_nulls") {
+        // 2 MiB of NUL bytes expands to ~12 MiB of \\u0000 escapes in JSON.
+        map.set("a_nul", "\\0".repeat(2 * 1024 * 1024));
+      } else {
+        // Leading object followed by 65,000 numbers must not push the entire tail onto the task stack.
+        const mixed = [{}];
+        for (let i = 0; i < 65000; i++) mixed.push(i);
+        map.set("mixed", mixed);
+      }
+      doc.commit();
+
+      const before = globalMemoryStats();
+      const limit = before.wasmLinearMemoryBytes + 4 * 1024 * 1024;
+      setGlobalMemoryBudget({ maxWasmLinearBytes: limit });
+
+      const docJson = doc.toJSON();
+      const mapJson = map.toJSON();
+      const afterJson = globalMemoryStats();
+
+      map.set("post", 33);
+      doc.tryCommit();
+
+      console.log("RESULT:" + JSON.stringify({
+        beforeLinear: before.wasmLinearMemoryBytes,
+        afterJsonLinear: afterJson.wasmLinearMemoryBytes,
+        limit,
+        exceededAfterJson: afterJson.wasmLinearMemoryExceeded,
+        ok: ${JSON.stringify(mode)} === "escaped_nulls"
+          ? docJson.m.a_nul.length === 2 * 1024 * 1024 && mapJson.a_nul.length === 2 * 1024 * 1024
+          : docJson.m.mixed.length === 65001 && mapJson.mixed.length === 65001 && docJson.m.mixed[65000] === 64999,
+        post: map.get("post"),
+      }));
+    `;
+
+    const res = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    if (res.error) {
+      throw res.error;
+    }
+    expect(res.status, `${mode}: stderr: ${res.stderr}\nstdout: ${res.stdout}`).toBe(0);
+    const line = res.stdout.split("\n").find((l) => l.startsWith("RESULT:"));
+    expect(line, mode).toBeDefined();
+    const parsed = JSON.parse(line!.slice("RESULT:".length));
+    expect(parsed.ok, mode).toBe(true);
+    expect(parsed.post, mode).toBe(33);
+    expect(parsed.exceededAfterJson, mode).toBe(false);
+    expect(parsed.afterJsonLinear, mode).toBeLessThanOrEqual(parsed.limit);
+  }
+});
