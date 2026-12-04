@@ -4466,7 +4466,11 @@ impl LoroMap {
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
     pub fn to_json(&self) -> JsResult<JsValue> {
-        to_json::loro_value_to_js_fast(self.handler.get_deep_value())
+        if let Some(doc) = self.handler.doc() {
+            to_json::container_to_json_js_value(&doc, &self.handler.id())
+        } else {
+            to_json::loro_value_to_js_fast(self.handler.get_deep_value())
+        }
     }
 
     /// Get the deep value of the map with its container id.
@@ -4896,7 +4900,11 @@ impl LoroList {
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
     pub fn to_json(&self) -> JsResult<JsValue> {
-        to_json::loro_value_to_js_fast(self.handler.get_deep_value())
+        if let Some(doc) = self.handler.doc() {
+            to_json::container_to_json_js_value(&doc, &self.handler.id())
+        } else {
+            to_json::loro_value_to_js_fast(self.handler.get_deep_value())
+        }
     }
 
     /// Get the deep value of the list with its container id.
@@ -5337,7 +5345,11 @@ impl LoroMovableList {
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
     pub fn to_json(&self) -> JsResult<JsValue> {
-        to_json::loro_value_to_js_fast(self.handler.get_deep_value())
+        if let Some(doc) = self.handler.doc() {
+            to_json::container_to_json_js_value(&doc, &self.handler.id())
+        } else {
+            to_json::loro_value_to_js_fast(self.handler.get_deep_value())
+        }
     }
 
     /// Get the deep value of the movable list with its container id.
@@ -6210,7 +6222,11 @@ impl LoroTree {
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
     pub fn to_json(&self) -> JsResult<JsValue> {
-        to_json::loro_value_to_js_fast(self.handler.get_deep_value())
+        if let Some(doc) = self.handler.doc() {
+            to_json::container_to_json_js_value(&doc, &self.handler.id())
+        } else {
+            to_json::loro_value_to_js_fast(self.handler.get_deep_value())
+        }
     }
 
     /// Get the deep value of the tree with its container id.

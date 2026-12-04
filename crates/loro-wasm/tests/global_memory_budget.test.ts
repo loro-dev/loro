@@ -539,6 +539,7 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
     "mixed_array",
     "long_map_keys",
     "root_map_long_keys",
+    "root_map_long_keys_binary",
     "nested_long_keys",
     "wide_nested_arrays",
     "wide_nested_map",
@@ -568,9 +569,12 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
         const obj = {};
         for (let i = 0; i < 2000; i++) obj[pad + i] = i;
         map.set("longKeys", obj);
-      } else if (mode === "root_map_long_keys") {
+      } else if (mode === "root_map_long_keys" || mode === "root_map_long_keys_binary") {
         // 4,500 keys of ~4 KiB each (~18 MiB total) written directly to a root LoroMap container must
-        // share InternalString keys in shallow snapshots without duplicating ~18 MiB of key strings.
+        // share InternalString keys in both doc.toJSON() and independent map.toJSON() without duplicating ~18 MiB.
+        if (mode === "root_map_long_keys_binary") {
+          map.set("a_bin", new Uint8Array([1, 2, 3]));
+        }
         const pad = "k".repeat(4080);
         for (let i = 0; i < 4500; i++) map.set(pad + i, i);
       } else if (mode === "nested_long_keys") {
@@ -617,7 +621,7 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
       setGlobalMemoryBudget({ maxWasmLinearBytes: limit });
 
       const docJson = doc.toJSON();
-      const mapJson = mode === "root_map_long_keys" ? null : map.toJSON();
+      const mapJson = map.toJSON();
       const afterJson = globalMemoryStats();
 
       map.set("post", 33);
@@ -631,7 +635,9 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
       } else if (mode === "long_map_keys") {
         ok = Object.keys(docJson.m.longKeys).length === 2000 && Object.keys(mapJson.longKeys).length === 2000;
       } else if (mode === "root_map_long_keys") {
-        ok = Object.keys(docJson.m).length === 4500;
+        ok = Object.keys(docJson.m).length === 4500 && Object.keys(mapJson).length === 4500;
+      } else if (mode === "root_map_long_keys_binary") {
+        ok = Object.keys(docJson.m).length === 4501 && Object.keys(mapJson).length === 4501 && mapJson.a_bin instanceof Uint8Array;
       } else if (mode === "nested_long_keys") {
         let n = docJson.m.deepLong;
         for (let d = 0; d < 25; d++) n = n.a_child;

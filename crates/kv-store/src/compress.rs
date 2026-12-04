@@ -155,23 +155,26 @@ fn parse_independent_lz4_header(data: &[u8]) -> Option<IndependentLz4Header> {
 }
 
 /// Compute the exact uncompressed byte length of an LZ4 block by walking its token stream
-/// without allocating or materializing any output bytes.
+/// without allocating or materializing any output bytes. Mirrors every structural check of
+/// `lz4_flex::block::decompress_into` (including rejecting blocks that terminate after a match).
 fn lz4_block_uncompressed_len(input: &[u8], max_block_size: usize) -> Option<usize> {
     let mut p = 0usize;
     let mut out_len = 0usize;
-    while p < input.len() {
+    loop {
         let token = *input.get(p)?;
         p += 1;
         let mut lit_len = (token >> 4) as usize;
         if lit_len == 15 {
+            let mut extra_sum = 0u32;
             loop {
                 let extra = *input.get(p)?;
                 p += 1;
-                lit_len = lit_len.checked_add(extra as usize)?;
+                extra_sum = extra_sum.checked_add(extra as u32)?;
                 if extra != 0xFF {
                     break;
                 }
             }
+            lit_len = lit_len.checked_add(usize::try_from(extra_sum).ok()?)?;
         }
         p = p.checked_add(lit_len)?;
         if p > input.len() {
@@ -193,14 +196,16 @@ fn lz4_block_uncompressed_len(input: &[u8], max_block_size: usize) -> Option<usi
         }
         let mut match_len = ((token & 0x0F) as usize) + 4;
         if (token & 0x0F) == 15 {
+            let mut extra_sum = 0u32;
             loop {
                 let extra = *input.get(p)?;
                 p += 1;
-                match_len = match_len.checked_add(extra as usize)?;
+                extra_sum = extra_sum.checked_add(extra as u32)?;
                 if extra != 0xFF {
                     break;
                 }
             }
+            match_len = match_len.checked_add(usize::try_from(extra_sum).ok()?)?;
         }
         out_len = out_len.checked_add(match_len)?;
         if out_len > max_block_size {
@@ -210,15 +215,16 @@ fn lz4_block_uncompressed_len(input: &[u8], max_block_size: usize) -> Option<usi
     Some(out_len)
 }
 
-/// Zero-allocation check for whether an LZ4 frame decompresses to a non-empty payload.
-/// Returns `None` for non-standard frames so callers can fall back to full decoding.
+/// Zero-allocation check for whether a complete, structurally valid independent LZ4 frame
+/// decompresses to a non-empty payload.
+///
+/// Walks every block all the way through the `EndMark` and checks any declared `content_size`
+/// so corrupted trailing blocks or truncated frames always return `None`, forcing callers to
+/// take the full decode path and surface the same corruption failure as `get()`.
 pub(crate) fn lz4_frame_is_non_empty_fast(data: &[u8]) -> Option<bool> {
     let header = parse_independent_lz4_header(data)?;
-    if let Some(size) = header.content_size {
-        return Some(size > 0);
-    }
     let mut pos = header.data_offset;
-    let mut has_data = false;
+    let mut total = 0u64;
     loop {
         let raw_size = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
         pos += 4;
@@ -226,7 +232,12 @@ pub(crate) fn lz4_frame_is_non_empty_fast(data: &[u8]) -> Option<bool> {
             if pos != data.len() {
                 return None;
             }
-            return Some(has_data);
+            if let Some(expected) = header.content_size {
+                if expected != total {
+                    return None;
+                }
+            }
+            return Some(total > 0);
         }
         let uncompressed = raw_size & BLOCK_UNCOMPRESSED_SIZE_BIT != 0;
         let block_len = (raw_size & !BLOCK_UNCOMPRESSED_SIZE_BIT) as usize;
@@ -235,13 +246,12 @@ pub(crate) fn lz4_frame_is_non_empty_fast(data: &[u8]) -> Option<bool> {
         }
         let block = data.get(pos..pos + block_len)?;
         pos += block_len;
-        if uncompressed {
-            return Some(true);
-        }
-        if lz4_block_uncompressed_len(block, header.max_block_size)? > 0 {
-            return Some(true);
-        }
-        has_data = false;
+        let out_len = if uncompressed {
+            block_len
+        } else {
+            lz4_block_uncompressed_len(block, header.max_block_size)?
+        };
+        total = total.checked_add(out_len as u64)?;
     }
 }
 
@@ -431,5 +441,41 @@ mod tests {
         // Corrupt frame must still error cleanly
         let mut bad = Vec::new();
         assert!(decompress_slice_exact(&mut bad, b"not-lz4-at-all", CompressionType::LZ4).is_err());
+
+        // Multi-block frame where block 1 is valid non-empty but block 2 is corrupt
+        // (or declared content_size mismatches): fast check must return None so
+        // callers fall back to full decoding and report corruption.
+        let mut two_block = Vec::new();
+        {
+            let info = lz4_flex::frame::FrameInfo::new()
+                .block_size(lz4_flex::frame::BlockSize::Max64KB)
+                .content_size(Some(128 * 1024));
+            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info, &mut two_block);
+            enc.write_all(&vec![b'a'; 128 * 1024]).unwrap();
+            enc.finish().unwrap();
+        }
+        assert_eq!(lz4_frame_is_non_empty_fast(&two_block), Some(true));
+        // Locate block 2 header (header is 4 magic + 1 flg + 1 bd + 8 csize + 1 hc = 15 bytes)
+        let b1_raw = u32::from_le_bytes(two_block[15..19].try_into().unwrap());
+        let b1_len = (b1_raw & !BLOCK_UNCOMPRESSED_SIZE_BIT) as usize;
+        let b2_off = 19 + b1_len;
+        let mut corrupt_b2 = two_block.clone();
+        // Corrupt block 2 length to extend past EOF
+        corrupt_b2[b2_off..b2_off + 4].copy_from_slice(&0x0000_FFFFu32.to_le_bytes());
+        assert_eq!(lz4_frame_is_non_empty_fast(&corrupt_b2), None);
+
+        // Truncate right after block 1 (missing EndMark)
+        assert_eq!(lz4_frame_is_non_empty_fast(&two_block[..b2_off]), None);
+
+        // Trailing garbage after EndMark
+        let mut trailing = two_block.clone();
+        trailing.push(0xAA);
+        assert_eq!(lz4_frame_is_non_empty_fast(&trailing), None);
+
+        // Compressed block terminating immediately after a match (missing trailing literals)
+        assert_eq!(
+            lz4_block_uncompressed_len(&[0x10, b'a', 1, 0], 64 * 1024),
+            None
+        );
     }
 }

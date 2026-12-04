@@ -860,4 +860,34 @@ describe("toJsonWithReplacer", () => {
       (Object as any).defineProperty = origDefineProperty;
     }
   });
+
+  it("preserves deep-value key order on independent container toJSON in fallback and at len=3 boundary (hot and cold)", () => {
+    const doc = new LoroDoc();
+    // 7-key map with Binary (forces fallback) + child container -> hits len=7 boundary
+    const m7 = doc.getMap("m7");
+    for (const k of ["b", "d", "a", "z", "q", "gone"]) m7.set(k, k);
+    m7.delete("gone");
+    m7.set("bin", new Uint8Array([1, 2]));
+    m7.setContainer("child", new LoroMap()).set("x", 1);
+
+    // 3-key map with child container -> hits len=3 boundary
+    const m3 = doc.getMap("m3");
+    m3.set("z", 1);
+    m3.set("a", 2);
+    m3.setContainer("child", new LoroMap()).set("y", 3);
+    doc.commit();
+
+    const cold = new LoroDoc();
+    cold.import(doc.export({ mode: "snapshot" }));
+
+    const deepWithId = doc.getDeepValueWithID() as any;
+    const expectedM7 = Object.keys(deepWithId.m7.value);
+    const expectedM3 = Object.keys(deepWithId.m3.value);
+    expect(expectedM7.length).toBe(7);
+    expect(expectedM3.length).toBe(3);
+    for (const d of [doc, cold]) {
+      expect(Object.keys(d.getMap("m7").toJSON() as any)).toStrictEqual(expectedM7);
+      expect(Object.keys(d.getMap("m3").toJSON() as any)).toStrictEqual(expectedM3);
+    }
+  });
 });

@@ -1372,6 +1372,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn corrupt_second_lz4_block_in_large_value_fails_contains_key_and_scan_keys_like_get() {
+        use crate::sstable::{SharedBlockCache, SIZE_OF_U32, XXH_SEED};
+        use std::ops::Bound;
+
+        let mut store = MemKvStore::new(
+            MemKvConfig::default()
+                .compression_type(CompressionType::LZ4)
+                .block_size(4096)
+                .block_cache(SharedBlockCache::new(0)),
+        );
+        // > 4 MiB payload guarantees at least two LZ4 blocks even with Max4MB block size.
+        let mut payload = vec![b'x'; 4 * 1024 * 1024 + 1024];
+        for (i, b) in payload.iter_mut().enumerate().step_by(97) {
+            *b = (i % 251) as u8;
+        }
+        store.set(b"\x80big", Bytes::from(payload));
+        let mut sst = store.export_all().to_vec();
+
+        // SSTable layout: 4 magic + 1 schema_ver + [large block (lz4 frame + 4B xxh32)] + meta + 4B meta_offset
+        let meta_offset = u32::from_le_bytes(sst[sst.len() - 4..].try_into().unwrap()) as usize;
+        let block_start = 5usize;
+        let block_end = meta_offset;
+        let lz4_end = block_end - SIZE_OF_U32;
+        // Standard header is 7 bytes (4 magic + flg + bd + hc). Skip block 1 to reach block 2 header.
+        let b1_raw = u32::from_le_bytes(sst[block_start + 7..block_start + 11].try_into().unwrap());
+        let b1_len = (b1_raw & 0x7FFF_FFFF) as usize;
+        let b2_off = block_start + 11 + b1_len;
+        assert!(b2_off + 4 < lz4_end, "expected at least two LZ4 blocks");
+        // Corrupt block 2 length so it points past the frame, then recompute block checksum.
+        sst[b2_off..b2_off + 4].copy_from_slice(&0x003F_FFFFu32.to_le_bytes());
+        let new_checksum = xxhash_rust::xxh32::xxh32(&sst[block_start..lz4_end], XXH_SEED);
+        sst[lz4_end..block_end].copy_from_slice(&new_checksum.to_le_bytes());
+
+        let mut cold = MemKvStore::new(
+            MemKvConfig::default()
+                .compression_type(CompressionType::LZ4)
+                .block_cache(SharedBlockCache::new(0)),
+        );
+        cold.import_all(Bytes::from(sst)).unwrap();
+
+        let get_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cold.get(b"\x80big");
+        }));
+        let contains_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cold.contains_key(b"\x80big");
+        }));
+        let scan_err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cold.scan_keys(Bound::Unbounded, Bound::Unbounded);
+        }));
+        assert!(get_err.is_err());
+        assert!(contains_err.is_err());
+        assert!(scan_err.is_err());
+    }
+
     fn new_store() -> MemKvStore {
         MemKvStore::new(MemKvConfig::default().should_encode_none(true))
     }

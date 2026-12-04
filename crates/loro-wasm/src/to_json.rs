@@ -55,6 +55,160 @@ struct ColdJsFrame {
     is_root: bool,
 }
 
+/// `(key_start, key_end, val_offset)` byte offsets into a cold postcard `Bytes` buffer.
+type ColdMapEntryOffsets = (usize, usize, usize);
+
+enum SnapshotContainer {
+    Shallow(ContainerShallowValue),
+    /// Cold postcard `Map` whose top-level entry order was rehashed to match
+    /// `DocState::deep_value_of`'s `FxHashMap::insert` at exact capacity boundaries
+    /// (`len == 3, 7, 14, 28, ...`), storing only `(key_start, key_end, val_offset)`
+    /// byte offsets into `bytes` with zero key-string copies.
+    ReorderedColdMap {
+        bytes: Bytes,
+        entries: Vec<ColdMapEntryOffsets>,
+    },
+}
+
+#[inline]
+fn fx_map_at_exact_capacity(len: usize) -> bool {
+    len == 3 || (len >= 7 && len.is_multiple_of(7) && (len / 7).is_power_of_two())
+}
+
+/// For independent container `toJSON()` (`deep_value_key_order = true`), when a cold
+/// `LoroMap` sits at an exact `FxHashMap` load-factor boundary (`len == 3, 7, 14, 28, ...`)
+/// AND contains at least one child container (regular or mergeable), `DocState::deep_value_of`
+/// calls `FxHashMap::insert` on that child key, triggering a 2x bucket rehash.
+///
+/// Recompute that exact rehashed key order using borrowed `&str` slices into `bytes`
+/// (zero key-string copies), returning `(key_start, key_end, val_offset)` byte offsets
+/// into `bytes`. Returns `Ok(None)` if the map is not at a rehash boundary or has no
+/// child containers.
+fn rehash_cold_postcard_map_for_deep_value(
+    id: &ContainerID,
+    bytes: &Bytes,
+    value_offset: usize,
+    len: usize,
+) -> Result<Option<Vec<ColdMapEntryOffsets>>, LoroError> {
+    if !fx_map_at_exact_capacity(len) {
+        return Ok(None);
+    }
+    let slice = &bytes[value_offset..];
+    let mut cursor = ColdPostcardCursor::new(slice);
+    let root_len = cursor.read_len()?;
+    if root_len != len {
+        return Err(LoroError::DecodeError(
+            "Decode snapshot value failed: map length mismatch".into(),
+        ));
+    }
+    if root_len > cursor.remaining_bytes() / 2 {
+        return Err(LoroError::DecodeError(
+            "Decode snapshot value failed: invalid map length".into(),
+        ));
+    }
+    let mut entries: Vec<(&str, usize, usize, usize)> = Vec::with_capacity(root_len);
+    let mut skip_frames: Vec<(usize, bool)> = Vec::new();
+    let mut has_child = false;
+    for _ in 0..root_len {
+        let key_str = cursor.read_str()?;
+        let key_end = bytes.len() - cursor.remaining_bytes();
+        let key_start = key_end - key_str.len();
+        debug_assert_eq!(&bytes[key_start..key_end], key_str.as_bytes());
+        let val_offset = key_end;
+        entries.push((key_str, key_start, key_end, val_offset));
+
+        match cursor.read_value_header()? {
+            PostcardValueHeader::Null
+            | PostcardValueHeader::Bool(_)
+            | PostcardValueHeader::Double(_)
+            | PostcardValueHeader::I64(_)
+            | PostcardValueHeader::String(_) => {}
+            PostcardValueHeader::Binary(bin) => {
+                if loro_common::parse_mergeable_marker_bytes(id, key_str, bin).is_some() {
+                    has_child = true;
+                }
+            }
+            PostcardValueHeader::Container(_) => {
+                has_child = true;
+            }
+            PostcardValueHeader::List(n) => {
+                if n > cursor.remaining_bytes() {
+                    return Err(LoroError::DecodeError(
+                        "Decode snapshot value failed: invalid list length".into(),
+                    ));
+                }
+                if n > 0 {
+                    skip_frames.push((n, false));
+                }
+            }
+            PostcardValueHeader::Map(n) => {
+                if n > cursor.remaining_bytes() / 2 {
+                    return Err(LoroError::DecodeError(
+                        "Decode snapshot value failed: invalid map length".into(),
+                    ));
+                }
+                if n > 0 {
+                    skip_frames.push((n, true));
+                }
+            }
+        }
+        while let Some(top) = skip_frames.last_mut() {
+            if top.0 == 0 {
+                skip_frames.pop();
+                continue;
+            }
+            top.0 -= 1;
+            if top.1 {
+                let _ = cursor.read_str()?;
+            }
+            match cursor.read_value_header()? {
+                PostcardValueHeader::Null
+                | PostcardValueHeader::Bool(_)
+                | PostcardValueHeader::Double(_)
+                | PostcardValueHeader::I64(_)
+                | PostcardValueHeader::String(_)
+                | PostcardValueHeader::Binary(_)
+                | PostcardValueHeader::Container(_) => {}
+                PostcardValueHeader::List(n) => {
+                    if n > cursor.remaining_bytes() {
+                        return Err(LoroError::DecodeError(
+                            "Decode snapshot value failed: invalid list length".into(),
+                        ));
+                    }
+                    if n > 0 {
+                        skip_frames.push((n, false));
+                    }
+                }
+                PostcardValueHeader::Map(n) => {
+                    if n > cursor.remaining_bytes() / 2 {
+                        return Err(LoroError::DecodeError(
+                            "Decode snapshot value failed: invalid map length".into(),
+                        ));
+                    }
+                    if n > 0 {
+                        skip_frames.push((n, true));
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_child {
+        return Ok(None);
+    }
+
+    // Match `MapState::to_map()` / `LazyDecodedValue::Map` alphabetical insertion into
+    // `FxHashMap::with_capacity(len)` followed by `deep_value.rs`'s `map.insert` (`reserve(1)`).
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut map: FxHashMap<&str, (usize, usize, usize)> =
+        FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
+    for (k, ks, ke, vo) in entries {
+        map.insert(k, (ks, ke, vo));
+    }
+    map.reserve(1);
+    Ok(Some(map.into_values().collect()))
+}
+
 enum PopulateTask<'a> {
     ContainerMap {
         id: &'a ContainerID,
@@ -70,6 +224,13 @@ enum PopulateTask<'a> {
         id: &'a ContainerID,
         cursor: ColdPostcardCursor<'a>,
         frames: Vec<ColdJsFrame>,
+    },
+    ReorderedColdMap {
+        id: &'a ContainerID,
+        bytes: &'a [u8],
+        entries: &'a [(usize, usize, usize)],
+        index: usize,
+        obj: JsValue,
     },
     PlainMap {
         iter: std::collections::hash_map::Iter<'a, String, LoroValue>,
@@ -265,6 +426,12 @@ enum JsonTask {
         offset: usize,
         frames: Vec<ColdJsonFrame>,
     },
+    ReorderedColdMap {
+        id: ContainerID,
+        bytes: Bytes,
+        entries: Vec<(usize, usize, usize)>,
+        index: usize,
+    },
     Plain(LoroValue),
     /// Cursor over remaining elements of a plain `LoroValue::List` (O(1) stack per list).
     PlainListTail {
@@ -456,6 +623,7 @@ fn stream_container_json_tasks(
     stack: &mut Vec<JsonTask>,
     out: &mut Vec<u8>,
     mut max_out_bytes: usize,
+    deep_value_key_order: bool,
 ) -> Result<(), JsonStreamErr> {
     let mut stack_key_bytes = 0usize;
     while let Some(task) = stack.pop() {
@@ -591,6 +759,22 @@ fn stream_container_json_tasks(
                                 .map_err(|()| JsonStreamErr::Fallback)?;
                             continue;
                         }
+                        if deep_value_key_order && is_map {
+                            if let Some(entries) = rehash_cold_postcard_map_for_deep_value(
+                                &id,
+                                &bytes,
+                                value_offset,
+                                len,
+                            )? {
+                                stack.push(JsonTask::ReorderedColdMap {
+                                    id,
+                                    bytes,
+                                    entries,
+                                    index: 0,
+                                });
+                                continue;
+                            }
+                        }
                         let mut cursor = ColdPostcardCursor::new(&bytes[value_offset..]);
                         let _ = cursor.read_len()?;
                         let offset = bytes.len() - cursor.remaining_bytes();
@@ -606,13 +790,23 @@ fn stream_container_json_tasks(
                             }],
                         });
                     }
-                    (ContainerShallowValue::SharedMap(map), ContainerType::Map) => {
+                    (ContainerShallowValue::SharedMap(mut map), ContainerType::Map) => {
                         push_byte_capped(out, b'{', max_out_bytes)
                             .map_err(|()| JsonStreamErr::Fallback)?;
                         if map.is_empty() {
                             push_byte_capped(out, b'}', max_out_bytes)
                                 .map_err(|()| JsonStreamErr::Fallback)?;
                             continue;
+                        }
+                        if deep_value_key_order && map.len() == map.capacity() {
+                            let has_child = map.iter().any(|(k, v)| {
+                                matches!(v, LoroValue::Container(_))
+                                    || loro_common::parse_mergeable_marker(&id, k.as_str(), v)
+                                        .is_some()
+                            });
+                            if has_child {
+                                map.reserve(1);
+                            }
                         }
                         check_keys_fast_budget(
                             map.keys().map(InternalString::as_str),
@@ -660,13 +854,22 @@ fn stream_container_json_tasks(
                             }
                         }
                     }
-                    (ContainerShallowValue::Value(LoroValue::Map(map)), ContainerType::Map) => {
+                    (ContainerShallowValue::Value(LoroValue::Map(mut map)), ContainerType::Map) => {
                         push_byte_capped(out, b'{', max_out_bytes)
                             .map_err(|()| JsonStreamErr::Fallback)?;
                         if map.is_empty() {
                             push_byte_capped(out, b'}', max_out_bytes)
                                 .map_err(|()| JsonStreamErr::Fallback)?;
                             continue;
+                        }
+                        if deep_value_key_order && map.len() == map.capacity() {
+                            let has_child = map.iter().any(|(k, v)| {
+                                matches!(v, LoroValue::Container(_))
+                                    || loro_common::parse_mergeable_marker(&id, k, v).is_some()
+                            });
+                            if has_child {
+                                map.make_mut().reserve(1);
+                            }
                         }
                         check_keys_fast_budget(
                             map.keys().map(String::as_str),
@@ -914,6 +1117,167 @@ fn stream_container_json_tasks(
                     });
                 }
             }
+            JsonTask::ReorderedColdMap {
+                id,
+                bytes,
+                entries,
+                mut index,
+            } => {
+                let mut paused_child: Option<(ContainerIdx, ContainerID)> = None;
+                let mut paused_nested: Option<(usize, ColdJsonFrame)> = None;
+                while index < entries.len() {
+                    if index > 0 {
+                        push_byte_capped(out, b',', max_out_bytes)
+                            .map_err(|()| JsonStreamErr::Fallback)?;
+                    }
+                    let (ks, ke, vo) = entries[index];
+                    index += 1;
+                    let key_str = std::str::from_utf8(&bytes[ks..ke]).map_err(|_| {
+                        LoroError::DecodeError("Decode snapshot value failed: invalid UTF-8".into())
+                    })?;
+                    write_json_str_capped(out, key_str, max_out_bytes)
+                        .map_err(|()| JsonStreamErr::Fallback)?;
+                    push_byte_capped(out, b':', max_out_bytes)
+                        .map_err(|()| JsonStreamErr::Fallback)?;
+                    let mut cursor = ColdPostcardCursor::new(&bytes[vo..]);
+                    match cursor.read_value_header()? {
+                        PostcardValueHeader::Null => {
+                            extend_bytes_capped(out, b"null", max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?
+                        }
+                        PostcardValueHeader::Bool(true) => {
+                            extend_bytes_capped(out, b"true", max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?
+                        }
+                        PostcardValueHeader::Bool(false) => {
+                            extend_bytes_capped(out, b"false", max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?
+                        }
+                        PostcardValueHeader::I64(i) => write_json_i64_capped(out, i, max_out_bytes)
+                            .map_err(|()| JsonStreamErr::Fallback)?,
+                        PostcardValueHeader::Double(f) => {
+                            write_json_f64_capped(out, f, max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?
+                        }
+                        PostcardValueHeader::String(s) => {
+                            write_json_str_capped(out, s, max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?
+                        }
+                        PostcardValueHeader::Binary(bin) => {
+                            if let Some(child_kind) =
+                                loro_common::parse_mergeable_marker_bytes(&id, key_str, bin)
+                            {
+                                let child_cid =
+                                    ContainerID::new_mergeable(&id, key_str, child_kind);
+                                let child_idx = state.register_container_id(&child_cid);
+                                paused_child = Some((child_idx, child_cid));
+                                break;
+                            }
+                            return Err(JsonStreamErr::Fallback);
+                        }
+                        PostcardValueHeader::Container(child_cid) => {
+                            let child_idx = state.register_container_id(&child_cid);
+                            paused_child = Some((child_idx, child_cid));
+                            break;
+                        }
+                        PostcardValueHeader::List(n) => {
+                            if n > cursor.remaining_bytes() {
+                                return Err(LoroError::DecodeError(
+                                    "Decode snapshot value failed: invalid list length".into(),
+                                )
+                                .into());
+                            }
+                            check_list_fast_budget(n, out.len(), max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
+                            push_byte_capped(out, b'[', max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
+                            if n == 0 {
+                                push_byte_capped(out, b']', max_out_bytes)
+                                    .map_err(|()| JsonStreamErr::Fallback)?;
+                            } else {
+                                let nested_off = bytes.len() - cursor.remaining_bytes();
+                                paused_nested = Some((
+                                    nested_off,
+                                    ColdJsonFrame {
+                                        left: n,
+                                        is_map: false,
+                                        is_root: false,
+                                        first: true,
+                                    },
+                                ));
+                                break;
+                            }
+                        }
+                        PostcardValueHeader::Map(n) => {
+                            if n > cursor.remaining_bytes() / 2 {
+                                return Err(LoroError::DecodeError(
+                                    "Decode snapshot value failed: invalid map length".into(),
+                                )
+                                .into());
+                            }
+                            check_map_min_json_budget(n, out.len(), max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
+                            push_byte_capped(out, b'{', max_out_bytes)
+                                .map_err(|()| JsonStreamErr::Fallback)?;
+                            if n == 0 {
+                                push_byte_capped(out, b'}', max_out_bytes)
+                                    .map_err(|()| JsonStreamErr::Fallback)?;
+                            } else {
+                                let nested_off = bytes.len() - cursor.remaining_bytes();
+                                paused_nested = Some((
+                                    nested_off,
+                                    ColdJsonFrame {
+                                        left: n,
+                                        is_map: true,
+                                        is_root: false,
+                                        first: true,
+                                    },
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some((child_idx, child_cid)) = paused_child {
+                    if index < entries.len() {
+                        stack.push(JsonTask::ReorderedColdMap {
+                            id,
+                            bytes,
+                            entries,
+                            index,
+                        });
+                    } else {
+                        stack.push(JsonTask::CloseObj);
+                    }
+                    stack.push(JsonTask::Container {
+                        idx: child_idx,
+                        id: child_cid,
+                        shallow_preloaded: None,
+                    });
+                } else if let Some((nested_off, frame)) = paused_nested {
+                    let nested_id = id.clone();
+                    let nested_bytes = bytes.clone();
+                    if index < entries.len() {
+                        stack.push(JsonTask::ReorderedColdMap {
+                            id,
+                            bytes,
+                            entries,
+                            index,
+                        });
+                    } else {
+                        stack.push(JsonTask::CloseObj);
+                    }
+                    stack.push(JsonTask::ColdPostcard {
+                        id: nested_id,
+                        bytes: nested_bytes,
+                        offset: nested_off,
+                        frames: vec![frame],
+                    });
+                } else {
+                    push_byte_capped(out, b'}', max_out_bytes)
+                        .map_err(|()| JsonStreamErr::Fallback)?;
+                }
+            }
             JsonTask::ContainerListTail { list, mut index } => {
                 while index < list.len() {
                     if index > 0 {
@@ -1101,7 +1465,39 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
         }
     }
 
-    let res = stream_container_json_tasks(&mut state, &mut stack, &mut out, max_out_bytes);
+    let res = stream_container_json_tasks(&mut state, &mut stack, &mut out, max_out_bytes, false);
+    drop(state);
+    drop(stack);
+    match res {
+        Ok(()) => {
+            let s = String::from_utf8(out)
+                .map_err(|_| LoroError::DecodeError("invalid UTF-8 in toJSON".into()))?;
+            Ok(Some(s))
+        }
+        Err(JsonStreamErr::Fallback) => Ok(None),
+        Err(JsonStreamErr::Loro(e)) => Err(e),
+    }
+}
+
+fn try_container_to_json_string(
+    doc: &InnerLoroDoc,
+    id: &ContainerID,
+) -> Result<Option<String>, LoroError> {
+    let max_out_bytes = json_fast_path_byte_cap();
+    if max_out_bytes < 256 {
+        return Ok(None);
+    }
+
+    let mut state = doc.app_state().lock();
+    let idx = state.register_container_id(id);
+    let mut out = Vec::with_capacity(256);
+    let mut stack = Vec::with_capacity(16);
+    stack.push(JsonTask::Container {
+        idx,
+        id: id.clone(),
+        shallow_preloaded: None,
+    });
+    let res = stream_container_json_tasks(&mut state, &mut stack, &mut out, max_out_bytes, true);
     drop(state);
     drop(stack);
     match res {
@@ -1163,11 +1559,27 @@ fn materialize_plain<'a>(value: &'a LoroValue, stack: &mut Vec<PopulateTask<'a>>
 #[inline]
 fn materialize_container<'a>(
     id: &ContainerID,
-    containers: &'a FxHashMap<ContainerID, ContainerShallowValue>,
+    containers: &'a FxHashMap<ContainerID, SnapshotContainer>,
     stack: &mut Vec<PopulateTask<'a>>,
 ) -> JsValue {
-    let Some((stored_id, shallow)) = containers.get_key_value(id) else {
+    let Some((stored_id, entry)) = containers.get_key_value(id) else {
         return JsValue::NULL;
+    };
+    let shallow = match entry {
+        SnapshotContainer::ReorderedColdMap { bytes, entries } => {
+            let obj_js: JsValue = Object::new().into();
+            if !entries.is_empty() {
+                stack.push(PopulateTask::ReorderedColdMap {
+                    id: stored_id,
+                    bytes: bytes.as_ref(),
+                    entries: entries.as_slice(),
+                    index: 0,
+                    obj: obj_js.clone(),
+                });
+            }
+            return obj_js;
+        }
+        SnapshotContainer::Shallow(s) => s,
     };
     match (shallow, stored_id.container_type()) {
         (
@@ -1259,7 +1671,7 @@ fn materialize_container<'a>(
 
 fn drain_populate_tasks<'a>(
     stack: &mut Vec<PopulateTask<'a>>,
-    containers: &'a FxHashMap<ContainerID, ContainerShallowValue>,
+    containers: &'a FxHashMap<ContainerID, SnapshotContainer>,
     keys: &mut KeyCache,
 ) -> JsResult<()> {
     while let Some(task) = stack.pop() {
@@ -1368,6 +1780,103 @@ fn drain_populate_tasks<'a>(
                         }
                         if !frames.is_empty() {
                             stack.push(PopulateTask::ColdPostcard { id, cursor, frames });
+                        }
+                        stack.push(child_task);
+                        break;
+                    }
+                }
+            }
+            PopulateTask::ReorderedColdMap {
+                id,
+                bytes,
+                entries,
+                mut index,
+                obj,
+            } => {
+                while index < entries.len() {
+                    let (ks, ke, vo) = entries[index];
+                    index += 1;
+                    let key_str = std::str::from_utf8(&bytes[ks..ke]).map_err(|_| {
+                        LoroError::DecodeError("Decode snapshot value failed: invalid UTF-8".into())
+                    })?;
+                    let key_js = keys.get_or_insert(key_str);
+                    let mut cursor = ColdPostcardCursor::new(&bytes[vo..]);
+                    let before = stack.len();
+                    let mut nested_frame: Option<ColdJsFrame> = None;
+                    let val_js: JsValue = match cursor.read_value_header()? {
+                        PostcardValueHeader::Null => JsValue::NULL,
+                        PostcardValueHeader::Bool(b) => JsValue::from_bool(b),
+                        PostcardValueHeader::Double(f) => JsValue::from_f64(f),
+                        PostcardValueHeader::I64(i) => JsValue::from_f64(i as f64),
+                        PostcardValueHeader::String(s) => JsValue::from_str(s),
+                        PostcardValueHeader::Binary(bin) => {
+                            if let Some(child_kind) =
+                                loro_common::parse_mergeable_marker_bytes(id, key_str, bin)
+                            {
+                                let child_cid = ContainerID::new_mergeable(id, key_str, child_kind);
+                                materialize_container(&child_cid, containers, stack)
+                            } else {
+                                Uint8Array::from(bin).into()
+                            }
+                        }
+                        PostcardValueHeader::Container(child_cid) => {
+                            materialize_container(&child_cid, containers, stack)
+                        }
+                        PostcardValueHeader::List(n) => {
+                            let arr_js: JsValue = Array::new_with_length(n as u32).into();
+                            if n > 0 {
+                                nested_frame = Some(ColdJsFrame {
+                                    target: arr_js.clone(),
+                                    left: n,
+                                    index: 0,
+                                    is_map: false,
+                                    is_root: false,
+                                });
+                            }
+                            arr_js
+                        }
+                        PostcardValueHeader::Map(n) => {
+                            let nested_obj: JsValue = Object::new().into();
+                            if n > 0 {
+                                nested_frame = Some(ColdJsFrame {
+                                    target: nested_obj.clone(),
+                                    left: n,
+                                    index: 0,
+                                    is_map: true,
+                                    is_root: false,
+                                });
+                            }
+                            nested_obj
+                        }
+                    };
+                    crate::container_tree::define_own_prop(&obj, &key_js, &val_js)?;
+                    if let Some(frame) = nested_frame {
+                        if index < entries.len() {
+                            stack.push(PopulateTask::ReorderedColdMap {
+                                id,
+                                bytes,
+                                entries,
+                                index,
+                                obj,
+                            });
+                        }
+                        stack.push(PopulateTask::ColdPostcard {
+                            id,
+                            cursor,
+                            frames: vec![frame],
+                        });
+                        break;
+                    }
+                    if stack.len() > before {
+                        let child_task = stack.pop().unwrap();
+                        if index < entries.len() {
+                            stack.push(PopulateTask::ReorderedColdMap {
+                                id,
+                                bytes,
+                                entries,
+                                index,
+                                obj,
+                            });
                         }
                         stack.push(child_task);
                         break;
@@ -1696,6 +2205,7 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
                 JsonTask::SharedKey(_)
                 | JsonTask::Container { .. }
                 | JsonTask::ColdPostcard { .. }
+                | JsonTask::ReorderedColdMap { .. }
                 | JsonTask::ContainerListTail { .. }
                 | JsonTask::TreeNodes(_) => unreachable!(),
             }
@@ -1740,10 +2250,27 @@ pub(crate) fn doc_to_json_js_value(doc: &InnerLoroDoc) -> JsResult<JsValue> {
     doc_to_json_js_value_fallback(doc)
 }
 
+/// Convert an attached container directly into a JS JSON value using shared-key /
+/// zero-copy `ColdPostcard` snapshots and memory-budget-capped JSON streaming,
+/// preserving the exact `DocState::deep_value_of` key enumeration order for
+/// independent container `toJSON()` entry points.
+pub(crate) fn container_to_json_js_value(
+    doc: &InnerLoroDoc,
+    id: &ContainerID,
+) -> JsResult<JsValue> {
+    doc.record_read_access();
+    if let Some(json) = try_container_to_json_string(doc, id)? {
+        return js_sys::JSON::parse(&json);
+    }
+
+    container_to_json_js_value_fallback(doc, id)
+}
+
 fn collect_containers_into(
     state: &mut DocState,
     mut pending: Vec<(ContainerIdx, ContainerID, Option<ContainerShallowValue>)>,
-    containers: &mut FxHashMap<ContainerID, ContainerShallowValue>,
+    containers: &mut FxHashMap<ContainerID, SnapshotContainer>,
+    deep_value_key_order: bool,
 ) -> Result<(), LoroError> {
     let mut tree_scan_stack: Vec<LoroValue> = Vec::new();
     while let Some((idx, id, shallow_preloaded)) = pending.pop() {
@@ -1751,59 +2278,84 @@ fn collect_containers_into(
             continue;
         }
         let kind = id.container_type();
-        let shallow = match shallow_preloaded {
+        let mut shallow = match shallow_preloaded {
             Some(v) => v,
             None => state.try_get_container_shallow_value_shared_ephemeral(idx)?,
         };
-        match (&shallow, kind) {
+        let mut reordered_cold_map: Option<SnapshotContainer> = None;
+        match (&mut shallow, kind) {
             (
                 ContainerShallowValue::ColdPostcard {
                     bytes,
                     value_offset,
-                    ..
+                    len,
                 },
                 ContainerType::Map | ContainerType::List | ContainerType::MovableList,
             ) => {
                 let is_map = kind == ContainerType::Map;
+                let mut has_child = false;
                 scan_cold_postcard_container(&id, &bytes[*value_offset..], is_map, |child_cid| {
+                    has_child = true;
                     if !containers.contains_key(&child_cid) {
                         let child_idx = state.register_container_id(&child_cid);
                         pending.push((child_idx, child_cid, None));
                     }
                 })?;
+                if deep_value_key_order && is_map && has_child {
+                    if let Some(entries) =
+                        rehash_cold_postcard_map_for_deep_value(&id, bytes, *value_offset, *len)?
+                    {
+                        reordered_cold_map = Some(SnapshotContainer::ReorderedColdMap {
+                            bytes: bytes.clone(),
+                            entries,
+                        });
+                    }
+                }
             }
             (ContainerShallowValue::SharedMap(map), ContainerType::Map) => {
+                let mut has_child = false;
                 for (k, v) in map.iter() {
                     if let Some(child_kind) =
                         loro_common::parse_mergeable_marker(&id, k.as_str(), v)
                     {
+                        has_child = true;
                         let child_cid = ContainerID::new_mergeable(&id, k.as_str(), child_kind);
                         if !containers.contains_key(&child_cid) {
                             let child_idx = state.register_container_id(&child_cid);
                             pending.push((child_idx, child_cid, None));
                         }
                     } else if let LoroValue::Container(child_cid) = v {
+                        has_child = true;
                         if !containers.contains_key(child_cid) {
                             let child_idx = state.register_container_id(child_cid);
                             pending.push((child_idx, child_cid.clone(), None));
                         }
                     }
                 }
+                if deep_value_key_order && has_child && map.len() == map.capacity() {
+                    map.reserve(1);
+                }
             }
             (ContainerShallowValue::Value(LoroValue::Map(map)), ContainerType::Map) => {
+                let mut has_child = false;
                 for (k, v) in map.iter() {
                     if let Some(child_kind) = loro_common::parse_mergeable_marker(&id, k, v) {
+                        has_child = true;
                         let child_cid = ContainerID::new_mergeable(&id, k, child_kind);
                         if !containers.contains_key(&child_cid) {
                             let child_idx = state.register_container_id(&child_cid);
                             pending.push((child_idx, child_cid, None));
                         }
                     } else if let LoroValue::Container(child_cid) = v {
+                        has_child = true;
                         if !containers.contains_key(child_cid) {
                             let child_idx = state.register_container_id(child_cid);
                             pending.push((child_idx, child_cid.clone(), None));
                         }
                     }
+                }
+                if deep_value_key_order && has_child && map.len() == map.capacity() {
+                    map.make_mut().reserve(1);
                 }
             }
             (
@@ -1845,14 +2397,17 @@ fn collect_containers_into(
             }
             _ => {}
         }
-        containers.insert(id, shallow);
+        containers.insert(
+            id,
+            reordered_cold_map.unwrap_or(SnapshotContainer::Shallow(shallow)),
+        );
     }
     Ok(())
 }
 
 struct FallbackSnapshot {
     roots: Vec<(InternalString, ContainerID)>,
-    containers: FxHashMap<ContainerID, ContainerShallowValue>,
+    containers: FxHashMap<ContainerID, SnapshotContainer>,
 }
 
 fn collect_doc_fallback_snapshot(doc: &InnerLoroDoc) -> Result<FallbackSnapshot, LoroError> {
@@ -1868,7 +2423,7 @@ fn collect_doc_fallback_snapshot(doc: &InnerLoroDoc) -> Result<FallbackSnapshot,
     visible_roots.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
 
     let mut roots = Vec::with_capacity(visible_roots.len());
-    let mut containers: FxHashMap<ContainerID, ContainerShallowValue> =
+    let mut containers: FxHashMap<ContainerID, SnapshotContainer> =
         FxHashMap::with_capacity_and_hasher(visible_roots.len(), Default::default());
     let mut pending = Vec::with_capacity(visible_roots.len());
 
@@ -1877,7 +2432,7 @@ fn collect_doc_fallback_snapshot(doc: &InnerLoroDoc) -> Result<FallbackSnapshot,
         pending.push((idx, id, Some(shallow)));
     }
 
-    collect_containers_into(&mut state, pending, &mut containers)?;
+    collect_containers_into(&mut state, pending, &mut containers, false)?;
     drop(state);
     Ok(FallbackSnapshot { roots, containers })
 }
@@ -1905,4 +2460,26 @@ fn doc_to_json_js_value_fallback(doc: &InnerLoroDoc) -> JsResult<JsValue> {
         drain_populate_tasks(&mut stack, &containers, &mut keys)?;
     }
     Ok(root_js)
+}
+
+fn container_to_json_js_value_fallback(doc: &InnerLoroDoc, id: &ContainerID) -> JsResult<JsValue> {
+    let containers = {
+        let mut state = doc.app_state().lock();
+        let idx = state.register_container_id(id);
+        let mut containers: FxHashMap<ContainerID, SnapshotContainer> =
+            FxHashMap::with_capacity_and_hasher(1, Default::default());
+        collect_containers_into(
+            &mut state,
+            vec![(idx, id.clone(), None)],
+            &mut containers,
+            true,
+        )?;
+        containers
+    };
+
+    let mut stack = Vec::new();
+    let mut keys = KeyCache::new();
+    let root = materialize_container(id, &containers, &mut stack);
+    drain_populate_tasks(&mut stack, &containers, &mut keys)?;
+    Ok(root)
 }

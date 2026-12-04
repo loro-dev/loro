@@ -1364,7 +1364,13 @@ impl SsTable {
         }
         let idx = self.find_block_idx(key);
         if self.meta[idx].is_large {
-            return self.meta[idx].first_key.as_ref() == key;
+            if self.meta[idx].first_key.as_ref() != key {
+                return false;
+            }
+            // Validate frame structure (zero-allocation for standard LZ4 frames) so
+            // corrupt large blocks surface the same failure as `get()`.
+            let _ = self.large_block_is_non_empty(idx);
+            return true;
         }
         let block = self.read_block_cached(idx);
         let block_iter = BlockIter::new_seek_to_key(block, key);

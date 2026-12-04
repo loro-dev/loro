@@ -885,4 +885,56 @@ mod shared_map_order_tests {
             );
         }
     }
+
+    #[test]
+    fn shared_map_reserve_matches_deep_value_insert_rehash_across_boundaries() {
+        for len in 0..=4096usize {
+            let at_boundary =
+                len == 3 || (len >= 7 && len.is_multiple_of(7) && (len / 7).is_power_of_two());
+            let cap =
+                FxHashMap::<String, LoroValue>::with_capacity_and_hasher(len, Default::default())
+                    .capacity();
+            assert_eq!(
+                cap == len && len > 0,
+                at_boundary,
+                "hashbrown exact-capacity boundary formula drifted at len={len} (cap={cap})"
+            );
+        }
+
+        // Verify exact key enumeration equivalence after existing-key `insert` (as in
+        // `deep_value.rs`) vs `reserve(1)` on `to_shared_map()` at every boundary.
+        for &len in &[1usize, 2, 3, 4, 6, 7, 8, 14, 15, 28, 56, 112] {
+            let mut map = MapState::new(ContainerIdx::from_index_and_type(
+                0,
+                loro_common::ContainerType::Map,
+            ));
+            for i in 0..len {
+                let key = if i == len / 2 {
+                    "child".to_string()
+                } else {
+                    format!("k_{i:03}")
+                };
+                map.insert(
+                    key.into(),
+                    MapValue {
+                        value: Some(LoroValue::I64(i as i64)),
+                        lamp: i as u32 + 1,
+                        peer: 1,
+                    },
+                );
+            }
+            let mut owned = map.to_map();
+            owned.insert("child".to_string(), LoroValue::Null);
+            let mut shared = map.to_shared_map();
+            if shared.len() == shared.capacity() {
+                shared.reserve(1);
+            }
+            let owned_keys: Vec<&str> = owned.keys().map(String::as_str).collect();
+            let shared_keys: Vec<&str> = shared.keys().map(InternalString::as_str).collect();
+            assert_eq!(
+                owned_keys, shared_keys,
+                "rehashed key order mismatch at len={len}"
+            );
+        }
+    }
 }
