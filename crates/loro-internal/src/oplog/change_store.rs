@@ -2115,7 +2115,10 @@ mod mut_external_kv {
                         counter_start
                     );
                     if counter_start > block.counter_range.0 {
-                        assert!(store.get(&id_bytes).is_some());
+                        // `external_vv` and `external_kv` are always updated together under lock;
+                        // keep this invariant check debug-only so release flushes do not decompress
+                        // or read from disk an old block that is immediately overwritten below.
+                        debug_assert!(store.get(&id_bytes).is_some());
                     }
                     external_vv.insert(id.peer, block.counter_range.1);
                     let bytes = block.to_bytes(&self.arena);
