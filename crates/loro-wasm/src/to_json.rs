@@ -1,4 +1,4 @@
-use js_sys::{Array, Object, Reflect, Uint8Array};
+use js_sys::{Array, Object, Uint8Array};
 use loro_internal::{
     container::idx::ContainerIdx,
     loro_common::{self, ContainerID, ContainerType, LoroError, LoroValue},
@@ -11,15 +11,8 @@ use crate::JsResult;
 const MAX_CACHED_KEYS: usize = 4096;
 
 enum TargetParent {
-    Array {
-        arr: Array,
-        index: u32,
-    },
-    Object {
-        obj: JsValue,
-        key: JsValue,
-        is_proto: bool,
-    },
+    Array { arr: JsValue, index: u32 },
+    Object { obj: JsValue, key: JsValue },
 }
 
 enum WorkItem {
@@ -247,164 +240,81 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                     shallow_preloaded,
                 } => {
                     let kind = id.container_type();
-                    // Fast zero-clone streaming path for decoded Map/List/MovableList containers
-                    // (skips allocating temporary FxHashMap<String, LoroValue> / Vec<LoroValue>).
-                    if shallow_preloaded.is_none() && state.has_decoded_container_state(idx) {
-                        match kind {
-                            ContainerType::Map => {
-                                let mark = out.len();
-                                out.push(b'{');
-                                let mut first = true;
-                                let mut need_worklist = false;
-                                let mut fallback = false;
-                                state.for_each_map_entry(idx, |k, v| {
-                                    if need_worklist || fallback {
-                                        return;
-                                    }
-                                    match v {
-                                        LoroValue::Container(_)
-                                        | LoroValue::Binary(_)
-                                        | LoroValue::List(_)
-                                        | LoroValue::Map(_) => {
-                                            need_worklist = true;
-                                            return;
-                                        }
-                                        LoroValue::Double(f) if !f.is_finite() => {
-                                            fallback = true;
-                                            return;
-                                        }
-                                        _ => {}
-                                    }
-                                    if !first {
-                                        out.push(b',');
-                                    }
-                                    first = false;
-                                    write_json_str(&mut out, k);
-                                    out.push(b':');
-                                    if write_json_scalar(&mut out, v).is_err() {
-                                        fallback = true;
-                                    }
-                                });
-                                if fallback {
-                                    return Err(JsonStreamErr::Fallback);
-                                }
-                                if !need_worklist {
-                                    out.push(b'}');
-                                    continue;
-                                }
-                                // Map has nested containers/values/binary: rewind and expand via worklist.
-                                out.truncate(mark);
-                                out.push(b'{');
-                                stack.push(JsonTask::CloseObj);
-                                let mut entries: Vec<(String, LoroValue)> = Vec::new();
-                                state.for_each_map_entry(idx, |k, v| {
-                                    entries.push((k.to_owned(), v.clone()));
-                                });
-                                let len = entries.len();
-                                for (i, (k, v)) in entries.into_iter().enumerate().rev() {
-                                    if let Some(child_kind) =
-                                        loro_common::parse_mergeable_marker(&id, &k, &v)
-                                    {
-                                        let child_cid =
-                                            ContainerID::new_mergeable(&id, &k, child_kind);
-                                        let child_idx = state.register_container_id(&child_cid);
-                                        stack.push(JsonTask::Container {
-                                            idx: child_idx,
-                                            id: child_cid,
-                                            shallow_preloaded: None,
-                                        });
-                                    } else if let LoroValue::Container(child_cid) = v {
-                                        let child_idx = state.register_container_id(&child_cid);
-                                        stack.push(JsonTask::Container {
-                                            idx: child_idx,
-                                            id: child_cid,
-                                            shallow_preloaded: None,
-                                        });
-                                    } else {
-                                        if matches!(v, LoroValue::Binary(_)) {
-                                            return Err(JsonStreamErr::Fallback);
-                                        }
-                                        stack.push(JsonTask::Plain(v));
-                                    }
-                                    stack.push(JsonTask::Key(k));
-                                    if i > 0 {
-                                        stack.push(JsonTask::Comma);
-                                    }
-                                }
-                                let _ = len;
-                                continue;
+                    // Fast zero-clone streaming path for decoded List/MovableList containers
+                    // (skips allocating temporary Vec<LoroValue>; Map containers always use
+                    // `try_get_container_shallow_value_ephemeral` so hot, cold, fast, and
+                    // fallback paths share identical key enumeration order).
+                    if shallow_preloaded.is_none()
+                        && matches!(kind, ContainerType::List | ContainerType::MovableList)
+                        && state.has_decoded_container_state(idx)
+                    {
+                        let mark = out.len();
+                        out.push(b'[');
+                        let mut first = true;
+                        let mut need_worklist = false;
+                        let mut fallback = false;
+                        state.for_each_list_value(idx, |v| {
+                            if need_worklist || fallback {
+                                return;
                             }
-                            ContainerType::List | ContainerType::MovableList => {
-                                let mark = out.len();
-                                out.push(b'[');
-                                let mut first = true;
-                                let mut need_worklist = false;
-                                let mut fallback = false;
-                                state.for_each_list_value(idx, |v| {
-                                    if need_worklist || fallback {
-                                        return;
-                                    }
-                                    match v {
-                                        LoroValue::Container(_)
-                                        | LoroValue::List(_)
-                                        | LoroValue::Map(_) => {
-                                            need_worklist = true;
-                                            return;
-                                        }
-                                        LoroValue::Binary(_) => {
-                                            fallback = true;
-                                            return;
-                                        }
-                                        LoroValue::Double(f) if !f.is_finite() => {
-                                            fallback = true;
-                                            return;
-                                        }
-                                        _ => {}
-                                    }
-                                    if !first {
-                                        out.push(b',');
-                                    }
-                                    first = false;
-                                    if write_json_scalar(&mut out, v).is_err() {
-                                        fallback = true;
-                                    }
-                                });
-                                if fallback {
-                                    return Err(JsonStreamErr::Fallback);
+                            match v {
+                                LoroValue::Container(_)
+                                | LoroValue::List(_)
+                                | LoroValue::Map(_) => {
+                                    need_worklist = true;
+                                    return;
                                 }
-                                if !need_worklist {
-                                    out.push(b']');
-                                    continue;
+                                LoroValue::Binary(_) => {
+                                    fallback = true;
+                                    return;
                                 }
-                                out.truncate(mark);
-                                out.push(b'[');
-                                stack.push(JsonTask::CloseArr);
-                                let mut items: Vec<LoroValue> = Vec::new();
-                                state.for_each_list_value(idx, |v| {
-                                    items.push(v.clone());
-                                });
-                                for (i, v) in items.into_iter().enumerate().rev() {
-                                    if let LoroValue::Container(child_cid) = v {
-                                        let child_idx = state.register_container_id(&child_cid);
-                                        stack.push(JsonTask::Container {
-                                            idx: child_idx,
-                                            id: child_cid,
-                                            shallow_preloaded: None,
-                                        });
-                                    } else {
-                                        if matches!(v, LoroValue::Binary(_)) {
-                                            return Err(JsonStreamErr::Fallback);
-                                        }
-                                        stack.push(JsonTask::Plain(v));
-                                    }
-                                    if i > 0 {
-                                        stack.push(JsonTask::Comma);
-                                    }
+                                LoroValue::Double(f) if !f.is_finite() => {
+                                    fallback = true;
+                                    return;
                                 }
-                                continue;
+                                _ => {}
                             }
-                            _ => {}
+                            if !first {
+                                out.push(b',');
+                            }
+                            first = false;
+                            if write_json_scalar(&mut out, v).is_err() {
+                                fallback = true;
+                            }
+                        });
+                        if fallback {
+                            return Err(JsonStreamErr::Fallback);
                         }
+                        if !need_worklist {
+                            out.push(b']');
+                            continue;
+                        }
+                        out.truncate(mark);
+                        out.push(b'[');
+                        stack.push(JsonTask::CloseArr);
+                        let mut items: Vec<LoroValue> = Vec::new();
+                        state.for_each_list_value(idx, |v| {
+                            items.push(v.clone());
+                        });
+                        for (i, v) in items.into_iter().enumerate().rev() {
+                            if let LoroValue::Container(child_cid) = v {
+                                let child_idx = state.register_container_id(&child_cid);
+                                stack.push(JsonTask::Container {
+                                    idx: child_idx,
+                                    id: child_cid,
+                                    shallow_preloaded: None,
+                                });
+                            } else {
+                                if matches!(v, LoroValue::Binary(_)) {
+                                    return Err(JsonStreamErr::Fallback);
+                                }
+                                stack.push(JsonTask::Plain(v));
+                            }
+                            if i > 0 {
+                                stack.push(JsonTask::Comma);
+                            }
+                        }
+                        continue;
                     }
 
                     let shallow = match shallow_preloaded {
@@ -563,13 +473,11 @@ fn scalar_to_js_or_none(value: &LoroValue) -> Option<JsValue> {
 #[inline]
 fn assign_to_parent(parent: TargetParent, value: JsValue) -> JsResult<()> {
     match parent {
-        TargetParent::Array { arr, index } => arr.set(index, value),
-        TargetParent::Object { obj, key, is_proto } => {
-            if is_proto {
-                crate::container_tree::define_own_prop(&obj, &key, &value)?;
-            } else {
-                Reflect::set(&obj, &key, &value)?;
-            }
+        TargetParent::Array { arr, index } => {
+            crate::container_tree::define_own_index(&arr, index, &value)?;
+        }
+        TargetParent::Object { obj, key } => {
+            crate::container_tree::define_own_prop(&obj, &key, &value)?;
         }
     }
     Ok(())
@@ -600,8 +508,8 @@ fn expand_tree_nodes(
         return assign_to_parent(parent, js);
     };
 
-    let arr = Array::new_with_length(list.len() as u32);
-    assign_to_parent(parent, arr.clone().into())?;
+    let arr_js: JsValue = Array::new_with_length(list.len() as u32).into();
+    assign_to_parent(parent, arr_js.clone())?;
     if list.is_empty() {
         return Ok(());
     }
@@ -609,7 +517,7 @@ fn expand_tree_nodes(
     for (idx, node) in list.iter().enumerate().rev() {
         let LoroValue::Map(map) = node else {
             let item_parent = TargetParent::Array {
-                arr: arr.clone(),
+                arr: arr_js.clone(),
                 index: idx as u32,
             };
             push_plain_or_assign(node.clone(), item_parent, stack)?;
@@ -618,14 +526,13 @@ fn expand_tree_nodes(
 
         let obj = Object::new();
         let obj_js: JsValue = obj.into();
-        arr.set(idx as u32, obj_js.clone());
+        crate::container_tree::define_own_index(&arr_js, idx as u32, &obj_js)?;
         let start = stack.len();
         for (k, child_v) in map.iter() {
             let key_js = keys.get_or_insert(k);
             let child_parent = TargetParent::Object {
                 obj: obj_js.clone(),
                 key: key_js,
-                is_proto: k == "__proto__",
             };
             if k == "meta" {
                 if let LoroValue::Container(meta_cid) = child_v {
@@ -661,12 +568,15 @@ fn expand_tree_nodes(
 
 /// Convert a `LoroValue` into a JS value, streaming nested `Map`/`List` values into a
 /// single UTF-8 JSON buffer parsed once via `JSON.parse` when no `Binary` or non-finite
-/// floating-point numbers are present. Falls back to `JsValue::from(value)` otherwise.
-pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsValue {
+/// floating-point numbers are present. Falls back to an iterative own-property builder
+/// otherwise, propagating any JS exception as `Err(JsValue)` rather than trapping.
+pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
     match &value {
         LoroValue::Map(m) if !m.is_empty() => {}
         LoroValue::List(l) if !l.is_empty() => {}
-        _ => return value.into(),
+        LoroValue::Map(_) => return Ok(Object::new().into()),
+        LoroValue::List(_) => return Ok(Array::new().into()),
+        other => return Ok(scalar_to_js_or_none(other).unwrap_or(JsValue::NULL)),
     }
 
     let mut out = Vec::with_capacity(256);
@@ -728,26 +638,17 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsValue {
 
     if ok.is_ok() {
         if let Ok(json) = String::from_utf8(out) {
-            if let Ok(parsed) = js_sys::JSON::parse(&json) {
-                return parsed;
-            }
+            return js_sys::JSON::parse(&json);
         }
     }
     loro_value_to_js_fallback(value)
 }
 
-fn loro_value_to_js_fallback(value: LoroValue) -> JsValue {
+fn loro_value_to_js_fallback(value: LoroValue) -> JsResult<JsValue> {
     enum PlainTarget {
         Root,
-        Array {
-            arr: Array,
-            index: u32,
-        },
-        Object {
-            obj: JsValue,
-            key: JsValue,
-            is_proto: bool,
-        },
+        Array { arr: JsValue, index: u32 },
+        Object { obj: JsValue, key: JsValue },
     }
 
     let mut keys = KeyCache::new();
@@ -763,17 +664,17 @@ fn loro_value_to_js_fallback(value: LoroValue) -> JsValue {
             LoroValue::Binary(binary) => Uint8Array::from(binary.as_slice()).into(),
             LoroValue::Container(id) => JsValue::from_str(&id.to_string()),
             LoroValue::List(list) => {
-                let arr = Array::new_with_length(list.len() as u32);
+                let arr_js: JsValue = Array::new_with_length(list.len() as u32).into();
                 for (i, child) in list.iter().enumerate().rev() {
                     stack.push((
                         child.clone(),
                         PlainTarget::Array {
-                            arr: arr.clone(),
+                            arr: arr_js.clone(),
                             index: i as u32,
                         },
                     ));
                 }
-                arr.into()
+                arr_js
             }
             LoroValue::Map(map) => {
                 let obj: JsValue = Object::new().into();
@@ -785,7 +686,6 @@ fn loro_value_to_js_fallback(value: LoroValue) -> JsValue {
                         PlainTarget::Object {
                             obj: obj.clone(),
                             key: key_js,
-                            is_proto: k == "__proto__",
                         },
                     ));
                 }
@@ -795,17 +695,15 @@ fn loro_value_to_js_fallback(value: LoroValue) -> JsValue {
         };
         match target {
             PlainTarget::Root => result = js,
-            PlainTarget::Array { arr, index } => arr.set(index, js),
-            PlainTarget::Object { obj, key, is_proto } => {
-                if is_proto {
-                    crate::container_tree::define_own_prop(&obj, &key, &js).unwrap();
-                } else {
-                    Reflect::set(&obj, &key, &js).unwrap();
-                }
+            PlainTarget::Array { arr, index } => {
+                crate::container_tree::define_own_index(&arr, index, &js)?;
+            }
+            PlainTarget::Object { obj, key } => {
+                crate::container_tree::define_own_prop(&obj, &key, &js)?;
             }
         }
     }
-    result
+    Ok(result)
 }
 
 /// Convert the document state directly into a JS JSON value without allocating an
@@ -839,7 +737,6 @@ fn doc_to_json_js_value_fallback(doc: &InnerLoroDoc) -> JsResult<JsValue> {
     let mut stack = Vec::with_capacity(visible_roots.len());
     for (name, idx, id, shallow) in visible_roots.into_iter().rev() {
         let key_js = keys.get_or_insert(name.as_str());
-        let is_proto = name.as_str() == "__proto__";
         stack.push(WorkItem::Container {
             idx,
             id,
@@ -847,7 +744,6 @@ fn doc_to_json_js_value_fallback(doc: &InnerLoroDoc) -> JsResult<JsValue> {
             parent: TargetParent::Object {
                 obj: root_js.clone(),
                 key: key_js,
-                is_proto,
             },
         });
     }
@@ -876,7 +772,6 @@ fn doc_to_json_js_value_fallback(doc: &InnerLoroDoc) -> JsResult<JsValue> {
                             let child_parent = TargetParent::Object {
                                 obj: obj_js.clone(),
                                 key: key_js,
-                                is_proto: k == "__proto__",
                             };
                             if let Some(child_kind) = loro_common::parse_mergeable_marker(&id, k, v)
                             {
@@ -906,11 +801,11 @@ fn doc_to_json_js_value_fallback(doc: &InnerLoroDoc) -> JsResult<JsValue> {
                         stack[start..].reverse();
                     }
                     (LoroValue::List(list), ContainerType::List | ContainerType::MovableList) => {
-                        let arr = Array::new_with_length(list.len() as u32);
-                        assign_to_parent(parent, arr.clone().into())?;
+                        let arr_js: JsValue = Array::new_with_length(list.len() as u32).into();
+                        assign_to_parent(parent, arr_js.clone())?;
                         for (i, v) in list.iter().enumerate().rev() {
                             let child_parent = TargetParent::Array {
-                                arr: arr.clone(),
+                                arr: arr_js.clone(),
                                 index: i as u32,
                             };
                             if let LoroValue::Container(child_cid) = v {
@@ -941,11 +836,11 @@ fn doc_to_json_js_value_fallback(doc: &InnerLoroDoc) -> JsResult<JsValue> {
                 }
                 match value {
                     LoroValue::List(list) => {
-                        let arr = Array::new_with_length(list.len() as u32);
-                        assign_to_parent(parent, arr.clone().into())?;
+                        let arr_js: JsValue = Array::new_with_length(list.len() as u32).into();
+                        assign_to_parent(parent, arr_js.clone())?;
                         for (i, child) in list.iter().enumerate().rev() {
                             let child_parent = TargetParent::Array {
-                                arr: arr.clone(),
+                                arr: arr_js.clone(),
                                 index: i as u32,
                             };
                             push_plain_or_assign(child.clone(), child_parent, &mut stack)?;
@@ -961,7 +856,6 @@ fn doc_to_json_js_value_fallback(doc: &InnerLoroDoc) -> JsResult<JsValue> {
                             let child_parent = TargetParent::Object {
                                 obj: obj_js.clone(),
                                 key: key_js,
-                                is_proto: k == "__proto__",
                             };
                             stack.push(WorkItem::Plain {
                                 value: child.clone(),

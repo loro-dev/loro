@@ -529,19 +529,19 @@ function decorateMethod(prototype: object, method: PropertyKey) {
       !Array.isArray(range) &&
       typeof key === "string"
     ) {
-      const start = range.start;
-      const end = range.end;
-      if (
-        Number.isInteger(start) &&
-        start >= 0 &&
-        start <= 0xffffffff &&
-        Number.isInteger(end) &&
-        end >= 0 &&
-        end <= 0xffffffff
-      ) {
-        return (this as any)._markRange(start, end, key, value);
+      const startDesc = Object.getOwnPropertyDescriptor(range, "start");
+      if (startDesc !== undefined && "value" in startDesc) {
+        const start = startDesc.value;
+        if (Number.isInteger(start) && start >= 0 && start <= 0xffffffff) {
+          const endDesc = Object.getOwnPropertyDescriptor(range, "end");
+          if (endDesc !== undefined && "value" in endDesc) {
+            const end = endDesc.value;
+            if (Number.isInteger(end) && end >= 0 && end <= 0xffffffff) {
+              return (this as any)._markRange(start, end, key, value);
+            }
+          }
+        }
       }
-      return origTextMark.call(this, { start, end }, key, value);
     }
     return origTextMark.call(this, range, key, value);
   };
@@ -558,19 +558,19 @@ function decorateMethod(prototype: object, method: PropertyKey) {
       !Array.isArray(range) &&
       typeof key === "string"
     ) {
-      const start = range.start;
-      const end = range.end;
-      if (
-        Number.isInteger(start) &&
-        start >= 0 &&
-        start <= 0xffffffff &&
-        Number.isInteger(end) &&
-        end >= 0 &&
-        end <= 0xffffffff
-      ) {
-        return (this as any)._unmarkRange(start, end, key);
+      const startDesc = Object.getOwnPropertyDescriptor(range, "start");
+      if (startDesc !== undefined && "value" in startDesc) {
+        const start = startDesc.value;
+        if (Number.isInteger(start) && start >= 0 && start <= 0xffffffff) {
+          const endDesc = Object.getOwnPropertyDescriptor(range, "end");
+          if (endDesc !== undefined && "value" in endDesc) {
+            const end = endDesc.value;
+            if (Number.isInteger(end) && end >= 0 && end <= 0xffffffff) {
+              return (this as any)._unmarkRange(start, end, key);
+            }
+          }
+        }
       }
-      return origTextUnmark.call(this, { start, end }, key);
     }
     return origTextUnmark.call(this, range, key);
   };

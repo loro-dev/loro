@@ -4465,7 +4465,7 @@ impl LoroMap {
     /// console.log(map.toJSON());  // {"foo": "bar", "text": "Hello"}
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsValue {
+    pub fn to_json(&self) -> JsResult<JsValue> {
         to_json::loro_value_to_js_fast(self.handler.get_deep_value())
     }
 
@@ -4895,7 +4895,7 @@ impl LoroList {
     /// console.log(list.toJSON());  // [100, "Hello"];
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsValue {
+    pub fn to_json(&self) -> JsResult<JsValue> {
         to_json::loro_value_to_js_fast(self.handler.get_deep_value())
     }
 
@@ -5336,7 +5336,7 @@ impl LoroMovableList {
     /// console.log(list.toJSON());  // [100, "Hello"];
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsValue {
+    pub fn to_json(&self) -> JsResult<JsValue> {
         to_json::loro_value_to_js_fast(self.handler.get_deep_value())
     }
 
@@ -6185,8 +6185,8 @@ impl LoroTree {
         let map = LoroMap {
             handler: self.handler.get_meta_for_existing_node(v.id)?,
         };
-        let meta = if resolve_meta {
-            map.to_json()
+        let meta: JsValue = if resolve_meta {
+            map.to_json()?
         } else {
             map.into()
         };
@@ -6209,7 +6209,7 @@ impl LoroTree {
     /// console.log(tree.toJSON());
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsValue {
+    pub fn to_json(&self) -> JsResult<JsValue> {
         to_json::loro_value_to_js_fast(self.handler.get_deep_value())
     }
 

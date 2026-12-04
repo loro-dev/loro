@@ -799,5 +799,44 @@ describe("mark and unmark range property reads", () => {
       ),
     ).toThrow();
     expect(badStartReads).toBe(1);
+
+    // Invalid start must not evaluate end's getter on mark or unmark.
+    let endGetterCalled = false;
+    expect(() =>
+      text.mark(
+        {
+          start: -1,
+          get end(): number {
+            endGetterCalled = true;
+            throw new Error("end getter");
+          },
+        },
+        "bold",
+        true,
+      ),
+    ).toThrow();
+    expect(endGetterCalled).toBe(false);
+
+    expect(() =>
+      text.unmark(
+        {
+          start: -1,
+          get end(): number {
+            endGetterCalled = true;
+            throw new Error("end getter");
+          },
+        },
+        "bold",
+      ),
+    ).toThrow();
+    expect(endGetterCalled).toBe(false);
+
+    // Missing start preserves serde's exact missing-field diagnostic.
+    expect(() => text.mark({ end: 3 } as any, "bold", true)).toThrow(
+      /missing field `start`/,
+    );
+    expect(() => text.unmark({ end: 3 } as any, "bold")).toThrow(
+      /missing field `start`/,
+    );
   });
 });

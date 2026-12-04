@@ -660,4 +660,113 @@ describe("toJsonWithReplacer", () => {
     const fbNestedKeys = Object.keys((docFallback.toJSON() as any).m.a);
     expect(fastNestedKeys).toStrictEqual(fbNestedKeys);
   });
+
+  it("preserves identical nested Map key order across hot, cold, fast, and fallback paths after deletes", () => {
+    const doc = new LoroDoc();
+    const root = doc.getMap("root");
+    const nested = root.setContainer("nested", new LoroMap());
+    for (const k of ["b", "d", "a", "z", "q", "n", "gone"]) {
+      nested.set(k, k);
+    }
+    nested.delete("gone");
+    doc.commit();
+
+    const snapshot = doc.export({ mode: "snapshot" });
+    const coldDoc = new LoroDoc();
+    coldDoc.import(snapshot);
+
+    const fbDoc = new LoroDoc();
+    fbDoc.import(snapshot);
+    fbDoc.getMap("bin").set("bytes", new Uint8Array([1, 2]));
+    fbDoc.commit();
+
+    const hotFastKeys = Object.keys((doc.toJSON() as any).root.nested);
+    const hotMapKeys = Object.keys(nested.toJSON() as any);
+    const coldFastKeys = Object.keys((coldDoc.toJSON() as any).root.nested);
+    const fallbackKeys = Object.keys((fbDoc.toJSON() as any).root.nested);
+    expect(hotFastKeys).toStrictEqual(hotMapKeys);
+    expect(hotFastKeys).toStrictEqual(coldFastKeys);
+    expect(hotFastKeys).toStrictEqual(fallbackKeys);
+    expect(JSON.stringify((doc.toJSON() as any).root.nested)).toBe(
+      JSON.stringify((fbDoc.toJSON() as any).root.nested),
+    );
+  });
+
+  it("defines own properties on fallback even when Object.prototype properties are non-writable", () => {
+    const origToStringDesc = Object.getOwnPropertyDescriptor(
+      Object.prototype,
+      "toString",
+    )!;
+    Object.defineProperty(Object.prototype, "toString", {
+      ...origToStringDesc,
+      writable: false,
+    });
+    try {
+      const docFast = new LoroDoc();
+      const mFast = docFast.getMap("m");
+      mFast.set("toString", "kept");
+      docFast.commit();
+
+      const docFb = new LoroDoc();
+      const mFb = docFb.getMap("m");
+      mFb.set("toString", "kept");
+      mFb.set("bin", new Uint8Array([1, 2, 3]));
+      docFb.commit();
+
+      const fastDocJson = docFast.toJSON() as any;
+      const fastMapJson = mFast.toJSON() as any;
+      const fbDocJson = docFb.toJSON() as any;
+      const fbMapJson = mFb.toJSON() as any;
+
+      expect(Object.prototype.hasOwnProperty.call(fastDocJson.m, "toString")).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fastMapJson, "toString")).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fbDocJson.m, "toString")).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fbMapJson, "toString")).toBe(true);
+      expect(fbDocJson.m.toString).toBe("kept");
+      expect(fbMapJson.toString).toBe("kept");
+    } finally {
+      Object.defineProperty(Object.prototype, "toString", origToStringDesc);
+    }
+  });
+
+  it("propagates JS exceptions from toJSON fallback instead of trapping WASM", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("__proto__", 1);
+    map.set("bin", new Uint8Array([7]));
+    const list = doc.getList("l");
+    list.push({ ["__proto__"]: 1, bin: new Uint8Array([8]) } as any);
+    const ml = doc.getMovableList("ml");
+    ml.push({ ["__proto__"]: 1, bin: new Uint8Array([9]) } as any);
+    const tree = doc.getTree("t");
+    const node = tree.createNode();
+    node.data.set("__proto__", 1);
+    node.data.set("bin", new Uint8Array([10]));
+    doc.commit();
+
+    const origDefineProperty = Object.defineProperty;
+    (Object as any).defineProperty = function (
+      target: any,
+      prop: PropertyKey,
+      descriptor: PropertyDescriptor,
+    ) {
+      if (prop === "__proto__") {
+        throw new Error("define denied");
+      }
+      return origDefineProperty.call(Object, target, prop, descriptor);
+    };
+    try {
+      expect(() => doc.toJSON()).toThrow("define denied");
+      expect(() => map.toJSON()).toThrow("define denied");
+      expect(() => list.toJSON()).toThrow("define denied");
+      expect(() => ml.toJSON()).toThrow("define denied");
+      expect(() => tree.toJSON()).toThrow("define denied");
+    } finally {
+      (Object as any).defineProperty = origDefineProperty;
+    }
+
+    // Instance stays usable after catching the JS exception.
+    expect((doc.toJSON() as any).m.bin).toStrictEqual(new Uint8Array([7]));
+    expect((map.toJSON() as any).bin).toStrictEqual(new Uint8Array([7]));
+  });
 });

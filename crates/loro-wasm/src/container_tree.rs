@@ -45,6 +45,14 @@ pub(crate) fn define_own_prop(
 ) -> Result<(), JsValue> {
     stateSet(object, key, value)
 }
+
+pub(crate) fn define_own_index(
+    array: &JsValue,
+    index: u32,
+    value: &JsValue,
+) -> Result<(), JsValue> {
+    stateIndex(array, index, value)
+}
 struct Frame {
     wrapper: u8,
     cid: JsValue,
