@@ -207,8 +207,8 @@ describe("tree items that cannot apply reject the batch", () => {
 });
 
 describe("deep trees", () => {
-  /** Best of two runs of diff, import and checkout (with a subscriber) on an n-deep chain. */
-  function deepChainMs(depth: number): number {
+  /** Prepare a doc and update for an n-deep chain, returning one timed pass of diff, import and checkout. */
+  function prepareDeepChain(depth: number): () => number {
     const doc = new LoroDoc();
     doc.setPeerId(1);
     let node = doc.getTree("t").createNode();
@@ -218,8 +218,7 @@ describe("deep trees", () => {
     }
     doc.commit();
     const update = doc.export({ mode: "update" });
-    let best = Infinity;
-    for (let run = 0; run < 2; run += 1) {
+    return () => {
       const started = performance.now();
       expect(doc.diff([], doc.frontiers(), true).length).toBeGreaterThan(depth);
       const replica = new LoroDoc();
@@ -230,15 +229,24 @@ describe("deep trees", () => {
       replica.checkout([]);
       replica.checkout(latest);
       expect(events).toBe(3);
-      best = Math.min(best, performance.now() - started);
-    }
-    return best;
+      return performance.now() - started;
+    };
   }
 
   test("diff, import and checkout with a subscriber stay linear in depth", () => {
+    // Warm up JIT before timing so the larger size is not penalized by cold compilation.
+    prepareDeepChain(250)();
+    const runSmall = prepareDeepChain(1_000);
+    const runLarge = prepareDeepChain(8_000);
+    let bestSmall = Infinity;
+    let bestLarge = Infinity;
+    for (let run = 0; run < 3; run += 1) {
+      bestSmall = Math.min(bestSmall, runSmall());
+      bestLarge = Math.min(bestLarge, runLarge());
+    }
     // Each node used to walk to the root to check whether it is hidden
-    // (quadratic: 4x the depth took about 16x the time). Linear is about 4.5x.
-    const ratio = deepChainMs(4_000) / deepChainMs(1_000);
-    expect(ratio).toBeLessThan(10);
+    // (quadratic: 8x the depth took about 64x the time). Linear is about 8-10x.
+    const ratio = bestLarge / bestSmall;
+    expect(ratio).toBeLessThan(24);
   }, 60_000);
 });
