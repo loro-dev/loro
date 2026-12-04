@@ -692,6 +692,68 @@ describe("toJsonWithReplacer", () => {
     );
   });
 
+  it("preserves main's independent container toJSON() key order with child containers across Map, List, MovableList, and Tree meta", () => {
+    const fillMapWithChild = (m: LoroMap) => {
+      for (const k of ["b", "d", "a", "z", "q", "n", "gone"]) {
+        m.set(k, k);
+      }
+      m.delete("gone");
+      const child = m.setContainer("child", new LoroMap());
+      child.set("v", 1);
+    };
+
+    const doc = new LoroDoc();
+    const rootMap = doc.getMap("rootMap");
+    fillMapWithChild(rootMap);
+    const list = doc.getList("list");
+    const listMap = list.insertContainer(0, new LoroMap());
+    fillMapWithChild(listMap);
+    const movableList = doc.getMovableList("movableList");
+    const mlMap = movableList.insertContainer(0, new LoroMap());
+    fillMapWithChild(mlMap);
+    const tree = doc.getTree("tree");
+    const node = tree.createNode();
+    fillMapWithChild(node.data);
+    doc.commit();
+
+    const expectedContainerOrder = ["b", "q", "a", "z", "d", "child", "n"];
+    const expectedDocOrder = ["n", "b", "d", "z", "child", "q", "a"];
+
+    expect(Object.keys(rootMap.toJSON() as any)).toStrictEqual(expectedContainerOrder);
+    expect(Object.keys((list.toJSON() as any)[0])).toStrictEqual(expectedContainerOrder);
+    expect(Object.keys((movableList.toJSON() as any)[0])).toStrictEqual(expectedContainerOrder);
+    expect(Object.keys((tree.toJSON() as any)[0].meta)).toStrictEqual(expectedContainerOrder);
+
+    const hotDocJson = doc.toJSON() as any;
+    expect(Object.keys(hotDocJson.rootMap)).toStrictEqual(expectedDocOrder);
+    expect(Object.keys(hotDocJson.list[0])).toStrictEqual(expectedDocOrder);
+    expect(Object.keys(hotDocJson.movableList[0])).toStrictEqual(expectedDocOrder);
+    expect(Object.keys(hotDocJson.tree[0].meta)).toStrictEqual(expectedDocOrder);
+
+    // Cold snapshot doc.toJSON() must keep the exact same order as hot doc.toJSON(),
+    // and cold container toJSON() must keep the exact same order as hot container toJSON().
+    const snap = doc.export({ mode: "snapshot" });
+    const cold = new LoroDoc();
+    cold.import(snap);
+    const coldDocJson = cold.toJSON() as any;
+    expect(Object.keys(coldDocJson.rootMap)).toStrictEqual(expectedDocOrder);
+    expect(Object.keys(coldDocJson.list[0])).toStrictEqual(expectedDocOrder);
+    expect(Object.keys(coldDocJson.movableList[0])).toStrictEqual(expectedDocOrder);
+    expect(Object.keys(coldDocJson.tree[0].meta)).toStrictEqual(expectedDocOrder);
+    expect(Object.keys(cold.getMap("rootMap").toJSON() as any)).toStrictEqual(
+      expectedContainerOrder,
+    );
+    expect(Object.keys((cold.getList("list").toJSON() as any)[0])).toStrictEqual(
+      expectedContainerOrder,
+    );
+    expect(Object.keys((cold.getMovableList("movableList").toJSON() as any)[0])).toStrictEqual(
+      expectedContainerOrder,
+    );
+    expect(Object.keys((cold.getTree("tree").toJSON() as any)[0].meta)).toStrictEqual(
+      expectedContainerOrder,
+    );
+  });
+
   it("defines own properties on fallback even when Object.prototype properties are non-writable", () => {
     const origToStringDesc = Object.getOwnPropertyDescriptor(
       Object.prototype,

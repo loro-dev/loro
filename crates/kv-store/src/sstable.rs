@@ -1363,9 +1363,154 @@ impl SsTable {
             }
         }
         let idx = self.find_block_idx(key);
+        if self.meta[idx].is_large {
+            return self.meta[idx].first_key.as_ref() == key;
+        }
         let block = self.read_block_cached(idx);
         let block_iter = BlockIter::new_seek_to_key(block, key);
         block_iter.peek_next_curr_key() == Some(Bytes::copy_from_slice(key))
+    }
+
+    fn large_block_is_non_empty(&self, block_idx: usize) -> bool {
+        debug_assert!(self.meta[block_idx].is_large);
+        let compression = self.meta[block_idx].compression_type;
+        let check_raw = |raw: &[u8]| -> Option<bool> {
+            let payload_len = raw.len().checked_sub(SIZE_OF_U32)?;
+            match compression {
+                CompressionType::None => Some(payload_len > 0),
+                CompressionType::LZ4 => {
+                    crate::compress::lz4_frame_is_non_empty_fast(&raw[..payload_len])
+                }
+            }
+        };
+        let fast = match &self.backing {
+            SsTableBacking::Memory(data) => {
+                let offset = self.meta[block_idx].offset;
+                let offset_end = self
+                    .meta
+                    .get(block_idx + 1)
+                    .map_or(self.meta_offset, |m| m.offset);
+                check_raw(&data[offset..offset_end])
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            SsTableBacking::File(_) => self.with_raw_block(block_idx, check_raw),
+        };
+        match fast {
+            Some(non_empty) => non_empty,
+            None => !self.read_block_cached(block_idx).has_empty_value(),
+        }
+    }
+
+    /// Returns `None` if `key` is absent from this table, `Some(true)` if present with a
+    /// non-empty value, and `Some(false)` if present as a tombstone (empty value).
+    /// Avoids decompressing `LargeValueBlock` payloads.
+    pub(crate) fn contains_key_non_empty(&self, key: &[u8]) -> Option<bool> {
+        if self.first_key > key || self.last_key < key {
+            return None;
+        }
+        if let Some(bloom) = &self.bloom {
+            if !bloom.may_contain(key) {
+                return None;
+            }
+        }
+        let idx = self.find_block_idx(key);
+        if self.meta[idx].is_large {
+            return (self.meta[idx].first_key.as_ref() == key)
+                .then(|| self.large_block_is_non_empty(idx));
+        }
+        let block = self.read_block_cached(idx);
+        let block_iter = BlockIter::new_seek_to_key(block, key);
+        block_iter.peek_next_curr_key().and_then(|k| {
+            if k == key {
+                Some(
+                    block_iter
+                        .peek_next_curr_value()
+                        .is_some_and(|v| !v.is_empty()),
+                )
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Scans `(key, is_non_empty)` pairs in `[start, end]` in sorted key order without
+    /// decompressing `LargeValueBlock` payloads.
+    pub(crate) fn scan_keys_with_status(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Vec<(Bytes, bool)> {
+        if self.meta.is_empty() {
+            return Vec::new();
+        }
+        match start {
+            Bound::Included(s) if self.last_key.as_ref() < s => return Vec::new(),
+            Bound::Excluded(s) if self.last_key.as_ref() <= s => return Vec::new(),
+            _ => {}
+        }
+        match end {
+            Bound::Included(e) if self.first_key.as_ref() > e => return Vec::new(),
+            Bound::Excluded(e) if self.first_key.as_ref() >= e => return Vec::new(),
+            _ => {}
+        }
+
+        let start_idx = match start {
+            Bound::Included(s) | Bound::Excluded(s) => self.find_block_idx(s),
+            Bound::Unbounded => 0,
+        };
+        let end_idx = match end {
+            Bound::Included(e) | Bound::Excluded(e) => self.find_back_block_idx(e),
+            Bound::Unbounded => self.meta.len() - 1,
+        };
+        if start_idx > end_idx {
+            return Vec::new();
+        }
+
+        let in_bounds = |key: &[u8]| -> bool {
+            let lo_ok = match start {
+                Bound::Included(s) => key >= s,
+                Bound::Excluded(s) => key > s,
+                Bound::Unbounded => true,
+            };
+            let hi_ok = match end {
+                Bound::Included(e) => key <= e,
+                Bound::Excluded(e) => key < e,
+                Bound::Unbounded => true,
+            };
+            lo_ok && hi_ok
+        };
+
+        let mut out = Vec::new();
+        for idx in start_idx..=end_idx {
+            let meta = &self.meta[idx];
+            match end {
+                Bound::Included(e) if meta.first_key.as_ref() > e => break,
+                Bound::Excluded(e) if meta.first_key.as_ref() >= e => break,
+                _ => {}
+            }
+            let block_last = meta.last_key.as_ref().unwrap_or(&meta.first_key);
+            match start {
+                Bound::Included(s) if block_last.as_ref() < s => continue,
+                Bound::Excluded(s) if block_last.as_ref() <= s => continue,
+                _ => {}
+            }
+            if meta.is_large {
+                if in_bounds(&meta.first_key) {
+                    out.push((meta.first_key.clone(), self.large_block_is_non_empty(idx)));
+                }
+            } else {
+                let block = self.read_block_cached(idx);
+                let mut iter = BlockIter::new(block);
+                while let Some(k) = iter.peek_next_curr_key() {
+                    if in_bounds(&k) {
+                        let non_empty = iter.peek_next_curr_value().is_some_and(|v| !v.is_empty());
+                        out.push((k, non_empty));
+                    }
+                    iter.next();
+                }
+            }
+        }
+        out
     }
 
     #[allow(unused)]

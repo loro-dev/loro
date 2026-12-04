@@ -484,6 +484,15 @@ pub fn parse_mergeable_marker(
     let LoroValue::Binary(bytes) = value else {
         return None;
     };
+    parse_mergeable_marker_bytes(parent, key, bytes.as_slice())
+}
+
+/// Like [`parse_mergeable_marker`], operating directly on a raw binary payload slice.
+pub fn parse_mergeable_marker_bytes(
+    parent: &ContainerID,
+    key: &str,
+    bytes: &[u8],
+) -> Option<ContainerType> {
     if bytes.len() != MERGEABLE_MARKER_LEN || !bytes.starts_with(&MERGEABLE_MARKER_MAGIC) {
         return None;
     }

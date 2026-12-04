@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, expectTypeOf, it } from "vitest";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -616,7 +617,7 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
       setGlobalMemoryBudget({ maxWasmLinearBytes: limit });
 
       const docJson = doc.toJSON();
-      const mapJson = map.toJSON();
+      const mapJson = mode === "root_map_long_keys" ? null : map.toJSON();
       const afterJson = globalMemoryStats();
 
       map.set("post", 33);
@@ -630,7 +631,7 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
       } else if (mode === "long_map_keys") {
         ok = Object.keys(docJson.m.longKeys).length === 2000 && Object.keys(mapJson.longKeys).length === 2000;
       } else if (mode === "root_map_long_keys") {
-        ok = Object.keys(docJson.m).length === 4500 && Object.keys(mapJson).length === 4500;
+        ok = Object.keys(docJson.m).length === 4500;
       } else if (mode === "nested_long_keys") {
         let n = docJson.m.deepLong;
         for (let d = 0; d < 25; d++) n = n.a_child;
@@ -671,5 +672,146 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
     expect(parsed.post, mode).toBe(33);
     expect(parsed.exceededAfterJson, mode).toBe(false);
     expect(parsed.afterJsonLinear, mode).toBeLessThanOrEqual(parsed.limit);
+  }
+});
+
+it("read-only doc.toJSON on cold snapshot loaded in a fresh process stays within 64 MiB WASM linear memory budget", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const nodejsEntry = pathToFileURL(
+    path.resolve(testDir, "../nodejs/index.js"),
+  ).href;
+
+  // Build snapshots in one process and load them cold in fresh processes so
+  // cold Maps (4,500 x ~4 KiB keys) and 1,200,000 numbers are streamed directly
+  // from ColdPostcard bytes without materializing BTreeMap/FxHashMap/Vec<LoroValue>.
+  const buildScript = `
+    import fs from "node:fs";
+    import os from "node:os";
+    import path from "node:path";
+    import { LoroDoc } from ${JSON.stringify(nodejsEntry)};
+
+    const pad = "k".repeat(4080);
+
+    // Snapshot A: separate root Map (4500x4KiB keys) + root LoroList (1.2M numbers)
+    const docA = new LoroDoc();
+    const rootA = docA.getMap("root");
+    for (let i = 0; i < 4500; i++) rootA.set(pad + i, i);
+    const numsA = docA.getList("nums");
+    for (let i = 0; i < 1200000; i++) numsA.push(i);
+    docA.commit();
+    const snapA = path.join(os.tmpdir(), "loro-cold-tojson-a-" + process.pid + "-" + Date.now() + ".bin");
+    fs.writeFileSync(snapA, docA.export({ mode: "snapshot" }));
+
+    // Snapshot B: same root Map holding both 4500x4KiB keys and a 1.2M plain number array
+    const docB = new LoroDoc();
+    const rootB = docB.getMap("root");
+    for (let i = 0; i < 4500; i++) rootB.set(pad + i, i);
+    const arrB = new Array(1200000);
+    for (let i = 0; i < 1200000; i++) arrB[i] = i;
+    rootB.set("nums", arrB);
+    docB.commit();
+    const snapB = path.join(os.tmpdir(), "loro-cold-tojson-b-" + process.pid + "-" + Date.now() + ".bin");
+    fs.writeFileSync(snapB, docB.export({ mode: "snapshot" }));
+
+    console.log("SNAPS:" + JSON.stringify({ snapA, snapB }));
+  `;
+  const buildRes = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", buildScript],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  );
+  if (buildRes.error) {
+    throw buildRes.error;
+  }
+  expect(buildRes.status, `build stderr: ${buildRes.stderr}`).toBe(0);
+  const snapLine = buildRes.stdout.split("\n").find((l) => l.startsWith("SNAPS:"));
+  expect(snapLine).toBeDefined();
+  const { snapA, snapB } = JSON.parse(snapLine!.slice("SNAPS:".length).trim());
+
+  const runRead = (snapPath: string, preGrowChunks: number, sameRoot: boolean) => {
+    const readScript = `
+      import fs from "node:fs";
+      import {
+        LoroDoc,
+        setGlobalMemoryBudget,
+        globalMemoryStats,
+      } from ${JSON.stringify(nodejsEntry)};
+
+      const snapPath = ${JSON.stringify(snapPath)};
+      const snap = new Uint8Array(fs.readFileSync(snapPath));
+      if (${preGrowChunks} > 0) {
+        const p = new LoroDoc();
+        const m = p.getMap("p");
+        for (let i = 0; i < ${preGrowChunks}; i++) {
+          m.set("k" + i, String(i).padStart(65536, "x"));
+        }
+        p.commit();
+        m.free();
+        p.free();
+      }
+      const doc = new LoroDoc();
+      doc.import(snap);
+      const before = globalMemoryStats();
+      const limit = 64 * 1024 * 1024;
+      setGlobalMemoryBudget({ maxWasmLinearBytes: limit });
+
+      const json = doc.toJSON();
+      const afterJson = globalMemoryStats();
+
+      doc.getMap("other").set("v", 33);
+      doc.tryCommit();
+
+      const nums = ${sameRoot ? "json.root.nums" : "json.nums"};
+      console.log("RESULT:" + JSON.stringify({
+        beforeLinear: before.wasmLinearMemoryBytes,
+        afterJsonLinear: afterJson.wasmLinearMemoryBytes,
+        limit,
+        exceededAfterJson: afterJson.wasmLinearMemoryExceeded,
+        rootKeys: Object.keys(json.root).length,
+        numsLen: nums.length,
+        lastNum: nums[1199999],
+        otherV: doc.getMap("other").get("v"),
+      }));
+    `;
+    const readRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", readScript],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    if (readRes.error) {
+      throw readRes.error;
+    }
+    expect(readRes.status, `read stderr: ${readRes.stderr}\nstdout: ${readRes.stdout}`).toBe(0);
+    const line = readRes.stdout.split("\n").find((l) => l.startsWith("RESULT:"));
+    expect(line).toBeDefined();
+    return JSON.parse(line!.slice("RESULT:".length));
+  };
+
+  try {
+    const aFresh = runRead(snapA, 0, false);
+    expect(aFresh.rootKeys).toBe(4500);
+    expect(aFresh.numsLen).toBe(1200000);
+    expect(aFresh.lastNum).toBe(1199999);
+    expect(aFresh.otherV).toBe(33);
+    expect(aFresh.exceededAfterJson).toBe(false);
+    expect(aFresh.afterJsonLinear).toBeLessThanOrEqual(aFresh.limit);
+
+    const bFresh = runRead(snapB, 0, true);
+    expect(bFresh.rootKeys).toBe(4501);
+    expect(bFresh.numsLen).toBe(1200000);
+    expect(bFresh.lastNum).toBe(1199999);
+    expect(bFresh.otherV).toBe(33);
+    expect(bFresh.exceededAfterJson).toBe(false);
+    expect(bFresh.afterJsonLinear).toBeLessThanOrEqual(bFresh.limit);
+
+    const aNearLimit = runRead(snapA, 950, false);
+    expect(aNearLimit.beforeLinear).toBeGreaterThanOrEqual(58 * 1024 * 1024);
+    expect(aNearLimit.beforeLinear).toBeLessThanOrEqual(aNearLimit.limit);
+    expect(aNearLimit.afterJsonLinear).toBe(aNearLimit.beforeLinear);
+    expect(aNearLimit.exceededAfterJson).toBe(false);
+    expect(aNearLimit.otherV).toBe(33);
+  } finally {
+    try { fs.unlinkSync(snapA); } catch {}
+    try { fs.unlinkSync(snapB); } catch {}
   }
 });

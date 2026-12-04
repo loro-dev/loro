@@ -10,7 +10,7 @@ use loro_common::{LoroError, LoroResult};
 use once_cell::sync::OnceCell;
 
 use crate::{
-    compress::{compress, decompress_slice, CompressionType},
+    compress::{compress, decompress_slice, decompress_slice_exact, CompressionType},
     iter::KvIterator,
     sstable::{get_common_prefix_len_and_strip, SIZE_OF_U32, XXH_SEED},
 };
@@ -69,7 +69,7 @@ impl LargeValueBlock {
             return Err(LoroError::DecodeError("Invalid bytes".into()));
         };
         let mut value_bytes = vec![];
-        decompress_slice(
+        decompress_slice_exact(
             &mut value_bytes,
             &raw_block_and_check[..compressed_len],
             compression_type,

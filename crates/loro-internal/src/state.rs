@@ -108,15 +108,24 @@ pub(crate) fn take_import_apply_failpoint(_origin: &str) -> bool {
     false
 }
 
+pub use value_decode::{scan_cold_postcard_container, ColdPostcardCursor, PostcardValueHeader};
+
 /// Ephemeral shallow container value for read-only serialization.
 ///
 /// Decoded `MapState` containers return [`Self::SharedMap`], sharing their interned
 /// [`InternalString`] keys without copying key strings while preserving the exact
-/// `FxHashMap` bucket order of [`MapState::get_value`].
+/// `FxHashMap` bucket order of [`MapState::get_value`]. Cold `Map`/`List`/`MovableList`
+/// containers return [`Self::ColdPostcard`] so callers can stream directly from the
+/// raw snapshot bytes without materializing `BTreeMap`/`FxHashMap`/`Vec<LoroValue>`.
 #[derive(Debug)]
 pub enum ContainerShallowValue {
     Value(LoroValue),
     SharedMap(Box<FxHashMap<InternalString, LoroValue>>),
+    ColdPostcard {
+        bytes: bytes::Bytes,
+        value_offset: usize,
+        len: usize,
+    },
 }
 
 fn visible_container_value_is_empty(kind: ContainerType, value: &LoroValue) -> bool {
@@ -136,6 +145,7 @@ fn visible_container_shallow_is_empty(kind: ContainerType, value: &ContainerShal
     match value {
         ContainerShallowValue::Value(v) => visible_container_value_is_empty(kind, v),
         ContainerShallowValue::SharedMap(map) => map.is_empty(),
+        ContainerShallowValue::ColdPostcard { len, .. } => *len == 0,
     }
 }
 
@@ -171,6 +181,7 @@ fn deleted_root_container_shallow_is_cleared(
     match value {
         ContainerShallowValue::Value(v) => deleted_root_container_value_is_cleared(kind, v),
         ContainerShallowValue::SharedMap(map) => map.is_empty(),
+        ContainerShallowValue::ColdPostcard { len, .. } => *len == 0,
     }
 }
 
@@ -2139,6 +2150,65 @@ impl DocState {
             .unwrap_or_else(|| idx.get_type().default_value()))
     }
 
+    /// Returns visible root containers along with an optional preloaded shallow value
+    /// (loaded only when visibility filtering required inspecting the root's contents).
+    /// Callers that stream one root at a time can avoid holding every cold root payload
+    /// decompressed simultaneously.
+    #[allow(clippy::type_complexity)]
+    pub fn visible_root_containers(
+        &mut self,
+    ) -> LoroResult<
+        Vec<(
+            InternalString,
+            ContainerIdx,
+            ContainerID,
+            Option<ContainerShallowValue>,
+        )>,
+    > {
+        let roots = self.try_preferred_root_containers()?;
+        let mut visible = Vec::with_capacity(roots.len());
+        let binding = self.config.deleted_root_containers.clone();
+        let deleted_root_container = binding.lock();
+        let should_hide_empty_root_container = self
+            .config
+            .hide_empty_root_containers
+            .load(Ordering::Relaxed);
+        for root_idx in roots {
+            let id = self
+                .arena
+                .idx_to_id(root_idx)
+                .ok_or_else(|| LoroError::DecodeError("Missing container ID".into()))?;
+            match &id {
+                loro_common::ContainerID::Root { name, .. } => {
+                    let kind = root_idx.get_type();
+                    let is_deleted = deleted_root_container.contains(&id);
+                    let shallow = if should_hide_empty_root_container || is_deleted {
+                        let s = self
+                            .store
+                            .try_get_shallow_value_shared_ephemeral(root_idx)?
+                            .unwrap_or_else(|| ContainerShallowValue::Value(kind.default_value()));
+                        if should_hide_empty_root_container
+                            && visible_container_shallow_is_empty(kind, &s)
+                        {
+                            continue;
+                        }
+                        if is_deleted && deleted_root_container_shallow_is_cleared(kind, &s) {
+                            continue;
+                        }
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    visible.push((name.clone(), root_idx, id, shallow));
+                }
+                loro_common::ContainerID::Normal { .. } => {
+                    unreachable!()
+                }
+            }
+        }
+        Ok(visible)
+    }
+
     /// Like [`Self::visible_root_shallow_values`], but decoded `Map` roots share their
     /// interned [`InternalString`] keys without copying key strings onto the heap.
     pub fn visible_root_shallow_values_shared(
@@ -2151,7 +2221,7 @@ impl DocState {
             ContainerShallowValue,
         )>,
     > {
-        let roots = self.preferred_root_containers();
+        let roots = self.try_preferred_root_containers()?;
         let mut visible = Vec::with_capacity(roots.len());
         let binding = self.config.deleted_root_containers.clone();
         let deleted_root_container = binding.lock();
@@ -2233,12 +2303,17 @@ impl DocState {
     }
 
     pub(crate) fn preferred_root_containers(&mut self) -> Vec<ContainerIdx> {
+        self.try_preferred_root_containers().unwrap()
+    }
+
+    fn try_preferred_root_containers(&mut self) -> LoroResult<Vec<ContainerIdx>> {
         let flag = self.store.load_root_containers();
         // Mergeable cids live in a private namespace and are logically children of a regular
         // Map — they must not appear here. `top_level_root_containers` already excludes them,
         // so this loop is O(top_level_roots) regardless of the number of mergeable cids.
         let roots = self.arena.top_level_root_containers(flag);
-        let mut selected = FxHashMap::default();
+        let mut selected: FxHashMap<InternalString, (ContainerIdx, Option<bool>)> =
+            FxHashMap::default();
         let mut names = Vec::new();
 
         for idx in roots {
@@ -2251,27 +2326,29 @@ impl DocState {
             let Some(name) = self.root_container_name(idx) else {
                 continue;
             };
-            let is_empty = self.root_container_is_empty(idx);
-            match selected.entry(name.clone()) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    names.push(name);
-                    entry.insert((idx, is_empty));
+            if let Some(&(prev_idx, prev_empty)) = selected.get(&name) {
+                let prev_is_empty = match prev_empty {
+                    Some(v) => v,
+                    None => self.try_root_container_is_empty(prev_idx)?,
+                };
+                let is_empty = self.try_root_container_is_empty(idx)?;
+                // Keep the previous last-root-wins behavior, except an empty
+                // root should not hide a non-empty root with the same name.
+                if prev_is_empty || !is_empty {
+                    selected.insert(name, (idx, Some(is_empty)));
+                } else {
+                    selected.insert(name, (prev_idx, Some(prev_is_empty)));
                 }
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let (_, selected_is_empty) = entry.get();
-                    // Keep the previous last-root-wins behavior, except an empty
-                    // root should not hide a non-empty root with the same name.
-                    if *selected_is_empty || !is_empty {
-                        entry.insert((idx, is_empty));
-                    }
-                }
+            } else {
+                names.push(name.clone());
+                selected.insert(name, (idx, None));
             }
         }
 
-        names
+        Ok(names
             .into_iter()
             .filter_map(|name| selected.remove(&name).map(|(idx, _)| idx))
-            .collect()
+            .collect())
     }
 
     pub(crate) fn preferred_root_container_idx_by_key(
@@ -2283,7 +2360,7 @@ impl DocState {
         let roots = self
             .arena
             .top_level_root_containers_by_name(root_index, flag);
-        let mut selected = None;
+        let mut selected: Option<(ContainerIdx, Option<bool>)> = None;
 
         for idx in roots {
             let Some(id) = self.arena.idx_to_id(idx) else {
@@ -2292,12 +2369,16 @@ impl DocState {
             if !self.store.contains_id(&id) {
                 continue;
             }
-            let is_empty = self.root_container_is_empty(idx);
             match selected {
-                None => selected = Some((idx, is_empty)),
-                Some((_, selected_is_empty)) => {
-                    if selected_is_empty || !is_empty {
-                        selected = Some((idx, is_empty));
+                None => selected = Some((idx, None)),
+                Some((prev_idx, prev_empty)) => {
+                    let prev_is_empty =
+                        prev_empty.unwrap_or_else(|| self.root_container_is_empty(prev_idx));
+                    let is_empty = self.root_container_is_empty(idx);
+                    if prev_is_empty || !is_empty {
+                        selected = Some((idx, Some(is_empty)));
+                    } else {
+                        selected = Some((prev_idx, Some(prev_is_empty)));
                     }
                 }
             }
@@ -2313,17 +2394,24 @@ impl DocState {
         }
     }
 
-    fn root_container_is_empty(&mut self, idx: ContainerIdx) -> bool {
-        // Avoid constructing a whole root map just to choose a visible root.
-        // Cold/undecoded containers retain the existing ephemeral read below.
+    fn try_root_container_is_empty(&mut self, idx: ContainerIdx) -> LoroResult<bool> {
+        // Avoid constructing a whole root map/list just to choose a visible root.
         if let Some(is_empty) = self.store.resident_map_is_empty(idx) {
-            return is_empty;
+            return Ok(is_empty);
         }
-        let value = self
-            .store
-            .get_value_ephemeral(idx)
-            .unwrap_or_else(|| idx.get_type().default_value());
-        visible_container_value_is_empty(idx.get_type(), &value)
+        Ok(
+            match self.store.try_get_shallow_value_shared_ephemeral(idx)? {
+                Some(shallow) => visible_container_shallow_is_empty(idx.get_type(), &shallow),
+                None => {
+                    let default = idx.get_type().default_value();
+                    visible_container_value_is_empty(idx.get_type(), &default)
+                }
+            },
+        )
+    }
+
+    fn root_container_is_empty(&mut self, idx: ContainerIdx) -> bool {
+        self.try_root_container_is_empty(idx).unwrap()
     }
 
     pub fn get_all_container_value_flat(&mut self) -> LoroValue {

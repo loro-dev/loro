@@ -344,6 +344,29 @@ impl ContainerWrapper {
         }
     }
 
+    pub(crate) fn cold_postcard_from_bytes(
+        bytes: Bytes,
+        expected_kind: ContainerType,
+    ) -> LoroResult<crate::state::ContainerShallowValue> {
+        let header = Self::decode_header(&bytes)?;
+        if header.kind != expected_kind {
+            return Err(LoroError::DecodeError(
+                "Decode container state failed: container kind mismatch"
+                    .to_string()
+                    .into_boxed_str(),
+            ));
+        }
+        let value_offset = header.payload_offset;
+        let is_map = expected_kind == ContainerType::Map;
+        let len =
+            crate::state::value_decode::cold_postcard_root_len(&bytes[value_offset..], is_map)?;
+        Ok(crate::state::ContainerShallowValue::ColdPostcard {
+            bytes,
+            value_offset,
+            len,
+        })
+    }
+
     pub(crate) fn try_get_shallow_value_shared_ephemeral(
         &mut self,
         idx: ContainerIdx,
@@ -355,13 +378,31 @@ impl ContainerWrapper {
                 ContainerShallowValue::SharedMap(Box::new(map_state.to_shared_map())),
             ),
             ContainerData::State(state) => Ok(ContainerShallowValue::Value(state.get_value())),
-            ContainerData::Lazy(lazy) if lazy.value.is_some() => Ok(ContainerShallowValue::Value(
-                lazy.value.as_ref().unwrap().to_loro_value_ephemeral(),
-            )),
             ContainerData::Lazy(lazy) => {
+                if let Some(cached) = lazy.value.as_ref() {
+                    if !matches!(
+                        &cached.kind,
+                        LazyDecodedValueKind::Map { value, .. } if value.get().is_none()
+                    ) {
+                        return Ok(ContainerShallowValue::Value(
+                            cached.to_loro_value_ephemeral(),
+                        ));
+                    }
+                }
                 let Some(bytes) = lazy.bytes.clone() else {
+                    if let Some(cached) = lazy.value.as_ref() {
+                        return Ok(ContainerShallowValue::Value(
+                            cached.to_loro_value_ephemeral(),
+                        ));
+                    }
                     return Ok(ContainerShallowValue::Value(self.kind.default_value()));
                 };
+                if matches!(
+                    self.kind,
+                    ContainerType::Map | ContainerType::List | ContainerType::MovableList
+                ) {
+                    return Self::cold_postcard_from_bytes(bytes, self.kind);
+                }
                 let mut temporary = Self::try_new_from_bytes(bytes)?;
                 temporary
                     .try_get_value(idx, ctx)

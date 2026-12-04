@@ -102,6 +102,12 @@ impl FileKvStore {
         self.inner.scan(start, end)
     }
 
+    /// Scans live keys within `[start, end]` in sorted key order without decompressing
+    /// `LargeValueBlock` payloads.
+    pub fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
+        self.inner.scan_keys(start, end)
+    }
+
     /// Returns the number of live keys currently stored.
     pub fn len(&self) -> usize {
         self.inner.len()

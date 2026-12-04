@@ -38,7 +38,10 @@ use pre_commit::{
     PreCommitCallbackPayload,
 };
 pub use rustc_hash::FxHashMap;
-pub use state::{ContainerShallowValue, DocState};
+pub use state::{
+    scan_cold_postcard_container, ColdPostcardCursor, ContainerShallowValue, DocState,
+    PostcardValueHeader,
+};
 pub use state::{TreeNode, TreeNodeWithChildren, TreeParentId};
 use subscription::{LocalUpdateCallback, Observer, PeerIdUpdateCallback};
 use txn::Transaction;

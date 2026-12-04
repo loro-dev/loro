@@ -772,6 +772,13 @@ impl InnerStore {
         let id = self.arena.get_container_id(idx).unwrap();
         let key = id.to_bytes();
         if let Some(bytes) = self.kv.get(&key) {
+            let kind = idx.get_type();
+            if matches!(
+                kind,
+                ContainerType::Map | ContainerType::List | ContainerType::MovableList
+            ) {
+                return ContainerWrapper::cold_postcard_from_bytes(bytes, kind).map(Some);
+            }
             let mut container = ContainerWrapper::try_new_from_bytes(bytes)?;
             return container
                 .try_get_value(idx, ctx)
@@ -874,12 +881,10 @@ impl InnerStore {
         for ty in [ContainerType::Tree, ContainerType::MovableList] {
             for root_bit in [0u8, 0b1000_0000] {
                 let lo = ty.to_u8() | root_bit;
-                keys.extend(
-                    self.kv
-                        .scan_range_entries(&[lo], &[lo + 1])
-                        .into_iter()
-                        .map(|(k, _)| k),
-                );
+                keys.extend(self.kv.scan_keys_range(
+                    std::ops::Bound::Included(&[lo]),
+                    std::ops::Bound::Excluded(&[lo + 1]),
+                ));
             }
         }
         let mut out: FxHashSet<ContainerIdx> = FxHashSet::default();
@@ -1112,7 +1117,12 @@ impl InnerStore {
         }
 
         let arena = &self.arena;
-        let keys = self.kv.scan_all_keys();
+        // Root container keys all carry the high bit (`0b1000_0000`) on byte 0,
+        // while normal container keys and `FRONTIERS_KEY` start below `0x80`.
+        let keys = self.kv.scan_keys_range(
+            std::ops::Bound::Included(&[0x80]),
+            std::ops::Bound::Unbounded,
+        );
         arena.with_guards(|guards| {
             for k in keys {
                 let cid = ContainerID::from_bytes(&k);

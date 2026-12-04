@@ -18,6 +18,11 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
         start: Bound<&[u8]>,
         end: Bound<&[u8]>,
     ) -> Box<dyn DoubleEndedIterator<Item = (Bytes, Bytes)> + '_>;
+    /// Scans all live keys in `[start, end]` in sorted order without decoding large values
+    /// where the backend can inspect key metadata directly.
+    fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
+        self.scan(start, end).map(|(k, _)| k).collect()
+    }
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool;
     fn size(&self) -> usize;
@@ -86,6 +91,10 @@ impl KvStore for SharedKvStore {
     ) -> Box<dyn DoubleEndedIterator<Item = (Bytes, Bytes)> + '_> {
         let entries: Vec<(Bytes, Bytes)> = self.0.lock().scan(start, end).collect();
         Box::new(entries.into_iter())
+    }
+
+    fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
+        self.0.lock().scan_keys(start, end)
     }
 
     fn len(&self) -> usize {
@@ -196,6 +205,10 @@ impl KvStore for MemKvStore {
         self.scan(start, end)
     }
 
+    fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
+        self.scan_keys(start, end)
+    }
+
     fn len(&self) -> usize {
         self.len()
     }
@@ -279,6 +292,10 @@ impl KvStore for FileKvStore {
         end: Bound<&[u8]>,
     ) -> Box<dyn DoubleEndedIterator<Item = (Bytes, Bytes)> + '_> {
         self.scan(start, end)
+    }
+
+    fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
+        self.scan_keys(start, end)
     }
 
     fn len(&self) -> usize {

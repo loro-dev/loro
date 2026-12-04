@@ -70,8 +70,9 @@ impl KvWrapper {
 
     pub(crate) fn keys(&self) -> BTreeSet<Vec<u8>> {
         let kv = self.kv.lock();
-        kv.scan(Bound::Unbounded, Bound::Unbounded)
-            .map(|(k, _)| k.to_vec())
+        kv.scan_keys(Bound::Unbounded, Bound::Unbounded)
+            .into_iter()
+            .map(|k| k.to_vec())
             .collect()
     }
 
@@ -93,11 +94,15 @@ impl KvWrapper {
             .collect()
     }
 
+    #[cfg(debug_assertions)]
     pub(crate) fn scan_all_keys(&self) -> Vec<Bytes> {
         let kv = self.kv.lock();
-        kv.scan(Bound::Unbounded, Bound::Unbounded)
-            .map(|(k, _)| k)
-            .collect()
+        kv.scan_keys(Bound::Unbounded, Bound::Unbounded)
+    }
+
+    pub(crate) fn scan_keys_range(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
+        let kv = self.kv.lock();
+        kv.scan_keys(start, end)
     }
 
     pub fn set_all(&self, updates: Vec<(Bytes, Bytes)>) {

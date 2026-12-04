@@ -311,11 +311,49 @@ impl MemKvStore {
         }
 
         for table in self.ss_table.iter().rev() {
-            if let Some(v) = table.get(key) {
-                return !v.is_empty();
+            if let Some(non_empty) = table.contains_key_non_empty(key) {
+                return non_empty;
             }
         }
         false
+    }
+
+    /// Scans all live (non-tombstone) keys within `[start, end]` in sorted order
+    /// without decompressing `LargeValueBlock` payloads.
+    pub fn scan_keys(
+        &self,
+        start: std::ops::Bound<&[u8]>,
+        end: std::ops::Bound<&[u8]>,
+    ) -> Vec<Bytes> {
+        if self.ss_table.is_empty() {
+            return self
+                .mem_table
+                .range::<[u8], _>((start, end))
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, _)| k.clone())
+                .collect();
+        }
+        if self.ss_table.len() == 1 && self.mem_table.is_empty() {
+            return self.ss_table[0]
+                .scan_keys_with_status(start, end)
+                .into_iter()
+                .filter_map(|(k, non_empty)| non_empty.then_some(k))
+                .collect();
+        }
+
+        let mut latest: BTreeMap<Bytes, bool> = BTreeMap::new();
+        for table in &self.ss_table {
+            for (k, non_empty) in table.scan_keys_with_status(start, end) {
+                latest.insert(k, non_empty);
+            }
+        }
+        for (k, v) in self.mem_table.range::<[u8], _>((start, end)) {
+            latest.insert(k.clone(), !v.is_empty());
+        }
+        latest
+            .into_iter()
+            .filter_map(|(k, non_empty)| non_empty.then_some(k))
+            .collect()
     }
 
     pub fn scan(
@@ -1274,6 +1312,64 @@ mod tests {
             "expected Bloom filters to keep 500 cold point reads near 1x, got {reads} block reads across {} SSTables",
             store.ss_table_count()
         );
+    }
+
+    #[test]
+    fn contains_key_and_scan_keys_skip_decompressing_large_value_blocks() {
+        use crate::sstable::{reset_test_block_reads, test_block_reads, SharedBlockCache};
+        use std::ops::Bound;
+
+        for compression in [CompressionType::LZ4, CompressionType::None] {
+            let mut store = MemKvStore::new(
+                MemKvConfig::default()
+                    .compression_type(compression)
+                    .block_size(4096)
+                    .block_cache(SharedBlockCache::new(0)),
+            );
+            let large_a = Bytes::from(vec![b'a'; 128 * 1024]);
+            let large_b = Bytes::from(vec![b'b'; 128 * 1024]);
+            store.set(b"\x80root_a", large_a);
+            store.set(b"\x80root_b", large_b);
+            store.set(b"fr", Bytes::from_static(b"frontiers"));
+            store.flush();
+
+            // Re-import into a fresh store to mirror cold snapshot loading.
+            let exported = store.export_all();
+            let mut cold = MemKvStore::new(
+                MemKvConfig::default()
+                    .compression_type(compression)
+                    .block_size(4096)
+                    .block_cache(SharedBlockCache::new(0)),
+            );
+            cold.import_all(exported).unwrap();
+
+            reset_test_block_reads();
+            assert!(cold.contains_key(b"\x80root_a"));
+            assert!(cold.contains_key(b"\x80root_b"));
+            assert!(!cold.contains_key(b"\x80root_missing"));
+            let root_keys = cold.scan_keys(Bound::Included(b"\x80".as_slice()), Bound::Unbounded);
+            assert_eq!(
+                root_keys,
+                vec![
+                    Bytes::from_static(b"\x80root_a"),
+                    Bytes::from_static(b"\x80root_b")
+                ]
+            );
+            assert_eq!(
+                test_block_reads(),
+                0,
+                "contains_key and root-range scan_keys should not decode LargeValueBlocks ({compression:?})"
+            );
+
+            // Tombstone in a newer delta table must shadow the older LargeValueBlock.
+            cold.remove(b"\x80root_a");
+            cold.flush();
+            assert!(!cold.contains_key(b"\x80root_a"));
+            assert!(cold.contains_key(b"\x80root_b"));
+            let after_delete =
+                cold.scan_keys(Bound::Included(b"\x80".as_slice()), Bound::Unbounded);
+            assert_eq!(after_delete, vec![Bytes::from_static(b"\x80root_b")]);
+        }
     }
 
     fn new_store() -> MemKvStore {
