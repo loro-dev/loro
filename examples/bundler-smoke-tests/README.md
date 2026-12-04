@@ -28,6 +28,12 @@ Run Next.js/Turbopack separately because it is heavier:
 pnpm --dir examples/bundler-smoke-tests run test:next
 ```
 
+Run the Cloudflare Worker (`wrangler` + `workerd`) smoke test separately:
+
+```sh
+pnpm --dir examples/bundler-smoke-tests run test:workerd
+```
+
 To also launch each production-built app in Chromium and verify `doc.toJSON()`
 returns `{ map: { text: "mergeable-smoke" } }` in a real browser:
 
@@ -85,6 +91,9 @@ LORO_SMOKE_PACKAGE=loro-crdt@1.12.1 pnpm --dir examples/bundler-smoke-tests run 
   `import "loro-crdt"`.
 - `next16-webpack-dev`: Next 16 dev server with `--webpack` and
   `import "loro-crdt/base64"`.
+- `cloudflare-worker`: Cloudflare Worker bundled with `wrangler` (`workerd`,
+  `worker`, `browser` conditions) and verified in local `workerd` via
+  `test:workerd`.
 
 ## Notes
 
