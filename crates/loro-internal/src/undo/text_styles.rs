@@ -128,7 +128,7 @@ pub(crate) fn restyle_text_diffs(
         let overrides = {
             let mut state = doc.state.lock();
             // A deleted text keeps its state, but the step does not touch it.
-            if state.is_deleted(idx) {
+            if state.is_deleted_uncached(idx) {
                 continue;
             }
             state.with_state_mut(idx, |state| {

@@ -56,6 +56,28 @@
 //! - any step while the document is detached: a state that is behind also
 //!   lacks the containers created after its version.
 //!
+//! **The dry run changes nothing.** No op, no event, no version, and no
+//! cache of the document: a step that turns out to be kept must leave no
+//! trace of having been tried.
+//!
+//! - The dead-container cache is neither read nor written. Every liveness
+//!   query of the undo code is cache-free (`DocState::presence`,
+//!   `DocState::is_deleted_uncached`): the judge shares `ownership`, `remap`,
+//!   `text_styles`, `tree_revive` and `movable_list` with the real undo, so
+//!   they all ask that way.
+//! - Nothing is registered in the arena (`ownership::keep_owned_map_keys`
+//!   keeps the diff's container by id). `DocState::get_reachable` and the
+//!   arena's parent lookup register a container or a parent edge only when
+//!   it is not known yet, and the containers of a recorded step were written
+//!   through this document.
+//! - No history is read: no checkout, no diff calculator, no history cache.
+//!   The step's two lamports come from DAG nodes of ops made in this session.
+//! - Container states are read, not changed. (Like any read, it would decode
+//!   a container that the bounded value cache had evicted.)
+//!
+//! `the_judge_alone_changes_no_cache` (`dead_steps_tests.rs`) runs the judge
+//! on its own and compares all of that before and after.
+//!
 //! **Cost.** One dry run per step looked at, about the cost of computing the
 //! step's undo without applying it; no history is read. A call that finds N
 //! dead steps on top drops them all (there is no bound: the default limit is

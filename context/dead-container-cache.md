@@ -1,6 +1,6 @@
 # Dead Container Cache
 
-Verified against code 2026-11-23; `presence` 2026-12-03.
+Verified against code 2026-11-23; `presence` and `is_deleted_uncached` 2026-12-04.
 
 `DocState::is_deleted` (`crates/loro-internal/src/state/dead_containers_cache.rs`)
 answers whether a container is unreachable from a root: it walks the arena
@@ -109,3 +109,10 @@ its own id from one whose container never will
 ([undo-history-boundaries.md](undo-history-boundaries.md), "Dead steps are
 skipped"). Like the cache, `Gone` is only final for a state at the latest
 version.
+
+`DocState::is_deleted_uncached(idx)` is `presence(idx) != Alive`: the answer
+of `is_deleted` with no cache read or written. Everything in
+`crates/loro-internal/src/undo/` asks this way, because an undo/redo call
+first tries steps out without applying them (`undo::dead_steps`), and a dry
+run of a step that is then kept must not leave cache entries behind
+(`the_judge_alone_changes_no_cache`).

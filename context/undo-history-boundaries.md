@@ -1,6 +1,6 @@
 # Undo/redo history boundaries
 
-Verified against code 2026-11-12; dead steps 2026-12-03.
+Verified against code 2026-11-12; dead steps 2026-12-04.
 
 `crates/loro-internal/src/undo.rs`: `UndoManager::perform` performs at most
 one recorded `StackItem` per call to `undo` or `redo` (before it, the call
@@ -90,6 +90,33 @@ that came back is its whole content, which the rebase takes for a remote
 write of every key. It reads the state and two lamports; no history, no
 checkout.
 
+**The dry run changes nothing**: no op, event or version, and no cache of
+the document, so a step that is kept leaves no trace of having been tried.
+
+- Dead-container cache: neither read nor written. The judge shares
+  `ownership`, `remap`, `text_styles`, `tree_revive` and `movable_list` with
+  the real undo, and all their liveness queries are cache-free
+  (`DocState::presence`, `DocState::is_deleted_uncached`). A cached
+  `is_deleted` in `keep_owned_map_keys` used to add the entry of a deleted
+  child map during a dry run.
+- Arena: nothing registered (`keep_owned_map_keys` keeps the diff's container
+  by id instead of registering it). `DocState::get_reachable` and the arena's
+  parent lookup only register what is not known yet, and the containers of a
+  recorded step were written through this document.
+- History: no checkout, no diff calculator, no history cache; the step's two
+  lamports come from DAG nodes of ops made in this session.
+- State: container states are read, not changed. Like any read, it would
+  decode a container that the bounded value cache had evicted.
+
+`the_judge_alone_changes_no_cache` (`undo/dead_steps_tests.rs`) runs only
+the judge, on dead, hidden and live steps of every kind, on a document edited
+from scratch and on one opened from a snapshot, and compares before and
+after: deep value, versions, the dead-container cache (its size and the entry
+of every container), registered containers and parent edges, the arena,
+history-cache, diff-calculator, DAG, change-cache, state and value-cache
+bytes of `memory_stats()`, the diff-calculator count, and the stacks. It
+fails when `keep_owned_map_keys` asks the cached `is_deleted` again.
+
 **Undecidable steps are never skipped.** A wrong "dead" would lose undo
 history, and skipping on a guess is what #1183 was. Whatever the judge cannot
 prove is performed as before: the call consumes that one step, and returns
@@ -172,7 +199,8 @@ nothing is skipped while detached.
 against one that performs every step, on random edits of three peers (same
 documents after each "undo until something changes"), once on all kinds and
 once mostly on containers that are hidden and come back; imports judge
-nothing; a large step is not skipped. (That comparison cannot tell a skipped
+nothing; a large step is not skipped; the judge alone changes no cache.
+(That comparison cannot tell a skipped
 step from one performed as a no-op, which is what a step in a hidden
 container is; `a_step_in_a_hidden_container_is_performed_not_skipped` in the
 first file checks that one directly.)

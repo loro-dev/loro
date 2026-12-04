@@ -543,6 +543,266 @@ fn concurrent_resumes_leave_the_document_attached() {
     }
 }
 
+/// Runs the judge alone on the top undo step of `undo`, as an undo call does
+/// before it picks its step, and applies nothing. Returns whether the step
+/// is dead.
+fn judge_top(undo: &UndoManager) -> bool {
+    let (item, later) = {
+        let lock = undo.inner.lock();
+        let inner = lock.borrow();
+        let (items, recorded) = inner
+            .undo_stack
+            .stack
+            .iter()
+            .rev()
+            .find(|(items, _)| !items.is_empty())
+            .expect("a step on the undo stack");
+        let later = recorded.lock().clone();
+        (items.back().unwrap().clone(), later)
+    };
+    dead_steps::dead_step_inverse(
+        &undo.doc,
+        IdSpan {
+            peer: undo.peer(),
+            counter: item.span,
+        },
+        item.inverse.as_deref().expect("a recorded step"),
+        &later,
+        &undo.container_remap.lock(),
+        &undo.element_remap.lock(),
+    )
+    .is_some()
+}
+
+/// What a dry run must leave as it found it: the document, its versions,
+/// the dead-container cache (as a whole and for the containers of interest),
+/// the arena, the history caches and the diff calculators, the loaded state,
+/// and the manager's stacks.
+#[derive(Debug, PartialEq)]
+struct Untouched {
+    value: LoroValue,
+    state: Frontiers,
+    oplog: crate::VersionVector,
+    dead_cache_len: usize,
+    dead_cache_entries: Vec<Option<bool>>,
+    /// How many containers the arena has registered, and how many of them
+    /// have a known parent.
+    registered: (usize, usize),
+    arena_bytes: usize,
+    history_cache_bytes: usize,
+    diff_calc_bytes: usize,
+    dag_bytes: usize,
+    change_cache_bytes: usize,
+    state_bytes: usize,
+    value_cache_bytes: usize,
+    undo_bytes: usize,
+    stacks: (usize, usize),
+    diff_calcs: usize,
+}
+
+impl Untouched {
+    fn of(doc: &LoroDoc, undo: &UndoManager, containers: &[ContainerID]) -> Self {
+        // Nothing here loads or caches anything itself, except the deep
+        // value, which is read last.
+        let stats = doc.memory_stats();
+        let (dead_cache_len, dead_cache_entries) = {
+            let state = doc.state.lock();
+            (
+                state.dead_cache_len(),
+                containers
+                    .iter()
+                    .map(|cid| {
+                        doc.arena
+                            .id_to_idx(cid)
+                            .and_then(|idx| state.dead_cache_entry(idx))
+                    })
+                    .collect(),
+            )
+        };
+        Self {
+            state: doc.state_frontiers(),
+            oplog: doc.oplog_vv(),
+            dead_cache_len,
+            dead_cache_entries,
+            registered: (
+                doc.arena.export_containers().len(),
+                doc.arena
+                    .export_parents()
+                    .iter()
+                    .filter(|p| p.is_some())
+                    .count(),
+            ),
+            arena_bytes: stats.arena_bytes,
+            history_cache_bytes: stats.history_cache_bytes,
+            diff_calc_bytes: stats.diff_calc_bytes,
+            dag_bytes: stats.dag_bytes,
+            change_cache_bytes: stats.change_cache_bytes,
+            state_bytes: stats.state_bytes,
+            value_cache_bytes: stats.value_cache_bytes,
+            undo_bytes: stats.undo_bytes,
+            stacks: (undo.undo_count(), undo.redo_count()),
+            diff_calcs: crate::diff_calc::DIFF_CALCS.with(|n| n.get()),
+            value: doc.get_deep_value(),
+        }
+    }
+}
+
+/// The judge is a dry run: tried on its own, it leaves the document and its
+/// caches as they were. In particular it adds nothing to the dead-container
+/// cache, whether the step's container is gone for good (the step is dead),
+/// only hidden (the step is kept), or alive.
+#[test]
+fn the_judge_alone_changes_no_cache() {
+    // What this peer's step is, what the collaborator does to it, and
+    // whether the step is dead then.
+    type Edit = fn(&LoroDoc);
+    let cases: [(&str, Edit, Edit, Edit, bool); 7] = [
+        (
+            "a key of a child map; the map's key is replaced",
+            |d| {
+                d.get_map("map")
+                    .insert_container("child", crate::handler::MapHandler::new_detached())
+                    .unwrap();
+            },
+            |d| {
+                let child = d.get_map("map").get_child_handler("child").unwrap();
+                child.into_map().unwrap().insert("k", 1).unwrap();
+            },
+            |d| d.get_map("map").insert("child", 0).unwrap(),
+            true,
+        ),
+        (
+            "a key of a child map; the list item that holds the map is deleted",
+            |d| {
+                d.get_list("list")
+                    .insert_container(0, crate::handler::MapHandler::new_detached())
+                    .unwrap();
+            },
+            |d| {
+                let child = d.get_list("list").get_child_handler(0).unwrap();
+                child.into_map().unwrap().insert("k", 1).unwrap();
+            },
+            |d| d.get_list("list").delete(0, 1).unwrap(),
+            true,
+        ),
+        (
+            "a key of a node's metadata; the node is deleted (hidden)",
+            |d| {
+                d.get_tree("tree").create(TreeParentId::Root).unwrap();
+            },
+            |d| {
+                let tree = d.get_tree("tree");
+                let node = live_nodes(d)[0];
+                tree.get_meta(node).unwrap().insert("k", 1).unwrap();
+            },
+            |d| d.get_tree("tree").delete(live_nodes(d)[0]).unwrap(),
+            false,
+        ),
+        (
+            "text in a child text; the map's key is replaced",
+            |d| {
+                d.get_map("map")
+                    .insert_container("child", TextHandler::new_detached())
+                    .unwrap();
+            },
+            |d| {
+                let child = d.get_map("map").get_child_handler("child").unwrap();
+                child
+                    .into_text()
+                    .unwrap()
+                    .insert(0, "mine", PosType::Unicode)
+                    .unwrap();
+            },
+            |d| d.get_map("map").insert("child", 0).unwrap(),
+            true,
+        ),
+        (
+            "a movable-list set; the element is deleted",
+            |d| d.get_movable_list("mlist").insert(0, 0).unwrap(),
+            |d| d.get_movable_list("mlist").set(0, 1).unwrap(),
+            |d| d.get_movable_list("mlist").delete(0, 1).unwrap(),
+            true,
+        ),
+        (
+            "a tree move; the collaborator moves the node again",
+            |d| {
+                let tree = d.get_tree("tree");
+                let parent = tree.create(TreeParentId::Root).unwrap();
+                tree.create(TreeParentId::Node(parent)).unwrap();
+            },
+            |d| {
+                let nodes = live_nodes(d);
+                d.get_tree("tree")
+                    .mov(nodes[1], TreeParentId::Root)
+                    .unwrap();
+            },
+            |d| {
+                let nodes = live_nodes(d);
+                d.get_tree("tree")
+                    .mov(nodes[1], TreeParentId::Node(nodes[0]))
+                    .unwrap();
+            },
+            true,
+        ),
+        (
+            "a key of a root map; the collaborator writes another key",
+            |d| d.get_map("map").insert("base", 0).unwrap(),
+            |d| d.get_map("map").insert("k", 1).unwrap(),
+            |d| d.get_map("map").insert("other", 1).unwrap(),
+            false,
+        ),
+    ];
+    for from_snapshot in [false, true] {
+        for (name, base, mine, theirs, dead) in cases {
+            let case = format!("{name}, from a snapshot: {from_snapshot}");
+            let src = LoroDoc::new_auto_commit();
+            src.set_peer_id(9).unwrap();
+            base(&src);
+            src.commit_then_renew();
+            // This peer either made the base itself or opened it from a
+            // snapshot, with its containers loaded lazily.
+            let a = if from_snapshot {
+                let a = LoroDoc::new_auto_commit();
+                a.import(&src.export(ExportMode::Snapshot).unwrap())
+                    .unwrap();
+                a
+            } else {
+                src.fork()
+            };
+            a.set_peer_id(1).unwrap();
+            let b = LoroDoc::new_auto_commit();
+            b.set_peer_id(2).unwrap();
+            send(&a, &b);
+            let undo = UndoManager::new(&a);
+            undo.set_merge_interval(0);
+            mine(&a);
+            a.commit_then_renew();
+            send(&a, &b);
+            theirs(&b);
+            b.commit_then_renew();
+            send(&b, &a);
+            assert_eq!(undo.undo_count(), 1, "{case}");
+
+            // Every container the document knows of.
+            let containers = a.arena.export_containers();
+            let before = Untouched::of(&a, &undo, &containers);
+            let verdict = judge_top(&undo);
+            let after = Untouched::of(&a, &undo, &containers);
+            assert_eq!(verdict, dead, "{case}");
+            assert_eq!(after, before, "{case}");
+            // Judging again changes nothing either, and the call that
+            // follows does what the verdict says.
+            assert_eq!(judge_top(&undo), dead, "{case}");
+            assert_eq!(Untouched::of(&a, &undo, &containers), before, "{case}");
+            let wrote = undo.undo().unwrap();
+            assert_eq!(undo.skipped_dead_steps(), usize::from(dead), "{case}");
+            if dead {
+                assert!(!wrote, "{case}");
+            }
+        }
+    }
+}
+
 thread_local! {
     /// How many times `dead_steps::dead_step_inverse` ran.
     pub(crate) static JUDGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

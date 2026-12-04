@@ -124,7 +124,7 @@ impl ElementRemap {
                 let list = state
                     .arena
                     .id_to_idx(list_cid)
-                    .filter(|idx| !state.is_deleted(*idx));
+                    .filter(|idx| !state.is_deleted_uncached(*idx));
                 while let Some(&next) = table.get(&id) {
                     if !step.is_before(next.to_id()) {
                         return id;
