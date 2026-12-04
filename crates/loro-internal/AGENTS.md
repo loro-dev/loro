@@ -99,7 +99,8 @@ over graceful degradation.
   full state to a node that kept its own:
   [../../context/undo-tree-revive.md](../../context/undo-tree-revive.md).
 - `src/container/richtext/`: text state with style anchors. Where local inserts
-  go next to anchors, the insert cursor cache, and delete `start_id`s:
+  go next to anchors, the insert cursor cache, delete `start_id`s, and offset
+  lookup within a large `TextChunk`:
   [../../context/richtext-insert-positions.md](../../context/richtext-insert-positions.md).
   `tracker/`: one big op is one rope leaf but many id-to-cursor fragments; keep
   checkout linear in its length:

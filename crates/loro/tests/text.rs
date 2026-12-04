@@ -14,6 +14,44 @@ fn utf16_pos(s: &str, char_index: usize) -> usize {
     s.chars().take(char_index).map(|c| c.len_utf16()).sum()
 }
 
+#[test]
+fn deleting_near_end_keeps_a_peers_adjacent_insert_and_cursor() {
+    use loro::{cursor::Side, ExportMode, UndoManager};
+
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).unwrap();
+    let text = doc.get_text("text");
+    let original = "a😀中é𝄞z";
+    text.insert(0, original).unwrap();
+    doc.commit();
+    let peer = doc.fork();
+    peer.set_peer_id(2).unwrap();
+    let base = doc.oplog_vv();
+    let cursor = text.get_cursor(5, Side::Middle).unwrap(); // z
+    let mut undo = UndoManager::new(&doc);
+
+    let start = utf16_pos(original, 4); // 𝄞
+    assert!(text.delete_utf16(start + 1, 1).is_err());
+    assert!(text.delete_utf8(byte_pos(original, 4) + 1, 1).is_err());
+    assert_eq!(text.to_string(), original);
+    text.delete_utf16(start, 2).unwrap();
+    doc.commit();
+    peer.get_text("text").insert(5, "!").unwrap();
+    peer.commit();
+
+    let local_update = doc.export(ExportMode::updates(&base)).unwrap();
+    doc.import(&peer.export(ExportMode::updates(&base)).unwrap())
+        .unwrap();
+    peer.import(&local_update).unwrap();
+    assert_eq!(text.to_string(), "a😀中é!z");
+    assert_eq!(peer.get_text("text").to_string(), text.to_string());
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 5);
+    assert!(undo.undo().unwrap());
+    assert_eq!(text.to_string(), "a😀中é𝄞!z");
+    assert!(undo.redo().unwrap());
+    assert_eq!(text.to_string(), "a😀中é!z");
+}
+
 // Regression guard for the second O(n^2) bug: when a subscriber is attached and
 // many edits to the same container accumulate in one event batch, `diffs_to_event`
 // used to clone the growing accumulated diff on every compose. The fix composes in

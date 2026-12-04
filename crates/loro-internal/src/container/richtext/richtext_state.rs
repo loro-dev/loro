@@ -349,6 +349,55 @@ mod text_chunk {
         id: IdFull,
     }
 
+    fn byte_offset(text: &str, scalars: usize, pos: usize) -> usize {
+        let mut from_end = scalars.checked_sub(pos).expect("offset within the chunk");
+        if text.len() == scalars {
+            return pos;
+        }
+        // Chars::nth skips scalars in bulk. Prefer that forward path unless
+        // the suffix, even at four bytes per scalar, is shorter than the prefix.
+        if pos <= from_end.saturating_mul(char::MAX.len_utf8()) {
+            let mut chars = text.chars();
+            if pos > 0 {
+                chars.nth(pos - 1).expect("offset within the chunk");
+            }
+            return text.len() - chars.as_str().len();
+        }
+
+        // The last N bytes overlap at most N scalars. Round the start back
+        // to include the first one and use str's bulk scalar count.
+        let mut end = text.len();
+        while from_end > 0 {
+            let mut start = end - from_end;
+            while !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            from_end -= text[start..end].chars().count();
+            end = start;
+        }
+        end
+    }
+
+    /// Both ends have known byte and UTF-16 offsets. Each four-byte UTF-8
+    /// scalar adds one extra UTF-16 unit to the scalar count.
+    fn encoded_offsets(
+        text: &str,
+        scalars: usize,
+        utf16_units: usize,
+        pos: usize,
+    ) -> (usize, usize) {
+        let byte = byte_offset(text, scalars, pos);
+        let extra_units = |s: &[u8]| s.iter().filter(|&&b| b >= 0xf0).count();
+        let unit = if utf16_units == scalars {
+            pos
+        } else if byte <= text.len() / 2 {
+            pos + extra_units(&text.as_bytes()[..byte])
+        } else {
+            utf16_units - (scalars - pos) - extra_units(&text.as_bytes()[byte..])
+        };
+        (byte, unit)
+    }
+
     impl std::fmt::Debug for TextChunk {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("TextChunk")
@@ -431,14 +480,7 @@ mod text_chunk {
         /// Convert a unicode index on this text to an event index
         pub fn convert_unicode_offset_to_event_offset(&self, offset: usize) -> usize {
             if cfg!(feature = "wasm") {
-                let mut event_offset = 0;
-                for (i, c) in self.as_str().chars().enumerate() {
-                    if i == offset {
-                        return event_offset;
-                    }
-                    event_offset += c.len_utf16();
-                }
-                event_offset
+                self.unicode_offset_to_utf16(offset).unwrap()
             } else {
                 offset
             }
@@ -470,51 +512,123 @@ mod text_chunk {
             self.bytes.len() as i32 == self.unicode_len
         }
 
-        /// Convert a UTF-16 offset within this chunk to a unicode offset.
-        ///
-        /// O(1) when the chunk has no astral-plane characters; otherwise it
-        /// scans up to `utf16_offset` chars. Mirrors [`utf16_to_unicode_index`].
-        pub fn utf16_offset_to_unicode(&self, utf16_offset: usize) -> Result<usize, usize> {
+        /// On a split surrogate pair, return the scalar that contains the offset.
+        pub fn utf16_offset_to_unicode(&self, offset: usize) -> Result<usize, usize> {
             if self.is_all_bmp() {
-                return Ok(utf16_offset);
+                return Ok(offset);
             }
-            super::utf16_to_unicode_index(self.as_str(), utf16_offset)
+            let scalars = self.unicode_len as usize;
+            let from_end = (self.utf16_len as usize)
+                .checked_sub(offset)
+                .ok_or(scalars)?;
+
+            fn scan(
+                mut chars: impl Iterator<Item = char>,
+                mut units: usize,
+            ) -> Result<usize, usize> {
+                let mut n = 0;
+                while units > 0 {
+                    let c = chars.next().expect("offset within the chunk");
+                    units = units.checked_sub(c.len_utf16()).ok_or(n)?;
+                    n += 1;
+                }
+                Ok(n)
+            }
+
+            if offset <= from_end {
+                scan(self.as_str().chars(), offset)
+            } else {
+                scan(self.as_str().chars().rev(), from_end)
+                    .map(|n| scalars - n)
+                    .map_err(|n| scalars - n - 1)
+            }
         }
 
-        /// Convert a UTF-8 (byte) offset within this chunk to a unicode offset.
-        /// O(1) when the chunk is pure ASCII.
-        pub fn utf8_offset_to_unicode(&self, utf8_offset: usize) -> Result<usize, usize> {
+        /// On a split UTF-8 character, return the scalar that contains the offset.
+        pub fn utf8_offset_to_unicode(&self, offset: usize) -> Result<usize, usize> {
             if self.is_all_ascii() {
-                return Ok(utf8_offset);
+                return Ok(offset);
             }
-            super::utf8_to_unicode_index(self.as_str(), utf8_offset)
+            let s = self.as_str();
+            if offset > s.len() {
+                return Err(self.unicode_len as usize);
+            }
+            let mut boundary = offset;
+            while !s.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            let index = if boundary <= s.len() / 2 {
+                s[..boundary].chars().count()
+            } else {
+                self.unicode_len as usize - s[boundary..].chars().count()
+            };
+            if boundary == offset {
+                Ok(index)
+            } else {
+                Err(index)
+            }
         }
 
-        /// Convert a unicode offset within this chunk to a UTF-16 offset.
-        /// O(1) when the chunk has no astral-plane characters.
-        pub fn unicode_offset_to_utf16(&self, unicode_offset: usize) -> Option<usize> {
+        fn encoded_offsets(&self, pos: usize) -> (usize, usize) {
+            encoded_offsets(
+                self.as_str(),
+                self.unicode_len as usize,
+                self.utf16_len as usize,
+                pos,
+            )
+        }
+
+        /// Resolve the end within the suffix beginning at start. A short range
+        /// in the middle then only scans from the edge of the chunk once.
+        fn encoded_range(&self, range: Range<usize>) -> (Range<usize>, Range<usize>) {
+            assert!(range.start <= range.end);
+            let (byte, unit) = self.encoded_offsets(range.start);
+            let (bytes, units) = encoded_offsets(
+                &self.as_str()[byte..],
+                self.unicode_len as usize - range.start,
+                self.utf16_len as usize - unit,
+                range.len(),
+            );
+            (byte..byte + bytes, unit..unit + units)
+        }
+
+        pub fn unicode_offset_to_utf16(&self, offset: usize) -> Option<usize> {
             if self.is_all_bmp() {
-                return Some(unicode_offset);
+                return Some(offset);
             }
-            super::unicode_to_utf16_index(self.as_str(), unicode_offset)
+            let from_end = (self.unicode_len as usize).checked_sub(offset)?;
+            if offset <= from_end {
+                Some(
+                    self.as_str()
+                        .chars()
+                        .take(offset)
+                        .map(char::len_utf16)
+                        .sum(),
+                )
+            } else {
+                Some(self.encoded_offsets(offset).1)
+            }
         }
 
-        /// Convert a unicode offset within this chunk to a UTF-8 (byte) offset.
-        /// O(1) when the chunk is pure ASCII.
-        pub fn unicode_offset_to_utf8(&self, unicode_offset: usize) -> Option<usize> {
+        pub fn unicode_offset_to_utf8(&self, offset: usize) -> Option<usize> {
             if self.is_all_ascii() {
-                return Some(unicode_offset);
+                return Some(offset);
             }
-            super::unicode_to_utf8_index(self.as_str(), unicode_offset)
+            let len = self.unicode_len as usize;
+            (offset <= len).then(|| byte_offset(self.as_str(), len, offset))
         }
 
-        /// Slice this chunk by unicode offsets, returning the substring.
-        /// O(1) byte lookup when the chunk is pure ASCII.
         pub fn unicode_slice(&self, start: usize, end: usize) -> Result<&str, ()> {
-            if self.is_all_ascii() {
-                return self.as_str().get(start..end).ok_or(());
+            if start > end || end > self.unicode_len as usize {
+                return Err(());
             }
-            super::unicode_slice(self.as_str(), start, end)
+            let (bytes, _) = self.encoded_range(start..end);
+            Ok(&self.as_str()[bytes])
+        }
+
+        pub(super) fn char_at(&self, pos: usize) -> Option<char> {
+            let byte = self.unicode_offset_to_utf8(pos)?;
+            self.as_str().get(byte..)?.chars().next()
         }
 
         pub(crate) fn delete_by_entity_index(
@@ -522,59 +636,38 @@ mod text_chunk {
             unicode_offset: usize,
             unicode_len: usize,
         ) -> (Option<Self>, usize) {
-            let s = self.as_str();
-            let mut start_byte = 0;
-            let mut end_byte = self.bytes().len();
-            let start_unicode_index = unicode_offset;
-            let end_unicode_index = unicode_offset + unicode_len;
-            let mut start_utf16_index = 0;
-            let mut current_utf16_index = 0;
-            let mut current_utf8_index = 0;
-            for (current_unicode_index, c) in s.chars().enumerate() {
-                if current_unicode_index == start_unicode_index {
-                    start_utf16_index = current_utf16_index;
-                    start_byte = current_utf8_index;
-                }
-
-                if current_unicode_index == end_unicode_index {
-                    end_byte = current_utf8_index;
-                    break;
-                }
-
-                current_utf16_index += c.len_utf16();
-                current_utf8_index += c.len_utf8();
-            }
-
-            self.utf16_len -= (current_utf16_index - start_utf16_index) as i32;
-
+            let end = unicode_offset + unicode_len;
+            let (bytes, units) = self.encoded_range(unicode_offset..end);
             let event_len = if cfg!(feature = "wasm") {
-                current_utf16_index - start_utf16_index
+                units.len()
             } else {
                 unicode_len
             };
-
-            self.unicode_len -= unicode_len as i32;
-            let next = match (start_byte == 0, end_byte == self.bytes.len()) {
+            let next = match (unicode_offset == 0, end == self.unicode_len as usize) {
                 (true, true) => {
                     self.bytes = BytesSlice::empty();
+                    self.unicode_len = 0;
+                    self.utf16_len = 0;
                     None
                 }
                 (true, false) => {
-                    self.bytes.slice_(end_byte..);
-                    self.id = self.id.inc(end_unicode_index as i32);
+                    self.bytes.slice_(bytes.end..);
+                    self.unicode_len -= unicode_len as i32;
+                    self.utf16_len -= units.len() as i32;
+                    self.id = self.id.inc(end as i32);
                     None
                 }
-                (false, true) => {
-                    self.bytes.slice_(..start_byte);
-                    None
-                }
-                (false, false) => {
-                    let next = self.bytes.slice_clone(end_byte..);
-                    let next = Self::new(next, self.id.inc(end_unicode_index as i32));
-                    self.unicode_len -= next.unicode_len;
-                    self.utf16_len -= next.utf16_len;
-                    self.bytes.slice_(..start_byte);
-                    Some(next)
+                (false, at_end) => {
+                    let right = (!at_end).then(|| Self {
+                        bytes: self.bytes.slice_clone(bytes.end..),
+                        unicode_len: self.unicode_len - end as i32,
+                        utf16_len: self.utf16_len - units.end as i32,
+                        id: self.id.inc(end as i32),
+                    });
+                    self.bytes.slice_(..bytes.start);
+                    self.unicode_len = unicode_offset as i32;
+                    self.utf16_len = units.start as i32;
+                    right
                 }
             };
 
@@ -605,31 +698,10 @@ mod text_chunk {
 
         pub(crate) fn entity_range_to_event_range(&self, range: Range<usize>) -> Range<usize> {
             if cfg!(feature = "wasm") {
-                assert!(range.start <= range.end);
-                if range.start == 0 && range.end == self.unicode_len as usize {
-                    return 0..self.utf16_len as usize;
+                if self.is_all_bmp() {
+                    return range;
                 }
-
-                let mut start = 0;
-                let mut end = 0;
-                let mut utf16_index = 0;
-                for (unicode_index, c) in self.as_str().chars().enumerate() {
-                    if unicode_index == range.start {
-                        start = utf16_index;
-                    }
-                    if unicode_index == range.end {
-                        end = utf16_index;
-                        break;
-                    }
-
-                    utf16_index += c.len_utf16();
-                }
-
-                if end == 0 {
-                    end = utf16_index;
-                }
-
-                start..end
+                self.encoded_range(range).1
             } else {
                 range
             }
@@ -650,94 +722,11 @@ mod text_chunk {
                 return self.clone();
             }
 
-            // Fast path for ASCII text: unicode index == byte index, and utf16 index == unicode index.
-            if self.is_all_ascii() {
-                let ans = Self {
-                    unicode_len: range.len() as i32,
-                    bytes: self.bytes.slice_clone(range.start..range.end),
-                    utf16_len: range.len() as i32,
-                    id: self.id.inc(range.start as i32),
-                };
-                ans.check();
-                return ans;
-            }
-
-            // Fast path for slicing a suffix/prefix to avoid scanning the whole chunk.
-            if range.end == total_unicode_len {
-                let mut utf16_offset = 0;
-                let mut start_byte = self.bytes.len();
-                for (unicode_index, (byte_index, c)) in self.as_str().char_indices().enumerate() {
-                    if unicode_index == range.start {
-                        start_byte = byte_index;
-                        break;
-                    }
-                    utf16_offset += c.len_utf16();
-                }
-
-                let ans = Self {
-                    unicode_len: (total_unicode_len - range.start) as i32,
-                    bytes: self.bytes.slice_clone(start_byte..),
-                    utf16_len: self.utf16_len - utf16_offset as i32,
-                    id: self.id.inc(range.start as i32),
-                };
-                ans.check();
-                return ans;
-            }
-
-            if range.start == 0 {
-                let mut utf16_len = 0;
-                let mut end_byte = self.bytes.len();
-                for (unicode_index, (byte_index, c)) in self.as_str().char_indices().enumerate() {
-                    if unicode_index == range.end {
-                        end_byte = byte_index;
-                        break;
-                    }
-                    utf16_len += c.len_utf16();
-                }
-
-                let ans = Self {
-                    unicode_len: range.end as i32,
-                    bytes: self.bytes.slice_clone(..end_byte),
-                    utf16_len: utf16_len as i32,
-                    id: self.id,
-                };
-                ans.check();
-                return ans;
-            }
-
-            // General middle slice.
-            let mut utf16_len = 0;
-            let mut start = 0;
-            let mut end = 0;
-            let mut started = false;
-            let mut last_unicode_index = 0;
-            for (unicode_index, (i, c)) in self.as_str().char_indices().enumerate() {
-                if unicode_index == range.start {
-                    start = i;
-                    started = true;
-                }
-
-                if unicode_index == range.end {
-                    end = i;
-                    break;
-                }
-                if started {
-                    utf16_len += c.len_utf16();
-                }
-
-                last_unicode_index = unicode_index;
-            }
-
-            assert!(started);
-            if end == 0 {
-                assert_eq!(last_unicode_index + 1, range.end);
-                end = self.bytes.len();
-            }
-
+            let (bytes, units) = self.encoded_range(range.clone());
             let ans = Self {
+                bytes: self.bytes.slice_clone(bytes),
                 unicode_len: range.len() as i32,
-                bytes: self.bytes.slice_clone(start..end),
-                utf16_len: utf16_len as i32,
+                utf16_len: units.len() as i32,
                 id: self.id.inc(range.start as i32),
             };
             ans.check();
@@ -745,16 +734,7 @@ mod text_chunk {
         }
 
         fn split(&mut self, pos: usize) -> Self {
-            let mut utf16_len = 0;
-            let mut byte_offset = 0;
-            for (unicode_index, (i, c)) in self.as_str().char_indices().enumerate() {
-                if unicode_index == pos {
-                    byte_offset = i;
-                    break;
-                }
-
-                utf16_len += c.len_utf16();
-            }
+            let (byte_offset, utf16_len) = self.encoded_offsets(pos);
             let right = Self {
                 unicode_len: self.unicode_len - pos as i32,
                 bytes: self.bytes.slice_clone(byte_offset..),
@@ -936,13 +916,6 @@ impl RichtextStateChunk {
     pub fn from_style(style: Arc<StyleOp>, anchor_type: AnchorType) -> Self {
         Self::Style { style, anchor_type }
     }
-
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            RichtextStateChunk::Text(text) => Some(text.as_str()),
-            _ => None,
-        }
-    }
 }
 
 impl HasLength for RichtextStateChunk {
@@ -1019,17 +992,6 @@ impl CanRemove for RichtextStateChunk {
     }
 }
 
-//TODO: start/end can be scanned in one loop, but now it takes twice the time
-fn unicode_slice(s: &str, start_index: usize, end_index: usize) -> Result<&str, ()> {
-    let (Some(start), Some(end)) = (
-        unicode_to_utf8_index(s, start_index),
-        unicode_to_utf8_index(s, end_index),
-    ) else {
-        return Err(());
-    };
-    Ok(&s[start..end])
-}
-
 pub(crate) fn unicode_to_utf8_index(s: &str, unicode_index: usize) -> Option<usize> {
     let mut current_unicode_index = 0;
     for (byte_index, _) in s.char_indices() {
@@ -1041,25 +1003,6 @@ pub(crate) fn unicode_to_utf8_index(s: &str, unicode_index: usize) -> Option<usi
 
     if current_unicode_index == unicode_index {
         return Some(s.len());
-    }
-
-    None
-}
-
-pub(crate) fn unicode_to_utf16_index(s: &str, unicode_index: usize) -> Option<usize> {
-    if unicode_index == 0 {
-        return Some(0);
-    }
-
-    let mut current_unicode_index = 0;
-    let mut current_utf16_index = 0;
-    for c in s.chars() {
-        let len = c.len_utf16();
-        current_unicode_index += 1;
-        current_utf16_index += len;
-        if current_unicode_index == unicode_index {
-            return Some(current_utf16_index);
-        }
     }
 
     None
@@ -1084,62 +1027,6 @@ pub(crate) fn utf16_to_utf8_index(s: &str, utf16_index: usize) -> Option<usize> 
     }
 
     None
-}
-
-/// Returns the unicode index of the character at the given utf16 index.
-///
-/// If the given utf16 index is not at the correct boundary, returns the unicode index of the
-/// character before the given utf16 index.
-pub(crate) fn utf16_to_unicode_index(s: &str, utf16_index: usize) -> Result<usize, usize> {
-    if utf16_index == 0 {
-        return Ok(0);
-    }
-
-    let mut current_utf16_index = 0;
-    let mut current_unicode_index = 0;
-    for (i, c) in s.chars().enumerate() {
-        current_utf16_index += c.len_utf16();
-        if current_utf16_index == utf16_index {
-            return Ok(i + 1);
-        }
-        if current_utf16_index > utf16_index {
-            loro_common::info!("WARNING: UTF16 MISMATCHED!");
-            return Err(i);
-        }
-        current_unicode_index = i + 1;
-    }
-
-    loro_common::info!("WARNING: UTF16 MISMATCHED!");
-    Err(current_unicode_index)
-}
-
-pub(crate) fn utf8_to_unicode_index(s: &str, utf8_index: usize) -> Result<usize, usize> {
-    if utf8_index == 0 {
-        return Ok(0);
-    }
-
-    let mut current_utf8_index = 0;
-    let mut current_unicode_index = 0;
-    for (i, c) in s.chars().enumerate() {
-        let char_start = current_utf8_index;
-        current_utf8_index += c.len_utf8();
-
-        if utf8_index == char_start {
-            return Ok(i);
-        }
-
-        if utf8_index < current_utf8_index {
-            loro_common::info!("WARNING: UTF-8 index is in the middle of a codepoint!");
-            return Err(i);
-        }
-        current_unicode_index = i + 1;
-    }
-
-    if current_utf8_index == utf8_index {
-        Ok(current_unicode_index)
-    } else {
-        Err(current_unicode_index)
-    }
 }
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq, Default)]
@@ -1880,33 +1767,11 @@ impl RichtextState {
         self.check_cache();
         let result = {
             let cursor = self.tree.query::<EventIndexQuery>(&pos).unwrap().cursor;
-            let Some(str) = &self.tree.get_elem(cursor.leaf) else {
+            let Some(RichtextStateChunk::Text(text)) = self.tree.get_elem(cursor.leaf) else {
                 return Err(());
             };
-            if cfg!(not(feature = "wasm")) {
-                let mut char_iter = str.as_str().unwrap().chars();
-                match &mut char_iter.nth(cursor.offset) {
-                    Some(c) => Ok(*c),
-                    None => Err(()),
-                }
-            } else {
-                let s = str.as_str().unwrap();
-                let utf16offset = unicode_to_utf16_index(s, cursor.offset).unwrap();
-                // Convert utf16 offset to actual character by finding the character at that position
-                let char_iter = s.chars();
-                let mut current_utf16_offset = 0;
-
-                for c in char_iter {
-                    if current_utf16_offset == utf16offset {
-                        return Ok(c);
-                    }
-                    current_utf16_offset += c.len_utf16();
-                    if current_utf16_offset > utf16offset {
-                        return Err(());
-                    }
-                }
-                Err(())
-            }
+            // Every query returns a scalar offset within the leaf, including UTF-16 queries.
+            text.char_at(cursor.offset).ok_or(())
         };
         self.check_cache();
         result
@@ -3391,6 +3256,84 @@ mod test {
     use crate::{container::richtext::TextStyleInfoFlag, ToJson};
 
     use super::*;
+
+    #[test]
+    fn chunk_offsets_match_rust_string_boundaries() {
+        let mixed = "aé文😀".repeat(129);
+        for s in ["", "Loro", "é中文", "😀aé中𝄞x😀", &mixed] {
+            let chunk = TextChunk::new(BytesSlice::from_bytes(s.as_bytes()), IdFull::new(2, 4, 8));
+            let mut byte = 0;
+            let mut unit = 0;
+            for (i, c) in s.chars().enumerate() {
+                let event = if cfg!(feature = "wasm") { unit } else { i };
+                assert_eq!(chunk.entity_range_to_event_range(i..i), event..event);
+                assert_eq!(chunk.unicode_slice(i, i), Ok(""));
+                assert_eq!(chunk.char_at(i), Some(c));
+                assert_eq!(chunk.unicode_offset_to_utf8(i), Some(byte));
+                assert_eq!(chunk.unicode_offset_to_utf16(i), Some(unit));
+                assert_eq!(chunk.utf8_offset_to_unicode(byte), Ok(i));
+                assert_eq!(chunk.utf16_offset_to_unicode(unit), Ok(i));
+                for j in 1..c.len_utf8() {
+                    assert_eq!(chunk.utf8_offset_to_unicode(byte + j), Err(i));
+                }
+                if c.len_utf16() == 2 {
+                    assert_eq!(chunk.utf16_offset_to_unicode(unit + 1), Err(i));
+                }
+                byte += c.len_utf8();
+                unit += c.len_utf16();
+            }
+            let len = s.chars().count();
+            assert_eq!(chunk.char_at(len), None);
+            assert_eq!(chunk.unicode_offset_to_utf8(len), Some(byte));
+            assert_eq!(chunk.unicode_offset_to_utf16(len), Some(unit));
+            assert_eq!(chunk.utf8_offset_to_unicode(byte), Ok(len));
+            assert_eq!(chunk.utf16_offset_to_unicode(unit), Ok(len));
+        }
+    }
+
+    #[test]
+    fn slicing_and_deleting_keep_chunk_lengths_and_ids() {
+        let s = "😀aé中𝄞x😀";
+        let id = IdFull::new(7, 11, 19);
+        let chunk = TextChunk::new(BytesSlice::from_bytes(s.as_bytes()), id);
+        let mut boundaries: Vec<_> = s.char_indices().map(|(byte, _)| byte).collect();
+        boundaries.push(s.len());
+        let check = |part: &TextChunk, expected: &str, offset: usize| {
+            assert_eq!(part.as_str(), expected);
+            assert_eq!(part.unicode_len() as usize, expected.chars().count());
+            assert_eq!(part.utf16_len() as usize, expected.encode_utf16().count());
+            assert_eq!(part.id_full(), id.inc(offset as i32));
+        };
+        for (start, &lo) in boundaries.iter().enumerate() {
+            let mut left = chunk.clone();
+            let right = left.split(start);
+            check(&left, &s[..lo], 0);
+            check(&right, &s[lo..], start);
+            for (end, &hi) in boundaries.iter().enumerate().skip(start + 1) {
+                let removed = &s[lo..hi];
+                check(&chunk.slice(start..end), removed, start);
+                assert_eq!(chunk.unicode_slice(start, end), Ok(removed));
+                let mut left = chunk.clone();
+                let (right, event_len) = left.delete_by_entity_index(start, end - start);
+                let expected_len = if cfg!(feature = "wasm") {
+                    removed.encode_utf16().count()
+                } else {
+                    end - start
+                };
+                assert_eq!(event_len, expected_len);
+                if lo == 0 && hi < s.len() {
+                    check(&left, &s[hi..], end);
+                } else {
+                    check(&left, &s[..lo], 0);
+                }
+                if lo > 0 && hi < s.len() {
+                    check(&right.unwrap(), &s[hi..], end);
+                } else {
+                    assert!(right.is_none());
+                }
+            }
+        }
+    }
 
     #[derive(Debug, Default, Clone)]
     struct SimpleWrapper {
