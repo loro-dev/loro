@@ -1,5 +1,65 @@
 # Changelog
 
+## 1.20.0
+
+### Minor Changes
+
+- 5501c64: Eliminate algorithmic and FFI performance cliffs across the Rust CRDT core and WASM bindings:
+
+  - Replace O(N²) pending-update dependency scans, reversed-delete checkout walks, repeated rich-text style-mark overlays (`StyleRangeMap` Level A + Level B), linear list/tree diff calculation, and `direct_import` op scanning with O(log N) / O(N log N) structures.
+  - Speed up undo grouping/remote composition, JSONPath evaluation (single-lock evaluation, query caching, root-query hoisting, zero-interning map lookups), and re-enable direct imports after all subscribers unsubscribe.
+  - Optimize WASM hot paths: bulk `Uint8Array` memcpy, single-pass UTF-8 JSON streaming + `JSON.parse` for `toJSON()`, single-call node construction for `LoroTree.toArray()`, `Rc`/`Arc`-backed observers and JS-gated `callPendingEvents()`, zero-leak `LoroDoc.subscribe` unsubscribe cleanup, and fast paths for single-char `LoroText.insert`, `mark`/`unmark`, and `toJsonWithReplacer`.
+
+- b7485d4: `UndoManager.undo()` / `redo()` now skip steps that would change nothing and perform the first step that has an effect.
+
+  A step changes nothing when, for example, collaborators deleted all the text it inserted, another peer's write won every map key it set, or the tree node or movable-list element it moved was deleted or moved again by another peer. Before, such a step was consumed by a call that returned `false`, and the user had to press undo again. A step that still has some effect is performed and undoes what is left.
+
+  What changes for callers:
+
+  - One `undo()` / `redo()` call can remove more than one step from its stack: the steps it skips and the one it performs.
+  - `onPop` is called only for the step that is performed, not for skipped steps; the metadata `onPush` stored for a skipped step is discarded.
+  - `undo()` / `redo()` return `false` when only such steps were left (the stack is empty afterwards), when the stack was empty, or when the step performed is one Loro cannot check in advance and it wrote nothing.
+
+  What does not change:
+
+  - Nothing happens when changes are imported. `canUndo()` / `canRedo()` report whether any step is on the stack; the steps may all be without effect, in which case the next call returns `false`.
+  - Steps Loro cannot check in advance are never skipped: text style marks, a text with inserted and deleted text in one step, steps that delete a child container, steps in a container that is only hidden and can come back (below a deleted tree node or movable-list element, or a mergeable map whose key was deleted), very large steps, and every step while the document is detached. They are performed one per call, as before.
+
+### Patch Changes
+
+- 0bbab23: Refuse crafted updates whose run-length columns declare far more rows than their bytes, without allocating memory for those rows. The block's delete-start-id column is read lazily, and its tree position arena is decoded row by row (loro-dev/loro#1349). Before, a 195-byte update allocated about 1 GiB and a 207-byte update requested 16 GiB before failing.
+- 0e1f273: Stop small lazily loaded containers and change blocks from keeping a whole decoded 4 KiB KV block in memory. A value of at most 3 KiB that a document keeps (a loaded container, or a parsed change block) is now copied out of its block, so the block is freed when the block cache evicts it. Reading 75 small containers from 75 different blocks kept 394 KB before and 103 KB after; temporary reads and `load_all` stay zero-copy.
+- 88cdfde: Release large snapshot input buffers when only `OpLog` or only `DocState` compacts/rewrites its base SSTable by copying much smaller sibling or shallow-root sections (`>= 8x` size skew with larger section `>= 4 KiB`) out of shared `Bytes` inputs on import, and decode borrowed `&[u8]` snapshot imports per-section without cross-section pinning.
+- c768d2b: Fix SSTable block-cache retention across snapshot exports, compactions, and disk spills (loro-dev/loro#1367). Decoded `Block`s no longer retain zero-copy `Bytes` slices of the parent SSTable buffer, and dropped SSTables evict their own cached block entries from `SharedBlockCache` instead of leaving stale blocks allocated until `reclaimMemory()`.
+- 67a69ab: Fix `UndoManager` text/list undo and cursor transform depending on how remote updates were split across imports by canonicalizing contiguous `Replace` runs (all inserts before deletes) in `DeltaRope::transform` and `DeltaRope::transform_pos`.
+- 0d89686: Fix `UndoManager` getting stuck after `checkout()` / `checkoutToLatest()` (`groupStart()` failing with `UndoManager is not ready` and the first local edit after re-attaching being dropped from the undo stack).
+- 4d26aec: Fix `UndoManager` failing to undo a `MovableList` deletion or anchoring a move/redo to the wrong item after a concurrent remote move revives an element previously restored by undo (#1234).
+- 737772f: Fix `UndoManager` throwing `Cycle move` forever when undoing a tree move whose old parent was concurrently moved under the node. The cyclic move is now skipped, so older history stays reachable.
+- df95d82: Route `workerd` and `worker` export conditions in `loro-crdt` to `./bundler/index.js` before `browser`, preventing Cloudflare Workers / `workerd` startup crashes caused by the browser synchronous `XMLHttpRequest` WASM loader.
+- 62530b9: Speed up backspacing through long pasted text, including text with emoji. Small deletions near the end of a text chunk use its stored lengths to find the affected characters.
+- 64ddee0: Make charAt and slice on text that has not been decoded since import cost what they read instead of scanning the whole string.
+- 27616f6: Fix text diffs and checkout events between versions with concurrent marks. A style that the target version removes could come back in the diff, so applying it or mirroring the events gave the wrong formatting.
+- 3672bc9: On a shallow document, checking out the shallow root now reports the real writer of a movable-list value from getLastEditorAt, instead of the peer that last moved it.
+- 9949054: UndoManager.groupStart now always starts a new undo item. With a merge interval set, the group's first change used to merge into the item before it, so one undo removed both.
+- 5c7494b: `UndoManager` undo/redo now only reverts this peer's own edits that are still in effect. It no longer overwrites a map key (including tree node metadata) or a `LoroMovableList` value that another peer set after the local edit, also after several undos/redos in a row. Before, undoing a local `map.set("k", …)` after importing another peer's later write to `k` deleted or reverted that peer's value.
+
+  Undoing a map write (including tree node metadata) that won over a concurrent write by another peer now shows that peer's value, as if the undone write never happened, instead of the value before the edit. Redo puts the undone value back unless another peer wrote the key again after the undo.
+
+  The same holds for `LoroMovableList` values. When the losing map value is a child container, undo brings back a copy with its contents (a map key can only hold a child its own op created).
+
+- 48c1f84: `UndoManager` now applies its collaboration rule in one place for every container kind: undo/redo only reverts an op of this peer that is still in effect, and a value an undo restored keeps the writer of the op it restores.
+
+  - Tree: undo/redo leaves a node alone when another peer's move or deletion of it is in effect. Before, only a redo that deleted a node was held back; an undo could move a node back from where a collaborator had put it, or revive a node a collaborator had deleted. A place an undo restored for a collaborator stays theirs: undoing an earlier move or the node's creation no longer takes the node away from it.
+  - MovableList: when undo removes your winning `set` and a collaborator's concurrent `set` holds a child container, that container's content comes back (as a new container with the same content, like for Map), instead of the older value.
+  - Undo no longer follows a stale "recreated copy" mapping when the original container or list element came back without an import event naming it (for example a list inside a tree node that was deleted locally while a collaborator moved the element).
+  - Imports no longer scan the undo manager's recreated-id tables, and an undo step no longer copies them.
+  - An older edit inside a container that undo had recreated (after its list element or map key was deleted) is now undone in the right place when collaborators edited the container since, before or after it was recreated. Before, the undo could remove a collaborator's text or list item instead of yours, or do nothing.
+  - Undo after a reconnect: changes imported while the document was detached (`detach()` or a checkout, with the undo manager paused) are taken into account when an earlier step is undone. Before, positions were not adjusted for them, so the undo could delete a collaborator's insertion.
+  - Undo in detached editing mode no longer leaves the document marked as attached.
+
+- 97da5ea: `UndoManager` no longer overwrites a collaborator's concurrent text formatting: undoing or redoing a mark keeps a style key another peer set or removed afterwards (#1229), and undoing a mark also removes it from text a peer inserted concurrently inside the marked range (#1009).
+- fec1e55: Fix undo/redo of a tree deletion damaging the revived nodes' data: lists in a descendant's metadata were appended again on every undo (2 entries became 4, then 8) and regular child containers came back under new container ids; the metadata of a leaf opened from a snapshot was cleared. The ops were synced to other peers. A subtree now comes back with one move op, as it is, with whatever other peers wrote inside it while it was deleted; and redoing a deletion leaves the node alone when another peer has moved it since. Undo and redo of tree deletions also no longer check the document out, so the first undo and redo after opening a long history no longer take time that grows with it (loro-dev/loro#1361).
+
 ## 1.19.1
 
 ### Patch Changes

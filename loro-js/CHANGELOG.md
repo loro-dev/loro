@@ -1,5 +1,11 @@
 # loro.js
 
+## 0.4.3
+
+### Patch Changes
+
+- 3ba6e01: `UndoManager` no longer merges two undo items when the wall clock moves backwards between them. Merging now requires the elapsed time to be within `0..mergeInterval`, as in the Rust implementation.
+
 ## 0.4.2
 
 ### Patch Changes
