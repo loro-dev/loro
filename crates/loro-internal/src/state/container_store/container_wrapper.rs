@@ -344,6 +344,32 @@ impl ContainerWrapper {
         }
     }
 
+    pub(crate) fn try_get_shallow_value_shared_ephemeral(
+        &mut self,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+    ) -> LoroResult<crate::state::ContainerShallowValue> {
+        use crate::state::{ContainerShallowValue, State};
+        match &mut self.data {
+            ContainerData::State(State::MapState(map_state)) => Ok(
+                ContainerShallowValue::SharedMap(Box::new(map_state.to_shared_map())),
+            ),
+            ContainerData::State(state) => Ok(ContainerShallowValue::Value(state.get_value())),
+            ContainerData::Lazy(lazy) if lazy.value.is_some() => Ok(ContainerShallowValue::Value(
+                lazy.value.as_ref().unwrap().to_loro_value_ephemeral(),
+            )),
+            ContainerData::Lazy(lazy) => {
+                let Some(bytes) = lazy.bytes.clone() else {
+                    return Ok(ContainerShallowValue::Value(self.kind.default_value()));
+                };
+                let mut temporary = Self::try_new_from_bytes(bytes)?;
+                temporary
+                    .try_get_value(idx, ctx)
+                    .map(ContainerShallowValue::Value)
+            }
+        }
+    }
+
     /// Meta map ids of every node in a tree container, including deleted nodes, without caching
     /// a decoded state that was not already resident.
     ///

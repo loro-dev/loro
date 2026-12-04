@@ -527,6 +527,19 @@ impl MapState {
         ans
     }
 
+    /// Build a shallow map sharing `InternalString` keys (zero string-byte copies)
+    /// while preserving the exact `FxHashMap` bucket layout and key enumeration order
+    /// of [`Self::to_map`] (`InternalString::hash` delegates to `str::hash`).
+    pub(crate) fn to_shared_map(&self) -> FxHashMap<InternalString, LoroValue> {
+        let mut ans = FxHashMap::with_capacity_and_hasher(self.len(), Default::default());
+        for (key, value) in self.map.iter() {
+            if let Some(v) = value.value.as_ref() {
+                ans.insert(key.clone(), v.clone());
+            }
+        }
+        ans
+    }
+
     #[inline]
     pub fn get(&self, k: &str) -> Option<&LoroValue> {
         match self.map.get_str(k) {
@@ -828,5 +841,48 @@ impl MapState {
         std::mem::size_of::<Self>()
             .saturating_add(map_bytes)
             .saturating_add(child_bytes)
+    }
+}
+
+#[cfg(test)]
+mod shared_map_order_tests {
+    use super::*;
+
+    #[test]
+    fn to_shared_map_preserves_exact_key_order_of_to_map() {
+        let pad = "k".repeat(4080);
+        for &count in &[0usize, 1, 4, 16, 200, 1500] {
+            let mut map = MapState::new(ContainerIdx::from_index_and_type(
+                0,
+                loro_common::ContainerType::Map,
+            ));
+            for i in 0..count {
+                let key = if i % 7 == 0 {
+                    format!("{pad}{i}")
+                } else {
+                    format!("key_{i}")
+                };
+                map.insert(
+                    key.into(),
+                    MapValue {
+                        value: if i % 11 == 0 {
+                            None
+                        } else {
+                            Some(LoroValue::I64(i as i64))
+                        },
+                        lamp: i as u32 + 1,
+                        peer: 1,
+                    },
+                );
+            }
+            let owned = map.to_map();
+            let shared = map.to_shared_map();
+            let owned_keys: Vec<&str> = owned.keys().map(String::as_str).collect();
+            let shared_keys: Vec<&str> = shared.keys().map(InternalString::as_str).collect();
+            assert_eq!(
+                owned_keys, shared_keys,
+                "key order mismatch at count={count}"
+            );
+        }
     }
 }

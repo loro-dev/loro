@@ -108,6 +108,17 @@ pub(crate) fn take_import_apply_failpoint(_origin: &str) -> bool {
     false
 }
 
+/// Ephemeral shallow container value for read-only serialization.
+///
+/// Decoded `MapState` containers return [`Self::SharedMap`], sharing their interned
+/// [`InternalString`] keys without copying key strings while preserving the exact
+/// `FxHashMap` bucket order of [`MapState::get_value`].
+#[derive(Debug)]
+pub enum ContainerShallowValue {
+    Value(LoroValue),
+    SharedMap(Box<FxHashMap<InternalString, LoroValue>>),
+}
+
 fn visible_container_value_is_empty(kind: ContainerType, value: &LoroValue) -> bool {
     match kind {
         ContainerType::Text => value.as_string().is_some_and(|value| value.is_empty()),
@@ -118,6 +129,13 @@ fn visible_container_value_is_empty(kind: ContainerType, value: &LoroValue) -> b
         #[cfg(feature = "counter")]
         ContainerType::Counter => false,
         ContainerType::Unknown(_) => false,
+    }
+}
+
+fn visible_container_shallow_is_empty(kind: ContainerType, value: &ContainerShallowValue) -> bool {
+    match value {
+        ContainerShallowValue::Value(v) => visible_container_value_is_empty(kind, v),
+        ContainerShallowValue::SharedMap(map) => map.is_empty(),
     }
 }
 
@@ -143,6 +161,16 @@ fn deleted_root_container_value_is_cleared(kind: ContainerType, value: &LoroValu
         #[cfg(feature = "counter")]
         ContainerType::Counter => value.as_double().is_some_and(|value| *value == 0.0),
         _ => visible_container_value_is_empty(kind, value),
+    }
+}
+
+fn deleted_root_container_shallow_is_cleared(
+    kind: ContainerType,
+    value: &ContainerShallowValue,
+) -> bool {
+    match value {
+        ContainerShallowValue::Value(v) => deleted_root_container_value_is_cleared(kind, v),
+        ContainerShallowValue::SharedMap(map) => map.is_empty(),
     }
 }
 
@@ -2109,6 +2137,70 @@ impl DocState {
             .store
             .try_get_value_ephemeral(idx)?
             .unwrap_or_else(|| idx.get_type().default_value()))
+    }
+
+    /// Like [`Self::visible_root_shallow_values`], but decoded `Map` roots share their
+    /// interned [`InternalString`] keys without copying key strings onto the heap.
+    pub fn visible_root_shallow_values_shared(
+        &mut self,
+    ) -> LoroResult<
+        Vec<(
+            InternalString,
+            ContainerIdx,
+            ContainerID,
+            ContainerShallowValue,
+        )>,
+    > {
+        let roots = self.preferred_root_containers();
+        let mut visible = Vec::with_capacity(roots.len());
+        let binding = self.config.deleted_root_containers.clone();
+        let deleted_root_container = binding.lock();
+        let should_hide_empty_root_container = self
+            .config
+            .hide_empty_root_containers
+            .load(Ordering::Relaxed);
+        for root_idx in roots {
+            let id = self
+                .arena
+                .idx_to_id(root_idx)
+                .ok_or_else(|| LoroError::DecodeError("Missing container ID".into()))?;
+            match &id {
+                loro_common::ContainerID::Root { name, .. } => {
+                    let kind = root_idx.get_type();
+                    let shallow = self
+                        .store
+                        .try_get_shallow_value_shared_ephemeral(root_idx)?
+                        .unwrap_or_else(|| ContainerShallowValue::Value(kind.default_value()));
+                    if should_hide_empty_root_container
+                        && visible_container_shallow_is_empty(kind, &shallow)
+                    {
+                        continue;
+                    }
+                    if deleted_root_container.contains(&id)
+                        && deleted_root_container_shallow_is_cleared(kind, &shallow)
+                    {
+                        continue;
+                    }
+                    visible.push((name.clone(), root_idx, id, shallow));
+                }
+                loro_common::ContainerID::Normal { .. } => {
+                    unreachable!()
+                }
+            }
+        }
+        Ok(visible)
+    }
+
+    /// Like [`Self::try_get_container_shallow_value_ephemeral`], sharing interned keys
+    /// for decoded `Map` containers without copying key strings onto the heap.
+    pub fn try_get_container_shallow_value_shared_ephemeral(
+        &mut self,
+        idx: ContainerIdx,
+    ) -> LoroResult<ContainerShallowValue> {
+        Ok(self
+            .store
+            .try_get_shallow_value_shared_ephemeral(idx)?
+            .unwrap_or_else(|| ContainerShallowValue::Value(idx.get_type().default_value())))
     }
 
     pub fn register_container_id(&self, cid: &ContainerID) -> ContainerIdx {

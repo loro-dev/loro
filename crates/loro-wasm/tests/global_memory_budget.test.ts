@@ -537,6 +537,7 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
     "escaped_nulls",
     "mixed_array",
     "long_map_keys",
+    "root_map_long_keys",
     "nested_long_keys",
     "wide_nested_arrays",
     "wide_nested_map",
@@ -566,6 +567,11 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
         const obj = {};
         for (let i = 0; i < 2000; i++) obj[pad + i] = i;
         map.set("longKeys", obj);
+      } else if (mode === "root_map_long_keys") {
+        // 4,500 keys of ~4 KiB each (~18 MiB total) written directly to a root LoroMap container must
+        // share InternalString keys in shallow snapshots without duplicating ~18 MiB of key strings.
+        const pad = "k".repeat(4080);
+        for (let i = 0; i < 4500; i++) map.set(pad + i, i);
       } else if (mode === "nested_long_keys") {
         // 25 nested maps each with 100 x 4 KiB keys (~10 MiB total) must accumulate stacked key bytes against budget.
         const pad = "k".repeat(4080);
@@ -583,19 +589,19 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
         for (let i = 0; i < 50000; i++) wide.push([1]);
         map.set("wide", wide);
       } else if (mode === "wide_nested_map") {
-        // Early Binary forces fallback; 20,000 nested { k: [1] } entries must bound task-stack growth via sub-drain.
+        // Early Binary forces fallback; 20,000 nested { k: [1] } entries must iterate with O(depth) cursor stack.
         map.set("a_bin", new Uint8Array([1, 2, 3]));
         const wideMap = {};
         for (let i = 0; i < 20000; i++) wideMap["k" + i] = [1];
         map.set("wideMap", wideMap);
       } else {
-        // Early Binary forces fallback; 20 levels of 65-wide maps (> MAX_SUB_DRAIN_DEPTH) + 40,000-entry leaf map
-        // must chunk-suspend iteratively instead of queuing all 40,000 child tasks at once.
+        // Early Binary forces fallback; 22 levels of 65-wide maps + 40,000-entry leaf map
+        // must iterate in O(N) time with O(depth) stack and zero recursion.
         map.set("a_bin", new Uint8Array([1, 2, 3]));
         const leaf = {};
         for (let i = 0; i < 40000; i++) leaf["k" + i] = [1];
         let cur = leaf;
-        for (let d = 0; d < 20; d++) {
+        for (let d = 0; d < 22; d++) {
           const next = {};
           for (let i = 0; i < 65; i++) next["p" + i] = [1];
           next["child"] = cur;
@@ -623,6 +629,8 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
         ok = docJson.m.mixed.length === 65001 && mapJson.mixed.length === 65001 && docJson.m.mixed[65000] === 64999;
       } else if (mode === "long_map_keys") {
         ok = Object.keys(docJson.m.longKeys).length === 2000 && Object.keys(mapJson.longKeys).length === 2000;
+      } else if (mode === "root_map_long_keys") {
+        ok = Object.keys(docJson.m).length === 4500 && Object.keys(mapJson).length === 4500;
       } else if (mode === "nested_long_keys") {
         let n = docJson.m.deepLong;
         for (let d = 0; d < 25; d++) n = n.a_child;
@@ -633,7 +641,7 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
         ok = Object.keys(docJson.m.wideMap).length === 20000 && docJson.m.wideMap.k19999[0] === 1;
       } else {
         let n = docJson.m.deepWide;
-        for (let d = 0; d < 20; d++) n = n.child;
+        for (let d = 0; d < 22; d++) n = n.child;
         ok = Object.keys(n).length === 40000 && n.k39999[0] === 1;
       }
 

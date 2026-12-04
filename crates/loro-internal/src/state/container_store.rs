@@ -173,6 +173,14 @@ impl ContainerStore {
         self.store.try_get_value_ephemeral(idx, ctx!(self))
     }
 
+    pub(crate) fn try_get_shallow_value_shared_ephemeral(
+        &mut self,
+        idx: ContainerIdx,
+    ) -> LoroResult<Option<super::ContainerShallowValue>> {
+        self.store
+            .try_get_shallow_value_shared_ephemeral(idx, ctx!(self))
+    }
+
     pub(crate) fn try_get_parent_and_value_ephemeral(
         &mut self,
         idx: ContainerIdx,

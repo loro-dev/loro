@@ -8395,6 +8395,11 @@ impl LoroDoc {
     }
 
     #[inline]
+    pub fn record_read_access(&self) {
+        self.touch_access_tick();
+    }
+
+    #[inline]
     pub(crate) fn touch_access_tick(&self) {
         if global_budget_flags() != 0 {
             let tick = GLOBAL_ACCESS_TICK.fetch_add(1, Relaxed);
