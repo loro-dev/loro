@@ -3294,10 +3294,15 @@ impl DocState {
                     .nth(*index.as_seq()?)
                     .map(|c| c.to_string().into())?
             }
-            State::TreeState(_) => {
-                let id = index.as_node()?;
-                let cid = id.associated_meta_container();
-                cid.into()
+            State::TreeState(t) => {
+                // A path that ends right below the tree names a root node, by its
+                // id or by its index among the roots, as deeper levels do.
+                let id = match index {
+                    Index::Node(id) => *id,
+                    Index::Seq(i) => t.get_children(&TreeParentId::Root)?.nth(*i)?,
+                    Index::Key(_) => return None,
+                };
+                id.associated_meta_container().into()
             }
             #[cfg(feature = "counter")]
             // Leaf containers have no addressable children; the path has no match.
