@@ -1,5 +1,5 @@
 ---
-"loro-crdt": patch
+"loro-crdt": minor
 ---
 
 Eliminate algorithmic and FFI performance cliffs across the Rust CRDT core and WASM bindings:
