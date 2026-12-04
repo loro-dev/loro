@@ -409,6 +409,8 @@ impl InnerStore {
             let container = match self.kv.get(&key) {
                 Some(bytes) => {
                     loaded_from_kv = true;
+                    // Zero-copy: every caller (`get_or_create_mut`/`_imm`) decodes the
+                    // state right away, which drops these bytes.
                     ContainerWrapper::new_from_bytes(bytes)
                 }
                 None => {
@@ -442,7 +444,10 @@ impl InnerStore {
         let id = self.arena.get_container_id(idx).unwrap();
         let key = id.to_bytes();
         if let Some(v) = self.kv.get(&key) {
-            let c = ContainerWrapper::new_from_bytes(v);
+            // This lazy wrapper stays in `pages` (a handler only registers it), so a
+            // small value must not keep its whole decoded KV block alive.
+            let mut c = ContainerWrapper::new_from_bytes(v);
+            c.detach_small_kv_bytes();
             Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, c);
             self.note_state_loaded_from_kv(idx);
             return;
@@ -509,6 +514,8 @@ impl InnerStore {
             let id = self.arena.get_container_id(idx).unwrap();
             let key = id.to_bytes();
             if let Some(v) = self.kv.get(&key) {
+                // Zero-copy: the production callers (`get_container_mut`, `get_container`)
+                // decode the state right away, which drops these bytes.
                 let c = ContainerWrapper::new_from_bytes(v);
                 Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, c);
                 loaded_from_kv = true;
@@ -560,6 +567,9 @@ impl InnerStore {
             let mut container = ContainerWrapper::new_from_bytes(v);
             let ans = f(&mut container);
             if container.has_cached_value() {
+                // Only a wrapper that stays resident copies its bytes; a read that keeps
+                // nothing drops the slice with the temporary wrapper.
+                container.detach_small_kv_bytes();
                 let now_materialized = container.is_materialized_state();
                 if now_materialized {
                     container.set_last_access_epoch(epoch);
@@ -1058,6 +1068,8 @@ impl InnerStore {
                     continue;
                 }
 
+                // Zero-copy on purpose: a full load keeps every entry of every block, so
+                // copying them would free nothing and add one allocation per container.
                 let container = ContainerWrapper::new_from_bytes(v);
                 Self::insert_entry(pages, live_pages, idx, container);
             }
@@ -1102,6 +1114,18 @@ impl InnerStore {
     /// Number of wrappers currently holding an evictable cached decoded value.
     /// Must stay bounded by the configured limit no matter how many
     /// containers have been read (loro-dev/loro#1092).
+    /// Address of the lazy bytes a resident wrapper keeps, to tell a copy from a slice of
+    /// the KV store's block.
+    #[cfg(test)]
+    pub(super) fn lazy_bytes_ptr_for_test(&self, idx: ContainerIdx) -> Option<*const u8> {
+        Self::get_entry_in(&self.pages, idx)?.lazy_bytes_ptr_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn kv_get_for_test(&self, key: &[u8]) -> Option<Bytes> {
+        self.kv.get(key)
+    }
+
     #[cfg(test)]
     pub(super) fn cached_value_count_for_test(&self) -> usize {
         self.iter_entries()

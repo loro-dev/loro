@@ -1,6 +1,7 @@
 # LoroDoc Memory Analysis
 
-Verified against code 2026-11-16 (main `ea1d383e`, plus Phase 1 speed and peak-memory improvements).
+Verified against code 2026-11-16 (main `ea1d383e`, plus Phase 1 speed and peak-memory improvements);
+"Small KV values are copied when retained" verified 2026-12-03.
 
 
 Current cache lifecycle on the Phase 1 repair branch: ordinary snapshot export
@@ -121,7 +122,8 @@ Two details matter:
 
 - **The "4 MiB" block cache bound does not bound history bytes.** The 17 MiB is
   `NormalBlock::decode` output. `ChangesBlock::from_bytes` keeps a `Bytes` clone in
-  `mem_parsed_kv`, so it outlives cache eviction. The history then exists three
+  `mem_parsed_kv`, so it outlives cache eviction (a block of at most 3 KiB is now a
+  copy, see [Small KV values are copied when retained](#small-kv-values-are-copied-when-retained)). The history then exists three
   times: compressed in the snapshot, decoded in KV bytes, parsed as `Op`s.
 - **The diff calculator is usually not the problem.** Near head it retains about
   nothing. It only matters for wide checkouts on long histories, where
@@ -184,6 +186,57 @@ The doc comment of `compact_change_store` says "The parsed ops will be dropped".
 That holds only for blocks that were not flushed yet: `flush_and_compact` skips
 flushed blocks, and every block loaded from a snapshot is flushed. On live writes it
 released 6.8 MB of 27.9 MB.
+
+### Small KV values are copied when retained
+
+Verified against code 2026-12-03.
+
+A value read from a `kv-store` SSTable is `NormalBlock::data.slice(..)`: a view into
+the decoded block of about 4 KiB. A structure that keeps the value keeps the whole
+block, after `SharedBlockCache` has evicted it and outside every `memory_stats()`
+field. One 80-byte container shell or change block per block pinned about 5 KiB.
+
+`crate::utils::detach_small_kv_value` (`utils/mod.rs`) copies values of at most
+`DETACH_KV_VALUE_MAX_LEN` (3072) bytes. It runs only where the value outlives the read:
+
+- `ChangesBlock::from_bytes` (`change_store.rs`): all its callers insert the block
+  into `mem_parsed_kv`. It copies after the header and ranges are validated, so a
+  corrupt block fails without a copy. `compact_parsed_blocks_in` no longer copies
+  again; the old `ChangesBlockBytes::detached_clone` ran only there, after the block
+  had been pinned since its first parse.
+- `InnerStore::ensure_container` (a handler for a root container only registers its
+  lazy wrapper) and the cold KV branch of `with_container_for_read` when it keeps the
+  wrapper as a cached value. Both call `ContainerWrapper::detach_small_kv_bytes` after
+  `new_from_bytes` has validated the header.
+
+These stay zero-copy on purpose:
+
+- `InnerStore::get_or_insert_with` and `get_mut`: their callers (`get_or_create_mut`,
+  `get_or_create_imm`, `get_container_mut`, `get_container`) decode the state at
+  once, and `decode_state` drops the lazy bytes, so a copy would be freed right away.
+
+- Reads that drop the value: `try_get_value_ephemeral`,
+  `try_with_container_for_ephemeral_read`, the `*_ephemeral` parent/value probes,
+  the arena parent resolver in `ensure_parent_resolver_installed`,
+  `decode_block_bytes`, and the `ChangesBlockBytes::new` probe that scans blocks for a
+  lamport.
+- `InnerStore::load_all`: it keeps every entry of every block, so copies would free
+  nothing and cost one allocation per container.
+- Values above 3 KiB: they fill most of a block, or have a `LargeValueBlock` of
+  their own whose data is exactly the value.
+
+A value from the memtable is already exact, so its copy is a small waste. `kv-store`
+is unchanged: it cannot tell a long-lived read from a temporary one.
+
+`crates/loro/tests/small_kv_value_retention.rs` reads 75 small entries from 75
+different blocks with a zero-byte block cache and counts live heap bytes. Root
+containers (`ensure_container`): 394 KB before, 103 KB after. Child containers (the cold
+branch of `with_container_for_read`): 385 KB without the copy. Change blocks: 365 KB
+before, 73 KB after. `only_resident_lazy_wrappers_copy_small_kv_values`
+(`state/container_store.rs`) compares wrapper and KV byte addresses: the two resident
+paths copy, while `get_mut`, `load_all` and `get_value_ephemeral` make no copy. Reading 20,000
+containers or change blocks after a cold import took the same time before and after
+(release build, best of 7, within 1%).
 
 ## 3. Many documents
 

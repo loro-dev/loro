@@ -1883,8 +1883,9 @@ fn compact_parsed_blocks_in(inner: &mut ChangeStoreInner) {
         let is_tail = seen_tail_peers.insert(block.peer);
         if is_tail {
             if let ChangesBlockContent::Both(_, b) = &block.content {
-                let detached = b.detached_clone();
-                *Arc::make_mut(block).content_mut() = ChangesBlockContent::Bytes(detached);
+                // `ChangesBlock::from_bytes` already copied a small block out of its KV block.
+                let b = b.clone();
+                *Arc::make_mut(block).content_mut() = ChangesBlockContent::Bytes(b);
             }
         } else if block.flushed {
             to_remove.push(*id);
@@ -2890,7 +2891,7 @@ mod mut_inner_kv {
                         continue;
                     }
 
-                    let block = match ChangesBlock::from_bytes(bytes.clone()) {
+                    let block = match ChangesBlock::from_bytes(bytes) {
                         Ok(block) => block,
                         Err(err) => {
                             warn!(?id, ?err, "failed to decode external change block");
@@ -3016,9 +3017,11 @@ impl BlockOpRef {
 }
 
 impl ChangesBlock {
+    /// Every caller keeps the block in `mem_parsed_kv`, so once the header is valid a
+    /// small block is copied out of the KV block it was read from (`detach_small_kv_value`).
     fn from_bytes(bytes: Bytes) -> LoroResult<Self> {
         let len = bytes.len();
-        let bytes = ChangesBlockBytes::new(bytes);
+        let mut bytes = ChangesBlockBytes::new(bytes);
         bytes.ensure_header()?;
         let header = bytes
             .header
@@ -3056,6 +3059,8 @@ impl ChangesBlock {
                     LoroError::DecodeError("Decode block error: lamport overflow".into())
                 })?,
         );
+        // The decoded header owns its data, so it does not borrow the bytes being replaced.
+        bytes.bytes = crate::utils::detach_small_kv_value(std::mem::take(&mut bytes.bytes));
         let content = ChangesBlockContent::Bytes(bytes);
         Ok(Self {
             peer,
@@ -3401,19 +3406,6 @@ impl ChangesBlockBytes {
             header: OnceCell::new(),
             bytes,
             body_verified: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    fn detached_clone(&self) -> Self {
-        let bytes = if self.bytes.len() <= 3072 {
-            Bytes::copy_from_slice(&self.bytes)
-        } else {
-            self.bytes.clone()
-        };
-        Self {
-            bytes,
-            header: self.header.clone(),
-            body_verified: self.body_verified.clone(),
         }
     }
 
