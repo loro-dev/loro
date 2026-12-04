@@ -1,6 +1,6 @@
 # Undo Without Checkouts: Recorded Inverses
 
-Verified against code 2026-11-30.
+Verified against code 2026-11-30; dead steps and the skip window 2026-12-03.
 
 The hot-path optimization stores a text or list insertion run's inverse as
 container ID, event position and length (`CommitInverse::compact_insert`), and
@@ -106,12 +106,22 @@ remaining writes (including other peers' concurrent ones) re-decide each
 target, nothing another peer's op currently decides is overwritten, deleted or
 revived, and a value an undo restored keeps its original writer. One
 exception: a tree node's losing concurrent move is not replayed; the node
-returns to its place at the step's deps.
+returns to its place at the step's deps. Each `undo()`/`redo()` call skips
+steps that would change nothing (judged by the ownership rule; undecidable
+steps are never skipped) and performs the first step that has an effect;
+`can_undo()` reports whether any step remains, which may all be dead
+(`undo/dead_steps.rs`,
+[undo-history-boundaries.md](undo-history-boundaries.md), "Dead steps are
+skipped").
 
-`undo()`/`redo()` return `false` when the step generated no local op. That is
-the case when nothing of the item is still this peer's to revert, and also
-when everything it would restore is already there (a delete of a key that is
-already deleted, a set to the value the target already has).
+`undo()`/`redo()` return `false` when no local op was generated. A step of
+which nothing is still this peer's to revert is skipped by the call when that
+can be decided without reading history (`dead_steps::dead_step_inverse`, which
+runs rule 1 below through `ownership::keep_owned`), and the call goes on to
+the next step. So `false` means that only such steps were left, or that the
+step performed is one that cannot be judged that way, or one whose restore is
+already there (a delete of a key that is already deleted, a set to the value
+the target already has).
 
 **Rule.** An undo or redo step may revert an op only if this peer wrote it
 and it is in effect now (the winning op of its target). Any op of this peer
@@ -194,8 +204,9 @@ undo_internal_with
 │                                changes of the containers it writes
 ├─ movable_list::complete_anchors
 ├─ ownership::decide             the rule, once
-│   ├─ rule 1, per kind: text_styles::restyle_text_diffs,
-│   │                    keep_owned_map_keys, keep_owned_tree_positions
+│   ├─ rule 1 (ownership::keep_owned), per kind:
+│   │       text_styles::restyle_text_diffs,
+│   │       keep_owned_map_keys, keep_owned_tree_positions
 │   ├─ rule 3: one LoserScan (for_each_possible_loser) for map keys,
 │   │          list values and list positions; losers replace what the
 │   │          diff / the inverses restore
@@ -206,6 +217,13 @@ undo_internal_with
 │   └─ Transaction::apply_local_op logs (new op, restored op)   rules 2 and 4
 └─ on success: remaps and Provenance are written; on failure nothing is
 ```
+
+`ownership::keep_owned` is rule 1 alone. `dead_steps::dead_step_inverse` calls
+it (and `movable_list::prepare`) on a step's rebased inverse without applying
+anything, to tell whether the step would still write: a second use of the same
+stage, not a second rule
+([undo-history-boundaries.md](undo-history-boundaries.md), "Dead steps are
+skipped").
 
 The pieces:
 
@@ -399,6 +417,15 @@ onto the stack row that was current when it happened:
 
 Two separate periods away are two stretches; each distinct one is read once.
 
+The read checks the document out and back, so it runs under the writer gate
+(`LoroMutex::lock_exclusive`, [undo-atomicity.md](undo-atomicity.md)): an
+undo/redo holds it already, and `resume()` takes it for the catch-up. Without
+it two managers resumed on two threads could leave the document detached (the
+second `diff_events` started between the first one's release of the
+transaction lock and its re-attaching, and took the document for a detached
+one); `concurrent_resumes_leave_the_document_attached`
+(`undo/dead_steps_tests.rs`) runs that.
+
 When a read fails (a manual transaction is open: `diff_events` returns
 `DuplicatedTransactionError`), nothing is lost. A stretch found by `catch_up`
 itself is not noted and `in_sync_with` stays, so the next call finds it again.
@@ -422,6 +449,16 @@ versions, with the same content. When the manager finds its version behind, it
 first asks whether its version and the state's are both versions of that run,
 in that order (`DocState::moved_without_visible_change`). If so there is
 nothing between them, and it is in sync again without reading anything.
+
+The run keeps the last 32 versions (`UNREPORTED_MOVES`, `state.rs`). After
+more than 32 consecutive imports that change nothing visible, with no undo/redo
+and no event for the manager in between, the manager's version has left the
+window: the check fails and the next undo/redo reads the stretch from history
+once. The stretch is short, so that undo takes about 0.1 ms instead of
+0.065 ms on a 1.2M-op history (75-85 µs instead of 36-40 µs on an empty one;
+`crates/loro/examples/undo_dead_steps_bench.rs`, "undo after 40 in a row").
+The result is still correct, and the read brings the manager back in sync, so
+the following undo reads nothing.
 
 Only exact versions of the run count. A version that merely lies between two
 of them is not one: A inserts `X` (the manager is in sync at `XPab`), pauses

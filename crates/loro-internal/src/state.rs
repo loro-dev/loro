@@ -42,6 +42,7 @@ pub(crate) mod container_store;
 #[cfg(feature = "counter")]
 mod counter_state;
 mod dead_containers_cache;
+pub(crate) use dead_containers_cache::Presence;
 mod deep_value;
 pub(crate) mod direct_import;
 mod list_state;

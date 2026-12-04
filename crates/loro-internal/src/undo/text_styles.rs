@@ -52,6 +52,13 @@ pub(crate) struct StyleWrites {
     texts: Vec<(ContainerID, Vec<StyleMark>)>,
 }
 
+impl StyleWrites {
+    /// No mark to write.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.texts.is_empty()
+    }
+}
+
 /// Decide the text styles of `diff`, the undo/redo step of `span` about to be
 /// applied to the latest state. Texts looked at: those the step's style ops
 /// mark, and those whose diff writes a style. On each, after
@@ -121,7 +128,7 @@ pub(crate) fn restyle_text_diffs(
         let overrides = {
             let mut state = doc.state.lock();
             // A deleted text keeps its state, but the step does not touch it.
-            if state.is_deleted(idx) {
+            if state.is_deleted_uncached(idx) {
                 continue;
             }
             state.with_state_mut(idx, |state| {

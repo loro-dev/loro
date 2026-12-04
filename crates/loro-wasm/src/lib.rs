@@ -6410,12 +6410,28 @@ impl UndoManager {
     /// shows the collaborator's value; a tree node is the exception and goes
     /// back to where it was before this peer's move.
     ///
-    /// Consumes at most one history item, as defined by grouping and the merge
-    /// interval. Returns whether local operations were generated. An item that
-    /// generates none (nothing of it is still this peer's to revert, or what
-    /// it would restore is already there) is consumed and returns false
-    /// without undoing earlier items. Use `canUndo()` to check whether history
-    /// remains.
+    /// Each call skips steps that would change nothing and performs the first
+    /// step that has an effect. A step changes nothing when remote changes
+    /// left none of it to undo: collaborators deleted all the text it
+    /// inserted, another peer's write won every key it set, the node or
+    /// element it moved was deleted or moved again by another peer. Such a
+    /// step is dropped by the call, and `onPop` is not called for it.
+    ///
+    /// A step is only skipped when Loro can tell in advance that it would
+    /// change nothing. It cannot for text style marks, a text with inserted
+    /// and deleted text in one step, a step that deletes a child container, a
+    /// step in a container that is hidden but can come back (below a deleted
+    /// tree node or movable-list element, or a mergeable map whose key was
+    /// deleted), a very large step, and any step while the document is
+    /// detached. Those are never skipped.
+    ///
+    /// Performs at most one history item, as defined by grouping and the
+    /// merge interval. Returns whether local operations were generated.
+    /// `false` means that only steps without effect were left (the stack is
+    /// empty now), that the stack was empty, or that the step performed is
+    /// one that cannot be checked in advance and generated none (it is
+    /// consumed without undoing earlier items). Use `canUndo()` to check
+    /// whether history remains.
     ///
     /// Throws without changing the doc if the step would have to recreate a
     /// container of a type unknown to this version (created by a newer
@@ -6432,7 +6448,10 @@ impl UndoManager {
     /// Redo puts back the changes its undo removed, under the same rule as
     /// `undo()`: what a collaborator changed after the undo is left as it is.
     ///
-    /// Consumes at most one history item, including a no-op. Returns whether
+    /// Like `undo()`, each call skips redo steps that would change nothing and
+    /// performs the first one that has an effect.
+    ///
+    /// Performs at most one history item, including a no-op. Returns whether
     /// local operations were generated. A false result does not imply that the
     /// redo stack is empty; use `canRedo()` to check for remaining history.
     ///
@@ -6462,12 +6481,17 @@ impl UndoManager {
         self.undo.lock().group_end()
     }
 
-    /// Can undo the last operation.
+    /// Whether any step is on the undo stack.
+    ///
+    /// The steps may all be without effect (remote changes left them nothing
+    /// to undo): nothing is removed from the stack when changes are imported.
+    /// `undo()` then skips them and returns `false`, and this is `false`
+    /// afterwards.
     pub fn canUndo(&self) -> bool {
         self.undo.lock().can_undo()
     }
 
-    /// Can redo the last operation.
+    /// Whether any step is on the redo stack. Like `canUndo()`.
     pub fn canRedo(&self) -> bool {
         self.undo.lock().can_redo()
     }
@@ -6647,6 +6671,11 @@ impl UndoManager {
     /// Set the on pop event listener.
     ///
     /// Every time an undo step or redo step is popped, the on pop event listener will be called.
+    ///
+    /// It is called for the step an `undo()`/`redo()` call performs. It is not
+    /// called for a step that leaves the stack another way: one evicted by
+    /// `maxUndoSteps`, or one the call skipped because it would change nothing
+    /// (see `undo()`).
     #[wasm_bindgen(skip_typescript)]
     pub fn setOnPop(&mut self, on_pop: JsValue) {
         let on_pop = on_pop.dyn_into::<js_sys::Function>().ok();
@@ -7566,6 +7595,11 @@ export type UndoConfig = {
     maxUndoBytes?: number,
     excludeOriginPrefixes?: string[],
     onPush?: (isUndo: boolean, counterRange: { start: number, end: number }, event?: LoroEventBatch) => { value: Value, cursors: Cursor[] },
+    /**
+     * Called for the step an `undo()`/`redo()` call performs. Not called for a
+     * step that leaves the stack another way: one evicted by `maxUndoSteps`,
+     * or one the call skipped because it would change nothing.
+     */
     onPop?: (isUndo: boolean, value: { value: Value, cursors: Cursor[] }, counterRange: { start: number, end: number }) => void
 };
 

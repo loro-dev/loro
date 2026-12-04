@@ -741,9 +741,12 @@ fn random_tree_steps_undo_and_redo_to_the_recorded_states() {
                 }
             }
             // A step with nothing to write leaves no redo item, so later
-            // rounds can have fewer steps.
+            // rounds can have fewer steps. A call skips such a step before
+            // it performs one, so fewer calls can be needed
+            // (context/undo-history-boundaries.md, "Dead steps are
+            // skipped").
             if round == 0 {
-                assert_eq!(undone, steps, "seed {seed}");
+                assert!(undone <= steps, "seed {seed}");
             }
             assert_eq!(doc.get_deep_value(), states[0], "seed {seed} round {round}");
             while undo.can_redo() {

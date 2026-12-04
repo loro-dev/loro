@@ -155,13 +155,11 @@ pub(crate) fn decide(
     elements: &movable_list::ElementRemap,
 ) -> Decided {
     let rule = &step.rule;
-    // Rule 1, per kind. (Movable-list elements are checked by their identity
-    // plan, `movable_list::prepare`, which follows each element through the
-    // step's inverses.)
-    let styles =
-        text_styles::restyle_text_diffs(doc, diff, step.span, step.has_style_ops, rule, view);
-    let mut keys = keep_owned_map_keys(doc, diff, rule, &view.map);
-    let tree_restores = keep_owned_tree_positions(doc, diff, rule, &view.map, step.tree_placed_by);
+    let Owned {
+        styles,
+        mut keys,
+        tree_restores,
+    } = keep_owned(doc, step, diff, view);
 
     // Rule 3: one scan of the ops that may have lost to the step, for every
     // kind whose losers are in history.
@@ -175,9 +173,7 @@ pub(crate) fn decide(
     let found = scan.run(&doc.oplog.lock(), &rule.step, step.deps);
     if !found.is_empty() {
         let mut copies = movable_list::take_losing_list_ops(lists, list_slots, &found);
-        copies.extend(take_losing_map_writes(
-            doc, diff, &mut keys, key_slots, &found,
-        ));
+        copies.extend(take_losing_map_writes(diff, &mut keys, key_slots, &found));
         // The losing containers come back as copies; an earlier step may
         // have copied them before.
         for child in &copies {
@@ -188,6 +184,44 @@ pub(crate) fn decide(
     }
     Decided {
         styles,
+        tree_restores,
+    }
+}
+
+/// What rule 1 leaves of a step's diff ([`keep_owned`]).
+pub(crate) struct Owned {
+    /// The text style writes the step makes besides its diff.
+    pub(crate) styles: text_styles::StyleWrites,
+    /// The map keys the step still writes.
+    keys: Vec<MapWrite>,
+    pub(crate) tree_restores: TreeRestores,
+}
+
+/// Rule 1 for every kind of target the diff names: each write whose target's
+/// winner the step does not own is removed from `diff` (text style keys, map
+/// keys, a tree node's items). Reads the state only, no history.
+/// (Movable-list elements are checked by their identity plan,
+/// `movable_list::prepare`, which follows each element through the step's
+/// inverses.)
+///
+/// [`decide`] starts with this. It is also all that
+/// `undo::dead_steps::dead_step_inverse` needs to tell whether a step would
+/// still write anything: rule 3 changes which value a remaining write
+/// restores, never whether there is one.
+pub(crate) fn keep_owned(
+    doc: &LoroDoc,
+    step: &Step,
+    diff: &mut DiffBatch,
+    view: &mut ContainerView,
+) -> Owned {
+    let rule = &step.rule;
+    let styles =
+        text_styles::restyle_text_diffs(doc, diff, step.span, step.has_style_ops, rule, view);
+    let keys = keep_owned_map_keys(doc, diff, rule, &view.map);
+    let tree_restores = keep_owned_tree_positions(doc, diff, rule, &view.map, step.tree_placed_by);
+    Owned {
+        styles,
+        keys,
         tree_restores,
     }
 }
@@ -356,8 +390,10 @@ impl LoserScan {
 struct MapWrite {
     /// The container the step writes: the diff's, through the remap.
     idx: ContainerIdx,
-    /// The diff's container.
-    diff_idx: ContainerIdx,
+    /// The diff's container. (Kept by id: the container is not registered
+    /// in the arena for this, so that a dry run of the stage registers
+    /// nothing, `undo::dead_steps`.)
+    diff_cid: ContainerID,
     key: InternalString,
     /// The op whose value the step writes back; `None` when it unsets the key.
     restored: Option<IdLp>,
@@ -383,11 +419,10 @@ fn keep_owned_map_keys(
         let Some(idx) = doc.arena.id_to_idx(resolve(container_remap, cid)) else {
             continue;
         };
-        let diff_idx = doc.arena.register_container(cid);
         // A deleted container (a removed child map, a deleted tree node's
         // metadata) comes back whole: the step reverts the deletion it wrote,
         // and the contents return with it, whoever wrote them.
-        if state.is_deleted(idx) {
+        if state.is_deleted_uncached(idx) {
             continue;
         }
         state.with_state(idx, |s| {
@@ -402,7 +437,7 @@ fn keep_owned_map_keys(
                 let restored = (value.idlp.lamport != Lamport::MAX).then_some(value.idlp);
                 writes.push(MapWrite {
                     idx,
-                    diff_idx,
+                    diff_cid: cid.clone(),
                     key: key.clone(),
                     restored,
                 });
@@ -417,7 +452,6 @@ fn keep_owned_map_keys(
 /// restores (the value at the step's deps) is written instead. Returns the
 /// losing child containers, which come back as copies ([`append_copies`]).
 fn take_losing_map_writes(
-    doc: &LoroDoc,
     diff: &mut DiffBatch,
     writes: &mut [MapWrite],
     slots: Vec<usize>,
@@ -438,11 +472,7 @@ fn take_losing_map_writes(
             }
             copies.push(child.clone());
         }
-        let Some(Diff::Map(map)) = doc
-            .arena
-            .idx_to_id(w.diff_idx)
-            .and_then(|cid| diff.cid_to_events.get_mut(&cid))
-        else {
+        let Some(Diff::Map(map)) = diff.cid_to_events.get_mut(&w.diff_cid) else {
             continue;
         };
         map.updated.insert(
@@ -517,7 +547,7 @@ fn keep_owned_tree_positions(
         let Some(idx) = doc.arena.id_to_idx(resolve(container_remap, cid)) else {
             continue;
         };
-        let comes_back_whole = state.is_deleted(idx);
+        let comes_back_whole = state.is_deleted_uncached(idx);
         let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
             continue;
         };

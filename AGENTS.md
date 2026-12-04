@@ -28,9 +28,15 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   or revived, and a value an undo restored keeps its original writer.
   One exception: a tree node's losing concurrent move is not replayed; the node
   returns to its place at the step's deps.
+  Each `undo()`/`redo()` call skips steps that would change nothing (judged by
+  the ownership rule; undecidable steps are never skipped) and performs the
+  first step that has an effect; `can_undo()` reports whether any step
+  remains, which may all be dead.
   Stated with its four rules in `crates/loro-internal/src/undo/ownership.rs`
   and [context/undo-log.md](context/undo-log.md), "Which ops an undo may revert".
-- Undo/redo item boundaries when remote edits make an inverse a no-op:
+- Undo/redo item boundaries, and skipping steps that remote edits left with no
+  effect (`undo/dead_steps.rs`: only inside undo/redo, a dry run of the undo
+  pipeline, no `on_pop`, nothing on import):
   [context/undo-history-boundaries.md](context/undo-history-boundaries.md).
 - Rust undo failure rollback and transaction writer serialization:
   [context/undo-atomicity.md](context/undo-atomicity.md).

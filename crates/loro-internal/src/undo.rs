@@ -23,6 +23,9 @@ pub(crate) mod tree_revive;
 
 #[cfg(test)]
 mod atomicity_tests;
+pub(crate) mod dead_steps;
+#[cfg(test)]
+mod dead_steps_tests;
 pub(crate) mod movable_list;
 pub(crate) mod ownership;
 pub(crate) mod provenance;
@@ -514,6 +517,9 @@ impl UndoOrRedo {
 pub type OnPush = Box<
     dyn for<'a> Fn(UndoOrRedo, CounterSpan, Option<DiffEvent<'a>>) -> UndoItemMeta + Send + Sync,
 >;
+/// Called when an undo/redo call performs an item. Not called for an item
+/// that leaves the stack another way: evicted by the stack limits, or skipped
+/// by an undo/redo call because it would change nothing (`dead_steps`).
 pub type OnPop = Box<dyn Fn(UndoOrRedo, CounterSpan, UndoItemMeta) + Send + Sync>;
 
 pub(crate) struct UndoManagerInner {
@@ -551,6 +557,12 @@ pub(crate) struct UndoManagerInner {
     on_push: Option<OnPush>,
     on_pop: Option<OnPop>,
     group: Option<UndoGroup>,
+    /// Whether undo/redo skips the steps that would change nothing
+    /// (`dead_steps`). Always on outside this crate's tests, which turn it
+    /// off to compare against a manager that performs every step.
+    skip_dead_steps: bool,
+    /// How many dead steps were skipped so far.
+    skipped_dead_steps: usize,
 }
 
 impl std::fmt::Debug for UndoManagerInner {
@@ -1260,6 +1272,46 @@ impl Stack {
         }
     }
 
+    /// The step the next undo/redo looks at first.
+    fn top_item(&self) -> Option<&StackItem> {
+        self.stack.iter().rev().find_map(|(items, _)| items.back())
+    }
+
+    /// Drops the top steps that would change nothing, until one is kept (see
+    /// `dead_steps`). `judge` gets a step and the changes recorded after it,
+    /// and returns a dead step's inverse.
+    ///
+    /// Dropping a step does to this stack what performing it as a no-op did:
+    /// the changes recorded after it are rebased over its inverse, for the
+    /// steps below. Its metadata goes with it. No `on_pop` is fired: the
+    /// user did not undo the step.
+    fn drop_dead_top_steps(
+        &mut self,
+        judge: &mut dyn FnMut(&StackItem, &DiffBatch) -> Option<DiffBatch>,
+    ) -> usize {
+        debug_assert!(self.missed.is_empty());
+        let mut dropped = 0;
+        // A step with no recorded inverse is never judged: leave the rows as
+        // they are.
+        while self.top_item().is_some_and(|top| top.inverse.is_some()) {
+            let Some((item, recorded)) = self.pop() else {
+                break;
+            };
+            let verdict = judge(&item, &recorded.lock());
+            match verdict {
+                Some(inverse) => {
+                    recorded.lock().transform_remote_over_step(&inverse);
+                    dropped += 1;
+                }
+                None => {
+                    self.restore_popped(item, &recorded);
+                    break;
+                }
+            }
+        }
+        dropped
+    }
+
     /// Peek the top-most StackItem's metadata without modifying the stack.
     ///
     /// Returns None if the stack is empty.
@@ -1748,6 +1800,8 @@ impl UndoManagerInner {
             on_pop: None,
             on_push: None,
             group: None,
+            skip_dead_steps: true,
+            skipped_dead_steps: 0,
         }
     }
 
@@ -2103,6 +2157,73 @@ impl UndoManager {
         Ok(())
     }
 
+    /// Before an undo/redo picks its step: drop the steps on top of its
+    /// stack that would change nothing, so that the call performs the first
+    /// step that has an effect (`dead_steps`).
+    ///
+    /// A step is tried out without being applied
+    /// (`dead_steps::dead_step_inverse`) and dropped only if it would write
+    /// no op. A step that cannot be decided that way is never skipped: the
+    /// call performs it as before, and returns `false` if it wrote nothing.
+    /// That is what keeps a no-op from taking an unrelated earlier step with
+    /// it (loro-dev/loro#1183).
+    ///
+    /// Runs after [`Self::catch_up`], on an attached document whose state
+    /// the stacks are in sync with: a step is judged against the changes its
+    /// row recorded and against the state, and the two must be about the
+    /// same version. Otherwise nothing is skipped.
+    ///
+    /// `on_pop` is not called for a skipped step, and nothing else of the
+    /// manager changes: the group, the merge window and the cursors of the
+    /// last popped step stay as they are.
+    fn skip_dead_steps(&self, get_stack: &impl Fn(&mut UndoManagerInner) -> &mut Stack) {
+        let lock = self.lock_inner();
+        let mut inner = lock.borrow_mut();
+        let inner = &mut *inner;
+        if !inner.skip_dead_steps
+            || self.doc.is_detached()
+            || !inner.undo_stack.missed.is_empty()
+            || !inner.redo_stack.missed.is_empty()
+            || inner
+                .in_sync_with
+                .as_ref()
+                .is_none_or(|seen| *seen != self.doc.state_frontiers())
+        {
+            return;
+        }
+        let container_remap = self.container_remap.lock();
+        let element_remap = self.element_remap.lock();
+        let peer = self.peer();
+        let mut judge = |item: &StackItem, later: &DiffBatch| {
+            dead_steps::dead_step_inverse(
+                &self.doc,
+                IdSpan {
+                    peer,
+                    counter: item.span,
+                },
+                item.inverse.as_deref()?,
+                later,
+                &container_remap,
+                &element_remap,
+            )
+        };
+        let skipped = get_stack(inner).drop_dead_top_steps(&mut judge);
+        inner.skipped_dead_steps += skipped;
+    }
+
+    /// Test switch: with `false` this manager performs every step, as before
+    /// dead steps were skipped.
+    #[cfg(test)]
+    pub(crate) fn set_skip_dead_steps(&self, on: bool) {
+        self.lock_inner().borrow_mut().skip_dead_steps = on;
+    }
+
+    /// How many steps undo/redo skipped because they would change nothing.
+    #[cfg(test)]
+    pub(crate) fn skipped_dead_steps(&self) -> usize {
+        self.lock_inner().borrow().skipped_dead_steps
+    }
+
     fn lock_inner(&self) -> MarkedUndoGuard<'_> {
         MarkedUndoGuard::lock(&self.inner, &self.doc.stats_dirty)
     }
@@ -2362,10 +2483,18 @@ impl UndoManager {
         Ok(())
     }
 
-    /// Consume at most one undo item, even if its transformed inverse is a no-op.
+    /// Perform at most one undo item, even if its transformed inverse is a no-op.
     /// Returns whether local operations were generated; use `can_undo` to check
     /// whether history remains after a `false` result
     /// (context/undo-history-boundaries.md).
+    ///
+    /// **Invariant:** each `undo()`/`redo()` call skips steps that would
+    /// change nothing (judged by the ownership rule; undecidable steps are
+    /// never skipped) and performs the first step that has an effect;
+    /// `can_undo()` reports whether any step remains, which may all be dead
+    /// (`dead_steps`). So `false` means: only dead steps were left (they are
+    /// gone now), the stack was empty, or the step performed is one that
+    /// cannot be judged and wrote nothing. A skipped step gets no `on_pop`.
     ///
     /// The step only reverts this peer's writes that are still in effect, and
     /// leaves what another peer's op decides now (`undo::ownership`,
@@ -2381,10 +2510,13 @@ impl UndoManager {
         )
     }
 
-    /// Consume at most one redo item, including a no-op. A `false` result means
+    /// Perform at most one redo item, including a no-op. A `false` result means
     /// no local operations were generated, not necessarily an empty redo stack.
     /// Held to the same rule as [`Self::undo`]: redo puts back this peer's
     /// writes its undo removed, unless another peer wrote the target since.
+    /// The invariant of [`Self::undo`] holds here too: redo steps that would
+    /// change nothing are skipped, and the first one with an effect is
+    /// performed.
     #[instrument(skip_all)]
     pub fn redo(&self) -> LoroResult<bool> {
         self.perform(
@@ -2460,6 +2592,9 @@ impl UndoManager {
         // rather than using the current selection directly.
         self.record_new_checkpoint()?;
         self.catch_up()?;
+        // The steps on top that would change nothing are dropped, so this
+        // call performs the first one that has an effect.
+        self.skip_dead_steps(&get_stack);
         let end_counter = get_counter_end(doc, self.peer());
         let top = {
             let lock = self.lock_inner();
@@ -2629,18 +2764,25 @@ impl UndoManager {
         Ok(executed)
     }
 
+    /// Whether any step is on the undo stack. The steps may all be dead
+    /// (remote changes left them with nothing to undo): nothing is removed
+    /// from the stack before [`Self::undo`] is called, which then skips them
+    /// and returns `false` (`dead_steps`).
     pub fn can_undo(&self) -> bool {
         !self.lock_inner().borrow().undo_stack.is_empty()
     }
 
+    /// Whether any step is on the redo stack. Like [`Self::can_undo`].
     pub fn can_redo(&self) -> bool {
         !self.lock_inner().borrow().redo_stack.is_empty()
     }
 
+    /// The number of steps on the undo stack, dead ones included.
     pub fn undo_count(&self) -> usize {
         self.lock_inner().borrow().undo_stack.len()
     }
 
+    /// The number of steps on the redo stack, dead ones included.
     pub fn redo_count(&self) -> usize {
         self.lock_inner().borrow().redo_stack.len()
     }
@@ -2721,6 +2863,13 @@ impl UndoManager {
     /// Resume the UndoManager after a [`Self::pause`].
     pub fn resume(&self) {
         self.lock_inner().borrow_mut().paused = false;
+        // Reading what was missed checks the document out and back
+        // (`LoroDoc::diff_events`), so other threads' writers are kept out
+        // as they are during an undo. Without this, two managers resumed on
+        // two threads could leave the document detached: the second read
+        // started between the first one's release of the transaction lock
+        // and its re-attaching, and took the document for a detached one.
+        let _exclusive = self.doc.txn.lock_exclusive();
         // What moved the state while paused and reached the stacks through no
         // event. If it cannot be read now, the next undo/redo tries again.
         let _ = self.catch_up();
