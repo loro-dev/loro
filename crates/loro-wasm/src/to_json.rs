@@ -11,6 +11,11 @@ use wasm_bindgen::JsValue;
 use crate::JsResult;
 
 const MAX_CACHED_KEYS: usize = 4096;
+const MAX_CACHED_KEY_LEN: usize = 128;
+const MAX_CACHED_KEY_BYTES: usize = 64 * 1024;
+const SUB_DRAIN_BATCH: usize = 64;
+const MAX_SUB_DRAIN_DEPTH: u8 = 16;
+const DEEP_MAP_CHUNK: usize = 256;
 
 /// Cap the transient UTF-8 JSON staging buffer when a global memory budget is active
 /// so a read-only `toJSON()` cannot grow WASM linear memory past the configured limit
@@ -41,42 +46,55 @@ enum PopulateTask {
         id: ContainerID,
         map: LoroMapValue,
         obj: JsValue,
+        skip: usize,
     },
     PlainMap {
         map: LoroMapValue,
         obj: JsValue,
+        skip: usize,
     },
     ContainerList {
         list: LoroListValue,
         arr: JsValue,
+        index: usize,
     },
     PlainList {
         list: LoroListValue,
         arr: JsValue,
+        index: usize,
     },
     TreeNodes {
         list: LoroListValue,
         arr: JsValue,
+        index: usize,
     },
 }
 
 struct KeyCache {
     map: FxHashMap<String, JsValue>,
+    cached_bytes: usize,
 }
 
 impl KeyCache {
     fn new() -> Self {
         Self {
             map: FxHashMap::with_capacity_and_hasher(64, Default::default()),
+            cached_bytes: 0,
         }
     }
 
     fn get_or_insert(&mut self, key: &str) -> JsValue {
-        if let Some(js) = self.map.get(key) {
-            return js.clone();
+        if key.len() <= MAX_CACHED_KEY_LEN {
+            if let Some(js) = self.map.get(key) {
+                return js.clone();
+            }
         }
         let js = JsValue::from_str(key);
-        if self.map.len() < MAX_CACHED_KEYS {
+        if key.len() <= MAX_CACHED_KEY_LEN
+            && self.map.len() < MAX_CACHED_KEYS
+            && self.cached_bytes.saturating_add(key.len()) <= MAX_CACHED_KEY_BYTES
+        {
+            self.cached_bytes += key.len();
             self.map.insert(key.to_owned(), js.clone());
         }
         js
@@ -230,25 +248,55 @@ enum JsonTask {
 }
 
 #[inline]
-fn check_map_fast_budget(
-    map_len: usize,
+fn check_keys_fast_budget<'a>(
+    keys: impl ExactSizeIterator<Item = &'a str>,
     out_len: usize,
+    out_cap: usize,
     stack_len: usize,
+    stack_cap: usize,
+    stack_key_bytes: usize,
     max_out_bytes: usize,
 ) -> Result<(), ()> {
     if max_out_bytes == usize::MAX {
         return Ok(());
     }
-    // Every map entry emits at least 5 bytes (`"":0,`) and pushes up to 3 tasks + key string.
-    let min_json_bytes = map_len.saturating_mul(5);
-    if min_json_bytes > max_out_bytes.saturating_sub(out_len) {
+    let map_len = keys.len();
+    let remaining_out = max_out_bytes.saturating_sub(out_len);
+    // Every map entry emits at least 5 bytes (`"":0,`).
+    if map_len.saturating_mul(5) > remaining_out {
         return Err(());
     }
-    let est_stack_bytes = stack_len
-        .saturating_add(map_len.saturating_mul(3))
-        .saturating_mul(std::mem::size_of::<JsonTask>().saturating_add(24));
-    if est_stack_bytes > max_out_bytes {
+    let task_size = std::mem::size_of::<JsonTask>();
+    let new_tasks = map_len.saturating_mul(3).saturating_add(1);
+    let target_stack_len = stack_len.saturating_add(new_tasks);
+    // Account for live `out` buffer, temporary `entries` Vec, `stack` (including
+    // realloc overlap when growing), and already-queued `JsonTask::Key(String)`s.
+    let entries_bytes = map_len.saturating_mul(std::mem::size_of::<(&String, &LoroValue)>());
+    let stack_bytes = if target_stack_len > stack_cap {
+        stack_cap
+            .saturating_add(target_stack_len.max(stack_cap.saturating_mul(2)))
+            .saturating_mul(task_size)
+    } else {
+        stack_cap.saturating_mul(task_size)
+    };
+    let mut est_alloc_bytes = out_cap
+        .saturating_add(entries_bytes)
+        .saturating_add(stack_bytes)
+        .saturating_add(stack_key_bytes);
+    if est_alloc_bytes > max_out_bytes {
         return Err(());
+    }
+    let mut min_json_bytes = 0usize;
+    for k in keys {
+        min_json_bytes = min_json_bytes.saturating_add(k.len().saturating_add(5));
+        if min_json_bytes > remaining_out {
+            return Err(());
+        }
+        // Account for cloning the key into `JsonTask::Key(String)` plus allocator metadata.
+        est_alloc_bytes = est_alloc_bytes.saturating_add(k.len().saturating_add(16));
+        if est_alloc_bytes > max_out_bytes {
+            return Err(());
+        }
     }
     Ok(())
 }
@@ -269,6 +317,7 @@ fn stream_tree_nodes(
     nodes: LoroValue,
     state: &DocState,
     stack: &mut Vec<JsonTask>,
+    stack_key_bytes: &mut usize,
     out: &mut Vec<u8>,
     max_out_bytes: usize,
 ) -> Result<(), JsonStreamErr> {
@@ -286,11 +335,23 @@ fn stream_tree_nodes(
     check_list_fast_budget(list.len(), out.len(), max_out_bytes)
         .map_err(|()| JsonStreamErr::Fallback)?;
     if max_out_bytes != usize::MAX {
-        let est_stack_bytes = stack
-            .len()
-            .saturating_add(list.len().saturating_mul(16))
-            .saturating_mul(std::mem::size_of::<JsonTask>().saturating_add(24));
-        if est_stack_bytes > max_out_bytes {
+        let task_size = std::mem::size_of::<JsonTask>();
+        let new_tasks = list.len().saturating_mul(16).saturating_add(1);
+        let target_stack_len = stack.len().saturating_add(new_tasks);
+        let stack_bytes = if target_stack_len > stack.capacity() {
+            stack
+                .capacity()
+                .saturating_add(target_stack_len.max(stack.capacity().saturating_mul(2)))
+                .saturating_mul(task_size)
+        } else {
+            stack.capacity().saturating_mul(task_size)
+        };
+        let est_alloc_bytes = out
+            .capacity()
+            .saturating_add(stack_bytes)
+            .saturating_add(*stack_key_bytes)
+            .saturating_add(list.len().saturating_mul(256));
+        if est_alloc_bytes > max_out_bytes {
             return Err(JsonStreamErr::Fallback);
         }
     }
@@ -322,6 +383,7 @@ fn stream_tree_nodes(
                 } else {
                     stack.push(JsonTask::Plain(child_v.clone()));
                 }
+                *stack_key_bytes = stack_key_bytes.saturating_add(k.len());
                 stack.push(JsonTask::Key(k.clone()));
                 if i > 0 {
                     stack.push(JsonTask::Comma);
@@ -349,7 +411,17 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
     if visible_roots.is_empty() {
         return Ok(Some("{}".to_string()));
     }
-    if check_map_fast_budget(visible_roots.len(), 1, 1, max_out_bytes).is_err() {
+    if check_keys_fast_budget(
+        visible_roots.iter().map(|r| r.0.as_str()),
+        1,
+        256,
+        1,
+        0,
+        0,
+        max_out_bytes,
+    )
+    .is_err()
+    {
         return Ok(None);
     }
     visible_roots.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
@@ -357,6 +429,7 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
     let mut out = Vec::with_capacity(256);
     out.push(b'{');
     let mut stack = Vec::with_capacity(visible_roots.len() * 3 + 4);
+    let mut stack_key_bytes = 0usize;
     stack.push(JsonTask::CloseObj);
 
     for (i, (name, idx, id, shallow)) in visible_roots.into_iter().enumerate().rev() {
@@ -365,6 +438,7 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
             id,
             shallow_preloaded: Some(shallow),
         });
+        stack_key_bytes = stack_key_bytes.saturating_add(name.len());
         stack.push(JsonTask::Key(name.to_string()));
         if i > 0 {
             stack.push(JsonTask::Comma);
@@ -374,7 +448,15 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
     let res: Result<(), JsonStreamErr> = (|| {
         while let Some(task) = stack.pop() {
             if max_out_bytes != usize::MAX
-                && stack.len().saturating_mul(std::mem::size_of::<JsonTask>()) > max_out_bytes
+                && out
+                    .capacity()
+                    .saturating_add(
+                        stack
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<JsonTask>()),
+                    )
+                    .saturating_add(stack_key_bytes)
+                    > max_out_bytes.saturating_mul(2)
             {
                 return Err(JsonStreamErr::Fallback);
             }
@@ -388,6 +470,7 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                 JsonTask::Comma => push_byte_capped(&mut out, b',', max_out_bytes)
                     .map_err(|()| JsonStreamErr::Fallback)?,
                 JsonTask::Key(k) => {
+                    stack_key_bytes = stack_key_bytes.saturating_sub(k.len());
                     write_json_str_capped(&mut out, &k, max_out_bytes)
                         .map_err(|()| JsonStreamErr::Fallback)?;
                     push_byte_capped(&mut out, b':', max_out_bytes)
@@ -468,8 +551,16 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                                     .map_err(|()| JsonStreamErr::Fallback)?;
                                 continue;
                             }
-                            check_map_fast_budget(map.len(), out.len(), stack.len(), max_out_bytes)
-                                .map_err(|()| JsonStreamErr::Fallback)?;
+                            check_keys_fast_budget(
+                                map.keys().map(String::as_str),
+                                out.len(),
+                                out.capacity(),
+                                stack.len(),
+                                stack.capacity(),
+                                stack_key_bytes,
+                                max_out_bytes,
+                            )
+                            .map_err(|()| JsonStreamErr::Fallback)?;
                             stack.push(JsonTask::CloseObj);
                             let entries: Vec<(&String, &LoroValue)> = map.iter().collect();
                             for (i, (k, v)) in entries.into_iter().enumerate().rev() {
@@ -498,6 +589,7 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                                     }
                                     stack.push(JsonTask::Plain(v.clone()));
                                 }
+                                stack_key_bytes = stack_key_bytes.saturating_add(k.len());
                                 stack.push(JsonTask::Key(k.clone()));
                                 if i > 0 {
                                     stack.push(JsonTask::Comma);
@@ -520,7 +612,14 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                             stack.push(JsonTask::ContainerListTail { list, index: 0 });
                         }
                         (nodes, ContainerType::Tree) => {
-                            stream_tree_nodes(nodes, &state, &mut stack, &mut out, max_out_bytes)?;
+                            stream_tree_nodes(
+                                nodes,
+                                &state,
+                                &mut stack,
+                                &mut stack_key_bytes,
+                                &mut out,
+                                max_out_bytes,
+                            )?;
                         }
                         (value, _) => {
                             match write_json_scalar_capped(&mut out, &value, max_out_bytes) {
@@ -629,10 +728,13 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                                         .map_err(|()| JsonStreamErr::Fallback)?;
                                     continue;
                                 }
-                                check_map_fast_budget(
-                                    map.len(),
+                                check_keys_fast_budget(
+                                    map.keys().map(String::as_str),
                                     out.len(),
+                                    out.capacity(),
                                     stack.len(),
+                                    stack.capacity(),
+                                    stack_key_bytes,
                                     max_out_bytes,
                                 )
                                 .map_err(|()| JsonStreamErr::Fallback)?;
@@ -645,6 +747,7 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                                         return Err(JsonStreamErr::Fallback);
                                     }
                                     stack.push(JsonTask::Plain(child.clone()));
+                                    stack_key_bytes = stack_key_bytes.saturating_add(k.len());
                                     stack.push(JsonTask::Key(k.clone()));
                                     if i > 0 {
                                         stack.push(JsonTask::Comma);
@@ -657,7 +760,14 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                     }
                 }
                 JsonTask::TreeNodes(nodes) => {
-                    stream_tree_nodes(nodes, &state, &mut stack, &mut out, max_out_bytes)?;
+                    stream_tree_nodes(
+                        nodes,
+                        &state,
+                        &mut stack,
+                        &mut stack_key_bytes,
+                        &mut out,
+                        max_out_bytes,
+                    )?;
                 }
             }
         }
@@ -702,6 +812,7 @@ fn materialize_plain(value: &LoroValue, stack: &mut Vec<PopulateTask>) -> JsValu
                 stack.push(PopulateTask::PlainList {
                     list: list.clone(),
                     arr: arr_js.clone(),
+                    index: 0,
                 });
             }
             arr_js
@@ -712,6 +823,7 @@ fn materialize_plain(value: &LoroValue, stack: &mut Vec<PopulateTask>) -> JsValu
                 stack.push(PopulateTask::PlainMap {
                     map: map.clone(),
                     obj: obj_js.clone(),
+                    skip: 0,
                 });
             }
             obj_js
@@ -737,6 +849,7 @@ fn materialize_container(
                     id: id.clone(),
                     map: map.clone(),
                     obj: obj_js.clone(),
+                    skip: 0,
                 });
             }
             obj_js
@@ -747,6 +860,7 @@ fn materialize_container(
                 stack.push(PopulateTask::ContainerList {
                     list: list.clone(),
                     arr: arr_js.clone(),
+                    index: 0,
                 });
             }
             arr_js
@@ -757,6 +871,7 @@ fn materialize_container(
                 stack.push(PopulateTask::TreeNodes {
                     list: list.clone(),
                     arr: arr_js.clone(),
+                    index: 0,
                 });
             }
             arr_js
@@ -766,76 +881,187 @@ fn materialize_container(
 }
 
 fn drain_populate_tasks(
-    mut stack: Vec<PopulateTask>,
+    stack: &mut Vec<PopulateTask>,
+    base_len: usize,
     containers: &FxHashMap<ContainerID, LoroValue>,
+    keys: &mut KeyCache,
+    sub_drain_depth: u8,
 ) -> JsResult<()> {
-    let mut keys = KeyCache::new();
-    while let Some(task) = stack.pop() {
+    while stack.len() > base_len {
+        let task = stack.pop().unwrap();
         match task {
-            PopulateTask::ContainerMap { id, map, obj } => {
+            PopulateTask::ContainerMap { id, map, obj, skip } => {
                 let start = stack.len();
-                for (k, v) in map.iter() {
+                let mut resume_skip: Option<usize> = None;
+                for (offset, (k, v)) in map.iter().skip(skip).enumerate() {
                     let key_js = keys.get_or_insert(k);
                     let child_js =
                         if let Some(child_kind) = loro_common::parse_mergeable_marker(&id, k, v) {
                             let child_cid = ContainerID::new_mergeable(&id, k, child_kind);
-                            materialize_container(&child_cid, containers, &mut stack)
+                            materialize_container(&child_cid, containers, stack)
                         } else if let LoroValue::Container(child_cid) = v {
-                            materialize_container(child_cid, containers, &mut stack)
+                            materialize_container(child_cid, containers, stack)
                         } else {
-                            materialize_plain(v, &mut stack)
+                            materialize_plain(v, stack)
                         };
                     crate::container_tree::define_own_prop(&obj, &key_js, &child_js)?;
+                    if stack.len() - start >= SUB_DRAIN_BATCH {
+                        if sub_drain_depth < MAX_SUB_DRAIN_DEPTH {
+                            stack[start..].reverse();
+                            drain_populate_tasks(
+                                stack,
+                                start,
+                                containers,
+                                keys,
+                                sub_drain_depth + 1,
+                            )?;
+                        } else if stack.len() - start >= DEEP_MAP_CHUNK {
+                            resume_skip = Some(skip + offset + 1);
+                            break;
+                        }
+                    }
                 }
                 stack[start..].reverse();
+                if let Some(next_skip) = resume_skip {
+                    if next_skip < map.len() {
+                        stack.insert(
+                            start,
+                            PopulateTask::ContainerMap {
+                                id,
+                                map,
+                                obj,
+                                skip: next_skip,
+                            },
+                        );
+                    }
+                }
             }
-            PopulateTask::PlainMap { map, obj } => {
+            PopulateTask::PlainMap { map, obj, skip } => {
                 let start = stack.len();
-                for (k, child) in map.iter() {
+                let mut resume_skip: Option<usize> = None;
+                for (offset, (k, child)) in map.iter().skip(skip).enumerate() {
                     let key_js = keys.get_or_insert(k);
-                    let child_js = materialize_plain(child, &mut stack);
+                    let child_js = materialize_plain(child, stack);
                     crate::container_tree::define_own_prop(&obj, &key_js, &child_js)?;
+                    if stack.len() - start >= SUB_DRAIN_BATCH {
+                        if sub_drain_depth < MAX_SUB_DRAIN_DEPTH {
+                            stack[start..].reverse();
+                            drain_populate_tasks(
+                                stack,
+                                start,
+                                containers,
+                                keys,
+                                sub_drain_depth + 1,
+                            )?;
+                        } else if stack.len() - start >= DEEP_MAP_CHUNK {
+                            resume_skip = Some(skip + offset + 1);
+                            break;
+                        }
+                    }
                 }
                 stack[start..].reverse();
+                if let Some(next_skip) = resume_skip {
+                    if next_skip < map.len() {
+                        stack.insert(
+                            start,
+                            PopulateTask::PlainMap {
+                                map,
+                                obj,
+                                skip: next_skip,
+                            },
+                        );
+                    }
+                }
             }
-            PopulateTask::ContainerList { list, arr } => {
-                let start = stack.len();
-                for (i, v) in list.iter().enumerate() {
+            PopulateTask::ContainerList {
+                list,
+                arr,
+                mut index,
+            } => {
+                while index < list.len() {
+                    let before = stack.len();
+                    let v = &list[index];
                     let child_js = if let LoroValue::Container(child_cid) = v {
-                        materialize_container(child_cid, containers, &mut stack)
+                        materialize_container(child_cid, containers, stack)
                     } else {
-                        materialize_plain(v, &mut stack)
+                        materialize_plain(v, stack)
                     };
-                    crate::container_tree::define_own_index(&arr, i as u32, &child_js)?;
+                    crate::container_tree::define_own_index(&arr, index as u32, &child_js)?;
+                    if stack.len() > before {
+                        if index + 1 < list.len() {
+                            let child_task = stack.pop().unwrap();
+                            stack.push(PopulateTask::ContainerList {
+                                list,
+                                arr,
+                                index: index + 1,
+                            });
+                            stack.push(child_task);
+                        }
+                        break;
+                    }
+                    index += 1;
                 }
-                stack[start..].reverse();
             }
-            PopulateTask::PlainList { list, arr } => {
-                let start = stack.len();
-                for (i, child) in list.iter().enumerate() {
-                    let child_js = materialize_plain(child, &mut stack);
-                    crate::container_tree::define_own_index(&arr, i as u32, &child_js)?;
+            PopulateTask::PlainList {
+                list,
+                arr,
+                mut index,
+            } => {
+                while index < list.len() {
+                    let before = stack.len();
+                    let child_js = materialize_plain(&list[index], stack);
+                    crate::container_tree::define_own_index(&arr, index as u32, &child_js)?;
+                    if stack.len() > before {
+                        if index + 1 < list.len() {
+                            let child_task = stack.pop().unwrap();
+                            stack.push(PopulateTask::PlainList {
+                                list,
+                                arr,
+                                index: index + 1,
+                            });
+                            stack.push(child_task);
+                        }
+                        break;
+                    }
+                    index += 1;
                 }
-                stack[start..].reverse();
             }
-            PopulateTask::TreeNodes { list, arr } => {
-                let start = stack.len();
-                for (idx, node) in list.iter().enumerate() {
+            PopulateTask::TreeNodes {
+                list,
+                arr,
+                mut index,
+            } => {
+                while index < list.len() {
+                    let before = stack.len();
+                    let node = &list[index];
                     let LoroValue::Map(map) = node else {
-                        let child_js = materialize_plain(node, &mut stack);
-                        crate::container_tree::define_own_index(&arr, idx as u32, &child_js)?;
+                        let child_js = materialize_plain(node, stack);
+                        crate::container_tree::define_own_index(&arr, index as u32, &child_js)?;
+                        if stack.len() > before {
+                            if index + 1 < list.len() {
+                                let child_task = stack.pop().unwrap();
+                                stack.push(PopulateTask::TreeNodes {
+                                    list,
+                                    arr,
+                                    index: index + 1,
+                                });
+                                stack.push(child_task);
+                            }
+                            break;
+                        }
+                        index += 1;
                         continue;
                     };
 
                     let obj_js: JsValue = Object::new().into();
-                    crate::container_tree::define_own_index(&arr, idx as u32, &obj_js)?;
+                    crate::container_tree::define_own_index(&arr, index as u32, &obj_js)?;
                     for (k, child_v) in map.iter() {
                         let key_js = keys.get_or_insert(k);
                         let child_js = if k == "meta" {
                             if let LoroValue::Container(meta_cid) = child_v {
-                                materialize_container(meta_cid, containers, &mut stack)
+                                materialize_container(meta_cid, containers, stack)
                             } else {
-                                materialize_plain(child_v, &mut stack)
+                                materialize_plain(child_v, stack)
                             }
                         } else if k == "children" {
                             if let LoroValue::List(children) = child_v {
@@ -845,19 +1071,34 @@ fn drain_populate_tasks(
                                     stack.push(PopulateTask::TreeNodes {
                                         list: children.clone(),
                                         arr: child_arr.clone(),
+                                        index: 0,
                                     });
                                 }
                                 child_arr
                             } else {
-                                materialize_plain(child_v, &mut stack)
+                                materialize_plain(child_v, stack)
                             }
                         } else {
-                            materialize_plain(child_v, &mut stack)
+                            materialize_plain(child_v, stack)
                         };
                         crate::container_tree::define_own_prop(&obj_js, &key_js, &child_js)?;
                     }
+                    if stack.len() > before {
+                        stack[before..].reverse();
+                        if index + 1 < list.len() {
+                            stack.insert(
+                                before,
+                                PopulateTask::TreeNodes {
+                                    list,
+                                    arr,
+                                    index: index + 1,
+                                },
+                            );
+                        }
+                        break;
+                    }
+                    index += 1;
                 }
-                stack[start..].reverse();
             }
         }
     }
@@ -884,11 +1125,20 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
 
     let mut out = Vec::with_capacity(256);
     let mut stack: Vec<JsonTask> = Vec::with_capacity(16);
+    let mut stack_key_bytes = 0usize;
     stack.push(JsonTask::Plain(value.clone()));
     let ok = (|| -> Result<(), ()> {
         while let Some(task) = stack.pop() {
             if max_out_bytes != usize::MAX
-                && stack.len().saturating_mul(std::mem::size_of::<JsonTask>()) > max_out_bytes
+                && out
+                    .capacity()
+                    .saturating_add(
+                        stack
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<JsonTask>()),
+                    )
+                    .saturating_add(stack_key_bytes)
+                    > max_out_bytes.saturating_mul(2)
             {
                 return Err(());
             }
@@ -898,6 +1148,7 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
                 JsonTask::CloseArr => push_byte_capped(&mut out, b']', max_out_bytes)?,
                 JsonTask::Comma => push_byte_capped(&mut out, b',', max_out_bytes)?,
                 JsonTask::Key(k) => {
+                    stack_key_bytes = stack_key_bytes.saturating_sub(k.len());
                     write_json_str_capped(&mut out, &k, max_out_bytes)?;
                     push_byte_capped(&mut out, b':', max_out_bytes)?;
                 }
@@ -945,10 +1196,13 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
                                 push_byte_capped(&mut out, b'}', max_out_bytes)?;
                                 continue;
                             }
-                            check_map_fast_budget(
-                                map.len(),
+                            check_keys_fast_budget(
+                                map.keys().map(String::as_str),
                                 out.len(),
+                                out.capacity(),
                                 stack.len(),
+                                stack.capacity(),
+                                stack_key_bytes,
                                 max_out_bytes,
                             )?;
                             stack.push(JsonTask::CloseObj);
@@ -960,6 +1214,7 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
                                     return Err(());
                                 }
                                 stack.push(JsonTask::Plain(child.clone()));
+                                stack_key_bytes = stack_key_bytes.saturating_add(k.len());
                                 stack.push(JsonTask::Key(k.clone()));
                                 if i > 0 {
                                     stack.push(JsonTask::Comma);
@@ -978,10 +1233,13 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
         Ok(())
     })();
 
+    drop(stack);
     if ok.is_ok() {
         if let Ok(json) = String::from_utf8(out) {
             return js_sys::JSON::parse(&json);
         }
+    } else {
+        drop(out);
     }
     loro_value_to_js_fallback(&value)
 }
@@ -989,8 +1247,9 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
 fn loro_value_to_js_fallback(value: &LoroValue) -> JsResult<JsValue> {
     let empty_containers = FxHashMap::default();
     let mut stack = Vec::new();
+    let mut keys = KeyCache::new();
     let root = materialize_plain(value, &mut stack);
-    drain_populate_tasks(stack, &empty_containers)?;
+    drain_populate_tasks(&mut stack, 0, &empty_containers, &mut keys, 0)?;
     Ok(root)
 }
 
@@ -1119,15 +1378,19 @@ fn doc_to_json_js_value_fallback(doc: &InnerLoroDoc) -> JsResult<JsValue> {
         return Ok(root_js);
     }
 
-    let mut stack = Vec::with_capacity(roots.len());
+    let mut stack = Vec::with_capacity(roots.len().min(SUB_DRAIN_BATCH));
     let mut keys = KeyCache::new();
     for (name, cid) in roots {
         let key_js = keys.get_or_insert(&name);
         let child_js = materialize_container(&cid, &containers, &mut stack);
         crate::container_tree::define_own_prop(&root_js, &key_js, &child_js)?;
+        if stack.len() >= SUB_DRAIN_BATCH {
+            stack.reverse();
+            drain_populate_tasks(&mut stack, 0, &containers, &mut keys, 1)?;
+        }
     }
     stack.reverse();
 
-    drain_populate_tasks(stack, &containers)?;
+    drain_populate_tasks(&mut stack, 0, &containers, &mut keys, 0)?;
     Ok(root_js)
 }

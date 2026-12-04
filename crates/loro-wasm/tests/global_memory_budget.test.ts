@@ -533,7 +533,15 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
     path.resolve(testDir, "../nodejs/index.js"),
   ).href;
 
-  for (const mode of ["escaped_nulls", "mixed_array"] as const) {
+  for (const mode of [
+    "escaped_nulls",
+    "mixed_array",
+    "long_map_keys",
+    "nested_long_keys",
+    "wide_nested_arrays",
+    "wide_nested_map",
+    "deep_wide_map",
+  ] as const) {
     const script = `
       import {
         LoroDoc,
@@ -543,14 +551,57 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
 
       const doc = new LoroDoc();
       const map = doc.getMap("m");
-      if (${JSON.stringify(mode)} === "escaped_nulls") {
+      const mode = ${JSON.stringify(mode)};
+      if (mode === "escaped_nulls") {
         // 2 MiB of NUL bytes expands to ~12 MiB of \\u0000 escapes in JSON.
         map.set("a_nul", "\\0".repeat(2 * 1024 * 1024));
-      } else {
+      } else if (mode === "mixed_array") {
         // Leading object followed by 65,000 numbers must not push the entire tail onto the task stack.
         const mixed = [{}];
         for (let i = 0; i < 65000; i++) mixed.push(i);
         map.set("mixed", mixed);
+      } else if (mode === "long_map_keys") {
+        // 2,000 keys of ~4 KiB each (~8 MiB total) must not be bulk-cloned onto the fast-path stack or KeyCache.
+        const pad = "k".repeat(4080);
+        const obj = {};
+        for (let i = 0; i < 2000; i++) obj[pad + i] = i;
+        map.set("longKeys", obj);
+      } else if (mode === "nested_long_keys") {
+        // 25 nested maps each with 100 x 4 KiB keys (~10 MiB total) must accumulate stacked key bytes against budget.
+        const pad = "k".repeat(4080);
+        let cur = { leaf: 1 };
+        for (let d = 0; d < 25; d++) {
+          const next = { a_child: cur };
+          for (let i = 0; i < 100; i++) next[pad + d + "_" + i] = i;
+          cur = next;
+        }
+        map.set("deepLong", cur);
+      } else if (mode === "wide_nested_arrays") {
+        // Early Binary forces fallback; 50,000 nested [1] arrays must iterate with O(depth) cursor stack.
+        map.set("a_bin", new Uint8Array([1, 2, 3]));
+        const wide = [];
+        for (let i = 0; i < 50000; i++) wide.push([1]);
+        map.set("wide", wide);
+      } else if (mode === "wide_nested_map") {
+        // Early Binary forces fallback; 20,000 nested { k: [1] } entries must bound task-stack growth via sub-drain.
+        map.set("a_bin", new Uint8Array([1, 2, 3]));
+        const wideMap = {};
+        for (let i = 0; i < 20000; i++) wideMap["k" + i] = [1];
+        map.set("wideMap", wideMap);
+      } else {
+        // Early Binary forces fallback; 20 levels of 65-wide maps (> MAX_SUB_DRAIN_DEPTH) + 40,000-entry leaf map
+        // must chunk-suspend iteratively instead of queuing all 40,000 child tasks at once.
+        map.set("a_bin", new Uint8Array([1, 2, 3]));
+        const leaf = {};
+        for (let i = 0; i < 40000; i++) leaf["k" + i] = [1];
+        let cur = leaf;
+        for (let d = 0; d < 20; d++) {
+          const next = {};
+          for (let i = 0; i < 65; i++) next["p" + i] = [1];
+          next["child"] = cur;
+          cur = next;
+        }
+        map.set("deepWide", cur);
       }
       doc.commit();
 
@@ -565,14 +616,33 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
       map.set("post", 33);
       doc.tryCommit();
 
+      let ok = false;
+      if (mode === "escaped_nulls") {
+        ok = docJson.m.a_nul.length === 2 * 1024 * 1024 && mapJson.a_nul.length === 2 * 1024 * 1024;
+      } else if (mode === "mixed_array") {
+        ok = docJson.m.mixed.length === 65001 && mapJson.mixed.length === 65001 && docJson.m.mixed[65000] === 64999;
+      } else if (mode === "long_map_keys") {
+        ok = Object.keys(docJson.m.longKeys).length === 2000 && Object.keys(mapJson.longKeys).length === 2000;
+      } else if (mode === "nested_long_keys") {
+        let n = docJson.m.deepLong;
+        for (let d = 0; d < 25; d++) n = n.a_child;
+        ok = n.leaf === 1 && Object.keys(mapJson.deepLong).length === 101;
+      } else if (mode === "wide_nested_arrays") {
+        ok = docJson.m.wide.length === 50000 && docJson.m.wide[49999][0] === 1 && mapJson.wide.length === 50000;
+      } else if (mode === "wide_nested_map") {
+        ok = Object.keys(docJson.m.wideMap).length === 20000 && docJson.m.wideMap.k19999[0] === 1;
+      } else {
+        let n = docJson.m.deepWide;
+        for (let d = 0; d < 20; d++) n = n.child;
+        ok = Object.keys(n).length === 40000 && n.k39999[0] === 1;
+      }
+
       console.log("RESULT:" + JSON.stringify({
         beforeLinear: before.wasmLinearMemoryBytes,
         afterJsonLinear: afterJson.wasmLinearMemoryBytes,
         limit,
         exceededAfterJson: afterJson.wasmLinearMemoryExceeded,
-        ok: ${JSON.stringify(mode)} === "escaped_nulls"
-          ? docJson.m.a_nul.length === 2 * 1024 * 1024 && mapJson.a_nul.length === 2 * 1024 * 1024
-          : docJson.m.mixed.length === 65001 && mapJson.mixed.length === 65001 && docJson.m.mixed[65000] === 64999,
+        ok,
         post: map.get("post"),
       }));
     `;
