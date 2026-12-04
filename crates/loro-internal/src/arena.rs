@@ -63,6 +63,10 @@ struct ArenaContainers {
     /// `get_deep_value`, jsonpath, ...). Keeping it pre-filtered means those paths do
     /// not pay a per-mergeable `is_mergeable()` parse on every call.
     top_level_root_c_idx: Vec<ContainerIdx>,
+    /// Index of `top_level_root_c_idx` keyed by root container name, preserving
+    /// registration order so `preferred_root_container_idx_by_key` runs in O(1).
+    top_level_roots_by_name:
+        FxHashMap<loro_common::InternalString, smallvec::SmallVec<[ContainerIdx; 1]>>,
     /// Optional resolver used when querying parent for a container that has not been registered yet.
     /// If set, `get_parent` will try this resolver to lazily fetch and register the parent.
     ///
@@ -145,10 +149,14 @@ impl ArenaContainers {
     /// `preferred_root_containers` etc. Every push to either vector should go through this method,
     /// so the invariant is maintained by construction rather than by remembering to push to two
     /// vectors at every call site.
-    fn push_root(&mut self, idx: ContainerIdx, is_mergeable: bool) {
+    fn push_root(&mut self, idx: ContainerIdx, root_name: Option<&loro_common::InternalString>) {
         self.root_c_idx.push(idx);
-        if !is_mergeable {
+        if let Some(name) = root_name {
             self.top_level_root_c_idx.push(idx);
+            self.top_level_roots_by_name
+                .entry(name.clone())
+                .or_default()
+                .push(idx);
         }
     }
 
@@ -195,25 +203,25 @@ impl ArenaContainers {
         } else {
             None
         };
-        match (id.is_root(), mergeable_parts) {
-            (true, None) => {
-                self.push_root(idx, false);
+        match (id, mergeable_parts) {
+            (ContainerID::Root { name, .. }, None) => {
+                self.push_root(idx, Some(name));
                 self.parents.insert(idx, None);
                 self.depth.push(NonZeroU32::new(1));
                 (idx, None)
             }
-            (true, Some((parent_id, _key, _kind))) => {
+            (ContainerID::Root { .. }, Some((parent_id, _key, _kind))) => {
                 // Mergeable Roots are retention roots AND logical children. Push to `root_c_idx`
                 // so shallow snapshot's `retain_keys` does not GC the loser of a concurrent-kind
                 // conflict (whose state is reachable only by its deterministic cid, not through
                 // the parent marker); the caller then sets the parent for path/event resolution.
                 // They are deliberately absent from `top_level_root_c_idx` so user-facing root
                 // enumeration does not have to filter them out.
-                self.push_root(idx, true);
+                self.push_root(idx, None);
                 self.depth.push(None);
                 (idx, Some(parent_id))
             }
-            (false, _) => {
+            (ContainerID::Normal { .. }, _) => {
                 self.depth.push(None);
                 (idx, None)
             }
@@ -364,6 +372,7 @@ impl SharedArena {
                         parents: containers.parents.clone(),
                         root_c_idx: containers.root_c_idx.clone(),
                         top_level_root_c_idx: containers.top_level_root_c_idx.clone(),
+                        top_level_roots_by_name: containers.top_level_roots_by_name.clone(),
                         parent_resolver: containers.parent_resolver.clone(),
                         // It reads the source document's op log.
                         creator_resolver: None,
@@ -478,6 +487,18 @@ impl SharedArena {
             self.mark_stats_dirty();
         }
         idx
+    }
+
+    /// Run `f` with read access to the registered `ContainerID -> ContainerIdx` map
+    /// under a single read lock. Callers must not take a write lock on the arena inside `f`.
+    #[cfg(feature = "jsonpath")]
+    #[inline]
+    pub(crate) fn with_read_container_ids<R>(
+        &self,
+        f: impl FnOnce(&FxHashMap<ContainerID, ContainerIdx>) -> R,
+    ) -> R {
+        let guard = self.inner.containers.read();
+        f(&guard.container_id_to_idx)
     }
 
     /// Resolve every id in one lock. A read lock is enough when they are already
@@ -932,8 +953,32 @@ impl SharedArena {
     /// any path that enumerates the doc's top-level roots. Pre-filtering at registration time
     /// keeps these calls O(top_level_roots) instead of O(top_level_roots + mergeable_cids).
     #[inline]
+    pub(crate) fn is_top_level_root(&self, idx: ContainerIdx) -> bool {
+        let containers = self.inner.containers.read();
+        matches!(
+            containers.container_idx_to_id.get(idx.to_index() as usize),
+            Some(ContainerID::Root { .. })
+        ) && containers.parents.get(&idx) == Some(&None)
+    }
+
+    #[inline]
     pub(crate) fn top_level_root_containers(&self, _f: LoadAllFlag) -> Vec<ContainerIdx> {
         self.inner.containers.read().top_level_root_c_idx.clone()
+    }
+
+    #[inline]
+    pub(crate) fn top_level_root_containers_by_name(
+        &self,
+        name: &loro_common::InternalString,
+        _f: LoadAllFlag,
+    ) -> smallvec::SmallVec<[ContainerIdx; 1]> {
+        self.inner
+            .containers
+            .read()
+            .top_level_roots_by_name
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(crate) fn get_depth(&self, container: ContainerIdx) -> Option<NonZeroU32> {
@@ -1062,6 +1107,7 @@ impl SharedArena {
             c.parents.shrink_to_fit();
             c.root_c_idx.shrink_to_fit();
             c.top_level_root_c_idx.shrink_to_fit();
+            c.top_level_roots_by_name.shrink_to_fit();
         }
         self.str_write().shrink_spare_capacity();
     }

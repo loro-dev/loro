@@ -771,6 +771,7 @@ impl MapHistoryCache {
         container: ContainerIdx,
         key: u32,
         vv: &VersionVector,
+        max_lamport: Lamport,
     ) -> Option<&MapHistoryCacheEntry> {
         let bound = |lamport, peer| MapHistoryCacheEntry {
             container,
@@ -780,7 +781,7 @@ impl MapHistoryCache {
             counter_or_value: Either::Left(0),
         };
         self.map
-            .range(bound(0, 0)..=bound(Lamport::MAX, PeerID::MAX))
+            .range(bound(0, 0)..=bound(max_lamport, PeerID::MAX))
             .rev()
             .find(|entry| match &entry.counter_or_value {
                 Either::Left(cnt) => vv.get(&entry.peer).copied().unwrap_or(0) > *cnt,
@@ -822,11 +823,14 @@ impl MapHistoryCache {
     /// fetched. A different winner can still carry an equal value; the caller's
     /// state has the `from` value and tells the two cases apart (see
     /// `MapDiffCalculator::calculate_diff`).
+    #[allow(clippy::too_many_arguments)]
     pub fn changed_winners_for_keys(
         &self,
         container: ContainerIdx,
         from_vv: &VersionVector,
         to_vv: &VersionVector,
+        from_max_lamport: Lamport,
+        to_max_lamport: Lamport,
         keys: impl Iterator<Item = InternalString>,
         oplog: &OpLog,
     ) -> Vec<(InternalString, Option<GroupedMapOpInfo>)> {
@@ -836,8 +840,8 @@ impl MapHistoryCache {
                 continue;
             };
             let key_idx = key_idx as u32;
-            let from = self.latest_entry_at_vv(container, key_idx, from_vv);
-            let to = self.latest_entry_at_vv(container, key_idx, to_vv);
+            let from = self.latest_entry_at_vv(container, key_idx, from_vv, from_max_lamport);
+            let to = self.latest_entry_at_vv(container, key_idx, to_vv, to_max_lamport);
             match (from, to) {
                 (None, None) => {}
                 (Some(_), None) => ans.push((key, None)),
@@ -1126,11 +1130,7 @@ impl MovableListHistoryCache {
                         None
                     }
                 },
-                |e| {
-                    let id = ID::new(e.peer, e.counter);
-                    let lamport = oplog.get_lamport_at(id).unwrap_or(e.lamport);
-                    Some(IdFull::new(e.peer, e.counter, lamport))
-                },
+                |e| Some(IdFull::new(e.peer, e.counter, e.lamport)),
             )
     }
 }

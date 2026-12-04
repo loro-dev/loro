@@ -753,12 +753,47 @@ impl DocState {
     }
 
     pub fn start_recording(&mut self) {
-        if self.is_recording() {
-            return;
-        }
-
         self.event_recorder.recording_diff = true;
-        self.event_recorder.diff_start_version = Some(self.frontiers.clone());
+        if self.event_recorder.diff_start_version.is_none() {
+            self.event_recorder.diff_start_version = Some(self.frontiers.clone());
+        }
+    }
+
+    pub(crate) fn start_subscriber_recording(&mut self) {
+        self.event_recorder.subscriber_recording = true;
+        if self.event_recorder.diff_start_version.is_none() {
+            self.event_recorder.diff_start_version = Some(self.frontiers.clone());
+        }
+    }
+
+    /// Turn off subscriber-only recording once the document's observer has no
+    /// remaining active subscriptions, restoring fast direct-import & commit paths.
+    #[inline]
+    pub(crate) fn sync_subscriber_recording(&mut self, observer_has_subs: bool) {
+        if !observer_has_subs && self.event_recorder.subscriber_recording {
+            self.event_recorder.subscriber_recording = false;
+            if !self.event_recorder.recording_diff {
+                self.event_recorder = Default::default();
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn recording_flags(&self) -> (bool, bool) {
+        (
+            self.event_recorder.recording_diff,
+            self.event_recorder.subscriber_recording,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn restore_recording_flags(&mut self, (explicit, subscriber): (bool, bool)) {
+        if explicit {
+            self.start_recording();
+        }
+        if subscriber {
+            self.start_subscriber_recording();
+        }
     }
 
     #[inline(always)]
@@ -768,7 +803,7 @@ impl DocState {
 
     #[inline(always)]
     pub fn is_recording(&self) -> bool {
-        self.event_recorder.recording_diff
+        self.event_recorder.recording_diff || self.event_recorder.subscriber_recording
     }
 
     pub fn refresh_peer_id(&mut self) {
@@ -798,7 +833,7 @@ impl DocState {
     ///
     /// `state_before`: the state's version before `diff` was applied.
     fn record_diff(&mut self, diff: InternalDocDiff, state_before: Frontiers) {
-        if !self.event_recorder.recording_diff || diff.diff.is_empty() {
+        if !self.is_recording() || diff.diff.is_empty() {
             return;
         }
         if self.event_recorder.diffs.is_empty() {
@@ -1632,6 +1667,28 @@ impl DocState {
         self.store.map_get(container_idx, key)
     }
 
+    #[cfg(feature = "jsonpath")]
+    pub(crate) fn with_map_value_by_key<R>(
+        &mut self,
+        container_idx: ContainerIdx,
+        key: &str,
+        f: impl FnOnce(&LoroValue) -> R,
+    ) -> Option<R> {
+        self.store.map_with_value(container_idx, key, f)
+    }
+
+    pub fn for_each_map_entry(
+        &mut self,
+        container_idx: ContainerIdx,
+        f: impl FnMut(&str, &LoroValue),
+    ) {
+        self.store.for_each_map_entry(container_idx, f)
+    }
+
+    pub fn for_each_list_value(&mut self, container_idx: ContainerIdx, f: impl FnMut(&LoroValue)) {
+        self.store.for_each_list_value(container_idx, f)
+    }
+
     pub(crate) fn get_map_len(&mut self, container_idx: ContainerIdx) -> usize {
         self.store.map_len(container_idx)
     }
@@ -1659,10 +1716,6 @@ impl DocState {
         self.store.list_len(container_idx)
     }
 
-    pub(crate) fn get_list_values(&mut self, container_idx: ContainerIdx) -> Vec<LoroValue> {
-        self.store.list_values(container_idx)
-    }
-
     pub(crate) fn get_text_unicode_len(&mut self, container_idx: ContainerIdx) -> usize {
         self.store.text_unicode_len(container_idx).unwrap_or(0)
     }
@@ -1675,7 +1728,7 @@ impl DocState {
         self.store.text_utf8_len(container_idx).unwrap_or(0)
     }
 
-    pub(crate) fn has_decoded_container_state(&mut self, container_idx: ContainerIdx) -> bool {
+    pub fn has_decoded_container_state(&mut self, container_idx: ContainerIdx) -> bool {
         self.store.has_decoded_state(container_idx)
     }
 
@@ -1926,7 +1979,7 @@ impl DocState {
     }
 
     pub(crate) fn reset_to_empty_for_failed_snapshot_import(&mut self) {
-        let was_recording = self.is_recording();
+        let was_recording = self.recording_flags();
         self.frontiers = Frontiers::default();
         self.store = self.store.new_empty_same_backend(
             self.arena.clone(),
@@ -1937,9 +1990,7 @@ impl DocState {
         self.local_rollback_stack.clear();
         self.changed_idx_in_txn.clear();
         self.event_recorder = Default::default();
-        if was_recording {
-            self.start_recording();
-        }
+        self.restore_recording_flags(was_recording);
         self.dead_containers_cache = Default::default();
         self.alive_containers_cache = None;
     }
@@ -2137,7 +2188,9 @@ impl DocState {
     ) -> Option<ContainerIdx> {
         let flag = self.store.load_root_containers();
         // Same reasoning as `preferred_root_containers`: only top-level roots are eligible.
-        let roots = self.arena.top_level_root_containers(flag);
+        let roots = self
+            .arena
+            .top_level_root_containers_by_name(root_index, flag);
         let mut selected = None;
 
         for idx in roots {
@@ -2147,13 +2200,6 @@ impl DocState {
             if !self.store.contains_id(&id) {
                 continue;
             }
-            let Some(name) = self.root_container_name(idx) else {
-                continue;
-            };
-            if &name != root_index {
-                continue;
-            }
-
             let is_empty = self.root_container_is_empty(idx);
             match selected {
                 None => selected = Some((idx, is_empty)),
@@ -3337,6 +3383,7 @@ pub(crate) fn trigger_on_new_container(
 #[derive(Default, Clone)]
 pub(crate) struct EventRecorder {
     recording_diff: bool,
+    subscriber_recording: bool,
     // A batch of diffs will be converted to a event when
     // they cannot be merged with the next diff.
     diffs: Vec<InternalDocDiff<'static>>,

@@ -269,6 +269,26 @@ impl NormalBlock {
         key.extend_from_slice(&self.data[suffix_range]);
         (key.into(), value_range)
     }
+
+    #[inline]
+    fn cmp_key_at(&self, idx: usize, target: &[u8]) -> std::cmp::Ordering {
+        let (common_prefix_len, suffix_range, _) = self.entry_parts(idx);
+        let prefix = &self.first_key[..common_prefix_len];
+        if idx == 0 {
+            return prefix.cmp(target);
+        }
+        let cmp_len = common_prefix_len.min(target.len());
+        match prefix[..cmp_len].cmp(&target[..cmp_len]) {
+            std::cmp::Ordering::Equal => {
+                if target.len() < common_prefix_len {
+                    std::cmp::Ordering::Greater
+                } else {
+                    self.data[suffix_range].cmp(&target[common_prefix_len..])
+                }
+            }
+            ord => ord,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -611,7 +631,7 @@ impl BlockIter {
 
     pub fn peek_next_curr_key(&self) -> Option<Bytes> {
         if self.has_next() {
-            Some(Bytes::copy_from_slice(&self.next_key))
+            Some(self.next_key.clone())
         } else {
             None
         }
@@ -631,7 +651,7 @@ impl BlockIter {
 
     pub fn peek_back_curr_key(&self) -> Option<Bytes> {
         if self.has_next_back() {
-            Some(Bytes::copy_from_slice(&self.prev_key))
+            Some(self.prev_key.clone())
         } else {
             None
         }
@@ -676,15 +696,13 @@ impl BlockIter {
                 let mut right = block.offsets.len();
                 while left < right {
                     let mid = left + (right - left) / 2;
-                    self.seek_to_idx(mid);
-                    debug_assert!(self.has_next());
-                    if self.next_key == key {
-                        return;
-                    }
-                    if self.next_key < key {
-                        left = mid + 1;
-                    } else {
-                        right = mid;
+                    match block.cmp_key_at(mid, key) {
+                        std::cmp::Ordering::Equal => {
+                            self.seek_to_idx(mid);
+                            return;
+                        }
+                        std::cmp::Ordering::Less => left = mid + 1,
+                        std::cmp::Ordering::Greater => right = mid,
                     }
                 }
                 self.seek_to_idx(left);
@@ -707,13 +725,7 @@ impl BlockIter {
                 let mut right = block.offsets.len();
                 while left < right {
                     let mid = left + (right - left) / 2;
-                    self.back_to_idx(mid as isize);
-                    // prev idx <= next idx
-                    if !self.has_next_back() {
-                        return;
-                    }
-                    debug_assert!(self.has_next_back());
-                    if self.prev_key > key {
+                    if block.cmp_key_at(mid, key) == std::cmp::Ordering::Greater {
                         right = mid;
                     } else {
                         left = mid + 1;

@@ -983,6 +983,10 @@ impl InnerStore {
         self.kv.clone()
     }
 
+    pub(crate) fn kv(&self) -> &KvWrapper {
+        &self.kv
+    }
+
     pub(crate) fn decode(
         &mut self,
         bytes: bytes::Bytes,

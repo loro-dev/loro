@@ -233,6 +233,9 @@ pub(crate) fn for_each_possible_loser(
     deps: &Frontiers,
     mut f: impl FnMut(&Op, IdLp, ID),
 ) {
+    if oplog.vv().iter().all(|(&peer, _)| step.is_own_peer(peer)) {
+        return;
+    }
     let Some(deps_vv) = oplog.dag().frontiers_to_vv(deps) else {
         return;
     };
@@ -331,23 +334,16 @@ impl LoserScan {
         if self.slots == 0 {
             return Vec::new();
         }
-        let mut best: Vec<Option<(IdLp, ID)>> = vec![None; self.slots];
-        for_each_possible_loser(oplog, step, deps, |op, idlp, id| {
+        let mut best: Vec<Loser> = vec![None; self.slots];
+        for_each_possible_loser(oplog, step, deps, |op, idlp, _id| {
             let Some(slot) = Target::match_loser(op).and_then(|t| self.slot(t)) else {
                 return;
             };
-            if best[slot].is_none_or(|(b, _)| idlp > b) {
-                best[slot] = Some((idlp, id));
+            if best[slot].as_ref().is_none_or(|(b, _)| idlp > *b) {
+                best[slot] = Some((idlp, Self::value(op)));
             }
         });
-        best.into_iter()
-            .map(|found| {
-                let (idlp, id) = found?;
-                let change = oplog.get_change_at(id)?;
-                let op = change.ops().iter().find(|op| op.counter == id.counter)?;
-                Some((idlp, Self::value(op)))
-            })
-            .collect()
+        best
     }
 }
 

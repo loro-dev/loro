@@ -91,6 +91,20 @@ impl MapEntries {
         }
     }
 
+    #[inline]
+    fn get_str(&self, key: &str) -> Option<&MapValue> {
+        match self {
+            Self::SortedTiny(entries) => {
+                Self::debug_assert_sorted_tiny(entries);
+                entries
+                    .binary_search_by(|(entry_key, _)| entry_key.as_str().cmp(key))
+                    .ok()
+                    .map(|index| &entries[index].1)
+            }
+            Self::Tree(map) => map.get(&key.into()),
+        }
+    }
+
     fn insert(&mut self, key: InternalString, value: MapValue) -> Option<MapValue> {
         match self {
             Self::SortedTiny(entries) => {
@@ -323,7 +337,28 @@ impl ContainerState for MapState {
     }
 
     fn apply_diff(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> LoroResult<()> {
-        let _ = self.apply_diff_and_convert(diff, ctx);
+        let InternalDiff::Map(delta) = diff else {
+            unreachable!()
+        };
+        let mode = ctx.mode;
+        let force = matches!(mode, DiffMode::Checkout | DiffMode::Linear);
+        for (key, value) in delta.updated.into_iter() {
+            let Some(value) = value else {
+                assert_eq!(mode, DiffMode::Checkout);
+                self.remove(&key);
+                continue;
+            };
+            if force {
+                self.insert(key, value);
+            } else {
+                match self.map.get(&key) {
+                    Some(old_value) if old_value > &value => {}
+                    _ => {
+                        self.insert(key, value);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -492,8 +527,9 @@ impl MapState {
         ans
     }
 
+    #[inline]
     pub fn get(&self, k: &str) -> Option<&LoroValue> {
-        match self.map.get(&k.into()) {
+        match self.map.get_str(k) {
             Some(value) => match &value.value {
                 Some(v) => Some(v),
                 None => None,
@@ -506,8 +542,9 @@ impl MapState {
         self.size
     }
 
+    #[inline]
     pub fn get_last_edit_peer(&self, key: &str) -> Option<PeerID> {
-        self.map.get(&key.into()).map(|v| v.peer)
+        self.map.get_str(key).map(|v| v.peer)
     }
 }
 
@@ -555,10 +592,8 @@ mod snapshot {
             for p in peer_register.vec() {
                 w.write_all(&p.to_le_bytes()).unwrap();
             }
-            let mut keys: Vec<&InternalString> = self.map.iter().map(|(key, _)| key).collect();
-            keys.sort_unstable();
-            for key in keys.into_iter() {
-                let value = self.map.get(key).unwrap();
+            // `MapEntries` (both `SortedTiny` and `Tree`) already iterates keys in sorted order.
+            for (_, value) in self.map.iter() {
                 let peer_idx = peer_register.register(&value.peer);
                 leb128::write::unsigned(&mut w, peer_idx as u64).unwrap();
                 leb128::write::unsigned(&mut w, value.lamp as u64).unwrap();

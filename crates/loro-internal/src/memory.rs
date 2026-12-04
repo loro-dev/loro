@@ -1,41 +1,109 @@
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Default soft cap (16 MiB) for the shared process-wide KV block cache when
 /// global memory management is active.
 pub const DEFAULT_GLOBAL_BLOCK_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 static HEAP_TRACKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 static ALLOCATED_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 static PEAK_ALLOCATED_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+mod single_thread_heap_counters {
+    use core::cell::Cell;
+
+    // SAFETY: `wasm32` without the `atomics` target feature is strictly single-threaded.
+    pub(super) struct SingleThreadCell<T>(Cell<T>);
+    unsafe impl<T> Sync for SingleThreadCell<T> {}
+
+    impl<T: Copy> SingleThreadCell<T> {
+        pub(super) const fn new(v: T) -> Self {
+            Self(Cell::new(v))
+        }
+        #[inline(always)]
+        pub(super) fn get(&self) -> T {
+            self.0.get()
+        }
+        #[inline(always)]
+        pub(super) fn set(&self, v: T) {
+            self.0.set(v);
+        }
+    }
+
+    pub(super) static HEAP_TRACKER_ACTIVE: SingleThreadCell<bool> = SingleThreadCell::new(false);
+    pub(super) static ALLOCATED_HEAP_BYTES: SingleThreadCell<usize> = SingleThreadCell::new(0);
+    pub(super) static PEAK_ALLOCATED_HEAP_BYTES: SingleThreadCell<usize> = SingleThreadCell::new(0);
+}
 
 /// Marks global allocator byte tracking as active (used by `loro-wasm` `ReportingAlloc`).
 #[inline]
 pub fn enable_global_heap_tracker() {
-    HEAP_TRACKER_ACTIVE.store(true, Ordering::Release);
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        single_thread_heap_counters::HEAP_TRACKER_ACTIVE.set(true);
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    {
+        HEAP_TRACKER_ACTIVE.store(true, Ordering::Release);
+    }
 }
 
 /// Returns whether a global allocator tracker is actively reporting live heap bytes.
 #[inline]
 pub fn heap_tracker_active() -> bool {
-    HEAP_TRACKER_ACTIVE.load(Ordering::Acquire)
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        single_thread_heap_counters::HEAP_TRACKER_ACTIVE.get()
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    {
+        HEAP_TRACKER_ACTIVE.load(Ordering::Acquire)
+    }
 }
 
 /// Records an allocation of `bytes` in the global heap tracker.
 #[inline(always)]
 pub fn record_global_alloc(bytes: usize) {
-    let prev = ALLOCATED_HEAP_BYTES.fetch_add(bytes, Ordering::Relaxed);
-    let next = prev.saturating_add(bytes);
-    if next > PEAK_ALLOCATED_HEAP_BYTES.load(Ordering::Relaxed) {
-        PEAK_ALLOCATED_HEAP_BYTES.fetch_max(next, Ordering::Relaxed);
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        let next = single_thread_heap_counters::ALLOCATED_HEAP_BYTES
+            .get()
+            .saturating_add(bytes);
+        single_thread_heap_counters::ALLOCATED_HEAP_BYTES.set(next);
+        if next > single_thread_heap_counters::PEAK_ALLOCATED_HEAP_BYTES.get() {
+            single_thread_heap_counters::PEAK_ALLOCATED_HEAP_BYTES.set(next);
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    {
+        let prev = ALLOCATED_HEAP_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        let next = prev.saturating_add(bytes);
+        if next > PEAK_ALLOCATED_HEAP_BYTES.load(Ordering::Relaxed) {
+            PEAK_ALLOCATED_HEAP_BYTES.fetch_max(next, Ordering::Relaxed);
+        }
     }
 }
 
 /// Records a deallocation of `bytes` in the global heap tracker.
 #[inline(always)]
 pub fn record_global_dealloc(bytes: usize) {
-    let _ = ALLOCATED_HEAP_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-        Some(cur.saturating_sub(bytes))
-    });
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        let next = single_thread_heap_counters::ALLOCATED_HEAP_BYTES
+            .get()
+            .saturating_sub(bytes);
+        single_thread_heap_counters::ALLOCATED_HEAP_BYTES.set(next);
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    {
+        let _ = ALLOCATED_HEAP_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(bytes))
+        });
+    }
 }
 
 /// Records a reallocation resize from `old_bytes` to `new_bytes` in the global heap tracker.
@@ -52,7 +120,14 @@ pub fn record_global_realloc(old_bytes: usize, new_bytes: usize) {
 #[inline]
 pub fn tracked_allocated_heap_bytes() -> u64 {
     if heap_tracker_active() {
-        ALLOCATED_HEAP_BYTES.load(Ordering::Relaxed) as u64
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            single_thread_heap_counters::ALLOCATED_HEAP_BYTES.get() as u64
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            ALLOCATED_HEAP_BYTES.load(Ordering::Relaxed) as u64
+        }
     } else {
         0
     }
@@ -62,7 +137,14 @@ pub fn tracked_allocated_heap_bytes() -> u64 {
 #[inline]
 pub fn tracked_peak_allocated_heap_bytes() -> u64 {
     if heap_tracker_active() {
-        PEAK_ALLOCATED_HEAP_BYTES.load(Ordering::Relaxed) as u64
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            single_thread_heap_counters::PEAK_ALLOCATED_HEAP_BYTES.get() as u64
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            PEAK_ALLOCATED_HEAP_BYTES.load(Ordering::Relaxed) as u64
+        }
     } else {
         0
     }

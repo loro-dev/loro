@@ -49,6 +49,9 @@ impl DocState {
     }
 
     pub(crate) fn is_deleted(&mut self, idx: ContainerIdx) -> bool {
+        if self.arena.is_top_level_root(idx) {
+            return false;
+        }
         #[cfg(not(debug_assertions))]
         {
             if self.dead_containers_cache.contains(&idx) {

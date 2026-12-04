@@ -126,6 +126,27 @@ impl StyleMeta {
         LoroValue::Map(self.to_map_without_null_value().into())
     }
 
+    /// Whether `self` and `other` produce the same effective attribute map
+    /// (ignoring `Null` entries, lamports, and peers) without allocating.
+    pub(crate) fn same_effective_values(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let mut self_non_null = 0usize;
+        for (key, item) in self.map.iter() {
+            if item.value.is_null() {
+                continue;
+            }
+            self_non_null += 1;
+            match other.map.get(key) {
+                Some(o) if o.value == item.value => {}
+                _ => return false,
+            }
+        }
+        let other_non_null = other.map.values().filter(|v| !v.value.is_null()).count();
+        self_non_null == other_non_null
+    }
+
     fn to_map_without_null_value(&self) -> FxHashMap<String, LoroValue> {
         self.map
             .iter()

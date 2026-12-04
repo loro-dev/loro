@@ -82,6 +82,11 @@ impl Observer {
         sub
     }
 
+    #[inline]
+    pub(crate) fn is_empty_fast(&self) -> bool {
+        self.inner.subscriber_set.is_empty_fast()
+    }
+
     pub(crate) fn emit(&self, doc_diff: DocDiff) {
         let mut panic = DeferredPanic::default();
         let success = self.emit_inner(doc_diff, &mut panic);
@@ -100,6 +105,9 @@ impl Observer {
     fn emit_inner(&self, doc_diff: DocDiff, panic: &mut DeferredPanic) -> bool {
         let inner = &self.inner;
         if inner.subscriber_set.is_empty_fast() {
+            inner
+                .has_container_subs
+                .store(false, std::sync::atomic::Ordering::Release);
             return true;
         }
         let has_container_subs = inner
@@ -108,16 +116,30 @@ impl Observer {
         let mut container_events_map: FxHashMap<ContainerIdx, SmallVec<[&ContainerDiff; 1]>> =
             Default::default();
         if has_container_subs {
-            for container_diff in doc_diff.diff.iter() {
-                self.arena
-                    .with_ancestors(container_diff.idx, |ancestor, _| {
-                        if inner.subscriber_set.may_include(&Some(ancestor)) {
-                            container_events_map
-                                .entry(ancestor)
-                                .or_default()
-                                .push(container_diff);
-                        }
-                    });
+            let mut still_has_container_subs = true;
+            inner
+                .subscriber_set
+                .with_included_checker(|may_include, has_other_than| {
+                    if !has_other_than(&None) {
+                        still_has_container_subs = false;
+                        return;
+                    }
+                    for container_diff in doc_diff.diff.iter() {
+                        self.arena
+                            .with_ancestors(container_diff.idx, |ancestor, _| {
+                                if may_include(&Some(ancestor)) {
+                                    container_events_map
+                                        .entry(ancestor)
+                                        .or_default()
+                                        .push(container_diff);
+                                }
+                            });
+                    }
+                });
+            if !still_has_container_subs {
+                inner
+                    .has_container_subs
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
         }
 

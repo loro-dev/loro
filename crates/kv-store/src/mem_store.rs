@@ -306,15 +306,13 @@ impl MemKvStore {
             return false;
         }
 
-        if self.mem_table.contains_key(key) {
-            return !self.mem_table.get(key).unwrap().is_empty();
+        if let Some(v) = self.mem_table.get(key) {
+            return !v.is_empty();
         }
 
         for table in self.ss_table.iter().rev() {
-            if table.contains_key(key) {
-                if let Some(v) = table.get(key) {
-                    return !v.is_empty();
-                }
+            if let Some(v) = table.get(key) {
+                return !v.is_empty();
             }
         }
         false
@@ -366,7 +364,9 @@ impl MemKvStore {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.scan(Bound::Unbounded, Bound::Unbounded)
+            .next()
+            .is_none()
     }
 
     pub fn size(&self) -> usize {

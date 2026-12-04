@@ -24,15 +24,23 @@ pub(crate) struct PendingChange {
     // the DAG. Resolve it when the change can be applied.
     pub(crate) change: Change,
     pub(crate) estimated_bytes: usize,
+    /// True when this change does not directly depend on its own-peer predecessor
+    /// (`counter > 0 && !deps.contains(id.inc(-1))`), so arriving history could
+    /// still resolve its transitive causal graph and require re-checking its
+    /// predecessor inclusion in `check_changes_include_predecessors`.
+    pub(crate) predecessor_needs_recheck: bool,
 }
 
 impl PendingChange {
     #[inline]
     pub(crate) fn new(change: Change) -> Self {
         let estimated_bytes = change_estimated_bytes(&change);
+        let predecessor_needs_recheck =
+            change.id.counter > 0 && !change.deps.iter().any(|dep| dep == change.id.inc(-1));
         Self {
             change,
             estimated_bytes,
+            predecessor_needs_recheck,
         }
     }
 }
@@ -66,6 +74,7 @@ pub(crate) struct PendingChanges {
     /// lowered, except by rollback.
     awaited: FxHashMap<PeerID, Counter>,
     used_bytes: usize,
+    unresolved_predecessor_count: usize,
 }
 
 fn change_estimated_bytes(change: &Change) -> usize {
@@ -251,6 +260,11 @@ impl PendingChanges {
         self.changes.is_empty()
     }
 
+    #[inline]
+    pub(super) fn unresolved_predecessor_count(&self) -> usize {
+        self.unresolved_predecessor_count
+    }
+
     pub(crate) fn used_bytes(&self) -> usize {
         self.used_bytes
     }
@@ -270,10 +284,14 @@ impl PendingChanges {
 
     fn recompute_used_bytes(&mut self) {
         let mut total = 0usize;
+        let mut unresolved = 0usize;
         for tree in self.changes.values() {
             for slot in tree.values() {
                 for pc in slot {
                     total = total.saturating_add(pc.estimated_bytes);
+                    if pc.predecessor_needs_recheck {
+                        unresolved += 1;
+                    }
                 }
             }
         }
@@ -281,6 +299,7 @@ impl PendingChanges {
             total = total.saturating_add(spans.spans.len().saturating_mul(64));
         }
         self.used_bytes = total;
+        self.unresolved_predecessor_count = unresolved;
     }
 
     /// The claimed spans of `peer` overlapping `start..end`, in order, each with the
@@ -573,6 +592,7 @@ impl OpLog {
             ..
         } = self;
         let delta = change.estimated_bytes;
+        let needs_recheck = change.predecessor_needs_recheck;
         if let Some(rollback) = import_rollback.as_mut() {
             let pre_len = pending_changes.slot_len(missing_dep.peer, missing_dep.counter);
             rollback.pending.record_added(missing_dep, pre_len);
@@ -586,6 +606,9 @@ impl OpLog {
             .or_default()
             .push(change);
         pending_changes.used_bytes = pending_changes.used_bytes.saturating_add(delta);
+        if needs_recheck {
+            pending_changes.unresolved_predecessor_count += 1;
+        }
     }
 
     fn push_pending_change(
@@ -715,26 +738,47 @@ impl OpLog {
         let mut dropped_trimmed = false;
         while let Some(id) = new_ids.pop() {
             let known_end = self.vv().get(&id.peer).copied().unwrap_or(0);
+            if known_end <= 0 {
+                continue;
+            }
             let rollback = self.import_rollback.as_mut().map(|r| &mut r.pending);
             self.pending_changes
                 .release_claims_below(id.peer, known_end, rollback);
+            let upper_excl = known_end.min(id.counter.saturating_add(1));
+            if upper_excl <= 0 {
+                continue;
+            }
             let Some(tree) = self.pending_changes.changes.get_mut(&id.peer) else {
                 continue;
             };
 
             let mut to_remove = Vec::new();
-            for (cnt, _) in tree.range_mut(0..=id.counter) {
-                to_remove.push(*cnt);
+            for (&cnt, _) in tree.range(0..upper_excl) {
+                to_remove.push(cnt);
+            }
+            if to_remove.is_empty() {
+                continue;
             }
 
             let mut pending_set = Vec::with_capacity(to_remove.len());
             for cnt in to_remove {
                 let pending_changes = tree.remove(&cnt).unwrap();
-                let removed_bytes: usize = pending_changes.iter().map(|c| c.estimated_bytes).sum();
+                let mut removed_bytes = 0usize;
+                let mut removed_unresolved = 0usize;
+                for c in &pending_changes {
+                    removed_bytes = removed_bytes.saturating_add(c.estimated_bytes);
+                    if c.predecessor_needs_recheck {
+                        removed_unresolved += 1;
+                    }
+                }
                 self.pending_changes.used_bytes = self
                     .pending_changes
                     .used_bytes
                     .saturating_sub(removed_bytes);
+                self.pending_changes.unresolved_predecessor_count = self
+                    .pending_changes
+                    .unresolved_predecessor_count
+                    .saturating_sub(removed_unresolved);
                 if let Some(rollback) = self.import_rollback.as_mut() {
                     rollback
                         .pending

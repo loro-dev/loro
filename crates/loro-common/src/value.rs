@@ -869,12 +869,7 @@ pub mod wasm {
                 LoroValue::List(list.into())
             } else if js_value.is_instance_of::<Uint8Array>() {
                 let array = js_value.unchecked_into::<Uint8Array>();
-                let mut binary = Vec::new();
-                for i in 0..array.length() {
-                    binary.push(array.get_index(i));
-                }
-
-                LoroValue::Binary(binary.into())
+                LoroValue::Binary(array.to_vec().into())
             } else if js_value.is_object() {
                 let object = js_value.unchecked_into::<Object>();
                 let mut map = FxHashMap::default();

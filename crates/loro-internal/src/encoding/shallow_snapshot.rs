@@ -592,12 +592,13 @@ fn latest_state_overlay_kv(
     }
 
     state.ensure_all_alive_containers()?;
-    state.store.encode();
+    state.store.flush();
     retain_created_after_root(state, root_vv, alive_c_bytes);
 
-    let new_kv = state.store.get_kv_clone();
-    new_kv.remove_same(shallow_root_state_kv);
-    new_kv.retain_keys(alive_c_bytes);
+    let new_kv = state
+        .store
+        .kv()
+        .diff_retained(shallow_root_state_kv, alive_c_bytes);
     Ok(Some(new_kv))
 }
 

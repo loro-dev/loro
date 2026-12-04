@@ -1005,6 +1005,7 @@ impl Transaction {
             (oplog, state, change)
         };
 
+        state.sync_subscriber_recording(!doc.observer.is_empty_fast());
         let diff = if state.is_recording() {
             Some(change_to_diff(
                 &change,
@@ -1906,12 +1907,15 @@ fn build_compact_local_inverse(
     if cid.is_mergeable() {
         return None;
     }
-    let compact_insert = (!crate::undo::created_in(&cid, span)).then_some((cid, pos, len));
+    let mut compact_inserts = crate::undo::CompactInserts::None;
+    if !crate::undo::created_in(&cid, span) {
+        compact_inserts.push(cid, pos, len);
+    }
     Some(crate::undo::LocalInverse::new(
         crate::undo::CommitInverse {
             span,
             diff: crate::undo::DiffBatch::default(),
-            compact_insert,
+            compact_inserts,
             map_values_after: FxHashMap::default(),
             movable: Vec::new(),
             counter_ops: Vec::new(),
@@ -1937,6 +1941,66 @@ fn build_local_inverse(
     }] = ops.as_slice()
     {
         return build_compact_local_inverse(*container, *pos, *len, span, deps, &arena);
+    }
+    // Fast path: if every op in the transaction is a CompactInsert and per-container
+    // insertions are contiguous (up to 16 distinct containers), stay in compact form.
+    if ops
+        .iter()
+        .all(|op| matches!(op, RecordedOp::CompactInsert { .. }))
+    {
+        let mut by_idx: smallvec::SmallVec<[(ContainerIdx, u32, u32); 2]> =
+            smallvec::SmallVec::new();
+        let mut can_compact = true;
+        for op in &ops {
+            let RecordedOp::CompactInsert {
+                container,
+                pos,
+                len,
+            } = *op
+            else {
+                unreachable!()
+            };
+            if let Some((_, cur_pos, cur_len)) = by_idx.iter_mut().find(|(c, _, _)| *c == container)
+            {
+                if pos >= *cur_pos && pos <= cur_pos.saturating_add(*cur_len) {
+                    if let Some(new_len) = cur_len.checked_add(len) {
+                        *cur_len = new_len;
+                        continue;
+                    }
+                }
+                can_compact = false;
+                break;
+            } else if by_idx.len() < 16 {
+                by_idx.push((container, pos, len));
+            } else {
+                can_compact = false;
+                break;
+            }
+        }
+        if can_compact {
+            let mut compact_inserts = crate::undo::CompactInserts::None;
+            for (container, pos, len) in by_idx {
+                let cid = arena.idx_to_id(container)?;
+                if cid.is_mergeable() {
+                    return None;
+                }
+                if !crate::undo::created_in(&cid, span) {
+                    compact_inserts.push(cid, pos, len);
+                }
+            }
+            return Some(crate::undo::LocalInverse::new(
+                crate::undo::CommitInverse {
+                    span,
+                    diff: crate::undo::DiffBatch::default(),
+                    compact_inserts,
+                    map_values_after: FxHashMap::default(),
+                    movable: Vec::new(),
+                    counter_ops: Vec::new(),
+                    tree: Default::default(),
+                },
+                deps,
+            ));
+        }
     }
     let single_op = ops.len() == 1;
     let mut cids: FxHashMap<ContainerIdx, loro_common::ContainerID> = FxHashMap::default();
@@ -2039,7 +2103,7 @@ fn build_local_inverse(
     let mut commit = crate::undo::CommitInverse {
         span,
         diff,
-        compact_insert: None,
+        compact_inserts: crate::undo::CompactInserts::None,
         map_values_after,
         movable,
         counter_ops,

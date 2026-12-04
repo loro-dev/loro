@@ -185,6 +185,7 @@ pub(crate) struct DagCausalIter<'a, Dag> {
     out_degrees: FxHashMap<ID, usize>,
     succ: BTreeMap<ID, Vec<ID>>,
     stack: Vec<ID>,
+    in_stack: FxHashSet<ID>,
 }
 
 #[derive(Debug)]
@@ -287,6 +288,7 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
         // larger. Sort the starting nodes so the order is deterministic, and so
         // that `pop` replays the larger peer first.
         stack.sort_unstable();
+        let in_stack: FxHashSet<ID> = stack.iter().copied().collect();
 
         Ok(Self {
             dag,
@@ -295,6 +297,7 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
             out_degrees,
             succ,
             stack,
+            in_stack,
         })
     }
 }
@@ -316,6 +319,7 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
             }
 
             let node_id = self.stack.pop().unwrap();
+            self.in_stack.remove(&node_id);
             let (node, slice_from, slice_end, next_same_peer) = {
                 let target_span = self.target.get_mut(&node_id.peer).unwrap();
                 if node_id.counter != target_span.min() {
@@ -361,7 +365,7 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
             };
 
             if let Some(next_id) = next_same_peer {
-                if !self.out_degrees.contains_key(&next_id) && !self.stack.contains(&next_id) {
+                if !self.out_degrees.contains_key(&next_id) && self.in_stack.insert(next_id) {
                     self.stack.push(next_id);
                 }
             }
@@ -392,6 +396,7 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
                 self.succ.remove(&k);
             });
             while let Some((_, std::cmp::Reverse(id))) = heap.pop() {
+                self.in_stack.insert(id);
                 self.stack.push(id)
             }
 
@@ -618,6 +623,7 @@ mod tests {
             // This models the stale iterator state after `new()` saw one large
             // node and queued only the first peer segment.
             stack: vec![ID::new(1, 0)],
+            in_stack: [ID::new(1, 0)].into_iter().collect(),
         };
 
         let first = iter.next().expect("first segment should be yielded");
@@ -726,6 +732,7 @@ mod tests {
             out_degrees: Default::default(),
             succ: BTreeMap::default(),
             stack: vec![ID::new(1, 0)],
+            in_stack: [ID::new(1, 0)].into_iter().collect(),
         };
 
         let item = iter.next().expect("target slice should be yielded");

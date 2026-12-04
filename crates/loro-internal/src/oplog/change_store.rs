@@ -1842,13 +1842,18 @@ impl ChangeStore {
         if self.corrupt_block_error().is_err() {
             return;
         }
-        for mut span in latest_vv.sub_iter(start_vv) {
-            let counter_lower_bound = shallow_since_vv.get(&span.peer).copied().unwrap_or(0);
-            span.counter.start = span.counter.start.max(counter_lower_bound);
-            span.counter.end = span.counter.end.max(counter_lower_bound);
-            if span.counter.start >= span.counter.end {
-                continue;
-            }
+        let mut spans: Vec<IdSpan> = latest_vv
+            .sub_iter(start_vv)
+            .filter_map(|mut span| {
+                let counter_lower_bound = shallow_since_vv.get(&span.peer).copied().unwrap_or(0);
+                span.counter.start = span.counter.start.max(counter_lower_bound);
+                span.counter.end = span.counter.end.max(counter_lower_bound);
+                (span.counter.start < span.counter.end).then_some(span)
+            })
+            .collect();
+        // Sort by peer so SSTable lookups advance sequentially instead of thrashing block cache.
+        spans.sort_unstable_by_key(|s| s.peer);
+        for span in spans {
             if self.stream_span_blocks(span, w).is_err() {
                 return;
             }
@@ -2020,41 +2025,38 @@ mod mut_external_kv {
             let mut max_next_lamport: Lamport = 0;
             let mut max_timestamp = Timestamp::default();
 
-            // Many-peer snapshots typically have one block per peer starting at counter 0.
             // Because `ID::to_bytes()` is big-endian `(peer, counter)`, nonnegative IDs sorted
-            // by `(peer, 0)` match the SSTable's byte-lexicographic key order, allowing one
-            // sequential cursor pass instead of N binary searches.
-            if inner.mem_parsed_kv.is_empty()
-                && ids.len() >= 64
-                && ids.iter().all(|id| id.counter == 0)
-            {
+            // by `(peer, counter)` match the SSTable's byte-lexicographic key order, allowing one
+            // sequential cursor pass instead of N binary searches (even when some peers have counter > 0).
+            if inner.mem_parsed_kv.is_empty() && ids.len() >= 64 {
                 drop(inner);
-                let first_key = ids.first().unwrap().to_bytes();
+                let first_key = ID::new(ids.first().unwrap().peer, 0).to_bytes();
                 let last_key = ids.last().unwrap().to_bytes();
                 let mut scan = store
                     .scan(Bound::Included(&first_key), Bound::Included(&last_key))
                     .filter(|(k, _)| k.len() == 12);
                 let mut current = scan.next();
+                let mut last_le: Option<(Bytes, Bytes)> = None;
                 for &id in &ids {
                     let target_key = id.to_bytes();
                     while current
                         .as_ref()
-                        .is_some_and(|(k, _)| k.as_ref() < target_key.as_slice())
+                        .is_some_and(|(k, _)| k.as_ref() <= target_key.as_slice())
                     {
+                        last_le = current.take();
                         current = scan.next();
                     }
-                    let Some((k, bytes)) = current.take() else {
+                    let Some((k, bytes)) = last_le.as_ref() else {
                         return Err(LoroError::DecodeDataCorruptionError);
                     };
-                    if k.as_ref() != target_key.as_slice() {
+                    if ID::from_bytes(k).peer != id.peer {
                         return Err(LoroError::DecodeDataCorruptionError);
                     }
-                    let (lp, ts) = decode_lamport_and_timestamp_at(&bytes, id, None)
+                    let (lp, ts) = decode_lamport_and_timestamp_at(bytes, id, None)
                         .map_err(|_| LoroError::DecodeDataCorruptionError)?
                         .ok_or(LoroError::DecodeDataCorruptionError)?;
                     max_next_lamport = max_next_lamport.max(lp + 1);
                     max_timestamp = max_timestamp.max(ts);
-                    current = scan.next();
                 }
                 return Ok((max_next_lamport, max_timestamp));
             }

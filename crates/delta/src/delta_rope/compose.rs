@@ -460,6 +460,43 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
                 }
             }
         }
+        if this_value.rle_len() == 0 {
+            if let Some(DeltaItem::Retain {
+                len: retain_len, ..
+            }) = self.tree.get_elem(from.cursor.leaf)
+            {
+                if to.cursor.offset == *retain_len {
+                    if let Some(next) = self.tree.next_elem(from.cursor) {
+                        if matches!(
+                            self.tree.get_elem(next.leaf),
+                            Some(DeltaItem::Replace { .. })
+                        ) {
+                            let start = from.cursor.offset;
+                            self.tree.update_leaf(from.cursor.leaf, |item| {
+                                let DeltaItem::Retain {
+                                    len: retain_len, ..
+                                } = item
+                                else {
+                                    unreachable!()
+                                };
+                                *retain_len = start;
+                                (true, None, None)
+                            });
+                            if left_del_len > 0 {
+                                self.tree.update_leaf(next.leaf, |item| {
+                                    let DeltaItem::Replace { delete, .. } = item else {
+                                        unreachable!()
+                                    };
+                                    *delete += left_del_len;
+                                    (true, None, None)
+                                });
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         self.tree.update_leaf(from.cursor.leaf, |item| match item {
             DeltaItem::Retain {
                 len: retain_len, ..

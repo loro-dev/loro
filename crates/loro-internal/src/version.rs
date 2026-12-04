@@ -957,15 +957,13 @@ impl VersionVector {
         }
     }
 
+    #[inline]
     pub fn includes_vv(&self, other: &VersionVector) -> bool {
-        match self.partial_cmp(other) {
-            Some(ord) => match ord {
-                Ordering::Less => false,
-                Ordering::Equal => true,
-                Ordering::Greater => true,
-            },
-            None => false,
-        }
+        other.iter().all(|(peer, &other_end)| {
+            let other_end = normalize_vv_counter(other_end);
+            other_end == 0
+                || normalize_vv_counter(self.get(peer).copied().unwrap_or(0)) >= other_end
+        })
     }
 
     pub fn includes_id(&self, id: ID) -> bool {

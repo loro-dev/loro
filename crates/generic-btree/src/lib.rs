@@ -508,6 +508,27 @@ impl<B: BTreeTrait> BTree<B> {
     }
 
     pub fn insert_by_path(&mut self, cursor: Cursor, data: B::Elem) -> (Cursor, SplittedLeaves) {
+        self.insert_by_path_inner(cursor, data, false)
+    }
+
+    /// Like [`Self::insert_by_path`], but when splitting a leaf, retains the
+    /// original [`LeafIndex`] on the larger half and allocates the new
+    /// [`LeafIndex`] (reported in `SplittedLeaves`) for the smaller half.
+    /// Safe when the caller does not rely on `cursor.leaf` remaining the left half.
+    pub fn insert_by_path_keep_larger(
+        &mut self,
+        cursor: Cursor,
+        data: B::Elem,
+    ) -> (Cursor, SplittedLeaves) {
+        self.insert_by_path_inner(cursor, data, true)
+    }
+
+    fn insert_by_path_inner(
+        &mut self,
+        cursor: Cursor,
+        data: B::Elem,
+        keep_larger_half: bool,
+    ) -> (Cursor, SplittedLeaves) {
         let index = cursor.leaf;
         let leaf = self.leaf_nodes.get_mut(index.0).unwrap();
         let mut parent_idx = leaf.parent();
@@ -543,7 +564,7 @@ impl<B: BTreeTrait> BTree<B> {
                         insert_slot: insert_index,
                         new_leaf,
                         ..
-                    } = self.split_leaf_if_needed(cursor);
+                    } = self.split_leaf_if_needed_inner(cursor, keep_larger_half);
                     parent_idx = ArenaIndex::Internal(parent_index);
                     let child = self.alloc_leaf_child(data, parent_index);
                     let ans = child.arena;
@@ -587,6 +608,16 @@ impl<B: BTreeTrait> BTree<B> {
     ///
     /// This method should be called when inserting at target pos.
     fn split_leaf_if_needed(&mut self, pos: Cursor) -> SplitInfo {
+        self.split_leaf_if_needed_inner(pos, false)
+    }
+
+    /// Split a leaf node at offset if it's not the start/end of the leaf node.
+    ///
+    /// When `keep_larger_half` is true (safe when no other live cursors reference
+    /// the left prefix of `pos.leaf`), the larger side retains `pos.leaf` and the
+    /// smaller side receives the newly allocated `LeafIndex` reported in `new_leaf`.
+    /// This bounds per-element `LeafIndex` churn to O(log L) across repeated splits.
+    fn split_leaf_if_needed_inner(&mut self, pos: Cursor, keep_larger_half: bool) -> SplitInfo {
         let leaf = self.leaf_nodes.get_mut(pos.leaf.0).unwrap();
         let parent_idx = leaf.parent;
         let parent = self.in_nodes.get_mut(leaf.parent).unwrap();
@@ -599,7 +630,7 @@ impl<B: BTreeTrait> BTree<B> {
             .unwrap();
         // A nonzero offset leaves this leaf immediately before the insertion,
         // including when it is split into left and right halves below.
-        let left_neighbour = if pos.offset > 0 {
+        let mut left_neighbour = if pos.offset > 0 {
             Some(pos.leaf)
         } else if leaf_slot == 0 {
             None
@@ -619,10 +650,11 @@ impl<B: BTreeTrait> BTree<B> {
             }
             leaf_slot + 1
         } else {
+            let total_len = leaf.elem.rle_len();
             assert!(
-                pos.offset < leaf.elem.rle_len(),
+                pos.offset < total_len,
                 "elem.rle_len={} but pos.offset={} Elem:{:?}",
-                leaf.elem.rle_len(),
+                total_len,
                 pos.offset,
                 &leaf.elem
             );
@@ -630,35 +662,65 @@ impl<B: BTreeTrait> BTree<B> {
             if parent.children.len() + 1 >= MAX_CHILDREN_NUM {
                 self.split(ArenaIndex::Internal(parent_idx));
                 // parent may be changed because of splitting
-                return self.split_leaf_if_needed(pos);
+                return self.split_leaf_if_needed_inner(pos, keep_larger_half);
             }
 
-            let new_leaf = leaf.split(pos.offset);
-            let left_cache = B::get_elem_cache(&leaf.elem);
-            let cache = B::get_elem_cache(&new_leaf.elem);
-            // alloc new leaf node
-            let leaf_arena_index = {
-                let arena_index = self.leaf_nodes.insert(new_leaf);
-                ArenaIndex::Leaf(arena_index)
-            };
-            rt_new_leaf = Some(leaf_arena_index);
-            new_pos = Some(Cursor {
-                leaf: leaf_arena_index.unwrap().into(),
-                offset: 0,
-            });
-            parent.children[leaf_slot].cache = left_cache;
-            parent
-                .children
-                .insert(
-                    leaf_slot + 1,
-                    Child {
-                        arena: leaf_arena_index,
-                        cache,
-                    },
-                )
-                .unwrap();
+            let right_leaf = leaf.split(pos.offset);
+            if keep_larger_half && pos.offset < total_len - pos.offset {
+                // Keep the original LeafIndex on the larger right half; allocate a
+                // new LeafIndex for the smaller left half.
+                let left_leaf = std::mem::replace(leaf, right_leaf);
+                let right_cache = B::get_elem_cache(&leaf.elem);
+                let left_cache = B::get_elem_cache(&left_leaf.elem);
+                let left_arena_index = {
+                    let arena_index = self.leaf_nodes.insert(left_leaf);
+                    ArenaIndex::Leaf(arena_index)
+                };
+                rt_new_leaf = Some(left_arena_index);
+                left_neighbour = Some(left_arena_index.unwrap().into());
+                new_pos = Some(Cursor {
+                    leaf: pos.leaf,
+                    offset: 0,
+                });
+                parent.children[leaf_slot].cache = right_cache;
+                parent
+                    .children
+                    .insert(
+                        leaf_slot,
+                        Child {
+                            arena: left_arena_index,
+                            cache: left_cache,
+                        },
+                    )
+                    .unwrap();
+                leaf_slot + 1
+            } else {
+                let left_cache = B::get_elem_cache(&leaf.elem);
+                let cache = B::get_elem_cache(&right_leaf.elem);
+                // alloc new leaf node
+                let leaf_arena_index = {
+                    let arena_index = self.leaf_nodes.insert(right_leaf);
+                    ArenaIndex::Leaf(arena_index)
+                };
+                rt_new_leaf = Some(leaf_arena_index);
+                new_pos = Some(Cursor {
+                    leaf: leaf_arena_index.unwrap().into(),
+                    offset: 0,
+                });
+                parent.children[leaf_slot].cache = left_cache;
+                parent
+                    .children
+                    .insert(
+                        leaf_slot + 1,
+                        Child {
+                            arena: leaf_arena_index,
+                            cache,
+                        },
+                    )
+                    .unwrap();
 
-            leaf_slot + 1
+                leaf_slot + 1
+            }
         };
 
         SplitInfo {
@@ -1065,6 +1127,154 @@ impl<B: BTreeTrait> BTree<B> {
         splitted
     }
 
+    /// Like [`Self::update`], and merges any adjacent leaves in or bordering the
+    /// updated range that satisfy [`Mergeable::can_merge`].
+    pub fn update_and_merge<F>(&mut self, range: Range<Cursor>, f: &mut F) -> SplittedLeaves
+    where
+        F: FnMut(&mut B::Elem) -> Option<B::CacheDiff>,
+    {
+        let mut splitted = SplittedLeaves::default();
+        let start = range.start;
+        let SplitInfo {
+            new_pos: end,
+            new_leaf,
+            ..
+        } = self.split_leaf_if_needed(range.end);
+        splitted.push_option(new_leaf);
+        let SplitInfo {
+            new_pos: start,
+            new_leaf,
+            ..
+        } = self.split_leaf_if_needed(start);
+        splitted.push_option(new_leaf);
+        let Some(start) = start else {
+            return splitted;
+        };
+        let start_leaf = start.leaf;
+        let mut prev_leaf = self.prev_elem(start).map(|c| c.leaf);
+        let mut path = self.get_path(start_leaf.into());
+        let mut dirty_map: LeafDirtyMap<B::CacheDiff> = FxHashMap::default();
+        let mut to_remove = Vec::default();
+        let mut merges: Vec<(LeafIndex, LeafIndex)> = Vec::new();
+
+        loop {
+            let current_leaf = path.last().unwrap();
+            if let Some(end) = end {
+                if current_leaf.arena.unwrap_leaf() == end.leaf.0 {
+                    break;
+                }
+            }
+
+            let leaf_idx = LeafIndex(current_leaf.arena.unwrap_leaf());
+            let (can_remove, cache_diff) = {
+                let node = self.leaf_nodes.get_mut(leaf_idx.0).unwrap();
+                let diff = f(&mut node.elem);
+                (node.elem.can_remove(), diff)
+            };
+            if can_remove {
+                to_remove.push(current_leaf.arena);
+            } else {
+                if let Some(diff) = cache_diff {
+                    add_leaf_dirty_map(current_leaf.arena, &mut dirty_map, diff);
+                }
+                if let Some(prev) = prev_leaf {
+                    if prev != leaf_idx
+                        && self
+                            .leaf_nodes
+                            .get(prev.0)
+                            .unwrap()
+                            .elem
+                            .can_merge(&self.leaf_nodes.get(leaf_idx.0).unwrap().elem)
+                    {
+                        merges.push((prev, leaf_idx));
+                    } else {
+                        prev_leaf = Some(leaf_idx);
+                    }
+                } else {
+                    prev_leaf = Some(leaf_idx);
+                }
+            }
+
+            if !self.next_sibling(&mut path) {
+                break;
+            }
+        }
+
+        if let (Some(prev), Some(end_c)) = (prev_leaf, end) {
+            if prev != end_c.leaf
+                && self
+                    .leaf_nodes
+                    .get(prev.0)
+                    .unwrap()
+                    .elem
+                    .can_merge(&self.leaf_nodes.get(end_c.leaf.0).unwrap().elem)
+            {
+                merges.push((prev, end_c.leaf));
+            }
+        }
+
+        if !dirty_map.is_empty() {
+            self.update_dirty_cache_map(dirty_map);
+        } else {
+            self.in_nodes
+                .get(self.root.unwrap_internal())
+                .unwrap()
+                .calc_cache(&mut self.root_cache, None);
+        }
+
+        for leaf in to_remove {
+            self.remove_leaf(Cursor {
+                leaf: leaf.unwrap().into(),
+                offset: 0,
+            });
+        }
+
+        let mut i = 0;
+        while i < merges.len() {
+            let target = merges[i].0;
+            let mut j = i;
+            while j < merges.len() && merges[j].0 == target {
+                let absorbed = merges[j].1;
+                let absorbed_elem = self
+                    .remove_leaf(Cursor {
+                        leaf: absorbed,
+                        offset: 0,
+                    })
+                    .unwrap();
+                self.leaf_nodes
+                    .get_mut(target.0)
+                    .unwrap()
+                    .elem
+                    .merge_right(&absorbed_elem);
+                j += 1;
+            }
+            self.recursive_update_cache(target.into(), B::USE_DIFF, None);
+            i = j;
+        }
+        splitted
+    }
+
+    /// Merge `leaf` into its immediately preceding leaf if they satisfy
+    /// [`Mergeable::can_merge`].
+    pub fn merge_with_prev_if_possible(&mut self, leaf: LeafIndex) {
+        let Some(prev) = self.prev_elem(Cursor { leaf, offset: 0 }).map(|c| c.leaf) else {
+            return;
+        };
+        let can_merge = match (self.leaf_nodes.get(prev.0), self.leaf_nodes.get(leaf.0)) {
+            (Some(p), Some(c)) => p.elem.can_merge(&c.elem),
+            _ => false,
+        };
+        if can_merge {
+            let absorbed = self.remove_leaf(Cursor { leaf, offset: 0 }).unwrap();
+            self.leaf_nodes
+                .get_mut(prev.0)
+                .unwrap()
+                .elem
+                .merge_right(&absorbed);
+            self.recursive_update_cache(prev.into(), B::USE_DIFF, None);
+        }
+    }
+
     /// Prefer begin of the next leaf node than end of the current leaf node
     ///
     /// When path.offset == leaf.rle_len(), this method will return
@@ -1438,27 +1648,47 @@ impl<B: BTreeTrait> BTree<B> {
                     f(&mut leaf_node.elem, a);
                 }
             } else {
-                let mut new_elems = Vec::new();
+                let mut new_elems = Vec::with_capacity(split_at.len());
+
+                // Sweep-line in O(m log m + total_overlap) instead of O(m^2):
+                // sort ranges by start and maintain only the ranges currently
+                // overlapping each elementary split interval.
+                let mut group = group;
+                group.sort_unstable_by_key(|(_, r, _)| r.start);
+                let mut next_range_idx = 0usize;
+                let mut active: Vec<usize> = Vec::new();
+                let advance_active =
+                    |seg_start: usize,
+                     next_range_idx: &mut usize,
+                     active: &mut Vec<usize>,
+                     group: &[(LeafIndex, Range<usize>, A)]| {
+                        active.retain(|&idx| group[idx].1.end > seg_start);
+                        while *next_range_idx < group.len()
+                            && group[*next_range_idx].1.start <= seg_start
+                        {
+                            if group[*next_range_idx].1.end > seg_start {
+                                active.push(*next_range_idx);
+                            }
+                            *next_range_idx += 1;
+                        }
+                    };
 
                 let first_split = split_at.first().copied().unwrap();
 
-                // handle first element
+                // handle first element [0, first_split)
                 let mut elem = leaf_node.elem.split(first_split);
-                for (_, r, a) in group.iter() {
-                    if r.start == 0 {
-                        f(&mut leaf_node.elem, a);
-                    }
+                advance_active(0, &mut next_range_idx, &mut active, &group);
+                for &idx in &active {
+                    f(&mut leaf_node.elem, &group[idx].2);
                 }
 
-                // handle elements in the middle
+                // handle elements in the middle [last_index, index)
                 let mut last_index = first_split;
                 for &index in split_at.iter().skip(1) {
                     let next_elem = elem.split(index - last_index);
-                    let cur_range = last_index..index;
-                    for (_, r, a) in group.iter() {
-                        if r.start <= cur_range.start && cur_range.end <= r.end {
-                            f(&mut elem, a);
-                        }
+                    advance_active(last_index, &mut next_range_idx, &mut active, &group);
+                    for &idx in &active {
+                        f(&mut elem, &group[idx].2);
                     }
 
                     new_elems.push(elem);
@@ -1466,11 +1696,10 @@ impl<B: BTreeTrait> BTree<B> {
                     last_index = index;
                 }
 
-                // handle the last element
-                for (_, r, a) in group.iter() {
-                    if r.end == len {
-                        f(&mut elem, a);
-                    }
+                // handle the last element [last_index, len)
+                advance_active(last_index, &mut next_range_idx, &mut active, &group);
+                for &idx in &active {
+                    f(&mut elem, &group[idx].2);
                 }
 
                 new_elems.push(elem);

@@ -112,6 +112,59 @@ impl KvWrapper {
         self.kv.lock().contains_key(key)
     }
 
+    /// Build a fresh `KvWrapper` containing only the entries in `self` whose key
+    /// is in `alive_keys` and whose value differs from `old_kv` (or is absent in `old_kv`).
+    ///
+    /// Performs a single 3-way sorted merge scan with zero point lookups and zero
+    /// tombstone insertions.
+    pub(crate) fn diff_retained(&self, old_kv: &KvWrapper, alive_keys: &BTreeSet<Vec<u8>>) -> Self {
+        let out = KvWrapper::new_mem();
+        if Arc::ptr_eq(&self.kv, &old_kv.kv) || alive_keys.is_empty() {
+            return out;
+        }
+
+        let this = self.kv.lock();
+        let other = old_kv.kv.lock();
+        let mut out_kv = out.kv.lock();
+
+        let cur_iter = this.scan(Bound::Unbounded, Bound::Unbounded);
+        let mut old_iter = other.scan(Bound::Unbounded, Bound::Unbounded).peekable();
+        let mut alive_iter = alive_keys.iter().peekable();
+
+        for (cur_k, cur_v) in cur_iter {
+            // Advance `alive_iter` to >= cur_k
+            while alive_iter
+                .peek()
+                .is_some_and(|ak| ak.as_slice() < cur_k.as_ref())
+            {
+                alive_iter.next();
+            }
+            let Some(ak) = alive_iter.peek() else {
+                break;
+            };
+            if ak.as_slice() != cur_k.as_ref() {
+                continue;
+            }
+            alive_iter.next();
+
+            // Advance `old_iter` to >= cur_k
+            while old_iter
+                .peek()
+                .is_some_and(|(ok, _)| ok.as_ref() < cur_k.as_ref())
+            {
+                old_iter.next();
+            }
+            let same_as_old = old_iter
+                .peek()
+                .is_some_and(|(ok, ov)| ok.as_ref() == cur_k.as_ref() && ov == &cur_v);
+            if !same_as_old {
+                out_kv.set(&cur_k, cur_v);
+            }
+        }
+        drop(out_kv);
+        out
+    }
+
     pub(crate) fn remove_same(&self, old_kv: &KvWrapper) {
         if Arc::ptr_eq(&self.kv, &old_kv.kv) {
             let mut this = self.kv.lock();

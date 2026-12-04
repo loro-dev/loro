@@ -375,13 +375,59 @@ impl ContainerWrapper {
         ctx: ContainerCreationContext,
         key: &str,
     ) -> Option<LoroValue> {
+        self.map_with_value(idx, ctx, key, Clone::clone)
+    }
+
+    pub fn map_with_value<R>(
+        &mut self,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+        key: &str,
+        f: impl FnOnce(&LoroValue) -> R,
+    ) -> Option<R> {
         match &mut self.data {
-            ContainerData::State(state) => state.as_map_state().unwrap().get(key).cloned(),
+            ContainerData::State(state) => state.as_map_state().unwrap().get(key).map(f),
             ContainerData::Lazy(_) => {
                 self.decode_value(idx, ctx).unwrap();
                 match &self.data {
-                    ContainerData::Lazy(lazy) => lazy.value.as_ref()?.as_map()?.get(key).cloned(),
-                    ContainerData::State(state) => state.as_map_state().unwrap().get(key).cloned(),
+                    ContainerData::Lazy(lazy) => lazy.value.as_ref()?.as_map()?.get(key).map(f),
+                    ContainerData::State(state) => state.as_map_state().unwrap().get(key).map(f),
+                }
+            }
+        }
+    }
+
+    pub fn for_each_map_entry(
+        &mut self,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+        mut f: impl FnMut(&str, &LoroValue),
+    ) {
+        match &mut self.data {
+            ContainerData::State(state) => {
+                for (key, value) in state.as_map_state().unwrap().iter() {
+                    if let Some(v) = value.value.as_ref() {
+                        f(key.as_ref(), v);
+                    }
+                }
+            }
+            ContainerData::Lazy(_) => {
+                self.decode_value(idx, ctx).unwrap();
+                match &self.data {
+                    ContainerData::Lazy(lazy) => {
+                        if let Some(map) = lazy.value.as_ref().and_then(|v| v.as_map()) {
+                            for (key, value) in map.iter() {
+                                f(key.as_str(), value);
+                            }
+                        }
+                    }
+                    ContainerData::State(state) => {
+                        for (key, value) in state.as_map_state().unwrap().iter() {
+                            if let Some(v) = value.value.as_ref() {
+                                f(key.as_ref(), v);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -572,26 +618,33 @@ impl ContainerWrapper {
         }
     }
 
-    pub fn list_values(
+    pub fn for_each_list_value(
         &mut self,
         idx: ContainerIdx,
         ctx: ContainerCreationContext,
-    ) -> Vec<LoroValue> {
+        mut f: impl FnMut(&LoroValue),
+    ) {
         match &mut self.data {
             ContainerData::State(state) => match self.kind {
-                ContainerType::List => state.as_list_state().unwrap().iter().cloned().collect(),
-                ContainerType::MovableList => state
-                    .as_movable_list_state()
-                    .unwrap()
-                    .iter()
-                    .cloned()
-                    .collect(),
-                _ => Vec::new(),
+                ContainerType::List => {
+                    for v in state.as_list_state().unwrap().iter() {
+                        f(v);
+                    }
+                }
+                ContainerType::MovableList => {
+                    for v in state.as_movable_list_state().unwrap().iter() {
+                        f(v);
+                    }
+                }
+                _ => {}
             },
-            ContainerData::Lazy(_) => match self.get_value(idx, ctx) {
-                LoroValue::List(list) => list.iter().cloned().collect(),
-                _ => Vec::new(),
-            },
+            ContainerData::Lazy(_) => {
+                if let LoroValue::List(list) = self.get_value(idx, ctx) {
+                    for v in list.iter() {
+                        f(v);
+                    }
+                }
+            }
         }
     }
 

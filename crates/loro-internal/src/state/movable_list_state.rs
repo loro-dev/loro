@@ -1169,8 +1169,12 @@ impl MovableListState {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &LoroValue> {
-        // PERF: can be optimized
-        (0..self.len()).map(move |i| self.get(i, IndexType::ForUser).unwrap())
+        self.inner.list().iter().filter_map(|list_item| {
+            list_item
+                .pointed_by
+                .as_ref()
+                .map(|elem_id| &self.inner.elements().get(elem_id).unwrap().value)
+        })
     }
 
     pub fn iter_with_last_move_id_and_elem_id(
@@ -1648,7 +1652,114 @@ impl ContainerState for MovableListState {
     }
 
     fn apply_diff(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> LoroResult<()> {
-        let _ = self.apply_diff_and_convert(diff, ctx);
+        let InternalDiff::MovableList(mut diff) = diff else {
+            unreachable!()
+        };
+        let mode = ctx.mode;
+        if cfg!(debug_assertions) {
+            self.inner.check_consistency();
+        }
+        let mut maybe_moved: rustc_hash::FxHashSet<CompactIdLp> = Default::default();
+        let need_compare = matches!(mode, DiffMode::Import);
+
+        {
+            let mut index = 0;
+            for delta_item in diff.list.iter() {
+                match delta_item {
+                    DeltaItem::Retain { retain, .. } => index += retain,
+                    DeltaItem::Insert { .. } => {}
+                    DeltaItem::Delete { delete, .. } => {
+                        self.inner
+                            .list_drain(index..index + delete, |elem_id, elem| {
+                                maybe_moved.insert(elem_id);
+                                if !matches!(mode, DiffMode::Checkout) {
+                                    if let Some(new_elem) = diff.elements.get_mut(&elem_id) {
+                                        if new_elem.value_id.is_none() {
+                                            new_elem.value = elem.value.clone();
+                                            new_elem.value_id = Some(elem.value_id);
+                                            new_elem.value_updated = false;
+                                        }
+                                        if new_elem.pos.is_none() {
+                                            new_elem.pos = Some(elem.pos);
+                                        }
+                                    }
+                                }
+                            });
+                    }
+                }
+            }
+        }
+
+        {
+            let mut index = 0;
+            for delta_item in diff.list.into_iter() {
+                match delta_item {
+                    DeltaItem::Retain { retain, .. } => index += retain,
+                    DeltaItem::Insert { insert, .. } => {
+                        let len = insert.len();
+                        self.list_insert_batch(index, insert.into_iter());
+                        index += len;
+                    }
+                    DeltaItem::Delete { .. } => {}
+                }
+            }
+        }
+
+        for (elem_id, delta_item) in diff.elements.into_iter() {
+            let crate::delta::ElementDelta {
+                pos,
+                value,
+                value_updated: _,
+                value_id,
+            } = delta_item;
+            match self.inner.elements().get(&elem_id).cloned() {
+                Some(elem) => {
+                    if let Some(value_id) =
+                        value_id.filter(|value_id| !need_compare || elem.value_id < *value_id)
+                    {
+                        if elem.value == value {
+                            if elem.value_id != value_id {
+                                self.inner.update_value(elem_id, value, value_id);
+                            }
+                        } else {
+                            maybe_moved.remove(&elem_id);
+                            self.inner.update_value(elem_id, value, value_id);
+                        }
+                    }
+
+                    if let Some(pos) = pos {
+                        if elem.pos != pos && (!need_compare || elem.pos < pos) {
+                            let result = self.inner.update_pos(elem_id, pos, false);
+                            if result.new_list_item_leaf.is_some() {
+                                maybe_moved.remove(&elem_id);
+                            }
+                            if !result.activate_new_list_item {
+                                self.inner.remove_elem_by_id(&elem_id);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let result = self.create_new_elem(
+                        elem_id,
+                        pos.expect("validated new movable-list element must have a position"),
+                        value,
+                        value_id.expect("validated new movable-list element must have a value id"),
+                    );
+                    if result.new_list_item_leaf.is_some() {
+                        maybe_moved.remove(&elem_id);
+                    }
+                    if !result.activate_new_list_item {
+                        self.inner.remove_elem_by_id(&elem_id);
+                    }
+                }
+            }
+        }
+
+        for elem_id in maybe_moved.iter() {
+            self.inner.remove_elem_by_id(elem_id);
+        }
+
         Ok(())
     }
 

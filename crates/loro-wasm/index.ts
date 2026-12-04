@@ -40,7 +40,7 @@ const CONTAINER_TYPES = [
 ];
 
 export function isContainerId(s: string): s is ContainerID {
-  return isValidContainerId(s);
+  return typeof s === "string" && s.startsWith("cid:") && isValidContainerId(s);
 }
 
 /**  Whether the value is a container.
@@ -344,7 +344,7 @@ LoroDoc.prototype.toJsonWithReplacer = function (
   const doc = this;
   const m = (key: string | number, value: Value): Value | undefined => {
     if (typeof value === "string") {
-      if (isContainerId(value) && !processed.has(value)) {
+      if (value.startsWith("cid:") && isContainerId(value) && !processed.has(value)) {
         processed.add(value);
         const container = doc.getContainerById(value);
         if (container == null) {
@@ -423,6 +423,16 @@ export function idStrToId(idStr: `${number}@${PeerID}`): OpId {
 
 const CALL_PENDING_EVENTS_WRAPPED = Symbol("loro.callPendingEventsWrapped");
 
+let pendingFlagBox: { active: boolean } | undefined;
+function flushPendingEvents() {
+  if (pendingFlagBox === undefined) {
+    pendingFlagBox = (LoroDoc as any)._pendingFlagBox();
+  }
+  if (pendingFlagBox!.active) {
+    callPendingEvents();
+  }
+}
+
 function decorateMethod(prototype: object, method: PropertyKey) {
   const descriptor = Object.getOwnPropertyDescriptor(prototype, method);
   if (!descriptor || typeof descriptor.value !== "function") {
@@ -462,10 +472,10 @@ function decorateMethod(prototype: object, method: PropertyKey) {
     } finally {
       if (result && typeof (result as Promise<unknown>).then === "function") {
         (result as Promise<unknown>).finally(() => {
-          callPendingEvents();
+          flushPendingEvents();
         });
       } else {
-        callPendingEvents();
+        flushPendingEvents();
       }
     }
   };
@@ -476,6 +486,80 @@ function decorateMethod(prototype: object, method: PropertyKey) {
     ...descriptor,
     value: wrapped,
   });
+}
+
+// Fast-path wrappers for hot WASM methods that otherwise pay extra FFI/serde overhead.
+{
+  const origCommit = LoroDoc.prototype.commit;
+  const fastCommit = function (this: LoroDoc, options?: any) {
+    try {
+      if (options == null) {
+        (this as any)._commitNoOpts();
+      } else {
+        origCommit.call(this, options);
+      }
+    } finally {
+      flushPendingEvents();
+    }
+  };
+  (fastCommit as any)[CALL_PENDING_EVENTS_WRAPPED] = true;
+  LoroDoc.prototype.commit = fastCommit as any;
+
+  const origTextInsert = LoroText.prototype.insert;
+  LoroText.prototype.insert = function (this: LoroText, index: number, content: string) {
+    if (typeof content === "string" && content.length === 1) {
+      const code = content.charCodeAt(0);
+      if (code < 0xd800 || code > 0xdfff) {
+        return (this as any)._insertCodeUnit(index, code);
+      }
+    }
+    return origTextInsert.call(this, index, content);
+  };
+
+  const origTextMark = LoroText.prototype.mark;
+  LoroText.prototype.mark = function (
+    this: LoroText,
+    range: { start: number; end: number },
+    key: string,
+    value: Value,
+  ) {
+    if (
+      range != null &&
+      typeof range === "object" &&
+      typeof key === "string" &&
+      Number.isInteger(range.start) &&
+      range.start >= 0 &&
+      range.start <= 0xffffffff &&
+      Number.isInteger(range.end) &&
+      range.end >= 0 &&
+      range.end <= 0xffffffff
+    ) {
+      return (this as any)._markRange(range.start, range.end, key, value);
+    }
+    return origTextMark.call(this, range, key, value);
+  };
+
+  const origTextUnmark = LoroText.prototype.unmark;
+  LoroText.prototype.unmark = function (
+    this: LoroText,
+    range: { start: number; end: number },
+    key: string,
+  ) {
+    if (
+      range != null &&
+      typeof range === "object" &&
+      typeof key === "string" &&
+      Number.isInteger(range.start) &&
+      range.start >= 0 &&
+      range.start <= 0xffffffff &&
+      Number.isInteger(range.end) &&
+      range.end >= 0 &&
+      range.end <= 0xffffffff
+    ) {
+      return (this as any)._unmarkRange(range.start, range.end, key);
+    }
+    return origTextUnmark.call(this, range, key);
+  };
 }
 
 function decorateMethods(prototype: object, methods: PropertyKey[]) {

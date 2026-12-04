@@ -587,11 +587,102 @@ impl UndoGroup {
 /// The inverse of one local commit, recorded while its ops were applied
 /// (`txn::LocalInverseRecorder`). Applying `diff` right after `span` gives the
 /// state at the commit's deps. See context/undo-log.md.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum CompactInserts {
+    #[default]
+    None,
+    One(ContainerID, u32, u32),
+    // Boxed to keep `size_of::<CompactInserts>()` identical to `Option<(ContainerID, u32, u32)>`
+    // for single-container commits and memory-budget accounting.
+    #[allow(clippy::box_collection)]
+    Many(Box<Vec<(ContainerID, u32, u32)>>),
+}
+
+impl CompactInserts {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::One(..) => 1,
+            Self::Many(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, cid: ContainerID, pos: u32, len: u32) {
+        match self {
+            Self::None => *self = Self::One(cid, pos, len),
+            Self::One(..) => {
+                let Self::One(c0, p0, l0) = std::mem::take(self) else {
+                    unreachable!()
+                };
+                *self = Self::Many(Box::new(vec![(c0, p0, l0), (cid, pos, len)]));
+            }
+            Self::Many(v) => v.push((cid, pos, len)),
+        }
+    }
+
+    #[inline]
+    fn find(&self, target: &ContainerID) -> Option<(u32, u32)> {
+        match self {
+            Self::None => None,
+            Self::One(c, p, l) => (c == target).then_some((*p, *l)),
+            Self::Many(v) => v
+                .iter()
+                .find(|(c, _, _)| c == target)
+                .map(|(_, p, l)| (*p, *l)),
+        }
+    }
+
+    #[inline]
+    fn find_mut(&mut self, target: &ContainerID) -> Option<&mut (ContainerID, u32, u32)> {
+        match self {
+            Self::None => None,
+            Self::One(..) => None,
+            Self::Many(v) => v.iter_mut().find(|(c, _, _)| c == target),
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(&ContainerID, u32, u32)) {
+        match self {
+            Self::None => {}
+            Self::One(c, p, l) => f(c, *p, *l),
+            Self::Many(v) => {
+                for (c, p, l) in v.iter() {
+                    f(c, *p, *l);
+                }
+            }
+        }
+    }
+
+    fn estimated_heap_bytes(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::One(cid, ..) => container_id_estimated_bytes(cid),
+            Self::Many(v) => {
+                std::mem::size_of::<Vec<(ContainerID, u32, u32)>>()
+                    + v.capacity() * std::mem::size_of::<(ContainerID, u32, u32)>()
+                    + v.iter()
+                        .map(|(cid, ..)| container_id_estimated_bytes(cid))
+                        .sum::<usize>()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CommitInverse {
     pub(crate) span: IdSpan,
     pub(crate) diff: DiffBatch,
-    pub(crate) compact_insert: Option<(ContainerID, u32, u32)>,
+    /// Pure compact Text/List insertions (one entry per distinct container).
+    /// Non-empty only when this commit holds no other diff/map/movable/counter/tree state.
+    pub(crate) compact_inserts: CompactInserts,
     /// The value each map key written by `span` has right after it. A checkout
     /// reports no change for a key whose value ends where it started (see
     /// [`prune_unchanged_map_entries`]).
@@ -637,68 +728,110 @@ fn counter_inverses<'a>(
     let _ = (commits, span, diff);
 }
 
+const MAX_COMPACT_INSERT_CONTAINERS: usize = 16;
+
 impl CommitInverse {
     fn try_coalesce_next(&mut self, next: &Self) -> bool {
-        let (Some((cid, pos, len)), Some((next_cid, next_pos, next_len))) =
-            (&mut self.compact_insert, &next.compact_insert)
-        else {
-            return false;
-        };
-        if cid != next_cid || *next_pos < *pos || *next_pos > pos.saturating_add(*len) {
+        if self.compact_inserts.is_empty() || next.compact_inserts.is_empty() {
             return false;
         }
-        let Some(merged_len) = len.checked_add(*next_len) else {
+        // Fast path: single container -> single container (common typing case).
+        if let (
+            CompactInserts::One(cid, pos, len),
+            CompactInserts::One(next_cid, next_pos, next_len),
+        ) = (&mut self.compact_inserts, &next.compact_inserts)
+        {
+            if cid == next_cid {
+                if *next_pos < *pos || *next_pos > pos.saturating_add(*len) {
+                    return false;
+                }
+                let Some(merged_len) = len.checked_add(*next_len) else {
+                    return false;
+                };
+                *len = merged_len;
+                self.span.counter.end = next.span.counter.end;
+                return true;
+            }
+        }
+        // Validate every entry in `next` before mutating `self`.
+        let mut valid = true;
+        let mut new_distinct = 0usize;
+        next.compact_inserts
+            .for_each(|next_cid, next_pos, next_len| {
+                if !valid {
+                    return;
+                }
+                if let Some((pos, len)) = self.compact_inserts.find(next_cid) {
+                    if next_pos < pos
+                        || next_pos > pos.saturating_add(len)
+                        || len.checked_add(next_len).is_none()
+                    {
+                        valid = false;
+                    }
+                } else {
+                    new_distinct += 1;
+                }
+            });
+        if !valid || self.compact_inserts.len() + new_distinct > MAX_COMPACT_INSERT_CONTAINERS {
             return false;
-        };
-        *len = merged_len;
+        }
+        next.compact_inserts
+            .for_each(|next_cid, next_pos, next_len| {
+                if let CompactInserts::One(cid, _, len) = &mut self.compact_inserts {
+                    if cid == next_cid {
+                        *len += next_len;
+                        return;
+                    }
+                } else if let Some((_, _, len)) = self.compact_inserts.find_mut(next_cid) {
+                    *len += next_len;
+                    return;
+                }
+                self.compact_inserts
+                    .push(next_cid.clone(), next_pos, next_len);
+            });
         self.span.counter.end = next.span.counter.end;
         true
     }
 
     fn compose_into(&self, target: &mut DiffBatch) {
-        if let Some((cid, pos, len)) = &self.compact_insert {
-            match target.cid_to_events.get_mut(cid) {
-                Some(Diff::Text(text)) => {
-                    assert!(
-                        !target.full_state,
-                        "cannot compose a full-state DiffBatch with an incremental one"
-                    );
-                    text.delete(*pos as usize, *len as usize);
+        if !self.compact_inserts.is_empty() {
+            self.compact_inserts.for_each(|cid, pos, len| {
+                match target.cid_to_events.get_mut(cid) {
+                    Some(Diff::Text(text)) => {
+                        assert!(
+                            !target.full_state,
+                            "cannot compose a full-state DiffBatch with an incremental one"
+                        );
+                        text.delete(pos as usize, len as usize);
+                    }
+                    Some(Diff::List(list)) => {
+                        assert!(
+                            !target.full_state,
+                            "cannot compose a full-state DiffBatch with an incremental one"
+                        );
+                        list.delete(pos as usize, len as usize);
+                    }
+                    Some(_) => {
+                        unreachable!("a compact insert inverse must compose with text or list")
+                    }
+                    None => {
+                        let op_diff = compact_insert_to_diff(cid, pos, len);
+                        target.compose_inverse_one(cid.clone(), op_diff);
+                    }
                 }
-                Some(Diff::List(list)) => {
-                    assert!(
-                        !target.full_state,
-                        "cannot compose a full-state DiffBatch with an incremental one"
-                    );
-                    list.delete(*pos as usize, *len as usize);
-                }
-                Some(_) => unreachable!("a compact insert inverse must compose with text or list"),
-                None => target.compose_inverse(self.materialize_diff()),
-            }
+            });
         } else {
             target.compose_inverse_ref(&self.diff);
         }
     }
 
     fn materialize_diff(&self) -> DiffBatch {
-        if let Some((cid, pos, len)) = &self.compact_insert {
+        if !self.compact_inserts.is_empty() {
             let mut diff = DiffBatch::default();
-            let op_diff = match cid.container_type() {
-                loro_common::ContainerType::Text => Diff::Text(
-                    loro_delta::DeltaRopeBuilder::new()
-                        .retain(*pos as usize, Default::default())
-                        .delete(*len as usize)
-                        .build(),
-                ),
-                loro_common::ContainerType::List => Diff::List(
-                    loro_delta::DeltaRopeBuilder::new()
-                        .retain(*pos as usize, Default::default())
-                        .delete(*len as usize)
-                        .build(),
-                ),
-                _ => unreachable!("compact_insert only stores Text or List insertions"),
-            };
-            diff.compose_inverse_one(cid.clone(), op_diff);
+            self.compact_inserts.for_each(|cid, pos, len| {
+                let op_diff = compact_insert_to_diff(cid, pos, len);
+                diff.compose_inverse_one(cid.clone(), op_diff);
+            });
             diff
         } else {
             self.diff.clone()
@@ -735,10 +868,7 @@ impl CommitInverse {
         std::mem::size_of::<Self>()
             + 2 * std::mem::size_of::<usize>()
             + self.diff.estimated_bytes()
-            + self
-                .compact_insert
-                .as_ref()
-                .map_or(0, |(cid, ..)| container_id_estimated_bytes(cid))
+            + self.compact_inserts.estimated_heap_bytes()
             + map_bytes
             + self.counter_ops.len() * std::mem::size_of::<(ContainerID, f64)>()
             + self.tree.estimated_bytes()
@@ -747,6 +877,24 @@ impl CommitInverse {
                 .iter()
                 .map(|r| r.estimated_bytes())
                 .sum::<usize>()
+    }
+}
+
+fn compact_insert_to_diff(cid: &ContainerID, pos: u32, len: u32) -> Diff {
+    match cid.container_type() {
+        loro_common::ContainerType::Text => Diff::Text(
+            loro_delta::DeltaRopeBuilder::new()
+                .retain(pos as usize, Default::default())
+                .delete(len as usize)
+                .build(),
+        ),
+        loro_common::ContainerType::List => Diff::List(
+            loro_delta::DeltaRopeBuilder::new()
+                .retain(pos as usize, Default::default())
+                .delete(len as usize)
+                .build(),
+        ),
+        _ => unreachable!("compact_inserts only stores Text or List insertions"),
     }
 }
 
@@ -805,13 +953,20 @@ impl LocalInverse {
         this.span.counter.end = b.span.counter.end;
         let mut iter = b.commits.iter();
         if let Some(first_b) = iter.next() {
-            let merged_first = if let Some(last_a) = this.commits.last_mut() {
-                last_a.compact_insert.is_some()
-                    && first_b.compact_insert.is_some()
-                    && Arc::make_mut(last_a).try_coalesce_next(first_b)
-            } else {
-                false
-            };
+            let mut merged_first = false;
+            if let Some(last_a) = this.commits.last_mut() {
+                if !last_a.compact_inserts.is_empty() && !first_b.compact_inserts.is_empty() {
+                    let before_bytes = last_a.estimated_bytes();
+                    if Arc::make_mut(last_a).try_coalesce_next(first_b) {
+                        let after_bytes = last_a.estimated_bytes();
+                        this.commits_bytes = this
+                            .commits_bytes
+                            .saturating_sub(before_bytes)
+                            .saturating_add(after_bytes);
+                        merged_first = true;
+                    }
+                }
+            }
             if !merged_first {
                 this.commits_bytes = this.commits_bytes.saturating_add(first_b.estimated_bytes());
                 this.commits.push(first_b.clone());
@@ -839,24 +994,12 @@ impl LocalInverse {
                 tree: only.tree.clone(),
             });
         }
-        if let Some((cid, pos, len)) = self.coalesced_compact_insert() {
+        if let Some(entries) = self.coalesced_compact_inserts() {
             let mut diff = DiffBatch::default();
-            let op_diff = match cid.container_type() {
-                loro_common::ContainerType::Text => Diff::Text(
-                    loro_delta::DeltaRopeBuilder::new()
-                        .retain(pos as usize, Default::default())
-                        .delete(len as usize)
-                        .build(),
-                ),
-                loro_common::ContainerType::List => Diff::List(
-                    loro_delta::DeltaRopeBuilder::new()
-                        .retain(pos as usize, Default::default())
-                        .delete(len as usize)
-                        .build(),
-                ),
-                _ => unreachable!("compact_insert only stores Text or List insertions"),
-            };
-            diff.compose_inverse_one(cid, op_diff);
+            for (cid, pos, len) in entries {
+                let op_diff = compact_insert_to_diff(&cid, pos, len);
+                diff.compose_inverse_one(cid, op_diff);
+            }
             drop_containers_created_in(&mut diff, self.span);
             return Some(SealedInverse {
                 span: self.span,
@@ -869,7 +1012,7 @@ impl LocalInverse {
         let mut sealed = CommitInverse {
             span: self.span,
             diff: DiffBatch::default(),
-            compact_insert: None,
+            compact_inserts: CompactInserts::None,
             map_values_after: FxHashMap::default(),
             movable: Vec::new(),
             counter_ops: Vec::new(),
@@ -914,17 +1057,52 @@ impl LocalInverse {
         })
     }
 
-    fn coalesced_compact_insert(&self) -> Option<(ContainerID, u32, u32)> {
-        let (cid, pos, first_len) = self.commits.first()?.compact_insert.as_ref()?;
-        let mut len = *first_len;
+    fn coalesced_compact_inserts(&self) -> Option<SmallVec<[(ContainerID, u32, u32); 1]>> {
+        let first = self.commits.first()?;
+        if first.compact_inserts.is_empty() {
+            return None;
+        }
+        let mut merged: SmallVec<[(ContainerID, u32, u32); 1]> = SmallVec::new();
+        first
+            .compact_inserts
+            .for_each(|cid, pos, len| merged.push((cid.clone(), pos, len)));
         for commit in &self.commits[1..] {
-            let (next_cid, next_pos, next_len) = commit.compact_insert.as_ref()?;
-            if next_cid != cid || *next_pos < *pos || *next_pos > pos.checked_add(len)? {
+            if commit.compact_inserts.is_empty() {
                 return None;
             }
-            len = len.checked_add(*next_len)?;
+            let mut ok = true;
+            commit
+                .compact_inserts
+                .for_each(|next_cid, next_pos, next_len| {
+                    if !ok {
+                        return;
+                    }
+                    if let Some((_, pos, len)) =
+                        merged.iter_mut().find(|(cid, _, _)| cid == next_cid)
+                    {
+                        let Some(max_pos) = pos.checked_add(*len) else {
+                            ok = false;
+                            return;
+                        };
+                        if next_pos < *pos || next_pos > max_pos {
+                            ok = false;
+                            return;
+                        }
+                        match len.checked_add(next_len) {
+                            Some(new_len) => *len = new_len,
+                            None => ok = false,
+                        }
+                    } else if merged.len() < MAX_COMPACT_INSERT_CONTAINERS {
+                        merged.push((next_cid.clone(), next_pos, next_len));
+                    } else {
+                        ok = false;
+                    }
+                });
+            if !ok {
+                return None;
+            }
         }
-        Some((cid.clone(), *pos, len))
+        Some(merged)
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -1161,6 +1339,11 @@ struct Stack {
     /// `UndoManager::catch_up` reads the stretch from history and composes it
     /// onto the row before the stacks are used.
     missed: Vec<(Arc<Mutex<DiffBatch>>, Frontiers, Frontiers)>,
+    /// Incremental refcount of container IDs referenced by any `StackItem`'s
+    /// `affected_cids` or `meta.cursors`, for O(1) remote-event filtering.
+    relevant_cid_counts: FxHashMap<ContainerID, usize>,
+    /// Number of `StackItem`s whose `affected_cids` is empty (unknown targets).
+    unknown_affected_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1257,6 +1440,53 @@ impl Stack {
             size: 0,
             cached_bytes: None,
             missed: Vec::new(),
+            relevant_cid_counts: FxHashMap::default(),
+            unknown_affected_count: 0,
+        }
+    }
+
+    #[inline]
+    fn inc_relevant_cid(&mut self, cid: &ContainerID) {
+        if let Some(count) = self.relevant_cid_counts.get_mut(cid) {
+            *count += 1;
+        } else {
+            self.relevant_cid_counts.insert(cid.clone(), 1);
+        }
+    }
+
+    #[inline]
+    fn dec_relevant_cid(&mut self, cid: &ContainerID) {
+        if let Some(count) = self.relevant_cid_counts.get_mut(cid) {
+            *count -= 1;
+            if *count == 0 {
+                self.relevant_cid_counts.remove(cid);
+            }
+        }
+    }
+
+    fn index_item_cids(&mut self, item: &StackItem) {
+        if item.affected_cids.is_empty() {
+            self.unknown_affected_count += 1;
+        } else {
+            for cid in &item.affected_cids {
+                self.inc_relevant_cid(cid);
+            }
+        }
+        for c in &item.meta.cursors {
+            self.inc_relevant_cid(&c.cursor.container);
+        }
+    }
+
+    fn unindex_item_cids(&mut self, item: &StackItem) {
+        if item.affected_cids.is_empty() {
+            self.unknown_affected_count -= 1;
+        } else {
+            for cid in &item.affected_cids {
+                self.dec_relevant_cid(cid);
+            }
+        }
+        for c in &item.meta.cursors {
+            self.dec_relevant_cid(&c.cursor.container);
         }
     }
 
@@ -1304,8 +1534,16 @@ impl Stack {
         }
 
         self.size -= 1;
-        let last = self.stack.back_mut().unwrap();
-        last.0.pop_back().map(|x| (x, last.1.clone()))
+        let (popped, remote_diff) = {
+            let last = self.stack.back_mut().unwrap();
+            (last.0.pop_back(), last.1.clone())
+        };
+        if let Some(item) = popped {
+            self.unindex_item_cids(&item);
+            Some((item, remote_diff))
+        } else {
+            None
+        }
         // If this row in stack is empty, we don't pop it right away
         // Because we still need the remote diff to be available.
         // Cursor position transformation relies on the remote diff in the same row.
@@ -1337,6 +1575,7 @@ impl Stack {
 
     fn restore_popped(&mut self, item: StackItem, remote_diff: &Arc<Mutex<DiffBatch>>) {
         self.cached_bytes = None;
+        self.index_item_cids(&item);
         let last = self.stack.back_mut().unwrap();
         assert!(
             Arc::ptr_eq(&last.1, remote_diff),
@@ -1387,31 +1626,51 @@ impl Stack {
         if self.should_start_new_row_for_remote_diff(group) {
             return false;
         }
-        let last = self.stack.back_mut().unwrap();
-        let Some(last_span) = last.0.back_mut() else {
-            return false;
-        };
-        if last_span.span.end != span.start {
+        let can_merge = self
+            .stack
+            .back()
+            .and_then(|last| last.0.back())
+            .is_some_and(|last_span| last_span.span.end == span.start);
+        if !can_merge {
             return false;
         }
+        let mut added_cids: SmallVec<[ContainerID; 4]> = SmallVec::new();
+        let mut cleared_cids: Vec<ContainerID> = Vec::new();
+        let mut became_unknown = false;
+        let last = self.stack.back_mut().unwrap();
+        let last_span = last.0.back_mut().unwrap();
         let before_bytes = self
             .cached_bytes
             .is_some()
             .then(|| last_span.estimated_bytes());
         last_span.span.end = span.end;
         last_span.inverse = LocalInverse::chain(last_span.inverse.take(), inverse);
-        if last_span.affected_cids.is_empty() || events.is_empty() {
-            last_span.affected_cids.clear();
+        if last_span.affected_cids.is_empty() {
+            // Already counted in `unknown_affected_count`.
+        } else if events.is_empty() {
+            cleared_cids.extend(last_span.affected_cids.drain());
+            became_unknown = true;
         } else {
             for item in events {
                 if !last_span.affected_cids.contains(&item.id) {
                     last_span.affected_cids.insert(item.id.clone());
+                    added_cids.push(item.id.clone());
                 }
             }
         }
         if let (Some(cached), Some(before)) = (&mut self.cached_bytes, before_bytes) {
             let after = last_span.estimated_bytes();
             *cached = cached.saturating_sub(before).saturating_add(after);
+        }
+        if became_unknown {
+            for cid in &cleared_cids {
+                self.dec_relevant_cid(cid);
+            }
+            self.unknown_affected_count += 1;
+        } else {
+            for cid in &added_cids {
+                self.inc_relevant_cid(cid);
+            }
         }
         true
     }
@@ -1435,6 +1694,7 @@ impl Stack {
                 affected_cids,
                 inverse,
             };
+            self.index_item_cids(&item);
             let item_bytes = self.cached_bytes.is_some().then(|| item.estimated_bytes());
             let mut v = VecDeque::new();
             v.push_back(item);
@@ -1453,46 +1713,70 @@ impl Stack {
             return;
         }
 
-        let last = self.stack.back_mut().unwrap();
-
         // Try to merge with the previous entry if allowed
         if can_merge {
-            if let Some(last_span) = last.0.back_mut() {
-                if last_span.span.end == span.start {
-                    let before_bytes = self
-                        .cached_bytes
-                        .is_some()
-                        .then(|| last_span.estimated_bytes());
-                    // Merge spans by extending the end of the last span
-                    last_span.span.end = span.end;
-                    last_span.inverse =
-                        LocalInverse::chain(last_span.inverse.take(), inverse.as_ref());
-                    // An empty set means the checkpoint's containers are unknown.
-                    // Merging a known span cannot make that older span known.
-                    if last_span.affected_cids.is_empty() || affected_cids.is_empty() {
-                        last_span.affected_cids.clear();
-                    } else {
-                        last_span.affected_cids.extend(affected_cids);
+            let matches_end = self
+                .stack
+                .back()
+                .and_then(|last| last.0.back())
+                .is_some_and(|last_span| last_span.span.end == span.start);
+            if matches_end {
+                let mut added_cids: Vec<ContainerID> = Vec::new();
+                let mut cleared_cids: Vec<ContainerID> = Vec::new();
+                let mut became_unknown = false;
+                let last = self.stack.back_mut().unwrap();
+                let last_span = last.0.back_mut().unwrap();
+                let before_bytes = self
+                    .cached_bytes
+                    .is_some()
+                    .then(|| last_span.estimated_bytes());
+                // Merge spans by extending the end of the last span
+                last_span.span.end = span.end;
+                last_span.inverse = LocalInverse::chain(last_span.inverse.take(), inverse.as_ref());
+                // An empty set means the checkpoint's containers are unknown.
+                // Merging a known span cannot make that older span known.
+                if last_span.affected_cids.is_empty() {
+                    // Already counted in `unknown_affected_count`.
+                } else if affected_cids.is_empty() {
+                    cleared_cids.extend(last_span.affected_cids.drain());
+                    became_unknown = true;
+                } else {
+                    for cid in affected_cids {
+                        if last_span.affected_cids.insert(cid.clone()) {
+                            added_cids.push(cid);
+                        }
                     }
-                    if let (Some(cached), Some(before)) = (&mut self.cached_bytes, before_bytes) {
-                        let after = last_span.estimated_bytes();
-                        *cached = cached.saturating_sub(before).saturating_add(after);
-                    }
-                    return;
                 }
+                if let (Some(cached), Some(before)) = (&mut self.cached_bytes, before_bytes) {
+                    let after = last_span.estimated_bytes();
+                    *cached = cached.saturating_sub(before).saturating_add(after);
+                }
+                if became_unknown {
+                    for cid in &cleared_cids {
+                        self.dec_relevant_cid(cid);
+                    }
+                    self.unknown_affected_count += 1;
+                } else {
+                    for cid in &added_cids {
+                        self.inc_relevant_cid(cid);
+                    }
+                }
+                return;
             }
         }
 
         // Add as a new item to the existing entry
         self.size += 1;
-        let old_items_cap = last.0.capacity();
         let item = StackItem {
             span,
             meta,
             affected_cids,
             inverse,
         };
+        self.index_item_cids(&item);
         let item_bytes = self.cached_bytes.is_some().then(|| item.estimated_bytes());
+        let last = self.stack.back_mut().unwrap();
+        let old_items_cap = last.0.capacity();
         last.0.push_back(item);
         if let (Some(cached), Some(item_bytes)) = (&mut self.cached_bytes, item_bytes) {
             let added_cap_bytes =
@@ -1570,6 +1854,8 @@ impl Stack {
             return;
         }
         self.missed.clear();
+        self.relevant_cid_counts.clear();
+        self.unknown_affected_count = 0;
         self.stack.truncate(1);
         if let Some((items, diff)) = self.stack.front_mut() {
             items.clear();
@@ -1630,19 +1916,23 @@ impl Stack {
             }
         }
         self.size -= 1;
-        let first = self.stack.front_mut().unwrap();
-        let item = first.0.pop_front().expect("nonempty undo row");
-        if account {
-            freed = freed.saturating_add(item.estimated_bytes());
-        }
-        if first.0.is_empty() {
-            let (items, diff) = self.stack.pop_front().unwrap();
+        let item = {
+            let first = self.stack.front_mut().unwrap();
+            let item = first.0.pop_front().expect("nonempty undo row");
             if account {
-                freed = freed
-                    .saturating_add(items.capacity() * std::mem::size_of::<StackItem>())
-                    .saturating_add(diff.lock().estimated_bytes());
+                freed = freed.saturating_add(item.estimated_bytes());
             }
-        }
+            if first.0.is_empty() {
+                let (items, diff) = self.stack.pop_front().unwrap();
+                if account {
+                    freed = freed
+                        .saturating_add(items.capacity() * std::mem::size_of::<StackItem>())
+                        .saturating_add(diff.lock().estimated_bytes());
+                }
+            }
+            item
+        };
+        self.unindex_item_cids(&item);
         if let Some(cached) = &mut self.cached_bytes {
             *cached = cached.saturating_sub(freed);
         }
@@ -1652,17 +1942,38 @@ impl Stack {
     }
 
     fn set_top_meta(&mut self, meta: UndoItemMeta) {
-        let Some(top) = self.stack.back_mut() else {
-            return;
+        let old_cursors = {
+            let Some(top) = self.stack.back_mut() else {
+                return;
+            };
+            let Some(last) = top.0.back_mut() else {
+                return;
+            };
+            let before = self.cached_bytes.is_some().then(|| last.estimated_bytes());
+            let old = std::mem::replace(&mut last.meta, meta);
+            if let (Some(cached), Some(before)) = (&mut self.cached_bytes, before) {
+                let after = last.estimated_bytes();
+                *cached = cached.saturating_sub(before).saturating_add(after);
+            }
+            old.cursors
         };
-        let Some(last) = top.0.back_mut() else {
-            return;
-        };
-        let before = self.cached_bytes.is_some().then(|| last.estimated_bytes());
-        last.meta = meta;
-        if let (Some(cached), Some(before)) = (&mut self.cached_bytes, before) {
-            let after = last.estimated_bytes();
-            *cached = cached.saturating_sub(before).saturating_add(after);
+        for c in &old_cursors {
+            self.dec_relevant_cid(&c.cursor.container);
+        }
+        let new_cursor_cids: SmallVec<[ContainerID; 4]> = self
+            .stack
+            .back()
+            .and_then(|top| top.0.back())
+            .map(|last| {
+                last.meta
+                    .cursors
+                    .iter()
+                    .map(|c| c.cursor.container.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for cid in &new_cursor_cids {
+            self.inc_relevant_cid(cid);
         }
     }
 
@@ -1700,21 +2011,21 @@ impl Stack {
         self.recompute_estimated_bytes()
     }
 
+    #[inline]
     fn has_unknown_affected_cids(&self) -> bool {
-        self.stack
-            .iter()
-            .any(|(items, _)| items.iter().any(|item| item.affected_cids.is_empty()))
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.unknown_affected_count > 0,
+            self.stack
+                .iter()
+                .any(|(items, _)| items.iter().any(|item| item.affected_cids.is_empty()))
+        );
+        self.unknown_affected_count > 0
     }
 
-    fn collect_relevant_cids(&self, out: &mut FxHashSet<ContainerID>) {
-        for (items, _) in &self.stack {
-            for item in items {
-                out.extend(item.affected_cids.iter().cloned());
-                for c in &item.meta.cursors {
-                    out.insert(c.cursor.container.clone());
-                }
-            }
-        }
+    #[inline]
+    fn has_relevant_cid(&self, cid: &ContainerID) -> bool {
+        self.relevant_cid_counts.contains_key(cid)
     }
 }
 
@@ -1960,26 +2271,25 @@ impl UndoManagerInner {
             self.redo_stack.compose_remote_event(diff);
             return;
         }
-        let mut relevant_cids: FxHashSet<ContainerID> = FxHashSet::default();
-        self.undo_stack.collect_relevant_cids(&mut relevant_cids);
-        self.redo_stack.collect_relevant_cids(&mut relevant_cids);
-        if let Some(last_selection) = &self.last_popped_selection {
-            for c in last_selection {
-                relevant_cids.insert(c.cursor.container.clone());
-            }
-        }
-        if let Some(group) = &self.group {
-            relevant_cids.extend(group.affected_cids.iter().cloned());
-        }
-        for (old, new) in remap {
-            relevant_cids.insert(old.clone());
-            relevant_cids.insert(new.clone());
-        }
 
         let filtered: SmallVec<[&ContainerDiff; 8]> = diff
             .iter()
             .copied()
-            .filter(|e| matches!(e.diff, Diff::Tree(_)) || relevant_cids.contains(&e.id))
+            .filter(|e| {
+                matches!(e.diff, Diff::Tree(_))
+                    || self.undo_stack.has_relevant_cid(&e.id)
+                    || self.redo_stack.has_relevant_cid(&e.id)
+                    || self
+                        .last_popped_selection
+                        .as_ref()
+                        .is_some_and(|sel| sel.iter().any(|c| c.cursor.container == e.id))
+                    || self
+                        .group
+                        .as_ref()
+                        .is_some_and(|g| g.affected_cids.contains(&e.id))
+                    || remap.contains_key(&e.id)
+                    || remap.values().any(|new_cid| new_cid == &e.id)
+            })
             .collect();
         if filtered.is_empty() {
             return;

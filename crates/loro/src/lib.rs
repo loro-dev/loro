@@ -36,7 +36,6 @@ use loro_internal::{
 use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
-use std::ops::Deref;
 use std::ops::Range;
 use std::sync::Arc;
 use tracing::info;
@@ -3378,18 +3377,7 @@ impl LoroText {
     /// );
     /// ```
     pub fn to_delta(&self) -> Vec<TextDelta> {
-        let delta = self.handler.get_richtext_value().into_list().unwrap();
-        delta
-            .iter()
-            .map(|x| {
-                let map = x.as_map().unwrap();
-                let insert = map.get("insert").unwrap().as_string().unwrap().to_string();
-                let attributes = map
-                    .get("attributes")
-                    .map(|v| v.as_map().unwrap().deref().clone());
-                TextDelta::Insert { insert, attributes }
-            })
-            .collect()
+        self.handler.get_delta()
     }
 
     /// Get the rich text value in [Delta](https://quilljs.com/docs/delta/) format.

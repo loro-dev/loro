@@ -11,6 +11,7 @@ use std::borrow::Cow;
 
 use loro_common::{ContainerType, Counter, HasCounterSpan, LoroError, LoroResult, LoroValue, ID};
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 use crate::{
     change::Lamport,
@@ -92,15 +93,25 @@ fn collect_steps(
     oplog: &OpLog,
     old_frontiers: &Frontiers,
     old_vv: &VersionVector,
-) -> Option<Vec<Step>> {
+) -> Option<SmallVec<[Step; 1]>> {
     let mut cursor = oplog.frontiers().as_single()?;
-    let mut seen = FxHashSet::default();
-    let mut steps = Vec::new();
+    let mut seen: Option<FxHashSet<ID>> = None;
+    let mut first_id: Option<ID> = None;
+    let mut steps: SmallVec<[Step; 1]> = SmallVec::new();
     let mut finished = false;
     for _ in 0..MAX_CHAIN_CHANGES {
         let change = oplog.get_change_at(cursor)?;
-        if !seen.insert(change.id) {
-            return None;
+        if let Some(first) = first_id {
+            let set = seen.get_or_insert_with(|| {
+                let mut s = FxHashSet::default();
+                s.insert(first);
+                s
+            });
+            if !set.insert(change.id) {
+                return None;
+            }
+        } else {
+            first_id = Some(change.id);
         }
         let old_end = old_vv.get(&change.id.peer).copied().unwrap_or(0);
         if change.ctr_end() <= old_end {
@@ -152,7 +163,9 @@ fn collect_steps(
     if !finished {
         return None;
     }
-    steps.reverse();
+    if steps.len() > 1 {
+        steps.reverse();
+    }
     Some(steps)
 }
 
@@ -161,7 +174,16 @@ fn try_visit_ops(
     mut f: impl FnMut(&BlockChangeRef, &Op) -> LoroResult<bool>,
 ) -> LoroResult<bool> {
     for step in steps {
-        for op in step.change.ops().iter() {
+        let ops: &[Op] = step.change.ops().vec();
+        let start_idx = if step.from_counter <= step.change.id.counter {
+            0
+        } else {
+            ops.partition_point(|op| {
+                let op_len = rle::HasLength::atom_len(op);
+                op.counter.saturating_add(op_len as Counter) <= step.from_counter
+            })
+        };
+        for op in &ops[start_idx..] {
             let op_len = rle::HasLength::atom_len(op);
             let op_end = op.counter.saturating_add(op_len as Counter);
             if op_end <= step.from_counter {

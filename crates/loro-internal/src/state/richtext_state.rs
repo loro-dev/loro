@@ -173,7 +173,16 @@ impl RichtextState {
         match style_starts.remove(style) {
             Some(x) => x,
             None => {
-                // this should happen rarely, so it should be fine to scan
+                if let Some((entity_index, event_index)) = self
+                    .state
+                    .get_mut()
+                    .unclosed_start_entity_and_event_index(style.id())
+                {
+                    return Pos {
+                        entity_index,
+                        event_index,
+                    };
+                }
                 let mut pos = Pos {
                     entity_index: 0,
                     event_index: 0,
@@ -516,10 +525,8 @@ impl ContainerState for RichtextState {
                                         entity_index,
                                         RichtextStateChunk::Text(s.clone()),
                                     );
-                                // PERF: this can be optimized
-                                let insert_styles = Into::<StyleMeta>::into(styles.clone())
-                                    .to_option_map()
-                                    .unwrap_or_default();
+                                let insert_styles =
+                                    StyleMeta::from(styles).to_option_map().unwrap_or_default();
 
                                 if pos > event_index {
                                     ans.push_retain(pos - event_index, Default::default());
@@ -905,26 +912,33 @@ impl ContainerState for RichtextState {
                                     let start_pos = match style_starts.get(style) {
                                         Some(x) => *x,
                                         None => {
-                                            // This should be rare, so it should be fine to scan
-                                            let mut start_entity_index = 0;
-                                            for c in self.state.get_mut().iter_chunk() {
-                                                match c {
-                                                    RichtextStateChunk::Style {
-                                                        style: s,
-                                                        anchor_type: AnchorType::Start,
-                                                    } if style == s => {
-                                                        break;
-                                                    }
-                                                    RichtextStateChunk::Text(t) => {
-                                                        start_entity_index +=
-                                                            t.unicode_len() as usize;
-                                                    }
-                                                    RichtextStateChunk::Style { .. } => {
-                                                        start_entity_index += 1;
+                                            if let Some((start_entity_index, _)) = self
+                                                .state
+                                                .get_mut()
+                                                .unclosed_start_entity_and_event_index(style.id())
+                                            {
+                                                start_entity_index
+                                            } else {
+                                                let mut start_entity_index = 0;
+                                                for c in self.state.get_mut().iter_chunk() {
+                                                    match c {
+                                                        RichtextStateChunk::Style {
+                                                            style: s,
+                                                            anchor_type: AnchorType::Start,
+                                                        } if style == s => {
+                                                            break;
+                                                        }
+                                                        RichtextStateChunk::Text(t) => {
+                                                            start_entity_index +=
+                                                                t.unicode_len() as usize;
+                                                        }
+                                                        RichtextStateChunk::Style { .. } => {
+                                                            start_entity_index += 1;
+                                                        }
                                                     }
                                                 }
+                                                start_entity_index
                                             }
-                                            start_entity_index
                                         }
                                     };
                                     // we need to + 1 because we also need to annotate the end anchor
@@ -1308,10 +1322,11 @@ impl RichtextStateLoader {
     }
 
     pub fn into_state(self) -> InnerState {
-        let mut state = InnerState::from_chunks(self.elements.into_iter());
-        for (style, range) in self.style_ranges {
-            state.annotate_style_range(range, style);
-        }
+        let state = InnerState::from_chunks_with_styles(
+            self.elements.into_iter(),
+            !self.style_ranges.is_empty(),
+            &self.start_anchor_pos,
+        );
 
         if cfg!(debug_assertions) {
             state.check();

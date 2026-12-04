@@ -522,6 +522,24 @@ where
         !self.0.non_empty.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Acquire the internal subscriber map lock once to perform batched membership
+    /// checks without re-locking per key.
+    #[inline]
+    pub fn with_included_checker<R>(
+        &self,
+        f: impl FnOnce(&dyn Fn(&EmitterKey) -> bool, &dyn Fn(&EmitterKey) -> bool) -> R,
+    ) -> R {
+        let lock = self.0.state.lock();
+        let may_include = |key: &EmitterKey| {
+            lock.subscribers.contains_key(key) || lock.pending_subscribers.contains_key(key)
+        };
+        let has_other_than = |excluded: &EmitterKey| {
+            lock.subscribers.keys().any(|k| k != excluded)
+                || lock.pending_subscribers.keys().any(|k| k != excluded)
+        };
+        f(&may_include, &has_other_than)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.is_empty_fast() || self.0.state.lock().subscribers.is_empty()
     }

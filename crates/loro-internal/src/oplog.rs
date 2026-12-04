@@ -416,9 +416,20 @@ impl OpLog {
             .filter(|vv| !vv.is_empty());
         let change_last_id = change.id_last();
         let change_end_lamport = change.lamport_end();
+        let old_vv_end = if !from_local {
+            self.dag.vv().get(&change.id.peer).copied().unwrap_or(0)
+        } else {
+            0
+        };
         let pre_head_summary = self
             .dag
             .handle_new_change(&change, from_local, rollback_old_vv);
+        let remote_op_delta = if !from_local {
+            let new_vv_end = self.dag.vv().get(&change.id.peer).copied().unwrap_or(0);
+            new_vv_end.saturating_sub(old_vv_end) as usize
+        } else {
+            0
+        };
         self.history_cache
             .lock()
             .insert_by_new_change(&change, true, true);
@@ -516,7 +527,17 @@ impl OpLog {
             change_end_lamport,
             stored_ts,
         );
-        self.refresh_visible_op_count();
+        if remote_op_delta > 0 {
+            self.inc_visible_op_count(remote_op_delta);
+        }
+        #[cfg(debug_assertions)]
+        if !from_local && self.dag.vv().len() <= 64 {
+            debug_assert_eq!(
+                self.visible_op_count
+                    .load(std::sync::atomic::Ordering::Acquire),
+                self.calc_visible_op_count()
+            );
+        }
         update
     }
 
@@ -1225,6 +1246,9 @@ impl OpLog {
                 *end = (*end).min(bound);
                 *end > 0
             });
+            if causal_past.is_empty() {
+                break;
+            }
         }
 
         // A shallow snapshot may retain changes that are concurrent with its
@@ -1232,11 +1256,44 @@ impl OpLog {
         // trimmed ops below the root. If `concurrent_old` would reach into
         // that trimmed history we cannot see which containers it touched, so
         // the decision has to stay with the DAG.
-        if !causal_past.includes_vv(&self.dag.shallow_since_vv().to_vv()) {
+        if !self.dag.shallow_since_vv().is_empty()
+            && !causal_past.includes_vv(&self.dag.shallow_since_vv().to_vv())
+        {
             return Ok(None);
         }
 
+        let new_region = from.diff(to).forward;
+        let new_containers = self.try_containers_in_spans(
+            new_region
+                .iter()
+                .map(|(peer, span)| IdSpan::new(*peer, span.start, span.end)),
+        )?;
+        if new_containers.is_empty() {
+            return Ok(Some(new_containers));
+        }
+
+        let all_new_are_registers = new_containers.iter().all(|idx| match idx.get_type() {
+            ContainerType::Map => true,
+            #[cfg(feature = "counter")]
+            ContainerType::Counter => true,
+            _ => false,
+        });
+
         let concurrent_old = causal_past.diff(from).forward;
+        if concurrent_old.is_empty() {
+            return Ok(Some(FxHashSet::default()));
+        }
+
+        // When every container touched by the new region is already a register
+        // (`Map` / `Counter`), concurrency is guaranteed harmless regardless of
+        // which containers `concurrent_old` touched. For large concurrent peer
+        // sets, skip the O(|concurrent_old|) ChangeStore scan and conservatively
+        // mark the touched register containers so `MapDiffCalculator` resolves
+        // their changed keys authoritatively from the history cache.
+        if all_new_are_registers && concurrent_old.len() > 8 {
+            return Ok(Some(new_containers));
+        }
+
         let old_containers = self.try_containers_in_spans(
             concurrent_old
                 .iter()
@@ -1246,21 +1303,16 @@ impl OpLog {
             return Ok(Some(old_containers));
         }
 
-        let new_region = from.diff(to).forward;
-        let new_containers = self.try_containers_in_spans(
-            new_region
+        let harmless = all_new_are_registers
+            || old_containers
                 .iter()
-                .map(|(peer, span)| IdSpan::new(*peer, span.start, span.end)),
-        )?;
-        let harmless = old_containers
-            .iter()
-            .filter(|idx| new_containers.contains(idx))
-            .all(|idx| match idx.get_type() {
-                ContainerType::Map => true,
-                #[cfg(feature = "counter")]
-                ContainerType::Counter => true,
-                _ => false,
-            });
+                .filter(|idx| new_containers.contains(idx))
+                .all(|idx| match idx.get_type() {
+                    ContainerType::Map => true,
+                    #[cfg(feature = "counter")]
+                    ContainerType::Counter => true,
+                    _ => false,
+                });
         Ok(harmless.then_some(old_containers))
     }
 
@@ -1317,18 +1369,18 @@ impl OpLog {
 
         let mut pending: Vec<IdSpan> = v.diff_iter(merged).1.collect();
         while let Some(span) = pending.pop() {
-            for change in self.change_store.try_iter_changes(span)? {
+            for (change_id, change_deps) in self.change_store.try_iter_change_headers(span)? {
                 // The context of the change's first op above `v`, as
                 // `iter_from_replay_base_causally` computes it for the
                 // replay: the recorded deps plus the same-peer prefix.
-                let Some(mut ctx) = self.dag.try_frontiers_to_vv(&change.deps)? else {
+                let Some(mut ctx) = self.dag.try_frontiers_to_vv(&change_deps)? else {
                     // The deps reach below trimmed history; nothing can be
                     // proved from here.
                     return Ok(Unknown);
                 };
-                let cut = v.get(&change.id.peer).copied().unwrap_or(0);
-                let first_above = change.id.counter.max(cut);
-                ctx.extend_to_include_end_id(ID::new(change.id.peer, first_above));
+                let cut = v.get(&change_id.peer).copied().unwrap_or(0);
+                let first_above = change_id.counter.max(cut);
+                ctx.extend_to_include_end_id(ID::new(change_id.peer, first_above));
 
                 if !ctx.includes_vv(&v) {
                     let above = v.clone();
@@ -1620,6 +1672,7 @@ impl OpLog {
         let mut node = iter.next();
         let mut cur_cnt = 0;
         let vv = Rc::new(RefCell::new(VersionVector::default()));
+        let mut last_dag_node_start: Option<ID> = None;
         Ok((
             ReplayBase {
                 vv: replay_base_vv.clone(),
@@ -1677,12 +1730,16 @@ impl OpLog {
                                 continue;
                             }
                             let mut inner_vv = vv.borrow_mut();
-                            inner_vv.clear();
-                            if known_base.as_ref() == Some(&dag_node.deps) {
-                                self.dag.seed_vv_of_deps(&dag_node, &replay_base_vv)?;
+                            let dag_start = ID::new(dag_node.peer, dag_node.cnt);
+                            if last_dag_node_start != Some(dag_start) {
+                                inner_vv.clear();
+                                if known_base.as_ref() == Some(&dag_node.deps) {
+                                    self.dag.seed_vv_of_deps(&dag_node, &replay_base_vv)?;
+                                }
+                                self.dag.try_ensure_vv_for(&dag_node)?;
+                                inner_vv.extend_to_include_vv(dag_node.vv.get().unwrap().iter());
+                                last_dag_node_start = Some(dag_start);
                             }
-                            self.dag.try_ensure_vv_for(&dag_node)?;
-                            inner_vv.extend_to_include_vv(dag_node.vv.get().unwrap().iter());
                             inner_vv.extend_to_include_end_id(change.id);
 
                             return Ok(Some((change, (cnt, dag_node_end), vv.clone())));

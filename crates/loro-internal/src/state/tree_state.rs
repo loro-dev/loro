@@ -55,6 +55,7 @@ pub(crate) struct TreeStateNode {
     pub parent: TreeParentId,
     pub position: Option<FractionalIndex>,
     pub last_move_op: IdFull,
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -719,6 +720,7 @@ impl TreeState {
                 return Err(LoroTreeError::CyclicMoveError.into());
             }
         }
+        let old_deleted = self.trees.get(&target).map(|x| x.deleted);
         if let Some(old_parent) = self.trees.get(&target).map(|x| x.parent) {
             // remove old position
             self.try_delete_position_cache(&old_parent, &target);
@@ -729,16 +731,65 @@ impl TreeState {
         debug_assert!(!entry.has_child(&node_position));
         entry.insert_child(node_position, target);
 
+        let new_deleted = match parent {
+            TreeParentId::Deleted => true,
+            TreeParentId::Root => false,
+            TreeParentId::Node(p) => self.trees.get(&p).is_some_and(|n| n.deleted),
+            TreeParentId::Unexist => false,
+        };
         self.trees.insert(
             target,
             TreeStateNode {
                 parent,
                 position,
                 last_move_op: id,
+                deleted: new_deleted,
             },
         );
+        if old_deleted.is_some_and(|old| old != new_deleted) {
+            self.propagate_deleted(target, new_deleted);
+        }
 
         Ok(())
+    }
+
+    fn propagate_deleted(&mut self, root: TreeID, deleted: bool) {
+        let mut stack = Vec::new();
+        if let Some(children) = self.children.get(&TreeParentId::Node(root)) {
+            stack.extend(children.iter().map(|(_, &id)| id));
+        }
+        while let Some(child) = stack.pop() {
+            if let Some(node) = self.trees.get_mut(&child) {
+                if node.deleted == deleted {
+                    continue;
+                }
+                node.deleted = deleted;
+            }
+            if let Some(children) = self.children.get(&TreeParentId::Node(child)) {
+                stack.extend(children.iter().map(|(_, &id)| id));
+            }
+        }
+    }
+
+    fn recompute_deleted_flags(&mut self) {
+        for node in self.trees.values_mut() {
+            node.deleted = false;
+        }
+        let mut stack = Vec::new();
+        if let Some(children) = self.children.get(&TreeParentId::Deleted) {
+            stack.extend(children.iter().map(|(_, &id)| id));
+        }
+        while let Some(child) = stack.pop() {
+            if let Some(node) = self.trees.get_mut(&child) {
+                if node.deleted {
+                    continue;
+                }
+                node.deleted = true;
+            }
+            if let Some(children) = self.children.get(&TreeParentId::Node(child)) {
+                stack.extend(children.iter().map(|(_, &id)| id));
+            }
+        }
     }
 
     fn _init_push_tree_node_in_order(
@@ -760,6 +811,7 @@ impl TreeState {
                 parent,
                 position,
                 last_move_op,
+                deleted: false,
             },
         );
 
@@ -796,8 +848,8 @@ impl TreeState {
         self.trees.get(target).map(|x| x.parent)
     }
 
-    /// If the node is unexist, return None. If the node is deleted, return true.
-    pub(crate) fn is_node_deleted(&self, target: &TreeID) -> Option<bool> {
+    #[cfg(test)]
+    fn is_node_deleted_walk(&self, target: &TreeID) -> Option<bool> {
         let mut node = *target;
         let mut remaining = self.trees.len();
         loop {
@@ -811,6 +863,12 @@ impl TreeState {
                 TreeParentId::Unexist => unreachable!(),
             }
         }
+    }
+
+    /// If the node is unexist, return None. If the node is deleted, return true.
+    #[inline]
+    pub(crate) fn is_node_deleted(&self, target: &TreeID) -> Option<bool> {
+        self.trees.get(target).map(|node| node.deleted)
     }
 
     /// Every node the tree has, deleted ones included.
@@ -1245,7 +1303,7 @@ impl ContainerState for TreeState {
     }
 
     fn is_state_empty(&self) -> bool {
-        self.nodes().is_empty()
+        self.trees.is_empty()
     }
 
     // How we apply the diff is coupled with the [DiffMode] we used to calculate the diff.
@@ -1432,6 +1490,7 @@ impl ContainerState for TreeState {
                 }
             }
         }
+        self.recompute_deleted_flags();
     }
 
     fn apply_diff(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> LoroResult<()> {
@@ -1738,7 +1797,7 @@ mod traversal_tests {
     #[test]
     #[should_panic(expected = "tree parent cycle")]
     fn deletion_walk_fails_fast_on_an_internal_cycle() {
-        cyclic_parents().is_node_deleted(&TreeID::new(1, 0));
+        cyclic_parents().is_node_deleted_walk(&TreeID::new(1, 0));
     }
 
     #[test]
@@ -2218,6 +2277,7 @@ mod snapshot {
                     state_decode_error(format!("Decode tree state failed: invalid node: {err}"))
                 })?;
             }
+            tree.recompute_deleted_flags();
             Ok(tree)
         }
     }

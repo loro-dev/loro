@@ -201,6 +201,29 @@ impl ContainerStore {
             .with_container_for_read(idx, |c| c.map_get(idx, ctx!(self), key))?
     }
 
+    #[cfg(feature = "jsonpath")]
+    pub fn map_with_value<R>(
+        &mut self,
+        idx: ContainerIdx,
+        key: &str,
+        f: impl FnOnce(&LoroValue) -> R,
+    ) -> Option<R> {
+        self.store
+            .with_container_for_read(idx, |c| c.map_with_value(idx, ctx!(self), key, f))?
+    }
+
+    pub fn for_each_map_entry(&mut self, idx: ContainerIdx, f: impl FnMut(&str, &LoroValue)) {
+        let _ = self
+            .store
+            .with_container_for_read(idx, |c| c.for_each_map_entry(idx, ctx!(self), f));
+    }
+
+    pub fn for_each_list_value(&mut self, idx: ContainerIdx, f: impl FnMut(&LoroValue)) {
+        let _ = self
+            .store
+            .with_container_for_read(idx, |c| c.for_each_list_value(idx, ctx!(self), f));
+    }
+
     pub fn map_len(&mut self, idx: ContainerIdx) -> usize {
         self.store
             .with_container_for_read(idx, |c| c.map_len(idx, ctx!(self)))
@@ -228,12 +251,6 @@ impl ContainerStore {
         self.store
             .with_container_for_read(idx, |c| c.list_len(idx, ctx!(self)))
             .unwrap_or(0)
-    }
-
-    pub fn list_values(&mut self, idx: ContainerIdx) -> Vec<LoroValue> {
-        self.store
-            .with_container_for_read(idx, |c| c.list_values(idx, ctx!(self)))
-            .unwrap_or_default()
     }
 
     pub fn text_unicode_len(&mut self, idx: ContainerIdx) -> Option<usize> {
@@ -337,6 +354,10 @@ impl ContainerStore {
 
     pub fn get_kv_clone(&self) -> KvWrapper {
         self.store.get_kv_clone()
+    }
+
+    pub(crate) fn kv(&self) -> &KvWrapper {
+        self.store.kv()
     }
 
     pub fn contains_id(&mut self, id: &ContainerID) -> bool {

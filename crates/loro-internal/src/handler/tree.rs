@@ -917,6 +917,31 @@ impl TreeHandler {
         }
     }
 
+    /// Return the metadata [`MapHandler`] for a node known to already exist in this tree
+    /// (for example, one returned by [`Self::get_all_hierarchy_nodes_under`]), avoiding a
+    /// redundant `DocState` lock to re-verify node existence.
+    pub fn get_meta_for_existing_node(&self, target: TreeID) -> LoroResult<MapHandler> {
+        match &self.inner {
+            MaybeDetached::Detached(d) => {
+                let d = d.lock();
+                d.value
+                    .map
+                    .get(&target)
+                    .cloned()
+                    .ok_or(LoroTreeError::TreeNodeNotExist(target).into())
+            }
+            MaybeDetached::Attached(a) => {
+                let map_container_id = target.associated_meta_container();
+                let handler = create_handler(a, map_container_id);
+                handler.into_map().map_err(|_| {
+                    LoroError::DecodeError(
+                        "Tree node's associated meta container is not a map".into(),
+                    )
+                })
+            }
+        }
+    }
+
     pub fn is_node_unexist(&self, target: &TreeID) -> bool {
         match &self.inner {
             MaybeDetached::Detached(d) => {
