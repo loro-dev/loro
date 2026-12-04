@@ -1,6 +1,6 @@
 [package]
 name = "loro"
-version = "1.19.1"
+version = "1.20.0"
 edition = "2021"
 license = "MIT"
 documentation = "https://docs.rs/loro/"
@@ -15,13 +15,13 @@ keywords = ["crdt", "local-first"]
 
 [dependencies]
 bytes = { workspace = true }
-loro-internal = { path = "../loro-internal", version = "1.19.2" }
-loro-common = { path = "../loro-common", version = "1.19.0", features = [
+loro-internal = { path = "../loro-internal", version = "1.20.0" }
+loro-common = { path = "../loro-common", version = "1.20.0", features = [
     "serde_json",
 ] }
-loro-kv-store = { path = "../kv-store", version = "1.19.1" }
-delta = { path = "../delta", package = "loro-delta", version = "1.19.0" }
-generic-btree = { version = "^0.10.8" }
+loro-kv-store = { path = "../kv-store", version = "1.20.0" }
+delta = { path = "../delta", package = "loro-delta", version = "1.20.0" }
+generic-btree = { version = "^0.10.9" }
 enum-as-inner = { workspace = true }
 tracing = { workspace = true }
 rustc-hash = { workspace = true }

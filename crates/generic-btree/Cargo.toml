@@ -1,6 +1,6 @@
 [package]
 name = "generic-btree"
-version = "0.10.8"
+version = "0.10.9"
 edition = "2021"
 authors = ["zxch3n <remch183@outlook.com>"]
 description = "Generic BTree for versatile purposes"
