@@ -459,3 +459,70 @@ it("tryReclaimGlobalToBudget accepts grown pages once the heap fits, and reports
   }
   expect(globalMemoryStats().wasmLinearMemoryExceeded).toBe(false);
 });
+
+it("read-only toJSON fallback on large plain arrays does not blow WASM linear memory budget for subsequent tryCommit", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const nodejsEntry = pathToFileURL(
+    path.resolve(testDir, "../nodejs/index.js"),
+  ).href;
+
+  const script = `
+    import {
+      LoroDoc,
+      setGlobalMemoryBudget,
+      globalMemoryStats,
+    } from ${JSON.stringify(nodejsEntry)};
+
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    const arr = Array.from({ length: 10000 }, (_, i) => i);
+    for (let i = 0; i < 30; i++) {
+      map.set("a" + i, arr);
+    }
+    // Put Binary in a root that sorts AFTER "m" to also exercise mid-stream budget bailout.
+    doc.getMap("zzz").set("bin", new Uint8Array([1, 2, 3]));
+    doc.commit();
+
+    const before = globalMemoryStats();
+    // Tight 2 MiB headroom over the document's live linear memory.
+    const limit = before.wasmLinearMemoryBytes + 2 * 1024 * 1024;
+    setGlobalMemoryBudget({ maxWasmLinearBytes: limit });
+
+    const docJson = doc.toJSON();
+    const mapJson = map.toJSON();
+    const afterJson = globalMemoryStats();
+
+    map.set("post", 33);
+    doc.tryCommit();
+    const afterCommit = globalMemoryStats();
+
+    console.log("RESULT:" + JSON.stringify({
+      beforeLinear: before.wasmLinearMemoryBytes,
+      afterJsonLinear: afterJson.wasmLinearMemoryBytes,
+      afterCommitLinear: afterCommit.wasmLinearMemoryBytes,
+      limit,
+      exceededAfterJson: afterJson.wasmLinearMemoryExceeded,
+      docLen0: docJson.m.a0.length,
+      mapLen0: mapJson.a0.length,
+      post: map.get("post"),
+    }));
+  `;
+
+  const res = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  );
+  if (res.error) {
+    throw res.error;
+  }
+  expect(res.status, `stderr: ${res.stderr}\nstdout: ${res.stdout}`).toBe(0);
+  const line = res.stdout.split("\n").find((l) => l.startsWith("RESULT:"));
+  expect(line).toBeDefined();
+  const parsed = JSON.parse(line!.slice("RESULT:".length));
+  expect(parsed.docLen0).toBe(10000);
+  expect(parsed.mapLen0).toBe(10000);
+  expect(parsed.post).toBe(33);
+  expect(parsed.exceededAfterJson).toBe(false);
+  expect(parsed.afterJsonLinear).toBeLessThanOrEqual(parsed.limit);
+});

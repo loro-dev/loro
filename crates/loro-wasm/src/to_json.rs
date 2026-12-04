@@ -1,7 +1,9 @@
 use js_sys::{Array, Object, Uint8Array};
 use loro_internal::{
     container::idx::ContainerIdx,
-    loro_common::{self, ContainerID, ContainerType, LoroError, LoroValue},
+    loro_common::{
+        self, ContainerID, ContainerType, LoroError, LoroListValue, LoroMapValue, LoroValue,
+    },
     DocState, FxHashMap, LoroDoc as InnerLoroDoc,
 };
 use wasm_bindgen::JsValue;
@@ -10,31 +12,51 @@ use crate::JsResult;
 
 const MAX_CACHED_KEYS: usize = 4096;
 
-enum TargetParent {
-    Array { arr: JsValue, index: u32 },
-    Object { obj: JsValue, key: JsValue },
+/// Cap the transient UTF-8 JSON staging buffer when a global memory budget is active
+/// so a read-only `toJSON()` cannot grow WASM linear memory past the configured limit
+/// before falling back to the streaming object builder.
+#[inline]
+fn json_fast_path_byte_cap() -> usize {
+    let budget = loro_internal::global_memory_budget();
+    if budget.max_wasm_linear_bytes.is_none() && budget.max_heap_bytes.is_none() {
+        return usize::MAX;
+    }
+    let stats = loro_internal::global_memory_stats();
+    let mut cap = usize::MAX;
+    if let Some(max_lin) = budget.max_wasm_linear_bytes {
+        // Divide by 8 so Vec doubling (old + 2x new) and allocator page rounding
+        // never push WASM linear memory past `max_wasm_linear_bytes`.
+        let headroom = max_lin.saturating_sub(stats.wasm_linear_memory_bytes) / 8;
+        cap = cap.min(usize::try_from(headroom).unwrap_or(usize::MAX));
+    }
+    if let Some(max_heap) = budget.max_heap_bytes {
+        let headroom = max_heap.saturating_sub(stats.allocated_heap_bytes) / 8;
+        cap = cap.min(usize::try_from(headroom).unwrap_or(usize::MAX));
+    }
+    cap
 }
 
-enum FlatNode {
-    Scalar(LoroValue),
-    Array(Vec<usize>),
-    Object(Vec<(String, usize)>),
-}
-
-enum CollectItem {
-    Container {
-        idx: ContainerIdx,
+enum PopulateTask {
+    ContainerMap {
         id: ContainerID,
-        shallow_preloaded: Option<LoroValue>,
-        slot: usize,
+        map: LoroMapValue,
+        obj: JsValue,
     },
-    Plain {
-        value: LoroValue,
-        slot: usize,
+    PlainMap {
+        map: LoroMapValue,
+        obj: JsValue,
+    },
+    ContainerList {
+        list: LoroListValue,
+        arr: JsValue,
+    },
+    PlainList {
+        list: LoroListValue,
+        arr: JsValue,
     },
     TreeNodes {
-        nodes: LoroValue,
-        slot: usize,
+        list: LoroListValue,
+        arr: JsValue,
     },
 }
 
@@ -205,6 +227,11 @@ fn stream_tree_nodes(
 }
 
 fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroError> {
+    let max_out_bytes = json_fast_path_byte_cap();
+    if max_out_bytes < 256 {
+        return Ok(None);
+    }
+
     let mut state = doc.app_state().lock();
     let mut visible_roots = state.visible_root_shallow_values()?;
     if visible_roots.is_empty() {
@@ -231,6 +258,9 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
 
     let res: Result<(), JsonStreamErr> = (|| {
         while let Some(task) = stack.pop() {
+            if out.len() > max_out_bytes {
+                return Err(JsonStreamErr::Fallback);
+            }
             match task {
                 JsonTask::OpenObj => out.push(b'{'),
                 JsonTask::CloseObj => out.push(b'}'),
@@ -284,7 +314,8 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                                 out.push(b',');
                             }
                             first = false;
-                            if write_json_scalar(&mut out, v).is_err() {
+                            if write_json_scalar(&mut out, v).is_err() || out.len() > max_out_bytes
+                            {
                                 fallback = true;
                             }
                         });
@@ -414,12 +445,36 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                                 out.push(b']');
                                 continue;
                             }
-                            stack.push(JsonTask::CloseArr);
-                            for (i, child) in list.iter().enumerate().rev() {
-                                stack.push(JsonTask::Plain(child.clone()));
+                            // Stream consecutive scalar elements directly to avoid O(N)
+                            // worklist stack growth on large plain numeric/string arrays.
+                            let mut split_at = None;
+                            for (i, child) in list.iter().enumerate() {
                                 if i > 0 {
-                                    stack.push(JsonTask::Comma);
+                                    out.push(b',');
                                 }
+                                match write_json_scalar(&mut out, child) {
+                                    Ok(true) => {
+                                        if out.len() > max_out_bytes {
+                                            return Err(JsonStreamErr::Fallback);
+                                        }
+                                    }
+                                    Ok(false) => {
+                                        split_at = Some(i);
+                                        break;
+                                    }
+                                    Err(()) => return Err(JsonStreamErr::Fallback),
+                                }
+                            }
+                            if let Some(start) = split_at {
+                                stack.push(JsonTask::CloseArr);
+                                for (offset, child) in list[start..].iter().enumerate().rev() {
+                                    stack.push(JsonTask::Plain(child.clone()));
+                                    if offset > 0 {
+                                        stack.push(JsonTask::Comma);
+                                    }
+                                }
+                            } else {
+                                out.push(b']');
                             }
                         }
                         LoroValue::Map(map) => {
@@ -431,6 +486,11 @@ fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroErro
                             stack.push(JsonTask::CloseObj);
                             let entries: Vec<(&String, &LoroValue)> = map.iter().collect();
                             for (i, (k, child)) in entries.into_iter().enumerate().rev() {
+                                if matches!(child, LoroValue::Binary(_))
+                                    || matches!(child, LoroValue::Double(f) if !f.is_finite())
+                                {
+                                    return Err(JsonStreamErr::Fallback);
+                                }
                                 stack.push(JsonTask::Plain(child.clone()));
                                 stack.push(JsonTask::Key(k.clone()));
                                 if i > 0 {
@@ -477,92 +537,177 @@ fn scalar_to_js_or_none(value: &LoroValue) -> Option<JsValue> {
 }
 
 #[inline]
-fn assign_to_parent(parent: TargetParent, value: JsValue) -> JsResult<()> {
-    match parent {
-        TargetParent::Array { arr, index } => {
-            crate::container_tree::define_own_index(&arr, index, &value)?;
+fn materialize_plain(value: &LoroValue, stack: &mut Vec<PopulateTask>) -> JsValue {
+    if let Some(scalar) = scalar_to_js_or_none(value) {
+        return scalar;
+    }
+    match value {
+        LoroValue::List(list) => {
+            let arr_js: JsValue = Array::new_with_length(list.len() as u32).into();
+            if !list.is_empty() {
+                stack.push(PopulateTask::PlainList {
+                    list: list.clone(),
+                    arr: arr_js.clone(),
+                });
+            }
+            arr_js
         }
-        TargetParent::Object { obj, key } => {
-            crate::container_tree::define_own_prop(&obj, &key, &value)?;
+        LoroValue::Map(map) => {
+            let obj_js: JsValue = Object::new().into();
+            if !map.is_empty() {
+                stack.push(PopulateTask::PlainMap {
+                    map: map.clone(),
+                    obj: obj_js.clone(),
+                });
+            }
+            obj_js
+        }
+        _ => unreachable!("scalars already handled above"),
+    }
+}
+
+#[inline]
+fn materialize_container(
+    id: &ContainerID,
+    containers: &FxHashMap<ContainerID, LoroValue>,
+    stack: &mut Vec<PopulateTask>,
+) -> JsValue {
+    let Some(shallow) = containers.get(id) else {
+        return JsValue::NULL;
+    };
+    match (shallow, id.container_type()) {
+        (LoroValue::Map(map), ContainerType::Map) => {
+            let obj_js: JsValue = Object::new().into();
+            if !map.is_empty() {
+                stack.push(PopulateTask::ContainerMap {
+                    id: id.clone(),
+                    map: map.clone(),
+                    obj: obj_js.clone(),
+                });
+            }
+            obj_js
+        }
+        (LoroValue::List(list), ContainerType::List | ContainerType::MovableList) => {
+            let arr_js: JsValue = Array::new_with_length(list.len() as u32).into();
+            if !list.is_empty() {
+                stack.push(PopulateTask::ContainerList {
+                    list: list.clone(),
+                    arr: arr_js.clone(),
+                });
+            }
+            arr_js
+        }
+        (LoroValue::List(list), ContainerType::Tree) => {
+            let arr_js: JsValue = Array::new_with_length(list.len() as u32).into();
+            if !list.is_empty() {
+                stack.push(PopulateTask::TreeNodes {
+                    list: list.clone(),
+                    arr: arr_js.clone(),
+                });
+            }
+            arr_js
+        }
+        (other, _) => materialize_plain(other, stack),
+    }
+}
+
+fn drain_populate_tasks(
+    mut stack: Vec<PopulateTask>,
+    containers: &FxHashMap<ContainerID, LoroValue>,
+) -> JsResult<()> {
+    let mut keys = KeyCache::new();
+    while let Some(task) = stack.pop() {
+        match task {
+            PopulateTask::ContainerMap { id, map, obj } => {
+                let start = stack.len();
+                for (k, v) in map.iter() {
+                    let key_js = keys.get_or_insert(k);
+                    let child_js =
+                        if let Some(child_kind) = loro_common::parse_mergeable_marker(&id, k, v) {
+                            let child_cid = ContainerID::new_mergeable(&id, k, child_kind);
+                            materialize_container(&child_cid, containers, &mut stack)
+                        } else if let LoroValue::Container(child_cid) = v {
+                            materialize_container(child_cid, containers, &mut stack)
+                        } else {
+                            materialize_plain(v, &mut stack)
+                        };
+                    crate::container_tree::define_own_prop(&obj, &key_js, &child_js)?;
+                }
+                stack[start..].reverse();
+            }
+            PopulateTask::PlainMap { map, obj } => {
+                let start = stack.len();
+                for (k, child) in map.iter() {
+                    let key_js = keys.get_or_insert(k);
+                    let child_js = materialize_plain(child, &mut stack);
+                    crate::container_tree::define_own_prop(&obj, &key_js, &child_js)?;
+                }
+                stack[start..].reverse();
+            }
+            PopulateTask::ContainerList { list, arr } => {
+                let start = stack.len();
+                for (i, v) in list.iter().enumerate() {
+                    let child_js = if let LoroValue::Container(child_cid) = v {
+                        materialize_container(child_cid, containers, &mut stack)
+                    } else {
+                        materialize_plain(v, &mut stack)
+                    };
+                    crate::container_tree::define_own_index(&arr, i as u32, &child_js)?;
+                }
+                stack[start..].reverse();
+            }
+            PopulateTask::PlainList { list, arr } => {
+                let start = stack.len();
+                for (i, child) in list.iter().enumerate() {
+                    let child_js = materialize_plain(child, &mut stack);
+                    crate::container_tree::define_own_index(&arr, i as u32, &child_js)?;
+                }
+                stack[start..].reverse();
+            }
+            PopulateTask::TreeNodes { list, arr } => {
+                let start = stack.len();
+                for (idx, node) in list.iter().enumerate() {
+                    let LoroValue::Map(map) = node else {
+                        let child_js = materialize_plain(node, &mut stack);
+                        crate::container_tree::define_own_index(&arr, idx as u32, &child_js)?;
+                        continue;
+                    };
+
+                    let obj_js: JsValue = Object::new().into();
+                    crate::container_tree::define_own_index(&arr, idx as u32, &obj_js)?;
+                    for (k, child_v) in map.iter() {
+                        let key_js = keys.get_or_insert(k);
+                        let child_js = if k == "meta" {
+                            if let LoroValue::Container(meta_cid) = child_v {
+                                materialize_container(meta_cid, containers, &mut stack)
+                            } else {
+                                materialize_plain(child_v, &mut stack)
+                            }
+                        } else if k == "children" {
+                            if let LoroValue::List(children) = child_v {
+                                let child_arr: JsValue =
+                                    Array::new_with_length(children.len() as u32).into();
+                                if !children.is_empty() {
+                                    stack.push(PopulateTask::TreeNodes {
+                                        list: children.clone(),
+                                        arr: child_arr.clone(),
+                                    });
+                                }
+                                child_arr
+                            } else {
+                                materialize_plain(child_v, &mut stack)
+                            }
+                        } else {
+                            materialize_plain(child_v, &mut stack)
+                        };
+                        crate::container_tree::define_own_prop(&obj_js, &key_js, &child_js)?;
+                    }
+                }
+                stack[start..].reverse();
+            }
         }
     }
     Ok(())
-}
-
-#[inline]
-fn alloc_flat_slot(nodes: &mut Vec<FlatNode>) -> usize {
-    let slot = nodes.len();
-    nodes.push(FlatNode::Scalar(LoroValue::Null));
-    slot
-}
-
-#[inline]
-fn push_plain_or_store(
-    value: LoroValue,
-    slot: usize,
-    nodes: &mut [FlatNode],
-    stack: &mut Vec<CollectItem>,
-) {
-    match value {
-        LoroValue::List(_) | LoroValue::Map(_) => stack.push(CollectItem::Plain { value, slot }),
-        scalar => nodes[slot] = FlatNode::Scalar(scalar),
-    }
-}
-
-fn collect_tree_nodes(
-    tree_nodes: LoroValue,
-    slot: usize,
-    state: &DocState,
-    nodes: &mut Vec<FlatNode>,
-    stack: &mut Vec<CollectItem>,
-) {
-    let LoroValue::List(list) = tree_nodes else {
-        push_plain_or_store(tree_nodes, slot, nodes, stack);
-        return;
-    };
-
-    let mut child_slots = Vec::with_capacity(list.len());
-    for _ in 0..list.len() {
-        child_slots.push(alloc_flat_slot(nodes));
-    }
-    nodes[slot] = FlatNode::Array(child_slots.clone());
-
-    for (idx, node) in list.iter().enumerate().rev() {
-        let child_slot = child_slots[idx];
-        let LoroValue::Map(map) = node else {
-            push_plain_or_store(node.clone(), child_slot, nodes, stack);
-            continue;
-        };
-
-        let mut entries = Vec::with_capacity(map.len());
-        let start = stack.len();
-        for (k, child_v) in map.iter() {
-            let entry_slot = alloc_flat_slot(nodes);
-            entries.push((k.clone(), entry_slot));
-            if k == "meta" {
-                if let LoroValue::Container(meta_cid) = child_v {
-                    let meta_idx = state.register_container_id(meta_cid);
-                    stack.push(CollectItem::Container {
-                        idx: meta_idx,
-                        id: meta_cid.clone(),
-                        shallow_preloaded: None,
-                        slot: entry_slot,
-                    });
-                } else {
-                    push_plain_or_store(child_v.clone(), entry_slot, nodes, stack);
-                }
-            } else if k == "children" {
-                stack.push(CollectItem::TreeNodes {
-                    nodes: child_v.clone(),
-                    slot: entry_slot,
-                });
-            } else {
-                push_plain_or_store(child_v.clone(), entry_slot, nodes, stack);
-            }
-        }
-        stack[start..].reverse();
-        nodes[child_slot] = FlatNode::Object(entries);
-    }
 }
 
 /// Convert a `LoroValue` into a JS value, streaming nested `Map`/`List` values into a
@@ -578,11 +723,19 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
         other => return Ok(scalar_to_js_or_none(other).unwrap_or(JsValue::NULL)),
     }
 
+    let max_out_bytes = json_fast_path_byte_cap();
+    if max_out_bytes < 256 {
+        return loro_value_to_js_fallback(&value);
+    }
+
     let mut out = Vec::with_capacity(256);
     let mut stack: Vec<JsonTask> = Vec::with_capacity(16);
     stack.push(JsonTask::Plain(value.clone()));
     let ok = (|| -> Result<(), ()> {
         while let Some(task) = stack.pop() {
+            if out.len() > max_out_bytes {
+                return Err(());
+            }
             match task {
                 JsonTask::OpenObj => out.push(b'{'),
                 JsonTask::CloseObj => out.push(b'}'),
@@ -601,12 +754,34 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
                                 out.push(b']');
                                 continue;
                             }
-                            stack.push(JsonTask::CloseArr);
-                            for (i, child) in list.iter().enumerate().rev() {
-                                stack.push(JsonTask::Plain(child.clone()));
+                            let mut split_at = None;
+                            for (i, child) in list.iter().enumerate() {
                                 if i > 0 {
-                                    stack.push(JsonTask::Comma);
+                                    out.push(b',');
                                 }
+                                match write_json_scalar(&mut out, child) {
+                                    Ok(true) => {
+                                        if out.len() > max_out_bytes {
+                                            return Err(());
+                                        }
+                                    }
+                                    Ok(false) => {
+                                        split_at = Some(i);
+                                        break;
+                                    }
+                                    Err(()) => return Err(()),
+                                }
+                            }
+                            if let Some(start) = split_at {
+                                stack.push(JsonTask::CloseArr);
+                                for (offset, child) in list[start..].iter().enumerate().rev() {
+                                    stack.push(JsonTask::Plain(child.clone()));
+                                    if offset > 0 {
+                                        stack.push(JsonTask::Comma);
+                                    }
+                                }
+                            } else {
+                                out.push(b']');
                             }
                         }
                         LoroValue::Map(map) => {
@@ -618,6 +793,11 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
                             stack.push(JsonTask::CloseObj);
                             let entries: Vec<(&String, &LoroValue)> = map.iter().collect();
                             for (i, (k, child)) in entries.into_iter().enumerate().rev() {
+                                if matches!(child, LoroValue::Binary(_))
+                                    || matches!(child, LoroValue::Double(f) if !f.is_finite())
+                                {
+                                    return Err(());
+                                }
                                 stack.push(JsonTask::Plain(child.clone()));
                                 stack.push(JsonTask::Key(k.clone()));
                                 if i > 0 {
@@ -640,69 +820,15 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
             return js_sys::JSON::parse(&json);
         }
     }
-    loro_value_to_js_fallback(value)
+    loro_value_to_js_fallback(&value)
 }
 
-fn loro_value_to_js_fallback(value: LoroValue) -> JsResult<JsValue> {
-    enum PlainTarget {
-        Root,
-        Array { arr: JsValue, index: u32 },
-        Object { obj: JsValue, key: JsValue },
-    }
-
-    let mut keys = KeyCache::new();
-    let mut result = JsValue::UNDEFINED;
-    let mut stack = vec![(value, PlainTarget::Root)];
-    while let Some((val, target)) = stack.pop() {
-        let js: JsValue = match val {
-            LoroValue::Null => JsValue::NULL,
-            LoroValue::Bool(b) => JsValue::from_bool(b),
-            LoroValue::Double(f) => JsValue::from_f64(f),
-            LoroValue::I64(i) => JsValue::from_f64(i as f64),
-            LoroValue::String(s) => JsValue::from_str(&s),
-            LoroValue::Binary(binary) => Uint8Array::from(binary.as_slice()).into(),
-            LoroValue::Container(id) => JsValue::from_str(&id.to_string()),
-            LoroValue::List(list) => {
-                let arr_js: JsValue = Array::new_with_length(list.len() as u32).into();
-                for (i, child) in list.iter().enumerate().rev() {
-                    stack.push((
-                        child.clone(),
-                        PlainTarget::Array {
-                            arr: arr_js.clone(),
-                            index: i as u32,
-                        },
-                    ));
-                }
-                arr_js
-            }
-            LoroValue::Map(map) => {
-                let obj: JsValue = Object::new().into();
-                let start = stack.len();
-                for (k, child) in map.iter() {
-                    let key_js = keys.get_or_insert(k);
-                    stack.push((
-                        child.clone(),
-                        PlainTarget::Object {
-                            obj: obj.clone(),
-                            key: key_js,
-                        },
-                    ));
-                }
-                stack[start..].reverse();
-                obj
-            }
-        };
-        match target {
-            PlainTarget::Root => result = js,
-            PlainTarget::Array { arr, index } => {
-                crate::container_tree::define_own_index(&arr, index, &js)?;
-            }
-            PlainTarget::Object { obj, key } => {
-                crate::container_tree::define_own_prop(&obj, &key, &js)?;
-            }
-        }
-    }
-    Ok(result)
+fn loro_value_to_js_fallback(value: &LoroValue) -> JsResult<JsValue> {
+    let empty_containers = FxHashMap::default();
+    let mut stack = Vec::new();
+    let root = materialize_plain(value, &mut stack);
+    drain_populate_tasks(stack, &empty_containers)?;
+    Ok(root)
 }
 
 /// Convert the document state directly into a JS JSON value without allocating an
@@ -720,196 +846,125 @@ pub(crate) fn doc_to_json_js_value(doc: &InnerLoroDoc) -> JsResult<JsValue> {
     doc_to_json_js_value_fallback(doc)
 }
 
-fn collect_doc_fallback_nodes(doc: &InnerLoroDoc) -> Result<Vec<FlatNode>, LoroError> {
+struct FallbackSnapshot {
+    roots: Vec<(String, ContainerID)>,
+    containers: FxHashMap<ContainerID, LoroValue>,
+}
+
+fn collect_doc_fallback_snapshot(doc: &InnerLoroDoc) -> Result<FallbackSnapshot, LoroError> {
     let mut state = doc.app_state().lock();
     let mut visible_roots = state.visible_root_shallow_values()?;
-
-    let mut nodes = vec![FlatNode::Object(Vec::new())];
     if visible_roots.is_empty() {
-        return Ok(nodes);
+        return Ok(FallbackSnapshot {
+            roots: Vec::new(),
+            containers: FxHashMap::default(),
+        });
     }
 
     visible_roots.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
 
-    let mut root_entries = Vec::with_capacity(visible_roots.len());
-    let mut stack = Vec::with_capacity(visible_roots.len());
-    for (name, idx, id, shallow) in visible_roots {
-        let slot = alloc_flat_slot(&mut nodes);
-        root_entries.push((name.to_string(), slot));
-        stack.push(CollectItem::Container {
-            idx,
-            id,
-            shallow_preloaded: Some(shallow),
-            slot,
-        });
-    }
-    stack.reverse();
-    nodes[0] = FlatNode::Object(root_entries);
+    let mut roots = Vec::with_capacity(visible_roots.len());
+    let mut containers: FxHashMap<ContainerID, LoroValue> =
+        FxHashMap::with_capacity_and_hasher(visible_roots.len(), Default::default());
+    let mut pending: Vec<(ContainerIdx, ContainerID, Option<LoroValue>)> =
+        Vec::with_capacity(visible_roots.len());
+    let mut tree_scan_stack: Vec<LoroValue> = Vec::new();
 
-    while let Some(item) = stack.pop() {
-        match item {
-            CollectItem::Container {
-                idx,
-                id,
-                shallow_preloaded,
-                slot,
-            } => {
-                let kind = id.container_type();
-                let shallow = match shallow_preloaded {
-                    Some(v) => v,
-                    None => state.try_get_container_shallow_value_ephemeral(idx)?,
-                };
-                match (shallow, kind) {
-                    (LoroValue::Map(map), ContainerType::Map) => {
-                        let mut entries = Vec::with_capacity(map.len());
-                        let start = stack.len();
-                        for (k, v) in map.iter() {
-                            let child_slot = alloc_flat_slot(&mut nodes);
-                            entries.push((k.clone(), child_slot));
-                            if let Some(child_kind) = loro_common::parse_mergeable_marker(&id, k, v)
-                            {
-                                let child_cid = ContainerID::new_mergeable(&id, k, child_kind);
-                                let child_idx = state.register_container_id(&child_cid);
-                                stack.push(CollectItem::Container {
-                                    idx: child_idx,
-                                    id: child_cid,
-                                    shallow_preloaded: None,
-                                    slot: child_slot,
-                                });
-                            } else if let LoroValue::Container(child_cid) = v {
-                                let child_idx = state.register_container_id(child_cid);
-                                stack.push(CollectItem::Container {
-                                    idx: child_idx,
-                                    id: child_cid.clone(),
-                                    shallow_preloaded: None,
-                                    slot: child_slot,
-                                });
-                            } else {
-                                push_plain_or_store(v.clone(), child_slot, &mut nodes, &mut stack);
-                            }
-                        }
-                        stack[start..].reverse();
-                        nodes[slot] = FlatNode::Object(entries);
-                    }
-                    (LoroValue::List(list), ContainerType::List | ContainerType::MovableList) => {
-                        let mut child_slots = Vec::with_capacity(list.len());
-                        for _ in 0..list.len() {
-                            child_slots.push(alloc_flat_slot(&mut nodes));
-                        }
-                        nodes[slot] = FlatNode::Array(child_slots.clone());
-                        for (i, v) in list.iter().enumerate().rev() {
-                            let child_slot = child_slots[i];
-                            if let LoroValue::Container(child_cid) = v {
-                                let child_idx = state.register_container_id(child_cid);
-                                stack.push(CollectItem::Container {
-                                    idx: child_idx,
-                                    id: child_cid.clone(),
-                                    shallow_preloaded: None,
-                                    slot: child_slot,
-                                });
-                            } else {
-                                push_plain_or_store(v.clone(), child_slot, &mut nodes, &mut stack);
-                            }
-                        }
-                    }
-                    (tree_nodes, ContainerType::Tree) => {
-                        collect_tree_nodes(tree_nodes, slot, &state, &mut nodes, &mut stack);
-                    }
-                    (value, _) => {
-                        push_plain_or_store(value, slot, &mut nodes, &mut stack);
-                    }
-                }
-            }
-            CollectItem::Plain { value, slot } => match value {
-                LoroValue::List(list) => {
-                    let mut child_slots = Vec::with_capacity(list.len());
-                    for _ in 0..list.len() {
-                        child_slots.push(alloc_flat_slot(&mut nodes));
-                    }
-                    nodes[slot] = FlatNode::Array(child_slots.clone());
-                    for (i, child) in list.iter().enumerate().rev() {
-                        push_plain_or_store(child.clone(), child_slots[i], &mut nodes, &mut stack);
-                    }
-                }
-                LoroValue::Map(map) => {
-                    let mut entries = Vec::with_capacity(map.len());
-                    let start = stack.len();
-                    for (k, child) in map.iter() {
-                        let child_slot = alloc_flat_slot(&mut nodes);
-                        entries.push((k.clone(), child_slot));
-                        push_plain_or_store(child.clone(), child_slot, &mut nodes, &mut stack);
-                    }
-                    stack[start..].reverse();
-                    nodes[slot] = FlatNode::Object(entries);
-                }
-                scalar => nodes[slot] = FlatNode::Scalar(scalar),
-            },
-            CollectItem::TreeNodes {
-                nodes: tree_nodes,
-                slot,
-            } => {
-                collect_tree_nodes(tree_nodes, slot, &state, &mut nodes, &mut stack);
-            }
+    for (name, idx, id, shallow) in visible_roots {
+        roots.push((name.to_string(), id.clone()));
+        pending.push((idx, id, Some(shallow)));
+    }
+
+    while let Some((idx, id, shallow_preloaded)) = pending.pop() {
+        if containers.contains_key(&id) {
+            continue;
         }
+        let kind = id.container_type();
+        let shallow = match shallow_preloaded {
+            Some(v) => v,
+            None => state.try_get_container_shallow_value_ephemeral(idx)?,
+        };
+        match (&shallow, kind) {
+            (LoroValue::Map(map), ContainerType::Map) => {
+                for (k, v) in map.iter() {
+                    if let Some(child_kind) = loro_common::parse_mergeable_marker(&id, k, v) {
+                        let child_cid = ContainerID::new_mergeable(&id, k, child_kind);
+                        if !containers.contains_key(&child_cid) {
+                            let child_idx = state.register_container_id(&child_cid);
+                            pending.push((child_idx, child_cid, None));
+                        }
+                    } else if let LoroValue::Container(child_cid) = v {
+                        if !containers.contains_key(child_cid) {
+                            let child_idx = state.register_container_id(child_cid);
+                            pending.push((child_idx, child_cid.clone(), None));
+                        }
+                    }
+                }
+            }
+            (LoroValue::List(list), ContainerType::List | ContainerType::MovableList) => {
+                for v in list.iter() {
+                    if let LoroValue::Container(child_cid) = v {
+                        if !containers.contains_key(child_cid) {
+                            let child_idx = state.register_container_id(child_cid);
+                            pending.push((child_idx, child_cid.clone(), None));
+                        }
+                    }
+                }
+            }
+            (LoroValue::List(_), ContainerType::Tree) => {
+                tree_scan_stack.push(shallow.clone());
+                while let Some(tree_val) = tree_scan_stack.pop() {
+                    let LoroValue::List(list) = tree_val else {
+                        continue;
+                    };
+                    for node in list.iter() {
+                        let LoroValue::Map(map) = node else {
+                            continue;
+                        };
+                        if let Some(LoroValue::Container(meta_cid)) = map.get("meta") {
+                            if !containers.contains_key(meta_cid) {
+                                let meta_idx = state.register_container_id(meta_cid);
+                                pending.push((meta_idx, meta_cid.clone(), None));
+                            }
+                        }
+                        if let Some(children) = map.get("children") {
+                            if matches!(children, LoroValue::List(c) if !c.is_empty()) {
+                                tree_scan_stack.push(children.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        containers.insert(id, shallow);
     }
 
     drop(state);
-    Ok(nodes)
+    Ok(FallbackSnapshot { roots, containers })
 }
 
 fn doc_to_json_js_value_fallback(doc: &InnerLoroDoc) -> JsResult<JsValue> {
-    // Collect the entire snapshot into a flat pure-Rust arena while holding `DocState`,
-    // then release the lock before constructing JS objects or calling `Object.defineProperty`,
-    // so re-entrant JS hooks cannot re-lock `DocState` and trap WASM.
-    let mut nodes: Vec<Option<FlatNode>> = collect_doc_fallback_nodes(doc)?
-        .into_iter()
-        .map(Some)
-        .collect();
+    // Collect only container-level shallow snapshots while holding `DocState` —
+    // plain `LoroValue::List`/`Map` values stay shared by `Arc` with zero per-scalar
+    // duplication — then drop the lock before calling JS `Object.defineProperty` so
+    // re-entrant hooks cannot re-lock `DocState` and trap WASM.
+    let FallbackSnapshot { roots, containers } = collect_doc_fallback_snapshot(doc)?;
 
-    let mut keys = KeyCache::new();
-    let mut result = JsValue::UNDEFINED;
-    let mut stack: Vec<(usize, Option<TargetParent>)> = vec![(0, None)];
-
-    while let Some((slot, parent)) = stack.pop() {
-        let Some(node) = nodes[slot].take() else {
-            continue;
-        };
-        let js: JsValue = match node {
-            FlatNode::Scalar(v) => scalar_to_js_or_none(&v).unwrap_or(JsValue::NULL),
-            FlatNode::Array(children) => {
-                let arr_js: JsValue = Array::new_with_length(children.len() as u32).into();
-                for (i, child_slot) in children.into_iter().enumerate().rev() {
-                    stack.push((
-                        child_slot,
-                        Some(TargetParent::Array {
-                            arr: arr_js.clone(),
-                            index: i as u32,
-                        }),
-                    ));
-                }
-                arr_js
-            }
-            FlatNode::Object(entries) => {
-                let obj_js: JsValue = Object::new().into();
-                for (k, child_slot) in entries.into_iter().rev() {
-                    let key_js = keys.get_or_insert(&k);
-                    stack.push((
-                        child_slot,
-                        Some(TargetParent::Object {
-                            obj: obj_js.clone(),
-                            key: key_js,
-                        }),
-                    ));
-                }
-                obj_js
-            }
-        };
-        if let Some(parent) = parent {
-            assign_to_parent(parent, js)?;
-        } else {
-            result = js;
-        }
+    let root_js: JsValue = Object::new().into();
+    if roots.is_empty() {
+        return Ok(root_js);
     }
 
-    Ok(result)
+    let mut stack = Vec::with_capacity(roots.len());
+    let mut keys = KeyCache::new();
+    for (name, cid) in roots {
+        let key_js = keys.get_or_insert(&name);
+        let child_js = materialize_container(&cid, &containers, &mut stack);
+        crate::container_tree::define_own_prop(&root_js, &key_js, &child_js)?;
+    }
+    stack.reverse();
+
+    drain_populate_tasks(stack, &containers)?;
+    Ok(root_js)
 }
