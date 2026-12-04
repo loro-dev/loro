@@ -261,7 +261,7 @@ fn many_concurrent_peers_register_only_import_detects_corrupt_cold_history() {
             let before_frontiers = doc.state_frontiers();
             let before_value = doc.get_deep_value();
             let err = if via_batch {
-                doc.import_batch(&[update.clone()]).unwrap_err()
+                doc.import_batch(std::slice::from_ref(update)).unwrap_err()
             } else {
                 doc.import(update).unwrap_err()
             };

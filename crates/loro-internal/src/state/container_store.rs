@@ -1,6 +1,8 @@
 use super::{ContainerCreationContext, State};
 use crate::arena::LoadAllFlag;
-use crate::kv_store::{KvStore, SharedBlockCache};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::kv_store::KvStore;
+use crate::kv_store::SharedBlockCache;
 use crate::sync::{AtomicU64, Mutex};
 use crate::{
     arena::SharedArena, configure::Configure, container::idx::ContainerIdx,
@@ -44,6 +46,7 @@ mod inner_store;
 /// │                                                   │
 /// └───────────────────────────────────────────────────┘
 /// Backends filled by [`ContainerStore::prepare_kv_backend`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PreparedKvBackend {
     main: Arc<Mutex<dyn KvStore>>,
     root: Option<Arc<Mutex<dyn KvStore>>>,
@@ -481,6 +484,7 @@ impl ContainerStore {
 
     /// Fill `kv` (and a backend of the same kind for the shallow root) with this
     /// store's entries without installing them. See [`Self::install_kv_backend`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_kv_backend(
         &self,
         kv: Arc<Mutex<dyn KvStore>>,
@@ -497,6 +501,7 @@ impl ContainerStore {
         Ok(PreparedKvBackend { main: kv, root })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_kv_backend(&mut self, prepared: PreparedKvBackend) {
         if let (Some(root), Some(root_kv)) = (&self.shallow_root_store, prepared.root) {
             root.store.lock().install_kv_backend(root_kv);
@@ -623,6 +628,14 @@ impl ContainerStore {
                 );
             }
         }
+    }
+}
+
+/// Both errors, when both stores failed to spill.
+pub(crate) fn join_spill_errors(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
     }
 }
 
@@ -1778,13 +1791,5 @@ mod test {
             .import(&doc.export(crate::encoding::ExportMode::Snapshot).unwrap())
             .unwrap();
         assert_eq!(round_tripped.get_deep_value(), doc.get_deep_value());
-    }
-}
-
-/// Both errors, when both stores failed to spill.
-pub(crate) fn join_spill_errors(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (a, b) => a.or(b),
     }
 }

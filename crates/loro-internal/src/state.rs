@@ -30,7 +30,7 @@ use crate::{
     event::{Diff, EventTriggerKind, Index, InternalContainerDiff, InternalDiff, KeptChange},
     handler::ValueOrHandler,
     id::PeerID,
-    kv_store::{KvStore, SharedBlockCache},
+    kv_store::SharedBlockCache,
     lock::{LoroLockGroup, LoroMutex},
     op::{Op, RawOp, RawOpContent},
     version::{Frontiers, VersionVector},
@@ -77,7 +77,7 @@ use super::{arena::SharedArena, event::InternalDocDiff};
 
 #[cfg(test)]
 thread_local! {
-    static FAIL_NEXT_IMPORT_STATE_APPLY: Cell<bool> = Cell::new(false);
+    static FAIL_NEXT_IMPORT_STATE_APPLY: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -3354,13 +3354,15 @@ impl DocState {
         self.store.flush_kv();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_kv_backend(
         &self,
-        kv: Arc<Mutex<dyn KvStore>>,
+        kv: Arc<Mutex<dyn crate::kv_store::KvStore>>,
     ) -> Result<container_store::PreparedKvBackend, String> {
         self.store.prepare_kv_backend(kv)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_kv_backend(&mut self, prepared: container_store::PreparedKvBackend) {
         self.store.install_kv_backend(prepared);
     }

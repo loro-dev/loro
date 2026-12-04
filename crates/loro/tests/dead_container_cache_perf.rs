@@ -65,7 +65,10 @@ fn median(samples: &mut [f64]) -> f64 {
 #[test]
 #[ignore = "release-only scaling measurement; builds 32k and 128k deleted nodes"]
 fn is_deleted_interleaved_with_moves() {
-    assert!(!cfg!(debug_assertions), "run this test with --release");
+    #[allow(clippy::assertions_on_constants)]
+    {
+        assert!(!cfg!(debug_assertions), "run this test with --release");
+    }
     let n = 32_000;
     let mut small = Vec::new();
     let mut large = Vec::new();

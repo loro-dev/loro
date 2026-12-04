@@ -6,128 +6,6 @@ struct DeltaReplace<'a, V, Attr> {
     delete: usize,
 }
 
-#[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-
-    use generic_btree::rle::{HasLength, Mergeable, Sliceable, TryInsert};
-
-    use super::*;
-
-    thread_local! {
-        static LENGTH_READS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    #[derive(Debug, Clone, Default)]
-    struct MeasuredLength(usize);
-
-    impl HasLength for MeasuredLength {
-        fn rle_len(&self) -> usize {
-            LENGTH_READS.with(|reads| reads.set(reads.get() + 1));
-            self.0
-        }
-    }
-
-    impl Sliceable for MeasuredLength {
-        fn _slice(&self, range: std::ops::Range<usize>) -> Self {
-            Self(range.len())
-        }
-    }
-
-    impl Mergeable for MeasuredLength {
-        fn can_merge(&self, _: &Self) -> bool {
-            true
-        }
-
-        fn merge_right(&mut self, other: &Self) {
-            self.0 += other.0;
-        }
-
-        fn merge_left(&mut self, other: &Self) {
-            self.0 += other.0;
-        }
-    }
-
-    impl TryInsert for MeasuredLength {
-        fn try_insert(&mut self, _: usize, other: Self) -> Result<(), Self> {
-            self.0 += other.0;
-            Ok(())
-        }
-    }
-
-    impl DeltaValue for MeasuredLength {}
-
-    #[test]
-    fn repeated_backward_deletes_do_not_rescan_deleted_suffixes() {
-        let count = 4096;
-        let mut delta = DeltaRope::<MeasuredLength, ()>::new();
-        LENGTH_READS.with(|reads| reads.set(0));
-        for position in (0..count).rev() {
-            let next = DeltaRopeBuilder::new()
-                .retain(position, ())
-                .delete(1)
-                .build();
-            delta.compose(&next);
-        }
-        let reads = LENGTH_READS.with(Cell::get);
-        assert!(
-            reads < count * 256,
-            "{reads} length reads for {count} deletes"
-        );
-        assert_eq!(delta.len(), 0);
-        assert_eq!(delta.old_len(), count);
-    }
-
-    #[test]
-    fn repeated_fixed_offset_deletes_before_suffix_coalesce_fragments() {
-        let count = 4096;
-        let mut delta = DeltaRopeBuilder::<MeasuredLength, ()>::new()
-            .retain(count + 16, ())
-            .build();
-        for _ in 0..count {
-            let next = DeltaRopeBuilder::new().retain(5, ()).delete(1).build();
-            delta.compose(&next);
-        }
-        assert!(
-            delta.node_len() <= 4,
-            "expected coalesced leaves, got {} leaves",
-            delta.node_len()
-        );
-        assert_eq!(delta.len(), 16);
-        assert_eq!(delta.old_len(), count + 16);
-    }
-
-    #[test]
-    fn repeated_backward_single_char_deletes_from_end_keep_tree_compact() {
-        let mut delta = DeltaRopeBuilder::<MeasuredLength, ()>::new()
-            .retain(1000, ())
-            .delete(1)
-            .build();
-        for pos in (500..1000).rev() {
-            let next = DeltaRopeBuilder::new().retain(pos, ()).delete(1).build();
-            delta.compose(&next);
-        }
-        assert!(
-            delta.node_len() <= 3,
-            "expected right-neighbor absorption to keep leaves compact, got {} leaves",
-            delta.node_len()
-        );
-        assert_eq!(delta.len(), 500);
-        assert_eq!(delta.old_len(), 1001);
-        let items: Vec<_> = delta.iter().collect();
-        assert_eq!(items.len(), 2);
-        assert!(matches!(items[0], DeltaItem::Retain { len: 500, .. }));
-        assert!(matches!(
-            items[1],
-            DeltaItem::Replace {
-                value: MeasuredLength(0),
-                delete: 501,
-                ..
-            }
-        ));
-    }
-}
-
 impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
     pub fn compose(&mut self, other: &Self) {
         // TODO: Need to implement a slow mode that is guaranteed to be correct, then we can fuzz on it
@@ -552,5 +430,127 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
                 (true, l, r)
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use generic_btree::rle::{HasLength, Mergeable, Sliceable, TryInsert};
+
+    use super::*;
+
+    thread_local! {
+        static LENGTH_READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct MeasuredLength(usize);
+
+    impl HasLength for MeasuredLength {
+        fn rle_len(&self) -> usize {
+            LENGTH_READS.with(|reads| reads.set(reads.get() + 1));
+            self.0
+        }
+    }
+
+    impl Sliceable for MeasuredLength {
+        fn _slice(&self, range: std::ops::Range<usize>) -> Self {
+            Self(range.len())
+        }
+    }
+
+    impl Mergeable for MeasuredLength {
+        fn can_merge(&self, _: &Self) -> bool {
+            true
+        }
+
+        fn merge_right(&mut self, other: &Self) {
+            self.0 += other.0;
+        }
+
+        fn merge_left(&mut self, other: &Self) {
+            self.0 += other.0;
+        }
+    }
+
+    impl TryInsert for MeasuredLength {
+        fn try_insert(&mut self, _: usize, other: Self) -> Result<(), Self> {
+            self.0 += other.0;
+            Ok(())
+        }
+    }
+
+    impl DeltaValue for MeasuredLength {}
+
+    #[test]
+    fn repeated_backward_deletes_do_not_rescan_deleted_suffixes() {
+        let count = 4096;
+        let mut delta = DeltaRope::<MeasuredLength, ()>::new();
+        LENGTH_READS.with(|reads| reads.set(0));
+        for position in (0..count).rev() {
+            let next = DeltaRopeBuilder::new()
+                .retain(position, ())
+                .delete(1)
+                .build();
+            delta.compose(&next);
+        }
+        let reads = LENGTH_READS.with(Cell::get);
+        assert!(
+            reads < count * 256,
+            "{reads} length reads for {count} deletes"
+        );
+        assert_eq!(delta.len(), 0);
+        assert_eq!(delta.old_len(), count);
+    }
+
+    #[test]
+    fn repeated_fixed_offset_deletes_before_suffix_coalesce_fragments() {
+        let count = 4096;
+        let mut delta = DeltaRopeBuilder::<MeasuredLength, ()>::new()
+            .retain(count + 16, ())
+            .build();
+        for _ in 0..count {
+            let next = DeltaRopeBuilder::new().retain(5, ()).delete(1).build();
+            delta.compose(&next);
+        }
+        assert!(
+            delta.node_len() <= 4,
+            "expected coalesced leaves, got {} leaves",
+            delta.node_len()
+        );
+        assert_eq!(delta.len(), 16);
+        assert_eq!(delta.old_len(), count + 16);
+    }
+
+    #[test]
+    fn repeated_backward_single_char_deletes_from_end_keep_tree_compact() {
+        let mut delta = DeltaRopeBuilder::<MeasuredLength, ()>::new()
+            .retain(1000, ())
+            .delete(1)
+            .build();
+        for pos in (500..1000).rev() {
+            let next = DeltaRopeBuilder::new().retain(pos, ()).delete(1).build();
+            delta.compose(&next);
+        }
+        assert!(
+            delta.node_len() <= 3,
+            "expected right-neighbor absorption to keep leaves compact, got {} leaves",
+            delta.node_len()
+        );
+        assert_eq!(delta.len(), 500);
+        assert_eq!(delta.old_len(), 1001);
+        let items: Vec<_> = delta.iter().collect();
+        assert_eq!(items.len(), 2);
+        assert!(matches!(items[0], DeltaItem::Retain { len: 500, .. }));
+        assert!(matches!(
+            items[1],
+            DeltaItem::Replace {
+                value: MeasuredLength(0),
+                delete: 501,
+                ..
+            }
+        ));
     }
 }

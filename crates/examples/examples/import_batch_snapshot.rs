@@ -33,9 +33,9 @@ fn main() {
     source.commit();
     let snapshot = source.export(ExportMode::Snapshot).unwrap();
     let mut blobs = vec![snapshot];
-    for i in 0..20 {
+    for text in texts.iter().take(20) {
         let vv = source.oplog_vv();
-        texts[i].insert(0, "edit ").unwrap();
+        text.insert(0, "edit ").unwrap();
         source.commit();
         blobs.push(source.export(ExportMode::updates(&vv)).unwrap());
     }

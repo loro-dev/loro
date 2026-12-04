@@ -13030,7 +13030,7 @@ fn detached_editing_arb_test() {
 fn detached_editing_failed_case_0() {
     test_multi_sites_on_one_doc(
         5,
-        &mut vec![
+        &mut [
             Handle {
                 site: 41,
                 target: 163,

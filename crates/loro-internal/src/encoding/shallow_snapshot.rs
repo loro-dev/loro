@@ -1930,7 +1930,8 @@ mod tests {
         // A pre-root map nothing references, carrying a copy of `row`'s content.
         let dead = ContainerID::new_normal(ID::new(1, 0), ContainerType::Map);
         let unknown = ContainerType::Unknown(9);
-        let cases: [(&str, Option<ContainerID>, Option<(ContainerID, Bytes)>); 4] = [
+        type UnknownEntryCase<'a> = (&'a str, Option<ContainerID>, Option<(ContainerID, Bytes)>);
+        let cases: [UnknownEntryCase<'_>; 4] = [
             (
                 "dead entry claims a missing unknown root parent",
                 Some(ContainerID::new_root("ghost", unknown)),

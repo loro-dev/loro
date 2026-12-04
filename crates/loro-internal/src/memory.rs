@@ -6,10 +6,11 @@ pub const DEFAULT_GLOBAL_BLOCK_CACHE_BYTES: usize = 16 * 1024 * 1024;
 mod counter {
     use core::cell::Cell;
 
-    // SAFETY: `wasm32` without the `atomics` target feature is strictly single-threaded.
     pub(super) struct Flag(Cell<bool>);
     pub(super) struct Counter(Cell<usize>);
+    // SAFETY: `wasm32` without the `atomics` target feature is strictly single-threaded.
     unsafe impl Sync for Flag {}
+    // SAFETY: `wasm32` without the `atomics` target feature is strictly single-threaded.
     unsafe impl Sync for Counter {}
 
     impl Flag {

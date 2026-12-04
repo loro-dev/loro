@@ -1488,7 +1488,7 @@ mod tests {
             let mut ids = Frontiers::default();
             for (&peer, &count) in dag.vv().iter() {
                 random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-                if random % 4 != 0 {
+                if !random.is_multiple_of(4) {
                     ids.push(ID::new(peer, (random % count as u64) as i32));
                 }
             }

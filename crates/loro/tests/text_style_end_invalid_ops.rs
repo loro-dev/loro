@@ -108,7 +108,7 @@ fn assert_json_rejected(doc: &LoroDoc, json: String) {
     );
     before.assert_unchanged(doc);
     if doc.is_detached() {
-        doc.attach();
+        doc.try_attach().unwrap();
     }
     assert_usable(doc);
 }
@@ -220,7 +220,7 @@ fn style_end_split_from_its_start_is_accepted() {
         }
         doc.import(&start).unwrap();
         doc.import(&end).unwrap();
-        doc.attach();
+        doc.try_attach().unwrap();
         assert_eq!(doc.get_deep_value(), src.get_deep_value());
         assert_eq!(
             doc.get_text("t").get_richtext_value(),

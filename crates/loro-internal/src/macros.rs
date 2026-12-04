@@ -30,12 +30,15 @@ macro_rules! fx_map {
 /// ```
 #[macro_export]
 macro_rules! vv {
-    ($($key:expr => $value:expr),*) => {
+    () => {
+        $crate::version::VersionVector::default()
+    };
+    ($($key:expr => $value:expr),+) => {
         {
             let mut m = $crate::version::VersionVector::default();
             $(
                 m.insert($key, $value);
-            )*
+            )+
             m
         }
     };

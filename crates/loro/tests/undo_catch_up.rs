@@ -70,7 +70,7 @@ fn undo_catches_up_when_the_state_returns_to_content_it_had_before() {
         b.get_text("text").delete(0, 1).unwrap();
         b.commit();
         sync(&b, &a);
-        a.checkout_to_latest();
+        a.try_checkout_to_latest().unwrap();
         assert_eq!(text(&a), "Pab", "{then:?}");
 
         let mut expected = "Pab".to_string();
@@ -147,7 +147,7 @@ fn run(script: &str) -> String {
             'R' => managers.iter().flatten().for_each(|m| m.resume()),
             'S' => managers[0].as_ref().unwrap().resume(),
             'D' => doc.detach(),
-            'L' => doc.checkout_to_latest(),
+            'L' => doc.try_checkout_to_latest().unwrap(),
             'a' | 'b' | 'A' | 'B' => {
                 let m = managers[(c.to_ascii_lowercase() as u8 - b'a') as usize]
                     .as_mut()

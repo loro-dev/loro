@@ -44,7 +44,7 @@ fn assert_rejected(json: JsonSchema, detached: bool) {
     let err = doc.import_json_updates(json).unwrap_err();
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
     assert!(doc.oplog_vv().is_empty());
-    doc.checkout_to_latest();
+    doc.try_checkout_to_latest().unwrap();
     doc.get_map("x").insert("still", "usable").unwrap();
     doc.commit();
     let copy = LoroDoc::new();

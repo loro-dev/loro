@@ -21,7 +21,7 @@ fn collect_insert_text(delta: &[TextDelta]) -> String {
         .collect()
 }
 
-fn mark_segment<'a>(delta: &'a [TextDelta], needle: char) -> &'a TextDelta {
+fn mark_segment(delta: &[TextDelta], needle: char) -> &TextDelta {
     delta
         .iter()
         .find(|segment| matches!(segment, TextDelta::Insert { insert, .. } if insert.contains(needle)))
@@ -525,7 +525,7 @@ fn undo_text_randomized_concurrent_edits_are_independent_of_import_granularity()
         let local_steps = 1 + (next_u64(&mut rng) % 2) as usize;
         for step in 0..local_steps {
             let len = text.len_unicode();
-            if len > 0 && next_u64(&mut rng) % 2 == 0 {
+            if len > 0 && next_u64(&mut rng).is_multiple_of(2) {
                 let pos = (next_u64(&mut rng) as usize) % len;
                 let del_len = 1 + ((next_u64(&mut rng) as usize) % (len - pos).min(2));
                 text.delete(pos, del_len)?;
@@ -541,7 +541,7 @@ fn undo_text_randomized_concurrent_edits_are_independent_of_import_granularity()
         let remote_steps = 2 + (next_u64(&mut rng) % 4) as usize;
         for step in 0..remote_steps {
             let len = other.len_unicode();
-            if len > 0 && next_u64(&mut rng) % 2 == 0 {
+            if len > 0 && next_u64(&mut rng).is_multiple_of(2) {
                 let pos = (next_u64(&mut rng) as usize) % len;
                 let del_len = 1 + ((next_u64(&mut rng) as usize) % (len - pos).min(2));
                 other.delete(pos, del_len)?;

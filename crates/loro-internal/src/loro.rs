@@ -6946,6 +6946,7 @@ impl DocStatsDirty {
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn is_dirty(&self) -> bool {
         self.dirty.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -8261,7 +8262,11 @@ impl LoroDoc {
         self.set_memory_budget_inner(budget, true)
     }
 
-    fn set_memory_budget_inner(&self, mut budget: MemoryBudget, strict: bool) -> LoroResult<()> {
+    fn set_memory_budget_inner(
+        &self,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut budget: MemoryBudget,
+        strict: bool,
+    ) -> LoroResult<()> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let prev_spill_dir = self.memory_budget.lock().spill_dir.clone();

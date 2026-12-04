@@ -1526,6 +1526,7 @@ impl ChangeStore {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_kv_backend(&self, new_backend: Box<dyn KvStore>) {
         *self.external_kv.lock() = new_backend;
     }
@@ -3661,7 +3662,7 @@ mod test {
             let bytes = local.change_store.unparsed_block_bytes(id).unwrap();
             assert_ne!(
                 bytes.as_ref(),
-                block_encode::encode_block(&[change.clone()], &incoming.arena)
+                block_encode::encode_block(std::slice::from_ref(&change), &incoming.arena)
             );
             let suffix = local
                 .check_and_trim_known_part_in_arena(

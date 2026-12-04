@@ -2,19 +2,22 @@ use crate::{
     arena::SharedArena,
     configure::Configure,
     container::idx::ContainerIdx,
-    kv_store::{KvStore, SharedBlockCache},
+    kv_store::SharedBlockCache,
     state::{
         container_store::FRONTIERS_KEY, ContainerCreationContext, ContainerState,
         FractionalIndexSetting, State,
     },
-    sync::Mutex,
     utils::kv_wrapper::KvWrapper,
     version::Frontiers,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{kv_store::KvStore, sync::Mutex};
 use bytes::Bytes;
 use loro_common::{ContainerID, ContainerType, LoroResult, LoroValue};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::{collections::VecDeque, sync::Arc};
+use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 
 use super::ContainerWrapper;
 
@@ -1275,6 +1278,7 @@ impl InnerStore {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn fill_kv_backend(
         &self,
         new_backend: &Arc<Mutex<dyn KvStore>>,
@@ -1282,6 +1286,7 @@ impl InnerStore {
         self.kv.fill_backend(new_backend)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_kv_backend(&mut self, new_backend: Arc<Mutex<dyn KvStore>>) {
         self.kv.install_backend(new_backend);
         self.parent_resolver_installed = false;

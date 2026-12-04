@@ -213,6 +213,7 @@ impl KvWrapper {
     /// Copy every entry into `new_backend` (a store no one else uses yet) and
     /// flush it, without installing it. Fails if the backend could not write its
     /// tables out of core; `self` is unchanged either way.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn fill_backend(&self, new_backend: &Arc<Mutex<dyn KvStore>>) -> Result<(), String> {
         let kv = self.kv.lock();
         let mut dst = new_backend.lock();
@@ -224,6 +225,7 @@ impl KvWrapper {
     }
 
     /// Install a backend filled by [`Self::fill_backend`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_backend(&mut self, new_backend: Arc<Mutex<dyn KvStore>>) {
         self.kv = new_backend;
     }

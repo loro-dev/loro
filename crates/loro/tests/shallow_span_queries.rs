@@ -21,7 +21,7 @@ fn shallow_tail_spans_are_the_exact_imported_suffix() -> anyhow::Result<()> {
     let status = shallow.import(&update)?;
     let after = shallow.oplog_frontiers();
     assert!(status.pending.is_none());
-    let spans = shallow.find_id_spans_between(&before, &after);
+    let spans = shallow.try_find_id_spans_between(&before, &after).unwrap();
     let forward: Vec<_> = spans
         .forward
         .iter()
@@ -99,7 +99,10 @@ fn shallow_span_queries_reject_pruned_versions_and_match_full_history(
                 expected,
                 "from={from:?} to={to:?}"
             );
-            assert_eq!(shallow.find_id_spans_between(from, to), expected);
+            assert_eq!(
+                shallow.try_find_id_spans_between(from, to).unwrap(),
+                expected
+            );
         }
     }
     assert_eq!(shallow.get_deep_value(), full.get_deep_value());

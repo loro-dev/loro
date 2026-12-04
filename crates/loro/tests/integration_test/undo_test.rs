@@ -1968,7 +1968,7 @@ fn undo_while_paused_does_not_leak_processing_flag() -> LoroResult<()> {
     assert!(undo.can_undo());
 
     undo.pause();
-    assert_eq!(undo.undo()?, false);
+    assert!(!undo.undo()?);
     undo.resume();
 
     assert!(undo.can_undo());

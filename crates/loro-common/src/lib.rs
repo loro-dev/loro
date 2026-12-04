@@ -20,6 +20,7 @@ pub use error::{
     LoroEncodeError, LoroError, LoroResult, LoroTreeError, MemoryLimitExceeded, MemoryLimitKind,
 };
 pub use internal_string::InternalString;
+#[cfg(feature = "logging")]
 pub use logging::log::*;
 #[doc(hidden)]
 pub use rustc_hash::FxHashMap;

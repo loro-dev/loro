@@ -5568,7 +5568,7 @@ mod test {
             &mut txn,
             &list_a,
             0,
-            (0..300).map(|i| LoroValue::I64(i)).collect(),
+            (0..300).map(LoroValue::I64).collect(),
         );
         txn.commit().unwrap();
 

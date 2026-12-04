@@ -1515,7 +1515,7 @@ mod test {
                     // End, finish draining their End anchors (mirroring an atomic apply_diff)
                     // after an optional intervening text edit to exercise DetachedStarts shifting.
                     let start = rng.gen_range(len);
-                    let max_del = (len - start).min(8).max(1);
+                    let max_del = (len - start).clamp(1, 8);
                     let del_len = 1 + rng.gen_range(max_del);
                     let mut orphan_starts: FxHashSet<ID> = FxHashSet::default();
                     let mut closed_ids: FxHashSet<ID> = FxHashSet::default();

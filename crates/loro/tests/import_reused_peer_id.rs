@@ -1284,7 +1284,9 @@ fn cold_history_conflict_inside_a_large_known_prefix_is_rejected() -> LoroResult
             target.import(&base)?;
             let before = snapshot_of(&target);
             let err = if batch {
-                target.import_batch(&[blob.clone()]).unwrap_err()
+                target
+                    .import_batch(std::slice::from_ref(&blob))
+                    .unwrap_err()
             } else {
                 target.import(&blob).unwrap_err()
             };

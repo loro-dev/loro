@@ -137,10 +137,6 @@ pub(crate) trait DagUtils: Dag {
         self.try_find_path(from, to).unwrap()
     }
     fn try_find_path(&self, from: &Frontiers, to: &Frontiers) -> LoroResult<VersionVectorDiff>;
-    #[cfg(test)]
-    fn iter_causal(&self, from: Frontiers, target: IdSpanVector) -> DagCausalIter<'_, Self>
-    where
-        Self: Sized;
     #[allow(unused)]
     fn iter(&self) -> DagIterator<'_, Self::Node>
     where
@@ -282,15 +278,6 @@ impl<T: Dag + ?Sized> DagUtils for T {
         Self: Sized,
     {
         iter_dag_with_vv(self)
-    }
-
-    #[inline(always)]
-    #[cfg(test)]
-    fn iter_causal(&self, from: Frontiers, target: IdSpanVector) -> DagCausalIter<'_, Self>
-    where
-        Self: Sized,
-    {
-        DagCausalIter::new(self, from, target)
     }
 
     #[inline(always)]

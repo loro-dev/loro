@@ -5,8 +5,7 @@
 //! The active mergeable child is whichever marker the parent map's regular LWW
 //! resolves to. See loro-dev/loro#759.
 
-#[path = "common.rs"]
-mod common;
+use super::common;
 use common::{doc, sync};
 
 use loro_common::{mergeable_marker, ContainerType, LoroError, LoroValue, MERGEABLE_MARKER_MAGIC};

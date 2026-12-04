@@ -1854,37 +1854,6 @@ fn op_matches_hint(op: &Op, hint: &EventHint) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{cursor::PosType, version::Frontiers};
-
-    #[test]
-    fn txn_creation_rolls_back_in_txn_after_peer_conflict() {
-        let doc = LoroDoc::new();
-        doc.set_detached_editing(true);
-        doc.set_peer_id(7).unwrap();
-
-        let text = doc.get_text("text");
-        let mut txn = doc.txn().unwrap();
-        text.insert_with_txn(&mut txn, 0, "a", PosType::Unicode)
-            .unwrap();
-        txn.commit().unwrap();
-
-        doc.checkout(&Frontiers::default()).unwrap();
-        doc.set_peer_id(7).unwrap();
-
-        let err = doc
-            .txn()
-            .expect_err("stale detached frontiers should reject reusing the same peer");
-        assert!(matches!(
-            err,
-            LoroError::ConcurrentOpsWithSamePeerID { peer: 7, .. }
-        ));
-        assert!(!doc.app_state().lock().is_in_txn());
-    }
-}
-
 fn build_compact_local_inverse(
     entries: &[(ContainerIdx, u32, u32)],
     span: IdSpan,
@@ -2396,4 +2365,35 @@ fn tree_op_inverse(
     let mut diff = TreeDiff::default();
     diff.diff.push(TreeDiffItem { target, action });
     Some((Diff::Tree(diff), Note { role, placed_by }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cursor::PosType, version::Frontiers};
+
+    #[test]
+    fn txn_creation_rolls_back_in_txn_after_peer_conflict() {
+        let doc = LoroDoc::new();
+        doc.set_detached_editing(true);
+        doc.set_peer_id(7).unwrap();
+
+        let text = doc.get_text("text");
+        let mut txn = doc.txn().unwrap();
+        text.insert_with_txn(&mut txn, 0, "a", PosType::Unicode)
+            .unwrap();
+        txn.commit().unwrap();
+
+        doc.checkout(&Frontiers::default()).unwrap();
+        doc.set_peer_id(7).unwrap();
+
+        let err = doc
+            .txn()
+            .expect_err("stale detached frontiers should reject reusing the same peer");
+        assert!(matches!(
+            err,
+            LoroError::ConcurrentOpsWithSamePeerID { peer: 7, .. }
+        ));
+        assert!(!doc.app_state().lock().is_in_txn());
+    }
 }

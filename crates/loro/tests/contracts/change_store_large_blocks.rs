@@ -14,7 +14,7 @@ fn compacted_large_change_store_keeps_metadata_ranges_and_import_contracts() -> 
     let text = doc.get_text("text");
     for i in 0..CHANGE_NUM {
         text.insert(text.len_unicode(), "x")?;
-        let _ = doc.commit_with(
+        doc.commit_with(
             CommitOptions::new()
                 .timestamp((i + 1) as i64)
                 .commit_msg(&format!("change-{i}")),
@@ -73,7 +73,7 @@ fn compacted_large_change_store_keeps_metadata_ranges_and_import_contracts() -> 
     );
 
     let replay = LoroDoc::new();
-    let pending = replay.import_batch(&[last.clone()])?;
+    let pending = replay.import_batch(std::slice::from_ref(&last))?;
     assert_eq!(
         pending.pending.as_ref().and_then(|p| p.get(&801).copied()),
         Some((800, CHANGE_NUM as i32))

@@ -80,7 +80,7 @@ fn pending_change_gets_its_lamport_from_its_deps() {
         let status = doc.import_json_updates(forged.clone()).unwrap();
         assert!(status.pending.is_none());
         assert_eq!(doc.oplog_vv(), honest.oplog_vv());
-        doc.checkout_to_latest();
+        doc.try_checkout_to_latest().unwrap();
         assert_eq!(doc.get_change(ID::new(1, 0)).unwrap().lamport, 1);
         assert_eq!(value_of_k(&doc), "bob".into(), "detached {detached}");
     }
