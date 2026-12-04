@@ -12,6 +12,7 @@
     "test:smoke": "pnpm run test:browser && pnpm run test:dev",
     "test:fast": "node ./scripts/run.mjs vitest-node vite5 vite6 vite7 vite8 rolldown-vite webpack5 rsbuild2 rspack2 esbuild-default-copy esbuild-base64 rollup-default-copy rollup-base64 parcel2",
     "test:next": "node ./scripts/run.mjs next16-turbopack next16-webpack",
+    "test:workerd": "node ./scripts/run.mjs cloudflare-worker && node ./scripts/workerd-runtime.mjs",
     "list": "node ./scripts/run.mjs --list"
   },
   "devDependencies": {

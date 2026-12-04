@@ -21,6 +21,8 @@
   "exports": {
     ".": {
       "types": "./bundler/index.d.ts",
+      "workerd": "./bundler/index.js",
+      "worker": "./bundler/index.js",
       "browser": {
         "development": "./bundler/index.js",
         "default": "./browser/index.js"
