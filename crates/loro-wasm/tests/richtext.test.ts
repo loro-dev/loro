@@ -838,5 +838,52 @@ describe("mark and unmark range property reads", () => {
     expect(() => text.unmark({ end: 3 } as any, "bold")).toThrow(
       /missing field `start`/,
     );
+
+    // Explicit undefined start preserves unit-value diagnostic without reading end.
+    let undefEndCalled = false;
+    expect(() =>
+      text.mark(
+        {
+          start: undefined as any,
+          get end(): number {
+            undefEndCalled = true;
+            return 3;
+          },
+        },
+        "bold",
+        true,
+      ),
+    ).toThrow(/invalid type: unit value/);
+    expect(undefEndCalled).toBe(false);
+
+    // Proxy get trap and throwing getOwnPropertyDescriptor trap match baseline semantics.
+    const proxyDoc = new LoroDoc();
+    const proxyText = proxyDoc.getText("text");
+    proxyText.insert(0, "abc");
+    const remappedProxy = new Proxy(
+      { start: 0, end: 3 },
+      {
+        get(target, prop, receiver) {
+          if (prop === "start") return 1;
+          return Reflect.get(target, prop, receiver);
+        },
+        getOwnPropertyDescriptor() {
+          throw new Error("getOwnPropertyDescriptor should not be called");
+        },
+      },
+    );
+    proxyText.mark(remappedProxy, "bold", true);
+    expect(proxyText.toDelta()).toEqual([
+      { insert: "a" },
+      { insert: "bc", attributes: { bold: true } },
+    ]);
+    proxyText.unmark(remappedProxy, "bold");
+    expect(proxyText.toDelta()).toEqual([{ insert: "abc" }]);
+
+    // BigInt range fields continue to work identically to serde_wasm_bindgen.
+    proxyText.mark({ start: BigInt(0) as any, end: BigInt(3) as any }, "bold", true);
+    expect(proxyText.toDelta()).toEqual([
+      { insert: "abc", attributes: { bold: true } },
+    ]);
   });
 });

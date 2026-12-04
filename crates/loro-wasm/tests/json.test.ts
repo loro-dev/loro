@@ -769,4 +769,33 @@ describe("toJsonWithReplacer", () => {
     expect((doc.toJSON() as any).m.bin).toStrictEqual(new Uint8Array([7]));
     expect((map.toJSON() as any).bin).toStrictEqual(new Uint8Array([7]));
   });
+
+  it("allows re-entrant doc reads from Object.defineProperty during toJSON fallback without deadlocking DocState", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("ordinary", "hello");
+    map.set("bin", new Uint8Array([1, 2, 3]));
+    doc.commit();
+
+    const origDefineProperty = Object.defineProperty;
+    let reentrantRead: unknown;
+    (Object as any).defineProperty = function (
+      target: any,
+      prop: PropertyKey,
+      descriptor: PropertyDescriptor,
+    ) {
+      if (prop === "ordinary") {
+        reentrantRead = map.get("ordinary");
+      }
+      return origDefineProperty.call(Object, target, prop, descriptor);
+    };
+    try {
+      const json = doc.toJSON() as any;
+      expect(json.m.ordinary).toBe("hello");
+      expect(json.m.bin).toStrictEqual(new Uint8Array([1, 2, 3]));
+      expect(reentrantRead).toBe("hello");
+    } finally {
+      (Object as any).defineProperty = origDefineProperty;
+    }
+  });
 });

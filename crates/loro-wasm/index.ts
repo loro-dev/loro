@@ -516,6 +516,42 @@ function decorateMethod(prototype: object, method: PropertyKey) {
     return origTextInsert.call(this, index, content);
   };
 
+  const BIGINT_ZERO = typeof BigInt === "function" ? BigInt(0) : null;
+  const BIGINT_U32_MAX =
+    typeof BigInt === "function" ? BigInt(0xffffffff) : null;
+
+  function toFastU32(v: unknown): number {
+    if (typeof v === "number") {
+      return Number.isInteger(v) && v >= 0 && v <= 0xffffffff ? v : -1;
+    }
+    if (
+      typeof v === "bigint" &&
+      BIGINT_ZERO !== null &&
+      BIGINT_U32_MAX !== null &&
+      v >= BIGINT_ZERO &&
+      v <= BIGINT_U32_MAX
+    ) {
+      return Number(v);
+    }
+    return -1;
+  }
+
+  function buildFallbackRange(
+    range: Record<string, unknown>,
+    startRaw: unknown,
+  ): Record<string, unknown> {
+    const synthetic: Record<string, unknown> = Object.create(null);
+    if (startRaw !== undefined || "start" in range) {
+      synthetic.start = startRaw;
+    } else {
+      const endRaw = range.end;
+      if (endRaw !== undefined || "end" in range) {
+        synthetic.end = endRaw;
+      }
+    }
+    return synthetic;
+  }
+
   const origTextMark = LoroText.prototype.mark;
   LoroText.prototype.mark = function (
     this: LoroText,
@@ -523,25 +559,28 @@ function decorateMethod(prototype: object, method: PropertyKey) {
     key: string,
     value: Value,
   ) {
-    if (
-      range != null &&
-      typeof range === "object" &&
-      !Array.isArray(range) &&
-      typeof key === "string"
-    ) {
-      const startDesc = Object.getOwnPropertyDescriptor(range, "start");
-      if (startDesc !== undefined && "value" in startDesc) {
-        const start = startDesc.value;
-        if (Number.isInteger(start) && start >= 0 && start <= 0xffffffff) {
-          const endDesc = Object.getOwnPropertyDescriptor(range, "end");
-          if (endDesc !== undefined && "value" in endDesc) {
-            const end = endDesc.value;
-            if (Number.isInteger(end) && end >= 0 && end <= 0xffffffff) {
-              return (this as any)._markRange(start, end, key, value);
-            }
-          }
+    if (range != null && typeof range === "object" && typeof key === "string") {
+      const startRaw = (range as any).start;
+      const start = toFastU32(startRaw);
+      if (start >= 0) {
+        const endRaw = (range as any).end;
+        const end = toFastU32(endRaw);
+        if (end >= 0) {
+          return (this as any)._markRange(start, end, key, value);
         }
+        const synthetic: Record<string, unknown> = Object.create(null);
+        synthetic.start = start;
+        if (endRaw !== undefined || "end" in range) {
+          synthetic.end = endRaw;
+        }
+        return origTextMark.call(this, synthetic as any, key, value);
       }
+      return origTextMark.call(
+        this,
+        buildFallbackRange(range as any, startRaw) as any,
+        key,
+        value,
+      );
     }
     return origTextMark.call(this, range, key, value);
   };
@@ -552,25 +591,27 @@ function decorateMethod(prototype: object, method: PropertyKey) {
     range: { start: number; end: number },
     key: string,
   ) {
-    if (
-      range != null &&
-      typeof range === "object" &&
-      !Array.isArray(range) &&
-      typeof key === "string"
-    ) {
-      const startDesc = Object.getOwnPropertyDescriptor(range, "start");
-      if (startDesc !== undefined && "value" in startDesc) {
-        const start = startDesc.value;
-        if (Number.isInteger(start) && start >= 0 && start <= 0xffffffff) {
-          const endDesc = Object.getOwnPropertyDescriptor(range, "end");
-          if (endDesc !== undefined && "value" in endDesc) {
-            const end = endDesc.value;
-            if (Number.isInteger(end) && end >= 0 && end <= 0xffffffff) {
-              return (this as any)._unmarkRange(start, end, key);
-            }
-          }
+    if (range != null && typeof range === "object" && typeof key === "string") {
+      const startRaw = (range as any).start;
+      const start = toFastU32(startRaw);
+      if (start >= 0) {
+        const endRaw = (range as any).end;
+        const end = toFastU32(endRaw);
+        if (end >= 0) {
+          return (this as any)._unmarkRange(start, end, key);
         }
+        const synthetic: Record<string, unknown> = Object.create(null);
+        synthetic.start = start;
+        if (endRaw !== undefined || "end" in range) {
+          synthetic.end = endRaw;
+        }
+        return origTextUnmark.call(this, synthetic as any, key);
       }
+      return origTextUnmark.call(
+        this,
+        buildFallbackRange(range as any, startRaw) as any,
+        key,
+      );
     }
     return origTextUnmark.call(this, range, key);
   };
