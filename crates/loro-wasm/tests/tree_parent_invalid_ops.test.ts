@@ -185,3 +185,24 @@ describe("tree ops naming a parent outside their causal history", () => {
     expect(peer2.toJSON()).toEqual(doc.toJSON());
   });
 });
+
+it("accepts concurrent tree moves in both delivery orders", () => {
+  const left = base();
+  const tree = left.getTree("tree");
+  const a = tree.roots()[0].id;
+  const b = tree.createNode().id;
+  left.commit();
+  const from = left.oplogVersion();
+  const right = new LoroDoc();
+  right.setPeerId(2);
+  right.import(left.export({ mode: "snapshot" }));
+
+  tree.move(a, b);
+  right.getTree("tree").move(b, a);
+  const leftUpdate = left.export({ mode: "update", from });
+  const rightUpdate = right.export({ mode: "update", from });
+  left.import(rightUpdate);
+  right.import(leftUpdate);
+  expect(tree.roots().map((node) => node.id)).toEqual([b]);
+  expect(right.toJSON()).toEqual(left.toJSON());
+});
