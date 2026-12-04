@@ -1,5 +1,5 @@
 ---
-"loro-crdt": patch
+"loro-crdt": minor
 ---
 
 `UndoManager.undo()` / `redo()` now skip steps that would change nothing and perform the first step that has an effect.
