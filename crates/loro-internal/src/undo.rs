@@ -1342,6 +1342,8 @@ struct Stack {
     /// Incremental refcount of container IDs referenced by any `StackItem`'s
     /// `affected_cids` or `meta.cursors`, for O(1) remote-event filtering.
     relevant_cid_counts: FxHashMap<ContainerID, usize>,
+    /// Sum of `container_id_estimated_bytes` over all keys currently in `relevant_cid_counts`.
+    relevant_cid_heap_bytes: usize,
     /// Number of `StackItem`s whose `affected_cids` is empty (unknown targets).
     unknown_affected_count: usize,
 }
@@ -1441,8 +1443,16 @@ impl Stack {
             cached_bytes: None,
             missed: Vec::new(),
             relevant_cid_counts: FxHashMap::default(),
+            relevant_cid_heap_bytes: 0,
             unknown_affected_count: 0,
         }
+    }
+
+    #[inline]
+    fn relevant_cid_index_bytes(&self) -> usize {
+        self.relevant_cid_counts.capacity()
+            * (std::mem::size_of::<ContainerID>() + std::mem::size_of::<usize>() + 8)
+            + self.relevant_cid_heap_bytes
     }
 
     #[inline]
@@ -1450,7 +1460,20 @@ impl Stack {
         if let Some(count) = self.relevant_cid_counts.get_mut(cid) {
             *count += 1;
         } else {
+            let before = self
+                .cached_bytes
+                .is_some()
+                .then(|| self.relevant_cid_index_bytes());
             self.relevant_cid_counts.insert(cid.clone(), 1);
+            self.relevant_cid_heap_bytes = self
+                .relevant_cid_heap_bytes
+                .saturating_add(container_id_estimated_bytes(cid));
+            if let Some(before) = before {
+                let after = self.relevant_cid_index_bytes();
+                if let Some(cached) = &mut self.cached_bytes {
+                    *cached = cached.saturating_sub(before).saturating_add(after);
+                }
+            }
         }
     }
 
@@ -1459,7 +1482,26 @@ impl Stack {
         if let Some(count) = self.relevant_cid_counts.get_mut(cid) {
             *count -= 1;
             if *count == 0 {
+                let before = self
+                    .cached_bytes
+                    .is_some()
+                    .then(|| self.relevant_cid_index_bytes());
                 self.relevant_cid_counts.remove(cid);
+                self.relevant_cid_heap_bytes = self
+                    .relevant_cid_heap_bytes
+                    .saturating_sub(container_id_estimated_bytes(cid));
+                if self.relevant_cid_counts.is_empty()
+                    || self.relevant_cid_counts.capacity()
+                        > self.relevant_cid_counts.len().saturating_mul(2).max(16)
+                {
+                    self.relevant_cid_counts.shrink_to_fit();
+                }
+                if let Some(before) = before {
+                    let after = self.relevant_cid_index_bytes();
+                    if let Some(cached) = &mut self.cached_bytes {
+                        *cached = cached.saturating_sub(before).saturating_add(after);
+                    }
+                }
             }
         }
     }
@@ -1850,11 +1892,14 @@ impl Stack {
             && self.stack.len() == 1
             && self.stack[0].0.is_empty()
             && self.stack[0].1.lock().cid_to_events.is_empty()
+            && self.relevant_cid_counts.capacity() == 0
         {
             return;
         }
         self.missed.clear();
         self.relevant_cid_counts.clear();
+        self.relevant_cid_counts.shrink_to_fit();
+        self.relevant_cid_heap_bytes = 0;
         self.unknown_affected_count = 0;
         self.stack.truncate(1);
         if let Some((items, diff)) = self.stack.front_mut() {
@@ -1932,9 +1977,14 @@ impl Stack {
             }
             item
         };
+        let before_idx = account.then(|| self.relevant_cid_index_bytes());
         self.unindex_item_cids(&item);
         if let Some(cached) = &mut self.cached_bytes {
             *cached = cached.saturating_sub(freed);
+        }
+        if let Some(before_idx) = before_idx {
+            let after_idx = self.relevant_cid_index_bytes();
+            freed = freed.saturating_add(before_idx.saturating_sub(after_idx));
         }
         // Empty rows contain no nested allocations; the outer deque keeps its capacity.
         self.ensure_trailing_empty_row();
@@ -1978,6 +2028,14 @@ impl Stack {
     }
 
     fn recompute_estimated_bytes(&self) -> usize {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.relevant_cid_heap_bytes,
+            self.relevant_cid_counts
+                .keys()
+                .map(container_id_estimated_bytes)
+                .sum::<usize>()
+        );
         let rows_vec_bytes = self.stack.capacity() * std::mem::size_of::<StackRow>();
         let content_bytes: usize = self
             .stack
@@ -1988,7 +2046,9 @@ impl Stack {
                 items_bytes.saturating_add(remote_diff.lock().estimated_bytes())
             })
             .sum();
-        rows_vec_bytes.saturating_add(content_bytes)
+        rows_vec_bytes
+            .saturating_add(content_bytes)
+            .saturating_add(self.relevant_cid_index_bytes())
     }
 
     fn ensure_cached_bytes(&mut self) -> usize {
@@ -3448,6 +3508,78 @@ mod budget_work_tests {
             .unwrap();
         doc.commit_then_renew();
         assert_eq!(recorded_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn relevant_cid_index_is_counted_in_undo_bytes_and_shrinks_on_trim_and_clear() {
+        let doc = LoroDoc::new_auto_commit();
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+
+        for i in 0..256 {
+            let map = doc.get_map(format!("container_{i:04}"));
+            map.insert("k", i).unwrap();
+            doc.commit_then_renew();
+        }
+        assert_eq!(undo.undo_count(), 256);
+
+        let (peak_cap, peak_index_bytes, peak_total_bytes) = {
+            let lock = undo.inner.lock();
+            let mut inner = lock.borrow_mut();
+            let undo_bytes = inner.undo_stack.ensure_cached_bytes();
+            assert_eq!(undo_bytes, inner.undo_stack.recompute_estimated_bytes());
+            let redo_bytes = inner.redo_stack.ensure_cached_bytes();
+            let idx_bytes = inner.undo_stack.relevant_cid_index_bytes();
+            assert!(
+                idx_bytes > 0 && undo_bytes > idx_bytes,
+                "relevant_cid_counts must be included in undo byte estimate: undo={undo_bytes}, idx={idx_bytes}"
+            );
+            (
+                inner.undo_stack.relevant_cid_counts.capacity(),
+                idx_bytes,
+                undo_bytes + redo_bytes,
+            )
+        };
+        assert!(peak_cap >= 256);
+        assert_eq!(doc.memory_stats().undo_bytes, peak_total_bytes);
+
+        // Trim tightly via byte budget: both cached_bytes and relevant_cid_counts capacity must shrink.
+        let tight_budget = peak_index_bytes / 2;
+        undo.set_max_undo_bytes(tight_budget);
+        {
+            let lock = undo.inner.lock();
+            let inner = lock.borrow();
+            assert_eq!(
+                inner.undo_stack.cached_bytes,
+                Some(inner.undo_stack.recompute_estimated_bytes())
+            );
+            assert!(
+                inner.undo_stack.estimated_bytes() <= tight_budget,
+                "trimmed bytes {} exceeded budget {}",
+                inner.undo_stack.estimated_bytes(),
+                tight_budget
+            );
+            assert!(
+                inner.undo_stack.relevant_cid_counts.capacity() < peak_cap,
+                "relevant_cid_counts capacity did not shrink after trim: peak={peak_cap}, now={}",
+                inner.undo_stack.relevant_cid_counts.capacity()
+            );
+        }
+
+        // Clearing must release the index allocation completely.
+        undo.clear();
+        {
+            let lock = undo.inner.lock();
+            let inner = lock.borrow();
+            assert_eq!(inner.undo_stack.relevant_cid_counts.len(), 0);
+            assert_eq!(inner.undo_stack.relevant_cid_counts.capacity(), 0);
+            assert_eq!(inner.undo_stack.relevant_cid_heap_bytes, 0);
+            assert_eq!(inner.undo_stack.relevant_cid_index_bytes(), 0);
+            assert_eq!(
+                inner.undo_stack.cached_bytes,
+                Some(inner.undo_stack.recompute_estimated_bytes())
+            );
+        }
     }
 }
 

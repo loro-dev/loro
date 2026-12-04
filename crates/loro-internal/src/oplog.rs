@@ -1287,10 +1287,17 @@ impl OpLog {
         // When every container touched by the new region is already a register
         // (`Map` / `Counter`), concurrency is guaranteed harmless regardless of
         // which containers `concurrent_old` touched. For large concurrent peer
-        // sets, skip the O(|concurrent_old|) ChangeStore scan and conservatively
-        // mark the touched register containers so `MapDiffCalculator` resolves
-        // their changed keys authoritatively from the history cache.
-        if all_new_are_registers && concurrent_old.len() > 8 {
+        // sets with already-verified history (no unparsed cold blocks or known
+        // parse failures), skip the O(|concurrent_old|) ChangeStore scan and
+        // conservatively mark the touched register containers so
+        // `MapDiffCalculator` resolves their changed keys authoritatively from
+        // the history cache. When cold unparsed blocks exist, fall through to
+        // `try_containers_in_spans` so corrupt cold history still fails closed.
+        if all_new_are_registers
+            && concurrent_old.len() > 8
+            && !self.change_store.may_have_unparsed_bodies()
+            && self.change_store.corrupt_block_error().is_ok()
+        {
             return Ok(Some(new_containers));
         }
 

@@ -37,6 +37,14 @@ extern "C" {
     #[wasm_bindgen(catch)]
     fn stateSet(object: &JsValue, key: &JsValue, value: &JsValue) -> Result<(), JsValue>;
 }
+
+pub(crate) fn define_own_prop(
+    object: &JsValue,
+    key: &JsValue,
+    value: &JsValue,
+) -> Result<(), JsValue> {
+    stateSet(object, key, value)
+}
 struct Frame {
     wrapper: u8,
     cid: JsValue,

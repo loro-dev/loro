@@ -526,15 +526,22 @@ function decorateMethod(prototype: object, method: PropertyKey) {
     if (
       range != null &&
       typeof range === "object" &&
-      typeof key === "string" &&
-      Number.isInteger(range.start) &&
-      range.start >= 0 &&
-      range.start <= 0xffffffff &&
-      Number.isInteger(range.end) &&
-      range.end >= 0 &&
-      range.end <= 0xffffffff
+      !Array.isArray(range) &&
+      typeof key === "string"
     ) {
-      return (this as any)._markRange(range.start, range.end, key, value);
+      const start = range.start;
+      const end = range.end;
+      if (
+        Number.isInteger(start) &&
+        start >= 0 &&
+        start <= 0xffffffff &&
+        Number.isInteger(end) &&
+        end >= 0 &&
+        end <= 0xffffffff
+      ) {
+        return (this as any)._markRange(start, end, key, value);
+      }
+      return origTextMark.call(this, { start, end }, key, value);
     }
     return origTextMark.call(this, range, key, value);
   };
@@ -548,15 +555,22 @@ function decorateMethod(prototype: object, method: PropertyKey) {
     if (
       range != null &&
       typeof range === "object" &&
-      typeof key === "string" &&
-      Number.isInteger(range.start) &&
-      range.start >= 0 &&
-      range.start <= 0xffffffff &&
-      Number.isInteger(range.end) &&
-      range.end >= 0 &&
-      range.end <= 0xffffffff
+      !Array.isArray(range) &&
+      typeof key === "string"
     ) {
-      return (this as any)._unmarkRange(range.start, range.end, key);
+      const start = range.start;
+      const end = range.end;
+      if (
+        Number.isInteger(start) &&
+        start >= 0 &&
+        start <= 0xffffffff &&
+        Number.isInteger(end) &&
+        end >= 0 &&
+        end <= 0xffffffff
+      ) {
+        return (this as any)._unmarkRange(start, end, key);
+      }
+      return origTextUnmark.call(this, { start, end }, key);
     }
     return origTextUnmark.call(this, range, key);
   };

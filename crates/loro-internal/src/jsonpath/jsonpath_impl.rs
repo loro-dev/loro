@@ -206,39 +206,39 @@ impl<'a> DocEvalCtx<'a> {
             }
             DocNode::Container(idx) => match idx.get_type() {
                 ContainerType::Map => {
-                    // Ensure lazy map value is decoded before taking the arena read lock,
-                    // avoiding any potential lock inversion during lazy decode.
-                    let len = self.state.get_map_len(*idx);
-                    if len == 0 {
-                        return;
-                    }
-                    out.reserve(len);
+                    // Collect container entries before taking the arena read lock so a
+                    // cold-cache miss inside `for_each_map_entry` can never re-enter
+                    // `arena.containers.read()` while a writer thread waits.
                     let arena = self.arena;
-                    let mut missing: Vec<(usize, ContainerID)> = Vec::new();
+                    let mut cids: Vec<(usize, ContainerID)> = Vec::new();
                     let mut binary_entries: Vec<(usize, String, LoroValue)> = Vec::new();
-                    arena.with_read_container_ids(|id_to_idx| {
-                        self.state.for_each_map_entry(*idx, |k, v| {
-                            if matches!(v, LoroValue::Binary(_)) {
-                                let pos = out.len();
-                                out.push(DocNode::Value(LoroValue::Null));
-                                binary_entries.push((pos, k.to_string(), v.clone()));
-                            } else {
-                                match v {
-                                    LoroValue::Container(c) => {
-                                        if let Some(&c_idx) = id_to_idx.get(c) {
-                                            out.push(DocNode::Container(c_idx));
-                                        } else {
-                                            let pos = out.len();
-                                            out.push(DocNode::Value(LoroValue::Null));
-                                            missing.push((pos, c.clone()));
-                                        }
-                                    }
-                                    other => out.push(DocNode::Value(other.clone())),
+                    self.state.for_each_map_entry(*idx, |k, v| {
+                        if matches!(v, LoroValue::Binary(_)) {
+                            let pos = out.len();
+                            out.push(DocNode::Value(LoroValue::Null));
+                            binary_entries.push((pos, k.to_string(), v.clone()));
+                        } else {
+                            match v {
+                                LoroValue::Container(c) => {
+                                    let pos = out.len();
+                                    out.push(DocNode::Value(LoroValue::Null));
+                                    cids.push((pos, c.clone()));
+                                }
+                                other => out.push(DocNode::Value(other.clone())),
+                            }
+                        }
+                    });
+                    if !cids.is_empty() {
+                        let mut missing: Vec<(usize, ContainerID)> = Vec::new();
+                        arena.with_read_container_ids(|id_to_idx| {
+                            for (pos, c) in cids {
+                                if let Some(&c_idx) = id_to_idx.get(&c) {
+                                    out[pos] = DocNode::Container(c_idx);
+                                } else {
+                                    missing.push((pos, c));
                                 }
                             }
                         });
-                    });
-                    if !missing.is_empty() {
                         for (pos, c) in missing {
                             out[pos] = DocNode::Container(arena.register_container(&c));
                         }
@@ -253,29 +253,29 @@ impl<'a> DocEvalCtx<'a> {
                     }
                 }
                 ContainerType::List | ContainerType::MovableList => {
-                    // Ensure lazy list value is decoded before taking the arena read lock.
-                    let len = self.state.get_list_len(*idx);
-                    if len == 0 {
-                        return;
-                    }
-                    out.reserve(len);
+                    // Collect list items first so `InnerStore` and `arena.containers`
+                    // locks are strictly sequential and never nested.
                     let arena = self.arena;
-                    let mut missing: Vec<(usize, ContainerID)> = Vec::new();
-                    arena.with_read_container_ids(|id_to_idx| {
-                        self.state.for_each_list_value(*idx, |v| match v {
-                            LoroValue::Container(c) => {
-                                if let Some(&c_idx) = id_to_idx.get(c) {
-                                    out.push(DocNode::Container(c_idx));
+                    let mut cids: Vec<(usize, ContainerID)> = Vec::new();
+                    self.state.for_each_list_value(*idx, |v| match v {
+                        LoroValue::Container(c) => {
+                            let pos = out.len();
+                            out.push(DocNode::Value(LoroValue::Null));
+                            cids.push((pos, c.clone()));
+                        }
+                        other => out.push(DocNode::Value(other.clone())),
+                    });
+                    if !cids.is_empty() {
+                        let mut missing: Vec<(usize, ContainerID)> = Vec::new();
+                        arena.with_read_container_ids(|id_to_idx| {
+                            for (pos, c) in cids {
+                                if let Some(&c_idx) = id_to_idx.get(&c) {
+                                    out[pos] = DocNode::Container(c_idx);
                                 } else {
-                                    let pos = out.len();
-                                    out.push(DocNode::Value(LoroValue::Null));
-                                    missing.push((pos, c.clone()));
+                                    missing.push((pos, c));
                                 }
                             }
-                            other => out.push(DocNode::Value(other.clone())),
                         });
-                    });
-                    if !missing.is_empty() {
                         for (pos, c) in missing {
                             out[pos] = DocNode::Container(arena.register_container(&c));
                         }

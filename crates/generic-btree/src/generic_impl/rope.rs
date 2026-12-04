@@ -442,6 +442,58 @@ mod test {
     }
 
     #[test]
+    fn update_and_merge_rechecks_bounded_leaf_capacity_and_filters_dead_splits() {
+        let mut rope = Rope::new();
+        // Build four separate len-4 GapBuffer leaves (MAX_STRING_SIZE == 12 in cfg(test)).
+        // Three leaves fit into 12 bytes, while absorbing a fourth overflows capacity.
+        let mut leaves = Vec::new();
+        for chunk in ["aaaa", "bbbb", "cccc", "dddd"] {
+            let mut gb = GapBuffer::new();
+            gb.push_bytes(chunk.as_bytes()).unwrap();
+            leaves.push(rope.tree.push(gb).leaf);
+        }
+        assert_eq!(rope.to_string(), "aaaabbbbccccdddd");
+
+        let start = rope.tree.query::<LengthFinder>(&2).unwrap().cursor;
+        let end = rope.tree.query::<LengthFinder>(&14).unwrap().cursor;
+        let splitted = rope.tree.update_and_merge(start..end, &mut |_| None);
+        assert_eq!(rope.to_string(), "aaaabbbbccccdddd");
+        assert_eq!(rope.len(), 16);
+        rope.check();
+        test_index(&rope);
+        for leaf in &splitted.arr {
+            assert!(
+                rope.tree.get_elem(*leaf).is_some(),
+                "SplittedLeaves must not return removed leaf {leaf:?}"
+            );
+        }
+
+        // Also test when a leaf is emptied by the update closure and neighbors merge.
+        let mut rope2 = Rope::new();
+        for chunk in ["1111", "2222", "3333", "4444"] {
+            let mut gb = GapBuffer::new();
+            gb.push_bytes(chunk.as_bytes()).unwrap();
+            rope2.tree.push(gb);
+        }
+        let s2 = rope2.tree.query::<LengthFinder>(&4).unwrap().cursor;
+        let e2 = rope2.tree.query::<LengthFinder>(&12).unwrap().cursor;
+        let splitted2 = rope2.tree.update_and_merge(s2..e2, &mut |elem| {
+            let len = elem.len();
+            elem.delete(0..len);
+            Some(-(len as isize))
+        });
+        assert_eq!(rope2.to_string(), "11114444");
+        rope2.check();
+        test_index(&rope2);
+        for leaf in &splitted2.arr {
+            assert!(
+                rope2.tree.get_elem(*leaf).is_some(),
+                "SplittedLeaves must not return removed leaf {leaf:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_insert_many() {
         let mut rope = Rope::new();
         let s = "_12345678_".repeat(10);

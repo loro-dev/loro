@@ -321,6 +321,17 @@ where
         emitter_key: EmitterKey,
         callback: Callback,
     ) -> (Subscription, impl FnOnce()) {
+        self.insert_and_run_locked(emitter_key, callback, || {})
+    }
+
+    /// Like [`Self::insert`], running `on_locked` while still holding the internal
+    /// subscriber-set lock after inserting the entry.
+    pub fn insert_and_run_locked(
+        &self,
+        emitter_key: EmitterKey,
+        callback: Callback,
+        on_locked: impl FnOnce(),
+    ) -> (Subscription, impl FnOnce()) {
         let active = Arc::new(AtomicBool::new(false));
         let mut lock = self.0.state.lock();
         let subscriber_id = post_inc(&mut lock.next_subscriber_id);
@@ -390,6 +401,7 @@ where
         self.0
             .non_empty
             .store(true, std::sync::atomic::Ordering::Release);
+        on_locked();
         (subscription, move || active.store(true, Ordering::Relaxed))
     }
 

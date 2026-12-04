@@ -67,10 +67,15 @@ impl Observer {
     pub fn subscribe(&self, id: &ContainerID, callback: Subscriber) -> Subscription {
         let idx = self.arena.register_container(id);
         let inner = &self.inner;
-        inner
-            .has_container_subs
-            .store(true, std::sync::atomic::Ordering::Release);
-        let (sub, enable) = inner.subscriber_set.insert(Some(idx), callback);
+        // Set `has_container_subs` while holding `subscriber_set`'s internal lock so
+        // it is strictly serialized with `emit_inner` clearing the flag under the same lock.
+        let (sub, enable) = inner
+            .subscriber_set
+            .insert_and_run_locked(Some(idx), callback, || {
+                inner
+                    .has_container_subs
+                    .store(true, std::sync::atomic::Ordering::Release);
+            });
         enable();
         sub
     }
@@ -105,9 +110,6 @@ impl Observer {
     fn emit_inner(&self, doc_diff: DocDiff, panic: &mut DeferredPanic) -> bool {
         let inner = &self.inner;
         if inner.subscriber_set.is_empty_fast() {
-            inner
-                .has_container_subs
-                .store(false, std::sync::atomic::Ordering::Release);
             return true;
         }
         let has_container_subs = inner
@@ -116,12 +118,15 @@ impl Observer {
         let mut container_events_map: FxHashMap<ContainerIdx, SmallVec<[&ContainerDiff; 1]>> =
             Default::default();
         if has_container_subs {
-            let mut still_has_container_subs = true;
             inner
                 .subscriber_set
                 .with_included_checker(|may_include, has_other_than| {
                     if !has_other_than(&None) {
-                        still_has_container_subs = false;
+                        // Clear while still holding `subscriber_set`'s lock so a concurrent
+                        // `subscribe()` cannot interleave and lose its `true` store.
+                        inner
+                            .has_container_subs
+                            .store(false, std::sync::atomic::Ordering::Release);
                         return;
                     }
                     for container_diff in doc_diff.diff.iter() {
@@ -136,11 +141,6 @@ impl Observer {
                             });
                     }
                 });
-            if !still_has_container_subs {
-                inner
-                    .has_container_subs
-                    .store(false, std::sync::atomic::Ordering::Release);
-            }
         }
 
         {

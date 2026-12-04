@@ -1392,7 +1392,10 @@ impl AppDag {
                                 let dep_vv = node.vv.get().unwrap();
                                 ans_vv.extend_to_include_vv(dep_vv.iter());
                             }
-                            ans_vv.insert(node.peer, node.ctr_end());
+                            let end = node.ctr_end();
+                            if ans_vv.get(&node.peer).copied().unwrap_or(0) < end {
+                                ans_vv.insert(node.peer, end);
+                            }
                         }
                     }
                 }

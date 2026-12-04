@@ -1151,11 +1151,14 @@ impl<B: BTreeTrait> BTree<B> {
             return splitted;
         };
         let start_leaf = start.leaf;
-        let mut prev_leaf = self.prev_elem(start).map(|c| c.leaf);
+        let prev_leaf = self.prev_elem(start).map(|c| c.leaf);
         let mut path = self.get_path(start_leaf.into());
         let mut dirty_map: LeafDirtyMap<B::CacheDiff> = FxHashMap::default();
         let mut to_remove = Vec::default();
-        let mut merges: Vec<(LeafIndex, LeafIndex)> = Vec::new();
+        let mut candidates: Vec<LeafIndex> = Vec::new();
+        if let Some(prev) = prev_leaf {
+            candidates.push(prev);
+        }
 
         loop {
             let current_leaf = path.last().unwrap();
@@ -1177,21 +1180,8 @@ impl<B: BTreeTrait> BTree<B> {
                 if let Some(diff) = cache_diff {
                     add_leaf_dirty_map(current_leaf.arena, &mut dirty_map, diff);
                 }
-                if let Some(prev) = prev_leaf {
-                    if prev != leaf_idx
-                        && self
-                            .leaf_nodes
-                            .get(prev.0)
-                            .unwrap()
-                            .elem
-                            .can_merge(&self.leaf_nodes.get(leaf_idx.0).unwrap().elem)
-                    {
-                        merges.push((prev, leaf_idx));
-                    } else {
-                        prev_leaf = Some(leaf_idx);
-                    }
-                } else {
-                    prev_leaf = Some(leaf_idx);
+                if candidates.last().copied() != Some(leaf_idx) {
+                    candidates.push(leaf_idx);
                 }
             }
 
@@ -1200,16 +1190,9 @@ impl<B: BTreeTrait> BTree<B> {
             }
         }
 
-        if let (Some(prev), Some(end_c)) = (prev_leaf, end) {
-            if prev != end_c.leaf
-                && self
-                    .leaf_nodes
-                    .get(prev.0)
-                    .unwrap()
-                    .elem
-                    .can_merge(&self.leaf_nodes.get(end_c.leaf.0).unwrap().elem)
-            {
-                merges.push((prev, end_c.leaf));
+        if let Some(end_c) = end {
+            if candidates.last().copied() != Some(end_c.leaf) {
+                candidates.push(end_c.leaf);
             }
         }
 
@@ -1222,34 +1205,66 @@ impl<B: BTreeTrait> BTree<B> {
                 .calc_cache(&mut self.root_cache, None);
         }
 
+        let remove_from_splitted = |splitted: &mut SplittedLeaves, dead: LeafIndex| {
+            let mut i = 0;
+            while i < splitted.arr.len() {
+                if splitted.arr[i] == dead {
+                    splitted.arr.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        };
+
         for leaf in to_remove {
+            let leaf_idx: LeafIndex = leaf.unwrap().into();
             self.remove_leaf(Cursor {
-                leaf: leaf.unwrap().into(),
+                leaf: leaf_idx,
                 offset: 0,
             });
+            remove_from_splitted(&mut splitted, leaf_idx);
         }
 
-        let mut i = 0;
-        while i < merges.len() {
-            let target = merges[i].0;
-            let mut j = i;
-            while j < merges.len() && merges[j].0 == target {
-                let absorbed = merges[j].1;
-                let absorbed_elem = self
-                    .remove_leaf(Cursor {
-                        leaf: absorbed,
-                        offset: 0,
-                    })
-                    .unwrap();
-                self.leaf_nodes
-                    .get_mut(target.0)
-                    .unwrap()
-                    .elem
-                    .merge_right(&absorbed_elem);
-                j += 1;
+        // Re-check `can_merge` against the live, already-merged target before absorbing
+        // each subsequent leaf so bounded-capacity leaves never overflow on batch merges.
+        let mut cur_target: Option<LeafIndex> = None;
+        let mut dirty_target = false;
+        for cand in candidates {
+            if let Some(target) = cur_target {
+                let can_merge = target != cand
+                    && self
+                        .leaf_nodes
+                        .get(target.0)
+                        .unwrap()
+                        .elem
+                        .can_merge(&self.leaf_nodes.get(cand.0).unwrap().elem);
+                if can_merge {
+                    let absorbed_elem = self
+                        .remove_leaf(Cursor {
+                            leaf: cand,
+                            offset: 0,
+                        })
+                        .unwrap();
+                    self.leaf_nodes
+                        .get_mut(target.0)
+                        .unwrap()
+                        .elem
+                        .merge_right(&absorbed_elem);
+                    remove_from_splitted(&mut splitted, cand);
+                    dirty_target = true;
+                    continue;
+                }
+                if dirty_target {
+                    self.recursive_update_cache(target.into(), B::USE_DIFF, None);
+                    dirty_target = false;
+                }
             }
-            self.recursive_update_cache(target.into(), B::USE_DIFF, None);
-            i = j;
+            cur_target = Some(cand);
+        }
+        if dirty_target {
+            if let Some(target) = cur_target {
+                self.recursive_update_cache(target.into(), B::USE_DIFF, None);
+            }
         }
         splitted
     }

@@ -737,3 +737,67 @@ describe.each(["none", "after", "before", "both"] as const)(
     });
   },
 );
+
+describe("mark and unmark range property reads", () => {
+  it("reads start and end getters only once on both fast and fallback paths", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    text.insert(0, "abc");
+
+    let startReads = 0;
+    let endReads = 0;
+    text.mark(
+      {
+        get start() {
+          startReads += 1;
+          return startReads === 1 ? 0 : 1;
+        },
+        get end() {
+          endReads += 1;
+          return 3;
+        },
+      },
+      "bold",
+      true,
+    );
+    expect(startReads).toBe(1);
+    expect(endReads).toBe(1);
+    expect(text.toDelta()).toEqual([{ insert: "abc", attributes: { bold: true } }]);
+
+    let unmarkStartReads = 0;
+    let unmarkEndReads = 0;
+    text.unmark(
+      {
+        get start() {
+          unmarkStartReads += 1;
+          return unmarkStartReads === 1 ? 0 : 1;
+        },
+        get end() {
+          unmarkEndReads += 1;
+          return 3;
+        },
+      },
+      "bold",
+    );
+    expect(unmarkStartReads).toBe(1);
+    expect(unmarkEndReads).toBe(1);
+    expect(text.toDelta()).toEqual([{ insert: "abc" }]);
+
+    // Invalid range falling back to original serde binding also reads getters once.
+    let badStartReads = 0;
+    expect(() =>
+      text.mark(
+        {
+          get start() {
+            badStartReads += 1;
+            return -1;
+          },
+          end: 3,
+        },
+        "bold",
+        true,
+      ),
+    ).toThrow();
+    expect(badStartReads).toBe(1);
+  });
+});

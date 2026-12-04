@@ -262,3 +262,196 @@ fn unknown_span_partial_delete_and_checkout_retreat_preserves_real_ids() {
     doc_a.try_checkout_to_latest().unwrap();
     assert_eq!(doc_a.get_deep_value(), merged_value);
 }
+
+#[test]
+fn dag_redundant_deps_cold_snapshot_vv_and_checkout() {
+    use loro::{ExportMode, Frontiers, ID};
+
+    // History: 0@1 -> 1@1 -> 0@2 -> 0@100 -> 0@101, where 0@100 explicitly
+    // lists both redundant dep 0@1 and descendant dep 0@2.
+    let json = r#"{
+        "schema_version": 1,
+        "start_version": {},
+        "peers": ["1", "2", "100", "101"],
+        "changes": [
+            {
+                "id": "0@0",
+                "timestamp": 1,
+                "deps": [],
+                "lamport": 0,
+                "msg": null,
+                "ops": [{"container": "cid:root-m:Map", "counter": 0, "content": {"type": "insert", "key": "a", "value": 1}}]
+            },
+            {
+                "id": "1@0",
+                "timestamp": 2,
+                "deps": ["0@0"],
+                "lamport": 1,
+                "msg": null,
+                "ops": [{"container": "cid:root-m:Map", "counter": 1, "content": {"type": "insert", "key": "b", "value": 2}}]
+            },
+            {
+                "id": "0@1",
+                "timestamp": 3,
+                "deps": ["1@0"],
+                "lamport": 2,
+                "msg": null,
+                "ops": [{"container": "cid:root-m:Map", "counter": 0, "content": {"type": "insert", "key": "c", "value": 3}}]
+            },
+            {
+                "id": "0@2",
+                "timestamp": 4,
+                "deps": ["0@0", "0@1"],
+                "lamport": 3,
+                "msg": null,
+                "ops": [{"container": "cid:root-m:Map", "counter": 0, "content": {"type": "insert", "key": "d", "value": 4}}]
+            },
+            {
+                "id": "0@3",
+                "timestamp": 5,
+                "deps": ["0@2"],
+                "lamport": 4,
+                "msg": null,
+                "ops": [{"container": "cid:root-m:Map", "counter": 0, "content": {"type": "insert", "key": "e", "value": 5}}]
+            }
+        ]
+    }"#;
+
+    let src = LoroDoc::new();
+    src.import_json_updates(json).unwrap();
+    let snapshot = src.export(ExportMode::Snapshot).unwrap();
+
+    let reloaded = LoroDoc::new();
+    reloaded.import(&snapshot).unwrap();
+
+    let target = Frontiers::from(ID::new(100, 0));
+    let vv = reloaded.frontiers_to_vv(&target).unwrap();
+    assert_eq!(
+        vv.get(&1).copied().unwrap_or(0),
+        2,
+        "redundant dep 0@1 must not lower peer 1 counter below 2: {vv:?}"
+    );
+    assert_eq!(vv.get(&2).copied().unwrap_or(0), 1);
+    assert_eq!(vv.get(&100).copied().unwrap_or(0), 1);
+
+    reloaded.checkout(&target).unwrap();
+    let val = reloaded.get_deep_value();
+    let map = val.as_map().unwrap().get("m").unwrap().as_map().unwrap();
+    assert_eq!(map.get("a").and_then(|v| v.as_i64()), Some(&1));
+    assert_eq!(map.get("b").and_then(|v| v.as_i64()), Some(&2));
+    assert_eq!(map.get("c").and_then(|v| v.as_i64()), Some(&3));
+    assert_eq!(map.get("d").and_then(|v| v.as_i64()), Some(&4));
+    assert!(map.get("e").is_none());
+}
+
+#[test]
+#[cfg(feature = "jsonpath")]
+fn jsonpath_cold_snapshot_with_tiny_cache_does_not_deadlock_with_arena_writer() {
+    use loro::ExportMode;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let src = LoroDoc::new();
+    let m = src.get_map("m");
+    for i in 0..8 {
+        let child = m
+            .insert_container(&format!("k{i}"), LoroMap::new())
+            .unwrap();
+        child.insert("v", i as i64).unwrap();
+    }
+    let l = src.get_list("l");
+    for i in 0..8 {
+        let child = l.push_container(LoroMap::new()).unwrap();
+        child.insert("v", i as i64).unwrap();
+    }
+    let ml = src.get_movable_list("ml");
+    for i in 0..8 {
+        let child = ml.push_container(LoroMap::new()).unwrap();
+        child.insert("v", i as i64).unwrap();
+    }
+    src.commit();
+    let snapshot = src.export(ExportMode::Snapshot).unwrap();
+
+    let doc = LoroDoc::from_snapshot(&snapshot).unwrap();
+    doc.set_decoded_value_cache_limit(1);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_w = stop.clone();
+    let doc_w = doc.clone();
+    let writer = std::thread::spawn(move || {
+        let mut n = 0usize;
+        while !stop_w.load(Ordering::Relaxed) {
+            // Forces `arena.containers.write()` on every unseen root container name.
+            let _ = doc_w.get_map(format!("writer_root_{n}"));
+            n += 1;
+        }
+    });
+
+    let start = Instant::now();
+    for _ in 0..50 {
+        let m_res = doc.jsonpath("$.m[*]").unwrap();
+        assert_eq!(m_res.len(), 8);
+        let l_res = doc.jsonpath("$.l[*]").unwrap();
+        assert_eq!(l_res.len(), 8);
+        let ml_res = doc.jsonpath("$.ml[*]").unwrap();
+        assert_eq!(ml_res.len(), 8);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "jsonpath stalled under concurrent arena write lock"
+        );
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+}
+
+#[test]
+fn concurrent_container_resubscribe_during_emit_never_drops_subsequent_events() {
+    use loro::ContainerTrait;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Barrier,
+    };
+
+    for _ in 0..200 {
+        let doc = LoroDoc::new();
+        let map = doc.get_map("m");
+        let _root_sub = doc.subscribe_root(Arc::new(|_| {}));
+
+        // Subscribe and immediately unsubscribe a container so `has_container_subs`
+        // starts true while no container subscriber remains registered.
+        let initial_sub = doc.subscribe(&map.id(), Arc::new(|_| {}));
+        drop(initial_sub);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b2 = barrier.clone();
+        let doc2 = doc.clone();
+        let cid = map.id();
+        let received = Arc::new(AtomicUsize::new(0));
+        let received2 = received.clone();
+
+        let resub_thread = std::thread::spawn(move || {
+            b2.wait();
+            doc2.subscribe(
+                &cid,
+                Arc::new(move |_| {
+                    received2.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        });
+
+        barrier.wait();
+        map.insert("a", 1).unwrap();
+        doc.commit();
+
+        let _active_sub = resub_thread.join().unwrap();
+        let before = received.load(Ordering::SeqCst);
+        map.insert("b", 2).unwrap();
+        doc.commit();
+        let after = received.load(Ordering::SeqCst);
+        assert_eq!(
+            after - before,
+            1,
+            "re-subscribed container missed commit after concurrent emit"
+        );
+    }
+}

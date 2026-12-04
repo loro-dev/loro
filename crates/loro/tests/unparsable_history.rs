@@ -204,3 +204,88 @@ fn fork_at_returns_decode_error_not_unknown() {
     assert_decode(&err);
     assert_eq!(doc.oplog_frontiers(), doc.state_frontiers());
 }
+
+#[test]
+fn many_concurrent_peers_register_only_import_detects_corrupt_cold_history() {
+    // Construct a snapshot with 10 concurrent peers (exceeding the >8 peer
+    // fast-path threshold in `register_only_concurrency`) where peer 1 has
+    // multiple blocks and its oldest (non-frontier) cold block is truncated.
+    // Both same-container and unrelated-container concurrent Map imports must
+    // fail closed with DecodeError and roll back cleanly.
+    let hub = LoroDoc::new();
+    for peer in 1..=10u64 {
+        let p = LoroDoc::new();
+        p.set_peer_id(peer).unwrap();
+        p.set_change_merge_interval(-1);
+        let steps = if peer == 1 { 600 } else { 2 };
+        for i in 0..steps {
+            if peer == 1 {
+                p.get_text("pad")
+                    .insert(0, &format!("line-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxx"))
+                    .unwrap();
+            }
+            p.get_map("shared")
+                .insert("winner", format!("peer-{peer}-step-{i}"))
+                .unwrap();
+            p.commit();
+        }
+        hub.import(&p.export(ExportMode::all_updates()).unwrap())
+            .unwrap();
+    }
+    let snapshot = hub.export(ExportMode::Snapshot).unwrap();
+    let (forged, _) = snapshot_with_truncated_peer1_block(&snapshot);
+
+    let same_container_update = {
+        let r = LoroDoc::new();
+        r.set_peer_id(99).unwrap();
+        r.get_map("shared").insert("winner", "loser").unwrap();
+        r.commit();
+        r.export(ExportMode::all_updates()).unwrap()
+    };
+    let unrelated_container_update = {
+        let r = LoroDoc::new();
+        r.set_peer_id(100).unwrap();
+        r.get_map("unrelated").insert("k", "v").unwrap();
+        r.commit();
+        r.export(ExportMode::all_updates()).unwrap()
+    };
+
+    for (label, update) in [
+        ("same-container", &same_container_update),
+        ("unrelated-container", &unrelated_container_update),
+    ] {
+        // Single import
+        let doc = LoroDoc::new();
+        doc.import(&forged).unwrap();
+        let before_frontiers = doc.state_frontiers();
+        let before_value = doc.get_deep_value();
+        let err = doc.import(update).unwrap_err();
+        assert_decode(&err);
+        assert_eq!(doc.state_frontiers(), before_frontiers, "{label} import");
+        assert_eq!(doc.oplog_frontiers(), before_frontiers, "{label} import");
+        assert_eq!(doc.get_deep_value(), before_value, "{label} import");
+
+        // import_batch
+        let doc_batch = LoroDoc::new();
+        doc_batch.import(&forged).unwrap();
+        let before_frontiers = doc_batch.state_frontiers();
+        let before_value = doc_batch.get_deep_value();
+        let err = doc_batch.import_batch(&[update.clone()]).unwrap_err();
+        assert_decode(&err);
+        assert_eq!(
+            doc_batch.state_frontiers(),
+            before_frontiers,
+            "{label} import_batch"
+        );
+        assert_eq!(
+            doc_batch.oplog_frontiers(),
+            before_frontiers,
+            "{label} import_batch"
+        );
+        assert_eq!(
+            doc_batch.get_deep_value(),
+            before_value,
+            "{label} import_batch"
+        );
+    }
+}

@@ -579,4 +579,85 @@ describe("toJsonWithReplacer", () => {
       history: [{ output }],
     });
   });
+
+  it("handles __proto__ consistently as an own data property across fast and fallback toJSON paths", () => {
+    const cases: Array<{ label: string; value: Value }> = [
+      { label: "scalar", value: 1 },
+      { label: "object", value: { polluted: true, nested: 42 } },
+    ];
+    for (const { label, value } of cases) {
+      const doc = new LoroDoc();
+      const map = doc.getMap("m");
+      map.set("__proto__", value);
+      map.set("normal", "ok");
+      doc.commit();
+
+      const fastDocJson = doc.toJSON() as any;
+      const fastMapJson = map.toJSON() as any;
+      expect(Object.prototype.hasOwnProperty.call(fastDocJson.m, "__proto__"), `${label} fast doc`).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fastMapJson, "__proto__"), `${label} fast map`).toBe(true);
+      expect(Object.getPrototypeOf(fastDocJson.m), `${label} fast doc proto`).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(fastMapJson), `${label} fast map proto`).toBe(Object.prototype);
+      expect(Object.getOwnPropertyDescriptor(fastDocJson.m, "__proto__")?.value).toStrictEqual(value);
+      expect(Object.getOwnPropertyDescriptor(fastMapJson, "__proto__")?.value).toStrictEqual(value);
+
+      // Adding an unrelated Binary or non-finite Double forces the fallback builder;
+      // observable __proto__ ownership, descriptor, and prototype must stay identical.
+      for (const fallbackField of [new Uint8Array([1, 2, 3]), Number.NaN, Number.POSITIVE_INFINITY]) {
+        const doc2 = new LoroDoc();
+        const map2 = doc2.getMap("m");
+        map2.set("__proto__", value);
+        map2.set("normal", "ok");
+        map2.set("trigger", fallbackField);
+        doc2.commit();
+
+        const fbDocJson = doc2.toJSON() as any;
+        const fbMapJson = map2.toJSON() as any;
+        expect(Object.prototype.hasOwnProperty.call(fbDocJson.m, "__proto__"), `${label} fb doc`).toBe(true);
+        expect(Object.prototype.hasOwnProperty.call(fbMapJson, "__proto__"), `${label} fb map`).toBe(true);
+        expect(Object.getPrototypeOf(fbDocJson.m), `${label} fb doc proto`).toBe(Object.prototype);
+        expect(Object.getPrototypeOf(fbMapJson), `${label} fb map proto`).toBe(Object.prototype);
+        expect(Object.getOwnPropertyDescriptor(fbDocJson.m, "__proto__")?.value).toStrictEqual(value);
+        expect(Object.getOwnPropertyDescriptor(fbMapJson, "__proto__")?.value).toStrictEqual(value);
+      }
+
+      // Root container literally named "__proto__" must also be an own data property.
+      const rootProtoDoc = new LoroDoc();
+      rootProtoDoc.getMap("__proto__").set("k", 1);
+      rootProtoDoc.getMap("other").set("bin", new Uint8Array([9]));
+      rootProtoDoc.commit();
+      const rootJson = rootProtoDoc.toJSON() as any;
+      expect(Object.prototype.hasOwnProperty.call(rootJson, "__proto__")).toBe(true);
+      expect(Object.getPrototypeOf(rootJson)).toBe(Object.prototype);
+      expect(Object.getOwnPropertyDescriptor(rootJson, "__proto__")?.value).toStrictEqual({ k: 1 });
+    }
+  });
+
+  it("preserves identical Object.keys order across fast and fallback toJSON paths", () => {
+    const docFast = new LoroDoc();
+    const mFast = docFast.getMap("m");
+    mFast.set("b", 1);
+    mFast.set("a", { x: 1, y: 2 });
+    mFast.set("d", 3);
+    docFast.commit();
+
+    const docFallback = new LoroDoc();
+    const mFallback = docFallback.getMap("m");
+    mFallback.set("b", 1);
+    mFallback.set("a", { x: 1, y: 2 });
+    mFallback.set("d", 3);
+    docFallback.getMap("binRoot").set("bin", new Uint8Array([1]));
+    docFallback.commit();
+
+    const fastDocKeys = Object.keys((docFast.toJSON() as any).m);
+    const fbDocKeys = Object.keys((docFallback.toJSON() as any).m);
+    const fastMapKeys = Object.keys(mFast.toJSON() as any);
+    expect(fastDocKeys).toStrictEqual(fbDocKeys);
+    expect(fastMapKeys).toStrictEqual(fbDocKeys);
+    expect(fastDocKeys).toStrictEqual(["b", "d", "a"]);
+
+    const fastNestedKeys = Object.keys((docFast.toJSON() as any).m.a);
+    const fbNestedKeys = Object.keys((docFallback.toJSON() as any).m.a);
+    expect(fastNestedKeys).toStrictEqual(fbNestedKeys);
+  });
 });
