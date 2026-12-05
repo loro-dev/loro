@@ -4940,6 +4940,11 @@ impl LoroDoc {
                     // Should use persist mode so that it will force all the diff calculators to use the `checkout` mode
                     let mut diff_calc = DiffCalculator::new(true);
                     let before_frontiers: Frontiers = oplog.dag.find_deps_of_id(delete_op_id);
+                    // The delete op may be at the shallow root, so its deps are no
+                    // longer in the history and we cannot trace the position back.
+                    if oplog.dag.is_before_shallow_root(&before_frontiers) {
+                        return Err(CannotFindRelativePosition::HistoryCleared.into());
+                    }
                     let before = frontiers_to_vv_or_not_found(&oplog, &before_frontiers)?;
                     // TODO: PERF: it doesn't need to calc the effects here
                     diff_calc.try_calc_diff_internal(
