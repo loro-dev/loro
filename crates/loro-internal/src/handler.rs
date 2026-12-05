@@ -1905,6 +1905,39 @@ impl TextHandler {
         Ok(())
     }
 
+    fn align_mark_range(&self, start: usize, end: usize, pos_type: PosType) -> (usize, usize) {
+        let needs_alignment = matches!(
+            pos_type,
+            PosType::Bytes | PosType::Utf16
+        ) || (pos_type == PosType::Event && cfg!(feature = "wasm"));
+        if !needs_alignment || start >= end {
+            return (start, end);
+        }
+
+        let len = self.len(pos_type);
+        if end > len || self.all_text_positions_are_boundaries(pos_type, len) {
+            return (start, end);
+        }
+
+        let aligned_start = self
+            .convert_pos(start, pos_type, PosType::Unicode)
+            .and_then(|u| self.convert_pos(u, PosType::Unicode, pos_type))
+            .unwrap_or(start);
+
+        let aligned_end = match self.convert_pos(end, pos_type, PosType::Unicode) {
+            Some(u) => match self.convert_pos(u, PosType::Unicode, pos_type) {
+                Some(pos) if pos == end => end,
+                Some(_) => self
+                    .convert_pos(u + 1, PosType::Unicode, pos_type)
+                    .unwrap_or(end),
+                None => end,
+            },
+            None => end,
+        };
+
+        (aligned_start, aligned_end)
+    }
+
     fn all_text_positions_are_boundaries(&self, pos_type: PosType, len: usize) -> bool {
         match pos_type {
             PosType::Bytes => len == self.len_unicode(),
@@ -2591,8 +2624,7 @@ impl TextHandler {
         value: LoroValue,
         pos_type: PosType,
     ) -> LoroResult<()> {
-        self.validate_text_boundary(start, pos_type)?;
-        self.validate_text_boundary(end, pos_type)?;
+        let (start, end) = self.align_mark_range(start, end, pos_type);
         match &self.inner {
             MaybeDetached::Detached(t) => {
                 let mut g = t.lock();
@@ -2677,8 +2709,7 @@ impl TextHandler {
         key: impl Into<InternalString>,
         pos_type: PosType,
     ) -> LoroResult<()> {
-        self.validate_text_boundary(start, pos_type)?;
-        self.validate_text_boundary(end, pos_type)?;
+        let (start, end) = self.align_mark_range(start, end, pos_type);
         match &self.inner {
             MaybeDetached::Detached(t) => self.mark_for_detached(
                 &mut t.lock().value,
