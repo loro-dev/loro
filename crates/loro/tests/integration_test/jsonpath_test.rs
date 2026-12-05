@@ -409,10 +409,8 @@ fn parsed_query_constructor_preserves_string_api_parse_errors() {
 
     let doc = LoroDoc::new();
     for path in ["$[", "$.data[?unknown(@.rank)]", "$[9007199254740992]"] {
-        let parsed_error = ParsedJsonPath::parse(path)
-            .err()
-            .expect("invalid standard query");
-        let string_error = doc.jsonpath(path).err().expect("invalid standard query");
+        let parsed_error = ParsedJsonPath::parse(path).expect_err("invalid standard query");
+        let string_error = doc.jsonpath(path).expect_err("invalid standard query");
         assert_eq!(parsed_error.to_string(), string_error.to_string(), "{path}");
     }
 }

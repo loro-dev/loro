@@ -19,7 +19,6 @@ export function stateContainer(kind, cid, value) { return {type: kinds[kind], ci
 export function stateCid(peer,counter,kind) { return 'cid:'+counter+'@'+peer+':'+kinds[kind]; }
 export function stateRootCid(name,kind) { return 'cid:root-'+name+':'+kinds[kind]; }
 export function stateValue(value) { return {type: 'Value', value}; }
-export function stateBinary(bytes) { return bytes.slice(); }
 export function stateIndex(array, index, value) { Object.defineProperty(array, index, {value, enumerable: true, writable: true, configurable: true}); }
 export function stateSet(object, key, value) { Object.defineProperty(object, key, {value, enumerable: true, writable: true, configurable: true}); }
 ")]
@@ -29,13 +28,13 @@ extern "C" {
     fn stateSlice(node: JsValue, start: u32, total_length: u32) -> JsValue;
     fn stateContainer(kind: u8, cid: &JsValue, value: JsValue) -> JsValue;
     fn stateValue(value: JsValue) -> JsValue;
-    fn stateBinary(bytes: &[u8]) -> JsValue;
     #[wasm_bindgen(catch)]
-    fn stateIndex(array: &JsValue, index: u32, value: &JsValue) -> Result<(), JsValue>;
+    pub(crate) fn stateIndex(array: &JsValue, index: u32, value: &JsValue) -> Result<(), JsValue>;
     fn stateCid(peer: &JsValue, counter: i32, kind: u8) -> JsValue;
     fn stateRootCid(name: &str, kind: u8) -> JsValue;
     #[wasm_bindgen(catch)]
-    fn stateSet(object: &JsValue, key: &JsValue, value: &JsValue) -> Result<(), JsValue>;
+    pub(crate) fn stateSet(object: &JsValue, key: &JsValue, value: &JsValue)
+        -> Result<(), JsValue>;
 }
 struct Frame {
     wrapper: u8,
@@ -117,7 +116,7 @@ impl JsSink {
             Event::String(s) => self.add(s.into())?,
             Event::Number(n) => self.add(n.into())?,
             Event::Bool(b) => self.add(b.into())?,
-            Event::Binary(bytes) => self.add(stateBinary(bytes))?,
+            Event::Binary(bytes) => self.add(crate::copy_bytes_to_js(bytes))?,
             Event::Null => self.add(JsValue::NULL)?,
         };
         Ok(())

@@ -1,7 +1,6 @@
 //! Snapshot and update-import round-trips, including LWW recovery.
 
-#[path = "common.rs"]
-mod common;
+use super::common;
 use common::{doc, sync};
 
 use loro_internal::{cursor::PosType, event::Index, loro::ExportMode, HandlerTrait, ToJson};
@@ -63,7 +62,7 @@ fn snapshot_roundtrip_preserves_mergeable_parent_edges_and_values() {
 }
 
 /// Peer B imports updates that originated from peer A's `ensure_mergeable_counter`
-/// + `increment` calls, but peer B never locally called `ensure_mergeable_*`.
+/// and `increment` calls, but peer B never locally called `ensure_mergeable_*`.
 /// After import, peer B's deep value, container enumeration, and path
 /// resolution for the mergeable child must all reflect the imported state.
 #[test]

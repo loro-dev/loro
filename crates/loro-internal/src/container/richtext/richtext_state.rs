@@ -33,7 +33,7 @@ use self::query::{
 };
 
 use super::{
-    style_range_map::{IterAnchorItem, StyleRangeMap, Styles},
+    style_range_map::{EntityTree, StyleRangeMap, Styles},
     AnchorType, RichtextSpan, StyleKey, StyleOp,
 };
 
@@ -96,34 +96,54 @@ impl<'a> Decider<'a> {
         let mut keep: SmallVec<[InternalString; 2]> = SmallVec::new();
         // The range in event positions, computed on the first decision.
         let mut event: Option<Range<usize>> = None;
-        for (key, value) in styles.iter() {
-            let Some(winner) = value.get() else {
-                continue;
-            };
-            let StyleKey::Key(key) = key;
+        for (style_key, value) in styles.iter() {
+            let winner = value.winner();
+            let StyleKey::Key(key) = style_key;
             let writes = (self.in_step)(winner);
             // Another peer's op in effect, where the diff styles the text.
             let others = !writes && check_others && !(self.may_revert)(winner);
             if !writes && !others {
                 continue;
             }
-            let ev = event.get_or_insert_with(|| {
-                self.text.entity_index_to_event_index(range.start)
-                    ..self.text.entity_index_to_event_index(range.end)
-            });
+            let ev = event
+                .get_or_insert_with(|| {
+                    self.text.entity_index_to_event_index(range.start)
+                        ..self.text.entity_index_to_event_index(range.end)
+                })
+                .clone();
             if ev.start >= ev.end {
                 return;
             }
             keep.push(key.clone());
             if writes {
-                let restored = value.latest_without(self.in_step);
-                self.push_mark(StyleMark {
-                    start: ev.start,
-                    end: ev.end,
-                    key: key.clone(),
-                    value: restored.map_or(LoroValue::Null, |op| op.value.clone()),
-                    restored: restored.map(|op| op.idlp()),
-                });
+                let style_ranges = self.text.style_ranges.as_ref().unwrap();
+                let patches = style_ranges.latest_covering_without(
+                    style_key,
+                    range.clone(),
+                    self.in_step,
+                    &self.text.tree,
+                );
+                for (sub_range, restored) in patches {
+                    let (sub_start, sub_end) = if sub_range == range {
+                        (ev.start, ev.end)
+                    } else {
+                        (
+                            self.text.entity_index_to_event_index(sub_range.start),
+                            self.text.entity_index_to_event_index(sub_range.end),
+                        )
+                    };
+                    if sub_start < sub_end {
+                        self.push_mark(StyleMark {
+                            start: sub_start,
+                            end: sub_end,
+                            key: key.clone(),
+                            value: restored
+                                .as_ref()
+                                .map_or(LoroValue::Null, |op| op.value.clone()),
+                            restored: restored.as_ref().map(|op| op.idlp()),
+                        });
+                    }
+                }
             }
         }
         let Some(ev) = event else {
@@ -349,6 +369,55 @@ mod text_chunk {
         id: IdFull,
     }
 
+    fn byte_offset(text: &str, scalars: usize, pos: usize) -> usize {
+        let mut from_end = scalars.checked_sub(pos).expect("offset within the chunk");
+        if text.len() == scalars {
+            return pos;
+        }
+        // Chars::nth skips scalars in bulk. Prefer that forward path unless
+        // the suffix, even at four bytes per scalar, is shorter than the prefix.
+        if pos <= from_end.saturating_mul(char::MAX.len_utf8()) {
+            let mut chars = text.chars();
+            if pos > 0 {
+                chars.nth(pos - 1).expect("offset within the chunk");
+            }
+            return text.len() - chars.as_str().len();
+        }
+
+        // The last N bytes overlap at most N scalars. Round the start back
+        // to include the first one and use str's bulk scalar count.
+        let mut end = text.len();
+        while from_end > 0 {
+            let mut start = end - from_end;
+            while !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            from_end -= text[start..end].chars().count();
+            end = start;
+        }
+        end
+    }
+
+    /// Both ends have known byte and UTF-16 offsets. Each four-byte UTF-8
+    /// scalar adds one extra UTF-16 unit to the scalar count.
+    fn encoded_offsets(
+        text: &str,
+        scalars: usize,
+        utf16_units: usize,
+        pos: usize,
+    ) -> (usize, usize) {
+        let byte = byte_offset(text, scalars, pos);
+        let extra_units = |s: &[u8]| s.iter().filter(|&&b| b >= 0xf0).count();
+        let unit = if utf16_units == scalars {
+            pos
+        } else if byte <= text.len() / 2 {
+            pos + extra_units(&text.as_bytes()[..byte])
+        } else {
+            utf16_units - (scalars - pos) - extra_units(&text.as_bytes()[byte..])
+        };
+        (byte, unit)
+    }
+
     impl std::fmt::Debug for TextChunk {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("TextChunk")
@@ -431,14 +500,7 @@ mod text_chunk {
         /// Convert a unicode index on this text to an event index
         pub fn convert_unicode_offset_to_event_offset(&self, offset: usize) -> usize {
             if cfg!(feature = "wasm") {
-                let mut event_offset = 0;
-                for (i, c) in self.as_str().chars().enumerate() {
-                    if i == offset {
-                        return event_offset;
-                    }
-                    event_offset += c.len_utf16();
-                }
-                event_offset
+                self.unicode_offset_to_utf16(offset).unwrap()
             } else {
                 offset
             }
@@ -470,51 +532,123 @@ mod text_chunk {
             self.bytes.len() as i32 == self.unicode_len
         }
 
-        /// Convert a UTF-16 offset within this chunk to a unicode offset.
-        ///
-        /// O(1) when the chunk has no astral-plane characters; otherwise it
-        /// scans up to `utf16_offset` chars. Mirrors [`utf16_to_unicode_index`].
-        pub fn utf16_offset_to_unicode(&self, utf16_offset: usize) -> Result<usize, usize> {
+        /// On a split surrogate pair, return the scalar that contains the offset.
+        pub fn utf16_offset_to_unicode(&self, offset: usize) -> Result<usize, usize> {
             if self.is_all_bmp() {
-                return Ok(utf16_offset);
+                return Ok(offset);
             }
-            super::utf16_to_unicode_index(self.as_str(), utf16_offset)
+            let scalars = self.unicode_len as usize;
+            let from_end = (self.utf16_len as usize)
+                .checked_sub(offset)
+                .ok_or(scalars)?;
+
+            fn scan(
+                mut chars: impl Iterator<Item = char>,
+                mut units: usize,
+            ) -> Result<usize, usize> {
+                let mut n = 0;
+                while units > 0 {
+                    let c = chars.next().expect("offset within the chunk");
+                    units = units.checked_sub(c.len_utf16()).ok_or(n)?;
+                    n += 1;
+                }
+                Ok(n)
+            }
+
+            if offset <= from_end {
+                scan(self.as_str().chars(), offset)
+            } else {
+                scan(self.as_str().chars().rev(), from_end)
+                    .map(|n| scalars - n)
+                    .map_err(|n| scalars - n - 1)
+            }
         }
 
-        /// Convert a UTF-8 (byte) offset within this chunk to a unicode offset.
-        /// O(1) when the chunk is pure ASCII.
-        pub fn utf8_offset_to_unicode(&self, utf8_offset: usize) -> Result<usize, usize> {
+        /// On a split UTF-8 character, return the scalar that contains the offset.
+        pub fn utf8_offset_to_unicode(&self, offset: usize) -> Result<usize, usize> {
             if self.is_all_ascii() {
-                return Ok(utf8_offset);
+                return Ok(offset);
             }
-            super::utf8_to_unicode_index(self.as_str(), utf8_offset)
+            let s = self.as_str();
+            if offset > s.len() {
+                return Err(self.unicode_len as usize);
+            }
+            let mut boundary = offset;
+            while !s.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
+            let index = if boundary <= s.len() / 2 {
+                s[..boundary].chars().count()
+            } else {
+                self.unicode_len as usize - s[boundary..].chars().count()
+            };
+            if boundary == offset {
+                Ok(index)
+            } else {
+                Err(index)
+            }
         }
 
-        /// Convert a unicode offset within this chunk to a UTF-16 offset.
-        /// O(1) when the chunk has no astral-plane characters.
-        pub fn unicode_offset_to_utf16(&self, unicode_offset: usize) -> Option<usize> {
+        fn encoded_offsets(&self, pos: usize) -> (usize, usize) {
+            encoded_offsets(
+                self.as_str(),
+                self.unicode_len as usize,
+                self.utf16_len as usize,
+                pos,
+            )
+        }
+
+        /// Resolve the end within the suffix beginning at start. A short range
+        /// in the middle then only scans from the edge of the chunk once.
+        fn encoded_range(&self, range: Range<usize>) -> (Range<usize>, Range<usize>) {
+            assert!(range.start <= range.end);
+            let (byte, unit) = self.encoded_offsets(range.start);
+            let (bytes, units) = encoded_offsets(
+                &self.as_str()[byte..],
+                self.unicode_len as usize - range.start,
+                self.utf16_len as usize - unit,
+                range.len(),
+            );
+            (byte..byte + bytes, unit..unit + units)
+        }
+
+        pub fn unicode_offset_to_utf16(&self, offset: usize) -> Option<usize> {
             if self.is_all_bmp() {
-                return Some(unicode_offset);
+                return Some(offset);
             }
-            super::unicode_to_utf16_index(self.as_str(), unicode_offset)
+            let from_end = (self.unicode_len as usize).checked_sub(offset)?;
+            if offset <= from_end {
+                Some(
+                    self.as_str()
+                        .chars()
+                        .take(offset)
+                        .map(char::len_utf16)
+                        .sum(),
+                )
+            } else {
+                Some(self.encoded_offsets(offset).1)
+            }
         }
 
-        /// Convert a unicode offset within this chunk to a UTF-8 (byte) offset.
-        /// O(1) when the chunk is pure ASCII.
-        pub fn unicode_offset_to_utf8(&self, unicode_offset: usize) -> Option<usize> {
+        pub fn unicode_offset_to_utf8(&self, offset: usize) -> Option<usize> {
             if self.is_all_ascii() {
-                return Some(unicode_offset);
+                return Some(offset);
             }
-            super::unicode_to_utf8_index(self.as_str(), unicode_offset)
+            let len = self.unicode_len as usize;
+            (offset <= len).then(|| byte_offset(self.as_str(), len, offset))
         }
 
-        /// Slice this chunk by unicode offsets, returning the substring.
-        /// O(1) byte lookup when the chunk is pure ASCII.
         pub fn unicode_slice(&self, start: usize, end: usize) -> Result<&str, ()> {
-            if self.is_all_ascii() {
-                return self.as_str().get(start..end).ok_or(());
+            if start > end || end > self.unicode_len as usize {
+                return Err(());
             }
-            super::unicode_slice(self.as_str(), start, end)
+            let (bytes, _) = self.encoded_range(start..end);
+            Ok(&self.as_str()[bytes])
+        }
+
+        pub(super) fn char_at(&self, pos: usize) -> Option<char> {
+            let byte = self.unicode_offset_to_utf8(pos)?;
+            self.as_str().get(byte..)?.chars().next()
         }
 
         pub(crate) fn delete_by_entity_index(
@@ -522,59 +656,38 @@ mod text_chunk {
             unicode_offset: usize,
             unicode_len: usize,
         ) -> (Option<Self>, usize) {
-            let s = self.as_str();
-            let mut start_byte = 0;
-            let mut end_byte = self.bytes().len();
-            let start_unicode_index = unicode_offset;
-            let end_unicode_index = unicode_offset + unicode_len;
-            let mut start_utf16_index = 0;
-            let mut current_utf16_index = 0;
-            let mut current_utf8_index = 0;
-            for (current_unicode_index, c) in s.chars().enumerate() {
-                if current_unicode_index == start_unicode_index {
-                    start_utf16_index = current_utf16_index;
-                    start_byte = current_utf8_index;
-                }
-
-                if current_unicode_index == end_unicode_index {
-                    end_byte = current_utf8_index;
-                    break;
-                }
-
-                current_utf16_index += c.len_utf16();
-                current_utf8_index += c.len_utf8();
-            }
-
-            self.utf16_len -= (current_utf16_index - start_utf16_index) as i32;
-
+            let end = unicode_offset + unicode_len;
+            let (bytes, units) = self.encoded_range(unicode_offset..end);
             let event_len = if cfg!(feature = "wasm") {
-                current_utf16_index - start_utf16_index
+                units.len()
             } else {
                 unicode_len
             };
-
-            self.unicode_len -= unicode_len as i32;
-            let next = match (start_byte == 0, end_byte == self.bytes.len()) {
+            let next = match (unicode_offset == 0, end == self.unicode_len as usize) {
                 (true, true) => {
                     self.bytes = BytesSlice::empty();
+                    self.unicode_len = 0;
+                    self.utf16_len = 0;
                     None
                 }
                 (true, false) => {
-                    self.bytes.slice_(end_byte..);
-                    self.id = self.id.inc(end_unicode_index as i32);
+                    self.bytes.slice_(bytes.end..);
+                    self.unicode_len -= unicode_len as i32;
+                    self.utf16_len -= units.len() as i32;
+                    self.id = self.id.inc(end as i32);
                     None
                 }
-                (false, true) => {
-                    self.bytes.slice_(..start_byte);
-                    None
-                }
-                (false, false) => {
-                    let next = self.bytes.slice_clone(end_byte..);
-                    let next = Self::new(next, self.id.inc(end_unicode_index as i32));
-                    self.unicode_len -= next.unicode_len;
-                    self.utf16_len -= next.utf16_len;
-                    self.bytes.slice_(..start_byte);
-                    Some(next)
+                (false, at_end) => {
+                    let right = (!at_end).then(|| Self {
+                        bytes: self.bytes.slice_clone(bytes.end..),
+                        unicode_len: self.unicode_len - end as i32,
+                        utf16_len: self.utf16_len - units.end as i32,
+                        id: self.id.inc(end as i32),
+                    });
+                    self.bytes.slice_(..bytes.start);
+                    self.unicode_len = unicode_offset as i32;
+                    self.utf16_len = units.start as i32;
+                    right
                 }
             };
 
@@ -605,31 +718,10 @@ mod text_chunk {
 
         pub(crate) fn entity_range_to_event_range(&self, range: Range<usize>) -> Range<usize> {
             if cfg!(feature = "wasm") {
-                assert!(range.start <= range.end);
-                if range.start == 0 && range.end == self.unicode_len as usize {
-                    return 0..self.utf16_len as usize;
+                if self.is_all_bmp() {
+                    return range;
                 }
-
-                let mut start = 0;
-                let mut end = 0;
-                let mut utf16_index = 0;
-                for (unicode_index, c) in self.as_str().chars().enumerate() {
-                    if unicode_index == range.start {
-                        start = utf16_index;
-                    }
-                    if unicode_index == range.end {
-                        end = utf16_index;
-                        break;
-                    }
-
-                    utf16_index += c.len_utf16();
-                }
-
-                if end == 0 {
-                    end = utf16_index;
-                }
-
-                start..end
+                self.encoded_range(range).1
             } else {
                 range
             }
@@ -650,94 +742,11 @@ mod text_chunk {
                 return self.clone();
             }
 
-            // Fast path for ASCII text: unicode index == byte index, and utf16 index == unicode index.
-            if self.is_all_ascii() {
-                let ans = Self {
-                    unicode_len: range.len() as i32,
-                    bytes: self.bytes.slice_clone(range.start..range.end),
-                    utf16_len: range.len() as i32,
-                    id: self.id.inc(range.start as i32),
-                };
-                ans.check();
-                return ans;
-            }
-
-            // Fast path for slicing a suffix/prefix to avoid scanning the whole chunk.
-            if range.end == total_unicode_len {
-                let mut utf16_offset = 0;
-                let mut start_byte = self.bytes.len();
-                for (unicode_index, (byte_index, c)) in self.as_str().char_indices().enumerate() {
-                    if unicode_index == range.start {
-                        start_byte = byte_index;
-                        break;
-                    }
-                    utf16_offset += c.len_utf16();
-                }
-
-                let ans = Self {
-                    unicode_len: (total_unicode_len - range.start) as i32,
-                    bytes: self.bytes.slice_clone(start_byte..),
-                    utf16_len: self.utf16_len - utf16_offset as i32,
-                    id: self.id.inc(range.start as i32),
-                };
-                ans.check();
-                return ans;
-            }
-
-            if range.start == 0 {
-                let mut utf16_len = 0;
-                let mut end_byte = self.bytes.len();
-                for (unicode_index, (byte_index, c)) in self.as_str().char_indices().enumerate() {
-                    if unicode_index == range.end {
-                        end_byte = byte_index;
-                        break;
-                    }
-                    utf16_len += c.len_utf16();
-                }
-
-                let ans = Self {
-                    unicode_len: range.end as i32,
-                    bytes: self.bytes.slice_clone(..end_byte),
-                    utf16_len: utf16_len as i32,
-                    id: self.id,
-                };
-                ans.check();
-                return ans;
-            }
-
-            // General middle slice.
-            let mut utf16_len = 0;
-            let mut start = 0;
-            let mut end = 0;
-            let mut started = false;
-            let mut last_unicode_index = 0;
-            for (unicode_index, (i, c)) in self.as_str().char_indices().enumerate() {
-                if unicode_index == range.start {
-                    start = i;
-                    started = true;
-                }
-
-                if unicode_index == range.end {
-                    end = i;
-                    break;
-                }
-                if started {
-                    utf16_len += c.len_utf16();
-                }
-
-                last_unicode_index = unicode_index;
-            }
-
-            assert!(started);
-            if end == 0 {
-                assert_eq!(last_unicode_index + 1, range.end);
-                end = self.bytes.len();
-            }
-
+            let (bytes, units) = self.encoded_range(range.clone());
             let ans = Self {
+                bytes: self.bytes.slice_clone(bytes),
                 unicode_len: range.len() as i32,
-                bytes: self.bytes.slice_clone(start..end),
-                utf16_len: utf16_len as i32,
+                utf16_len: units.len() as i32,
                 id: self.id.inc(range.start as i32),
             };
             ans.check();
@@ -745,16 +754,7 @@ mod text_chunk {
         }
 
         fn split(&mut self, pos: usize) -> Self {
-            let mut utf16_len = 0;
-            let mut byte_offset = 0;
-            for (unicode_index, (i, c)) in self.as_str().char_indices().enumerate() {
-                if unicode_index == pos {
-                    byte_offset = i;
-                    break;
-                }
-
-                utf16_len += c.len_utf16();
-            }
+            let (byte_offset, utf16_len) = self.encoded_offsets(pos);
             let right = Self {
                 unicode_len: self.unicode_len - pos as i32,
                 bytes: self.bytes.slice_clone(byte_offset..),
@@ -932,17 +932,6 @@ impl RichtextStateChunk {
         std::str::from_utf8(&s)?;
         Ok(RichtextStateChunk::Text(TextChunk::new(s, id)))
     }
-
-    pub fn from_style(style: Arc<StyleOp>, anchor_type: AnchorType) -> Self {
-        Self::Style { style, anchor_type }
-    }
-
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            RichtextStateChunk::Text(text) => Some(text.as_str()),
-            _ => None,
-        }
-    }
 }
 
 impl HasLength for RichtextStateChunk {
@@ -1019,18 +1008,13 @@ impl CanRemove for RichtextStateChunk {
     }
 }
 
-//TODO: start/end can be scanned in one loop, but now it takes twice the time
-fn unicode_slice(s: &str, start_index: usize, end_index: usize) -> Result<&str, ()> {
-    let (Some(start), Some(end)) = (
-        unicode_to_utf8_index(s, start_index),
-        unicode_to_utf8_index(s, end_index),
-    ) else {
-        return Err(());
-    };
-    Ok(&s[start..end])
-}
-
 pub(crate) fn unicode_to_utf8_index(s: &str, unicode_index: usize) -> Option<usize> {
+    if unicode_index == 0 {
+        return Some(0);
+    }
+    if s.is_ascii() {
+        return (unicode_index <= s.len()).then_some(unicode_index);
+    }
     let mut current_unicode_index = 0;
     for (byte_index, _) in s.char_indices() {
         if current_unicode_index == unicode_index {
@@ -1046,28 +1030,12 @@ pub(crate) fn unicode_to_utf8_index(s: &str, unicode_index: usize) -> Option<usi
     None
 }
 
-pub(crate) fn unicode_to_utf16_index(s: &str, unicode_index: usize) -> Option<usize> {
-    if unicode_index == 0 {
-        return Some(0);
-    }
-
-    let mut current_unicode_index = 0;
-    let mut current_utf16_index = 0;
-    for c in s.chars() {
-        let len = c.len_utf16();
-        current_unicode_index += 1;
-        current_utf16_index += len;
-        if current_unicode_index == unicode_index {
-            return Some(current_utf16_index);
-        }
-    }
-
-    None
-}
-
 pub(crate) fn utf16_to_utf8_index(s: &str, utf16_index: usize) -> Option<usize> {
     if utf16_index == 0 {
         return Some(0);
+    }
+    if s.is_ascii() {
+        return (utf16_index <= s.len()).then_some(utf16_index);
     }
 
     let mut current_utf16_index = 0;
@@ -1084,62 +1052,6 @@ pub(crate) fn utf16_to_utf8_index(s: &str, utf16_index: usize) -> Option<usize> 
     }
 
     None
-}
-
-/// Returns the unicode index of the character at the given utf16 index.
-///
-/// If the given utf16 index is not at the correct boundary, returns the unicode index of the
-/// character before the given utf16 index.
-pub(crate) fn utf16_to_unicode_index(s: &str, utf16_index: usize) -> Result<usize, usize> {
-    if utf16_index == 0 {
-        return Ok(0);
-    }
-
-    let mut current_utf16_index = 0;
-    let mut current_unicode_index = 0;
-    for (i, c) in s.chars().enumerate() {
-        current_utf16_index += c.len_utf16();
-        if current_utf16_index == utf16_index {
-            return Ok(i + 1);
-        }
-        if current_utf16_index > utf16_index {
-            loro_common::info!("WARNING: UTF16 MISMATCHED!");
-            return Err(i);
-        }
-        current_unicode_index = i + 1;
-    }
-
-    loro_common::info!("WARNING: UTF16 MISMATCHED!");
-    Err(current_unicode_index)
-}
-
-pub(crate) fn utf8_to_unicode_index(s: &str, utf8_index: usize) -> Result<usize, usize> {
-    if utf8_index == 0 {
-        return Ok(0);
-    }
-
-    let mut current_utf8_index = 0;
-    let mut current_unicode_index = 0;
-    for (i, c) in s.chars().enumerate() {
-        let char_start = current_utf8_index;
-        current_utf8_index += c.len_utf8();
-
-        if utf8_index == char_start {
-            return Ok(i);
-        }
-
-        if utf8_index < current_utf8_index {
-            loro_common::info!("WARNING: UTF-8 index is in the middle of a codepoint!");
-            return Err(i);
-        }
-        current_unicode_index = i + 1;
-    }
-
-    if current_utf8_index == utf8_index {
-        Ok(current_unicode_index)
-    } else {
-        Err(current_unicode_index)
-    }
 }
 
 #[derive(Clone, Debug, Copy, PartialEq, Eq, Default)]
@@ -1481,6 +1393,80 @@ fn insert_stays_before_anchor(style: &StyleOp, anchor_type: AnchorType) -> bool 
         || style.info.prefer_insert_before(anchor_type)
 }
 
+fn tree_index_from_cursor(
+    tree: &BTree<RichtextTreeTrait>,
+    cursor: Cursor,
+    pos_type: PosType,
+) -> usize {
+    let mut index = 0;
+    tree.visit_previous_caches(cursor, |cache| match cache {
+        generic_btree::PreviousCache::NodeCache(c) => {
+            index += c.get_len(pos_type) as usize;
+        }
+        generic_btree::PreviousCache::PrevSiblingElem(c) => {
+            index += c.len_with(pos_type);
+        }
+        generic_btree::PreviousCache::ThisElemAndOffset { elem, offset } => {
+            if offset != 0 {
+                index += entity_offset_to_pos_type_offset(pos_type, elem, offset);
+            }
+        }
+    });
+    index
+}
+
+impl EntityTree for BTree<RichtextTreeTrait> {
+    fn leaf_at_entity(&self, pos: usize) -> Option<LeafIndex> {
+        let q = self.query::<EntityQuery>(&pos)?;
+        self.prefer_right(q.cursor).map(|c| c.leaf)
+    }
+
+    fn entity_index_of_leaf(&self, leaf: LeafIndex) -> usize {
+        tree_index_from_cursor(self, Cursor { leaf, offset: 0 }, PosType::Entity)
+    }
+
+    fn visit_start_anchors_in_range(
+        &self,
+        range: Range<usize>,
+        key: &StyleKey,
+        f: &mut dyn FnMut(&StyleOp),
+    ) {
+        if range.is_empty() || self.is_empty() {
+            return;
+        }
+        let Some(start) = self.query::<EntityQuery>(&range.start) else {
+            return;
+        };
+        let Some(end) = self.query::<EntityQuery>(&range.end) else {
+            return;
+        };
+        for span in self.iter_range(start.cursor..end.cursor) {
+            let s = span.start.unwrap_or(0);
+            let e = span.end.unwrap_or(span.elem.rle_len());
+            if e <= s {
+                continue;
+            }
+            if let RichtextStateChunk::Style {
+                style,
+                anchor_type: AnchorType::Start,
+            } = span.elem
+            {
+                if style.key == *key.key() {
+                    f(style.as_ref());
+                }
+            }
+        }
+    }
+
+    fn for_each_chunk(&self, f: &mut dyn FnMut(LeafIndex, &RichtextStateChunk)) {
+        let mut cursor = self.first_leaf().map(|leaf| Cursor { leaf, offset: 0 });
+        while let Some(c) = cursor {
+            f(c.leaf, self.get_elem(c.leaf).unwrap());
+            cursor = self.next_elem(c);
+        }
+    }
+}
+
 impl RichtextState {
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
         let cache = self.tree.root_cache();
@@ -1507,6 +1493,49 @@ impl RichtextState {
             style_ranges: Default::default(),
             cached_cursor: None,
         }
+    }
+
+    /// Build a `RichtextState` from chunks and construct its `StyleRangeMap`
+    /// in a single O((T + M) log M) sweep instead of M repeated `annotate` calls.
+    pub(crate) fn from_chunks_with_styles<I: Iterator<Item = impl Into<RichtextStateChunk>>>(
+        chunks: I,
+        has_closed_styles: bool,
+        unclosed_start_ids: &FxHashSet<ID>,
+    ) -> Self {
+        let tree: BTree<RichtextTreeTrait> = chunks.collect();
+        let style_ranges = if has_closed_styles || !unclosed_start_ids.is_empty() {
+            Some(Box::new(StyleRangeMap::from_content_tree(
+                &tree,
+                unclosed_start_ids,
+            )))
+        } else {
+            None
+        };
+
+        Self {
+            tree,
+            style_ranges,
+            cached_cursor: None,
+        }
+    }
+
+    pub(crate) fn unclosed_start_entity_and_event_index(&self, id: ID) -> Option<(usize, usize)> {
+        let leaf = self.style_ranges.as_ref()?.unclosed_start_leaf(id)?;
+        let mut entity_index = 0usize;
+        let mut event_index = 0usize;
+        self.tree
+            .visit_previous_caches(Cursor { leaf, offset: 0 }, |cache| match cache {
+                generic_btree::PreviousCache::NodeCache(c) => {
+                    entity_index += c.entity_len as usize;
+                    event_index += c.get_len(PosType::Event) as usize;
+                }
+                generic_btree::PreviousCache::PrevSiblingElem(c) => {
+                    entity_index += c.rle_len();
+                    event_index += c.len_with(PosType::Event);
+                }
+                generic_btree::PreviousCache::ThisElemAndOffset { .. } => {}
+            });
+        Some((entity_index, event_index))
     }
 
     pub(crate) fn get_entity_index_for_text_insert(
@@ -1598,6 +1627,15 @@ impl RichtextState {
             .unwrap_or(false)
     }
 
+    /// True if any closed active style OR unclosed `StyleStart` anchor is present.
+    /// Rebuilding the content tree from plain chunks (`from_chunks`) is only valid when
+    /// this is `false`, otherwise `unclosed_starts` LeafIndex entries would be dropped.
+    pub(crate) fn has_style_anchors(&self) -> bool {
+        self.style_ranges
+            .as_ref()
+            .is_some_and(|x| x.has_style_anchors())
+    }
+
     pub(crate) fn range_has_style_key(&mut self, range: Range<usize>, key: &StyleKey) -> bool {
         self.check_cache();
         let result = match self.style_ranges.as_ref() {
@@ -1675,9 +1713,9 @@ impl RichtextState {
             }
 
             self.style_ranges
-                .as_mut()
+                .as_ref()
                 .unwrap()
-                .get_styles_for_insert(entity_index)
+                .get_styles_for_insert_with_resolver(entity_index, &self.tree)
         };
         self.check_cache();
         result
@@ -1693,9 +1731,9 @@ impl RichtextState {
         self.check_cache();
         let result = {
             let elem = RichtextStateChunk::try_new(text, id).unwrap();
-            self.style_ranges
-                .as_mut()
-                .map(|x| x.insert(entity_index, elem.rle_len()));
+            if let Some(style_ranges) = self.style_ranges.as_mut() {
+                style_ranges.insert_with_resolver(entity_index, elem.rle_len(), &self.tree);
+            }
             let q = &entity_index;
             if let Some(c) = self.try_get_cached_cursor(entity_index, PosType::Entity) {
                 let p = self.tree.prefer_left(c).unwrap_or(c);
@@ -1724,53 +1762,88 @@ impl RichtextState {
         result
     }
 
-    /// This is used to accept changes from DiffCalculator.
-    ///
-    /// Return (event_index, styles)
-    pub(crate) fn insert_elem_at_entity_index(
+    /// Insert a text chunk from DiffCalculator at `entity_index`, returning
+    /// `(event_index, covering_styles)` without redundant `StyleRangeMap` lookups.
+    pub(crate) fn insert_text_at_entity_index(
         &mut self,
         entity_index: usize,
-        elem: RichtextStateChunk,
+        text: TextChunk,
     ) -> (usize, &Styles) {
         self.clear_cache();
-        let result = {
-            debug_assert!(
-                entity_index <= self.len_entity(),
-                "entity_index={} len={} self={:#?}",
-                entity_index,
-                self.len_entity(),
-                &self
-            );
+        debug_assert!(
+            entity_index <= self.len_entity(),
+            "entity_index={} len={} self={:#?}",
+            entity_index,
+            self.len_entity(),
+            &self
+        );
 
-            let (c, f) = self
-                .tree
-                .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&entity_index);
-            let cursor = c.map(|x| x.cursor);
-            let event_index = f.event_index;
-            self.clear_cache();
+        let (c, f) = self
+            .tree
+            .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&entity_index);
+        let cursor = c.map(|x| x.cursor);
+        let event_index = if cursor.is_some() { f.event_index } else { 0 };
+        let elem_len = text.rle_len();
+        let elem = RichtextStateChunk::Text(text);
 
-            match cursor {
-                Some(cursor) => {
-                    let styles = self
-                        .style_ranges
-                        .as_mut()
-                        .map(|x| x.insert(entity_index, elem.rle_len()))
-                        .unwrap_or(&EMPTY_STYLES);
-                    self.tree.insert_by_path(cursor, elem);
-                    (event_index, styles)
-                }
-                None => {
-                    let styles = self
-                        .style_ranges
-                        .as_mut()
-                        .map(|x| x.insert(entity_index, elem.rle_len()))
-                        .unwrap_or(&EMPTY_STYLES);
-                    self.tree.push(elem);
-                    (0, styles)
-                }
-            }
+        let styles: &Styles = match self.style_ranges.as_mut() {
+            Some(sr) => sr.insert_with_resolver(entity_index, elem_len, &self.tree),
+            None => &EMPTY_STYLES,
         };
-        result
+        match cursor {
+            Some(cursor) => {
+                self.tree.insert_by_path(cursor, elem);
+            }
+            None => {
+                self.tree.push(elem);
+            }
+        }
+        (event_index, styles)
+    }
+
+    /// Insert a style anchor from DiffCalculator (or local mark) at `entity_index`,
+    /// returning `(event_index, inserted_leaf)`.
+    pub(crate) fn insert_style_anchor_at_entity_index(
+        &mut self,
+        entity_index: usize,
+        style: Arc<StyleOp>,
+        anchor_type: AnchorType,
+    ) -> (usize, LeafIndex) {
+        self.clear_cache();
+        debug_assert!(
+            entity_index <= self.len_entity(),
+            "entity_index={} len={} self={:#?}",
+            entity_index,
+            self.len_entity(),
+            &self
+        );
+
+        let (c, f) = self
+            .tree
+            .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&entity_index);
+        let cursor = c.map(|x| x.cursor);
+        let event_index = if cursor.is_some() { f.event_index } else { 0 };
+
+        if let Some(style_ranges) = self.style_ranges.as_mut() {
+            style_ranges.insert_with_resolver(entity_index, 1, &self.tree);
+        }
+        let elem = RichtextStateChunk::Style {
+            style: style.clone(),
+            anchor_type,
+        };
+        let inserted_cursor = match cursor {
+            Some(cursor) => self.tree.insert_by_path(cursor, elem).0,
+            None => self.tree.push(elem),
+        };
+        debug_assert!(matches!(
+            self.tree.get_elem(inserted_cursor.leaf),
+            Some(RichtextStateChunk::Style { .. })
+        ));
+        if anchor_type == AnchorType::Start {
+            self.ensure_style_ranges_mut()
+                .record_start_anchor(&style, inserted_cursor.leaf);
+        }
+        (event_index, inserted_cursor.leaf)
     }
 
     /// Convert cursor position to event index:
@@ -1815,10 +1888,15 @@ impl RichtextState {
 
     /// This method only updates `style_ranges`.
     /// When this method is called, the style start anchor and the style end anchor should already have been inserted.
-    pub(crate) fn annotate_style_range(&mut self, range: Range<usize>, style: Arc<StyleOp>) {
+    pub(crate) fn annotate_style_range(
+        &mut self,
+        range: Range<usize>,
+        style: Arc<StyleOp>,
+        end_leaf: LeafIndex,
+    ) {
         self.check_cache();
-        self.clear_cache();
-        self.ensure_style_ranges_mut().annotate(range, style, None);
+        self.ensure_style_ranges_mut()
+            .annotate(range, style, end_leaf, None);
         self.check_cache();
     }
 
@@ -1830,15 +1908,16 @@ impl RichtextState {
         &mut self,
         range: Range<usize>,
         style: Arc<StyleOp>,
+        end_leaf: LeafIndex,
     ) -> impl Iterator<Item = (StyleMeta, usize)> + '_ {
         self.check_cache();
-        self.clear_cache();
         let mut ranges_in_entity_index: Vec<(StyleMeta, Range<usize>)> = Vec::new();
         let mut start = range.start;
         let end = range.end;
         self.ensure_style_ranges_mut().annotate(
             range,
             style,
+            end_leaf,
             Some(&mut |s, len| {
                 let range = start..start + len;
                 start += len;
@@ -1865,48 +1944,18 @@ impl RichtextState {
 
     /// init style ranges if not initialized
     fn ensure_style_ranges_mut(&mut self) -> &mut StyleRangeMap {
-        self.clear_cache();
-        let result = {
-            if self.style_ranges.is_none() {
-                self.style_ranges = Some(Box::default());
-            }
-
-            self.style_ranges.as_mut().unwrap()
-        };
-        result
+        self.style_ranges.get_or_insert_with(Box::default)
     }
 
     pub(crate) fn get_char_by_event_index(&self, pos: usize) -> Result<char, ()> {
         self.check_cache();
         let result = {
             let cursor = self.tree.query::<EventIndexQuery>(&pos).unwrap().cursor;
-            let Some(str) = &self.tree.get_elem(cursor.leaf) else {
+            let Some(RichtextStateChunk::Text(text)) = self.tree.get_elem(cursor.leaf) else {
                 return Err(());
             };
-            if cfg!(not(feature = "wasm")) {
-                let mut char_iter = str.as_str().unwrap().chars();
-                match &mut char_iter.nth(cursor.offset) {
-                    Some(c) => Ok(*c),
-                    None => Err(()),
-                }
-            } else {
-                let s = str.as_str().unwrap();
-                let utf16offset = unicode_to_utf16_index(s, cursor.offset).unwrap();
-                // Convert utf16 offset to actual character by finding the character at that position
-                let char_iter = s.chars();
-                let mut current_utf16_offset = 0;
-
-                for c in char_iter {
-                    if current_utf16_offset == utf16offset {
-                        return Ok(c);
-                    }
-                    current_utf16_offset += c.len_utf16();
-                    if current_utf16_offset > utf16offset {
-                        return Err(());
-                    }
-                }
-                Err(())
-            }
+            // Every query returns a scalar offset within the leaf, including UTF-16 queries.
+            text.char_at(cursor.offset).ok_or(())
         };
         self.check_cache();
         result
@@ -1934,36 +1983,20 @@ impl RichtextState {
             return (None, 0);
         }
 
-        // There are a range of elements may share the same unicode index
-        // because style anchors' lengths are zero in unicode index.
-
-        // Find the start and the end of the range, and entity index of left cursor
-        let (left, right, mut entity_index) = if pos == 0 {
+        // Consecutive style anchors share the same text index because their
+        // length is zero in text coordinates. Walk forward once and stop at the
+        // first anchor where `insert_stays_before_anchor` holds (which includes
+        // every `prefer_insert_before` anchor).
+        let (mut iter, mut entity_index, stop_on_nonzero_len) = if pos == 0 {
             let left = self.tree.start_cursor().unwrap();
-            let mut right = left;
-            let mut elem = self.tree.get_elem(right.leaf).unwrap();
-            let entity_index = 0;
-            if matches!(elem, RichtextStateChunk::Text { .. }) {
-                return (Some(right), 0);
-            } else {
-                while Q::get_elem_len(elem) == 0 {
-                    match self.tree.next_elem(right) {
-                        Some(r) => {
-                            right = r;
-                            elem = self.tree.get_elem(right.leaf).unwrap();
-                        }
-                        None => {
-                            right.offset = elem.rle_len();
-                            break;
-                        }
-                    }
-                }
-
-                (left, right, entity_index)
+            let elem = self.tree.get_elem(left.leaf).unwrap();
+            if matches!(elem, RichtextStateChunk::Text { .. }) || Q::get_elem_len(elem) != 0 {
+                return (Some(left), 0);
             }
+            (left, 0usize, true)
         } else {
-            // The query prefers right when there are empty elements (style anchors)
-            // So the nodes between (pos-1) and pos are all style anchors.
+            // The query prefers right when there are empty elements (style anchors),
+            // so the nodes between (pos-1) and pos are all style anchors.
             let (q, f) = self.tree.query_with_finder_return::<Query<Q>>(&(pos - 1));
             let q = q.unwrap();
             let mut entity_index = f.entity_index();
@@ -1973,76 +2006,43 @@ impl RichtextState {
             right.offset += 1;
             entity_index += 1;
             if elem.rle_len() > right.offset {
-                // The cursor is in the middle of a style anchor
                 return (Some(right), entity_index);
             }
 
             match self.tree.next_elem(q.cursor) {
-                // If next is None, we know the range is empty, return directly
                 None => return (self.tree.end_cursor(), entity_index),
                 Some(x) => {
                     assert_eq!(right.offset, elem.rle_len());
-                    right = x;
-                    let mut elem = self.tree.get_elem(right.leaf).unwrap();
+                    let elem = self.tree.get_elem(x.leaf).unwrap();
                     if matches!(elem, RichtextStateChunk::Text { .. }) {
-                        return (Some(right), entity_index);
+                        return (Some(x), entity_index);
                     }
-
-                    let left = x;
-                    while matches!(elem, RichtextStateChunk::Style { .. }) {
-                        match self.tree.next_elem(right) {
-                            Some(r) => {
-                                right = r;
-                                elem = self.tree.get_elem(right.leaf).unwrap();
-                            }
-                            None => {
-                                // this is last element
-                                right.offset = 1;
-                                break;
-                            }
-                        }
-                    }
-
-                    (left, right, entity_index)
+                    (x, entity_index, false)
                 }
             }
         };
 
-        let mut iter = left;
-
-        // need to scan from left to right
-        let mut visited = Vec::new();
-        while iter != right {
-            let Some(elem) = self.tree.get_elem(iter.leaf) else {
+        while let Some(elem) = self.tree.get_elem(iter.leaf) {
+            if stop_on_nonzero_len && Q::get_elem_len(elem) != 0 {
                 break;
-            };
-
+            }
             let (style, anchor_type) = match elem {
-                RichtextStateChunk::Text { .. } => unreachable!(),
+                RichtextStateChunk::Text { .. } => break,
                 RichtextStateChunk::Style { style, anchor_type } => (style, *anchor_type),
             };
 
-            visited.push((style, anchor_type, iter, entity_index));
             if insert_stays_before_anchor(style, anchor_type) {
-                // case 1 or 2.
                 break;
             }
 
-            iter = match self.tree.next_elem(iter) {
-                Some(x) => x,
-                None => self.tree.end_cursor().unwrap(),
-            };
             entity_index += 1;
-        }
-
-        while let Some((style, anchor_type, top_elem, top_entity_index)) = visited.pop() {
-            if !style.info.prefer_insert_before(anchor_type) {
-                // case 3.
-                break;
+            match self.tree.next_elem(iter) {
+                Some(x) => iter = x,
+                None => {
+                    iter = self.tree.end_cursor().unwrap();
+                    break;
+                }
             }
-
-            iter = top_elem;
-            entity_index = top_entity_index;
         }
 
         (Some(iter), entity_index)
@@ -2057,23 +2057,42 @@ impl RichtextState {
         cursor: generic_btree::Cursor,
         pos_type: PosType,
     ) -> Option<usize> {
-        let mut index = 0;
-        self.tree
-            .visit_previous_caches(cursor, |cache| match cache {
-                generic_btree::PreviousCache::NodeCache(c) => {
-                    index += c.get_len(pos_type) as usize;
-                }
-                generic_btree::PreviousCache::PrevSiblingElem(c) => {
-                    index += c.len_with(pos_type);
-                }
-                generic_btree::PreviousCache::ThisElemAndOffset { elem, offset } => {
-                    if offset != 0 {
-                        index += entity_offset_to_pos_type_offset(pos_type, elem, offset)
-                    }
-                }
-            });
+        Some(tree_index_from_cursor(&self.tree, cursor, pos_type))
+    }
 
-        Some(index)
+    fn query_range_cursors(
+        &self,
+        start_index: usize,
+        end_index: usize,
+        pos_type: PosType,
+    ) -> (
+        Option<generic_btree::QueryResult>,
+        Option<generic_btree::QueryResult>,
+    ) {
+        match pos_type {
+            PosType::Bytes => (
+                self.tree.query::<ByteQuery>(&start_index),
+                self.tree.query::<query::EndQuery<ByteQueryT>>(&end_index),
+            ),
+            PosType::Unicode => (
+                self.tree.query::<UnicodeQuery>(&start_index),
+                self.tree
+                    .query::<query::EndQuery<UnicodeQueryT>>(&end_index),
+            ),
+            PosType::Utf16 => (
+                self.tree.query::<Utf16Query>(&start_index),
+                self.tree.query::<query::EndQuery<Utf16QueryT>>(&end_index),
+            ),
+            PosType::Entity => (
+                self.tree.query::<EntityQuery>(&start_index),
+                self.tree.query::<EntityQuery>(&end_index),
+            ),
+            PosType::Event => (
+                self.tree.query::<EventIndexQuery>(&start_index),
+                self.tree
+                    .query::<query::EndQuery<EventIndexQueryT>>(&end_index),
+            ),
+        }
     }
 
     pub(crate) fn get_text_entity_ranges(
@@ -2097,34 +2116,8 @@ impl RichtextState {
             }
 
             let mut ans: EntityRanges = SmallVec::new();
-            let (start, end) = match pos_type {
-                PosType::Bytes => (
-                    self.tree.query::<ByteQuery>(&pos).unwrap().cursor,
-                    self.tree.query::<ByteQuery>(&(pos + len)).unwrap().cursor,
-                ),
-                PosType::Unicode => (
-                    self.tree.query::<UnicodeQuery>(&pos).unwrap().cursor,
-                    self.tree
-                        .query::<UnicodeQuery>(&(pos + len))
-                        .unwrap()
-                        .cursor,
-                ),
-                PosType::Utf16 => (
-                    self.tree.query::<Utf16Query>(&pos).unwrap().cursor,
-                    self.tree.query::<Utf16Query>(&(pos + len)).unwrap().cursor,
-                ),
-                PosType::Entity => (
-                    self.tree.query::<EntityQuery>(&pos).unwrap().cursor,
-                    self.tree.query::<EntityQuery>(&(pos + len)).unwrap().cursor,
-                ),
-                PosType::Event => (
-                    self.tree.query::<EventIndexQuery>(&pos).unwrap().cursor,
-                    self.tree
-                        .query::<EventIndexQuery>(&(pos + len))
-                        .unwrap()
-                        .cursor,
-                ),
-            };
+            let (start_q, end_q) = self.query_range_cursors(pos, pos + len, pos_type);
+            let (start, end) = (start_q.unwrap().cursor, end_q.unwrap().cursor);
 
             // TODO: assert end cursor is valid
             let mut entity_index = self.get_entity_index_from_path(start);
@@ -2248,30 +2241,8 @@ impl RichtextState {
         self.check_cache();
         let result = {
             // 1. Convert start/end pos to cursors
-            let (start_query, end_query) = match pos_type {
-                PosType::Event => (
-                    self.tree.query::<EventIndexQuery>(&start_index),
-                    self.tree
-                        .query::<query::EndQuery<EventIndexQueryT>>(&end_index),
-                ),
-                PosType::Bytes => (
-                    self.tree.query::<ByteQuery>(&start_index),
-                    self.tree.query::<query::EndQuery<ByteQueryT>>(&end_index),
-                ),
-                PosType::Unicode => (
-                    self.tree.query::<UnicodeQuery>(&start_index),
-                    self.tree
-                        .query::<query::EndQuery<UnicodeQueryT>>(&end_index),
-                ),
-                PosType::Utf16 => (
-                    self.tree.query::<Utf16Query>(&start_index),
-                    self.tree.query::<query::EndQuery<Utf16QueryT>>(&end_index),
-                ),
-                PosType::Entity => (
-                    self.tree.query::<EntityQuery>(&start_index),
-                    self.tree.query::<EntityQuery>(&end_index),
-                ),
-            };
+            let (start_query, end_query) =
+                self.query_range_cursors(start_index, end_index, pos_type);
 
             let start_cursor = start_query
                 .ok_or(LoroError::OutOfBound {
@@ -2316,8 +2287,7 @@ impl RichtextState {
                 };
 
             let mut cur_style_range = style_range_iter.next();
-            let mut cur_styles: Option<StyleMeta> =
-                cur_style_range.as_ref().map(|x| StyleMeta::from(x.1));
+            let mut cur_styles: Option<StyleMeta> = None;
 
             let mut ans: Vec<(String, StyleMeta)> = Vec::new();
 
@@ -2333,8 +2303,7 @@ impl RichtextState {
                             while let Some((inner_cur_range, _)) = cur_style_range.as_ref() {
                                 if current_entity_index >= inner_cur_range.end {
                                     cur_style_range = style_range_iter.next();
-                                    cur_styles =
-                                        cur_style_range.as_ref().map(|x| StyleMeta::from(x.1));
+                                    cur_styles = None;
                                 } else {
                                     break;
                                 }
@@ -2346,7 +2315,9 @@ impl RichtextState {
                                     Some((current_entity_index..usize::MAX, &*EMPTY_STYLES));
                             }
 
-                            let (inner_cur_range, _) = cur_style_range.as_ref().unwrap();
+                            let (inner_cur_range, inner_styles) = cur_style_range.as_ref().unwrap();
+                            let styles =
+                                cur_styles.get_or_insert_with(|| StyleMeta::from(*inner_styles));
 
                             let remaining_text = chunk_len - processed_len;
                             let remaining_style = inner_cur_range.end - current_entity_index;
@@ -2364,7 +2335,6 @@ impl RichtextState {
                                     }
                                 })?;
 
-                            let styles = cur_styles.as_ref().unwrap();
                             if let Some(last) = ans.last_mut() {
                                 if &last.1 == styles {
                                     last.0.push_str(text_content);
@@ -2420,70 +2390,14 @@ impl RichtextState {
             let start_cursor = start.unwrap().cursor();
             let elem = self.tree.get_elem(start_cursor.leaf).unwrap();
 
-            /// This struct remove the corresponding style ranges if the start style anchor is removed
-            struct StyleRangeUpdater<'a> {
-                style_ranges: Option<&'a mut StyleRangeMap>,
-                current_index: usize,
-                start: usize,
-                end: usize,
-            }
-
-            impl<'a> StyleRangeUpdater<'a> {
-                fn update(&mut self, elem: &RichtextStateChunk) {
-                    match &elem {
-                        RichtextStateChunk::Text(t) => {
-                            self.current_index += t.unicode_len() as usize;
-                        }
-                        RichtextStateChunk::Style { style, anchor_type } => {
-                            if matches!(anchor_type, AnchorType::End) {
-                                self.end = self.end.max(self.current_index);
-                                if let Some(s) = self.style_ranges.as_mut() {
-                                    let start =
-                                        s.remove_style_scanning_backward(style, self.current_index);
-                                    self.start = self.start.min(start);
-                                }
-                            }
-
-                            self.current_index += 1;
-                        }
-                    }
-                }
-
-                fn new(
-                    style_ranges: Option<&'a mut Box<StyleRangeMap>>,
-                    start_index: usize,
-                ) -> Self {
-                    Self {
-                        style_ranges: style_ranges.map(|x| &mut **x),
-                        current_index: start_index,
-                        end: 0,
-                        start: usize::MAX,
-                    }
-                }
-
-                fn get_affected_range(&self, pos: usize) -> Option<Range<usize>> {
-                    if self.start == usize::MAX {
-                        None
-                    } else {
-                        let start = self.start.min(pos);
-                        let end = self.end.min(pos);
-                        if start == end {
-                            None
-                        } else {
-                            Some(start..end)
-                        }
-                    }
-                }
-            }
-
-            if elem.rle_len() >= start_cursor.offset + len {
+            let mut drained_starts: SmallVec<[Arc<StyleOp>; 2]> = SmallVec::new();
+            let mut drained_ends: SmallVec<[Arc<StyleOp>; 2]> = SmallVec::new();
+            let end_event_index = if elem.rle_len() >= start_cursor.offset + len {
                 // drop in place
                 let mut event_len = 0;
-                let mut updater = StyleRangeUpdater::new(self.style_ranges.as_mut(), pos);
                 let text_leaf = matches!(elem, RichtextStateChunk::Text(_));
-                let (leaf_survived, _) = self.tree.update_leaf(start_cursor.leaf, |elem| {
-                    updater.update(&*elem);
-                    match elem {
+                let (leaf_survived, _) =
+                    self.tree.update_leaf(start_cursor.leaf, |elem| match elem {
                         RichtextStateChunk::Text(text) => {
                             if let Some(f) = f {
                                 let span =
@@ -2495,7 +2409,11 @@ impl RichtextState {
                             event_len = event_len_;
                             (true, next.map(RichtextStateChunk::Text), None)
                         }
-                        RichtextStateChunk::Style { .. } => {
+                        RichtextStateChunk::Style { style, anchor_type } => {
+                            match anchor_type {
+                                AnchorType::Start => drained_starts.push(style.clone()),
+                                AnchorType::End => drained_ends.push(style.clone()),
+                            }
                             if let Some(f) = f {
                                 let v = std::mem::replace(
                                     elem,
@@ -2507,13 +2425,7 @@ impl RichtextState {
                             }
                             (true, None, None)
                         }
-                    }
-                });
-
-                let affected_range = updater.get_affected_range(pos);
-                if let Some(s) = self.style_ranges.as_mut() {
-                    s.delete(pos..pos + len);
-                }
+                    });
 
                 // A partial deletion leaves the same text leaf at the same
                 // prefix. A whole-leaf deletion or anchor removal stays cold.
@@ -2533,45 +2445,39 @@ impl RichtextState {
                     self.check_cache();
                 }
 
-                DrainInfo {
-                    start_event_index: start_f.event_index,
-                    end_event_index: (start_f.event_index + event_len),
-                    affected_style_range: affected_range.map(|entity_range| {
-                        (
-                            entity_range.clone(),
-                            self.entity_index_to_event_index(entity_range.start)
-                                ..self.entity_index_to_event_index(entity_range.end),
-                        )
-                    }),
-                }
+                start_f.event_index + event_len
             } else {
                 let (end, end_f) = self
                     .tree
                     .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&range.end);
-                let mut updater = StyleRangeUpdater::new(self.style_ranges.as_mut(), pos);
                 for iter in generic_btree::iter::Drain::new(&mut self.tree, start, end) {
-                    updater.update(&iter);
+                    if let RichtextStateChunk::Style { style, anchor_type } = &iter {
+                        match anchor_type {
+                            AnchorType::Start => drained_starts.push(style.clone()),
+                            AnchorType::End => drained_ends.push(style.clone()),
+                        }
+                    }
                     if let Some(f) = f.as_mut() {
                         f(iter)
                     }
                 }
+                end_f.event_index
+            };
 
-                let affected_range = updater.get_affected_range(pos);
-                if let Some(s) = self.style_ranges.as_mut() {
-                    s.delete(pos..pos + len);
-                }
+            let affected_range = self.style_ranges.as_mut().and_then(|s| {
+                s.apply_drain(pos..pos + len, &drained_starts, &drained_ends, &self.tree)
+            });
 
-                DrainInfo {
-                    start_event_index: start_f.event_index,
-                    end_event_index: end_f.event_index,
-                    affected_style_range: affected_range.map(|entity_range| {
-                        (
-                            entity_range.clone(),
-                            self.entity_index_to_event_index(entity_range.start)
-                                ..self.entity_index_to_event_index(entity_range.end),
-                        )
-                    }),
-                }
+            DrainInfo {
+                start_event_index: start_f.event_index,
+                end_event_index,
+                affected_style_range: affected_range.map(|entity_range| {
+                    (
+                        entity_range.clone(),
+                        self.entity_index_to_event_index(entity_range.start)
+                            ..self.entity_index_to_event_index(entity_range.end),
+                    )
+                }),
             }
         };
         result
@@ -2646,19 +2552,14 @@ impl RichtextState {
             panic!("Cannot mark an empty tree");
         }
 
-        self.insert_elem_at_entity_index(
-            range.end,
-            RichtextStateChunk::from_style(style.clone(), AnchorType::End),
-        );
-        self.insert_elem_at_entity_index(
-            range.start,
-            RichtextStateChunk::from_style(style.clone(), AnchorType::Start),
-        );
+        let (_, end_leaf) =
+            self.insert_style_anchor_at_entity_index(range.end, style.clone(), AnchorType::End);
+        self.insert_style_anchor_at_entity_index(range.start, style.clone(), AnchorType::Start);
         // end_entity_index + 2, because
         // 1. We inserted a start anchor before end_entity_index, so we need to +1
         // 2. We need to include the end anchor in the range, so we need to +1
         self.ensure_style_ranges_mut()
-            .annotate(range.start..range.end + 2, style, None);
+            .annotate(range.start..range.end + 2, style, end_leaf, None);
         self.check_cache();
     }
 
@@ -2670,23 +2571,24 @@ impl RichtextState {
                 None => Box::new(Some((0..usize::MAX / 2, &*EMPTY_STYLES)).into_iter()),
             };
         let mut cur_style_range = style_range_iter.next();
-        let mut cur_styles: Option<StyleMeta> =
-            cur_style_range.as_ref().map(|x| StyleMeta::from(x.1));
+        let mut cur_styles: Option<StyleMeta> = None;
 
         self.tree.iter().filter_map(move |x| match x {
             RichtextStateChunk::Text(s) => {
                 let mut styles = Default::default();
-                while let Some((inner_cur_range, _)) = cur_style_range.as_ref() {
+                while let Some((inner_cur_range, inner_styles)) = cur_style_range.as_ref() {
                     if entity_index < inner_cur_range.start {
                         break;
                     }
 
                     if entity_index < inner_cur_range.end {
-                        styles = cur_styles.as_ref().unwrap().clone();
+                        styles = cur_styles
+                            .get_or_insert_with(|| StyleMeta::from(*inner_styles))
+                            .clone();
                         break;
                     } else {
                         cur_style_range = style_range_iter.next();
-                        cur_styles = cur_style_range.as_ref().map(|x| StyleMeta::from(x.1));
+                        cur_styles = None;
                     }
                 }
 
@@ -2703,112 +2605,91 @@ impl RichtextState {
         })
     }
 
-    /// What an undo/redo step does to this text's styles (see
-    /// `undo::text_styles`), per style range and key, with `winner` the key's
-    /// winning op there:
-    ///
-    /// - `in_step(winner)`: the step writes back the latest covering op outside
-    ///   the step, or no style (`marks`, one per restored op and range), and
-    ///   the positional diff must not write the key (`keep`);
-    /// - `!may_revert(winner)` where the diff styles the text (`diff_styled`,
-    ///   event ranges): another peer's op is in effect; the positional diff
-    ///   must not write the key (`keep`);
-    /// - otherwise the positional diff decides.
-    ///
-    /// Reads only the style ranges around `diff_styled`, extended over the
-    /// ranges the step's ops cover, when that finds all `step_ops` style ops
-    /// of the step in this text; otherwise every style range. Only ranges with
-    /// a decision are converted to event positions. Returns `None` when there
-    /// is no decision anywhere.
     pub(crate) fn undo_style_overrides(
         &self,
         in_step: impl Fn(&StyleOp) -> bool,
         may_revert: impl Fn(&StyleOp) -> bool,
         diff_styled: &[Range<usize>],
-        step_ops: usize,
+        has_step_ops: bool,
     ) -> Option<UndoStyleOverrides> {
         let style_ranges = self.style_ranges.as_ref()?;
+        if !style_ranges.has_style() {
+            return None;
+        }
         let len = self.len_entity();
         let in_step: &dyn Fn(&StyleOp) -> bool = &in_step;
-        let has_step_op = |styles: &Styles| {
-            styles
-                .values()
-                .any(|v| v.ops_where(in_step).next().is_some())
+
+        let merge_ranges = |mut ranges: Vec<Range<usize>>| -> Vec<Range<usize>> {
+            ranges.retain(|r| r.start < r.end);
+            ranges.sort_unstable_by_key(|w| w.start);
+            let mut merged: Vec<Range<usize>> = Vec::new();
+            for w in ranges {
+                match merged.last_mut() {
+                    Some(last) if w.start <= last.end => last.end = last.end.max(w.end),
+                    _ => merged.push(w),
+                }
+            }
+            merged
         };
 
-        // Entity windows: each styled range, widened while the neighbouring
-        // style ranges carry an op of the step.
-        let mut windows: Vec<Range<usize>> = Vec::new();
+        let mut diff_windows: Vec<Range<usize>> = Vec::with_capacity(diff_styled.len());
         for r in diff_styled {
-            let mut lo = self.event_index_to_index(r.start, PosType::Entity);
-            let mut hi = self
+            let lo = self.event_index_to_index(r.start, PosType::Entity);
+            let hi = self
                 .event_index_to_index(r.end, PosType::Entity)
                 .max(lo + 1);
-            style_ranges.walk_from(lo, false, |range, styles| {
-                if has_step_op(styles) {
-                    lo = lo.min(range.start);
-                    true
-                } else {
-                    false
-                }
-            });
-            style_ranges.walk_from(hi - 1, true, |range, styles| {
-                if range.start < hi || has_step_op(styles) {
-                    hi = hi.max(range.end);
-                    true
-                } else {
-                    false
-                }
-            });
-            windows.push(lo.min(len)..hi.min(len));
+            diff_windows.push(lo.min(len)..hi.min(len));
         }
-        windows.sort_by_key(|w| w.start);
-        let mut merged: Vec<Range<usize>> = Vec::new();
-        for w in windows {
-            match merged.last_mut() {
-                Some(last) if w.start <= last.end => last.end = last.end.max(w.end),
-                _ => merged.push(w),
+        let diff_merged = merge_ranges(diff_windows);
+
+        let mut visit_windows = diff_merged.clone();
+        if has_step_ops {
+            let step_ranges = style_ranges.active_ranges_matching(in_step, &self.tree);
+            for r in step_ranges {
+                visit_windows.push(r.start.min(len)..r.end.min(len));
             }
         }
+        let visit_merged = merge_ranges(visit_windows);
 
         let mut decide = Decider::new(self, in_step, &may_revert);
-        let mut found: FxHashSet<ID> = FxHashSet::default();
-        for w in &merged {
-            let mut done = w.start;
-            style_ranges.walk_from(w.start, true, |range, styles| {
+        let mut done = 0usize;
+        for w in &visit_merged {
+            if w.end <= done {
+                continue;
+            }
+            let start_pos = w.start.max(done);
+            style_ranges.walk_forward_from(start_pos, |range, styles| {
                 if range.start >= w.end {
                     return false;
                 }
                 if range.end > done {
-                    let range = range.start.max(done)..range.end.min(len);
-                    done = range.end;
-                    for value in styles.values() {
-                        found.extend(value.ops_where(in_step).map(|op| op.id()));
+                    let r = range.start.max(done)..range.end.min(len);
+                    done = r.end;
+                    if !styles.is_empty() && !r.is_empty() {
+                        let check_others = diff_merged
+                            .iter()
+                            .any(|d| d.start < r.end && r.start < d.end);
+                        decide.range(r, styles, check_others);
                     }
-                    decide.range(range, styles, true);
                 }
                 true
             });
         }
-        let full = || {
-            let mut decide = Decider::new(self, in_step, &may_revert);
-            for (range, styles) in style_ranges.iter() {
-                let range = range.start.min(len)..range.end.min(len);
-                let check_others = merged
-                    .iter()
-                    .any(|w| w.start < range.end && range.start < w.end);
-                decide.range(range, styles, check_others);
-            }
-            decide.finish()
-        };
-        if found.len() < step_ops {
-            // A step op the windows missed (e.g. a collaborator deleted all
-            // the text it marked except text typed inside it): read them all.
-            return full();
-        }
         let ans = decide.finish();
         if cfg!(debug_assertions) {
-            debug_assert_eq!(ans, full(), "the windows missed a style range");
+            let mut full_decide = Decider::new(self, in_step, &may_revert);
+            for (range, styles) in style_ranges.iter() {
+                let r = range.start.min(len)..range.end.min(len);
+                let check_others = diff_merged
+                    .iter()
+                    .any(|d| d.start < r.end && r.start < d.end);
+                full_decide.range(r, styles, check_others);
+            }
+            debug_assert_eq!(
+                ans,
+                full_decide.finish(),
+                "the windows missed a style range"
+            );
         }
         ans
     }
@@ -2822,11 +2703,10 @@ impl RichtextState {
         self.check_cache();
         let result = {
             let mut ans: Vec<LoroValue> = Vec::new();
-            let mut last_attributes: Option<LoroValue> = None;
+            let mut last_meta: Option<StyleMeta> = None;
             for span in self.iter() {
-                let attributes: LoroValue = span.attributes.to_value();
-                if let Some(last) = last_attributes.as_ref() {
-                    if &attributes == last {
+                if let Some(last) = last_meta.as_ref() {
+                    if span.attributes.same_effective_values(last) {
                         let hash_map = ans.last_mut().unwrap().as_map_mut().unwrap();
                         let s = hash_map
                             .make_mut()
@@ -2839,6 +2719,7 @@ impl RichtextState {
                     }
                 }
 
+                let attributes: LoroValue = span.attributes.to_value();
                 let mut value = FxHashMap::default();
                 value.insert(
                     "insert".into(),
@@ -2846,17 +2727,44 @@ impl RichtextState {
                 );
 
                 if !attributes.as_map().unwrap().is_empty() {
-                    value.insert("attributes".into(), attributes.clone());
+                    value.insert("attributes".into(), attributes);
                 }
 
                 ans.push(LoroValue::Map(value.into()));
-                last_attributes = Some(attributes);
+                last_meta = Some(span.attributes);
             }
 
             LoroValue::List(ans.into())
         };
         self.check_cache();
         result
+    }
+
+    pub(crate) fn to_text_delta(&self) -> Vec<crate::handler::TextDelta> {
+        let mut delta = Vec::new();
+        let mut last_meta: Option<StyleMeta> = None;
+        for span in self.iter() {
+            if span.text.as_str().is_empty() {
+                continue;
+            }
+            // Compare effective styles here; incremental diffs must keep null removals.
+            if last_meta
+                .as_ref()
+                .is_some_and(|m| m.same_effective_values(&span.attributes))
+            {
+                if let Some(crate::handler::TextDelta::Insert { insert, .. }) = delta.last_mut() {
+                    insert.push_str(span.text.as_str());
+                    continue;
+                }
+            }
+            let next_attr = span.attributes.to_option_map_without_null_value();
+            delta.push(crate::handler::TextDelta::Insert {
+                insert: span.text.as_str().to_string(),
+                attributes: next_attr,
+            });
+            last_meta = Some(span.attributes);
+        }
+        delta
     }
 
     #[allow(unused)]
@@ -2907,7 +2815,7 @@ impl RichtextState {
             self.tree.node_len(),
             self.style_ranges
                 .as_ref()
-                .map(|x| x.tree.node_len())
+                .map(|x| x.node_len())
                 .unwrap_or(0),
             self.tree.root_cache().bytes
         );
@@ -2921,65 +2829,10 @@ impl RichtextState {
             return;
         }
 
-        // A start anchor whose end is not in the state (a version that holds a
-        // mark's `StyleStart` but not its `StyleEnd`, loro-dev/loro#1165) styles
-        // nothing, so it has no style range.
-        let closed: FxHashSet<&Arc<StyleOp>> = self
-            .iter_chunk()
-            .filter_map(|c| match c {
-                RichtextStateChunk::Style {
-                    style,
-                    anchor_type: AnchorType::End,
-                } => Some(style),
-                _ => None,
-            })
-            .collect();
-        let mut entity_index_to_style_anchor: FxHashMap<usize, &RichtextStateChunk> =
-            FxHashMap::default();
-        let mut index = 0;
-        for c in self.iter_chunk() {
-            if let RichtextStateChunk::Style { style, .. } = c {
-                if closed.contains(style) {
-                    entity_index_to_style_anchor.insert(index, c);
-                }
-            }
-
-            index += c.length()
+        match &self.style_ranges {
+            Some(s) => s.verify_against_tree(&self.tree),
+            None => StyleRangeMap::assert_tree_has_no_styles(&self.tree),
         }
-
-        if let Some(s) = &self.style_ranges {
-            for IterAnchorItem {
-                index,
-                op,
-                anchor_type: iter_anchor_type,
-            } in s.iter_anchors()
-            {
-                let c = entity_index_to_style_anchor
-                    .remove(&index)
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "Inconsistency found {} {:?} {:?}",
-                            index, iter_anchor_type, &op
-                        );
-                    });
-
-                match c {
-                    RichtextStateChunk::Text(_) => {
-                        unreachable!()
-                    }
-                    RichtextStateChunk::Style { style, anchor_type } => {
-                        assert_eq!(style, &op);
-                        assert_eq!(&iter_anchor_type, anchor_type);
-                    }
-                }
-            }
-        }
-
-        assert!(
-            entity_index_to_style_anchor.is_empty(),
-            "Inconsistency found. Some anchors are not reflected in style ranges {:#?}",
-            &entity_index_to_style_anchor
-        );
     }
 
     /// Every end anchor must follow its start anchor. A start anchor may lack its end.
@@ -3208,6 +3061,40 @@ impl RichtextState {
         self.check_cache();
         result
     }
+
+    /// Validates that `pos` lies on a Unicode scalar boundary in `pos_type`.
+    /// Out-of-bounds positions (`pos > len`) return `Ok(())` so callers handle
+    /// bounds checks independently.
+    pub(crate) fn validate_boundary(&self, pos: usize, pos_type: PosType) -> LoroResult<()> {
+        let err = match pos_type {
+            PosType::Bytes => LoroError::UTF8InUnicodeCodePoint { pos },
+            PosType::Utf16 => LoroError::UTF16InUnicodeCodePoint { pos },
+            PosType::Event if cfg!(feature = "wasm") => LoroError::UTF16InUnicodeCodePoint { pos },
+            _ => return Ok(()),
+        };
+        let len = self.len(pos_type);
+        if pos > len || len == self.len_unicode() {
+            return Ok(());
+        }
+        let event_idx = if pos_type == PosType::Event {
+            pos
+        } else {
+            self.index_to_event_index(pos, pos_type)
+        };
+        let unicode_pos = self.event_index_to_unicode_index(event_idx);
+        let roundtrip_event = self.index_to_event_index(unicode_pos, PosType::Unicode);
+        let roundtrip_pos = if pos_type == PosType::Event {
+            Some(roundtrip_event)
+        } else if roundtrip_event <= self.len_event() {
+            Some(self.event_index_to_index(roundtrip_event, pos_type))
+        } else {
+            None
+        };
+        if roundtrip_pos != Some(pos) {
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 fn entity_offset_to_pos_type_offset(
@@ -3391,6 +3278,84 @@ mod test {
     use crate::{container::richtext::TextStyleInfoFlag, ToJson};
 
     use super::*;
+
+    #[test]
+    fn chunk_offsets_match_rust_string_boundaries() {
+        let mixed = "aé文😀".repeat(129);
+        for s in ["", "Loro", "é中文", "😀aé中𝄞x😀", &mixed] {
+            let chunk = TextChunk::new(BytesSlice::from_bytes(s.as_bytes()), IdFull::new(2, 4, 8));
+            let mut byte = 0;
+            let mut unit = 0;
+            for (i, c) in s.chars().enumerate() {
+                let event = if cfg!(feature = "wasm") { unit } else { i };
+                assert_eq!(chunk.entity_range_to_event_range(i..i), event..event);
+                assert_eq!(chunk.unicode_slice(i, i), Ok(""));
+                assert_eq!(chunk.char_at(i), Some(c));
+                assert_eq!(chunk.unicode_offset_to_utf8(i), Some(byte));
+                assert_eq!(chunk.unicode_offset_to_utf16(i), Some(unit));
+                assert_eq!(chunk.utf8_offset_to_unicode(byte), Ok(i));
+                assert_eq!(chunk.utf16_offset_to_unicode(unit), Ok(i));
+                for j in 1..c.len_utf8() {
+                    assert_eq!(chunk.utf8_offset_to_unicode(byte + j), Err(i));
+                }
+                if c.len_utf16() == 2 {
+                    assert_eq!(chunk.utf16_offset_to_unicode(unit + 1), Err(i));
+                }
+                byte += c.len_utf8();
+                unit += c.len_utf16();
+            }
+            let len = s.chars().count();
+            assert_eq!(chunk.char_at(len), None);
+            assert_eq!(chunk.unicode_offset_to_utf8(len), Some(byte));
+            assert_eq!(chunk.unicode_offset_to_utf16(len), Some(unit));
+            assert_eq!(chunk.utf8_offset_to_unicode(byte), Ok(len));
+            assert_eq!(chunk.utf16_offset_to_unicode(unit), Ok(len));
+        }
+    }
+
+    #[test]
+    fn slicing_and_deleting_keep_chunk_lengths_and_ids() {
+        let s = "😀aé中𝄞x😀";
+        let id = IdFull::new(7, 11, 19);
+        let chunk = TextChunk::new(BytesSlice::from_bytes(s.as_bytes()), id);
+        let mut boundaries: Vec<_> = s.char_indices().map(|(byte, _)| byte).collect();
+        boundaries.push(s.len());
+        let check = |part: &TextChunk, expected: &str, offset: usize| {
+            assert_eq!(part.as_str(), expected);
+            assert_eq!(part.unicode_len() as usize, expected.chars().count());
+            assert_eq!(part.utf16_len() as usize, expected.encode_utf16().count());
+            assert_eq!(part.id_full(), id.inc(offset as i32));
+        };
+        for (start, &lo) in boundaries.iter().enumerate() {
+            let mut left = chunk.clone();
+            let right = left.split(start);
+            check(&left, &s[..lo], 0);
+            check(&right, &s[lo..], start);
+            for (end, &hi) in boundaries.iter().enumerate().skip(start + 1) {
+                let removed = &s[lo..hi];
+                check(&chunk.slice(start..end), removed, start);
+                assert_eq!(chunk.unicode_slice(start, end), Ok(removed));
+                let mut left = chunk.clone();
+                let (right, event_len) = left.delete_by_entity_index(start, end - start);
+                let expected_len = if cfg!(feature = "wasm") {
+                    removed.encode_utf16().count()
+                } else {
+                    end - start
+                };
+                assert_eq!(event_len, expected_len);
+                if lo == 0 && hi < s.len() {
+                    check(&left, &s[hi..], end);
+                } else {
+                    check(&left, &s[..lo], 0);
+                }
+                if lo > 0 && hi < s.len() {
+                    check(&right.unwrap(), &s[hi..], end);
+                } else {
+                    assert!(right.is_none());
+                }
+            }
+        }
+    }
 
     #[derive(Debug, Default, Clone)]
     struct SimpleWrapper {

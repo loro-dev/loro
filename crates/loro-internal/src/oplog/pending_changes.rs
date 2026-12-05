@@ -24,15 +24,23 @@ pub(crate) struct PendingChange {
     // the DAG. Resolve it when the change can be applied.
     pub(crate) change: Change,
     pub(crate) estimated_bytes: usize,
+    /// True when this change does not directly depend on its own-peer predecessor
+    /// (`counter > 0 && !deps.contains(id.inc(-1))`), so arriving history could
+    /// still resolve its transitive causal graph and require re-checking its
+    /// predecessor inclusion in `check_changes_include_predecessors`.
+    pub(crate) predecessor_needs_recheck: bool,
 }
 
 impl PendingChange {
     #[inline]
     pub(crate) fn new(change: Change) -> Self {
         let estimated_bytes = change_estimated_bytes(&change);
+        let predecessor_needs_recheck =
+            change.id.counter > 0 && !change.deps.iter().any(|dep| dep == change.id.inc(-1));
         Self {
             change,
             estimated_bytes,
+            predecessor_needs_recheck,
         }
     }
 }
@@ -66,6 +74,7 @@ pub(crate) struct PendingChanges {
     /// lowered, except by rollback.
     awaited: FxHashMap<PeerID, Counter>,
     used_bytes: usize,
+    unresolved_predecessor_count: usize,
 }
 
 fn change_estimated_bytes(change: &Change) -> usize {
@@ -251,6 +260,11 @@ impl PendingChanges {
         self.changes.is_empty()
     }
 
+    #[inline]
+    pub(super) fn unresolved_predecessor_count(&self) -> usize {
+        self.unresolved_predecessor_count
+    }
+
     pub(crate) fn used_bytes(&self) -> usize {
         self.used_bytes
     }
@@ -268,12 +282,68 @@ impl PendingChanges {
             .any(|existing| existing.id == change.id && existing.atom_len() == len)
     }
 
-    fn recompute_used_bytes(&mut self) {
+    fn push_slot(&mut self, missing_dep: ID, change: PendingChange) -> Option<usize> {
+        let delta = change.estimated_bytes;
+        let needs_recheck = change.predecessor_needs_recheck;
+        let tree = self.changes.entry(missing_dep.peer).or_default();
+        let pre_len = tree.get(&missing_dep.counter).map(Vec::len);
+        tree.entry(missing_dep.counter).or_default().push(change);
+        self.used_bytes = self.used_bytes.saturating_add(delta);
+        if needs_recheck {
+            self.unresolved_predecessor_count += 1;
+        }
+        pre_len
+    }
+
+    fn take_slots_below(
+        &mut self,
+        peer: PeerID,
+        upper_excl: Counter,
+        mut rollback: Option<&mut PendingChangesRollback>,
+    ) -> Vec<Vec<PendingChange>> {
+        let Some(tree) = self.changes.get_mut(&peer) else {
+            return Vec::new();
+        };
+        let to_remove: Vec<Counter> = tree.range(0..upper_excl).map(|(&cnt, _)| cnt).collect();
+        if to_remove.is_empty() {
+            return Vec::new();
+        }
+        let mut pending_set = Vec::with_capacity(to_remove.len());
+        for cnt in to_remove {
+            let slot = tree.remove(&cnt).unwrap();
+            let mut removed_bytes = 0usize;
+            let mut removed_unresolved = 0usize;
+            for c in &slot {
+                removed_bytes = removed_bytes.saturating_add(c.estimated_bytes);
+                if c.predecessor_needs_recheck {
+                    removed_unresolved += 1;
+                }
+            }
+            self.used_bytes = self.used_bytes.saturating_sub(removed_bytes);
+            self.unresolved_predecessor_count = self
+                .unresolved_predecessor_count
+                .saturating_sub(removed_unresolved);
+            if let Some(rb) = rollback.as_deref_mut() {
+                rb.record_removed(peer, cnt, &slot);
+            }
+            pending_set.push(slot);
+        }
+        if tree.is_empty() {
+            self.changes.remove(&peer);
+        }
+        pending_set
+    }
+
+    fn recompute_bookkeeping(&mut self) {
         let mut total = 0usize;
+        let mut unresolved = 0usize;
         for tree in self.changes.values() {
             for slot in tree.values() {
                 for pc in slot {
                     total = total.saturating_add(pc.estimated_bytes);
+                    if pc.predecessor_needs_recheck {
+                        unresolved += 1;
+                    }
                 }
             }
         }
@@ -281,6 +351,7 @@ impl PendingChanges {
             total = total.saturating_add(spans.spans.len().saturating_mul(64));
         }
         self.used_bytes = total;
+        self.unresolved_predecessor_count = unresolved;
     }
 
     /// The claimed spans of `peer` overlapping `start..end`, in order, each with the
@@ -386,11 +457,6 @@ impl PendingChanges {
         if claims.spans.is_empty() {
             self.claims.remove(&peer);
         }
-    }
-
-    /// Number of changes parked under `[peer][counter]`, or `None` if nothing is.
-    fn slot_len(&self, peer: PeerID, counter: Counter) -> Option<usize> {
-        Some(self.changes.get(&peer)?.get(&counter)?.len())
     }
 
     pub(crate) fn version_range(&self) -> VersionRange {
@@ -561,31 +627,16 @@ impl PendingChangesRollback {
                 }
             }
         }
-        pending_changes.recompute_used_bytes();
+        pending_changes.recompute_bookkeeping();
     }
 }
 
 impl OpLog {
     fn push_pending_change_unchecked(&mut self, missing_dep: ID, change: PendingChange) {
-        let Self {
-            pending_changes,
-            import_rollback,
-            ..
-        } = self;
-        let delta = change.estimated_bytes;
-        if let Some(rollback) = import_rollback.as_mut() {
-            let pre_len = pending_changes.slot_len(missing_dep.peer, missing_dep.counter);
+        let pre_len = self.pending_changes.push_slot(missing_dep, change);
+        if let Some(rollback) = self.import_rollback.as_mut() {
             rollback.pending.record_added(missing_dep, pre_len);
         }
-
-        pending_changes
-            .changes
-            .entry(missing_dep.peer)
-            .or_default()
-            .entry(missing_dep.counter)
-            .or_default()
-            .push(change);
-        pending_changes.used_bytes = pending_changes.used_bytes.saturating_add(delta);
     }
 
     fn push_pending_change(
@@ -715,36 +766,23 @@ impl OpLog {
         let mut dropped_trimmed = false;
         while let Some(id) = new_ids.pop() {
             let known_end = self.vv().get(&id.peer).copied().unwrap_or(0);
+            if known_end <= 0 {
+                continue;
+            }
             let rollback = self.import_rollback.as_mut().map(|r| &mut r.pending);
             self.pending_changes
                 .release_claims_below(id.peer, known_end, rollback);
-            let Some(tree) = self.pending_changes.changes.get_mut(&id.peer) else {
+            let upper_excl = known_end.min(id.counter.saturating_add(1));
+            if upper_excl <= 0 {
                 continue;
-            };
-
-            let mut to_remove = Vec::new();
-            for (cnt, _) in tree.range_mut(0..=id.counter) {
-                to_remove.push(*cnt);
             }
-
-            let mut pending_set = Vec::with_capacity(to_remove.len());
-            for cnt in to_remove {
-                let pending_changes = tree.remove(&cnt).unwrap();
-                let removed_bytes: usize = pending_changes.iter().map(|c| c.estimated_bytes).sum();
-                self.pending_changes.used_bytes = self
-                    .pending_changes
-                    .used_bytes
-                    .saturating_sub(removed_bytes);
-                if let Some(rollback) = self.import_rollback.as_mut() {
-                    rollback
-                        .pending
-                        .record_removed(id.peer, cnt, &pending_changes);
-                }
-                pending_set.push(pending_changes);
-            }
-
-            if tree.is_empty() {
-                self.pending_changes.changes.remove(&id.peer);
+            let pending_set = self.pending_changes.take_slots_below(
+                id.peer,
+                upper_excl,
+                self.import_rollback.as_mut().map(|r| &mut r.pending),
+            );
+            if pending_set.is_empty() {
+                continue;
             }
 
             for pending_changes in pending_set {

@@ -642,6 +642,19 @@ impl TreeHandler {
             return Ok(false);
         }
 
+        // A concurrent move may have put the new parent under the target. The
+        // move can never succeed then, and failing would make undo retry this
+        // item forever, so skip it (see context/undo-atomicity.md).
+        let is_cyclic = a.with_state(|state| {
+            state
+                .as_tree_state()
+                .unwrap()
+                .is_ancestor_of(&target, &parent)
+        });
+        if is_cyclic {
+            return Ok(false);
+        }
+
         // println!(
         //     "move_at_with_target_for_apply_diff: {:?} {:?}",
         //     target, parent
@@ -893,6 +906,16 @@ impl TreeHandler {
     }
 
     pub fn get_meta(&self, target: TreeID) -> LoroResult<MapHandler> {
+        if matches!(&self.inner, MaybeDetached::Attached(_)) && self.is_node_unexist(&target) {
+            return Err(LoroTreeError::TreeNodeNotExist(target).into());
+        }
+        self.get_meta_for_existing_node(target)
+    }
+
+    /// Return the metadata [`MapHandler`] for a node known to already exist in this tree
+    /// (for example, one returned by [`Self::get_all_hierarchy_nodes_under`]), avoiding a
+    /// redundant `DocState` lock to re-verify node existence.
+    pub fn get_meta_for_existing_node(&self, target: TreeID) -> LoroResult<MapHandler> {
         match &self.inner {
             MaybeDetached::Detached(d) => {
                 let d = d.lock();
@@ -903,9 +926,6 @@ impl TreeHandler {
                     .ok_or(LoroTreeError::TreeNodeNotExist(target).into())
             }
             MaybeDetached::Attached(a) => {
-                if self.is_node_unexist(&target) {
-                    return Err(LoroTreeError::TreeNodeNotExist(target).into());
-                }
                 let map_container_id = target.associated_meta_container();
                 let handler = create_handler(a, map_container_id);
                 handler.into_map().map_err(|_| {

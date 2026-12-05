@@ -272,7 +272,8 @@ impl OpLog {
         let head_dominates = |deps: &Frontiers| {
             !self.dag.frontier().is_empty() && self.dag.frontier().iter().all(|f| deps.contains(&f))
         };
-        if self.pending_changes.is_empty()
+        let has_unresolved_pending = self.pending_changes.unresolved_predecessor_count() > 0;
+        if !has_unresolved_pending
             && changes.iter().all(|change| {
                 let id = change.id;
                 id.counter == 0
@@ -296,15 +297,17 @@ impl OpLog {
             if !visited.insert(change.id) {
                 continue;
             }
-            let id_last = change.id_last();
-            let next_from = unlocked_from.entry(id_last.peer).or_insert(Counter::MIN);
-            if id_last.counter >= *next_from {
-                candidates.extend(self.pending_changes.waiting_on_range(
-                    id_last.peer,
-                    *next_from,
-                    id_last.counter,
-                ));
-                *next_from = id_last.counter.saturating_add(1);
+            if has_unresolved_pending {
+                let id_last = change.id_last();
+                let next_from = unlocked_from.entry(id_last.peer).or_insert(Counter::MIN);
+                if id_last.counter >= *next_from {
+                    candidates.extend(self.pending_changes.waiting_on_range(
+                        id_last.peer,
+                        *next_from,
+                        id_last.counter,
+                    ));
+                    *next_from = id_last.counter.saturating_add(1);
+                }
             }
 
             let id = change.id;

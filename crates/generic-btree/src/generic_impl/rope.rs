@@ -442,6 +442,57 @@ mod test {
     }
 
     #[test]
+    fn update_and_merge_rechecks_bounded_leaf_capacity_and_filters_dead_splits() {
+        let mut rope = Rope::new();
+        // Build four separate len-4 GapBuffer leaves (MAX_STRING_SIZE == 12 in cfg(test)).
+        // Three leaves fit into 12 bytes, while absorbing a fourth overflows capacity.
+        for chunk in ["aaaa", "bbbb", "cccc", "dddd"] {
+            let mut gb = GapBuffer::new();
+            gb.push_bytes(chunk.as_bytes()).unwrap();
+            rope.tree.push(gb);
+        }
+        assert_eq!(rope.to_string(), "aaaabbbbccccdddd");
+
+        let start = rope.tree.query::<LengthFinder>(&2).unwrap().cursor;
+        let end = rope.tree.query::<LengthFinder>(&14).unwrap().cursor;
+        let splitted = rope.tree.update_and_merge(start..end, &mut |_| None);
+        assert_eq!(rope.to_string(), "aaaabbbbccccdddd");
+        assert_eq!(rope.len(), 16);
+        rope.check();
+        test_index(&rope);
+        for leaf in &splitted.arr {
+            assert!(
+                rope.tree.get_elem(*leaf).is_some(),
+                "SplittedLeaves must not return removed leaf {leaf:?}"
+            );
+        }
+
+        // Also test when a leaf is emptied by the update closure and neighbors merge.
+        let mut rope2 = Rope::new();
+        for chunk in ["1111", "2222", "3333", "4444"] {
+            let mut gb = GapBuffer::new();
+            gb.push_bytes(chunk.as_bytes()).unwrap();
+            rope2.tree.push(gb);
+        }
+        let s2 = rope2.tree.query::<LengthFinder>(&4).unwrap().cursor;
+        let e2 = rope2.tree.query::<LengthFinder>(&12).unwrap().cursor;
+        let splitted2 = rope2.tree.update_and_merge(s2..e2, &mut |elem| {
+            let len = elem.len();
+            elem.delete(0..len);
+            Some(-(len as isize))
+        });
+        assert_eq!(rope2.to_string(), "11114444");
+        rope2.check();
+        test_index(&rope2);
+        for leaf in &splitted2.arr {
+            assert!(
+                rope2.tree.get_elem(*leaf).is_some(),
+                "SplittedLeaves must not return removed leaf {leaf:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_insert_many() {
         let mut rope = Rope::new();
         let s = "_12345678_".repeat(10);
@@ -3474,5 +3525,174 @@ mod test {
     #[test]
     fn fuzz_empty() {
         fuzz(vec![])
+    }
+
+    #[test]
+    fn insert_by_path_keep_larger_retains_leaf_index_on_larger_half() {
+        use crate::{Cursor as TreeCursor, SplitBias};
+
+        // Fill a single leaf up to MAX_STRING_SIZE (12 in cfg(test)).
+        let mut rope = Rope::new();
+        rope.insert(0, "abcdefghijkl");
+        let leaf = rope.tree.first_leaf().unwrap();
+        assert_eq!(rope.tree.get_elem(leaf).unwrap().len(), MAX_STRING_SIZE);
+
+        // Insert near the left edge (offset 2): right half (10 bytes) is larger than left (2),
+        // so `SplitBias::KeepLarger` must keep `leaf` holding the right half.
+        let mut ins = GapBuffer::new();
+        ins.push_bytes(b"XY").unwrap();
+        let (cursor, splitted) = rope.tree.insert_by_path_with(
+            TreeCursor { leaf, offset: 2 },
+            ins,
+            SplitBias::KeepLarger,
+        );
+        rope.check();
+        test_index(&rope);
+        assert_eq!(rope.to_string(), "abXYcdefghijkl");
+        assert!(!splitted.arr.is_empty());
+        assert_eq!(
+            rope.tree.get_elem(leaf).unwrap().to_vec(),
+            b"cdefghijkl",
+            "original LeafIndex must stay on the larger right half"
+        );
+        assert!(rope.tree.get_elem(cursor.leaf).is_some());
+
+        // Now split near the right edge of a full leaf: left half is larger, so `leaf2` stays left.
+        let mut rope2 = Rope::new();
+        rope2.insert(0, "abcdefghijkl");
+        let leaf2 = rope2.tree.first_leaf().unwrap();
+        let mut ins2 = GapBuffer::new();
+        ins2.push_bytes(b"Z").unwrap();
+        let (_, splitted2) = rope2.tree.insert_by_path_with(
+            TreeCursor {
+                leaf: leaf2,
+                offset: 10,
+            },
+            ins2,
+            SplitBias::KeepLarger,
+        );
+        rope2.check();
+        test_index(&rope2);
+        assert_eq!(rope2.to_string(), "abcdefghijZkl");
+        assert!(!splitted2.arr.is_empty());
+        assert!(
+            rope2
+                .tree
+                .get_elem(leaf2)
+                .unwrap()
+                .to_vec()
+                .starts_with(b"abcdefghij"),
+            "original LeafIndex must stay on the larger left half"
+        );
+    }
+
+    #[test]
+    fn update_leaves_with_arg_in_ranges_handles_overlapping_and_adjacent_ranges() {
+        use crate::rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert};
+        use crate::{BTree, BTreeTrait, Child};
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct CounterRun {
+            len: usize,
+            val: u32,
+        }
+        impl HasLength for CounterRun {
+            fn rle_len(&self) -> usize {
+                self.len
+            }
+        }
+        impl Sliceable for CounterRun {
+            fn _slice(&self, range: std::ops::Range<usize>) -> Self {
+                Self {
+                    len: range.len(),
+                    val: self.val,
+                }
+            }
+        }
+        impl Mergeable for CounterRun {
+            fn can_merge(&self, rhs: &Self) -> bool {
+                self.val == rhs.val
+            }
+            fn merge_right(&mut self, rhs: &Self) {
+                self.len += rhs.len;
+            }
+            fn merge_left(&mut self, left: &Self) {
+                self.len += left.len;
+            }
+        }
+        impl TryInsert for CounterRun {
+            fn try_insert(&mut self, _pos: usize, elem: Self) -> Result<(), Self> {
+                Err(elem)
+            }
+        }
+        impl CanRemove for CounterRun {
+            fn can_remove(&self) -> bool {
+                self.len == 0
+            }
+        }
+
+        struct CounterTrait;
+        impl BTreeTrait for CounterTrait {
+            type Elem = CounterRun;
+            type Cache = isize;
+            type CacheDiff = isize;
+            const USE_DIFF: bool = true;
+            fn calc_cache_internal(cache: &mut isize, caches: &[Child<Self>]) -> isize {
+                let next: isize = caches.iter().map(|c| c.cache).sum();
+                let diff = next - *cache;
+                *cache = next;
+                diff
+            }
+            fn apply_cache_diff(cache: &mut isize, diff: &isize) {
+                *cache += *diff;
+            }
+            fn merge_cache_diff(diff1: &mut isize, diff2: &isize) {
+                *diff1 += *diff2;
+            }
+            fn get_elem_cache(elem: &CounterRun) -> isize {
+                elem.len as isize
+            }
+            fn new_cache_to_diff(cache: &isize) -> isize {
+                *cache
+            }
+            fn sub_cache(lhs: &isize, rhs: &isize) -> isize {
+                *lhs - *rhs
+            }
+        }
+
+        let mut tree: BTree<CounterTrait> = BTree::new();
+        let leaf_a = tree.push(CounterRun { len: 10, val: 0 }).leaf;
+        let leaf_b = tree.push(CounterRun { len: 8, val: 0 }).leaf;
+
+        // Overlapping, nested, identical, and adjacent ranges on leaf_a + full/partial on leaf_b.
+        let updates = vec![
+            (leaf_a, 0..4, 1u32),
+            (leaf_a, 2..7, 10u32),
+            (leaf_a, 2..7, 100u32),
+            (leaf_a, 4..10, 1000u32),
+            (leaf_a, 5..6, 10000u32),
+            (leaf_b, 0..8, 7u32),
+            (leaf_b, 3..5, 20u32),
+        ];
+
+        let mut expected = vec![0u32; 18];
+        for (leaf, range, delta) in &updates {
+            let base = if *leaf == leaf_a { 0 } else { 10 };
+            for slot in &mut expected[base + range.start..base + range.end] {
+                *slot += *delta;
+            }
+        }
+
+        let new_leaves = tree.update_leaves_with_arg_in_ranges(updates, |elem, delta| {
+            elem.val += *delta;
+        });
+        tree.check();
+        assert!(!new_leaves.is_empty());
+
+        let mut actual = Vec::new();
+        for run in tree.iter() {
+            actual.extend(std::iter::repeat_n(run.val, run.len));
+        }
+        assert_eq!(actual, expected);
     }
 }

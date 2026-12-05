@@ -5,7 +5,7 @@
 //! [pest]: https://pest.rs/
 //! [pest book]: https://pest.rs/book/
 
-use std::{collections::HashMap, ops::RangeInclusive};
+use std::{collections::HashMap, ops::RangeInclusive, sync::OnceLock};
 
 use pest::{iterators::Pair, Parser};
 use pest_derive::Parser;
@@ -92,6 +92,11 @@ impl Default for JSONPathParser {
 }
 
 impl JSONPathParser {
+    pub fn standard() -> &'static Self {
+        static STANDARD: OnceLock<JSONPathParser> = OnceLock::new();
+        STANDARD.get_or_init(Self::new)
+    }
+
     pub fn new() -> Self {
         JSONPathParser {
             index_range: ((-2_i64).pow(53) + 1..=2_i64.pow(53) - 1),

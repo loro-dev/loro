@@ -334,7 +334,7 @@ fn apply_random_ops(
             }
             5 => {
                 let target = &lists[rng.gen_range(0..lists.len())];
-                if target.len() > 0 {
+                if !target.is_empty() {
                     let index = rng.gen_range(0..target.len());
                     let max_len = (target.len() - index).min(3);
                     let len = rng.gen_range(1..=max_len);
@@ -380,7 +380,7 @@ fn apply_random_ops(
             }
             11 => {
                 let target = &mlists[rng.gen_range(0..mlists.len())];
-                if target.len() > 0 {
+                if !target.is_empty() {
                     let index = rng.gen_range(0..target.len());
                     let max_len = (target.len() - index).min(3);
                     let len = rng.gen_range(1..=max_len);
@@ -390,7 +390,7 @@ fn apply_random_ops(
             12 => {
                 // MovableList set
                 let target = &mlists[rng.gen_range(0..mlists.len())];
-                if target.len() > 0 {
+                if !target.is_empty() {
                     let index = rng.gen_range(0..target.len());
                     target.set(index, rng.gen::<i32>())?;
                 }
@@ -479,7 +479,7 @@ fn apply_random_ops(
             doc.set_next_commit_timestamp(i as Timestamp);
             doc.commit();
             let f = doc.state_frontiers();
-            if frontiers.last().map_or(true, |last| last != &f) {
+            if frontiers.last() != Some(&f) {
                 frontiers.push(f);
             }
         }
@@ -490,7 +490,7 @@ fn apply_random_ops(
     doc.set_next_commit_timestamp(ops as Timestamp);
     doc.commit();
     let f = doc.state_frontiers();
-    if frontiers.last().map_or(true, |last| last != &f) {
+    if frontiers.last() != Some(&f) {
         frontiers.push(f);
     }
 

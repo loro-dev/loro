@@ -1,6 +1,6 @@
 # Undo/Redo of Text Styles Next to Collaborators' Edits
 
-Verified against code 2026-11-30 (after the ownership-stage refactor).
+Verified against code 2026-12-04 (after Level A + Level B `StyleRangeMap` and ownership-stage refactor).
 
 ## Rule
 
@@ -12,7 +12,7 @@ key. They are one kind of target of the single ownership stage
 their losing writes are read from the state instead of the op log. The texts: those the step's own style ops mark, plus those whose
 transformed diff writes a style, each checked as the container actually
 written (after `container_remap`). With `winner` the key's winning style op
-on the character (`StyleValue::get`: highest lamport, then peer):
+on the character (`StyleValue::winner`: highest lamport, then peer):
 
 1. `!Ownership::owns_value(winner)` (`Provenance::is_own_effective_op`):
    another peer's op is in effect, directly or through a value an undo wrote back for it. The diff's
@@ -55,8 +55,9 @@ So:
 - a concurrent mark that lost to the undone one decides after the undo (rule
   addition 1, as for maps): A red and B blue concurrently, red wins, undo
   shows blue (`undo_lets_a_concurrent_losing_style_decide`). Text needs no
-  history scan for this: the covering set of each character keeps the losing
-  op;
+  history scan for this: `StyleRangeMap`'s Level B active-range index
+  (`latest_covering_without`) resolves the highest remaining covering op
+  without keeping loser sets per leaf;
 - a collaborator's value an undo wrote back is theirs: A red, B blue, A red,
   two undos leave blue (`undo_leaves_a_restored_collaborator_style_alone`);
 - redo re-applies this peer's write its undo removed, although that undo wrote
@@ -79,14 +80,13 @@ For each such text that is not deleted (`DocState::is_deleted`, cached) it
 reads `RichtextState::undo_style_overrides`
 (`container/richtext/richtext_state.rs`). That reads style ranges, not the
 text: it starts from the event ranges the diff styles (`styled_ranges`),
-converts them to entity ranges, and widens each over the neighbouring style
-ranges that carry a step op (`StyleRangeMap::walk_from`). The step's style
-ops each cover one contiguous entity range, so the windows hold all of them
-unless one lies away from what the diff styles (e.g. only text a collaborator
-typed inside is left); then every style range is read. Which case applies is
-known by counting: `marked_texts` counts the step's style ops per text, and
-the walk counts the ones it met. Debug builds compare the windowed answer with
-the full walk (`debug_assert_eq!`). Only style ranges with a decision are
+converts them to entity ranges, and when `has_step_ops` is true unions them with
+the entity ranges of the step's active styles from Level B
+(`StyleRangeMap::active_ranges_matching`), then walks those windows forward
+(`StyleRangeMap::walk_forward_from`). `marked_texts` returns `Vec<ContainerID>`
+so `has_step_ops: bool` tells `undo_style_overrides` whether any step style ops
+exist on that text. Debug builds compare the windowed answer with the full walk
+(`debug_assert_eq!`). Only style ranges with a decision are
 converted to event positions (one tree query per boundary). The caller drops
 the kept keys from the diff's retains (`without_kept_keys`, over the sparse
 ranges) and applies the marks in the step's transaction

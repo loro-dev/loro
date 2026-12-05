@@ -645,6 +645,13 @@ fn encode_with_capacity(
     Ok(ans)
 }
 
+fn finish_snapshot_import(doc: &LoroDoc) -> ImportStatus {
+    ImportStatus {
+        success: VersionRange::from_vv(&doc.oplog_vv()),
+        pending: None,
+    }
+}
+
 pub(crate) fn decode_snapshot(
     doc: &LoroDoc,
     mode: EncodeMode,
@@ -652,12 +659,17 @@ pub(crate) fn decode_snapshot(
     origin: InternalString,
 ) -> Result<ImportStatus, LoroError> {
     match mode {
-        EncodeMode::FastSnapshot => {
-            decode_snapshot_bytes(doc, mode, Bytes::copy_from_slice(body), origin)
+        EncodeMode::OutdatedSnapshot => {
+            return Err(LoroError::ImportUnsupportedEncodingMode);
         }
-        // Unsupported modes must be rejected before allocating a copy of the body.
-        _ => decode_snapshot_bytes(doc, mode, Bytes::new(), origin),
-    }
+        EncodeMode::FastSnapshot => fast_snapshot::decode_snapshot_slice(doc, body, origin)?,
+        _ => {
+            return Err(LoroError::DecodeError(
+                format!("Invalid snapshot encoding mode: {mode:?}").into_boxed_str(),
+            ));
+        }
+    };
+    Ok(finish_snapshot_import(doc))
 }
 
 pub(crate) fn decode_snapshot_bytes(
@@ -677,10 +689,7 @@ pub(crate) fn decode_snapshot_bytes(
             ));
         }
     };
-    Ok(ImportStatus {
-        success: VersionRange::from_vv(&doc.oplog_vv()),
-        pending: None,
-    })
+    Ok(finish_snapshot_import(doc))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

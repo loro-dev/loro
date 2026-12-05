@@ -46,6 +46,41 @@ pub(crate) enum CreatorOp {
     Corrupt,
 }
 
+/// Maximum number of top-level roots scanned linearly before building the hash
+/// index (`top_level_roots_by_name`). Most documents have only a handful of roots,
+/// so deferring the map avoids per-doc hash-table overhead on small documents while
+/// keeping O(1) lookup for wide-root documents.
+const TOP_LEVEL_ROOT_INDEX_THRESHOLD: usize = 16;
+
+#[derive(Clone)]
+enum TopLevelRootSlots {
+    One(ContainerIdx),
+    Many(Box<[ContainerIdx]>),
+}
+
+impl TopLevelRootSlots {
+    fn push(&mut self, idx: ContainerIdx) {
+        match self {
+            Self::One(first) => {
+                *self = Self::Many(vec![*first, idx].into_boxed_slice());
+            }
+            Self::Many(list) => {
+                let mut next = Vec::with_capacity(list.len() + 1);
+                next.extend_from_slice(list);
+                next.push(idx);
+                *list = next.into_boxed_slice();
+            }
+        }
+    }
+
+    fn to_smallvec(&self) -> smallvec::SmallVec<[ContainerIdx; 1]> {
+        match self {
+            Self::One(idx) => smallvec::smallvec![*idx],
+            Self::Many(list) => smallvec::SmallVec::from_slice(list),
+        }
+    }
+}
+
 #[derive(Default)]
 struct ArenaContainers {
     container_idx_to_id: Vec<ContainerID>,
@@ -63,6 +98,10 @@ struct ArenaContainers {
     /// `get_deep_value`, jsonpath, ...). Keeping it pre-filtered means those paths do
     /// not pay a per-mergeable `is_mergeable()` parse on every call.
     top_level_root_c_idx: Vec<ContainerIdx>,
+    /// Index of `top_level_root_c_idx` keyed by root container name, preserving
+    /// registration order so `preferred_root_container_idx_by_key` runs in O(1)
+    /// once a document exceeds `TOP_LEVEL_ROOT_INDEX_THRESHOLD` top-level roots.
+    top_level_roots_by_name: FxHashMap<loro_common::InternalString, TopLevelRootSlots>,
     /// Optional resolver used when querying parent for a container that has not been registered yet.
     /// If set, `get_parent` will try this resolver to lazily fetch and register the parent.
     ///
@@ -145,10 +184,40 @@ impl ArenaContainers {
     /// `preferred_root_containers` etc. Every push to either vector should go through this method,
     /// so the invariant is maintained by construction rather than by remembering to push to two
     /// vectors at every call site.
-    fn push_root(&mut self, idx: ContainerIdx, is_mergeable: bool) {
+    fn insert_top_level_root_by_name(
+        map: &mut FxHashMap<loro_common::InternalString, TopLevelRootSlots>,
+        name: loro_common::InternalString,
+        idx: ContainerIdx,
+    ) {
+        map.entry(name)
+            .and_modify(|slots| slots.push(idx))
+            .or_insert(TopLevelRootSlots::One(idx));
+    }
+
+    fn push_root(&mut self, idx: ContainerIdx, root_name: Option<&loro_common::InternalString>) {
         self.root_c_idx.push(idx);
-        if !is_mergeable {
+        if let Some(name) = root_name {
             self.top_level_root_c_idx.push(idx);
+            if !self.top_level_roots_by_name.is_empty() {
+                Self::insert_top_level_root_by_name(
+                    &mut self.top_level_roots_by_name,
+                    name.clone(),
+                    idx,
+                );
+            } else if self.top_level_root_c_idx.len() > TOP_LEVEL_ROOT_INDEX_THRESHOLD {
+                let mut by_name = FxHashMap::with_capacity_and_hasher(
+                    self.top_level_root_c_idx.len(),
+                    Default::default(),
+                );
+                for &root_idx in &self.top_level_root_c_idx {
+                    if let ContainerID::Root { name, .. } =
+                        &self.container_idx_to_id[root_idx.to_index() as usize]
+                    {
+                        Self::insert_top_level_root_by_name(&mut by_name, name.clone(), root_idx);
+                    }
+                }
+                self.top_level_roots_by_name = by_name;
+            }
         }
     }
 
@@ -195,25 +264,25 @@ impl ArenaContainers {
         } else {
             None
         };
-        match (id.is_root(), mergeable_parts) {
-            (true, None) => {
-                self.push_root(idx, false);
+        match (id, mergeable_parts) {
+            (ContainerID::Root { name, .. }, None) => {
+                self.push_root(idx, Some(name));
                 self.parents.insert(idx, None);
                 self.depth.push(NonZeroU32::new(1));
                 (idx, None)
             }
-            (true, Some((parent_id, _key, _kind))) => {
+            (ContainerID::Root { .. }, Some((parent_id, _key, _kind))) => {
                 // Mergeable Roots are retention roots AND logical children. Push to `root_c_idx`
                 // so shallow snapshot's `retain_keys` does not GC the loser of a concurrent-kind
                 // conflict (whose state is reachable only by its deterministic cid, not through
                 // the parent marker); the caller then sets the parent for path/event resolution.
                 // They are deliberately absent from `top_level_root_c_idx` so user-facing root
                 // enumeration does not have to filter them out.
-                self.push_root(idx, true);
+                self.push_root(idx, None);
                 self.depth.push(None);
                 (idx, Some(parent_id))
             }
-            (false, _) => {
+            (ContainerID::Normal { .. }, _) => {
                 self.depth.push(None);
                 (idx, None)
             }
@@ -364,6 +433,7 @@ impl SharedArena {
                         parents: containers.parents.clone(),
                         root_c_idx: containers.root_c_idx.clone(),
                         top_level_root_c_idx: containers.top_level_root_c_idx.clone(),
+                        top_level_roots_by_name: containers.top_level_roots_by_name.clone(),
                         parent_resolver: containers.parent_resolver.clone(),
                         // It reads the source document's op log.
                         creator_resolver: None,
@@ -926,6 +996,15 @@ impl SharedArena {
         self.inner.containers.read().root_c_idx.clone()
     }
 
+    #[inline]
+    pub(crate) fn is_top_level_root(&self, idx: ContainerIdx) -> bool {
+        let containers = self.inner.containers.read();
+        matches!(
+            containers.container_idx_to_id.get(idx.to_index() as usize),
+            Some(ContainerID::Root { .. })
+        ) && containers.parents.get(&idx) == Some(&None)
+    }
+
     /// Returns only the user-visible top-level root containers (excludes mergeable cids).
     ///
     /// Used by `preferred_root_containers`, `get_value` / `get_deep_value`, jsonpath, etc. —
@@ -934,6 +1013,33 @@ impl SharedArena {
     #[inline]
     pub(crate) fn top_level_root_containers(&self, _f: LoadAllFlag) -> Vec<ContainerIdx> {
         self.inner.containers.read().top_level_root_c_idx.clone()
+    }
+
+    #[inline]
+    pub(crate) fn top_level_root_containers_by_name(
+        &self,
+        name: &loro_common::InternalString,
+        _f: LoadAllFlag,
+    ) -> smallvec::SmallVec<[ContainerIdx; 1]> {
+        let containers = self.inner.containers.read();
+        if !containers.top_level_roots_by_name.is_empty() {
+            return containers
+                .top_level_roots_by_name
+                .get(name)
+                .map(TopLevelRootSlots::to_smallvec)
+                .unwrap_or_default();
+        }
+        let mut out = smallvec::SmallVec::new();
+        for &idx in &containers.top_level_root_c_idx {
+            if let ContainerID::Root { name: cid_name, .. } =
+                &containers.container_idx_to_id[idx.to_index() as usize]
+            {
+                if cid_name == name {
+                    out.push(idx);
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn get_depth(&self, container: ContainerIdx) -> Option<NonZeroU32> {
@@ -1047,7 +1153,12 @@ impl SharedArena {
                     .capacity()
                     .saturating_add(c.top_level_root_c_idx.capacity())
                     .saturating_mul(std::mem::size_of::<ContainerIdx>()),
-            );
+            )
+            .saturating_add(c.top_level_roots_by_name.capacity().saturating_mul(
+                std::mem::size_of::<loro_common::InternalString>()
+                    + std::mem::size_of::<TopLevelRootSlots>()
+                    + 8,
+            ));
         drop(c);
         let str_bytes = self.inner.str.lock().bytes_len();
         container_bytes.saturating_add(str_bytes)
@@ -1062,6 +1173,7 @@ impl SharedArena {
             c.parents.shrink_to_fit();
             c.root_c_idx.shrink_to_fit();
             c.top_level_root_c_idx.shrink_to_fit();
+            c.top_level_roots_by_name.shrink_to_fit();
         }
         self.str_write().shrink_spare_capacity();
     }

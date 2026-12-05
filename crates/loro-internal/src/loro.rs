@@ -204,6 +204,7 @@ impl LoroDoc {
         let config: Configure = oplog.configure.clone();
         let lock_group = LoroLockGroup::new();
         let global_txn = Arc::new(lock_group.new_lock(None, LockKind::Txn));
+        let observer = Arc::new(Observer::new(arena.clone()));
         let inner = Arc::new_cyclic(|w| {
             let state = DocState::new_arc_with_cache(
                 w.clone(),
@@ -211,6 +212,7 @@ impl LoroDoc {
                 config.clone(),
                 &lock_group,
                 kv_block_cache.clone(),
+                Some(observer.activity()),
             );
             LoroDocInner {
                 oplog: Arc::new(lock_group.new_lock(oplog, LockKind::OpLog)),
@@ -219,7 +221,7 @@ impl LoroDoc {
                 visible_op_count,
                 detached: AtomicBool::new(false),
                 auto_commit: AtomicBool::new(false),
-                observer: Arc::new(Observer::new(arena.clone())),
+                observer,
                 diff_calculator: Arc::new(
                     lock_group.new_lock(DiffCalculator::new(true), LockKind::DiffCalculator),
                 ),
@@ -1475,6 +1477,7 @@ impl LoroDoc {
             // A quiet linear append can write the container state directly.
             if !oplog.batch_importing && !self.has_max_doc_bytes() {
                 let mut state = self.state.lock();
+                state.sync_subscriber_recording();
                 if state.frontiers == old_frontiers && !state.is_recording() {
                     match crate::state::direct_import::try_apply(
                         &oplog,
@@ -2042,11 +2045,19 @@ impl LoroDoc {
             return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
         };
 
-        let (was_recording, latest_frontiers) = {
+        let (recording_guard, latest_frontiers) = {
             let mut state = self.state.lock();
-            let was_recording = state.is_recording();
+            let flags = state.recording_flags();
             state.stop_and_clear_recording();
-            (was_recording, state.frontiers.clone())
+            let latest = state.frontiers.clone();
+            drop(state);
+            (
+                RecordingSuspendGuard {
+                    state: &self.state,
+                    flags,
+                },
+                latest,
+            )
         };
 
         let spans = self.oplog.lock().split_span_based_on_deps(id_span);
@@ -2077,9 +2088,7 @@ impl LoroDoc {
         let (span_scopes, all_scopes) = match scopes {
             Ok(scopes) => scopes,
             Err(error) => {
-                if was_recording {
-                    self.state.lock().start_recording();
-                }
+                drop(recording_guard);
                 drop(txn);
                 self.renew_txn_if_auto_commit(options);
                 return Err(error);
@@ -2401,9 +2410,7 @@ impl LoroDoc {
             *rejected_step = Some(changes);
         }
 
-        if was_recording {
-            self.state.lock().start_recording();
-        }
+        drop(recording_guard);
         // Native identity edits must use the same transaction lock that
         // protected capture/preparation. Releasing it here lets a waiting
         // writer delete elements or anchors before the plan uses them.
@@ -2598,12 +2605,7 @@ impl LoroDoc {
         }
         let was_detached = self.is_detached();
         let old_frontiers = self.state_frontiers();
-        let was_recording = {
-            let mut state = self.state.lock();
-            let is_recording = state.is_recording();
-            state.stop_and_clear_recording();
-            is_recording
-        };
+        let recording_guard = self.suspend_recording();
         let result = (|| {
             self._checkout_without_emitting(a, true, false)?;
             {
@@ -2628,9 +2630,7 @@ impl LoroDoc {
             self.set_detached(false);
             self.renew_txn_if_auto_commit(options);
         }
-        if was_recording {
-            self.state.lock().start_recording();
-        }
+        drop(recording_guard);
         result
     }
 
@@ -2934,11 +2934,7 @@ impl LoroDoc {
                 assert_eq!(&expected, oplog.dag.frontiers());
                 assert_eq!(oplog.dag.vv().get(&peer), Some(&batch.batch_end));
             }
-            oplog.dag.discard_pending_txn(
-                batch.dag_frontiers_at_start,
-                peer,
-                batch.txn_start_counter,
-            );
+            oplog.discard_pending_txn(batch.dag_frontiers_at_start, peer, batch.txn_start_counter);
             oplog.begin_import_rollback();
             oplog.insert_new_change(
                 Change {
@@ -3768,18 +3764,16 @@ impl LoroDoc {
 
     pub fn subscribe_root(&self, callback: Subscriber) -> Subscription {
         let mut state = self.state.lock();
-        if !state.is_recording() {
-            state.start_recording();
-        }
+        state.sync_subscriber_recording();
+        state.start_subscriber_recording();
 
         self.observer.subscribe_root(callback)
     }
 
     pub fn subscribe(&self, container_id: &ContainerID, callback: Subscriber) -> Subscription {
         let mut state = self.state.lock();
-        if !state.is_recording() {
-            state.start_recording();
-        }
+        state.sync_subscriber_recording();
+        state.start_subscriber_recording();
 
         self.observer.subscribe(container_id, callback)
     }
@@ -6952,6 +6946,7 @@ impl DocStatsDirty {
         }
     }
 
+    #[cfg(any(debug_assertions, test))]
     fn is_dirty(&self) -> bool {
         self.dirty.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -8267,7 +8262,11 @@ impl LoroDoc {
         self.set_memory_budget_inner(budget, true)
     }
 
-    fn set_memory_budget_inner(&self, mut budget: MemoryBudget, strict: bool) -> LoroResult<()> {
+    fn set_memory_budget_inner(
+        &self,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))] mut budget: MemoryBudget,
+        strict: bool,
+    ) -> LoroResult<()> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let prev_spill_dir = self.memory_budget.lock().spill_dir.clone();
@@ -8401,9 +8400,35 @@ impl LoroDoc {
     pub fn memory_budget(&self) -> MemoryBudget {
         self.memory_budget.lock().clone()
     }
+}
+
+/// RAII guard that restores `DocState`'s event recording flags on drop across all
+/// normal, `?` error, and panic exit paths.
+struct RecordingSuspendGuard<'a> {
+    state: &'a LoroMutex<DocState>,
+    flags: crate::state::RecordingFlags,
+}
+
+impl Drop for RecordingSuspendGuard<'_> {
+    fn drop(&mut self) {
+        self.state.lock().restore_recording_flags(self.flags);
+    }
+}
+
+impl LoroDoc {
+    fn suspend_recording(&self) -> RecordingSuspendGuard<'_> {
+        let mut state = self.state.lock();
+        let flags = state.recording_flags();
+        state.stop_and_clear_recording();
+        drop(state);
+        RecordingSuspendGuard {
+            state: &self.state,
+            flags,
+        }
+    }
 
     #[inline]
-    pub(crate) fn touch_access_tick(&self) {
+    pub fn touch_access_tick(&self) {
         if global_budget_flags() != 0 {
             let tick = GLOBAL_ACCESS_TICK.fetch_add(1, Relaxed);
             self.last_access_tick.store(tick, Relaxed);
@@ -9050,9 +9075,7 @@ impl LoroDoc {
                         }
                     }
                 }
-                if force_full {
-                    self.soft_backoff.reset();
-                } else if over_doc_hard_after_stage1 || defer_history_compaction {
+                if force_full || over_doc_hard_after_stage1 || defer_history_compaction {
                     self.soft_backoff.reset();
                 } else {
                     let refault_stalled = demote_res.had_refaults || had_refaults_before_stage2;

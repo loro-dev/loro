@@ -12,14 +12,41 @@ use crate::{
 
 use super::utf16::{count_unicode_chars, count_utf16_len};
 
+#[inline]
+fn compute_event_len(bytes: &[u8]) -> u32 {
+    let len = if cfg!(feature = "wasm") {
+        count_utf16_len(bytes)
+    } else {
+        count_unicode_chars(bytes)
+    };
+    u32::try_from(len).expect("StringSlice event_len overflow")
+}
+
+#[inline]
+fn event_to_byte_index(s: &str, event_len: u32, pos: usize) -> Option<usize> {
+    if pos == 0 {
+        return Some(0);
+    }
+    let byte_len = s.len();
+    if event_len as usize == byte_len {
+        return (pos <= byte_len).then_some(pos);
+    }
+    if cfg!(feature = "wasm") {
+        utf16_to_utf8_index(s, pos)
+    } else {
+        unicode_to_utf8_index(s, pos)
+    }
+}
+
 #[derive(Clone)]
 pub struct StringSlice {
     bytes: Variant,
+    event_len: u32,
 }
 
 impl PartialEq for StringSlice {
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        self.event_len == other.event_len && self.as_str() == other.as_str()
     }
 }
 
@@ -33,9 +60,8 @@ enum Variant {
 
 impl From<String> for StringSlice {
     fn from(s: String) -> Self {
-        Self {
-            bytes: Variant::Owned(s),
-        }
+        let event_len = compute_event_len(s.as_bytes());
+        Self::from_parts(Variant::Owned(s), event_len)
     }
 }
 
@@ -47,9 +73,8 @@ impl From<BytesSlice> for StringSlice {
 
 impl From<&str> for StringSlice {
     fn from(s: &str) -> Self {
-        Self {
-            bytes: Variant::Owned(s.to_string()),
-        }
+        let event_len = compute_event_len(s.as_bytes());
+        Self::from_parts(Variant::Owned(s.to_string()), event_len)
     }
 }
 
@@ -62,11 +87,30 @@ impl Debug for StringSlice {
 }
 
 impl StringSlice {
+    #[inline]
+    fn from_parts(bytes: Variant, event_len: u32) -> Self {
+        let raw: &[u8] = match &bytes {
+            Variant::BytesSlice(s) => s.deref(),
+            Variant::Owned(s) => s.as_bytes(),
+        };
+        debug_assert_eq!(compute_event_len(raw), event_len);
+        Self { bytes, event_len }
+    }
+
     pub fn new(s: BytesSlice) -> Self {
         std::str::from_utf8(&s).unwrap();
-        Self {
-            bytes: Variant::BytesSlice(s),
-        }
+        let event_len = compute_event_len(&s);
+        Self::from_parts(Variant::BytesSlice(s), event_len)
+    }
+
+    #[inline]
+    fn is_ascii_fast(&self) -> bool {
+        self.event_len as usize == self.len_bytes()
+    }
+
+    #[inline]
+    fn event_to_byte_index(&self, pos: usize) -> Option<usize> {
+        event_to_byte_index(self.as_str(), self.event_len, pos)
     }
 
     pub fn as_str(&self) -> &str {
@@ -92,26 +136,37 @@ impl StringSlice {
     }
 
     pub fn len_unicode(&self) -> usize {
-        count_unicode_chars(self.bytes())
+        if cfg!(not(feature = "wasm")) || self.is_ascii_fast() {
+            self.event_len as usize
+        } else {
+            count_unicode_chars(self.bytes())
+        }
     }
 
     pub fn len_utf16(&self) -> usize {
-        count_utf16_len(self.bytes())
+        if cfg!(feature = "wasm") || self.is_ascii_fast() {
+            self.event_len as usize
+        } else {
+            count_utf16_len(self.bytes())
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes().is_empty()
+        self.event_len == 0
     }
 
     pub fn extend(&mut self, s: &str) {
+        let added = compute_event_len(s.as_bytes());
         match &mut self.bytes {
             Variant::BytesSlice(_) => {
-                *self = Self {
-                    bytes: Variant::Owned(format!("{}{}", self.as_str(), s)),
-                }
+                *self = Self::from_parts(
+                    Variant::Owned(format!("{}{}", self.as_str(), s)),
+                    self.event_len + added,
+                );
             }
             Variant::Owned(v) => {
                 v.push_str(s);
+                self.event_len += added;
             }
         }
     }
@@ -144,13 +199,18 @@ impl Serialize for StringSlice {
 
 impl DeltaValue for StringSlice {
     fn value_extend(&mut self, other: Self) -> Result<(), Self> {
+        let other_len = other.event_len;
         match (&mut self.bytes, &other.bytes) {
             (Variant::BytesSlice(s), Variant::BytesSlice(o)) => match s.try_merge(o) {
-                Ok(_) => Ok(()),
+                Ok(_) => {
+                    self.event_len += other_len;
+                    Ok(())
+                }
                 Err(_) => Err(other),
             },
             (Variant::Owned(s), _) => {
                 s.push_str(other.as_str());
+                self.event_len += other_len;
                 Ok(())
             }
             _ => Err(other),
@@ -158,49 +218,22 @@ impl DeltaValue for StringSlice {
     }
 
     fn take(&mut self, length: usize) -> Self {
-        let length = if cfg!(feature = "wasm") {
-            utf16_to_utf8_index(self.as_str(), length).unwrap()
-        } else {
-            unicode_to_utf8_index(self.as_str(), length).unwrap()
-        };
-
-        match &mut self.bytes {
-            Variant::BytesSlice(s) => {
-                let mut other = s.slice_clone(length..);
-                s.slice_(..length);
-                std::mem::swap(s, &mut other);
-                Self {
-                    bytes: Variant::BytesSlice(other),
-                }
-            }
-            Variant::Owned(s) => {
-                let mut other = s.split_off(length);
-                std::mem::swap(s, &mut other);
-                Self {
-                    bytes: Variant::Owned(other),
-                }
-            }
-        }
+        let right = self.split(length);
+        std::mem::replace(self, right)
     }
 
     /// Unicode length of the string
     /// Utf16 length when in WASM
+    #[inline]
     fn length(&self) -> usize {
-        if cfg!(feature = "wasm") {
-            count_utf16_len(self.bytes())
-        } else {
-            count_unicode_chars(self.bytes())
-        }
+        self.event_len as usize
     }
 }
 
 impl HasLength for StringSlice {
+    #[inline]
     fn rle_len(&self) -> usize {
-        if cfg!(feature = "wasm") {
-            count_utf16_len(self.bytes())
-        } else {
-            count_unicode_chars(self.bytes())
-        }
+        self.event_len as usize
     }
 }
 
@@ -209,33 +242,22 @@ impl TryInsert for StringSlice {
     where
         Self: Sized,
     {
-        match &mut self.bytes {
-            Variant::BytesSlice(_) => Err(elem),
+        let byte_pos = match &self.bytes {
+            Variant::BytesSlice(_) => return Err(elem),
             Variant::Owned(s) => {
-                if s.capacity() >= s.len() + elem.len_bytes() {
-                    let pos = if cfg!(feature = "wasm") {
-                        utf16_to_utf8_index(s.as_str(), pos).unwrap()
-                    } else {
-                        unicode_to_utf8_index(s.as_str(), pos).unwrap()
-                    };
-                    s.insert_str(pos, elem.as_str());
-                    Ok(())
-                } else {
-                    Err(elem)
+                if s.capacity() < s.len() + elem.len_bytes() {
+                    return Err(elem);
                 }
+                self.event_to_byte_index(pos).unwrap()
             }
+        };
+        if let Variant::Owned(s) = &mut self.bytes {
+            s.insert_str(byte_pos, elem.as_str());
+            self.event_len += elem.event_len;
+            Ok(())
+        } else {
+            unreachable!()
         }
-
-        // match (&mut self.bytes, &elem.bytes) {
-        //     (Variant::Owned(a), Variant::Owned(b))
-        //         // TODO: Extract magic num
-        //         if a.capacity() >= a.len() + b.len() && a.capacity() < 128 =>
-        //     {
-        //         a.insert_str(pos, b.as_str());
-        //         Ok(())
-        //     }
-        //     _ => Err(elem),
-        // }
     }
 }
 
@@ -250,8 +272,14 @@ impl Mergeable for StringSlice {
 
     fn merge_right(&mut self, rhs: &Self) {
         match (&mut self.bytes, &rhs.bytes) {
-            (Variant::BytesSlice(a), Variant::BytesSlice(b)) => a.merge(b, &()),
-            (Variant::Owned(a), Variant::Owned(b)) => a.push_str(b.as_str()),
+            (Variant::BytesSlice(a), Variant::BytesSlice(b)) => {
+                a.merge(b, &());
+                self.event_len += rhs.event_len;
+            }
+            (Variant::Owned(a), Variant::Owned(b)) => {
+                a.push_str(b.as_str());
+                self.event_len += rhs.event_len;
+            }
             _ => {}
         }
     }
@@ -262,9 +290,11 @@ impl Mergeable for StringSlice {
                 let mut new = b.clone();
                 new.merge(a, &());
                 *a = new;
+                self.event_len += left.event_len;
             }
             (Variant::Owned(a), Variant::Owned(b)) => {
                 a.insert_str(0, b.as_str());
+                self.event_len += left.event_len;
             }
             _ => {}
         }
@@ -273,44 +303,40 @@ impl Mergeable for StringSlice {
 
 impl Sliceable for StringSlice {
     fn _slice(&self, range: std::ops::Range<usize>) -> Self {
-        let range = if cfg!(feature = "wasm") {
-            let start = utf16_to_utf8_index(self.as_str(), range.start).unwrap();
-            let end = utf16_to_utf8_index(self.as_str(), range.end).unwrap();
-            start..end
-        } else {
-            let start = unicode_to_utf8_index(self.as_str(), range.start).unwrap();
-            let end = unicode_to_utf8_index(self.as_str(), range.end).unwrap();
+        let new_event_len = u32::try_from(range.len()).expect("StringSlice event_len overflow");
+        let byte_range = {
+            let start = self.event_to_byte_index(range.start).unwrap();
+            let end = self.event_to_byte_index(range.end).unwrap();
             start..end
         };
 
         let bytes = match &self.bytes {
-            Variant::BytesSlice(s) => Variant::BytesSlice(s.slice_clone(range)),
-            Variant::Owned(s) => Variant::Owned(s[range].to_string()),
+            Variant::BytesSlice(s) => Variant::BytesSlice(s.slice_clone(byte_range)),
+            Variant::Owned(s) => Variant::Owned(s[byte_range].to_string()),
         };
 
-        Self { bytes }
+        Self::from_parts(bytes, new_event_len)
     }
 
     fn split(&mut self, pos: usize) -> Self {
-        let pos = if cfg!(feature = "wasm") {
-            utf16_to_utf8_index(self.as_str(), pos).unwrap()
-        } else {
-            unicode_to_utf8_index(self.as_str(), pos).unwrap()
-        };
+        let byte_pos = self.event_to_byte_index(pos).unwrap();
+        let pos_u32 = u32::try_from(pos).expect("StringSlice split pos overflow");
+        let right_event_len = self.event_len - pos_u32;
+        self.event_len = pos_u32;
 
         let bytes = match &mut self.bytes {
             Variant::BytesSlice(s) => {
-                let other = s.slice_clone(pos..);
-                s.slice_(..pos);
+                let other = s.slice_clone(byte_pos..);
+                s.slice_(..byte_pos);
                 Variant::BytesSlice(other)
             }
             Variant::Owned(s) => {
-                let other = s.split_off(pos);
+                let other = s.split_off(byte_pos);
                 Variant::Owned(other)
             }
         };
 
-        Self { bytes }
+        Self::from_parts(bytes, right_event_len)
     }
 }
 
@@ -318,6 +344,7 @@ impl Default for StringSlice {
     fn default() -> Self {
         StringSlice {
             bytes: Variant::Owned(String::with_capacity(32)),
+            event_len: 0,
         }
     }
 }
@@ -459,5 +486,85 @@ mod tests {
         let (start, end) = unicode_range_to_byte_range("aé😀b", 1, 3);
         assert_eq!(&"aé😀b"[start..end], "é😀");
         assert_eq!(unicode_range_to_byte_range("aé😀b", 2, 4), (3, 8));
+    }
+
+    fn assert_lengths_consistent(slice: &StringSlice) {
+        let s = slice.as_str();
+        let expected_unicode = s.chars().count();
+        let expected_utf16 = s.encode_utf16().count();
+        let expected_event = if cfg!(feature = "wasm") {
+            expected_utf16
+        } else {
+            expected_unicode
+        };
+        assert_eq!(slice.len_bytes(), s.len(), "bytes mismatch for {s:?}");
+        assert_eq!(
+            slice.len_unicode(),
+            expected_unicode,
+            "unicode len mismatch for {s:?}"
+        );
+        assert_eq!(
+            slice.len_utf16(),
+            expected_utf16,
+            "utf16 len mismatch for {s:?}"
+        );
+        assert_eq!(
+            slice.rle_len(),
+            expected_event,
+            "rle_len mismatch for {s:?}"
+        );
+        assert_eq!(
+            slice.length(),
+            expected_event,
+            "DeltaValue::length mismatch for {s:?}"
+        );
+    }
+
+    #[test]
+    fn rle_len_stays_in_sync_across_all_mutations() {
+        for seed in ["abcdef", "aé😀b"] {
+            let mut slice = StringSlice::from(seed);
+            assert_lengths_consistent(&slice);
+
+            slice.extend("é😀z");
+            assert_lengths_consistent(&slice);
+
+            let sub = slice._slice(1..slice.rle_len() - 1);
+            assert_lengths_consistent(&sub);
+
+            let right = slice.split(2);
+            assert_lengths_consistent(&slice);
+            assert_lengths_consistent(&right);
+
+            let mut cap = String::with_capacity(64);
+            cap.push_str(slice.as_str());
+            let mut owned = StringSlice::from(cap);
+            assert_lengths_consistent(&owned);
+            owned.try_insert(1, StringSlice::from("x😀")).unwrap();
+            assert_lengths_consistent(&owned);
+            owned.merge_right(&right);
+            assert_lengths_consistent(&owned);
+
+            let taken = owned.take(2);
+            assert_lengths_consistent(&taken);
+            assert_lengths_consistent(&owned);
+
+            owned.merge_left(&taken);
+            assert_lengths_consistent(&owned);
+
+            let mut bytes = AppendOnlyBytes::new();
+            bytes.push_str(seed);
+            let a = bytes.slice(..);
+            let b_start = bytes.len();
+            bytes.push_str("é😀z");
+            let b = bytes.slice(b_start..);
+            let mut contiguous = StringSlice::from(a);
+            assert_lengths_consistent(&contiguous);
+            contiguous.value_extend(StringSlice::from(b)).unwrap();
+            assert_lengths_consistent(&contiguous);
+            let tail = contiguous.split(2);
+            assert_lengths_consistent(&contiguous);
+            assert_lengths_consistent(&tail);
+        }
     }
 }

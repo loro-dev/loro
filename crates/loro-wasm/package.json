@@ -1,6 +1,6 @@
 {
   "name": "loro-crdt",
-  "version": "1.19.1",
+  "version": "1.20.0",
   "description": "Loro CRDTs is a high-performance CRDT framework that makes your app state synchronized, collaborative and maintainable effortlessly.",
   "keywords": [
     "crdt",
@@ -21,6 +21,8 @@
   "exports": {
     ".": {
       "types": "./bundler/index.d.ts",
+      "workerd": "./bundler/index.js",
+      "worker": "./bundler/index.js",
       "browser": {
         "development": "./bundler/index.js",
         "default": "./browser/index.js"

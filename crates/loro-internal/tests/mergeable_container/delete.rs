@@ -7,8 +7,7 @@
 //! Map LWW resolves any concurrent delete-vs-recreate race — symmetric with normal Loro
 //! write/delete (loro-dev/loro#759).
 
-#[path = "common.rs"]
-mod common;
+use super::common;
 use common::{doc, sync};
 
 use loro_internal::{loro::ExportMode, HandlerTrait, ToJson};

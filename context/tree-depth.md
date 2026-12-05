@@ -1,6 +1,6 @@
 # Deep tree traversal
 
-Verified against code 2026-10-18.
+Verified against code 2026-12-04.
 
 `crates/loro-internal/src/state/tree_state.rs` stores tree nodes and parent
 links in flat maps. Tree depth must not consume one call frame per level
@@ -11,9 +11,14 @@ even when the caller only requests a flat result.
 - `get_all_hierarchy_nodes_under` builds nested results with an explicit work
   stack. `TreeNodeWithChildren::into_value` finishes children before parents;
   `get_meta_value` resolves metadata with an explicit stack.
-- `is_ancestor_of` and `is_node_deleted` follow parent links in loops. A walk
-  longer than the number of stored nodes is an internal cycle and fails fast;
-  it must not hang or return a fabricated ancestor/deletion result.
+- `TreeStateNode` (in `state/tree_state.rs`) and `TreeCacheForDiff` (in
+  `diff_calc/tree.rs`) maintain a cached `deleted: bool` flag propagated
+  iteratively across moved/deleted subtrees whenever a node's deleted status
+  changes, making `is_node_deleted` O(1) instead of O(depth).
+- `is_ancestor_of` (in `state/tree_state.rs` and `diff_calc/tree.rs`) follows
+  parent links in a loop. A walk longer than the number of stored nodes is an
+  internal cycle and fails fast; it must not hang or return a fabricated
+  ancestor result.
 - `_bfs_all_nodes` retains the historical snapshot order despite its name:
   emit a whole sibling group, then visit each sibling's subtree in order.
   Replacing it with a conventional breadth-first walk changes encoded order.

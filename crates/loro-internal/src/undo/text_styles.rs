@@ -52,6 +52,13 @@ pub(crate) struct StyleWrites {
     texts: Vec<(ContainerID, Vec<StyleMark>)>,
 }
 
+impl StyleWrites {
+    /// No mark to write.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.texts.is_empty()
+    }
+}
+
 /// Decide the text styles of `diff`, the undo/redo step of `span` about to be
 /// applied to the latest state. Texts looked at: those the step's style ops
 /// mark, and those whose diff writes a style. On each, after
@@ -83,13 +90,13 @@ pub(crate) fn restyle_text_diffs(
 ) -> StyleWrites {
     let mut writes = StyleWrites::default();
     // Per text: the event ranges the diff writes styles on (the rule's
-    // "another peer wins" check), and how many style ops of the step mark it.
-    let mut texts: Vec<(ContainerID, Vec<Range<usize>>, usize)> = Vec::new();
+    // "another peer wins" check), and whether any style op of the step marks it.
+    let mut texts: Vec<(ContainerID, Vec<Range<usize>>, bool)> = Vec::new();
     let mut index: FxHashMap<ContainerID, usize> = FxHashMap::default();
     if has_style_ops {
-        for (cid, n) in marked_texts(doc, span) {
+        for cid in marked_texts(doc, span) {
             index.insert(cid.clone(), texts.len());
-            texts.push((cid, Vec::new(), n));
+            texts.push((cid, Vec::new(), true));
         }
     }
     for cid in diff.order.iter() {
@@ -102,7 +109,7 @@ pub(crate) fn restyle_text_diffs(
         }
         match index.get(cid) {
             Some(&i) => texts[i].1 = styled,
-            None => texts.push((cid.clone(), styled, 0)),
+            None => texts.push((cid.clone(), styled, false)),
         }
     }
     if texts.is_empty() {
@@ -111,7 +118,7 @@ pub(crate) fn restyle_text_diffs(
     let in_step = |op: &StyleOp| rule.step.contains(op.idlp());
     let may_revert = |op: &StyleOp| rule.owns_value(op.idlp());
     let mut kept = Vec::new();
-    for (cid, styled, step_ops) in texts {
+    for (cid, styled, has_step_ops) in texts {
         // The step's style ops may mark a text its diff does not name.
         view.cover(&mut doc.state.lock(), &cid);
         let target = resolve_remap(&view.map, &cid);
@@ -121,12 +128,12 @@ pub(crate) fn restyle_text_diffs(
         let overrides = {
             let mut state = doc.state.lock();
             // A deleted text keeps its state, but the step does not touch it.
-            if state.is_deleted(idx) {
+            if state.is_deleted_uncached(idx) {
                 continue;
             }
             state.with_state_mut(idx, |state| {
                 state.as_richtext_state_mut().and_then(|text| {
-                    text.undo_style_overrides(in_step, may_revert, &styled, step_ops)
+                    text.undo_style_overrides(in_step, may_revert, &styled, has_step_ops)
                 })
             })
         };
@@ -179,11 +186,10 @@ pub(crate) fn apply_style_marks(
     Ok(())
 }
 
-/// The texts the style ops in `span` mark, in first-seen order, each with how
-/// many style ops of the span mark it.
-fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<(ContainerID, usize)> {
-    let mut texts: Vec<(ContainerID, usize)> = Vec::new();
-    let mut seen: FxHashMap<ContainerIdx, usize> = FxHashMap::default();
+/// The texts the style ops in `span` mark, in first-seen order.
+fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<ContainerID> {
+    let mut texts: Vec<ContainerID> = Vec::new();
+    let mut seen: rustc_hash::FxHashSet<ContainerIdx> = Default::default();
     let oplog = doc.oplog.lock();
     for op in oplog.iter_ops(span) {
         if !matches!(
@@ -192,11 +198,10 @@ fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<(ContainerID, usize)> {
         ) {
             continue;
         }
-        if let Some(&i) = seen.get(&op.container()) {
-            texts[i].1 += 1;
-        } else if let Some(cid) = doc.arena.get_container_id(op.container()) {
-            seen.insert(op.container(), texts.len());
-            texts.push((cid, 1));
+        if seen.insert(op.container()) {
+            if let Some(cid) = doc.arena.get_container_id(op.container()) {
+                texts.push(cid);
+            }
         }
     }
     texts

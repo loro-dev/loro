@@ -13,10 +13,7 @@
 //!
 //!
 //!
-use std::{
-    io::{Read, Write},
-    sync::Arc,
-};
+use std::{io::Write, ops::Range, sync::Arc};
 
 use crate::{
     arena::SharedArena,
@@ -28,7 +25,7 @@ use crate::{
     version::Frontiers,
     LoroDoc, OpLog, VersionVector,
 };
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use loro_common::{HasCounterSpan, IdSpan, InternalString, LoroEncodeError, LoroError, LoroResult};
 
 use super::{EncodedBlobMode, ImportBlobMetadata, ParsedHeaderAndBody, ParsedHeaderAndBodyBytes};
@@ -53,6 +50,41 @@ impl Snapshot {
             .checked_add(state_len)?
             .checked_add(self.shallow_root_state_bytes.len())
     }
+
+    /// Copies small pinned sections out of a shared import buffer so later
+    /// compactions or rewrites of a much larger store (or of both stores when
+    /// `shallow_root_state_bytes` is small) can release the original buffer.
+    /// See context/memory-budget.md, "Shallow root input buffer".
+    fn unpin_shared_sections(&mut self) {
+        let oplog_len = self.oplog_bytes.len();
+        let state_len = self.state_bytes.as_ref().map_or(0, Bytes::len);
+        let shallow_len = self.shallow_root_state_bytes.len();
+        if shallow_len == 0 {
+            let Some(state) = self.state_bytes.as_mut() else {
+                return;
+            };
+            if should_copy_smaller_section(oplog_len, state_len) {
+                *state = Bytes::copy_from_slice(state);
+            } else if should_copy_smaller_section(state_len, oplog_len) {
+                self.oplog_bytes = Bytes::copy_from_slice(&self.oplog_bytes);
+            }
+        } else if copy_shallow_sections(oplog_len, state_len, shallow_len) {
+            self.shallow_root_state_bytes = Bytes::copy_from_slice(&self.shallow_root_state_bytes);
+            if let Some(state) = self.state_bytes.as_mut() {
+                *state = Bytes::copy_from_slice(state);
+            }
+        } else {
+            if should_copy_smaller_section(oplog_len.saturating_add(state_len), shallow_len) {
+                self.shallow_root_state_bytes =
+                    Bytes::copy_from_slice(&self.shallow_root_state_bytes);
+            }
+            if self.state_bytes.is_some()
+                && should_copy_smaller_section(state_len, oplog_len.saturating_add(shallow_len))
+            {
+                self.oplog_bytes = Bytes::copy_from_slice(&self.oplog_bytes);
+            }
+        }
+    }
 }
 
 pub(super) fn _encode_snapshot<W: Write>(s: &Snapshot, w: &mut W) {
@@ -68,41 +100,45 @@ pub(super) fn _encode_snapshot<W: Write>(s: &Snapshot, w: &mut W) {
     w.write_all(&s.shallow_root_state_bytes).unwrap();
 }
 
-pub(super) fn _decode_snapshot_bytes(bytes: Bytes) -> LoroResult<Snapshot> {
-    let mut r = bytes.reader();
-    let oplog_bytes_len = read_u32_le(&mut r)? as usize;
-    if r.get_ref().len() < oplog_bytes_len {
-        return Err(LoroError::DecodeError(
-            "decode_snapshot: invalid oplog bytes length"
-                .to_string()
-                .into_boxed_str(),
-        ));
+struct SnapshotSectionRanges {
+    oplog: Range<usize>,
+    state: Range<usize>,
+    shallow: Range<usize>,
+}
+
+fn parse_snapshot_section_ranges(bytes: &[u8]) -> LoroResult<SnapshotSectionRanges> {
+    fn read_len_and_range(
+        bytes: &[u8],
+        offset: &mut usize,
+        name: &str,
+    ) -> LoroResult<Range<usize>> {
+        let len_bytes = bytes.get(*offset..*offset + 4).ok_or_else(|| {
+            LoroError::DecodeError(
+                "decode_snapshot: unexpected end of snapshot bytes"
+                    .to_string()
+                    .into_boxed_str(),
+            )
+        })?;
+        let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+        *offset += 4;
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| {
+                LoroError::DecodeError(
+                    format!("decode_snapshot: invalid {name} bytes length").into_boxed_str(),
+                )
+            })?;
+        let range = *offset..end;
+        *offset = end;
+        Ok(range)
     }
-    let oplog_bytes = r.get_mut().copy_to_bytes(oplog_bytes_len);
-    let state_bytes_len = read_u32_le(&mut r)? as usize;
-    if r.get_ref().len() < state_bytes_len {
-        return Err(LoroError::DecodeError(
-            "decode_snapshot: invalid state bytes length"
-                .to_string()
-                .into_boxed_str(),
-        ));
-    }
-    let state_bytes = r.get_mut().copy_to_bytes(state_bytes_len);
-    let state_bytes = if state_bytes == EMPTY_MARK {
-        None
-    } else {
-        Some(state_bytes)
-    };
-    let shallow_bytes_len = read_u32_le(&mut r)? as usize;
-    if r.get_ref().len() < shallow_bytes_len {
-        return Err(LoroError::DecodeError(
-            "decode_snapshot: invalid shallow root bytes length"
-                .to_string()
-                .into_boxed_str(),
-        ));
-    }
-    let shallow_root_state_bytes = r.get_mut().copy_to_bytes(shallow_bytes_len);
-    if r.get_ref().has_remaining() {
+
+    let mut offset = 0usize;
+    let oplog = read_len_and_range(bytes, &mut offset, "oplog")?;
+    let state = read_len_and_range(bytes, &mut offset, "state")?;
+    let shallow = read_len_and_range(bytes, &mut offset, "shallow root")?;
+    if offset != bytes.len() {
         return Err(LoroError::DecodeError(
             "decode_snapshot: trailing bytes after snapshot"
                 .to_string()
@@ -110,37 +146,52 @@ pub(super) fn _decode_snapshot_bytes(bytes: Bytes) -> LoroResult<Snapshot> {
         ));
     }
 
+    Ok(SnapshotSectionRanges {
+        oplog,
+        state,
+        shallow,
+    })
+}
+
+pub(super) fn _decode_snapshot_bytes(bytes: Bytes) -> LoroResult<Snapshot> {
+    let ranges = parse_snapshot_section_ranges(&bytes)?;
+    let state_bytes = if &bytes[ranges.state.clone()] == EMPTY_MARK {
+        None
+    } else {
+        Some(bytes.slice(ranges.state))
+    };
+
     Ok(Snapshot {
-        oplog_bytes,
+        oplog_bytes: bytes.slice(ranges.oplog),
         state_bytes,
-        shallow_root_state_bytes,
+        shallow_root_state_bytes: bytes.slice(ranges.shallow),
+    })
+}
+
+fn _decode_snapshot_slice(bytes: &[u8]) -> LoroResult<Snapshot> {
+    let ranges = parse_snapshot_section_ranges(bytes)?;
+    let state_slice = &bytes[ranges.state];
+    let state_bytes = if state_slice == EMPTY_MARK {
+        None
+    } else {
+        Some(Bytes::copy_from_slice(state_slice))
+    };
+
+    Ok(Snapshot {
+        oplog_bytes: Bytes::copy_from_slice(&bytes[ranges.oplog]),
+        state_bytes,
+        shallow_root_state_bytes: Bytes::copy_from_slice(&bytes[ranges.shallow]),
     })
 }
 
 fn parse_snapshot_meta_partial_range(bytes: &[u8]) -> LoroResult<(usize, usize, bool)> {
-    let mut r = bytes;
-    let oplog_bytes_len = read_u32_le_slice(&mut r)? as usize;
-    if r.len() < oplog_bytes_len {
-        return Err(LoroError::DecodeDataCorruptionError);
-    }
-    let oplog_start = 4;
-    let oplog_end = oplog_start + oplog_bytes_len;
-    r = &r[oplog_bytes_len..];
-    let state_bytes_len = read_u32_le_slice(&mut r)? as usize;
-    if r.len() < state_bytes_len {
-        return Err(LoroError::DecodeDataCorruptionError);
-    }
-    r = &r[state_bytes_len..];
-    let shallow_bytes_len = read_u32_le_slice(&mut r)? as usize;
-    if r.len() < shallow_bytes_len {
-        return Err(LoroError::DecodeDataCorruptionError);
-    }
-    r = &r[shallow_bytes_len..];
-    if !r.is_empty() {
-        return Err(LoroError::DecodeDataCorruptionError);
-    }
-
-    Ok((oplog_start, oplog_end, shallow_bytes_len > 0))
+    let ranges =
+        parse_snapshot_section_ranges(bytes).map_err(|_| LoroError::DecodeDataCorruptionError)?;
+    Ok((
+        ranges.oplog.start,
+        ranges.oplog.end,
+        !ranges.shallow.is_empty(),
+    ))
 }
 
 pub(super) fn _decode_snapshot_meta_partial(bytes: &[u8]) -> LoroResult<(&[u8], bool)> {
@@ -153,23 +204,20 @@ pub(super) fn _decode_snapshot_meta_partial_bytes(bytes: Bytes) -> LoroResult<(B
     Ok((bytes.slice(start..end), is_shallow))
 }
 
-fn read_u32_le_slice(r: &mut &[u8]) -> LoroResult<u32> {
-    let mut buf = [0; 4];
-    r.read_exact(&mut buf)
-        .map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    Ok(u32::from_le_bytes(buf))
-}
+/// Minimum size of the larger snapshot section before we copy a much smaller
+/// sibling section out of a shared input buffer. Below this threshold, any
+/// pinned input memory is smaller than a single default KV block (`4 KiB`) and
+/// keeping cold-start imports zero-copy avoids extra allocations.
+const MIN_UNPIN_SECTION_BYTES: usize = 4 * 1024;
 
-fn read_u32_le(r: &mut bytes::buf::Reader<Bytes>) -> LoroResult<u32> {
-    let mut buf = [0; 4];
-    r.read_exact(&mut buf).map_err(|_| {
-        LoroError::DecodeError(
-            "decode_snapshot: unexpected end of snapshot bytes"
-                .to_string()
-                .into_boxed_str(),
-        )
-    })?;
-    Ok(u32::from_le_bytes(buf))
+/// Whether a smaller section should be copied out of a shared import buffer so
+/// that rewriting the larger section(s) later can release the buffer.
+///
+/// Copies only when `larger_len` is at least [`MIN_UNPIN_SECTION_BYTES`] and
+/// at least 8x `smaller_len` (keeping transient extra allocation at most 1/8 of
+/// `larger_len` and zero extra peak when proportional or tiny).
+fn should_copy_smaller_section(larger_len: usize, smaller_len: usize) -> bool {
+    larger_len >= MIN_UNPIN_SECTION_BYTES && larger_len >= smaller_len.saturating_mul(8)
 }
 
 /// Whether a shallow snapshot's state and shallow-root sections are copied out
@@ -186,7 +234,17 @@ pub(crate) fn decode_snapshot(
     bytes: Bytes,
     origin: InternalString,
 ) -> LoroResult<()> {
-    let snapshot = _decode_snapshot_bytes(bytes)?;
+    let mut snapshot = _decode_snapshot_bytes(bytes)?;
+    snapshot.unpin_shared_sections();
+    decode_snapshot_inner(snapshot, doc, origin)
+}
+
+pub(crate) fn decode_snapshot_slice(
+    doc: &LoroDoc,
+    bytes: &[u8],
+    origin: InternalString,
+) -> LoroResult<()> {
+    let snapshot = _decode_snapshot_slice(bytes)?;
     decode_snapshot_inner(snapshot, doc, origin)
 }
 
@@ -251,7 +309,6 @@ fn decode_snapshot_into_empty_doc(
 
     let arena_checkpoint = oplog.arena.checkpoint_for_rollback();
     let decode_result = (|| -> LoroResult<()> {
-        let oplog_len = oplog_bytes.len();
         oplog.decode_change_store(oplog_bytes)?;
         let state_frontiers;
         if shallow_root_state_bytes.is_empty() {
@@ -262,22 +319,6 @@ fn decode_snapshot_into_empty_doc(
             state_frontiers = oplog.frontiers().clone();
         } else {
             ensure_cov::notify_cov("loro_internal::import::snapshot::gc");
-            // The shallow root keeps its bytes for the document's lifetime, and the
-            // state store keeps slices of the state section, but both are slices of
-            // the whole input: the op log section stayed allocated after the op log
-            // was rewritten (or spilled), uncounted. Copy them out unless the op log
-            // section is small. See context/memory-budget.md, "Shallow root input
-            // buffer".
-            let state_len = state_bytes.as_ref().map_or(0, Bytes::len);
-            let (shallow_root_state_bytes, state_bytes) =
-                if copy_shallow_sections(oplog_len, state_len, shallow_root_state_bytes.len()) {
-                    (
-                        Bytes::copy_from_slice(&shallow_root_state_bytes),
-                        state_bytes.map(|b| Bytes::copy_from_slice(&b)),
-                    )
-                } else {
-                    (shallow_root_state_bytes, state_bytes)
-                };
             let shallow_root_state_frontiers = state.store.decode_gc(
                 shallow_root_state_bytes.clone(),
                 oplog.dag().shallow_since_frontiers().clone(),
@@ -540,6 +581,112 @@ fn decode_update_blocks(
     Ok(changes)
 }
 
+fn new_metadata_oplog() -> OpLog {
+    let oplog = OpLog::new(Arc::new(AtomicUsize::new(0)));
+    // Preserve the peer-ID draw made by the former temporary LoroDoc, including
+    // entropy failures and deterministic test/loom random sequences.
+    let _ = DefaultRandom.next_u64();
+    oplog
+}
+
+fn decode_snapshot_blob_meta_from_parts(
+    oplog_bytes: Bytes,
+    is_shallow: bool,
+) -> LoroResult<ImportBlobMetadata> {
+    let mode = if is_shallow {
+        EncodedBlobMode::ShallowSnapshot
+    } else {
+        EncodedBlobMode::Snapshot
+    };
+
+    let mut oplog = new_metadata_oplog();
+    oplog.decode_change_store(oplog_bytes)?;
+    let timestamp = oplog.get_greatest_timestamp(oplog.dag.frontiers());
+    let f = oplog.dag.shallow_since_frontiers().clone();
+    let start_timestamp = oplog.get_timestamp_of_version(&f);
+    let change_num = oplog.change_store().change_num() as u32;
+
+    Ok(ImportBlobMetadata {
+        mode,
+        partial_start_vv: oplog.dag.shallow_since_vv().to_vv(),
+        partial_end_vv: oplog.vv().clone(),
+        start_timestamp,
+        start_frontiers: f,
+        end_timestamp: timestamp,
+        change_num,
+    })
+}
+
+pub(crate) fn decode_snapshot_blob_meta(
+    parsed: ParsedHeaderAndBody,
+) -> LoroResult<ImportBlobMetadata> {
+    let (oplog_bytes, is_shallow) = _decode_snapshot_meta_partial(parsed.body)?;
+    decode_snapshot_blob_meta_from_parts(oplog_bytes.to_vec().into(), is_shallow)
+}
+
+pub(crate) fn decode_snapshot_blob_meta_bytes(
+    parsed: ParsedHeaderAndBodyBytes,
+) -> LoroResult<ImportBlobMetadata> {
+    let (oplog_bytes, is_shallow) = _decode_snapshot_meta_partial_bytes(parsed.body)?;
+    decode_snapshot_blob_meta_from_parts(oplog_bytes, is_shallow)
+}
+
+pub(crate) fn decode_updates_blob_meta(
+    parsed: ParsedHeaderAndBody,
+) -> LoroResult<ImportBlobMetadata> {
+    decode_updates_blob_meta_from_body(parsed.body.to_vec().into())
+}
+
+pub(crate) fn decode_updates_blob_meta_bytes(
+    parsed: ParsedHeaderAndBodyBytes,
+) -> LoroResult<ImportBlobMetadata> {
+    decode_updates_blob_meta_from_body(parsed.body)
+}
+
+fn decode_updates_blob_meta_from_body(body: Bytes) -> LoroResult<ImportBlobMetadata> {
+    let mut oplog = new_metadata_oplog();
+    let changes = decode_updates(&mut oplog, body)?;
+    let mut start_vv = VersionVector::new();
+    let mut end_vv = VersionVector::new();
+    for c in changes.iter() {
+        match start_vv.get(&c.id.peer).copied() {
+            Some(start) if start <= c.id.counter => {}
+            _ => {
+                start_vv.insert(c.id.peer, c.id.counter);
+            }
+        }
+        match end_vv.get(&c.id.peer).copied() {
+            Some(end) if end >= c.ctr_end() => {}
+            _ => {
+                end_vv.insert(c.id.peer, c.ctr_end());
+            }
+        }
+    }
+
+    let mut start_frontiers = Frontiers::new();
+    for c in changes.iter() {
+        for dep in c.deps().iter() {
+            if let Some(start_counter) = start_vv.get(&dep.peer) {
+                if *start_counter > dep.counter {
+                    start_frontiers.push(dep);
+                }
+            } else if end_vv.get(&dep.peer).is_none() {
+                start_frontiers.push(dep);
+            }
+        }
+    }
+
+    Ok(ImportBlobMetadata {
+        mode: EncodedBlobMode::Updates,
+        partial_start_vv: start_vv,
+        partial_end_vv: end_vv,
+        start_timestamp: changes.first().map(|x| x.timestamp).unwrap_or(0),
+        start_frontiers,
+        end_timestamp: changes.last().map(|x| x.timestamp).unwrap_or(0),
+        change_num: changes.len() as u32,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,6 +703,11 @@ mod tests {
     /// Imports `encoded` from a buffer whose drop is observable, runs `after`,
     /// and returns whether the buffer was released.
     fn input_released_after(encoded: &[u8], after: impl FnOnce(&LoroDoc)) -> bool {
+        let parsed = crate::encoding::parse_header_and_body(encoded, true).unwrap();
+        input_body_released_after(parsed.body, after)
+    }
+
+    fn input_body_released_after(body: &[u8], after: impl FnOnce(&LoroDoc)) -> bool {
         struct Owner(Vec<u8>, Arc<std::sync::atomic::AtomicBool>);
         impl AsRef<[u8]> for Owner {
             fn as_ref(&self) -> &[u8] {
@@ -567,9 +719,8 @@ mod tests {
                 self.1.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        let parsed = crate::encoding::parse_header_and_body(encoded, true).unwrap();
         let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let body = Bytes::from_owner(Owner(parsed.body.to_vec(), released.clone()));
+        let body = Bytes::from_owner(Owner(body.to_vec(), released.clone()));
         let doc = LoroDoc::new_auto_commit();
         doc.with_barrier(|| decode_snapshot(&doc, body, Default::default()))
             .unwrap();
@@ -773,110 +924,408 @@ mod tests {
             .expect_err("shallow export decodes the wrapper and must return an error");
         assert!(err.to_string().contains("Decode container state failed"));
     }
-}
 
-fn new_metadata_oplog() -> OpLog {
-    let oplog = OpLog::new(Arc::new(AtomicUsize::new(0)));
-    // Preserve the peer-ID draw made by the former temporary LoroDoc, including
-    // entropy failures and deterministic test/loom random sequences.
-    let _ = DefaultRandom.next_u64();
-    oplog
-}
-
-fn decode_snapshot_blob_meta_from_parts(
-    oplog_bytes: Bytes,
-    is_shallow: bool,
-) -> LoroResult<ImportBlobMetadata> {
-    let mode = if is_shallow {
-        EncodedBlobMode::ShallowSnapshot
-    } else {
-        EncodedBlobMode::Snapshot
-    };
-
-    let mut oplog = new_metadata_oplog();
-    oplog.decode_change_store(oplog_bytes)?;
-    let timestamp = oplog.get_greatest_timestamp(oplog.dag.frontiers());
-    let f = oplog.dag.shallow_since_frontiers().clone();
-    let start_timestamp = oplog.get_timestamp_of_version(&f);
-    let change_num = oplog.change_store().change_num() as u32;
-
-    Ok(ImportBlobMetadata {
-        mode,
-        partial_start_vv: oplog.dag.shallow_since_vv().to_vv(),
-        partial_end_vv: oplog.vv().clone(),
-        start_timestamp,
-        start_frontiers: f,
-        end_timestamp: timestamp,
-        change_num,
-    })
-}
-
-pub(crate) fn decode_snapshot_blob_meta(
-    parsed: ParsedHeaderAndBody,
-) -> LoroResult<ImportBlobMetadata> {
-    let (oplog_bytes, is_shallow) = _decode_snapshot_meta_partial(parsed.body)?;
-    decode_snapshot_blob_meta_from_parts(oplog_bytes.to_vec().into(), is_shallow)
-}
-
-pub(crate) fn decode_snapshot_blob_meta_bytes(
-    parsed: ParsedHeaderAndBodyBytes,
-) -> LoroResult<ImportBlobMetadata> {
-    let (oplog_bytes, is_shallow) = _decode_snapshot_meta_partial_bytes(parsed.body)?;
-    decode_snapshot_blob_meta_from_parts(oplog_bytes, is_shallow)
-}
-
-pub(crate) fn decode_updates_blob_meta(
-    parsed: ParsedHeaderAndBody,
-) -> LoroResult<ImportBlobMetadata> {
-    decode_updates_blob_meta_from_body(parsed.body.to_vec().into())
-}
-
-pub(crate) fn decode_updates_blob_meta_bytes(
-    parsed: ParsedHeaderAndBodyBytes,
-) -> LoroResult<ImportBlobMetadata> {
-    decode_updates_blob_meta_from_body(parsed.body)
-}
-
-fn decode_updates_blob_meta_from_body(body: Bytes) -> LoroResult<ImportBlobMetadata> {
-    let mut oplog = new_metadata_oplog();
-    let changes = decode_updates(&mut oplog, body)?;
-    let mut start_vv = VersionVector::new();
-    let mut end_vv = VersionVector::new();
-    for c in changes.iter() {
-        match start_vv.get(&c.id.peer).copied() {
-            Some(start) if start <= c.id.counter => {}
-            _ => {
-                start_vv.insert(c.id.peer, c.id.counter);
-            }
-        }
-        match end_vv.get(&c.id.peer).copied() {
-            Some(end) if end >= c.ctr_end() => {}
-            _ => {
-                end_vv.insert(c.id.peer, c.ctr_end());
-            }
-        }
-    }
-
-    let mut start_frontiers = Frontiers::new();
-    for c in changes.iter() {
-        for dep in c.deps().iter() {
-            if let Some(start_counter) = start_vv.get(&dep.peer) {
-                if *start_counter > dep.counter {
-                    start_frontiers.push(dep);
+    #[test]
+    fn unpin_shared_sections_decisions() {
+        fn assert_unpin(
+            oplog_len: usize,
+            state_len: Option<usize>,
+            shallow_len: usize,
+            expect_oplog_copied: bool,
+            expect_state_copied: bool,
+            expect_shallow_copied: bool,
+        ) {
+            struct Owner(Vec<u8>, Arc<std::sync::atomic::AtomicBool>);
+            impl AsRef<[u8]> for Owner {
+                fn as_ref(&self) -> &[u8] {
+                    &self.0
                 }
-            } else if end_vv.get(&dep.peer).is_none() {
-                start_frontiers.push(dep);
             }
+            impl Drop for Owner {
+                fn drop(&mut self) {
+                    self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+
+            let state_bytes_len = state_len.unwrap_or(0);
+            let total = oplog_len + state_bytes_len + shallow_len;
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let shared = Bytes::from_owner(Owner(vec![7u8; total.max(1)], dropped.clone()));
+            let base = shared.as_ptr() as usize;
+            let base_end = base + total.max(1);
+            let is_copied = |b: &Bytes| !(base..base_end).contains(&(b.as_ptr() as usize));
+
+            let oplog_bytes = shared.slice(0..oplog_len);
+            let state_bytes = state_len.map(|n| shared.slice(oplog_len..oplog_len + n));
+            let shallow_root_state_bytes = shared
+                .slice(oplog_len + state_bytes_len..oplog_len + state_bytes_len + shallow_len);
+            drop(shared);
+
+            let mut snapshot = Snapshot {
+                oplog_bytes,
+                state_bytes,
+                shallow_root_state_bytes,
+            };
+            snapshot.unpin_shared_sections();
+
+            assert_eq!(
+                is_copied(&snapshot.oplog_bytes),
+                expect_oplog_copied,
+                "oplog ({oplog_len}, {state_len:?}, {shallow_len})"
+            );
+            if let Some(state) = &snapshot.state_bytes {
+                assert_eq!(
+                    is_copied(state),
+                    expect_state_copied,
+                    "state ({oplog_len}, {state_len:?}, {shallow_len})"
+                );
+            } else {
+                assert!(!expect_state_copied);
+            }
+            if shallow_len > 0 {
+                assert_eq!(
+                    is_copied(&snapshot.shallow_root_state_bytes),
+                    expect_shallow_copied,
+                    "shallow ({oplog_len}, {state_len:?}, {shallow_len})"
+                );
+            }
+
+            // Dropping only the still-shared sections must release `Owner`.
+            if !expect_oplog_copied {
+                snapshot.oplog_bytes = Bytes::new();
+            }
+            if !expect_state_copied {
+                snapshot.state_bytes = None;
+            }
+            if !expect_shallow_copied {
+                snapshot.shallow_root_state_bytes = Bytes::new();
+            }
+            assert!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                "copied section unexpectedly still pinned Owner ({oplog_len}, {state_len:?}, {shallow_len})"
+            );
         }
+
+        // Full snapshot: copy the smaller section only when the larger side is
+        // at least 4 KiB and >= 8x the smaller side.
+        assert_unpin(4096, Some(512), 0, false, true, false);
+        assert_unpin(512, Some(4096), 0, true, false, false);
+        assert_unpin(4096, Some(513), 0, false, false, false);
+        assert_unpin(513, Some(4096), 0, false, false, false);
+        assert_unpin(100_000, Some(100_000), 0, false, false, false);
+        assert_unpin(2048, Some(64), 0, false, false, false);
+        assert_unpin(64, Some(2048), 0, false, false, false);
+        assert_unpin(100_000, None, 0, false, false, false);
+
+        // Shallow snapshot:
+        // 1. `copy_shallow_sections` (`oplog * 8 >= state + shallow`) copies shallow + state.
+        assert_unpin(100, Some(400), 400, false, true, true);
+        // 2. Small proportional shallow snapshot stays zero-copy.
+        assert_unpin(100, Some(2000), 400, false, false, false);
+        // 3. Small shallow root under large proportional oplog + state copies shallow root.
+        assert_unpin(12_500, Some(100_000), 400, false, false, true);
+        // 4. Huge state copies both oplog and shallow root.
+        assert_unpin(100, Some(8192), 400, true, false, true);
+        // 5. Large `state_bytes == None` (`need_calc`) shallow snapshot with small root copies shallow root.
+        assert_unpin(8192, None, 400, false, false, true);
     }
 
-    Ok(ImportBlobMetadata {
-        mode: EncodedBlobMode::Updates,
-        partial_start_vv: start_vv,
-        partial_end_vv: end_vv,
-        start_timestamp: changes.first().map(|x| x.timestamp).unwrap_or(0),
-        start_frontiers,
-        end_timestamp: changes.last().map(|x| x.timestamp).unwrap_or(0),
-        change_num: changes.len() as u32,
-    })
+    fn pseudo_random_str(seed: u64, len: usize) -> String {
+        let mut x = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push((b'a' + (x % 26) as u8) as char);
+        }
+        out
+    }
+
+    #[test]
+    fn full_snapshot_rewriting_only_oplog_releases_input_buffer() {
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(1).unwrap();
+        let text = src.get_text("t");
+        // Build a large history that ends in a tiny current state.
+        for i in 0..160 {
+            let chunk = pseudo_random_str(i as u64, 256);
+            text.insert(0, &chunk, crate::cursor::PosType::Unicode)
+                .unwrap();
+            src.commit_then_renew();
+            if i + 1 < 160 {
+                text.delete(0, 256, crate::cursor::PosType::Unicode)
+                    .unwrap();
+                src.commit_then_renew();
+            }
+        }
+        let encoded = src.export(ExportMode::Snapshot).unwrap();
+        let parsed = crate::encoding::parse_header_and_body(&encoded, true).unwrap();
+        let sections = _decode_snapshot_bytes(Bytes::copy_from_slice(parsed.body)).unwrap();
+        assert!(sections.shallow_root_state_bytes.is_empty());
+        let state_len = sections.state_bytes.as_ref().unwrap().len();
+        let oplog_len = sections.oplog_bytes.len();
+        assert!(
+            should_copy_smaller_section(oplog_len, state_len),
+            "expected oplog ({oplog_len}) >= 4096 and >= 8x state ({state_len})"
+        );
+
+        let expected = src.get_deep_value();
+        let released = input_released_after(&encoded, |doc| {
+            // Read DocState (populating kv_block_cache too) and do NOT call
+            // reclaim_memory() or rewrite DocState's base SSTable.
+            assert_eq!(doc.get_deep_value(), expected);
+
+            // Append enough new history and flush only OpLog to trigger OpLog
+            // base SSTable compaction (`suffix >= base / 2`).
+            doc.set_peer_id(2).unwrap();
+            let extra = doc.get_text("extra");
+            for i in 0..240 {
+                let chunk = pseudo_random_str((i + 10_000) as u64, 256);
+                extra
+                    .insert(0, &chunk, crate::cursor::PosType::Unicode)
+                    .unwrap();
+                doc.commit_then_renew();
+            }
+            {
+                let oplog = doc.oplog().lock();
+                oplog.compact_history();
+                oplog.flush_kv();
+            }
+            // DocState was never flushed/reclaimed and still serves the imported value.
+            assert_eq!(doc.get_map("m").len(), 0);
+            assert_eq!(doc.get_text("t").to_string().len(), 256);
+        });
+        assert!(
+            released,
+            "rewriting only OpLog should release a large-oplog full snapshot input buffer"
+        );
+    }
+
+    #[test]
+    fn full_snapshot_rewriting_only_state_releases_input_buffer() {
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(1).unwrap();
+        src.get_map("m").insert("k", "v").unwrap();
+        src.commit_then_renew();
+
+        let mut sections = snapshot_sections(&src);
+        let state_kv = KvWrapper::new_mem();
+        state_kv
+            .import(sections.state_bytes.take().unwrap())
+            .unwrap();
+        // Pad state with valid empty-map entries until state_len >= 4096 and >= 8x oplog_len.
+        let empty_map_state = state_kv.get(&src.get_map("m").id().to_bytes()).unwrap();
+        let mut padded_count = 0usize;
+        for i in 0..400 {
+            let cid = loro_common::ContainerID::new_root(
+                &format!("pad_{i:04}_{}", pseudo_random_str(i as u64, 24)),
+                crate::ContainerType::Map,
+            );
+            state_kv.insert(&cid.to_bytes(), empty_map_state.clone());
+            padded_count += 1;
+        }
+        let large_state_bytes = state_kv.export();
+        let oplog_len = sections.oplog_bytes.len();
+        let state_len = large_state_bytes.len();
+        assert!(
+            should_copy_smaller_section(state_len, oplog_len),
+            "expected state ({state_len}) >= 4096 and >= 8x oplog ({oplog_len})"
+        );
+
+        let snapshot = Snapshot {
+            oplog_bytes: sections.oplog_bytes,
+            state_bytes: Some(large_state_bytes),
+            shallow_root_state_bytes: Bytes::new(),
+        };
+        let mut body = Vec::new();
+        _encode_snapshot(&snapshot, &mut body);
+
+        let released = input_body_released_after(&body, |doc| {
+            // Rewrite only DocState's base SSTable via cold-demotion + flush
+            // without touching OpLog or calling reclaim_memory(). Use a key
+            // past `pad_*` so creation does not cache a base SSTable block in
+            // `kv_block_cache`.
+            doc.set_peer_id(2).unwrap();
+            let big = doc.get_map("zzz_big");
+            for i in 0..500 {
+                big.insert(&format!("k_{i}"), pseudo_random_str((i + 5000) as u64, 96))
+                    .unwrap();
+            }
+            doc.commit_then_renew();
+            {
+                let mut state = doc.app_state().lock();
+                let _ = state.store.demote_cold_states(0, &Default::default(), true);
+                state.flush_kv();
+            }
+            assert_eq!(doc.oplog_vv().get(&1).copied(), Some(1));
+        });
+        assert!(
+            released,
+            "rewriting only DocState should release a large-state full snapshot input buffer (padded {padded_count} entries)"
+        );
+    }
+
+    #[test]
+    fn full_snapshot_proportional_input_stays_zero_copy() {
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(1).unwrap();
+        let map = src.get_map("m");
+        for i in 0..80 {
+            map.insert(&format!("k{i}"), pseudo_random_str(i as u64, 128))
+                .unwrap();
+        }
+        src.commit_then_renew();
+        let encoded = src.export(ExportMode::Snapshot).unwrap();
+        let parsed = crate::encoding::parse_header_and_body(&encoded, true).unwrap();
+        let sections = _decode_snapshot_bytes(Bytes::copy_from_slice(parsed.body)).unwrap();
+        let oplog_len = sections.oplog_bytes.len();
+        let state_len = sections.state_bytes.as_ref().unwrap().len();
+        assert!(
+            !should_copy_smaller_section(oplog_len, state_len)
+                && !should_copy_smaller_section(state_len, oplog_len),
+            "expected proportional sections: oplog={oplog_len}, state={state_len}"
+        );
+
+        let released = input_released_after(&encoded, |doc| {
+            doc.set_peer_id(2).unwrap();
+            let extra = doc.get_map("extra");
+            for i in 0..120 {
+                extra
+                    .insert(&format!("e{i}"), pseudo_random_str((i + 1000) as u64, 128))
+                    .unwrap();
+                doc.commit_then_renew();
+            }
+            // Rewriting only OpLog does NOT release a proportional snapshot yet,
+            // because DocState intentionally kept a zero-copy slice.
+            {
+                let oplog = doc.oplog().lock();
+                oplog.compact_history();
+                oplog.flush_kv();
+            }
+        });
+        assert!(
+            !released,
+            "proportional snapshot should keep zero-copy state slice until DocState is also rewritten"
+        );
+    }
+
+    #[test]
+    fn shallow_snapshot_small_root_with_proportional_stores_releases_input_buffer() {
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(1).unwrap();
+        src.get_map("m")
+            .insert("k", pseudo_random_str(1, 256))
+            .unwrap();
+        src.commit_then_renew();
+        let middle = src.oplog_frontiers();
+
+        let text = src.get_text("t");
+        for i in 0..80 {
+            text.insert(
+                0,
+                &pseudo_random_str(i as u64, 128),
+                crate::cursor::PosType::Unicode,
+            )
+            .unwrap();
+            src.commit_then_renew();
+        }
+        let encoded_shallow = src.export(ExportMode::shallow_snapshot(&middle)).unwrap();
+        let parsed = crate::encoding::parse_header_and_body(&encoded_shallow, true).unwrap();
+        let mut sections = _decode_snapshot_bytes(Bytes::copy_from_slice(parsed.body)).unwrap();
+
+        let shallow_kv = KvWrapper::new_mem();
+        shallow_kv
+            .import(sections.shallow_root_state_bytes.clone())
+            .unwrap();
+        let empty_map_state = shallow_kv.get(&src.get_map("m").id().to_bytes()).unwrap();
+
+        // Expand `state_bytes` so `oplog_len * 8 < state_len + shallow_len` (copy_shallow_sections
+        // is false) and `state_len < 8 * (oplog_len + shallow_len)`, while `oplog + state` is
+        // >= 4 KiB and >= 8x `shallow_len`.
+        let state_kv = KvWrapper::new_mem();
+        state_kv
+            .import(sections.state_bytes.take().unwrap())
+            .unwrap();
+        let target_state_len = sections.oplog_bytes.len() * 8 + 100;
+        let mut i = 0usize;
+        let mut add_pads = |count: usize| {
+            for _ in 0..count {
+                let cid = loro_common::ContainerID::new_root(
+                    &format!("pad_{i:04}_{}", pseudo_random_str(i as u64, 24)),
+                    crate::ContainerType::Map,
+                );
+                state_kv.insert(&cid.to_bytes(), empty_map_state.clone());
+                i += 1;
+            }
+        };
+        let initial_len = state_kv.export().len();
+        if initial_len < target_state_len {
+            let approx_entry_bytes = empty_map_state.len() + 36;
+            let bulk = ((target_state_len - initial_len) / approx_entry_bytes) * 3 / 4;
+            add_pads(bulk);
+        }
+        while state_kv.export().len() < target_state_len {
+            add_pads(5);
+        }
+        let state_bytes = state_kv.export();
+        let oplog_len = sections.oplog_bytes.len();
+        let state_len = state_bytes.len();
+        let shallow_len = sections.shallow_root_state_bytes.len();
+        assert!(!copy_shallow_sections(oplog_len, state_len, shallow_len));
+        assert!(!should_copy_smaller_section(
+            state_len,
+            oplog_len.saturating_add(shallow_len)
+        ));
+        assert!(should_copy_smaller_section(
+            oplog_len.saturating_add(state_len),
+            shallow_len
+        ));
+
+        let snapshot = Snapshot {
+            oplog_bytes: sections.oplog_bytes,
+            state_bytes: Some(state_bytes),
+            shallow_root_state_bytes: sections.shallow_root_state_bytes,
+        };
+        let mut body = Vec::new();
+        _encode_snapshot(&snapshot, &mut body);
+
+        let released = input_body_released_after(&body, |doc| {
+            // Rewrite both OpLog and DocState (via edit + reclaim_memory).
+            // GcStore still holds `shallow_root_state_bytes` for the doc's
+            // lifetime, so it must have been copied out on import.
+            doc.set_peer_id(2).unwrap();
+            let big = doc.get_map("zzz_big");
+            for j in 0..600 {
+                big.insert(&format!("k_{j}"), pseudo_random_str((j + 9000) as u64, 96))
+                    .unwrap();
+                doc.commit_then_renew();
+            }
+            let _ = doc.reclaim_memory();
+        });
+        assert!(
+            released,
+            "shallow root must not pin a larger proportional oplog + state input buffer after reclaim_memory"
+        );
+    }
+
+    #[test]
+    fn decode_snapshot_slice_rejects_invalid_lengths_and_detaches_sections() {
+        let err = _decode_snapshot_slice(&[100, 0, 0, 0, 1, 2, 3])
+            .err()
+            .expect("truncated slice should fail before allocating");
+        assert!(matches!(err, LoroError::DecodeError(_)));
+
+        let src = LoroDoc::new_auto_commit();
+        src.set_peer_id(1).unwrap();
+        let map = src.get_map("m");
+        for i in 0..80 {
+            map.insert(&format!("k{i}"), pseudo_random_str(i as u64, 128))
+                .unwrap();
+        }
+        src.commit_then_renew();
+        let encoded = src.export(ExportMode::Snapshot).unwrap();
+        let doc = LoroDoc::from_snapshot(&encoded).unwrap();
+        assert_eq!(doc.get_deep_value(), src.get_deep_value());
+    }
 }

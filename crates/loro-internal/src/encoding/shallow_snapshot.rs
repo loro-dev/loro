@@ -438,9 +438,10 @@ pub(crate) fn export_shallow_snapshot_inner(
 
                 retain_created_after_root(&mut state, &root_vv, &mut alive_c_bytes);
 
-                let new_kv = state.store.get_kv_clone();
-                new_kv.remove_same(&shallow_root_kv);
-                new_kv.retain_keys(&alive_c_bytes);
+                let new_kv = state
+                    .store
+                    .kv()
+                    .diff_retained(&shallow_root_kv, &alive_c_bytes);
                 Some(new_kv)
             } else {
                 None
@@ -592,12 +593,13 @@ fn latest_state_overlay_kv(
     }
 
     state.ensure_all_alive_containers()?;
-    state.store.encode();
+    state.store.flush();
     retain_created_after_root(state, root_vv, alive_c_bytes);
 
-    let new_kv = state.store.get_kv_clone();
-    new_kv.remove_same(shallow_root_state_kv);
-    new_kv.retain_keys(alive_c_bytes);
+    let new_kv = state
+        .store
+        .kv()
+        .diff_retained(shallow_root_state_kv, alive_c_bytes);
     Ok(Some(new_kv))
 }
 
@@ -692,7 +694,7 @@ fn debug_check_nothing_to_prune(
     root_kv: &KvWrapper,
     root_vv: &VersionVector,
 ) {
-    let keys = root_kv.scan_all_keys();
+    let keys = root_kv.scan_keys(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
     if keys
         .iter()
         .any(|key| ContainerID::from_bytes(key).is_unknown())
@@ -872,10 +874,11 @@ pub(crate) fn export_state_only_snapshot_inner(
         state.store.encode();
         retain_created_after_root(&mut state, &root_vv, &mut alive_c_bytes);
 
-        let target_state_kv = state.store.get_kv_clone();
+        let target_state_kv = state
+            .store
+            .kv()
+            .diff_retained(&shallow_state_kv, &alive_c_bytes);
         drop(state);
-        target_state_kv.remove_same(&shallow_state_kv);
-        target_state_kv.retain_keys(&alive_c_bytes);
 
         shallow_state_kv.retain_keys(&alive_c_bytes);
         redact_export_states(&shallow_state_kv, Some(&target_state_kv))?;
@@ -1927,7 +1930,8 @@ mod tests {
         // A pre-root map nothing references, carrying a copy of `row`'s content.
         let dead = ContainerID::new_normal(ID::new(1, 0), ContainerType::Map);
         let unknown = ContainerType::Unknown(9);
-        let cases: [(&str, Option<ContainerID>, Option<(ContainerID, Bytes)>); 4] = [
+        type UnknownEntryCase<'a> = (&'a str, Option<ContainerID>, Option<(ContainerID, Bytes)>);
+        let cases: [UnknownEntryCase<'_>; 4] = [
             (
                 "dead entry claims a missing unknown root parent",
                 Some(ContainerID::new_root("ghost", unknown)),

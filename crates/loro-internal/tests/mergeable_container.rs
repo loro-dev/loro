@@ -1,6 +1,8 @@
 //! Integration tests for mergeable container support. The actual tests live in focused files
 //! under `tests/mergeable_container/`; this harness aggregates them into a single test target.
 
+#[path = "mergeable_container/common.rs"]
+mod common;
 #[path = "mergeable_container/convergence.rs"]
 mod convergence;
 #[path = "mergeable_container/delete.rs"]

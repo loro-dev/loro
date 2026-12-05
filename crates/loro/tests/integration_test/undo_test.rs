@@ -54,18 +54,12 @@ mod noop_history_boundaries {
         b.commit();
         send(&b, &a)?;
 
+        // The inserted element is gone, so its item would change nothing.
+        // It stays on the stack until an undo meets it: that call skips it
+        // and undoes the earlier edit (context/undo-history-boundaries.md,
+        // "Dead steps are skipped").
         let before = a.get_deep_value();
-        let version = a.oplog_vv();
         assert_eq!(undo.undo_count(), 2);
-        let changed = undo.undo()?;
-        assert_eq!(
-            a.get_deep_value(),
-            before,
-            "undo crossed into the earlier item"
-        );
-        assert!(!changed);
-        assert_eq!(a.oplog_vv(), version);
-        assert_eq!(undo.undo_count(), 1);
         assert!(undo.can_undo());
         assert_eq!(undo.redo_count(), 0);
         assert_eq!(
@@ -73,7 +67,6 @@ mod noop_history_boundaries {
             json!([1, 2])
         );
 
-        // The earlier edit remains available and can still be undone and redone.
         assert!(undo.undo()?);
         assert!(a.get_map("root").get("prior").is_none());
         assert!(!undo.can_undo());
@@ -85,17 +78,63 @@ mod noop_history_boundaries {
     }
 
     #[test]
-    fn undo_noop_keeps_earlier_map_edit() -> LoroResult<()> {
+    fn undo_skips_a_dead_item_and_undoes_the_earlier_map_edit() -> LoroResult<()> {
         undo_keeps_earlier_item(false)
     }
 
     #[test]
-    fn undo_noop_keeps_earlier_parent_creation() -> LoroResult<()> {
+    fn undo_skips_a_dead_item_and_undoes_the_earlier_parent_creation() -> LoroResult<()> {
         undo_keeps_earlier_item(true)
     }
 
+    /// An item that cannot be judged without reading history (text marks are
+    /// not recorded) is never skipped. When remote edits leave it with no
+    /// effect, undo performs it alone and returns `false`: the parent
+    /// creation before it is not undone in the same call (#1183).
     #[test]
-    fn redo_noop_keeps_later_parent_creation() -> LoroResult<()> {
+    fn undo_noop_keeps_earlier_parent_creation() -> LoroResult<()> {
+        let a = LoroDoc::new();
+        a.set_peer_id(1)?;
+        a.get_text("text").insert(0, "hello")?;
+        a.commit();
+        let b = LoroDoc::new();
+        b.set_peer_id(2)?;
+        send(&a, &b)?;
+        let mut undo = UndoManager::new(&a);
+        undo.set_merge_interval(0);
+        a.get_map("root")
+            .insert_container("prior", LoroMap::new())?
+            .insert("value", 42)?;
+        a.commit();
+        a.get_text("text").mark(0..5, "bold", true)?;
+        a.commit();
+        send(&a, &b)?;
+        b.get_text("text").delete(0, 5)?;
+        b.commit();
+        send(&b, &a)?;
+
+        let before = a.get_deep_value();
+        let version = a.oplog_vv();
+        assert_eq!(undo.undo_count(), 2);
+        assert!(!undo.undo()?);
+        assert_eq!(
+            a.get_deep_value(),
+            before,
+            "undo crossed into the earlier item"
+        );
+        assert_eq!(a.oplog_vv(), version);
+        assert_eq!(undo.undo_count(), 1);
+        assert_eq!(undo.redo_count(), 0);
+        assert!(undo.undo()?);
+        assert!(a.get_map("root").get("prior").is_none());
+        assert!(!undo.can_undo());
+        assert!(undo.redo()?);
+        assert_eq!(a.get_deep_value(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn redo_skips_a_dead_item_and_redoes_the_later_parent_creation() -> LoroResult<()> {
         let (a, b) = pair()?;
         let mut undo = UndoManager::new(&a);
         undo.set_merge_interval(0);
@@ -115,17 +154,11 @@ mod noop_history_boundaries {
         b.get_movable_list("list").delete(0, 1)?;
         b.commit();
         send(&b, &a)?;
+        // The element the next redo would move is gone. That redo item
+        // stays on the stack; the redo call skips it and redoes the parent
+        // creation.
         let before = a.get_deep_value();
-        let version = a.oplog_vv();
-        let changed = undo.redo()?;
-        assert_eq!(
-            a.get_deep_value(),
-            before,
-            "redo crossed into the later item"
-        );
-        assert!(!changed);
-        assert_eq!(a.oplog_vv(), version);
-        assert_eq!(undo.redo_count(), 1);
+        assert_eq!(undo.redo_count(), 2);
         assert!(undo.can_redo());
         assert_eq!(undo.undo_count(), 0);
         assert_eq!(
@@ -907,13 +940,9 @@ fn undo_text_collab_delete() -> LoroResult<()> {
         assert_eq!(doc_a.get_text("text").to_string(), "A jumped");
         undo.undo()?;
         assert_eq!(doc_a.get_text("text").to_string(), "A ");
-        if round == 0 {
-            // The remotely deleted "fox " consumes its own no-op item once.
-            assert_eq!(undo.undo_count(), 2);
-            assert!(!undo.undo()?);
-            assert_eq!(doc_a.get_text("text").to_string(), "A ");
-            assert_eq!(undo.undo_count(), 1);
-        }
+        // In the first round the item of the remotely deleted "fox " is
+        // still on the stack: the next undo skips it.
+        assert_eq!(undo.undo_count(), if round == 0 { 2 } else { 1 });
         undo.undo()?;
         assert_eq!(doc_a.get_text("text").to_string(), "");
         undo.redo()?;
@@ -1282,14 +1311,11 @@ fn test_remote_merge_transform() -> LoroResult<()> {
         ])
     );
 
+    // The item that inserted "Hello " would change nothing: the undo skips
+    // it and undoes the mark.
     assert_eq!(undo_a.undo_count(), 3);
-    assert!(!undo_a.undo()?);
-    assert_eq!(undo_a.undo_count(), 2);
-    assert_eq!(
-        text_a.get_richtext_value().to_json_value(),
-        json!([{"insert": "B", "attributes": {"bold": true}}])
-    );
     assert!(undo_a.undo()?);
+    assert_eq!(undo_a.undo_count(), 1);
     assert_eq!(
         text_a.get_richtext_value().to_json_value(),
         json!([
@@ -1968,7 +1994,7 @@ fn undo_while_paused_does_not_leak_processing_flag() -> LoroResult<()> {
     assert!(undo.can_undo());
 
     undo.pause();
-    assert_eq!(undo.undo()?, false);
+    assert!(!undo.undo()?);
     undo.resume();
 
     assert!(undo.can_undo());

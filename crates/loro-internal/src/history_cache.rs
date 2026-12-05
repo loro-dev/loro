@@ -245,6 +245,7 @@ impl ContainerHistoryCache {
                                 let item = l.get_list_item(elem.pos).unwrap();
                                 c.movable_list.record_shallow_root_state(
                                     item.id,
+                                    elem.value_id,
                                     idlp.peer,
                                     idlp.lamport.into(),
                                     elem.value.clone(),
@@ -771,6 +772,7 @@ impl MapHistoryCache {
         container: ContainerIdx,
         key: u32,
         vv: &VersionVector,
+        max_lamport: Lamport,
     ) -> Option<&MapHistoryCacheEntry> {
         let bound = |lamport, peer| MapHistoryCacheEntry {
             container,
@@ -780,7 +782,7 @@ impl MapHistoryCache {
             counter_or_value: Either::Left(0),
         };
         self.map
-            .range(bound(0, 0)..=bound(Lamport::MAX, PeerID::MAX))
+            .range(bound(0, 0)..=bound(max_lamport, PeerID::MAX))
             .rev()
             .find(|entry| match &entry.counter_or_value {
                 Either::Left(cnt) => vv.get(&entry.peer).copied().unwrap_or(0) > *cnt,
@@ -810,8 +812,9 @@ impl MapHistoryCache {
         }
     }
 
-    /// For each key, the op that wins it at `to_vv` when that differs from the
-    /// op that wins it at `from_vv`; `None` when no op sets the key at `to_vv`.
+    /// Returns, for each candidate `key` in `container`, the winning op at `to`
+    /// whenever it differs from the winning op at `from` (`None` when no op sets
+    /// the key at `to`).
     ///
     /// Every key whose value can differ between two versions must have been
     /// written by an op inside the replayed span, so a diff only ever needs the
@@ -825,8 +828,8 @@ impl MapHistoryCache {
     pub fn changed_winners_for_keys(
         &self,
         container: ContainerIdx,
-        from_vv: &VersionVector,
-        to_vv: &VersionVector,
+        from: VersionLamportBound<'_>,
+        to: VersionLamportBound<'_>,
         keys: impl Iterator<Item = InternalString>,
         oplog: &OpLog,
     ) -> Vec<(InternalString, Option<GroupedMapOpInfo>)> {
@@ -836,9 +839,9 @@ impl MapHistoryCache {
                 continue;
             };
             let key_idx = key_idx as u32;
-            let from = self.latest_entry_at_vv(container, key_idx, from_vv);
-            let to = self.latest_entry_at_vv(container, key_idx, to_vv);
-            match (from, to) {
+            let from_entry = self.latest_entry_at_vv(container, key_idx, from.vv, from.max_lamport);
+            let to_entry = self.latest_entry_at_vv(container, key_idx, to.vv, to.max_lamport);
+            match (from_entry, to_entry) {
                 (None, None) => {}
                 (Some(_), None) => ans.push((key, None)),
                 (Some(a), Some(b)) if a.lamport == b.lamport && a.peer == b.peer => {}
@@ -848,6 +851,14 @@ impl MapHistoryCache {
 
         ans
     }
+}
+
+/// A version vector paired with its upper-bound lamport timestamp for pruning
+/// checkout-index scans.
+#[derive(Clone, Copy)]
+pub struct VersionLamportBound<'a> {
+    pub vv: &'a VersionVector,
+    pub max_lamport: Lamport,
 }
 
 #[derive(Debug, Clone)]
@@ -987,9 +998,12 @@ impl HistoryCacheTrait for MovableListHistoryCache {
 }
 
 impl MovableListHistoryCache {
+    /// `id` is the winning move of the element and `value_id` its winning
+    /// set. They can come from different peers, so they are seeded apart.
     pub(crate) fn record_shallow_root_state(
         &mut self,
         id: IdFull,
+        value_id: IdLp,
         elem_peer: PeerID,
         elem_lamport: Lamport,
         value: LoroValue,
@@ -997,8 +1011,8 @@ impl MovableListHistoryCache {
         self.set_set.insert(MovableListSetDeltaEntry {
             element_lamport: elem_lamport,
             element_peer: elem_peer,
-            lamport: id.lamport,
-            peer: id.peer,
+            lamport: value_id.lamport,
+            peer: value_id.peer,
             counter_or_value: Either::Right(Box::new(value.clone())),
         });
         self.move_set.insert(MovableListInnerDeltaEntry {
@@ -1126,11 +1140,7 @@ impl MovableListHistoryCache {
                         None
                     }
                 },
-                |e| {
-                    let id = ID::new(e.peer, e.counter);
-                    let lamport = oplog.get_lamport_at(id).unwrap_or(e.lamport);
-                    Some(IdFull::new(e.peer, e.counter, lamport))
-                },
+                |e| Some(IdFull::new(e.peer, e.counter, e.lamport)),
             )
     }
 }

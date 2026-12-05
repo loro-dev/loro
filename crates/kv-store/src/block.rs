@@ -10,7 +10,7 @@ use loro_common::{LoroError, LoroResult};
 use once_cell::sync::OnceCell;
 
 use crate::{
-    compress::{compress, decompress, CompressionType},
+    compress::{compress, decompress_slice, CompressionType},
     iter::KvIterator,
     sstable::{get_common_prefix_len_and_strip, SIZE_OF_U32, XXH_SEED},
 };
@@ -24,6 +24,9 @@ const MAX_NORMAL_BLOCK_ENTRIES: usize = u16::MAX as usize;
 pub struct LargeValueBlock {
     // without checksum
     pub value_bytes: Bytes,
+    /// Left empty (`OnceCell::new()`) on internal slice decodes and [`BlockBuilder::build`] so
+    /// cached blocks never retain slices of an `SsTable` buffer; populated with a detached copy
+    /// only by the legacy public [`Block::decode`] constructor.
     pub encoded_bytes: OnceCell<(Bytes, CompressionType)>,
     pub key: Bytes,
 }
@@ -57,16 +60,23 @@ impl LargeValueBlock {
         compression_type
     }
 
-    fn decode(bytes: Bytes, key: Bytes, compression_type: CompressionType) -> LoroResult<Self> {
+    fn decode_slice(
+        raw_block_and_check: &[u8],
+        key: Bytes,
+        compression_type: CompressionType,
+    ) -> LoroResult<Self> {
+        let Some(compressed_len) = raw_block_and_check.len().checked_sub(SIZE_OF_U32) else {
+            return Err(LoroError::DecodeError("Invalid bytes".into()));
+        };
         let mut value_bytes = vec![];
-        decompress(
+        decompress_slice(
             &mut value_bytes,
-            bytes.slice(..bytes.len() - SIZE_OF_U32),
+            &raw_block_and_check[..compressed_len],
             compression_type,
         )?;
         Ok(LargeValueBlock {
-            value_bytes: Bytes::from(value_bytes),
-            encoded_bytes: OnceCell::with_value((bytes, compression_type)),
+            value_bytes: Bytes::from(value_bytes.into_boxed_slice()),
+            encoded_bytes: OnceCell::new(),
             key,
         })
     }
@@ -75,6 +85,9 @@ impl LargeValueBlock {
 #[derive(Debug, Clone)]
 pub struct NormalBlock {
     pub data: Bytes,
+    /// Left empty (`OnceCell::new()`) on internal slice decodes and [`BlockBuilder::build`] so
+    /// cached blocks never retain slices of an `SsTable` buffer; populated with a detached copy
+    /// only by the legacy public [`Block::decode`] constructor.
     pub encoded_data: OnceCell<(Bytes, CompressionType)>,
     pub first_key: Bytes,
     pub offsets: Vec<u16>,
@@ -116,18 +129,21 @@ impl NormalBlock {
         compression_type
     }
 
-    fn decode(
-        raw_block_and_check: Bytes,
+    fn decode_slice(
+        raw_block_and_check: &[u8],
         first_key: Bytes,
         compression_type: CompressionType,
     ) -> LoroResult<NormalBlock> {
-        if raw_block_and_check.len() < SIZE_OF_U32 {
+        let Some(compressed_len) = raw_block_and_check.len().checked_sub(SIZE_OF_U32) else {
             return Err(LoroError::DecodeError("Invalid bytes".into()));
-        }
+        };
 
-        let buf = raw_block_and_check.slice(..raw_block_and_check.len() - SIZE_OF_U32);
         let mut data = vec![];
-        decompress(&mut data, buf, compression_type)?;
+        decompress_slice(
+            &mut data,
+            &raw_block_and_check[..compressed_len],
+            compression_type,
+        )?;
         if data.len() < SIZE_OF_U16 {
             return Err(LoroError::DecodeError("Invalid bytes".into()));
         }
@@ -158,7 +174,7 @@ impl NormalBlock {
         data.truncate(data_end);
         Ok(NormalBlock {
             data: Bytes::from(data.into_boxed_slice()),
-            encoded_data: OnceCell::with_value((raw_block_and_check, compression_type)),
+            encoded_data: OnceCell::new(),
             offsets,
             first_key,
         })
@@ -221,6 +237,58 @@ impl NormalBlock {
 
         Ok(())
     }
+
+    /// Returns `(common_prefix_len, key_suffix_range, value_range)` for validated entry `idx`.
+    fn entry_parts(&self, idx: usize) -> (usize, Range<usize>, Range<usize>) {
+        let offset = self.offsets[idx] as usize;
+        let end = self
+            .offsets
+            .get(idx + 1)
+            .map_or(self.data.len(), |&next| next as usize);
+        if idx == 0 {
+            return (self.first_key.len(), 0..0, offset..end);
+        }
+        let header_end = offset + SIZE_OF_U8 + SIZE_OF_U16;
+        let common_prefix_len = self.data[offset] as usize;
+        let key_suffix_len = u16::from_le_bytes(
+            self.data[offset + SIZE_OF_U8..header_end]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let key_end = header_end + key_suffix_len;
+        (common_prefix_len, header_end..key_end, key_end..end)
+    }
+
+    fn decode_entry(&self, idx: usize) -> (Bytes, Range<usize>) {
+        let (common_prefix_len, suffix_range, value_range) = self.entry_parts(idx);
+        if idx == 0 {
+            return (self.first_key.clone(), value_range);
+        }
+        let mut key = Vec::with_capacity(common_prefix_len + suffix_range.len());
+        key.extend_from_slice(&self.first_key[..common_prefix_len]);
+        key.extend_from_slice(&self.data[suffix_range]);
+        (key.into(), value_range)
+    }
+
+    #[inline]
+    fn cmp_key_at(&self, idx: usize, target: &[u8]) -> std::cmp::Ordering {
+        let (common_prefix_len, suffix_range, _) = self.entry_parts(idx);
+        let prefix = &self.first_key[..common_prefix_len];
+        if idx == 0 {
+            return prefix.cmp(target);
+        }
+        let cmp_len = common_prefix_len.min(target.len());
+        match prefix[..cmp_len].cmp(&target[..cmp_len]) {
+            std::cmp::Ordering::Equal => {
+                if target.len() < common_prefix_len {
+                    std::cmp::Ordering::Greater
+                } else {
+                    self.data[suffix_range].cmp(&target[common_prefix_len..])
+                }
+            }
+            ord => ord,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -250,20 +318,7 @@ impl Block {
 
     pub fn last_key(&self) -> Bytes {
         match self {
-            Block::Normal(block) => {
-                if block.offsets.len() == 1 {
-                    return block.first_key.clone();
-                }
-
-                let offset = *block.offsets.last().unwrap() as usize;
-                let mut bytes = &block.data[offset..];
-                let common_prefix_len = bytes.get_u8() as usize;
-                let key_suffix_len = bytes.get_u16_le() as usize;
-                let mut last_key = Vec::with_capacity(common_prefix_len + key_suffix_len);
-                last_key.extend_from_slice(&block.first_key[..common_prefix_len]);
-                last_key.extend_from_slice(&bytes[..key_suffix_len]);
-                last_key.into()
-            }
+            Block::Normal(block) => block.decode_entry(block.offsets.len() - 1).0,
             Block::Large(block) => block.key.clone(),
         }
     }
@@ -275,8 +330,8 @@ impl Block {
         }
     }
 
-    pub(crate) fn try_decode(
-        raw_block_and_check: Bytes,
+    pub(crate) fn try_decode_slice(
+        raw_block_and_check: &[u8],
         is_large: bool,
         key: Bytes,
         compression_type: CompressionType,
@@ -286,10 +341,10 @@ impl Block {
         }
 
         if is_large {
-            return LargeValueBlock::decode(raw_block_and_check, key, compression_type)
+            return LargeValueBlock::decode_slice(raw_block_and_check, key, compression_type)
                 .map(Block::Large);
         }
-        NormalBlock::decode(raw_block_and_check, key, compression_type).map(Block::Normal)
+        NormalBlock::decode_slice(raw_block_and_check, key, compression_type).map(Block::Normal)
     }
 
     pub fn decode(
@@ -298,9 +353,27 @@ impl Block {
         key: Bytes,
         compression_type: CompressionType,
     ) -> Self {
-        // The caller is responsible for validating SSTable integrity before lazy block reads.
-        Self::try_decode(raw_block_and_check, is_large, key, compression_type)
-            .expect("validated SSTable block should decode")
+        let owned = Bytes::copy_from_slice(&raw_block_and_check);
+        let block = Self::try_decode_slice(&owned, is_large, key, compression_type)
+            .expect("validated SSTable block should decode");
+        match &block {
+            Block::Normal(b) => {
+                let _ = b.encoded_data.set((owned, compression_type));
+            }
+            Block::Large(b) => {
+                let _ = b.encoded_bytes.set((owned, compression_type));
+            }
+        }
+        block
+    }
+
+    pub(crate) fn has_empty_value(&self) -> bool {
+        match self {
+            Block::Large(block) => block.value_bytes.is_empty(),
+            Block::Normal(block) => {
+                (0..block.offsets.len()).any(|idx| block.entry_parts(idx).2.is_empty())
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -558,7 +631,7 @@ impl BlockIter {
 
     pub fn peek_next_curr_key(&self) -> Option<Bytes> {
         if self.has_next() {
-            Some(Bytes::copy_from_slice(&self.next_key))
+            Some(self.next_key.clone())
         } else {
             None
         }
@@ -578,7 +651,7 @@ impl BlockIter {
 
     pub fn peek_back_curr_key(&self) -> Option<Bytes> {
         if self.has_next_back() {
-            Some(Bytes::copy_from_slice(&self.prev_key))
+            Some(self.prev_key.clone())
         } else {
             None
         }
@@ -623,15 +696,13 @@ impl BlockIter {
                 let mut right = block.offsets.len();
                 while left < right {
                     let mid = left + (right - left) / 2;
-                    self.seek_to_idx(mid);
-                    debug_assert!(self.has_next());
-                    if self.next_key == key {
-                        return;
-                    }
-                    if self.next_key < key {
-                        left = mid + 1;
-                    } else {
-                        right = mid;
+                    match block.cmp_key_at(mid, key) {
+                        std::cmp::Ordering::Equal => {
+                            self.seek_to_idx(mid);
+                            return;
+                        }
+                        std::cmp::Ordering::Less => left = mid + 1,
+                        std::cmp::Ordering::Greater => right = mid,
                     }
                 }
                 self.seek_to_idx(left);
@@ -654,13 +725,7 @@ impl BlockIter {
                 let mut right = block.offsets.len();
                 while left < right {
                     let mid = left + (right - left) / 2;
-                    self.back_to_idx(mid as isize);
-                    // prev idx <= next idx
-                    if !self.has_next_back() {
-                        return;
-                    }
-                    debug_assert!(self.has_next_back());
-                    if self.prev_key > key {
+                    if block.cmp_key_at(mid, key) == std::cmp::Ordering::Greater {
                         right = mid;
                     } else {
                         left = mid + 1;
@@ -687,15 +752,9 @@ impl BlockIter {
                     self.next_idx = idx;
                     return;
                 }
-                let offset = block.offsets[idx] as usize;
-                self.seek_to_offset(
-                    offset,
-                    *block
-                        .offsets
-                        .get(idx + 1)
-                        .unwrap_or(&(block.data.len() as u16)) as usize,
-                    idx == 0,
-                );
+                let (key, value_range) = block.decode_entry(idx);
+                self.next_key = key;
+                self.next_value_range = value_range;
                 self.next_idx = idx;
             }
             Block::Large(block) => {
@@ -721,15 +780,9 @@ impl BlockIter {
                     self.prev_idx = idx;
                     return;
                 }
-                let offset = block.offsets[idx as usize] as usize;
-                self.back_to_offset(
-                    offset,
-                    *block
-                        .offsets
-                        .get(idx as usize + 1)
-                        .unwrap_or(&(block.data.len() as u16)) as usize,
-                    idx == 0,
-                );
+                let (key, value_range) = block.decode_entry(idx as usize);
+                self.prev_key = key;
+                self.prev_value_range = value_range;
                 self.prev_idx = idx;
             }
             Block::Large(block) => {
@@ -742,54 +795,6 @@ impl BlockIter {
                 self.prev_key = block.key.clone();
                 self.prev_value_range = 0..block.value_bytes.len();
                 self.prev_idx = idx;
-            }
-        }
-    }
-
-    fn seek_to_offset(&mut self, offset: usize, offset_end: usize, is_first: bool) {
-        match self.block.as_ref() {
-            Block::Normal(block) => {
-                if is_first {
-                    self.next_key = self.first_key.clone();
-                    self.next_value_range = offset..offset_end;
-                    return;
-                }
-                let mut rest = &block.data[offset..];
-                let common_prefix_len = rest.get_u8() as usize;
-                let key_suffix_len = rest.get_u16_le() as usize;
-                let mut next_key = Vec::with_capacity(common_prefix_len + key_suffix_len);
-                next_key.extend_from_slice(&self.first_key[..common_prefix_len]);
-                next_key.extend_from_slice(&rest[..key_suffix_len]);
-                self.next_key = next_key.into();
-                let value_start = offset + SIZE_OF_U8 + SIZE_OF_U16 + key_suffix_len;
-                self.next_value_range = value_start..offset_end;
-            }
-            Block::Large(_) => {
-                unreachable!()
-            }
-        }
-    }
-
-    fn back_to_offset(&mut self, offset: usize, offset_end: usize, is_first: bool) {
-        match self.block.as_ref() {
-            Block::Normal(block) => {
-                if is_first {
-                    self.prev_key = self.first_key.clone();
-                    self.prev_value_range = offset..offset_end;
-                    return;
-                }
-                let mut rest = &block.data[offset..];
-                let common_prefix_len = rest.get_u8() as usize;
-                let key_suffix_len = rest.get_u16_le() as usize;
-                let mut prev_key = Vec::with_capacity(common_prefix_len + key_suffix_len);
-                prev_key.extend_from_slice(&self.first_key[..common_prefix_len]);
-                prev_key.extend_from_slice(&rest[..key_suffix_len]);
-                self.prev_key = prev_key.into();
-                let value_start = offset + SIZE_OF_U8 + SIZE_OF_U16 + key_suffix_len;
-                self.prev_value_range = value_start..offset_end;
-            }
-            Block::Large(_) => {
-                unreachable!()
             }
         }
     }

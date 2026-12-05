@@ -4,8 +4,12 @@ use loro_internal::{
     cursor::PosType, handler::UpdateOptions, loro::ExportMode, LoroDoc, UndoManager,
 };
 
+/// Items that remote edits left with no effect are skipped by the undo call
+/// that meets them, without a pop callback, and the call performs the first
+/// item that has an effect (context/undo-history-boundaries.md, "Dead steps
+/// are skipped"). Nothing happens to them before that.
 #[test]
-fn consecutive_noops_consume_one_item_and_notify_once() {
+fn dead_items_are_skipped_without_pop_callbacks() {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -26,6 +30,62 @@ fn consecutive_noops_consume_one_item_and_notify_once() {
     text.insert(0, "a", PosType::Unicode).unwrap();
     doc.commit_then_renew();
     text.insert(1, "b", PosType::Unicode).unwrap();
+    doc.commit_then_renew();
+
+    let other = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
+    other.set_peer_id(2).unwrap();
+    other
+        .get_text("text")
+        .delete(0, 2, PosType::Unicode)
+        .unwrap();
+    doc.import(&other.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    let before = doc.get_deep_value();
+    // The import leaves the stack as it is.
+    assert_eq!(undo.undo_count(), 3);
+    assert_eq!(pops.load(Ordering::Relaxed), 0);
+
+    // One call skips both text items and undoes the map edit.
+    assert!(undo.undo().unwrap());
+    assert!(doc.get_map("map").get("prior").is_none());
+    assert_eq!(pops.load(Ordering::Relaxed), 1);
+    assert!(!undo.can_undo());
+    assert_eq!(undo.redo_count(), 1);
+    assert!(!undo.undo().unwrap());
+    assert_eq!(pops.load(Ordering::Relaxed), 1);
+    assert!(undo.redo().unwrap());
+    assert_eq!(doc.get_deep_value(), before);
+}
+
+/// Items that cannot be judged without reading history are never skipped:
+/// each undo performs one of them, with one pop callback, also when it
+/// writes nothing (text marks are not recorded).
+#[test]
+fn consecutive_noops_consume_one_item_and_notify_once() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let doc = LoroDoc::new_auto_commit();
+    doc.set_peer_id(1).unwrap();
+    let text = doc.get_text("text");
+    text.insert(0, "ab", PosType::Unicode).unwrap();
+    doc.commit_then_renew();
+    let undo = UndoManager::new(&doc);
+    undo.set_merge_interval(0);
+    let pops = Arc::new(AtomicUsize::new(0));
+    let popped = pops.clone();
+    undo.set_on_pop(Some(Box::new(move |_, _, _| {
+        popped.fetch_add(1, Ordering::Relaxed);
+    })));
+    doc.get_map("map").insert("prior", 42).unwrap();
+    doc.commit_then_renew();
+    text.mark(0, 1, "bold", true.into(), PosType::Unicode)
+        .unwrap();
+    doc.commit_then_renew();
+    text.mark(1, 2, "bold", true.into(), PosType::Unicode)
+        .unwrap();
     doc.commit_then_renew();
 
     let other = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();

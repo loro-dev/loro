@@ -1,7 +1,6 @@
 //! Concurrent first-create convergence and basic merging.
 
-#[path = "common.rs"]
-mod common;
+use super::common;
 use common::{doc, sync};
 
 use loro_internal::{cursor::PosType, event::Index, handler::ValueOrHandler, HandlerTrait, ToJson};

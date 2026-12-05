@@ -1526,6 +1526,7 @@ impl ChangeStore {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_kv_backend(&self, new_backend: Box<dyn KvStore>) {
         *self.external_kv.lock() = new_backend;
     }
@@ -1842,13 +1843,18 @@ impl ChangeStore {
         if self.corrupt_block_error().is_err() {
             return;
         }
-        for mut span in latest_vv.sub_iter(start_vv) {
-            let counter_lower_bound = shallow_since_vv.get(&span.peer).copied().unwrap_or(0);
-            span.counter.start = span.counter.start.max(counter_lower_bound);
-            span.counter.end = span.counter.end.max(counter_lower_bound);
-            if span.counter.start >= span.counter.end {
-                continue;
-            }
+        let mut spans: Vec<IdSpan> = latest_vv
+            .sub_iter(start_vv)
+            .filter_map(|mut span| {
+                let counter_lower_bound = shallow_since_vv.get(&span.peer).copied().unwrap_or(0);
+                span.counter.start = span.counter.start.max(counter_lower_bound);
+                span.counter.end = span.counter.end.max(counter_lower_bound);
+                (span.counter.start < span.counter.end).then_some(span)
+            })
+            .collect();
+        // Sort by peer so SSTable lookups advance sequentially instead of thrashing block cache.
+        spans.sort_unstable_by_key(|s| s.peer);
+        for span in spans {
             if self.stream_span_blocks(span, w).is_err() {
                 return;
             }
@@ -1883,8 +1889,9 @@ fn compact_parsed_blocks_in(inner: &mut ChangeStoreInner) {
         let is_tail = seen_tail_peers.insert(block.peer);
         if is_tail {
             if let ChangesBlockContent::Both(_, b) = &block.content {
-                let detached = b.detached_clone();
-                *Arc::make_mut(block).content_mut() = ChangesBlockContent::Bytes(detached);
+                // `ChangesBlock::from_bytes` already copied a small block out of its KV block.
+                let b = b.clone();
+                *Arc::make_mut(block).content_mut() = ChangesBlockContent::Bytes(b);
             }
         } else if block.flushed {
             to_remove.push(*id);
@@ -2019,41 +2026,40 @@ mod mut_external_kv {
             let mut max_next_lamport: Lamport = 0;
             let mut max_timestamp = Timestamp::default();
 
-            // Many-peer snapshots typically have one block per peer starting at counter 0.
             // Because `ID::to_bytes()` is big-endian `(peer, counter)`, nonnegative IDs sorted
-            // by `(peer, 0)` match the SSTable's byte-lexicographic key order, allowing one
-            // sequential cursor pass instead of N binary searches.
-            if inner.mem_parsed_kv.is_empty()
-                && ids.len() >= 64
-                && ids.iter().all(|id| id.counter == 0)
-            {
+            // by `(peer, counter)` match the SSTable's byte-lexicographic key order, allowing one
+            // sequential cursor pass instead of N binary searches (even when some peers have counter > 0).
+            // Trade-off: this scans every block between `(first_peer, 0)` and `last_id`, which wins
+            // on dense multi-peer frontiers while staying linear in the spanned block range.
+            if inner.mem_parsed_kv.is_empty() && ids.len() >= 64 {
                 drop(inner);
-                let first_key = ids.first().unwrap().to_bytes();
+                let first_key = ID::new(ids.first().unwrap().peer, 0).to_bytes();
                 let last_key = ids.last().unwrap().to_bytes();
                 let mut scan = store
                     .scan(Bound::Included(&first_key), Bound::Included(&last_key))
                     .filter(|(k, _)| k.len() == 12);
                 let mut current = scan.next();
+                let mut last_le: Option<(Bytes, Bytes)> = None;
                 for &id in &ids {
                     let target_key = id.to_bytes();
                     while current
                         .as_ref()
-                        .is_some_and(|(k, _)| k.as_ref() < target_key.as_slice())
+                        .is_some_and(|(k, _)| k.as_ref() <= target_key.as_slice())
                     {
+                        last_le = current.take();
                         current = scan.next();
                     }
-                    let Some((k, bytes)) = current.take() else {
+                    let Some((k, bytes)) = last_le.as_ref() else {
                         return Err(LoroError::DecodeDataCorruptionError);
                     };
-                    if k.as_ref() != target_key.as_slice() {
+                    if ID::from_bytes(k).peer != id.peer {
                         return Err(LoroError::DecodeDataCorruptionError);
                     }
-                    let (lp, ts) = decode_lamport_and_timestamp_at(&bytes, id, None)
+                    let (lp, ts) = decode_lamport_and_timestamp_at(bytes, id, None)
                         .map_err(|_| LoroError::DecodeDataCorruptionError)?
                         .ok_or(LoroError::DecodeDataCorruptionError)?;
                     max_next_lamport = max_next_lamport.max(lp + 1);
                     max_timestamp = max_timestamp.max(ts);
-                    current = scan.next();
                 }
                 return Ok((max_next_lamport, max_timestamp));
             }
@@ -2115,7 +2121,10 @@ mod mut_external_kv {
                         counter_start
                     );
                     if counter_start > block.counter_range.0 {
-                        assert!(store.get(&id_bytes).is_some());
+                        // `external_vv` and `external_kv` are always updated together under lock;
+                        // keep this invariant check debug-only so release flushes do not decompress
+                        // or read from disk an old block that is immediately overwritten below.
+                        debug_assert!(store.get(&id_bytes).is_some());
                     }
                     external_vv.insert(id.peer, block.counter_range.1);
                     let bytes = block.to_bytes(&self.arena);
@@ -2887,7 +2896,7 @@ mod mut_inner_kv {
                         continue;
                     }
 
-                    let block = match ChangesBlock::from_bytes(bytes.clone()) {
+                    let block = match ChangesBlock::from_bytes(bytes) {
                         Ok(block) => block,
                         Err(err) => {
                             warn!(?id, ?err, "failed to decode external change block");
@@ -3013,9 +3022,11 @@ impl BlockOpRef {
 }
 
 impl ChangesBlock {
+    /// Every caller keeps the block in `mem_parsed_kv`, so once the header is valid a
+    /// small block is copied out of the KV block it was read from (`detach_small_kv_value`).
     fn from_bytes(bytes: Bytes) -> LoroResult<Self> {
         let len = bytes.len();
-        let bytes = ChangesBlockBytes::new(bytes);
+        let mut bytes = ChangesBlockBytes::new(bytes);
         bytes.ensure_header()?;
         let header = bytes
             .header
@@ -3053,6 +3064,8 @@ impl ChangesBlock {
                     LoroError::DecodeError("Decode block error: lamport overflow".into())
                 })?,
         );
+        // The decoded header owns its data, so it does not borrow the bytes being replaced.
+        bytes.bytes = crate::utils::detach_small_kv_value(std::mem::take(&mut bytes.bytes));
         let content = ChangesBlockContent::Bytes(bytes);
         Ok(Self {
             peer,
@@ -3401,19 +3414,6 @@ impl ChangesBlockBytes {
         }
     }
 
-    fn detached_clone(&self) -> Self {
-        let bytes = if self.bytes.len() <= 3072 {
-            Bytes::copy_from_slice(&self.bytes)
-        } else {
-            self.bytes.clone()
-        };
-        Self {
-            bytes,
-            header: self.header.clone(),
-            body_verified: self.body_verified.clone(),
-        }
-    }
-
     fn ensure_header(&self) -> LoroResult<()> {
         self.header
             .get_or_try_init(|| decode_header(&self.bytes).map(Arc::new))?;
@@ -3662,7 +3662,7 @@ mod test {
             let bytes = local.change_store.unparsed_block_bytes(id).unwrap();
             assert_ne!(
                 bytes.as_ref(),
-                block_encode::encode_block(&[change.clone()], &incoming.arena)
+                block_encode::encode_block(std::slice::from_ref(&change), &incoming.arena)
             );
             let suffix = local
                 .check_and_trim_known_part_in_arena(

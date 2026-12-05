@@ -124,7 +124,7 @@ impl ElementRemap {
                 let list = state
                     .arena
                     .id_to_idx(list_cid)
-                    .filter(|idx| !state.is_deleted(*idx));
+                    .filter(|idx| !state.is_deleted_uncached(*idx));
                 while let Some(&next) = table.get(&id) {
                     if !step.is_before(next.to_id()) {
                         return id;
@@ -1631,6 +1631,18 @@ pub(crate) fn prepare(
 impl Plan {
     pub(crate) fn is_native(&self) -> bool {
         matches!(self.kind, PlanKind::Native { .. })
+    }
+
+    /// Applying the plan writes no op: an identity plan with no edit. (The
+    /// anchors of an edit say where it goes, not whether there is one, so
+    /// this holds for a plan prepared before `complete_anchors`.)
+    pub(crate) fn writes_nothing(&self) -> bool {
+        match &self.kind {
+            PlanKind::Native { edits, preflight } => {
+                edits.is_empty() && preflight.creates.is_empty()
+            }
+            PlanKind::Recreated { .. } => false,
+        }
     }
 
     pub(crate) fn preflight(&self) -> Option<&NativePreflight> {

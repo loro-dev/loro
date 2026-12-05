@@ -29,18 +29,38 @@ impl LoroDoc {
     }
 }
 
+/// Lock-free handle letting `DocState` observe whether the document's `Observer`
+/// still has any active root or container subscribers without taking locks or
+/// retaining subscriber callbacks.
+#[derive(Clone)]
+pub(crate) struct ObserverActivity {
+    root_non_empty: Arc<crate::sync::AtomicBool>,
+    container_non_empty: Arc<crate::sync::AtomicBool>,
+}
+
+impl ObserverActivity {
+    #[inline]
+    pub(crate) fn has_subscribers(&self) -> bool {
+        self.root_non_empty
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .container_non_empty
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 struct ObserverInner {
-    subscriber_set: SubscriberSet<Option<ContainerIdx>, Subscriber>,
+    root_subs: SubscriberSet<(), Subscriber>,
+    container_subs: SubscriberSet<ContainerIdx, Subscriber>,
     queue: Arc<Mutex<VecDeque<DocDiff>>>,
-    has_container_subs: std::sync::atomic::AtomicBool,
 }
 
 impl Default for ObserverInner {
     fn default() -> Self {
         Self {
-            subscriber_set: SubscriberSet::new(),
+            root_subs: SubscriberSet::new(),
+            container_subs: SubscriberSet::new(),
             queue: Arc::new(Mutex::new(VecDeque::new())),
-            has_container_subs: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -64,22 +84,29 @@ impl Observer {
         }
     }
 
+    pub(crate) fn activity(&self) -> ObserverActivity {
+        ObserverActivity {
+            root_non_empty: self.inner.root_subs.non_empty_flag(),
+            container_non_empty: self.inner.container_subs.non_empty_flag(),
+        }
+    }
+
     pub fn subscribe(&self, id: &ContainerID, callback: Subscriber) -> Subscription {
         let idx = self.arena.register_container(id);
-        let inner = &self.inner;
-        inner
-            .has_container_subs
-            .store(true, std::sync::atomic::Ordering::Release);
-        let (sub, enable) = inner.subscriber_set.insert(Some(idx), callback);
+        let (sub, enable) = self.inner.container_subs.insert(idx, callback);
         enable();
         sub
     }
 
     pub fn subscribe_root(&self, callback: Subscriber) -> Subscription {
-        let inner = &self.inner;
-        let (sub, enable) = inner.subscriber_set.insert(None, callback);
+        let (sub, enable) = self.inner.root_subs.insert((), callback);
         enable();
         sub
+    }
+
+    #[inline]
+    pub(crate) fn is_empty_fast(&self) -> bool {
+        self.inner.root_subs.is_empty_fast() && self.inner.container_subs.is_empty_fast()
     }
 
     pub(crate) fn emit(&self, doc_diff: DocDiff) {
@@ -99,35 +126,42 @@ impl Observer {
     /// A subscriber that panics does not stop the others; its panic is put in `panic`.
     fn emit_inner(&self, doc_diff: DocDiff, panic: &mut DeferredPanic) -> bool {
         let inner = &self.inner;
-        if inner.subscriber_set.is_empty_fast() {
+        if self.is_empty_fast() {
             return true;
         }
-        let has_container_subs = inner
-            .has_container_subs
-            .load(std::sync::atomic::Ordering::Acquire);
         let mut container_events_map: FxHashMap<ContainerIdx, SmallVec<[&ContainerDiff; 1]>> =
             Default::default();
-        if has_container_subs {
-            for container_diff in doc_diff.diff.iter() {
+        if !inner.container_subs.is_empty_fast() {
+            // Resolve ancestors BEFORE locking `container_subs` so `container_subs`'s mutex
+            // stays a leaf lock and never nests over `arena` / `kv` / `change_store`.
+            let mut candidates: SmallVec<[(usize, ContainerIdx); 8]> = SmallVec::new();
+            for (diff_idx, container_diff) in doc_diff.diff.iter().enumerate() {
                 self.arena
                     .with_ancestors(container_diff.idx, |ancestor, _| {
-                        if inner.subscriber_set.may_include(&Some(ancestor)) {
+                        candidates.push((diff_idx, ancestor));
+                    });
+            }
+            if !candidates.is_empty() {
+                inner.container_subs.with_included_checker(|may_include| {
+                    for (diff_idx, ancestor) in candidates {
+                        if may_include(&ancestor) {
                             container_events_map
                                 .entry(ancestor)
                                 .or_default()
-                                .push(container_diff);
+                                .push(&doc_diff.diff[diff_idx]);
                         }
-                    });
+                    }
+                });
             }
         }
 
         {
             // Check whether we are calling events recursively.
             // If so, push the event to the queue
-            if inner.subscriber_set.is_recursive_calling(&None)
+            if inner.root_subs.is_recursive_calling(&())
                 || container_events_map
                     .keys()
-                    .any(|x| inner.subscriber_set.is_recursive_calling(&Some(*x)))
+                    .any(|x| inner.container_subs.is_recursive_calling(x))
             {
                 drop(container_events_map);
                 inner.queue.lock().push_back(doc_diff);
@@ -138,8 +172,8 @@ impl Observer {
         for (container_idx, container_diffs) in container_events_map {
             panic.run(|| {
                 inner
-                    .subscriber_set
-                    .retain(&Some(container_idx), &mut |callback| {
+                    .container_subs
+                    .retain(&container_idx, &mut |callback| {
                         (callback)(DiffEvent {
                             current_target: Some(
                                 self.arena.get_container_id(container_idx).unwrap(),
@@ -153,20 +187,22 @@ impl Observer {
             });
         }
 
-        let events: SmallVec<[&ContainerDiff; 4]> = doc_diff.diff.iter().collect();
-        panic.run(|| {
-            inner
-                .subscriber_set
-                .retain(&None, &mut |callback| {
-                    (callback)(DiffEvent {
-                        current_target: None,
-                        events: &events,
-                        event_meta: &doc_diff,
-                    });
-                    true
-                })
-                .unwrap()
-        });
+        if !inner.root_subs.is_empty_fast() {
+            let events: SmallVec<[&ContainerDiff; 4]> = doc_diff.diff.iter().collect();
+            panic.run(|| {
+                inner
+                    .root_subs
+                    .retain(&(), &mut |callback| {
+                        (callback)(DiffEvent {
+                            current_target: None,
+                            events: &events,
+                            event_meta: &doc_diff,
+                        });
+                        true
+                    })
+                    .unwrap()
+            });
+        }
 
         true
     }

@@ -1476,7 +1476,7 @@ fn quota_rejected_batches_leave_state_and_history_together() {
         max_doc_bytes: Some(doc.memory_stats().total_bytes + 1024),
         ..Default::default()
     });
-    let res = doc.import_batch(&[update.clone()]);
+    let res = doc.import_batch(std::slice::from_ref(&update));
     assert!(res.is_err());
     assert_eq!(doc_shape(&doc), before);
     assert!(!doc.is_detached());

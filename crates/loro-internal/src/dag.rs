@@ -137,10 +137,6 @@ pub(crate) trait DagUtils: Dag {
         self.try_find_path(from, to).unwrap()
     }
     fn try_find_path(&self, from: &Frontiers, to: &Frontiers) -> LoroResult<VersionVectorDiff>;
-    #[cfg(test)]
-    fn iter_causal(&self, from: Frontiers, target: IdSpanVector) -> DagCausalIter<'_, Self>
-    where
-        Self: Sized;
     #[allow(unused)]
     fn iter(&self) -> DagIterator<'_, Self::Node>
     where
@@ -282,15 +278,6 @@ impl<T: Dag + ?Sized> DagUtils for T {
         Self: Sized,
     {
         iter_dag_with_vv(self)
-    }
-
-    #[inline(always)]
-    #[cfg(test)]
-    fn iter_causal(&self, from: Frontiers, target: IdSpanVector) -> DagCausalIter<'_, Self>
-    where
-        Self: Sized,
-    {
-        DagCausalIter::new(self, from, target)
     }
 
     #[inline(always)]
@@ -883,20 +870,60 @@ where
             return Ok(ids.clone());
         }
 
-        let mut ids = ids_to_ord_id_spans(ids, get)?.expect("meet candidates should be in dag");
-        ids.sort_unstable();
-        let mut frontiers = Vec::with_capacity(ids.len());
-        for id in ids.iter().rev() {
-            let mut should_insert = true;
-            for frontier in frontiers.iter().rev() {
-                if contains_in_ancestors(get, *frontier, id)? {
-                    should_insert = false;
+        let mut spans = ids_to_ord_id_spans(ids, get)?.expect("meet candidates should be in dag");
+        spans.sort_unstable();
+
+        // Single shared ancestor walk from the largest-lamport candidates down:
+        // every ancestor node is expanded at most once across all kept heads.
+        // Because the max-heap pops larger `lamport_last` first, for any shared
+        // `id_start()` the longest span is always popped first.
+        let mut targets_by_peer: FxHashMap<PeerID, smallvec::SmallVec<[Counter; 1]>> =
+            FxHashMap::default();
+        for span in &spans {
+            targets_by_peer
+                .entry(span.id.peer)
+                .or_default()
+                .push(span.id_last().counter);
+        }
+        let mut covered: FxHashSet<ID> = FxHashSet::default();
+        let mut visited: FxHashSet<ID> = FxHashSet::default();
+        let mut heap: BinaryHeap<OrdIdSpan> = BinaryHeap::new();
+        let mut frontiers = Vec::with_capacity(spans.len());
+
+        for span in spans.into_iter().rev() {
+            let target_id = span.id_last();
+            let target_lp = span.lamport_last();
+            while let Some(top) = heap.peek() {
+                if top.lamport_last() < target_lp {
                     break;
+                }
+                let node = heap.pop().unwrap();
+                if let Some(peer_targets) = targets_by_peer.get_mut(&node.id.peer) {
+                    let start_c = node.id.counter;
+                    let end_c = node.id_last().counter;
+                    peer_targets.retain(|ctr| {
+                        let ctr = *ctr;
+                        if ctr >= start_c && ctr <= end_c {
+                            covered.insert(ID::new(node.id.peer, ctr));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                if !visited.insert(node.id_start()) {
+                    continue;
+                }
+                if let Some(deps) = deps_to_ord_id_spans(&node, get)? {
+                    for dep in deps {
+                        heap.push(dep);
+                    }
                 }
             }
 
-            if should_insert {
-                frontiers.push(id.id_last());
+            if !covered.contains(&target_id) {
+                frontiers.push(target_id);
+                heap.push(span);
             }
         }
 
@@ -998,23 +1025,27 @@ where
         frontiers: &Frontiers,
         tips: &FxHashSet<ID>,
     ) -> LoroResult<bool> {
-        let mut remaining = Vec::with_capacity(tips.len());
+        if tips.is_empty() {
+            return Ok(true);
+        }
+
+        let mut remaining_by_peer: FxHashMap<PeerID, smallvec::SmallVec<[(Counter, Lamport); 1]>> =
+            FxHashMap::default();
+        let mut remaining_count = 0usize;
+        let mut min_lamport = Lamport::MAX;
         for id in tips.iter() {
             let Some(span) = OrdIdSpan::from_dag_node(*id, get)? else {
                 return Ok(false);
             };
-            remaining.push(span);
+            let lp = span.lamport_last();
+            min_lamport = min_lamport.min(lp);
+            remaining_by_peer
+                .entry(span.id.peer)
+                .or_default()
+                .push((span.id_last().counter, lp));
+            remaining_count += 1;
         }
 
-        if remaining.is_empty() {
-            return Ok(true);
-        }
-
-        let mut min_lamport = remaining
-            .iter()
-            .map(|tip| tip.lamport_last())
-            .min()
-            .unwrap();
         let mut visited = FxHashSet::default();
         let mut pending = Vec::new();
         for frontier in frontiers.iter() {
@@ -1024,18 +1055,39 @@ where
         }
 
         while let Some(node) = pending.pop() {
-            let len_before = remaining.len();
-            remaining.retain(|tip| !node.contains_id(tip.id_last()));
-            if remaining.is_empty() {
-                return Ok(true);
-            }
-
-            if remaining.len() != len_before {
-                min_lamport = remaining
-                    .iter()
-                    .map(|tip| tip.lamport_last())
-                    .min()
-                    .unwrap();
+            if let Some(peer_tips) = remaining_by_peer.get_mut(&node.id.peer) {
+                let start_c = node.id.counter;
+                let end_c = node.id_last().counter;
+                let before = peer_tips.len();
+                let mut removed_min = false;
+                peer_tips.retain(|entry| {
+                    let (ctr, lp) = *entry;
+                    if ctr >= start_c && ctr <= end_c {
+                        if lp == min_lamport {
+                            removed_min = true;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let removed = before - peer_tips.len();
+                if removed > 0 {
+                    remaining_count -= removed;
+                    if peer_tips.is_empty() {
+                        remaining_by_peer.remove(&node.id.peer);
+                    }
+                    if remaining_count == 0 {
+                        return Ok(true);
+                    }
+                    if removed_min {
+                        min_lamport = remaining_by_peer
+                            .values()
+                            .flat_map(|v| v.iter().map(|&(_, lp)| lp))
+                            .min()
+                            .unwrap();
+                    }
+                }
             }
 
             // Ancestors of `node` all have lamport strictly below the node's
@@ -1080,13 +1132,19 @@ where
         right: &Frontiers,
     ) -> LoroResult<bool> {
         let left_ids: FxHashSet<ID> = left.iter().collect();
-        let is_old = |id: ID| -> LoroResult<bool> {
+        let mut old_memo: FxHashMap<ID, bool> = FxHashMap::default();
+        let mut is_old = |id: ID| -> LoroResult<bool> {
             if left_ids.contains(&id) {
                 return Ok(true);
             }
+            if let Some(&cached) = old_memo.get(&id) {
+                return Ok(cached);
+            }
             let mut single = FxHashSet::default();
             single.insert(id);
-            all_tips_covered_by_ancestors(get, left, &single)
+            let res = all_tips_covered_by_ancestors(get, left, &single)?;
+            old_memo.insert(id, res);
+            Ok(res)
         };
 
         let mut visited: FxHashSet<ID> = FxHashSet::default();
@@ -1133,40 +1191,6 @@ where
         }
 
         Ok(true)
-    }
-
-    fn contains_in_ancestors<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>(
-        get: &'a F,
-        frontier: ID,
-        target: &OrdIdSpan<'_>,
-    ) -> LoroResult<bool> {
-        let mut visited = FxHashSet::default();
-        let mut pending = Vec::new();
-        let Some(node) = OrdIdSpan::from_dag_node(frontier, get)? else {
-            return Ok(false);
-        };
-        pending.push(node);
-        while let Some(node) = pending.pop() {
-            if node.contains_id(target.id_last()) {
-                return Ok(true);
-            }
-
-            if node.lamport_last() < target.lamport_last() {
-                continue;
-            }
-
-            if !visited.insert(node.id_start()) {
-                continue;
-            }
-
-            if let Some(deps) = deps_to_ord_id_spans(&node, get)? {
-                for dep in deps {
-                    pending.push(dep);
-                }
-            }
-        }
-
-        Ok(false)
     }
 
     // The third tuple item carries the dependency tips at which this path first

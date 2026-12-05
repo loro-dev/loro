@@ -2,6 +2,7 @@ import { execFile as execFileCb } from "node:child_process";
 import {
   cp,
   mkdir,
+  readFile,
   readdir,
   rm,
   stat,
@@ -315,6 +316,29 @@ const cases = {
     command: ["pnpm", "exec", "next", "build", "--webpack"],
     inspect: { dir: ".next", noWasmAsset: true, noWasmWrapper: true },
   },
+  "cloudflare-worker": {
+    description: "Cloudflare Worker (wrangler + workerd) bundle with bare loro-crdt import",
+    dependencies: {},
+    devDependencies: {
+      wrangler: "^4.106.0",
+    },
+    setup: setupCloudflareWorker,
+    command: [
+      "pnpm",
+      "exec",
+      "wrangler",
+      "deploy",
+      "--dry-run",
+      "--outdir",
+      "dist",
+    ],
+    inspect: {
+      dir: "dist",
+      wasmAsset: true,
+      noWasmWrapper: true,
+      noXhrLoader: true,
+    },
+  },
 };
 
 function viteCase(name, packageName, version) {
@@ -568,6 +592,37 @@ export default function Smoke() {
   );
 }
 
+async function setupCloudflareWorker(dir) {
+  await mkdir(path.join(dir, "src"), { recursive: true });
+  await writeFile(
+    path.join(dir, "wrangler.jsonc"),
+    `${JSON.stringify(
+      {
+        name: "loro-workerd-smoke",
+        main: "src/worker.js",
+        compatibility_date: "2025-01-01",
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  await writeFile(
+    path.join(dir, "src/worker.js"),
+    `import { LoroDoc } from "loro-crdt";
+
+export default {
+  async fetch() {
+    const doc = new LoroDoc();
+    const map = doc.getMap("map");
+    const text = map.ensureMergeableText("text");
+    text.insert(0, "mergeable-smoke");
+    return Response.json(doc.toJSON());
+  },
+};
+`,
+  );
+}
+
 async function copyBrowserWasm(dir, outputRelativePath) {
   const source = path.join(
     dir,
@@ -673,6 +728,20 @@ async function inspectOutput(dir, inspect) {
     throw new Error(
       `Unexpected wasm wrapper chunk(s): ${wasmWrapperFiles.join(", ")}`,
     );
+  }
+
+  if (inspect.noXhrLoader) {
+    const jsFiles = files.filter(
+      (file) => file.endsWith(".js") || file.endsWith(".mjs"),
+    );
+    for (const file of jsFiles) {
+      const content = await readFile(file, "utf8");
+      if (content.includes("XMLHttpRequest")) {
+        throw new Error(
+          `Unexpected browser synchronous XHR loader in ${file}`,
+        );
+      }
+    }
   }
 }
 

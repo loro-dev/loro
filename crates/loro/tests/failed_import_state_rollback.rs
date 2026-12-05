@@ -216,7 +216,7 @@ fn retrying_a_failed_import_is_rejected_again() {
         }
     }
     // Also through `import_batch`.
-    assert!(doc.import_batch(&[bad.clone()]).is_err());
+    assert!(doc.import_batch(std::slice::from_ref(&bad)).is_err());
     assert!(doc.import(&bad).is_err());
     assert_eq!(
         doc.get_deep_value().to_json_value(),

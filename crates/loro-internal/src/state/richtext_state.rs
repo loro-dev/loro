@@ -164,6 +164,42 @@ impl RichtextState {
         }
     }
 
+    fn find_style_start_pos(&mut self, style: &Arc<StyleOp>) -> Pos {
+        if let Some((entity_index, event_index)) = self
+            .state
+            .get_mut()
+            .unclosed_start_entity_and_event_index(style.id())
+        {
+            return Pos {
+                entity_index,
+                event_index,
+            };
+        }
+        let mut pos = Pos {
+            entity_index: 0,
+            event_index: 0,
+        };
+
+        for c in self.state.get_mut().iter_chunk() {
+            match c {
+                RichtextStateChunk::Style {
+                    style: s,
+                    anchor_type: AnchorType::Start,
+                } if style == s => {
+                    break;
+                }
+                RichtextStateChunk::Text(t) => {
+                    pos.entity_index += t.unicode_len() as usize;
+                    pos.event_index += t.event_len() as usize;
+                }
+                RichtextStateChunk::Style { .. } => {
+                    pos.entity_index += 1;
+                }
+            }
+        }
+        pos
+    }
+
     fn get_style_start(
         &mut self,
         style_starts: &mut FxHashMap<Arc<StyleOp>, Pos>,
@@ -172,32 +208,7 @@ impl RichtextState {
         self.update_version();
         match style_starts.remove(style) {
             Some(x) => x,
-            None => {
-                // this should happen rarely, so it should be fine to scan
-                let mut pos = Pos {
-                    entity_index: 0,
-                    event_index: 0,
-                };
-
-                for c in self.state.get_mut().iter_chunk() {
-                    match c {
-                        RichtextStateChunk::Style {
-                            style: s,
-                            anchor_type: AnchorType::Start,
-                        } if style == s => {
-                            break;
-                        }
-                        RichtextStateChunk::Text(t) => {
-                            pos.entity_index += t.unicode_len() as usize;
-                            pos.event_index += t.event_len() as usize;
-                        }
-                        RichtextStateChunk::Style { .. } => {
-                            pos.entity_index += 1;
-                        }
-                    }
-                }
-                pos
-            }
+            None => self.find_style_start_pos(style),
         }
     }
 
@@ -286,31 +297,15 @@ impl RichtextState {
         in_step: impl Fn(&StyleOp) -> bool,
         may_revert: impl Fn(&StyleOp) -> bool,
         diff_styled: &[std::ops::Range<usize>],
-        step_ops: usize,
+        has_step_ops: bool,
     ) -> Option<crate::container::richtext::richtext_state::UndoStyleOverrides> {
         self.state
             .get_mut()
-            .undo_style_overrides(in_step, may_revert, diff_styled, step_ops)
+            .undo_style_overrides(in_step, may_revert, diff_styled, has_step_ops)
     }
 
     pub(crate) fn get_delta(&mut self) -> Vec<TextDelta> {
-        let mut delta = Vec::new();
-        for span in self.state.get_mut().iter() {
-            // Compare effective styles here; incremental diffs must keep null removals.
-            let next_attr = span.attributes.to_option_map_without_null_value();
-            match delta.last_mut() {
-                Some(TextDelta::Insert { insert, attributes }) if &next_attr == attributes => {
-                    insert.push_str(span.text.as_str());
-                    continue;
-                }
-                _ => {}
-            }
-            delta.push(TextDelta::Insert {
-                insert: span.text.as_str().to_string(),
-                attributes: next_attr,
-            })
-        }
-        delta
+        self.state.get_mut().to_text_delta()
     }
 }
 
@@ -380,6 +375,116 @@ mod tests {
             .unwrap();
         assert!(!gap_has_style);
     }
+
+    #[test]
+    fn unclosed_style_start_survives_choppy_plain_text_apply_diff() {
+        use std::sync::{Arc, Weak};
+
+        use append_only_bytes::BytesSlice;
+        use loro_common::{ContainerType, IdFull, LoroValue};
+        use loro_delta::DeltaRope;
+
+        use crate::{
+            container::{
+                idx::ContainerIdx,
+                richtext::{
+                    richtext_state::RichtextStateChunk, AnchorType, StyleOp, TextStyleInfoFlag,
+                },
+            },
+            diff_calc::DiffMode,
+            event::InternalDiff,
+            state::{richtext_state::TextDelta, ContainerState, DiffApplyContext, RichtextState},
+        };
+
+        let idx = ContainerIdx::from_index_and_type(0, ContainerType::Text);
+        let mut state = RichtextState::new(idx, Default::default());
+        let doc = Weak::new();
+        let ctx = || DiffApplyContext {
+            mode: DiffMode::Checkout,
+            doc: &doc,
+        };
+
+        let style = Arc::new(StyleOp {
+            lamport: 0,
+            peer: 1,
+            cnt: 0,
+            key: "bold".into(),
+            value: LoroValue::Bool(true),
+            info: TextStyleInfoFlag::default(),
+        });
+
+        // Seed state with one unclosed `StyleStart` followed by 128 distinct text leaves
+        // (non-contiguous counters keep leaves unmerged so `content_node_len()` is large
+        // enough to satisfy `should_fast_apply`'s cost model).
+        let mut seed: DeltaRope<RichtextStateChunk, ()> = DeltaRope::new();
+        seed.push_insert(
+            RichtextStateChunk::Style {
+                style: style.clone(),
+                anchor_type: AnchorType::Start,
+            },
+            (),
+        );
+        for i in 0..128i32 {
+            seed.push_insert(
+                RichtextStateChunk::new_text(
+                    BytesSlice::from_bytes(b"abcd"),
+                    IdFull::new(2, i * 10, (i * 10) as u32),
+                ),
+                (),
+            );
+        }
+        state
+            .apply_diff(InternalDiff::RichtextRaw(seed), ctx())
+            .unwrap();
+        assert!(state.has_styles());
+        assert!(state.inner_state_mut().content_node_len() >= 64);
+
+        // Apply a choppy plain-text delta (512 edit actions, avg span 1) that would trigger
+        // `should_fast_apply` if it only checked `has_style()` instead of `has_style_anchors()`.
+        let mut choppy: DeltaRope<RichtextStateChunk, ()> = DeltaRope::new();
+        choppy.push_retain(1, ());
+        for i in 0..512i32 {
+            choppy.push_retain(1, ());
+            choppy.push_insert(
+                RichtextStateChunk::new_text(
+                    BytesSlice::from_bytes(b"x"),
+                    IdFull::new(3, i * 2, (i * 2) as u32),
+                ),
+                (),
+            );
+        }
+        state
+            .apply_diff(InternalDiff::RichtextRaw(choppy), ctx())
+            .unwrap();
+        state.check_consistency_between_content_and_style_ranges();
+
+        // Now close the style anchor at the end; `unclosed_starts` must still hold its leaf.
+        let end_entity = state.len_entity();
+        let mut close: DeltaRope<RichtextStateChunk, ()> = DeltaRope::new();
+        close.push_retain(end_entity, ());
+        close.push_insert(
+            RichtextStateChunk::Style {
+                style,
+                anchor_type: AnchorType::End,
+            },
+            (),
+        );
+        state
+            .apply_diff(InternalDiff::RichtextRaw(close), ctx())
+            .unwrap();
+        state.check_consistency_between_content_and_style_ranges();
+
+        let delta = state.get_delta();
+        assert_eq!(delta.len(), 1);
+        match &delta[0] {
+            TextDelta::Insert { insert, attributes } => {
+                assert_eq!(insert.len(), 128 * 4 + 512);
+                let attrs = attributes.as_ref().expect("closed style must apply");
+                assert_eq!(attrs.get("bold"), Some(&LoroValue::Bool(true)));
+            }
+            other => panic!("unexpected delta: {other:?}"),
+        }
+    }
 }
 
 impl Clone for RichtextState {
@@ -419,7 +524,6 @@ impl ContainerState for RichtextState {
         let mut style_starts: FxHashMap<Arc<StyleOp>, Pos> = FxHashMap::default();
         let mut entity_index = 0;
         let mut event_index = 0;
-        let mut new_style_deltas: Vec<TextDiff> = Vec::new();
         for span in richtext.iter() {
             match span {
                 loro_delta::DeltaItem::Retain { len, .. } => {
@@ -511,15 +615,12 @@ impl ContainerState for RichtextState {
                         // Insertions
                         match value {
                             RichtextStateChunk::Text(s) => {
-                                let (pos, styles) =
-                                    self.state.get_mut().insert_elem_at_entity_index(
-                                        entity_index,
-                                        RichtextStateChunk::Text(s.clone()),
-                                    );
-                                // PERF: this can be optimized
-                                let insert_styles = Into::<StyleMeta>::into(styles.clone())
-                                    .to_option_map()
-                                    .unwrap_or_default();
+                                let (pos, styles) = self
+                                    .state
+                                    .get_mut()
+                                    .insert_text_at_entity_index(entity_index, s.clone());
+                                let insert_styles =
+                                    StyleMeta::from(styles).to_option_map().unwrap_or_default();
 
                                 if pos > event_index {
                                     ans.push_retain(pos - event_index, Default::default());
@@ -531,13 +632,11 @@ impl ContainerState for RichtextState {
                                 );
                             }
                             RichtextStateChunk::Style { anchor_type, style } => {
-                                let (new_event_index, _) =
-                                    self.state.get_mut().insert_elem_at_entity_index(
+                                let (new_event_index, anchor_leaf) =
+                                    self.state.get_mut().insert_style_anchor_at_entity_index(
                                         entity_index,
-                                        RichtextStateChunk::Style {
-                                            style: style.clone(),
-                                            anchor_type: *anchor_type,
-                                        },
+                                        style.clone(),
+                                        *anchor_type,
                                     );
 
                                 if new_event_index > event_index {
@@ -573,6 +672,7 @@ impl ContainerState for RichtextState {
                                             self.state.get_mut().annotate_style_range_with_event(
                                                 start_entity_index..entity_index + 1,
                                                 style.clone(),
+                                                anchor_leaf,
                                             );
                                         for (s, l) in event {
                                             delta.push_retain(
@@ -582,7 +682,10 @@ impl ContainerState for RichtextState {
                                         }
 
                                         delta.chop();
-                                        new_style_deltas.push(delta);
+                                        // Compose in anchor order with the removals: an
+                                        // annotation snapshots the range's styles, so a
+                                        // style removed after it must win.
+                                        style_delta.compose(&delta);
                                     }
                                 }
                             }
@@ -594,9 +697,6 @@ impl ContainerState for RichtextState {
             }
         }
 
-        for s in new_style_deltas {
-            style_delta.compose(&s);
-        }
         // self.check_consistency_between_content_and_style_ranges();
         ans.compose(&style_delta);
         Diff::Text(ans)
@@ -737,7 +837,7 @@ impl ContainerState for RichtextState {
             }
 
             let state = self.state.get_mut();
-            if state.has_styles() {
+            if state.has_style_anchors() {
                 false
             } else {
                 // `edit_actions` approximates how many BTree mutations the incremental path will do:
@@ -885,52 +985,30 @@ impl ContainerState for RichtextState {
                         // Insertions
                         match value {
                             RichtextStateChunk::Text(s) => {
-                                self.state.get_mut().insert_elem_at_entity_index(
-                                    entity_index,
-                                    RichtextStateChunk::Text(s.clone()),
-                                );
+                                self.state
+                                    .get_mut()
+                                    .insert_text_at_entity_index(entity_index, s.clone());
                             }
                             RichtextStateChunk::Style { style, anchor_type } => {
-                                self.state.get_mut().insert_elem_at_entity_index(
-                                    entity_index,
-                                    RichtextStateChunk::Style {
-                                        style: style.clone(),
-                                        anchor_type: *anchor_type,
-                                    },
-                                );
+                                let (_, anchor_leaf) =
+                                    self.state.get_mut().insert_style_anchor_at_entity_index(
+                                        entity_index,
+                                        style.clone(),
+                                        *anchor_type,
+                                    );
 
                                 if *anchor_type == AnchorType::Start {
                                     style_starts.insert(style.clone(), entity_index);
                                 } else {
                                     let start_pos = match style_starts.get(style) {
                                         Some(x) => *x,
-                                        None => {
-                                            // This should be rare, so it should be fine to scan
-                                            let mut start_entity_index = 0;
-                                            for c in self.state.get_mut().iter_chunk() {
-                                                match c {
-                                                    RichtextStateChunk::Style {
-                                                        style: s,
-                                                        anchor_type: AnchorType::Start,
-                                                    } if style == s => {
-                                                        break;
-                                                    }
-                                                    RichtextStateChunk::Text(t) => {
-                                                        start_entity_index +=
-                                                            t.unicode_len() as usize;
-                                                    }
-                                                    RichtextStateChunk::Style { .. } => {
-                                                        start_entity_index += 1;
-                                                    }
-                                                }
-                                            }
-                                            start_entity_index
-                                        }
+                                        None => self.find_style_start_pos(style).entity_index,
                                     };
                                     // we need to + 1 because we also need to annotate the end anchor
                                     self.state.get_mut().annotate_style_range(
                                         start_pos..entity_index + 1,
                                         style.clone(),
+                                        anchor_leaf,
                                     );
                                 }
                             }
@@ -958,10 +1036,7 @@ impl ContainerState for RichtextState {
                     pos,
                 } => {
                     if let LazyLoad::Src(loader) = &mut self.state {
-                        if loader.start_anchor_pos.is_empty()
-                            && loader.style_ranges.is_empty()
-                            && *pos as usize == loader.entity_index
-                        {
+                        if !loader.has_style_anchors() && *pos as usize == loader.entity_index {
                             let chunk =
                                 RichtextStateChunk::try_new(slice.clone(), r_op.id_full()).unwrap();
                             loader.push(chunk);
@@ -1071,6 +1146,11 @@ impl RichtextState {
     }
 
     #[inline(always)]
+    pub(crate) fn validate_boundary(&mut self, pos: usize, pos_type: PosType) -> LoroResult<()> {
+        self.state.get_mut().validate_boundary(pos, pos_type)
+    }
+
+    #[inline(always)]
     pub fn len_utf16(&mut self) -> usize {
         self.state.get_mut().len_utf16()
     }
@@ -1095,8 +1175,8 @@ impl RichtextState {
     #[allow(dead_code)]
     pub(crate) fn has_styles(&self) -> bool {
         match &self.state {
-            LazyLoad::Src(s) => !s.start_anchor_pos.is_empty() || !s.style_ranges.is_empty(),
-            LazyLoad::Dst(d) => d.has_styles(),
+            LazyLoad::Src(s) => s.has_style_anchors(),
+            LazyLoad::Dst(d) => d.has_style_anchors(),
         }
     }
 
@@ -1158,14 +1238,11 @@ impl RichtextState {
                         }
                     })
                     .sum();
-                let anchor_bytes = loader.start_anchor_pos.capacity()
-                    * (std::mem::size_of::<ID>() + std::mem::size_of::<usize>() + 8);
-                let style_bytes = loader.style_ranges.capacity()
-                    * std::mem::size_of::<(Arc<StyleOp>, Range<usize>)>();
+                let anchor_bytes =
+                    loader.unclosed_starts.capacity() * (std::mem::size_of::<ID>() + 8);
                 std::mem::size_of::<RichtextStateLoader>()
                     .saturating_add(text_bytes)
                     .saturating_add(anchor_bytes)
-                    .saturating_add(style_bytes)
             }
             LazyLoad::Dst(inner) => inner.estimated_heap_bytes(),
         };
@@ -1273,9 +1350,9 @@ impl RichtextState {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RichtextStateLoader {
-    start_anchor_pos: FxHashMap<ID, usize>,
+    unclosed_starts: FxHashSet<ID>,
     elements: SmallVec<[RichtextStateChunk; 1]>,
-    style_ranges: Vec<(Arc<StyleOp>, Range<usize>)>,
+    has_closed_styles: bool,
     entity_index: usize,
 }
 
@@ -1286,20 +1363,21 @@ impl From<RichtextStateLoader> for InnerState {
 }
 
 impl RichtextStateLoader {
+    #[inline]
+    fn has_style_anchors(&self) -> bool {
+        self.has_closed_styles || !self.unclosed_starts.is_empty()
+    }
+
     pub fn push(&mut self, elem: RichtextStateChunk) {
         if let RichtextStateChunk::Style { style, anchor_type } = &elem {
             if *anchor_type == AnchorType::Start {
-                self.start_anchor_pos
-                    .insert(ID::new(style.peer, style.cnt), self.entity_index);
+                self.unclosed_starts.insert(style.id());
             } else {
-                let start_pos = self
-                    .start_anchor_pos
-                    .remove(&ID::new(style.peer, style.cnt))
-                    .expect("Style start not found");
-
-                // we need to + 1 because we also need to annotate the end anchor
-                self.style_ranges
-                    .push((style.clone(), start_pos..self.entity_index + 1));
+                assert!(
+                    self.unclosed_starts.remove(&style.id()),
+                    "Style start not found"
+                );
+                self.has_closed_styles = true;
             }
         }
 
@@ -1308,10 +1386,11 @@ impl RichtextStateLoader {
     }
 
     pub fn into_state(self) -> InnerState {
-        let mut state = InnerState::from_chunks(self.elements.into_iter());
-        for (style, range) in self.style_ranges {
-            state.annotate_style_range(range, style);
-        }
+        let state = InnerState::from_chunks_with_styles(
+            self.elements.into_iter(),
+            self.has_closed_styles,
+            &self.unclosed_starts,
+        );
 
         if cfg!(debug_assertions) {
             state.check();
@@ -1344,7 +1423,7 @@ impl RichtextStateLoader {
 
     fn try_apply_append_delta(&mut self, delta: &DeltaRope<RichtextStateChunk, ()>) -> bool {
         // Style anchors/ranges need InnerState's range maintenance.
-        if !self.start_anchor_pos.is_empty() || !self.style_ranges.is_empty() {
+        if self.has_style_anchors() {
             return false;
         }
 

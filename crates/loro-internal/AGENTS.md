@@ -11,7 +11,13 @@ over graceful degradation.
   and compact text/list inverse optimizations:
   [../../context/hot-path-prototypes.md](../../context/hot-path-prototypes.md).
 
-- `src/undo.rs`: one recorded item per undo/redo call, including no-ops:
+- `src/undo.rs`: one performed item per undo/redo call, including no-ops.
+  `src/undo/dead_steps.rs`: each `undo()`/`redo()` call skips steps that would
+  change nothing (judged by the ownership rule; undecidable steps are never
+  skipped) and performs the first step that has an effect; `can_undo()`
+  reports whether any step remains, which may all be dead. Judged only inside
+  undo/redo, by a dry run of the undo pipeline; no `on_pop` for a skipped
+  step; nothing happens on import:
   [../../context/undo-history-boundaries.md](../../context/undo-history-boundaries.md).
 - Undo transaction rollback and writer gate:
   [../../context/undo-atomicity.md](../../context/undo-atomicity.md).
@@ -26,6 +32,10 @@ over graceful degradation.
   or revived, and a value an undo restored keeps its original writer.
   One exception: a tree node's losing concurrent move is not replayed; the node
   returns to its place at the step's deps.
+  Each `undo()`/`redo()` call skips steps that would change nothing (judged by
+  the ownership rule; undecidable steps are never skipped) and performs the
+  first step that has an effect; `can_undo()` reports whether any step
+  remains, which may all be dead.
   `decide` runs once per step for every kind of target; `provenance.rs` holds a step's ops and the restore chains, and
   `txn.rs` `RestoreRecorder` logs what each undo op restores when it is written:
   [../../context/undo-log.md](../../context/undo-log.md), "Which ops an undo may revert".
@@ -55,7 +65,8 @@ over graceful degradation.
   `ChangeStore` is also read without the op log lock, so keep its lock order:
   [../../context/arena-parent-links.md](../../context/arena-parent-links.md).
 - Retained memory by component, what forces a full history parse, explicit parsed-cache
-  release versus ordinary flushing, and why replay callers must pass a `from`
+  release versus ordinary flushing, which kept KV values are copied out of their
+  decoded blocks (`utils::detach_small_kv_value`), and why replay callers must pass a `from`
   that is exactly the vv of `from_frontiers`:
   [../../context/memory-analysis.md](../../context/memory-analysis.md).
 - `src/fork.rs` owns `fork_at_inner`; both fork paths copy the local memory
@@ -76,8 +87,17 @@ over graceful degradation.
   [../../context/callback-panics.md](../../context/callback-panics.md).
 - `src/state.rs` and `src/state/`: materialized document state, container stores,
   diff application, checkout/replay, deep value, dead-container tracking, and
-  mergeable container visibility. `src/state/direct_import.rs` (`try_apply`)
-  applies quiet attached linear causal appends (plain text, list, map, counter)
+  mergeable container visibility. `Observer` (`src/subscription.rs`) splits
+  `root_subs` and `container_subs` and shares an `ObserverActivity`
+  (`Arc<AtomicBool>`) with `DocState` so adding/dropping subscribers converges
+  recording state immediately without lock nesting inside `emit_inner`.
+  `EventRecorder` tracks `RecordingFlags` (`explicit_recording`,
+  `subscriber_recording`, `suspended`) and exposes RAII `RecordingSuspendGuard`
+  so early `?` returns (e.g. `undo_internal_with`) never leak suspended event
+  recording; dropping all subscribers re-enables zero-diff commits and
+  `src/state/direct_import.rs` (`try_apply`). `direct_import::try_apply`
+  binary-searches merged changes' ops (`try_visit_ops`) and applies quiet
+  attached linear causal appends (plain text, list, map, counter)
   directly from `BlockChangeRef` to `DocState` after `validate_and_simulate`
   pre-validation before any container write, falling back to `DiffCalculator` on
   styled text, trees, movable lists, child containers, binary markers, deleted
@@ -99,8 +119,11 @@ over graceful degradation.
   full state to a node that kept its own:
   [../../context/undo-tree-revive.md](../../context/undo-tree-revive.md).
 - `src/container/richtext/`: text state with style anchors. Where local inserts
-  go next to anchors, the insert cursor cache, and delete `start_id`s:
+  go next to anchors, the insert cursor cache, delete `start_id`s, and offset
+  lookup within a large `TextChunk`:
   [../../context/richtext-insert-positions.md](../../context/richtext-insert-positions.md).
+  `StyleRangeMap` Level A + Level B winning-only leaves and active-range index:
+  [../../context/style-range-map.md](../../context/style-range-map.md).
   `tracker/`: one big op is one rope leaf but many id-to-cursor fragments; keep
   checkout linear in its length:
   [../../context/large-text-linear-time.md](../../context/large-text-linear-time.md).
@@ -167,7 +190,9 @@ coverage under `crates/fuzz` and ask before running long fuzz targets.
   modes.
   `OpLog::iter_from_replay_base_causally` may bypass the DAG when the
   concurrency is register-only (`docs/diff_calc.md`, "Register-only
-  concurrency"); keep that check container-granular and history-based.
+  concurrency"); keep that check container-granular, history-based, and
+  fail-closed whenever history may contain unparsed/corrupt block bodies
+  (`may_have_unparsed_bodies` / `corrupt_block_error`).
 - Internal invariant violation should fail fast. Invalid external bytes or JSON
   should return `Err`.
 - Do not silently skip ops, containers, state entries, diffs, or pending changes.

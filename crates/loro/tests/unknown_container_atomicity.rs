@@ -510,7 +510,8 @@ fn wasm_fixture() -> String {
     out.push_str("} as const;\n\n");
 
     // Reproductions from the second review of #1142
-    let docs: [(&str, &str, fn(&LoroDoc)); 4] = [
+    type DocCase<'a> = (&'a str, &'a str, fn(&LoroDoc));
+    let docs: [DocCase<'_>; 4] = [
         (
             "recreatedParent",
             "normal map `r.m` holding a mergeable list `k` = [U, 1]",

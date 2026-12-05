@@ -217,9 +217,7 @@ impl EphemeralStoreWasm {
     pub fn subscribeLocalUpdates(&self, f: js_sys::Function) -> JsValue {
         let observer = observer::Observer::new(f);
         let sub = self.inner.subscribe_local_updates(Box::new(move |e| {
-            let arr = js_sys::Uint8Array::new_with_length(e.len() as u32);
-            arr.copy_from(e);
-            let js_value: JsValue = arr.into();
+            let js_value = crate::copy_bytes_to_js(e);
             put_js_value_in_pending_queue(observer.clone(), js_value);
             true
         }));

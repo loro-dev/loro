@@ -1,6 +1,6 @@
 # Dead Container Cache
 
-Verified against code 2026-11-23.
+Verified against code 2026-11-23; `presence` and `is_deleted_uncached` 2026-12-04.
 
 `DocState::is_deleted` (`crates/loro-internal/src/state/dead_containers_cache.rs`)
 answers whether a container is unreachable from a root: it walks the arena
@@ -96,3 +96,23 @@ like any other internal assertion under that lock.
   regression that measures three repeats at 32k and 128k deleted nodes, with
   one deletion query per local tree move and a moves-only control. It asserts
   a median `time(4n)/time(n)` ratio below 8, not a wall-clock limit.
+
+## Asking without caching: `DocState::presence`
+
+`DocState::presence(idx)` does the same walk and answers `Alive`, `Hidden` or
+`Gone` (`Presence`), reading and writing no cache. `Gone` is what
+`final_deletions` holds (cut at a Map or List edge, no mergeable container on
+the chain); `Hidden` is everything else that is unreachable: cut at a Tree or
+MovableList edge, a chain through a mergeable container, or an unknown parent.
+The undo manager uses it to tell a step whose container can come back with
+its own id from one whose container never will
+([undo-history-boundaries.md](undo-history-boundaries.md), "Dead steps are
+skipped"). Like the cache, `Gone` is only final for a state at the latest
+version.
+
+`DocState::is_deleted_uncached(idx)` is `presence(idx) != Alive`: the answer
+of `is_deleted` with no cache read or written. Everything in
+`crates/loro-internal/src/undo/` asks this way, because an undo/redo call
+first tries steps out without applying them (`undo::dead_steps`), and a dry
+run of a step that is then kept must not leave cache entries behind
+(`the_judge_alone_changes_no_cache`).

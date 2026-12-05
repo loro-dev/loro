@@ -318,10 +318,15 @@ thread_local! {
 /// const map = loro.getMap("Map");
 /// const tree = loro.getTree("tree");
 /// ```
+struct RootEventSubState {
+    set: SubscriberSetWithQueue<(), EventCallback, SafeJsValue>,
+    _rust_sub: Subscription,
+}
+
 #[wasm_bindgen]
 pub struct LoroDoc {
     doc: LoroDocInner,
-    root_event_sub: Arc<Mutex<Option<SubscriberSetWithQueue<(), EventCallback, SafeJsValue>>>>,
+    root_event_sub: Arc<Mutex<Option<RootEventSubState>>>,
 }
 
 #[wasm_bindgen]
@@ -483,18 +488,36 @@ extern "C" {
 }
 
 mod observer {
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    use std::rc::Rc;
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    use std::sync::Arc;
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     use std::thread::ThreadId;
 
     use wasm_bindgen::JsValue;
 
     use crate::JsResult;
 
-    /// We need to wrap the observer function in a struct so that we can implement Send for it.
-    /// But it's not Send essentially, so we need to check it manually in runtime.
-    #[derive(Clone)]
-    pub(crate) struct Observer {
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    struct ObserverInner {
         f: js_sys::Function,
         thread: ThreadId,
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    unsafe impl Send for ObserverInner {}
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    unsafe impl Sync for ObserverInner {}
+
+    /// We need to wrap the observer function in a struct so that we can implement Send for it.
+    /// Wrapping the JS function in `Rc`/`Arc` avoids `__wbindgen_object_clone_ref` / drop FFI
+    /// roundtrips whenever an event is enqueued into the pending queue.
+    #[derive(Clone)]
+    pub(crate) struct Observer {
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        inner: Rc<js_sys::Function>,
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        inner: Arc<ObserverInner>,
     }
 
     #[derive(Clone, Debug)]
@@ -502,42 +525,58 @@ mod observer {
 
     impl Observer {
         pub fn new(f: js_sys::Function) -> Self {
-            Self {
-                f,
-                thread: std::thread::current().id(),
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            {
+                Self { inner: Rc::new(f) }
+            }
+            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+            {
+                Self {
+                    inner: Arc::new(ObserverInner {
+                        f,
+                        thread: std::thread::current().id(),
+                    }),
+                }
             }
         }
 
-        pub fn call1(&self, arg: &JsValue) -> JsResult<JsValue> {
-            if std::thread::current().id() == self.thread {
-                self.f.call1(&JsValue::NULL, arg)
-            } else {
-                Err(JsValue::from_str("Observer called from different thread"))
+        #[inline]
+        fn with_fn(
+            &self,
+            f: impl FnOnce(&js_sys::Function) -> JsResult<JsValue>,
+        ) -> JsResult<JsValue> {
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            {
+                f(&self.inner)
+            }
+            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+            {
+                if std::thread::current().id() == self.inner.thread {
+                    f(&self.inner.f)
+                } else {
+                    Err(JsValue::from_str("Observer called from different thread"))
+                }
             }
         }
 
-        pub fn call2(&self, arg1: &JsValue, arg2: &JsValue) -> JsResult<JsValue> {
-            if std::thread::current().id() == self.thread {
-                self.f.call2(&JsValue::NULL, arg1, arg2)
-            } else {
-                Err(JsValue::from_str("Observer called from different thread"))
-            }
-        }
-
-        pub fn call3(&self, arg1: &JsValue, arg2: &JsValue, arg3: &JsValue) -> JsResult<JsValue> {
-            if std::thread::current().id() == self.thread {
-                self.f.call3(&JsValue::NULL, arg1, arg2, arg3)
-            } else {
-                Err(JsValue::from_str("Observer called from different thread"))
-            }
-        }
-
+        #[inline]
         pub fn call0(&self) -> JsResult<JsValue> {
-            if std::thread::current().id() == self.thread {
-                self.f.call0(&JsValue::NULL)
-            } else {
-                Err(JsValue::from_str("Observer called from different thread"))
-            }
+            self.with_fn(|f| f.call0(&JsValue::NULL))
+        }
+
+        #[inline]
+        pub fn call1(&self, arg: &JsValue) -> JsResult<JsValue> {
+            self.with_fn(|f| f.call1(&JsValue::NULL, arg))
+        }
+
+        #[inline]
+        pub fn call2(&self, arg1: &JsValue, arg2: &JsValue) -> JsResult<JsValue> {
+            self.with_fn(|f| f.call2(&JsValue::NULL, arg1, arg2))
+        }
+
+        #[inline]
+        pub fn call3(&self, arg1: &JsValue, arg2: &JsValue, arg3: &JsValue) -> JsResult<JsValue> {
+            self.with_fn(|f| f.call3(&JsValue::NULL, arg1, arg2, arg3))
         }
     }
 
@@ -592,12 +631,50 @@ export function encodeShortText(text, target) {
         return -1;
     }
 }
+const pendingFlag = { active: false };
+export function getPendingFlagBox() {
+    return pendingFlag;
+}
+export function setPendingFlag(active) {
+    pendingFlag.active = active;
+}
+export function schedulePendingCheck(onCheck) {
+    pendingFlag.active = true;
+    Promise.resolve(null).then(() => {
+        if (!onCheck()) {
+            pendingFlag.active = false;
+        }
+    });
+}
+export function copyBytesToJs(bytes) {
+    return bytes.slice();
+}
+export function makeTreeNodeObj(id, parent, index, fractionalIndex, meta, children) {
+    return { id, parent, index, fractionalIndex, meta, children };
+}
 ")]
 extern "C" {
     #[wasm_bindgen(js_name = shortTextCodeUnit)]
     fn short_text_code_unit(value: &JsValue) -> i32;
     #[wasm_bindgen(js_name = encodeShortText)]
     fn encode_short_text(value: &JsValue, target: &mut [u8]) -> i32;
+    #[wasm_bindgen(js_name = getPendingFlagBox)]
+    fn get_pending_flag_box() -> JsValue;
+    #[wasm_bindgen(js_name = setPendingFlag)]
+    fn set_pending_flag(active: bool);
+    #[wasm_bindgen(js_name = schedulePendingCheck)]
+    fn schedule_pending_check(on_check: &JsValue);
+    #[wasm_bindgen(js_name = copyBytesToJs)]
+    pub(crate) fn copy_bytes_to_js(bytes: &[u8]) -> JsValue;
+    #[wasm_bindgen(js_name = makeTreeNodeObj)]
+    fn make_tree_node_obj(
+        id: &str,
+        parent: JsValue,
+        index: usize,
+        fractional_index: &str,
+        meta: JsValue,
+        children: &Array,
+    ) -> JsValue;
 }
 
 fn with_js_str_checked<R>(arg: JsStrArg, f: impl FnOnce(&str) -> R) -> JsResult<R> {
@@ -1608,6 +1685,16 @@ impl LoroDoc {
         Ok(())
     }
 
+    #[wasm_bindgen(js_name = "_commitNoOpts", skip_typescript)]
+    pub fn commit_no_opts(&self) {
+        self.doc.commit_with(CommitOptions::default());
+    }
+
+    #[wasm_bindgen(js_name = "_pendingFlagBox", skip_typescript)]
+    pub fn pending_flag_box() -> JsValue {
+        get_pending_flag_box()
+    }
+
     /// Commit the pending auto-commit transaction, enforcing `MemoryBudget.maxDocBytes`.
     ///
     /// If committing would exceed `maxDocBytes` after cache and cold-state reclamation,
@@ -2569,29 +2656,37 @@ impl LoroDoc {
     #[wasm_bindgen(skip_typescript)]
     pub fn subscribe(&self, f: js_sys::Function) -> JsValue {
         let observer = observer::Observer::new(f);
-        let mut sub_set = self.root_event_sub.lock().unwrap();
-        if sub_set.is_none() {
+        let mut sub_state = self.root_event_sub.lock().unwrap();
+        if sub_state.is_none() {
             let root_sub_set_clone = Arc::clone(&self.root_event_sub);
             let set = SubscriberSetWithQueue::new();
             let set_weak = set.downgrade();
-            *sub_set = Some(set);
-            let sub = self.doc.subscribe_root(Arc::new(move |e| {
+            let rust_sub = self.doc.subscribe_root(Arc::new(move |e| {
                 let Some(set) = set_weak.clone().upgrade() else {
                     return;
                 };
                 if set.inner().is_empty() {
-                    *root_sub_set_clone.lock().unwrap() = None;
+                    let removed = root_sub_set_clone.lock().unwrap().take();
+                    drop(removed);
+                    return;
                 }
                 match diff_event_to_js_value(e, false) {
                     Ok(event) => set.emit(&(), SafeJsValue(event)),
                     Err(e) => console_error!("Failed to convert event: {:?}", e),
                 }
+                if set.inner().is_empty() {
+                    let removed = root_sub_set_clone.lock().unwrap().take();
+                    drop(removed);
+                }
             }));
-            sub.detach();
+            *sub_state = Some(RootEventSubState {
+                set,
+                _rust_sub: rust_sub,
+            });
         }
 
-        let sub_set = sub_set.as_mut().unwrap();
-        let (sub, activate) = sub_set.inner().insert(
+        let state_ref = sub_state.as_mut().unwrap();
+        let (sub, activate) = state_ref.set.inner().insert(
             (),
             Box::new(move |e| {
                 let ob = observer.clone();
@@ -2600,7 +2695,23 @@ impl LoroDoc {
             }),
         );
         activate();
-        subscription_to_js_function_callback(sub)
+        drop(sub_state);
+
+        let root_sub_for_unsub = Arc::clone(&self.root_event_sub);
+        subscription_to_js_function_callback_with_cleanup(sub, move || {
+            let removed = {
+                let mut guard = root_sub_for_unsub.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|state| state.set.inner().is_empty())
+                {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+        })
     }
 
     /// Subscribe the updates from local edits
@@ -2608,8 +2719,8 @@ impl LoroDoc {
     pub fn subscribe_local_updates(&self, f: js_sys::Function) -> JsValue {
         let observer = observer::Observer::new(f);
         let sub = self.doc.subscribe_local_update(Box::new(move |e| {
-            let bytes = Uint8Array::from(e.as_slice());
-            put_js_value_in_pending_queue(observer.clone(), bytes.into());
+            let bytes = copy_bytes_to_js(e.as_slice());
+            put_js_value_in_pending_queue(observer.clone(), bytes);
             true
         }));
 
@@ -3198,41 +3309,140 @@ struct PendingEvent {
     check_scheduled: bool,
 }
 
-static GLOBAL_PENDING_EVENTS: Mutex<PendingEvent> = Mutex::new(PendingEvent {
-    queue: VecDeque::new(),
-    check_scheduled: false,
-});
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+mod pending_store {
+    use super::{PendingCall, PendingEvent};
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
 
-static HAS_PENDING_EVENTS: AtomicBool = AtomicBool::new(false);
-static IS_CALLING: AtomicBool = AtomicBool::new(false);
+    // SAFETY: `wasm32` without the `atomics` target feature is single-threaded.
+    struct SingleThread<T>(T);
+    unsafe impl<T> Sync for SingleThread<T> {}
 
-fn schedule_pending_event_check() {
-    let promise = Promise::resolve(&JsValue::NULL);
-    type C = Closure<dyn FnMut(JsValue)>;
-    let drop_handler: Rc<RefCell<Option<C>>> = Rc::new(RefCell::new(None));
-    let copy = drop_handler.clone();
-    let closure = Closure::once(move |_: JsValue| {
-        drop(copy);
+    static PENDING: SingleThread<RefCell<PendingEvent>> =
+        SingleThread(RefCell::new(PendingEvent {
+            queue: VecDeque::new(),
+            check_scheduled: false,
+        }));
+    static HAS_PENDING_EVENTS: SingleThread<Cell<bool>> = SingleThread(Cell::new(false));
+    static IS_CALLING: SingleThread<Cell<bool>> = SingleThread(Cell::new(false));
+
+    #[inline(always)]
+    pub(super) fn push(call: PendingCall) -> (bool, bool) {
+        let mut pending = PENDING.0.borrow_mut();
+        pending.queue.push_back(call);
+        let was_active = HAS_PENDING_EVENTS.0.replace(true);
+        let was_scheduled = std::mem::replace(&mut pending.check_scheduled, true);
+        (was_scheduled, was_active)
+    }
+
+    #[inline(always)]
+    pub(super) fn clear_scheduled_and_check_missed() -> bool {
+        let mut pending = PENDING.0.borrow_mut();
+        pending.check_scheduled = false;
+        !pending.queue.is_empty()
+    }
+
+    #[inline(always)]
+    pub(super) fn try_enter_drain() -> bool {
+        if !HAS_PENDING_EVENTS.0.get() || IS_CALLING.0.replace(true) {
+            return false;
+        }
+        true
+    }
+
+    #[inline(always)]
+    pub(super) fn pop_or_finish_drain() -> Option<PendingCall> {
+        let mut pending = PENDING.0.borrow_mut();
+        match pending.queue.pop_front() {
+            Some(call) => Some(call),
+            None => {
+                HAS_PENDING_EVENTS.0.set(false);
+                IS_CALLING.0.set(false);
+                None
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+mod pending_store {
+    use super::{PendingCall, PendingEvent};
+    use std::collections::VecDeque;
+    use std::sync::{
+        atomic::{self, AtomicBool},
+        Mutex,
+    };
+
+    static GLOBAL_PENDING_EVENTS: Mutex<PendingEvent> = Mutex::new(PendingEvent {
+        queue: VecDeque::new(),
+        check_scheduled: false,
+    });
+    static HAS_PENDING_EVENTS: AtomicBool = AtomicBool::new(false);
+    static IS_CALLING: AtomicBool = AtomicBool::new(false);
+
+    #[inline(always)]
+    pub(super) fn push(call: PendingCall) -> (bool, bool) {
+        let mut pending = GLOBAL_PENDING_EVENTS.lock().unwrap();
+        pending.queue.push_back(call);
+        let was_active = HAS_PENDING_EVENTS.swap(true, atomic::Ordering::AcqRel);
+        let was_scheduled = std::mem::replace(&mut pending.check_scheduled, true);
+        (was_scheduled, was_active)
+    }
+
+    #[inline(always)]
+    pub(super) fn clear_scheduled_and_check_missed() -> bool {
         let mut pending = GLOBAL_PENDING_EVENTS.lock().unwrap();
         pending.check_scheduled = false;
-        let missed = !pending.queue.is_empty();
-        drop(pending);
+        !pending.queue.is_empty()
+    }
+
+    #[inline(always)]
+    pub(super) fn try_enter_drain() -> bool {
+        if !HAS_PENDING_EVENTS.load(atomic::Ordering::Acquire)
+            || IS_CALLING.swap(true, atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline(always)]
+    pub(super) fn pop_or_finish_drain() -> Option<PendingCall> {
+        let mut pending = GLOBAL_PENDING_EVENTS.lock().unwrap();
+        match pending.queue.pop_front() {
+            Some(call) => Some(call),
+            None => {
+                HAS_PENDING_EVENTS.store(false, atomic::Ordering::Release);
+                IS_CALLING.store(false, atomic::Ordering::Release);
+                None
+            }
+        }
+    }
+}
+
+thread_local! {
+    static PENDING_CHECK_CLOSURE: Closure<dyn FnMut() -> bool> = Closure::new(|| {
+        let missed = pending_store::clear_scheduled_and_check_missed();
         if missed {
             console_error!("[LORO_INTERNAL_ERROR] Event not called");
         }
+        missed
     });
-    let _ = promise.then(&closure);
-    drop_handler.borrow_mut().replace(closure);
+}
+
+fn schedule_pending_event_check() {
+    PENDING_CHECK_CLOSURE.with(|closure| {
+        schedule_pending_check(closure.as_ref());
+    });
 }
 
 fn enqueue_pending_call(observer: observer::Observer, args: PendingArgs) {
-    let mut pending = GLOBAL_PENDING_EVENTS.lock().unwrap();
-    pending.queue.push_back(PendingCall { observer, args });
-    HAS_PENDING_EVENTS.store(true, atomic::Ordering::Release);
-    let was_scheduled = std::mem::replace(&mut pending.check_scheduled, true);
-    drop(pending);
+    let (was_scheduled, was_active) = pending_store::push(PendingCall { observer, args });
     if !was_scheduled {
         schedule_pending_event_check();
+    } else if !was_active {
+        set_pending_flag(true);
     }
 }
 
@@ -3249,20 +3459,11 @@ fn put_event_in_pending_queue(ob: observer::Observer, event: DiffEvent) {
 
 #[wasm_bindgen]
 pub fn callPendingEvents() {
-    if !HAS_PENDING_EVENTS.load(atomic::Ordering::Acquire)
-        || IS_CALLING.swap(true, atomic::Ordering::Acquire)
-    {
+    if !pending_store::try_enter_drain() {
         return;
     }
 
-    loop {
-        let mut pending = GLOBAL_PENDING_EVENTS.lock().unwrap();
-        let Some(PendingCall { observer, args }) = pending.queue.pop_front() else {
-            HAS_PENDING_EVENTS.store(false, atomic::Ordering::Release);
-            IS_CALLING.store(false, atomic::Ordering::Release);
-            return;
-        };
-        drop(pending);
+    while let Some(PendingCall { observer, args }) = pending_store::pop_or_finish_drain() {
         let result = match args {
             PendingArgs::None => observer.call0(),
             PendingArgs::One(arg) => observer.call1(&arg.0),
@@ -3272,6 +3473,7 @@ pub fn callPendingEvents() {
             throw_error_after_micro_task(error);
         }
     }
+    set_pending_flag(false);
 }
 
 impl Default for LoroDoc {
@@ -3551,10 +3753,19 @@ impl LoroText {
     /// const text = doc.getText("text");
     /// text.insert(0, "Hello");
     /// ```
-    pub fn insert(&mut self, index: usize, content: JsStrArg) -> JsResult<()> {
+    pub fn insert(&self, index: usize, content: JsStrArg) -> JsResult<()> {
         with_js_str_checked(content, |content| {
             self.handler.insert(index, content, PosType::Utf16)
         })??;
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = "_insertCodeUnit", skip_typescript)]
+    pub fn insert_code_unit(&self, index: usize, code_unit: u32) -> JsResult<()> {
+        let mut buf = [0u8; 4];
+        let ch = char::from_u32(code_unit).unwrap_or('\u{fffd}');
+        self.handler
+            .insert(index, ch.encode_utf8(&mut buf), PosType::Utf16)?;
         Ok(())
     }
 
@@ -3640,7 +3851,7 @@ impl LoroText {
     /// const s = text.toString();
     /// console.log(s); // "Ho"
     /// ```
-    pub fn delete(&mut self, index: usize, len: usize) -> JsResult<()> {
+    pub fn delete(&self, index: usize, len: usize) -> JsResult<()> {
         self.handler.delete(index, len, PosType::Utf16)?;
         Ok(())
     }
@@ -3716,6 +3927,15 @@ impl LoroText {
         Ok(())
     }
 
+    #[wasm_bindgen(js_name = "_markRange", skip_typescript)]
+    pub fn mark_range(&self, start: usize, end: usize, key: &str, value: JsValue) -> JsResult<()> {
+        let loro_value = js_value_to_loro_value(&value)?;
+        self.handler
+            .mark(start, end, key, loro_value, PosType::Utf16)
+            .map_err(JsValue::from)?;
+        Ok(())
+    }
+
     /// Unmark a range of text with a key and a value (utf-16 index).
     ///
     /// > You should call `configTextStyle` before using `mark` and `unmark`.
@@ -3738,6 +3958,12 @@ impl LoroText {
         let range: MarkRange = serde_wasm_bindgen::from_value(range.into())?;
         self.handler
             .unmark(range.start, range.end, key, PosType::Utf16)?;
+        Ok(())
+    }
+
+    #[wasm_bindgen(js_name = "_unmarkRange", skip_typescript)]
+    pub fn unmark_range(&self, start: usize, end: usize, key: &str) -> Result<(), JsValue> {
+        self.handler.unmark(start, end, key, PosType::Utf16)?;
         Ok(())
     }
 
@@ -4224,8 +4450,8 @@ impl LoroMap {
     /// console.log(map.toJSON());  // {"foo": "bar", "text": "Hello"}
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsValue {
-        self.handler.get_deep_value().into()
+    pub fn to_json(&self) -> JsResult<JsValue> {
+        to_json::handler_to_json_js_value(&self.handler)
     }
 
     /// Get the deep value of the map with its container id.
@@ -4654,9 +4880,8 @@ impl LoroList {
     /// console.log(list.toJSON());  // [100, "Hello"];
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsValue {
-        let value = self.handler.get_deep_value();
-        value.into()
+    pub fn to_json(&self) -> JsResult<JsValue> {
+        to_json::handler_to_json_js_value(&self.handler)
     }
 
     /// Get the deep value of the list with its container id.
@@ -5096,9 +5321,8 @@ impl LoroMovableList {
     /// console.log(list.toJSON());  // [100, "Hello"];
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsValue {
-        let value = self.handler.get_deep_value();
-        value.into()
+    pub fn to_json(&self) -> JsResult<JsValue> {
+        to_json::handler_to_json_js_value(&self.handler)
     }
 
     /// Get the deep value of the movable list with its container id.
@@ -5917,11 +6141,13 @@ impl LoroTree {
         while let Some((nodes, output)) = pending.pop() {
             let start = pending.len();
             for mut node in nodes {
-                let obj = self.tree_node_to_shallow_js_obj(&node, resolve_meta)?;
                 let children = Array::new();
-                js_sys::Reflect::set(&obj, &"children".into(), &children)?;
+                let obj = self.tree_node_to_shallow_js_obj(&node, resolve_meta, &children)?;
                 output.push(&obj);
-                pending.push((std::mem::take(&mut node.children), children));
+                let child_nodes = std::mem::take(&mut node.children);
+                if !child_nodes.is_empty() {
+                    pending.push((child_nodes, children));
+                }
             }
             pending[start..].reverse();
         }
@@ -5932,34 +6158,26 @@ impl LoroTree {
         &self,
         v: &TreeNodeWithChildren,
         resolve_meta: bool,
+        children: &Array,
     ) -> JsResult<JsValue> {
-        let id: JsValue = v.id.into();
-        let id: JsTreeID = id.into();
-        let parent = v.parent.tree_id();
-        let parent = parent
+        let id_str = v.id.to_string();
+        let parent = v
+            .parent
+            .tree_id()
             .map(|x| JsValue::from_str(&x.to_string()))
             .unwrap_or(JsValue::undefined());
-        let index = v.index;
         let position = v.fractional_index.to_string();
-        let map: LoroMap = self
-            .get_node_by_id(&id)
-            .ok_or_else(|| JsError::new("Tree node not found"))?
-            .data()?;
-        let obj = Object::new();
-        js_sys::Reflect::set(&obj, &"id".into(), &id)?;
-        js_sys::Reflect::set(&obj, &"parent".into(), &parent)?;
-        js_sys::Reflect::set(&obj, &"index".into(), &JsValue::from(index))?;
-        js_sys::Reflect::set(
-            &obj,
-            &"fractionalIndex".into(),
-            &JsValue::from_str(&position),
-        )?;
-        if resolve_meta {
-            js_sys::Reflect::set(&obj, &"meta".into(), &map.to_json())?;
+        let map = LoroMap {
+            handler: self.handler.get_meta_for_existing_node(v.id)?,
+        };
+        let meta: JsValue = if resolve_meta {
+            map.to_json()?
         } else {
-            js_sys::Reflect::set(&obj, &"meta".into(), &map.into())?;
-        }
-        Ok(obj.into())
+            map.into()
+        };
+        Ok(make_tree_node_obj(
+            &id_str, parent, v.index, &position, meta, children,
+        ))
     }
 
     /// Get the hierarchy array with metadata of the forest.
@@ -5976,8 +6194,8 @@ impl LoroTree {
     /// console.log(tree.toJSON());
     /// ```
     #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsValue {
-        self.handler.get_deep_value().into()
+    pub fn to_json(&self) -> JsResult<JsValue> {
+        to_json::handler_to_json_js_value(&self.handler)
     }
 
     /// Get the deep value of the tree with its container id.
@@ -6410,12 +6628,28 @@ impl UndoManager {
     /// shows the collaborator's value; a tree node is the exception and goes
     /// back to where it was before this peer's move.
     ///
-    /// Consumes at most one history item, as defined by grouping and the merge
-    /// interval. Returns whether local operations were generated. An item that
-    /// generates none (nothing of it is still this peer's to revert, or what
-    /// it would restore is already there) is consumed and returns false
-    /// without undoing earlier items. Use `canUndo()` to check whether history
-    /// remains.
+    /// Each call skips steps that would change nothing and performs the first
+    /// step that has an effect. A step changes nothing when remote changes
+    /// left none of it to undo: collaborators deleted all the text it
+    /// inserted, another peer's write won every key it set, the node or
+    /// element it moved was deleted or moved again by another peer. Such a
+    /// step is dropped by the call, and `onPop` is not called for it.
+    ///
+    /// A step is only skipped when Loro can tell in advance that it would
+    /// change nothing. It cannot for text style marks, a text with inserted
+    /// and deleted text in one step, a step that deletes a child container, a
+    /// step in a container that is hidden but can come back (below a deleted
+    /// tree node or movable-list element, or a mergeable map whose key was
+    /// deleted), a very large step, and any step while the document is
+    /// detached. Those are never skipped.
+    ///
+    /// Performs at most one history item, as defined by grouping and the
+    /// merge interval. Returns whether local operations were generated.
+    /// `false` means that only steps without effect were left (the stack is
+    /// empty now), that the stack was empty, or that the step performed is
+    /// one that cannot be checked in advance and generated none (it is
+    /// consumed without undoing earlier items). Use `canUndo()` to check
+    /// whether history remains.
     ///
     /// Throws without changing the doc if the step would have to recreate a
     /// container of a type unknown to this version (created by a newer
@@ -6432,7 +6666,10 @@ impl UndoManager {
     /// Redo puts back the changes its undo removed, under the same rule as
     /// `undo()`: what a collaborator changed after the undo is left as it is.
     ///
-    /// Consumes at most one history item, including a no-op. Returns whether
+    /// Like `undo()`, each call skips redo steps that would change nothing and
+    /// performs the first one that has an effect.
+    ///
+    /// Performs at most one history item, including a no-op. Returns whether
     /// local operations were generated. A false result does not imply that the
     /// redo stack is empty; use `canRedo()` to check for remaining history.
     ///
@@ -6462,12 +6699,17 @@ impl UndoManager {
         self.undo.lock().group_end()
     }
 
-    /// Can undo the last operation.
+    /// Whether any step is on the undo stack.
+    ///
+    /// The steps may all be without effect (remote changes left them nothing
+    /// to undo): nothing is removed from the stack when changes are imported.
+    /// `undo()` then skips them and returns `false`, and this is `false`
+    /// afterwards.
     pub fn canUndo(&self) -> bool {
         self.undo.lock().can_undo()
     }
 
-    /// Can redo the last operation.
+    /// Whether any step is on the redo stack. Like `canUndo()`.
     pub fn canRedo(&self) -> bool {
         self.undo.lock().can_redo()
     }
@@ -6647,6 +6889,11 @@ impl UndoManager {
     /// Set the on pop event listener.
     ///
     /// Every time an undo step or redo step is popped, the on pop event listener will be called.
+    ///
+    /// It is called for the step an `undo()`/`redo()` call performs. It is not
+    /// called for a step that leaves the stack another way: one evicted by
+    /// `maxUndoSteps`, or one the call skipped because it would change nothing
+    /// (see `undo()`).
     #[wasm_bindgen(skip_typescript)]
     pub fn setOnPop(&mut self, on_pop: JsValue) {
         let on_pop = on_pop.dyn_into::<js_sys::Function>().ok();
@@ -7033,6 +7280,13 @@ fn js_to_export_mode(js_mode: JsExportMode) -> JsResult<ExportMode<'static>> {
 }
 
 fn subscription_to_js_function_callback(sub: Subscription) -> JsValue {
+    subscription_to_js_function_callback_with_cleanup(sub, || {})
+}
+
+fn subscription_to_js_function_callback_with_cleanup(
+    sub: Subscription,
+    on_unsubscribe: impl FnOnce() + 'static,
+) -> JsValue {
     struct JsSubscription {
         sub: Option<Subscription>,
     }
@@ -7045,10 +7299,14 @@ fn subscription_to_js_function_callback(sub: Subscription) -> JsValue {
         }
     }
 
-    let mut sub: JsSubscription = JsSubscription { sub: Some(sub) };
+    let mut sub = JsSubscription { sub: Some(sub) };
+    let mut on_unsubscribe = Some(on_unsubscribe);
     let closure = Closure::wrap(Box::new(move || {
         if let Some(sub) = sub.sub.take() {
-            sub.unsubscribe()
+            sub.unsubscribe();
+        }
+        if let Some(cleanup) = on_unsubscribe.take() {
+            cleanup();
         }
     }) as Box<dyn FnMut()>);
 
@@ -7566,6 +7824,11 @@ export type UndoConfig = {
     maxUndoBytes?: number,
     excludeOriginPrefixes?: string[],
     onPush?: (isUndo: boolean, counterRange: { start: number, end: number }, event?: LoroEventBatch) => { value: Value, cursors: Cursor[] },
+    /**
+     * Called for the step an `undo()`/`redo()` call performs. Not called for a
+     * step that leaves the stack another way: one evicted by `maxUndoSteps`,
+     * or one the call skipped because it would change nothing.
+     */
     onPop?: (isUndo: boolean, value: { value: Value, cursors: Cursor[] }, counterRange: { start: number, end: number }) => void
 };
 

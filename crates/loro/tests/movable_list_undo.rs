@@ -2002,7 +2002,7 @@ fn undo_on_a_copy_is_rebased_over_changes_that_arrived_while_paused_and_detached
                     u.pause();
                     a.checkout(&initial).unwrap();
                     send(&b, &a);
-                    a.checkout_to_latest();
+                    a.try_checkout_to_latest().unwrap();
                     u.resume();
                 } else {
                     send(&b, &a);
@@ -2084,7 +2084,7 @@ fn undo_is_rebased_over_changes_that_arrived_while_paused_and_detached() {
         u.pause();
         a.checkout(&initial).unwrap();
         send(&b, &a);
-        a.checkout_to_latest();
+        a.try_checkout_to_latest().unwrap();
         u.resume();
         assert_eq!(
             state(&a)["list"],
@@ -2145,7 +2145,7 @@ fn undo_catches_up_with_changes_it_got_no_event_for() {
                     u.resume();
                     u.pause();
                 }
-                a.checkout_to_latest();
+                a.try_checkout_to_latest().unwrap();
                 u.resume();
                 assert_eq!(
                     state(&a)["list"],
@@ -2196,7 +2196,7 @@ fn undo_in_detached_editing_ignores_an_import_that_did_not_reach_the_state() {
 
     assert!(u.undo().unwrap());
     assert_eq!(state(&a)["list"], Child::Text.expect(&["a", "b"])["list"]);
-    a.checkout_to_latest();
+    a.try_checkout_to_latest().unwrap();
     assert_eq!(
         state(&a)["list"],
         Child::Text.expect(&["P", "a", "b"])["list"]

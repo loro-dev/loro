@@ -194,7 +194,7 @@ fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> 
 
     doc.set_record_timestamp(true);
     doc.get_map("root").insert("recorded", true)?;
-    let _ = doc.commit_with(
+    doc.commit_with(
         CommitOptions::new()
             .origin("manual")
             .commit_msg("recorded")
@@ -494,7 +494,7 @@ fn import_batch_reports_pending_until_dependencies_arrive() -> anyhow::Result<()
     let b2 = source.export(ExportMode::updates_in_range(vec![IdSpan::new(peer, 2, 3)]))?;
 
     let replay = LoroDoc::new();
-    let first = replay.import_batch(&[b2.clone()])?;
+    let first = replay.import_batch(std::slice::from_ref(&b2))?;
     assert_eq!(
         first.pending.as_ref().and_then(|p| p.get(&peer).copied()),
         Some((2, 3))

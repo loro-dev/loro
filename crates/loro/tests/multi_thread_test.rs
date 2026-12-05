@@ -543,4 +543,54 @@ mod loom_test {
             assert_eq!(history, f.history);
         });
     }
+
+    #[test]
+    fn concurrent_container_resubscribe_while_emitting_with_root_sub() {
+        use loro::ContainerTrait;
+        let mut builder = loom::model::Builder::new();
+        builder.max_branches = 4000;
+        builder.check(|| {
+            let doc = LoroDoc::new();
+            let map = doc.get_map("m");
+            let cid = map.id();
+            let _root_sub = doc.subscribe_root(std::sync::Arc::new(|_| {}));
+
+            // Prime `has_container_subs = true`, then drop the last container sub so
+            // Thread 1's emit attempts to clear `has_container_subs = false` while
+            // Thread 2 concurrently registers a new container subscriber.
+            let stale_sub = doc.subscribe(&cid, std::sync::Arc::new(|_| {}));
+            drop(stale_sub);
+
+            let doc1 = doc.clone();
+            let h0 = loom::thread::spawn(move || {
+                doc1.get_map("m").insert("k1", 1).unwrap();
+                doc1.commit();
+            });
+
+            let doc2 = doc.clone();
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let calls2 = calls.clone();
+            let h1 = loom::thread::spawn(move || {
+                doc2.subscribe(
+                    &cid,
+                    std::sync::Arc::new(move |_| {
+                        calls2.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )
+            });
+
+            h0.join().unwrap();
+            let _new_sub = h1.join().unwrap();
+
+            let before = calls.load(Ordering::SeqCst);
+            doc.get_map("m").insert("k2", 2).unwrap();
+            doc.commit();
+            let after = calls.load(Ordering::SeqCst);
+            assert_eq!(
+                after - before,
+                1,
+                "new container subscriber missed commit after concurrent emit cleared flag"
+            );
+        });
+    }
 }

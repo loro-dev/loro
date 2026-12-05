@@ -1,6 +1,8 @@
 use super::{ContainerCreationContext, State};
 use crate::arena::LoadAllFlag;
-use crate::kv_store::{KvStore, SharedBlockCache};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::kv_store::KvStore;
+use crate::kv_store::SharedBlockCache;
 use crate::sync::{AtomicU64, Mutex};
 use crate::{
     arena::SharedArena, configure::Configure, container::idx::ContainerIdx,
@@ -44,6 +46,7 @@ mod inner_store;
 /// │                                                   │
 /// └───────────────────────────────────────────────────┘
 /// Backends filled by [`ContainerStore::prepare_kv_backend`].
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PreparedKvBackend {
     main: Arc<Mutex<dyn KvStore>>,
     root: Option<Arc<Mutex<dyn KvStore>>>,
@@ -173,6 +176,14 @@ impl ContainerStore {
         self.store.try_get_value_ephemeral(idx, ctx!(self))
     }
 
+    pub(crate) fn try_get_shallow_value_shared_ephemeral(
+        &mut self,
+        idx: ContainerIdx,
+    ) -> LoroResult<Option<super::ContainerShallowValue>> {
+        self.store
+            .try_get_shallow_value_shared_ephemeral(idx, ctx!(self))
+    }
+
     pub(crate) fn try_get_parent_and_value_ephemeral(
         &mut self,
         idx: ContainerIdx,
@@ -199,6 +210,29 @@ impl ContainerStore {
     pub fn map_get(&mut self, idx: ContainerIdx, key: &str) -> Option<LoroValue> {
         self.store
             .with_container_for_read(idx, |c| c.map_get(idx, ctx!(self), key))?
+    }
+
+    #[cfg(feature = "jsonpath")]
+    pub fn map_with_value<R>(
+        &mut self,
+        idx: ContainerIdx,
+        key: &str,
+        f: impl FnOnce(&LoroValue) -> R,
+    ) -> Option<R> {
+        self.store
+            .with_container_for_read(idx, |c| c.map_with_value(idx, ctx!(self), key, f))?
+    }
+
+    pub fn for_each_map_entry(&mut self, idx: ContainerIdx, f: impl FnMut(&str, &LoroValue)) {
+        let _ = self
+            .store
+            .with_container_for_read(idx, |c| c.for_each_map_entry(idx, ctx!(self), f));
+    }
+
+    pub fn for_each_list_value(&mut self, idx: ContainerIdx, f: impl FnMut(&LoroValue)) {
+        let _ = self
+            .store
+            .with_container_for_read(idx, |c| c.for_each_list_value(idx, ctx!(self), f));
     }
 
     pub fn map_len(&mut self, idx: ContainerIdx) -> usize {
@@ -228,12 +262,6 @@ impl ContainerStore {
         self.store
             .with_container_for_read(idx, |c| c.list_len(idx, ctx!(self)))
             .unwrap_or(0)
-    }
-
-    pub fn list_values(&mut self, idx: ContainerIdx) -> Vec<LoroValue> {
-        self.store
-            .with_container_for_read(idx, |c| c.list_values(idx, ctx!(self)))
-            .unwrap_or_default()
     }
 
     pub fn text_unicode_len(&mut self, idx: ContainerIdx) -> Option<usize> {
@@ -337,6 +365,10 @@ impl ContainerStore {
 
     pub fn get_kv_clone(&self) -> KvWrapper {
         self.store.get_kv_clone()
+    }
+
+    pub(crate) fn kv(&self) -> &KvWrapper {
+        self.store.kv()
     }
 
     pub fn contains_id(&mut self, id: &ContainerID) -> bool {
@@ -452,6 +484,7 @@ impl ContainerStore {
 
     /// Fill `kv` (and a backend of the same kind for the shallow root) with this
     /// store's entries without installing them. See [`Self::install_kv_backend`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_kv_backend(
         &self,
         kv: Arc<Mutex<dyn KvStore>>,
@@ -468,6 +501,7 @@ impl ContainerStore {
         Ok(PreparedKvBackend { main: kv, root })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_kv_backend(&mut self, prepared: PreparedKvBackend) {
         if let (Some(root), Some(root_kv)) = (&self.shallow_root_store, prepared.root) {
             root.store.lock().install_kv_backend(root_kv);
@@ -594,6 +628,14 @@ impl ContainerStore {
                 );
             }
         }
+    }
+}
+
+/// Both errors, when both stores failed to spill.
+pub(crate) fn join_spill_errors(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
     }
 }
 
@@ -1465,6 +1507,73 @@ mod test {
         );
     }
 
+    /// Only a lazy wrapper that stays resident copies its small KV value out of the decoded
+    /// block; every other read shares the block's bytes. See `context/memory-analysis.md`,
+    /// "Small KV values are copied when retained".
+    #[test]
+    fn only_resident_lazy_wrappers_copy_small_kv_values() {
+        use crate::utils::DETACHED_KV_COPIES;
+        let source = doc_with_many_child_maps(5);
+        let mut store = decode_container_store(export_container_store(&source));
+        let list_idx = store
+            .arena
+            .register_container(&ContainerID::new_root("list", ContainerType::List));
+        let children: Vec<ContainerIdx> = (0..5)
+            .map(|i| {
+                let value = store.list_get(list_idx, i).unwrap();
+                store
+                    .arena
+                    .register_container(value.as_container().unwrap())
+            })
+            .collect();
+        // The block cache keeps the decoded block, so every KV read of a key returns a
+        // slice at the same address.
+        let kv_ptr = |store: &ContainerStore, idx: ContainerIdx| {
+            let key = store.arena.get_container_id(idx).unwrap().to_bytes();
+            store.store.kv_get_for_test(&key).unwrap().as_ptr()
+        };
+        let copies = || DETACHED_KV_COPIES.with(|n| n.get());
+
+        let before = copies();
+        let value = store.get_value_ephemeral(children[0]).unwrap();
+        assert_eq!(value.as_map().unwrap().get("key"), Some(&0i64.into()));
+        assert_eq!(
+            copies(),
+            before,
+            "an ephemeral read keeps nothing and copies nothing"
+        );
+        assert!(store.store.lazy_bytes_ptr_for_test(children[0]).is_none());
+
+        assert!(store.get_value(children[0]).is_some());
+        let resident = store.store.lazy_bytes_ptr_for_test(children[0]).unwrap();
+        assert_ne!(
+            resident,
+            kv_ptr(&store, children[0]),
+            "a cached cold read copies"
+        );
+
+        let id = store.arena.get_container_id(children[1]).unwrap();
+        store.ensure_container(&id);
+        let resident = store.store.lazy_bytes_ptr_for_test(children[1]).unwrap();
+        assert_ne!(
+            resident,
+            kv_ptr(&store, children[1]),
+            "ensure_container copies"
+        );
+        assert_eq!(copies(), before + 2);
+
+        // `get_mut` callers decode the state at once, so the wrapper shares the block.
+        store.store.get_mut(children[2]).unwrap();
+        let shared = store.store.lazy_bytes_ptr_for_test(children[2]).unwrap();
+        assert_eq!(shared, kv_ptr(&store, children[2]));
+
+        // A full load holds every entry of the block anyway.
+        store.store.load_all();
+        let shared = store.store.lazy_bytes_ptr_for_test(children[3]).unwrap();
+        assert_eq!(shared, kv_ptr(&store, children[3]));
+        assert_eq!(copies(), before + 2);
+    }
+
     /// Evicted containers are pure KV caches: re-reading and editing them after
     /// eviction must return and preserve the correct values.
     #[test]
@@ -1682,13 +1791,5 @@ mod test {
             .import(&doc.export(crate::encoding::ExportMode::Snapshot).unwrap())
             .unwrap();
         assert_eq!(round_tripped.get_deep_value(), doc.get_deep_value());
-    }
-}
-
-/// Both errors, when both stores failed to spill.
-pub(crate) fn join_spill_errors(a: Option<String>, b: Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-        (a, b) => a.or(b),
     }
 }

@@ -31,7 +31,7 @@ fn undo_split_backspaces_preserves_order_and_remote_text() {
                 text.delete(text.len_unicode() - 1, 1).unwrap();
                 a.commit();
                 send(&a, &b);
-                b.get_map("meta").insert("step", i as i32).unwrap();
+                b.get_map("meta").insert("step", i).unwrap();
                 if remote_text && i + 1 == count {
                     b.get_text("text").insert(0, "Z").unwrap();
                 }
@@ -51,7 +51,7 @@ fn undo_split_backspaces_preserves_order_and_remote_text() {
                 assert!(!undo.can_undo());
                 assert_eq!(
                     a.get_map("meta").get("step").unwrap().into_value().unwrap(),
-                    (count as i32 - 1).into()
+                    (count - 1).into()
                 );
                 assert!(undo.redo().unwrap());
                 assert_eq!(text.to_string(), after);

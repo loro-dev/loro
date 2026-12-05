@@ -1,6 +1,6 @@
 # LoroDoc Bounded Memory Budget
 
-Verified against code 2026-11-24.
+Verified against code 2026-12-04.
 
 ## Overview
 
@@ -25,6 +25,14 @@ Verified against code 2026-11-24.
   12. `uncommitted_txn_bytes`: ops, `event_hints` capacity and the inverses recorded so far (`LocalInverseRecorder::Recording { bytes }`) in the currently open `Transaction`. When `memory_stats()` is called on the thread already holding `self.txn`, `self.txn.is_held_by_current_thread()` avoids self-deadlock and the caller supplies `uncommitted_txn_bytes` explicitly (e.g. `try_commit_with`).
 - **`total_bytes`**: exact sum of the 12 RAM component fields above.
 - **`spilled_disk_bytes`**: out-of-core spilled bytes (0 when using in-memory stores; intentionally excluded from `total_bytes`).
+- **Decoded KV blocks pinned by kept values are in no field.** A small value kept by a
+  resident lazy wrapper in `InnerStore` pages or by a block in `mem_parsed_kv` is copied
+  out of its decoded block, so it no longer keeps the surrounding ~4 KiB block alive.
+  This does not make the fields count those bytes: `change_cache_bytes` counts a
+  block's length, but `state_bytes` counts materialized states and `value_cache_bytes`
+  counts decoded values, not a lazy wrapper's `bytes`. `load_all` shells and values
+  above 3 KiB still share their blocks: [memory-analysis.md](memory-analysis.md),
+  "Small KV values are copied when retained".
 
 ## Stage 1 & Stage 2 Soft Reclamation (Hysteresis, Clock Demotion & Anti-Thrashing)
 
@@ -84,13 +92,14 @@ Unbounded undo stacks skip byte estimation during trimming.
 ## Process / WASM-Instance Global Memory Budget (`GlobalMemoryBudget`)
 
 - **Registry & zero-Loom-noise fast path (`loro.rs`, `GLOBAL_POOL`, `GLOBAL_BUDGET_FLAGS`)**: Every `LoroDoc` assigns a `pool_doc_id` and stores a `Weak<LoroDocInner>` entry in `GlobalMemoryPool::docs`, automatically removing itself in `Drop for LoroDocInner`. Under `#[cfg(loom)]`, unbudgeted docs use `pool_doc_id = 0` so Loom explores zero extra pool locks when global budgets are unset.
-- **Global `SharedBlockCache` parent delegation (`kv-store/src/sstable.rs`)**: Enabling global memory management attaches `GlobalMemoryPool::global_block_cache` (`16 MiB` default, or `<= max_heap_bytes / 8`) as parent on every `LoroDoc`'s `kv_block_cache`. Because `NEXT_SSTABLE_ID` is process-wide, keys never collide, and `local_used_bytes()` reports `0` on delegating docs so `DocMemoryStats` never double-counts global cache bytes. Explicit per-doc `max_kv_block_cache_bytes` opts that document out into its own local cache.
+- **Global `SharedBlockCache` parent delegation & table-scoped eviction (`kv-store/src/{sstable.rs, block.rs, mem_store.rs}`)**: Enabling global memory management attaches `GlobalMemoryPool::global_block_cache` (`16 MiB` default, or `<= max_heap_bytes / 8`) as parent on every `LoroDoc`'s `kv_block_cache`. Because `NEXT_SSTABLE_ID` is process-wide (including across `SsTable::clone()`), keys never collide, and `local_used_bytes()` reports `0` on delegating docs so `DocMemoryStats` never double-counts global cache bytes. Explicit per-doc `max_kv_block_cache_bytes` opts that document out into its own local cache. Decoded `Block`s read borrowed `&[u8]` slices via `SsTable::with_raw_block` and never retain `Bytes` slices of the SSTable backing buffer (`SsTableBuilder::copy_block_from_table` copies untouched raw blocks directly in one `with_raw_block` pass), so cached blocks never pin replaced or disk-spilled SSTable buffers, and `SharedBlockCache` wraps its inner `quick_cache` in `Arc` so disk reads and LZ4 decompression run outside the `RwLock`. Each `SsTable` encapsulates its unique ID, cache handle, and compact `CachedBlockSet` (inline `AtomicU64` up to 64 blocks) inside `TableCacheScope`, automatically evicting its cached blocks on `Drop` and cache swaps (`snapshot_export_retention.rs`).
 - **Cross-doc non-blocking LRU reclamation (`LoroMutex::try_lock` in `lock.rs` / `sync.rs`)**: `last_access_tick` (`GLOBAL_ACCESS_TICK`) advances on mutations, imports, checkouts, exports, and container/value reads whenever a global budget is active. When global usage breaches `effective_high_watermark()` (default 85% of `max_heap_bytes`, or 80% of `max_wasm_linear_bytes` when WASM pages near limit), `reclaim_idle_docs_to_target` clears the global block cache, skips any doc whose `Txn`/`OpLog`/`DocState` is busy, dirty (`!txn.is_empty()`), or inside an import rollback scope, and sweeps idle docs oldest-tick-first through Stage 1 (caches/compact/flush/arena shrink) then Stage 2 (cold state demotion) before falling back to the active doc.
 - **WASM live heap + linear memory tracking & pre-malloc admission (`crates/loro-internal/src/memory.rs`, `crates/loro-wasm/src/lib.rs`)**:
-  - `ReportingAlloc` wires `enable_global_heap_tracker()`, `record_global_alloc`, `record_global_dealloc`, and `record_global_realloc` with relaxed atomics (avoiding `crate::sync` Loom instrumentation), exposing live/peak Rust heap bytes alongside `wasm_linear_memory_bytes()` (`wasm32::memory_size(0) * 65536` in `u64` so 4 GiB never overflows 32-bit `usize`).
+  - `ReportingAlloc` wires `enable_global_heap_tracker()`, `record_global_alloc`, `record_global_dealloc`, and `record_global_realloc` through `memory.rs::counter` (single-threaded `Cell` on `wasm32` to avoid atomic overhead, relaxed `AtomicU64` on non-`wasm32`, both bypassing `crate::sync` Loom instrumentation), exposing live/peak Rust heap bytes alongside `wasm_linear_memory_bytes()` (`wasm32::memory_size(0) * 65536` in `u64` so 4 GiB never overflows 32-bit `usize`).
   - `LoroDoc::import`, `importBatch`, and `importBatchDetailed` read JS `Uint8Array.byteLength` and run `preflight_external_import_alloc` **before** `.to_vec()` allocates in WASM linear memory, proactively reclaiming idle docs and rejecting with `MemoryLimitKind::GlobalBudget` before V8's `wasm-max-mem-pages` / 4 GiB ceiling traps.
   - Large JS strings (`>= 64 KiB` code units) passed to `LoroText` (`insert`, `insertUtf8`, `splice`, `update`, `updateByLine`) check `preflight_wasm_linear_alloc(code_units * 3)` before `wasm-bindgen` copies the string onto the WASM heap when `maxWasmLinearBytes` is configured (honoring configured watermarks and `SoftBackoff` under soft pressure, and rescuing before rejecting with `GlobalBudget`), keeping moderate edits eligible for `tryCommit` rollback while blocking multi-MiB linear-memory traps early.
   - Because `memory.grow` never shrinks on `wasm32`, `check_global_budget_with_active` compares `allocated_heap_bytes > max_heap_bytes`, and allows writes after `wasm_linear_memory_bytes` touched `max_wasm_linear_bytes` only if `lin_now <= linear_before` (0 new WASM pages) and live heap dropped `<= 70%` of `max_wasm_linear_bytes` after idle-doc reclamation.
+  - Read-only `LoroDoc.toJSON()` and attached container `toJSON()` (`LoroMap`/`LoroList`/`LoroMovableList`/`LoroTree` via `handler_to_json_js_value`, `crates/loro-wasm/src/to_json/{mod,budget,fast_json,js_fallback}.rs`, `DocState::{visible_root_containers, container_shallow_value_shared}` / `ContainerShallowValue::{SharedMap, ColdPostcard}` in `crates/loro-internal/src/state.rs` and `value_decode.rs`) keep decoded `MapState` keys shared via `InternalString` without duplicating key strings, preserve `DocState::deep_value_of` key enumeration order on independent container `toJSON()` without copying key strings (`fx_map_at_exact_capacity` / `reserve(1)` on `SharedMap`, and single-pass `ColdPostcard::scan_container` borrowed-offset rehash only at exact `hashbrown` load-factor boundaries when child containers exist), stream cold `Map`/`List`/`MovableList` snapshot bytes directly from `Bytes` without materializing `BTreeMap`/`FxHashMap`/`Vec<LoroValue>` (backed by zero-scratch single-allocation LZ4 frame decompression in `kv-store` `LargeValueBlock::decode_slice` / `decompress_slice` sharing `visit_independent_lz4_frame`, which eliminates `Vec` doubling, `into_boxed_slice` shrink copies, and `FrameDecoder`'s 2x4 MiB scratch buffers, plus zero-decompression full-frame-validated `LargeValueBlock` `contains_key` and `scan_keys` in `SsTable` / `MemKvStore` / `InnerStore::load_roots`), stream roots one at a time on the fast path, cap the UTF-8 JSON fast-path staging buffer (`BudgetedJsonBuf`) and worklist to `headroom / 8` before every write/escape/key-scan (`check_keys` before `collect()`), drop `DocState` before JS calls (`collect_*_snapshot` -> `materialize_*_snapshot`), and stream the fallback path iteratively with borrowed `hash_map::Iter<'a>` / `ColdPostcardCursor<'a>` / `&'a [LoroValue]` cursors (`O(depth)` stack, `O(N)` time, `64 KiB` bounded `KeyCache`) so read-only serialization never grows linear memory past the budget and blocks a subsequent `tryCommit()`.
 
 ## Undo accounting and checkpoints without container events
 
@@ -159,22 +168,12 @@ to both root and latest stores.
 
 ## Shallow root input buffer
 
-Verified against code 2026-11-16.
+Verified against code 2026-12-03.
 
-Snapshot sections are zero-copy slices of the import input. The shallow root
-keeps `encoded_state_bytes` (and its store) for the document's lifetime, and the
-latest state store keeps slices of the state section, so a shallow import used
-to keep the whole input allocated, op log section included, after the op log
-was rewritten or spilled; statistics counted only the kept sections. Reproduced
-by `rewritten_stores_release_the_snapshot_input_buffer` (`fast_snapshot.rs`): a
-full snapshot's input was released after an edit and `reclaim_memory`, a shallow
-one's was not. Both the shallow and state sections had to be copied (either copy
-alone still kept the input). `decode_snapshot_inner` now copies them
-(`copy_shallow_sections`) unless the op log section is under an eighth of them,
-keeping `from_snapshot_bytes` zero-copy where little could be pinned. Measured
-(`crates/loro/examples/shallow_import_bench.rs`, 197 KB shallow snapshot): heap
-left after an edit and `reclaim_memory` 1,270,822 → 1,181,430 bytes, import peak
-and time unchanged within noise. `pruned_root`'s cache is separate and untested.
+Snapshot sections from `Bytes` inputs are zero-copy slices (`_decode_snapshot_bytes` in `crates/loro-internal/src/encoding/fast_snapshot.rs`), whereas borrowed `&[u8]` imports (`encoding::decode_snapshot` -> `fast_snapshot::decode_snapshot_slice`) validate section lengths first via `parse_snapshot_section_ranges` and copy each section independently (`_decode_snapshot_slice`), avoiding a whole-body copy or cross-section pinning. For shared `Bytes` inputs, `decode_snapshot` calls `Snapshot::unpin_shared_sections` (while `decode_snapshot_inner` for `fork` / separate sections does zero extra copying):
+
+- **Shallow snapshots**: copies `shallow_root_state_bytes` and `state_bytes` (`copy_shallow_sections`) unless the op log section is under an eighth of them. When `copy_shallow_sections` is false, `unpin_shared_sections` still copies `shallow_root_state_bytes` whenever `should_copy_smaller_section(oplog_len + state_len, shallow_len)` holds (since `GcStore::encoded_state_bytes` keeps `shallow_root_state_bytes` for the document's lifetime even after edits and `reclaim_memory()`), and copies `oplog_bytes` when `state_bytes` is at least `MIN_UNPIN_SECTION_BYTES` (`4 KiB`) and `>= 8x` `oplog_len + shallow_len`. Measured (`crates/loro/examples/shallow_import_bench.rs`, 197 KB shallow snapshot): heap left after an edit and `reclaim_memory` 1,270,822 → 1,181,430 bytes, import peak and time unchanged within noise. `pruned_root`'s cache is separate and untested. Tests: `rewritten_stores_release_the_snapshot_input_buffer`, `shallow_snapshot_small_root_with_proportional_stores_releases_input_buffer`.
+- **Full snapshots (`shallow_root_state_bytes.is_empty()`)**: when only one store's base SSTable is compacted, rewritten, or spilled while the sibling store is untouched or only appends small L0 tables, a small sibling slice used to pin the large input buffer indefinitely (invisible to `memory_stats()`). `Snapshot::unpin_shared_sections` (`should_copy_smaller_section`) copies the smaller section only when the larger section is at least `MIN_UNPIN_SECTION_BYTES` (`4 KiB`) and at least 8x the smaller section, keeping proportional or tiny cold-start `from_snapshot_bytes` imports zero-copy (`full_snapshot_proportional_input_stays_zero_copy`, `crates/loro/tests/snapshot_import_allocation.rs`). Tests: `unpin_shared_sections_decisions`, `full_snapshot_rewriting_only_oplog_releases_input_buffer`, `full_snapshot_rewriting_only_state_releases_input_buffer`, and `decode_snapshot_slice_rejects_invalid_lengths_and_detaches_sections` (`fast_snapshot.rs`).
 
 ## Reclamation sweep and retained handler reads
 

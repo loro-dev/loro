@@ -344,6 +344,72 @@ impl ContainerWrapper {
         }
     }
 
+    pub(crate) fn shallow_value_from_cold_bytes(
+        bytes: Bytes,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+    ) -> LoroResult<crate::state::ContainerShallowValue> {
+        let expected_kind = idx.get_type();
+        let cold_kind = match expected_kind {
+            ContainerType::Map => Some(crate::state::ColdCollectionKind::Map),
+            ContainerType::List | ContainerType::MovableList => {
+                Some(crate::state::ColdCollectionKind::List)
+            }
+            _ => None,
+        };
+        if let Some(cold_kind) = cold_kind {
+            let header = Self::decode_header(&bytes)?;
+            if header.kind != expected_kind {
+                return Err(LoroError::DecodeError(
+                    "Decode container state failed: container kind mismatch"
+                        .to_string()
+                        .into_boxed_str(),
+                ));
+            }
+            let cold = crate::state::ColdPostcard::parse(bytes, header.payload_offset, cold_kind)?;
+            return Ok(crate::state::ContainerShallowValue::ColdPostcard(cold));
+        }
+        let mut temporary = Self::try_new_from_bytes(bytes)?;
+        temporary
+            .try_get_value(idx, ctx)
+            .map(crate::state::ContainerShallowValue::Value)
+    }
+
+    pub(crate) fn try_get_shallow_value_shared_ephemeral(
+        &mut self,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+    ) -> LoroResult<crate::state::ContainerShallowValue> {
+        use crate::state::{ContainerShallowValue, State};
+        match &mut self.data {
+            ContainerData::State(State::MapState(map_state)) => Ok(
+                ContainerShallowValue::SharedMap(Box::new(map_state.to_shared_map())),
+            ),
+            ContainerData::State(state) => Ok(ContainerShallowValue::Value(state.get_value())),
+            ContainerData::Lazy(lazy) => {
+                if let Some(cached) = lazy.value.as_ref() {
+                    if !matches!(
+                        &cached.kind,
+                        LazyDecodedValueKind::Map { value, .. } if value.get().is_none()
+                    ) {
+                        return Ok(ContainerShallowValue::Value(
+                            cached.to_loro_value_ephemeral(),
+                        ));
+                    }
+                }
+                let Some(bytes) = lazy.bytes.clone() else {
+                    if let Some(cached) = lazy.value.as_ref() {
+                        return Ok(ContainerShallowValue::Value(
+                            cached.to_loro_value_ephemeral(),
+                        ));
+                    }
+                    return Ok(ContainerShallowValue::Value(self.kind.default_value()));
+                };
+                Self::shallow_value_from_cold_bytes(bytes, idx, ctx)
+            }
+        }
+    }
+
     /// Meta map ids of every node in a tree container, including deleted nodes, without caching
     /// a decoded state that was not already resident.
     ///
@@ -375,13 +441,59 @@ impl ContainerWrapper {
         ctx: ContainerCreationContext,
         key: &str,
     ) -> Option<LoroValue> {
+        self.map_with_value(idx, ctx, key, Clone::clone)
+    }
+
+    pub fn map_with_value<R>(
+        &mut self,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+        key: &str,
+        f: impl FnOnce(&LoroValue) -> R,
+    ) -> Option<R> {
         match &mut self.data {
-            ContainerData::State(state) => state.as_map_state().unwrap().get(key).cloned(),
+            ContainerData::State(state) => state.as_map_state().unwrap().get(key).map(f),
             ContainerData::Lazy(_) => {
                 self.decode_value(idx, ctx).unwrap();
                 match &self.data {
-                    ContainerData::Lazy(lazy) => lazy.value.as_ref()?.as_map()?.get(key).cloned(),
-                    ContainerData::State(state) => state.as_map_state().unwrap().get(key).cloned(),
+                    ContainerData::Lazy(lazy) => lazy.value.as_ref()?.as_map()?.get(key).map(f),
+                    ContainerData::State(state) => state.as_map_state().unwrap().get(key).map(f),
+                }
+            }
+        }
+    }
+
+    pub fn for_each_map_entry(
+        &mut self,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+        mut f: impl FnMut(&str, &LoroValue),
+    ) {
+        match &mut self.data {
+            ContainerData::State(state) => {
+                for (key, value) in state.as_map_state().unwrap().iter() {
+                    if let Some(v) = value.value.as_ref() {
+                        f(key.as_ref(), v);
+                    }
+                }
+            }
+            ContainerData::Lazy(_) => {
+                self.decode_value(idx, ctx).unwrap();
+                match &self.data {
+                    ContainerData::Lazy(lazy) => {
+                        if let Some(map) = lazy.value.as_ref().and_then(|v| v.as_map()) {
+                            for (key, value) in map.iter() {
+                                f(key.as_str(), value);
+                            }
+                        }
+                    }
+                    ContainerData::State(state) => {
+                        for (key, value) in state.as_map_state().unwrap().iter() {
+                            if let Some(v) = value.value.as_ref() {
+                                f(key.as_ref(), v);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -572,26 +684,33 @@ impl ContainerWrapper {
         }
     }
 
-    pub fn list_values(
+    pub fn for_each_list_value(
         &mut self,
         idx: ContainerIdx,
         ctx: ContainerCreationContext,
-    ) -> Vec<LoroValue> {
+        mut f: impl FnMut(&LoroValue),
+    ) {
         match &mut self.data {
             ContainerData::State(state) => match self.kind {
-                ContainerType::List => state.as_list_state().unwrap().iter().cloned().collect(),
-                ContainerType::MovableList => state
-                    .as_movable_list_state()
-                    .unwrap()
-                    .iter()
-                    .cloned()
-                    .collect(),
-                _ => Vec::new(),
+                ContainerType::List => {
+                    for v in state.as_list_state().unwrap().iter() {
+                        f(v);
+                    }
+                }
+                ContainerType::MovableList => {
+                    for v in state.as_movable_list_state().unwrap().iter() {
+                        f(v);
+                    }
+                }
+                _ => {}
             },
-            ContainerData::Lazy(_) => match self.get_value(idx, ctx) {
-                LoroValue::List(list) => list.iter().cloned().collect(),
-                _ => Vec::new(),
-            },
+            ContainerData::Lazy(_) => {
+                if let LoroValue::List(list) = self.get_value(idx, ctx) {
+                    for v in list.iter() {
+                        f(v);
+                    }
+                }
+            }
         }
     }
 
@@ -660,6 +779,26 @@ impl ContainerWrapper {
 
     pub fn new_from_bytes(bytes: Bytes) -> Self {
         Self::try_new_from_bytes(bytes).unwrap()
+    }
+
+    /// Copy small lazy bytes out of their KV block, for a wrapper built from KV bytes that
+    /// stays resident as a lazy wrapper; see `crate::utils::detach_small_kv_value`. Call it
+    /// after `new_from_bytes` has validated the header. Offsets into the bytes stay valid:
+    /// the copy is identical.
+    pub(crate) fn detach_small_kv_bytes(&mut self) {
+        if let ContainerData::Lazy(lazy) = &mut self.data {
+            if let Some(bytes) = lazy.bytes.take() {
+                lazy.bytes = Some(crate::utils::detach_small_kv_value(bytes));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lazy_bytes_ptr_for_test(&self) -> Option<*const u8> {
+        match &self.data {
+            ContainerData::Lazy(lazy) => lazy.bytes.as_ref().map(|b| b.as_ptr()),
+            ContainerData::State(_) => None,
+        }
     }
 
     pub fn try_new_from_bytes(bytes: Bytes) -> LoroResult<Self> {

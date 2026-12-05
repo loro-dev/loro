@@ -250,7 +250,7 @@ pub struct SubscriberSet<EmitterKey, Callback>(Arc<SubscriberSetInner<EmitterKey
 
 struct SubscriberSetInner<EmitterKey, Callback> {
     state: Mutex<SubscriberSetState<EmitterKey, Callback>>,
-    non_empty: std::sync::atomic::AtomicBool,
+    non_empty: Arc<crate::sync::AtomicBool>,
 }
 
 impl<EmitterKey, Callback> SubscriberSetInner<EmitterKey, Callback> {
@@ -306,7 +306,7 @@ where
                 dropped_subscribers: Default::default(),
                 next_subscriber_id: 0,
             }),
-            non_empty: std::sync::atomic::AtomicBool::new(false),
+            non_empty: Arc::new(crate::sync::AtomicBool::new(false)),
         }))
     }
 
@@ -520,6 +520,22 @@ where
     #[inline]
     pub fn is_empty_fast(&self) -> bool {
         !self.0.non_empty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn non_empty_flag(&self) -> Arc<crate::sync::AtomicBool> {
+        self.0.non_empty.clone()
+    }
+
+    /// Acquire the internal subscriber map lock once to perform batched membership
+    /// checks without re-locking per key. Callers must NOT acquire other locks inside `f`.
+    #[inline]
+    pub fn with_included_checker<R>(&self, f: impl FnOnce(&dyn Fn(&EmitterKey) -> bool) -> R) -> R {
+        let lock = self.0.state.lock();
+        let may_include = |key: &EmitterKey| {
+            lock.subscribers.contains_key(key) || lock.pending_subscribers.contains_key(key)
+        };
+        f(&may_include)
     }
 
     pub fn is_empty(&self) -> bool {

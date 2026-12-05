@@ -132,6 +132,19 @@
 //!
 //! Note: In this crate, the empty value is regarded as deleted. **only** [MemStoreIterator] will filter empty value.
 //! Other iterators will still return empty value.
+//!
+//! ## Memory & Block-Cache Invariants
+//!
+//! - **Zero SSTable-buffer pinning**: `SharedBlockCache` outlives individual [`sstable::SsTable`]s
+//!   (and may be delegated to a process-wide parent cache). Decoded [`block::Block`]s and
+//!   `BlockMeta` keys must never hold zero-copy `Bytes::slice` views into an `SsTable` backing
+//!   buffer; internal block reads decode from borrowed `&[u8]` slices via `SsTable::with_raw_block`
+//!   so replaced or disk-spilled (`FileKvStore`) tables release their in-memory buffers immediately.
+//! - **Table-scoped cache lifecycle**: Each `SsTable` owns a `TableCacheScope` with a unique
+//!   monotonic `table_id` (including across `Clone`) and tracks cached block indices so `Drop` and
+//!   `set_block_cache` evict its entries without scanning the shared cache.
+//! - **Non-blocking cache I/O**: `SharedBlockCache` wraps its inner `quick_cache` in `Arc` and
+//!   releases its `RwLock` before running disk reads or LZ4 decompression.
 #![allow(clippy::uninlined_format_args)]
 pub mod block;
 pub mod compress;

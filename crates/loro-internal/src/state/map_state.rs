@@ -19,6 +19,14 @@ use super::{ApplyLocalOpReturn, ContainerState, DiffApplyContext};
 
 const TINY_MAP_MAX: usize = 4;
 
+/// Returns `true` when a freshly allocated `FxHashMap::with_capacity_and_hasher(len, ..)`
+/// has `capacity() == len` (exact hashbrown load-factor boundary: 3, 7, 14, 28, ...), so a
+/// single subsequent `insert` (even on an existing key) triggers a 2x bucket rehash.
+#[inline]
+pub fn fx_map_at_exact_capacity(len: usize) -> bool {
+    len == 3 || (len >= 7 && len.is_multiple_of(7) && (len / 7).is_power_of_two())
+}
+
 /// Apply the mergeable marker → `Container` boundary translation when a parent cid is known.
 ///
 /// `MapState` is used both with and without a registered parent cid (e.g. during decode), so the
@@ -88,6 +96,20 @@ impl MapEntries {
                     .map(|index| &entries[index].1)
             }
             Self::Tree(map) => map.get(key),
+        }
+    }
+
+    #[inline]
+    fn get_str(&self, key: &str) -> Option<&MapValue> {
+        match self {
+            Self::SortedTiny(entries) => {
+                Self::debug_assert_sorted_tiny(entries);
+                entries
+                    .binary_search_by(|(entry_key, _)| entry_key.as_str().cmp(key))
+                    .ok()
+                    .map(|index| &entries[index].1)
+            }
+            Self::Tree(map) => map.get(&key.into()),
         }
     }
 
@@ -323,7 +345,28 @@ impl ContainerState for MapState {
     }
 
     fn apply_diff(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> LoroResult<()> {
-        let _ = self.apply_diff_and_convert(diff, ctx);
+        let InternalDiff::Map(delta) = diff else {
+            unreachable!()
+        };
+        let mode = ctx.mode;
+        let force = matches!(mode, DiffMode::Checkout | DiffMode::Linear);
+        for (key, value) in delta.updated.into_iter() {
+            let Some(value) = value else {
+                assert_eq!(mode, DiffMode::Checkout);
+                self.remove(&key);
+                continue;
+            };
+            if force {
+                self.insert(key, value);
+            } else {
+                match self.map.get(&key) {
+                    Some(old_value) if old_value > &value => {}
+                    _ => {
+                        self.insert(key, value);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -492,8 +535,22 @@ impl MapState {
         ans
     }
 
+    /// Build a shallow map sharing `InternalString` keys (zero string-byte copies)
+    /// while preserving the exact `FxHashMap` bucket layout and key enumeration order
+    /// of [`Self::to_map`] (`InternalString::hash` delegates to `str::hash`).
+    pub(crate) fn to_shared_map(&self) -> FxHashMap<InternalString, LoroValue> {
+        let mut ans = FxHashMap::with_capacity_and_hasher(self.len(), Default::default());
+        for (key, value) in self.map.iter() {
+            if let Some(v) = value.value.as_ref() {
+                ans.insert(key.clone(), v.clone());
+            }
+        }
+        ans
+    }
+
+    #[inline]
     pub fn get(&self, k: &str) -> Option<&LoroValue> {
-        match self.map.get(&k.into()) {
+        match self.map.get_str(k) {
             Some(value) => match &value.value {
                 Some(v) => Some(v),
                 None => None,
@@ -506,8 +563,9 @@ impl MapState {
         self.size
     }
 
+    #[inline]
     pub fn get_last_edit_peer(&self, key: &str) -> Option<PeerID> {
-        self.map.get(&key.into()).map(|v| v.peer)
+        self.map.get_str(key).map(|v| v.peer)
     }
 }
 
@@ -555,10 +613,8 @@ mod snapshot {
             for p in peer_register.vec() {
                 w.write_all(&p.to_le_bytes()).unwrap();
             }
-            let mut keys: Vec<&InternalString> = self.map.iter().map(|(key, _)| key).collect();
-            keys.sort_unstable();
-            for key in keys.into_iter() {
-                let value = self.map.get(key).unwrap();
+            // `MapEntries` (both `SortedTiny` and `Tree`) already iterates keys in sorted order.
+            for (_, value) in self.map.iter() {
                 let peer_idx = peer_register.register(&value.peer);
                 leb128::write::unsigned(&mut w, peer_idx as u64).unwrap();
                 leb128::write::unsigned(&mut w, value.lamp as u64).unwrap();
@@ -793,5 +849,99 @@ impl MapState {
         std::mem::size_of::<Self>()
             .saturating_add(map_bytes)
             .saturating_add(child_bytes)
+    }
+}
+
+#[cfg(test)]
+mod shared_map_order_tests {
+    use super::*;
+
+    #[test]
+    fn to_shared_map_preserves_exact_key_order_of_to_map() {
+        let pad = "k".repeat(4080);
+        for &count in &[0usize, 1, 4, 16, 200, 1500] {
+            let mut map = MapState::new(ContainerIdx::from_index_and_type(
+                0,
+                loro_common::ContainerType::Map,
+            ));
+            for i in 0..count {
+                let key = if i % 7 == 0 {
+                    format!("{pad}{i}")
+                } else {
+                    format!("key_{i}")
+                };
+                map.insert(
+                    key.into(),
+                    MapValue {
+                        value: if i % 11 == 0 {
+                            None
+                        } else {
+                            Some(LoroValue::I64(i as i64))
+                        },
+                        lamp: i as u32 + 1,
+                        peer: 1,
+                    },
+                );
+            }
+            let owned = map.to_map();
+            let shared = map.to_shared_map();
+            let owned_keys: Vec<&str> = owned.keys().map(String::as_str).collect();
+            let shared_keys: Vec<&str> = shared.keys().map(InternalString::as_str).collect();
+            assert_eq!(
+                owned_keys, shared_keys,
+                "key order mismatch at count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_map_reserve_matches_deep_value_insert_rehash_across_boundaries() {
+        for len in 0..=4096usize {
+            let at_boundary = fx_map_at_exact_capacity(len);
+            let cap =
+                FxHashMap::<String, LoroValue>::with_capacity_and_hasher(len, Default::default())
+                    .capacity();
+            assert_eq!(
+                cap == len && len > 0,
+                at_boundary,
+                "hashbrown exact-capacity boundary formula drifted at len={len} (cap={cap})"
+            );
+        }
+
+        // Verify exact key enumeration equivalence after existing-key `insert` (as in
+        // `deep_value.rs`) vs `reserve(1)` on `to_shared_map()` at every boundary.
+        for &len in &[1usize, 2, 3, 4, 6, 7, 8, 14, 15, 28, 56, 112] {
+            let mut map = MapState::new(ContainerIdx::from_index_and_type(
+                0,
+                loro_common::ContainerType::Map,
+            ));
+            for i in 0..len {
+                let key = if i == len / 2 {
+                    "child".to_string()
+                } else {
+                    format!("k_{i:03}")
+                };
+                map.insert(
+                    key.into(),
+                    MapValue {
+                        value: Some(LoroValue::I64(i as i64)),
+                        lamp: i as u32 + 1,
+                        peer: 1,
+                    },
+                );
+            }
+            let mut owned = map.to_map();
+            owned.insert("child".to_string(), LoroValue::Null);
+            let mut shared = map.to_shared_map();
+            if shared.len() == shared.capacity() {
+                shared.reserve(1);
+            }
+            let owned_keys: Vec<&str> = owned.keys().map(String::as_str).collect();
+            let shared_keys: Vec<&str> = shared.keys().map(InternalString::as_str).collect();
+            assert_eq!(
+                owned_keys, shared_keys,
+                "rehashed key order mismatch at len={len}"
+            );
+        }
     }
 }

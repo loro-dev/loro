@@ -254,6 +254,351 @@ pub(super) fn encode_value<W: std::io::Write>(
     Ok(())
 }
 
+/// Borrowed value header decoded directly from a cold postcard byte slice with
+/// zero heap allocation for strings, binary payloads, and collection lengths.
+#[derive(Debug)]
+pub enum PostcardValueHeader<'a> {
+    Null,
+    Bool(bool),
+    Double(f64),
+    I64(i64),
+    String(&'a str),
+    List(usize),
+    Map(usize),
+    Container(ContainerID),
+    Binary(&'a [u8]),
+}
+
+struct BorrowedBytes<'a>(&'a [u8]);
+
+impl<'de: 'a, 'a> Deserialize<'de> for BorrowedBytes<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = BorrowedBytes<'de>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("borrowed byte slice")
+            }
+            fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(BorrowedBytes(v))
+            }
+        }
+        deserializer.deserialize_bytes(Visitor)
+    }
+}
+
+#[derive(Deserialize)]
+enum BorrowedHeader<'a> {
+    Null,
+    Bool(bool),
+    Double(f64),
+    I32(i64),
+    String(&'a str),
+    List(usize),
+    Map(usize),
+    Container(ContainerID),
+    #[serde(borrow)]
+    Binary(BorrowedBytes<'a>),
+}
+
+/// Zero-allocation streaming cursor over a cold postcard-encoded container value payload.
+///
+/// [`Self::read_value_header`] validates nested list and map lengths against
+/// remaining bytes automatically, so callers can never allocate or loop on
+/// untrusted collection lengths.
+#[derive(Debug)]
+pub struct ColdPostcardCursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> ColdPostcardCursor<'a> {
+    #[inline]
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { rest: bytes }
+    }
+
+    #[inline]
+    pub fn remaining_bytes(&self) -> usize {
+        self.rest.len()
+    }
+
+    #[inline]
+    pub(crate) fn read_len(&mut self) -> LoroResult<usize> {
+        let (v, rest) = postcard::take_from_bytes(self.rest).map_err(decode_error)?;
+        self.rest = rest;
+        Ok(v)
+    }
+
+    #[inline]
+    pub fn read_str(&mut self) -> LoroResult<&'a str> {
+        let (v, rest) = postcard::take_from_bytes(self.rest).map_err(decode_error)?;
+        self.rest = rest;
+        Ok(v)
+    }
+
+    #[inline]
+    pub fn read_value_header(&mut self) -> LoroResult<PostcardValueHeader<'a>> {
+        let (h, rest) =
+            postcard::take_from_bytes::<BorrowedHeader<'a>>(self.rest).map_err(decode_error)?;
+        self.rest = rest;
+        Ok(match h {
+            BorrowedHeader::Null => PostcardValueHeader::Null,
+            BorrowedHeader::Bool(v) => PostcardValueHeader::Bool(v),
+            BorrowedHeader::Double(v) => PostcardValueHeader::Double(v),
+            BorrowedHeader::I32(v) => PostcardValueHeader::I64(v),
+            BorrowedHeader::String(v) => PostcardValueHeader::String(v),
+            BorrowedHeader::List(len) => {
+                validate_collection_len(len, self.rest.len(), false)?;
+                PostcardValueHeader::List(len)
+            }
+            BorrowedHeader::Map(len) => {
+                validate_collection_len(len, self.rest.len(), true)?;
+                PostcardValueHeader::Map(len)
+            }
+            BorrowedHeader::Container(cid) => PostcardValueHeader::Container(cid),
+            BorrowedHeader::Binary(b) => PostcardValueHeader::Binary(b.0),
+        })
+    }
+}
+
+fn validate_collection_len(len: usize, remaining: usize, is_map: bool) -> LoroResult<()> {
+    let max_possible = if is_map { remaining / 2 } else { remaining };
+    if len > max_possible {
+        return Err(LoroError::DecodeError(
+            "Decode snapshot value failed: invalid collection length"
+                .to_string()
+                .into_boxed_str(),
+        ));
+    }
+    Ok(())
+}
+
+/// Top-level collection kind stored inside a [`ColdPostcard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColdCollectionKind {
+    Map,
+    List,
+}
+
+/// `(key_start, key_end, val_offset)` byte offsets of one top-level map entry
+/// inside a [`ColdPostcard`]'s raw buffer.
+pub type ColdMapEntryOffsets = (usize, usize, usize);
+
+/// Validated zero-copy reference to a cold postcard-encoded container payload
+/// (`Map`, `List`, or `MovableList`) stored in snapshot bytes.
+///
+/// The root length varint has already been parsed and sanity-checked against
+/// the buffer tail, and `entries_offset` points directly to the first entry.
+#[derive(Debug, Clone)]
+pub struct ColdPostcard {
+    bytes: bytes::Bytes,
+    entries_offset: usize,
+    len: usize,
+    kind: ColdCollectionKind,
+}
+
+impl ColdPostcard {
+    pub(crate) fn parse(
+        bytes: bytes::Bytes,
+        payload_offset: usize,
+        kind: ColdCollectionKind,
+    ) -> LoroResult<Self> {
+        let Some(slice) = bytes.get(payload_offset..) else {
+            return Err(LoroError::DecodeError(
+                "Decode snapshot value failed: payload offset out of range"
+                    .to_string()
+                    .into_boxed_str(),
+            ));
+        };
+        let mut cursor = ColdPostcardCursor::new(slice);
+        let len = cursor.read_len()?;
+        validate_collection_len(
+            len,
+            cursor.remaining_bytes(),
+            kind == ColdCollectionKind::Map,
+        )?;
+        let entries_offset = bytes.len() - cursor.remaining_bytes();
+        Ok(Self {
+            bytes,
+            entries_offset,
+            len,
+            kind,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn kind(&self) -> ColdCollectionKind {
+        self.kind
+    }
+
+    #[inline]
+    pub fn is_map(&self) -> bool {
+        self.kind == ColdCollectionKind::Map
+    }
+
+    #[inline]
+    pub fn entries_offset(&self) -> usize {
+        self.entries_offset
+    }
+
+    #[inline]
+    pub fn entries_cursor(&self) -> ColdPostcardCursor<'_> {
+        ColdPostcardCursor::new(&self.bytes[self.entries_offset..])
+    }
+
+    #[inline]
+    pub fn cursor_at(&self, offset: usize) -> ColdPostcardCursor<'_> {
+        ColdPostcardCursor::new(&self.bytes[offset..])
+    }
+
+    #[inline]
+    pub fn offset_of(&self, cursor: &ColdPostcardCursor<'_>) -> usize {
+        self.bytes.len() - cursor.remaining_bytes()
+    }
+
+    #[inline]
+    pub fn str_at(&self, start: usize, end: usize) -> LoroResult<&str> {
+        std::str::from_utf8(&self.bytes[start..end]).map_err(|_| {
+            LoroError::DecodeError(
+                "Decode snapshot value failed: invalid UTF-8"
+                    .to_string()
+                    .into_boxed_str(),
+            )
+        })
+    }
+
+    /// Validate the entire postcard structure iteratively with zero value
+    /// allocations and invoke `on_child` for every direct child container ID
+    /// (including mergeable map markers).
+    ///
+    /// When `rehash_for_deep_value` is `true`, this is a `Map` sitting at an
+    /// exact `FxHashMap` load-factor boundary (`len == 3, 7, 14, 28, ...`), and
+    /// at least one child container is present, also returns the rehashed
+    /// top-level entry offsets matching `DocState::deep_value_of`'s bucket
+    /// order in the same single pass.
+    pub fn scan_container(
+        &self,
+        id: &ContainerID,
+        rehash_for_deep_value: bool,
+        mut on_child: impl FnMut(ContainerID),
+    ) -> LoroResult<Option<Vec<ColdMapEntryOffsets>>> {
+        if self.len == 0 {
+            return Ok(None);
+        }
+        let is_map = self.is_map();
+        let want_rehash =
+            rehash_for_deep_value && is_map && crate::state::fx_map_at_exact_capacity(self.len);
+        let mut root_entries: Vec<(&str, usize, usize, usize)> = if want_rehash {
+            Vec::with_capacity(self.len)
+        } else {
+            Vec::new()
+        };
+        let mut has_child = false;
+        let mut cursor = self.entries_cursor();
+        let mut stack = vec![(self.len, is_map, true)];
+        while let Some(top) = stack.last_mut() {
+            if top.0 == 0 {
+                stack.pop();
+                continue;
+            }
+            top.0 -= 1;
+            let frame_is_map = top.1;
+            let is_root_level = top.2;
+            let map_key = if frame_is_map {
+                let k = cursor.read_str()?;
+                if want_rehash && is_root_level {
+                    let key_end = self.offset_of(&cursor);
+                    let key_start = key_end - k.len();
+                    debug_assert_eq!(&self.bytes[key_start..key_end], k.as_bytes());
+                    root_entries.push((k, key_start, key_end, key_end));
+                }
+                Some(k)
+            } else {
+                None
+            };
+            match cursor.read_value_header()? {
+                PostcardValueHeader::Null
+                | PostcardValueHeader::Bool(_)
+                | PostcardValueHeader::Double(_)
+                | PostcardValueHeader::I64(_)
+                | PostcardValueHeader::String(_) => {}
+                PostcardValueHeader::Binary(bin) => {
+                    if is_root_level && frame_is_map {
+                        if let Some(k) = map_key {
+                            if let Some(child_kind) =
+                                loro_common::parse_mergeable_marker_bytes(id, k, bin)
+                            {
+                                has_child = true;
+                                on_child(ContainerID::new_mergeable(id, k, child_kind));
+                            }
+                        }
+                    }
+                }
+                PostcardValueHeader::Container(child_cid) => {
+                    if is_root_level {
+                        has_child = true;
+                        on_child(child_cid);
+                    }
+                }
+                PostcardValueHeader::List(len) => {
+                    if len > 0 {
+                        stack.push((len, false, false));
+                    }
+                }
+                PostcardValueHeader::Map(len) => {
+                    if len > 0 {
+                        stack.push((len, true, false));
+                    }
+                }
+            }
+        }
+
+        if !want_rehash || !has_child {
+            return Ok(None);
+        }
+
+        // Match `MapState::to_map()` / `LazyDecodedValue::Map` alphabetical
+        // insertion into `FxHashMap::with_capacity(len)` followed by
+        // `deep_value.rs`'s `map.insert` (`reserve(1)`).
+        root_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut map: FxHashMap<&str, ColdMapEntryOffsets> =
+            FxHashMap::with_capacity_and_hasher(root_entries.len(), Default::default());
+        for (k, ks, ke, vo) in root_entries {
+            map.insert(k, (ks, ke, vo));
+        }
+        map.reserve(1);
+        Ok(Some(map.into_values().collect()))
+    }
+
+    /// Compute the rehashed top-level entry offsets for `deep_value_key_order`
+    /// only when this cold map sits at an exact `FxHashMap` capacity boundary.
+    pub fn rehash_map_for_deep_value(
+        &self,
+        id: &ContainerID,
+    ) -> LoroResult<Option<Vec<ColdMapEntryOffsets>>> {
+        if !self.is_map() || !crate::state::fx_map_at_exact_capacity(self.len) {
+            return Ok(None);
+        }
+        self.scan_container(id, true, |_| {})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,5 +812,94 @@ mod tests {
         let siblings = vec![LoroValue::List(vec![].into()); 300];
         let bytes = postcard::to_stdvec(&LoroValue::List(siblings.into())).unwrap();
         assert!(postcard::from_bytes::<LoroValue>(&bytes).is_ok());
+    }
+
+    #[test]
+    fn cold_postcard_cursor_and_scanner_cover_all_variants_and_reject_corrupt_inputs() {
+        let parent_cid = ContainerID::new_root("root", ContainerType::Map);
+        let child_cid = ContainerID::new_normal(ID::new(7, 11), ContainerType::List);
+        let marker_val = loro_common::mergeable_marker(&parent_cid, "m_child", ContainerType::Text);
+        let expected_mergeable =
+            ContainerID::new_mergeable(&parent_cid, "m_child", ContainerType::Text);
+
+        let mut map = FxHashMap::default();
+        map.insert("null".to_string(), LoroValue::Null);
+        map.insert("bool".to_string(), LoroValue::Bool(true));
+        map.insert("dbl".to_string(), LoroValue::Double(1.5));
+        map.insert("int".to_string(), LoroValue::I64(-42));
+        map.insert("str".to_string(), LoroValue::String("hello".into()));
+        map.insert(
+            "bin".to_string(),
+            LoroValue::Binary(vec![0, 128, 255].into()),
+        );
+        map.insert("child".to_string(), LoroValue::Container(child_cid.clone()));
+        map.insert("m_child".to_string(), marker_val);
+        map.insert(
+            "nested".to_string(),
+            LoroValue::List(vec![LoroValue::I64(1), LoroValue::String("x".into())].into()),
+        );
+
+        let mut encoded = Vec::new();
+        encode_map(&map, &mut encoded).unwrap();
+        encoded.extend_from_slice(b"trailing_state_meta");
+
+        let cold = ColdPostcard::parse(
+            bytes::Bytes::from(encoded.clone()),
+            0,
+            ColdCollectionKind::Map,
+        )
+        .unwrap();
+        assert_eq!(cold.len(), map.len());
+
+        let mut found_children = Vec::new();
+        assert!(cold
+            .scan_container(&parent_cid, false, |cid| {
+                found_children.push(cid);
+            })
+            .unwrap()
+            .is_none());
+        assert_eq!(found_children.len(), 2);
+        assert!(found_children.contains(&child_cid));
+        assert!(found_children.contains(&expected_mergeable));
+
+        // Exact capacity boundary (len == 7) with a child container triggers single-pass rehash.
+        let mut boundary_map = FxHashMap::default();
+        for i in 0..6 {
+            boundary_map.insert(format!("k{i}"), LoroValue::I64(i));
+        }
+        boundary_map.insert("child".to_string(), LoroValue::Container(child_cid.clone()));
+        let mut boundary_bytes = Vec::new();
+        encode_map(&boundary_map, &mut boundary_bytes).unwrap();
+        let boundary_cold = ColdPostcard::parse(
+            bytes::Bytes::from(boundary_bytes),
+            0,
+            ColdCollectionKind::Map,
+        )
+        .unwrap();
+        let mut boundary_children = Vec::new();
+        let rehashed = boundary_cold
+            .scan_container(&parent_cid, true, |cid| boundary_children.push(cid))
+            .unwrap()
+            .expect("exact capacity boundary map with child should return rehashed entries");
+        assert_eq!(boundary_children, vec![child_cid]);
+        assert_eq!(rehashed.len(), 7);
+
+        // Truncated payload must fail validation.
+        let truncated = ColdPostcard::parse(
+            bytes::Bytes::copy_from_slice(&encoded[..encoded.len() / 2]),
+            0,
+            ColdCollectionKind::Map,
+        )
+        .unwrap();
+        assert!(truncated
+            .scan_container(&parent_cid, false, |_| {})
+            .is_err());
+
+        // Untrusted huge root length must fail immediately on parse.
+        let mut bogus = Vec::new();
+        postcard::to_io(&1_000_000_000usize, &mut bogus).unwrap();
+        let bogus_bytes = bytes::Bytes::from(bogus);
+        assert!(ColdPostcard::parse(bogus_bytes.clone(), 0, ColdCollectionKind::List).is_err());
+        assert!(ColdPostcard::parse(bogus_bytes, 0, ColdCollectionKind::Map).is_err());
     }
 }

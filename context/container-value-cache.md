@@ -110,6 +110,9 @@ after the first eviction following a full load (the scan's per-entry
   (`decode_value_from_bytes` returns `decoded_state` for trees), so tree walks
   still pin state; they are not covered by the bound.
 - `load_all` inserts one lightweight lazy shell per container into `pages`.
+  Those shells share their decoded KV blocks (zero-copy); a shell loaded one at a
+  time and kept in `pages` copies a small value out of its block instead, see
+  [memory-analysis.md](memory-analysis.md), "Small KV values are copied when retained".
   `decode_twice` registers container identities but leaves wrappers lazy in KV.
 
 ## Tests
