@@ -2427,6 +2427,14 @@ impl UndoManager {
     /// emits no event) is not a stretch: `DocState::moved_without_visible_change` tells,
     /// and nothing is read for it.
     ///
+    /// With a transaction open (`resume()` while the user is typing), the
+    /// state is measured where the transaction began: its ops are recorded
+    /// by its own commit event, not read as missed. Nothing is read then
+    /// either, since a read (`LoroDoc::diff_events`) would commit the
+    /// transaction mid-call; a stretch stays for the next undo/redo, which
+    /// commits first. So after such a call `in_sync_with` may trail
+    /// `state_frontiers()`.
+    ///
     /// On an error nothing is lost: a stretch found here is not noted and
     /// `in_sync_with` stays, and the stretches events had noted stay noted.
     /// The next call tries again (`resume()` ignores the error; an undo/redo
@@ -2437,16 +2445,14 @@ impl UndoManager {
         // commit reaches it as a local event (recorded, or composed while
         // paused). Reading them here as well would compose them twice, so the
         // stretch ends where the transaction began.
-        let now = {
+        let open_txn_from = {
             let txn = self.doc.txn.lock();
-            match txn.as_ref() {
-                Some(txn) if !txn.is_empty() => txn.frontiers().clone(),
-                _ => {
-                    drop(txn);
-                    self.doc.state_frontiers()
-                }
-            }
+            txn.as_ref()
+                .filter(|txn| !txn.is_empty())
+                .map(|txn| txn.frontiers().clone())
         };
+        let txn_open = open_txn_from.is_some();
+        let now = open_txn_from.unwrap_or_else(|| self.doc.state_frontiers());
         let read = |from: &Frontiers, to: &Frontiers| {
             Ok::<_, LoroError>(DiffBatch::from_changes(
                 self.doc.diff_events(from, to, true)?,
@@ -2465,10 +2471,6 @@ impl UndoManager {
             Some(seen) if *seen != now && !nothing_changed => is_ahead(&doc, &now, seen),
             _ => false,
         };
-        let newly_missed = match &seen {
-            Some(seen) if ahead => Some((seen.clone(), now.clone(), read(seen, &now)?)),
-            _ => None,
-        };
         let noted: Vec<_> = {
             let lock = self.lock_inner();
             let inner = lock.borrow();
@@ -2479,6 +2481,19 @@ impl UndoManager {
                 .chain(inner.redo_stack.missed.iter())
                 .cloned()
                 .collect()
+        };
+        // Reading a stretch (`LoroDoc::diff_events`) commits an open
+        // transaction, whose commit event this manager would then record
+        // while its `in_sync_with` is set below to where the transaction
+        // began, and the next catch-up would compose those ops again. With a
+        // transaction open, nothing is read: the stretches stay for the next
+        // undo/redo, which commits first (`record_new_checkpoint`).
+        if txn_open && (ahead || !noted.is_empty()) {
+            return Ok(());
+        }
+        let newly_missed = match &seen {
+            Some(seen) if ahead => Some((seen.clone(), now.clone(), read(seen, &now)?)),
+            _ => None,
         };
         // Both stacks note the same stretches: each is read once.
         let mut stretches: Vec<(Frontiers, Frontiers, DiffBatch)> = Vec::new();
