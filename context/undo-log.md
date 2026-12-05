@@ -417,6 +417,14 @@ onto the stack row that was current when it happened:
 
 Two separate periods away are two stretches; each distinct one is read once.
 
+An open transaction's ops are already in the state, but they are not such a
+stretch: their commit reaches the manager as a local event, recorded or (while
+paused) composed. So `catch_up` measures the state only up to where the open
+transaction began (`Transaction::frontiers`); reading the ops there as well
+composed them twice, and a later undo reverted the wrong positions
+(`resume_with_an_open_transaction_does_not_read_its_ops_as_missed`,
+`tests/undo_catch_up.rs`).
+
 The read checks the document out and back, so it runs under the writer gate
 (`LoroMutex::lock_exclusive`, [undo-atomicity.md](undo-atomicity.md)): an
 undo/redo holds it already, and `resume()` takes it for the catch-up. Without

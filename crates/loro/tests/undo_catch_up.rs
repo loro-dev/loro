@@ -198,3 +198,36 @@ fn two_managers_catch_up_each_on_its_own() {
         assert_eq!(run(script), expected, "{script}");
     }
 }
+
+/// Ops written while paused and committed after `resume()` are one step of
+/// this peer's, reached through the commit's event. `resume()` must not also
+/// read them from the state, where the open transaction already put them: as
+/// a missed stretch they were composed onto the stacks as well, and the undo
+/// removed the character before the one typed.
+#[test]
+fn resume_with_an_open_transaction_does_not_read_its_ops_as_missed() {
+    let doc = peer(1);
+    let text = doc.get_text("text");
+    text.insert(0, "hello").unwrap();
+    doc.commit();
+    let undo = manager(&doc);
+    undo.pause();
+
+    for (pos, s) in [(0, "X"), (1, "Z")] {
+        text.insert(pos, s).unwrap();
+        undo.resume();
+        doc.commit();
+        undo.pause();
+    }
+    assert_eq!(self::text(&doc), "XZhello");
+
+    undo.resume();
+    let mut undo = undo;
+    assert!(undo.undo().unwrap());
+    assert_eq!(self::text(&doc), "Xhello");
+    assert!(undo.undo().unwrap());
+    assert_eq!(self::text(&doc), "hello");
+    assert!(undo.redo().unwrap());
+    assert!(undo.redo().unwrap());
+    assert_eq!(self::text(&doc), "XZhello");
+}

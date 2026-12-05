@@ -2432,7 +2432,21 @@ impl UndoManager {
     /// The next call tries again (`resume()` ignores the error; an undo/redo
     /// returns it).
     fn catch_up(&self) -> LoroResult<()> {
-        let now = self.doc.state_frontiers();
+        // The state already holds an open transaction's ops, but they are not
+        // a stretch that moved the state behind the manager's back: their
+        // commit reaches it as a local event (recorded, or composed while
+        // paused). Reading them here as well would compose them twice, so the
+        // stretch ends where the transaction began.
+        let now = {
+            let txn = self.doc.txn.lock();
+            match txn.as_ref() {
+                Some(txn) if !txn.is_empty() => txn.frontiers().clone(),
+                _ => {
+                    drop(txn);
+                    self.doc.state_frontiers()
+                }
+            }
+        };
         let read = |from: &Frontiers, to: &Frontiers| {
             Ok::<_, LoroError>(DiffBatch::from_changes(
                 self.doc.diff_events(from, to, true)?,
