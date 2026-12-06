@@ -12,7 +12,7 @@ use wasm_bindgen::JsValue;
 use super::{
     map_entry_child_cid,
     walker::{
-        walk_container, walk_doc_roots, walk_plain, ContainerData, ContainerSource, JsonSink,
+        walk_js_plain, walk_snapshot_container, walk_snapshot_doc_roots, ContainerData,
     },
     ScalarRef,
 };
@@ -171,7 +171,9 @@ pub(super) fn collect_doc_snapshot(doc: &InnerLoroDoc) -> Result<DocSnapshot, Lo
             containers: FxHashMap::default(),
         });
     }
-    visible_roots.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    loro_internal::loro_common::compact_sort::sort_by(&mut visible_roots, |a, b| {
+        a.0.as_str().cmp(b.0.as_str())
+    });
     let mut roots = Vec::with_capacity(visible_roots.len());
     let mut containers =
         FxHashMap::with_capacity_and_hasher(visible_roots.len(), Default::default());
@@ -256,7 +258,7 @@ enum JsFrame {
     },
 }
 
-struct JsValueSink {
+pub(super) struct JsValueSink {
     frames: Vec<JsFrame>,
     root: JsValue,
     keys: KeyCache,
@@ -289,13 +291,9 @@ impl JsValueSink {
         }
         Ok(())
     }
-}
-
-impl JsonSink for JsValueSink {
-    type Err = JsValue;
 
     #[inline]
-    fn start(&mut self, is_map: bool, len: usize) -> JsResult<()> {
+    pub(super) fn start(&mut self, is_map: bool, len: usize) -> JsResult<()> {
         let target: JsValue = if is_map {
             Object::new().into()
         } else {
@@ -317,13 +315,13 @@ impl JsonSink for JsValueSink {
     }
 
     #[inline]
-    fn end(&mut self, _is_map: bool) -> JsResult<()> {
+    pub(super) fn end(&mut self, _is_map: bool) -> JsResult<()> {
         self.frames.pop();
         Ok(())
     }
 
     #[inline]
-    fn key(&mut self, key: &str) -> JsResult<()> {
+    pub(super) fn key(&mut self, key: &str) -> JsResult<()> {
         let key_js = self.keys.get_or_insert(key);
         match self.frames.last_mut() {
             Some(JsFrame::Object { pending_key, .. }) => {
@@ -335,37 +333,31 @@ impl JsonSink for JsValueSink {
     }
 
     #[inline]
-    fn scalar(&mut self, value: ScalarRef<'_>) -> JsResult<()> {
+    pub(super) fn scalar(&mut self, value: ScalarRef<'_>) -> JsResult<()> {
         self.attach(scalar_ref_to_js(value))
     }
 }
 
-struct SnapshotSource<'a>(&'a FxHashMap<ContainerID, SnapshotContainer>);
+pub(super) struct SnapshotSource<'a>(&'a FxHashMap<ContainerID, SnapshotContainer>);
 
-impl<'a> ContainerSource<'a> for SnapshotSource<'a> {
-    type ContainerRef = Cow<'a, ContainerID>;
-
+impl<'a> SnapshotSource<'a> {
     #[inline]
-    fn make_child_ref(&self, id: ContainerID) -> Cow<'a, ContainerID> {
+    pub(super) fn make_child_ref(&self, id: ContainerID) -> Cow<'a, ContainerID> {
         Cow::Owned(id)
     }
 
-    fn fetch<S: JsonSink>(
-        &mut self,
-        cref: Cow<'a, ContainerID>,
-        _sink: &mut S,
-    ) -> Result<ContainerData<'a>, S::Err> {
+    pub(super) fn fetch(&mut self, cref: Cow<'a, ContainerID>) -> ContainerData<'a> {
         let Some((id, entry)) = self.0.get_key_value(cref.as_ref()) else {
-            return Ok(ContainerData::Missing);
+            return ContainerData::Missing;
         };
-        Ok(match entry {
+        match entry {
             SnapshotContainer::ReorderedColdMap { cold, entries } => ContainerData::ReorderedCold {
                 id,
                 cold,
                 entries: entries.as_slice(),
             },
             SnapshotContainer::Shallow(shallow) => ContainerData::Borrowed { id, shallow },
-        })
+        }
     }
 }
 
@@ -380,7 +372,7 @@ pub(super) fn materialize_doc_snapshot(snapshot: DocSnapshot) -> JsResult<JsValu
         .into_iter()
         .map(|(n, cid)| (n, Cow::Owned(cid)))
         .collect();
-    walk_doc_roots(&mut source, &mut sink, root_refs)?;
+    walk_snapshot_doc_roots(&mut source, &mut sink, root_refs)?;
     Ok(sink.root)
 }
 
@@ -391,12 +383,12 @@ pub(super) fn materialize_container_snapshot(snapshot: ContainerSnapshot) -> JsR
     } = snapshot;
     let mut source = SnapshotSource(&containers);
     let mut sink = JsValueSink::new();
-    walk_container(&mut source, &mut sink, Cow::Borrowed(&root_id))?;
+    walk_snapshot_container(&mut source, &mut sink, Cow::Borrowed(&root_id))?;
     Ok(sink.root)
 }
 
 pub(super) fn materialize_plain_value(value: &LoroValue) -> JsResult<JsValue> {
     let mut sink = JsValueSink::new();
-    walk_plain(value, &mut sink)?;
+    walk_js_plain(value, &mut sink)?;
     Ok(sink.root)
 }

@@ -1,6 +1,6 @@
 use std::{borrow::Borrow, hash::Hash};
 
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use smallvec::SmallVec;
 
 #[derive(Debug)]

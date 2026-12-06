@@ -80,13 +80,21 @@ pub(crate) fn test_block_decodes() -> usize {
 /// │ ─ ─ ─ ─ ─ ─ ─ ┘─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┘─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─  │
 /// └──────────────────────────────────────────────────────────────────────────────────────────┘
 /// ```
-#[derive(Debug, Clone)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Clone)]
 pub(crate) struct BlockMeta {
     pub(crate) offset: usize,
     pub(crate) is_large: bool,
     pub(crate) compression_type: CompressionType,
     pub(crate) first_key: Bytes,
     pub(crate) last_key: Option<Bytes>,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for BlockMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
 }
 
 impl BlockMeta {

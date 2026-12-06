@@ -6,15 +6,11 @@
 //! - Each node has its ID (client_id, counter).
 //! - We use ID to refer to node rather than content addressing (hash)
 //!
-use std::{
-    borrow::Cow,
-    collections::{BinaryHeap, HashMap},
-    fmt::Debug,
-};
+use std::{borrow::Cow, collections::BinaryHeap, fmt::Debug};
 
 use loro_common::{IdSpanVector, LoroError, LoroResult};
 use rle::{HasLength, Sliceable};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 mod iter;
 pub(crate) use iter::DagCausalIter;
 #[cfg(feature = "test_utils")]
@@ -536,7 +532,7 @@ impl<'a> OrdIdSpan<'a> {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn find_meet_and_mode<'a, F, D>(
     get: &'a F,
     a_id: &Frontiers,
@@ -574,7 +570,7 @@ where
         let node = OrdIdSpan::from_dag_node(id, get)?.ok_or(LoroError::FrontiersNotFound(id))?;
         queue.push((node, NodeType::B));
     }
-    let mut visited: HashMap<PeerID, (Counter, NodeType), _> = FxHashMap::default();
+    let mut visited: FxHashMap<PeerID, (Counter, NodeType)> = FxHashMap::default();
     let mut a_count = a_ids.len();
     let mut b_count = b_ids.len();
     let mut min = None;
@@ -743,16 +739,16 @@ fn latest_single_head_critical_version<'a, D: DagNode + 'a, F: Fn(ID) -> LoroRes
     right: &Frontiers,
 ) -> LoroResult<Frontiers> {
     let mut queue: BinaryHeap<OrdIdSpan> = BinaryHeap::new();
-    let mut in_heap: rustc_hash::FxHashSet<(ID, usize)> = Default::default();
+    let mut in_heap: loro_common::FxHashSet<(ID, usize)> = Default::default();
     let push_span = |queue: &mut BinaryHeap<OrdIdSpan<'a>>,
-                     in_heap: &mut rustc_hash::FxHashSet<(ID, usize)>,
+                     in_heap: &mut loro_common::FxHashSet<(ID, usize)>,
                      span: OrdIdSpan<'a>| {
         if in_heap.insert((span.id, span.len)) {
             queue.push(span);
         }
     };
     let pop_span = |queue: &mut BinaryHeap<OrdIdSpan<'a>>,
-                    in_heap: &mut rustc_hash::FxHashSet<(ID, usize)>|
+                    in_heap: &mut loro_common::FxHashSet<(ID, usize)>|
      -> Option<OrdIdSpan<'a>> {
         let span = queue.pop()?;
         in_heap.remove(&(span.id, span.len));
@@ -922,7 +918,7 @@ where
         }
 
         let mut spans = ids_to_ord_id_spans(ids, get)?.expect("meet candidates should be in dag");
-        spans.sort_unstable();
+        loro_common::compact_sort::sort_unstable(&mut spans);
 
         // Single shared ancestor walk from the largest-lamport candidates down:
         // every ancestor node is expanded at most once across all kept heads.

@@ -1,6 +1,7 @@
 use crate::version::Frontiers;
+use loro_common::OrderedMap;
 use num::Zero;
-use std::{collections::BTreeMap, ops::Range};
+use std::ops::Range;
 
 use super::*;
 
@@ -46,7 +47,7 @@ pub(crate) struct DagCausalIter<'a, Dag> {
     target: IdSpanVector,
     /// how many dependencies are inside target for each id
     out_degrees: FxHashMap<ID, usize>,
-    succ: BTreeMap<ID, Vec<ID>>,
+    succ: OrderedMap<ID, Vec<ID>>,
     stack: UniqueStack,
 }
 
@@ -67,7 +68,7 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
 
     pub fn try_new(dag: &'a D, _from: Frontiers, target: IdSpanVector) -> LoroResult<Self> {
         let mut out_degrees: FxHashMap<ID, usize> = FxHashMap::default();
-        let mut succ: BTreeMap<ID, Vec<ID>> = BTreeMap::default();
+        let mut succ: OrderedMap<ID, Vec<ID>> = OrderedMap::default();
         let mut stack = Vec::new();
         let mut q = vec![];
         for id in target.iter() {
@@ -122,7 +123,7 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
             if counters.len() < 2 {
                 continue;
             }
-            counters.sort_unstable();
+            loro_common::compact_sort::sort_unstable(&mut counters);
             for pair in counters.windows(2) {
                 let prev = ID::new(peer, pair[0]);
                 let curr = ID::new(peer, pair[1]);
@@ -149,7 +150,7 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
         // scans past the other branch's run once per insert if its peer id is
         // larger. Sort the starting nodes so the order is deterministic, and so
         // that `pop` replays the larger peer first.
-        stack.sort_unstable();
+        loro_common::compact_sort::sort_unstable(&mut stack);
 
         Ok(Self {
             dag,
@@ -264,7 +265,7 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use loro_common::OrderedMap;
 
     use super::*;
     use crate::{
@@ -324,7 +325,7 @@ mod tests {
 
     #[derive(Debug)]
     struct DummyDag {
-        nodes: BTreeMap<ID, DummyNode>,
+        nodes: OrderedMap<ID, DummyNode>,
         vv: VersionVector,
         frontier: Frontiers,
     }
@@ -472,7 +473,7 @@ mod tests {
             dag: &dag,
             target,
             out_degrees: Default::default(),
-            succ: BTreeMap::default(),
+            succ: OrderedMap::default(),
             // This models the stale iterator state after `new()` saw one large
             // node and queued only the first peer segment.
             stack: UniqueStack::from_sorted_unique(vec![ID::new(1, 0)]),
@@ -581,7 +582,7 @@ mod tests {
             dag: &dag,
             target,
             out_degrees: Default::default(),
-            succ: BTreeMap::default(),
+            succ: OrderedMap::default(),
             stack: UniqueStack::from_sorted_unique(vec![ID::new(1, 0)]),
         };
 

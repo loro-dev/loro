@@ -43,6 +43,13 @@ enum Command {
         /// Output Wasm file path.
         output: PathBuf,
     },
+    /// Strip DWARF and sourcemap metadata custom sections while keeping the `name` section.
+    StripDwarf {
+        /// Input Wasm file to strip.
+        input: PathBuf,
+        /// Output Wasm file path.
+        output: PathBuf,
+    },
     /// Strip named custom sections from a Wasm binary.
     StripCustom {
         /// Input Wasm file to strip.
@@ -64,7 +71,8 @@ fn main() -> Result<()> {
             debug_output,
             url,
         } => split_debug(input, output, debug_output, url),
-        Command::StripDebug { input, output } => strip_debug(input, output),
+        Command::StripDebug { input, output } => strip_debug(input, output, true),
+        Command::StripDwarf { input, output } => strip_debug(input, output, false),
         Command::StripCustom {
             input,
             output,
@@ -99,16 +107,51 @@ fn generate_sourcemap(wasm_path: PathBuf, map_path: PathBuf, url: String) -> Res
     Ok(())
 }
 
-fn split_debug(input: PathBuf, output: PathBuf, debug_output: PathBuf, url: String) -> Result<()> {
-    let bytes = fs::read(&input)
-        .with_context(|| format!("failed to read Wasm module {}", input.display()))?;
+fn read_wasm_bytes(path: &PathBuf) -> Result<Vec<u8>> {
+    let bytes =
+        fs::read(path).with_context(|| format!("failed to read Wasm module {}", path.display()))?;
     ensure!(
         bytes.starts_with(&[0x00, 0x61, 0x73, 0x6d]),
         "input {} is not a valid WebAssembly binary",
-        input.display()
+        path.display()
     );
+    Ok(bytes)
+}
 
-    let (remove_ranges, debug_ranges) = collect_debug_sections(&bytes)?;
+fn write_wasm_bytes(path: &PathBuf, bytes: &[u8], label: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    fs::write(path, bytes).with_context(|| format!("failed to write {label} {}", path.display()))?;
+    Ok(())
+}
+
+fn custom_section_full_range(section: &wasmparser::CustomSectionReader<'_>) -> Result<Range<usize>> {
+    let payload_range = section.range();
+    let payload_len = payload_range
+        .end
+        .checked_sub(payload_range.start)
+        .context("custom section range underflow")?;
+    // Compute length-in-bytes of the u32 LEB-encoded `size`.
+    let mut leb_len = 1usize;
+    let mut tmp = payload_len;
+    while tmp >= 0x80 {
+        leb_len += 1;
+        tmp >>= 7;
+    }
+    let header_len = 1 + leb_len; // section id + size
+    let start = payload_range
+        .start
+        .checked_sub(header_len)
+        .context("custom section header underflow")?;
+    Ok(start..payload_range.end)
+}
+
+fn split_debug(input: PathBuf, output: PathBuf, debug_output: PathBuf, url: String) -> Result<()> {
+    let bytes = read_wasm_bytes(&input)?;
+
+    let (remove_ranges, debug_ranges) = collect_debug_sections(&bytes, true)?;
     ensure!(
         !debug_ranges.is_empty(),
         "no DWARF custom sections found in {}; build with debuginfo enabled",
@@ -126,58 +169,26 @@ fn split_debug(input: PathBuf, output: PathBuf, debug_output: PathBuf, url: Stri
         debug.extend_from_slice(&bytes[range]);
     }
 
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    fs::write(&output, &stripped)
-        .with_context(|| format!("failed to write stripped Wasm {}", output.display()))?;
-
-    if let Some(parent) = debug_output.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create debug artifact directory {}",
-                parent.display()
-            )
-        })?;
-    }
-    fs::write(&debug_output, &debug)
-        .with_context(|| format!("failed to write debug Wasm {}", debug_output.display()))?;
+    write_wasm_bytes(&output, &stripped, "stripped Wasm")?;
+    write_wasm_bytes(&debug_output, &debug, "debug Wasm")?;
 
     Ok(())
 }
 
-fn strip_debug(input: PathBuf, output: PathBuf) -> Result<()> {
-    let bytes = fs::read(&input)
-        .with_context(|| format!("failed to read Wasm module {}", input.display()))?;
-    ensure!(
-        bytes.starts_with(&[0x00, 0x61, 0x73, 0x6d]),
-        "input {} is not a valid WebAssembly binary",
-        input.display()
-    );
+fn strip_debug(input: PathBuf, output: PathBuf, strip_name_section: bool) -> Result<()> {
+    let bytes = read_wasm_bytes(&input)?;
 
-    let (remove_ranges, _debug_ranges) = collect_debug_sections(&bytes)?;
+    let (remove_ranges, _debug_ranges) = collect_debug_sections(&bytes, strip_name_section)?;
     if remove_ranges.is_empty() {
         // Nothing to strip; just copy input to output if they differ.
         if input != output {
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("failed to create directory {}", parent.display()))?;
-            }
-            fs::write(&output, &bytes)
-                .with_context(|| format!("failed to write Wasm {}", output.display()))?;
+            write_wasm_bytes(&output, &bytes, "Wasm")?;
         }
         return Ok(());
     }
 
     let stripped = strip_custom_sections(&bytes, &remove_ranges)?;
-
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    fs::write(&output, &stripped)
-        .with_context(|| format!("failed to write stripped Wasm {}", output.display()))?;
+    write_wasm_bytes(&output, &stripped, "stripped Wasm")?;
 
     Ok(())
 }
@@ -188,13 +199,7 @@ fn strip_custom(input: PathBuf, output: PathBuf, names: Vec<String>) -> Result<(
         "at least one custom section name must be provided"
     );
 
-    let bytes = fs::read(&input)
-        .with_context(|| format!("failed to read Wasm module {}", input.display()))?;
-    ensure!(
-        bytes.starts_with(&[0x00, 0x61, 0x73, 0x6d]),
-        "input {} is not a valid WebAssembly binary",
-        input.display()
-    );
+    let bytes = read_wasm_bytes(&input)?;
 
     let mut remove_ranges = Vec::new();
     for payload in WasmParser::new(0).parse_all(&bytes) {
@@ -204,85 +209,46 @@ fn strip_custom(input: PathBuf, output: PathBuf, names: Vec<String>) -> Result<(
             if !names.iter().any(|name| name == section_name) {
                 continue;
             }
-
-            let payload_range = section.range();
-            let payload_len = payload_range
-                .end
-                .checked_sub(payload_range.start)
-                .context("custom section range underflow")?;
-            let mut leb_len = 1usize;
-            let mut tmp = payload_len;
-            while tmp >= 0x80 {
-                leb_len += 1;
-                tmp >>= 7;
-            }
-            let header_len = 1 + leb_len;
-            let start = payload_range
-                .start
-                .checked_sub(header_len)
-                .context("custom section header underflow")?;
-            remove_ranges.push(start..payload_range.end);
+            remove_ranges.push(custom_section_full_range(&section)?);
         }
     }
 
     if remove_ranges.is_empty() {
         if input != output {
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("failed to create directory {}", parent.display()))?;
-            }
-            fs::write(&output, &bytes)
-                .with_context(|| format!("failed to write Wasm {}", output.display()))?;
+            write_wasm_bytes(&output, &bytes, "Wasm")?;
         }
         return Ok(());
     }
 
     remove_ranges.sort_by_key(|r| r.start);
     let stripped = strip_custom_sections(&bytes, &remove_ranges)?;
-
-    if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    fs::write(&output, &stripped)
-        .with_context(|| format!("failed to write stripped Wasm {}", output.display()))?;
+    write_wasm_bytes(&output, &stripped, "stripped Wasm")?;
 
     Ok(())
 }
 
 #[allow(clippy::type_complexity)]
-fn collect_debug_sections(bytes: &[u8]) -> Result<(Vec<Range<usize>>, Vec<Range<usize>>)> {
+fn collect_debug_sections(
+    bytes: &[u8],
+    strip_name_section: bool,
+) -> Result<(Vec<Range<usize>>, Vec<Range<usize>>)> {
     let mut remove_ranges = Vec::new();
     let mut debug_ranges = Vec::new();
 
     for payload in WasmParser::new(0).parse_all(bytes) {
         let payload = payload.context("failed to parse Wasm payload")?;
         if let Payload::CustomSection(section) = payload {
-            let payload_range = section.range();
             let name = section.name();
-            let payload_len = payload_range
-                .end
-                .checked_sub(payload_range.start)
-                .context("custom section range underflow")?;
-            // Compute length-in-bytes of the u32 LEB-encoded `size`.
-            let mut leb_len = 1usize;
-            let mut tmp = payload_len;
-            while tmp >= 0x80 {
-                leb_len += 1;
-                tmp >>= 7;
-            }
-            let header_len = 1 + leb_len; // section id + size
-            let start = payload_range
-                .start
-                .checked_sub(header_len)
-                .context("custom section header underflow")?;
-            let full_range = start..payload_range.end;
+            let full_range = custom_section_full_range(&section)?;
 
-            let is_debug_like = name.starts_with(".debug") || name == "name";
+            let is_debug_like =
+                name.starts_with(".debug") || (strip_name_section && name == "name");
             if is_debug_like {
                 debug_ranges.push(full_range.clone());
                 remove_ranges.push(full_range);
-            } else if name == "external_debug_info" {
+            } else if name == "external_debug_info"
+                || (!strip_name_section && name == "sourceMappingURL")
+            {
                 remove_ranges.push(full_range);
             }
         }

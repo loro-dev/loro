@@ -63,6 +63,50 @@
     "./web/*": "./web/*",
     "./base64/*": "./base64/*",
     "./nodejs/*": "./nodejs/*",
+    "./min": {
+      "types": "./min/bundler/index.d.ts",
+      "workerd": "./min/bundler/index.js",
+      "worker": "./min/bundler/index.js",
+      "browser": {
+        "development": "./min/bundler/index.js",
+        "default": "./min/browser/index.js"
+      },
+      "node": "./min/nodejs/index.js",
+      "import": "./min/bundler/index.js",
+      "require": "./min/nodejs/index.js",
+      "default": "./min/bundler/index.js"
+    },
+    "./min/web": {
+      "types": "./min/web/index.d.ts",
+      "import": "./min/web/index.js",
+      "default": "./min/web/index.js"
+    },
+    "./min/base64": {
+      "types": "./min/base64/index.d.ts",
+      "import": "./min/base64/index.js",
+      "default": "./min/base64/index.js"
+    },
+    "./min/bundler": {
+      "types": "./min/bundler/index.d.ts",
+      "import": "./min/bundler/index.js",
+      "default": "./min/bundler/index.js"
+    },
+    "./min/browser": {
+      "types": "./min/browser/index.d.ts",
+      "import": "./min/browser/index.js",
+      "default": "./min/browser/index.js"
+    },
+    "./min/nodejs": {
+      "types": "./min/nodejs/index.d.ts",
+      "import": "./min/nodejs/index.js",
+      "require": "./min/nodejs/index.js",
+      "default": "./min/nodejs/index.js"
+    },
+    "./min/bundler/*": "./min/bundler/*",
+    "./min/browser/*": "./min/browser/*",
+    "./min/web/*": "./min/web/*",
+    "./min/base64/*": "./min/base64/*",
+    "./min/nodejs/*": "./min/nodejs/*",
     "./package.json": "./package.json"
   },
   "files": [
@@ -71,6 +115,7 @@
     "./nodejs",
     "./web",
     "./base64",
+    "./min",
     "CHANGELOG.md",
     "README.md",
     "LICENSE",

@@ -1,5 +1,6 @@
 pub(crate) mod arena;
 pub(crate) mod fast_snapshot;
+#[cfg(feature = "json-schema")]
 pub(crate) mod json_schema;
 mod outdated_encode_reordered;
 mod shallow_snapshot;
@@ -10,7 +11,8 @@ pub(crate) use outdated_encode_reordered::{
     IterableEncodedDeleteStartId,
 };
 use outdated_encode_reordered::{import_changes_to_oplog, ImportChangesResult};
-pub(crate) use value::OwnedValue;
+#[doc(hidden)]
+pub use value::{EncodedTreeMove, MarkStart, OwnedFutureValue, OwnedValue, RawTreeMove};
 
 use crate::oplog::ImportedValues;
 use crate::version::{Frontiers, VersionRange};
@@ -514,6 +516,12 @@ pub(crate) fn export_fast_updates(doc: &LoroDoc, vv: &VersionVector) -> Vec<u8> 
     .unwrap()
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn columnar_encode_failed() -> ! {
+    panic!("columnar encode failed")
+}
+
 pub(crate) fn export_pending_updates(oplog: &OpLog) -> Result<Option<Vec<u8>>, LoroEncodeError> {
     let changes = oplog.pending_changes.export_changes(oplog.vv())?;
     if changes.is_empty() {
@@ -526,7 +534,7 @@ pub(crate) fn export_pending_updates(oplog: &OpLog) -> Result<Option<Vec<u8>>, L
         for change in &changes {
             let bytes =
                 crate::oplog::encode_change_block(std::slice::from_ref(change), &oplog.arena);
-            leb128::write::unsigned(ans, bytes.len() as u64).unwrap();
+            loro_common::write_uleb128(ans, bytes.len() as u64);
             ans.extend_from_slice(&bytes);
         }
         Ok(())
@@ -544,7 +552,7 @@ pub(crate) fn encode_single_change_fast_update(change: &Change, arena: &SharedAr
         EncodeMode::FastUpdates,
         MIN_HEADER_SIZE + prefix_len + block.len(),
         &mut |output| {
-            leb128::write::unsigned(output, block.len() as u64).unwrap();
+            loro_common::write_uleb128(output, block.len() as u64);
             output.extend_from_slice(&block);
             Ok(())
         },
@@ -559,7 +567,7 @@ pub(crate) fn encode_update_block(block: &impl serde::Serialize) -> Vec<u8> {
         EncodeMode::FastUpdates,
         MIN_HEADER_SIZE + prefix_len + len,
         &mut |out| {
-            leb128::write::unsigned(out, len as u64).unwrap();
+            loro_common::write_uleb128(out, len as u64);
             postcard::to_io(block, out).unwrap();
             Ok(())
         },

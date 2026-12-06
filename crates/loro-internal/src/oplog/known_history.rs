@@ -11,7 +11,7 @@ use loro_common::{
     Counter, HasCounterSpan, HasIdSpan, LoroError, LoroResult, LoroValue, PeerID, ID,
 };
 use rle::{HasLength, Sliceable};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 
 use super::pending_changes::ClaimedSpans;
 use crate::{

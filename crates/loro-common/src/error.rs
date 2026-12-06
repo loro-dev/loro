@@ -1,7 +1,7 @@
-use std::{
-    backtrace::{Backtrace, BacktraceStatus},
-    panic::Location,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::backtrace::{Backtrace, BacktraceStatus};
+#[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+use std::panic::Location;
 
 use serde_columnar::ColumnarError;
 use thiserror::Error;
@@ -10,9 +10,10 @@ use crate::{ContainerID, InternalString, PeerID, TreeID, ID};
 
 pub type LoroResult<T> = Result<T, LoroError>;
 
-#[derive(Error, Debug, PartialEq)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Error, PartialEq)]
 pub enum LoroError {
-    #[error("Context's client_id({found:?}) does not match Container's client_id({expected:?})")]
+    #[error("Context's client_id({found}) does not match Container's client_id({expected})")]
     UnmatchedContext { expected: PeerID, found: PeerID },
     #[error("Decode error: Version vector error. Please provide correct version.")]
     DecodeVersionVectorError,
@@ -57,7 +58,7 @@ pub enum LoroError {
     ArgErr(Box<str>),
     #[error("Auto commit has not started. The doc is readonly when detached and detached editing is not enabled.")]
     AutoCommitNotStarted,
-    #[error("Style configuration missing for \"({0:?})\". Please provide the style configuration using `configTextStyle` on your Loro doc.")]
+    #[error("Style configuration missing for \"({})\". Please provide the style configuration using `configTextStyle` on your Loro doc.", format_style_key(.0))]
     StyleConfigMissing(InternalString),
     #[error("Unknown Error ({0})")]
     Unknown(Box<str>),
@@ -75,7 +76,7 @@ pub enum LoroError {
     EditWhenDetached,
     #[error("The given ID ({0}) is not contained by the doc")]
     UndoInvalidIdSpan(ID),
-    #[error("PeerID cannot be changed. Expected: {expected:?}, Actual: {actual:?}")]
+    #[error("PeerID cannot be changed. Expected: {expected}, Actual: {actual}")]
     UndoWithDifferentPeerId { expected: PeerID, actual: PeerID },
     #[error("There is already an active undo group, call `group_end` first")]
     UndoGroupAlreadyStarted,
@@ -101,7 +102,7 @@ pub enum LoroError {
     ContainerDeleted { container: Box<ContainerID> },
     #[error("You cannot set the `PeerID` with `PeerID::MAX`, which is an internal specific value")]
     InvalidPeerID,
-    #[error("The containers {containers:?} are not found in the doc")]
+    #[error("The containers {} are not found in the doc", format_containers_list(containers))]
     ContainersNotFound { containers: Box<Vec<ContainerID>> },
     #[error("Import failed: Deprecated encoding mode")]
     ImportUnsupportedEncodingMode,
@@ -156,12 +157,19 @@ pub struct MemoryLimitExceeded {
 }
 
 impl LoroError {
-    #[track_caller]
+    #[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::Unknown(format_internal_error_message(
-            message.into(),
-            Location::caller(),
-        ))
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        {
+            Self::Unknown(message.into().into_boxed_str())
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+        {
+            Self::Unknown(format_internal_error_message(
+                message.into(),
+                Location::caller(),
+            ))
+        }
     }
 
     /// Construct a memory-limit error without adding a breaking enum variant to
@@ -232,8 +240,46 @@ pub enum LoroTreeError {
     TreeNodeDeletedOrNotExist(TreeID),
 }
 
+fn format_style_key(key: &InternalString) -> String {
+    #[cfg(all(target_arch = "wasm32", feature = "min"))]
+    {
+        key.as_str().to_owned()
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+    {
+        format!("{key:?}")
+    }
+}
+
+fn format_containers_list(containers: &[ContainerID]) -> String {
+    #[cfg(all(target_arch = "wasm32", feature = "min"))]
+    {
+        let mut out = String::from("[");
+        for (i, c) in containers.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&c.to_string());
+        }
+        out.push(']');
+        out
+    }
+    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+    {
+        format!("{containers:?}")
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for LoroError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
+}
+
 #[non_exhaustive]
-#[derive(Error, Debug, PartialEq)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Error, PartialEq)]
 pub enum LoroEncodeError {
     #[error("The frontiers are not found in this doc: {0}")]
     FrontiersNotFound(String),
@@ -247,13 +293,27 @@ pub enum LoroEncodeError {
     InternalError(Box<str>),
 }
 
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for LoroEncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
+}
+
 impl LoroEncodeError {
-    #[track_caller]
+    #[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::InternalError(format_internal_error_message(
-            message.into(),
-            Location::caller(),
-        ))
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        {
+            Self::InternalError(message.into().into_boxed_str())
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+        {
+            Self::InternalError(format_internal_error_message(
+                message.into(),
+                Location::caller(),
+            ))
+        }
     }
 }
 
@@ -346,7 +406,11 @@ impl From<LoroError> for LoroEncodeError {
     fn from(value: LoroError) -> Self {
         match value {
             LoroError::FrontiersNotFound(id) => {
-                LoroEncodeError::FrontiersNotFound(format!("{id:?}"))
+                #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                let s = format!("{id}");
+                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+                let s = format!("{id:?}");
+                LoroEncodeError::FrontiersNotFound(s)
             }
             LoroError::NotFoundError(msg) => LoroEncodeError::FrontiersNotFound(msg.into()),
             LoroError::DecodeError(msg) => LoroEncodeError::DecodeError(msg),
@@ -356,20 +420,25 @@ impl From<LoroError> for LoroEncodeError {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", feature = "min")))]
 fn format_internal_error_message(
     message: String,
     location: &'static Location<'static>,
 ) -> Box<str> {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut formatted = format!(
         "{message} at {}:{}:{}",
         location.file(),
         location.line(),
         location.column()
     );
-    let backtrace = Backtrace::capture();
-    if backtrace.status() == BacktraceStatus::Captured {
-        formatted.push_str("\nBacktrace:\n");
-        formatted.push_str(&backtrace.to_string());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let backtrace = Backtrace::capture();
+        if backtrace.status() == BacktraceStatus::Captured {
+            formatted.push_str("\nBacktrace:\n");
+            formatted.push_str(&backtrace.to_string());
+        }
     }
 
     formatted.into_boxed_str()

@@ -30,15 +30,23 @@ pub(crate) fn encode_changes(
     for (i, c) in block.iter().enumerate() {
         let is_last = i == block.len() - 1;
         if !is_last {
-            leb128::write::unsigned(&mut lengths_bytes, c.atom_len() as u64).unwrap();
-            lamport_encoder.append(c.lamport() as i64).unwrap();
+            loro_common::write_uleb128(&mut lengths_bytes, c.atom_len() as u64);
+            lamport_encoder
+                .append(c.lamport() as i64)
+                .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
         }
-        timestamp_encoder.append(c.timestamp()).unwrap();
+        timestamp_encoder
+            .append(c.timestamp())
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
         if let Some(msg) = c.commit_msg.as_ref() {
-            commit_msg_len_encoder.append(msg.len() as u32).unwrap();
+            commit_msg_len_encoder
+                .append(msg.len() as u32)
+                .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
             commit_msgs.push_str(msg);
         } else {
-            commit_msg_len_encoder.append(0).unwrap();
+            commit_msg_len_encoder
+                .append(0)
+                .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
         }
 
         let mut dep_on_self = false;
@@ -47,34 +55,68 @@ pub(crate) fn encode_changes(
                 dep_on_self = true;
             } else {
                 let peer_idx = peer_register.register(&dep.peer);
-                encoded_deps.peer_idx.append(peer_idx as u32).unwrap();
-                encoded_deps.counter.append(dep.counter as i64).unwrap();
+                encoded_deps
+                    .peer_idx
+                    .append(peer_idx as u32)
+                    .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+                encoded_deps
+                    .counter
+                    .append(dep.counter as i64)
+                    .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
             }
         }
 
-        dep_self_encoder.append(dep_on_self).unwrap();
+        dep_self_encoder
+            .append(dep_on_self)
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
         dep_len_encoder
             .append(if dep_on_self {
                 c.deps().len() - 1
             } else {
                 c.deps().len()
             })
-            .unwrap();
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
     }
 
     // TODO: capacity
     let mut ans = Vec::with_capacity(block.len() * 15);
-    let _ = leb128::write::unsigned(&mut ans, peer_register.vec().len() as u64);
+    loro_common::write_uleb128(&mut ans, peer_register.vec().len() as u64);
     ans.extend(peer_register.vec().iter().flat_map(|p| p.to_le_bytes()));
     ans.append(&mut lengths_bytes);
-    ans.append(&mut dep_self_encoder.finish().unwrap());
-    ans.append(&mut dep_len_encoder.finish().unwrap());
-    ans.append(&mut encoded_deps.peer_idx.finish().unwrap());
-    ans.append(&mut encoded_deps.counter.finish().unwrap());
-    ans.append(&mut lamport_encoder.finish().unwrap());
+    ans.append(
+        &mut dep_self_encoder
+            .finish()
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
+    );
+    ans.append(
+        &mut dep_len_encoder
+            .finish()
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
+    );
+    ans.append(
+        &mut encoded_deps
+            .peer_idx
+            .finish()
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
+    );
+    ans.append(
+        &mut encoded_deps
+            .counter
+            .finish()
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
+    );
+    ans.append(
+        &mut lamport_encoder
+            .finish()
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
+    );
 
-    let mut t = timestamp_encoder.finish().unwrap();
-    let mut cml = commit_msg_len_encoder.finish().unwrap();
+    let mut t = timestamp_encoder
+        .finish()
+        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+    let mut cml = commit_msg_len_encoder
+        .finish()
+        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
     let mut cms = commit_msgs.into_bytes();
     let mut meta = Vec::with_capacity(t.len() + cml.len() + cms.len());
     meta.append(&mut t);

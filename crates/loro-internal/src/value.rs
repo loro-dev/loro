@@ -1,144 +1,159 @@
 use crate::{
     container::richtext::richtext_state::{unicode_to_utf8_index, utf16_to_utf8_index},
-    event::{Diff, Index, Path, TextDiff, TextDiffItem, TextMeta},
+    event::{Diff, Index, Path},
     handler::ValueOrHandler,
 };
+#[cfg(feature = "json-schema")]
+use crate::event::{TextDiff, TextDiffItem, TextMeta};
+#[cfg(feature = "json-schema")]
 use generic_btree::rle::HasLength;
 use loro_common::ContainerType;
 pub use loro_common::LoroValue;
 
-// TODO: rename this trait
-pub trait ToJson {
-    fn to_json_value(&self) -> serde_json::Value;
-    fn to_json(&self) -> String {
-        self.to_json_value().to_string()
-    }
-    fn to_json_pretty(&self) -> String {
-        serde_json::to_string_pretty(&self.to_json_value()).unwrap()
-    }
-    fn from_json(s: &str) -> Self;
-}
+#[cfg(feature = "json-schema")]
+mod to_json_impl {
+    use super::*;
 
-impl ToJson for LoroValue {
-    fn to_json_value(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap()
-    }
-
-    fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap()
-    }
-
-    fn to_json_pretty(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap()
-    }
-
-    #[allow(unused)]
-    fn from_json(s: &str) -> Self {
-        serde_json::from_str(s).unwrap()
-    }
-}
-
-fn diff_item_to_json_value(item: &TextDiffItem) -> (serde_json::Value, Option<serde_json::Value>) {
-    match item {
-        loro_delta::DeltaItem::Retain { len, attr } => {
-            let mut map = serde_json::Map::new();
-            map.insert("retain".into(), serde_json::to_value(len).unwrap());
-            if !attr.is_empty() {
-                map.insert("attributes".into(), attr.to_json_value());
-            }
-            (serde_json::Value::Object(map), None)
+    // TODO: rename this trait
+    pub trait ToJson {
+        fn to_json_value(&self) -> serde_json::Value;
+        fn to_json(&self) -> String {
+            self.to_json_value().to_string()
         }
-        loro_delta::DeltaItem::Replace {
-            value,
-            attr,
-            delete,
-        } => {
-            let mut a = None;
-            let mut b = None;
-            if value.rle_len() > 0 {
+        fn to_json_pretty(&self) -> String {
+            serde_json::to_string_pretty(&self.to_json_value()).unwrap()
+        }
+        fn from_json(s: &str) -> Self;
+    }
+
+    impl ToJson for LoroValue {
+        fn to_json_value(&self) -> serde_json::Value {
+            serde_json::to_value(self).unwrap()
+        }
+
+        fn to_json(&self) -> String {
+            serde_json::to_string(self).unwrap()
+        }
+
+        fn to_json_pretty(&self) -> String {
+            serde_json::to_string_pretty(self).unwrap()
+        }
+
+        #[allow(unused)]
+        fn from_json(s: &str) -> Self {
+            serde_json::from_str(s).unwrap()
+        }
+    }
+
+    pub(super) fn diff_item_to_json_value(
+        item: &TextDiffItem,
+    ) -> (serde_json::Value, Option<serde_json::Value>) {
+        match item {
+            loro_delta::DeltaItem::Retain { len, attr } => {
                 let mut map = serde_json::Map::new();
-                map.insert("insert".into(), serde_json::to_value(value).unwrap());
+                map.insert("retain".into(), serde_json::to_value(len).unwrap());
                 if !attr.is_empty() {
                     map.insert("attributes".into(), attr.to_json_value());
                 }
-                a = Some(serde_json::Value::Object(map));
+                (serde_json::Value::Object(map), None)
             }
-            if *delete > 0 {
-                let mut map = serde_json::Map::new();
-                map.insert("delete".into(), serde_json::to_value(delete).unwrap());
-                b = Some(serde_json::Value::Object(map));
-            }
-
-            if a.is_none() {
-                a = std::mem::take(&mut b);
-                if a.is_none() {
+            loro_delta::DeltaItem::Replace {
+                value,
+                attr,
+                delete,
+            } => {
+                let mut a = None;
+                let mut b = None;
+                if value.rle_len() > 0 {
                     let mut map = serde_json::Map::new();
-                    map.insert("retain".into(), serde_json::to_value(0).unwrap());
+                    map.insert("insert".into(), serde_json::to_value(value).unwrap());
+                    if !attr.is_empty() {
+                        map.insert("attributes".into(), attr.to_json_value());
+                    }
                     a = Some(serde_json::Value::Object(map));
                 }
-            }
-            (a.unwrap(), b)
-        }
-    }
-}
+                if *delete > 0 {
+                    let mut map = serde_json::Map::new();
+                    map.insert("delete".into(), serde_json::to_value(delete).unwrap());
+                    b = Some(serde_json::Value::Object(map));
+                }
 
-fn diff_item_from_json(v: serde_json::Value) -> TextDiffItem {
-    let serde_json::Value::Object(map) = v else {
-        panic!("Invalid delta item: {:?}", v);
-    };
-    if map.contains_key("retain") {
-        let len = map["retain"].as_u64().unwrap();
-        let meta = if let Some(meta) = map.get("attributes") {
-            TextMeta::from_json(meta.to_string().as_str())
-        } else {
-            TextMeta::default()
-        };
-        TextDiffItem::Retain {
-            len: len as usize,
-            attr: meta,
-        }
-    } else if map.contains_key("insert") {
-        let value = map["insert"].as_str().unwrap().to_string().into();
-        let meta = if let Some(meta) = map.get("attributes") {
-            TextMeta::from_json(meta.to_string().as_str())
-        } else {
-            TextMeta::default()
-        };
-        TextDiffItem::Replace {
-            value,
-            attr: meta,
-            delete: 0,
-        }
-    } else if map.contains_key("delete") {
-        let len = map["delete"].as_u64().unwrap();
-        TextDiffItem::new_delete(len as usize)
-    } else {
-        panic!("Invalid delta item: {:?}", map);
-    }
-}
-
-impl ToJson for TextDiff {
-    fn to_json_value(&self) -> serde_json::Value {
-        let mut vec = Vec::new();
-        for item in self.iter() {
-            let (a, b) = diff_item_to_json_value(item);
-            vec.push(a);
-            if let Some(b) = b {
-                vec.push(b);
+                if a.is_none() {
+                    a = std::mem::take(&mut b);
+                    if a.is_none() {
+                        let mut map = serde_json::Map::new();
+                        map.insert("retain".into(), serde_json::to_value(0).unwrap());
+                        a = Some(serde_json::Value::Object(map));
+                    }
+                }
+                (a.unwrap(), b)
             }
         }
-        serde_json::Value::Array(vec)
     }
 
-    fn from_json(s: &str) -> Self {
-        let vec: Vec<serde_json::Value> = serde_json::from_str(s).unwrap();
-        let mut ans = TextDiff::new();
-        for item in vec.into_iter() {
-            ans.push(diff_item_from_json(item));
+    fn diff_item_from_json(v: serde_json::Value) -> TextDiffItem {
+        let serde_json::Value::Object(map) = v else {
+            panic!("Invalid delta item: {:?}", v);
+        };
+        if map.contains_key("retain") {
+            let len = map["retain"].as_u64().unwrap();
+            let meta = if let Some(meta) = map.get("attributes") {
+                TextMeta::from_json(meta.to_string().as_str())
+            } else {
+                TextMeta::default()
+            };
+            TextDiffItem::Retain {
+                len: len as usize,
+                attr: meta,
+            }
+        } else if map.contains_key("insert") {
+            let value = map["insert"].as_str().unwrap().to_string().into();
+            let meta = if let Some(meta) = map.get("attributes") {
+                TextMeta::from_json(meta.to_string().as_str())
+            } else {
+                TextMeta::default()
+            };
+            TextDiffItem::Replace {
+                value,
+                attr: meta,
+                delete: 0,
+            }
+        } else if map.contains_key("delete") {
+            let len = map["delete"].as_u64().unwrap();
+            TextDiffItem::new_delete(len as usize)
+        } else {
+            panic!("Invalid delta item: {:?}", map);
         }
-        ans
+    }
+
+    impl ToJson for TextDiff {
+        fn to_json_value(&self) -> serde_json::Value {
+            let mut vec = Vec::new();
+            for item in self.iter() {
+                let (a, b) = diff_item_to_json_value(item);
+                vec.push(a);
+                if let Some(b) = b {
+                    vec.push(b);
+                }
+            }
+            serde_json::Value::Array(vec)
+        }
+
+        fn from_json(s: &str) -> Self {
+            let vec: Vec<serde_json::Value> = serde_json::from_str(s).unwrap();
+            let mut ans = TextDiff::new();
+            for item in vec.into_iter() {
+                ans.push(diff_item_from_json(item));
+            }
+            ans
+        }
     }
 }
+
+#[cfg(feature = "json-schema")]
+pub use to_json_impl::ToJson;
+#[cfg(all(test, feature = "json-schema"))]
+use to_json_impl::diff_item_to_json_value;
 
 #[derive(Debug, PartialEq, Eq)]
 enum TypeHint {
@@ -326,7 +341,7 @@ pub(crate) fn unresolved_to_collection(v: &ValueOrHandler) -> LoroValue {
 mod tests {
     use loro_common::IdLp;
     use loro_delta::{array_vec::ArrayVec, DeltaItem as EventDeltaItem};
-    use rustc_hash::FxHashMap;
+    use loro_common::FxHashMap;
 
     use crate::{
         event::{ListDeltaMeta, ListDiff, ListDiffInsertItem},

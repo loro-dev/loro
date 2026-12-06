@@ -10,7 +10,7 @@ use crate::{
 use loro_common::{HasCounter, HasCounterSpan, IdSpanVector};
 #[cfg(test)]
 use loro_common::{HasIdSpan, HasLamportSpan, IdFull};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 #[cfg(test)]
@@ -39,7 +39,7 @@ pub struct VersionRange(pub(crate) FxHashMap<PeerID, (Counter, Counter)>);
 #[macro_export]
 macro_rules! version_range {
     ($($peer:expr => ($start:expr, $end:expr)),* $(,)?) => {{
-        let mut map = ::rustc_hash::FxHashMap::default();
+        let mut map = $crate::FxHashMap::default();
         $(
             map.insert($peer, ($start, $end));
         )*
@@ -150,6 +150,10 @@ impl VersionRange {
 /// can be created from cloning and modifying other similar version vectors.
 const IM_VV_INLINE_CAP: usize = 4;
 
+#[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+type ImVvHeapMap = std::sync::Arc<crate::FxHashMap<PeerID, Counter>>;
+
+#[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
 type ImVvHeapMap = imbl::GenericHashMap<
     PeerID,
     Counter,
@@ -174,6 +178,9 @@ pub struct ImVersionVector(ImVersionVectorInner);
 
 pub enum ImVersionVectorIter<'a> {
     Inline(std::slice::Iter<'a, (PeerID, Counter)>),
+    #[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+    Heap(loro_common::HashMapIter<'a, PeerID, Counter>),
+    #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
     Heap(imbl::hashmap::Iter<'a, PeerID, Counter, imbl::shared_ptr::DefaultSharedPtr>),
 }
 
@@ -276,6 +283,11 @@ impl ImVersionVector {
     #[cfg(test)]
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
+            #[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+            (ImVersionVectorInner::Heap(a), ImVersionVectorInner::Heap(b)) => {
+                std::sync::Arc::ptr_eq(a, b)
+            }
+            #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
             (ImVersionVectorInner::Heap(a), ImVersionVectorInner::Heap(b)) => a.ptr_eq(b),
             _ => false,
         }
@@ -308,6 +320,9 @@ impl ImVersionVector {
             ImVersionVectorInner::Inline(entries) => {
                 entries.iter_mut().find(|(p, _)| p == key).map(|(_, c)| c)
             }
+            #[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+            ImVersionVectorInner::Heap(map) => std::sync::Arc::make_mut(map).get_mut(key),
+            #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
             ImVersionVectorInner::Heap(map) => map.get_mut(key),
         }
     }
@@ -326,13 +341,30 @@ impl ImVersionVector {
                     entries.push((k, v));
                     return;
                 }
-                let mut heap = ImVvHeapMap::default();
-                for (ek, ev) in entries.drain(..) {
-                    heap.insert(ek, ev);
+                #[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+                {
+                    let mut heap = crate::FxHashMap::default();
+                    for (ek, ev) in entries.drain(..) {
+                        heap.insert(ek, ev);
+                    }
+                    heap.insert(k, v);
+                    self.0 = ImVersionVectorInner::Heap(std::sync::Arc::new(heap));
                 }
-                heap.insert(k, v);
-                self.0 = ImVersionVectorInner::Heap(heap);
+                #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
+                {
+                    let mut heap = ImVvHeapMap::default();
+                    for (ek, ev) in entries.drain(..) {
+                        heap.insert(ek, ev);
+                    }
+                    heap.insert(k, v);
+                    self.0 = ImVersionVectorInner::Heap(heap);
+                }
             }
+            #[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+            ImVersionVectorInner::Heap(map) => {
+                std::sync::Arc::make_mut(map).insert(k, v);
+            }
+            #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
             ImVersionVectorInner::Heap(map) => {
                 map.insert(k, v);
             }
@@ -359,6 +391,9 @@ impl ImVersionVector {
                 let pos = entries.iter().position(|(p, _)| p == k)?;
                 Some(entries.swap_remove(pos).1)
             }
+            #[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+            ImVersionVectorInner::Heap(map) => std::sync::Arc::make_mut(map).remove(k),
+            #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
             ImVersionVectorInner::Heap(map) => map.remove(k),
         }
     }
@@ -484,7 +519,7 @@ trait VvRead {
 }
 
 impl VvRead for VersionVector {
-    type Iter<'a> = std::collections::hash_map::Iter<'a, PeerID, Counter>;
+    type Iter<'a> = loro_common::HashMapIter<'a, PeerID, Counter>;
     #[inline]
     fn vv_get(&self, peer: &PeerID) -> Option<&Counter> {
         self.0.get(peer)
@@ -1003,12 +1038,12 @@ impl VersionVector {
         });
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn encode(&self) -> Vec<u8> {
         postcard::to_allocvec(self).unwrap()
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn decode(bytes: &[u8]) -> Result<Self, LoroError> {
         postcard::from_bytes(bytes).map_err(|_| LoroError::DecodeVersionVectorError)
     }
@@ -1057,7 +1092,7 @@ pub(crate) fn try_shrink_frontiers(
 
     // Visit each ancestor node at most once across all kept heads, resolving
     // cached version vectors early via `AppDag::expand_cover_node`.
-    candidates.sort_by_key(|(_, lamport, _)| *lamport);
+    loro_common::compact_sort::sort_by_key(&mut candidates, |(_, lamport, _)| *lamport);
     let mut walker = AncestorCoverWalker::new(targets);
     let mut frontiers = Vec::with_capacity(candidates.len());
     for (id, lamport, node) in candidates.into_iter().rev() {

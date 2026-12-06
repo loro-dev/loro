@@ -1,7 +1,7 @@
 use enum_as_inner::EnumAsInner;
 use itertools::Itertools;
 use loro_delta::{array_vec::ArrayVec, delta_trait::DeltaAttr, DeltaItem, DeltaRope};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -156,12 +156,20 @@ pub(crate) struct InternalContainerDiff {
     pub(crate) kept: Option<KeptChange>,
 }
 
-#[derive(Default, Debug, Clone, EnumAsInner)]
+#[derive(Default, Clone, EnumAsInner)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
 pub(crate) enum DiffVariant {
     #[default]
     None,
     Internal(InternalDiff),
     External(Diff),
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for DiffVariant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
 }
 
 /// It's used for transmitting and recording the diff internally.
@@ -277,7 +285,8 @@ impl DiffVariant {
 }
 
 #[non_exhaustive]
-#[derive(Clone, Debug, EnumAsInner)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Clone, EnumAsInner)]
 pub(crate) enum InternalDiff {
     ListRaw(DeltaRope<ListRawSlice, ()>),
     /// This always uses entity indexes.
@@ -362,7 +371,8 @@ impl DeltaAttr for TextMeta {
 /// - When `wasm` is enabled, it should use utf16 indexes.
 /// - When `wasm` is disabled, it should use unicode indexes.
 #[non_exhaustive]
-#[derive(Clone, Debug, EnumAsInner)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Clone, EnumAsInner)]
 pub enum Diff {
     List(ListDiff),
     /// - When feature `wasm` is enabled, it should use utf16 indexes.
@@ -373,6 +383,20 @@ pub enum Diff {
     #[cfg(feature = "counter")]
     Counter(f64),
     Unknown,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for InternalDiff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for Diff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
 }
 
 impl From<Diff> for DiffVariant {

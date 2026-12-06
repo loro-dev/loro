@@ -1,7 +1,8 @@
 use crate::sync::Mutex;
 use bytes::Bytes;
 use loro_kv_store::{mem_store::MemKvConfig, MemKvStore};
-use std::{collections::BTreeSet, ops::Bound, sync::Arc};
+use loro_common::FxHashSet;
+use std::{ops::Bound, sync::Arc};
 
 use crate::kv_store::{KvStore, SharedBlockCache};
 
@@ -68,7 +69,7 @@ impl KvWrapper {
         kv.get(key)
     }
 
-    pub(crate) fn keys(&self) -> BTreeSet<Vec<u8>> {
+    pub(crate) fn keys(&self) -> FxHashSet<Vec<u8>> {
         let kv = self.kv.lock();
         kv.scan_keys(Bound::Unbounded, Bound::Unbounded)
             .into_iter()
@@ -116,7 +117,7 @@ impl KvWrapper {
     ///
     /// Performs a single 3-way sorted merge scan with zero point lookups and zero
     /// tombstone insertions.
-    pub(crate) fn diff_retained(&self, old_kv: &KvWrapper, alive_keys: &BTreeSet<Vec<u8>>) -> Self {
+    pub(crate) fn diff_retained(&self, old_kv: &KvWrapper, alive_keys: &FxHashSet<Vec<u8>>) -> Self {
         let out = KvWrapper::new_mem();
         if Arc::ptr_eq(&self.kv, &old_kv.kv) || alive_keys.is_empty() {
             return out;
@@ -128,23 +129,11 @@ impl KvWrapper {
 
         let cur_iter = this.scan(Bound::Unbounded, Bound::Unbounded);
         let mut old_iter = other.scan(Bound::Unbounded, Bound::Unbounded).peekable();
-        let mut alive_iter = alive_keys.iter().peekable();
 
         for (cur_k, cur_v) in cur_iter {
-            // Advance `alive_iter` to >= cur_k
-            while alive_iter
-                .peek()
-                .is_some_and(|ak| ak.as_slice() < cur_k.as_ref())
-            {
-                alive_iter.next();
-            }
-            let Some(ak) = alive_iter.peek() else {
-                break;
-            };
-            if ak.as_slice() != cur_k.as_ref() {
+            if !alive_keys.contains(cur_k.as_ref()) {
                 continue;
             }
-            alive_iter.next();
 
             // Advance `old_iter` to >= cur_k
             while old_iter
@@ -169,7 +158,7 @@ impl KvWrapper {
     }
 
     /// Remove all keys not in the given set
-    pub(crate) fn retain_keys(&self, keys: &BTreeSet<Vec<u8>>) {
+    pub(crate) fn retain_keys(&self, keys: &FxHashSet<Vec<u8>>) {
         let mut kv = self.kv.lock();
         let to_remove: Vec<Bytes> = kv
             .scan_keys(Bound::Unbounded, Bound::Unbounded)
@@ -256,7 +245,9 @@ mod tests {
         old_kv.insert(b"same", Bytes::from_static(b"value"));
         old_kv.insert(b"changed", Bytes::from_static(b"old"));
 
-        let alive: BTreeSet<Vec<u8>> = [b"same".to_vec(), b"changed".to_vec()].into();
+        let alive: FxHashSet<Vec<u8>> = [b"same".to_vec(), b"changed".to_vec()]
+            .into_iter()
+            .collect();
         let diff = kv.diff_retained(&old_kv, &alive);
 
         assert_eq!(diff.get(b"same"), None);

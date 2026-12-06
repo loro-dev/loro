@@ -65,7 +65,6 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -172,14 +171,14 @@ fn encode_block_inner(
 
     if has_tree {
         // Init position register, making it ordered by fractional index
-        let mut position_set = BTreeSet::default();
+        let mut position_list = Vec::new();
         for c in block {
             for op in c.ops().iter() {
                 if let InnerContent::Tree(tree_op) = &op.content {
                     match &**tree_op {
                         tree_op::TreeOp::Create { position, .. }
                         | tree_op::TreeOp::Move { position, .. } => {
-                            position_set.insert(position.clone());
+                            position_list.push(position.clone());
                         }
                         tree_op::TreeOp::Delete { .. } => {}
                     }
@@ -187,7 +186,9 @@ fn encode_block_inner(
             }
         }
 
-        for position in position_set {
+        loro_common::compact_sort::sort_unstable(&mut position_list);
+        position_list.dedup();
+        for position in position_list {
             registers.position_register.register(&position);
         }
     }
@@ -236,7 +237,8 @@ fn encode_block_inner(
     //      │          │          │       │                                │
     //      └──────────┴──────────┴───────┴────────────────────────────────┘
 
-    let ops_bytes = serde_columnar::to_vec(&EncodedOps { ops: encoded_ops }).unwrap();
+    let ops_bytes = serde_columnar::to_vec(&EncodedOps { ops: encoded_ops })
+        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
 
     let delete_id_starts_bytes = if del_starts.is_empty() {
         Vec::new()
@@ -244,7 +246,7 @@ fn encode_block_inner(
         serde_columnar::to_vec(&EncodedDeleteStartIds {
             delete_start_ids: del_starts.into_vec(),
         })
-        .unwrap()
+        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed())
     };
     //      ┌────────────────┬─────────────────────────────────────────────┐
     //      │Value Bytes Size│                Value Bytes                  │
@@ -413,7 +415,7 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
     {
         let general = encode_block(std::slice::from_ref(change), arena);
         let mut body = Vec::new();
-        leb128::write::unsigned(&mut body, general.len() as u64).unwrap();
+        loro_common::write_uleb128(&mut body, general.len() as u64);
         body.extend_from_slice(&general);
         assert_eq!(
             encoding::parse_header_and_body(&update, true).unwrap().body,
@@ -444,8 +446,8 @@ fn encode_keys(keys: &[loro_common::InternalString]) -> Vec<u8> {
 fn write_keys(keys: &[InternalString], mut output: impl Write) {
     for key in keys {
         let bytes = key.as_bytes();
-        leb128::write::unsigned(&mut output, bytes.len() as u64).unwrap();
-        output.write_all(bytes).unwrap();
+        loro_common::write_uleb128_io(&mut output, bytes.len() as u64);
+        loro_common::write_all_infallible(&mut output, bytes);
     }
 }
 

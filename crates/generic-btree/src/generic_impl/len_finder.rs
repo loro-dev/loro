@@ -48,7 +48,7 @@ impl<Elem: HasLength + Debug, B: BTreeTrait<Elem = Elem> + UseLengthFinder<B>> Q
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn find_node(
         &mut self,
         _: &Self::QueryArg,

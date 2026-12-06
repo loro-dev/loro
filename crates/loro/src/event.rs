@@ -13,7 +13,7 @@ use loro_internal::{
     event::{Diff as DiffInner, Index},
     ContainerDiff as ContainerDiffInner, DiffEvent as DiffEventInner,
 };
-use loro_internal::{FxHashMap, ListDiffInsertItem};
+use loro_internal::{loro_common::HashMapEntry, FxHashMap, ListDiffInsertItem};
 use std::borrow::Cow;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -246,8 +246,8 @@ impl DiffBatch {
     /// If the cid already exists in the batch, return Err
     pub fn push(&mut self, cid: ContainerID, diff: Diff<'static>) -> Result<(), Diff<'static>> {
         match self.cid_to_events.entry(cid.clone()) {
-            std::collections::hash_map::Entry::Occupied(_) => Err(diff),
-            std::collections::hash_map::Entry::Vacant(vacant_entry) => {
+            HashMapEntry::Occupied(_) => Err(diff),
+            HashMapEntry::Vacant(vacant_entry) => {
                 vacant_entry.insert(diff);
                 self.order.push(cid);
                 Ok(())

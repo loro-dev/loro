@@ -1,10 +1,8 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-};
+use std::sync::{Arc, Weak};
 
-use loro_common::{ContainerID, IdLp, LoroResult, PeerID};
-use rustc_hash::FxHashMap;
+use loro_common::{
+    ContainerID, FxHashMap, IdLp, LoroResult, OrderedMap, OrderedMapIter, PeerID,
+};
 use smallvec::SmallVec;
 
 use crate::{
@@ -48,7 +46,7 @@ fn translate_with_parent(
 #[derive(Debug, Clone)]
 enum MapEntries {
     SortedTiny(SmallVec<[(InternalString, MapValue); 1]>),
-    Tree(BTreeMap<InternalString, MapValue>),
+    Tree(OrderedMap<InternalString, MapValue>),
 }
 
 impl Default for MapEntries {
@@ -59,7 +57,7 @@ impl Default for MapEntries {
 
 enum MapEntriesIter<'a> {
     SortedTiny(std::slice::Iter<'a, (InternalString, MapValue)>),
-    Tree(std::collections::btree_map::Iter<'a, InternalString, MapValue>),
+    Tree(OrderedMapIter<'a, InternalString, MapValue>),
 }
 
 impl<'a> Iterator for MapEntriesIter<'a> {
@@ -130,7 +128,7 @@ impl MapEntries {
                     Err(_) => {}
                 }
 
-                let mut map = BTreeMap::new();
+                let mut map = OrderedMap::new();
                 for (key, value) in entries.drain(..) {
                     map.insert(key, value);
                 }
@@ -569,10 +567,7 @@ impl MapState {
 
 mod snapshot {
 
-    use std::collections::BTreeMap;
-
-    use loro_common::{InternalString, LoroValue};
-    use rustc_hash::FxHashSet;
+    use loro_common::{FxHashSet, InternalString, LoroValue, OrderedMap};
     use serde_columnar::Itertools;
 
     use crate::{
@@ -614,8 +609,8 @@ mod snapshot {
             // `MapEntries` (both `SortedTiny` and `Tree`) already iterates keys in sorted order.
             for (_, value) in self.map.iter() {
                 let peer_idx = peer_register.register(&value.peer);
-                leb128::write::unsigned(&mut w, peer_idx as u64).unwrap();
-                leb128::write::unsigned(&mut w, value.lamp as u64).unwrap();
+                loro_common::write_uleb128_io(&mut w, peer_idx as u64);
+                loro_common::write_uleb128_io(&mut w, value.lamp as u64);
             }
         }
 
@@ -650,7 +645,7 @@ mod snapshot {
             let mut ans = MapState::new(idx);
             let mut keys: Vec<_> = value.keys().map(|x| x.as_str().into()).collect();
             keys.extend(keys_with_none_value.iter().cloned());
-            keys.sort_unstable();
+            loro_common::compact_sort::sort_unstable(&mut keys);
 
             for key in keys {
                 let peer_idx =
@@ -700,7 +695,7 @@ mod snapshot {
     impl MapState {
         pub(crate) fn decode_value_as_btree_map(
             bytes: &[u8],
-        ) -> loro_common::LoroResult<(BTreeMap<String, LoroValue>, &[u8])> {
+        ) -> loro_common::LoroResult<(OrderedMap<String, LoroValue>, &[u8])> {
             crate::state::value_decode::decode_btree_map(bytes)
         }
     }

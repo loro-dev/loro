@@ -14,21 +14,24 @@ release = false
 [dependencies]
 bytes = { workspace = true }
 js-sys = "0.3.60"
-loro-internal = { path = "../loro-internal", features = [
+loro-internal = { path = "../loro-internal", default-features = false, features = [
     "wasm",
     "counter",
-    "jsonpath",
+    "compact-map",
 ] }
-loro-common = { path = "../loro-common" }
+loro-common = { path = "../loro-common", features = ["compact-map"] }
 loro-delta = { path = "../delta" }
 wasm-bindgen = "=0.2.100"
-serde-wasm-bindgen = { version = "^0.6.5" }
 wasm-bindgen-derive = "0.2.1"
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 rle = { path = "../rle", package = "loro-rle" }
-tracing-wasm = "0.2.1"
+tracing = { workspace = true, optional = true }
 parking_lot = "0.12.5"
 
 [features]
-default = []
+default = ["debug-hooks", "json-schema", "jsonpath"]
+debug-hooks = ["dep:tracing"]
+json-schema = ["dep:serde", "dep:serde_json", "serde_json/unbounded_depth", "loro-internal/json-schema"]
+jsonpath = ["loro-internal/jsonpath"]
+min = ["loro-internal/min"]

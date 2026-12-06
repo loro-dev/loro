@@ -1,12 +1,10 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::RangeInclusive,
-    sync::Arc,
-};
+use std::{ops::RangeInclusive, sync::Arc};
 
 use fractional_index::FractionalIndex;
-use loro_common::{ContainerID, IdFull, IdLp, Lamport, PeerID, TreeID, ID};
-use rustc_hash::FxHashMap;
+use loro_common::{
+    ContainerID, FxHashMap, FxHashSet, IdFull, IdLp, Lamport, OrderedMap, OrderedSet, PeerID,
+    TreeID, ID,
+};
 
 use crate::{
     container::{idx::ContainerIdx, tree::tree_op::TreeOp},
@@ -123,7 +121,7 @@ impl DiffCalculatorTrait for TreeDiffCalculator {
             }
             TreeDiffCalculatorMode::ImportGreaterUpdates(ans) => {
                 let mut ans = std::mem::take(ans);
-                ans.diff.sort_unstable_by_key(|a| {
+                loro_common::compact_sort::sort_unstable_by_key(&mut ans.diff, |a| {
                     (
                         a.last_effective_move_op_id.lamport,
                         a.last_effective_move_op_id.peer,
@@ -185,7 +183,7 @@ impl TreeDiffCalculator {
     fn transition_cache(
         &self,
         tree_cache: &mut TreeCacheForDiff,
-        ops: &BTreeMap<IdLp, GroupedTreeOpInfo>,
+        ops: &OrderedMap<IdLp, GroupedTreeOpInfo>,
         to: &VersionVector,
         to_frontiers: &Frontiers,
         oplog: &OpLog,
@@ -339,7 +337,7 @@ impl Ord for MoveLamportAndID {
 
 #[derive(Clone, Default)]
 pub(crate) struct TreeCacheForDiff {
-    tree: FxHashMap<TreeID, BTreeSet<MoveLamportAndID>>,
+    tree: FxHashMap<TreeID, OrderedSet<MoveLamportAndID>>,
     /// Persisted parent -> children index, updated incrementally on every
     /// effective parent transition in `apply`, `take`, and shallow-root init.
     parent_to_children: TreeParentToChildrenCache,
@@ -639,7 +637,7 @@ impl TreeCacheForDiff {
         }
         // The children should be sorted by the position.
         // If the fractional index is the same, then sort by the lamport and peer.
-        ans.sort_by(|a, b| {
+        loro_common::compact_sort::sort_by(&mut ans, |a, b| {
             a.1.cmp(&b.1)
                 .then_with(|| (a.2.lamport, a.2.peer).cmp(&(b.2.lamport, b.2.peer)))
         });
@@ -649,11 +647,11 @@ impl TreeCacheForDiff {
 
 #[derive(Debug, Clone, Default)]
 struct TreeParentToChildrenCache {
-    cache: FxHashMap<TreeParentId, BTreeSet<TreeID>>,
+    cache: FxHashMap<TreeParentId, FxHashSet<TreeID>>,
 }
 
 impl TreeParentToChildrenCache {
-    fn get_children(&self, parent: TreeParentId) -> Option<&BTreeSet<TreeID>> {
+    fn get_children(&self, parent: TreeParentId) -> Option<&FxHashSet<TreeID>> {
         self.cache.get(&parent)
     }
 

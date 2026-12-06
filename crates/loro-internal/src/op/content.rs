@@ -3,8 +3,6 @@ use std::sync::Arc;
 use enum_as_inner::EnumAsInner;
 use loro_common::{ContainerID, ContainerType, LoroValue};
 use rle::{HasLength, Mergable, Sliceable};
-#[cfg(feature = "wasm")]
-use serde::{Deserialize, Serialize};
 
 use crate::{
     container::{
@@ -181,8 +179,8 @@ impl FutureInnerContent {
 }
 
 // Note: It will be encoded into binary format, so the order of its fields should not be changed.
-#[derive(EnumAsInner, Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "wasm", derive(Serialize, Deserialize,))]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(EnumAsInner, Clone, PartialEq)]
 pub enum RawOpContent<'a> {
     Map(MapSet),
     List(ListOp<'a>),
@@ -193,6 +191,13 @@ pub enum RawOpContent<'a> {
         prop: i32,
         value: OwnedValue,
     },
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for RawOpContent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
 }
 
 impl RawOpContent<'_> {

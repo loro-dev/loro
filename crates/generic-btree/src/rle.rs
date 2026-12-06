@@ -1,7 +1,7 @@
 use core::ops::RangeBounds;
 use std::ops::Range;
 
-#[inline(always)]
+#[inline]
 pub(crate) fn resolve_range_bounds(range: impl RangeBounds<usize>, len: usize) -> Range<usize> {
     let start = match range.start_bound() {
         std::ops::Bound::Included(x) => *x,
@@ -22,13 +22,13 @@ pub trait Sliceable: HasLength + Sized {
     fn _slice(&self, range: Range<usize>) -> Self;
 
     #[must_use]
-    #[inline(always)]
+    #[inline]
     fn slice(&self, range: impl RangeBounds<usize>) -> Self {
         self._slice(resolve_range_bounds(range, self.rle_len()))
     }
 
     /// slice in-place
-    #[inline(always)]
+    #[inline]
     fn slice_(&mut self, range: impl RangeBounds<usize>) {
         *self = self.slice(range);
     }

@@ -1,13 +1,15 @@
 //! Identity and gap anchors for MovableList undo. Public list deltas deliberately
 //! carry values, so they cannot distinguish a moved scalar from a new copy.
 
-use std::{collections::BTreeMap, ops::Bound};
+use std::ops::Bound;
 
 use fractional_index::FractionalIndex;
-use loro_common::{CompactIdLp, ContainerID, IdLp, IdSpan, LoroError, LoroResult, LoroValue, ID};
+use loro_common::{
+    CompactIdLp, ContainerID, FxHashMap, FxHashSet, IdLp, IdSpan, LoroError, LoroResult, LoroValue,
+    OrderedMap, ID,
+};
 use loro_delta::DeltaRopeBuilder;
 use rle::HasLength;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     container::list::list_op::InnerListOp,
@@ -470,7 +472,7 @@ impl Snapshot {
                 .filter_map(|id| element_by_id(list, *id))
                 .collect();
             let extra_val = extra(list, &elements);
-            elements.sort_by_key(|e| e.index);
+            loro_common::compact_sort::sort_by_key(&mut elements, |e| e.index);
             (elements, extra_val)
         })
     }
@@ -722,7 +724,7 @@ impl RecordedInverse {
             .iter()
             .filter_map(|id| element_by_id(list, *id))
             .collect();
-        self.pair.after.sort_by_key(|e| e.index);
+        loro_common::compact_sort::sort_by_key(&mut self.pair.after, |e| e.index);
     }
 
     /// Everything the record keeps, the elements' values included.
@@ -825,11 +827,11 @@ pub(crate) fn assert_same_inverses(from_checkout: &[Inverse], recorded: &[Invers
                             )
                         })
                         .collect();
-                    v.sort();
+                    loro_common::compact_sort::sort(&mut v);
                     v
                 };
                 let mut targets: Vec<_> = i.pair.targets.iter().map(|t| format!("{t:?}")).collect();
-                targets.sort();
+                loro_common::compact_sort::sort(&mut targets);
                 format!(
                     "{:?} alive {}/{} targets {:?} before {:?} after {:?}",
                     i.cid,
@@ -841,7 +843,7 @@ pub(crate) fn assert_same_inverses(from_checkout: &[Inverse], recorded: &[Invers
                 )
             })
             .collect();
-        out.sort();
+        loro_common::compact_sort::sort(&mut out);
         out
     };
     assert_eq!(
@@ -1026,7 +1028,7 @@ pub(crate) fn complete_anchors(
             }
             doc._checkout_without_emitting(latest, false, false)?;
         }
-        inverse.pair.before.sort_by_key(|e| e.index);
+        loro_common::compact_sort::sort_by_key(&mut inverse.pair.before, |e| e.index);
         inverse.pair.before.dedup_by_key(|e| e.id);
         inverse.searches.clear();
     }
@@ -1171,7 +1173,7 @@ fn resolve_losing_moves(
             );
         }
         if added_any {
-            current.elements.sort_by_key(|e| e.index);
+            loro_common::compact_sort::sort_by_key(&mut current.elements, |e| e.index);
             current.elements.dedup_by_key(|e| e.id);
         }
     });
@@ -1374,7 +1376,7 @@ pub(crate) fn take_losing_list_ops(
 // The ordered model contains only affected elements and their anchors. Relative
 // keys avoid shifting the rest of the list while planning each identity edit.
 struct Model {
-    order: BTreeMap<FractionalIndex, Element>,
+    order: OrderedMap<FractionalIndex, Element>,
     keys: FxHashMap<CompactIdLp, FractionalIndex>,
 }
 
@@ -1386,7 +1388,7 @@ impl Model {
             stats.set((n, model.max(elements.len())));
         });
         let keys = FractionalIndex::generate_n_evenly(None, None, elements.len()).unwrap();
-        let order: BTreeMap<_, _> = keys.into_iter().zip(elements.iter().cloned()).collect();
+        let order: OrderedMap<_, _> = keys.into_iter().zip(elements.iter().cloned()).collect();
         let keys = order.iter().map(|(key, e)| (e.id, key.clone())).collect();
         Self { order, keys }
     }
@@ -1439,7 +1441,7 @@ impl Model {
         }
 
         let should_place = |keys: &FxHashMap<CompactIdLp, FractionalIndex>,
-                            order: &BTreeMap<FractionalIndex, Element>,
+                            order: &OrderedMap<FractionalIndex, Element>,
                             e: &Element,
                             id: CompactIdLp| match after.get(&e.id) {
             None => !keys.contains_key(&id),

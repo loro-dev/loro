@@ -86,7 +86,7 @@ impl JsonPathMatcher {
                 next.push(pos + 1);
             }
         }
-        next.sort_unstable();
+        loro_common::compact_sort::sort_unstable(&mut next);
         next.dedup();
         next
     }

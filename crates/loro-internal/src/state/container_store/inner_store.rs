@@ -15,7 +15,7 @@ use crate::{
 use crate::{kv_store::KvStore, sync::Mutex};
 use bytes::Bytes;
 use loro_common::{ContainerID, ContainerType, LoroResult, LoroValue};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -566,6 +566,59 @@ impl InnerStore {
         Some(entry)
     }
 
+    #[inline(never)]
+    fn finish_resident_read(
+        &mut self,
+        idx: ContainerIdx,
+        page_idx: usize,
+        offset: usize,
+        was_materialized: bool,
+        was_fully_materialized: bool,
+        epoch: u64,
+    ) {
+        let page = self.pages[page_idx].as_mut().unwrap();
+        let entry = page.slots[offset].as_mut().unwrap();
+        let now_materialized = entry.is_materialized_state();
+        if !was_fully_materialized && now_materialized {
+            page.cached_state_bytes.set(None);
+        }
+        if now_materialized {
+            entry.set_last_access_epoch(epoch);
+        }
+        let track_cache = entry.needs_value_cache_tracking() && !entry.try_mark_value_cache_hit();
+        if track_cache {
+            self.track_value_cache(idx);
+        }
+        if !was_materialized && now_materialized {
+            self.note_state_loaded_from_kv(idx);
+        }
+    }
+
+    #[inline(never)]
+    fn load_kv_container(&self, idx: ContainerIdx) -> Option<ContainerWrapper> {
+        let id = self.arena.get_container_id(idx).unwrap();
+        let key = id.to_bytes();
+        self.kv.get(&key).map(ContainerWrapper::new_from_bytes)
+    }
+
+    #[inline(never)]
+    fn finish_kv_read(&mut self, idx: ContainerIdx, mut container: ContainerWrapper, epoch: u64) {
+        if container.has_cached_value() {
+            // Only a wrapper that stays resident copies its bytes; a read that keeps
+            // nothing drops the slice with the temporary wrapper.
+            container.detach_small_kv_bytes();
+            let now_materialized = container.is_materialized_state();
+            if now_materialized {
+                container.set_last_access_epoch(epoch);
+            }
+            Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, container);
+            if now_materialized {
+                self.note_state_loaded_from_kv(idx);
+            }
+            self.track_value_cache(idx);
+        }
+    }
+
     pub(crate) fn with_container_for_read<R>(
         &mut self,
         idx: ContainerIdx,
@@ -580,44 +633,21 @@ impl InnerStore {
                 let was_materialized = entry.is_materialized_state();
                 let was_fully_materialized = entry.is_fully_materialized_state();
                 let ans = f(entry, ctx);
-                let now_materialized = entry.is_materialized_state();
-                if !was_fully_materialized && now_materialized {
-                    page.cached_state_bytes.set(None);
-                }
-                if now_materialized {
-                    entry.set_last_access_epoch(epoch);
-                }
-                let track_cache =
-                    entry.needs_value_cache_tracking() && !entry.try_mark_value_cache_hit();
-                if track_cache {
-                    self.track_value_cache(idx);
-                }
-                if !was_materialized && now_materialized {
-                    self.note_state_loaded_from_kv(idx);
-                }
+                self.finish_resident_read(
+                    idx,
+                    page_idx,
+                    offset,
+                    was_materialized,
+                    was_fully_materialized,
+                    epoch,
+                );
                 return Some(ans);
             }
         }
 
-        let id = self.arena.get_container_id(idx).unwrap();
-        let key = id.to_bytes();
-        if let Some(v) = self.kv.get(&key) {
-            let mut container = ContainerWrapper::new_from_bytes(v);
+        if let Some(mut container) = self.load_kv_container(idx) {
             let ans = f(&mut container, ctx);
-            if container.has_cached_value() {
-                // Only a wrapper that stays resident copies its bytes; a read that keeps
-                // nothing drops the slice with the temporary wrapper.
-                container.detach_small_kv_bytes();
-                let now_materialized = container.is_materialized_state();
-                if now_materialized {
-                    container.set_last_access_epoch(epoch);
-                }
-                Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, container);
-                if now_materialized {
-                    self.note_state_loaded_from_kv(idx);
-                }
-                self.track_value_cache(idx);
-            }
+            self.finish_kv_read(idx, container, epoch);
             return Some(ans);
         }
 

@@ -16,15 +16,25 @@ use std::{borrow::Cow, sync::Arc};
 
 mod content;
 pub use content::*;
+#[doc(hidden)]
+pub use crate::container::{list::list_op::ListOp, tree::tree_op::TreeOp};
 
 /// Operation is a unit of change.
 ///
 /// A Op may have multiple atomic operations, since Op can be merged.
-#[derive(Debug, Clone)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Clone)]
 pub struct Op {
     pub(crate) counter: Counter,
     pub(crate) container: ContainerIdx,
     pub(crate) content: InnerContent,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -39,11 +49,10 @@ impl EstimatedSize for Op {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "wasm", derive(Serialize, Deserialize))]
 pub struct RemoteOp<'a> {
-    pub(crate) counter: Counter,
-    pub(crate) container: ContainerID,
-    pub(crate) content: RawOpContent<'a>,
+    pub counter: Counter,
+    pub container: ContainerID,
+    pub content: RawOpContent<'a>,
 }
 
 /// This is used to propagate messages between inner module.
@@ -483,6 +492,9 @@ impl Eq for ValueSlice {}
 
 impl std::fmt::Debug for ValueSlice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        return f.write_str("");
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         match &self.0 {
             // A slice from `DecodedBlockBuffers::push_values` before `finish`:
             // its values are not decoded yet. Decoding formats ops in errors

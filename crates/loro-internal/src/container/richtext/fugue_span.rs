@@ -14,6 +14,9 @@ pub(crate) struct RichtextChunk {
 
 impl std::fmt::Debug for RichtextChunk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        return f.write_str("");
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         f.debug_struct("RichtextChunk")
             .field("value", &self.value())
             .finish()
@@ -30,7 +33,8 @@ pub(crate) enum RichtextChunkKind {
     MoveAnchor,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum RichtextChunkValue {
     Text(Range<u32>),
     StyleAnchor {
@@ -41,6 +45,13 @@ pub(crate) enum RichtextChunkValue {
     /// Move anchor is a special anchor that is used to mark the FugueSpan created
     /// by a move operation.
     MoveAnchor,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for RichtextChunkValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
 }
 
 impl RichtextChunk {
@@ -98,7 +109,7 @@ impl RichtextChunk {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn len(&self) -> usize {
         match self.start {
             Self::UNKNOWN => self.end as usize,
@@ -231,7 +242,7 @@ impl OptionalStatus {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn get_or_insert(&mut self, default: Status) -> StatusMut<'_> {
         if !self.has_value {
             *self = Self::some(default);
@@ -272,7 +283,7 @@ pub(super) enum DiffStatus {
 }
 
 impl FugueSpan {
-    #[inline(always)]
+    #[inline]
     pub fn id_span(&self) -> IdSpan {
         IdSpan::new(
             self.id.peer,

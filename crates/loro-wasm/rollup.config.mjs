@@ -29,7 +29,12 @@ const sourcemapPathTransform = (relativePath, sourcemapPath) => {
   return relativePath;
 };
 
-const createConfig = (format, tsTarget, outputDir) => ({
+const createConfig = (
+  format,
+  tsTarget,
+  outputDir,
+  wasmDtsPath = './nodejs/loro_wasm.d.ts',
+) => ({
   input: {
     'index': 'index.ts',
   },
@@ -48,12 +53,15 @@ const createConfig = (format, tsTarget, outputDir) => ({
         declaration: true,
         outDir: outputDir,
         inlineSources: true,
+        paths: {
+          'loro-wasm': [wasmDtsPath],
+        },
       },
       exclude: ['tests/**/*', 'vite.config.*']
     }),
     nodeResolve()
   ],
-  external: [/loro_wasm/]
+  external: ['loro-wasm', /loro_wasm/]
 });
 
 // Create different bundle configurations
@@ -69,4 +77,10 @@ export default [
 
   // ESM for bundler
   createConfig('es', 'ES2020', 'bundler'),
+
+  // Slim min entrypoint variants (omits jsonpath, json-schema, panic/OOM trap hooks)
+  createConfig('cjs', 'ES2020', 'min/nodejs', './min/nodejs/loro_wasm.d.ts'),
+  createConfig('es', 'ES2020', 'min/web', './min/nodejs/loro_wasm.d.ts'),
+  createConfig('es', 'ES2020', 'min/browser', './min/nodejs/loro_wasm.d.ts'),
+  createConfig('es', 'ES2020', 'min/bundler', './min/nodejs/loro_wasm.d.ts'),
 ];

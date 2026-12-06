@@ -17,7 +17,7 @@ use enum_as_inner::EnumAsInner;
 use enum_dispatch::enum_dispatch;
 use loro_common::{ContainerID, LoroError, LoroResult, TreeID, ID};
 use loro_delta::DeltaItem;
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use tracing::{info_span, instrument, warn};
 
@@ -129,7 +129,7 @@ macro_rules! impl_additive_btree_trait {
             type CacheDiff = $cache;
             const USE_DIFF: bool = true;
 
-            #[inline(always)]
+            #[inline]
             fn calc_cache_internal(
                 cache: &mut Self::Cache,
                 caches: &[::generic_btree::Child<Self>],
@@ -1174,7 +1174,9 @@ impl DocState {
         let by_import = diff.by == EventTriggerKind::Import;
         self.register_meta_parents_of_created_tree_nodes(&diffs);
         // We need to ensure diff is processed in order
-        diffs.sort_by_cached_key(|diff| self.arena.get_depth(diff.idx));
+        loro_common::compact_sort::sort_by_cached_key(&mut diffs, |diff| {
+            self.arena.get_depth(diff.idx)
+        });
         let mut to_revive_in_next_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
         let mut to_revive_in_this_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
         // Revived containers that kept their id and state: a mergeable child re-activated by
@@ -2019,7 +2021,7 @@ impl DocState {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     #[allow(unused)]
     pub(crate) fn with_state<F, R>(&mut self, idx: ContainerIdx, f: F) -> R
     where
@@ -2030,7 +2032,7 @@ impl DocState {
         f(state)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(crate) fn with_state_mut<F, R>(&mut self, idx: ContainerIdx, f: F) -> R
     where
         F: FnOnce(&mut State) -> R,
@@ -2629,6 +2631,12 @@ impl DocState {
                     continue;
                 };
                 if header_parent.as_ref() != Some(&parent_id) {
+                    #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                    return Err(LoroError::DecodeError(
+                        format!("container {child_id} parent mismatch with {parent_id}")
+                            .into_boxed_str(),
+                    ));
+                    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                     return Err(LoroError::DecodeError(
                         format!(
                             "container {child_id:?} is referenced by {parent_id:?}, but its snapshot state encodes parent {header_parent:?}"
@@ -2694,6 +2702,11 @@ impl DocState {
         let expected_parent_id = expected_parent.and_then(|idx| self.arena.get_container_id(idx));
         if let Some(encoded_parent) = encoded_parent {
             if encoded_parent != expected_parent_id {
+                #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                return Err(LoroError::DecodeError(
+                    format!("container {child_id} encoded parent mismatch").into_boxed_str(),
+                ));
+                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                 return Err(LoroError::DecodeError(
                     format!(
                         "container {child_id:?} expects parent {expected_parent_id:?}, but its snapshot state encodes parent {encoded_parent:?}"
@@ -2706,14 +2719,25 @@ impl DocState {
         match self.arena.get_registered_parent(child_idx) {
             Some(registered_parent) if registered_parent == expected_parent => {}
             Some(registered_parent) => {
-                let registered_parent =
-                    registered_parent.and_then(|idx| self.arena.get_container_id(idx));
-                return Err(LoroError::DecodeError(
-                    format!(
-                        "container {child_id:?} expects parent {expected_parent_id:?}, but its registered parent is {registered_parent:?}"
-                    )
-                    .into_boxed_str(),
-                ));
+                #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                {
+                    let _ = registered_parent;
+                    return Err(LoroError::DecodeError(
+                        format!("container {child_id} registered parent mismatch")
+                            .into_boxed_str(),
+                    ));
+                }
+                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+                {
+                    let registered_parent =
+                        registered_parent.and_then(|idx| self.arena.get_container_id(idx));
+                    return Err(LoroError::DecodeError(
+                        format!(
+                            "container {child_id:?} expects parent {expected_parent_id:?}, but its registered parent is {registered_parent:?}"
+                        )
+                        .into_boxed_str(),
+                    ));
+                }
             }
             None => self.arena.set_parent(child_idx, expected_parent),
         }
@@ -2902,7 +2926,7 @@ impl DocState {
         // Sort by path length, so caller can apply the diff from the root to the leaf.
         // Otherwise, the caller may use a wrong path to apply the diff.
 
-        diff.sort_by_key(|x| {
+        loro_common::compact_sort::sort_by_key(&mut diff, |x| {
             (
                 if self.record_changes_only {
                     self.arena.get_depth(x.idx).map_or(0, |d| d.get() as usize)
@@ -3080,7 +3104,7 @@ impl DocState {
                 }
             };
 
-            pretty_assertions::assert_eq!(
+            assert_eq!(
                 this_value,
                 other_value,
                 "[self!=other] id: {:?}, path: {:?}",

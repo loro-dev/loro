@@ -28,7 +28,7 @@
 //! (`UndoManager::catch_up`), so it is included too.
 
 use loro_common::{ContainerID, HasIdSpan, IdSpan};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 
 use super::DiffBatch;
 use crate::{

@@ -3,13 +3,14 @@ use crate::compress::CompressionType;
 use crate::sstable::{SharedBlockCache, SsTable, SsTableBuilder, SsTableIter};
 use crate::{KvIterator, MergeIterator};
 use bytes::Bytes;
+use loro_common::OrderedMap;
 
+use std::cmp::Ordering;
 use std::ops::Bound;
-use std::{cmp::Ordering, collections::BTreeMap};
 
-#[derive(Debug)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
 pub struct MemKvStore {
-    mem_table: BTreeMap<Bytes, Bytes>,
+    mem_table: OrderedMap<Bytes, Bytes>,
     mem_table_bytes: usize,
     // From the oldest to the newest
     ss_table: Vec<SsTable>,
@@ -19,6 +20,13 @@ pub struct MemKvStore {
     /// Otherwise, importing and exporting GC snapshot relies on this field being false to work.
     should_encode_none: bool,
     block_cache: SharedBlockCache,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for MemKvStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
 }
 
 impl Clone for MemKvStore {
@@ -98,7 +106,7 @@ impl MemKvStore {
 
     pub fn new(config: MemKvConfig) -> Self {
         Self {
-            mem_table: BTreeMap::new(),
+            mem_table: OrderedMap::new(),
             mem_table_bytes: 0,
             ss_table: Vec::new(),
             block_size: config.block_size,
@@ -341,7 +349,8 @@ impl MemKvStore {
                 .collect();
         }
 
-        let mut latest: BTreeMap<Bytes, crate::sstable::KeyStatus> = BTreeMap::new();
+        let mut latest: loro_common::FxHashMap<Bytes, crate::sstable::KeyStatus> =
+            loro_common::FxHashMap::default();
         for table in &self.ss_table {
             for (k, status) in table.scan_keys_with_status(start, end) {
                 latest.insert(k, status);
@@ -353,10 +362,12 @@ impl MemKvStore {
                 crate::sstable::KeyStatus::from_non_empty(!v.is_empty()),
             );
         }
-        latest
+        let mut keys: Vec<Bytes> = latest
             .into_iter()
             .filter_map(|(k, status)| status.is_live().then_some(k))
-            .collect()
+            .collect();
+        loro_common::compact_sort::sort_unstable(&mut keys);
+        keys
     }
 
     pub fn scan(

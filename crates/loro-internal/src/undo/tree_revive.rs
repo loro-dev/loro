@@ -25,7 +25,7 @@
 //! step's deps.
 
 use loro_common::{ContainerID, ContainerType, IdLp, TreeID};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 
 use crate::{
     container::idx::ContainerIdx,

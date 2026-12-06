@@ -7,19 +7,19 @@ use std::{
 
 use arbitrary::Arbitrary;
 use enum_as_inner::EnumAsInner;
-use rustc_hash::FxHashMap;
 use serde::{
     de::{DeserializeSeed, VariantAccess},
     Deserialize, Serialize,
 };
 use smallvec::SmallVec;
 
-use crate::ContainerID;
+use crate::{ContainerID, FxHashMap};
 
 /// [LoroValue] is used to represents the state of CRDT at a given version.
 ///
 /// This struct is cheap to clone, the time complexity is O(1).
-#[derive(Debug, Clone, EnumAsInner, Default)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Clone, EnumAsInner, Default)]
 pub enum LoroValue {
     #[default]
     Null,
@@ -94,14 +94,43 @@ fn values_eq<'a>(a: &'a LoroValue, b: &'a LoroValue) -> bool {
     true
 }
 
-#[derive(Default, Debug, PartialEq, Clone, Arbitrary)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Default, PartialEq, Clone, Arbitrary)]
 pub struct LoroBinaryValue(Arc<Vec<u8>>);
-#[derive(Default, Debug, PartialEq, Clone, Arbitrary)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Default, PartialEq, Clone, Arbitrary)]
 pub struct LoroStringValue(Arc<String>);
-#[derive(Default, Debug, Clone, Arbitrary)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Default, Clone, Arbitrary)]
 pub struct LoroListValue(Arc<Vec<LoroValue>>);
-#[derive(Default, Debug, Clone, Arbitrary)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Default, Clone, Arbitrary)]
 pub struct LoroMapValue(Arc<FxHashMap<String, LoroValue>>);
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+mod min_debug {
+    use core::fmt;
+
+    macro_rules! stub_debug {
+        ($($ty:ty),* $(,)?) => {
+            $(
+                impl fmt::Debug for $ty {
+                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("")
+                    }
+                }
+            )*
+        };
+    }
+
+    stub_debug!(
+        super::LoroValue,
+        super::LoroBinaryValue,
+        super::LoroStringValue,
+        super::LoroListValue,
+        super::LoroMapValue,
+    );
+}
 
 impl PartialEq for LoroListValue {
     fn eq(&self, other: &Self) -> bool {
@@ -498,7 +527,7 @@ impl Hash for LoroValue {
                 LoroValue::Map(v) => {
                     state.write_usize(v.len());
                     let mut entries: Vec<_> = v.iter().collect();
-                    entries.sort_unstable_by_key(|(key, _)| *key);
+                    crate::compact_sort::sort_unstable_by_key(&mut entries, |(key, _)| *key);
                     pending.extend(
                         entries
                             .into_iter()
@@ -516,6 +545,18 @@ impl Eq for LoroValue {}
 impl<S: Into<String>, M> From<HashMap<S, LoroValue, M>> for LoroValue {
     fn from(map: HashMap<S, LoroValue, M>) -> Self {
         let mut new_map = FxHashMap::default();
+        for (k, v) in map {
+            new_map.insert(k.into(), v);
+        }
+
+        LoroValue::Map(new_map.into())
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+impl<S: Into<String>> From<crate::compact_map::CompactHashMap<S, LoroValue>> for LoroValue {
+    fn from(map: crate::compact_map::CompactHashMap<S, LoroValue>) -> Self {
+        let mut new_map = FxHashMap::with_capacity_and_hasher(map.len(), Default::default());
         for (k, v) in map {
             new_map.insert(k.into(), v);
         }
@@ -645,10 +686,9 @@ impl LoroValue {
 #[cfg(feature = "wasm")]
 pub mod wasm {
     use js_sys::{Array, Object, Uint8Array};
-    use rustc_hash::FxHashMap;
     use wasm_bindgen::{JsCast, JsValue};
 
-    use crate::{ContainerID, LoroError, LoroValue};
+    use crate::{ContainerID, FxHashMap, LoroError, LoroValue};
 
     pub fn convert(value: LoroValue) -> JsValue {
         try_convert(value).unwrap()
@@ -738,6 +778,9 @@ pub mod wasm {
 
                 LoroValue::Map(map.into())
             } else {
+                #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                panic!("Fail to convert JsValue to LoroValue");
+                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                 panic!("Fail to convert JsValue {js_value:?} to LoroValue ")
             }
         }

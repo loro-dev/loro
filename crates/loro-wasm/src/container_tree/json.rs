@@ -32,9 +32,13 @@ impl JsonSink {
         }
     }
 
-    fn write<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> LoroResult<()> {
-        serde_json::to_writer(&mut self.output, value)
-            .map_err(|_| err("Failed to serialize container tree JSON"))
+    fn write_str(&mut self, value: &str) {
+        crate::json_write::write_json_str_vec(&mut self.output, value);
+    }
+
+    fn write_f64(&mut self, value: f64) -> LoroResult<()> {
+        crate::json_write::write_json_f64_vec(&mut self.output, value)
+            .map_err(|()| err("Failed to serialize container tree JSON"))
     }
 
     fn wrapper(&mut self, kind: &str, id: Option<&ContainerID>) -> LoroResult<()> {
@@ -58,7 +62,7 @@ impl Sink for JsonSink {
                     .last_mut()
                     .ok_or_else(|| err("Missing JSON object frame"))?;
                 Self::separator(&mut self.output, frame);
-                self.write(key)?;
+                self.write_str(key);
                 self.output.push(b':');
             }
             Event::End => {
@@ -76,18 +80,19 @@ impl Sink for JsonSink {
             }
             Event::String(value) => {
                 self.before_value();
-                self.write(value)?;
+                self.write_str(value);
             }
             Event::Number(value) => {
                 if !value.is_finite() {
                     return Err(err("Container tree JSON cannot preserve non-finite numbers; use toContainerTree"));
                 }
                 self.before_value();
-                self.write(&value)?;
+                self.write_f64(value)?;
             }
             Event::Bool(value) => {
                 self.before_value();
-                self.write(&value)?;
+                self.output
+                    .extend_from_slice(if value { b"true" } else { b"false" });
             }
             Event::Null => {
                 self.before_value();

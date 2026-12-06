@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
-
 use bytes::Bytes;
-use loro_common::{ContainerID, ContainerType, InternalString, LoroError, LoroResult, LoroValue};
+use loro_common::{
+    ContainerID, ContainerType, InternalString, LoroError, LoroResult, LoroValue, OrderedMap,
+};
 use once_cell::sync::OnceCell;
 use tracing::trace;
 
@@ -19,10 +19,10 @@ use crate::{
 };
 
 /// Borrowed read-only view over either a materialized `MapState` or a lazy
-/// `BTreeMap` cache, avoiding `OnceCell` materialization of the full `LoroValue`.
+/// `OrderedMap` cache, avoiding `OnceCell` materialization of the full `LoroValue`.
 pub(crate) enum MapReadView<'a> {
     State(&'a MapState),
-    Lazy(&'a BTreeMap<String, LoroValue>),
+    Lazy(&'a OrderedMap<String, LoroValue>),
 }
 
 impl<'a> MapReadView<'a> {
@@ -166,7 +166,7 @@ enum LazyDecodedValueKind {
         utf16_len: usize,
     },
     Map {
-        ordered: BTreeMap<String, LoroValue>,
+        ordered: OrderedMap<String, LoroValue>,
         value: OnceCell<LoroValue>,
     },
 }
@@ -193,7 +193,7 @@ impl LazyDecodedValue {
         }
     }
 
-    fn map(ordered: BTreeMap<String, LoroValue>) -> Self {
+    fn map(ordered: OrderedMap<String, LoroValue>) -> Self {
         Self {
             kind: LazyDecodedValueKind::Map {
                 ordered,
@@ -246,7 +246,7 @@ impl LazyDecodedValue {
         }
     }
 
-    fn as_map(&self) -> Option<&BTreeMap<String, LoroValue>> {
+    fn as_map(&self) -> Option<&OrderedMap<String, LoroValue>> {
         match &self.kind {
             LazyDecodedValueKind::Map { ordered, .. } => Some(ordered),
             _ => None,
@@ -401,7 +401,7 @@ impl ContainerWrapper {
     pub(super) fn resident_map_is_empty(&self) -> Option<bool> {
         match &self.data {
             ContainerData::State(State::MapState(map)) => Some(map.len() == 0),
-            ContainerData::Lazy(lazy) => lazy.value.as_ref()?.as_map().map(BTreeMap::is_empty),
+            ContainerData::Lazy(lazy) => lazy.value.as_ref()?.as_map().map(OrderedMap::is_empty),
             _ => None,
         }
     }
@@ -617,7 +617,7 @@ impl ContainerWrapper {
         // StateSnapshot
         let mut output = Vec::new();
         output.push(self.kind.to_u8());
-        leb128::write::unsigned(&mut output, self.depth as u64).unwrap();
+        loro_common::write_uleb128(&mut output, self.depth as u64);
         postcard::to_io(&self.parent, &mut output).unwrap();
         state.encode_snapshot_fast(&mut output);
         output.into()

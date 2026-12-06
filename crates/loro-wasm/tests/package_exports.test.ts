@@ -9,11 +9,12 @@ const packageRoot = path.resolve(__dirname, "..");
 async function bundleLoroEntry(
   conditions: string[],
   platform: esbuild.Platform = "neutral",
+  specifier = "loro-crdt",
 ) {
   const result = await esbuild.build({
     absWorkingDir: packageRoot,
     stdin: {
-      contents: `import { LoroDoc } from "loro-crdt"; export { LoroDoc };`,
+      contents: `import { LoroDoc } from "${specifier}"; export { LoroDoc };`,
       resolveDir: packageRoot,
       loader: "js",
     },
@@ -88,6 +89,67 @@ describe("loro-crdt package exports", () => {
       expect(inputs).toContain("nodejs/index.js");
       expect(inputs.some((input) => input.startsWith("browser/"))).toBe(false);
       expect(inputs.some((input) => input.startsWith("bundler/"))).toBe(false);
+    }
+  });
+});
+
+describe("loro-crdt/min package exports", () => {
+  it("resolves workerd + worker + browser conditions to min bundler entry", async () => {
+    const { inputs, code } = await bundleLoroEntry(
+      ["workerd", "worker", "browser"],
+      "neutral",
+      "loro-crdt/min",
+    );
+
+    expect(inputs).toContain("min/bundler/index.js");
+    expect(inputs).toContain("min/bundler/loro_wasm.js");
+    expect(inputs.some((input) => input.startsWith("min/browser/"))).toBe(false);
+    expect(code).not.toContain("XMLHttpRequest");
+  });
+
+  it("resolves worker + browser conditions to min bundler entry", async () => {
+    const { inputs, code } = await bundleLoroEntry(
+      ["worker", "browser"],
+      "neutral",
+      "loro-crdt/min",
+    );
+
+    expect(inputs).toContain("min/bundler/index.js");
+    expect(inputs).toContain("min/bundler/loro_wasm.js");
+    expect(inputs.some((input) => input.startsWith("min/browser/"))).toBe(false);
+    expect(code).not.toContain("XMLHttpRequest");
+  });
+
+  it("keeps browser production condition mapped to min browser entry", async () => {
+    const { inputs } = await bundleLoroEntry(["browser"], "browser", "loro-crdt/min");
+
+    expect(inputs).toContain("min/browser/index.js");
+    expect(inputs).toContain("min/browser/loro_wasm.js");
+    expect(inputs.some((input) => input.startsWith("min/bundler/"))).toBe(false);
+  });
+
+  it("keeps browser development condition mapped to min bundler entry", async () => {
+    const { inputs } = await bundleLoroEntry(
+      ["browser", "development"],
+      "browser",
+      "loro-crdt/min",
+    );
+
+    expect(inputs).toContain("min/bundler/index.js");
+    expect(inputs).toContain("min/bundler/loro_wasm.js");
+    expect(inputs.some((input) => input.startsWith("min/browser/"))).toBe(false);
+  });
+
+  it("keeps node conditions mapped to min nodejs entry", async () => {
+    for (const conditions of [
+      ["node", "import"],
+      ["node", "require"],
+    ]) {
+      const { inputs } = await bundleLoroEntry(conditions, "node", "loro-crdt/min");
+
+      expect(inputs).toContain("min/nodejs/index.js");
+      expect(inputs.some((input) => input.startsWith("min/browser/"))).toBe(false);
+      expect(inputs.some((input) => input.startsWith("min/bundler/"))).toBe(false);
     }
   });
 });

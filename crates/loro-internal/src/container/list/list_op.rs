@@ -16,7 +16,8 @@ use crate::{
 
 /// `len` and `pos` is measured in unicode char for text.
 // Note: It will be encoded into binary format, so the order of its fields should not be changed.
-#[derive(EnumAsInner, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(EnumAsInner, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ListOp<'a> {
     Insert {
         slice: ListSlice<'a>,
@@ -41,6 +42,13 @@ pub enum ListOp<'a> {
         value: LoroValue,
     },
     StyleEnd,
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+impl std::fmt::Debug for ListOp<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +263,11 @@ impl InnerListOp {
         if ok {
             Ok(())
         } else {
+            #[cfg(all(target_arch = "wasm32", feature = "min"))]
+            return Err(LoroError::DecodeError(
+                "Sequence op position is out of range".into(),
+            ));
+            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             Err(LoroError::DecodeError(
                 format!("Sequence op position is out of range: {self:?}").into_boxed_str(),
             ))

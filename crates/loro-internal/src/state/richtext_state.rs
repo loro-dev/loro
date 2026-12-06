@@ -1,7 +1,7 @@
 use generic_btree::rle::{HasLength, Sliceable as _};
 use loro_common::{InternalString, LoroResult, LoroValue, ID};
 use loro_delta::{DeltaRope, DeltaRopeBuilder};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::sync::{Arc, Weak};
 
@@ -1153,7 +1153,7 @@ pub(crate) use snapshot::redact_dead_style_values;
 
 mod snapshot {
     use loro_common::{InternalString, LoroResult, LoroValue, PeerID, ID};
-    use rustc_hash::{FxHashMap, FxHashSet};
+    use loro_common::{FxHashMap, FxHashSet};
     use serde_columnar::columnar;
     use std::sync::Arc;
 
@@ -1471,7 +1471,7 @@ mod snapshot {
                 marks,
             }
             .encode();
-            w.write_all(&bytes).unwrap();
+            loro_common::write_all_infallible(&mut w, &bytes);
         }
 
         fn decode_value(bytes: &[u8]) -> loro_common::LoroResult<(loro_common::LoroValue, &[u8])> {

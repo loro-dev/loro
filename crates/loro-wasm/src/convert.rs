@@ -1,5 +1,7 @@
-use js_sys::{Array, Map, Object, Reflect, Uint8Array};
-use loro_common::{ContainerID, IdLp, LoroListValue, LoroMapValue, LoroValue};
+use js_sys::{Array, BigInt, Map, Object, Reflect, Uint8Array};
+#[cfg(feature = "json-schema")]
+use loro_common::encode_loro_binary_string;
+use loro_common::{ContainerID, ContainerType, IdLp, LoroListValue, LoroMapValue, LoroValue, TreeID, ID};
 use loro_delta::{
     array_vec,
     delta_trait::{DeltaAttr, DeltaValue},
@@ -7,27 +9,30 @@ use loro_delta::{
 };
 use loro_internal::delta::{ResolvedMapDelta, ResolvedMapValue};
 use loro_internal::encoding::{
-    ImportBatchDetail, ImportBlobMetadata, ImportBlobOutcome, ImportStatus,
+    ImportBatchDetail, ImportBlobMetadata, ImportBlobOutcome, ImportStatus, OwnedFutureValue,
+    OwnedValue,
 };
 use loro_internal::event::{Diff, ListDeltaMeta, ListDiff, TextDiff, TextMeta};
 use loro_internal::handler::{Handler, TextDelta, ValueOrHandler};
-use loro_internal::json::JsonSchema;
+#[cfg(feature = "json-schema")]
+use loro_internal::{json::JsonSchema, IdSpan};
+use loro_internal::op::{ListOp, ListSlice, RawOpContent, RemoteOp, TreeOp};
 use loro_internal::version::VersionRange;
-use loro_internal::StringSlice;
-use loro_internal::{Counter, CounterSpan, FxHashMap, IdSpan, ListDiffItem};
-use serde::Serialize;
+use loro_internal::{Counter, CounterSpan, FxHashMap, ListDiffItem, StringSlice};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 
+#[cfg(feature = "json-schema")]
+use crate::{JsIdSpan, JsJsonSchema, JsJsonSchemaOrString};
 use crate::{
-    frontiers_to_ids, js_set, Container, Cursor, JsContainer, JsIdSpan, JsImportBlobMetadata,
-    JsJsonSchema, JsJsonSchemaOrString, JsResult, LoroCounter, LoroList, LoroMap, LoroMovableList,
-    LoroText, LoroTree, VersionVector,
+    frontiers_to_ids, is_non_neg_int, js_set, Container, Cursor, JsContainer, JsImportBlobMetadata,
+    JsResult, LoroCounter, LoroList, LoroMap, LoroMovableList, LoroText, LoroTree, MarkRange,
+    VersionVector,
 };
 use wasm_bindgen::__rt::{IntoJsResult, RcRef, WasmRefCell};
 use wasm_bindgen::convert::RefFromWasmAbi;
 
 fn js_wbg_ptr(js: &JsValue) -> JsResult<u32> {
-    let Ok(ptr) = Reflect::get(js, &JsValue::from_str("__wbg_ptr")) else {
+    let Ok(ptr) = crate::js_get_prop(js, "__wbg_ptr") else {
         return Err(JsValue::from_str("Cannot find pointer field"));
     };
 
@@ -65,6 +70,9 @@ where
 
 fn js_wbg_object_kind(js: &JsValue) -> JsResult<(u32, String)> {
     if !js.is_object() {
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        return Err(JsValue::from_str("Value supplied is not an object"));
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         return Err(JsValue::from_str(&format!(
             "Value supplied is not an object, but {:?}",
             js
@@ -72,7 +80,7 @@ fn js_wbg_object_kind(js: &JsValue) -> JsResult<(u32, String)> {
     }
 
     let ptr_u32 = js_wbg_ptr(js)?;
-    let kind_method = Reflect::get(js, &JsValue::from_str("kind"));
+    let kind_method = crate::js_get_prop(js, "kind");
     let kind = match kind_method {
         Ok(kind_method) if kind_method.is_function() => {
             match js_sys::Function::from(kind_method).call0(js) {
@@ -115,17 +123,18 @@ pub(crate) fn js_to_container(js: JsContainer) -> JsResult<Container> {
     Ok(for_each_wasm_container!(from_kind))
 }
 
+#[cfg(feature = "json-schema")]
 pub(crate) fn js_to_id_span(js: JsIdSpan) -> JsResult<IdSpan> {
     let value: JsValue = js.into();
-    let peer = Reflect::get(&value, &JsValue::from_str("peer"))?
+    let peer = crate::js_get_prop(&value, "peer")?
         .as_string()
         .ok_or_else(|| JsValue::from_str("peer must be a string"))?
         .parse::<u64>()
         .map_err(|_| JsValue::from_str("peer must be a number"))?;
-    let counter = Reflect::get(&value, &JsValue::from_str("counter"))?
+    let counter = crate::js_get_prop(&value, "counter")?
         .as_f64()
         .ok_or_else(|| JsValue::from_str("counter must be a number"))? as Counter;
-    let length = Reflect::get(&value, &JsValue::from_str("length"))?
+    let length = crate::js_get_prop(&value, "length")?
         .as_f64()
         .ok_or_else(|| JsValue::from_str("length must be a number"))? as Counter;
     Ok(IdSpan::new(peer, counter, counter + length))
@@ -135,6 +144,9 @@ pub(crate) fn js_to_version_vector(
     js: JsValue,
 ) -> JsResult<wasm_bindgen::__rt::RcRef<VersionVector>> {
     if !js.is_object() || js.is_null() || js.is_undefined() {
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        return Err(JsValue::from_str("Value supplied is not an object"));
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         return Err(JsValue::from_str(&format!(
             "Value supplied is not an object, but {:?}",
             js
@@ -195,30 +207,25 @@ pub(crate) fn resolved_diff_to_js(value: &Diff, for_json: bool) -> JsResult<JsVa
 
 pub(crate) fn js_diff_to_inner_diff(js: JsValue) -> JsResult<Diff> {
     let obj = js.dyn_into::<Object>()?;
-    let diff_type = Reflect::get(&obj, &"type".into())?
+    let diff_type = crate::js_get_prop(&obj, "type")?
         .as_string()
         .ok_or("type must be string")?;
 
     match diff_type.as_str() {
-        "text" => Ok(Diff::Text(js_value_to_text_diff(&Reflect::get(
-            &obj,
-            &"diff".into(),
+        "text" => Ok(Diff::Text(js_value_to_text_diff(&crate::js_get_prop(
+            &obj, "diff",
         )?)?)),
-        "map" => Ok(Diff::Map(js_to_map_delta(&Reflect::get(
-            &obj,
-            &"updated".into(),
+        "map" => Ok(Diff::Map(js_to_map_delta(&crate::js_get_prop(
+            &obj, "updated",
         )?)?)),
         "counter" => Ok(Diff::Counter(
-            Reflect::get(&obj, &"increment".into())?
+            crate::js_get_prop(&obj, "increment")?
                 .as_f64()
                 .ok_or("increment must be number")?,
         )),
-        "tree" => Ok(Diff::Tree(
-            (&Reflect::get(&obj, &"diff".into())?).try_into()?,
-        )),
-        "list" => Ok(Diff::List(js_value_to_list_diff(&Reflect::get(
-            &obj,
-            &"diff".into(),
+        "tree" => Ok(Diff::Tree((&crate::js_get_prop(&obj, "diff")?).try_into()?)),
+        "list" => Ok(Diff::List(js_value_to_list_diff(&crate::js_get_prop(
+            &obj, "diff",
         )?)?)),
         _ => Err(format!("Unknown diff type: {diff_type}").into()),
     }
@@ -452,9 +459,9 @@ fn parse_delta_array<V: DeltaValue, A: DeltaAttr>(
             .dyn_ref::<Object>()
             .ok_or_else(|| JsValue::from_str("Expected an object"))?;
 
-        if let Some(retain) = Reflect::get(obj, &JsValue::from_str("retain"))?.as_f64() {
+        if let Some(retain) = crate::js_get_prop(obj, "retain")?.as_f64() {
             builder = builder.retain(retain as usize, on_retain(obj)?);
-        } else if let Some(delete) = Reflect::get(obj, &JsValue::from_str("delete"))?.as_f64() {
+        } else if let Some(delete) = crate::js_get_prop(obj, "delete")?.as_f64() {
             builder = builder.delete(delete as usize);
         } else {
             let (value, attr) = on_insert(obj)?;
@@ -466,13 +473,13 @@ fn parse_delta_array<V: DeltaValue, A: DeltaAttr>(
 }
 
 fn read_text_meta(obj: &Object) -> JsResult<TextMeta> {
-    let js_meta = Reflect::get(obj, &JsValue::from_str("attributes"))?;
+    let js_meta = crate::js_get_prop(obj, "attributes")?;
     Ok(TextMeta::try_from(&js_meta).unwrap_or_default())
 }
 
 pub(crate) fn js_value_to_text_diff(js: &JsValue) -> Result<TextDiff, JsValue> {
     parse_delta_array(js, read_text_meta, |obj| {
-        let insert = Reflect::get(obj, &JsValue::from_str("insert"))?
+        let insert = crate::js_get_prop(obj, "insert")?
             .as_string()
             .ok_or_else(|| JsValue::from_str("Invalid delta item"))?;
         Ok((StringSlice::from(insert), read_text_meta(obj)?))
@@ -481,7 +488,7 @@ pub(crate) fn js_value_to_text_diff(js: &JsValue) -> Result<TextDiff, JsValue> {
 
 fn js_value_to_value_or_handler(value: &JsValue) -> JsResult<ValueOrHandler> {
     if value.is_object() && !value.is_null() {
-        if let Ok(kind) = Reflect::get(value, &JsValue::from_str("kind")) {
+        if let Ok(kind) = crate::js_get_prop(value, "kind") {
             if kind.is_function() {
                 let container = js_to_container(value.clone().unchecked_into())?;
                 return Ok(ValueOrHandler::Handler(container.to_handler()));
@@ -532,7 +539,7 @@ pub(crate) fn js_value_to_list_diff(js: &JsValue) -> Result<ListDiff, JsValue> {
         js,
         |_| Ok(ListDeltaMeta::default()),
         |obj| {
-            let Ok(insert) = Reflect::get(obj, &JsValue::from_str("insert")) else {
+            let Ok(insert) = crate::js_get_prop(obj, "insert") else {
                 return Err(JsValue::from_str("Invalid delta item"));
             };
             let insert_arr = insert
@@ -625,7 +632,135 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
     Err(JsValue::from_str("Unsupported value type"))
 }
 
+#[cfg(feature = "json-schema")]
+const MAX_JS_JSON_DEPTH: usize = 160;
+
+#[cfg(feature = "json-schema")]
+fn push_json_entries(
+    entries: Array,
+    depth: usize,
+    out: &mut Vec<u8>,
+    stack: &mut Vec<JsonWork>,
+) -> JsResult<()> {
+    let mut pairs = Vec::with_capacity(entries.length() as usize);
+    for i in 0..entries.length() {
+        let entry = entries
+            .get(i)
+            .dyn_into::<Array>()
+            .map_err(|_| JsValue::from_str("Invalid entry in JsonSchema object"))?;
+        let val = entry.get(1);
+        if val.is_undefined() {
+            continue;
+        }
+        let key = entry
+            .get(0)
+            .as_string()
+            .ok_or_else(|| JsValue::from_str("JsonSchema object keys must be strings"))?;
+        pairs.push((key, val));
+    }
+    out.push(b'{');
+    stack.push(JsonWork::Byte(b'}'));
+    let next_depth = depth + 1;
+    for (idx, (key, val)) in pairs.into_iter().enumerate().rev() {
+        stack.push(JsonWork::Value {
+            val,
+            depth: next_depth,
+        });
+        stack.push(JsonWork::ObjectKey {
+            key,
+            need_comma: idx > 0,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "json-schema")]
+enum JsonWork {
+    Value { val: JsValue, depth: usize },
+    Byte(u8),
+    ObjectKey { key: String, need_comma: bool },
+}
+
+#[cfg(feature = "json-schema")]
+pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
+    let mut out = Vec::with_capacity(256);
+    let mut stack = vec![JsonWork::Value {
+        val: root.clone(),
+        depth: 0,
+    }];
+    while let Some(item) = stack.pop() {
+        match item {
+            JsonWork::Byte(b) => out.push(b),
+            JsonWork::ObjectKey { key, need_comma } => {
+                if need_comma {
+                    out.push(b',');
+                }
+                crate::json_write::write_json_str_vec(&mut out, &key);
+                out.push(b':');
+            }
+            JsonWork::Value { val, depth } => {
+                if depth > MAX_JS_JSON_DEPTH {
+                    return Err(JsValue::from_str("JsonSchema nesting depth exceeds limit"));
+                }
+                if val.is_null() || val.is_undefined() {
+                    out.extend_from_slice(b"null");
+                } else if let Some(b) = val.as_bool() {
+                    out.extend_from_slice(if b { b"true" } else { b"false" });
+                } else if let Some(n) = val.as_f64() {
+                    if n.is_finite() {
+                        crate::json_write::write_json_f64_vec(&mut out, n)
+                            .map_err(|()| JsValue::from_str("Failed to format number in JsonSchema"))?;
+                    } else {
+                        out.extend_from_slice(b"null");
+                    }
+                } else if val.is_bigint() {
+                    let s = val.unchecked_ref::<BigInt>().to_string(10)?;
+                    let s = s
+                        .as_string()
+                        .ok_or_else(|| JsValue::from_str("Failed to format BigInt in JsonSchema"))?;
+                    out.extend_from_slice(s.as_bytes());
+                } else if let Some(s) = val.as_string() {
+                    crate::json_write::write_json_str_vec(&mut out, &s);
+                } else if val.is_instance_of::<Uint8Array>() {
+                    let bytes = val.unchecked_ref::<Uint8Array>().to_vec();
+                    let encoded = encode_loro_binary_string(&bytes);
+                    crate::json_write::write_json_str_vec(&mut out, &encoded);
+                } else if val.is_array() {
+                    let arr = val.unchecked_into::<Array>();
+                    let len = arr.length();
+                    out.push(b'[');
+                    stack.push(JsonWork::Byte(b']'));
+                    let next_depth = depth + 1;
+                    for i in (0..len).rev() {
+                        stack.push(JsonWork::Value {
+                            val: arr.get(i),
+                            depth: next_depth,
+                        });
+                        if i > 0 {
+                            stack.push(JsonWork::Byte(b','));
+                        }
+                    }
+                } else if let Some(map) = val.dyn_ref::<Map>() {
+                    push_json_entries(
+                        Array::from(&map.entries().into()),
+                        depth,
+                        &mut out,
+                        &mut stack,
+                    )?;
+                } else if val.is_object() {
+                    let obj = val.unchecked_ref::<Object>();
+                    push_json_entries(Object::entries(obj), depth, &mut out, &mut stack)?;
+                } else {
+                    return Err(JsValue::from_str("Unsupported value type in JsonSchema"));
+                }
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| JsValue::from_str("Invalid UTF-8 in JsonSchema"))
+}
+
 /// Convert a JavaScript JsonSchema (or string) to Loro's internal JsonSchema
+#[cfg(feature = "json-schema")]
 pub(crate) fn js_json_schema_to_loro_json_schema(
     json: JsJsonSchemaOrString,
 ) -> JsResult<JsonSchema> {
@@ -638,22 +773,528 @@ pub(crate) fn js_json_schema_to_loro_json_schema(
         JsonSchema::try_from(json_str.as_str())
             .map_err(|e| JsValue::from_str(&format!("Invalid JSON format: {e}")))
     } else {
-        serde_wasm_bindgen::from_value(js_value)
-            .map_err(|e| JsValue::from_str(&format!("Failed to parse JsonSchema: {e}")))
+        let json_str = js_value_to_json_string(&js_value)?;
+        // `js_value_to_json_string` has already enforced `MAX_JS_JSON_DEPTH`
+        // iteratively, so disabling `serde_json`'s 128-level limit here is safe
+        // and lets `JsonSchema` / `LoroValue` apply its own 128-level nesting
+        // limit (matching the previous `serde_wasm_bindgen` path).
+        let mut de = serde_json::Deserializer::from_str(&json_str);
+        de.disable_recursion_limit();
+        let schema = <JsonSchema as serde::Deserialize>::deserialize(&mut de)
+            .map_err(|e| JsValue::from_str(&format!("Failed to parse JsonSchema: {e}")))?;
+        de.end()
+            .map_err(|e| JsValue::from_str(&format!("Failed to parse JsonSchema: {e}")))?;
+        Ok(schema)
     }
 }
 
 /// Convert Loro's internal JsonSchema to JavaScript JsonSchema
+#[cfg(feature = "json-schema")]
 pub(crate) fn loro_json_schema_to_js_json_schema(
     json_schema: JsonSchema,
 ) -> JsResult<JsJsonSchema> {
-    let s = serde_wasm_bindgen::Serializer::new()
-        .serialize_maps_as_objects(true)
-        .serialize_missing_as_null(true);
-    let value = json_schema
-        .serialize(&s)
-        .map_err(std::convert::Into::<JsValue>::into)?;
-    Ok(value.into())
+    let s = serde_json::to_string(&json_schema)
+        .map_err(|e| JsValue::from_str(&format!("Failed to serialize JsonSchema: {e}")))?;
+    Ok(js_sys::JSON::parse(&s)?.into())
+}
+
+fn js_to_usize(val: &JsValue, field: &str) -> JsResult<usize> {
+    let Some(n) = val.as_f64() else {
+        return Err(JsValue::from_str(&format!(
+            "Invalid `{field}`: expected non-negative integer"
+        )));
+    };
+    if !is_non_neg_int(n, usize::MAX as f64) {
+        return Err(JsValue::from_str(&format!(
+            "Invalid `{field}`: expected non-negative integer"
+        )));
+    }
+    Ok(n as usize)
+}
+
+fn js_to_range_usize(obj: &JsValue, field: &str) -> JsResult<usize> {
+    let key = JsValue::from_str(field);
+    let val = Reflect::get(obj, &key)?;
+    if val.is_undefined() {
+        if Reflect::has(obj, &key)? {
+            return Err(JsValue::from_str(&format!(
+                "invalid type: unit value for `{field}`, expected usize"
+            )));
+        }
+        return Err(JsValue::from_str(&format!("missing field `{field}`")));
+    }
+    if val.is_bigint() {
+        let s = val.unchecked_ref::<BigInt>().to_string(10)?;
+        let s = s
+            .as_string()
+            .ok_or_else(|| JsValue::from_str("Invalid BigInt"))?;
+        return s.parse::<usize>().map_err(|_| {
+            JsValue::from_str(&format!("Invalid `{field}`: expected non-negative integer"))
+        });
+    }
+    js_to_usize(&val, field)
+}
+
+pub(crate) fn js_to_mark_range(val: JsValue) -> JsResult<MarkRange> {
+    if !val.is_object() || val.is_null() || val.is_array() {
+        return Err(JsValue::from_str(
+            "Invalid mark range: expected { start: number, end: number }",
+        ));
+    }
+    let start = js_to_range_usize(&val, "start")?;
+    let end = js_to_range_usize(&val, "end")?;
+    Ok(MarkRange { start, end })
+}
+
+fn js_to_delta_attributes(val: &JsValue) -> JsResult<Option<FxHashMap<String, LoroValue>>> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    if !val.is_object() || val.is_array() || val.is_instance_of::<Uint8Array>() {
+        return Err(JsValue::from_str(
+            "Invalid TextDelta attributes: expected an object",
+        ));
+    }
+    match js_value_to_loro_value(val)? {
+        LoroValue::Map(map) => Ok(Some(map.unwrap())),
+        _ => Err(JsValue::from_str(
+            "Invalid TextDelta attributes: expected an object",
+        )),
+    }
+}
+
+pub(crate) fn js_to_text_delta(val: JsValue) -> JsResult<Vec<TextDelta>> {
+    let arr = val
+        .dyn_ref::<Array>()
+        .ok_or_else(|| JsValue::from_str("Expected an array of TextDelta"))?;
+    let mut out = Vec::with_capacity(arr.length() as usize);
+    let retain_key = JsValue::from_str("retain");
+    let insert_key = JsValue::from_str("insert");
+    let delete_key = JsValue::from_str("delete");
+    let attrs_key = JsValue::from_str("attributes");
+    for i in 0..arr.length() {
+        let item = arr.get(i);
+        if !item.is_object() || item.is_null() || item.is_array() {
+            return Err(JsValue::from_str("Expected an object in TextDelta"));
+        }
+        let retain = Reflect::get(&item, &retain_key)?;
+        if !retain.is_undefined() {
+            let retain = js_to_usize(&retain, "retain")?;
+            let attributes = js_to_delta_attributes(&Reflect::get(&item, &attrs_key)?)?;
+            out.push(TextDelta::Retain { retain, attributes });
+            continue;
+        }
+        let insert = Reflect::get(&item, &insert_key)?;
+        if !insert.is_undefined() {
+            let insert = insert
+                .as_string()
+                .ok_or_else(|| JsValue::from_str("Invalid `insert`: expected string"))?;
+            let attributes = js_to_delta_attributes(&Reflect::get(&item, &attrs_key)?)?;
+            out.push(TextDelta::Insert { insert, attributes });
+            continue;
+        }
+        let delete = Reflect::get(&item, &delete_key)?;
+        if !delete.is_undefined() {
+            let delete = js_to_usize(&delete, "delete")?;
+            out.push(TextDelta::Delete { delete });
+            continue;
+        }
+        return Err(JsValue::from_str(
+            "Invalid TextDelta item: expected insert, retain, or delete",
+        ));
+    }
+    Ok(out)
+}
+
+fn container_type_serde_to_js(ty: ContainerType) -> JsResult<JsValue> {
+    Ok(match ty {
+        ContainerType::Text => JsValue::from_str("Text"),
+        ContainerType::Map => JsValue::from_str("Map"),
+        ContainerType::List => JsValue::from_str("List"),
+        ContainerType::MovableList => JsValue::from_str("MovableList"),
+        ContainerType::Tree => JsValue::from_str("Tree"),
+        ContainerType::Counter => JsValue::from_str("Counter"),
+        ContainerType::Unknown(k) => js_obj! { "Unknown" => k as f64 }.into(),
+    })
+}
+
+fn container_id_serde_to_js(cid: &ContainerID) -> JsResult<JsValue> {
+    Ok(match cid {
+        ContainerID::Root {
+            name,
+            container_type,
+        } => {
+            let inner = js_obj! {
+                "name" => name.as_str(),
+                "container_type" => container_type_serde_to_js(*container_type)?,
+            };
+            js_obj! { "Root" => inner }.into()
+        }
+        ContainerID::Normal {
+            peer,
+            counter,
+            container_type,
+        } => {
+            let inner = js_obj! {
+                "peer" => JsValue::from(BigInt::from(*peer)),
+                "counter" => *counter,
+                "container_type" => container_type_serde_to_js(*container_type)?,
+            };
+            js_obj! { "Normal" => inner }.into()
+        }
+    })
+}
+
+fn id_serde_to_js(id: ID) -> JsResult<JsValue> {
+    Ok(js_obj! {
+        "peer" => JsValue::from(BigInt::from(id.peer)),
+        "counter" => id.counter,
+    }
+    .into())
+}
+
+fn tree_id_serde_to_js(id: TreeID) -> JsResult<JsValue> {
+    Ok(js_obj! {
+        "peer" => JsValue::from(BigInt::from(id.peer)),
+        "counter" => id.counter,
+    }
+    .into())
+}
+
+fn idlp_serde_to_js(id: IdLp) -> JsResult<JsValue> {
+    Ok(js_obj! {
+        "lamport" => id.lamport,
+        "peer" => JsValue::from(BigInt::from(id.peer)),
+    }
+    .into())
+}
+
+fn bytes_seq_to_js(bytes: &[u8]) -> JsValue {
+    let arr = Array::new_with_length(bytes.len() as u32);
+    for (i, &b) in bytes.iter().enumerate() {
+        arr.set(i as u32, JsValue::from_f64(b as f64));
+    }
+    arr.into()
+}
+
+/// Serialize `LoroValue` identically to `serde_wasm_bindgen::Serializer::new().serialize_large_number_types_as_bigints(true)`.
+fn loro_value_serde_to_js(root: &LoroValue) -> JsResult<JsValue> {
+    enum Parent {
+        Array(Array, u32),
+        Map(Map, String),
+    }
+    let mut stack: Vec<(&LoroValue, Option<Parent>)> = vec![(root, None)];
+    let mut result = JsValue::UNDEFINED;
+    while let Some((val, parent)) = stack.pop() {
+        let js = match val {
+            LoroValue::Null => JsValue::UNDEFINED,
+            LoroValue::Bool(b) => JsValue::from_bool(*b),
+            LoroValue::Double(d) => JsValue::from_f64(*d),
+            LoroValue::I64(i) => JsValue::from(BigInt::from(*i)),
+            LoroValue::String(s) => JsValue::from_str(s),
+            LoroValue::Binary(b) => bytes_seq_to_js(b),
+            LoroValue::Container(id) => JsValue::from_str(&format!("🦜:{id}")),
+            LoroValue::List(list) => {
+                let arr = Array::new_with_length(list.len() as u32);
+                for (i, child) in list.iter().enumerate().rev() {
+                    stack.push((child, Some(Parent::Array(arr.clone(), i as u32))));
+                }
+                arr.into()
+            }
+            LoroValue::Map(map) => {
+                let js_map = Map::new();
+                let start = stack.len();
+                for (k, child) in map.iter() {
+                    stack.push((child, Some(Parent::Map(js_map.clone(), k.clone()))));
+                }
+                stack[start..].reverse();
+                js_map.into()
+            }
+        };
+        match parent {
+            Some(Parent::Array(arr, i)) => arr.set(i, js),
+            Some(Parent::Map(map, k)) => {
+                map.set(&JsValue::from_str(&k), &js);
+            }
+            None => result = js,
+        }
+    }
+    Ok(result)
+}
+
+fn owned_value_serde_to_js(value: &OwnedValue) -> JsResult<JsValue> {
+    let map = Map::new();
+    let set = |k: &str, v: &JsValue| {
+        map.set(&JsValue::from_str(k), v);
+    };
+    let tag = match value {
+        OwnedValue::Null => "null",
+        OwnedValue::True => "true",
+        OwnedValue::False => "false",
+        OwnedValue::DeleteOnce => "delete_once",
+        OwnedValue::DeleteSeq => "delete_seq",
+        OwnedValue::I64(v) => {
+            set("value", &JsValue::from(BigInt::from(*v)));
+            "i64"
+        }
+        OwnedValue::F64(v) => {
+            set("value", &JsValue::from_f64(*v));
+            "f64"
+        }
+        OwnedValue::Str(s) => {
+            set("value", &JsValue::from_str(s));
+            "str"
+        }
+        OwnedValue::Binary(b) => {
+            set("value", &bytes_seq_to_js(b));
+            "binary"
+        }
+        OwnedValue::ContainerIdx(idx) => {
+            set("value", &JsValue::from_f64(*idx as f64));
+            "container_idx"
+        }
+        OwnedValue::DeltaInt(v) => {
+            set("value", &JsValue::from_f64(*v as f64));
+            "delta_int"
+        }
+        OwnedValue::LoroValue(v) => {
+            set("value", &loro_value_serde_to_js(v)?);
+            "loro_value"
+        }
+        OwnedValue::MarkStart(m) => {
+            set(
+                "value",
+                &js_obj! {
+                    "len" => m.len,
+                    "key" => m.key.as_str(),
+                    "value" => loro_value_serde_to_js(&m.value)?,
+                    "info" => m.info as f64,
+                }
+                .into(),
+            );
+            "mark_start"
+        }
+        OwnedValue::TreeMove(t) => {
+            set(
+                "value",
+                &js_obj! {
+                    "target_idx" => t.target_idx as f64,
+                    "is_parent_null" => t.is_parent_null,
+                    "parent_idx" => t.parent_idx as f64,
+                    "position" => t.position as f64,
+                }
+                .into(),
+            );
+            "tree_move"
+        }
+        OwnedValue::RawTreeMove(t) => {
+            set(
+                "value",
+                &js_obj! {
+                    "subject_peer_idx" => t.subject_peer_idx as f64,
+                    "subject_cnt" => t.subject_cnt,
+                    "is_parent_null" => t.is_parent_null,
+                    "parent_peer_idx" => t.parent_peer_idx as f64,
+                    "parent_cnt" => t.parent_cnt,
+                    "position_idx" => t.position_idx as f64,
+                }
+                .into(),
+            );
+            "raw_tree_move"
+        }
+        OwnedValue::ListMove {
+            from,
+            from_idx,
+            lamport,
+        } => {
+            set(
+                "value",
+                &js_obj! {
+                    "from" => *from as f64,
+                    "from_idx" => *from_idx as f64,
+                    "lamport" => *lamport as f64,
+                }
+                .into(),
+            );
+            "list_move"
+        }
+        OwnedValue::ListSet {
+            peer_idx,
+            lamport,
+            value,
+        } => {
+            set(
+                "value",
+                &js_obj! {
+                    "peer_idx" => *peer_idx as f64,
+                    "lamport" => *lamport,
+                    "value" => loro_value_serde_to_js(value)?,
+                }
+                .into(),
+            );
+            "list_set"
+        }
+        OwnedValue::Future(OwnedFutureValue::Unknown { kind, data }) => {
+            set(
+                "value",
+                &js_obj! {
+                    "Unknown" => js_obj! {
+                        "kind" => *kind as f64,
+                        "data" => bytes_seq_to_js(data),
+                    }
+                }
+                .into(),
+            );
+            "Unknown"
+        }
+    };
+    set("value_type", &JsValue::from_str(tag));
+    Ok(map.into())
+}
+
+pub(crate) fn remote_op_to_js(op: &RemoteOp<'_>) -> JsResult<JsValue> {
+    let content: JsValue = match &op.content {
+        RawOpContent::Map(map) => {
+            let val = match &map.value {
+                Some(v) => loro_value_serde_to_js(v)?,
+                None => JsValue::UNDEFINED,
+            };
+            js_obj! {
+                "Map" => js_obj! {
+                    "key" => map.key.as_str(),
+                    "value" => val,
+                }
+            }
+            .into()
+        }
+        RawOpContent::List(list_op) => {
+            let inner: JsValue = match list_op {
+                ListOp::Insert { slice, pos } => {
+                    let slice_js: JsValue = match slice {
+                        ListSlice::RawData(vals) => {
+                            let arr = Array::new_with_length(vals.len() as u32);
+                            for (i, v) in vals.iter().enumerate() {
+                                arr.set(i as u32, loro_value_serde_to_js(v)?);
+                            }
+                            js_obj! { "RawData" => arr }.into()
+                        }
+                        ListSlice::RawStr { str, unicode_len } => js_obj! {
+                            "RawStr" => js_obj! {
+                                "str" => str.as_ref(),
+                                "unicode_len" => *unicode_len as f64,
+                            }
+                        }
+                        .into(),
+                    };
+                    js_obj! {
+                        "Insert" => js_obj! {
+                            "slice" => slice_js,
+                            "pos" => *pos as f64,
+                        }
+                    }
+                    .into()
+                }
+                ListOp::Delete(del) => js_obj! {
+                    "Delete" => js_obj! {
+                        "id_start" => id_serde_to_js(del.id_start)?,
+                        "span" => js_obj! {
+                            "pos" => del.span.pos as f64,
+                            "signed_len" => del.span.signed_len as f64,
+                        },
+                    }
+                }
+                .into(),
+                ListOp::Move { from, to, elem_id } => js_obj! {
+                    "Move" => js_obj! {
+                        "from" => *from,
+                        "to" => *to,
+                        "elem_id" => idlp_serde_to_js(*elem_id)?,
+                    }
+                }
+                .into(),
+                ListOp::Set { elem_id, value } => js_obj! {
+                    "Set" => js_obj! {
+                        "elem_id" => idlp_serde_to_js(*elem_id)?,
+                        "value" => loro_value_serde_to_js(value)?,
+                    }
+                }
+                .into(),
+                ListOp::StyleStart {
+                    start,
+                    end,
+                    key,
+                    info,
+                    value,
+                } => js_obj! {
+                    "StyleStart" => js_obj! {
+                        "start" => *start,
+                        "end" => *end,
+                        "key" => key.as_str(),
+                        "info" => js_obj! { "data" => info.to_byte() as f64 },
+                        "value" => loro_value_serde_to_js(value)?,
+                    }
+                }
+                .into(),
+                ListOp::StyleEnd => JsValue::from_str("StyleEnd"),
+            };
+            js_obj! { "List" => inner }.into()
+        }
+        RawOpContent::Tree(tree_op) => {
+            let inner: JsValue = match tree_op.as_ref() {
+                TreeOp::Create {
+                    target,
+                    parent,
+                    position,
+                } => js_obj! {
+                    "Create" => js_obj! {
+                        "target" => tree_id_serde_to_js(*target)?,
+                        "parent" => match parent {
+                            Some(p) => tree_id_serde_to_js(*p)?,
+                            None => JsValue::UNDEFINED,
+                        },
+                        "position" => bytes_seq_to_js(position.as_bytes()),
+                    }
+                }
+                .into(),
+                TreeOp::Move {
+                    target,
+                    parent,
+                    position,
+                } => js_obj! {
+                    "Move" => js_obj! {
+                        "target" => tree_id_serde_to_js(*target)?,
+                        "parent" => match parent {
+                            Some(p) => tree_id_serde_to_js(*p)?,
+                            None => JsValue::UNDEFINED,
+                        },
+                        "position" => bytes_seq_to_js(position.as_bytes()),
+                    }
+                }
+                .into(),
+                TreeOp::Delete { target } => js_obj! {
+                    "Delete" => js_obj! {
+                        "target" => tree_id_serde_to_js(*target)?,
+                    }
+                }
+                .into(),
+            };
+            js_obj! { "Tree" => inner }.into()
+        }
+        RawOpContent::Counter(v) => js_obj! { "Counter" => *v }.into(),
+        RawOpContent::Unknown { prop, value } => js_obj! {
+            "Unknown" => js_obj! {
+                "prop" => *prop,
+                "value" => owned_value_serde_to_js(value)?,
+            }
+        }
+        .into(),
+    };
+    Ok(js_obj! {
+        "counter" => op.counter,
+        "container" => container_id_serde_to_js(&op.container)?,
+        "content" => content,
+    }
+    .into())
 }
 
 pub(crate) fn text_delta_to_js_value(delta: Vec<TextDelta>) -> Result<JsValue, JsValue> {

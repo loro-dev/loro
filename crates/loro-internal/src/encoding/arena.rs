@@ -62,7 +62,8 @@ impl Deref for ContainerArena {
 
 impl ContainerArena {
     pub fn encode(&self) -> Vec<u8> {
-        serde_columnar::to_vec(&self.containers).unwrap()
+        serde_columnar::to_vec(&self.containers)
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed())
     }
 
     pub fn decode(bytes: &[u8]) -> LoroResult<Self> {
@@ -201,7 +202,7 @@ impl<'a> PositionArena<'a> {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        serde_columnar::to_vec(&self).unwrap()
+        serde_columnar::to_vec(&self).unwrap_or_else(|_| crate::encoding::columnar_encode_failed())
     }
 
     pub fn decode<'de: 'a>(bytes: &'de [u8]) -> LoroResult<Self> {
@@ -250,7 +251,7 @@ impl<'a> PositionArena<'a> {
             return Vec::new();
         }
 
-        serde_columnar::to_vec(&self).unwrap()
+        serde_columnar::to_vec(&self).unwrap_or_else(|_| crate::encoding::columnar_encode_failed())
     }
 
     pub fn decode_v2<'de: 'a>(bytes: &'de [u8]) -> LoroResult<Self> {

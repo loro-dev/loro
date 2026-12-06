@@ -1,11 +1,12 @@
 use crate::sync::Mutex;
 use bytes::Bytes;
+use loro_common::OrderedMap;
 pub use loro_kv_store::compress::CompressionType;
 #[cfg(not(target_arch = "wasm32"))]
 pub use loro_kv_store::FileKvStore;
 pub use loro_kv_store::{MemKvConfig, MemKvStore, SharedBlockCache};
+use std::ops::Bound;
 use std::sync::Arc;
-use std::{collections::BTreeMap, ops::Bound};
 
 pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn get(&self, key: &[u8]) -> Option<Bytes>;
@@ -40,10 +41,10 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
         Box::new(SharedKvStore(self.clone_store()))
     }
     fn new_empty_same_backend(&self) -> Arc<Mutex<dyn KvStore>> {
-        Arc::new(Mutex::new(BTreeMap::<Bytes, Bytes>::new()))
+        Arc::new(Mutex::new(OrderedMap::<Bytes, Bytes>::new()))
     }
     fn new_empty_boxed(&self) -> Box<dyn KvStore> {
-        Box::new(BTreeMap::<Bytes, Bytes>::new())
+        Box::new(OrderedMap::<Bytes, Bytes>::new())
     }
     fn estimated_memory_bytes(&self) -> usize {
         self.size()
@@ -243,13 +244,13 @@ mod default_binary_format {
                 // Write the key
                 match last_key.take() {
                     None => {
-                        leb128::write::unsigned(&mut buf, k.len() as u64).unwrap();
+                        loro_common::write_uleb128(&mut buf, k.len() as u64);
                         buf.extend_from_slice(&k);
                     }
                     Some(last) => {
                         let (common, suffix) = get_common_prefix_len_and_strip(&k, &last);
                         buf.push(common);
-                        leb128::write::unsigned(&mut buf, suffix.len() as u64).unwrap();
+                        loro_common::write_uleb128(&mut buf, suffix.len() as u64);
                         buf.extend_from_slice(suffix);
                     }
                 };
@@ -258,7 +259,7 @@ mod default_binary_format {
             }
 
             // Write the value
-            leb128::write::unsigned(&mut buf, v.len() as u64).unwrap();
+            loro_common::write_uleb128(&mut buf, v.len() as u64);
             buf.extend_from_slice(&v);
         }
 
@@ -303,7 +304,7 @@ mod default_binary_format {
     }
 }
 
-impl KvStore for BTreeMap<Bytes, Bytes> {
+impl KvStore for OrderedMap<Bytes, Bytes> {
     fn get(&self, key: &[u8]) -> Option<Bytes> {
         self.get(key).cloned()
     }

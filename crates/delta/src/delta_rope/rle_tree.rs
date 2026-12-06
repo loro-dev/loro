@@ -137,7 +137,7 @@ impl<V: DeltaValue + Debug, Attr: DeltaAttr + Debug> Query<DeltaTreeTrait<V, Att
         Self { left: *target }
     }
 
-    #[inline(always)]
+    #[inline]
     fn find_node(
         &mut self,
         _: &Self::QueryArg,

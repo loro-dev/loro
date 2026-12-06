@@ -5,7 +5,7 @@ use loro_common::{
     ContainerID, Counter, IdFull, IdLp, LoroError, LoroResult, LoroTreeError, LoroValue, PeerID,
     TreeID, ID,
 };
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use smallvec::smallvec;
 
 use crate::{

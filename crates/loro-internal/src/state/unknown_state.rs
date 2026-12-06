@@ -39,11 +39,17 @@ impl ContainerState for UnknownState {
     // An unknown container created and edited within one import/checkout still
     // receives its (empty) diff; there is nothing to apply.
     fn apply_diff_and_convert(&mut self, diff: InternalDiff, _ctx: DiffApplyContext) -> Diff {
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        assert!(matches!(diff, InternalDiff::Unknown));
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         assert!(matches!(diff, InternalDiff::Unknown), "{diff:?}");
         Diff::Unknown
     }
 
     fn apply_diff(&mut self, diff: InternalDiff, _ctx: DiffApplyContext) -> LoroResult<()> {
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        assert!(matches!(diff, InternalDiff::Unknown));
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         assert!(matches!(diff, InternalDiff::Unknown), "{diff:?}");
         Ok(())
     }

@@ -1,7 +1,7 @@
 use std::{char, sync::Arc};
 
 use itertools::Itertools;
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 
 use crate::diff::{diff_impl::UpdateTimeoutError, DiffHandler};
 use loro_common::LoroError;

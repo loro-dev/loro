@@ -4,7 +4,7 @@ use generic_btree::{
 };
 use loro_common::{Counter, IdSpan, PeerID, ID};
 use rle::{HasLength as RHasLength, Mergable as RMergeable, Sliceable};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use smallvec::smallvec;
 
 use crate::container::richtext::richtext_state::impl_additive_btree;
@@ -160,7 +160,7 @@ impl IdToCursor {
             }
 
             let mut fragment_indexes: Vec<usize> = per_fragment.keys().copied().collect();
-            fragment_indexes.sort_unstable();
+            loro_common::compact_sort::sort_unstable(&mut fragment_indexes);
             for index in fragment_indexes {
                 let updates = per_fragment.get(&index).unwrap();
                 list[index].cursor.update_insert_many(updates);

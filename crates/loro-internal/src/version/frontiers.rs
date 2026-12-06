@@ -23,14 +23,19 @@ use std::{fmt, sync::Arc};
 
 impl fmt::Debug for Frontiers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        return f.write_str("");
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         f.debug_tuple("Frontiers")
             .field(&FrontiersDebugHelper(self))
             .finish()
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", feature = "min")))]
 struct FrontiersDebugHelper<'a>(&'a Frontiers);
 
+#[cfg(not(all(target_arch = "wasm32", feature = "min")))]
 impl fmt::Debug for FrontiersDebugHelper<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut list = f.debug_list();
@@ -221,7 +226,7 @@ impl Frontiers {
     #[inline]
     pub fn encode(&self) -> Vec<u8> {
         let mut vec: Vec<ID> = self.iter().collect();
-        vec.sort();
+        loro_common::compact_sort::sort(&mut vec);
         postcard::to_allocvec(&vec).unwrap()
     }
 

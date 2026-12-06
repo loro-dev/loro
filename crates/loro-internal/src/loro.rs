@@ -1,3 +1,4 @@
+#[cfg(feature = "json-schema")]
 use crate::encoding::json_schema::{encode_change, export_json_in_id_span};
 pub use crate::encoding::ExportMode;
 use crate::kv_store::SharedBlockCache;
@@ -24,15 +25,13 @@ use crate::{
     encoding::{
         self, decode_oplog_changes_blob, decode_snapshot_blob, export_fast_snapshot,
         export_fast_updates, export_fast_updates_in_range, export_shallow_snapshot,
-        export_snapshot_at, export_state_only_snapshot,
-        json_schema::{encode_change_to_json, json::JsonSchema},
-        parse_header_and_body_blob, BlobBytes, EncodeMode, ImportBatchDetail, ImportBlobMetadata,
-        ImportBlobOutcome, ImportStatus, ParsedHeaderAndBody,
+        export_snapshot_at, export_state_only_snapshot, parse_header_and_body_blob, BlobBytes,
+        EncodeMode, ImportBatchDetail, ImportBlobMetadata, ImportBlobOutcome, ImportStatus,
+        ParsedHeaderAndBody,
     },
     event::{str_to_path, EventTriggerKind, Index, InternalDocDiff},
     handler::{Handler, MovableListHandler, TextHandler, TreeHandler, ValueOrHandler},
     id::PeerID,
-    json::JsonChange,
     op::InnerContent,
     oplog::{loro_dag::FrontiersNotIncluded, ImportedValues, OpLog},
     state::DocState,
@@ -43,7 +42,13 @@ use crate::{
     ChangeMeta, DocDiff, HandlerTrait, InternalString, ListHandler, LoroDoc, LoroError, MapHandler,
     VersionVector,
 };
-use crate::{change::ChangeRef, lock::LockKind};
+#[cfg(feature = "json-schema")]
+use crate::change::ChangeRef;
+#[cfg(feature = "json-schema")]
+use crate::encoding::json_schema::{encode_change_to_json, json::JsonSchema};
+#[cfg(feature = "json-schema")]
+use crate::json::JsonChange;
+use crate::lock::LockKind;
 use crate::{lock::LoroMutexGuard, pre_commit::PreCommitCallback};
 use crate::{
     lock::{LoroLockGroup, LoroMutex},
@@ -86,15 +91,14 @@ fn after_apply_diff_handler() -> LoroResult<()> {
     }
 }
 use loro_common::{
-    ContainerID, ContainerType, HasCounterSpan, HasIdSpan, HasLamportSpan, IdSpan, LoroEncodeError,
-    LoroResult, LoroValue, MemoryLimitKind, ID,
+    ContainerID, ContainerType, FxHashMap, FxHashSet, HasCounterSpan, HasIdSpan, HasLamportSpan,
+    HashMapEntry, IdSpan, LoroEncodeError, LoroResult, LoroValue, MemoryLimitKind, ID,
 };
 use rle::HasLength;
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{hash_map::Entry, BinaryHeap},
+    collections::BinaryHeap,
     ops::ControlFlow,
     sync::{
         atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -377,7 +381,7 @@ impl LoroDoc {
         doc
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn set_peer_id(&self, peer: PeerID) -> LoroResult<()> {
         if peer == PeerID::MAX {
             return Err(LoroError::InvalidPeerID);
@@ -759,7 +763,7 @@ impl LoroDoc {
     }
 
     /// Can a snapshot initialize state/history, preserving any parked changes?
-    #[inline(always)]
+    #[inline]
     pub fn can_reset_with_snapshot(&self) -> bool {
         let oplog = self.oplog.lock();
         if oplog.batch_importing {
@@ -839,7 +843,7 @@ impl LoroDoc {
         &self.oplog
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn import(&self, bytes: &[u8]) -> Result<ImportStatus, LoroError> {
         let s = debug_span!("import", peer = self.peer_id());
         let _e = s.enter();
@@ -848,7 +852,7 @@ impl LoroDoc {
 
     /// Like [`Self::import`], taking owned ref-counted [`bytes::Bytes`] to avoid
     /// copying the input buffer during decoding.
-    #[inline(always)]
+    #[inline]
     pub fn import_bytes(&self, bytes: bytes::Bytes) -> Result<ImportStatus, LoroError> {
         let s = debug_span!("import_bytes", peer = self.peer_id());
         let _e = s.enter();
@@ -907,7 +911,7 @@ impl LoroDoc {
         self.with_barrier(|| self._import_with_input(input, origin, values))
     }
 
-    #[tracing::instrument(skip_all)]
+    #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(skip_all))]
     fn _import_with_input(
         &self,
         input: BlobBytes<'_>,
@@ -1200,7 +1204,7 @@ impl LoroDoc {
         Ok(result.status)
     }
 
-    #[tracing::instrument(skip_all)]
+    #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(skip_all))]
     pub(crate) fn update_oplog_and_apply_delta_to_state_if_needed(
         &self,
         f: impl FnOnce(&mut OpLog) -> Result<ImportStatus, LoroError>,
@@ -1286,10 +1290,25 @@ impl LoroDoc {
         }
     }
 
-    #[tracing::instrument(skip_all)]
+    #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(skip_all))]
     pub(crate) fn import_changes_and_apply_delta_to_state_if_needed(
         &self,
         decode_changes: impl FnOnce(&mut OpLog) -> Result<Vec<Change>, LoroError>,
+        values: ImportedValues,
+        origin: InternalString,
+    ) -> Result<ImportStatus, LoroError> {
+        let mut decode_changes = Some(decode_changes);
+        self.import_changes_and_apply_delta_to_state_if_needed_inner(
+            &mut |oplog| decode_changes.take().unwrap()(oplog),
+            values,
+            origin,
+        )
+    }
+
+    #[inline(never)]
+    fn import_changes_and_apply_delta_to_state_if_needed_inner(
+        &self,
+        decode_changes: &mut dyn FnMut(&mut OpLog) -> Result<Vec<Change>, LoroError>,
         values: ImportedValues,
         origin: InternalString,
     ) -> Result<ImportStatus, LoroError> {
@@ -1571,7 +1590,8 @@ impl LoroDoc {
     /// Import the json schema updates.
     ///
     /// only supports backward compatibility but not forward compatibility.
-    #[tracing::instrument(skip_all)]
+    #[cfg(feature = "json-schema")]
+    #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(skip_all))]
     pub fn import_json_updates<T: TryInto<JsonSchema>>(&self, json: T) -> LoroResult<ImportStatus> {
         let json = json.try_into().map_err(|_| LoroError::InvalidJsonSchema)?;
         self.check_import_json_limit(&json)?;
@@ -1587,6 +1607,7 @@ impl LoroDoc {
         })
     }
 
+    #[cfg(feature = "json-schema")]
     pub fn export_json_updates(
         &self,
         start_vv: &VersionVector,
@@ -1596,6 +1617,7 @@ impl LoroDoc {
         self.try_export_json_updates(start_vv, end_vv, with_peer_compression)
     }
 
+    #[cfg(feature = "json-schema")]
     pub fn try_export_json_updates(
         &self,
         start_vv: &VersionVector,
@@ -1634,6 +1656,7 @@ impl LoroDoc {
         })
     }
 
+    #[cfg(feature = "json-schema")]
     pub fn export_json_in_id_span(&self, id_span: IdSpan) -> Vec<JsonChange> {
         let oplog = self.oplog.lock();
         let mut changes = export_json_in_id_span(&oplog, id_span);
@@ -1700,6 +1723,7 @@ impl LoroDoc {
         self.get_by_path(&path)
     }
 
+    #[cfg(feature = "json-schema")]
     pub fn get_uncommitted_ops_as_json(&self) -> Option<JsonSchema> {
         let arena = &self.arena;
         let txn = self.txn.lock();
@@ -1958,6 +1982,9 @@ impl LoroDoc {
                 }
                 for (node, by) in tree_placed_by.iter() {
                     if let Some((_, at_deps)) = placed_at_deps.get(node) {
+                        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                        assert_eq!(by, at_deps);
+                        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                         assert_eq!(
                             by, at_deps,
                             "the recorded placement of {node:?} differs from the checkout's"
@@ -2447,7 +2474,6 @@ impl LoroDoc {
     }
 
     /// Apply a diff to the current state.
-    #[inline(always)]
     ///
     /// A mergeable child that the batch re-activates is aligned with this doc's hidden state
     /// only if `diff.full_state` is set (batches from [`LoroDoc::diff`]); otherwise its entry
@@ -2456,6 +2482,7 @@ impl LoroDoc {
     /// All or nothing: when it returns `Err`, the doc, its history and its subscribers are as
     /// before the call, and uncommitted edits made before it are kept. See
     /// `context/apply-diff-atomicity.md`.
+    #[inline]
     pub fn apply_diff(&self, diff: DiffBatch) -> LoroResult<()> {
         self.apply_diff_all_or_nothing(diff, &mut Default::default(), true)
     }
@@ -3567,14 +3594,14 @@ impl LoroDoc {
     /// mean that nothing was applied. [`Self::import_batch_detailed`] returns what
     /// happened to each blob.
     // PERF: opt
-    #[tracing::instrument(skip_all)]
+    #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(skip_all))]
     pub fn import_batch(&self, bytes: &[Vec<u8>]) -> LoroResult<ImportStatus> {
         self.import_batch_with_history_mode(bytes, false)
     }
 
     /// Like [`Self::import_batch`], taking owned [`bytes::Bytes`] buffers and
     /// releasing each buffer as soon as that blob finishes importing.
-    #[tracing::instrument(skip_all)]
+    #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(skip_all))]
     pub fn import_batch_bytes(&self, bytes: Vec<bytes::Bytes>) -> LoroResult<ImportStatus> {
         self.import_batch_with_history_mode_bytes(bytes, false)
     }
@@ -3931,7 +3958,7 @@ impl LoroDoc {
         values: ImportedValues,
     ) -> LoroResult<BatchRun> {
         let mut success = VersionRange::default();
-        blobs.sort_by(|a, b| {
+        loro_common::compact_sort::sort_by(&mut blobs, |a, b| {
             a.1.mode
                 .cmp(&b.1.mode)
                 .then(b.1.change_num.cmp(&a.1.change_num))
@@ -4099,10 +4126,10 @@ impl LoroDoc {
                 if let Ok(s) = &result {
                     for (peer, (start, end)) in s.success.iter() {
                         match success.0.entry(*peer) {
-                            Entry::Occupied(mut e) => {
+                            HashMapEntry::Occupied(mut e) => {
                                 e.get_mut().1 = *end.max(&e.get().1);
                             }
-                            Entry::Vacant(e) => {
+                            HashMapEntry::Vacant(e) => {
                                 e.insert((*start, *end));
                             }
                         }
@@ -4344,6 +4371,11 @@ impl LoroDoc {
             .dag
             .try_frontiers_to_vv(&state.frontiers)?
             .ok_or_else(|| {
+                #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                return LoroError::NotFoundError(
+                    "Cannot find the current state version".into(),
+                );
+                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                 LoroError::NotFoundError(
                     format!(
                         "Cannot find the current state version {:?}",
@@ -4353,6 +4385,11 @@ impl LoroDoc {
                 )
             })?;
         let Some(after) = &oplog.dag.try_frontiers_to_vv(&frontiers)? else {
+            #[cfg(all(target_arch = "wasm32", feature = "min"))]
+            return Err(LoroError::NotFoundError(
+                "Cannot find the specified version".into(),
+            ));
+            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             return Err(LoroError::NotFoundError(
                 format!("Cannot find the specified version {:?}", frontiers).into_boxed_str(),
             ));
@@ -4963,6 +5000,11 @@ fn frontiers_to_vv_or_not_found(oplog: &OpLog, frontiers: &Frontiers) -> LoroRes
                     return Err(LoroError::FrontiersNotFound(id));
                 }
             }
+            #[cfg(all(target_arch = "wasm32", feature = "min"))]
+            return Err(LoroError::NotFoundError(
+                "Cannot find the specified version".into(),
+            ));
+            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             Err(LoroError::NotFoundError(
                 format!("Cannot find the specified version {frontiers:?}").into_boxed_str(),
             ))
@@ -5195,6 +5237,9 @@ impl LoroDoc {
             .insert(cid.clone());
         if let Err(e) = h.clear() {
             self.config.deleted_root_containers.lock().remove(&cid);
+            #[cfg(all(target_arch = "wasm32", feature = "min"))]
+            eprintln!("Failed to clear handler: {e}");
+            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             eprintln!("Failed to clear handler: {:?}", e);
         }
     }
@@ -7101,7 +7146,9 @@ impl GlobalMemoryPool {
             .iter()
             .filter(|doc| exclude_doc_id != Some(doc.pool_doc_id))
             .collect();
-        candidates.sort_by_key(|doc| doc.last_access_tick.load(Relaxed));
+        loro_common::compact_sort::sort_by_key(&mut candidates, |doc| {
+            doc.last_access_tick.load(Relaxed)
+        });
 
         let mut stage1_done = FxHashSet::default();
         // Pass 1 (Stage 1): clear auxiliary caches, compact history, flush KV, shrink spare arena.
@@ -8445,6 +8492,7 @@ impl LoroDoc {
         self.preflight_global_watermark_for_import(len, include_buffer_alloc)
     }
 
+    #[cfg(feature = "json-schema")]
     fn check_import_json_limit(&self, json: &JsonSchema) -> LoroResult<()> {
         if !self.has_max_import_blob_bytes() {
             return Ok(());

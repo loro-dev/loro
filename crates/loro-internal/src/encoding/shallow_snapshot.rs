@@ -1,7 +1,6 @@
 use bytes::Bytes;
 use rle::HasLength;
-use rustc_hash::FxHashSet;
-use std::collections::BTreeSet;
+use loro_common::FxHashSet;
 
 use loro_common::{ContainerID, ContainerType, IdSpan, LoroEncodeError, LoroError, ID};
 
@@ -196,7 +195,7 @@ fn resolve_shallow_start(
 
 fn capture_alive_state(
     state: &mut DocState,
-) -> Result<(KvWrapper, BTreeSet<Vec<u8>>), LoroEncodeError> {
+) -> Result<(KvWrapper, FxHashSet<Vec<u8>>), LoroEncodeError> {
     let alive_containers = state.ensure_all_alive_containers()?;
     if has_unknown_container(alive_containers.iter().copied()) {
         return Err(LoroEncodeError::UnknownContainer);
@@ -210,7 +209,7 @@ fn build_state_overlay_kv(
     state: &mut DocState,
     root_vv: &VersionVector,
     shallow_root_state_kv: &KvWrapper,
-    alive_c_bytes: &mut BTreeSet<Vec<u8>>,
+    alive_c_bytes: &mut FxHashSet<Vec<u8>>,
 ) -> Result<KvWrapper, LoroEncodeError> {
     state.ensure_all_alive_containers()?;
     state.store.flush();
@@ -506,7 +505,7 @@ pub(crate) fn export_shallow_snapshot_inner(
 fn retain_created_after_root(
     state: &mut DocState,
     root_vv: &VersionVector,
-    alive_c_bytes: &mut BTreeSet<Vec<u8>>,
+    alive_c_bytes: &mut FxHashSet<Vec<u8>>,
 ) {
     for cid in state.store.iter_all_container_ids() {
         if let ContainerID::Normal { peer, counter, .. } = cid {
@@ -618,7 +617,7 @@ fn encode_shallow_sections(
     start_from: &Frontiers,
     shallow_root_state_kv: KvWrapper,
     latest_state_kv: Option<KvWrapper>,
-    alive_c_bytes: BTreeSet<Vec<u8>>,
+    alive_c_bytes: FxHashSet<Vec<u8>>,
 ) -> Result<Snapshot, LoroEncodeError> {
     shallow_root_state_kv.retain_keys(&alive_c_bytes);
     redact_export_states(&shallow_root_state_kv, latest_state_kv.as_ref())?;
@@ -744,8 +743,8 @@ pub(crate) fn export_state_only_snapshot_inner(
 
 fn alive_indices_to_bytes(
     state: &DocState,
-    alive_containers: &rustc_hash::FxHashSet<ContainerIdx>,
-) -> BTreeSet<Vec<u8>> {
+    alive_containers: &loro_common::FxHashSet<ContainerIdx>,
+) -> FxHashSet<Vec<u8>> {
     alive_containers
         .iter()
         .map(|idx| state.arena.get_container_id(*idx).unwrap().to_bytes())
@@ -868,7 +867,7 @@ fn clamp_to_shallow_root(
 /// retained by history.
 fn retain_containers_at_version(
     state_kv: &KvWrapper,
-    mut retained_containers: BTreeSet<Vec<u8>>,
+    mut retained_containers: FxHashSet<Vec<u8>>,
     version: &VersionVector,
 ) -> Result<(), LoroEncodeError> {
     for key in state_kv.keys() {
@@ -1547,7 +1546,7 @@ mod tests {
         kv.insert(&key, with_header_parent(&value, parent));
     }
 
-    fn root_state_keys(blob: &[u8]) -> BTreeSet<Vec<u8>> {
+    fn root_state_keys(blob: &[u8]) -> FxHashSet<Vec<u8>> {
         let kv = KvWrapper::new_mem();
         kv.import(shallow_sections(blob).shallow_root_state_bytes)
             .unwrap();

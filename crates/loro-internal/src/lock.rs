@@ -21,7 +21,7 @@
 #[cfg(debug_assertions)]
 use crate::sync::ThreadLocal;
 use crate::sync::{Mutex, MutexGuard};
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
 use std::backtrace::Backtrace;
 use std::fmt::Debug;
 #[cfg(debug_assertions)]
@@ -504,8 +504,11 @@ impl<T> Drop for LoroMutexGuardInner<'_, T> {
             let cur = self.inner.currently_locked_in_this_thread.get_or_default();
             let current_lock_info = *cur.lock();
             if current_lock_info.kind != self.order.this.kind {
-                let bt = Backtrace::capture();
-                eprintln!("Locking release order violation callstack:\n{}", bt);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let bt = Backtrace::capture();
+                    eprintln!("Locking release order violation callstack:\n{}", bt);
+                }
                 panic!(
                     "Locking release order violation. self.this: {}, self.last: {}, current: {}",
                     self.order.this, self.order.last, current_lock_info

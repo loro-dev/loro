@@ -22,14 +22,14 @@ macro_rules! js_obj {
     (@unwrap $( $key:expr => $val:expr ),* $(,)?) => {{
         let obj = js_sys::Object::new();
         $(
-            crate::js_set(&obj, $key, &wasm_bindgen::JsValue::from($val)).unwrap();
+            crate::js_set_unwrap(&obj, $key, wasm_bindgen::JsValue::from($val));
         )*
         obj
     }};
     ($( $key:expr => $val:expr ),* $(,)?) => {{
         let obj = js_sys::Object::new();
         $(
-            crate::js_set(&obj, $key, &wasm_bindgen::JsValue::from($val))?;
+            crate::js_set_owned(&obj, $key, wasm_bindgen::JsValue::from($val))?;
         )*
         obj
     }};
@@ -238,12 +238,17 @@ mod container_tree;
 mod to_json;
 
 use bytes::Bytes;
+#[cfg(feature = "json-schema")]
+use convert::{
+    js_json_schema_to_loro_json_schema, js_to_id_span, loro_json_schema_to_js_json_schema,
+};
 use convert::{
     import_batch_detail_to_js_value, import_blob_metadata_to_js, import_status_to_js_value,
-    js_diff_to_inner_diff, js_json_schema_to_loro_json_schema, js_to_id_span, js_to_version_vector,
-    js_value_to_loro_value, loro_json_schema_to_js_json_schema, resolved_diff_to_js,
+    js_diff_to_inner_diff, js_to_version_vector, js_value_to_loro_value, resolved_diff_to_js,
 };
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
+#[cfg(feature = "json-schema")]
+use loro_internal::version::VersionRange;
 use loro_internal::{
     change::Lamport,
     configure::{StyleConfig, StyleConfigMap},
@@ -253,24 +258,22 @@ use loro_internal::{
     encoding::ImportBlobMetadata,
     event::Index,
     global_memory_budget, global_memory_stats,
-    handler::{
-        Handler, ListHandler, MapHandler, TextDelta, TextHandler, TreeHandler, UpdateOptions,
-        ValueOrHandler,
-    },
+    handler::{Handler, ListHandler, MapHandler, TextHandler, TreeHandler, UpdateOptions, ValueOrHandler},
     id::{Counter, PeerID, TreeID, ID},
     loro::{CommitOptions, ExportMode},
     loro_common::{check_root_container_name, IdSpanVector},
     memory::{DocMemoryStats, GlobalMemoryBudget, GlobalMemoryStats, MemoryBudget},
     reclaim_global_memory, set_global_memory_budget, try_reclaim_global_to_budget,
     undo::{DiffBatch, UndoItemMeta, UndoOrRedo},
-    version::{Frontiers, VersionRange},
+    version::Frontiers,
     ContainerType, DiffEvent, FxHashMap, HandlerTrait, IdLp, LoroDoc as LoroDocInner, LoroResult,
     LoroValue, MovableListHandler, SubscriberSetWithQueue, Subscription, TreeNodeWithChildren,
     TreeParentId, UndoManager as InnerUndoManager, VersionVector as InternalVersionVector,
 };
 use parking_lot::lock_api::ReentrantMutex;
 use rle::HasLength;
-use serde::{Deserialize, Serialize};
+#[cfg(feature = "debug-hooks")]
+use std::sync::atomic::{self, AtomicBool};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::{Cell, RefCell},
@@ -278,16 +281,14 @@ use std::{
     collections::VecDeque,
     ops::ControlFlow,
     rc::Rc,
-    sync::{
-        atomic::{self, AtomicBool},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 use wasm_bindgen::{prelude::*, throw_val};
 use wasm_bindgen_derive::TryFromJsValue;
 mod counter;
 pub use counter::LoroCounter;
 mod awareness;
+mod json_write;
 mod log;
 use crate::{
     convert::{handler_to_js_value, js_to_container, js_to_cursor},
@@ -326,15 +327,18 @@ pub fn is_valid_container_id(value: &str) -> bool {
 ///   }
 /// }
 /// ```
+#[cfg(feature = "debug-hooks")]
 const LAST_PANIC_ERROR_GLOBAL_KEY: &str = "__LORO_WASM_LAST_PANIC__";
 
 #[wasm_bindgen(start)]
 fn run() {
+    loro_internal::memory::enable_global_heap_tracker();
+    #[cfg(feature = "debug-hooks")]
     init_panic_hook();
 }
 
+#[cfg(feature = "debug-hooks")]
 fn init_panic_hook() {
-    loro_internal::memory::enable_global_heap_tracker();
     // Clear the slot only when it is absent: if another loro-crdt instance in
     // this realm already trapped and recorded a panic, keep that first record.
     let global = js_sys::global();
@@ -357,6 +361,7 @@ fn init_panic_hook() {
 ///
 /// This function must never panic or recurse into a failing allocation:
 /// avoid unwrap/expect and ignore all fallible JS reflection results.
+#[cfg(feature = "debug-hooks")]
 fn report_trap_to_js(message: String) {
     let global = js_sys::global();
 
@@ -414,6 +419,7 @@ unsafe impl GlobalAlloc for ReportingAlloc {
     #[inline(always)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
+        #[cfg(feature = "debug-hooks")]
         if ptr.is_null() {
             report_oom_and_trap(layout.size());
         }
@@ -433,6 +439,7 @@ unsafe impl GlobalAlloc for ReportingAlloc {
     #[inline(always)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        #[cfg(feature = "debug-hooks")]
         if new_ptr.is_null() {
             report_oom_and_trap(new_size);
         }
@@ -443,6 +450,7 @@ unsafe impl GlobalAlloc for ReportingAlloc {
     #[inline(always)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc_zeroed(layout) };
+        #[cfg(feature = "debug-hooks")]
         if ptr.is_null() {
             report_oom_and_trap(layout.size());
         }
@@ -454,6 +462,7 @@ unsafe impl GlobalAlloc for ReportingAlloc {
 /// Reporting allocates (formatting + JS interop), which can fail again when
 /// the heap is exhausted; the guard turns that infinite recursion into an
 /// immediate trap.
+#[cfg(feature = "debug-hooks")]
 #[cold]
 #[inline(never)]
 fn report_oom_and_trap(size: usize) -> ! {
@@ -510,9 +519,10 @@ pub fn decodeFrontiers(bytes: &[u8]) -> JsResult<JsIDs> {
 }
 
 /// Enable debug info of Loro
+#[cfg(feature = "debug-hooks")]
 #[wasm_bindgen(js_name = setDebug)]
 pub fn set_debug() {
-    tracing_wasm::set_as_global_default();
+    log::set_debug_subscriber();
 }
 
 type JsResult<T> = Result<T, JsValue>;
@@ -610,10 +620,6 @@ wasm_ts_types! {
     pub type JsSide = "Side";
     pub type JsCursorQueryAns = "{ update?: Cursor, offset: number, side: Side } | undefined";
     pub type JsUndoConfig = "UndoConfig";
-    pub type JsJsonSchema = "JsonSchema";
-    pub type JsJsonChange = "JsonChange";
-    pub type JsJsonChanges = "JsonChange[]";
-    pub type JsJsonSchemaOrString = "string | JsonSchema";
     pub type JsExportMode = "ExportMode";
     pub type JsCommitOption = "{ origin?: string, timestamp?: number, message?: string }";
     pub type JsImportStatus = "ImportStatus";
@@ -628,7 +634,6 @@ wasm_ts_types! {
     pub type JsLoroListValue = "Value[]";
     pub type JsLoroTreeValue = "TreeNodeShallowValue[]";
     pub type JsLoroRootShallowValue = "Record<string, ContainerID>";
-    pub type JsIdSpan = "{ peer: PeerID, counter: number, length: number }";
     pub type JsVersionVectorDiff = "VersionVectorDiff";
     pub type JsDiffBatch = "[ContainerID, Diff|JsonDiff][]";
     pub type JsApplyDiffOptions = "ApplyDiffOptions";
@@ -636,6 +641,21 @@ wasm_ts_types! {
     pub type JsDocMemoryStats = "DocMemoryStats";
     pub type JsGlobalMemoryBudget = "GlobalMemoryBudget";
     pub type JsGlobalMemoryStats = "GlobalMemoryStats";
+}
+
+#[cfg(feature = "json-schema")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "{ peer: PeerID, counter: number, length: number }")]
+    pub type JsIdSpan;
+    #[wasm_bindgen(typescript_type = "JsonSchema")]
+    pub type JsJsonSchema;
+    #[wasm_bindgen(typescript_type = "JsonChange")]
+    pub type JsJsonChange;
+    #[wasm_bindgen(typescript_type = "JsonChange[]")]
+    pub type JsJsonChanges;
+    #[wasm_bindgen(typescript_type = "string | JsonSchema")]
+    pub type JsJsonSchemaOrString;
 }
 
 mod observer {
@@ -899,10 +919,27 @@ fn js_binary_array_to_bytes_checked(doc: &LoroDocInner, array: &Array) -> JsResu
     Ok(out)
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn js_set(obj: &Object, key: &str, value: &JsValue) -> JsResult<()> {
     Reflect::set(obj, &JsValue::from_str(key), value)?;
     Ok(())
+}
+
+#[inline(never)]
+pub(crate) fn js_set_owned(obj: &Object, key: &str, value: JsValue) -> JsResult<()> {
+    js_set(obj, key, &value)
+}
+
+#[inline(never)]
+pub(crate) fn js_set_unwrap(obj: &Object, key: &str, value: JsValue) {
+    if js_set(obj, key, &value).is_err() {
+        panic!("js_set failed");
+    }
+}
+
+#[inline(never)]
+pub(crate) fn js_get_prop(obj: &JsValue, key: &str) -> JsResult<JsValue> {
+    Reflect::get(obj, &JsValue::from_str(key))
 }
 
 #[inline]
@@ -928,7 +965,7 @@ fn ordering_to_i32(ord: Ordering) -> i32 {
 }
 
 fn parse_style_config(value: &JsValue) -> JsResult<StyleConfig> {
-    let expand = Reflect::get(value, &"expand".into())
+    let expand = crate::js_get_prop(value, "expand")
         .map_err(|_| JsError::new("`expand` not specified"))?;
     let expand_str = expand
         .as_string()
@@ -987,8 +1024,8 @@ fn idlp_to_js(id: &IdLp) -> JsResult<JsValue> {
 
 fn js_to_idlp(id: JsIdLp) -> JsResult<IdLp> {
     let value: JsValue = id.into();
-    let peer = js_peer_to_peer(Reflect::get(&value, &"peer".into())?)?;
-    let lamport = Reflect::get(&value, &"lamport".into())?
+    let peer = js_peer_to_peer(crate::js_get_prop(&value, "peer")?)?;
+    let lamport = crate::js_get_prop(&value, "lamport")?
         .as_f64()
         .ok_or_else(|| JsValue::from_str("lamport must be a number"))?;
     if !is_non_neg_int(lamport, u32::MAX as f64) {
@@ -1012,7 +1049,7 @@ fn read_optional_int_field(
     key: &str,
     max: f64,
 ) -> JsResult<Option<f64>> {
-    let val = Reflect::get(obj, &JsValue::from_str(key))?;
+    let val = crate::js_get_prop(obj, key)?;
     if val.is_undefined() || val.is_null() {
         return Ok(None);
     }
@@ -1201,17 +1238,17 @@ fn global_memory_stats_to_js(stats: &GlobalMemoryStats) -> JsResult<JsValue> {
     )?;
     // Pages never shrink: once past `maxWasmLinearBytes` they stay past it,
     // while `tryCommit` and `tryReclaimGlobalToBudget` may still succeed.
-    Reflect::set(
+    crate::js_set_owned(
         &obj,
-        &JsValue::from_str("wasmLinearMemoryExceeded"),
-        &JsValue::from_bool(loro_internal::wasm_linear_memory_exceeded()),
+        "wasmLinearMemoryExceeded",
+        JsValue::from_bool(loro_internal::wasm_linear_memory_exceeded()),
     )?;
     Ok(obj.into())
 }
 
 fn js_id_to_id(id: JsID) -> Result<ID, JsValue> {
-    let peer = js_peer_to_peer(Reflect::get(&id, &"peer".into())?)?;
-    let counter = Reflect::get(&id, &"counter".into())?
+    let peer = js_peer_to_peer(crate::js_get_prop(&id, "peer")?)?;
+    let counter = crate::js_get_prop(&id, "counter")?
         .as_f64()
         .ok_or_else(|| JsValue::from_str("counter must be a number"))? as Counter;
     let id = ID::new(peer, counter);
@@ -1294,13 +1331,13 @@ fn resolve_typed_container_id(
     Ok(container_id)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 struct StringID {
     peer: String,
     counter: Counter,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 struct ChangeMeta {
     lamport: Lamport,
     length: u32,
@@ -1360,8 +1397,31 @@ impl ChangeMeta {
     }
 
     fn to_js(&self) -> JsValue {
-        let s = serde_wasm_bindgen::Serializer::new();
-        self.serialize(&s).unwrap()
+        let deps = Array::new_with_length(self.deps.len() as u32);
+        for (i, dep) in self.deps.iter().enumerate() {
+            deps.set(
+                i as u32,
+                js_obj!(@unwrap
+                    "peer" => dep.peer.as_str(),
+                    "counter" => dep.counter,
+                )
+                .into(),
+            );
+        }
+        let message = match &self.message {
+            Some(m) => JsValue::from_str(m),
+            None => JsValue::UNDEFINED,
+        };
+        js_obj!(@unwrap
+            "lamport" => self.lamport,
+            "length" => self.length,
+            "peer" => self.peer.as_str(),
+            "counter" => self.counter,
+            "deps" => deps,
+            "timestamp" => self.timestamp,
+            "message" => message,
+        )
+        .into()
     }
 }
 
@@ -1499,7 +1559,16 @@ delegate_wasm!(LoroDoc {
     fn to_json(&self) -> JsResult<JsValue> => to_json::doc_to_json_js_value(&self.doc);
     /// Debug the size of the history
     #[wasm_bindgen(js_name = "debugHistory")]
-    fn debug_history(&self) => console_log!("{:#?}", self.doc.oplog().lock().diagnose_size());
+    fn debug_history(&self) => {
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        console_log!(
+            "changes={}, ops={}",
+            self.doc.oplog().lock().len_changes(),
+            self.doc.len_ops()
+        );
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+        console_log!("{:#?}", self.doc.oplog().lock().diagnose_size());
+    };
     /// Get the number of changes in the oplog.
     fn changeCount(&self) -> usize => self.doc.oplog().lock().len_changes();
     /// Get the number of ops in the oplog.
@@ -1511,6 +1580,7 @@ delegate_wasm!(LoroDoc {
     #[wasm_bindgen(js_name = "revertTo")]
     fn revert_to(&self, frontiers: Vec<JsID>) -> JsResult<()> => self.doc.revert_to(&ids_to_frontiers(frontiers)?).map_err(Into::into);
     /// Get the pending operations from the current transaction in JSON format
+    #[cfg(feature = "json-schema")]
     fn getUncommittedOpsAsJson(&self) -> JsResult<Option<JsJsonSchema>> => self.doc.get_uncommitted_ops_as_json().map(loro_json_schema_to_js_json_schema).transpose();
     /// Delete all content from a root container and hide it from the document.
     fn deleteRootContainer(&self, cid: JsContainerID) -> JsResult<()> => { self.doc.delete_root_container(cid.to_owned().try_into()?); Ok(()) };
@@ -1732,6 +1802,7 @@ impl LoroDoc {
     }
 
     /// Evaluate JSONPath against a LoroDoc
+    #[cfg(feature = "jsonpath")]
     #[wasm_bindgen(js_name = "JSONPath")]
     pub fn json_path(&self, jsonpath: &str) -> JsResult<Array> {
         let ans = Array::new();
@@ -1750,6 +1821,7 @@ impl LoroDoc {
     }
 
     /// Subscribe to changes that may affect a JSONPath query.
+    #[cfg(feature = "jsonpath")]
     #[wasm_bindgen(js_name = "subscribeJsonpath", skip_typescript)]
     pub fn subscribe_jsonpath(&self, jsonpath: &str, f: js_sys::Function) -> JsResult<JsValue> {
         let observer = observer::Observer::new(f);
@@ -1780,12 +1852,25 @@ impl LoroDoc {
 
     /// Export the document based on the specified ExportMode.
     pub fn export(&self, mode: JsExportMode) -> JsResult<Vec<u8>> {
-        let export_mode = js_to_export_mode(mode)
-            .map_err(|e| JsValue::from_str(&format!("Invalid export mode. Error: {:?}", e)))?;
+        let export_mode = js_to_export_mode(mode).map_err(|e| {
+            #[cfg(all(target_arch = "wasm32", feature = "min"))]
+            {
+                let msg = e
+                    .as_string()
+                    .map(|s| format!("Invalid export mode: {s}"))
+                    .unwrap_or_else(|| "Invalid export mode".into());
+                JsValue::from_str(&msg)
+            }
+            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+            {
+                JsValue::from_str(&format!("Invalid export mode. Error: {:?}", e))
+            }
+        })?;
         Ok(self.doc.export(export_mode)?)
     }
 
     /// Export updates in the given range in JSON format.
+    #[cfg(feature = "json-schema")]
     #[wasm_bindgen(js_name = "exportJsonUpdates", skip_typescript)]
     pub fn export_json_updates(
         &self,
@@ -1814,6 +1899,7 @@ impl LoroDoc {
         loro_json_schema_to_js_json_schema(json_schema)
     }
 
+    #[cfg(feature = "json-schema")]
     #[wasm_bindgen(js_name = "exportJsonInIdSpan", skip_typescript)]
     pub fn exportJsonInIdSpan(&self, idSpan: JsIdSpan) -> JsResult<JsValue> {
         let id_span = js_to_id_span(idSpan)?;
@@ -1827,14 +1913,23 @@ impl LoroDoc {
             self.doc
                 .with_barrier(|| self.doc.export_json_in_id_span(id_span))
         };
-        let s = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
-        let v = json
-            .serialize(&s)
-            .map_err(std::convert::Into::<JsValue>::into)?;
+        let s = serde_json::to_string(&json)
+            .map_err(|e| JsValue::from_str(&format!("Failed to serialize JsonChange: {e}")))?;
+        let v = js_sys::JSON::parse(&s)?;
+        if let Some(arr) = v.dyn_ref::<Array>() {
+            let msg_key = JsValue::from_str("msg");
+            for (i, ch) in json.iter().enumerate() {
+                if ch.msg.is_none() {
+                    let el = arr.get(i as u32);
+                    Reflect::set(&el, &msg_key, &JsValue::UNDEFINED)?;
+                }
+            }
+        }
         Ok(v)
     }
 
     /// Import updates from the JSON format.
+    #[cfg(feature = "json-schema")]
     #[wasm_bindgen(js_name = "importJsonUpdates")]
     pub fn import_json_updates(&self, json: JsJsonSchemaOrString) -> JsResult<JsImportStatus> {
         let js_val: &JsValue = json.as_ref();
@@ -1910,6 +2005,9 @@ impl LoroDoc {
                 }
                 match diff_event_to_js_value(e, false) {
                     Ok(event) => set.emit(&(), SafeJsValue(event)),
+                    #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                    Err(_e) => console_error!("Failed to convert event"),
+                    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                     Err(e) => console_error!("Failed to convert event: {:?}", e),
                 }
                 if set.inner().is_empty() {
@@ -1994,7 +2092,12 @@ impl LoroDoc {
         let oplog = self.doc.oplog().lock();
         let change = oplog
             .try_get_change_at(id)?
-            .ok_or_else(|| JsError::new(&format!("Change {:?} not found", id)))?;
+            .ok_or_else(|| {
+                #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                return JsError::new(&format!("Change {id} not found"));
+                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+                JsError::new(&format!("Change {:?} not found", id))
+            })?;
         Ok(ChangeMeta::from_change(&change).to_js().into())
     }
 
@@ -2020,15 +2123,18 @@ impl LoroDoc {
     pub fn get_ops_in_change(&self, id: JsID) -> JsResult<Vec<JsValue>> {
         let id = js_id_to_id(id)?;
         let oplog = self.doc.oplog().lock();
-        let serializer =
-            serde_wasm_bindgen::Serializer::new().serialize_large_number_types_as_bigints(true);
         let change = oplog
             .try_get_remote_change_at(id)?
-            .ok_or_else(|| JsError::new(&format!("Change {:?} not found", id)))?;
+            .ok_or_else(|| {
+                #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                return JsError::new(&format!("Change {id} not found"));
+                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+                JsError::new(&format!("Change {:?} not found", id))
+            })?;
         let ops = change
             .ops()
             .iter()
-            .map(|op| op.serialize(&serializer))
+            .map(convert::remote_op_to_js)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ops)
     }
@@ -2101,7 +2207,7 @@ impl LoroDoc {
     ) -> JsResult<()> {
         let full_state = match options {
             Some(options) => {
-                let full_state = Reflect::get(&options, &JsValue::from_str("fullState"))?;
+                let full_state = crate::js_get_prop(&options, "fullState")?;
                 if full_state.is_undefined() || full_state.is_null() {
                     false
                 } else {
@@ -2188,6 +2294,11 @@ impl LoroDoc {
                 f.set(prev);
                 res
             });
+            #[cfg(all(target_arch = "wasm32", feature = "min"))]
+            if let Err(_e) = res {
+                console_error!("Error");
+            }
+            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             if let Err(e) = res {
                 console_error!("Error: {:?}", e);
             }
@@ -2251,7 +2362,7 @@ mod pending_store {
                 check_scheduled: false,
             }));
 
-        #[inline(always)]
+        #[inline]
         pub(super) fn with_pending<R>(f: impl FnOnce(&mut PendingEvent) -> R) -> R {
             f(&mut PENDING.0.borrow_mut())
         }
@@ -2289,7 +2400,7 @@ mod pending_store {
             check_scheduled: false,
         });
 
-        #[inline(always)]
+        #[inline]
         pub(super) fn with_pending<R>(f: impl FnOnce(&mut PendingEvent) -> R) -> R {
             f(&mut PENDING.lock().unwrap())
         }
@@ -2298,7 +2409,7 @@ mod pending_store {
     static HAS_PENDING_EVENTS: sync_prim::Flag = sync_prim::Flag::new();
     static IS_CALLING: sync_prim::Flag = sync_prim::Flag::new();
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn push(call: PendingCall) -> (bool, bool) {
         sync_prim::with_pending(|pending| {
             pending.queue.push_back(call);
@@ -2308,7 +2419,7 @@ mod pending_store {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn clear_scheduled_and_check_missed() -> bool {
         sync_prim::with_pending(|pending| {
             pending.check_scheduled = false;
@@ -2316,12 +2427,12 @@ mod pending_store {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn try_enter_drain() -> bool {
         HAS_PENDING_EVENTS.load() && !IS_CALLING.swap(true)
     }
 
-    #[inline(always)]
+    #[inline]
     pub(super) fn pop_or_finish_drain() -> Option<PendingCall> {
         sync_prim::with_pending(|pending| match pending.queue.pop_front() {
             Some(call) => Some(call),
@@ -2366,6 +2477,9 @@ pub(crate) fn put_js_value_in_pending_queue(observer: observer::Observer, value:
 fn put_event_in_pending_queue(ob: observer::Observer, event: DiffEvent) {
     match diff_event_to_js_value(event, false) {
         Ok(event) => put_js_value_in_pending_queue(ob, event),
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        Err(_e) => console_error!("Failed to convert event"),
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         Err(e) => console_error!("Failed to convert event: {:?}", e),
     }
 }
@@ -2406,13 +2520,13 @@ fn js_commit_option_to_commit_options(options: JsCommitOption) -> JsResult<Commi
     if !options.is_object() {
         return Err(JsValue::from_str("Commit options must be an object"));
     }
-    let origin: Option<String> = Reflect::get(&options, &JsValue::from_str("origin"))
+    let origin: Option<String> = crate::js_get_prop(&options, "origin")
         .ok()
         .and_then(|x| x.as_string());
-    let timestamp: Option<f64> = Reflect::get(&options, &JsValue::from_str("timestamp"))
+    let timestamp: Option<f64> = crate::js_get_prop(&options, "timestamp")
         .ok()
         .and_then(|x| x.as_f64());
-    let message: Option<String> = Reflect::get(&options, &JsValue::from_str("message"))
+    let message: Option<String> = crate::js_get_prop(&options, "message")
         .ok()
         .and_then(|x| x.as_string());
 
@@ -2447,6 +2561,9 @@ fn diff_event_to_js_value(event: DiffEvent, for_json: bool) -> JsResult<JsValue>
             Ok(v) => {
                 events.push(&v);
             }
+            #[cfg(all(target_arch = "wasm32", feature = "min"))]
+            Err(_e) => console_error!("Skipped the event of container {}", event.id),
+            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             Err(e) => console_error!("Skipped the event of container {}: {:?}", event.id, e),
         }
     }
@@ -2602,10 +2719,10 @@ fn parse_update_options(options: JsValue) -> JsResult<UpdateOptions> {
         return Err(JsError::new("Invalid options").into());
     };
     Ok(UpdateOptions {
-        timeout_ms: Reflect::get(opts, &"timeoutMs".into())
+        timeout_ms: crate::js_get_prop(opts, "timeoutMs")
             .ok()
             .and_then(|v| v.as_f64()),
-        use_refined_diff: Reflect::get(opts, &"useRefinedDiff".into())
+        use_refined_diff: crate::js_get_prop(opts, "useRefinedDiff")
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
@@ -2630,10 +2747,9 @@ pub struct LoroText {
     handler: TextHandler,
 }
 
-#[derive(Serialize, Deserialize)]
-struct MarkRange {
-    start: usize,
-    end: usize,
+pub(crate) struct MarkRange {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 impl_wasm_container_common!(
@@ -2783,14 +2899,13 @@ impl LoroText {
 
     /// Mark a range of text with a key and a value (utf-16 index).
     pub fn mark(&self, range: JsRange, key: &str, value: JsValue) -> JsResult<()> {
-        let range: MarkRange = serde_wasm_bindgen::from_value(range.into())
-            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let range = convert::js_to_mark_range(range.into())?;
         self.mark_range(range.start, range.end, key, value)
     }
 
     /// Unmark a range of text with a key and a value (utf-16 index).
     pub fn unmark(&self, range: JsRange, key: &str) -> Result<(), JsValue> {
-        let range: MarkRange = serde_wasm_bindgen::from_value(range.into())?;
+        let range = convert::js_to_mark_range(range.into())?;
         self.unmark_range(range.start, range.end, key)
     }
 
@@ -2810,7 +2925,7 @@ impl LoroText {
     /// Change the state of this text by delta.
     #[wasm_bindgen(js_name = "applyDelta")]
     pub fn apply_delta(&self, delta: JsDelta) -> JsResult<()> {
-        let delta: Vec<TextDelta> = serde_wasm_bindgen::from_value(delta.into())?;
+        let delta = convert::js_to_text_delta(delta.into())?;
         self.handler.apply_delta(&delta)?;
         Ok(())
     }
@@ -3478,7 +3593,7 @@ impl LoroTree {
     #[wasm_bindgen(js_name = "getNodes", skip_typescript)]
     pub fn get_nodes(&self, options: JsGetNodesProp) -> JsResult<Array> {
         let with_deleted = !options.is_undefined()
-            && Reflect::get(&options.into(), &JsValue::from_str("withDeleted"))?
+            && crate::js_get_prop(&options, "withDeleted")?
                 .as_bool()
                 .unwrap_or(false);
         let nodes = Array::new();
@@ -3689,28 +3804,27 @@ impl UndoManager {
     /// `UndoManager` is responsible for handling undo and redo operations.
     #[wasm_bindgen(constructor)]
     pub fn new(doc: &LoroDoc, config: JsUndoConfig) -> Self {
-        let max_undo_steps = Reflect::get(&config, &JsValue::from_str("maxUndoSteps"))
+        let max_undo_steps = crate::js_get_prop(&config, "maxUndoSteps")
             .unwrap_or(JsValue::from_f64(100.0))
             .as_f64()
             .unwrap_or(100.0) as usize;
-        let merge_interval = Reflect::get(&config, &JsValue::from_str("mergeInterval"))
+        let merge_interval = crate::js_get_prop(&config, "mergeInterval")
             .unwrap_or(JsValue::from_f64(1000.0))
             .as_f64()
             .unwrap_or(1000.0) as i64;
 
-        let exclude_origin_prefixes =
-            Reflect::get(&config, &JsValue::from_str("excludeOriginPrefixes"))
-                .ok()
-                .and_then(|val| val.dyn_into::<js_sys::Array>().ok())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|val| val.as_string())
-                        .collect::<Vec<String>>()
-                })
-                .unwrap_or_default();
-        let on_push = Reflect::get(&config, &JsValue::from_str("onPush")).ok();
-        let on_pop = Reflect::get(&config, &JsValue::from_str("onPop")).ok();
-        let max_undo_bytes = Reflect::get(&config, &JsValue::from_str("maxUndoBytes"))
+        let exclude_origin_prefixes = crate::js_get_prop(&config, "excludeOriginPrefixes")
+            .ok()
+            .and_then(|val| val.dyn_into::<js_sys::Array>().ok())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|val| val.as_string())
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default();
+        let on_push = crate::js_get_prop(&config, "onPush").ok();
+        let on_pop = crate::js_get_prop(&config, "onPop").ok();
+        let max_undo_bytes = crate::js_get_prop(&config, "maxUndoBytes")
             .ok()
             .and_then(|v| v.as_f64())
             .filter(|&n| n.is_finite() && n >= 0.0)
@@ -3759,8 +3873,11 @@ impl UndoManager {
                 );
                 let js_event = event.and_then(|e| {
                     diff_event_to_js_value(e, false)
-                        .map_err(|e| {
-                            console_error!("Failed to convert event in undo/redo: {:?}", e)
+                        .map_err(|_e| {
+                            #[cfg(all(target_arch = "wasm32", feature = "min"))]
+                            console_error!("Failed to convert event in undo/redo");
+                            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+                            console_error!("Failed to convert event in undo/redo: {:?}", _e);
                         })
                         .ok()
                 });
@@ -3797,14 +3914,10 @@ impl UndoManager {
                         match r {
                             Ok(v) => {
                                 if let Ok(obj) = v.dyn_into::<js_sys::Object>() {
-                                    if let Ok(value) =
-                                        Reflect::get(&obj, &JsValue::from_str("value"))
-                                    {
+                                    if let Ok(value) = crate::js_get_prop(&obj, "value") {
                                         undo_item_meta.value = value.into();
                                     }
-                                    if let Ok(cursors) =
-                                        Reflect::get(&obj, &JsValue::from_str("cursors"))
-                                    {
+                                    if let Ok(cursors) = crate::js_get_prop(&obj, "cursors") {
                                         let cursors: js_sys::Array = cursors.into();
                                         for cursor in cursors.iter() {
                                             let cursor = js_to_cursor(cursor).unwrap_throw();
@@ -4122,13 +4235,13 @@ pub fn decode_import_blob_meta(
 
 fn js_to_export_mode(js_mode: JsExportMode) -> JsResult<ExportMode<'static>> {
     let js_value: JsValue = js_mode.into();
-    let mode = js_sys::Reflect::get(&js_value, &JsValue::from_str("mode"))?
+    let mode = crate::js_get_prop(&js_value, "mode")?
         .as_string()
         .ok_or_else(|| JsError::new("Invalid mode"))?;
 
     match mode.as_str() {
         "update" => {
-            let from = js_sys::Reflect::get(&js_value, &JsValue::from_str("from"))?;
+            let from = crate::js_get_prop(&js_value, "from")?;
             if from.is_undefined() {
                 Ok(ExportMode::all_updates())
             } else {
@@ -4139,8 +4252,7 @@ fn js_to_export_mode(js_mode: JsExportMode) -> JsResult<ExportMode<'static>> {
         }
         "snapshot" => Ok(ExportMode::Snapshot),
         "shallow-snapshot" => {
-            let frontiers: JsValue =
-                js_sys::Reflect::get(&js_value, &JsValue::from_str("frontiers"))?;
+            let frontiers: JsValue = crate::js_get_prop(&js_value, "frontiers")?;
             let frontiers: Vec<JsID> = js_sys::try_iter(&frontiers)?
                 .ok_or_else(|| JsError::new("frontiers is not iterable"))?
                 .map(|res| res.map(JsID::from))
@@ -4149,12 +4261,12 @@ fn js_to_export_mode(js_mode: JsExportMode) -> JsResult<ExportMode<'static>> {
             Ok(ExportMode::shallow_snapshot_owned(frontiers))
         }
         "updates-in-range" => {
-            let spans = js_sys::Reflect::get(&js_value, &JsValue::from_str("spans"))?;
+            let spans = crate::js_get_prop(&js_value, "spans")?;
             let spans: js_sys::Array = spans.dyn_into()?;
             let mut rust_spans = Vec::new();
             for span in spans.iter() {
-                let id = js_sys::Reflect::get(&span, &JsValue::from_str("id"))?;
-                let len = js_sys::Reflect::get(&span, &JsValue::from_str("len"))?
+                let id = crate::js_get_prop(&span, "id")?;
+                let len = crate::js_get_prop(&span, "len")?
                     .as_f64()
                     .ok_or_else(|| JsError::new("Invalid len"))?;
                 let id = js_id_to_id(id.into())?;
@@ -4216,6 +4328,7 @@ impl ChangeModifier {
     }
 }
 
+#[cfg(feature = "json-schema")]
 fn js_value_to_version_range(value: JsValue) -> JsResult<VersionRange> {
     let obj = js_sys::Object::from(value);
     let entries = js_sys::Object::entries(&obj);
@@ -4271,6 +4384,7 @@ fn js_value_to_version_range(value: JsValue) -> JsResult<VersionRange> {
 /// @param {Object} versionRange - Version range defining what content to redact,
 ///                  format: { peerId: [startCounter, endCounter], ... }
 /// @returns {Object} The redacted JSON updates
+#[cfg(feature = "json-schema")]
 #[wasm_bindgen(js_name = "redactJsonUpdates")]
 pub fn redact_json_updates(
     json_updates: JsJsonSchemaOrString,
@@ -4948,41 +5062,8 @@ interface LoroMovableList {
 }
 
 export type Side = -1 | 0 | 1;
-export type JsonOpID = `${number}@${PeerID}`;
 export type JsonContainerID =  `🦜:${ContainerID}` ;
 export type JsonBinary = `🦜:binary:${string}`;
-export type JsonValue  =
-  | JsonContainerID
-  | JsonBinary
-  | string
-  | number
-  | boolean
-  | null
-  | { [key: string]: JsonValue }
-  | Uint8Array
-  | JsonValue[];
-
-export type JsonSchema = {
-  schema_version: number;
-  start_version: Map<string, number>,
-  peers: PeerID[],
-  changes: JsonChange[]
-};
-
-export type JsonChange = {
-  id: JsonOpID
-  /**
-   * The timestamp in seconds.
-   *
-   * [Unix time](https://en.wikipedia.org/wiki/Unix_time)
-   * It is the number of seconds that have elapsed since 00:00:00 UTC on 1 January 1970.
-   */
-  timestamp: number,
-  deps: JsonOpID[],
-  lamport: number,
-  msg: string | null,
-  ops: JsonOp[]
-}
 
 export interface TextUpdateOptions {
     timeoutMs?: number,
@@ -5003,97 +5084,6 @@ export type ExportMode = {
         id: OpId,
         len: number,
     }[],
-};
-
-export type JsonOp = {
-  container: ContainerID,
-  counter: number,
-  content: ListOp | TextOp | MapOp | TreeOp | MovableListOp | UnknownOp
-}
-
-export type ListOp = {
-  type: "insert",
-  pos: number,
-  value: JsonValue
-} | {
-  type: "delete",
-  pos: number,
-  len: number,
-  start_id: JsonOpID,
-};
-
-export type MovableListOp = {
-  type: "insert",
-  pos: number,
-  value: JsonValue
-} | {
-  type: "delete",
-  pos: number,
-  len: number,
-  start_id: JsonOpID,
-}| {
-  type: "move",
-  from: number,
-  to: number,
-  elem_id: JsonOpID,
-}|{
-  type: "set",
-  elem_id: JsonOpID,
-  value: JsonValue
-}
-
-export type TextOp = {
-  type: "insert",
-  pos: number,
-  text: string
-} | {
-  type: "delete",
-  pos: number,
-  len: number,
-  start_id: JsonOpID,
-} | {
-  type: "mark",
-  start: number,
-  end: number,
-  style_key: string,
-  style_value: JsonValue,
-  info: number
-}|{
-  type: "mark_end"
-};
-
-export type MapOp = {
-  type: "insert",
-  key: string,
-  value: JsonValue
-} | {
-  type: "delete",
-  key: string,
-};
-
-export type TreeOp = {
-  type: "create",
-  target: TreeID,
-  parent: TreeID | undefined,
-  fractional_index: string
-}|{
-  type: "move",
-  target: TreeID,
-  parent: TreeID | undefined,
-  fractional_index: string
-}|{
-  type: "delete",
-  target: TreeID
-};
-
-export type UnknownOp = {
-  type: "unknown"
-  prop: number,
-  value_type: "unknown",
-  value: {
-    kind: number,
-    data: Uint8Array
-  }
 };
 
 export type CounterSpan = { start: number, end: number };
@@ -5262,12 +5252,6 @@ interface Listener {
 
 interface LoroDoc {
     subscribe(listener: Listener): Subscription;
-    /**
-     * Subscribe to changes that may affect a JSONPath query.
-     * Callback may fire false positives and carries no query result.
-     * You can debounce/throttle the callback before running `JSONPath(...)` to optimize heavy reads.
-     */
-    subscribeJsonpath(path: string, callback: () => void): Subscription;
 }
 
 interface UndoManager {
@@ -5319,12 +5303,6 @@ interface UndoManager {
     clearUndo(): void;
 }
 interface LoroDoc<T extends Record<string, Container> = Record<string, Container>> {
-    /**
-     * Subscribe to changes that may affect a JSONPath query.
-     * Callback may fire false positives and carries no query result.
-     * You can debounce/throttle the callback before running `JSONPath(...)` to optimize heavy reads.
-     */
-    subscribeJsonpath(path: string, callback: () => void): Subscription;
     /**
      * Get a LoroMap by container id
      *
@@ -5386,31 +5364,6 @@ interface LoroDoc<T extends Record<string, Container> = Record<string, Container
      */
     getTree<Key extends keyof T | ContainerID>(name: Key): T[Key] extends LoroTree ? T[Key] : LoroTree;
     getText(key: string | ContainerID): LoroText;
-    /**
-     * Export the updates in the given range.
-     *
-     * @param start - The start version vector.
-     * @param end - The end version vector.
-     * @param withPeerCompression - Whether to compress the peer IDs in the updates. Defaults to true. If you want to process the operations in application code, set this to false.
-     * @returns The updates in the given range.
-     */
-    exportJsonUpdates(start?: VersionVector, end?: VersionVector, withPeerCompression?: boolean): JsonSchema;
-    /**
-     * Exports changes within the specified ID span to JSON schema format.
-     *
-     * The JSON schema format produced by this method is identical to the one generated by `export_json_updates`.
-     * It ensures deterministic output, making it ideal for hash calculations and integrity checks.
-     *
-     * This method can also export pending changes from the uncommitted transaction that have not yet been applied to the OpLog.
-     *
-     * This method will implicitly commit pending local operations (like `export(...)`) so callers can
-     * observe the latest local edits. When called inside `subscribePreCommit(...)`, it will NOT trigger
-     * an additional implicit commit.
-     *
-     * @param idSpan - The id span to export.
-     * @returns The changes in the given id span.
-     */
-    exportJsonInIdSpan(idSpan: IdSpan): JsonChange[];
 }
 interface LoroList<T = unknown> {
     new(): LoroList<T>;
@@ -5991,4 +5944,174 @@ interface EphemeralStoreEvent {
     removed: string[];
 }
 
+"#;
+
+#[cfg(feature = "jsonpath")]
+#[wasm_bindgen(typescript_custom_section)]
+const JSONPATH_TYPES: &'static str = r#"
+interface LoroDoc<T extends Record<string, Container> = Record<string, Container>> {
+    /**
+     * Subscribe to changes that may affect a JSONPath query.
+     * Callback may fire false positives and carries no query result.
+     * You can debounce/throttle the callback before running `JSONPath(...)` to optimize heavy reads.
+     */
+    subscribeJsonpath(path: string, callback: () => void): Subscription;
+}
+"#;
+
+#[cfg(feature = "json-schema")]
+#[wasm_bindgen(typescript_custom_section)]
+const JSON_SCHEMA_TYPES: &'static str = r#"
+export type JsonOpID = `${number}@${PeerID}`;
+export type JsonValue  =
+  | JsonContainerID
+  | JsonBinary
+  | string
+  | number
+  | boolean
+  | null
+  | { [key: string]: JsonValue }
+  | Uint8Array
+  | JsonValue[];
+
+export type JsonSchema = {
+  schema_version: number;
+  start_version: Map<string, number>,
+  peers: PeerID[],
+  changes: JsonChange[]
+};
+
+export type JsonChange = {
+  id: JsonOpID
+  /**
+   * The timestamp in seconds.
+   *
+   * [Unix time](https://en.wikipedia.org/wiki/Unix_time)
+   * It is the number of seconds that have elapsed since 00:00:00 UTC on 1 January 1970.
+   */
+  timestamp: number,
+  deps: JsonOpID[],
+  lamport: number,
+  msg: string | null,
+  ops: JsonOp[]
+}
+
+export type JsonOp = {
+  container: ContainerID,
+  counter: number,
+  content: ListOp | TextOp | MapOp | TreeOp | MovableListOp | UnknownOp
+}
+
+export type ListOp = {
+  type: "insert",
+  pos: number,
+  value: JsonValue
+} | {
+  type: "delete",
+  pos: number,
+  len: number,
+  start_id: JsonOpID,
+};
+
+export type MovableListOp = {
+  type: "insert",
+  pos: number,
+  value: JsonValue
+} | {
+  type: "delete",
+  pos: number,
+  len: number,
+  start_id: JsonOpID,
+}|{
+  type: "move",
+  from: number,
+  to: number,
+  elem_id: JsonOpID,
+}|{
+  type: "set",
+  elem_id: JsonOpID,
+  value: JsonValue
+}
+
+export type TextOp = {
+  type: "insert",
+  pos: number,
+  text: string
+} | {
+  type: "delete",
+  pos: number,
+  len: number,
+  start_id: JsonOpID,
+} | {
+  type: "mark",
+  start: number,
+  end: number,
+  style_key: string,
+  style_value: JsonValue,
+  info: number
+}|{
+  type: "mark_end"
+};
+
+export type MapOp = {
+  type: "insert",
+  key: string,
+  value: JsonValue
+} | {
+  type: "delete",
+  key: string,
+};
+
+export type TreeOp = {
+  type: "create",
+  target: TreeID,
+  parent: TreeID | undefined,
+  fractional_index: string
+}|{
+  type: "move",
+  target: TreeID,
+  parent: TreeID | undefined,
+  fractional_index: string
+}|{
+  type: "delete",
+  target: TreeID
+};
+
+export type UnknownOp = {
+  type: "unknown"
+  prop: number,
+  value_type: "unknown",
+  value: {
+    kind: number,
+    data: Uint8Array
+  }
+};
+
+interface LoroDoc<T extends Record<string, Container> = Record<string, Container>> {
+    /**
+     * Export the updates in the given range.
+     *
+     * @param start - The start version vector.
+     * @param end - The end version vector.
+     * @param withPeerCompression - Whether to compress the peer IDs in the updates. Defaults to true. If you want to process the operations in application code, set this to false.
+     * @returns The updates in the given range.
+     */
+    exportJsonUpdates(start?: VersionVector, end?: VersionVector, withPeerCompression?: boolean): JsonSchema;
+    /**
+     * Exports changes within the specified ID span to JSON schema format.
+     *
+     * The JSON schema format produced by this method is identical to the one generated by `export_json_updates`.
+     * It ensures deterministic output, making it ideal for hash calculations and integrity checks.
+     *
+     * This method can also export pending changes from the uncommitted transaction that have not yet been applied to the OpLog.
+     *
+     * This method will implicitly commit pending local operations (like `export(...)`) so callers can
+     * observe the latest local edits. When called inside `subscribePreCommit(...)`, it will NOT trigger
+     * an additional implicit commit.
+     *
+     * @param idSpan - The id span to export.
+     * @returns The changes in the given id span.
+     */
+    exportJsonInIdSpan(idSpan: IdSpan): JsonChange[];
+}
 "#;

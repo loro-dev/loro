@@ -8,7 +8,7 @@ use crate::{
     ContainerDiff, LoroDoc, Subscription,
 };
 use loro_common::{ContainerID, ID};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use smallvec::SmallVec;
 use std::{collections::VecDeque, sync::Arc};
 

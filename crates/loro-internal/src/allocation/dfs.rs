@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use loro_common::FxHashSet;
 
 use crate::{
     dag::{Dag, DagNode},
@@ -6,7 +6,11 @@ use crate::{
     version::Frontiers,
 };
 
-fn get_all_points<T: DagNode, D: Dag<Node = T>>(graph: &D, points: &mut HashSet<ID>, current: &ID) {
+fn get_all_points<T: DagNode, D: Dag<Node = T>>(
+    graph: &D,
+    points: &mut FxHashSet<ID>,
+    current: &ID,
+) {
     let mut pending = vec![*current];
     while let Some(next) = pending.pop() {
         if points.insert(next) {
@@ -16,8 +20,8 @@ fn get_all_points<T: DagNode, D: Dag<Node = T>>(graph: &D, points: &mut HashSet<
 }
 
 pub fn get_end_list<T: DagNode, D: Dag<Node = T>>(graph: &D, start_list: &Frontiers) -> Frontiers {
-    let mut end_set: HashSet<ID> = HashSet::new();
-    let mut visited = HashSet::new();
+    let mut end_set: FxHashSet<ID> = FxHashSet::default();
+    let mut visited = FxHashSet::default();
     let mut pending: Vec<_> = start_list.iter().collect();
     while let Some(current) = pending.pop() {
         if !visited.insert(current) {
@@ -39,9 +43,9 @@ pub fn calc_critical_version_dfs<T: DagNode, D: Dag<Node = T>>(
     end_list: &Frontiers,
 ) -> Vec<ID> {
     let mut result: Vec<ID> = vec![];
-    let mut points: HashSet<ID> = HashSet::new();
-    let start_list_set: HashSet<ID> = HashSet::from_iter(start_list.iter());
-    let end_list_set: HashSet<ID> = HashSet::from_iter(end_list.iter());
+    let mut points: FxHashSet<ID> = FxHashSet::default();
+    let start_list_set: FxHashSet<ID> = FxHashSet::from_iter(start_list.iter());
+    let end_list_set: FxHashSet<ID> = FxHashSet::from_iter(end_list.iter());
     for start_id in start_list.iter() {
         get_all_points(graph, &mut points, &start_id);
     }
@@ -67,9 +71,9 @@ fn dfs<T: DagNode, D: Dag<Node = T>>(
     graph: &D,
     current: &ID,
     escape: &ID,
-    end_list_set: &HashSet<ID>,
+    end_list_set: &FxHashSet<ID>,
 ) -> bool {
-    let mut visited = HashSet::new();
+    let mut visited = FxHashSet::default();
     let mut pending = vec![*current];
     while let Some(next) = pending.pop() {
         if next == *escape || !visited.insert(next) {
@@ -245,7 +249,7 @@ mod additional_tests {
             vec![root.clone(), left, right, head.clone()],
             head.id.into(),
         );
-        let mut points = HashSet::new();
+        let mut points = FxHashSet::default();
         get_all_points(&dag, &mut points, &head.id);
         assert_eq!(points.len(), 4);
         assert_eq!(dag.reads.get(), 4);
@@ -253,7 +257,7 @@ mod additional_tests {
         assert_eq!(get_end_list(&dag, &head.id.into()), root.id.into());
         assert_eq!(dag.reads.get(), 4);
         dag.reads.set(0);
-        assert!(!dfs(&dag, &head.id, &ID::new(9, 0), &HashSet::new()));
+        assert!(!dfs(&dag, &head.id, &ID::new(9, 0), &FxHashSet::default()));
         assert_eq!(dag.reads.get(), 4);
     }
 }

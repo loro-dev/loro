@@ -1,7 +1,6 @@
 use fractional_index::FractionalIndex;
-use itertools::Itertools;
 use loro_common::{IdFull, TreeID};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
 
@@ -12,7 +11,8 @@ pub struct TreeDiff {
     pub diff: Vec<TreeDiffItem>,
 }
 
-#[derive(Debug, Clone)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Clone)]
 pub struct TreeDiffItem {
     pub target: TreeID,
     pub action: TreeExternalDiff,
@@ -69,13 +69,13 @@ impl TreeDiff {
         }
         if !left_prior {
             let mut self_update = self.to_hash_map_mut();
-            for i in b
+            let mut to_remove: Vec<_> = b
                 .iter()
                 .map(|x| x.target)
                 .filter_map(|x| self_update.remove(&x))
-                .sorted()
-                .rev()
-            {
+                .collect();
+            loro_common::compact_sort::sort_unstable(&mut to_remove);
+            for i in to_remove.into_iter().rev() {
                 self.remove(i);
             }
         }
@@ -90,16 +90,22 @@ pub struct TreeDelta {
 
 impl Debug for TreeDelta {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TreeDelta{ diff: [\n")?;
-        for item in self.diff.iter() {
-            f.write_fmt(format_args!("\t{:?}, \n", item))?;
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        return f.write_str("");
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
+        {
+            f.write_str("TreeDelta{ diff: [\n")?;
+            for item in self.diff.iter() {
+                f.write_fmt(format_args!("\t{:?}, \n", item))?;
+            }
+            f.write_str("]}")
         }
-        f.write_str("]}")
     }
 }
 
 /// The semantic action in movable tree.
-#[derive(Debug, Clone)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Clone)]
 pub struct TreeDeltaItem {
     pub target: TreeID,
     pub action: TreeInternalDiff,
@@ -107,7 +113,8 @@ pub struct TreeDeltaItem {
 }
 
 /// The action of [`TreeDiff`]. It's the same as  [`crate::container::tree::tree_op::TreeOp`], but semantic.
-#[derive(Debug, Clone)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Clone)]
 pub enum TreeInternalDiff {
     /// First create the node, have not seen it before
     Create {
@@ -131,6 +138,29 @@ pub enum TreeInternalDiff {
         parent: TreeParentId,
         position: Option<FractionalIndex>,
     },
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "min"))]
+mod min_debug {
+    use core::fmt;
+
+    impl fmt::Debug for super::TreeDiffItem {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("")
+        }
+    }
+
+    impl fmt::Debug for super::TreeDeltaItem {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("")
+        }
+    }
+
+    impl fmt::Debug for super::TreeInternalDiff {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("")
+        }
+    }
 }
 
 impl TreeDeltaItem {
