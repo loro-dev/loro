@@ -93,6 +93,9 @@ export class UndoManager {
   readonly #tracked = new Map<bigint, { ranges: TrackedRange[]; head: number }>();
   #paused = false;
   #groupDepth = 0;
+  // Set by the outermost groupStart() until the group's first undo item is
+  // pushed, so that item never merges into one created before the group.
+  #groupFresh = false;
   #unsubscribe: () => void;
 
   constructor(doc: LoroDoc, config: UndoConfig = {}) {
@@ -151,11 +154,13 @@ export class UndoManager {
   }
 
   groupStart(): void {
+    if (this.#groupDepth === 0) this.#groupFresh = true;
     this.#groupDepth += 1;
   }
 
   groupEnd(): void {
     if (this.#groupDepth > 0) this.#groupDepth -= 1;
+    if (this.#groupDepth === 0) this.#groupFresh = false;
   }
 
   canUndo(): boolean {
@@ -289,11 +294,14 @@ export class UndoManager {
       previous.peer === item.peer &&
       previous.range.end === item.range.start &&
       !conflictsWithRemote &&
+      // The first item of a group always starts a new undo item.
+      !this.#groupFresh &&
       (this.#groupDepth > 0 ||
         // A backwards wall clock must not merge otherwise separate items.
         (this.#mergeInterval > 0 &&
           now >= previous.timestamp &&
           now - previous.timestamp < this.#mergeInterval));
+    this.#groupFresh = false;
     if (merge) {
       previous.range = { start: previous.range.start, end: item.range.end };
       previous.meta = item.meta;
