@@ -1,13 +1,10 @@
+use crate::common::deep_json;
 use loro::{
     cursor::{CannotFindRelativePosition, Side},
-    EncodedBlobMode, ExportMode, IdSpan, LoroDoc, LoroError, ToJson,
+    EncodedBlobMode, ExportMode, IdSpan, LoroDoc, LoroError,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
-
-fn deep_json(doc: &LoroDoc) -> serde_json::Value {
-    doc.get_deep_value().to_json_value()
-}
 
 #[test]
 fn fork_and_detached_editing_follow_contract() -> anyhow::Result<()> {

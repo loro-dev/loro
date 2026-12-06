@@ -1,13 +1,10 @@
+use crate::common::deep_json;
 use loro::{
     ContainerTrait, ExportMode, Index, LoroDoc, LoroMovableList, LoroResult, LoroText, LoroTree,
     ToJson, TreeParentId,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
 
 fn assert_path_json(doc: &LoroDoc, path: &[Index], expected: Value) {
     let value = doc.get_by_path(path).expect("path should resolve");

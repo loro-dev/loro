@@ -1,18 +1,10 @@
+use crate::common::{assert_tree_error, deep_json};
 use loro::{
     ContainerTrait, ExportMode, LoroDoc, LoroMap, LoroResult, LoroTree, ToJson, TreeID,
     TreeParentId,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
-
-fn assert_tree_error<T: core::fmt::Debug>(result: LoroResult<T>, expected: &str) {
-    let err = result.expect_err("tree operation should fail");
-    assert_eq!(err.to_string(), expected);
-}
+use serde_json::json;
 
 #[test]
 fn detached_tree_attaches_into_map_and_keeps_contracts() -> LoroResult<()> {

@@ -1,15 +1,12 @@
+use crate::common::deep_json;
 use std::sync::{Arc, Mutex};
 
 use loro::{
     CommitOptions, ContainerTrait, ContainerType, EncodedBlobMode, EventTriggerKind, ExportMode,
-    Frontiers, IdSpan, Index, LoroDoc, LoroList, LoroMovableList, LoroResult, LoroText, ToJson,
+    Frontiers, IdSpan, Index, LoroDoc, LoroList, LoroMovableList, LoroResult, LoroText,
     TreeParentId, VersionVector, ID,
 };
 use pretty_assertions::assert_eq;
-
-fn deep_json(doc: &LoroDoc) -> serde_json::Value {
-    doc.get_deep_value().to_json_value()
-}
 
 fn make_lifecycle_doc(peer_id: u64) -> LoroResult<(LoroDoc, Frontiers)> {
     let doc = LoroDoc::new();

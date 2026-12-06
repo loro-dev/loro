@@ -1,19 +1,9 @@
+use crate::common::{byte_pos, utf16_pos};
 use loro::{
     cursor::{PosType, Side},
     ExpandType, ExportMode, LoroDoc, LoroResult, StyleConfig, StyleConfigMap, TextDelta, ToJson,
 };
 use pretty_assertions::assert_eq;
-
-fn byte_pos(s: &str, char_index: usize) -> usize {
-    s.char_indices()
-        .nth(char_index)
-        .map(|(idx, _)| idx)
-        .unwrap_or_else(|| s.len())
-}
-
-fn utf16_pos(s: &str, char_index: usize) -> usize {
-    s.chars().take(char_index).map(|c| c.len_utf16()).sum()
-}
 
 #[test]
 fn apply_delta_mixes_retain_insert_delete_and_ignores_empty_inserts() -> LoroResult<()> {

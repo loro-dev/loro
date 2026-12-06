@@ -1,3 +1,4 @@
+use crate::common::deep_json;
 use loro::{
     cursor::{PosType, Side},
     event::Diff,
@@ -7,10 +8,6 @@ use loro::{
 };
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
 
 fn assert_value(value: ValueOrContainer, expected: Value) {
     assert_eq!(value.get_deep_value().to_json_value(), expected);

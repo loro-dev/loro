@@ -1,3 +1,4 @@
+use crate::common::{text_insert_plain as text_insert, text_retain};
 use std::{borrow::Cow, collections::HashMap, iter::FromIterator};
 
 use loro::{
@@ -8,20 +9,6 @@ use loro::{
 use pretty_assertions::assert_eq;
 use rustc_hash::FxHashMap;
 use serde_json::json;
-
-fn text_insert(insert: &str) -> TextDelta {
-    TextDelta::Insert {
-        insert: insert.to_string(),
-        attributes: None,
-    }
-}
-
-fn text_retain(retain: usize) -> TextDelta {
-    TextDelta::Retain {
-        retain,
-        attributes: None,
-    }
-}
 
 fn assert_to_json_roundtrip(value: &LoroValue) {
     let compact = value.to_json();

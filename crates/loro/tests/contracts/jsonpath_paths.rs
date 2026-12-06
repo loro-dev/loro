@@ -1,44 +1,15 @@
 #![cfg(feature = "jsonpath")]
 
+use crate::common::{results_json, sorted_strings, strings};
 use loro::{
     loro_value, ContainerTrait, ExportMode, Index, LoroDoc, LoroList, LoroMap, LoroValue, ToJson,
-    ValueOrContainer,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-
-fn results_json(values: Vec<ValueOrContainer>) -> Value {
-    Value::Array(
-        values
-            .into_iter()
-            .map(|value| value.get_deep_value().to_json_value())
-            .collect(),
-    )
-}
-
-fn strings(values: Vec<ValueOrContainer>) -> Vec<String> {
-    values
-        .into_iter()
-        .map(|value| {
-            value
-                .as_value()
-                .expect("result should be a value")
-                .as_string()
-                .expect("result should be a string")
-                .to_string()
-        })
-        .collect()
-}
-
-fn sorted_strings(values: Vec<ValueOrContainer>) -> Vec<String> {
-    let mut values = strings(values);
-    values.sort();
-    values
-}
 
 fn build_catalog_doc() -> anyhow::Result<LoroDoc> {
     let doc = LoroDoc::new();

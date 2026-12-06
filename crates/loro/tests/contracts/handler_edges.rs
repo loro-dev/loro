@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 
+use crate::common::{expect_list, expect_movable_list, expect_text, expect_tree};
 use std::collections::{BTreeSet, HashMap};
 
 use loro::{
@@ -14,34 +15,6 @@ use serde_json::json;
 
 #[cfg(feature = "counter")]
 use loro::LoroCounter;
-
-fn expect_text(value: ValueOrContainer) -> LoroText {
-    match value {
-        ValueOrContainer::Container(Container::Text(text)) => text,
-        other => panic!("expected text container, found {other:?}"),
-    }
-}
-
-fn expect_list(value: ValueOrContainer) -> LoroList {
-    match value {
-        ValueOrContainer::Container(Container::List(list)) => list,
-        other => panic!("expected list container, found {other:?}"),
-    }
-}
-
-fn expect_movable_list(value: ValueOrContainer) -> LoroMovableList {
-    match value {
-        ValueOrContainer::Container(Container::MovableList(list)) => list,
-        other => panic!("expected movable list container, found {other:?}"),
-    }
-}
-
-fn expect_tree(value: ValueOrContainer) -> LoroTree {
-    match value {
-        ValueOrContainer::Container(Container::Tree(tree)) => tree,
-        other => panic!("expected tree container, found {other:?}"),
-    }
-}
 
 fn value_kind(value: &ValueOrContainer) -> String {
     match value {
