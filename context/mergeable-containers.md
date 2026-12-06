@@ -1,6 +1,6 @@
 # Mergeable Container Context
 
-Verified against code 2026-11-12.
+Verified against code 2026-12-06.
 
 Mergeable containers let two peers independently create the same child container
 under a map key and converge to one deterministic container id. The source of
@@ -234,6 +234,17 @@ There are two boundaries in the Rust implementation:
   order unless a dependency requires moving them. Already hidden containers
   keep the normal reachability checks. `Transaction::apply_local_op` and
   handlers still reject writes to deleted containers; no exception is needed.
+- Containers the batch itself creates count as descendants too: a container
+  value a Map/List entry recreates under a new id, and a mergeable child whose
+  marker an entry writes. The function follows that creation chain
+  (`created_by`) up to a reachable container. Without it, undoing a step that
+  re-ensured a hidden mergeable list and deleted an item of it wrote the item
+  back, hid the list, and only then reached the item's own content: that
+  content was skipped as unreachable (the list later resurfaced with an empty
+  item), or, when other reordering moved the item before the hiding entry but
+  left its content after it, the undo failed with `ContainersNotFound`.
+  Covered by `crates/loro/tests/undo_resurfaced_mergeable_list.rs` (list,
+  movable list and map holders, nested content, redo, peer convergence).
 
 Only actual inverse changes are applied. Pre-existing hidden content and
 concurrent remote edits survive. Ordinary map deletion still hides content;
