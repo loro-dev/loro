@@ -3132,18 +3132,54 @@ impl LoroDoc {
 
         // Stable topological order: each reachable descendant must precede
         // the map entry removing its mergeable ancestor. All dependencies
-        // follow the arena ancestry, so they cannot form a cycle.
+        // follow the arena ancestry, extended below by the batch's own
+        // creation chain, so they cannot form a cycle.
+        //
+        // A container the batch itself creates is not reachable before the
+        // batch, but it ends up below the entry that creates it: a container
+        // value recreated under a new id, or a mergeable child whose marker an
+        // entry writes. Its edits follow that entry's chain up to a reachable
+        // container, so undoing the deletion of an item of a list the same
+        // step hides again keeps the item's content (the list resurfaces with
+        // it later).
+        let mut created_by: FxHashMap<ContainerID, ContainerID> = FxHashMap::default();
+        for (id, edit) in diff.iter() {
+            let mut created = FxHashSet::default();
+            extend_recreated_diff_children(edit, &mut created);
+            if let crate::event::Diff::Map(map) = edit {
+                for (key, value) in &map.updated {
+                    if let Some(c) = value.value.as_ref().and_then(diff_value_container_id) {
+                        if c.is_mergeable() {
+                            created.insert(ContainerID::new_mergeable(id, key, c.container_type()));
+                        }
+                    }
+                }
+            }
+            for c in created {
+                created_by.entry(c).or_insert_with(|| id.clone());
+            }
+        }
         let mut dependents = vec![Vec::new(); diff.order.len()];
         let mut pending = vec![0usize; diff.order.len()];
         for (i, id) in diff.order.iter().enumerate() {
-            let (target, _) = resolve_container_remap(id.clone(), container_remap);
-            if !self.state.lock().get_reachable(&target) {
-                continue;
-            }
-            for ancestor in self.arena_ancestors_and_self(&target) {
+            let mut current = id.clone();
+            let mut visited = FxHashSet::default();
+            let ancestors = loop {
+                let (target, _) = resolve_container_remap(current.clone(), container_remap);
+                if self.state.lock().get_reachable(&target) {
+                    break Some(self.arena_ancestors_and_self(&target));
+                }
+                match created_by.get(&current) {
+                    Some(creator) if visited.insert(current.clone()) => current = creator.clone(),
+                    _ => break None,
+                }
+            };
+            for ancestor in ancestors.into_iter().flatten() {
                 if let Some(&parent) = removals.get(&ancestor) {
-                    dependents[i].push(parent);
-                    pending[parent] += 1;
+                    if parent != i {
+                        dependents[i].push(parent);
+                        pending[parent] += 1;
+                    }
                 }
             }
         }
