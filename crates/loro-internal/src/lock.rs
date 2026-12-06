@@ -17,14 +17,17 @@
 //! keeps the code testable with loom while maintaining the same API.
 //!
 //! The per-thread order tracking is debug-only; in release builds those fields
-//! and helpers are unused, hence the release-only `allow(dead_code)`.
-#![cfg_attr(not(debug_assertions), allow(dead_code))]
+//! and helpers are compiled out.
+#[cfg(debug_assertions)]
 use crate::sync::ThreadLocal;
 use crate::sync::{Mutex, MutexGuard};
 #[cfg(debug_assertions)]
 use std::backtrace::Backtrace;
-use std::fmt::{Debug, Display};
+use std::fmt::Debug;
+#[cfg(debug_assertions)]
+use std::fmt::Display;
 use std::ops::{Deref, DerefMut};
+#[cfg(debug_assertions)]
 use std::panic::Location;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -44,6 +47,7 @@ use std::sync::Arc;
 pub struct LoroMutex<T> {
     lock: Mutex<T>,
     kind: u8,
+    #[cfg(debug_assertions)]
     currently_locked_in_this_thread: Arc<ThreadLocal<Mutex<LockInfo>>>,
     /// Used only by the `Txn` lock. Stored inline so the writer check reads the
     /// same allocation (usually the same cache line) as the mutex itself.
@@ -134,12 +138,14 @@ impl Drop for TxnExclusiveGuard<'_> {
 }
 
 /// Internal per-thread lock information used for diagnostics and order checks.
+#[cfg(debug_assertions)]
 #[derive(Debug, Copy, Clone, Default)]
 struct LockInfo {
     kind: u8,
     caller_location: Option<&'static Location<'static>>,
 }
 
+#[cfg(debug_assertions)]
 impl Display for LockInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.caller_location {
@@ -156,6 +162,15 @@ impl Display for LockInfo {
     }
 }
 
+#[cfg(debug_assertions)]
+struct LockOrderToken {
+    this: LockInfo,
+    last: LockInfo,
+}
+
+#[cfg(not(debug_assertions))]
+struct LockOrderToken;
+
 #[derive(Debug)]
 /// A group that defines a shared locking order domain.
 ///
@@ -165,6 +180,7 @@ impl Display for LockInfo {
 ///
 /// Use [`LoroLockGroup::new_lock`] to create locks of specific [`LockKind`].
 pub struct LoroLockGroup {
+    #[cfg(debug_assertions)]
     g: Arc<ThreadLocal<Mutex<LockInfo>>>,
 }
 
@@ -189,8 +205,10 @@ impl LoroLockGroup {
     /// Cloning the returned group is cheap. All locks created from clones of
     /// the same group still share the same ordering domain.
     pub fn new() -> Self {
-        let g = Arc::new(ThreadLocal::new());
-        LoroLockGroup { g }
+        LoroLockGroup {
+            #[cfg(debug_assertions)]
+            g: Arc::new(ThreadLocal::new()),
+        }
     }
 
     /// Create a new lock associated with this group and [`LockKind`].
@@ -199,6 +217,7 @@ impl LoroLockGroup {
     pub fn new_lock<T>(&self, value: T, kind: LockKind) -> LoroMutex<T> {
         LoroMutex {
             lock: Mutex::new(value),
+            #[cfg(debug_assertions)]
             currently_locked_in_this_thread: self.g.clone(),
             kind: kind as u8,
             txn_gate: TxnGate::new(),
@@ -283,6 +302,49 @@ impl<T> LoroMutex<T> {
         guard
     }
 
+    #[cfg(debug_assertions)]
+    #[track_caller]
+    fn begin_order_check(&self, panic_on_violation: bool) -> Option<LockOrderToken> {
+        let this = LockInfo {
+            kind: self.kind,
+            caller_location: Some(Location::caller()),
+        };
+        let last = *self.currently_locked_in_this_thread.get_or_default().lock();
+        if last.kind >= self.kind {
+            if panic_on_violation {
+                panic!(
+                    "Locking order violation. Current lock: {}, New lock: {}",
+                    last, this
+                );
+            }
+            return None;
+        }
+        Some(LockOrderToken { this, last })
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[inline]
+    fn begin_order_check(&self, _panic_on_violation: bool) -> Option<LockOrderToken> {
+        Some(LockOrderToken)
+    }
+
+    #[inline]
+    fn finish_lock<'a>(
+        &'a self,
+        guard: MutexGuard<'a, T>,
+        order: LockOrderToken,
+    ) -> LoroMutexGuard<'a, T> {
+        self.mark_holder();
+        #[cfg(debug_assertions)]
+        {
+            *self.currently_locked_in_this_thread.get_or_default().lock() = order.this;
+        }
+        LoroMutexGuard {
+            guard,
+            _inner: LoroMutexGuardInner { inner: self, order },
+        }
+    }
+
     #[track_caller]
     /// Acquire the lock, enforcing strict increasing [`LockKind`] order.
     ///
@@ -300,45 +362,11 @@ impl<T> LoroMutex<T> {
         // (each local op takes the OpLog + DocState locks) and the per-thread
         // bookkeeping (a ThreadLocal lookup plus an inner mutex acquired several
         // times per lock/unlock) was measured at ~30% of B4 local-edit time.
-        #[cfg(debug_assertions)]
-        {
-            let caller = Location::caller();
-            let v = self.currently_locked_in_this_thread.get_or_default();
-            let last = *v.lock();
-            let this = LockInfo {
-                kind: self.kind,
-                caller_location: Some(caller),
-            };
-            if last.kind >= self.kind {
-                panic!(
-                    "Locking order violation. Current lock: {}, New lock: {}",
-                    last, this
-                );
-            }
-
-            let guard = self.acquire();
-            self.mark_holder();
-            self.mark_stats_dirty();
-            *v.lock() = this;
-            LoroMutexGuard {
-                guard,
-                _inner: LoroMutexGuardInner {
-                    inner: self,
-                    this,
-                    last,
-                },
-            }
-        }
-        #[cfg(not(debug_assertions))]
-        {
-            let guard = self.acquire();
-            self.mark_holder();
-            self.mark_stats_dirty();
-            LoroMutexGuard {
-                guard,
-                _inner: LoroMutexGuardInner { inner: self },
-            }
-        }
+        let order = self.begin_order_check(true).unwrap();
+        let guard = self.acquire();
+        let guard = self.finish_lock(guard, order);
+        self.mark_stats_dirty();
+        guard
     }
 
     #[track_caller]
@@ -358,47 +386,13 @@ impl<T> LoroMutex<T> {
         {
             return None;
         }
-        #[cfg(debug_assertions)]
-        {
-            let caller = Location::caller();
-            let v = self.currently_locked_in_this_thread.get_or_default();
-            let last = *v.lock();
-            if last.kind >= self.kind {
-                return None;
-            }
-            let this = LockInfo {
-                kind: self.kind,
-                caller_location: Some(caller),
-            };
-            let guard = self.lock.try_lock()?;
-            if self.kind == LockKind::Txn as u8 && self.txn_gate.must_wait() {
-                drop(guard);
-                return None;
-            }
-            self.mark_holder();
-            *v.lock() = this;
-            Some(LoroMutexGuard {
-                guard,
-                _inner: LoroMutexGuardInner {
-                    inner: self,
-                    this,
-                    last,
-                },
-            })
+        let order = self.begin_order_check(false)?;
+        let guard = self.lock.try_lock()?;
+        if self.kind == LockKind::Txn as u8 && self.txn_gate.must_wait() {
+            drop(guard);
+            return None;
         }
-        #[cfg(not(debug_assertions))]
-        {
-            let guard = self.lock.try_lock()?;
-            if self.kind == LockKind::Txn as u8 && self.txn_gate.must_wait() {
-                drop(guard);
-                return None;
-            }
-            self.mark_holder();
-            Some(LoroMutexGuard {
-                guard,
-                _inner: LoroMutexGuardInner { inner: self },
-            })
-        }
+        Some(self.finish_lock(guard, order))
     }
 
     fn mark_holder(&self) {
@@ -475,12 +469,9 @@ pub struct LoroMutexGuard<'a, T> {
 /// This is an implementation detail of [`LoroMutexGuard`]. The order-tracking
 /// fields exist only in debug builds; in release the inner is a thin wrapper.
 struct LoroMutexGuardInner<'a, T> {
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     inner: &'a LoroMutex<T>,
-    #[cfg(debug_assertions)]
-    this: LockInfo,
-    #[cfg(debug_assertions)]
-    last: LockInfo,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    order: LockOrderToken,
 }
 
 impl<T> Deref for LoroMutexGuard<'_, T> {
@@ -505,43 +496,24 @@ impl<T: Debug> std::fmt::Debug for LoroMutexGuard<'_, T> {
     }
 }
 
-impl<'a, T> LoroMutexGuard<'a, T> {
-    /// Extract the underlying [`MutexGuard`], detaching order tracking.
-    ///
-    /// This consumes `self`, performs the release-order bookkeeping immediately
-    /// (making the thread-local lock info revert to the previous state), and
-    /// returns the raw guard. Subsequent lock acquisitions in this thread will no
-    /// longer consider this guard as held, which means order violations will not
-    /// be detected relative to it.
-    ///
-    /// Prefer to keep using [`LoroMutexGuard`] unless integrating with APIs that
-    /// require a plain [`MutexGuard`]. Misuse can lead to missing diagnostics.
-    pub fn take_guard(self) -> MutexGuard<'a, T> {
-        self.guard
-    }
-}
-
 impl<T> Drop for LoroMutexGuardInner<'_, T> {
-    #[cfg(not(debug_assertions))]
     fn drop(&mut self) {
         self.inner.unmark_holder();
-    }
+        #[cfg(debug_assertions)]
+        {
+            let cur = self.inner.currently_locked_in_this_thread.get_or_default();
+            let current_lock_info = *cur.lock();
+            if current_lock_info.kind != self.order.this.kind {
+                let bt = Backtrace::capture();
+                eprintln!("Locking release order violation callstack:\n{}", bt);
+                panic!(
+                    "Locking release order violation. self.this: {}, self.last: {}, current: {}",
+                    self.order.this, self.order.last, current_lock_info
+                );
+            }
 
-    #[cfg(debug_assertions)]
-    fn drop(&mut self) {
-        self.inner.unmark_holder();
-        let cur = self.inner.currently_locked_in_this_thread.get_or_default();
-        let current_lock_info = *cur.lock();
-        if current_lock_info.kind != self.this.kind {
-            let bt = Backtrace::capture();
-            eprintln!("Locking release order violation callstack:\n{}", bt);
-            panic!(
-                "Locking release order violation. self.this: {}, self.last: {}, current: {}",
-                self.this, self.last, current_lock_info
-            );
+            *cur.lock() = self.order.last;
         }
-
-        *cur.lock() = self.last;
     }
 }
 

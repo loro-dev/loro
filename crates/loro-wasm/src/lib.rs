@@ -5,6 +5,235 @@
 #![allow(clippy::doc_lazy_continuation)]
 // #![warn(missing_docs)]
 
+macro_rules! wasm_ts_types {
+    ($( $(#[$meta:meta])* $vis:vis type $name:ident = $ts:literal; )*) => {
+        #[wasm_bindgen]
+        extern "C" {
+            $(
+                $(#[$meta])*
+                #[wasm_bindgen(typescript_type = $ts)]
+                $vis type $name;
+            )*
+        }
+    };
+}
+
+macro_rules! js_obj {
+    (@unwrap $( $key:expr => $val:expr ),* $(,)?) => {{
+        let obj = js_sys::Object::new();
+        $(
+            crate::js_set(&obj, $key, &wasm_bindgen::JsValue::from($val)).unwrap();
+        )*
+        obj
+    }};
+    ($( $key:expr => $val:expr ),* $(,)?) => {{
+        let obj = js_sys::Object::new();
+        $(
+            crate::js_set(&obj, $key, &wasm_bindgen::JsValue::from($val))?;
+        )*
+        obj
+    }};
+}
+
+macro_rules! for_each_wasm_container {
+    ($mac:ident) => {
+        $mac! {
+            ("Text", Text, LoroText),
+            ("Map", Map, LoroMap),
+            ("List", List, LoroList),
+            ("Tree", Tree, LoroTree),
+            ("MovableList", MovableList, LoroMovableList),
+            ("Counter", Counter, LoroCounter),
+        }
+    };
+}
+
+macro_rules! impl_wasm_container_common {
+    (
+        $ty:ident,
+        handler = $handler:path,
+        kind = $kind_str:literal => $kind_ty:ty,
+        attached = $attached_ty:ty,
+        subscribe = $sub_mode:ident
+        $(, $extra:ident $(= $extra_ty:ty)? )* $(,)?
+    ) => {
+        impl Default for $ty {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        #[wasm_bindgen]
+        impl $ty {
+            /// Create a new detached container (not attached to any LoroDoc).
+            #[wasm_bindgen(constructor)]
+            pub fn new() -> Self {
+                Self {
+                    handler: <$handler>::new_detached(),
+                }
+            }
+
+            pub fn kind(&self) -> $kind_ty {
+                wasm_bindgen::JsValue::from_str($kind_str).into()
+            }
+
+            /// The container id of this handler.
+            #[wasm_bindgen(js_name = "id", getter)]
+            pub fn id(&self) -> crate::JsContainerID {
+                crate::container_id_to_js(&self.handler)
+            }
+
+            /// Get the parent container.
+            pub fn parent(&self) -> crate::JsResult<crate::JsContainerOrUndefined> {
+                crate::parent_container(&self.handler)
+            }
+
+            /// Whether the container is attached to a document.
+            #[wasm_bindgen(js_name = "isAttached")]
+            pub fn is_attached(&self) -> bool {
+                loro_internal::HandlerTrait::is_attached(&self.handler)
+            }
+
+            /// Get the attached container associated with this.
+            #[wasm_bindgen(js_name = "getAttached")]
+            pub fn get_attached(&self) -> crate::JsResult<$attached_ty> {
+                crate::get_attached_container(self, &self.handler)
+            }
+        }
+
+        impl_wasm_container_common!(@subscribe $ty, $sub_mode);
+        $( impl_wasm_container_common!(@extra $ty, $extra $(= $extra_ty)?); )*
+    };
+
+    (@subscribe $ty:ident, skip_ts) => {
+        #[wasm_bindgen]
+        impl $ty {
+            #[wasm_bindgen(skip_typescript)]
+            pub fn subscribe(&self, f: js_sys::Function) -> crate::JsResult<wasm_bindgen::JsValue> {
+                crate::subscribe_container(&self.handler, f)
+            }
+        }
+    };
+    (@subscribe $ty:ident, emit_ts) => {
+        #[wasm_bindgen]
+        impl $ty {
+            /// Subscribe to the changes of the counter.
+            pub fn subscribe(&self, f: js_sys::Function) -> crate::JsResult<wasm_bindgen::JsValue> {
+                crate::subscribe_container(&self.handler, f)
+            }
+        }
+    };
+
+    (@extra $ty:ident, non_counter) => {
+        #[wasm_bindgen]
+        impl $ty {
+            /// Check if the container is deleted
+            pub fn isDeleted(&self) -> bool {
+                self.handler.is_deleted()
+            }
+
+            /// Get the deep value of the container with its container id.
+            #[wasm_bindgen(js_name = "getDeepValueWithID", skip_typescript)]
+            pub fn get_deep_value_with_id(&self) -> crate::JsResult<wasm_bindgen::JsValue> {
+                Ok(self.handler.get_deep_value_with_id()?.into())
+            }
+        }
+    };
+    (@extra $ty:ident, rich = $shallow_ty:ty) => {
+        #[wasm_bindgen]
+        impl $ty {
+            /// Get the JSON representation of the container, resolving child containers recursively.
+            #[wasm_bindgen(js_name = "toJSON")]
+            pub fn to_json(&self) -> crate::JsResult<wasm_bindgen::JsValue> {
+                crate::to_json::handler_to_json_js_value(&self.handler)
+            }
+
+            /// Get the shallow value of the container.
+            #[wasm_bindgen(js_name = "getShallowValue")]
+            pub fn get_shallow_value(&self) -> $shallow_ty {
+                let v: wasm_bindgen::JsValue =
+                    loro_internal::HandlerTrait::get_value(&self.handler).into();
+                v.into()
+            }
+        }
+    };
+    (@extra $ty:ident, cursor) => {
+        #[wasm_bindgen]
+        impl $ty {
+            /// Get the cursor at the given position.
+            #[wasm_bindgen(skip_typescript)]
+            pub fn getCursor(
+                &self,
+                pos: usize,
+                side: crate::JsSide,
+            ) -> crate::JsResult<Option<crate::Cursor>> {
+                Ok(self
+                    .handler
+                    .get_cursor(pos, crate::parse_side(side)?)
+                    .map(|pos| crate::Cursor { pos }))
+            }
+        }
+    };
+}
+
+macro_rules! impl_doc_get_container {
+    ($(
+        $(#[$meta:meta])*
+        $fn_name:ident => $inner_method:ident($kind:ident) -> $ret:ident;
+    )+) => {
+        #[wasm_bindgen]
+        impl LoroDoc {
+            $(
+                $(#[$meta])*
+                pub fn $fn_name(&self, cid: &JsIntoContainerID) -> JsResult<$ret> {
+                    let container_id =
+                        resolve_typed_container_id(&self.doc, cid, ContainerType::$kind)?;
+                    Ok($ret {
+                        handler: self.doc.$inner_method(container_id),
+                    })
+                }
+            )+
+        }
+    };
+}
+
+macro_rules! impl_ensure_mergeable {
+    ($(
+        $(#[$meta:meta])*
+        $fn_name:ident => $ret:ident;
+    )+) => {
+        #[wasm_bindgen]
+        impl LoroMap {
+            $(
+                $(#[$meta])*
+                pub fn $fn_name(&self, key: &str) -> JsResult<$ret> {
+                    let handler = self.handler.$fn_name(key)?;
+                    Ok($ret { handler })
+                }
+            )+
+        }
+    };
+}
+
+macro_rules! delegate_wasm {
+    ($ty:ident {
+        $(
+            $(#[$meta:meta])*
+            fn $name:ident($($sig:tt)*) $(-> $ret:ty)? => $body:expr;
+        )*
+    }) => {
+        #[wasm_bindgen]
+        impl $ty {
+            $(
+                $(#[$meta])*
+                pub fn $name($($sig)*) $(-> $ret)? {
+                    $body
+                }
+            )*
+        }
+    };
+}
+
 mod container_tree;
 mod to_json;
 
@@ -35,10 +264,9 @@ use loro_internal::{
     reclaim_global_memory, set_global_memory_budget, try_reclaim_global_to_budget,
     undo::{DiffBatch, UndoItemMeta, UndoOrRedo},
     version::{Frontiers, VersionRange},
-    ContainerType, DiffEvent, FxHashMap, HandlerTrait, IdLp, IdSpan, LoroDoc as LoroDocInner,
-    LoroResult, LoroValue, MovableListHandler, SubscriberSetWithQueue, Subscription,
-    TreeNodeWithChildren, TreeParentId, UndoManager as InnerUndoManager,
-    VersionVector as InternalVersionVector,
+    ContainerType, DiffEvent, FxHashMap, HandlerTrait, IdLp, LoroDoc as LoroDocInner, LoroResult,
+    LoroValue, MovableListHandler, SubscriberSetWithQueue, Subscription, TreeNodeWithChildren,
+    TreeParentId, UndoManager as InnerUndoManager, VersionVector as InternalVersionVector,
 };
 use parking_lot::lock_api::ReentrantMutex;
 use rle::HasLength;
@@ -329,162 +557,85 @@ pub struct LoroDoc {
     root_event_sub: Arc<Mutex<Option<RootEventSubState>>>,
 }
 
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(typescript_type = "number | bigint | `${number}`")]
-    pub type JsIntoPeerID;
-    #[wasm_bindgen(typescript_type = "PeerID")]
-    pub type JsStrPeerID;
-    #[wasm_bindgen(typescript_type = "ContainerID")]
-    pub type JsContainerID;
-    #[wasm_bindgen(typescript_type = "ContainerID | string")]
-    pub type JsIntoContainerID;
-    #[wasm_bindgen(typescript_type = "Transaction | LoroDoc")]
-    pub type JsTransaction;
-    #[wasm_bindgen(typescript_type = "string | undefined")]
-    pub type JsOrigin;
-    #[wasm_bindgen(typescript_type = "{ peer: PeerID, counter: number }")]
-    pub type JsID;
-    #[wasm_bindgen(typescript_type = "{ peer: PeerID, counter: number }[]")]
-    pub type JsIDs;
+wasm_ts_types! {
+    pub type JsIntoPeerID = "number | bigint | `${number}`";
+    pub type JsStrPeerID = "PeerID";
+    pub type JsContainerID = "ContainerID";
+    pub type JsIntoContainerID = "ContainerID | string";
+    pub type JsTransaction = "Transaction | LoroDoc";
+    pub type JsOrigin = "string | undefined";
+    pub type JsID = "{ peer: PeerID, counter: number }";
+    pub type JsIDs = "{ peer: PeerID, counter: number }[]";
     /// Stable MovableList element id. `lamport` is the insert op's lamport, not an op counter.
     ///
     /// `ElemId.peer` is `PeerID` (`${number}`), the same decimal string this
     /// value is passed back into `getIndexOfElemId`.
-    #[wasm_bindgen(typescript_type = "ElemId")]
-    pub type JsIdLp;
-    #[wasm_bindgen(typescript_type = "ElemId[]")]
-    pub type JsIdLps;
-    #[wasm_bindgen(typescript_type = "{ start: number, end: number }")]
-    pub type JsRange;
-    #[wasm_bindgen(typescript_type = "number|bool|string|null")]
-    pub type JsMarkValue;
-    #[wasm_bindgen(typescript_type = "TreeID")]
-    pub type JsTreeID;
-    #[wasm_bindgen(typescript_type = "TreeID | undefined")]
-    pub type JsParentTreeID;
-    #[wasm_bindgen(typescript_type = "{ withDeleted: boolean }")]
-    pub type JsGetNodesProp;
-    #[wasm_bindgen(typescript_type = "LoroTreeNode | undefined")]
-    pub type JsTreeNodeOrUndefined;
-    #[wasm_bindgen(typescript_type = "string | undefined")]
-    pub type JsPositionOrUndefined;
-    #[wasm_bindgen(typescript_type = "Delta<string>[]")]
-    pub type JsStringDelta;
-    #[wasm_bindgen(typescript_type = "Map<PeerID, number>")]
-    pub type JsVersionVectorMap;
-    #[wasm_bindgen(typescript_type = "Map<PeerID, Change[]>")]
-    pub type JsChanges;
-    #[wasm_bindgen(typescript_type = "Change")]
-    pub type JsChange;
-    #[wasm_bindgen(typescript_type = "Change | undefined")]
-    pub type JsChangeOrUndefined;
-    #[wasm_bindgen(
-        typescript_type = "Map<PeerID, number> | Uint8Array | VersionVector | undefined | null"
-    )]
-    pub type JsIntoVersionVector;
-    #[wasm_bindgen(typescript_type = "Container")]
-    pub type JsContainer;
-    #[wasm_bindgen(typescript_type = "Value")]
-    pub type JsLoroValue;
-    #[wasm_bindgen(typescript_type = "Value | Container")]
-    pub type JsValueOrContainer;
-    #[wasm_bindgen(typescript_type = "Value | Container | undefined")]
-    pub type JsValueOrContainerOrUndefined;
-    #[wasm_bindgen(typescript_type = "Container | undefined")]
-    pub type JsContainerOrUndefined;
-    #[wasm_bindgen(typescript_type = "LoroText | undefined")]
-    pub type JsLoroTextOrUndefined;
-    #[wasm_bindgen(typescript_type = "LoroMap | undefined")]
-    pub type JsLoroMapOrUndefined;
-    #[wasm_bindgen(typescript_type = "LoroList | undefined")]
-    pub type JsLoroListOrUndefined;
-    #[wasm_bindgen(typescript_type = "LoroTree | undefined")]
-    pub type JsLoroTreeOrUndefined;
-    #[wasm_bindgen(typescript_type = "[string, Value | Container]")]
-    pub type MapEntry;
-    #[wasm_bindgen(typescript_type = "{[key: string]: { expand: 'before'|'after'|'none'|'both' }}")]
-    pub type JsTextStyles;
-    #[wasm_bindgen(typescript_type = "{ expand: 'before'|'after'|'none'|'both' } | undefined")]
-    pub type JsTextStyle;
-    #[wasm_bindgen(typescript_type = "Delta<string>[]")]
-    pub type JsDelta;
-    #[wasm_bindgen(typescript_type = "-1 | 1 | 0 | undefined")]
-    pub type JsPartialOrd;
-    #[wasm_bindgen(typescript_type = "'Tree'|'Map'|'List'|'Text'")]
-    pub type JsContainerKind;
-    #[wasm_bindgen(typescript_type = "'Text'")]
-    pub type JsTextStr;
-    #[wasm_bindgen(typescript_type = "'Tree'")]
-    pub type JsTreeStr;
-    #[wasm_bindgen(typescript_type = "'Map'")]
-    pub type JsMapStr;
-    #[wasm_bindgen(typescript_type = "'List'")]
-    pub type JsListStr;
-    #[wasm_bindgen(typescript_type = "'MovableList'")]
-    pub type JsMovableListStr;
-    #[wasm_bindgen(typescript_type = "'Counter'")]
-    pub type JsCounterStr;
-    #[wasm_bindgen(typescript_type = "ImportBlobMetadata")]
-    pub type JsImportBlobMetadata;
-    #[wasm_bindgen(typescript_type = "Side")]
-    pub type JsSide;
-    #[wasm_bindgen(typescript_type = "{ update?: Cursor, offset: number, side: Side } | undefined")]
-    pub type JsCursorQueryAns;
-    #[wasm_bindgen(typescript_type = "UndoConfig")]
-    pub type JsUndoConfig;
-    #[wasm_bindgen(typescript_type = "JsonSchema")]
-    pub type JsJsonSchema;
-    #[wasm_bindgen(typescript_type = "JsonChange")]
-    pub type JsJsonChange;
-    #[wasm_bindgen(typescript_type = "JsonChange[]")]
-    pub type JsJsonChanges;
-    #[wasm_bindgen(typescript_type = "string | JsonSchema")]
-    pub type JsJsonSchemaOrString;
-    #[wasm_bindgen(typescript_type = "ExportMode")]
-    pub type JsExportMode;
-    #[wasm_bindgen(typescript_type = "{ origin?: string, timestamp?: number, message?: string }")]
-    pub type JsCommitOption;
-    #[wasm_bindgen(typescript_type = "ImportStatus")]
-    pub type JsImportStatus;
-    #[wasm_bindgen(typescript_type = "ImportBatchDetail")]
-    pub type JsImportBatchDetail;
-    #[wasm_bindgen(typescript_type = "(change: Change) => boolean")]
-    pub type JsTravelChangeFunction;
-    #[wasm_bindgen(typescript_type = "(string|number)[]")]
-    pub type JsContainerPath;
-    #[wasm_bindgen(typescript_type = "(text: string) => boolean")]
-    pub type JsTextIterCallback;
-    #[wasm_bindgen(typescript_type = "string")]
-    pub type JsStrArg;
-    #[wasm_bindgen(typescript_type = "Uint8Array")]
-    pub type JsUint8Array;
-    #[wasm_bindgen(typescript_type = "Uint8Array[]")]
-    pub type JsBinaryArray;
-    #[wasm_bindgen(typescript_type = "Record<string, Value>")]
-    pub type JsLoroMapValue;
-    #[wasm_bindgen(typescript_type = "Value[]")]
-    pub type JsLoroListValue;
-    #[wasm_bindgen(typescript_type = "TreeNodeShallowValue[]")]
-    pub type JsLoroTreeValue;
-    #[wasm_bindgen(typescript_type = "Record<string, ContainerID>")]
-    pub type JsLoroRootShallowValue;
-    #[wasm_bindgen(typescript_type = "{ peer: PeerID, counter: number, length: number }")]
-    pub type JsIdSpan;
-    #[wasm_bindgen(typescript_type = "VersionVectorDiff")]
-    pub type JsVersionVectorDiff;
-    #[wasm_bindgen(typescript_type = "[ContainerID, Diff|JsonDiff][]")]
-    pub type JsDiffBatch;
-    #[wasm_bindgen(typescript_type = "ApplyDiffOptions")]
-    pub type JsApplyDiffOptions;
-    #[wasm_bindgen(typescript_type = "MemoryBudget")]
-    pub type JsMemoryBudget;
-    #[wasm_bindgen(typescript_type = "DocMemoryStats")]
-    pub type JsDocMemoryStats;
-    #[wasm_bindgen(typescript_type = "GlobalMemoryBudget")]
-    pub type JsGlobalMemoryBudget;
-    #[wasm_bindgen(typescript_type = "GlobalMemoryStats")]
-    pub type JsGlobalMemoryStats;
+    pub type JsIdLp = "ElemId";
+    pub type JsIdLps = "ElemId[]";
+    pub type JsRange = "{ start: number, end: number }";
+    pub type JsMarkValue = "number|bool|string|null";
+    pub type JsTreeID = "TreeID";
+    pub type JsParentTreeID = "TreeID | undefined";
+    pub type JsGetNodesProp = "{ withDeleted: boolean }";
+    pub type JsTreeNodeOrUndefined = "LoroTreeNode | undefined";
+    pub type JsPositionOrUndefined = "string | undefined";
+    pub type JsStringDelta = "Delta<string>[]";
+    pub type JsVersionVectorMap = "Map<PeerID, number>";
+    pub type JsChanges = "Map<PeerID, Change[]>";
+    pub type JsChange = "Change";
+    pub type JsChangeOrUndefined = "Change | undefined";
+    pub type JsIntoVersionVector = "Map<PeerID, number> | Uint8Array | VersionVector | undefined | null";
+    pub type JsContainer = "Container";
+    pub type JsLoroValue = "Value";
+    pub type JsValueOrContainer = "Value | Container";
+    pub type JsValueOrContainerOrUndefined = "Value | Container | undefined";
+    pub type JsContainerOrUndefined = "Container | undefined";
+    pub type JsLoroTextOrUndefined = "LoroText | undefined";
+    pub type JsLoroMapOrUndefined = "LoroMap | undefined";
+    pub type JsLoroListOrUndefined = "LoroList | undefined";
+    pub type JsLoroTreeOrUndefined = "LoroTree | undefined";
+    pub type MapEntry = "[string, Value | Container]";
+    pub type JsTextStyles = "{[key: string]: { expand: 'before'|'after'|'none'|'both' }}";
+    pub type JsTextStyle = "{ expand: 'before'|'after'|'none'|'both' } | undefined";
+    pub type JsDelta = "Delta<string>[]";
+    pub type JsPartialOrd = "-1 | 1 | 0 | undefined";
+    pub type JsContainerKind = "'Tree'|'Map'|'List'|'Text'";
+    pub type JsTextStr = "'Text'";
+    pub type JsTreeStr = "'Tree'";
+    pub type JsMapStr = "'Map'";
+    pub type JsListStr = "'List'";
+    pub type JsMovableListStr = "'MovableList'";
+    pub type JsCounterStr = "'Counter'";
+    pub type JsImportBlobMetadata = "ImportBlobMetadata";
+    pub type JsSide = "Side";
+    pub type JsCursorQueryAns = "{ update?: Cursor, offset: number, side: Side } | undefined";
+    pub type JsUndoConfig = "UndoConfig";
+    pub type JsJsonSchema = "JsonSchema";
+    pub type JsJsonChange = "JsonChange";
+    pub type JsJsonChanges = "JsonChange[]";
+    pub type JsJsonSchemaOrString = "string | JsonSchema";
+    pub type JsExportMode = "ExportMode";
+    pub type JsCommitOption = "{ origin?: string, timestamp?: number, message?: string }";
+    pub type JsImportStatus = "ImportStatus";
+    pub type JsImportBatchDetail = "ImportBatchDetail";
+    pub type JsTravelChangeFunction = "(change: Change) => boolean";
+    pub type JsContainerPath = "(string|number)[]";
+    pub type JsTextIterCallback = "(text: string) => boolean";
+    pub type JsStrArg = "string";
+    pub type JsUint8Array = "Uint8Array";
+    pub type JsBinaryArray = "Uint8Array[]";
+    pub type JsLoroMapValue = "Record<string, Value>";
+    pub type JsLoroListValue = "Value[]";
+    pub type JsLoroTreeValue = "TreeNodeShallowValue[]";
+    pub type JsLoroRootShallowValue = "Record<string, ContainerID>";
+    pub type JsIdSpan = "{ peer: PeerID, counter: number, length: number }";
+    pub type JsVersionVectorDiff = "VersionVectorDiff";
+    pub type JsDiffBatch = "[ContainerID, Diff|JsonDiff][]";
+    pub type JsApplyDiffOptions = "ApplyDiffOptions";
+    pub type JsMemoryBudget = "MemoryBudget";
+    pub type JsDocMemoryStats = "DocMemoryStats";
+    pub type JsGlobalMemoryBudget = "GlobalMemoryBudget";
+    pub type JsGlobalMemoryStats = "GlobalMemoryStats";
 }
 
 mod observer {
@@ -748,39 +899,99 @@ fn js_binary_array_to_bytes_checked(doc: &LoroDocInner, array: &Array) -> JsResu
     Ok(out)
 }
 
+#[inline]
+pub(crate) fn js_set(obj: &Object, key: &str, value: &JsValue) -> JsResult<()> {
+    Reflect::set(obj, &JsValue::from_str(key), value)?;
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn is_non_neg_int(n: f64, max: f64) -> bool {
+    n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= max
+}
+
+#[inline]
+fn validate_non_neg_int(n: f64, max: f64, msg: &str) -> JsResult<f64> {
+    if !is_non_neg_int(n, max) {
+        return Err(JsError::new(msg).into());
+    }
+    Ok(n)
+}
+
+#[inline]
+fn ordering_to_i32(ord: Ordering) -> i32 {
+    match ord {
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+        Ordering::Greater => 1,
+    }
+}
+
+fn parse_style_config(value: &JsValue) -> JsResult<StyleConfig> {
+    let expand = Reflect::get(value, &"expand".into())
+        .map_err(|_| JsError::new("`expand` not specified"))?;
+    let expand_str = expand
+        .as_string()
+        .ok_or_else(|| JsError::new("`expand` must be a string"))?;
+    let expand = ExpandType::try_from_str(&expand_str)
+        .ok_or_else(|| JsError::new("`expand` must be one of `none`, `start`, `end`, `both`"))?;
+    Ok(StyleConfig { expand })
+}
+
+#[allow(clippy::type_complexity)]
+fn make_streaming_batch_loaders<'a, M>(
+    doc: &'a LoroDocInner,
+    array: &'a Array,
+    len: usize,
+    mut decode_meta: impl FnMut(Result<Bytes, loro_internal::LoroError>) -> JsResult<M>,
+) -> JsResult<
+    Vec<(
+        M,
+        impl FnOnce() -> Result<Bytes, loro_internal::LoroError> + 'a,
+    )>,
+> {
+    let mut blobs = Vec::with_capacity(len);
+    for i in 0..len {
+        let item = array.get(i as u32);
+        let meta = decode_meta(js_u8_to_bytes_checked(doc, &item))?;
+        blobs.push((meta, move || {
+            js_u8_to_bytes_checked(doc, &array.get(i as u32))
+        }));
+    }
+    Ok(blobs)
+}
+
 fn ids_to_frontiers(ids: Vec<JsID>) -> JsResult<Frontiers> {
     let mut frontiers = Frontiers::default();
     for id in ids {
-        let id = js_id_to_id(id)?;
-        frontiers.push(id);
+        frontiers.push(js_id_to_id(id)?);
     }
-
     Ok(frontiers)
 }
 
 fn id_to_js(id: &ID) -> JsResult<JsValue> {
-    let obj = Object::new();
-    Reflect::set(&obj, &"peer".into(), &id.peer.to_string().into())?;
-    Reflect::set(&obj, &"counter".into(), &id.counter.into())?;
-    Ok(obj.into())
+    Ok(js_obj! {
+        "peer" => id.peer.to_string(),
+        "counter" => id.counter,
+    }
+    .into())
 }
 
 fn idlp_to_js(id: &IdLp) -> JsResult<JsValue> {
-    let obj = Object::new();
-    Reflect::set(&obj, &"peer".into(), &id.peer.to_string().into())?;
-    Reflect::set(&obj, &"lamport".into(), &(id.lamport as f64).into())?;
-    Ok(obj.into())
+    Ok(js_obj! {
+        "peer" => id.peer.to_string(),
+        "lamport" => id.lamport as f64,
+    }
+    .into())
 }
 
 fn js_to_idlp(id: JsIdLp) -> JsResult<IdLp> {
     let value: JsValue = id.into();
     let peer = js_peer_to_peer(Reflect::get(&value, &"peer".into())?)?;
-    let lamport_value = Reflect::get(&value, &"lamport".into())?;
-    let Some(lamport) = lamport_value.as_f64() else {
-        return Err(JsValue::from_str("lamport must be a number"));
-    };
-    if !lamport.is_finite() || lamport < 0.0 || lamport > u32::MAX as f64 || lamport.fract() != 0.0
-    {
+    let lamport = Reflect::get(&value, &"lamport".into())?
+        .as_f64()
+        .ok_or_else(|| JsValue::from_str("lamport must be a number"))?;
+    if !is_non_neg_int(lamport, u32::MAX as f64) {
         return Err(JsValue::from_str(
             "lamport must be an integer in 0..=4294967295",
         ));
@@ -793,195 +1004,201 @@ fn peer_id_to_js(peer: PeerID) -> JsStrPeerID {
     v.into()
 }
 
-fn read_optional_budget_usize(obj: &JsValue, key: &str) -> JsResult<Option<usize>> {
+const MAX_SAFE_JS_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+fn read_optional_int_field(
+    obj: &JsValue,
+    scope: &str,
+    key: &str,
+    max: f64,
+) -> JsResult<Option<f64>> {
     let val = Reflect::get(obj, &JsValue::from_str(key))?;
     if val.is_undefined() || val.is_null() {
         return Ok(None);
     }
     let Some(num) = val.as_f64() else {
-        return Err(JsError::new(&format!("MemoryBudget.{key} must be a number")).into());
+        return Err(JsError::new(&format!("{scope}.{key} must be a number")).into());
     };
-    if !num.is_finite() || num < 0.0 || num.fract() != 0.0 || num > usize::MAX as f64 {
-        return Err(JsError::new(&format!(
-            "MemoryBudget.{key} must be a non-negative integer"
-        ))
-        .into());
+    if !is_non_neg_int(num, max) {
+        return Err(JsError::new(&format!("{scope}.{key} must be a non-negative integer")).into());
     }
-    Ok(Some(num as usize))
+    Ok(Some(num))
+}
+
+fn ensure_js_object(obj: JsValue, name: &str) -> JsResult<JsValue> {
+    if !obj.is_object() || obj.is_null() {
+        return Err(JsError::new(&format!("{name} must be an object")).into());
+    }
+    Ok(obj)
+}
+
+fn set_num_fields<T: Copy>(
+    obj: &Object,
+    fields: &[(&str, T)],
+    to_f64: impl Fn(T) -> f64,
+) -> JsResult<()> {
+    for &(key, value) in fields {
+        Reflect::set(
+            obj,
+            &JsValue::from_str(key),
+            &JsValue::from_f64(to_f64(value)),
+        )?;
+    }
+    Ok(())
+}
+
+fn set_optional_num_fields<T: Copy>(
+    obj: &Object,
+    fields: &[(&str, Option<T>)],
+    to_f64: impl Fn(T) -> f64,
+) -> JsResult<()> {
+    for &(key, value) in fields {
+        if let Some(v) = value {
+            Reflect::set(obj, &JsValue::from_str(key), &JsValue::from_f64(to_f64(v)))?;
+        }
+    }
+    Ok(())
 }
 
 fn js_to_memory_budget(js: JsMemoryBudget) -> JsResult<MemoryBudget> {
-    let obj: JsValue = js.into();
-    if !obj.is_object() || obj.is_null() {
-        return Err(JsError::new("MemoryBudget must be an object").into());
-    }
+    let obj = ensure_js_object(js.into(), "MemoryBudget")?;
+    let u = |k| -> JsResult<Option<usize>> {
+        Ok(
+            read_optional_int_field(&obj, "MemoryBudget", k, usize::MAX as f64)?
+                .map(|n| n as usize),
+        )
+    };
     Ok(MemoryBudget {
-        max_doc_bytes: read_optional_budget_usize(&obj, "maxDocBytes")?,
-        high_watermark_bytes: read_optional_budget_usize(&obj, "highWatermarkBytes")?,
-        target_watermark_bytes: read_optional_budget_usize(&obj, "targetWatermarkBytes")?,
-        max_import_blob_bytes: read_optional_budget_usize(&obj, "maxImportBlobBytes")?,
-        max_pending_bytes: read_optional_budget_usize(&obj, "maxPendingBytes")?,
-        max_kv_block_cache_bytes: read_optional_budget_usize(&obj, "maxKvBlockCacheBytes")?,
-        max_decoded_value_cache_bytes: read_optional_budget_usize(
-            &obj,
-            "maxDecodedValueCacheBytes",
-        )?,
-        max_undo_bytes: read_optional_budget_usize(&obj, "maxUndoBytes")?,
+        max_doc_bytes: u("maxDocBytes")?,
+        high_watermark_bytes: u("highWatermarkBytes")?,
+        target_watermark_bytes: u("targetWatermarkBytes")?,
+        max_import_blob_bytes: u("maxImportBlobBytes")?,
+        max_pending_bytes: u("maxPendingBytes")?,
+        max_kv_block_cache_bytes: u("maxKvBlockCacheBytes")?,
+        max_decoded_value_cache_bytes: u("maxDecodedValueCacheBytes")?,
+        max_undo_bytes: u("maxUndoBytes")?,
         spill_dir: None,
     })
 }
 
 fn memory_budget_to_js(budget: &MemoryBudget) -> JsResult<JsValue> {
     let obj = Object::new();
-    let fields: [(&str, Option<usize>); 8] = [
-        ("maxDocBytes", budget.max_doc_bytes),
-        ("highWatermarkBytes", budget.high_watermark_bytes),
-        ("targetWatermarkBytes", budget.target_watermark_bytes),
-        ("maxImportBlobBytes", budget.max_import_blob_bytes),
-        ("maxPendingBytes", budget.max_pending_bytes),
-        ("maxKvBlockCacheBytes", budget.max_kv_block_cache_bytes),
-        (
-            "maxDecodedValueCacheBytes",
-            budget.max_decoded_value_cache_bytes,
-        ),
-        ("maxUndoBytes", budget.max_undo_bytes),
-    ];
-    for (key, value) in fields {
-        if let Some(v) = value {
-            Reflect::set(&obj, &JsValue::from_str(key), &JsValue::from_f64(v as f64))?;
-        }
-    }
+    set_optional_num_fields(
+        &obj,
+        &[
+            ("maxDocBytes", budget.max_doc_bytes),
+            ("highWatermarkBytes", budget.high_watermark_bytes),
+            ("targetWatermarkBytes", budget.target_watermark_bytes),
+            ("maxImportBlobBytes", budget.max_import_blob_bytes),
+            ("maxPendingBytes", budget.max_pending_bytes),
+            ("maxKvBlockCacheBytes", budget.max_kv_block_cache_bytes),
+            (
+                "maxDecodedValueCacheBytes",
+                budget.max_decoded_value_cache_bytes,
+            ),
+            ("maxUndoBytes", budget.max_undo_bytes),
+        ],
+        |v| v as f64,
+    )?;
     Ok(obj.into())
 }
 
 fn doc_memory_stats_to_js(stats: &DocMemoryStats) -> JsResult<JsValue> {
     let obj = Object::new();
-    let fields: [(&str, usize); 14] = [
-        ("totalBytes", stats.total_bytes),
-        ("stateBytes", stats.state_bytes),
-        ("valueCacheBytes", stats.value_cache_bytes),
-        ("kvBytes", stats.kv_bytes),
-        ("blockCacheBytes", stats.block_cache_bytes),
-        ("changeCacheBytes", stats.change_cache_bytes),
-        ("dagBytes", stats.dag_bytes),
-        ("arenaBytes", stats.arena_bytes),
-        ("pendingBytes", stats.pending_bytes),
-        ("historyCacheBytes", stats.history_cache_bytes),
-        ("diffCalcBytes", stats.diff_calc_bytes),
-        ("undoBytes", stats.undo_bytes),
-        ("uncommittedTxnBytes", stats.uncommitted_txn_bytes),
-        ("spilledDiskBytes", stats.spilled_disk_bytes),
-    ];
-    for (key, value) in fields {
-        Reflect::set(
-            &obj,
-            &JsValue::from_str(key),
-            &JsValue::from_f64(value as f64),
-        )?;
-    }
+    set_num_fields(
+        &obj,
+        &[
+            ("totalBytes", stats.total_bytes),
+            ("stateBytes", stats.state_bytes),
+            ("valueCacheBytes", stats.value_cache_bytes),
+            ("kvBytes", stats.kv_bytes),
+            ("blockCacheBytes", stats.block_cache_bytes),
+            ("changeCacheBytes", stats.change_cache_bytes),
+            ("dagBytes", stats.dag_bytes),
+            ("arenaBytes", stats.arena_bytes),
+            ("pendingBytes", stats.pending_bytes),
+            ("historyCacheBytes", stats.history_cache_bytes),
+            ("diffCalcBytes", stats.diff_calc_bytes),
+            ("undoBytes", stats.undo_bytes),
+            ("uncommittedTxnBytes", stats.uncommitted_txn_bytes),
+            ("spilledDiskBytes", stats.spilled_disk_bytes),
+        ],
+        |v| v as f64,
+    )?;
     Ok(obj.into())
 }
 
-const MAX_SAFE_JS_INTEGER: f64 = 9_007_199_254_740_991.0;
-
-fn parse_non_negative_safe_u64(val: &JsValue, label: &str) -> JsResult<u64> {
-    let Some(num) = val.as_f64() else {
-        return Err(JsError::new(&format!("{label} must be a number")).into());
-    };
-    if !num.is_finite() || num < 0.0 || num.fract() != 0.0 || num > MAX_SAFE_JS_INTEGER {
-        return Err(JsError::new(&format!("{label} must be a non-negative integer")).into());
-    }
-    Ok(num as u64)
-}
-
-fn read_optional_global_budget_u64(obj: &JsValue, key: &str) -> JsResult<Option<u64>> {
-    let val = Reflect::get(obj, &JsValue::from_str(key))?;
-    if val.is_undefined() || val.is_null() {
-        return Ok(None);
-    }
-    parse_non_negative_safe_u64(&val, &format!("GlobalMemoryBudget.{key}")).map(Some)
-}
-
-fn read_optional_global_budget_usize(obj: &JsValue, key: &str) -> JsResult<Option<usize>> {
-    let val = Reflect::get(obj, &JsValue::from_str(key))?;
-    if val.is_undefined() || val.is_null() {
-        return Ok(None);
-    }
-    let Some(num) = val.as_f64() else {
-        return Err(JsError::new(&format!("GlobalMemoryBudget.{key} must be a number")).into());
-    };
-    if !num.is_finite() || num < 0.0 || num.fract() != 0.0 || num > usize::MAX as f64 {
-        return Err(JsError::new(&format!(
-            "GlobalMemoryBudget.{key} must be a non-negative integer"
-        ))
-        .into());
-    }
-    Ok(Some(num as usize))
-}
-
 fn js_to_global_memory_budget(js: JsGlobalMemoryBudget) -> JsResult<GlobalMemoryBudget> {
-    let obj: JsValue = js.into();
-    if !obj.is_object() || obj.is_null() {
-        return Err(JsError::new("GlobalMemoryBudget must be an object").into());
-    }
+    let obj = ensure_js_object(js.into(), "GlobalMemoryBudget")?;
+    let u64_f = |k| -> JsResult<Option<u64>> {
+        Ok(
+            read_optional_int_field(&obj, "GlobalMemoryBudget", k, MAX_SAFE_JS_INTEGER)?
+                .map(|n| n as u64),
+        )
+    };
+    let usize_f = |k| -> JsResult<Option<usize>> {
+        Ok(
+            read_optional_int_field(&obj, "GlobalMemoryBudget", k, usize::MAX as f64)?
+                .map(|n| n as usize),
+        )
+    };
     Ok(GlobalMemoryBudget {
-        max_heap_bytes: read_optional_global_budget_u64(&obj, "maxHeapBytes")?,
-        max_wasm_linear_bytes: read_optional_global_budget_u64(&obj, "maxWasmLinearBytes")?,
-        high_watermark_bytes: read_optional_global_budget_u64(&obj, "highWatermarkBytes")?,
-        target_watermark_bytes: read_optional_global_budget_u64(&obj, "targetWatermarkBytes")?,
-        max_import_blob_bytes: read_optional_global_budget_usize(&obj, "maxImportBlobBytes")?,
-        max_kv_block_cache_bytes: read_optional_global_budget_usize(&obj, "maxKvBlockCacheBytes")?,
+        max_heap_bytes: u64_f("maxHeapBytes")?,
+        max_wasm_linear_bytes: u64_f("maxWasmLinearBytes")?,
+        high_watermark_bytes: u64_f("highWatermarkBytes")?,
+        target_watermark_bytes: u64_f("targetWatermarkBytes")?,
+        max_import_blob_bytes: usize_f("maxImportBlobBytes")?,
+        max_kv_block_cache_bytes: usize_f("maxKvBlockCacheBytes")?,
     })
 }
 
 fn global_memory_budget_to_js(budget: &GlobalMemoryBudget) -> JsResult<JsValue> {
     let obj = Object::new();
-    let u64_fields: [(&str, Option<u64>); 4] = [
-        ("maxHeapBytes", budget.max_heap_bytes),
-        ("maxWasmLinearBytes", budget.max_wasm_linear_bytes),
-        ("highWatermarkBytes", budget.high_watermark_bytes),
-        ("targetWatermarkBytes", budget.target_watermark_bytes),
-    ];
-    for (key, value) in u64_fields {
-        if let Some(v) = value {
-            Reflect::set(&obj, &JsValue::from_str(key), &JsValue::from_f64(v as f64))?;
-        }
-    }
-    let usize_fields: [(&str, Option<usize>); 2] = [
-        ("maxImportBlobBytes", budget.max_import_blob_bytes),
-        ("maxKvBlockCacheBytes", budget.max_kv_block_cache_bytes),
-    ];
-    for (key, value) in usize_fields {
-        if let Some(v) = value {
-            Reflect::set(&obj, &JsValue::from_str(key), &JsValue::from_f64(v as f64))?;
-        }
-    }
+    set_optional_num_fields(
+        &obj,
+        &[
+            ("maxHeapBytes", budget.max_heap_bytes),
+            ("maxWasmLinearBytes", budget.max_wasm_linear_bytes),
+            ("highWatermarkBytes", budget.high_watermark_bytes),
+            ("targetWatermarkBytes", budget.target_watermark_bytes),
+        ],
+        |v| v as f64,
+    )?;
+    set_optional_num_fields(
+        &obj,
+        &[
+            ("maxImportBlobBytes", budget.max_import_blob_bytes),
+            ("maxKvBlockCacheBytes", budget.max_kv_block_cache_bytes),
+        ],
+        |v| v as f64,
+    )?;
     Ok(obj.into())
 }
 
 fn global_memory_stats_to_js(stats: &GlobalMemoryStats) -> JsResult<JsValue> {
     let obj = Object::new();
-    let fields: [(&str, f64); 7] = [
-        ("liveDocCount", stats.live_doc_count as f64),
-        ("docsEstimatedBytes", stats.docs_estimated_bytes as f64),
-        (
-            "globalBlockCacheBytes",
-            stats.global_block_cache_bytes as f64,
-        ),
-        ("allocatedHeapBytes", stats.allocated_heap_bytes as f64),
-        (
-            "peakAllocatedHeapBytes",
-            stats.peak_allocated_heap_bytes as f64,
-        ),
-        (
-            "wasmLinearMemoryBytes",
-            stats.wasm_linear_memory_bytes as f64,
-        ),
-        ("spilledDiskBytes", stats.spilled_disk_bytes as f64),
-    ];
-    for (key, value) in fields {
-        Reflect::set(&obj, &JsValue::from_str(key), &JsValue::from_f64(value))?;
-    }
+    set_num_fields(
+        &obj,
+        &[
+            ("liveDocCount", stats.live_doc_count as f64),
+            ("docsEstimatedBytes", stats.docs_estimated_bytes as f64),
+            (
+                "globalBlockCacheBytes",
+                stats.global_block_cache_bytes as f64,
+            ),
+            ("allocatedHeapBytes", stats.allocated_heap_bytes as f64),
+            (
+                "peakAllocatedHeapBytes",
+                stats.peak_allocated_heap_bytes as f64,
+            ),
+            (
+                "wasmLinearMemoryBytes",
+                stats.wasm_linear_memory_bytes as f64,
+            ),
+            ("spilledDiskBytes", stats.spilled_disk_bytes as f64),
+        ],
+        |v| v,
+    )?;
     // Pages never shrink: once past `maxWasmLinearBytes` they stay past it,
     // while `tryCommit` and `tryReclaimGlobalToBudget` may still succeed.
     Reflect::set(
@@ -1064,6 +1281,19 @@ fn ensure_expected_container_type(
     Err(JsValue::from_str(&msg))
 }
 
+fn resolve_typed_container_id(
+    doc: &LoroDocInner,
+    cid: &JsIntoContainerID,
+    expected: ContainerType,
+) -> JsResult<ContainerID> {
+    let container_id = js_value_to_container_id(cid, expected)?;
+    if !doc.has_container(&container_id) {
+        return Err(JsValue::from_str("The container does not exist in the doc"));
+    }
+    ensure_expected_container_type(&container_id, expected)?;
+    Ok(container_id)
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct StringID {
     peer: String,
@@ -1082,30 +1312,211 @@ struct ChangeMeta {
 }
 
 impl ChangeMeta {
+    fn from_parts(
+        lamport: Lamport,
+        length: u32,
+        id: ID,
+        deps: &Frontiers,
+        timestamp: i64,
+        message: Option<Arc<str>>,
+    ) -> Self {
+        Self {
+            lamport,
+            length,
+            peer: id.peer.to_string(),
+            counter: id.counter,
+            deps: deps
+                .iter()
+                .map(|dep| StringID {
+                    peer: dep.peer.to_string(),
+                    counter: dep.counter,
+                })
+                .collect(),
+            timestamp: timestamp as f64,
+            message,
+        }
+    }
+
+    fn from_loro(meta: &loro_internal::ChangeMeta) -> Self {
+        Self::from_parts(
+            meta.lamport,
+            meta.len as u32,
+            meta.id,
+            &meta.deps,
+            meta.timestamp,
+            meta.message.clone(),
+        )
+    }
+
+    fn from_change(c: &loro_internal::change::Change) -> Self {
+        Self::from_parts(
+            c.lamport(),
+            c.atom_len() as u32,
+            c.id(),
+            c.deps(),
+            c.timestamp(),
+            c.message().cloned(),
+        )
+    }
+
     fn to_js(&self) -> JsValue {
         let s = serde_wasm_bindgen::Serializer::new();
         self.serialize(&s).unwrap()
     }
-
-    fn from_loro(meta: &loro_internal::ChangeMeta) -> Self {
-        Self {
-            lamport: meta.lamport,
-            length: meta.len as u32,
-            peer: meta.id.peer.to_string(),
-            counter: meta.id.counter,
-            deps: meta
-                .deps
-                .iter()
-                .map(|id| StringID {
-                    peer: id.peer.to_string(),
-                    counter: id.counter,
-                })
-                .collect(),
-            timestamp: meta.timestamp as f64,
-            message: meta.message.clone(),
-        }
-    }
 }
+
+impl_doc_get_container! {
+    /// Get a LoroText by container id.
+    #[wasm_bindgen(js_name = "getText")]
+    get_text => get_text(Text) -> LoroText;
+    #[wasm_bindgen(js_name = "getMap", skip_typescript)]
+    get_map => get_map(Map) -> LoroMap;
+    #[wasm_bindgen(js_name = "getList", skip_typescript)]
+    get_list => get_list(List) -> LoroList;
+    #[wasm_bindgen(skip_typescript)]
+    getMovableList => get_movable_list(MovableList) -> LoroMovableList;
+    /// Get a LoroCounter by container id.
+    #[wasm_bindgen(js_name = "getCounter")]
+    get_counter => get_counter(Counter) -> LoroCounter;
+    #[wasm_bindgen(js_name = "getTree", skip_typescript)]
+    get_tree => get_tree(Tree) -> LoroTree;
+}
+
+delegate_wasm!(LoroDoc {
+    /// Enables editing in detached mode, which is disabled by default.
+    #[wasm_bindgen(js_name = "setDetachedEditing")]
+    fn set_detached_editing(&self, enable: bool) => self.doc.set_detached_editing(enable);
+    /// Whether the editing is enabled in detached mode.
+    #[wasm_bindgen(js_name = "isDetachedEditingEnabled")]
+    fn is_detached_editing_enabled(&self) -> bool => self.doc.is_detached_editing_enabled();
+    /// Set whether to record the timestamp of each change. Default is `false`.
+    #[wasm_bindgen(js_name = "setRecordTimestamp")]
+    fn set_record_timestamp(&self, auto_record: bool) => self.doc.set_record_timestamp(auto_record);
+    /// Maximum number of lazily loaded container values retained by handler reads.
+    #[wasm_bindgen(js_name = "getDecodedValueCacheLimit")]
+    fn decoded_value_cache_limit(&self) -> usize => self.doc.decoded_value_cache_limit();
+    /// If two continuous local changes are within (<=) the interval(**in seconds**), they will be merged into one change.
+    #[wasm_bindgen(js_name = "setChangeMergeInterval")]
+    fn set_change_merge_interval(&self, interval: f64) => self.doc.set_change_merge_interval(interval as i64);
+    /// Attach the document state to the latest known version.
+    fn attach(&self) -> JsResult<()> => self.doc.try_attach().map_err(Into::into);
+    /// Whether the document is detached from the latest version of `OpLog`.
+    #[wasm_bindgen(js_name = "isDetached")]
+    fn is_detached(&self) -> bool => self.doc.is_detached();
+    /// Detach the document state from the latest known version.
+    fn detach(&self) => self.doc.detach();
+    /// Checkout the `DocState` to the latest version of `OpLog`.
+    #[wasm_bindgen(js_name = "checkoutToLatest")]
+    fn checkout_to_latest(&self) -> JsResult<()> => self.doc.try_checkout_to_latest().map_err(Into::into);
+    /// Checkout the `DocState` to a specific version.
+    fn checkout(&self, frontiers: Vec<JsID>) -> JsResult<()> => self.doc.checkout(&ids_to_frontiers(frontiers)?).map_err(Into::into);
+    /// Peer ID of the current writer.
+    #[wasm_bindgen(js_name = "peerId", getter)]
+    fn peer_id(&self) -> u64 => self.doc.peer_id();
+    /// Get peer id in decimal string.
+    #[wasm_bindgen(js_name = "peerIdStr", getter)]
+    fn peer_id_str(&self) -> JsStrPeerID => peer_id_to_js(self.doc.peer_id());
+    /// Set the peer ID of the current writer.
+    #[wasm_bindgen(js_name = "setPeerId")]
+    fn set_peer_id(&self, peer_id: JsIntoPeerID) -> JsResult<()> => self.doc.set_peer_id(js_peer_to_peer(peer_id.into())?).map_err(Into::into);
+    #[wasm_bindgen(js_name = "_commitNoOpts", skip_typescript)]
+    fn commit_no_opts(&self) => { self.doc.commit_with(CommitOptions::default()); };
+    /// Get the number of operations in the pending transaction.
+    #[wasm_bindgen(js_name = "getPendingTxnLength")]
+    fn get_pending_txn_len(&self) -> usize => self.doc.get_pending_txn_len();
+    /// Set the commit message of the next commit
+    #[wasm_bindgen(js_name = "setNextCommitMessage")]
+    fn set_next_commit_message(&self, msg: &str) => self.doc.set_next_commit_message(msg);
+    /// Set the origin of the next commit
+    #[wasm_bindgen(js_name = "setNextCommitOrigin")]
+    fn set_next_commit_origin(&self, origin: &str) => self.doc.set_next_commit_origin(origin);
+    /// Set the timestamp of the next commit
+    #[wasm_bindgen(js_name = "setNextCommitTimestamp")]
+    fn set_next_commit_timestamp(&self, timestamp: f64) => self.doc.set_next_commit_timestamp(timestamp as i64);
+    /// Clear the options of the next commit
+    #[wasm_bindgen(js_name = "clearNextCommitOptions")]
+    fn clear_next_commit_options(&self) => self.doc.clear_next_commit_options();
+    /// Get deep value of the document with container id
+    #[wasm_bindgen(js_name = "getDeepValueWithID")]
+    fn get_deep_value_with_id(&self) -> JsValue => self.doc.get_deep_value_with_id().into();
+    /// Get the version vector of the current document state.
+    fn version(&self) -> JsResult<VersionVector> => Ok(VersionVector(self.doc.try_state_vv()?));
+    /// The doc only contains the history since this version.
+    #[wasm_bindgen(js_name = "shallowSinceVV")]
+    fn shallow_since_vv(&self) -> VersionVector => VersionVector(InternalVersionVector::from_im_vv(&self.doc.shallow_since_vv()));
+    /// Check if the doc contains the full history.
+    #[wasm_bindgen(js_name = "isShallow")]
+    fn is_shallow(&self) -> bool => self.doc.is_shallow();
+    /// The doc only contains the history since this version.
+    #[wasm_bindgen(js_name = "shallowSinceFrontiers")]
+    fn shallow_since_frontiers(&self) -> JsResult<JsIDs> => frontiers_to_ids(&self.doc.shallow_since_frontiers());
+    /// Get the version vector of the latest known version in OpLog.
+    #[wasm_bindgen(js_name = "oplogVersion")]
+    fn oplog_version(&self) -> VersionVector => VersionVector(self.doc.oplog_vv());
+    /// Get the frontiers of the current document state.
+    fn frontiers(&self) -> JsResult<JsIDs> => frontiers_to_ids(&self.doc.state_frontiers());
+    /// Get the frontiers of the latest version in OpLog.
+    #[wasm_bindgen(js_name = "oplogFrontiers")]
+    fn oplog_frontiers(&self) -> JsResult<JsIDs> => frontiers_to_ids(&self.doc.oplog_frontiers());
+    /// Compare the version of the OpLog with the specified frontiers.
+    #[wasm_bindgen(js_name = "cmpWithFrontiers")]
+    fn cmp_with_frontiers(&self, frontiers: Vec<JsID>) -> JsResult<i32> => Ok(ordering_to_i32(self.doc.cmp_with_frontiers(&ids_to_frontiers(frontiers)?)));
+    /// Export remote updates still waiting for missing causal dependencies.
+    #[wasm_bindgen(js_name = "exportPendingUpdates")]
+    fn export_pending_updates(&self) -> JsResult<Option<Vec<u8>>> => self.doc.export_pending_updates().map_err(Into::into);
+    /// @deprecated Use `importBatch` instead.
+    #[wasm_bindgen(js_name = "importUpdateBatch")]
+    fn import_update_batch(&self, data: JsBinaryArray) -> JsResult<JsImportStatus> => self.import_batch(data);
+    /// Free the cached history index built for fast time-travel / checkout.
+    #[wasm_bindgen(js_name = "freeHistoryCache")]
+    fn free_history_cache(&self) => self.doc.free_history_cache();
+    /// Free cached diff calculator state kept across checkouts and edits.
+    #[wasm_bindgen(js_name = "freeDiffCalculator")]
+    fn free_diff_calculator(&self) => self.doc.free_diff_calculator();
+    /// Encode uncompacted changes into the KV change store and drop parsed ops from memory.
+    #[wasm_bindgen(js_name = "compactChangeStore")]
+    fn compact_change_store(&self) => self.doc.compact_change_store();
+    /// Configure memory watermarks, cache caps, and hard quotas for this document.
+    #[wasm_bindgen(js_name = "setMemoryBudget")]
+    fn set_memory_budget(&self, budget: JsMemoryBudget) -> JsResult<()> => { self.doc.set_memory_budget(js_to_memory_budget(budget)?); Ok(()) };
+    /// Get a snapshot of this document's current `MemoryBudget` configuration.
+    #[wasm_bindgen(js_name = "getMemoryBudget")]
+    fn get_memory_budget(&self) -> JsResult<JsMemoryBudget> => Ok(memory_budget_to_js(&self.doc.memory_budget())?.into());
+    /// Get estimated RAM and spilled byte usage across this document's subsystems.
+    #[wasm_bindgen(js_name = "memoryStats")]
+    fn memory_stats(&self) -> JsResult<JsDocMemoryStats> => Ok(doc_memory_stats_to_js(&self.doc.memory_stats())?.into());
+    /// Aggressively reclaim caches and demote cold container states, returning estimated freed bytes.
+    #[wasm_bindgen(js_name = "reclaimMemory")]
+    fn reclaim_memory(&self) -> f64 => self.doc.reclaim_memory() as f64;
+    /// Reclaim memory and throw `MemoryLimitExceededError` if usage still exceeds `maxDocBytes`.
+    #[wasm_bindgen(js_name = "tryReclaimToBudget")]
+    fn try_reclaim_to_budget(&self) -> JsResult<JsDocMemoryStats> => Ok(doc_memory_stats_to_js(&self.doc.try_reclaim_to_budget()?)?.into());
+    /// Get the shallow json format of the document state.
+    #[wasm_bindgen(js_name = "getShallowValue")]
+    fn get_shallow_value(&self) -> JsResult<JsLoroRootShallowValue> => Ok(JsValue::from(self.doc.get_value()).into());
+    /// Get the json format of the entire document state.
+    #[wasm_bindgen(js_name = "toJSON")]
+    fn to_json(&self) -> JsResult<JsValue> => to_json::doc_to_json_js_value(&self.doc);
+    /// Debug the size of the history
+    #[wasm_bindgen(js_name = "debugHistory")]
+    fn debug_history(&self) => console_log!("{:#?}", self.doc.oplog().lock().diagnose_size());
+    /// Get the number of changes in the oplog.
+    fn changeCount(&self) -> usize => self.doc.oplog().lock().len_changes();
+    /// Get the number of ops in the oplog.
+    fn opCount(&self) -> usize => self.doc.len_ops();
+    /// Convert a version vector to frontiers
+    #[wasm_bindgen(js_name = "vvToFrontiers")]
+    fn vv_to_frontiers(&self, vv: &VersionVector) -> JsResult<JsIDs> => frontiers_to_ids(&self.doc.try_vv_to_frontiers(&vv.0)?);
+    /// Revert the document to the given frontiers.
+    #[wasm_bindgen(js_name = "revertTo")]
+    fn revert_to(&self, frontiers: Vec<JsID>) -> JsResult<()> => self.doc.revert_to(&ids_to_frontiers(frontiers)?).map_err(Into::into);
+    /// Get the pending operations from the current transaction in JSON format
+    fn getUncommittedOpsAsJson(&self) -> JsResult<Option<JsJsonSchema>> => self.doc.get_uncommitted_ops_as_json().map(loro_json_schema_to_js_json_schema).transpose();
+    /// Delete all content from a root container and hide it from the document.
+    fn deleteRootContainer(&self, cid: JsContainerID) -> JsResult<()> => { self.doc.delete_root_container(cid.to_owned().try_into()?); Ok(()) };
+    /// Set whether to hide empty root containers.
+    fn setHideEmptyRootContainers(&self, hide: bool) -> JsResult<()> => { self.doc.set_hide_empty_root_containers(hide); Ok(()) };
+});
 
 #[wasm_bindgen]
 impl LoroDoc {
@@ -1122,159 +1533,31 @@ impl LoroDoc {
         }
     }
 
-    /// Enables editing in detached mode, which is disabled by default.
-    ///
-    /// The doc enter detached mode after calling `detach` or checking out a non-latest version.
-    ///
-    /// # Important Notes:
-    ///
-    /// - This mode uses a different PeerID for each checkout.
-    /// - Ensure no concurrent operations share the same PeerID if set manually.
-    /// - Importing does not affect the document's state or version; changes are
-    ///   recorded in the [OpLog] only. Call `checkout` to apply changes.
-    #[wasm_bindgen(js_name = "setDetachedEditing")]
-    pub fn set_detached_editing(&self, enable: bool) {
-        self.doc.set_detached_editing(enable);
-    }
-
-    /// Whether the editing is enabled in detached mode.
-    ///
-    /// The doc enter detached mode after calling `detach` or checking out a non-latest version.
-    ///
-    /// # Important Notes:
-    ///
-    /// - This mode uses a different PeerID for each checkout.
-    /// - Ensure no concurrent operations share the same PeerID if set manually.
-    /// - Importing does not affect the document's state or version; changes are
-    ///   recorded in the [OpLog] only. Call `checkout` to apply changes.
-    #[wasm_bindgen(js_name = "isDetachedEditingEnabled")]
-    pub fn is_detached_editing_enabled(&self) -> bool {
-        self.doc.is_detached_editing_enabled()
-    }
-
-    /// Set whether to record the timestamp of each change. Default is `false`.
-    ///
-    /// If enabled, the Unix timestamp (in seconds) will be recorded for each change automatically.
-    ///
-    /// You can also set each timestamp manually when you commit a change.
-    /// The timestamp manually set will override the automatic one.
-    ///
-    /// NOTE: Timestamps are forced to be in ascending order in the OpLog's history.
-    /// If you commit a new change with a timestamp that is less than the existing one,
-    /// the largest existing timestamp will be used instead.
-    #[wasm_bindgen(js_name = "setRecordTimestamp")]
-    pub fn set_record_timestamp(&self, auto_record: bool) {
-        self.doc.set_record_timestamp(auto_record);
-    }
-
-    /// Maximum number of lazily loaded container values retained by handler reads.
-    /// The default is 2048.
-    #[wasm_bindgen(js_name = "getDecodedValueCacheLimit")]
-    pub fn decoded_value_cache_limit(&self) -> usize {
-        self.doc.decoded_value_cache_limit()
-    }
-
     /// Set how many lazily loaded container values handler reads may cache.
-    ///
-    /// The default is 2048. A larger finite limit trades memory for faster repeated
-    /// reads of large imported snapshots. Zero disables this cache. Lowering the
-    /// limit immediately evicts excess cached values without losing local edits.
-    ///
-    /// This counts cached values, not bytes or all document state: modified
-    /// containers and materialized tree state are outside this bound. Bulk reads
-    /// such as `doc.toJSON()` do not populate this cache.
-    ///
-    /// The setting is local to this document, is copied independently by forks,
-    /// and is not encoded in snapshots or updates. `limit` must be a finite
-    /// integer between 0 and 4294967295 (inclusive); Infinity is not supported.
     #[wasm_bindgen(js_name = "setDecodedValueCacheLimit")]
     pub fn set_decoded_value_cache_limit(&self, limit: f64) -> JsResult<()> {
-        if !limit.is_finite() || limit < 0.0 || limit.fract() != 0.0 || limit > u32::MAX as f64 {
-            return Err(JsError::new(
-                "Decoded value cache limit must be a finite integer between 0 and 4294967295",
-            )
-            .into());
-        }
-        self.doc.set_decoded_value_cache_limit(limit as usize);
+        let limit = validate_non_neg_int(
+            limit,
+            u32::MAX as f64,
+            "Decoded value cache limit must be a finite integer between 0 and 4294967295",
+        )? as usize;
+        self.doc.set_decoded_value_cache_limit(limit);
         Ok(())
     }
 
-    /// If two continuous local changes are within (<=) the interval(**in seconds**), they will be merged into one change.
-    ///
-    /// The default value is 1_000 seconds.
-    ///
-    /// By default, we record timestamps in seconds for each change. So if the merge interval is 1, and changes A and B
-    /// have timestamps of 3 and 4 respectively, then they will be merged into one change
-    #[wasm_bindgen(js_name = "setChangeMergeInterval")]
-    pub fn set_change_merge_interval(&self, interval: f64) {
-        self.doc.set_change_merge_interval(interval as i64);
-    }
-
     /// Set the rich text format configuration of the document.
-    ///
-    /// You need to config it if you use rich text `mark` method.
-    /// Specifically, you need to config the `expand` property of each style.
-    ///
-    /// Expand is used to specify the behavior of expanding when new text is inserted at the
-    /// beginning or end of the style.
-    ///
-    /// You can specify the `expand` option to set the behavior when inserting text at the boundary of the range.
-    ///
-    /// - `after`(default): when inserting text right after the given range, the mark will be expanded to include the inserted text
-    /// - `before`: when inserting text right before the given range, the mark will be expanded to include the inserted text
-    /// - `none`: the mark will not be expanded to include the inserted text at the boundaries
-    /// - `both`: when inserting text either right before or right after the given range, the mark will be expanded to include the inserted text
-    ///
-    /// @example
-    /// ```ts
-    /// const doc = new LoroDoc();
-    /// doc.configTextStyle({
-    ///   bold: { expand: "after" },
-    ///   link: { expand: "before" }
-    /// });
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello World!");
-    /// text.mark({ start: 0, end: 5 }, "bold", true);
-    /// expect(text.toDelta()).toStrictEqual([
-    ///   {
-    ///     insert: "Hello",
-    ///     attributes: {
-    ///       bold: true,
-    ///     },
-    ///   },
-    ///   {
-    ///     insert: " World!",
-    ///   },
-    /// ] as Delta<string>[]);
-    /// ```
     #[wasm_bindgen(js_name = "configTextStyle")]
     pub fn config_text_style(&self, styles: JsTextStyles) -> JsResult<()> {
         let mut style_config = StyleConfigMap::new();
-        // read key value pair in styles
         for key in Reflect::own_keys(&styles)?.iter() {
             let value = Reflect::get(&styles, &key)?;
             let key = key
                 .as_string()
                 .ok_or_else(|| JsError::new("Text style key must be a string"))?;
-            // Assert value is an object, otherwise throw an error with desc
             if !value.is_object() {
                 return Err("Text style config format error".into());
             }
-            // read expand value from value
-            let expand = Reflect::get(&value, &"expand".into())
-                .map_err(|_| JsError::new("`expand` not specified"))?;
-            let expand_str = expand
-                .as_string()
-                .ok_or_else(|| JsError::new("`expand` must be a string"))?;
-            // read allowOverlap value from value
-            style_config.insert(
-                key.into(),
-                StyleConfig {
-                    expand: ExpandType::try_from_str(&expand_str).ok_or_else(|| {
-                        JsError::new("`expand` must be one of `none`, `start`, `end`, `both`")
-                    })?,
-                },
-            );
+            style_config.insert(key.into(), parse_style_config(&value)?);
         }
 
         self.doc.config_text_style(style_config);
@@ -1282,44 +1565,18 @@ impl LoroDoc {
     }
 
     /// Configures the default text style for the document.
-    ///
-    /// This method sets the default text style configuration for the document when using LoroText.
-    /// If `None` is provided, the default style is reset.
     #[wasm_bindgen(js_name = "configDefaultTextStyle")]
     pub fn config_default_text_style(&self, style: JsTextStyle) -> JsResult<()> {
-        let mut style_config = StyleConfig::new();
         if style.is_undefined() {
             self.doc.config_default_text_style(None);
         } else {
-            let value = style.obj;
-            let expand = Reflect::get(&value, &"expand".into())
-                .map_err(|_| JsError::new("`expand` not specified"))?;
-            let expand_str = expand
-                .as_string()
-                .ok_or_else(|| JsError::new("`expand` must be a string"))?;
-
-            style_config.expand = ExpandType::try_from_str(&expand_str).ok_or_else(|| {
-                JsError::new("`expand` must be one of `none`, `start`, `end`, `both`")
-            })?;
-
-            self.doc.config_default_text_style(Some(style_config));
+            self.doc
+                .config_default_text_style(Some(parse_style_config(&style.obj)?));
         }
         Ok(())
     }
+
     /// Create a loro document from the snapshot.
-    ///
-    /// @see You can learn more [here](https://loro.dev/docs/tutorial/encoding).
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt"
-    ///
-    /// const doc = new LoroDoc();
-    /// // ...
-    /// const bytes = doc.export({ mode: "snapshot" });
-    /// const loro = LoroDoc.fromSnapshot(bytes);
-    /// ```
-    ///
     #[wasm_bindgen(js_name = "fromSnapshot")]
     pub fn from_snapshot(snapshot: Vec<u8>) -> JsResult<LoroDoc> {
         let doc = LoroDocInner::from_snapshot_bytes(Bytes::from(snapshot))?;
@@ -1330,88 +1587,7 @@ impl LoroDoc {
         })
     }
 
-    /// Attach the document state to the latest known version.
-    ///
-    /// > The document becomes detached during a `checkout` operation.
-    /// > Being `detached` implies that the `DocState` is not synchronized with the latest version of the `OpLog`.
-    /// > In a detached state, the document is not editable, and any `import` operations will be
-    /// > recorded in the `OpLog` without being applied to the `DocState`.
-    ///
-    /// This method has the same effect as invoking `checkoutToLatest`.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// const frontiers = doc.frontiers();
-    /// text.insert(0, "Hello World!");
-    /// doc.checkout(frontiers);
-    /// // you need call `attach()` or `checkoutToLatest()` before changing the doc.
-    /// doc.attach();
-    /// text.insert(0, "Hi");
-    /// ```
-    ///
-    /// @throws When the latest version cannot be checked out, such as when a forged
-    /// update imported while detached is rejected by the state. The doc stays detached
-    /// and usable. It used to trap.
-    pub fn attach(&self) -> JsResult<()> {
-        self.doc.try_attach()?;
-        Ok(())
-    }
-
-    /// `detached` indicates that the `DocState` is not synchronized with the latest version of `OpLog`.
-    ///
-    /// > The document becomes detached during a `checkout` operation.
-    /// > Being `detached` implies that the `DocState` is not synchronized with the latest version of the `OpLog`.
-    /// > In a detached state, the document is not editable by default, and any `import` operations will be
-    /// > recorded in the `OpLog` without being applied to the `DocState`.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// const frontiers = doc.frontiers();
-    /// text.insert(0, "Hello World!");
-    /// console.log(doc.isDetached());  // false
-    /// doc.checkout(frontiers);
-    /// console.log(doc.isDetached());  // true
-    /// doc.attach();
-    /// console.log(doc.isDetached());  // false
-    /// ```
-    ///
-    #[wasm_bindgen(js_name = "isDetached")]
-    pub fn is_detached(&self) -> bool {
-        self.doc.is_detached()
-    }
-
-    /// Detach the document state from the latest known version.
-    ///
-    /// After detaching, all import operations will be recorded in the `OpLog` without being applied to the `DocState`.
-    /// When `detached`, the document is not editable.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// doc.detach();
-    /// console.log(doc.isDetached());  // true
-    /// ```
-    pub fn detach(&self) {
-        self.doc.detach()
-    }
-
     /// Duplicate the document with a different PeerID.
-    /// The fork inherits an independent copy of the document memory budget.
-    ///
-    /// The time complexity and space complexity of this operation are both O(n),
-    ///
-    /// When called in detached mode, it will fork at the current state frontiers.
-    /// It will have the same effect as `forkAt(&self.frontiers())`.
     pub fn fork(&self) -> Self {
         Self {
             doc: self.doc.fork(),
@@ -1420,8 +1596,6 @@ impl LoroDoc {
     }
 
     /// Creates a new LoroDoc at a specified version (Frontiers)
-    ///
-    /// The created doc will only contain the history before the specified frontiers.
     #[wasm_bindgen(js_name = "forkAt")]
     pub fn fork_at(&self, frontiers: Vec<JsID>) -> JsResult<LoroDoc> {
         Ok(Self {
@@ -1430,76 +1604,22 @@ impl LoroDoc {
         })
     }
 
-    /// Checkout the `DocState` to the latest version of `OpLog`.
-    ///
-    /// > The document becomes detached during a `checkout` operation.
-    /// > Being `detached` implies that the `DocState` is not synchronized with the latest version of the `OpLog`.
-    /// > In a detached state, the document is not editable by default, and any `import` operations will be
-    /// > recorded in the `OpLog` without being applied to the `DocState`.
-    ///
-    /// This has the same effect as `attach`.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// const frontiers = doc.frontiers();
-    /// text.insert(0, "Hello World!");
-    /// doc.checkout(frontiers);
-    /// // you need call `checkoutToLatest()` or `attach()` before changing the doc.
-    /// doc.checkoutToLatest();
-    /// text.insert(0, "Hi");
-    /// ```
-    ///
-    /// @throws When the latest version cannot be checked out, as `attach`.
-    #[wasm_bindgen(js_name = "checkoutToLatest")]
-    pub fn checkout_to_latest(&self) -> JsResult<()> {
-        self.doc.try_checkout_to_latest()?;
-        Ok(())
-    }
-
     /// Visit all the ancestors of the changes in causal order.
-    ///
-    /// @param ids - the changes to visit
-    /// @param f - the callback function, return `true` to continue visiting, return `false` to stop
     #[wasm_bindgen(js_name = "travelChangeAncestors")]
     pub fn travel_change_ancestors(
         &self,
         ids: Vec<JsID>,
         f: JsTravelChangeFunction,
     ) -> JsResult<()> {
-        let f: js_sys::Function = match f.dyn_into::<js_sys::Function>() {
-            Ok(f) => f,
-            Err(_) => return Err(JsValue::from_str("Expected a function")),
-        };
+        let f: js_sys::Function = f
+            .dyn_into::<js_sys::Function>()
+            .map_err(|_| JsValue::from_str("Expected a function"))?;
         let observer = observer::Observer::new(f);
-        let ids: Result<Vec<_>, _> = ids.into_iter().map(js_id_to_id).collect();
-        let ids = ids?;
+        let ids: Vec<_> = ids.into_iter().map(js_id_to_id).collect::<Result<_, _>>()?;
         self.doc
             .travel_change_ancestors(&ids, &mut |meta| {
-                let res = match observer.call1(
-                    &ChangeMeta {
-                        lamport: meta.lamport,
-                        length: meta.len as u32,
-                        peer: meta.id.peer.to_string(),
-                        counter: meta.id.counter,
-                        deps: meta
-                            .deps
-                            .iter()
-                            .map(|id| StringID {
-                                peer: id.peer.to_string(),
-                                counter: id.counter,
-                            })
-                            .collect(),
-                        timestamp: meta.timestamp as f64,
-                        message: meta.message,
-                    }
-                    .to_js(),
-                ) {
-                    Ok(v) => v,
-                    Err(_) => return ControlFlow::Continue(()),
+                let Ok(res) = observer.call1(&ChangeMeta::from_loro(&meta).to_js()) else {
+                    return ControlFlow::Continue(());
                 };
                 if res.as_bool().unwrap_or(true) {
                     ControlFlow::Continue(())
@@ -1511,183 +1631,43 @@ impl LoroDoc {
     }
 
     /// Find the op id spans that between the `from` version and the `to` version.
-    ///
-    /// You can combine it with `exportJsonInIdSpan` to get the changes between two versions.
-    ///
-    /// You can use it to travel all the changes from `from` to `to`. `from` and `to` are frontiers,
-    /// and they can be concurrent to each other. You can use it to find all the changes related to an event:
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const docA = new LoroDoc();
-    /// docA.setPeerId("1");
-    /// const docB = new LoroDoc();
-    ///
-    /// docA.getText("text").update("Hello");
-    /// docA.commit();
-    /// const snapshot = docA.export({ mode: "snapshot" });
-    /// let done = false;
-    /// docB.subscribe(e => {
-    ///   const spans = docB.findIdSpansBetween(e.from, e.to);
-    ///   const changes = docB.exportJsonInIdSpan(spans.forward[0]);
-    ///   console.log(changes);
-    ///   // [{
-    ///   //   id: "0@1",
-    ///   //   timestamp: expect.any(Number),
-    ///   //   deps: [],
-    ///   //   lamport: 0,
-    ///   //   msg: undefined,
-    ///   //   ops: [{
-    ///   //     container: "cid:root-text:Text",
-    ///   //     counter: 0,
-    ///   //     content: {
-    ///   //       type: "insert",
-    ///   //       pos: 0,
-    ///   //       text: "Hello"
-    ///   //     }
-    ///   //   }]
-    ///   // }]
-    /// });
-    /// docB.import(snapshot);
-    /// ```
     #[wasm_bindgen(js_name = "findIdSpansBetween")]
     pub fn find_id_spans_between(
         &self,
         from: Vec<JsID>,
         to: Vec<JsID>,
     ) -> JsResult<JsVersionVectorDiff> {
-        fn id_span_to_js(v: IdSpan) -> JsValue {
-            let obj = Object::new();
-            js_sys::Reflect::set(&obj, &"peer".into(), &JsValue::from(v.peer.to_string())).unwrap();
-            js_sys::Reflect::set(&obj, &"counter".into(), &JsValue::from(v.counter.start)).unwrap();
-            js_sys::Reflect::set(
-                &obj,
-                &"length".into(),
-                &JsValue::from(v.counter.end - v.counter.start),
-            )
-            .unwrap();
-            obj.into()
-        }
-
-        fn id_span_vector_to_js(v: IdSpanVector) -> JsValue {
+        fn id_span_vector_to_js(v: IdSpanVector) -> JsResult<JsValue> {
             let arr = Array::new();
             for (peer, span) in v.iter() {
-                let v = id_span_to_js(IdSpan {
-                    peer: *peer,
-                    counter: *span,
-                });
-                arr.push(&v);
+                let item = js_obj!(
+                    "peer" => peer.to_string(),
+                    "counter" => span.start,
+                    "length" => span.end - span.start,
+                );
+                arr.push(&item);
             }
-            arr.into()
+            Ok(arr.into())
         }
 
         let from = ids_to_frontiers(from)?;
         let to = ids_to_frontiers(to)?;
         let diff = self.doc.try_find_id_spans_between(&from, &to)?;
-        let obj = Object::new();
-
-        js_sys::Reflect::set(&obj, &"retreat".into(), &id_span_vector_to_js(diff.retreat)).unwrap();
-        js_sys::Reflect::set(&obj, &"forward".into(), &id_span_vector_to_js(diff.forward)).unwrap();
-        let v: JsValue = obj.into();
-        Ok(v.into())
-    }
-
-    /// Checkout the `DocState` to a specific version.
-    ///
-    /// > The document becomes detached during a `checkout` operation.
-    /// > Being `detached` implies that the `DocState` is not synchronized with the latest version of the `OpLog`.
-    /// > In a detached state, the document is not editable, and any `import` operations will be
-    /// > recorded in the `OpLog` without being applied to the `DocState`.
-    ///
-    /// You should call `attach` to attach the `DocState` to the latest version of `OpLog`.
-    ///
-    /// @param frontiers - the specific frontiers
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// const frontiers = doc.frontiers();
-    /// text.insert(0, "Hello World!");
-    /// doc.checkout(frontiers);
-    /// console.log(doc.toJSON()); // {"text": ""}
-    /// ```
-    pub fn checkout(&self, frontiers: Vec<JsID>) -> JsResult<()> {
-        self.doc.checkout(&ids_to_frontiers(frontiers)?)?;
-        Ok(())
-    }
-
-    /// Peer ID of the current writer.
-    #[wasm_bindgen(js_name = "peerId", getter)]
-    pub fn peer_id(&self) -> u64 {
-        self.doc.peer_id()
-    }
-
-    /// Get peer id in decimal string.
-    #[wasm_bindgen(js_name = "peerIdStr", getter)]
-    pub fn peer_id_str(&self) -> JsStrPeerID {
-        let v: JsValue = format!("{}", self.doc.peer_id()).into();
-        v.into()
-    }
-
-    /// Set the peer ID of the current writer.
-    ///
-    /// It must be a number, a BigInt, or a decimal string that can be parsed to a unsigned 64-bit integer.
-    ///
-    /// Note: use it with caution. You need to make sure there is not chance that two peers
-    /// have the same peer ID. Otherwise, we cannot ensure the consistency of the document.
-    #[wasm_bindgen(js_name = "setPeerId")]
-    pub fn set_peer_id(&self, peer_id: JsIntoPeerID) -> JsResult<()> {
-        let id = js_peer_to_peer(peer_id.into())?;
-        self.doc.set_peer_id(id)?;
-        Ok(())
+        let obj = js_obj!(
+            "retreat" => id_span_vector_to_js(diff.retreat)?,
+            "forward" => id_span_vector_to_js(diff.forward)?,
+        );
+        Ok(JsValue::from(obj).into())
     }
 
     /// Commit the cumulative auto-committed transaction.
-    ///
-    /// You can specify the `origin`, `timestamp`, and `message` of the commit.
-    ///
-    /// - The `origin` is used to mark the event
-    /// - The `message` works like a git commit message, which will be recorded and synced to peers
-    /// - The `timestamp` is the number of seconds that have elapsed since 00:00:00 UTC on January 1, 1970.
-    ///   It defaults to `Date.now() / 1000` when timestamp recording is enabled
-    ///
-    /// The events will be emitted after a transaction is committed. A transaction is committed when:
-    ///
-    /// - `doc.commit()` is called.
-    /// - `doc.export(mode)` is called.
-    /// - `doc.import(data)` is called.
-    /// - `doc.checkout(version)` is called.
-    ///
-    /// NOTE: Timestamps are forced to be in ascending order.
-    /// If you commit a new change with a timestamp that is less than the existing one,
-    /// the largest existing timestamp will be used instead.
-    ///
-    /// NOTE: The `origin` will not be persisted, but the `message` will.
-    ///
-    /// Behavior on empty commits:
-    /// - This method is an explicit commit. If the pending transaction is empty, any provided
-    ///   options (message/timestamp/origin) are swallowed and will not carry over to the next commit.
-    /// - Implicit commits triggered by `export`/`checkout` act as processing barriers. If the
-    ///   transaction is empty in those cases, `message`/`timestamp`/`origin` are preserved for the
-    ///   next commit.
     pub fn commit(&self, options: Option<JsCommitOption>) -> JsResult<()> {
-        if let Some(options) = options {
-            let options = js_commit_option_to_commit_options(options)?;
-            self.doc.commit_with(options);
-        } else {
-            self.doc.commit_with(CommitOptions::default());
-        }
+        let options = match options {
+            Some(options) => js_commit_option_to_commit_options(options)?,
+            None => CommitOptions::default(),
+        };
+        self.doc.commit_with(options);
         Ok(())
-    }
-
-    #[wasm_bindgen(js_name = "_commitNoOpts", skip_typescript)]
-    pub fn commit_no_opts(&self) {
-        self.doc.commit_with(CommitOptions::default());
     }
 
     #[wasm_bindgen(js_name = "_pendingFlagBox", skip_typescript)]
@@ -1696,315 +1676,59 @@ impl LoroDoc {
     }
 
     /// Commit the pending auto-commit transaction, enforcing `MemoryBudget.maxDocBytes`.
-    ///
-    /// If committing would exceed `maxDocBytes` after cache and cold-state reclamation,
-    /// uncommitted operations since the budget was armed are rolled back atomically without
-    /// firing subscribers and a `MemoryLimitExceededError` is thrown.
     #[wasm_bindgen(js_name = "tryCommit")]
     pub fn try_commit(&self, options: Option<JsCommitOption>) -> JsResult<()> {
         if let Some(options) = options {
-            let options = js_commit_option_to_commit_options(options)?;
-            self.doc.try_commit_with(options)?;
+            self.doc
+                .try_commit_with(js_commit_option_to_commit_options(options)?)?;
         } else {
             self.doc.try_commit()?;
         }
         Ok(())
     }
 
-    /// Get the number of operations in the pending transaction.
-    ///
-    /// The pending transaction is the one that is not committed yet. It will be committed
-    /// automatically after calling `doc.commit()`, `doc.export(mode)` or `doc.checkout(version)`.
-    #[wasm_bindgen(js_name = "getPendingTxnLength")]
-    pub fn get_pending_txn_len(&self) -> usize {
-        self.doc.get_pending_txn_len()
-    }
-
-    /// Get a LoroText by container id.
-    ///
-    /// The object returned is a new js object each time because it need to cross
-    /// the WASM boundary.
-    ///
-    /// If the container does not exist, an error will be thrown.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// ```
-    #[wasm_bindgen(js_name = "getText")]
-    pub fn get_text(&self, cid: &JsIntoContainerID) -> JsResult<LoroText> {
-        let container_id = js_value_to_container_id(cid, ContainerType::Text)?;
-        if !self.doc.has_container(&container_id) {
-            return Err(JsValue::from_str("The container does not exist in the doc"));
-        }
-        ensure_expected_container_type(&container_id, ContainerType::Text)?;
-        Ok(LoroText {
-            handler: self.doc.get_text(container_id),
-        })
-    }
-
-    /// Get a LoroMap by container id
-    ///
-    /// The object returned is a new js object each time because it need to cross
-    /// the WASM boundary.
-    ///
-    /// If the container does not exist, an error will be thrown.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// ```
-    #[wasm_bindgen(js_name = "getMap", skip_typescript)]
-    pub fn get_map(&self, cid: &JsIntoContainerID) -> JsResult<LoroMap> {
-        let container_id = js_value_to_container_id(cid, ContainerType::Map)?;
-        if !self.doc.has_container(&container_id) {
-            return Err(JsValue::from_str("The container does not exist in the doc"));
-        }
-        ensure_expected_container_type(&container_id, ContainerType::Map)?;
-        Ok(LoroMap {
-            handler: self.doc.get_map(container_id),
-        })
-    }
-
-    /// Get a LoroList by container id
-    ///
-    /// The object returned is a new js object each time because it need to cross
-    /// the WASM boundary.
-    ///
-    /// If the container does not exist, an error will be thrown.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// ```
-    #[wasm_bindgen(js_name = "getList", skip_typescript)]
-    pub fn get_list(&self, cid: &JsIntoContainerID) -> JsResult<LoroList> {
-        let container_id = js_value_to_container_id(cid, ContainerType::List)?;
-        if !self.doc.has_container(&container_id) {
-            return Err(JsValue::from_str("The container does not exist in the doc"));
-        }
-        ensure_expected_container_type(&container_id, ContainerType::List)?;
-        Ok(LoroList {
-            handler: self.doc.get_list(container_id),
-        })
-    }
-
-    /// Get a LoroMovableList by container id
-    ///
-    /// The object returned is a new js object each time because it need to cross
-    /// the WASM boundary.
-    ///
-    /// If the container does not exist, an error will be thrown.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getMovableList("list");
-    /// ```
-    #[wasm_bindgen(skip_typescript)]
-    pub fn getMovableList(&self, cid: &JsIntoContainerID) -> JsResult<LoroMovableList> {
-        let container_id = js_value_to_container_id(cid, ContainerType::MovableList)?;
-        if !self.doc.has_container(&container_id) {
-            return Err(JsValue::from_str("The container does not exist in the doc"));
-        }
-        ensure_expected_container_type(&container_id, ContainerType::MovableList)?;
-        Ok(LoroMovableList {
-            handler: self.doc.get_movable_list(container_id),
-        })
-    }
-
-    /// Get a LoroCounter by container id
-    ///
-    /// If the container does not exist, an error will be thrown.
-    ///
-    #[wasm_bindgen(js_name = "getCounter")]
-    pub fn get_counter(&self, cid: &JsIntoContainerID) -> JsResult<LoroCounter> {
-        let container_id = js_value_to_container_id(cid, ContainerType::Counter)?;
-        if !self.doc.has_container(&container_id) {
-            return Err(JsValue::from_str("The container does not exist in the doc"));
-        }
-        ensure_expected_container_type(&container_id, ContainerType::Counter)?;
-        Ok(LoroCounter {
-            handler: self.doc.get_counter(container_id),
-        })
-    }
-
-    /// Get a LoroTree by container id
-    ///
-    /// The object returned is a new js object each time because it need to cross
-    /// the WASM boundary.
-    ///
-    /// If the container does not exist, an error will be thrown.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// ```
-    #[wasm_bindgen(js_name = "getTree", skip_typescript)]
-    pub fn get_tree(&self, cid: &JsIntoContainerID) -> JsResult<LoroTree> {
-        let container_id = js_value_to_container_id(cid, ContainerType::Tree)?;
-        if !self.doc.has_container(&container_id) {
-            return Err(JsValue::from_str("The container does not exist in the doc"));
-        }
-        ensure_expected_container_type(&container_id, ContainerType::Tree)?;
-        Ok(LoroTree {
-            handler: self.doc.get_tree(container_id),
-        })
-    }
-
     /// Check if the doc contains the target container.
-    ///
-    /// A root container always exists, while a normal container exists
-    /// if it has ever been created on the doc.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroMap, LoroText, LoroList } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// doc.setPeerId("1");
-    /// const text = doc.getMap("map").setContainer("text", new LoroText());
-    /// const list = doc.getMap("map").setContainer("list", new LoroList());
-    /// expect(doc.isContainerExists("cid:root-map:Map")).toBe(true);
-    /// expect(doc.isContainerExists("cid:0@1:Text")).toBe(true);
-    /// expect(doc.isContainerExists("cid:1@1:List")).toBe(true);
-    ///
-    /// const doc2 = new LoroDoc();
-    /// // Containers exist, as long as the history or the doc state include it
-    /// doc.detach();
-    /// doc2.import(doc.export({ mode: "update" }));
-    /// expect(doc2.isContainerExists("cid:root-map:Map")).toBe(true);
-    /// expect(doc2.isContainerExists("cid:0@1:Text")).toBe(true);
-    /// expect(doc2.isContainerExists("cid:1@1:List")).toBe(true);
-    /// ```
     pub fn hasContainer(&self, container_id: JsContainerID) -> bool {
-        let container_id: ContainerID = match container_id.to_owned().try_into() {
-            Ok(id) => id,
-            Err(_) => return false,
+        let Ok(container_id) = ContainerID::try_from(container_id.to_owned()) else {
+            return false;
         };
         self.doc.has_container(&container_id)
     }
 
     /// Get the container corresponding to the container id.
-    ///
-    /// If the container does not exist, it returns `undefined`.
-    ///
-    /// A mergeable container (created via `ensureMergeableMap` and friends) is resolvable
-    /// right after it has been ensured — even before any op is written into it — for as
-    /// long as the parent map's child ref is alive. A mergeable container id that was
-    /// never ensured on this doc resolves to `undefined`.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// let text = doc.getText("text");
-    /// const textId = text.id;
-    /// text = doc.getContainerById(textId);
-    /// ```
     #[wasm_bindgen(skip_typescript, js_name = "getContainerById")]
     pub fn get_container_by_id(&self, container_id: JsContainerID) -> JsResult<JsValue> {
         let container_id: ContainerID = container_id.to_owned().try_into()?;
         if !self.doc.has_container(&container_id) {
             return Ok(JsValue::UNDEFINED);
         }
-
-        let ty = container_id.container_type();
-        Ok(match ty {
-            ContainerType::Map => {
-                let map = self.doc.get_map(container_id);
-                LoroMap { handler: map }.into()
-            }
-            ContainerType::List => {
-                let list = self.doc.get_list(container_id);
-                LoroList { handler: list }.into()
-            }
-            ContainerType::Text => {
-                let richtext = self.doc.get_text(container_id);
-                LoroText { handler: richtext }.into()
-            }
-            ContainerType::Tree => {
-                let tree = self.doc.get_tree(container_id);
-                LoroTree { handler: tree }.into()
-            }
-            ContainerType::MovableList => {
-                let list = self.doc.get_movable_list(container_id);
-                LoroMovableList { handler: list }.into()
-            }
-            ContainerType::Counter => {
-                let counter = self.doc.get_counter(container_id);
-                LoroCounter { handler: counter }.into()
-            }
-            ContainerType::Unknown(_) => {
-                return Err(JsValue::from_str(
-                    "You are attempting to get an unknown container",
-                ));
-            }
-        })
-    }
-
-    /// Set the commit message of the next commit
-    #[wasm_bindgen(js_name = "setNextCommitMessage")]
-    pub fn set_next_commit_message(&self, msg: &str) {
-        self.doc.set_next_commit_message(msg);
-    }
-
-    /// Set the origin of the next commit
-    #[wasm_bindgen(js_name = "setNextCommitOrigin")]
-    pub fn set_next_commit_origin(&self, origin: &str) {
-        self.doc.set_next_commit_origin(origin);
-    }
-
-    /// Set the timestamp of the next commit
-    #[wasm_bindgen(js_name = "setNextCommitTimestamp")]
-    pub fn set_next_commit_timestamp(&self, timestamp: f64) {
-        self.doc.set_next_commit_timestamp(timestamp as i64);
+        if matches!(container_id.container_type(), ContainerType::Unknown(_)) {
+            return Err(JsValue::from_str(
+                "You are attempting to get an unknown container",
+            ));
+        }
+        match self.doc.get_handler(container_id) {
+            Some(handler) => handler_to_js_value(handler, false),
+            None => Ok(JsValue::UNDEFINED),
+        }
     }
 
     /// Set the options of the next commit
     #[wasm_bindgen(js_name = "setNextCommitOptions")]
     pub fn set_next_commit_options(&self, options: JsCommitOption) -> JsResult<()> {
-        let options = js_commit_option_to_commit_options(options)?;
-        self.doc.set_next_commit_options(options);
+        self.doc
+            .set_next_commit_options(js_commit_option_to_commit_options(options)?);
         Ok(())
-    }
-
-    /// Clear the options of the next commit
-    #[wasm_bindgen(js_name = "clearNextCommitOptions")]
-    pub fn clear_next_commit_options(&self) {
-        self.doc.clear_next_commit_options();
-    }
-
-    /// Get deep value of the document with container id
-    #[wasm_bindgen(js_name = "getDeepValueWithID")]
-    pub fn get_deep_value_with_id(&self) -> JsValue {
-        self.doc.get_deep_value_with_id().into()
     }
 
     /// Get the path from the root to the container
     #[wasm_bindgen(js_name = "getPathToContainer")]
     pub fn get_path_to_container(&self, id: JsContainerID) -> JsResult<Option<JsContainerPath>> {
         let id: ContainerID = id.to_owned().try_into()?;
-        let ans = self
+        Ok(self
             .doc
             .get_path_to_container(&id)
-            .map(|p| convert_container_path_to_js_value(&p));
-        Ok(ans)
+            .map(|p| convert_container_path_to_js_value(&p)))
     }
 
     /// Evaluate JSONPath against a LoroDoc
@@ -2026,10 +1750,6 @@ impl LoroDoc {
     }
 
     /// Subscribe to changes that may affect a JSONPath query.
-    ///
-    /// The callback receives no query result; it is a lightweight notifier and may
-    /// fire false positives so callers can debounce/throttle before running JSONPath
-    /// themselves.
     #[wasm_bindgen(js_name = "subscribeJsonpath", skip_typescript)]
     pub fn subscribe_jsonpath(&self, jsonpath: &str, f: js_sys::Function) -> JsResult<JsValue> {
         let observer = observer::Observer::new(f);
@@ -2043,100 +1763,7 @@ impl LoroDoc {
         Ok(subscription_to_js_function_callback(sub))
     }
 
-    /// Get the version vector of the current document state.
-    ///
-    /// If you checkout to a specific version, the version vector will change.
-    pub fn version(&self) -> JsResult<VersionVector> {
-        Ok(VersionVector(self.doc.try_state_vv()?))
-    }
-
-    /// The doc only contains the history since this version
-    ///
-    /// This is empty if the doc is not shallow.
-    ///
-    /// The ops included by the shallow history start version vector are not in the doc.
-    #[wasm_bindgen(js_name = "shallowSinceVV")]
-    pub fn shallow_since_vv(&self) -> VersionVector {
-        VersionVector(InternalVersionVector::from_im_vv(
-            &self.doc.shallow_since_vv(),
-        ))
-    }
-
-    /// Check if the doc contains the full history.
-    #[wasm_bindgen(js_name = "isShallow")]
-    pub fn is_shallow(&self) -> bool {
-        self.doc.is_shallow()
-    }
-
-    /// The doc only contains the history since this version
-    ///
-    /// This is empty if the doc is not shallow.
-    ///
-    /// The ops included by the shallow history start frontiers are not in the doc.
-    #[wasm_bindgen(js_name = "shallowSinceFrontiers")]
-    pub fn shallow_since_frontiers(&self) -> JsResult<JsIDs> {
-        frontiers_to_ids(&self.doc.shallow_since_frontiers())
-    }
-
-    /// Get the version vector of the latest known version in OpLog.
-    ///
-    /// If you checkout to a specific version, this version vector will not change.
-    #[wasm_bindgen(js_name = "oplogVersion")]
-    pub fn oplog_version(&self) -> VersionVector {
-        VersionVector(self.doc.oplog_vv())
-    }
-
-    /// Get the [frontiers](https://loro.dev/docs/advanced/version_deep_dive) of the current document state.
-    ///
-    /// If you checkout to a specific version, this value will change.
-    pub fn frontiers(&self) -> JsResult<JsIDs> {
-        frontiers_to_ids(&self.doc.state_frontiers())
-    }
-
-    /// Get the [frontiers](https://loro.dev/docs/advanced/version_deep_dive) of the latest version in OpLog.
-    ///
-    /// If you checkout to a specific version, this value will not change.
-    #[wasm_bindgen(js_name = "oplogFrontiers")]
-    pub fn oplog_frontiers(&self) -> JsResult<JsIDs> {
-        frontiers_to_ids(&self.doc.oplog_frontiers())
-    }
-
-    /// Compare the version of the OpLog with the specified frontiers.
-    ///
-    /// This method is useful to compare the version by only a small amount of data.
-    ///
-    /// This method returns an integer indicating the relationship between the version of the OpLog (referred to as 'self')
-    /// and the provided 'frontiers' parameter:
-    ///
-    /// - -1: The version of 'self' is either less than 'frontiers' or is non-comparable (parallel) to 'frontiers',
-    ///        indicating that it is not definitively less than 'frontiers'.
-    /// - 0: The version of 'self' is equal to 'frontiers'.
-    /// - 1: The version of 'self' is greater than 'frontiers'.
-    ///
-    /// # Internal
-    ///
-    /// Frontiers cannot be compared without the history of the OpLog.
-    ///
-    #[wasm_bindgen(js_name = "cmpWithFrontiers")]
-    pub fn cmp_with_frontiers(&self, frontiers: Vec<JsID>) -> JsResult<i32> {
-        let frontiers = ids_to_frontiers(frontiers)?;
-        Ok(match self.doc.cmp_with_frontiers(&frontiers) {
-            Ordering::Less => -1,
-            Ordering::Greater => 1,
-            Ordering::Equal => 0,
-        })
-    }
-
     /// Compare the ordering of two Frontiers.
-    ///
-    /// It's assumed that both Frontiers are included by the doc. Otherwise, an error will be thrown.
-    ///
-    /// Return value:
-    ///
-    /// - -1: a < b
-    /// - 0: a == b
-    /// - 1: a > b
-    /// - undefined: a ∥ b: a and b are concurrent
     #[wasm_bindgen(js_name = "cmpFrontiers")]
     pub fn cmp_frontiers(&self, a: Vec<JsID>, b: Vec<JsID>) -> JsResult<JsPartialOrd> {
         let a = ids_to_frontiers(a)?;
@@ -2145,136 +1772,17 @@ impl LoroDoc {
             .doc
             .cmp_frontiers(&a, &b)
             .map_err(|e| JsError::new(&e.to_string()))?;
-        if let Some(c) = c {
-            let v: JsValue = match c {
-                Ordering::Less => -1,
-                Ordering::Greater => 1,
-                Ordering::Equal => 0,
-            }
-            .into();
-            Ok(v.into())
-        } else {
-            Ok(JsValue::UNDEFINED.into())
-        }
+        Ok(match c {
+            Some(c) => JsValue::from(ordering_to_i32(c)).into(),
+            None => JsValue::UNDEFINED.into(),
+        })
     }
 
     /// Export the document based on the specified ExportMode.
-    ///
-    /// @param mode - The export mode to use. Can be one of:
-    ///   - `{ mode: "snapshot" }`: Export a full snapshot of the document.
-    ///   - `{ mode: "update", from?: VersionVector }`: Export updates from the given version vector.
-    ///     If `from` is not provided, it will export the whole history of the document.
-    ///   - `{ mode: "updates-in-range", spans: { id: ID, len: number }[] }`: Export updates within the specified ID spans.
-    ///   - `{ mode: "shallow-snapshot", frontiers: Frontiers }`: Export a garbage-collected snapshot up to the given frontiers.
-    ///
-    /// @returns A byte array containing the exported data.
-    ///
-    /// This export commits the current local transaction before producing bytes.
-    ///
-    /// Snapshot and update exports do not include remote updates that are still
-    /// waiting for missing causal dependencies. Use `exportPendingUpdates()` to
-    /// persist those updates separately.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// doc.setPeerId("1");
-    /// doc.getText("text").update("Hello World");
-    ///
-    /// // Export a full snapshot
-    /// const snapshotBytes = doc.export({ mode: "snapshot" });
-    ///
-    /// // Export updates from a specific version
-    /// const vv = doc.oplogVersion();
-    /// doc.getText("text").update("Hello Loro");
-    /// const updateBytes = doc.export({ mode: "update", from: vv });
-    ///
-    /// // Export a shallow snapshot that only includes the history since the frontiers
-    /// const shallowBytes = doc.export({ mode: "shallow-snapshot", frontiers: doc.oplogFrontiers() });
-    ///
-    /// // Export updates within specific ID spans
-    /// const spanBytes = doc.export({
-    ///   mode: "updates-in-range",
-    ///   spans: [{ id: { peer: "1", counter: 0 }, len: 10 }]
-    /// });
-    /// ```
     pub fn export(&self, mode: JsExportMode) -> JsResult<Vec<u8>> {
         let export_mode = js_to_export_mode(mode)
             .map_err(|e| JsValue::from_str(&format!("Invalid export mode. Error: {:?}", e)))?;
         Ok(self.doc.export(export_mode)?)
-    }
-
-    /// Export remote updates received through import APIs that are still waiting
-    /// for missing causal dependencies. These differ from uncommitted local operations.
-    ///
-    /// Returns `undefined` when no remote updates are pending. Ordinary snapshot
-    /// and update exports exclude these pending updates, so persist this result
-    /// as a separate sidecar to a normal snapshot. Export errors are thrown;
-    /// they are not returned as `undefined`.
-    ///
-    /// Restore the snapshot first, then pass the sidecar bytes to ordinary
-    /// `import()`. The restored updates remain pending until later imports supply
-    /// their real missing dependencies. This method only exports operations already
-    /// received; it cannot supply missing predecessors.
-    ///
-    /// This method is read-only: it does not consume pending updates, advance the
-    /// applied version vector/frontiers, emit document events, or commit a local
-    /// transaction. Uncommitted local operations are excluded. Ordinary snapshot
-    /// export still commits local operations as usual.
-    ///
-    /// Coordinate document mutations while collecting the snapshot and sidecar,
-    /// and persist them as one consistent checkpoint. The two export calls do not
-    /// form an atomic capture. Replace the saved checkpoint only after both exports
-    /// succeed. As part of that successful replacement, `undefined` means remove
-    /// any old pending sidecar. If either export throws, keep the previous checkpoint.
-    ///
-    /// This method does not define or advance a sync cursor or establish that the
-    /// document is synced. `undefined` only means no received remote updates are
-    /// currently pending.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const source = new LoroDoc();
-    /// source.setPeerId("1");
-    /// source.getText("text").insert(0, "base|");
-    /// const baseSnapshot = source.export({ mode: "snapshot" });
-    /// const beforeA = source.oplogVersion();
-    /// source.getText("text").insert(5, "A");
-    /// const a = source.export({ mode: "update", from: beforeA });
-    /// const beforeB = source.oplogVersion();
-    /// source.getText("text").insert(6, "B");
-    /// const b = source.export({ mode: "update", from: beforeB });
-    ///
-    /// const doc = new LoroDoc();
-    /// doc.import(baseSnapshot);
-    /// doc.import(b); // A is missing, so B stays pending.
-    /// // Coordinate checkpoint collection and storage with document mutations.
-    /// let savedCheckpoint = {
-    ///   snapshot: doc.export({ mode: "snapshot" }),
-    ///   pending: doc.exportPendingUpdates(),
-    /// };
-    ///
-    /// const restored = new LoroDoc();
-    /// restored.import(savedCheckpoint.snapshot);
-    /// if (savedCheckpoint.pending !== undefined) restored.import(savedCheckpoint.pending);
-    /// console.assert(restored.getText("text").toString() === "base|");
-    /// restored.import(a);
-    /// console.assert(restored.getText("text").toString() === "base|AB");
-    ///
-    /// savedCheckpoint = {
-    ///   snapshot: restored.export({ mode: "snapshot" }),
-    ///   pending: restored.exportPendingUpdates(),
-    /// };
-    /// console.assert(savedCheckpoint.pending === undefined);
-    /// // After both exports succeed, replace the checkpoint and remove its old pending sidecar.
-    /// ```
-    #[wasm_bindgen(js_name = "exportPendingUpdates")]
-    pub fn export_pending_updates(&self) -> JsResult<Option<Vec<u8>>> {
-        Ok(self.doc.export_pending_updates()?)
     }
 
     /// Export updates in the given range in JSON format.
@@ -2327,8 +1835,6 @@ impl LoroDoc {
     }
 
     /// Import updates from the JSON format.
-    ///
-    /// only supports backward compatibility but not forward compatibility.
     #[wasm_bindgen(js_name = "importJsonUpdates")]
     pub fn import_json_updates(&self, json: JsJsonSchemaOrString) -> JsResult<JsImportStatus> {
         let js_val: &JsValue = json.as_ref();
@@ -2341,96 +1847,20 @@ impl LoroDoc {
     }
 
     /// Import snapshot or updates into current doc.
-    ///
-    /// Note:
-    /// - Updates within the current version will be ignored
-    /// - Updates with missing dependencies will be pending until the dependencies are received
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// // get all updates of the doc
-    /// const updates = doc.export({ mode: "update" });
-    /// const snapshot = doc.export({ mode: "snapshot" });
-    /// const doc2 = new LoroDoc();
-    /// // import snapshot
-    /// doc2.import(snapshot);
-    /// // or import updates
-    /// doc2.import(updates);
-    /// ```
     pub fn import(&self, update_or_snapshot: JsUint8Array) -> JsResult<JsImportStatus> {
         let bytes = js_u8_to_bytes_checked(&self.doc, &update_or_snapshot.into())?;
         let status = self.doc.import_bytes(bytes)?;
         Ok(import_status_to_js_value(status)?.into())
     }
 
-    /// Import a batch of updates and snapshots.
-    ///
-    /// It's more efficient than importing updates one by one.
-    ///
-    /// @deprecated Use `importBatch` instead.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// const updates = doc.export({ mode: "update" });
-    /// const snapshot = doc.export({ mode: "snapshot" });
-    /// const doc2 = new LoroDoc();
-    /// doc2.importBatch([snapshot, updates]);
-    /// ```
-    #[wasm_bindgen(js_name = "importUpdateBatch")]
-    pub fn import_update_batch(&self, data: JsBinaryArray) -> JsResult<JsImportStatus> {
-        self.import_batch(data)
-    }
-
     /// Import a batch of updates or snapshots.
-    ///
-    /// It's more efficient than importing updates one by one.
-    ///
-    /// A batch is not all-or-nothing. When an update fails on its own, for example
-    /// with `UsedOpID` or bytes that do not decode, this throws, but the other updates
-    /// are still imported and stay in the document. So an error does not mean that
-    /// nothing was applied, and it does not say which update failed. Use
-    /// `importBatchDetailed` to get the result of each update. An error leaves the
-    /// document unchanged only when the batch failed as a whole: an update whose
-    /// metadata does not decode (`decodeImportBlobMeta` throws for it) fails the batch
-    /// before anything is imported, and a failure of the final checkout, which applies
-    /// the batch to the state, rolls the whole batch back.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// const updates = doc.export({ mode: "update" });
-    /// const snapshot = doc.export({ mode: "snapshot" });
-    /// const doc2 = new LoroDoc();
-    /// doc2.importBatch([snapshot, updates]);
-    /// ```
     #[wasm_bindgen(js_name = "importBatch")]
     pub fn import_batch(&self, data: JsBinaryArray) -> JsResult<JsImportStatus> {
         let (array, len, total_bytes) = js_binary_array_info(data)?;
         let status = if len > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
-            let mut blobs = Vec::with_capacity(len);
-            for i in 0..len {
-                let item = array.get(i as u32);
-                let bytes = js_u8_to_bytes_checked(&self.doc, &item)?;
-                let meta = LoroDocInner::decode_import_blob_meta_bytes(bytes, false)?;
-                let arr = &array;
-                blobs.push((meta, move || {
-                    js_u8_to_bytes_checked(&self.doc, &arr.get(i as u32))
-                }));
-            }
+            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, |bytes| {
+                Ok(LoroDocInner::decode_import_blob_meta_bytes(bytes?, false)?)
+            })?;
             self.doc.import_batch_with_loaders(blobs, false)?
         } else {
             let blobs = js_binary_array_to_bytes_checked(&self.doc, &array)?;
@@ -2440,72 +1870,17 @@ impl LoroDoc {
     }
 
     /// Import a batch of updates or snapshots and report what happened to each of them.
-    ///
-    /// It imports as `importBatch` does: any order, one state update and one event for
-    /// the whole batch. Where `importBatch` throws when an update fails, this returns
-    /// an `ImportBatchDetail`:
-    ///
-    /// - `blobs[i]` is the outcome of `data[i]`:
-    ///   - `{ type: "imported", status }`: the update is in the document. `status` is
-    ///     the `ImportStatus` of that update. Its `pending` ops wait for a dependency,
-    ///     which a later update of the same batch may have brought.
-    ///   - `{ type: "failed", error }`: the update failed on its own, and the others
-    ///     were imported without it. `error` is the message `import` would throw.
-    ///   - `{ type: "rolledBack" }`: see below.
-    /// - `status` is the batch as a whole: `success` is everything it imported, and
-    ///   `pending` is everything the document still waits for when the batch ends.
-    /// - `rollbackError` is `null` unless the whole batch was rolled back.
-    ///
-    /// The updates of a batch reach the document state together, in one final
-    /// checkout. When the state rejects it, such as a list insert past the end from a
-    /// forged update, the whole batch is rolled back: the document is as it was before
-    /// the call, and no event is emitted. `rollbackError` then holds the error, every
-    /// update that had imported is `rolledBack`, none is `imported`, and
-    /// `status.success` is empty. An update that failed on its own keeps its `failed`
-    /// entry. The checkout checks the batch as a whole and cannot say which update it
-    /// rejected: import the `rolledBack` ones one at a time to find it.
-    ///
-    /// Two differences from `importBatch`: an update whose metadata does not decode
-    /// (`decodeImportBlobMeta` throws for it) is `failed` and the others are imported,
-    /// where `importBatch` throws before it imports anything. When every update fails
-    /// that way, nothing is imported and the document is left as it was, including an
-    /// uncommitted local change. And a batch of one update is a plain `import`, which
-    /// the state checks at once, so its failure is `failed` and never a rollback.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// doc.getText("text").insert(0, "Hello");
-    /// const updates = doc.export({ mode: "update" });
-    /// const doc2 = new LoroDoc();
-    /// const detail = doc2.importBatchDetailed([updates, new Uint8Array([1, 2, 3])]);
-    /// console.log(detail.blobs[0].type); // "imported"
-    /// console.log(detail.blobs[1].type); // "failed"
-    /// console.log(detail.rollbackError); // null
-    /// ```
     #[wasm_bindgen(js_name = "importBatchDetailed")]
     pub fn import_batch_detailed(&self, data: JsBinaryArray) -> JsResult<JsImportBatchDetail> {
         let (array, len, total_bytes) = js_binary_array_info(data)?;
         let detail = if len == 0 {
             self.doc.import_batch_detailed_bytes(Vec::new())?
         } else if len > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
-            let mut blobs = Vec::with_capacity(len);
-            for i in 0..len {
-                let item = array.get(i as u32);
-                let meta = js_u8_to_bytes_checked(&self.doc, &item)
-                    .and_then(|bytes| LoroDocInner::decode_import_blob_meta_bytes(bytes, false));
-                let arr = &array;
-                blobs.push((meta, move || {
-                    js_u8_to_bytes_checked(&self.doc, &arr.get(i as u32))
-                }));
-            }
+            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, |bytes| {
+                Ok(bytes.and_then(|b| LoroDocInner::decode_import_blob_meta_bytes(b, false)))
+            })?;
             self.doc.import_batch_detailed_with_loaders(blobs, false)?
         } else {
-            // Retain at most the small-batch threshold (or one blob), and share
-            // each allocation between metadata and import. Failed admissions
-            // stay per-blob errors rather than failing the whole batch.
             let blobs: Vec<_> = (0..len)
                 .map(|i| js_u8_to_bytes_checked(&self.doc, &array.get(i as u32)))
                 .collect();
@@ -2515,144 +1890,7 @@ impl LoroDoc {
         Ok(import_batch_detail_to_js_value(detail)?.into())
     }
 
-    /// Free the cached history index built for fast time-travel / checkout.
-    #[wasm_bindgen(js_name = "freeHistoryCache")]
-    pub fn free_history_cache(&self) {
-        self.doc.free_history_cache();
-    }
-
-    /// Free cached diff calculator state kept across checkouts and edits.
-    #[wasm_bindgen(js_name = "freeDiffCalculator")]
-    pub fn free_diff_calculator(&self) {
-        self.doc.free_diff_calculator();
-    }
-
-    /// Encode uncompacted changes into the KV change store and drop parsed ops from memory.
-    ///
-    /// Commits the current auto-commit transaction if active.
-    #[wasm_bindgen(js_name = "compactChangeStore")]
-    pub fn compact_change_store(&self) {
-        self.doc.compact_change_store();
-    }
-
-    /// Configure memory watermarks, cache caps, and hard quotas for this document.
-    #[wasm_bindgen(js_name = "setMemoryBudget")]
-    pub fn set_memory_budget(&self, budget: JsMemoryBudget) -> JsResult<()> {
-        let budget = js_to_memory_budget(budget)?;
-        self.doc.set_memory_budget(budget);
-        Ok(())
-    }
-
-    /// Get a snapshot of this document's current `MemoryBudget` configuration.
-    #[wasm_bindgen(js_name = "getMemoryBudget")]
-    pub fn get_memory_budget(&self) -> JsResult<JsMemoryBudget> {
-        let budget = self.doc.memory_budget();
-        Ok(memory_budget_to_js(&budget)?.into())
-    }
-
-    /// Get estimated RAM and spilled byte usage across this document's subsystems.
-    #[wasm_bindgen(js_name = "memoryStats")]
-    pub fn memory_stats(&self) -> JsResult<JsDocMemoryStats> {
-        let stats = self.doc.memory_stats();
-        Ok(doc_memory_stats_to_js(&stats)?.into())
-    }
-
-    /// Aggressively reclaim caches and demote cold container states, returning estimated freed bytes.
-    #[wasm_bindgen(js_name = "reclaimMemory")]
-    pub fn reclaim_memory(&self) -> f64 {
-        self.doc.reclaim_memory() as f64
-    }
-
-    /// Reclaim memory and throw `MemoryLimitExceededError` if usage still exceeds `maxDocBytes`.
-    #[wasm_bindgen(js_name = "tryReclaimToBudget")]
-    pub fn try_reclaim_to_budget(&self) -> JsResult<JsDocMemoryStats> {
-        let stats = self.doc.try_reclaim_to_budget()?;
-        Ok(doc_memory_stats_to_js(&stats)?.into())
-    }
-
-    /// Get the shallow json format of the document state.
-    ///
-    /// Unlike `toJSON()` which recursively resolves all containers to their values,
-    /// `getShallowValue()` returns container IDs as strings for any nested containers.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// const tree = doc.getTree("tree");
-    /// const map = doc.getMap("map");
-    /// const shallowValue = doc.getShallowValue();
-    /// console.log(shallowValue);
-    /// // {
-    /// //   list: 'cid:root-list:List',
-    /// //   tree: 'cid:root-tree:Tree',
-    /// //   map: 'cid:root-map:Map'
-    /// // }
-    ///
-    /// // It points to the same container as `list`
-    /// const listB = doc.getContainerById(shallowValue.list);
-    /// ```
-    #[wasm_bindgen(js_name = "getShallowValue")]
-    pub fn get_shallow_value(&self) -> JsResult<JsLoroRootShallowValue> {
-        let json = self.doc.get_value();
-        let v: JsValue = json.into();
-        Ok(v.into())
-    }
-
-    /// Get the json format of the entire document state.
-    ///
-    /// Unlike `getShallowValue()` which returns container IDs as strings,
-    /// `toJSON()` recursively resolves all containers to their actual values.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText, LoroMap } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, "Hello");
-    /// const text = list.insertContainer(0, new LoroText());
-    /// text.insert(0, "Hello");
-    /// const map = list.insertContainer(1, new LoroMap());
-    /// map.set("foo", "bar");
-    /// console.log(doc.toJSON());
-    /// // {"list": ["Hello", {"foo": "bar"}]}
-    /// ```
-    #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsResult<JsValue> {
-        to_json::doc_to_json_js_value(&self.doc)
-    }
-
-    /// Subscribe to the changes of the loro document. The function will be called when the
-    /// transaction is committed and after importing updates/snapshot from remote.
-    ///
-    /// Returns a subscription callback, which can be used to unsubscribe.
-    ///
-    /// The events will be emitted after a transaction is committed. A transaction is committed when:
-    ///
-    /// - `doc.commit()` is called.
-    /// - `doc.export(mode)` is called.
-    /// - `doc.import(data)` is called.
-    /// - `doc.checkout(version)` is called.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// const sub = doc.subscribe((event)=>{
-    ///     console.log(event);
-    /// });
-    /// text.insert(0, "Hello");
-    /// // the events will be emitted when `commit()` is called.
-    /// doc.commit();
-    /// // unsubscribe
-    /// sub();
-    /// ```
-    // TODO: convert event and event sub config
+    /// Subscribe to the changes of the loro document.
     #[wasm_bindgen(skip_typescript)]
     pub fn subscribe(&self, f: js_sys::Function) -> JsValue {
         let observer = observer::Observer::new(f);
@@ -2689,8 +1927,7 @@ impl LoroDoc {
         let (sub, activate) = state_ref.set.inner().insert(
             (),
             Box::new(move |e| {
-                let ob = observer.clone();
-                put_js_value_in_pending_queue(ob, e.0.clone());
+                put_js_value_in_pending_queue(observer.clone(), e.0.clone());
                 true
             }),
         );
@@ -2719,77 +1956,23 @@ impl LoroDoc {
     pub fn subscribe_local_updates(&self, f: js_sys::Function) -> JsValue {
         let observer = observer::Observer::new(f);
         let sub = self.doc.subscribe_local_update(Box::new(move |e| {
-            let bytes = copy_bytes_to_js(e.as_slice());
-            put_js_value_in_pending_queue(observer.clone(), bytes);
+            put_js_value_in_pending_queue(observer.clone(), copy_bytes_to_js(e.as_slice()));
             true
         }));
 
         subscription_to_js_function_callback(sub)
     }
 
-    /// Debug the size of the history
-    #[wasm_bindgen(js_name = "debugHistory")]
-    pub fn debug_history(&self) {
-        let borrow_mut = &self.doc;
-        let oplog = borrow_mut.oplog().lock();
-        console_log!("{:#?}", oplog.diagnose_size());
-    }
-
-    /// Get the number of changes in the oplog.
-    pub fn changeCount(&self) -> usize {
-        let borrow_mut = &self.doc;
-        let oplog = borrow_mut.oplog().lock();
-        oplog.len_changes()
-    }
-
-    /// Get the number of ops in the oplog.
-    pub fn opCount(&self) -> usize {
-        self.doc.len_ops()
-    }
-
     /// Get all of changes in the oplog.
-    ///
-    /// Note: this method is expensive when the oplog is large. O(n)
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// const changes = doc.getAllChanges();
-    ///
-    /// for (let [peer, c] of changes.entries()){
-    ///     console.log("peer: ", peer);
-    ///     for (let change of c){
-    ///         console.log("change: ", change);
-    ///     }
-    /// }
-    /// ```
     #[wasm_bindgen(js_name = "getAllChanges")]
     pub fn get_all_changes(&self) -> JsChanges {
-        let borrow_mut = &self.doc;
-        let oplog = borrow_mut.oplog().lock();
+        let oplog = self.doc.oplog().lock();
         let mut changes: FxHashMap<PeerID, Vec<ChangeMeta>> = FxHashMap::default();
         oplog.change_store().visit_all_changes(&mut |c| {
-            let change_meta = ChangeMeta {
-                lamport: c.lamport(),
-                length: c.atom_len() as u32,
-                peer: c.peer().to_string(),
-                counter: c.id().counter,
-                deps: c
-                    .deps()
-                    .iter()
-                    .map(|dep| StringID {
-                        peer: dep.peer.to_string(),
-                        counter: dep.counter,
-                    })
-                    .collect(),
-                timestamp: c.timestamp() as f64,
-                message: c.message().cloned(),
-            };
-            changes.entry(c.peer()).or_default().push(change_meta);
+            changes
+                .entry(c.peer())
+                .or_default()
+                .push(ChangeMeta::from_change(c));
         });
 
         let ans = js_sys::Map::new();
@@ -2801,36 +1984,18 @@ impl LoroDoc {
             ans.set(&peer_id.to_string().into(), &row);
         }
 
-        let value: JsValue = ans.into();
-        value.into()
+        JsValue::from(ans).into()
     }
 
     /// Get the change that contains the specific ID
     #[wasm_bindgen(js_name = "getChangeAt")]
     pub fn get_change_at(&self, id: JsID) -> JsResult<JsChange> {
         let id = js_id_to_id(id)?;
-        let borrow_mut = &self.doc;
-        let oplog = borrow_mut.oplog().lock();
+        let oplog = self.doc.oplog().lock();
         let change = oplog
             .try_get_change_at(id)?
             .ok_or_else(|| JsError::new(&format!("Change {:?} not found", id)))?;
-        let change = ChangeMeta {
-            lamport: change.lamport(),
-            length: change.atom_len() as u32,
-            peer: change.peer().to_string(),
-            counter: change.id().counter,
-            deps: change
-                .deps()
-                .iter()
-                .map(|dep| StringID {
-                    peer: dep.peer.to_string(),
-                    counter: dep.counter,
-                })
-                .collect(),
-            timestamp: change.timestamp() as f64,
-            message: change.message().cloned(),
-        };
-        Ok(change.to_js().into())
+        Ok(ChangeMeta::from_change(&change).to_js().into())
     }
 
     /// Get the change of with specific peer_id and lamport <= given lamport
@@ -2840,45 +2005,23 @@ impl LoroDoc {
         peer_id: &str,
         lamport: u32,
     ) -> JsResult<JsChangeOrUndefined> {
-        let borrow_mut = &self.doc;
-        let oplog = borrow_mut.oplog().lock();
+        let oplog = self.doc.oplog().lock();
         let peer_id = peer_id
             .parse()
             .map_err(|_| JsValue::from_str(ID_CONVERT_ERROR))?;
-        let change = oplog.try_get_change_with_lamport_lte(peer_id, lamport)?;
-        let Some(change) = change else {
+        let Some(change) = oplog.try_get_change_with_lamport_lte(peer_id, lamport)? else {
             return Ok(JsValue::UNDEFINED.into());
         };
-
-        let change = ChangeMeta {
-            lamport: change.lamport(),
-            length: change.atom_len() as u32,
-            peer: change.peer().to_string(),
-            counter: change.id().counter,
-            deps: change
-                .deps()
-                .iter()
-                .map(|dep| StringID {
-                    peer: dep.peer.to_string(),
-                    counter: dep.counter,
-                })
-                .collect(),
-            timestamp: change.timestamp() as f64,
-            message: change.message().cloned(),
-        };
-        Ok(change.to_js().into())
+        Ok(ChangeMeta::from_change(&change).to_js().into())
     }
 
     /// Get all ops of the change that contains the specific ID
     #[wasm_bindgen(js_name = "getOpsInChange")]
     pub fn get_ops_in_change(&self, id: JsID) -> JsResult<Vec<JsValue>> {
         let id = js_id_to_id(id)?;
-        let borrow_mut = &self.doc;
-        let oplog = borrow_mut.oplog().lock();
-
+        let oplog = self.doc.oplog().lock();
         let serializer =
             serde_wasm_bindgen::Serializer::new().serialize_large_number_types_as_bigints(true);
-
         let change = oplog
             .try_get_remote_change_at(id)?
             .ok_or_else(|| JsError::new(&format!("Change {:?} not found", id)))?;
@@ -2887,24 +2030,10 @@ impl LoroDoc {
             .iter()
             .map(|op| op.serialize(&serializer))
             .collect::<Result<Vec<_>, _>>()?;
-
         Ok(ops)
     }
 
     /// Convert frontiers to a version vector
-    ///
-    /// Learn more about frontiers and version vector [here](https://loro.dev/docs/advanced/version_deep_dive)
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// const frontiers = doc.frontiers();
-    /// const version = doc.frontiersToVV(frontiers);
-    /// ```
     #[wasm_bindgen(js_name = "frontiersToVV")]
     pub fn frontiers_to_vv(&self, frontiers: Vec<JsID>) -> JsResult<VersionVector> {
         let frontiers = ids_to_frontiers(frontiers)?;
@@ -2914,55 +2043,10 @@ impl LoroDoc {
             .ok_or_else(|| JsError::new("Frontiers not found").into())
     }
 
-    /// Convert a version vector to frontiers
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// const version = doc.version();
-    /// const frontiers = doc.vvToFrontiers(version);
-    /// ```
-    #[wasm_bindgen(js_name = "vvToFrontiers")]
-    pub fn vv_to_frontiers(&self, vv: &VersionVector) -> JsResult<JsIDs> {
-        let f = self.doc.try_vv_to_frontiers(&vv.0)?;
-        frontiers_to_ids(&f)
-    }
-
     /// Get the value or container at the given path
-    ///
-    /// The path can be specified in different ways depending on the container type:
-    ///
-    /// For Tree:
-    /// 1. Using node IDs: `tree/{node_id}/property`
-    /// 2. Using indices: `tree/0/1/property`
-    ///
-    /// For List and MovableList:
-    /// - Using indices: `list/0` or `list/1/property`
-    ///
-    /// For Map:
-    /// - Using keys: `map/key` or `map/nested/property`
-    ///
-    /// For tree structures, index-based paths follow depth-first traversal order.
-    /// The indices start from 0 and represent the position of a node among its siblings.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("key", 1);
-    /// console.log(doc.getByPath("map/key")); // 1
-    /// console.log(doc.getByPath("map"));     // LoroMap
-    /// ```
     #[wasm_bindgen(js_name = "getByPath")]
     pub fn get_by_path(&self, path: &str) -> JsResult<JsValueOrContainerOrUndefined> {
-        let ans = self.doc.get_by_str_path(path);
-        let v: JsValue = match ans {
+        let v: JsValue = match self.doc.get_by_str_path(path) {
             Some(ValueOrHandler::Handler(h)) => handler_to_js_value(h, false)?,
             Some(ValueOrHandler::Value(v)) => v.into(),
             None => JsValue::UNDEFINED,
@@ -2971,23 +2055,6 @@ impl LoroDoc {
     }
 
     /// Get the absolute position of the given Cursor
-    ///
-    /// @example
-    /// ```ts
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "123");
-    /// const pos0 = text.getCursor(0, 0);
-    /// {
-    ///    const ans = doc.getCursorPos(pos0!);
-    ///    expect(ans.offset).toBe(0);
-    /// }
-    /// text.insert(0, "1");
-    /// {
-    ///    const ans = doc.getCursorPos(pos0!);
-    ///    expect(ans.offset).toBe(1);
-    /// }
-    /// ```
     pub fn getCursorPos(&self, cursor: &Cursor) -> JsResult<JsCursorQueryAns> {
         let ans = match self.doc.try_get_cursor_pos(&cursor.pos) {
             Ok(ans) => ans,
@@ -3006,112 +2073,26 @@ impl LoroDoc {
         };
 
         let obj = Object::new();
-        let update = ans.update.map(|u| Cursor { pos: u });
-        if let Some(update) = update {
-            let update_value: JsValue = update.into();
-            Reflect::set(&obj, &JsValue::from_str("update"), &update_value)?;
+        if let Some(update) = ans.update {
+            js_set(&obj, "update", &Cursor { pos: update }.into())?;
         }
-        Reflect::set(
-            &obj,
-            &JsValue::from_str("offset"),
-            &JsValue::from(ans.current.pos),
-        )?;
-        Reflect::set(
-            &obj,
-            &JsValue::from_str("side"),
-            &JsValue::from(ans.current.side.to_i32()),
-        )?;
+        js_set(&obj, "offset", &JsValue::from(ans.current.pos))?;
+        js_set(&obj, "side", &JsValue::from(ans.current.side.to_i32()))?;
         Ok(JsValue::from(obj).into())
     }
 
     /// Gets container IDs modified in the given ID range.
-    ///
-    /// **NOTE:** This method will implicitly commit.
-    ///
-    /// This method identifies which containers were affected by changes in a given range of operations.
-    /// It can be used together with `doc.travelChangeAncestors()` to analyze the history of changes
-    /// and determine which containers were modified by each change.
-    ///
-    /// @param id - The starting ID of the change range
-    /// @param len - The length of the change range to check
-    /// @returns An array of container IDs that were modified in the given range
     pub fn getChangedContainersIn(&self, id: JsID, len: usize) -> JsResult<Vec<JsContainerID>> {
         let id = js_id_to_id(id)?;
         Ok(self
             .doc
             .try_get_changed_containers_in(id, len)?
             .into_iter()
-            .map(|cid| {
-                let v: JsValue = (&cid).into();
-                v.into()
-            })
+            .map(|cid| JsValue::from(&cid).into())
             .collect())
     }
 
-    /// Revert the document to the given frontiers.
-    ///
-    /// The doc will not become detached when using this method. Instead, it will generate a series
-    /// of operations to revert the document to the given version.
-    ///
-    /// @example
-    /// ```ts
-    /// const doc = new LoroDoc();
-    /// doc.setPeerId("1");
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// doc.commit();
-    /// doc.revertTo([{ peer: "1", counter: 1 }]);
-    /// expect(doc.getText("text").toString()).toBe("He");
-    /// ```
-    #[wasm_bindgen(js_name = "revertTo")]
-    pub fn revert_to(&self, frontiers: Vec<JsID>) -> JsResult<()> {
-        let frontiers = ids_to_frontiers(frontiers)?;
-        self.doc.revert_to(&frontiers)?;
-        Ok(())
-    }
-
     /// Apply a batch of diff to the document
-    ///
-    /// A diff batch represents a set of changes between two versions of the document.
-    /// You can calculate a diff batch using `doc.diff()`.
-    ///
-    /// Changes are associated with container IDs. During diff application, if new containers were created in the source
-    /// document, they will be assigned fresh IDs in the target document. Loro automatically handles remapping these
-    /// container IDs from their original IDs to the new IDs as the diff is applied.
-    ///
-    /// @example
-    /// ```ts
-    /// const doc1 = new LoroDoc();
-    /// const doc2 = new LoroDoc();
-    ///
-    /// // Make some changes to doc1
-    /// const text = doc1.getText("text");
-    /// text.insert(0, "Hello");
-    ///
-    /// // Calculate diff between empty and current state
-    /// const diff = doc1.diff([], doc1.frontiers());
-    ///
-    /// // Apply changes to doc2
-    /// doc2.applyDiff(diff);
-    /// console.log(doc2.getText("text").toString()); // "Hello"
-    /// ```
-    ///
-    /// Pass `{ fullState: true }` when applying the result of `doc.diff()` to a document that may
-    /// keep hidden state for a mergeable child the diff makes visible again (e.g. applying
-    /// `doc.diff(afterDelete, beforeDelete)` to `doc` itself or to a copy of it). The child's
-    /// entry is then read as its full content and aligned with that hidden state. Without it
-    /// (the default), entries are applied as increments, which is right for events forwarded to
-    /// a document that shares the source's hidden state. Never pass it for events from local
-    /// commits; see `ApplyDiffOptions.fullState`.
-    ///
-    /// ```ts
-    /// const text = doc.getMap("m").ensureMergeableText("t");
-    /// text.insert(0, "hello");
-    /// const before = doc.frontiers();
-    /// doc.getMap("m").delete("t");
-    /// doc.applyDiff(doc.diff(doc.frontiers(), before), { fullState: true });
-    /// console.log(doc.getMap("m").get("t").toString()); // "hello"
-    /// ```
     #[wasm_bindgen(js_name = "applyDiff")]
     pub fn apply_diff(
         &self,
@@ -3137,15 +2118,14 @@ impl LoroDoc {
         let mut order = Vec::default();
         for entry in js_sys::Array::iter(&arr) {
             let entry = entry.unchecked_into::<js_sys::Array>();
-            let cid = entry.get(0);
-            let cid: ContainerID = cid
+            let cid: ContainerID = entry
+                .get(0)
                 .as_string()
                 .ok_or("Expected string key")?
                 .as_str()
                 .try_into()
                 .map_err(|_| "Failed to convert key")?;
-            let diff = entry.get(1);
-            let diff = js_diff_to_inner_diff(diff)?;
+            let diff = js_diff_to_inner_diff(entry.get(1))?;
             order.push(cid.clone());
             cid_to_events.insert(cid, diff);
         }
@@ -3155,9 +2135,6 @@ impl LoroDoc {
     }
 
     /// Calculate the differences between two frontiers
-    ///
-    /// The entries in the returned object are sorted by causal order: the creation of a child container will be
-    /// presented before its use.
     #[wasm_bindgen(skip_typescript)]
     pub fn diff(
         &self,
@@ -3170,45 +2147,16 @@ impl LoroDoc {
         let diff = self.doc.diff(&from, &to)?;
         let arr = js_sys::Array::new();
         for (id, d) in diff.iter() {
-            // A container of a type unknown to this version (created by a
-            // newer loro-crdt) has no readable diff. Applying its entry is a
-            // no-op, also for a full state, so it can be left out.
             if matches!(d, loro_internal::event::Diff::Unknown) {
                 continue;
             }
             let entry = js_sys::Array::new();
-            let id_str = id.to_string();
             let v = resolved_diff_to_js(d, for_json.unwrap_or(true))?;
-            entry.push(&id_str.into());
+            entry.push(&id.to_string().into());
             entry.push(&v);
             arr.push(&entry.into());
         }
-        let v: JsValue = arr.into();
-        Ok(v.into())
-    }
-
-    /// Get the pending operations from the current transaction in JSON format
-    ///
-    /// This method returns a JSON representation of operations that have been applied
-    /// but not yet committed in the current transaction.
-    ///
-    /// It will use the same data format as `doc.exportJsonUpdates()`
-    ///
-    /// @example
-    /// ```ts
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// // Get pending ops before commit
-    /// const pendingOps = doc.getPendingOpsFromCurrentTxnAsJson();
-    /// doc.commit();
-    /// const emptyOps = doc.getPendingOpsFromCurrentTxnAsJson(); // this is undefined
-    /// ```
-    pub fn getUncommittedOpsAsJson(&self) -> JsResult<Option<JsJsonSchema>> {
-        let json_schema = self.doc.get_uncommitted_ops_as_json();
-        json_schema
-            .map(loro_json_schema_to_js_json_schema)
-            .transpose()
+        Ok(JsValue::from(arr).into())
     }
 
     #[wasm_bindgen(js_name = "subscribeFirstCommitFromPeer", skip_typescript)]
@@ -3217,38 +2165,23 @@ impl LoroDoc {
         let sub = self
             .doc
             .subscribe_first_commit_from_peer(Box::new(move |e| {
-                let obj = js_sys::Object::new();
-                Reflect::set(&obj, &"peer".into(), &e.peer.to_string().into()).unwrap();
-                let js_value: JsValue = obj.into();
-                put_js_value_in_pending_queue(observer.clone(), js_value);
+                let obj = js_obj!(@unwrap "peer" => e.peer.to_string());
+                put_js_value_in_pending_queue(observer.clone(), obj.into());
                 true
             }));
-
         subscription_to_js_function_callback(sub)
     }
 
     /// Subscribe to the pre-commit event.
-    ///
-    /// The callback will be called when the changes are committed but not yet applied to the OpLog.
-    /// You can modify the commit message and timestamp in the callback by `ChangeModifier`.
     #[wasm_bindgen(js_name = "subscribePreCommit", skip_typescript)]
     pub fn subscribe_pre_commit(&self, f: js_sys::Function) -> JsValue {
         let observer = observer::Observer::new(f);
         let sub = self.doc.subscribe_pre_commit(Box::new(move |e| {
-            let obj = js_sys::Object::new();
-            Reflect::set(
-                &obj,
-                &"changeMeta".into(),
-                &ChangeMeta::from_loro(&e.change_meta).to_js(),
-            )
-            .unwrap();
-            Reflect::set(&obj, &"origin".into(), &JsValue::from_str(&e.origin)).unwrap();
-            Reflect::set(
-                &obj,
-                &"modifier".into(),
-                &ChangeModifier(e.modifier.clone()).into(),
-            )
-            .unwrap();
+            let obj = js_obj!(@unwrap
+                "changeMeta" => ChangeMeta::from_loro(&e.change_meta).to_js(),
+                "origin" => JsValue::from_str(&e.origin),
+                "modifier" => ChangeModifier(e.modifier.clone()),
+            );
             let res = IN_PRE_COMMIT_CALLBACK.with(|f| {
                 let prev = f.replace(true);
                 let res = observer.call1(&obj.into());
@@ -3260,36 +2193,7 @@ impl LoroDoc {
             }
             true
         }));
-
         subscription_to_js_function_callback(sub)
-    }
-
-    /// Delete all content from a root container and hide it from the document.
-    ///
-    /// When a root container is empty and hidden:
-    /// - It won't show up in `get_deep_value()` results
-    /// - It won't be included in document snapshots
-    ///
-    /// Only works on root containers (containers without parents).
-    pub fn deleteRootContainer(&self, cid: JsContainerID) -> JsResult<()> {
-        let cid: ContainerID = cid.to_owned().try_into()?;
-        self.doc.delete_root_container(cid);
-        Ok(())
-    }
-
-    /// Set whether to hide empty root containers.
-    ///
-    /// @example
-    /// ```ts
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// console.log(doc.toJSON()); // { map: {} }
-    /// doc.setHideEmptyRootContainers(true);
-    /// console.log(doc.toJSON()); // {}
-    /// ```
-    pub fn setHideEmptyRootContainers(&self, hide: bool) -> JsResult<()> {
-        self.doc.set_hide_empty_root_containers(hide);
-        Ok(())
     }
 }
 
@@ -3309,115 +2213,124 @@ struct PendingEvent {
     check_scheduled: bool,
 }
 
-#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 mod pending_store {
     use super::{PendingCall, PendingEvent};
-    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
 
-    // SAFETY: `wasm32` without the `atomics` target feature is single-threaded.
-    struct SingleThread<T>(T);
-    unsafe impl<T> Sync for SingleThread<T> {}
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    mod sync_prim {
+        use super::{PendingEvent, VecDeque};
+        use std::cell::{Cell, RefCell};
 
-    static PENDING: SingleThread<RefCell<PendingEvent>> =
-        SingleThread(RefCell::new(PendingEvent {
+        // SAFETY: `wasm32` without the `atomics` target feature is single-threaded.
+        struct SingleThread<T>(T);
+        unsafe impl<T> Sync for SingleThread<T> {}
+
+        pub(super) struct Flag(SingleThread<Cell<bool>>);
+        impl Flag {
+            pub const fn new() -> Self {
+                Self(SingleThread(Cell::new(false)))
+            }
+            #[inline(always)]
+            pub fn load(&self) -> bool {
+                self.0 .0.get()
+            }
+            #[inline(always)]
+            pub fn set(&self, v: bool) {
+                self.0 .0.set(v);
+            }
+            #[inline(always)]
+            pub fn swap(&self, v: bool) -> bool {
+                self.0 .0.replace(v)
+            }
+        }
+
+        static PENDING: SingleThread<RefCell<PendingEvent>> =
+            SingleThread(RefCell::new(PendingEvent {
+                queue: VecDeque::new(),
+                check_scheduled: false,
+            }));
+
+        #[inline(always)]
+        pub(super) fn with_pending<R>(f: impl FnOnce(&mut PendingEvent) -> R) -> R {
+            f(&mut PENDING.0.borrow_mut())
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    mod sync_prim {
+        use super::{PendingEvent, VecDeque};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        };
+
+        pub(super) struct Flag(AtomicBool);
+        impl Flag {
+            pub const fn new() -> Self {
+                Self(AtomicBool::new(false))
+            }
+            #[inline(always)]
+            pub fn load(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+            #[inline(always)]
+            pub fn set(&self, v: bool) {
+                self.0.store(v, Ordering::Release);
+            }
+            #[inline(always)]
+            pub fn swap(&self, v: bool) -> bool {
+                self.0.swap(v, Ordering::AcqRel)
+            }
+        }
+
+        static PENDING: Mutex<PendingEvent> = Mutex::new(PendingEvent {
             queue: VecDeque::new(),
             check_scheduled: false,
-        }));
-    static HAS_PENDING_EVENTS: SingleThread<Cell<bool>> = SingleThread(Cell::new(false));
-    static IS_CALLING: SingleThread<Cell<bool>> = SingleThread(Cell::new(false));
+        });
+
+        #[inline(always)]
+        pub(super) fn with_pending<R>(f: impl FnOnce(&mut PendingEvent) -> R) -> R {
+            f(&mut PENDING.lock().unwrap())
+        }
+    }
+
+    static HAS_PENDING_EVENTS: sync_prim::Flag = sync_prim::Flag::new();
+    static IS_CALLING: sync_prim::Flag = sync_prim::Flag::new();
 
     #[inline(always)]
     pub(super) fn push(call: PendingCall) -> (bool, bool) {
-        let mut pending = PENDING.0.borrow_mut();
-        pending.queue.push_back(call);
-        let was_active = HAS_PENDING_EVENTS.0.replace(true);
-        let was_scheduled = std::mem::replace(&mut pending.check_scheduled, true);
-        (was_scheduled, was_active)
+        sync_prim::with_pending(|pending| {
+            pending.queue.push_back(call);
+            let was_active = HAS_PENDING_EVENTS.swap(true);
+            let was_scheduled = std::mem::replace(&mut pending.check_scheduled, true);
+            (was_scheduled, was_active)
+        })
     }
 
     #[inline(always)]
     pub(super) fn clear_scheduled_and_check_missed() -> bool {
-        let mut pending = PENDING.0.borrow_mut();
-        pending.check_scheduled = false;
-        !pending.queue.is_empty()
+        sync_prim::with_pending(|pending| {
+            pending.check_scheduled = false;
+            !pending.queue.is_empty()
+        })
     }
 
     #[inline(always)]
     pub(super) fn try_enter_drain() -> bool {
-        if !HAS_PENDING_EVENTS.0.get() || IS_CALLING.0.replace(true) {
-            return false;
-        }
-        true
+        HAS_PENDING_EVENTS.load() && !IS_CALLING.swap(true)
     }
 
     #[inline(always)]
     pub(super) fn pop_or_finish_drain() -> Option<PendingCall> {
-        let mut pending = PENDING.0.borrow_mut();
-        match pending.queue.pop_front() {
+        sync_prim::with_pending(|pending| match pending.queue.pop_front() {
             Some(call) => Some(call),
             None => {
-                HAS_PENDING_EVENTS.0.set(false);
-                IS_CALLING.0.set(false);
+                HAS_PENDING_EVENTS.set(false);
+                IS_CALLING.set(false);
                 None
             }
-        }
-    }
-}
-
-#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-mod pending_store {
-    use super::{PendingCall, PendingEvent};
-    use std::collections::VecDeque;
-    use std::sync::{
-        atomic::{self, AtomicBool},
-        Mutex,
-    };
-
-    static GLOBAL_PENDING_EVENTS: Mutex<PendingEvent> = Mutex::new(PendingEvent {
-        queue: VecDeque::new(),
-        check_scheduled: false,
-    });
-    static HAS_PENDING_EVENTS: AtomicBool = AtomicBool::new(false);
-    static IS_CALLING: AtomicBool = AtomicBool::new(false);
-
-    #[inline(always)]
-    pub(super) fn push(call: PendingCall) -> (bool, bool) {
-        let mut pending = GLOBAL_PENDING_EVENTS.lock().unwrap();
-        pending.queue.push_back(call);
-        let was_active = HAS_PENDING_EVENTS.swap(true, atomic::Ordering::AcqRel);
-        let was_scheduled = std::mem::replace(&mut pending.check_scheduled, true);
-        (was_scheduled, was_active)
-    }
-
-    #[inline(always)]
-    pub(super) fn clear_scheduled_and_check_missed() -> bool {
-        let mut pending = GLOBAL_PENDING_EVENTS.lock().unwrap();
-        pending.check_scheduled = false;
-        !pending.queue.is_empty()
-    }
-
-    #[inline(always)]
-    pub(super) fn try_enter_drain() -> bool {
-        if !HAS_PENDING_EVENTS.load(atomic::Ordering::Acquire)
-            || IS_CALLING.swap(true, atomic::Ordering::Acquire)
-        {
-            return false;
-        }
-        true
-    }
-
-    #[inline(always)]
-    pub(super) fn pop_or_finish_drain() -> Option<PendingCall> {
-        let mut pending = GLOBAL_PENDING_EVENTS.lock().unwrap();
-        match pending.queue.pop_front() {
-            Some(call) => Some(call),
-            None => {
-                HAS_PENDING_EVENTS.store(false, atomic::Ordering::Release);
-                IS_CALLING.store(false, atomic::Ordering::Release);
-                None
-            }
-        }
+        })
     }
 }
 
@@ -3513,12 +2426,13 @@ fn js_commit_option_to_commit_options(options: JsCommitOption) -> JsResult<Commi
 }
 
 fn diff_event_to_js_value(event: DiffEvent, for_json: bool) -> JsResult<JsValue> {
-    let obj = js_sys::Object::new();
-    Reflect::set(&obj, &"by".into(), &event.event_meta.by.to_string().into())?;
     let origin: &str = &event.event_meta.origin;
-    Reflect::set(&obj, &"origin".into(), &JsValue::from_str(origin))?;
+    let obj = js_obj!(
+        "by" => event.event_meta.by.to_string(),
+        "origin" => origin,
+    );
     if let Some(t) = event.current_target.as_ref() {
-        Reflect::set(&obj, &"currentTarget".into(), &t.to_string().into())?;
+        js_set(&obj, "currentTarget", &t.to_string().into())?;
     }
 
     // Containers of a type unknown to this version (created by a newer Loro)
@@ -3537,51 +2451,25 @@ fn diff_event_to_js_value(event: DiffEvent, for_json: bool) -> JsResult<JsValue>
         }
     }
 
-    Reflect::set(&obj, &"events".into(), &events.into())?;
-    Reflect::set(
+    js_set(&obj, "events", &events.into())?;
+    js_set(
         &obj,
-        &"from".into(),
+        "from",
         &frontiers_to_ids(&event.event_meta.from)?.into(),
     )?;
-    Reflect::set(
-        &obj,
-        &"to".into(),
-        &frontiers_to_ids(&event.event_meta.to)?.into(),
-    )?;
+    js_set(&obj, "to", &frontiers_to_ids(&event.event_meta.to)?.into())?;
     Ok(obj.into())
 }
 
-/// /**
-///  * The concrete event of Loro.
-///  */
-/// export interface LoroEvent {
-///   /**
-///    * The container ID of the event's target.
-///    */
-///   target: ContainerID;
-///   diff: Diff;
-///   /**
-///    * The absolute path of the event's emitter, which can be an index of a list container or a key of a map container.
-///    */
-///   path: Path;
-/// }
-///
 fn container_diff_to_js_value(
     event: &loro_internal::ContainerDiff,
     for_json: bool,
 ) -> JsResult<JsValue> {
-    let obj = js_sys::Object::new();
-    Reflect::set(&obj, &"target".into(), &event.id.to_string().into())?;
-    Reflect::set(
-        &obj,
-        &"diff".into(),
-        &resolved_diff_to_js(&event.diff, for_json)?,
-    )?;
-    Reflect::set(
-        &obj,
-        &"path".into(),
-        &convert_container_path_to_js_value(&event.path),
-    )?;
+    let obj = js_obj!(
+        "target" => event.id.to_string(),
+        "diff" => resolved_diff_to_js(&event.diff, for_json)?,
+        "path" => convert_container_path_to_js_value(&event.path),
+    );
     Ok(obj.into())
 }
 
@@ -3592,6 +2480,145 @@ fn convert_container_path_to_js_value(path: &[(ContainerID, Index)]) -> JsContai
     }
     let v: JsValue = arr.into();
     v.into()
+}
+
+pub(crate) fn container_id_to_js<H: HandlerTrait>(handler: &H) -> JsContainerID {
+    let value: JsValue = (&handler.id()).into();
+    value.into()
+}
+
+pub(crate) fn subscribe_container<H: HandlerTrait>(
+    handler: &H,
+    f: js_sys::Function,
+) -> JsResult<JsValue> {
+    let observer = observer::Observer::new(f);
+    let doc = handler
+        .doc()
+        .ok_or_else(|| JsError::new("Document is not attached"))?;
+    let sub = doc.subscribe(
+        &handler.id(),
+        Arc::new(move |e| {
+            put_event_in_pending_queue(observer.clone(), e);
+        }),
+    );
+    Ok(subscription_to_js_function_callback(sub))
+}
+
+pub(crate) fn parent_container<H: HandlerTrait>(handler: &H) -> JsResult<JsContainerOrUndefined> {
+    if let Some(p) = HandlerTrait::parent(handler) {
+        Ok(handler_to_js_value(p, false)?.into())
+    } else {
+        Ok(JsContainerOrUndefined::from(JsValue::UNDEFINED))
+    }
+}
+
+pub(crate) fn get_attached_container<W, H, T>(wrapper: &W, handler: &H) -> JsResult<T>
+where
+    W: Clone + Into<JsValue>,
+    H: HandlerTrait,
+    T: From<JsValue>,
+{
+    if handler.is_attached() {
+        let value: JsValue = wrapper.clone().into();
+        return Ok(value.into());
+    }
+    match handler.get_attached() {
+        Some(h) => Ok(handler_to_js_value(h.to_handler(), false)?.into()),
+        None => Ok(JsValue::UNDEFINED.into()),
+    }
+}
+
+fn js_loro_value_to_inner(value: JsLoroValue) -> JsResult<LoroValue> {
+    let js_value: JsValue = value.into();
+    js_value_to_loro_value(&js_value)
+}
+
+fn value_or_handler_opt_to_js(
+    v: Option<ValueOrHandler>,
+) -> JsResult<JsValueOrContainerOrUndefined> {
+    Ok(match v {
+        Some(ValueOrHandler::Value(v)) => JsValue::from(v),
+        Some(ValueOrHandler::Handler(h)) => handler_to_js_value(h, false)?,
+        None => JsValue::UNDEFINED,
+    }
+    .into())
+}
+
+fn js_insert_container(
+    child: JsContainer,
+    insert: impl FnOnce(Handler) -> LoroResult<Handler>,
+) -> JsResult<JsContainer> {
+    let child = js_to_container(child)?;
+    let c = insert(child.to_handler())?;
+    Ok(handler_to_js_value(c, false)?.into())
+}
+
+fn list_to_array(
+    len: usize,
+    for_each: impl FnOnce(&mut dyn FnMut(ValueOrHandler)),
+) -> JsResult<Vec<JsValueOrContainer>> {
+    let mut arr: Vec<JsValueOrContainer> = Vec::with_capacity(len);
+    let mut err = None;
+    for_each(&mut |x| {
+        if err.is_some() {
+            return;
+        }
+        match x {
+            ValueOrHandler::Value(v) => {
+                let v: JsValue = v.into();
+                arr.push(v.into());
+            }
+            ValueOrHandler::Handler(h) => match handler_to_js_value(h, false) {
+                Ok(v) => arr.push(v.into()),
+                Err(e) => err = Some(e),
+            },
+        }
+    });
+    if let Some(err) = err {
+        return Err(err);
+    }
+    Ok(arr)
+}
+
+fn list_pop_to_js(v: Option<LoroValue>) -> Option<JsLoroValue> {
+    v.map(|v| {
+        let v: JsValue = v.into();
+        v.into()
+    })
+}
+
+fn clamp_range(start: isize, end: isize) -> (usize, usize) {
+    (start.max(0) as usize, end.max(0) as usize)
+}
+
+fn parse_update_options(options: JsValue) -> JsResult<UpdateOptions> {
+    if options.is_null() || options.is_undefined() {
+        return Ok(UpdateOptions {
+            timeout_ms: None,
+            use_refined_diff: true,
+        });
+    }
+    let Some(opts) = js_sys::Object::try_from(&options) else {
+        return Err(JsError::new("Invalid options").into());
+    };
+    Ok(UpdateOptions {
+        timeout_ms: Reflect::get(opts, &"timeoutMs".into())
+            .ok()
+            .and_then(|v| v.as_f64()),
+        use_refined_diff: Reflect::get(opts, &"useRefinedDiff".into())
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+    })
+}
+
+fn parse_pos_type(s: &str) -> Option<PosType> {
+    match s {
+        "unicode" => Some(PosType::Unicode),
+        "utf16" => Some(PosType::Utf16),
+        "utf8" => Some(PosType::Bytes),
+        _ => None,
+    }
 }
 
 /// The handler of a text container. It supports rich text CRDT.
@@ -3609,154 +2636,127 @@ struct MarkRange {
     end: usize,
 }
 
-#[wasm_bindgen]
-impl LoroText {
-    /// Create a new detached LoroText (not attached to any LoroDoc).
-    ///
-    /// The edits on a detached container will not be persisted.
-    /// To attach the container to the document, please insert it into an attached container.
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> Self {
-        Self {
-            handler: TextHandler::new_detached(),
-        }
-    }
+impl_wasm_container_common!(
+    LoroText,
+    handler = TextHandler,
+    kind = "Text" => JsTextStr,
+    attached = JsLoroTextOrUndefined,
+    subscribe = skip_ts,
+    non_counter,
+    cursor,
+);
 
-    /// "Text"
-    pub fn kind(&self) -> JsTextStr {
-        JsValue::from_str("Text").into()
-    }
-
-    /// Iterate each text span(internal storage unit)
-    ///
-    /// The callback function will be called for each span in the text.
-    /// If the callback returns `false`, the iteration will stop.
-    ///
-    /// The current text chunks are snapshotted before callbacks run, so the callback
-    /// may read or mutate the document without re-entering internal state locks.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// text.iter((str) => (console.log(str), true));
-    /// ```
-    pub fn iter(&self, callback: JsTextIterCallback) -> JsResult<()> {
-        let callback: JsValue = callback.into();
-        let callback: js_sys::Function = match callback.dyn_into() {
-            Ok(f) => f,
-            Err(_) => return Err(JsError::new("Invalid callback").into()),
-        };
-        let context = JsValue::NULL;
-        self.handler.iter(|c| {
-            let result = match callback.call1(&context, &JsValue::from(c)) {
-                Ok(v) => v,
-                Err(_) => return true,
-            };
-            match result.as_bool() {
-                Some(true) => true,
-                Some(false) => false,
-                None => true,
-            }
-        });
-        Ok(())
-    }
-
+delegate_wasm!(LoroText {
     /// Update the current text to the target text.
-    ///
-    /// It will calculate the minimal difference and apply it to the current text.
-    /// It uses Myers' diff algorithm to compute the optimal difference.
-    ///
-    /// This could take a long time for large texts (e.g. > 50_000 characters).
-    /// In that case, you should use `updateByLine` instead.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// text.update("Hello World");
-    /// console.log(text.toString()); // "Hello World"
-    /// ```
-    ///
     #[wasm_bindgen(skip_typescript)]
-    pub fn update(&self, text: JsStrArg, options: JsValue) -> JsResult<()> {
-        let text = js_str_to_string_checked(text)?;
-        let options = if options.is_null() || options.is_undefined() {
-            UpdateOptions {
-                timeout_ms: None,
-                use_refined_diff: true,
-            }
-        } else {
-            let opts = match js_sys::Object::try_from(&options) {
-                Some(o) => o,
-                None => return Err(JsError::new("Invalid options").into()),
-            };
-            UpdateOptions {
-                timeout_ms: js_sys::Reflect::get(opts, &"timeoutMs".into())
-                    .ok()
-                    .and_then(|v| v.as_f64()),
-                use_refined_diff: js_sys::Reflect::get(opts, &"useRefinedDiff".into())
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
-            }
-        };
-        self.handler
-            .update(&text, options)
-            .map_err(update_error_to_js)
-    }
+    fn update(&self, text: JsStrArg, options: JsValue) -> JsResult<()> =>
+        self.handler.update(&js_str_to_string_checked(text)?, parse_update_options(options)?).map_err(update_error_to_js);
 
     /// Update the current text to the target text, the difference is calculated line by line.
-    ///
-    /// It uses Myers' diff algorithm to compute the optimal difference.
     #[wasm_bindgen(js_name = "updateByLine", skip_typescript)]
-    pub fn update_by_line(&self, text: JsStrArg, options: JsValue) -> JsResult<()> {
-        let text = js_str_to_string_checked(text)?;
-        let options = if options.is_null() || options.is_undefined() {
-            UpdateOptions {
-                timeout_ms: None,
-                use_refined_diff: true,
-            }
-        } else {
-            let opts = match js_sys::Object::try_from(&options) {
-                Some(o) => o,
-                None => return Err(JsError::new("Invalid options").into()),
-            };
-            UpdateOptions {
-                timeout_ms: js_sys::Reflect::get(opts, &"timeoutMs".into())
-                    .ok()
-                    .and_then(|v| v.as_f64()),
-                use_refined_diff: js_sys::Reflect::get(opts, &"useRefinedDiff".into())
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
-            }
-        };
-        self.handler
-            .update_by_line(&text, options)
-            .map_err(update_error_to_js)
-    }
+    fn update_by_line(&self, text: JsStrArg, options: JsValue) -> JsResult<()> =>
+        self.handler.update_by_line(&js_str_to_string_checked(text)?, parse_update_options(options)?).map_err(update_error_to_js);
 
     /// Insert the string at the given index (utf-16 index).
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// ```
-    pub fn insert(&self, index: usize, content: JsStrArg) -> JsResult<()> {
-        with_js_str_checked(content, |content| {
-            self.handler.insert(index, content, PosType::Utf16)
-        })??;
+    fn insert(&self, index: usize, content: JsStrArg) -> JsResult<()> => {
+        with_js_str_checked(content, |content| self.handler.insert(index, content, PosType::Utf16))??;
+        Ok(())
+    };
+
+    /// Get a string slice (utf-16 index).
+    fn slice(&mut self, start_index: usize, end_index: usize) -> JsResult<String> =>
+        self.handler.slice(start_index, end_index, PosType::Utf16).map_err(Into::into);
+
+    /// Get the character at the given position (utf-16 index).
+    #[wasm_bindgen(js_name = "charAt")]
+    fn char_at(&mut self, pos: usize) -> JsResult<char> =>
+        self.handler.char_at(pos, PosType::Utf16).map_err(Into::into);
+
+    /// Delete and return the string at the given range and insert a string at the same position (utf-16 index).
+    fn splice(&mut self, pos: usize, len: usize, s: JsStrArg) -> JsResult<String> =>
+        with_js_str_checked(s, |s| self.handler.splice(pos, len, s, PosType::Utf16))?.map_err(Into::into);
+
+    /// Insert some string at utf-8 index.
+    #[wasm_bindgen(js_name = "insertUtf8")]
+    fn insert_utf8(&mut self, index: usize, content: JsStrArg) -> JsResult<()> => {
+        with_js_str_checked(content, |content| self.handler.insert_utf8(index, content))??;
+        Ok(())
+    };
+
+    /// Delete elements from index to index + len (utf-16 index).
+    fn delete(&self, index: usize, len: usize) -> JsResult<()> =>
+        self.handler.delete(index, len, PosType::Utf16).map_err(Into::into);
+
+    /// Delete elements from index to utf-8 index + len
+    #[wasm_bindgen(js_name = "deleteUtf8")]
+    fn delete_utf8(&mut self, index: usize, len: usize) -> JsResult<()> =>
+        self.handler.delete_utf8(index, len).map_err(Into::into);
+
+    #[wasm_bindgen(js_name = "_markRange", skip_typescript)]
+    fn mark_range(&self, start: usize, end: usize, key: &str, value: JsValue) -> JsResult<()> =>
+        self.handler.mark(start, end, key, js_value_to_loro_value(&value)?, PosType::Utf16).map_err(JsValue::from);
+
+    #[wasm_bindgen(js_name = "_unmarkRange", skip_typescript)]
+    fn unmark_range(&self, start: usize, end: usize, key: &str) -> Result<(), JsValue> =>
+        self.handler.unmark(start, end, key, PosType::Utf16).map_err(Into::into);
+
+    /// Convert the text to a string
+    #[allow(clippy::inherent_to_string)]
+    #[wasm_bindgen(js_name = "toString")]
+    fn to_string(&self) -> String =>
+        self.handler.get_value().as_string().unwrap().to_string();
+
+    /// Get the text in [Delta](https://quilljs.com/docs/delta/) format.
+    #[wasm_bindgen(js_name = "toDelta")]
+    fn to_delta(&mut self) -> JsResult<JsStringDelta> =>
+        Ok(convert::text_delta_to_js_value(self.handler.get_delta())?.into());
+
+    /// Get the rich text delta in the given range (utf-16 index).
+    #[wasm_bindgen(js_name = "sliceDelta")]
+    fn slice_delta(&mut self, start: usize, end: usize) -> JsResult<JsStringDelta> =>
+        self.slice_delta_with_pos(start, end, PosType::Utf16);
+
+    /// Get the rich text delta in the given range (utf-8 index).
+    #[wasm_bindgen(js_name = "sliceDeltaUtf8")]
+    fn slice_delta_utf8(&mut self, start: usize, end: usize) -> JsResult<JsStringDelta> =>
+        self.slice_delta_with_pos(start, end, PosType::Bytes);
+
+    /// Get the length of text (utf-16 length).
+    #[wasm_bindgen(js_name = "length", getter)]
+    fn length(&self) -> usize => self.handler.len_utf16();
+
+    /// Push a string to the end of the text.
+    fn push(&mut self, s: &str) -> JsResult<()> => self.handler.push_str(s).map_err(Into::into);
+
+    /// Get the editor of the text at the given position.
+    fn getEditorOf(&self, pos: usize) -> Option<JsStrPeerID> =>
+        self.handler.get_cursor(pos, Side::Middle).and_then(|x| x.id.map(|id| peer_id_to_js(id.peer)));
+
+    /// Get the shallow value of the text. This equals to `text.toString()`.
+    #[wasm_bindgen(js_name = "getShallowValue")]
+    fn get_shallow_value(&self) -> String => self.to_string();
+
+    /// Get the JSON representation of the text.
+    #[wasm_bindgen(js_name = "toJSON")]
+    fn to_json(&self) -> JsValue => self.handler.get_value().into();
+});
+
+#[wasm_bindgen]
+impl LoroText {
+    /// Iterate each text span(internal storage unit)
+    pub fn iter(&self, callback: JsTextIterCallback) -> JsResult<()> {
+        let callback: JsValue = callback.into();
+        let callback: js_sys::Function = callback
+            .dyn_into()
+            .map_err(|_| JsError::new("Invalid callback"))?;
+        let context = JsValue::NULL;
+        self.handler.iter(|c| {
+            callback
+                .call1(&context, &JsValue::from(c))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        });
         Ok(())
     }
 
@@ -3769,132 +2769,12 @@ impl LoroText {
         Ok(())
     }
 
-    /// Get a string slice (utf-16 index).
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// text.slice(0, 2); // "He"
-    /// ```
-    pub fn slice(&mut self, start_index: usize, end_index: usize) -> JsResult<String> {
-        match self.handler.slice(start_index, end_index, PosType::Utf16) {
-            Ok(x) => Ok(x),
-            Err(x) => Err(x.into()),
-        }
-    }
-
-    /// Get the character at the given position (utf-16 index).
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// text.charAt(0); // "H"
-    /// ```
-    #[wasm_bindgen(js_name = "charAt")]
-    pub fn char_at(&mut self, pos: usize) -> JsResult<char> {
-        match self.handler.char_at(pos, PosType::Utf16) {
-            Ok(x) => Ok(x),
-            Err(x) => Err(x.into()),
-        }
-    }
-
-    /// Delete and return the string at the given range and insert a string at the same position (utf-16 index).
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// text.splice(2, 3, "llo"); // "llo"
-    /// ```
-    pub fn splice(&mut self, pos: usize, len: usize, s: JsStrArg) -> JsResult<String> {
-        with_js_str_checked(s, |s| self.handler.splice(pos, len, s, PosType::Utf16))?
-            .map_err(Into::into)
-    }
-
-    /// Insert some string at utf-8 index.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insertUtf8(0, "Hello");
-    /// ```
-    #[wasm_bindgen(js_name = "insertUtf8")]
-    pub fn insert_utf8(&mut self, index: usize, content: JsStrArg) -> JsResult<()> {
-        with_js_str_checked(content, |content| self.handler.insert_utf8(index, content))??;
-        Ok(())
-    }
-
-    /// Delete elements from index to index + len (utf-16 index).
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// text.delete(1, 3);
-    /// const s = text.toString();
-    /// console.log(s); // "Ho"
-    /// ```
-    pub fn delete(&self, index: usize, len: usize) -> JsResult<()> {
-        self.handler.delete(index, len, PosType::Utf16)?;
-        Ok(())
-    }
-
-    /// Delete elements from index to utf-8 index + len
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insertUtf8(0, "Hello");
-    /// text.deleteUtf8(1, 3);
-    /// const s = text.toString();
-    /// console.log(s); // "Ho"
-    /// ```
-    #[wasm_bindgen(js_name = "deleteUtf8")]
-    pub fn delete_utf8(&mut self, index: usize, len: usize) -> JsResult<()> {
-        self.handler.delete_utf8(index, len)?;
-        Ok(())
-    }
-
     /// Convert a position between coordinate systems.
-    ///
-    /// Supported values: `"unicode"`, `"utf16"`, `"utf8"`.
-    ///
-    /// Returns `undefined` when out of bounds or unsupported.
     #[wasm_bindgen(js_name = "convertPos")]
     pub fn convert_pos(&self, index: usize, from: String, to: String) -> JsValue {
-        let from = match from.as_str() {
-            "unicode" => PosType::Unicode,
-            "utf16" => PosType::Utf16,
-            "utf8" => PosType::Bytes,
-            _ => return JsValue::undefined(),
+        let (Some(from), Some(to)) = (parse_pos_type(&from), parse_pos_type(&to)) else {
+            return JsValue::undefined();
         };
-        let to = match to.as_str() {
-            "unicode" => PosType::Unicode,
-            "utf16" => PosType::Utf16,
-            "utf8" => PosType::Bytes,
-            _ => return JsValue::undefined(),
-        };
-
         match self.handler.convert_pos(index, from, to) {
             Some(v) => JsValue::from_f64(v as f64),
             None => JsValue::undefined(),
@@ -3902,300 +2782,37 @@ impl LoroText {
     }
 
     /// Mark a range of text with a key and a value (utf-16 index).
-    ///
-    /// > You should call `configTextStyle` before using `mark` and `unmark`.
-    ///
-    /// You can use it to create a highlight, make a range of text bold, or add a link to a range of text.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// doc.configTextStyle({bold: {expand: "after"}});
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello World!");
-    /// text.mark({ start: 0, end: 5 }, "bold", true);
-    /// ```
     pub fn mark(&self, range: JsRange, key: &str, value: JsValue) -> JsResult<()> {
         let range: MarkRange = serde_wasm_bindgen::from_value(range.into())
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
-        let loro_value = js_value_to_loro_value(&value)?;
-        self.handler
-            .mark(range.start, range.end, key, loro_value, PosType::Utf16)
-            .map_err(JsValue::from)?;
-        Ok(())
-    }
-
-    #[wasm_bindgen(js_name = "_markRange", skip_typescript)]
-    pub fn mark_range(&self, start: usize, end: usize, key: &str, value: JsValue) -> JsResult<()> {
-        let loro_value = js_value_to_loro_value(&value)?;
-        self.handler
-            .mark(start, end, key, loro_value, PosType::Utf16)
-            .map_err(JsValue::from)?;
-        Ok(())
+        self.mark_range(range.start, range.end, key, value)
     }
 
     /// Unmark a range of text with a key and a value (utf-16 index).
-    ///
-    /// > You should call `configTextStyle` before using `mark` and `unmark`.
-    ///
-    /// You can use it to remove highlights, bolds or links
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// doc.configTextStyle({bold: {expand: "after"}});
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello World!");
-    /// text.mark({ start: 0, end: 5 }, "bold", true);
-    /// text.unmark({ start: 0, end: 5 }, "bold");
-    /// ```
     pub fn unmark(&self, range: JsRange, key: &str) -> Result<(), JsValue> {
-        // Internally, this may be marking with null or deleting all the marks with key in the range entirely.
         let range: MarkRange = serde_wasm_bindgen::from_value(range.into())?;
-        self.handler
-            .unmark(range.start, range.end, key, PosType::Utf16)?;
-        Ok(())
+        self.unmark_range(range.start, range.end, key)
     }
 
-    #[wasm_bindgen(js_name = "_unmarkRange", skip_typescript)]
-    pub fn unmark_range(&self, start: usize, end: usize, key: &str) -> Result<(), JsValue> {
-        self.handler.unmark(start, end, key, PosType::Utf16)?;
-        Ok(())
-    }
-
-    /// Convert the text to a string
-    #[allow(clippy::inherent_to_string)]
-    #[wasm_bindgen(js_name = "toString")]
-    pub fn to_string(&self) -> String {
-        self.handler.get_value().as_string().unwrap().to_string()
-    }
-
-    /// Get the text in [Delta](https://quilljs.com/docs/delta/) format.
-    ///
-    /// The returned value will include the rich text information.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// doc.configTextStyle({bold: {expand: "after"}});
-    /// text.insert(0, "Hello World!");
-    /// text.mark({ start: 0, end: 5 }, "bold", true);
-    /// console.log(text.toDelta());  // [ { insert: 'Hello', attributes: { bold: true } } ]
-    /// ```
-    #[wasm_bindgen(js_name = "toDelta")]
-    pub fn to_delta(&mut self) -> JsResult<JsStringDelta> {
-        let delta = self.handler.get_delta();
-        let value = convert::text_delta_to_js_value(delta)?;
-        Ok(value.into())
-    }
-
-    /// Get the rich text delta in the given range (utf-16 index).
-    #[wasm_bindgen(js_name = "sliceDelta")]
-    pub fn slice_delta(&mut self, start: usize, end: usize) -> JsResult<JsStringDelta> {
+    fn slice_delta_with_pos(
+        &self,
+        start: usize,
+        end: usize,
+        pos_type: PosType,
+    ) -> JsResult<JsStringDelta> {
         let delta = self
             .handler
-            .slice_delta(start, end, PosType::Utf16)
+            .slice_delta(start, end, pos_type)
             .map_err(|e| JsError::new(&e.to_string()))?;
-        let value = convert::text_delta_to_js_value(delta)?;
-        Ok(value.into())
-    }
-
-    /// Get the rich text delta in the given range (utf-8 index).
-    #[wasm_bindgen(js_name = "sliceDeltaUtf8")]
-    pub fn slice_delta_utf8(&mut self, start: usize, end: usize) -> JsResult<JsStringDelta> {
-        let delta = self
-            .handler
-            .slice_delta(start, end, PosType::Bytes)
-            .map_err(|e| JsError::new(&e.to_string()))?;
-        let value = convert::text_delta_to_js_value(delta)?;
-        Ok(value.into())
-    }
-
-    /// Get the container id of the text.
-    #[wasm_bindgen(js_name = "id", getter)]
-    pub fn id(&self) -> JsContainerID {
-        let value: JsValue = (&self.handler.id()).into();
-        value.into()
-    }
-
-    /// Get the length of text (utf-16 length).
-    #[wasm_bindgen(js_name = "length", getter)]
-    pub fn length(&self) -> usize {
-        self.handler.len_utf16()
-    }
-
-    /// Subscribe to the changes of the text.
-    ///
-    /// The events will be emitted after a transaction is committed. A transaction is committed when:
-    ///
-    /// - `doc.commit()` is called.
-    /// - `doc.export(mode)` is called.
-    /// - `doc.import(data)` is called.
-    /// - `doc.checkout(version)` is called.
-    ///
-    /// returns a subscription callback, which can be used to unsubscribe.
-    #[wasm_bindgen(skip_typescript)]
-    pub fn subscribe(&self, f: js_sys::Function) -> JsResult<JsValue> {
-        let observer = observer::Observer::new(f);
-        let doc = self
-            .handler
-            .doc()
-            .ok_or_else(|| JsError::new("Document is not attached"))?;
-        let ans = doc.subscribe(
-            &self.handler.id(),
-            Arc::new(move |e| {
-                put_event_in_pending_queue(observer.clone(), e);
-            }),
-        );
-
-        Ok(subscription_to_js_function_callback(ans))
+        Ok(convert::text_delta_to_js_value(delta)?.into())
     }
 
     /// Change the state of this text by delta.
-    ///
-    /// If a delta item is `insert`, it should include all the attributes of the inserted text.
-    /// Loro's rich text CRDT may make the inserted text inherit some styles when you use
-    /// `insert` method directly. However, when you use `applyDelta` if some attributes are
-    /// inherited from CRDT but not included in the delta, they will be removed.
-    ///
-    /// Another special property of `applyDelta` is if you format an attribute for ranges out of
-    /// the text length, Loro will insert new lines to fill the gap first. It's useful when you
-    /// build the binding between Loro and rich text editors like Quill, which might assume there
-    /// is always a newline at the end of the text implicitly.
-    ///
-    /// @example
-    /// ```ts
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// doc.configTextStyle({bold: {expand: "after"}});
-    /// text.insert(0, "Hello World!");
-    /// text.mark({ start: 0, end: 5 }, "bold", true);
-    /// const delta = text.toDelta();
-    /// const text2 = doc.getText("text2");
-    /// text2.applyDelta(delta);
-    /// expect(text2.toDelta()).toStrictEqual(delta);
-    /// ```
     #[wasm_bindgen(js_name = "applyDelta")]
     pub fn apply_delta(&self, delta: JsDelta) -> JsResult<()> {
         let delta: Vec<TextDelta> = serde_wasm_bindgen::from_value(delta.into())?;
         self.handler.apply_delta(&delta)?;
         Ok(())
-    }
-
-    /// Get the parent container.
-    ///
-    /// - The parent of the root is `undefined`.
-    /// - The object returned is a new js object each time because it need to cross
-    ///   the WASM boundary.
-    pub fn parent(&self) -> JsResult<JsContainerOrUndefined> {
-        if let Some(p) = self.handler.parent() {
-            Ok(handler_to_js_value(p, false)?.into())
-        } else {
-            Ok(JsContainerOrUndefined::from(JsValue::UNDEFINED))
-        }
-    }
-
-    /// Whether the container is attached to a LoroDoc.
-    ///
-    /// If it's detached, the operations on the container will not be persisted.
-    #[wasm_bindgen(js_name = "isAttached")]
-    pub fn is_attached(&self) -> bool {
-        self.handler.is_attached()
-    }
-
-    /// Get the attached container associated with this.
-    ///
-    /// Returns an attached `Container` that is equal to this or created by this; otherwise, it returns `undefined`.
-    #[wasm_bindgen(js_name = "getAttached")]
-    pub fn get_attached(&self) -> JsResult<JsLoroTextOrUndefined> {
-        if self.is_attached() {
-            let value: JsValue = self.clone().into();
-            return Ok(value.into());
-        }
-
-        if let Some(h) = self.handler.get_attached() {
-            Ok(handler_to_js_value(Handler::Text(h), false)?.into())
-        } else {
-            Ok(JsValue::UNDEFINED.into())
-        }
-    }
-
-    /// Get the cursor at the given position.
-    ///
-    /// - The first argument is the position (utf16-index).
-    /// - The second argument is the side: `-1` for left, `0` for middle, `1` for right.
-    #[wasm_bindgen(skip_typescript)]
-    pub fn getCursor(&self, pos: usize, side: JsSide) -> JsResult<Option<Cursor>> {
-        Ok(self
-            .handler
-            .get_cursor(pos, parse_side(side)?)
-            .map(|pos| Cursor { pos }))
-    }
-
-    /// Push a string to the end of the text.
-    pub fn push(&mut self, s: &str) -> JsResult<()> {
-        self.handler.push_str(s)?;
-        Ok(())
-    }
-
-    /// Get the editor of the text at the given position.
-    ///
-    /// Returns `undefined` if the position is out of range.
-    pub fn getEditorOf(&self, pos: usize) -> Option<JsStrPeerID> {
-        self.handler
-            .get_cursor(pos, Side::Middle)
-            .and_then(|x| x.id.map(|id| peer_id_to_js(id.peer)))
-    }
-
-    /// Check if the container is deleted
-    pub fn isDeleted(&self) -> bool {
-        self.handler.is_deleted()
-    }
-
-    /// Get the shallow value of the text. This equals to `text.toString()`.
-    #[wasm_bindgen(js_name = "getShallowValue")]
-    pub fn get_shallow_value(&self) -> String {
-        self.handler.get_value().as_string().unwrap().to_string()
-    }
-
-    /// Get the JSON representation of the text.
-    #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsValue {
-        self.handler.get_value().into()
-    }
-
-    /// Get the deep value of the text with its container id.
-    ///
-    /// The result is a `{ cid, value }` object, where `cid` is the container id
-    /// string (the same as `text.id`) and `value` is the text content. This is
-    /// the same node shape that `LoroDoc.getDeepValueWithID()` emits for every
-    /// container.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const text = doc.getText("text");
-    /// text.insert(0, "Hello");
-    /// console.log(text.getDeepValueWithID());  // { cid: "cid:root-text:Text", value: "Hello" }
-    /// ```
-    #[wasm_bindgen(js_name = "getDeepValueWithID", skip_typescript)]
-    pub fn get_deep_value_with_id(&self) -> JsResult<JsValue> {
-        Ok(self.handler.get_deep_value_with_id()?.into())
-    }
-}
-
-impl Default for LoroText {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -4228,197 +2845,85 @@ pub struct LoroMap {
     handler: MapHandler,
 }
 
-#[wasm_bindgen]
-impl LoroMap {
-    /// Create a new detached LoroMap (not attached to any LoroDoc).
-    ///
-    /// The edits on a detached container will not be persisted.
-    /// To attach the container to the document, please insert it into an attached container.
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> Self {
-        Self {
-            handler: MapHandler::new_detached(),
-        }
-    }
+impl_wasm_container_common!(
+    LoroMap,
+    handler = MapHandler,
+    kind = "Map" => JsMapStr,
+    attached = JsLoroMapOrUndefined,
+    subscribe = skip_ts,
+    non_counter,
+    rich = JsLoroMapValue,
+);
 
-    /// "Map"
-    pub fn kind(&self) -> JsMapStr {
-        JsValue::from_str("Map").into()
-    }
+impl_ensure_mergeable! {
+    /// Ensure a mergeable Counter exists under the given key and return it.
+    #[wasm_bindgen(js_name = "ensureMergeableCounter")]
+    ensure_mergeable_counter => LoroCounter;
+    /// Ensure a mergeable Map exists under the given key and return it.
+    #[wasm_bindgen(js_name = "ensureMergeableMap")]
+    ensure_mergeable_map => LoroMap;
+    /// Ensure a mergeable List exists under the given key and return it.
+    #[wasm_bindgen(js_name = "ensureMergeableList")]
+    ensure_mergeable_list => LoroList;
+    /// Ensure a mergeable MovableList exists under the given key and return it.
+    #[wasm_bindgen(js_name = "ensureMergeableMovableList")]
+    ensure_mergeable_movable_list => LoroMovableList;
+    /// Ensure a mergeable Text exists under the given key and return it.
+    #[wasm_bindgen(js_name = "ensureMergeableText")]
+    ensure_mergeable_text => LoroText;
+    /// Ensure a mergeable Tree exists under the given key and return it.
+    #[wasm_bindgen(js_name = "ensureMergeableTree")]
+    ensure_mergeable_tree => LoroTree;
+}
 
+delegate_wasm!(LoroMap {
     /// Set the key with the value.
-    ///
-    /// If the value of the key is exist, the old value will be updated.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// map.set("foo", "baz");
-    /// ```
     #[wasm_bindgen(js_name = "set", skip_typescript)]
-    pub fn insert(&mut self, key: &str, value: JsLoroValue) -> JsResult<()> {
-        let js_value: JsValue = value.into();
-        let loro_value = js_value_to_loro_value(&js_value)?;
-        self.handler.insert(key, loro_value)?;
-        Ok(())
-    }
+    fn insert(&mut self, key: &str, value: JsLoroValue) -> JsResult<()> =>
+        self.handler.insert(key, js_loro_value_to_inner(value)?).map_err(Into::into);
 
     /// Remove the key from the map.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// map.delete("foo");
-    /// ```
-    pub fn delete(&mut self, key: &str) -> JsResult<()> {
-        self.handler.delete(key)?;
-        Ok(())
-    }
+    fn delete(&mut self, key: &str) -> JsResult<()> =>
+        self.handler.delete(key).map_err(Into::into);
 
-    /// Get the value of the key. If the value is a child container, the corresponding
-    /// `Container` will be returned.
-    ///
-    /// The object/value returned is a new js object/value each time because it need to cross
-    /// the WASM boundary.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// const bar = map.get("foo");
-    /// ```
+    /// Get the value of the key.
     #[wasm_bindgen(skip_typescript)]
-    pub fn get(&self, key: &str) -> JsResult<JsValueOrContainerOrUndefined> {
-        let v = self.handler.get_(key);
-        Ok((match v {
-            Some(ValueOrHandler::Handler(c)) => handler_to_js_value(c, false)?,
-            Some(ValueOrHandler::Value(v)) => v.into(),
-            None => JsValue::UNDEFINED,
-        })
-        .into())
-    }
+    fn get(&self, key: &str) -> JsResult<JsValueOrContainerOrUndefined> =>
+        value_or_handler_opt_to_js(self.handler.get_(key));
 
     /// Get or create a regular child container at the given key.
-    ///
-    /// @deprecated Use `ensureMergeable*` for lazy map-key child creation. This
-    /// method creates regular op-id children, so concurrent first creation at
-    /// the same key can fork child state and leave one branch hidden by map
-    /// conflict resolution. Use `setContainer` for regular replacement/attach
-    /// semantics.
-    ///
-    /// If the key is empty or `null`, this creates a regular child container.
-    /// If the key already holds a child of the same type, it returns that child.
-    /// If the key holds a scalar or a child of another type, it throws.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// const text = map.getOrCreateContainer("text", new LoroText());
-    /// text.insert(0, "legacy regular child");
-    /// ```
     #[wasm_bindgen(js_name = "getOrCreateContainer", skip_typescript)]
     #[allow(deprecated)]
-    pub fn get_or_create_container(&self, key: &str, child: JsContainer) -> JsResult<JsContainer> {
-        let child = convert::js_to_container(child)?;
-        let handler = self
-            .handler
-            .get_or_create_container(key, child.to_handler())?;
-        Ok(handler_to_js_value(handler, false)?.into())
-    }
+    fn get_or_create_container(&self, key: &str, child: JsContainer) -> JsResult<JsContainer> =>
+        js_insert_container(child, |h| self.handler.get_or_create_container(key, h));
 
-    /// Get the keys of the map.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// map.set("baz", "bar");
-    /// const keys = map.keys(); // ["foo", "baz"]
-    /// ```
-    pub fn keys(&self) -> Vec<JsValue> {
+    /// Set the key with a regular child container.
+    #[wasm_bindgen(js_name = "setContainer", skip_typescript)]
+    fn insert_container(&mut self, key: &str, child: JsContainer) -> JsResult<JsContainer> =>
+        js_insert_container(child, |h| self.handler.insert_container(key, h));
+
+    /// Get the size of the map.
+    #[wasm_bindgen(js_name = "size", getter)]
+    fn size(&self) -> usize => self.handler.len();
+
+    /// Delete all key-value pairs in the map.
+    fn clear(&self) -> JsResult<()> => self.handler.clear().map_err(Into::into);
+
+    /// Get the peer id of the last editor on the given entry
+    fn getLastEditor(&self, key: &str) -> Option<JsStrPeerID> =>
+        self.handler.get_last_editor(key).map(peer_id_to_js);
+});
+
+impl LoroMap {
+    fn collect_values<T>(&self, mut map_fn: impl FnMut(&str, JsValue) -> T) -> JsResult<Vec<T>> {
         let mut ans = Vec::with_capacity(self.handler.len());
-        self.handler.for_each(|k, _| {
-            ans.push(k.to_string().into());
-        });
-        ans
-    }
-
-    /// Get the values of the map. If the value is a child container, the corresponding
-    /// `Container` will be returned.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// map.set("baz", "bar");
-    /// const values = map.values(); // ["bar", "bar"]
-    /// ```
-    pub fn values(&self) -> JsResult<Vec<JsValue>> {
-        let mut ans: Vec<JsValue> = Vec::with_capacity(self.handler.len());
-        let mut err = None;
-        self.handler.for_each(|_, v| {
-            if err.is_some() {
-                return;
-            }
-            match loro_value_to_js_value_or_container(v, false) {
-                Ok(v) => ans.push(v),
-                Err(e) => err = Some(e),
-            }
-        });
-        if let Some(err) = err {
-            return Err(err);
-        }
-        Ok(ans)
-    }
-
-    /// Get the entries of the map. If the value is a child container, the corresponding
-    /// `Container` will be returned.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// map.set("baz", "bar");
-    /// const entries = map.entries(); // [["foo", "bar"], ["baz", "bar"]]
-    /// ```
-    pub fn entries(&self) -> JsResult<Vec<MapEntry>> {
-        let mut ans: Vec<MapEntry> = Vec::with_capacity(self.handler.len());
         let mut err = None;
         self.handler.for_each(|k, v| {
             if err.is_some() {
                 return;
             }
             match loro_value_to_js_value_or_container(v, false) {
-                Ok(v) => {
-                    let array = Array::new();
-                    array.push(&k.to_string().into());
-                    array.push(&v);
-                    let v: JsValue = array.into();
-                    ans.push(v.into());
-                }
+                Ok(v) => ans.push(map_fn(k, v)),
                 Err(e) => err = Some(e),
             }
         });
@@ -4427,305 +2932,126 @@ impl LoroMap {
         }
         Ok(ans)
     }
+}
 
-    /// The container id of this handler.
-    #[wasm_bindgen(js_name = "id", getter)]
-    pub fn id(&self) -> JsContainerID {
-        let value: JsValue = (&self.handler.id()).into();
-        value.into()
+#[wasm_bindgen]
+impl LoroMap {
+    /// Get the keys of the map.
+    pub fn keys(&self) -> Vec<JsValue> {
+        let mut ans = Vec::with_capacity(self.handler.len());
+        self.handler.for_each(|k, _| ans.push(JsValue::from_str(k)));
+        ans
     }
 
-    /// Get the keys and the values. If the type of value is a child container,
-    /// it will be resolved recursively.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// const text = map.setContainer("text", new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(map.toJSON());  // {"foo": "bar", "text": "Hello"}
-    /// ```
-    #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsResult<JsValue> {
-        to_json::handler_to_json_js_value(&self.handler)
+    /// Get the values of the map.
+    pub fn values(&self) -> JsResult<Vec<JsValue>> {
+        self.collect_values(|_, v| v)
     }
 
-    /// Get the deep value of the map with its container id.
-    ///
-    /// The result is a `{ cid, value }` object, where `cid` is the container id
-    /// string (the same as `map.id`) and `value` is the deep value of the map.
-    /// Child containers inside `value` are recursively replaced by their own
-    /// `{ cid, value }` nodes. This is the same node shape that
-    /// `LoroDoc.getDeepValueWithID()` emits for every container.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// const text = map.setContainer("text", new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(map.getDeepValueWithID());
-    /// // { cid: "cid:root-map:Map",
-    /// //   value: { foo: "bar", text: { cid: "cid:0@1:Text", value: "Hello" } } }
-    /// ```
-    #[wasm_bindgen(js_name = "getDeepValueWithID", skip_typescript)]
-    pub fn get_deep_value_with_id(&self) -> JsResult<JsValue> {
-        Ok(self.handler.get_deep_value_with_id()?.into())
-    }
-
-    /// Set the key with a regular child container.
-    ///
-    /// The inserted child receives a regular op-created container id. Use this
-    /// for replacement semantics or when each creation should produce a distinct
-    /// child. Use `ensureMergeable*` when peers may lazily initialize the same
-    /// logical child under a map key.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText, LoroList } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// const text = map.setContainer("text", new LoroText());
-    /// const list = map.setContainer("list", new LoroList());
-    /// ```
-    #[wasm_bindgen(js_name = "setContainer", skip_typescript)]
-    pub fn insert_container(&mut self, key: &str, child: JsContainer) -> JsResult<JsContainer> {
-        let child = convert::js_to_container(child)?;
-        let c = self.handler.insert_container(key, child.to_handler())?;
-        Ok(handler_to_js_value(c, false)?.into())
-    }
-
-    /// Ensure a mergeable Counter exists under the given key and return it.
-    ///
-    /// If the map is detached, or if the key already holds a non-mergeable
-    /// value, this throws and leaves the value unchanged.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const counter = doc.getMap("state").ensureMergeableCounter("revision");
-    /// counter.increment(1);
-    /// ```
-    #[wasm_bindgen(js_name = "ensureMergeableCounter")]
-    pub fn ensure_mergeable_counter(&self, key: &str) -> JsResult<LoroCounter> {
-        let handler = self.handler.ensure_mergeable_counter(key)?;
-        Ok(LoroCounter { handler })
-    }
-
-    /// Ensure a mergeable Map exists under the given key and return it.
-    ///
-    /// If the map is detached, or if the key already holds a non-mergeable
-    /// value, this throws and leaves the value unchanged.
-    ///
-    /// Prefer to avoid very deep mergeable-map chains: mergeable cids encode
-    /// their flattened logical path, so cid size still grows with depth and
-    /// rides through every op/snapshot reference to it.
-    #[wasm_bindgen(js_name = "ensureMergeableMap")]
-    pub fn ensure_mergeable_map(&self, key: &str) -> JsResult<LoroMap> {
-        let handler = self.handler.ensure_mergeable_map(key)?;
-        Ok(LoroMap { handler })
-    }
-
-    /// Ensure a mergeable List exists under the given key and return it.
-    ///
-    /// If the map is detached, or if the key already holds a non-mergeable
-    /// value, this throws and leaves the value unchanged.
-    #[wasm_bindgen(js_name = "ensureMergeableList")]
-    pub fn ensure_mergeable_list(&self, key: &str) -> JsResult<LoroList> {
-        let handler = self.handler.ensure_mergeable_list(key)?;
-        Ok(LoroList { handler })
-    }
-
-    /// Ensure a mergeable MovableList exists under the given key and return it.
-    ///
-    /// If the map is detached, or if the key already holds a non-mergeable
-    /// value, this throws and leaves the value unchanged.
-    #[wasm_bindgen(js_name = "ensureMergeableMovableList")]
-    pub fn ensure_mergeable_movable_list(&self, key: &str) -> JsResult<LoroMovableList> {
-        let handler = self.handler.ensure_mergeable_movable_list(key)?;
-        Ok(LoroMovableList { handler })
-    }
-
-    /// Ensure a mergeable Text exists under the given key and return it.
-    ///
-    /// If the map is detached, or if the key already holds a non-mergeable
-    /// value, this throws and leaves the value unchanged.
-    #[wasm_bindgen(js_name = "ensureMergeableText")]
-    pub fn ensure_mergeable_text(&self, key: &str) -> JsResult<LoroText> {
-        let handler = self.handler.ensure_mergeable_text(key)?;
-        Ok(LoroText { handler })
-    }
-
-    /// Ensure a mergeable Tree exists under the given key and return it.
-    ///
-    /// If the map is detached, or if the key already holds a non-mergeable
-    /// value, this throws and leaves the value unchanged.
-    #[wasm_bindgen(js_name = "ensureMergeableTree")]
-    pub fn ensure_mergeable_tree(&self, key: &str) -> JsResult<LoroTree> {
-        let handler = self.handler.ensure_mergeable_tree(key)?;
-        Ok(LoroTree { handler })
-    }
-
-    /// Subscribe to the changes of the map.
-    ///
-    /// Returns a subscription callback, which can be used to unsubscribe.
-    ///
-    /// The events will be emitted after a transaction is committed. A transaction is committed when:
-    ///
-    /// - `doc.commit()` is called.
-    /// - `doc.export(mode)` is called.
-    /// - `doc.import(data)` is called.
-    /// - `doc.checkout(version)` is called.
-    ///
-    /// @param {Listener} f - Event listener
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.subscribe((event)=>{
-    ///     console.log(event);
-    /// });
-    /// map.set("foo", "bar");
-    /// doc.commit();
-    /// ```
-    #[wasm_bindgen(skip_typescript)]
-    pub fn subscribe(&self, f: js_sys::Function) -> JsResult<JsValue> {
-        let observer = observer::Observer::new(f);
-        let doc = self
-            .handler
-            .doc()
-            .ok_or_else(|| JsError::new("Document is not attached"))?;
-        let sub = doc.subscribe(
-            &self.handler.id(),
-            Arc::new(move |e| {
-                put_event_in_pending_queue(observer.clone(), e);
-            }),
-        );
-
-        Ok(subscription_to_js_function_callback(sub))
-    }
-
-    /// Get the size of the map.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const map = doc.getMap("map");
-    /// map.set("foo", "bar");
-    /// console.log(map.size);   // 1
-    /// ```
-    #[wasm_bindgen(js_name = "size", getter)]
-    pub fn size(&self) -> usize {
-        self.handler.len()
-    }
-
-    /// Get the parent container.
-    ///
-    /// - The parent container of the root tree is `undefined`.
-    /// - The object returned is a new js object each time because it need to cross
-    ///   the WASM boundary.
-    pub fn parent(&self) -> JsResult<JsContainerOrUndefined> {
-        if let Some(p) = self.handler.parent() {
-            Ok(handler_to_js_value(p, false)?.into())
-        } else {
-            Ok(JsContainerOrUndefined::from(JsValue::UNDEFINED))
-        }
-    }
-
-    /// Whether the container is attached to a document.
-    ///
-    /// If it's detached, the operations on the container will not be persisted.
-    #[wasm_bindgen(js_name = "isAttached")]
-    pub fn is_attached(&self) -> bool {
-        self.handler.is_attached()
-    }
-
-    /// Get the attached container associated with this.
-    ///
-    /// Returns an attached `Container` that equals to this or created by this, otherwise `undefined`.
-    #[wasm_bindgen(js_name = "getAttached")]
-    pub fn get_attached(&self) -> JsResult<JsLoroMapOrUndefined> {
-        if self.is_attached() {
-            let value: JsValue = self.clone().into();
-            return Ok(value.into());
-        }
-
-        let Some(h) = self.handler.get_attached() else {
-            return Ok(JsValue::UNDEFINED.into());
-        };
-        Ok(handler_to_js_value(Handler::Map(h), false)?.into())
-    }
-
-    /// Delete all key-value pairs in the map.
-    pub fn clear(&self) -> JsResult<()> {
-        self.handler.clear()?;
-        Ok(())
-    }
-
-    /// Get the peer id of the last editor on the given entry
-    pub fn getLastEditor(&self, key: &str) -> Option<JsStrPeerID> {
-        self.handler
-            .get_last_editor(key)
-            .map(|x| JsValue::from_str(&x.to_string()).into())
-    }
-
-    /// Check if the container is deleted
-    pub fn isDeleted(&self) -> bool {
-        self.handler.is_deleted()
-    }
-
-    /// Get the shallow value of the map.
-    ///
-    /// Unlike `toJSON()` which recursively resolves all containers to their values,
-    /// `getShallowValue()` returns container IDs as strings for any nested containers.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// doc.setPeerId("1");
-    /// const map = doc.getMap("map");
-    /// map.set("key", "value");
-    /// const subText = map.setContainer("text", new LoroText());
-    /// subText.insert(0, "Hello");
-    ///
-    /// // Get shallow value - nested containers are represented by their IDs
-    /// console.log(map.getShallowValue());
-    /// // Output: { key: "value", text: "cid:1@1:Text" }
-    ///
-    /// // Get full value with nested containers resolved by `toJSON()`
-    /// console.log(map.toJSON());
-    /// // Output: { key: "value", text: "Hello" }
-    /// ```
-    ///
-    #[wasm_bindgen(js_name = "getShallowValue")]
-    pub fn get_shallow_value(&self) -> JsLoroMapValue {
-        let v: JsValue = self.handler.get_value().into();
-        v.into()
+    /// Get the entries of the map.
+    pub fn entries(&self) -> JsResult<Vec<MapEntry>> {
+        self.collect_values(|k, v| {
+            let array = Array::new();
+            array.push(&JsValue::from_str(k));
+            array.push(&v);
+            JsValue::from(array).into()
+        })
     }
 }
 
-impl Default for LoroMap {
-    fn default() -> Self {
-        Self::new()
-    }
+macro_rules! impl_wasm_list_common {
+    ($ty:ident) => {
+        #[wasm_bindgen]
+        impl $ty {
+            /// Insert a value at index.
+            #[wasm_bindgen(skip_typescript)]
+            pub fn insert(&mut self, index: usize, value: JsLoroValue) -> JsResult<()> {
+                self.handler.insert(index, js_loro_value_to_inner(value)?)?;
+                Ok(())
+            }
+
+            /// Delete elements from index to index + len.
+            pub fn delete(&mut self, index: usize, len: usize) -> JsResult<()> {
+                self.handler.delete(index, len)?;
+                Ok(())
+            }
+
+            /// Get the value at the index. If the value is a container, the corresponding handler will be returned.
+            #[wasm_bindgen(skip_typescript)]
+            pub fn get(&self, index: usize) -> JsResult<JsValueOrContainerOrUndefined> {
+                value_or_handler_opt_to_js(self.handler.get_(index))
+            }
+
+            /// Get elements of the list. If the value is a child container, the corresponding
+            /// `Container` will be returned.
+            #[wasm_bindgen(js_name = "toArray", skip_typescript)]
+            pub fn to_array(&mut self) -> JsResult<Vec<JsValueOrContainer>> {
+                list_to_array(self.length(), |f| self.handler.for_each(f))
+            }
+
+            /// Get the deep value of the elements in the range `[start, end)`, with
+            /// container ids.
+            #[wasm_bindgen(js_name = "getRangeDeepValueWithID", skip_typescript)]
+            pub fn get_range_deep_value_with_id(
+                &self,
+                start: isize,
+                end: isize,
+            ) -> JsResult<JsValue> {
+                let (start, end) = clamp_range(start, end);
+                Ok(self
+                    .handler
+                    .get_slice_deep_value_with_id(start, end)?
+                    .into())
+            }
+
+            /// Get the deep value of the elements in the range `[start, end)`.
+            #[wasm_bindgen(js_name = "getRangeValue", skip_typescript)]
+            pub fn get_range_value(&self, start: isize, end: isize) -> JsResult<JsValue> {
+                let (start, end) = clamp_range(start, end);
+                Ok(self.handler.get_slice_deep_value(start, end)?.into())
+            }
+
+            /// Insert a container at the index.
+            #[wasm_bindgen(js_name = "insertContainer", skip_typescript)]
+            pub fn insert_container(
+                &mut self,
+                index: usize,
+                child: JsContainer,
+            ) -> JsResult<JsContainer> {
+                js_insert_container(child, |h| self.handler.insert_container(index, h))
+            }
+
+            /// Push a container to the end of the list.
+            #[wasm_bindgen(js_name = "pushContainer", skip_typescript)]
+            pub fn push_container(&mut self, child: JsContainer) -> JsResult<JsContainer> {
+                self.insert_container(self.length(), child)
+            }
+
+            /// Get the length of list.
+            #[wasm_bindgen(js_name = "length", getter)]
+            pub fn length(&self) -> usize {
+                self.handler.len()
+            }
+
+            /// Push a value to the end of the list.
+            #[wasm_bindgen(skip_typescript)]
+            pub fn push(&self, value: JsLoroValue) -> JsResult<()> {
+                self.handler.push(js_loro_value_to_inner(value)?)?;
+                Ok(())
+            }
+
+            /// Pop a value from the end of the list.
+            pub fn pop(&self) -> JsResult<Option<JsLoroValue>> {
+                Ok(list_pop_to_js(self.handler.pop()?))
+            }
+
+            /// Delete all elements in the list.
+            pub fn clear(&self) -> JsResult<()> {
+                self.handler.clear()?;
+                Ok(())
+            }
+        }
+    };
 }
 
 /// The handler of a list container.
@@ -4737,431 +3063,23 @@ pub struct LoroList {
     handler: ListHandler,
 }
 
-#[wasm_bindgen]
-impl LoroList {
-    /// Create a new detached LoroList (not attached to any LoroDoc).
-    ///
-    /// The edits on a detached container will not be persisted.
-    /// To attach the container to the document, please insert it into an attached container.
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> Self {
-        Self {
-            handler: ListHandler::new_detached(),
-        }
-    }
+impl_wasm_container_common!(
+    LoroList,
+    handler = ListHandler,
+    kind = "List" => JsListStr,
+    attached = JsLoroListOrUndefined,
+    subscribe = skip_ts,
+    non_counter,
+    rich = JsLoroListValue,
+    cursor,
+);
 
-    /// "List"
-    pub fn kind(&self) -> JsListStr {
-        JsValue::from_str("List").into()
-    }
+impl_wasm_list_common!(LoroList);
 
-    /// Insert a value at index.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// list.insert(1, "foo");
-    /// list.insert(2, true);
-    /// console.log(list.value);  // [100, "foo", true];
-    /// ```
-    #[wasm_bindgen(skip_typescript)]
-    pub fn insert(&mut self, index: usize, value: JsLoroValue) -> JsResult<()> {
-        let js_value: JsValue = value.into();
-        let loro_value = js_value_to_loro_value(&js_value)?;
-        self.handler.insert(index, loro_value)?;
-        Ok(())
-    }
-
-    /// Delete elements from index to index + len.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// list.delete(0, 1);
-    /// console.log(list.value);  // []
-    /// ```
-    pub fn delete(&mut self, index: usize, len: usize) -> JsResult<()> {
-        self.handler.delete(index, len)?;
-        Ok(())
-    }
-
-    /// Get the value at the index. If the value is a container, the corresponding handler will be returned.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// console.log(list.get(0));  // 100
-    /// console.log(list.get(1));  // undefined
-    /// ```
-    #[wasm_bindgen(skip_typescript)]
-    pub fn get(&self, index: usize) -> JsResult<JsValueOrContainerOrUndefined> {
-        let Some(v) = self.handler.get_(index) else {
-            return Ok(JsValue::UNDEFINED.into());
-        };
-
-        Ok((match v {
-            ValueOrHandler::Value(v) => v.into(),
-            ValueOrHandler::Handler(h) => handler_to_js_value(h, false)?,
-        })
-        .into())
-    }
-
-    /// Get the id of this container.
-    #[wasm_bindgen(js_name = "id", getter)]
-    pub fn id(&self) -> JsContainerID {
-        let value: JsValue = (&self.handler.id()).into();
-        value.into()
-    }
-
-    /// Get elements of the list. If the value is a child container, the corresponding
-    /// `Container` will be returned.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// list.insert(1, "foo");
-    /// list.insert(2, true);
-    /// list.insertContainer(3, new LoroText());
-    /// console.log(list.value);  // [100, "foo", true, LoroText];
-    /// ```
-    #[wasm_bindgen(js_name = "toArray", skip_typescript)]
-    pub fn to_array(&mut self) -> JsResult<Vec<JsValueOrContainer>> {
-        let mut arr: Vec<JsValueOrContainer> = Vec::with_capacity(self.length());
-        let mut err = None;
-        self.handler.for_each(|x| {
-            if err.is_some() {
-                return;
-            }
-            match x {
-                ValueOrHandler::Value(v) => {
-                    let v: JsValue = v.into();
-                    arr.push(v.into());
-                }
-                ValueOrHandler::Handler(h) => match handler_to_js_value(h, false) {
-                    Ok(v) => arr.push(v.into()),
-                    Err(e) => err = Some(e),
-                },
-            }
-        });
-        if let Some(err) = err {
-            return Err(err);
-        }
-        Ok(arr)
-    }
-
-    /// Get elements of the list. If the type of a element is a container, it will be
-    /// resolved recursively.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.toJSON());  // [100, "Hello"];
-    /// ```
-    #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsResult<JsValue> {
-        to_json::handler_to_json_js_value(&self.handler)
-    }
-
-    /// Get the deep value of the list with its container id.
-    ///
-    /// The result is a `{ cid, value }` object, where `cid` is the container id
-    /// string (the same as `list.id`) and `value` is the deep value of the
-    /// list. Child containers inside `value` are recursively replaced by their
-    /// own `{ cid, value }` nodes. This is the same node shape that
-    /// `LoroDoc.getDeepValueWithID()` emits for every container.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.getDeepValueWithID());
-    /// // { cid: "cid:root-list:List",
-    /// //   value: [100, { cid: "cid:0@1:Text", value: "Hello" }] }
-    /// ```
-    #[wasm_bindgen(js_name = "getDeepValueWithID", skip_typescript)]
-    pub fn get_deep_value_with_id(&self) -> JsResult<JsValue> {
-        Ok(self.handler.get_deep_value_with_id()?.into())
-    }
-
-    /// Get the deep value of the elements in the range `[start, end)`, with
-    /// container ids.
-    ///
-    /// Each child container in the range is recursively replaced by its own
-    /// `{ cid, value }` node. Negative bounds are clamped to 0 and
-    /// out-of-range bounds are clamped to the list length; an empty or
-    /// inverted range returns `[]`.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.getRangeDeepValueWithID(0, 2));
-    /// // [100, { cid: "cid:0@1:Text", value: "Hello" }]
-    /// ```
-    #[wasm_bindgen(js_name = "getRangeDeepValueWithID", skip_typescript)]
-    pub fn get_range_deep_value_with_id(&self, start: isize, end: isize) -> JsResult<JsValue> {
-        let value = self
-            .handler
-            .get_slice_deep_value_with_id(start.max(0) as usize, end.max(0) as usize)?;
-        Ok(value.into())
-    }
-
-    /// Get the deep value of the elements in the range `[start, end)`.
-    ///
-    /// Each child container in the range is recursively resolved to its deep
-    /// value. Negative bounds are clamped to 0 and out-of-range bounds are
-    /// clamped to the list length; an empty or inverted range returns `[]`.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.getRangeValue(0, 2));  // [100, "Hello"]
-    /// ```
-    #[wasm_bindgen(js_name = "getRangeValue", skip_typescript)]
-    pub fn get_range_value(&self, start: isize, end: isize) -> JsResult<JsValue> {
-        let value = self
-            .handler
-            .get_slice_deep_value(start.max(0) as usize, end.max(0) as usize)?;
-        Ok(value.into())
-    }
-
-    /// Insert a container at the index.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.toJSON());  // [100, "Hello"];
-    /// ```
-    #[wasm_bindgen(js_name = "insertContainer", skip_typescript)]
-    pub fn insert_container(&mut self, index: usize, child: JsContainer) -> JsResult<JsContainer> {
-        let child = js_to_container(child)?;
-        let c = self.handler.insert_container(index, child.to_handler())?;
-        Ok(handler_to_js_value(c, false)?.into())
-    }
-
-    #[wasm_bindgen(js_name = "pushContainer", skip_typescript)]
-    pub fn push_container(&mut self, child: JsContainer) -> JsResult<JsContainer> {
-        self.insert_container(self.length(), child)
-    }
-
-    /// Subscribe to the changes of the list.
-    ///
-    /// Returns a subscription callback, which can be used to unsubscribe.
-    ///
-    /// The events will be emitted after a transaction is committed. A transaction is committed when:
-    ///
-    /// - `doc.commit()` is called.
-    /// - `doc.export(mode)` is called.
-    /// - `doc.import(data)` is called.
-    /// - `doc.checkout(version)` is called.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.subscribe((event)=>{
-    ///     console.log(event);
-    /// });
-    /// list.insert(0, 100);
-    /// doc.commit();
-    /// ```
-    #[wasm_bindgen(skip_typescript)]
-    pub fn subscribe(&self, f: js_sys::Function) -> JsResult<JsValue> {
-        let observer = observer::Observer::new(f);
-        let doc = self
-            .handler
-            .doc()
-            .ok_or_else(|| JsError::new("Document is not attached"))?;
-        let sub = doc.subscribe(
-            &self.handler.id(),
-            Arc::new(move |e| {
-                put_event_in_pending_queue(observer.clone(), e);
-            }),
-        );
-        Ok(subscription_to_js_function_callback(sub))
-    }
-
-    /// Get the length of list.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// list.insert(1, "foo");
-    /// list.insert(2, true);
-    /// console.log(list.length);  // 3
-    /// ```
-    #[wasm_bindgen(js_name = "length", getter)]
-    pub fn length(&self) -> usize {
-        self.handler.len()
-    }
-
-    /// Get the parent container.
-    ///
-    /// - The parent container of the root tree is `undefined`.
-    /// - The object returned is a new js object each time because it need to cross
-    ///   the WASM boundary.
-    pub fn parent(&self) -> JsResult<JsContainerOrUndefined> {
-        if let Some(p) = self.handler.parent() {
-            Ok(handler_to_js_value(p, false)?.into())
-        } else {
-            Ok(JsContainerOrUndefined::from(JsValue::UNDEFINED))
-        }
-    }
-
-    /// Whether the container is attached to a document.
-    ///
-    /// If it's detached, the operations on the container will not be persisted.
-    #[wasm_bindgen(js_name = "isAttached")]
-    pub fn is_attached(&self) -> bool {
-        self.handler.is_attached()
-    }
-
-    /// Get the attached container associated with this.
-    ///
-    /// Returns an attached `Container` that equals to this or created by this, otherwise `undefined`.
-    #[wasm_bindgen(js_name = "getAttached")]
-    pub fn get_attached(&self) -> JsResult<JsLoroListOrUndefined> {
-        if self.is_attached() {
-            let value: JsValue = self.clone().into();
-            return Ok(value.into());
-        }
-
-        if let Some(h) = self.handler.get_attached() {
-            Ok(handler_to_js_value(Handler::List(h), false)?.into())
-        } else {
-            Ok(JsValue::UNDEFINED.into())
-        }
-    }
-
-    /// Get the cursor at the position.
-    ///
-    /// - The first argument is the position .
-    /// - The second argument is the side: `-1` for left, `0` for middle, `1` for right.
-    #[wasm_bindgen(skip_typescript)]
-    pub fn getCursor(&self, pos: usize, side: JsSide) -> JsResult<Option<Cursor>> {
-        Ok(self
-            .handler
-            .get_cursor(pos, parse_side(side)?)
-            .map(|pos| Cursor { pos }))
-    }
-
-    /// Push a value to the end of the list.
-    #[wasm_bindgen(skip_typescript)]
-    pub fn push(&self, value: JsLoroValue) -> JsResult<()> {
-        let js_value: JsValue = value.into();
-        let loro_value = js_value_to_loro_value(&js_value)?;
-        self.handler.push(loro_value)?;
-        Ok(())
-    }
-
-    /// Pop a value from the end of the list.
-    pub fn pop(&self) -> JsResult<Option<JsLoroValue>> {
-        let v = self.handler.pop()?;
-        if let Some(v) = v {
-            let v: JsValue = v.into();
-            Ok(Some(v.into()))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Delete all elements in the list.
-    pub fn clear(&self) -> JsResult<()> {
-        self.handler.clear()?;
-        Ok(())
-    }
-
-    pub fn getIdAt(&self, pos: usize) -> JsResult<Option<JsID>> {
-        match self.handler.get_id_at(pos) {
-            Some(x) => Ok(Some(id_to_js(&x)?.into())),
-            None => Ok(None),
-        }
-    }
-
-    /// Check if the container is deleted
-    pub fn isDeleted(&self) -> bool {
-        self.handler.is_deleted()
-    }
-
-    /// Get the shallow value of the list.
-    ///
-    /// Unlike `toJSON()` which recursively resolves all containers to their values,
-    /// `getShallowValue()` returns container IDs as strings for any nested containers.
-    ///
-    /// ```js
-    /// const doc = new LoroDoc();
-    /// doc.setPeerId("1");
-    /// const list = doc.getList("list");
-    /// list.insert(0, 1);
-    /// list.insert(1, "two");
-    /// const subList = list.insertContainer(2, new LoroList());
-    /// subList.insert(0, "sub");
-    /// list.getShallowValue(); // [1, "two", "cid:2@1:List"]
-    /// list.toJSON(); // [1, "two", ["sub"]]
-    /// ```
-    ///
-    #[wasm_bindgen(js_name = "getShallowValue")]
-    pub fn get_shallow_value(&self) -> JsLoroListValue {
-        let v: JsValue = self.handler.get_value().into();
-        v.into()
-    }
-}
-
-impl Default for LoroList {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+delegate_wasm!(LoroList {
+    fn getIdAt(&self, pos: usize) -> JsResult<Option<JsID>> =>
+        self.handler.get_id_at(pos).map(|x| id_to_js(&x).map(JsID::from)).transpose();
+});
 
 /// The handler of a list container.
 ///
@@ -5172,520 +3090,65 @@ pub struct LoroMovableList {
     handler: MovableListHandler,
 }
 
-impl Default for LoroMovableList {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+impl_wasm_container_common!(
+    LoroMovableList,
+    handler = MovableListHandler,
+    kind = "MovableList" => JsMovableListStr,
+    attached = JsLoroListOrUndefined,
+    subscribe = skip_ts,
+    non_counter,
+    rich = JsLoroListValue,
+    cursor,
+);
 
-#[wasm_bindgen]
-impl LoroMovableList {
-    /// Create a new detached LoroMovableList (not attached to any LoroDoc).
-    ///
-    /// The edits on a detached container will not be persisted.
-    /// To attach the container to the document, please insert it into an attached container.
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> Self {
-        Self {
-            handler: MovableListHandler::new_detached(),
-        }
-    }
+impl_wasm_list_common!(LoroMovableList);
 
-    /// "MovableList"
-    pub fn kind(&self) -> JsMovableListStr {
-        JsValue::from_str("MovableList").into()
-    }
-
-    /// Insert a value at index.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// list.insert(1, "foo");
-    /// list.insert(2, true);
-    /// console.log(list.value);  // [100, "foo", true];
-    /// ```
-    #[wasm_bindgen(skip_typescript)]
-    pub fn insert(&mut self, index: usize, value: JsLoroValue) -> JsResult<()> {
-        let js_value: JsValue = value.into();
-        let loro_value = js_value_to_loro_value(&js_value)?;
-        self.handler.insert(index, loro_value)?;
-        Ok(())
-    }
-
-    /// Delete elements from index to index + len.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// list.delete(0, 1);
-    /// console.log(list.value);  // []
-    /// ```
-    pub fn delete(&mut self, index: usize, len: usize) -> JsResult<()> {
-        self.handler.delete(index, len)?;
-        Ok(())
-    }
-
-    /// Get the value at the index. If the value is a container, the corresponding handler will be returned.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// console.log(list.get(0));  // 100
-    /// console.log(list.get(1));  // undefined
-    /// ```
-    #[wasm_bindgen(skip_typescript)]
-    pub fn get(&self, index: usize) -> JsResult<JsValueOrContainerOrUndefined> {
-        let Some(v) = self.handler.get_(index) else {
-            return Ok(JsValue::UNDEFINED.into());
-        };
-
-        Ok((match v {
-            ValueOrHandler::Value(v) => v.into(),
-            ValueOrHandler::Handler(h) => handler_to_js_value(h, false)?,
-        })
-        .into())
-    }
-
-    /// Get the id of this container.
-    #[wasm_bindgen(js_name = "id", getter)]
-    pub fn id(&self) -> JsContainerID {
-        let value: JsValue = (&self.handler.id()).into();
-        value.into()
-    }
-
-    /// Get elements of the list. If the value is a child container, the corresponding
-    /// `Container` will be returned.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// list.insert(1, "foo");
-    /// list.insert(2, true);
-    /// list.insertContainer(3, new LoroText());
-    /// console.log(list.value);  // [100, "foo", true, LoroText];
-    /// ```
-    #[wasm_bindgen(js_name = "toArray", skip_typescript)]
-    pub fn to_array(&mut self) -> JsResult<Vec<JsValueOrContainer>> {
-        let mut arr: Vec<JsValueOrContainer> = Vec::with_capacity(self.length());
-        let mut err = None;
-        self.handler.for_each(|x| {
-            if err.is_some() {
-                return;
-            }
-            match x {
-                ValueOrHandler::Value(v) => {
-                    let v: JsValue = v.into();
-                    arr.push(v.into());
-                }
-                ValueOrHandler::Handler(h) => match handler_to_js_value(h, false) {
-                    Ok(v) => arr.push(v.into()),
-                    Err(e) => err = Some(e),
-                },
-            }
-        });
-        if let Some(err) = err {
-            return Err(err);
-        }
-        Ok(arr)
-    }
-
-    /// Get elements of the list. If the type of a element is a container, it will be
-    /// resolved recursively.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.toJSON());  // [100, "Hello"];
-    /// ```
-    #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsResult<JsValue> {
-        to_json::handler_to_json_js_value(&self.handler)
-    }
-
-    /// Get the deep value of the movable list with its container id.
-    ///
-    /// The result is a `{ cid, value }` object, where `cid` is the container id
-    /// string (the same as `list.id`) and `value` is the deep value of the
-    /// list. Child containers inside `value` are recursively replaced by their
-    /// own `{ cid, value }` nodes. This is the same node shape that
-    /// `LoroDoc.getDeepValueWithID()` emits for every container.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getMovableList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.getDeepValueWithID());
-    /// // { cid: "cid:root-list:MovableList",
-    /// //   value: [100, { cid: "cid:0@1:Text", value: "Hello" }] }
-    /// ```
-    #[wasm_bindgen(js_name = "getDeepValueWithID", skip_typescript)]
-    pub fn get_deep_value_with_id(&self) -> JsResult<JsValue> {
-        Ok(self.handler.get_deep_value_with_id()?.into())
-    }
-
-    /// Get the deep value of the elements in the range `[start, end)`, with
-    /// container ids.
-    ///
-    /// Each child container in the range is recursively replaced by its own
-    /// `{ cid, value }` node. Negative bounds are clamped to 0 and
-    /// out-of-range bounds are clamped to the list length; an empty or
-    /// inverted range returns `[]`.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getMovableList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.getRangeDeepValueWithID(0, 2));
-    /// // [100, { cid: "cid:0@1:Text", value: "Hello" }]
-    /// ```
-    #[wasm_bindgen(js_name = "getRangeDeepValueWithID", skip_typescript)]
-    pub fn get_range_deep_value_with_id(&self, start: isize, end: isize) -> JsResult<JsValue> {
-        let value = self
-            .handler
-            .get_slice_deep_value_with_id(start.max(0) as usize, end.max(0) as usize)?;
-        Ok(value.into())
-    }
-
-    /// Get the deep value of the elements in the range `[start, end)`.
-    ///
-    /// Each child container in the range is recursively resolved to its deep
-    /// value. Negative bounds are clamped to 0 and out-of-range bounds are
-    /// clamped to the list length; an empty or inverted range returns `[]`.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getMovableList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.getRangeValue(0, 2));  // [100, "Hello"]
-    /// ```
-    #[wasm_bindgen(js_name = "getRangeValue", skip_typescript)]
-    pub fn get_range_value(&self, start: isize, end: isize) -> JsResult<JsValue> {
-        let value = self
-            .handler
-            .get_slice_deep_value(start.max(0) as usize, end.max(0) as usize)?;
-        Ok(value.into())
-    }
-
-    /// Insert a container at the index.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc, LoroText } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// const text = list.insertContainer(1, new LoroText());
-    /// text.insert(0, "Hello");
-    /// console.log(list.toJSON());  // [100, "Hello"];
-    /// ```
-    #[wasm_bindgen(js_name = "insertContainer", skip_typescript)]
-    pub fn insert_container(&mut self, index: usize, child: JsContainer) -> JsResult<JsContainer> {
-        let child = js_to_container(child)?;
-        let c = self.handler.insert_container(index, child.to_handler())?;
-        Ok(handler_to_js_value(c, false)?.into())
-    }
-
-    /// Push a container to the end of the list.
-    #[wasm_bindgen(js_name = "pushContainer", skip_typescript)]
-    pub fn push_container(&mut self, child: JsContainer) -> JsResult<JsContainer> {
-        self.insert_container(self.length(), child)
-    }
-
-    /// Subscribe to the changes of the list.
-    ///
-    /// Returns a subscription callback, which can be used to unsubscribe.
-    ///
-    /// The events will be emitted after a transaction is committed. A transaction is committed when:
-    ///
-    /// - `doc.commit()` is called.
-    /// - `doc.export(mode)` is called.
-    /// - `doc.import(data)` is called.
-    /// - `doc.checkout(version)` is called.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.subscribe((event)=>{
-    ///     console.log(event);
-    /// });
-    /// list.insert(0, 100);
-    /// doc.commit();
-    /// ```
-    #[wasm_bindgen(skip_typescript)]
-    pub fn subscribe(&self, f: js_sys::Function) -> JsResult<JsValue> {
-        let observer = observer::Observer::new(f);
-        let loro = self
-            .handler
-            .doc()
-            .ok_or_else(|| JsError::new("Document is not attached"))?;
-        let sub = loro.subscribe(
-            &self.handler.id(),
-            Arc::new(move |e| {
-                put_event_in_pending_queue(observer.clone(), e);
-            }),
-        );
-        Ok(subscription_to_js_function_callback(sub))
-    }
-
-    /// Get the length of list.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const list = doc.getList("list");
-    /// list.insert(0, 100);
-    /// list.insert(1, "foo");
-    /// list.insert(2, true);
-    /// console.log(list.length);  // 3
-    /// ```
-    #[wasm_bindgen(js_name = "length", getter)]
-    pub fn length(&self) -> usize {
-        self.handler.len()
-    }
-
-    /// Get the parent container.
-    ///
-    /// - The parent container of the root tree is `undefined`.
-    /// - The object returned is a new js object each time because it need to cross
-    ///   the WASM boundary.
-    pub fn parent(&self) -> JsResult<JsContainerOrUndefined> {
-        if let Some(p) = self.handler.parent() {
-            Ok(handler_to_js_value(p, false)?.into())
-        } else {
-            Ok(JsContainerOrUndefined::from(JsValue::UNDEFINED))
-        }
-    }
-
-    /// Whether the container is attached to a document.
-    ///
-    /// If it's detached, the operations on the container will not be persisted.
-    #[wasm_bindgen(js_name = "isAttached")]
-    pub fn is_attached(&self) -> bool {
-        self.handler.is_attached()
-    }
-
-    /// Get the attached container associated with this.
-    ///
-    /// Returns an attached `Container` that equals to this or created by this, otherwise `undefined`.
-    #[wasm_bindgen(js_name = "getAttached")]
-    pub fn get_attached(&self) -> JsResult<JsLoroListOrUndefined> {
-        if self.is_attached() {
-            let value: JsValue = self.clone().into();
-            return Ok(value.into());
-        }
-
-        if let Some(h) = self.handler.get_attached() {
-            Ok(handler_to_js_value(Handler::MovableList(h), false)?.into())
-        } else {
-            Ok(JsValue::UNDEFINED.into())
-        }
-    }
-
-    /// Get the cursor of the container.
-    #[wasm_bindgen(skip_typescript)]
-    pub fn getCursor(&self, pos: usize, side: JsSide) -> JsResult<Option<Cursor>> {
-        Ok(self
-            .handler
-            .get_cursor(pos, parse_side(side)?)
-            .map(|pos| Cursor { pos }))
-    }
-
+delegate_wasm!(LoroMovableList {
     /// Move the element from `from` to `to`.
-    ///
-    /// The new position of the element will be `to`.
-    /// Move the element from `from` to `to`.
-    ///
-    /// The new position of the element will be `to`. This method is optimized to prevent redundant
-    /// operations that might occur with a naive remove and insert approach. Specifically, it avoids
-    /// creating surplus values in the list, unlike a delete followed by an insert, which can lead to
-    /// additional values in cases of concurrent edits. This ensures more efficient and accurate
-    /// operations in a MovableList.
     #[wasm_bindgen(js_name = "move")]
-    pub fn mov(&self, from: usize, to: usize) -> JsResult<()> {
-        self.handler.mov(from, to)?;
-        Ok(())
-    }
+    fn mov(&self, from: usize, to: usize) -> JsResult<()> =>
+        self.handler.mov(from, to).map_err(Into::into);
 
     /// Set the value at the given position.
-    ///
-    /// It's different from `delete` + `insert` that it will replace the value at the position.
-    ///
-    /// For example, if you have a list `[1, 2, 3]`, and you call `set(1, 100)`, the list will be `[1, 100, 3]`.
-    /// If concurrently someone call `set(1, 200)`, the list will be `[1, 200, 3]` or `[1, 100, 3]`.
-    ///
-    /// But if you use `delete` + `insert` to simulate the set operation, they may create redundant operations
-    /// and the final result will be `[1, 100, 200, 3]` or `[1, 200, 100, 3]`.
     #[wasm_bindgen(skip_typescript)]
-    pub fn set(&self, pos: usize, value: JsLoroValue) -> JsResult<()> {
-        let js_value: JsValue = value.into();
-        let loro_value = js_value_to_loro_value(&js_value)?;
-        self.handler.set(pos, loro_value)?;
-        Ok(())
-    }
+    fn set(&self, pos: usize, value: JsLoroValue) -> JsResult<()> =>
+        self.handler.set(pos, js_loro_value_to_inner(value)?).map_err(Into::into);
 
     /// Set the container at the given position.
     #[wasm_bindgen(skip_typescript)]
-    pub fn setContainer(&self, pos: usize, child: JsContainer) -> JsResult<JsContainer> {
-        let child = js_to_container(child)?;
-        let c = self.handler.set_container(pos, child.to_handler())?;
-        Ok(handler_to_js_value(c, false)?.into())
-    }
-
-    /// Push a value to the end of the list.
-    #[wasm_bindgen(skip_typescript)]
-    pub fn push(&self, value: JsLoroValue) -> JsResult<()> {
-        let js_value: JsValue = value.into();
-        let loro_value = js_value_to_loro_value(&js_value)?;
-        self.handler.push(loro_value)?;
-        Ok(())
-    }
-
-    /// Pop a value from the end of the list.
-    pub fn pop(&self) -> JsResult<Option<JsLoroValue>> {
-        let v = self.handler.pop()?;
-        Ok(v.map(|v| {
-            let v: JsValue = v.into();
-            v.into()
-        }))
-    }
-
-    /// Delete all elements in the list.
-    pub fn clear(&self) -> JsResult<()> {
-        self.handler.clear()?;
-        Ok(())
-    }
+    fn setContainer(&self, pos: usize, child: JsContainer) -> JsResult<JsContainer> =>
+        js_insert_container(child, |h| self.handler.set_container(pos, h));
 
     /// Get the creator of the list item at the given position.
-    pub fn getCreatorAt(&self, pos: usize) -> Option<JsStrPeerID> {
-        self.handler.get_creator_at(pos).map(peer_id_to_js)
-    }
+    fn getCreatorAt(&self, pos: usize) -> Option<JsStrPeerID> =>
+        self.handler.get_creator_at(pos).map(peer_id_to_js);
 
     /// Get the last mover of the list item at the given position.
-    pub fn getLastMoverAt(&self, pos: usize) -> Option<JsStrPeerID> {
-        self.handler.get_last_mover_at(pos).map(peer_id_to_js)
-    }
+    fn getLastMoverAt(&self, pos: usize) -> Option<JsStrPeerID> =>
+        self.handler.get_last_mover_at(pos).map(peer_id_to_js);
 
     /// Get the last editor of the list item at the given position.
-    pub fn getLastEditorAt(&self, pos: usize) -> Option<JsStrPeerID> {
-        self.handler.get_last_editor_at(pos).map(peer_id_to_js)
-    }
+    fn getLastEditorAt(&self, pos: usize) -> Option<JsStrPeerID> =>
+        self.handler.get_last_editor_at(pos).map(peer_id_to_js);
 
     /// Id of the element visible at `pos`.
-    ///
-    /// The id is assigned when the element is inserted (`{ peer, lamport }`).
-    /// `move` and `set` do not change it.
-    ///
-    /// This is not the slot id a cursor anchors. `getCursor` anchors the list
-    /// item at a position (`{ peer, counter }`), which is what
-    /// `LoroList.getIdAt` returns. A move allocates a new list item and leaves
-    /// this element id in place.
-    ///
-    /// The ids are those of the elements visible in the current document
-    /// state: after `checkout`, while the document is detached, and after
-    /// importing a shallow snapshot. A container that is not attached to a
-    /// document has no element ids. An index past the end returns `undefined`.
-    /// This does not throw for an out-of-range index.
-    pub fn getElemIdAt(&self, pos: usize) -> JsResult<Option<JsIdLp>> {
-        match self.handler.get_elem_id_at(pos) {
-            Some(id) => Ok(Some(idlp_to_js(&id)?.into())),
-            None => Ok(None),
-        }
-    }
+    fn getElemIdAt(&self, pos: usize) -> JsResult<Option<JsIdLp>> =>
+        self.handler.get_elem_id_at(pos).map(|id| idlp_to_js(&id).map(JsIdLp::from)).transpose();
 
-    /// User index of the visible element `id`, or `undefined` when this state
-    /// does not contain it.
-    ///
-    /// `id` is an element id (`{ peer, lamport }`), not the slot id from
-    /// `getCursor` or `LoroList.getIdAt`. An unknown id and the id of an
-    /// element deleted at this version return `undefined`. A malformed id
-    /// throws a readable error.
-    pub fn getIndexOfElemId(&self, id: JsIdLp) -> JsResult<Option<usize>> {
-        Ok(self.handler.get_index_of_elem_id(js_to_idlp(id)?))
-    }
+    /// User index of the visible element `id`, or `undefined` when this state does not contain it.
+    fn getIndexOfElemId(&self, id: JsIdLp) -> JsResult<Option<usize>> =>
+        Ok(self.handler.get_index_of_elem_id(js_to_idlp(id)?));
+});
 
+#[wasm_bindgen]
+impl LoroMovableList {
     /// Element ids of the values visible in the current state, in user order.
-    ///
-    /// `getElemIds()[i]` is `getElemIdAt(i)`. A detached container returns
-    /// `[]`. These are element ids, not the slot ids `getCursor` anchors or
-    /// `LoroList.getIdAt` returns.
     pub fn getElemIds(&self) -> JsResult<JsIdLps> {
         let arr = Array::new();
         for id in self.handler.get_elem_ids() {
             arr.push(&idlp_to_js(&id)?);
         }
-        let value: JsValue = arr.into();
-        Ok(value.into())
-    }
-
-    /// Check if the container is deleted
-    pub fn isDeleted(&self) -> bool {
-        self.handler.is_deleted()
-    }
-
-    /// Get the shallow value of the movable list.
-    ///
-    /// Unlike `toJSON()` which recursively resolves all containers to their values,
-    /// `getShallowValue()` returns container IDs as strings for any nested containers.
-    ///
-    /// ```js
-    /// const doc = new LoroDoc();
-    /// doc.setPeerId("1");
-    /// const list = doc.getMovableList("list");
-    /// list.insert(0, 1);
-    /// list.insert(1, "two");
-    /// const subList = list.insertContainer(2, new LoroList());
-    /// subList.insert(0, "sub");
-    /// list.getShallowValue(); // [1, "two", "cid:2@1:List"]
-    /// list.toJSON(); // [1, "two", ["sub"]]
-    /// ```
-    #[wasm_bindgen(js_name = "getShallowValue")]
-    pub fn get_shallow_value(&self) -> JsLoroListValue {
-        let v: JsValue = self.handler.get_value().into();
-        v.into()
+        Ok(JsValue::from(arr).into())
     }
 }
 
@@ -5735,38 +3198,52 @@ fn parse_js_tree_id(target: &JsTreeID) -> JsResult<TreeID> {
     Ok(target)
 }
 
-#[wasm_bindgen]
 impl LoroTreeNode {
     fn from_tree(id: TreeID, tree: TreeHandler) -> Self {
         Self { id, tree }
     }
+}
 
+delegate_wasm!(LoroTreeNode {
     /// The TreeID of the node.
     #[wasm_bindgen(getter, js_name = "id")]
-    pub fn id(&self) -> JsTreeID {
-        let value: JsValue = self.id.into();
-        value.into()
-    }
+    fn id(&self) -> JsTreeID => JsValue::from(self.id).into();
 
-    /// Create a new node as the child of the current node and
-    /// return an instance of `LoroTreeNode`.
-    ///
-    /// If the index is not provided, the new node will be appended to the end.
-    ///
-    /// @example
-    /// ```typescript
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// let doc = new LoroDoc();
-    /// let tree = doc.getTree("tree");
-    /// let root = tree.createNode();
-    /// let node = root.createNode();
-    /// let node2 = root.createNode(0);
-    /// //    root
-    /// //    /  \
-    /// // node2 node
-    /// ```
-    // Using custom typescript for generic on returned node
+    /// Move the tree node to be after the target node.
+    #[wasm_bindgen(js_name = "moveAfter")]
+    fn mov_after(&self, target: &LoroTreeNode) -> JsResult<()> =>
+        self.tree.mov_after(self.id, target.id).map_err(Into::into);
+
+    /// Move the tree node to be before the target node.
+    #[wasm_bindgen(js_name = "moveBefore")]
+    fn mov_before(&self, target: &LoroTreeNode) -> JsResult<()> =>
+        self.tree.mov_before(self.id, target.id).map_err(Into::into);
+
+    /// Get the index of the node in the parent's children.
+    fn index(&self) -> JsResult<Option<usize>> => Ok(self.tree.get_index_by_tree_id(&self.id));
+
+    /// Get the associated metadata map container of a tree node.
+    #[wasm_bindgen(getter, skip_typescript)]
+    fn data(&self) -> JsResult<LoroMap> => Ok(LoroMap { handler: self.tree.get_meta(self.id)? });
+
+    /// Check if the node is deleted.
+    #[wasm_bindgen(js_name = "isDeleted")]
+    fn is_deleted(&self) -> JsResult<bool> => self.tree.is_node_deleted(&self.id).map_err(Into::into);
+
+    /// Get the last mover of this node.
+    fn getLastMoveId(&self) -> JsResult<Option<JsID>> =>
+        self.tree.get_last_move_id(&self.id).map(|x| id_to_js(&x).map(JsID::from)).transpose();
+
+    /// Get the creation id of this node.
+    fn creationId(&self) -> JsResult<JsID> => id_to_js(&self.id.id()).map(JsID::from);
+
+    /// Get the creator of this node.
+    fn creator(&self) -> JsStrPeerID => peer_id_to_js(self.id.peer);
+});
+
+#[wasm_bindgen]
+impl LoroTreeNode {
+    /// Create a new node as the child of the current node and return an instance of `LoroTreeNode`.
     #[wasm_bindgen(js_name = "createNode", skip_typescript)]
     pub fn create_node(&self, index: Option<usize>) -> JsResult<LoroTreeNode> {
         let id = if let Some(index) = index {
@@ -5774,106 +3251,36 @@ impl LoroTreeNode {
         } else {
             self.tree.create(TreeParentId::Node(self.id))?
         };
-        let node = LoroTreeNode::from_tree(id, self.tree.clone());
-        Ok(node)
+        Ok(LoroTreeNode::from_tree(id, self.tree.clone()))
     }
 
     // Using custom typescript for generic parameter & optional argument
     #[wasm_bindgen(js_name = "move", skip_typescript)]
     pub fn mov(&self, parent: &JsTreeNodeOrUndefined, index: Option<usize>) -> JsResult<()> {
-        let parent: Option<LoroTreeNode> = parse_js_tree_node(parent)?;
+        let parent = parse_js_tree_node(parent)?.map(|x| x.id).into();
         if let Some(index) = index {
-            self.tree
-                .move_to(self.id, parent.map(|x| x.id).into(), index)?
+            self.tree.move_to(self.id, parent, index)?;
         } else {
-            self.tree.mov(self.id, parent.map(|x| x.id).into())?;
+            self.tree.mov(self.id, parent)?;
         }
-
         Ok(())
-    }
-
-    /// Move the tree node to be after the target node.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// const root = tree.createNode();
-    /// const node = root.createNode();
-    /// const node2 = root.createNode();
-    /// node2.moveAfter(node);
-    /// // root
-    /// //  /  \
-    /// // node node2
-    /// ```
-    #[wasm_bindgen(js_name = "moveAfter")]
-    pub fn mov_after(&self, target: &LoroTreeNode) -> JsResult<()> {
-        self.tree.mov_after(self.id, target.id)?;
-        Ok(())
-    }
-
-    /// Move the tree node to be before the target node.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// const root = tree.createNode();
-    /// const node = root.createNode();
-    /// const node2 = root.createNode();
-    /// node2.moveBefore(node);
-    /// //   root
-    /// //  /    \
-    /// // node2 node
-    /// ```
-    #[wasm_bindgen(js_name = "moveBefore")]
-    pub fn mov_before(&self, target: &LoroTreeNode) -> JsResult<()> {
-        self.tree.mov_before(self.id, target.id)?;
-        Ok(())
-    }
-
-    /// Get the index of the node in the parent's children.
-    #[wasm_bindgen]
-    pub fn index(&self) -> JsResult<Option<usize>> {
-        let index = self.tree.get_index_by_tree_id(&self.id);
-        Ok(index)
     }
 
     /// Get the `Fractional Index` of the node.
-    ///
-    /// Note: the tree container must be attached to the document.
     #[wasm_bindgen(js_name = "fractionalIndex")]
     pub fn fractional_index(&self) -> JsResult<JsPositionOrUndefined> {
-        if self.tree.is_attached() {
-            let pos = self.tree.get_position_by_tree_id(&self.id);
-            let ans = if let Some(pos) = pos.map(|x| x.to_string()) {
-                JsValue::from_str(&pos).into()
-            } else {
-                JsValue::UNDEFINED.into()
-            };
-            Ok(ans)
-        } else {
-            Err(JsValue::from_str("Tree is detached"))
+        if !self.tree.is_attached() {
+            return Err(JsValue::from_str("Tree is detached"));
         }
-    }
-
-    /// Get the associated metadata map container of a tree node.
-    #[wasm_bindgen(getter, skip_typescript)]
-    pub fn data(&self) -> JsResult<LoroMap> {
-        let data = self.tree.get_meta(self.id)?;
-        let map = LoroMap { handler: data };
-        Ok(map)
+        let ans = match self.tree.get_position_by_tree_id(&self.id) {
+            Some(pos) => JsValue::from_str(&pos.to_string()),
+            None => JsValue::UNDEFINED,
+        };
+        Ok(ans.into())
     }
 
     #[wasm_bindgen(js_name = "toJSON", skip_typescript)]
     pub fn get_deep_value(&self) -> JsResult<JsValue> {
-        let value = self
-            .tree
-            .get_all_hierarchy_nodes_under(TreeParentId::Node(self.id));
         let node = TreeNodeWithChildren {
             id: self.id,
             parent: self
@@ -5885,7 +3292,9 @@ impl LoroTreeNode {
                 .get_position_by_tree_id(&self.id)
                 .unwrap_or_default(),
             index: self.tree.get_index_by_tree_id(&self.id).unwrap_or(0),
-            children: value,
+            children: self
+                .tree
+                .get_all_hierarchy_nodes_under(TreeParentId::Node(self.id)),
         };
         LoroTree {
             handler: self.tree.clone(),
@@ -5900,237 +3309,77 @@ impl LoroTreeNode {
         let parent = self
             .tree
             .get_node_parent(&self.id)
-            .ok_or(JsValue::from_str(&format!("TreeID({}) not found", self.id)))?;
-        let ans = parent
+            .ok_or_else(|| JsValue::from_str(&format!("TreeID({}) not found", self.id)))?;
+        Ok(parent
             .tree_id()
-            .map(|p| LoroTreeNode::from_tree(p, self.tree.clone()));
-        Ok(ans)
+            .map(|p| LoroTreeNode::from_tree(p, self.tree.clone())))
     }
 
     /// Get the children of this node.
-    ///
-    /// The objects returned are new js objects each time because they need to cross
-    /// the WASM boundary.
     #[wasm_bindgen(skip_typescript)]
     pub fn children(&self) -> JsValue {
         let Some(children) = self.tree.children(&TreeParentId::Node(self.id)) else {
             return JsValue::undefined();
         };
-        let children = children.into_iter().map(|c| {
-            let node = LoroTreeNode::from_tree(c, self.tree.clone());
-            JsValue::from(node)
-        });
+        let children = children
+            .into_iter()
+            .map(|c| JsValue::from(LoroTreeNode::from_tree(c, self.tree.clone())));
         Array::from_iter(children).into()
-    }
-
-    /// Check if the node is deleted.
-    #[wasm_bindgen(js_name = "isDeleted")]
-    pub fn is_deleted(&self) -> JsResult<bool> {
-        let ans = self.tree.is_node_deleted(&self.id)?;
-        Ok(ans)
-    }
-
-    /// Get the last mover of this node.
-    pub fn getLastMoveId(&self) -> JsResult<Option<JsID>> {
-        match self.tree.get_last_move_id(&self.id) {
-            Some(x) => Ok(Some(id_to_js(&x)?.into())),
-            None => Ok(None),
-        }
-    }
-
-    /// Get the creation id of this node.
-    pub fn creationId(&self) -> JsResult<JsID> {
-        Ok(id_to_js(&self.id.id())?.into())
-    }
-
-    /// Get the creator of this node.
-    pub fn creator(&self) -> JsStrPeerID {
-        peer_id_to_js(self.id.peer)
     }
 }
 
-#[wasm_bindgen]
-impl LoroTree {
-    /// Create a new detached LoroTree (not attached to any LoroDoc).
-    ///
-    /// The edits on a detached container will not be persisted.
-    /// To attach the container to the document, please insert it into an attached container.
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> Self {
-        Self {
-            handler: TreeHandler::new_detached(),
-        }
-    }
+impl_wasm_container_common!(
+    LoroTree,
+    handler = TreeHandler,
+    kind = "Tree" => JsTreeStr,
+    attached = JsLoroTreeOrUndefined,
+    subscribe = skip_ts,
+    non_counter,
+    rich = JsLoroTreeValue,
+);
 
-    /// "Tree"
-    pub fn kind(&self) -> JsTreeStr {
-        JsValue::from_str("Tree").into()
-    }
-
-    /// Create a new tree node as the child of parent and return a `LoroTreeNode` instance.
-    /// If the parent is undefined, the tree node will be a root node.
-    ///
-    /// If the index is not provided, the new node will be appended to the end.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// const root = tree.createNode();
-    /// const node = tree.createNode(undefined, 0);
-    ///
-    /// //  undefined
-    /// //    /   \
-    /// // node  root
-    /// ```
-    #[wasm_bindgen(js_name = "createNode", skip_typescript)]
-    pub fn create_node(
-        &mut self,
-        parent: &JsParentTreeID,
-        index: Option<usize>,
-    ) -> JsResult<LoroTreeNode> {
-        let parent: Option<TreeID> = parse_js_parent(parent)?;
-        let id = if let Some(index) = index {
-            self.handler.create_at(parent.into(), index)?
-        } else {
-            self.handler.create(parent.into())?
-        };
-        let node = LoroTreeNode::from_tree(id, self.handler.clone());
-        Ok(node)
-    }
-
-    /// Move the target tree node to be a child of the parent.
-    /// It's not allowed that the target is an ancestor of the parent
-    /// or the target and the parent are the same node.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// const root = tree.createNode();
-    /// const node = root.createNode();
-    /// const node2 = node.createNode();
-    /// tree.move(node2.id, root.id);
-    /// // Error will be thrown if move operation creates a cycle
-    /// // tree.move(root.id, node.id);
-    /// ```
-    #[wasm_bindgen(js_name = "move")]
-    pub fn mov(
-        &mut self,
-        target: &JsTreeID,
-        parent: &JsParentTreeID,
-        index: Option<usize>,
-    ) -> JsResult<()> {
-        let target = parse_js_tree_id(target)?;
-        let parent = parse_js_parent(parent)?;
-
-        if let Some(index) = index {
-            self.handler.move_to(target, parent.into(), index)?
-        } else {
-            self.handler.mov(target, parent.into())?
-        };
-
-        Ok(())
-    }
-
+delegate_wasm!(LoroTree {
     /// Delete a tree node from the forest.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// const root = tree.createNode();
-    /// const node = root.createNode();
-    /// tree.delete(node.id);
-    /// ```
-    pub fn delete(&mut self, target: &JsTreeID) -> JsResult<()> {
-        let target = parse_js_tree_id(target)?;
-        self.handler.delete(target)?;
-        Ok(())
-    }
-
-    /// Get LoroTreeNode by the TreeID.
-    // Using custom typescript for generic parameter on the returned node
-    #[wasm_bindgen(js_name = "getNodeByID", skip_typescript)]
-    pub fn get_node_by_id(&self, target: &JsTreeID) -> Option<LoroTreeNode> {
-        let target: JsValue = target.into();
-        let target = TreeID::try_from(target).ok()?;
-        if self.handler.is_node_unexist(&target) {
-            return None;
-        }
-        Some(LoroTreeNode::from_tree(target, self.handler.clone()))
-    }
-
-    /// Get the id of the container.
-    #[wasm_bindgen(js_name = "id", getter)]
-    pub fn id(&self) -> JsContainerID {
-        let value: JsValue = (&self.handler.id()).into();
-        value.into()
-    }
+    fn delete(&mut self, target: &JsTreeID) -> JsResult<()> =>
+        self.handler.delete(parse_js_tree_id(target)?).map_err(Into::into);
 
     /// Return `true` if the tree contains the TreeID, include deleted node.
     #[wasm_bindgen(js_name = "has")]
-    pub fn contains(&self, target: &JsTreeID) -> bool {
-        let target: JsValue = target.into();
-        match TreeID::try_from(target) {
-            Ok(id) => self.handler.contains(id),
-            Err(_) => false,
-        }
-    }
+    fn contains(&self, target: &JsTreeID) -> bool =>
+        TreeID::try_from(JsValue::from(target)).is_ok_and(|id| self.handler.contains(id));
 
     /// Return `None` if the node is not exist, otherwise return `Some(true)` if the node is deleted.
     #[wasm_bindgen(js_name = "isNodeDeleted")]
-    pub fn is_node_deleted(&self, target: &JsTreeID) -> JsResult<bool> {
-        let target: JsValue = target.into();
-        let target = TreeID::try_from(target)?;
-        let ans = self.handler.is_node_deleted(&target)?;
-        Ok(ans)
-    }
+    fn is_node_deleted(&self, target: &JsTreeID) -> JsResult<bool> =>
+        self.handler.is_node_deleted(&parse_js_tree_id(target)?).map_err(Into::into);
 
     /// Get the hierarchy array of the forest.
-    ///
-    /// Note: the metadata will be not resolved. So if you don't only care about hierarchy
-    /// but also the metadata, you should use `toJson()`.
-    ///
-    // TODO: perf
     #[wasm_bindgen(js_name = "toArray", skip_typescript)]
-    pub fn to_array(&self) -> JsResult<Array> {
-        let value = self
-            .handler
-            .get_all_hierarchy_nodes_under(TreeParentId::Root);
-        self.get_node_with_children(value, false)
-    }
+    fn to_array(&self) -> JsResult<Array> =>
+        self.get_node_with_children(self.handler.get_all_hierarchy_nodes_under(TreeParentId::Root), false);
 
-    /// Get the flat array of the forest. If `with_deleted` is true, the deleted nodes will be included.
-    #[wasm_bindgen(js_name = "getNodes", skip_typescript)]
-    pub fn get_nodes(&self, options: JsGetNodesProp) -> JsResult<Array> {
-        let with_deleted = if options.is_undefined() {
-            false
-        } else {
-            Reflect::get(&options.into(), &JsValue::from_str("withDeleted"))?
-                .as_bool()
-                .unwrap_or(false)
-        };
-        let nodes = Array::new();
-        for v in self.handler.get_nodes_under(TreeParentId::Root) {
-            let node = LoroTreeNode::from_tree(v.id, self.handler.clone());
-            nodes.push(&node.into());
-        }
-        if with_deleted {
-            for v in self.handler.get_nodes_under(TreeParentId::Deleted) {
-                let node = LoroTreeNode::from_tree(v.id, self.handler.clone());
-                nodes.push(&node.into());
-            }
-        }
-        Ok(nodes)
-    }
+    /// Get all tree nodes of the forest, including deleted nodes.
+    fn nodes(&mut self) -> Vec<LoroTreeNode> =>
+        self.handler.nodes().into_iter().map(|n| LoroTreeNode::from_tree(n, self.handler.clone())).collect();
 
+    /// Get the root nodes of the forest.
+    fn roots(&self) -> Vec<LoroTreeNode> =>
+        self.handler.roots().into_iter().map(|n| LoroTreeNode::from_tree(n, self.handler.clone())).collect();
+
+    /// Set whether to generate a fractional index for moving and creating.
+    #[wasm_bindgen(js_name = "enableFractionalIndex")]
+    fn enable_fractional_index(&self, jitter: u8) => self.handler.enable_fractional_index(jitter);
+
+    /// Disable the fractional index generation when you don't need the Tree's siblings to be sorted.
+    #[wasm_bindgen(js_name = "disableFractionalIndex")]
+    fn disable_fractional_index(&self) => self.handler.disable_fractional_index();
+
+    /// Whether the tree enables the fractional index generation.
+    #[wasm_bindgen(js_name = "isFractionalIndexEnabled")]
+    fn is_fractional_index_enabled(&self) -> bool => self.handler.is_fractional_index_enabled();
+});
+
+impl LoroTree {
     fn get_node_with_children(
         &self,
         value: Vec<TreeNodeWithChildren>,
@@ -6179,254 +3428,69 @@ impl LoroTree {
             &id_str, parent, v.index, &position, meta, children,
         ))
     }
-
-    /// Get the hierarchy array with metadata of the forest.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// const root = tree.createNode();
-    /// root.data.set("color", "red");
-    /// // [ { id: '0@F2462C4159C4C8D1', parent: null, meta: { color: 'red' }, children: [] } ]
-    /// console.log(tree.toJSON());
-    /// ```
-    #[wasm_bindgen(js_name = "toJSON")]
-    pub fn to_json(&self) -> JsResult<JsValue> {
-        to_json::handler_to_json_js_value(&self.handler)
-    }
-
-    /// Get the deep value of the tree with its container id.
-    ///
-    /// The result is a `{ cid, value }` object, where `cid` is the container id
-    /// string (the same as `tree.id`) and `value` is the deep value of the
-    /// tree (each node's `meta` is the deep value of its associated metadata
-    /// map). This is the same node shape that `LoroDoc.getDeepValueWithID()`
-    /// emits for every container.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// const root = tree.createNode();
-    /// root.data.set("color", "red");
-    /// console.log(tree.getDeepValueWithID());
-    /// // { cid: "cid:root-tree:Tree",
-    /// //   value: [ { id: '0@1', parent: null, ..., meta: { color: 'red' }, children: [] } ] }
-    /// ```
-    #[wasm_bindgen(js_name = "getDeepValueWithID", skip_typescript)]
-    pub fn get_deep_value_with_id(&self) -> JsResult<JsValue> {
-        Ok(self.handler.get_deep_value_with_id()?.into())
-    }
-
-    /// Get all tree nodes of the forest, including deleted nodes.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// const root = tree.createNode();
-    /// const node = root.createNode();
-    /// const node2 = node.createNode();
-    /// console.log(tree.nodes());
-    /// ```
-    pub fn nodes(&mut self) -> Vec<LoroTreeNode> {
-        self.handler
-            .nodes()
-            .into_iter()
-            .map(|n| LoroTreeNode::from_tree(n, self.handler.clone()))
-            .collect()
-    }
-
-    /// Get the root nodes of the forest.
-    pub fn roots(&self) -> Vec<LoroTreeNode> {
-        self.handler
-            .roots()
-            .into_iter()
-            .map(|n| LoroTreeNode::from_tree(n, self.handler.clone()))
-            .collect()
-    }
-
-    /// Subscribe to the changes of the tree.
-    ///
-    /// Returns a subscription callback, which can be used to unsubscribe.
-    ///
-    /// Trees have three types of events: `create`, `delete`, and `move`.
-    /// - `create`: Creates a new node with its `target` TreeID. If `parent` is undefined,
-    ///             a root node is created; otherwise, a child node of `parent` is created.
-    ///             If the node being created was previously deleted and has archived child nodes,
-    ///             create events for these child nodes will also be received.
-    /// - `delete`: Deletes the target node. The structure and state of the target node and
-    ///             its child nodes are archived, and delete events for the child nodes will not be received.
-    /// - `move`:   Moves the target node. If `parent` is undefined, the target node becomes a root node;
-    ///             otherwise, it becomes a child node of `parent`.
-    ///
-    /// If a tree container is subscribed, the event of metadata changes will also be received as a MapDiff.
-    /// And event's `path` will end with `TreeID`.
-    ///
-    /// The events will be emitted after a transaction is committed. A transaction is committed when:
-    ///
-    /// - `doc.commit()` is called.
-    /// - `doc.export(mode)` is called.
-    /// - `doc.import(data)` is called.
-    /// - `doc.checkout(version)` is called.
-    ///
-    /// @example
-    /// ```ts
-    /// import { LoroDoc } from "loro-crdt";
-    ///
-    /// const doc = new LoroDoc();
-    /// const tree = doc.getTree("tree");
-    /// tree.subscribe((event)=>{
-    ///     // event.type: "create" | "delete" | "move"
-    /// });
-    /// const root = tree.createNode();
-    /// const node = root.createNode();
-    /// doc.commit();
-    /// ```
-    #[wasm_bindgen(skip_typescript)]
-    pub fn subscribe(&self, f: js_sys::Function) -> JsResult<JsValue> {
-        let observer = observer::Observer::new(f);
-        let doc = self
-            .handler
-            .doc()
-            .ok_or_else(|| JsError::new("Document is not attached"))?;
-        let ans = doc.subscribe(
-            &self.handler.id(),
-            Arc::new(move |e| {
-                put_event_in_pending_queue(observer.clone(), e);
-            }),
-        );
-        Ok(subscription_to_js_function_callback(ans))
-    }
-
-    /// Get the parent container of the tree container.
-    ///
-    /// - The parent container of the root tree is `undefined`.
-    /// - The object returned is a new js object each time because it need to cross
-    ///   the WASM boundary.
-    pub fn parent(&self) -> JsResult<JsContainerOrUndefined> {
-        if let Some(p) = HandlerTrait::parent(&self.handler) {
-            Ok(handler_to_js_value(p, false)?.into())
-        } else {
-            Ok(JsContainerOrUndefined::from(JsValue::UNDEFINED))
-        }
-    }
-
-    /// Whether the container is attached to a document.
-    ///
-    /// If it's detached, the operations on the container will not be persisted.
-    #[wasm_bindgen(js_name = "isAttached")]
-    pub fn is_attached(&self) -> bool {
-        self.handler.is_attached()
-    }
-
-    /// Get the attached container associated with this.
-    ///
-    /// Returns an attached `Container` that equals to this or created by this, otherwise `undefined`.
-    #[wasm_bindgen(js_name = "getAttached")]
-    pub fn get_attached(&self) -> JsResult<JsLoroTreeOrUndefined> {
-        if self.is_attached() {
-            let value: JsValue = self.clone().into();
-            return Ok(value.into());
-        }
-
-        if let Some(h) = self.handler.get_attached() {
-            Ok(handler_to_js_value(Handler::Tree(h), false)?.into())
-        } else {
-            Ok(JsValue::UNDEFINED.into())
-        }
-    }
-
-    /// Set whether to generate a fractional index for moving and creating.
-    ///
-    /// A fractional index can be used to determine the position of tree nodes among their siblings.
-    ///
-    /// The jitter is used to avoid conflicts when multiple users are creating a node at the same position.
-    /// A value of 0 is the default, which means no jitter; any value larger than 0 will enable jitter.
-    ///
-    /// Generally speaking, higher jitter value will increase the size of the operation
-    /// [Read more about it](https://www.loro.dev/blog/movable-tree#implementation-and-encoding-size)
-    #[wasm_bindgen(js_name = "enableFractionalIndex")]
-    pub fn enable_fractional_index(&self, jitter: u8) {
-        self.handler.enable_fractional_index(jitter);
-    }
-
-    /// Disable the fractional index generation when you don't need the Tree's siblings to be sorted.
-    /// The fractional index will always be set to the same default value 0.
-    ///
-    /// After calling this, you cannot use `tree.moveTo()`, `tree.moveBefore()`, `tree.moveAfter()`,
-    /// and `tree.createAt()`.
-    #[wasm_bindgen(js_name = "disableFractionalIndex")]
-    pub fn disable_fractional_index(&self) {
-        self.handler.disable_fractional_index();
-    }
-
-    /// Whether the tree enables the fractional index generation.
-    #[wasm_bindgen(js_name = "isFractionalIndexEnabled")]
-    pub fn is_fractional_index_enabled(&self) -> bool {
-        self.handler.is_fractional_index_enabled()
-    }
-
-    /// Check if the container is deleted
-    pub fn isDeleted(&self) -> bool {
-        self.handler.is_deleted()
-    }
-
-    /// Get the shallow value of the tree.
-    ///
-    /// Unlike `toJSON()` which recursively resolves nested containers to their values,
-    /// `getShallowValue()` returns container IDs as strings for any nested containers.
-    ///
-    /// @example
-    /// ```ts
-    /// const doc = new LoroDoc();
-    /// doc.setPeerId("1");
-    /// const tree = doc.getTree("tree");
-    /// const root = tree.createNode();
-    /// root.data.set("name", "root");
-    /// const text = root.data.setContainer("content", new LoroText());
-    /// text.insert(0, "Hello");
-    ///
-    /// console.log(tree.getShallowValue());
-    /// // [{
-    /// //   id: "0@1",
-    /// //   parent: null,
-    /// //   index: 0,
-    /// //   fractional_index: "80",
-    /// //   meta: "cid:0@1:Map",
-    /// //   children: []
-    /// // }]
-    ///
-    /// console.log(tree.toJSON());
-    /// // [{
-    /// //   id: "0@1",
-    /// //   parent: null,
-    /// //   index: 0,
-    /// //   fractional_index: "80",
-    /// //   meta: {
-    /// //     name: "root",
-    /// //     content: "Hello"
-    /// //   },
-    /// //   children: []
-    /// // }]
-    /// ```
-    #[wasm_bindgen(js_name = "getShallowValue")]
-    pub fn get_shallow_value(&self) -> JsLoroTreeValue {
-        let v: JsValue = self.handler.get_value().into();
-        v.into()
-    }
 }
 
-impl Default for LoroTree {
-    fn default() -> Self {
-        Self::new()
+#[wasm_bindgen]
+impl LoroTree {
+    /// Create a new tree node as the child of parent and return a `LoroTreeNode` instance.
+    #[wasm_bindgen(js_name = "createNode", skip_typescript)]
+    pub fn create_node(
+        &mut self,
+        parent: &JsParentTreeID,
+        index: Option<usize>,
+    ) -> JsResult<LoroTreeNode> {
+        let parent: Option<TreeID> = parse_js_parent(parent)?;
+        let id = if let Some(index) = index {
+            self.handler.create_at(parent.into(), index)?
+        } else {
+            self.handler.create(parent.into())?
+        };
+        Ok(LoroTreeNode::from_tree(id, self.handler.clone()))
+    }
+
+    /// Move the target tree node to be a child of the parent.
+    #[wasm_bindgen(js_name = "move")]
+    pub fn mov(
+        &mut self,
+        target: &JsTreeID,
+        parent: &JsParentTreeID,
+        index: Option<usize>,
+    ) -> JsResult<()> {
+        let target = parse_js_tree_id(target)?;
+        let parent = parse_js_parent(parent)?;
+        if let Some(index) = index {
+            self.handler.move_to(target, parent.into(), index)?;
+        } else {
+            self.handler.mov(target, parent.into())?;
+        }
+        Ok(())
+    }
+
+    /// Get LoroTreeNode by the TreeID.
+    #[wasm_bindgen(js_name = "getNodeByID", skip_typescript)]
+    pub fn get_node_by_id(&self, target: &JsTreeID) -> Option<LoroTreeNode> {
+        let target = TreeID::try_from(JsValue::from(target)).ok()?;
+        (!self.handler.is_node_unexist(&target))
+            .then(|| LoroTreeNode::from_tree(target, self.handler.clone()))
+    }
+
+    /// Get the flat array of the forest. If `with_deleted` is true, the deleted nodes will be included.
+    #[wasm_bindgen(js_name = "getNodes", skip_typescript)]
+    pub fn get_nodes(&self, options: JsGetNodesProp) -> JsResult<Array> {
+        let with_deleted = !options.is_undefined()
+            && Reflect::get(&options.into(), &JsValue::from_str("withDeleted"))?
+                .as_bool()
+                .unwrap_or(false);
+        let nodes = Array::new();
+        for v in self.handler.get_nodes_under(TreeParentId::Root) {
+            nodes.push(&LoroTreeNode::from_tree(v.id, self.handler.clone()).into());
+        }
+        if with_deleted {
+            for v in self.handler.get_nodes_under(TreeParentId::Deleted) {
+                nodes.push(&LoroTreeNode::from_tree(v.id, self.handler.clone()).into());
+            }
+        }
+        Ok(nodes)
     }
 }
 
@@ -6543,28 +3607,86 @@ pub struct UndoManager {
     undo: Arc<parking_lot::ReentrantMutex<InnerUndoManager>>,
 }
 
+delegate_wasm!(UndoManager {
+    /// Undo the last operation.
+    fn undo(&mut self) -> JsResult<bool> => self.undo.lock().undo().map_err(Into::into);
+
+    /// Redo the last undone operation.
+    fn redo(&mut self) -> JsResult<bool> => self.undo.lock().redo().map_err(Into::into);
+
+    /// Get the peer id of the undo manager.
+    fn peer(&self) -> JsStrPeerID => peer_id_to_js(self.undo.lock().peer());
+
+    // Start a new grouping of undo operations.
+    #[wasm_bindgen(skip_typescript)]
+    fn groupStart(&mut self) -> JsResult<()> => self.undo.lock().group_start().map_err(Into::into);
+
+    // End the current grouping of undo operations.
+    #[wasm_bindgen(skip_typescript)]
+    fn groupEnd(&mut self) => self.undo.lock().group_end();
+
+    /// Whether any step is on the undo stack.
+    fn canUndo(&self) -> bool => self.undo.lock().can_undo();
+
+    /// Whether any step is on the redo stack. Like `canUndo()`.
+    fn canRedo(&self) -> bool => self.undo.lock().can_redo();
+
+    /// Get the value associated with the top undo stack item, if any.
+    fn topUndoValue(&self) -> Option<JsLoroValue> =>
+        self.undo.lock().top_undo_value().map(|v| JsValue::from(v).into());
+
+    /// Get the value associated with the top redo stack item, if any.
+    fn topRedoValue(&self) -> Option<JsLoroValue> =>
+        self.undo.lock().top_redo_value().map(|v| JsValue::from(v).into());
+
+    /// The number of max undo steps.
+    fn setMaxUndoSteps(&mut self, steps: usize) => self.undo.lock().set_max_undo_steps(steps);
+
+    /// Set the maximum retained bytes across the undo/redo stacks.
+    #[wasm_bindgen(js_name = "setMaxUndoBytes")]
+    fn set_max_undo_bytes(&mut self, max_bytes: f64) -> JsResult<()> => {
+        let max_bytes = validate_non_neg_int(
+            max_bytes,
+            f64::MAX,
+            "maxUndoBytes must be a non-negative integer",
+        )? as usize;
+        self.undo.lock().set_max_undo_bytes(max_bytes);
+        Ok(())
+    };
+
+    /// Get the current estimated RAM usage in bytes of the undo/redo stacks.
+    #[wasm_bindgen(js_name = "usedBytes")]
+    fn used_bytes(&self) -> f64 => self.undo.lock().used_bytes() as f64;
+
+    /// Set the merge interval (in ms).
+    fn setMergeInterval(&mut self, interval: f64) =>
+        self.undo.lock().set_merge_interval(interval as i64);
+
+    /// If a local event's origin matches the given prefix, it will not be recorded in the undo stack.
+    fn addExcludeOriginPrefix(&mut self, prefix: String) =>
+        self.undo.lock().add_exclude_origin_prefix(&prefix);
+
+    fn clear(&self) => self.undo.lock().clear();
+
+    /// Clear only the redo stack, preserving the undo stack.
+    fn clearRedo(&self) => self.undo.lock().clear_redo();
+
+    /// Clear only the undo stack, preserving the redo stack.
+    fn clearUndo(&self) => self.undo.lock().clear_undo();
+
+    /// Pause the UndoManager so that local edits and checkout events are ignored.
+    fn pause(&self) => self.undo.lock().pause();
+
+    /// Resume the UndoManager after a `pause()`.
+    fn resume(&self) => self.undo.lock().resume();
+
+    /// Returns whether the UndoManager is currently paused.
+    fn isPaused(&self) -> bool => self.undo.lock().is_paused();
+});
+
 #[wasm_bindgen]
 impl UndoManager {
     /// `UndoManager` is responsible for handling undo and redo operations.
-    ///
-    /// PeerID cannot be changed during the lifetime of the UndoManager.
-    ///
-    /// Note that undo operations are local and cannot revert changes made by other peers.
-    /// To undo changes made by other peers, consider using the time travel feature.
-    ///
-    /// Each commit made by the current peer is recorded as an undo step in the `UndoManager`.
-    /// Undo steps can be merged if they occur within a specified merge interval.
-    ///
-    /// ## Config
-    ///
-    /// - `mergeInterval`: Optional. The interval in milliseconds within which undo steps can be merged. Default is 1000 ms.
-    /// - `maxUndoSteps`: Optional. The maximum number of undo steps to retain. Default is 100.
-    /// - `excludeOriginPrefixes`: Optional. An array of string prefixes. Events with origins matching these prefixes will be excluded from undo steps.
-    /// - `onPush`: Optional. A callback function that is called when an undo/redo step is pushed.
-    ///    The function can return a meta data value that will be attached to the given stack item.
-    /// - `onPop`: Optional. A callback function that is called when an undo/redo step is popped.
-    ///    The function will have a meta data value that was attached to the given stack item when
-    ///   `onPush` was called.
     #[wasm_bindgen(constructor)]
     pub fn new(doc: &LoroDoc, config: JsUndoConfig) -> Self {
         let max_undo_steps = Reflect::get(&config, &JsValue::from_str("maxUndoSteps"))
@@ -6618,367 +3740,135 @@ impl UndoManager {
         ans
     }
 
-    /// Undo the last operation.
-    ///
-    /// Undo reverts this peer's own changes that are still in effect. Where a
-    /// collaborator's change now decides a map key, a movable-list element's
-    /// value or position, a text style or a tree node's position (or deleted
-    /// that element or node), undo leaves that part as it is. Where this
-    /// peer's change had won over a collaborator's concurrent one, undoing it
-    /// shows the collaborator's value; a tree node is the exception and goes
-    /// back to where it was before this peer's move.
-    ///
-    /// Each call skips steps that would change nothing and performs the first
-    /// step that has an effect. A step changes nothing when remote changes
-    /// left none of it to undo: collaborators deleted all the text it
-    /// inserted, another peer's write won every key it set, the node or
-    /// element it moved was deleted or moved again by another peer. Such a
-    /// step is dropped by the call, and `onPop` is not called for it.
-    ///
-    /// A step is only skipped when Loro can tell in advance that it would
-    /// change nothing. It cannot for text style marks, a text with inserted
-    /// and deleted text in one step, a step that deletes a child container, a
-    /// step in a container that is hidden but can come back (below a deleted
-    /// tree node or movable-list element, or a mergeable map whose key was
-    /// deleted), a very large step, and any step while the document is
-    /// detached. Those are never skipped.
-    ///
-    /// Performs at most one history item, as defined by grouping and the
-    /// merge interval. Returns whether local operations were generated.
-    /// `false` means that only steps without effect were left (the stack is
-    /// empty now), that the stack was empty, or that the step performed is
-    /// one that cannot be checked in advance and generated none (it is
-    /// consumed without undoing earlier items). Use `canUndo()` to check
-    /// whether history remains.
-    ///
-    /// Throws without changing the doc if the step would have to recreate a
-    /// container of a type unknown to this version (created by a newer
-    /// loro-crdt). That step, with every edit merged into it, is dropped and its
-    /// edits stay; the next call undoes the step before it, rebased over the
-    /// dropped step's edits like over a remote peer's.
-    pub fn undo(&mut self) -> JsResult<bool> {
-        let executed = self.undo.lock().undo()?;
-        Ok(executed)
-    }
-
-    /// Redo the last undone operation.
-    ///
-    /// Redo puts back the changes its undo removed, under the same rule as
-    /// `undo()`: what a collaborator changed after the undo is left as it is.
-    ///
-    /// Like `undo()`, each call skips redo steps that would change nothing and
-    /// performs the first one that has an effect.
-    ///
-    /// Performs at most one history item, including a no-op. Returns whether
-    /// local operations were generated. A false result does not imply that the
-    /// redo stack is empty; use `canRedo()` to check for remaining history.
-    ///
-    /// Throws like `undo` on steps that would recreate a container of an
-    /// unknown type.
-    pub fn redo(&mut self) -> JsResult<bool> {
-        let executed = self.undo.lock().redo()?;
-        Ok(executed)
-    }
-
-    /// Get the peer id of the undo manager.
-    pub fn peer(&self) -> JsStrPeerID {
-        let peer = self.undo.lock().peer();
-        peer_id_to_js(peer)
-    }
-
-    // Start a new grouping of undo operations.
-    #[wasm_bindgen(skip_typescript)]
-    pub fn groupStart(&mut self) -> JsResult<()> {
-        self.undo.lock().group_start()?;
-        Ok(())
-    }
-
-    // End the current grouping of undo operations.
-    #[wasm_bindgen(skip_typescript)]
-    pub fn groupEnd(&mut self) {
-        self.undo.lock().group_end()
-    }
-
-    /// Whether any step is on the undo stack.
-    ///
-    /// The steps may all be without effect (remote changes left them nothing
-    /// to undo): nothing is removed from the stack when changes are imported.
-    /// `undo()` then skips them and returns `false`, and this is `false`
-    /// afterwards.
-    pub fn canUndo(&self) -> bool {
-        self.undo.lock().can_undo()
-    }
-
-    /// Whether any step is on the redo stack. Like `canUndo()`.
-    pub fn canRedo(&self) -> bool {
-        self.undo.lock().can_redo()
-    }
-
-    /// Get the value associated with the top undo stack item, if any.
-    /// Returns `undefined` if there is no undo item.
-    pub fn topUndoValue(&self) -> Option<JsLoroValue> {
-        self.undo.lock().top_undo_value().map(|v| {
-            let js: JsValue = v.into();
-            js.into()
-        })
-    }
-
-    /// Get the value associated with the top redo stack item, if any.
-    /// Returns `undefined` if there is no redo item.
-    pub fn topRedoValue(&self) -> Option<JsLoroValue> {
-        self.undo.lock().top_redo_value().map(|v| {
-            let js: JsValue = v.into();
-            js.into()
-        })
-    }
-
-    /// The number of max undo steps.
-    /// If the number of undo steps exceeds this number, the oldest undo step will be removed.
-    pub fn setMaxUndoSteps(&mut self, steps: usize) {
-        self.undo.lock().set_max_undo_steps(steps);
-    }
-
-    /// Set the maximum retained bytes across the undo/redo stacks.
-    #[wasm_bindgen(js_name = "setMaxUndoBytes")]
-    pub fn set_max_undo_bytes(&mut self, max_bytes: f64) -> JsResult<()> {
-        if !max_bytes.is_finite() || max_bytes < 0.0 || max_bytes.fract() != 0.0 {
-            return Err(JsError::new("maxUndoBytes must be a non-negative integer").into());
-        }
-        self.undo.lock().set_max_undo_bytes(max_bytes as usize);
-        Ok(())
-    }
-
-    /// Get the current estimated RAM usage in bytes of the undo/redo stacks.
-    #[wasm_bindgen(js_name = "usedBytes")]
-    pub fn used_bytes(&self) -> f64 {
-        self.undo.lock().used_bytes() as f64
-    }
-
-    /// Set the merge interval (in ms).
-    ///
-    /// If the interval is set to 0, the undo steps will not be merged.
-    /// Otherwise, the undo steps will be merged if the interval between the two steps is less than the given interval.
-    pub fn setMergeInterval(&mut self, interval: f64) {
-        self.undo.lock().set_merge_interval(interval as i64);
-    }
-
-    /// If a local event's origin matches the given prefix, it will not be recorded in the
-    /// undo stack.
-    pub fn addExcludeOriginPrefix(&mut self, prefix: String) {
-        self.undo.lock().add_exclude_origin_prefix(&prefix)
-    }
     /// Set the on push event listener.
-    ///
-    /// Every time an undo step or redo step is pushed, the on push event listener will be called.
     #[wasm_bindgen(skip_typescript)]
     pub fn setOnPush(&mut self, on_push: JsValue) {
-        let on_push = on_push.dyn_into::<js_sys::Function>().ok();
-        if let Some(on_push) = on_push {
-            let undo_inner = Arc::downgrade(&self.undo);
-            let on_push = observer::Observer::new(on_push);
-            self.undo
-                .lock()
-                .set_on_push(Some(Box::new(move |kind, span, event| {
-                    let is_undo = JsValue::from_bool(matches!(kind, UndoOrRedo::Undo));
-                    let counter_range = js_sys::Object::new();
-                    js_sys::Reflect::set(
-                        &counter_range,
-                        &JsValue::from_str("start"),
-                        &JsValue::from_f64(span.start as f64),
-                    )
-                    .unwrap();
-                    js_sys::Reflect::set(
-                        &counter_range,
-                        &JsValue::from_str("end"),
-                        &JsValue::from_f64(span.end as f64),
-                    )
-                    .unwrap();
-                    let js_event = if let Some(e) = event {
-                        match diff_event_to_js_value(e, false) {
-                            Ok(v) => Some(v),
-                            Err(e) => {
-                                console_error!("Failed to convert event in undo/redo: {:?}", e);
-                                None
-                            }
-                        }
+        let Some(on_push) = on_push.dyn_into::<js_sys::Function>().ok() else {
+            self.undo.lock().set_on_push(None);
+            return;
+        };
+        let undo_inner = Arc::downgrade(&self.undo);
+        let on_push = observer::Observer::new(on_push);
+        self.undo
+            .lock()
+            .set_on_push(Some(Box::new(move |kind, span, event| {
+                let is_undo = JsValue::from_bool(matches!(kind, UndoOrRedo::Undo));
+                let counter_range = js_obj!(@unwrap
+                    "start" => span.start as f64,
+                    "end" => span.end as f64,
+                );
+                let js_event = event.and_then(|e| {
+                    diff_event_to_js_value(e, false)
+                        .map_err(|e| {
+                            console_error!("Failed to convert event in undo/redo: {:?}", e)
+                        })
+                        .ok()
+                });
+
+                #[allow(clippy::type_complexity)]
+                let drop_handler: Rc<RefCell<Option<Closure<dyn FnMut()>>>> =
+                    Rc::new(RefCell::new(None));
+                let drop_handler_clone = drop_handler.clone();
+                let undo_inner = undo_inner.clone();
+                let on_push = on_push.clone();
+                let closure = Closure::wrap(Box::new(move || {
+                    let Some(manager_arc) = undo_inner.upgrade() else {
+                        drop_handler_clone.borrow_mut().take();
+                        return;
+                    };
+                    let r = if let Some(e) = js_event.clone() {
+                        on_push.call3(&is_undo, &counter_range, &e)
                     } else {
-                        None
+                        on_push.call2(&is_undo, &counter_range)
                     };
 
-                    #[allow(clippy::type_complexity)]
-                    let drop_handler: Rc<
-                        RefCell<Option<Closure<dyn FnMut()>>>,
-                    > = Rc::new(RefCell::new(None));
-                    let drop_handler_clone = drop_handler.clone();
-                    let undo_inner = undo_inner.clone();
-                    let on_push = on_push.clone();
-                    let closure = Closure::wrap(Box::new(move || {
-                        let Some(manager_arc) = undo_inner.upgrade() else {
-                            drop_handler_clone.borrow_mut().take();
-                            return;
-                        };
-                        let r = if let Some(e) = js_event.clone() {
-                            on_push.call3(&is_undo, &counter_range, &e)
-                        } else {
-                            on_push.call2(&is_undo, &counter_range)
-                        };
-
-                        // The metadata belongs to the item this push created, which is on top
-                        // only while the top span equals the pushed span. A merged push extended
-                        // the previous item's span, and a later push put another item on top.
-                        let top_span = {
-                            let manager = manager_arc.lock();
-                            match kind {
-                                UndoOrRedo::Undo => manager.top_undo_span(),
-                                UndoOrRedo::Redo => manager.top_redo_span(),
-                            }
-                        };
-                        if top_span == Some(span) {
-                            let mut undo_item_meta = UndoItemMeta::new();
-                            match r {
-                                Ok(v) => {
-                                    if let Ok(obj) = v.dyn_into::<js_sys::Object>() {
-                                        if let Ok(value) =
-                                            js_sys::Reflect::get(&obj, &JsValue::from_str("value"))
-                                        {
-                                            let value: LoroValue = value.into();
-                                            undo_item_meta.value = value;
-                                        }
-                                        if let Ok(cursors) = js_sys::Reflect::get(
-                                            &obj,
-                                            &JsValue::from_str("cursors"),
-                                        ) {
-                                            let cursors: js_sys::Array = cursors.into();
-                                            for cursor in cursors.iter() {
-                                                let cursor = js_to_cursor(cursor).unwrap_throw();
-                                                undo_item_meta.add_cursor(&cursor.pos);
-                                            }
+                    // The metadata belongs to the item this push created, which is on top
+                    // only while the top span equals the pushed span. A merged push extended
+                    // the previous item's span, and a later push put another item on top.
+                    let top_span = {
+                        let manager = manager_arc.lock();
+                        match kind {
+                            UndoOrRedo::Undo => manager.top_undo_span(),
+                            UndoOrRedo::Redo => manager.top_redo_span(),
+                        }
+                    };
+                    if top_span == Some(span) {
+                        let mut undo_item_meta = UndoItemMeta::new();
+                        match r {
+                            Ok(v) => {
+                                if let Ok(obj) = v.dyn_into::<js_sys::Object>() {
+                                    if let Ok(value) =
+                                        Reflect::get(&obj, &JsValue::from_str("value"))
+                                    {
+                                        undo_item_meta.value = value.into();
+                                    }
+                                    if let Ok(cursors) =
+                                        Reflect::get(&obj, &JsValue::from_str("cursors"))
+                                    {
+                                        let cursors: js_sys::Array = cursors.into();
+                                        for cursor in cursors.iter() {
+                                            let cursor = js_to_cursor(cursor).unwrap_throw();
+                                            undo_item_meta.add_cursor(&cursor.pos);
                                         }
                                     }
                                 }
-                                Err(e) => {
-                                    throw_error_after_micro_task(e);
-                                }
                             }
-
-                            match kind {
-                                UndoOrRedo::Undo => {
-                                    manager_arc.lock().set_top_undo_meta(undo_item_meta);
-                                }
-                                UndoOrRedo::Redo => {
-                                    manager_arc.lock().set_top_redo_meta(undo_item_meta);
-                                }
-                            }
+                            Err(e) => throw_error_after_micro_task(e),
                         }
 
-                        drop_handler_clone.borrow_mut().take();
-                    }) as Box<dyn FnMut()>);
-                    let observer = observer::Observer::new(
-                        closure.as_ref().unchecked_ref::<js_sys::Function>().clone(),
-                    );
-                    drop_handler.borrow_mut().replace(closure);
-                    enqueue_pending_call(observer, PendingArgs::None);
+                        match kind {
+                            UndoOrRedo::Undo => {
+                                manager_arc.lock().set_top_undo_meta(undo_item_meta)
+                            }
+                            UndoOrRedo::Redo => {
+                                manager_arc.lock().set_top_redo_meta(undo_item_meta)
+                            }
+                        }
+                    }
 
-                    UndoItemMeta::new()
-                })));
-        } else {
-            self.undo.lock().set_on_push(None);
-        }
+                    drop_handler_clone.borrow_mut().take();
+                }) as Box<dyn FnMut()>);
+                let observer = observer::Observer::new(
+                    closure.as_ref().unchecked_ref::<js_sys::Function>().clone(),
+                );
+                drop_handler.borrow_mut().replace(closure);
+                enqueue_pending_call(observer, PendingArgs::None);
+
+                UndoItemMeta::new()
+            })));
     }
 
     /// Set the on pop event listener.
-    ///
-    /// Every time an undo step or redo step is popped, the on pop event listener will be called.
-    ///
-    /// It is called for the step an `undo()`/`redo()` call performs. It is not
-    /// called for a step that leaves the stack another way: one evicted by
-    /// `maxUndoSteps`, or one the call skipped because it would change nothing
-    /// (see `undo()`).
     #[wasm_bindgen(skip_typescript)]
     pub fn setOnPop(&mut self, on_pop: JsValue) {
-        let on_pop = on_pop.dyn_into::<js_sys::Function>().ok();
-        if let Some(on_pop) = on_pop {
-            let on_pop = observer::Observer::new(on_pop);
-            self.undo
-                .lock()
-                .set_on_pop(Some(Box::new(move |kind, span, value| {
-                    let is_undo = JsValue::from_bool(matches!(kind, UndoOrRedo::Undo));
-                    let meta = js_sys::Object::new();
-                    js_sys::Reflect::set(&meta, &JsValue::from_str("value"), &value.value.into())
-                        .unwrap();
-                    let cursors_array = js_sys::Array::new();
-                    for cursor in value.cursors {
-                        let c = Cursor { pos: cursor.cursor };
-                        cursors_array.push(&c.into());
-                    }
-                    js_sys::Reflect::set(&meta, &JsValue::from_str("cursors"), &cursors_array)
-                        .unwrap();
-                    let counter_range = js_sys::Object::new();
-                    js_sys::Reflect::set(
-                        &counter_range,
-                        &JsValue::from_str("start"),
-                        &JsValue::from_f64(span.start as f64),
-                    )
-                    .unwrap();
-                    js_sys::Reflect::set(
-                        &counter_range,
-                        &JsValue::from_str("end"),
-                        &JsValue::from_f64(span.end as f64),
-                    )
-                    .unwrap();
-                    let meta_js: JsValue = meta.into();
-                    let counter_range_js: JsValue = counter_range.into();
-                    enqueue_pending_call(
-                        on_pop.clone(),
-                        PendingArgs::Three([is_undo, meta_js, counter_range_js].map(SafeJsValue)),
-                    );
-                })));
-        } else {
+        let Some(on_pop) = on_pop.dyn_into::<js_sys::Function>().ok() else {
             self.undo.lock().set_on_pop(None);
-        }
-    }
-
-    pub fn clear(&self) {
-        self.undo.lock().clear();
-    }
-
-    /// Clear only the redo stack, preserving the undo stack.
-    ///
-    /// This is useful when coordinating undo/redo across multiple participants
-    /// (e.g., multiple editors) where a new edit in one participant should
-    /// invalidate redo in all other participants.
-    pub fn clearRedo(&self) {
-        self.undo.lock().clear_redo();
-    }
-
-    /// Clear only the undo stack, preserving the redo stack.
-    pub fn clearUndo(&self) {
-        self.undo.lock().clear_undo();
-    }
-
-    /// Pause the UndoManager so that local edits and checkout events are ignored.
-    ///
-    /// While paused, local edits are not recorded as undo steps and checkout
-    /// events do not clear the stacks. Import events (remote changes) are still
-    /// processed so that the stacks remain correctly transformed against
-    /// concurrent edits.
-    ///
-    /// Use this before temporary checkouts (e.g. read-only history preview) that
-    /// should not disturb undo/redo history. Close any open group before pausing.
-    ///
-    /// Call `resume()` after returning the document to its original state.
-    pub fn pause(&self) {
-        self.undo.lock().pause();
-    }
-
-    /// Resume the UndoManager after a `pause()`.
-    pub fn resume(&self) {
-        self.undo.lock().resume();
-    }
-
-    /// Returns whether the UndoManager is currently paused.
-    pub fn isPaused(&self) -> bool {
-        self.undo.lock().is_paused()
+            return;
+        };
+        let on_pop = observer::Observer::new(on_pop);
+        self.undo
+            .lock()
+            .set_on_pop(Some(Box::new(move |kind, span, value| {
+                let is_undo = JsValue::from_bool(matches!(kind, UndoOrRedo::Undo));
+                let cursors_array = js_sys::Array::new();
+                for cursor in value.cursors {
+                    cursors_array.push(&Cursor { pos: cursor.cursor }.into());
+                }
+                let meta = js_obj!(@unwrap
+                    "value" => value.value,
+                    "cursors" => cursors_array,
+                );
+                let counter_range = js_obj!(@unwrap
+                    "start" => span.start as f64,
+                    "end" => span.end as f64,
+                );
+                enqueue_pending_call(
+                    on_pop.clone(),
+                    PendingArgs::Three(
+                        [is_undo, meta.into(), counter_range.into()].map(SafeJsValue),
+                    ),
+                );
+            })));
     }
 }
 
@@ -7086,11 +3976,7 @@ impl VersionVector {
     ///
     /// If they are concurrent, return undefined.
     pub fn compare(&self, other: &VersionVector) -> Option<i32> {
-        self.0.partial_cmp(&other.0).map(|o| match o {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        })
+        self.0.partial_cmp(&other.0).map(ordering_to_i32)
     }
 
     /// set the exclusive ending point. target id will NOT be included by self
@@ -7151,14 +4037,14 @@ enum Container {
 
 impl Container {
     fn to_handler(&self) -> Handler {
-        match self {
-            Container::Text(t) => Handler::Text(t.handler.clone()),
-            Container::Map(m) => Handler::Map(m.handler.clone()),
-            Container::List(l) => Handler::List(l.handler.clone()),
-            Container::Tree(t) => Handler::Tree(t.handler.clone()),
-            Container::MovableList(l) => Handler::MovableList(l.handler.clone()),
-            Container::Counter(c) => Handler::Counter(c.handler.clone()),
+        macro_rules! to_h {
+            ($( ($kind:literal, $variant:ident, $wasm_ty:ident), )+) => {
+                match self {
+                    $( Container::$variant(c) => Handler::$variant(c.handler.clone()), )+
+                }
+            };
         }
+        for_each_wasm_container!(to_h)
     }
 }
 
@@ -7192,15 +4078,16 @@ pub fn wasm_global_memory_stats() -> JsResult<JsGlobalMemoryStats> {
 #[wasm_bindgen(js_name = "reclaimGlobalMemory")]
 pub fn wasm_reclaim_global_memory(target_bytes: Option<f64>) -> JsResult<f64> {
     loro_internal::memory::enable_global_heap_tracker();
-    let target = match target_bytes {
-        Some(num) => {
-            if !num.is_finite() || num < 0.0 || num.fract() != 0.0 || num > MAX_SAFE_JS_INTEGER {
-                return Err(JsError::new("targetBytes must be a non-negative integer").into());
-            }
-            Some(num as u64)
-        }
-        None => None,
-    };
+    let target = target_bytes
+        .map(|num| {
+            validate_non_neg_int(
+                num,
+                MAX_SAFE_JS_INTEGER,
+                "targetBytes must be a non-negative integer",
+            )
+            .map(|n| n as u64)
+        })
+        .transpose()?;
     Ok(reclaim_global_memory(target) as f64)
 }
 

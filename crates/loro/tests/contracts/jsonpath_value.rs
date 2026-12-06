@@ -1,24 +1,12 @@
 #![cfg(feature = "jsonpath")]
 
+use crate::common::{deep_json, results_json};
 use loro::{
     ContainerTrait, ExportMode, Index, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroText,
-    ToJson, TreeParentId, ValueOrContainer,
+    ToJson, TreeParentId,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
-
-fn results_json(results: &[ValueOrContainer]) -> Value {
-    Value::Array(
-        results
-            .iter()
-            .map(|value| value.get_deep_value().to_json_value())
-            .collect(),
-    )
-}
+use serde_json::json;
 
 #[test]
 fn jsonpath_prefers_non_empty_root_when_same_name_has_empty_container() -> anyhow::Result<()> {

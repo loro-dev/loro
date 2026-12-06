@@ -1,3 +1,6 @@
+#[path = "contracts/common.rs"]
+mod common;
+
 #[path = "contracts/apply_diff_value.rs"]
 mod apply_diff_value;
 #[path = "contracts/awareness.rs"]

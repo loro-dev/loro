@@ -494,11 +494,9 @@ fn append_copies(doc: &LoroDoc, diff: &mut DiffBatch, copies: Vec<ContainerID>) 
     }
     for (idx, child_diff) in doc.state.lock().full_states_below(copies) {
         let cid = doc.arena.idx_to_id(idx).unwrap();
-        if diff.cid_to_events.contains_key(&cid) {
-            continue;
+        if !diff.cid_to_events.contains_key(&cid) {
+            diff.upsert(cid, child_diff);
         }
-        diff.cid_to_events.insert(cid.clone(), child_diff);
-        diff.order.push(cid);
     }
 }
 

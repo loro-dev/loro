@@ -30,7 +30,10 @@ use crate::{
 #[cfg(feature = "counter")]
 use crate::op::FutureInnerContent;
 
-use super::{DocState, State};
+use super::{
+    snapshot_codec::{check_sequence_delete, check_sequence_retain, SequenceBoundsKind},
+    DocState, State,
+};
 
 const MAX_CHAIN_CHANGES: usize = 100_000;
 
@@ -286,12 +289,7 @@ fn validate_and_simulate(state: &mut DocState, steps: &[Step]) -> LoroResult<boo
                 }
                 let len = projected_len(&mut text_len, state, op.container, current_text_len);
                 let pos = *pos as usize;
-                if pos > *len {
-                    return Err(LoroError::DecodeError(
-                        format!("text diff retains {pos} items but state only has {len}")
-                            .into_boxed_str(),
-                    ));
-                }
+                check_sequence_retain(SequenceBoundsKind::Text, pos, *len)?;
                 if pos < *len && empty_lazy_texts.contains(&op.container) {
                     return Ok(false);
                 }
@@ -302,35 +300,25 @@ fn validate_and_simulate(state: &mut DocState, steps: &[Step]) -> LoroResult<boo
                     return Ok(false);
                 }
                 let len = projected_len(&mut list_len, state, op.container, current_list_len);
-                let pos = *pos as usize;
-                if pos > *len {
-                    return Err(LoroError::internal(format!(
-                        "list diff retains {pos} items but state only has {len}",
-                    )));
-                }
+                check_sequence_retain(SequenceBoundsKind::List, *pos as usize, *len)?;
                 *len += slice.len();
             }
             InnerContent::List(InnerListOp::Delete(del)) => {
+                let kind = op.container.get_type();
+                let seq_kind = if kind == ContainerType::Text {
+                    SequenceBoundsKind::Text
+                } else {
+                    SequenceBoundsKind::List
+                };
                 let start = del.start();
                 let n = rle::HasLength::atom_len(del);
                 if start < 0 || n == 0 {
-                    bounds_err(op.container.get_type(), 0, 0)?;
+                    return Err(seq_kind.err(format_args!("deletes at 0 but state only has 0")));
                 }
                 let start = start as usize;
-                if op.container.get_type() == ContainerType::Text {
+                if kind == ContainerType::Text {
                     let len = projected_len(&mut text_len, state, op.container, current_text_len);
-                    if start > *len {
-                        return Err(LoroError::DecodeError(
-                            format!("text diff retains {start} items but state only has {len}")
-                                .into_boxed_str(),
-                        ));
-                    }
-                    if start.saturating_add(n) > *len {
-                        return Err(LoroError::DecodeError(
-                            format!("text diff deletes {n} at {start} but state only has {len}")
-                                .into_boxed_str(),
-                        ));
-                    }
+                    check_sequence_delete(seq_kind, start, n, *len)?;
                     if empty_lazy_texts.contains(&op.container) {
                         return Ok(false);
                     }
@@ -342,16 +330,7 @@ fn validate_and_simulate(state: &mut DocState, steps: &[Step]) -> LoroResult<boo
                         }
                     }
                     let len = projected_len(&mut list_len, state, op.container, current_list_len);
-                    if start > *len {
-                        return Err(LoroError::internal(format!(
-                            "list diff retains {start} items but state only has {len}",
-                        )));
-                    }
-                    if start.saturating_add(n) > *len {
-                        return Err(LoroError::internal(format!(
-                            "list diff deletes {n} at {start} but state only has {len}",
-                        )));
-                    }
+                    check_sequence_delete(seq_kind, start, n, *len)?;
                     *len -= n;
                 }
             }
@@ -377,18 +356,6 @@ fn validate_and_simulate(state: &mut DocState, steps: &[Step]) -> LoroResult<boo
         }
         Ok(true)
     })
-}
-
-fn bounds_err(kind: ContainerType, pos: usize, len: usize) -> LoroResult<()> {
-    if kind == ContainerType::Text {
-        Err(LoroError::DecodeError(
-            format!("text diff deletes at {pos} but state only has {len}").into_boxed_str(),
-        ))
-    } else {
-        Err(LoroError::internal(format!(
-            "list diff deletes at {pos} but state only has {len}",
-        )))
-    }
 }
 
 fn projected_len<'a>(

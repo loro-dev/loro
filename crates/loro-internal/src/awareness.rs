@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use loro_common::{LoroValue, PeerID};
 use rustc_hash::FxHashMap;
-use serde::de::{DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::change::{get_sys_timestamp, Timestamp};
@@ -47,13 +46,6 @@ pub struct PeerInfo {
 struct EncodedPeerInfo {
     peer: PeerID,
     counter: i32,
-    record: LoroValue,
-}
-
-#[derive(Deserialize)]
-struct DecodedPeerInfo {
-    peer: PeerID,
-    counter: i32,
     #[serde(deserialize_with = "deserialize_depth_limited_loro_value")]
     record: LoroValue,
 }
@@ -68,44 +60,32 @@ impl Awareness {
         }
     }
 
-    pub fn encode(&self, peers: &[PeerID]) -> Vec<u8> {
-        let mut peers_info = Vec::new();
+    fn encode_entries<'a>(
+        &self,
+        entries: impl Iterator<Item = (&'a PeerID, &'a PeerInfo)>,
+    ) -> Vec<u8> {
         let now = get_sys_timestamp() as Timestamp;
-        for peer in peers {
-            if let Some(peer_info) = self.peers.get(peer) {
-                if now - peer_info.timestamp > self.timeout {
-                    continue;
-                }
-
-                let encoded_peer_info = EncodedPeerInfo {
-                    peer: *peer,
-                    record: peer_info.state.clone(),
-                    counter: peer_info.counter,
-                };
-                peers_info.push(encoded_peer_info);
-            }
-        }
-
+        let peers_info: Vec<_> = entries
+            .filter(|(_, info)| now - info.timestamp <= self.timeout)
+            .map(|(peer, info)| EncodedPeerInfo {
+                peer: *peer,
+                record: info.state.clone(),
+                counter: info.counter,
+            })
+            .collect();
         postcard::to_allocvec(&peers_info).unwrap()
     }
 
+    pub fn encode(&self, peers: &[PeerID]) -> Vec<u8> {
+        self.encode_entries(
+            peers
+                .iter()
+                .filter_map(|peer| self.peers.get(peer).map(|info| (peer, info))),
+        )
+    }
+
     pub fn encode_all(&self) -> Vec<u8> {
-        let mut peers_info = Vec::new();
-        let now = get_sys_timestamp() as Timestamp;
-        for (peer, peer_info) in self.peers.iter() {
-            if now - peer_info.timestamp > self.timeout {
-                continue;
-            }
-
-            let encoded_peer_info = EncodedPeerInfo {
-                peer: *peer,
-                record: peer_info.state.clone(),
-                counter: peer_info.counter,
-            };
-            peers_info.push(encoded_peer_info);
-        }
-
-        postcard::to_allocvec(&peers_info).unwrap()
+        self.encode_entries(self.peers.iter())
     }
 
     /// Try to apply encoded updates imported from another peer/process.
@@ -115,7 +95,7 @@ impl Awareness {
         &mut self,
         encoded_peers_info: &[u8],
     ) -> Result<(Vec<PeerID>, Vec<PeerID>), Box<str>> {
-        let peers_info: Vec<DecodedPeerInfo> = postcard::from_bytes(encoded_peers_info)
+        let peers_info: Vec<EncodedPeerInfo> = postcard::from_bytes(encoded_peers_info)
             .map_err(|err| format!("Failed to decode awareness data: {err}").into_boxed_str())?;
         let mut changed_peers = Vec::new();
         let mut added_peers = Vec::new();
@@ -251,6 +231,58 @@ pub struct EphemeralStore {
     inner: Arc<EphemeralStoreInner>,
 }
 
+struct EphemeralStoreInner {
+    states: Mutex<FxHashMap<String, State>>,
+    local_subs: SubscriberSetWithQueue<(), LocalEphemeralCallback, Vec<u8>>,
+    subscribers: SubscriberSetWithQueue<(), EphemeralSubscriber, EphemeralStoreEvent>,
+    timeout: AtomicI64,
+}
+
+impl std::fmt::Debug for EphemeralStoreInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "AwarenessV2 {{ states: {:?}, timeout: {:?} }}",
+            self.states, self.timeout
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct EncodedState<'a> {
+    #[serde(borrow)]
+    key: &'a str,
+    #[serde(deserialize_with = "deserialize_optional_depth_limited_loro_value")]
+    value: Option<LoroValue>,
+    timestamp: i64,
+}
+
+const EPHEMERAL_VALUE_MAX_DEPTH: usize = 512;
+
+fn deserialize_depth_limited_loro_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<LoroValue, D::Error> {
+    LoroValue::deserialize_with_max_depth(deserializer, EPHEMERAL_VALUE_MAX_DEPTH)
+}
+
+fn deserialize_optional_depth_limited_loro_value<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<LoroValue>, D::Error> {
+    struct DepthLimited(LoroValue);
+    impl<'de> Deserialize<'de> for DepthLimited {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserialize_depth_limited_loro_value(deserializer).map(Self)
+        }
+    }
+    Option::<DepthLimited>::deserialize(deserializer).map(|value| value.map(|v| v.0))
+}
+
+#[derive(Debug, Clone)]
+struct State {
+    state: Option<LoroValue>,
+    timestamp: i64,
+}
+
 impl EphemeralStore {
     /// Create a new `EphemeralStore`.
     ///
@@ -261,7 +293,12 @@ impl EphemeralStore {
     ///   subscribers).
     pub fn new(timeout: i64) -> Self {
         Self {
-            inner: Arc::new(EphemeralStoreInner::new(timeout)),
+            inner: Arc::new(EphemeralStoreInner {
+                timeout: AtomicI64::new(timeout),
+                states: Mutex::new(FxHashMap::default()),
+                local_subs: SubscriberSetWithQueue::new(),
+                subscribers: SubscriberSetWithQueue::new(),
+            }),
         }
     }
 
@@ -269,14 +306,46 @@ impl EphemeralStore {
     ///
     /// Expired keys (past timeout) are omitted and produce an empty payload.
     pub fn encode(&self, key: &str) -> Vec<u8> {
-        self.inner.encode(key)
+        let mut peers_info = Vec::new();
+        let now = get_sys_timestamp() as Timestamp;
+        let timeout = self
+            .inner
+            .timeout
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let states = self.inner.states.lock();
+        if let Some(peer_state) = states.get(key) {
+            if now - peer_state.timestamp > timeout {
+                return vec![];
+            }
+            peers_info.push(EncodedState {
+                key,
+                value: peer_state.state.clone(),
+                timestamp: peer_state.timestamp,
+            });
+        }
+        postcard::to_allocvec(&peers_info).unwrap()
     }
 
     /// Encode all non-expired keys.
     ///
     /// Entries that have exceeded the timeout are not included in the payload.
     pub fn encode_all(&self) -> Vec<u8> {
-        self.inner.encode_all()
+        let now = get_sys_timestamp() as Timestamp;
+        let timeout = self
+            .inner
+            .timeout
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let states = self.inner.states.lock();
+        let peers_info: Vec<_> = states
+            .iter()
+            .filter(|(_, peer_state)| now - peer_state.timestamp <= timeout)
+            .map(|(key, peer_state)| EncodedState {
+                key,
+                value: peer_state.state.clone(),
+                timestamp: peer_state.timestamp,
+            })
+            .collect();
+        postcard::to_allocvec(&peers_info).unwrap()
     }
 
     /// Apply encoded updates imported from another peer/process.
@@ -284,19 +353,79 @@ impl EphemeralStore {
     /// Subscribers receive an event with `by = Import` and the lists of
     /// `added`/`updated`/`removed` keys as appropriate.
     pub fn apply(&self, data: &[u8]) -> Result<(), Box<str>> {
-        self.inner.apply(data)
+        let peers_info = match postcard::from_bytes::<Vec<EncodedState>>(data) {
+            Ok(ans) => ans,
+            Err(err) => return Err(format!("Failed to decode data: {}", err).into()),
+        };
+
+        let mut updated_keys = Vec::new();
+        let mut added_keys = Vec::new();
+        let mut removed_keys = Vec::new();
+        let now = get_sys_timestamp() as Timestamp;
+        let timeout = self
+            .inner
+            .timeout
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut states = self.inner.states.lock();
+        for EncodedState {
+            key,
+            value: record,
+            timestamp,
+        } in peers_info
+        {
+            if now - timestamp > timeout {
+                continue;
+            }
+
+            match states.get_mut(key) {
+                Some(peer_info) if peer_info.timestamp >= timestamp => {
+                    // do nothing
+                }
+                _ => {
+                    let old = states.insert(
+                        key.to_string(),
+                        State {
+                            state: record.clone(),
+                            timestamp,
+                        },
+                    );
+                    match (old, record) {
+                        (Some(_), Some(_)) => updated_keys.push(key.to_string()),
+                        (None, Some(_)) => added_keys.push(key.to_string()),
+                        (Some(_), None) => removed_keys.push(key.to_string()),
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+
+        drop(states);
+        if !self.inner.subscribers.inner().is_empty() {
+            self.inner.subscribers.emit(
+                &(),
+                EphemeralStoreEvent {
+                    by: EphemeralEventTrigger::Import,
+                    added: Arc::new(added_keys),
+                    updated: Arc::new(updated_keys),
+                    removed: Arc::new(removed_keys),
+                },
+            );
+        }
+
+        Ok(())
     }
 
     pub fn set(&self, key: &str, value: impl Into<LoroValue>) {
-        self.inner.set(key, value)
+        self._set_local_state(key, Some(value.into()));
     }
 
     pub fn delete(&self, key: &str) {
-        self.inner.delete(key)
+        self._set_local_state(key, None);
     }
 
     pub fn get(&self, key: &str) -> Option<LoroValue> {
-        self.inner.get(key)
+        let states = self.inner.states.lock();
+        states.get(key).and_then(|x| x.state.clone())
     }
 
     /// Remove entries whose last update timestamp has exceeded the timeout.
@@ -305,15 +434,52 @@ impl EphemeralStore {
     /// `by = Timeout` and the `removed` keys. This does not run automatically
     /// in Rust; call it on your own schedule.
     pub fn remove_outdated(&self) {
-        self.inner.remove_outdated()
+        let now = get_sys_timestamp() as Timestamp;
+        let timeout = self
+            .inner
+            .timeout
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut removed = Vec::new();
+        let mut states = self.inner.states.lock();
+        states.retain(|key, state| {
+            if now - state.timestamp > timeout {
+                if state.state.is_some() {
+                    removed.push(key.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        drop(states);
+        if !self.inner.subscribers.inner().is_empty() {
+            self.inner.subscribers.emit(
+                &(),
+                EphemeralStoreEvent {
+                    by: EphemeralEventTrigger::Timeout,
+                    added: Arc::new(Vec::new()),
+                    updated: Arc::new(Vec::new()),
+                    removed: Arc::new(removed),
+                },
+            );
+        }
     }
 
     pub fn get_all_states(&self) -> FxHashMap<String, LoroValue> {
-        self.inner.get_all_states()
+        let states = self.inner.states.lock();
+        states
+            .iter()
+            .filter_map(|(k, v)| v.state.as_ref().map(|s| (k.clone(), s.clone())))
+            .collect()
     }
 
     pub fn keys(&self) -> Vec<String> {
-        self.inner.keys()
+        let states = self.inner.states.lock();
+        states
+            .iter()
+            .filter(|(_, v)| v.state.is_some())
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 
     /// Subscribe to local ephemeral/awareness updates.
@@ -351,481 +517,20 @@ impl EphemeralStore {
     /// store.set("cursor", 42);
     /// ```
     pub fn subscribe_local_updates(&self, callback: LocalEphemeralCallback) -> Subscription {
-        self.inner.subscribe_local_updates(callback)
-    }
-
-    pub fn subscribe(&self, callback: EphemeralSubscriber) -> Subscription {
-        self.inner.subscribe(callback)
-    }
-}
-
-struct EphemeralStoreInner {
-    states: Mutex<FxHashMap<String, State>>,
-    local_subs: SubscriberSetWithQueue<(), LocalEphemeralCallback, Vec<u8>>,
-    subscribers: SubscriberSetWithQueue<(), EphemeralSubscriber, EphemeralStoreEvent>,
-    timeout: AtomicI64,
-}
-
-impl std::fmt::Debug for EphemeralStoreInner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "AwarenessV2 {{ states: {:?}, timeout: {:?} }}",
-            self.states, self.timeout
-        )
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct EncodedState<'a> {
-    #[serde(borrow)]
-    key: &'a str,
-    value: Option<LoroValue>,
-    timestamp: i64,
-}
-
-#[derive(Deserialize)]
-struct DecodedState<'a> {
-    #[serde(borrow)]
-    key: &'a str,
-    #[serde(deserialize_with = "deserialize_optional_depth_limited_loro_value")]
-    value: Option<LoroValue>,
-    timestamp: i64,
-}
-
-const EPHEMERAL_VALUE_MAX_DEPTH: usize = 512;
-
-fn deserialize_optional_depth_limited_loro_value<'de, D>(
-    deserializer: D,
-) -> Result<Option<LoroValue>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<DepthLimitedLoroValue>::deserialize(deserializer)
-        .map(|value| value.map(DepthLimitedLoroValue::into_inner))
-}
-
-fn deserialize_depth_limited_loro_value<'de, D>(deserializer: D) -> Result<LoroValue, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    LoroValueSeed {
-        remaining_depth: EPHEMERAL_VALUE_MAX_DEPTH,
-    }
-    .deserialize(deserializer)
-}
-
-struct DepthLimitedLoroValue(LoroValue);
-
-impl DepthLimitedLoroValue {
-    fn into_inner(self) -> LoroValue {
-        self.0
-    }
-}
-
-impl<'de> Deserialize<'de> for DepthLimitedLoroValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserialize_depth_limited_loro_value(deserializer).map(Self)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct LoroValueSeed {
-    remaining_depth: usize,
-}
-
-impl LoroValueSeed {
-    fn nested<E>(self) -> Result<Self, E>
-    where
-        E: serde::de::Error,
-    {
-        let remaining_depth = self
-            .remaining_depth
-            .checked_sub(1)
-            .ok_or_else(|| E::custom("LoroValue nesting depth exceeded"))?;
-        Ok(Self { remaining_depth })
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for LoroValueSeed {
-    type Value = LoroValue;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        if deserializer.is_human_readable() {
-            return Err(serde::de::Error::custom(
-                "human-readable LoroValue is not supported by the awareness decoder",
-            ));
-        }
-
-        deserializer.deserialize_enum(
-            "LoroValue",
-            &[
-                "Null",
-                "Bool",
-                "Double",
-                "I32",
-                "String",
-                "List",
-                "Map",
-                "Container",
-                "Binary",
-            ],
-            LoroValueSeedVisitor { seed: self },
-        )
-    }
-}
-
-struct LoroValueSeedVisitor {
-    seed: LoroValueSeed,
-}
-
-impl<'de> serde::de::Visitor<'de> for LoroValueSeedVisitor {
-    type Value = LoroValue;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a depth-limited LoroValue")
-    }
-
-    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
-    where
-        A: EnumAccess<'de>,
-    {
-        match data.variant()? {
-            (DepthLimitedLoroValueField::Null, v) => {
-                v.unit_variant()?;
-                Ok(LoroValue::Null)
-            }
-            (DepthLimitedLoroValueField::Bool, v) => v.newtype_variant().map(LoroValue::Bool),
-            (DepthLimitedLoroValueField::Double, v) => v.newtype_variant().map(LoroValue::Double),
-            (DepthLimitedLoroValueField::I32, v) => v.newtype_variant().map(LoroValue::I64),
-            (DepthLimitedLoroValueField::String, v) => v
-                .newtype_variant()
-                .map(|value: String| LoroValue::String(value.into())),
-            (DepthLimitedLoroValueField::List, v) => v
-                .newtype_variant_seed(LoroListSeed {
-                    value_seed: self.seed.nested()?,
-                })
-                .map(|value| LoroValue::List(value.into())),
-            (DepthLimitedLoroValueField::Map, v) => v
-                .newtype_variant_seed(LoroMapSeed {
-                    value_seed: self.seed.nested()?,
-                })
-                .map(|value| LoroValue::Map(value.into())),
-            (DepthLimitedLoroValueField::Container, v) => {
-                v.newtype_variant().map(LoroValue::Container)
-            }
-            (DepthLimitedLoroValueField::Binary, v) => v
-                .newtype_variant()
-                .map(|value: Vec<u8>| LoroValue::Binary(value.into())),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-enum DepthLimitedLoroValueField {
-    Null,
-    Bool,
-    Double,
-    I32,
-    String,
-    List,
-    Map,
-    Container,
-    Binary,
-}
-
-struct LoroListSeed {
-    value_seed: LoroValueSeed,
-}
-
-impl<'de> DeserializeSeed<'de> for LoroListSeed {
-    type Value = Vec<LoroValue>;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_seq(LoroListVisitor {
-            value_seed: self.value_seed,
-        })
-    }
-}
-
-struct LoroListVisitor {
-    value_seed: LoroValueSeed,
-}
-
-impl<'de> serde::de::Visitor<'de> for LoroListVisitor {
-    type Value = Vec<LoroValue>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a depth-limited LoroValue list")
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let mut list = Vec::new();
-        while let Some(value) = seq.next_element_seed(self.value_seed)? {
-            list.push(value);
-        }
-        Ok(list)
-    }
-}
-
-struct LoroMapSeed {
-    value_seed: LoroValueSeed,
-}
-
-impl<'de> DeserializeSeed<'de> for LoroMapSeed {
-    type Value = FxHashMap<String, LoroValue>;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_map(LoroMapVisitor {
-            value_seed: self.value_seed,
-        })
-    }
-}
-
-struct LoroMapVisitor {
-    value_seed: LoroValueSeed,
-}
-
-impl<'de> serde::de::Visitor<'de> for LoroMapVisitor {
-    type Value = FxHashMap<String, LoroValue>;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a depth-limited LoroValue map")
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut value = FxHashMap::default();
-        while let Some(key) = map.next_key()? {
-            let entry = map.next_value_seed(self.value_seed)?;
-            value.insert(key, entry);
-        }
-        Ok(value)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct State {
-    state: Option<LoroValue>,
-    timestamp: i64,
-}
-
-impl EphemeralStoreInner {
-    pub fn new(timeout: i64) -> EphemeralStoreInner {
-        EphemeralStoreInner {
-            timeout: AtomicI64::new(timeout),
-            states: Mutex::new(FxHashMap::default()),
-            local_subs: SubscriberSetWithQueue::new(),
-            subscribers: SubscriberSetWithQueue::new(),
-        }
-    }
-
-    pub fn encode(&self, key: &str) -> Vec<u8> {
-        let mut peers_info = Vec::new();
-        let now = get_sys_timestamp() as Timestamp;
-        let states = self.states.lock();
-        if let Some(peer_state) = states.get(key) {
-            if now - peer_state.timestamp > self.timeout.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return vec![];
-            }
-            let encoded_peer_info = EncodedState {
-                key,
-                value: peer_state.state.clone(),
-                timestamp: peer_state.timestamp,
-            };
-            peers_info.push(encoded_peer_info);
-        }
-
-        postcard::to_allocvec(&peers_info).unwrap()
-    }
-
-    pub fn encode_all(&self) -> Vec<u8> {
-        let mut peers_info = Vec::new();
-        let now = get_sys_timestamp() as Timestamp;
-        let states = self.states.lock();
-        for (key, peer_state) in states.iter() {
-            if now - peer_state.timestamp > self.timeout.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                continue;
-            }
-            let encoded_peer_info = EncodedState {
-                key,
-                value: peer_state.state.clone(),
-                timestamp: peer_state.timestamp,
-            };
-            peers_info.push(encoded_peer_info);
-        }
-        postcard::to_allocvec(&peers_info).unwrap()
-    }
-
-    pub fn apply(&self, data: &[u8]) -> Result<(), Box<str>> {
-        let peers_info = match postcard::from_bytes::<Vec<DecodedState>>(data) {
-            Ok(ans) => ans,
-            Err(err) => return Err(format!("Failed to decode data: {}", err).into()),
-        };
-
-        let mut updated_keys = Vec::new();
-        let mut added_keys = Vec::new();
-        let mut removed_keys = Vec::new();
-        let now = get_sys_timestamp() as Timestamp;
-        let timeout = self.timeout.load(std::sync::atomic::Ordering::Relaxed);
-        let mut states = self.states.lock();
-        for DecodedState {
-            key,
-            value: record,
-            timestamp,
-        } in peers_info
-        {
-            if now - timestamp > timeout {
-                continue;
-            }
-
-            match states.get_mut(key) {
-                Some(peer_info) if peer_info.timestamp >= timestamp => {
-                    // do nothing
-                }
-                _ => {
-                    let old = states.insert(
-                        key.to_string(),
-                        State {
-                            state: record.clone(),
-                            timestamp,
-                        },
-                    );
-                    match (old, record) {
-                        (Some(_), Some(_)) => updated_keys.push(key.to_string()),
-                        (None, Some(_)) => added_keys.push(key.to_string()),
-                        (Some(_), None) => removed_keys.push(key.to_string()),
-                        (None, None) => {}
-                    }
-                }
-            }
-        }
-
-        drop(states);
-        if !self.subscribers.inner().is_empty() {
-            self.subscribers.emit(
-                &(),
-                EphemeralStoreEvent {
-                    by: EphemeralEventTrigger::Import,
-                    added: Arc::new(added_keys),
-                    updated: Arc::new(updated_keys),
-                    removed: Arc::new(removed_keys),
-                },
-            );
-        }
-
-        Ok(())
-    }
-
-    pub fn set(&self, key: &str, value: impl Into<LoroValue>) {
-        self._set_local_state(key, Some(value.into()));
-    }
-
-    pub fn delete(&self, key: &str) {
-        self._set_local_state(key, None);
-    }
-
-    pub fn get(&self, key: &str) -> Option<LoroValue> {
-        let states = self.states.lock();
-        states.get(key).and_then(|x| x.state.clone())
-    }
-
-    pub fn remove_outdated(&self) {
-        let now = get_sys_timestamp() as Timestamp;
-        let mut removed = Vec::new();
-        let mut states = self.states.lock();
-        states.retain(|key, state| {
-            if now - state.timestamp > self.timeout.load(std::sync::atomic::Ordering::Relaxed) {
-                if state.state.is_some() {
-                    removed.push(key.clone());
-                }
-                false
-            } else {
-                true
-            }
-        });
-        drop(states);
-        if !self.subscribers.inner().is_empty() {
-            self.subscribers.emit(
-                &(),
-                EphemeralStoreEvent {
-                    by: EphemeralEventTrigger::Timeout,
-                    added: Arc::new(Vec::new()),
-                    updated: Arc::new(Vec::new()),
-                    removed: Arc::new(removed),
-                },
-            );
-        }
-    }
-
-    pub fn get_all_states(&self) -> FxHashMap<String, LoroValue> {
-        let states = self.states.lock();
-        states
-            .iter()
-            .filter(|(_, v)| v.state.is_some())
-            .map(|(k, v)| (k.clone(), v.state.clone().unwrap()))
-            .collect()
-    }
-
-    pub fn keys(&self) -> Vec<String> {
-        let states = self.states.lock();
-        states
-            .keys()
-            .filter(|&k| states.get(k).unwrap().state.is_some())
-            .map(|s| s.to_string())
-            .collect()
-    }
-
-    /// Subscribe to local ephemeral state updates.
-    ///
-    /// The callback receives encoded update bytes whenever the local peer's ephemeral state
-    /// is modified. This enables real-time synchronization of awareness data like cursor
-    /// positions, user presence, or temporary collaborative state.
-    ///
-    /// **Auto-unsubscription**: If the callback returns `false`, the subscription will be
-    /// automatically removed, making it easy to implement conditional or temporary subscriptions.
-    ///
-    /// # Parameters
-    /// - `callback`: Function that receives `&Vec<u8>` and returns `bool`
-    ///   - Return `true` to maintain the subscription
-    ///   - Return `false` to automatically unsubscribe
-    ///
-    /// # Returns
-    /// A `Subscription` that can be used to manually unsubscribe if needed.
-    pub fn subscribe_local_updates(&self, callback: LocalEphemeralCallback) -> Subscription {
-        let (sub, activate) = self.local_subs.inner().insert((), callback);
+        let (sub, activate) = self.inner.local_subs.inner().insert((), callback);
         activate();
         sub
     }
 
     pub fn subscribe(&self, callback: EphemeralSubscriber) -> Subscription {
-        let (sub, activate) = self.subscribers.inner().insert((), callback);
+        let (sub, activate) = self.inner.subscribers.inner().insert((), callback);
         activate();
         sub
     }
 
     fn _set_local_state(&self, key: &str, value: Option<LoroValue>) {
         let is_delete = value.is_none();
-        let mut states = self.states.lock();
+        let mut states = self.inner.states.lock();
         let old = states.insert(
             key.to_string(),
             State {
@@ -835,12 +540,12 @@ impl EphemeralStoreInner {
         );
 
         drop(states);
-        if !self.local_subs.inner().is_empty() {
-            self.local_subs.emit(&(), self.encode(key));
+        if !self.inner.local_subs.inner().is_empty() {
+            self.inner.local_subs.emit(&(), self.encode(key));
         }
-        if !self.subscribers.inner().is_empty() {
+        if !self.inner.subscribers.inner().is_empty() {
             if old.is_some() {
-                self.subscribers.emit(
+                self.inner.subscribers.emit(
                     &(),
                     EphemeralStoreEvent {
                         by: EphemeralEventTrigger::Local,
@@ -858,7 +563,7 @@ impl EphemeralStoreInner {
                     },
                 );
             } else if !is_delete {
-                self.subscribers.emit(
+                self.inner.subscribers.emit(
                     &(),
                     EphemeralStoreEvent {
                         by: EphemeralEventTrigger::Local,

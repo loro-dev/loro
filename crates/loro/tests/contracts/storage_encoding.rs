@@ -1,3 +1,4 @@
+use crate::common::deep_json;
 use std::{
     collections::{BTreeMap, HashSet},
     convert::TryInto,
@@ -7,15 +8,9 @@ use std::{
 use loro::{
     kv_store::mem_store::MemKvConfig, CommitOptions, ContainerTrait, EncodedBlobMode, ExportMode,
     Frontiers, IdSpan, JsonOpContent, JsonSchema, KvStore, LoroDoc, LoroList, LoroMap,
-    LoroMovableList, LoroResult, LoroText, LoroTree, MemKvStore, ToJson, TreeParentId,
-    VersionVector,
+    LoroMovableList, LoroResult, LoroText, LoroTree, MemKvStore, TreeParentId, VersionVector,
 };
 use pretty_assertions::assert_eq;
-use serde_json::Value;
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
 
 fn bytes_pairs<I, K, V>(iter: I) -> Vec<(Vec<u8>, Vec<u8>)>
 where

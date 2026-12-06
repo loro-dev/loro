@@ -393,30 +393,6 @@ where
         (subscription, move || active.store(true, Ordering::Relaxed))
     }
 
-    #[allow(unused)]
-    pub fn remove(&self, emitter: &EmitterKey) -> impl IntoIterator<Item = Callback> {
-        let mut lock = self.0.state.lock();
-        let subscribers = lock.subscribers.remove(emitter);
-        // A subscriber parked mid-emit belongs to the emitter being
-        // removed; it never became visible, so it goes with it.
-        let parked = lock.pending_subscribers.remove(emitter);
-        self.0.update_non_empty(&lock);
-        // Drop callbacks outside the lock; see the unsubscribe closure in `insert`.
-        drop(lock);
-        drop(parked);
-        subscribers
-            .and_then(|x| x.left().map(|s| s.into_values()))
-            .into_iter()
-            .flatten()
-            .filter_map(|subscriber| {
-                if subscriber.active.load(Ordering::Relaxed) {
-                    Some(subscriber.callback)
-                } else {
-                    None
-                }
-            })
-    }
-
     pub fn is_recursive_calling(&self, emitter: &EmitterKey) -> bool {
         if self.is_empty_fast() {
             return false;
@@ -540,10 +516,6 @@ where
 
     pub fn is_empty(&self) -> bool {
         self.is_empty_fast() || self.0.state.lock().subscribers.is_empty()
-    }
-
-    pub fn may_include(&self, emitter: &EmitterKey) -> bool {
-        !self.is_empty_fast() && self.0.state.lock().subscribers.contains_key(emitter)
     }
 }
 

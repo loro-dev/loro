@@ -4,7 +4,7 @@ use std::{
     ops::{Add, AddAssign, Sub},
 };
 
-use generic_btree::{rle::CanRemove, ArenaIndex, BTreeTrait, Child, FindResult, Query};
+use generic_btree::{rle::CanRemove, BTreeTrait, Child, FindResult, Query};
 
 use crate::{
     delta_trait::{DeltaAttr, DeltaValue},
@@ -122,28 +122,9 @@ impl<V: DeltaValue + Debug, Attr: DeltaAttr + Debug> BTreeTrait for DeltaTreeTra
 }
 
 /// A generic length finder
+#[derive(Default)]
 pub struct LengthFinder {
     pub left: usize,
-    pub slot: u8,
-    pub parent: Option<ArenaIndex>,
-}
-
-impl LengthFinder {
-    #[inline(always)]
-    pub fn new() -> Self {
-        Self {
-            left: 0,
-            slot: 0,
-            parent: None,
-        }
-    }
-}
-
-impl Default for LengthFinder {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl<V: DeltaValue + Debug, Attr: DeltaAttr + Debug> Query<DeltaTreeTrait<V, Attr>>
@@ -153,11 +134,7 @@ impl<V: DeltaValue + Debug, Attr: DeltaAttr + Debug> Query<DeltaTreeTrait<V, Att
 
     #[inline(always)]
     fn init(target: &Self::QueryArg) -> Self {
-        Self {
-            left: *target,
-            slot: 0,
-            parent: None,
-        }
+        Self { left: *target }
     }
 
     #[inline(always)]
@@ -167,28 +144,17 @@ impl<V: DeltaValue + Debug, Attr: DeltaAttr + Debug> Query<DeltaTreeTrait<V, Att
         child_caches: &[Child<DeltaTreeTrait<V, Attr>>],
     ) -> FindResult {
         let mut last_left = self.left;
-        let is_internal = matches!(child_caches.first().unwrap().arena, ArenaIndex::Internal(_));
         for (i, cache) in child_caches.iter().enumerate() {
             let len = cache.cache.data_len as usize;
             if self.left >= len {
                 last_left = self.left;
                 self.left -= len;
             } else {
-                if is_internal {
-                    self.parent = Some(cache.arena);
-                } else {
-                    self.slot = i as u8;
-                }
                 return FindResult::new_found(i, self.left);
             }
         }
 
         self.left = last_left;
-        if is_internal {
-            self.parent = Some(child_caches.last().unwrap().arena);
-        } else {
-            self.slot = child_caches.len() as u8 - 1;
-        }
         FindResult::new_missing(child_caches.len() - 1, last_left)
     }
 

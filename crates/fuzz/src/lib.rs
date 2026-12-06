@@ -8,6 +8,7 @@ pub mod crdt_fuzzer;
 pub mod local_events;
 mod macros;
 pub mod one_doc_fuzzer;
+pub mod shorthand;
 mod value;
 pub use crdt_fuzzer::{test_multi_sites, test_multi_sites_with_gc, Action, FuzzTarget};
 mod mem_kv_fuzzer;

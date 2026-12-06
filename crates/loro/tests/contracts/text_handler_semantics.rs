@@ -1,5 +1,6 @@
 #![allow(deprecated)]
 
+use crate::common::byte_pos;
 use loro::{
     cursor::{Cursor, PosType, Side},
     Container, ContainerTrait, ExportMode, LoroDoc, LoroList, LoroMap, LoroResult, LoroText,
@@ -7,13 +8,6 @@ use loro::{
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
-
-fn byte_pos(s: &str, char_index: usize) -> usize {
-    s.char_indices()
-        .nth(char_index)
-        .map(|(idx, _)| idx)
-        .unwrap_or_else(|| s.len())
-}
 
 #[test]
 fn utf8_edits_around_multibyte_text_preserve_delta_and_json_contracts() -> LoroResult<()> {

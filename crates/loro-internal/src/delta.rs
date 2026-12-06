@@ -1,9 +1,5 @@
 mod movable_list;
-pub(crate) use movable_list::{ElementDelta, MovableListInnerDelta};
-mod seq;
-pub use seq::{Delta, DeltaItem, DeltaType, DeltaValue, Meta};
-mod map;
-pub use map::{MapDiff, ValuePair};
+pub(crate) use movable_list::{ElementDelta, MovableListDeltaItem, MovableListInnerDelta};
 mod map_delta;
 pub use map_delta::{MapDelta, MapValue, ResolvedMapDelta, ResolvedMapValue};
 mod text;

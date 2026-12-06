@@ -95,14 +95,151 @@ use super::{
     ownership::{self, Ownership},
     provenance::StepOps,
     remap::ContainerView,
-    DiffBatch, LocalInverse,
+    DiffBatch, LocalInverse, SealedInverse,
 };
-use crate::{event::Diff, loro::resolve_container_remap, state::Presence, LoroDoc};
+use crate::{
+    event::Diff, loro::resolve_container_remap, state::Presence, version::Frontiers, LoroDoc,
+};
 
 /// A step whose recorded inverse is larger than this is not judged: judging
 /// reads the whole inverse. Such a step is nearly always one that puts
 /// content back (the undo of a large deletion), which cannot die anyway.
 pub(crate) const MAX_JUDGED_INVERSE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordedStepMode {
+    /// Dry run for dead-step skipping: short-circuits on always-writing
+    /// entries, keeps un-rebased map entries so rule 1 sees every key the step
+    /// could write, skips cloning `last_event_a` until dead verdict, and
+    /// never mutates caches or reads history.
+    DryRun,
+    /// Real undo/redo execution (non-verified fast path): captures
+    /// `last_event_a` for `before_diff`, keeps rebased map entries, and builds
+    /// movable-list scopes from records.
+    Full,
+}
+
+pub(crate) struct PreparedRecordedStep<'a> {
+    pub(crate) sealed: SealedInverse,
+    pub(crate) diff: DiffBatch,
+    pub(crate) view: ContainerView<'a>,
+    pub(crate) followed: Vec<(ContainerID, ContainerID)>,
+    pub(crate) lists: Vec<movable_list::Inverse>,
+    pub(crate) last_event_a: Option<DiffBatch>,
+    pub(crate) all_scopes: movable_list::Scopes,
+}
+
+/// Shared recorded-step preparation used by both [`dead_step_inverse`]
+/// (`RecordedStepMode::DryRun`) and `LoroDoc::undo_internal_with`
+/// (`RecordedStepMode::Full`): seals the single-run recorded inverse, rebases
+/// it over `later` with container remap tracking, and builds the movable-list
+/// inverses without touching history.
+pub(crate) fn prepare_recorded_step<'a>(
+    doc: &LoroDoc,
+    id_span: IdSpan,
+    spans: &[(IdSpan, Frontiers)],
+    inverse: &LocalInverse,
+    later: &DiffBatch,
+    container_remap: &'a FxHashMap<ContainerID, ContainerID>,
+    mode: RecordedStepMode,
+) -> Option<PreparedRecordedStep<'a>> {
+    // The recorded inverse replaces the checkouts only for exactly this
+    // transition, and one run.
+    let [(span, deps)] = spans else {
+        return None;
+    };
+    let sealed = inverse
+        .seal()
+        .filter(|inv| inv.span == *span && inv.deps == *deps)?;
+    if mode == RecordedStepMode::DryRun {
+        // Content the step puts back is written wherever its position ends up
+        // (and a counter always changes): nothing to compute while the container
+        // is there, or can come back.
+        for (cid, d) in sealed.diff.cid_to_events.iter() {
+            let always_writes = match d {
+                Diff::Map(_) | Diff::Tree(_) => false,
+                d => matches!(Entry::of(d), Entry::Writes),
+            };
+            if always_writes && presence(doc, cid) != Presence::Gone {
+                return None;
+            }
+        }
+    }
+    let full = sealed.full_diff(doc)?;
+
+    let mut view = ContainerView::new(container_remap, id_span);
+    let mut followed = Vec::new();
+    let mut maps = Vec::new();
+    let mut last_event_a = None;
+    let recorded = RefCell::new(Some(full));
+    let mut diff = super::undo(
+        spans.to_vec(),
+        Either::Right(later),
+        |_, _| {
+            recorded
+                .borrow_mut()
+                .take()
+                .expect("a step of one run asks for one inverse")
+        },
+        &mut |inverse, later| {
+            match mode {
+                RecordedStepMode::DryRun => {
+                    maps = inverse
+                        .cid_to_events
+                        .iter()
+                        .filter(|(_, d)| matches!(d, Diff::Map(_)))
+                        .map(|(cid, d)| (cid.clone(), d.clone()))
+                        .collect();
+                }
+                RecordedStepMode::Full => {
+                    last_event_a = Some(inverse.clone());
+                }
+            }
+            if view.follows_nothing() {
+                return None;
+            }
+            view.cover_diff(doc, inverse);
+            followed = view.followed(inverse);
+            ContainerView::later_as_the_step_meets_it(&followed, later?)
+        },
+    );
+    if mode == RecordedStepMode::DryRun {
+        // Map keys are judged by rule 1 alone, on the inverse as it was before
+        // the rebase. The rebase drops every key the later changes wrote, and
+        // "wrote" includes the event of a container that came back (a remote move
+        // revived its list element or tree node): that event is the container's
+        // whole content, with this peer's own values in it. Undoing right then
+        // writes nothing, but once the container is deleted again the step means
+        // its copy and has an effect. So a key only counts as dead when another
+        // peer's op decides it now. Rule 1 on more keys than the step would
+        // write cannot keep fewer of them.
+        for (cid, d) in maps {
+            diff.upsert(cid, d);
+        }
+    }
+    view.cover_diff(doc, &diff);
+    let lists: Vec<_> = sealed
+        .movable
+        .iter()
+        .map(|r| r.to_inverse(&sealed.deps))
+        .collect();
+    movable_list::cover_remaps(doc, &mut view, &lists, &Default::default());
+    let all_scopes = if mode == RecordedStepMode::Full {
+        movable_list::scopes_from_records(&sealed.movable)
+    } else {
+        Default::default()
+    };
+
+    Some(PreparedRecordedStep {
+        sealed,
+        diff,
+        view,
+        followed,
+        lists,
+        last_event_a,
+        all_scopes,
+    })
+}
 
 /// Whether `cid` is in the document, hidden (it can come back with its own
 /// id), or gone for good. A container this document has not registered is
@@ -122,14 +259,15 @@ fn presence(doc: &LoroDoc, cid: &ContainerID) -> Presence {
 ///
 /// `None` is always safe. `Some` must only be returned when
 /// `undo_internal_with` for the same step, on the same state, would generate
-/// no op: the code below is that function's computation for a step served by
-/// its recorded inverse, without the parts that read history and without
-/// applying anything. It reads the state and two lamports of the op log.
+/// no op: this runs [`prepare_recorded_step`] in `DryRun` mode and checks
+/// rule 1 of [`super::ownership`] plus [`movable_list::prepare`] without
+/// reading history or applying anything. It reads the state and two lamports
+/// of the op log.
 ///
 /// Where it differs, and why that cannot turn "writes something" into
 /// "writes nothing":
-/// - map keys skip the rebase and go to rule 1 as the inverse has them (see
-///   below): rule 1 then sees every key the step could write;
+/// - map keys skip the rebase and go to rule 1 as the inverse has them: rule 1
+///   then sees every key the step could write;
 /// - rule 3 of the ownership stage (losing concurrent writes): it changes
 ///   which value a remaining write restores, and only for writes rule 1
 ///   kept;
@@ -163,107 +301,45 @@ pub(crate) fn dead_step_inverse(
             oplog.split_span_based_on_deps(id_span),
         )
     };
-    // The recorded inverse replaces the checkouts only for exactly this
-    // transition, and one run.
-    let [(span, deps)] = spans.as_slice() else {
-        return None;
-    };
-    let sealed = inverse
-        .seal()
-        .filter(|inv| inv.span == *span && inv.deps == *deps)?;
-    // Content the step puts back is written wherever its position ends up
-    // (and a counter always changes): nothing to compute while the container
-    // is there, or can come back.
-    for (cid, d) in sealed.diff.cid_to_events.iter() {
-        let always_writes = match d {
-            Diff::Map(_) | Diff::Tree(_) => false,
-            d => matches!(Entry::of(d), Entry::Writes),
-        };
-        if always_writes && presence(doc, cid) != Presence::Gone {
-            return None;
-        }
-    }
-    let full = sealed.full_diff(doc)?;
-
-    let mut view = ContainerView::new(container_remap, id_span);
-    let mut followed = Vec::new();
-    let mut maps = Vec::new();
-    let recorded = RefCell::new(Some(full));
-    let mut diff = super::undo(
-        spans.clone(),
-        Either::Right(later),
-        |_, _| {
-            recorded
-                .borrow_mut()
-                .take()
-                .expect("a step of one run asks for one inverse")
-        },
-        &mut |inverse, later| {
-            maps = inverse
-                .cid_to_events
-                .iter()
-                .filter(|(_, d)| matches!(d, Diff::Map(_)))
-                .map(|(cid, d)| (cid.clone(), d.clone()))
-                .collect();
-            if view.follows_nothing() {
-                return None;
-            }
-            view.cover_diff(doc, inverse);
-            followed = view.followed(inverse);
-            ContainerView::later_as_the_step_meets_it(&followed, later?)
-        },
-    );
-    // Map keys are judged by rule 1 alone, on the inverse as it was before
-    // the rebase. The rebase drops every key the later changes wrote, and
-    // "wrote" includes the event of a container that came back (a remote move
-    // revived its list element or tree node): that event is the container's
-    // whole content, with this peer's own values in it. Undoing right then
-    // writes nothing, but once the container is deleted again the step means
-    // its copy and has an effect. So a key only counts as dead when another
-    // peer's op decides it now. Rule 1 on more keys than the step would
-    // write cannot keep fewer of them.
-    for (cid, d) in maps {
-        if diff.cid_to_events.insert(cid.clone(), d).is_none() {
-            diff.order.push(cid);
-        }
-    }
-    view.cover_diff(doc, &diff);
-    let lists: Vec<_> = sealed
-        .movable
-        .iter()
-        .map(|r| r.to_inverse(&sealed.deps))
-        .collect();
-    movable_list::cover_remaps(doc, &mut view, &lists, &Default::default());
+    let mut prepared = prepare_recorded_step(
+        doc,
+        id_span,
+        &spans,
+        inverse,
+        later,
+        container_remap,
+        RecordedStepMode::DryRun,
+    )?;
 
     // Rule 1 (context/undo-log.md, "Which ops an undo may revert").
     let rule = Ownership::new(step, element_remap);
-    let tree_placed_by = sealed.tree.placements();
+    let tree_placed_by = prepared.sealed.tree.placements();
     let owned = ownership::keep_owned(
         doc,
         &ownership::Step {
             rule,
             span: id_span,
-            deps,
+            deps: &spans[0].1,
             has_style_ops: false,
             tree_placed_by: &tree_placed_by,
         },
-        &mut diff,
-        &mut view,
+        &mut prepared.diff,
+        &mut prepared.view,
     );
     if !owned.styles.is_empty() {
         return None;
     }
     let plans = movable_list::prepare(
         doc,
-        &mut diff,
-        lists,
+        &mut prepared.diff,
+        prepared.lists,
         Default::default(),
-        &view.map,
+        &prepared.view.map,
         element_remap,
         &rule,
     );
 
-    for (cid, d) in diff.iter() {
+    for (cid, d) in prepared.diff.iter() {
         if let Some(plan) = plans.get(cid) {
             if plan.writes_nothing() {
                 continue;
@@ -283,7 +359,7 @@ pub(crate) fn dead_step_inverse(
         // concurrent move revives (context/dead-container-cache.md,
         // context/mergeable-containers.md). Undoing right now would write
         // nothing there either, but the step is kept.
-        let (target, _) = resolve_container_remap(cid.clone(), &view.map);
+        let (target, _) = resolve_container_remap(cid.clone(), &prepared.view.map);
         if presence(doc, &target) != Presence::Gone {
             return None;
         }
@@ -291,8 +367,8 @@ pub(crate) fn dead_step_inverse(
 
     // What a performed step hands to `before_diff`: its inverse before the
     // rebase, keyed by the containers it wrote. It recreated nothing.
-    let mut inverse = sealed.full_diff(doc)?;
-    ContainerView::onto_copies(&followed, &mut inverse);
+    let mut inverse = prepared.sealed.full_diff(doc)?;
+    ContainerView::onto_copies(&prepared.followed, &mut inverse);
     Some(inverse)
 }
 

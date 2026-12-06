@@ -1,6 +1,21 @@
 use core::ops::RangeBounds;
 use std::ops::Range;
 
+#[inline(always)]
+pub(crate) fn resolve_range_bounds(range: impl RangeBounds<usize>, len: usize) -> Range<usize> {
+    let start = match range.start_bound() {
+        std::ops::Bound::Included(x) => *x,
+        std::ops::Bound::Excluded(x) => x + 1,
+        std::ops::Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        std::ops::Bound::Included(x) => x + 1,
+        std::ops::Bound::Excluded(x) => *x,
+        std::ops::Bound::Unbounded => len,
+    };
+    start..end
+}
+
 /// For better performance, it's advised to impl split
 pub trait Sliceable: HasLength + Sized {
     #[must_use]
@@ -9,19 +24,7 @@ pub trait Sliceable: HasLength + Sized {
     #[must_use]
     #[inline(always)]
     fn slice(&self, range: impl RangeBounds<usize>) -> Self {
-        let start = match range.start_bound() {
-            std::ops::Bound::Included(x) => *x,
-            std::ops::Bound::Excluded(x) => x + 1,
-            std::ops::Bound::Unbounded => 0,
-        };
-
-        let end = match range.end_bound() {
-            std::ops::Bound::Included(x) => x + 1,
-            std::ops::Bound::Excluded(x) => *x,
-            std::ops::Bound::Unbounded => self.rle_len(),
-        };
-
-        self._slice(start..end)
+        self._slice(resolve_range_bounds(range, self.rle_len()))
     }
 
     /// slice in-place
@@ -40,28 +43,12 @@ pub trait Sliceable: HasLength + Sized {
     /// Update the slice in the given range.
     /// This method may split `self` into two or three parts.
     /// If so, it will make `self` the leftmost part and return the next split parts.
-    ///
-    /// # Example
-    ///
-    /// If `self.rle_len() == 10`, `self.update(1..5)` will split self into three parts and update the middle part.
-    /// It returns the middle and the right part.
     fn update_with_split(
         &mut self,
         range: impl RangeBounds<usize>,
         f: impl FnOnce(&mut Self),
     ) -> (Option<Self>, Option<Self>) {
-        let start = match range.start_bound() {
-            std::ops::Bound::Included(x) => *x,
-            std::ops::Bound::Excluded(x) => x + 1,
-            std::ops::Bound::Unbounded => 0,
-        };
-
-        let end = match range.end_bound() {
-            std::ops::Bound::Included(x) => x + 1,
-            std::ops::Bound::Excluded(x) => *x,
-            std::ops::Bound::Unbounded => self.rle_len(),
-        };
-
+        let Range { start, end } = resolve_range_bounds(range, self.rle_len());
         if start >= end {
             return (None, None);
         }

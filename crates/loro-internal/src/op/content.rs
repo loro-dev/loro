@@ -70,9 +70,9 @@ impl InnerContent {
 /// The heap header of an `Arc` allocation (strong + weak counts).
 const ARC_HEADER_BYTES: usize = 16;
 
-fn value_payload_bytes(value: &LoroValue) -> usize {
+fn value_payload_bytes_capped(value: &LoroValue, cap: usize) -> usize {
     value
-        .estimated_heap_bytes()
+        .estimated_heap_bytes_capped(cap.saturating_add(std::mem::size_of::<LoroValue>()))
         .saturating_sub(std::mem::size_of::<LoroValue>())
 }
 
@@ -87,27 +87,57 @@ impl InnerContent {
     /// the string arena or the block's encoded bytes, which are accounted there.
     /// O(size of the payload's value tree); callers cache the result per op batch.
     pub(crate) fn payload_heap_bytes(&self) -> usize {
+        self.payload_heap_bytes_capped(usize::MAX)
+    }
+
+    /// Like [`Self::payload_heap_bytes`], stopping early once the accumulated
+    /// estimate reaches or exceeds `cap`. Iterative on nested values.
+    pub(crate) fn payload_heap_bytes_capped(&self, cap: usize) -> usize {
         match self {
-            InnerContent::Map(set) => ARC_HEADER_BYTES
-                .saturating_add(std::mem::size_of::<MapSet>())
-                .saturating_add(set.key.len())
-                .saturating_add(set.value.as_ref().map_or(0, value_payload_bytes)),
+            InnerContent::Map(set) => {
+                let fixed = ARC_HEADER_BYTES
+                    .saturating_add(std::mem::size_of::<MapSet>())
+                    .saturating_add(set.key.len());
+                if fixed >= cap {
+                    return fixed;
+                }
+                fixed.saturating_add(
+                    set.value
+                        .as_ref()
+                        .map_or(0, |v| value_payload_bytes_capped(v, cap - fixed)),
+                )
+            }
             InnerContent::Tree(_) => ARC_HEADER_BYTES.saturating_add(std::mem::size_of::<TreeOp>()),
             InnerContent::List(list) => match list {
-                InnerListOp::Insert { slice, .. } => slice
-                    .as_slice()
-                    .iter()
-                    .map(value_payload_bytes)
-                    .fold(0usize, usize::saturating_add),
-                InnerListOp::Set(set) => ARC_HEADER_BYTES
-                    .saturating_add(std::mem::size_of_val::<
+                InnerListOp::Insert { slice, .. } => {
+                    let mut total = 0usize;
+                    for value in slice.as_slice() {
+                        if total >= cap {
+                            break;
+                        }
+                        total =
+                            total.saturating_add(value_payload_bytes_capped(value, cap - total));
+                    }
+                    total
+                }
+                InnerListOp::Set(set) => {
+                    let fixed = ARC_HEADER_BYTES.saturating_add(std::mem::size_of_val::<
                         crate::container::list::list_op::SetListOp,
-                    >(set))
-                    .saturating_add(value_payload_bytes(&set.value)),
-                InnerListOp::StyleStart(style) => ARC_HEADER_BYTES
-                    .saturating_add(std::mem::size_of_val(style.as_ref()))
-                    .saturating_add(style.key.len())
-                    .saturating_add(value_payload_bytes(&style.value)),
+                    >(set));
+                    if fixed >= cap {
+                        return fixed;
+                    }
+                    fixed.saturating_add(value_payload_bytes_capped(&set.value, cap - fixed))
+                }
+                InnerListOp::StyleStart(style) => {
+                    let fixed = ARC_HEADER_BYTES
+                        .saturating_add(std::mem::size_of_val(style.as_ref()))
+                        .saturating_add(style.key.len());
+                    if fixed >= cap {
+                        return fixed;
+                    }
+                    fixed.saturating_add(value_payload_bytes_capped(&style.value, cap - fixed))
+                }
                 InnerListOp::InsertText { .. }
                 | InnerListOp::Delete(_)
                 | InnerListOp::Move { .. }
@@ -116,7 +146,7 @@ impl InnerContent {
             InnerContent::Future(f) => match f {
                 #[cfg(feature = "counter")]
                 FutureInnerContent::Counter(_) => 0,
-                FutureInnerContent::Unknown { .. } => std::mem::size_of::<OwnedValue>(),
+                FutureInnerContent::Unknown { value, .. } => value.estimated_heap_bytes_capped(cap),
             },
         }
     }
@@ -151,7 +181,7 @@ impl FutureInnerContent {
 }
 
 // Note: It will be encoded into binary format, so the order of its fields should not be changed.
-#[derive(EnumAsInner, Debug, PartialEq)]
+#[derive(EnumAsInner, Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "wasm", derive(Serialize, Deserialize,))]
 pub enum RawOpContent<'a> {
     Map(MapSet),
@@ -163,22 +193,6 @@ pub enum RawOpContent<'a> {
         prop: i32,
         value: OwnedValue,
     },
-}
-
-impl Clone for RawOpContent<'_> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Map(arg0) => Self::Map(arg0.clone()),
-            Self::List(arg0) => Self::List(arg0.clone()),
-            Self::Tree(arg0) => Self::Tree(arg0.clone()),
-            #[cfg(feature = "counter")]
-            Self::Counter(x) => Self::Counter(*x),
-            Self::Unknown { prop, value } => Self::Unknown {
-                prop: *prop,
-                value: value.clone(),
-            },
-        }
-    }
 }
 
 impl RawOpContent<'_> {

@@ -1,11 +1,11 @@
 use std::sync::Weak;
 
-use loro_common::{ContainerID, LoroResult, LoroValue};
+use loro_common::{LoroResult, LoroValue};
 
 use crate::{
     configure::Configure,
     container::idx::ContainerIdx,
-    event::{Diff, Index, InternalDiff},
+    event::{Diff, InternalDiff},
     op::{Op, RawOp, RawOpContent},
     LoroDocInner,
 };
@@ -89,21 +89,6 @@ impl ContainerState for CounterState {
 
     fn get_value(&mut self) -> LoroValue {
         LoroValue::Double(self.value)
-    }
-
-    #[doc = " Get the index of the child container"]
-    #[allow(unused)]
-    fn get_child_index(&self, id: &ContainerID) -> Option<Index> {
-        None
-    }
-
-    #[allow(unused)]
-    fn get_child_containers(&self) -> Vec<ContainerID> {
-        vec![]
-    }
-
-    fn contains_child(&self, _id: &ContainerID) -> bool {
-        false
     }
 
     fn fork(&self, _config: &Configure) -> Self {

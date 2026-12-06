@@ -1,3 +1,4 @@
+use crate::common::{deep_json, text_insert};
 #[cfg(feature = "jsonpath")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::{borrow::Cow, collections::HashMap, iter::FromIterator};
@@ -10,18 +11,7 @@ use loro::{
 };
 use pretty_assertions::assert_eq;
 use rustc_hash::FxHashMap;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
-
-fn text_insert(insert: &str, attributes: Option<FxHashMap<String, LoroValue>>) -> TextDelta {
-    TextDelta::Insert {
-        insert: insert.to_string(),
-        attributes,
-    }
-}
+use serde_json::json;
 
 fn text_retain(retain: usize, attributes: Option<FxHashMap<String, LoroValue>>) -> TextDelta {
     TextDelta::Retain { retain, attributes }

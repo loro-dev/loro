@@ -1,6 +1,9 @@
 use std::{fmt::Debug, ops::Range};
 
-use generic_btree::{rle::Sliceable, Cursor, LeafIndex};
+use generic_btree::{
+    rle::{Mergeable, Sliceable},
+    Cursor, LeafIndex,
+};
 
 use crate::{
     delta_rope::rle_tree::LengthFinder,
@@ -49,153 +52,68 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
         self.tree.node_len()
     }
 
-    pub fn push_insert(&mut self, v: V, attr: Attr) -> &mut Self {
-        if v.rle_len() == 0 {
-            return self;
-        }
-
-        let Some(leaf) = self.tree.last_leaf() else {
-            self.tree.push(DeltaItem::Replace {
-                value: v,
-                attr,
-                delete: 0,
+    fn push_or_merge_last(
+        &mut self,
+        item: DeltaItem<V, Attr>,
+        try_merge: impl FnOnce(&mut DeltaItem<V, Attr>, &DeltaItem<V, Attr>) -> bool,
+    ) -> &mut Self {
+        if let Some(leaf) = self.tree.last_leaf() {
+            let mut merged = false;
+            self.tree.update_leaf(leaf, |last| {
+                merged = try_merge(last, &item);
+                (merged, None, None)
             });
-            return self;
-        };
-        let mut inserted = false;
-        self.tree.update_leaf(leaf, |item| {
-            if let DeltaItem::Replace {
-                value,
-                attr: a,
-                delete: _,
-            } = item
-            {
-                if value.can_merge(&v) && a == &attr {
-                    value.merge_right(&v);
-                    inserted = true;
-                    return (true, None, None);
-                }
+            if merged {
+                return self;
             }
-            (false, None, None)
-        });
-
-        if !inserted {
-            self.tree.push(DeltaItem::Replace {
-                value: v,
-                attr,
-                delete: 0,
-            });
         }
-
+        self.tree.push(item);
         self
+    }
+
+    fn push_mergeable(&mut self, item: DeltaItem<V, Attr>) -> &mut Self {
+        self.push_or_merge_last(item, |last, new| {
+            let merged = last.can_merge(new);
+            if merged {
+                last.merge_right(new);
+            }
+            merged
+        })
+    }
+
+    pub fn push_insert(&mut self, v: V, attr: Attr) -> &mut Self {
+        self.push_replace(v, attr, 0)
     }
 
     pub fn push_retain(&mut self, retain: usize, attr: Attr) -> &mut Self {
         if retain == 0 {
             return self;
         }
-
-        let Some(leaf) = self.tree.last_leaf() else {
-            self.tree.push(DeltaItem::Retain { len: retain, attr });
-            return self;
-        };
-
-        let mut inserted = false;
-        self.tree.update_leaf(leaf, |item| {
-            if let DeltaItem::Retain { len, attr: a } = item {
-                if a == &attr {
-                    *len += retain;
-                    inserted = true;
-                    return (true, None, None);
-                }
-            }
-            (false, None, None)
-        });
-
-        if !inserted {
-            self.tree.push(DeltaItem::Retain { len: retain, attr });
-        }
-
-        self
+        self.push_mergeable(DeltaItem::Retain { len: retain, attr })
     }
 
     pub fn push_replace(&mut self, value: V, attr: Attr, delete: usize) -> &mut Self {
         if value.rle_len() == 0 && delete == 0 {
             return self;
         }
-
-        let Some(leaf) = self.tree.last_leaf() else {
-            self.tree.push(DeltaItem::Replace {
-                value,
-                attr,
-                delete,
-            });
-            return self;
-        };
-
-        let mut inserted = false;
-        self.tree.update_leaf(leaf, |item| {
-            if let DeltaItem::Replace {
-                value: v,
-                attr: a,
-                delete: d,
-            } = item
-            {
-                if a == &attr && v.can_merge(&value) {
-                    v.merge_right(&value);
-                    *d += delete;
-                    inserted = true;
-                    return (true, None, None);
-                }
-            }
-            (false, None, None)
-        });
-
-        if !inserted {
-            self.tree.push(DeltaItem::Replace {
-                value,
-                attr,
-                delete,
-            });
-        }
-
-        self
+        self.push_mergeable(DeltaItem::Replace {
+            value,
+            attr,
+            delete,
+        })
     }
 
     pub fn push_delete(&mut self, len: usize) -> &mut Self {
         if len == 0 {
             return self;
         }
-
-        let Some(leaf) = self.tree.last_leaf() else {
-            self.tree.push(DeltaItem::Replace {
-                value: Default::default(),
-                attr: Default::default(),
-                delete: len,
-            });
-            return self;
-        };
-
-        let mut inserted = false;
-        self.tree.update_leaf(leaf, |item| {
-            if let DeltaItem::Replace {
-                value: _,
-                attr: _,
-                delete,
-            } = item
-            {
+        self.push_or_merge_last(DeltaItem::new_delete(len), |last, _| match last {
+            DeltaItem::Replace { delete, .. } => {
                 *delete += len;
-                inserted = true;
-                return (true, None, None);
+                true
             }
-            (false, None, None)
-        });
-
-        if !inserted {
-            self.tree.push(DeltaItem::new_delete(len));
-        }
-
-        self
+            _ => false,
+        })
     }
 
     pub fn push(&mut self, item: DeltaItem<V, Attr>) -> &mut Self {
@@ -406,22 +324,25 @@ impl<'a, V: DeltaValue, Attr: DeltaAttr> CanonicalIter<'a, V, Attr> {
         }
     }
 
+    fn next_leaf(delta: &DeltaRope<V, Attr>, leaf: LeafIndex) -> Option<LeafIndex> {
+        delta
+            .tree
+            .next_elem(Cursor { leaf, offset: 0 })
+            .map(|x| x.leaf)
+    }
+
     fn load_next(&mut self) {
         self.current = None;
+        let delta = self.delta;
         while let Some(leaf) = self.cursor {
-            let elem = self.delta.tree.get_elem(leaf).unwrap();
-            match elem {
+            match delta.tree.get_elem(leaf).unwrap() {
                 DeltaItem::Replace {
                     value,
                     attr,
                     delete,
                 } => {
                     self.pending_delete += *delete;
-                    self.cursor = self
-                        .delta
-                        .tree
-                        .next_elem(Cursor { leaf, offset: 0 })
-                        .map(|x| x.leaf);
+                    self.cursor = Self::next_leaf(delta, leaf);
                     if value.rle_len() > 0 {
                         self.current = Some(CanonicalOp::Insert(value, attr));
                         return;
@@ -429,23 +350,13 @@ impl<'a, V: DeltaValue, Attr: DeltaAttr> CanonicalIter<'a, V, Attr> {
                 }
                 DeltaItem::Retain { len, attr } => {
                     if *len == 0 {
-                        self.cursor = self
-                            .delta
-                            .tree
-                            .next_elem(Cursor { leaf, offset: 0 })
-                            .map(|x| x.leaf);
+                        self.cursor = Self::next_leaf(delta, leaf);
                         continue;
                     }
                     if self.pending_delete > 0 {
-                        let del = std::mem::take(&mut self.pending_delete);
-                        self.current = Some(CanonicalOp::Delete(del));
-                        return;
+                        break;
                     }
-                    self.cursor = self
-                        .delta
-                        .tree
-                        .next_elem(Cursor { leaf, offset: 0 })
-                        .map(|x| x.leaf);
+                    self.cursor = Self::next_leaf(delta, leaf);
                     self.current = Some(CanonicalOp::Retain(*len, attr));
                     return;
                 }
@@ -611,80 +522,49 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRopeBuilder<V, Attr> {
         Self { items: vec![] }
     }
 
-    pub fn insert(mut self, v: V, attr: Attr) -> Self {
-        if v.rle_len() == 0 {
-            return self;
-        }
-
-        if let Some(DeltaItem::Replace { value, attr: a, .. }) = self.items.last_mut() {
-            if value.can_merge(&v) && a == &attr {
-                value.merge_right(&v);
+    fn push_mergeable(mut self, item: DeltaItem<V, Attr>) -> Self {
+        if let Some(last) = self.items.last_mut() {
+            if last.can_merge(&item) {
+                last.merge_right(&item);
                 return self;
             }
         }
-
-        self.items.push(DeltaItem::Replace {
-            value: v,
-            attr,
-            delete: 0,
-        });
+        self.items.push(item);
         self
     }
 
-    pub fn retain(mut self, retain: usize, attr: Attr) -> Self {
+    pub fn insert(self, v: V, attr: Attr) -> Self {
+        self.replace(v, attr, 0)
+    }
+
+    pub fn retain(self, retain: usize, attr: Attr) -> Self {
         if retain == 0 {
             return self;
         }
-
-        if let Some(DeltaItem::Retain { len, attr: a }) = self.items.last_mut() {
-            if *a == attr {
-                *len += retain;
-                return self;
-            }
-        }
-
-        self.items.push(DeltaItem::Retain { len: retain, attr });
-        self
+        self.push_mergeable(DeltaItem::Retain { len: retain, attr })
     }
 
     pub fn delete(mut self, len: usize) -> Self {
         if len == 0 {
             return self;
         }
-
         if let Some(DeltaItem::Replace { delete, .. }) = self.items.last_mut() {
             *delete += len;
             return self;
         }
-
         self.items.push(DeltaItem::new_delete(len));
         self
     }
 
-    pub fn replace(mut self, value: V, attr: Attr, delete: usize) -> Self {
+    pub fn replace(self, value: V, attr: Attr, delete: usize) -> Self {
         if delete == 0 && value.rle_len() == 0 {
             return self;
         }
-
-        if let Some(DeltaItem::Replace {
-            value: last_value,
-            attr: last_attr,
-            delete: last_delete,
-        }) = self.items.last_mut()
-        {
-            if last_value.can_merge(&value) && &attr == last_attr {
-                last_value.merge_right(&value);
-                *last_delete += delete;
-                return self;
-            }
-        }
-
-        self.items.push(DeltaItem::Replace {
+        self.push_mergeable(DeltaItem::Replace {
             value,
             attr,
             delete,
-        });
-        self
+        })
     }
 
     pub fn build(self) -> DeltaRope<V, Attr> {
@@ -692,7 +572,6 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRopeBuilder<V, Attr> {
         for item in self.items {
             rope.tree.push(item);
         }
-
         rope
     }
 }

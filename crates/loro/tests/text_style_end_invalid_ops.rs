@@ -3,14 +3,18 @@
 //! locks, leaving the doc unusable (loro-dev/loro#1254). Such imports are now
 //! rejected with `Err` and leave the document untouched and usable.
 
-use base64::Engine;
-use loro::{ExportMode, IdSpan, LoroDoc, LoroValue, VersionVector};
+mod invalid_ops_support;
+
+use invalid_ops_support::{
+    assert_rejected_any_err, assert_rejected_decode_err, assert_remote_sync, decode_base64,
+    doc_with_peer, json_op, single_change, DocSnapshot,
+};
+use loro::{ExportMode, IdSpan, LoroDoc};
 use serde_json::{json, Value};
 
 /// Peer 1 inserts "hello" into root text "t" (counters/lamports 0..=4).
 fn base() -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc_with_peer(1);
     doc.get_text("t").insert(0, "hello").unwrap();
     doc.commit();
     doc
@@ -26,20 +30,7 @@ fn forged(ops: Vec<Value>) -> String {
             op
         })
         .collect();
-    json!({
-        "schema_version": 1,
-        "start_version": {},
-        "peers": ["1"],
-        "changes": [{
-            "id": "5@0",
-            "timestamp": 0,
-            "deps": ["4@0"],
-            "lamport": 5,
-            "msg": null,
-            "ops": ops,
-        }]
-    })
-    .to_string()
+    single_change(&["1"], "5@0", &["4@0"], 5, ops)
 }
 
 fn mark_end_on(container: &str) -> Value {
@@ -60,25 +51,6 @@ fn mark_on(container: &str) -> Value {
     })
 }
 
-struct Snapshot {
-    value: LoroValue,
-    vv: VersionVector,
-}
-
-impl Snapshot {
-    fn of(doc: &LoroDoc) -> Self {
-        Self {
-            value: doc.get_deep_value(),
-            vv: doc.oplog_vv(),
-        }
-    }
-
-    fn assert_unchanged(&self, doc: &LoroDoc) {
-        assert_eq!(doc.get_deep_value(), self.value);
-        assert_eq!(doc.oplog_vv(), self.vv);
-    }
-}
-
 /// The doc still accepts local edits and valid remote updates after a rejected import.
 fn assert_usable(doc: &LoroDoc) {
     let text = doc.get_text("t");
@@ -87,30 +59,15 @@ fn assert_usable(doc: &LoroDoc) {
     doc.commit();
     assert_eq!(text.len_unicode(), len + 1);
 
-    let remote = LoroDoc::new();
-    remote.set_peer_id(9).unwrap();
-    remote
-        .import(&doc.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    remote.get_text("t").insert(0, "remote").unwrap();
-    remote.commit();
-    doc.import(&remote.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
-        .unwrap();
-    assert_eq!(doc.get_deep_value(), remote.get_deep_value());
+    assert_remote_sync(doc, ExportMode::Snapshot, Some(9), |remote| {
+        remote.get_text("t").insert(0, "remote").unwrap();
+    });
 }
 
 fn assert_json_rejected(doc: &LoroDoc, json: String) {
-    let before = Snapshot::of(doc);
-    let err = doc.import_json_updates(json).unwrap_err();
-    assert!(
-        matches!(err, loro::LoroError::DecodeError(_)),
-        "unexpected error: {err:?}"
-    );
-    before.assert_unchanged(doc);
-    if doc.is_detached() {
-        doc.try_attach().unwrap();
-    }
-    assert_usable(doc);
+    let before = DocSnapshot::of(doc);
+    let result = doc.import_json_updates(json);
+    assert_rejected_decode_err(doc, result, &before, assert_usable);
 }
 
 /// One peer inserts "hello" into root text "t".
@@ -124,16 +81,13 @@ const ISSUE_1254_UPDATE: &str =
 /// The malformed update from loro-dev/loro#1254, imported on top of its base.
 #[test]
 fn issue_1254_malformed_update_is_rejected() {
-    let engine = base64::engine::general_purpose::STANDARD;
-    let base = engine.decode(ISSUE_1254_BASE).unwrap();
-    let update = engine.decode(ISSUE_1254_UPDATE).unwrap();
+    let base = decode_base64(ISSUE_1254_BASE);
+    let update = decode_base64(ISSUE_1254_UPDATE);
 
     let doc = LoroDoc::new();
     doc.import(&base).unwrap();
-    let before = Snapshot::of(&doc);
-    assert!(doc.import(&update).is_err());
-    before.assert_unchanged(&doc);
-    assert_usable(&doc);
+    let before = DocSnapshot::of(&doc);
+    assert_rejected_any_err(&doc, doc.import(&update), &before, assert_usable);
 }
 
 #[test]
@@ -175,26 +129,14 @@ fn style_end_after_map_op_is_rejected() {
 
 #[test]
 fn style_end_as_first_op_of_peer_is_rejected() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2).unwrap();
-    let json = json!({
-        "schema_version": 1,
-        "start_version": {},
-        "peers": ["1"],
-        "changes": [{
-            "id": "0@0",
-            "timestamp": 0,
-            "deps": [],
-            "lamport": 0,
-            "msg": null,
-            "ops": [{
-                "container": "cid:root-t:Text",
-                "content": {"type": "mark_end"},
-                "counter": 0,
-            }],
-        }]
-    })
-    .to_string();
+    let doc = doc_with_peer(2);
+    let json = single_change(
+        &["1"],
+        "0@0",
+        &[],
+        0,
+        vec![json_op("cid:root-t:Text", 0, json!({"type": "mark_end"}))],
+    );
     assert_json_rejected(&doc, json);
 }
 

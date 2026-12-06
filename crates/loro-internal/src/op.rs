@@ -1,3 +1,4 @@
+use crate::LoroValue;
 use crate::{
     change::{Change, Lamport, Timestamp},
     container::{idx::ContainerIdx, ContainerID},
@@ -6,10 +7,9 @@ use crate::{
     oplog::BlockChangeRef,
     span::{HasCounter, HasId, HasLamport},
 };
-use crate::{delta::DeltaValue, LoroValue};
 use either::Either;
 use enum_as_inner::EnumAsInner;
-use loro_common::{CompactIdLp, ContainerType, CounterSpan, IdFull, IdLp, IdSpan};
+use loro_common::{CompactIdLp, ContainerType, CounterSpan, IdFull, IdLp};
 use rle::{HasIndex, HasLength, Mergable, Sliceable};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, sync::Arc};
@@ -35,23 +35,6 @@ impl EstimatedSize for Op {
         // TODO: use benchmark to get the optimal estimated size for each container type
         self.content
             .estimate_storage_size(self.container.get_type())
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct OpWithId {
-    pub peer: PeerID,
-    pub op: Op,
-}
-
-impl OpWithId {
-    #[allow(unused)]
-    pub fn id_span(&self) -> IdSpan {
-        IdSpan::new(
-            self.peer,
-            self.op.counter,
-            self.op.counter + self.op.atom_len() as Counter,
-        )
     }
 }
 
@@ -100,8 +83,8 @@ impl Op {
         self.content.payload_heap_bytes()
     }
 
+    #[cfg(test)]
     #[inline]
-    #[allow(unused)]
     pub(crate) fn new(id: ID, content: InnerContent, container: ContainerIdx) -> Self {
         Op {
             counter: id.counter,
@@ -133,17 +116,6 @@ impl Op {
                 _ => unreachable!(),
             },
             _ => unreachable!(),
-        }
-    }
-}
-
-impl RemoteOp<'_> {
-    #[allow(unused)]
-    pub(crate) fn into_static(self) -> RemoteOp<'static> {
-        RemoteOp {
-            counter: self.counter,
-            container: self.container,
-            content: self.content.to_static(),
         }
     }
 }
@@ -258,41 +230,6 @@ impl<'a> RichOp<'a> {
         }
     }
 
-    /// we want the overlap part of the op and change[start..end]
-    ///
-    /// op is contained in the change, but it's not necessary overlap with change[start..end]
-    pub fn new_by_slice_on_change(change: &Change<Op>, start: i32, end: i32, op: &'a Op) -> Self {
-        debug_assert!(end > start);
-        let op_index_in_change = op.counter - change.id.counter;
-        let op_slice_start = (start - op_index_in_change).clamp(0, op.atom_len() as i32);
-        let op_slice_end = (end - op_index_in_change).clamp(0, op.atom_len() as i32);
-        RichOp {
-            op: Cow::Borrowed(op),
-            peer: change.id.peer,
-            lamport: change.lamport + op_index_in_change as Lamport,
-            timestamp: change.timestamp,
-            start: op_slice_start as usize,
-            end: op_slice_end as usize,
-        }
-    }
-
-    pub fn new_by_cnt_range(change: &Change<Op>, span: CounterSpan, op: &'a Op) -> Option<Self> {
-        let op_index_in_change = op.counter - change.id.counter;
-        let op_slice_start = (span.start - op.counter).clamp(0, op.atom_len() as i32);
-        let op_slice_end = (span.end - op.counter).clamp(0, op.atom_len() as i32);
-        if op_slice_start == op_slice_end {
-            return None;
-        }
-        Some(RichOp {
-            op: Cow::Borrowed(op),
-            peer: change.id.peer,
-            lamport: change.lamport + op_index_in_change as Lamport,
-            timestamp: change.timestamp,
-            start: op_slice_start as usize,
-            end: op_slice_end as usize,
-        })
-    }
-
     pub(crate) fn new_iter_by_cnt_range(
         change: BlockChangeRef,
         span: CounterSpan,
@@ -345,7 +282,6 @@ impl<'a> RichOp<'a> {
         self.op.counter + self.start as Counter
     }
 
-    #[allow(unused)]
     pub(crate) fn id(&self) -> ID {
         ID {
             peer: self.peer,
@@ -674,60 +610,103 @@ pub struct SliceWithId {
     pub id: IdFull,
 }
 
-impl DeltaValue for SliceWithId {
-    fn value_extend(&mut self, other: Self) -> Result<(), Self> {
-        if self.id.peer != other.id.peer {
-            return Err(other);
-        }
-
-        if self.id.counter + self.length() as Counter != other.id.counter {
-            return Err(other);
-        }
-
-        if self.id.lamport + self.length() as Lamport != other.id.lamport {
-            return Err(other);
-        }
-
-        match (&mut self.values, &other.values) {
-            (Either::Left(left), Either::Left(right)) => {
-                if left.extend_if_adjacent(right) {
-                    Ok(())
-                } else {
-                    Err(other)
-                }
-            }
-            _ => {
-                // Values in different buffers, or a ValueSlice and a LoroValue
-                Err(other)
-            }
-        }
-    }
-
-    fn take(&mut self, target_len: usize) -> Self {
-        match &mut self.values {
-            Either::Left(range) => {
-                let ans = range.slice(0, target_len);
-                let this = range.slice(target_len, range.atom_len());
-                *range = this;
-                let old_id = self.id;
-                self.id = self.id.inc(target_len as i32);
-                Self {
-                    id: old_id,
-                    values: Either::Left(ans),
-                    elem_id: None,
-                }
-            }
-            Either::Right(_) => unimplemented!(),
-        }
-    }
-
-    fn length(&self) -> usize {
+impl SliceWithId {
+    pub fn len(&self) -> usize {
         match &self.values {
             Either::Left(r) => r.atom_len(),
             Either::Right(_) => 1,
         }
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
+
+/// Thin wrapper allowing `SliceWithId` to live inside a B-tree `DeltaRope`
+/// for O(N log N) list diff composition.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ListRawSlice(pub(crate) Option<SliceWithId>);
+
+impl generic_btree::rle::HasLength for ListRawSlice {
+    fn rle_len(&self) -> usize {
+        self.0.as_ref().map_or(0, SliceWithId::len)
+    }
+}
+
+impl generic_btree::rle::Sliceable for ListRawSlice {
+    fn _slice(&self, range: std::ops::Range<usize>) -> Self {
+        if range.start >= range.end {
+            return Self(None);
+        }
+        let Some(s) = &self.0 else {
+            return Self(None);
+        };
+        if range.start == 0 && range.end == s.len() {
+            return Self(Some(s.clone()));
+        }
+        match &s.values {
+            Either::Left(v) => Self(Some(SliceWithId {
+                values: Either::Left(v.slice(range.start, range.end)),
+                id: s.id.inc(range.start as Counter),
+                elem_id: s.elem_id,
+            })),
+            Either::Right(_) => {
+                debug_assert_eq!(range, 0..1);
+                Self(Some(s.clone()))
+            }
+        }
+    }
+}
+
+impl generic_btree::rle::Mergeable for ListRawSlice {
+    fn can_merge(&self, rhs: &Self) -> bool {
+        match (&self.0, &rhs.0) {
+            (None, _) | (_, None) => true,
+            (Some(l), Some(r)) => {
+                l.id.peer == r.id.peer
+                    && l.id.counter + l.len() as Counter == r.id.counter
+                    && l.id.lamport + l.len() as Lamport == r.id.lamport
+                    && matches!((&l.values, &r.values), (Either::Left(lv), Either::Left(rv)) if lv.is_followed_by(rv))
+            }
+        }
+    }
+
+    fn merge_right(&mut self, rhs: &Self) {
+        match (&mut self.0, &rhs.0) {
+            (_, None) => {}
+            (None, Some(r)) => self.0 = Some(r.clone()),
+            (Some(l), Some(r)) => {
+                let (Either::Left(lv), Either::Left(rv)) = (&mut l.values, &r.values) else {
+                    unreachable!()
+                };
+                let ok = lv.extend_if_adjacent(rv);
+                debug_assert!(ok);
+            }
+        }
+    }
+
+    fn merge_left(&mut self, left: &Self) {
+        let mut combined = left.clone();
+        combined.merge_right(self);
+        *self = combined;
+    }
+}
+
+impl generic_btree::rle::TryInsert for ListRawSlice {
+    fn try_insert(&mut self, _pos: usize, elem: Self) -> Result<(), Self> {
+        if self.0.is_none() {
+            *self = elem;
+            Ok(())
+        } else if elem.0.is_none() {
+            Ok(())
+        } else {
+            Err(elem)
+        }
+    }
+}
+
+impl loro_delta::delta_trait::DeltaValue for ListRawSlice {}
 
 #[cfg(test)]
 mod test {

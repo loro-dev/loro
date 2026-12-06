@@ -1,3 +1,4 @@
+use crate::common::{byte_pos, utf16_pos};
 use loro::{
     cursor::PosType, ExportMode, LoroDoc, LoroResult, StyleConfig, StyleConfigMap, TextDelta,
 };
@@ -16,17 +17,6 @@ fn attr_delta(text: &str, key: &str) -> TextDelta {
         insert: text.to_string(),
         attributes: Some([(key.to_string(), true.into())].into_iter().collect()),
     }
-}
-
-fn byte_pos(s: &str, char_index: usize) -> usize {
-    s.char_indices()
-        .nth(char_index)
-        .map(|(idx, _)| idx)
-        .unwrap_or_else(|| s.len())
-}
-
-fn utf16_pos(s: &str, char_index: usize) -> usize {
-    s.chars().take(char_index).map(|c| c.len_utf16()).sum()
 }
 
 #[test]

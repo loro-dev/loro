@@ -1,8 +1,21 @@
 use super::DocState;
 use crate::container::idx::ContainerIdx;
-use loro_common::ContainerType;
+use loro_common::{ContainerID, ContainerType};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParentChainOutcome {
+    TopLevelRoot,
+    Detached,
+    BrokenAt(ContainerIdx),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ParentChainWalk {
+    pub(super) outcome: ParentChainOutcome,
+    pub(super) passes_mergeable: bool,
+}
 
 /// Containers known to be deleted. See `context/dead-container-cache.md`.
 #[derive(Default, Debug, Clone)]
@@ -72,31 +85,56 @@ impl DocState {
         self.presence(idx) != Presence::Alive
     }
 
+    pub(super) fn walk_parent_chain(
+        &mut self,
+        mut idx: ContainerIdx,
+        mut visited: Option<&mut SmallVec<[ContainerIdx; 4]>>,
+        mut stop_on_broken: impl FnMut(&ContainerID) -> bool,
+    ) -> ParentChainWalk {
+        let mut passes_mergeable = false;
+        loop {
+            if let Some(visited) = visited.as_deref_mut() {
+                visited.push(idx);
+            }
+            let id = self.arena.idx_to_id(idx).unwrap();
+            passes_mergeable |= id.is_mergeable();
+            let Some(parent) = self.arena.get_parent(idx) else {
+                // A top-level root is always there. Anything else (including a mergeable
+                // Root whose parent edge was never wired) may still be attached by a later op.
+                let outcome = if id.is_root() && !id.is_mergeable() {
+                    ParentChainOutcome::TopLevelRoot
+                } else {
+                    ParentChainOutcome::Detached
+                };
+                return ParentChainWalk {
+                    outcome,
+                    passes_mergeable,
+                };
+            };
+            if stop_on_broken(&id) && !self.contains_logical_child(parent, &id) {
+                return ParentChainWalk {
+                    outcome: ParentChainOutcome::BrokenAt(parent),
+                    passes_mergeable,
+                };
+            }
+            idx = parent;
+        }
+    }
+
     /// Whether `idx` is in the document, and if not, whether it can come
     /// back with its own id. The same walk as [`Self::is_deleted`], reading
     /// and writing no cache.
     pub(crate) fn presence(&mut self, idx: ContainerIdx) -> Presence {
-        let mut idx = idx;
-        let mut passes_mergeable = false;
-        loop {
-            let id = self.arena.idx_to_id(idx).unwrap();
-            passes_mergeable |= id.is_mergeable();
-            let Some(parent) = self.arena.get_parent(idx) else {
-                // A top-level root is always there. Anything else without a
-                // known parent may still be attached by a later op.
-                return if id.is_root() && !id.is_mergeable() {
-                    Presence::Alive
-                } else {
-                    Presence::Hidden
-                };
-            };
-            if !self.contains_logical_child(parent, &id) {
-                return match parent.get_type() {
-                    ContainerType::Map | ContainerType::List if !passes_mergeable => Presence::Gone,
-                    _ => Presence::Hidden,
-                };
-            }
-            idx = parent;
+        let walk = self.walk_parent_chain(idx, None, |_| true);
+        match walk.outcome {
+            ParentChainOutcome::TopLevelRoot => Presence::Alive,
+            ParentChainOutcome::Detached => Presence::Hidden,
+            ParentChainOutcome::BrokenAt(parent) => match parent.get_type() {
+                ContainerType::Map | ContainerType::List if !walk.passes_mergeable => {
+                    Presence::Gone
+                }
+                _ => Presence::Hidden,
+            },
         }
     }
 
@@ -114,29 +152,8 @@ impl DocState {
         // Parent chains are shallow (depth 1 for a root container), so inline
         // storage avoids a heap allocation on this per-op check.
         let mut visited: SmallVec<[ContainerIdx; 4]> = SmallVec::new();
-        visited.push(idx);
-        let mut idx = idx;
-        let mut depends_on_mergeable_edge = false;
-        // The parent that no longer holds the chain, if any.
-        let (is_deleted, cut_at) = loop {
-            let id = self.arena.idx_to_id(idx).unwrap();
-            if id.is_mergeable() {
-                depends_on_mergeable_edge = true;
-            }
-            if let Some(parent_idx) = self.arena.get_parent(idx) {
-                if !self.contains_logical_child(parent_idx, &id) {
-                    break (true, Some(parent_idx));
-                }
-
-                idx = parent_idx;
-                visited.push(idx);
-            } else {
-                // No parent in the arena: top-level Roots are always alive; anything else
-                // (including a mergeable Root whose parent edge was never wired) is treated
-                // as deleted. A later op can still attach it, so this is never cached.
-                break (!id.is_root() || id.is_mergeable(), None);
-            }
-        };
+        let walk = self.walk_parent_chain(idx, Some(&mut visited), |_| true);
+        let is_deleted = walk.outcome != ParentChainOutcome::TopLevelRoot;
 
         // Every container on the walked chain shares the answer: below the
         // missing edge all of them are deleted, otherwise all are alive.
@@ -152,15 +169,17 @@ impl DocState {
         // A mergeable ancestor can be deleted and later reactivated by changing the parent map's
         // marker. Do not cache deletion for any descendant whose liveness depends on that
         // logical edge, including ordinary children nested inside a mergeable map.
-        if is_deleted && !depends_on_mergeable_edge {
-            match cut_at.map(|parent| parent.get_type()) {
-                Some(ContainerType::Map | ContainerType::List) => {
-                    self.dead_containers_cache.final_deletions.extend(visited)
+        if !walk.passes_mergeable {
+            if let ParentChainOutcome::BrokenAt(parent) = walk.outcome {
+                match parent.get_type() {
+                    ContainerType::Map | ContainerType::List => {
+                        self.dead_containers_cache.final_deletions.extend(visited)
+                    }
+                    ContainerType::Tree | ContainerType::MovableList => {
+                        self.dead_containers_cache.revivable.extend(visited)
+                    }
+                    _ => {}
                 }
-                Some(ContainerType::Tree | ContainerType::MovableList) => {
-                    self.dead_containers_cache.revivable.extend(visited)
-                }
-                _ => {}
             }
         }
 

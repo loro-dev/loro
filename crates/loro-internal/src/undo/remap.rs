@@ -39,7 +39,7 @@ use crate::{
 /// Whether `cid` is deleted. Asked without the dead-container cache: a step
 /// is also tried out without being applied (`undo::dead_steps`), and that must
 /// not change what the document holds.
-pub(crate) fn is_dead(state: &mut DocState, cid: &ContainerID) -> bool {
+pub(super) fn is_dead(state: &mut DocState, cid: &ContainerID) -> bool {
     match state.arena.id_to_idx(cid) {
         Some(idx) => state.is_deleted_uncached(idx),
         None => !state.get_reachable(cid),
@@ -89,8 +89,7 @@ pub(crate) fn copy_recorded_changes(
             continue;
         }
         if let Some(diff) = recorded.cid_to_events.get(original).cloned() {
-            recorded.cid_to_events.insert(copy.clone(), diff);
-            recorded.order.push(copy.clone());
+            recorded.upsert(copy.clone(), diff);
         }
     }
 }
@@ -278,15 +277,7 @@ impl<'a> ContainerView<'a> {
         let mut ans = later.clone();
         for (original, copy) in followed {
             match later.cid_to_events.get(copy) {
-                Some(diff) => {
-                    if ans
-                        .cid_to_events
-                        .insert(original.clone(), diff.clone())
-                        .is_none()
-                    {
-                        ans.order.push(original.clone());
-                    }
-                }
+                Some(diff) => ans.upsert(original.clone(), diff.clone()),
                 None => ans.remove_containers(std::slice::from_ref(original)),
             }
         }

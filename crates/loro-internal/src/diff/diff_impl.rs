@@ -50,17 +50,6 @@ pub enum UpdateTimeoutError {
     Loro(#[from] LoroError),
 }
 
-/// Utility function to check if a range is empty that works on older rust versions
-#[inline(always)]
-fn is_empty_range(start: usize, end: usize) -> bool {
-    start >= end
-}
-
-#[inline(always)]
-fn is_not_empty_range(start: usize, end: usize) -> bool {
-    start < end
-}
-
 fn common_prefix(xs: &[u32], ys: &[u32]) -> usize {
     let chunk_size = 4;
     let off = zip(xs.chunks_exact(chunk_size), ys.chunks_exact(chunk_size))
@@ -105,14 +94,6 @@ impl<D: DiffHandler> OperateProxy<D> {
         Self { handler }
     }
 
-    pub fn delete(&mut self, old_index: usize, old_len: usize) {
-        self.handler.delete(old_index, old_len);
-    }
-
-    pub fn insert(&mut self, old_index: usize, new_index: usize, new_len: usize) {
-        self.handler.insert(old_index, new_index, new_len);
-    }
-
     pub fn unwrap(self) -> D {
         self.handler
     }
@@ -134,7 +115,7 @@ pub(crate) fn diff<D: DiffHandler>(
     };
 
     conquer(
-        proxy,
+        &mut proxy.handler,
         options.use_refined_diff,
         options.timeout_ms,
         start_time,
@@ -271,7 +252,7 @@ fn find_middle_snake(
 
 #[allow(clippy::too_many_arguments)]
 fn conquer<D: DiffHandler>(
-    proxy: &mut OperateProxy<D>,
+    handler: &mut D,
     should_use_dj: bool,
     timeout_ms: Option<f64>,
     start_time: f64,
@@ -294,12 +275,12 @@ fn conquer<D: DiffHandler>(
     old_end -= common_suffix_len;
     new_end -= common_suffix_len;
 
-    if is_not_empty_range(old_start, old_end) || is_not_empty_range(new_start, new_end) {
+    if old_start < old_end || new_start < new_end {
         let len_old = old_end - old_start;
         let len_new = new_end - new_start;
         if should_use_dj && (len_old.max(1) * len_new.max(1) < 128 * 128) {
             let ok = dj_diff(
-                proxy,
+                handler,
                 &old[old_start..old_end],
                 &new[new_start..new_end],
                 old_start,
@@ -311,10 +292,10 @@ fn conquer<D: DiffHandler>(
             }
         }
 
-        if is_empty_range(new_start, new_end) {
-            proxy.delete(old_start, old_end - old_start);
-        } else if is_empty_range(old_start, old_end) {
-            proxy.insert(old_start, new_start, new_end - new_start);
+        if new_start >= new_end {
+            handler.delete(old_start, old_end - old_start);
+        } else if old_start >= old_end {
+            handler.insert(old_start, new_start, new_end - new_start);
         } else if let Some(MiddleSnakeResult {
             d: _,
             x_start,
@@ -323,7 +304,7 @@ fn conquer<D: DiffHandler>(
             timeout_ms, start_time, old, old_start, old_end, new, new_start, new_end, vf, vb,
         )? {
             conquer(
-                proxy,
+                handler,
                 should_use_dj,
                 timeout_ms,
                 start_time,
@@ -337,7 +318,7 @@ fn conquer<D: DiffHandler>(
                 vb,
             )?;
             conquer(
-                proxy,
+                handler,
                 should_use_dj,
                 timeout_ms,
                 start_time,
@@ -351,8 +332,8 @@ fn conquer<D: DiffHandler>(
                 vb,
             )?;
         } else {
-            proxy.delete(old_start, old_end - old_start);
-            proxy.insert(old_start, new_start, new_end - new_start);
+            handler.delete(old_start, old_end - old_start);
+            handler.insert(old_start, new_start, new_end - new_start);
         }
     }
 
@@ -362,7 +343,7 @@ fn conquer<D: DiffHandler>(
 /// Return false if this method gives up early
 #[must_use]
 pub(crate) fn dj_diff<D: DiffHandler>(
-    proxy: &mut OperateProxy<D>,
+    handler: &mut D,
     old: &[u32],
     new: &[u32],
     old_offset: usize,
@@ -382,7 +363,7 @@ pub(crate) fn dj_diff<D: DiffHandler>(
             return true;
         }
 
-        proxy.insert(
+        handler.insert(
             old_offset + common_prefix_len,
             new_offset + common_prefix_len,
             new.len(),
@@ -391,7 +372,7 @@ pub(crate) fn dj_diff<D: DiffHandler>(
     }
 
     if new.is_empty() {
-        proxy.delete(old_offset + common_prefix_len, old.len());
+        handler.delete(old_offset + common_prefix_len, old.len());
         return true;
     }
 
@@ -567,11 +548,11 @@ pub(crate) fn dj_diff<D: DiffHandler>(
     for (direction, count) in path {
         match direction {
             Direction::Left => {
-                proxy.delete(old_offset + old_index, count);
+                handler.delete(old_offset + old_index, count);
                 old_index += count;
             }
             Direction::Up => {
-                proxy.insert(old_offset + old_index, new_index + new_offset, count);
+                handler.insert(old_offset + old_index, new_index + new_offset, count);
                 new_index += count;
             }
             Direction::UpLeft => {
@@ -625,13 +606,11 @@ mod tests {
 
     #[test]
     fn test_recording_diff_handler() {
-        let handler = RecordingDiffHandler::default();
-        let mut proxy = OperateProxy::new(handler);
+        let mut handler = RecordingDiffHandler::default();
         let old = vec![1, 2, 3];
         let new = vec![1, 4, 3];
 
-        let _ = dj_diff(&mut proxy, &old, &new, 0, 0, 100_000);
-        let handler = proxy.unwrap();
+        let _ = dj_diff(&mut handler, &old, &new, 0, 0, 100_000);
         assert_eq!(
             handler.ops,
             vec![
@@ -650,23 +629,19 @@ mod tests {
 
     #[test]
     fn test_dj_diff_same() {
-        let handler = RecordingDiffHandler::default();
-        let mut proxy = OperateProxy::new(handler);
+        let mut handler = RecordingDiffHandler::default();
         let old = vec![1, 2, 3];
         let new = vec![1, 2, 3];
-        let _ = dj_diff(&mut proxy, &old, &new, 0, 0, 100_000);
-        let handler = proxy.unwrap();
+        let _ = dj_diff(&mut handler, &old, &new, 0, 0, 100_000);
         assert_eq!(handler.ops, vec![]);
     }
 
     #[test]
     fn test_dj_diff_1() {
-        let handler = RecordingDiffHandler::default();
-        let mut proxy = OperateProxy::new(handler);
+        let mut handler = RecordingDiffHandler::default();
         let old = vec![1];
         let new = vec![0, 1, 2];
-        let _ = dj_diff(&mut proxy, &old, &new, 0, 0, 100_000);
-        let handler = proxy.unwrap();
+        let _ = dj_diff(&mut handler, &old, &new, 0, 0, 100_000);
         assert_eq!(
             handler.ops,
             vec![
@@ -736,12 +711,10 @@ mod tests {
 
     #[test]
     fn test_dj_diff_may_scatter() {
-        let handler = RecordingDiffHandler::default();
-        let mut proxy = OperateProxy::new(handler);
+        let mut handler = RecordingDiffHandler::default();
         let old = vec![1, 2, 3, 4, 5];
         let new = vec![99, 1, 2, 3, 4, 5, 98, 97, 96, 3, 95, 4, 93, 92, 5, 91];
-        let _ = dj_diff(&mut proxy, &old, &new, 0, 0, 100_000);
-        let handler = proxy.unwrap();
+        let _ = dj_diff(&mut handler, &old, &new, 0, 0, 100_000);
         assert_eq!(
             handler.ops,
             vec![
@@ -761,12 +734,10 @@ mod tests {
 
     #[test]
     fn test_dj_diff_may_scatter_1() {
-        let handler = RecordingDiffHandler::default();
-        let mut proxy = OperateProxy::new(handler);
+        let mut handler = RecordingDiffHandler::default();
         let old = vec![1, 2, 3, 4, 5];
         let new = vec![99, 1, 2, 98, 97, 96, 3, 95, 4, 93, 92, 5, 1, 2, 3, 4, 5, 91];
-        let _ = dj_diff(&mut proxy, &old, &new, 0, 0, 100_000);
-        let handler = proxy.unwrap();
+        let _ = dj_diff(&mut handler, &old, &new, 0, 0, 100_000);
         assert_eq!(
             handler.ops,
             vec![
@@ -786,12 +757,10 @@ mod tests {
 
     #[test]
     fn test_dj_diff_100_differences() {
-        let handler = RecordingDiffHandler::default();
-        let mut proxy = OperateProxy::new(handler);
+        let mut handler = RecordingDiffHandler::default();
         let old = vec![1; 100];
         let new = vec![2; 100];
-        let _ = dj_diff(&mut proxy, &old, &new, 0, 0, 100_000);
-        let handler = proxy.unwrap();
+        let _ = dj_diff(&mut handler, &old, &new, 0, 0, 100_000);
         assert_eq!(
             handler.ops,
             vec![
@@ -810,14 +779,12 @@ mod tests {
 
     #[test]
     fn test_dj_diff_insert() {
-        let handler = RecordingDiffHandler::default();
-        let mut proxy = OperateProxy::new(handler);
+        let mut handler = RecordingDiffHandler::default();
         let old = vec![1; 100];
         let mut new = old.clone();
         new.splice(50..50, [1, 2, 3, 4, 1, 2, 3, 4]);
         new.splice(0..0, [0, 1, 2, 3, 4, 5, 6, 7]);
-        let _ = dj_diff(&mut proxy, &old, &new, 0, 0, 100_000);
-        let handler = proxy.unwrap();
+        let _ = dj_diff(&mut handler, &old, &new, 0, 0, 100_000);
         assert_eq!(
             handler.ops,
             vec![

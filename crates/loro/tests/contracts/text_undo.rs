@@ -1,3 +1,4 @@
+use crate::common::deep_json;
 use loro::{
     cursor::{PosType, Side},
     event::Diff,
@@ -6,10 +7,6 @@ use loro::{
 };
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
 
 fn collect_insert_text(delta: &[TextDelta]) -> String {
     delta

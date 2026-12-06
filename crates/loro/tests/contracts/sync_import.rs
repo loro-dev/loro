@@ -1,13 +1,9 @@
+use crate::common::deep_json;
 use loro::{
     ContainerTrait, ExportMode, JsonListOp, JsonOpContent, LoroDoc, LoroList, LoroMovableList,
-    LoroResult, LoroText, ToJson, TreeParentId,
+    LoroResult, LoroText, TreeParentId,
 };
 use pretty_assertions::assert_eq;
-use serde_json::Value;
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
 
 #[test]
 fn snapshot_batch_matches_split_import_with_overlapping_and_concurrent_updates() -> LoroResult<()> {

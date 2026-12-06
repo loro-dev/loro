@@ -1,3 +1,4 @@
+use crate::common::deep_json;
 use std::sync::{Arc, Mutex};
 
 use loro::{
@@ -5,11 +6,7 @@ use loro::{
     LoroMap, LoroText, Timestamp, ToJson, TreeParentId, VersionVector, ID,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
+use serde_json::json;
 
 #[test]
 fn deep_value_prefers_non_empty_root_when_same_name_has_empty_container() -> anyhow::Result<()> {

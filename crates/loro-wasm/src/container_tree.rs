@@ -44,11 +44,34 @@ struct Frame {
     next: u32,
     key: JsValue,
 }
+impl Frame {
+    fn collection(v: JsValue, array: bool) -> Self {
+        Self {
+            wrapper: 0,
+            cid: JsValue::NULL,
+            v,
+            array,
+            next: 0,
+            key: JsValue::NULL,
+        }
+    }
+
+    fn wrapper(wrapper: u8, cid: JsValue) -> Self {
+        Self {
+            wrapper,
+            cid,
+            v: JsValue::NULL,
+            array: false,
+            next: 0,
+            key: JsValue::NULL,
+        }
+    }
+}
 #[derive(Default)]
 struct JsSink {
     stack: Vec<Frame>,
     root: JsValue,
-    keys: HashMap<String, JsValue>,
+    keys: crate::to_json::KeyCache,
 }
 impl JsSink {
     fn add(&mut self, v: JsValue) -> LoroResult<()> {
@@ -68,40 +91,23 @@ impl JsSink {
         }
         Ok(())
     }
-}
-impl JsSink {
+
     fn emit(&mut self, e: Event<'_>) -> LoroResult<()> {
         match e {
             Event::Key(k) => {
-                let key = if let Some(v) = self.keys.get(k) {
-                    v.clone()
-                } else {
-                    let v: JsValue = k.into();
-                    self.keys.insert(k.to_owned(), v.clone());
-                    v
-                };
-                let f = self
-                    .stack
+                let key = self.keys.get_or_insert(k);
+                self.stack
                     .last_mut()
-                    .ok_or_else(|| err("Missing object frame"))?;
-                f.key = key;
+                    .ok_or_else(|| err("Missing object frame"))?
+                    .key = key;
             }
-            Event::Object(_) => self.stack.push(Frame {
-                wrapper: 0,
-                cid: JsValue::NULL,
-                v: Object::new().into(),
-                array: false,
-                next: 0,
-                key: JsValue::NULL,
-            }),
-            Event::Array(n) => self.stack.push(Frame {
-                wrapper: 0,
-                cid: JsValue::NULL,
-                v: Array::new_with_length(n as u32).into(),
-                array: true,
-                next: 0,
-                key: JsValue::NULL,
-            }),
+            Event::Object(_) => self
+                .stack
+                .push(Frame::collection(Object::new().into(), false)),
+            Event::Array(n) => self.stack.push(Frame::collection(
+                Array::new_with_length(n as u32).into(),
+                true,
+            )),
             Event::End => {
                 let f = self.stack.pop().ok_or_else(|| err("Missing state frame"))?;
                 let v = if f.wrapper == 16 {
@@ -145,14 +151,7 @@ impl Sink for FixedSink {
                 stateCid(p, *counter, kind)
             }
         };
-        self.0.stack.push(Frame {
-            wrapper: kind + 10,
-            cid,
-            v: JsValue::NULL,
-            array: false,
-            next: 0,
-            key: JsValue::NULL,
-        });
+        self.0.stack.push(Frame::wrapper(kind + 10, cid));
         Ok(())
     }
 
@@ -163,14 +162,7 @@ impl Sink for FixedSink {
         self.emit(Event::End)
     }
     fn value_start(&mut self) -> LoroResult<()> {
-        self.0.stack.push(Frame {
-            wrapper: 16,
-            cid: JsValue::NULL,
-            v: JsValue::NULL,
-            array: false,
-            next: 0,
-            key: JsValue::NULL,
-        });
+        self.0.stack.push(Frame::wrapper(16, JsValue::NULL));
         Ok(())
     }
     fn value_end(&mut self) -> LoroResult<()> {
@@ -208,6 +200,18 @@ fn options<T: Default + serde::de::DeserializeOwned>(
             .map_err(|e| JsValue::from_str(&format!("Invalid toContainerTree options: {e}"))),
     }
 }
+fn read_container_tree<S: Sink + Default>(
+    doc: &LoroDocInner,
+    target: Option<&ContainerID>,
+    delta: bool,
+    roots: Option<&[String]>,
+) -> JsResult<S> {
+    let mut sink = S::default();
+    doc.app_state()
+        .lock()
+        .read_container_tree(&mut sink, target, delta, roots)?;
+    Ok(sink)
+}
 fn container_tree<H: HandlerTrait>(
     handler: &H,
     opts: Option<JsValue>,
@@ -216,9 +220,8 @@ fn container_tree<H: HandlerTrait>(
     let doc = handler
         .doc()
         .ok_or_else(|| JsValue::from_str("toContainerTree requires an attached container"))?;
-    let mut sink = FixedSink::default();
-    doc.app_state().lock().read_container_tree(
-        &mut sink,
+    let sink: FixedSink = read_container_tree(
+        &doc,
         Some(&handler.id()),
         matches!(opts.text, TextMode::Delta),
         None,
@@ -231,9 +234,8 @@ fn list_slice<H: HandlerTrait>(
     end: f64,
     opts: Option<JsValue>,
 ) -> JsResult<JsContainerTreeSlice> {
-    if [start, end]
-        .iter()
-        .any(|n| !n.is_finite() || *n < 0.0 || *n > u32::MAX as f64 || n.fract() != 0.0)
+    if !crate::is_non_neg_int(start, u32::MAX as f64)
+        || !crate::is_non_neg_int(end, u32::MAX as f64)
     {
         return Err(JsValue::from_str(
             "Slice bounds must be nonnegative u32 integers",
@@ -264,9 +266,8 @@ impl LoroDoc {
         opts: Option<JsDocumentContainerTreeOptions>,
     ) -> JsResult<String> {
         let opts: DocumentOptions = options(opts.map(Into::into), true)?;
-        let mut sink = json::JsonSink::default();
-        self.doc.app_state().lock().read_container_tree(
-            &mut sink,
+        let sink: json::JsonSink = read_container_tree(
+            &self.doc,
             None,
             matches!(opts.text, TextMode::Delta),
             opts.roots.as_deref(),
@@ -284,9 +285,8 @@ impl LoroDoc {
         opts: Option<JsDocumentContainerTreeOptions>,
     ) -> JsResult<JsDocumentContainerTree> {
         let opts: DocumentOptions = options(opts.map(Into::into), true)?;
-        let mut sink = FixedSink::default();
-        self.doc.app_state().lock().read_container_tree(
-            &mut sink,
+        let sink: FixedSink = read_container_tree(
+            &self.doc,
             None,
             matches!(opts.text, TextMode::Delta),
             opts.roots.as_deref(),
@@ -294,126 +294,63 @@ impl LoroDoc {
         Ok(sink.0.root.unchecked_into())
     }
 }
-#[wasm_bindgen]
-impl LoroMap {
-    /// Convert this attached container and all descendants to an independent tree.
-    /// Text format applies recursively. Does not commit; throws for detached
-    /// containers, unsupported types, invalid options, or nesting above 256.
-    #[wasm_bindgen(js_name = toContainerTree, skip_typescript)]
-    pub fn to_container_tree(
-        &self,
-        opts: Option<JsContainerTreeOptions>,
-    ) -> JsResult<JsContainerNode> {
-        container_tree(&self.handler, opts.map(Into::into))
-    }
+macro_rules! impl_to_container_tree {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            #[wasm_bindgen]
+            impl $ty {
+                /// Convert this attached container and all descendants to an independent tree.
+                /// Text format applies recursively. Does not commit; throws for detached
+                /// containers, unsupported types, invalid options, or nesting above 256.
+                #[wasm_bindgen(js_name = toContainerTree, skip_typescript)]
+                pub fn to_container_tree(
+                    &self,
+                    opts: Option<JsContainerTreeOptions>,
+                ) -> JsResult<JsContainerNode> {
+                    container_tree(&self.handler, opts.map(Into::into))
+                }
+            }
+        )+
+    };
 }
-#[wasm_bindgen]
-impl LoroList {
-    /// Convert this attached container and all descendants to an independent tree.
-    /// Text format applies recursively. Does not commit; throws for detached
-    /// containers, unsupported types, invalid options, or nesting above 256.
-    #[wasm_bindgen(js_name = toContainerTree, skip_typescript)]
-    pub fn to_container_tree(
-        &self,
-        opts: Option<JsContainerTreeOptions>,
-    ) -> JsResult<JsContainerNode> {
-        container_tree(&self.handler, opts.map(Into::into))
-    }
+
+macro_rules! impl_to_container_tree_slice {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            #[wasm_bindgen]
+            impl $ty {
+                /// Read [start,end), clamped to list length. Inverted bounds return no items.
+                /// Returns actual start, totalLength and items; this is not a complete container.
+                /// Only selected descendants are traversed; parent shallow list access is O(N).
+                #[wasm_bindgen(js_name = toContainerTreeSlice, skip_typescript)]
+                pub fn to_container_tree_slice(
+                    &self,
+                    start: f64,
+                    end: f64,
+                    opts: Option<JsContainerTreeOptions>,
+                ) -> JsResult<JsContainerTreeSlice> {
+                    list_slice(&self.handler, start, end, opts.map(Into::into))
+                }
+            }
+        )+
+    };
 }
-#[wasm_bindgen]
-impl LoroList {
-    /// Read [start,end), clamped to list length. Inverted bounds return no items.
-    /// Returns actual start, totalLength and items; this is not a complete container.
-    /// Only selected descendants are traversed; parent shallow list access is O(N).
-    #[wasm_bindgen(js_name = toContainerTreeSlice, skip_typescript)]
-    pub fn to_container_tree_slice(
-        &self,
-        start: f64,
-        end: f64,
-        opts: Option<JsContainerTreeOptions>,
-    ) -> JsResult<JsContainerTreeSlice> {
-        list_slice(&self.handler, start, end, opts.map(Into::into))
-    }
-}
-#[wasm_bindgen]
-impl LoroMovableList {
-    /// Convert this attached container and all descendants to an independent tree.
-    /// Text format applies recursively. Does not commit; throws for detached
-    /// containers, unsupported types, invalid options, or nesting above 256.
-    #[wasm_bindgen(js_name = toContainerTree, skip_typescript)]
-    pub fn to_container_tree(
-        &self,
-        opts: Option<JsContainerTreeOptions>,
-    ) -> JsResult<JsContainerNode> {
-        container_tree(&self.handler, opts.map(Into::into))
-    }
-}
-#[wasm_bindgen]
-impl LoroMovableList {
-    /// Read [start,end), clamped to list length. Inverted bounds return no items.
-    /// Returns actual start, totalLength and items; this is not a complete container.
-    /// Only selected descendants are traversed; parent shallow list access is O(N).
-    #[wasm_bindgen(js_name = toContainerTreeSlice, skip_typescript)]
-    pub fn to_container_tree_slice(
-        &self,
-        start: f64,
-        end: f64,
-        opts: Option<JsContainerTreeOptions>,
-    ) -> JsResult<JsContainerTreeSlice> {
-        list_slice(&self.handler, start, end, opts.map(Into::into))
-    }
-}
-#[wasm_bindgen]
-impl LoroText {
-    /// Convert this attached container and all descendants to an independent tree.
-    /// Text format applies recursively. Does not commit; throws for detached
-    /// containers, unsupported types, invalid options, or nesting above 256.
-    #[wasm_bindgen(js_name = toContainerTree, skip_typescript)]
-    pub fn to_container_tree(
-        &self,
-        opts: Option<JsContainerTreeOptions>,
-    ) -> JsResult<JsContainerNode> {
-        container_tree(&self.handler, opts.map(Into::into))
-    }
-}
-#[wasm_bindgen]
-impl LoroTree {
-    /// Convert this attached container and all descendants to an independent tree.
-    /// Text format applies recursively. Does not commit; throws for detached
-    /// containers, unsupported types, invalid options, or nesting above 256.
-    #[wasm_bindgen(js_name = toContainerTree, skip_typescript)]
-    pub fn to_container_tree(
-        &self,
-        opts: Option<JsContainerTreeOptions>,
-    ) -> JsResult<JsContainerNode> {
-        container_tree(&self.handler, opts.map(Into::into))
-    }
-}
-#[wasm_bindgen]
-impl LoroCounter {
-    /// Convert this attached container and all descendants to an independent tree.
-    /// Text format applies recursively. Does not commit; throws for detached
-    /// containers, unsupported types, invalid options, or nesting above 256.
-    #[wasm_bindgen(js_name = toContainerTree, skip_typescript)]
-    pub fn to_container_tree(
-        &self,
-        opts: Option<JsContainerTreeOptions>,
-    ) -> JsResult<JsContainerNode> {
-        container_tree(&self.handler, opts.map(Into::into))
-    }
-}
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(typescript_type = "ContainerTreeOptions")]
-    pub type JsContainerTreeOptions;
-    #[wasm_bindgen(typescript_type = "DocumentContainerTreeOptions")]
-    pub type JsDocumentContainerTreeOptions;
-    #[wasm_bindgen(typescript_type = "ContainerNode")]
-    pub type JsContainerNode;
-    #[wasm_bindgen(typescript_type = "Record<string, ContainerNode>")]
-    pub type JsDocumentContainerTree;
-    #[wasm_bindgen(typescript_type = "ContainerTreeSlice")]
-    pub type JsContainerTreeSlice;
+
+impl_to_container_tree!(
+    LoroMap,
+    LoroList,
+    LoroMovableList,
+    LoroText,
+    LoroTree,
+    LoroCounter
+);
+impl_to_container_tree_slice!(LoroList, LoroMovableList);
+wasm_ts_types! {
+    pub type JsContainerTreeOptions = "ContainerTreeOptions";
+    pub type JsDocumentContainerTreeOptions = "DocumentContainerTreeOptions";
+    pub type JsContainerNode = "ContainerNode";
+    pub type JsDocumentContainerTree = "Record<string, ContainerNode>";
+    pub type JsContainerTreeSlice = "ContainerTreeSlice";
 }
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
