@@ -611,17 +611,6 @@ impl MemKvStore {
 
         self.finish_export_builder(builder)
     }
-
-    #[allow(unused)]
-    fn check_encode_data_correctness(&self, bytes: &Bytes) {
-        let this_data: BTreeMap<Bytes, Bytes> =
-            self.scan(Bound::Unbounded, Bound::Unbounded).collect();
-        let mut other_kv = MemKvStore::new(Default::default());
-        other_kv.import_all(bytes.clone()).unwrap();
-        let other_data: BTreeMap<Bytes, Bytes> =
-            other_kv.scan(Bound::Unbounded, Bound::Unbounded).collect();
-        assert_eq!(this_data, other_data);
-    }
 }
 
 #[derive(Debug)]
@@ -653,6 +642,62 @@ where
             filter_empty,
         }
     }
+
+    fn step<const BACK: bool>(&mut self) -> Option<(Bytes, Bytes)> {
+        let preferred = if BACK {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+        loop {
+            let (mem_slot, other_mem, sst_slot) = if BACK {
+                (
+                    &mut self.back_mem,
+                    &mut self.current_mem,
+                    &mut self.back_sstable,
+                )
+            } else {
+                (
+                    &mut self.current_mem,
+                    &mut self.back_mem,
+                    &mut self.current_sstable,
+                )
+            };
+            if sst_slot.is_none() {
+                *sst_slot = if BACK {
+                    self.sst.next_back()
+                } else {
+                    self.sst.next()
+                };
+            }
+            if mem_slot.is_none() && other_mem.is_some() {
+                std::mem::swap(mem_slot, other_mem);
+            }
+            let take_mem = |mem_slot: &mut Option<(Bytes, Bytes)>, mem: &mut T| {
+                mem_slot.take().inspect(|_| {
+                    *mem_slot = if BACK { mem.next_back() } else { mem.next() };
+                })
+            };
+            let ans = match (mem_slot.as_ref(), sst_slot.as_ref()) {
+                (Some((mem_key, _)), Some((iter_key, _))) => match mem_key.cmp(iter_key) {
+                    ord if ord == preferred => take_mem(mem_slot, &mut self.mem),
+                    Ordering::Equal => {
+                        sst_slot.take();
+                        take_mem(mem_slot, &mut self.mem)
+                    }
+                    _ => sst_slot.take(),
+                },
+                (Some(_), None) => take_mem(mem_slot, &mut self.mem),
+                (None, Some(_)) => sst_slot.take(),
+                (None, None) => None,
+            };
+
+            if self.filter_empty && matches!(&ans, Some((_, v)) if v.is_empty()) {
+                continue;
+            }
+            return ans;
+        }
+    }
 }
 
 impl<T, S> Iterator for MemStoreIterator<T, S>
@@ -662,46 +707,7 @@ where
 {
     type Item = (Bytes, Bytes);
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.current_sstable.is_none() {
-                if let Some((k, v)) = self.sst.next() {
-                    self.current_sstable = Some((k, v));
-                }
-            }
-
-            if self.current_mem.is_none() && self.back_mem.is_some() {
-                std::mem::swap(&mut self.back_mem, &mut self.current_mem);
-            }
-            let ans = match (&self.current_mem, &self.current_sstable) {
-                (Some((mem_key, _)), Some((iter_key, _))) => match mem_key.cmp(iter_key) {
-                    Ordering::Less => self.current_mem.take().inspect(|_kv| {
-                        self.current_mem = self.mem.next();
-                    }),
-                    Ordering::Equal => {
-                        self.current_sstable.take();
-                        self.current_mem.take().inspect(|_kv| {
-                            self.current_mem = self.mem.next();
-                        })
-                    }
-                    Ordering::Greater => self.current_sstable.take(),
-                },
-                (Some(_), None) => self.current_mem.take().inspect(|_kv| {
-                    self.current_mem = self.mem.next();
-                }),
-                (None, Some(_)) => self.current_sstable.take(),
-                (None, None) => None,
-            };
-
-            if self.filter_empty {
-                if let Some((_k, v)) = &ans {
-                    if v.is_empty() {
-                        continue;
-                    }
-                }
-            }
-
-            return ans;
-        }
+        self.step::<false>()
     }
 }
 
@@ -711,43 +717,7 @@ where
     S: DoubleEndedIterator<Item = (Bytes, Bytes)>,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.back_sstable.is_none() {
-            if let Some((k, v)) = self.sst.next_back() {
-                self.back_sstable = Some((k, v));
-            }
-        }
-
-        if self.back_mem.is_none() && self.current_mem.is_some() {
-            std::mem::swap(&mut self.back_mem, &mut self.current_mem);
-        }
-
-        let ans = match (&self.back_mem, &self.back_sstable) {
-            (Some((mem_key, _)), Some((iter_key, _))) => match mem_key.cmp(iter_key) {
-                Ordering::Greater => self.back_mem.take().inspect(|_kv| {
-                    self.back_mem = self.mem.next_back();
-                }),
-                Ordering::Equal => {
-                    self.back_sstable.take();
-                    self.back_mem.take().inspect(|_kv| {
-                        self.back_mem = self.mem.next_back();
-                    })
-                }
-                Ordering::Less => self.back_sstable.take(),
-            },
-            (Some(_), None) => self.back_mem.take().inspect(|_kv| {
-                self.back_mem = self.mem.next_back();
-            }),
-            (None, Some(_)) => self.back_sstable.take(),
-            (None, None) => None,
-        };
-        if self.filter_empty {
-            if let Some((_k, v)) = &ans {
-                if v.is_empty() {
-                    return self.next_back();
-                }
-            }
-        }
-        ans
+        self.step::<true>()
     }
 }
 

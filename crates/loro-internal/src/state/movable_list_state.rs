@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     configure::Configure,
     container::{idx::ContainerIdx, list::list_op::ListOp},
-    delta::DeltaItem,
+    delta::MovableListDeltaItem,
     diff_calc::DiffMode,
     event::{Diff, Index, InternalDiff, ListDeltaMeta},
     handler::ValueOrHandler,
@@ -62,61 +62,13 @@ pub(crate) enum IndexType {
 }
 
 mod list_item_tree {
-    use std::{
-        iter::Sum,
-        ops::{Add, AddAssign, Sub},
-    };
-
-    use generic_btree::{
-        rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
-        BTreeTrait,
-    };
+    use generic_btree::{rle::CanRemove, BTreeTrait};
 
     use crate::utils::query_by_len::{IndexQuery, QueryByLen};
 
     use super::ListItem;
 
-    impl HasLength for ListItem {
-        fn rle_len(&self) -> usize {
-            1
-        }
-    }
-
-    impl Mergeable for ListItem {
-        fn can_merge(&self, _rhs: &Self) -> bool {
-            false
-        }
-
-        fn merge_right(&mut self, _rhs: &Self) {
-            unreachable!()
-        }
-
-        fn merge_left(&mut self, _left: &Self) {
-            unreachable!()
-        }
-    }
-
-    impl Sliceable for ListItem {
-        fn _slice(&self, range: std::ops::Range<usize>) -> Self {
-            assert_eq!(range.len(), 1);
-            self.clone()
-        }
-    }
-
-    impl CanRemove for ListItem {
-        fn can_remove(&self) -> bool {
-            false
-        }
-    }
-
-    impl TryInsert for ListItem {
-        fn try_insert(&mut self, _pos: usize, elem: Self) -> Result<(), Self>
-        where
-            Self: Sized,
-        {
-            Err(elem)
-        }
-    }
+    crate::state::impl_unit_btree_elem!(ListItem);
 
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub(super) struct Cache {
@@ -128,39 +80,10 @@ mod list_item_tree {
         pub user_len: i32,
     }
 
-    impl Add for Cache {
-        type Output = Self;
-
-        fn add(self, rhs: Self) -> Self::Output {
-            Self {
-                include_dead_len: self.include_dead_len + rhs.include_dead_len,
-                user_len: self.user_len + rhs.user_len,
-            }
-        }
-    }
-
-    impl AddAssign for Cache {
-        fn add_assign(&mut self, rhs: Self) {
-            *self = *self + rhs;
-        }
-    }
-
-    impl Sub for Cache {
-        type Output = Self;
-
-        fn sub(self, rhs: Self) -> Self::Output {
-            Self {
-                include_dead_len: self.include_dead_len - rhs.include_dead_len,
-                user_len: self.user_len - rhs.user_len,
-            }
-        }
-    }
-
-    impl Sum for Cache {
-        fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-            iter.fold(Self::default(), |acc, x| acc + x)
-        }
-    }
+    crate::state::impl_additive_cache_ops!(Cache {
+        include_dead_len,
+        user_len,
+    });
 
     impl CanRemove for Cache {
         fn can_remove(&self) -> bool {
@@ -170,53 +93,15 @@ mod list_item_tree {
 
     pub(super) struct MovableListTreeTrait;
 
-    impl BTreeTrait for MovableListTreeTrait {
-        type Elem = ListItem;
-
-        type Cache = Cache;
-
-        type CacheDiff = Cache;
-
-        fn calc_cache_internal(
-            cache: &mut Self::Cache,
-            caches: &[generic_btree::Child<Self>],
-        ) -> Self::CacheDiff {
-            let new: Cache = caches.iter().map(|x| *x.cache()).sum();
-            let diff = new - *cache;
-            *cache = new;
-            diff
+    crate::state::impl_additive_btree_trait!(
+        MovableListTreeTrait,
+        elem = ListItem,
+        cache = Cache,
+        elem_cache = |elem| Cache {
+            include_dead_len: 1,
+            user_len: i32::from(elem.pointed_by.is_some()),
         }
-
-        fn apply_cache_diff(cache: &mut Self::Cache, diff: &Self::CacheDiff) {
-            *cache += *diff;
-        }
-
-        fn merge_cache_diff(diff1: &mut Self::CacheDiff, diff2: &Self::CacheDiff) {
-            *diff1 += *diff2;
-        }
-
-        fn get_elem_cache(elem: &Self::Elem) -> Self::Cache {
-            if elem.pointed_by.is_some() {
-                Cache {
-                    include_dead_len: 1,
-                    user_len: 1,
-                }
-            } else {
-                Cache {
-                    include_dead_len: 1,
-                    user_len: 0,
-                }
-            }
-        }
-
-        fn new_cache_to_diff(cache: &Self::Cache) -> Self::CacheDiff {
-            *cache
-        }
-
-        fn sub_cache(cache_lhs: &Self::Cache, cache_rhs: &Self::Cache) -> Self::CacheDiff {
-            *cache_lhs - *cache_rhs
-        }
-    }
+    );
 
     pub(crate) struct UserLenQueryT;
     pub(crate) type UserLenQuery = IndexQuery<UserLenQueryT, MovableListTreeTrait>;
@@ -1025,12 +910,6 @@ impl MovableListState {
         }
     }
 
-    /// Get the length defined by op, where the length includes the ones that are not being pointed at (moved, invisible to users).
-    #[allow(unused)]
-    fn op_len(&self) -> usize {
-        self.inner.list().root_cache().include_dead_len as usize
-    }
-
     fn mov(
         &mut self,
         from_index: usize,
@@ -1138,31 +1017,6 @@ impl MovableListState {
         self.inner.get_list_item_index(elem.pos, IndexType::ForUser)
     }
 
-    /// Debug check the consistency between the list and the elements
-    ///
-    /// We need to ensure that:
-    /// - Every element's pos is in the list, and it has a `pointed_by` value that points
-    ///   back to the element
-    /// - Every list item's `pointed_by` value points to an element in the elements, and
-    ///   the element has the correct `pos` value
-    #[cfg(any(debug_assertions, test))]
-    #[allow(unused)]
-    pub(crate) fn check_consistency(&self) {
-        for (id, elem) in self.inner.elements().iter() {
-            let item = self
-                .get_list_item(id.to_id())
-                .expect("Elem's pos should be in the list");
-            assert_eq!(item.pointed_by.unwrap(), *id);
-        }
-
-        for item in self.inner.list().iter() {
-            if let Some(elem_id) = item.pointed_by {
-                let elem = self.inner.elements().get(&elem_id).unwrap();
-                assert_eq!(elem.pos, item.id.idlp());
-            }
-        }
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = &LoroValue> {
         self.inner.list().iter().filter_map(|list_item| {
             list_item
@@ -1190,7 +1044,14 @@ impl MovableListState {
     }
 
     fn to_vec(&self) -> Vec<LoroValue> {
-        self.iter().cloned().collect_vec()
+        self.inner
+            .list()
+            .iter_with_filter(|x| (x.user_len > 0, 0))
+            .filter_map(|(_, item)| {
+                item.pointed_by
+                    .map(|eid| self.elements()[&eid].value.clone())
+            })
+            .collect()
     }
 
     pub(crate) fn get_index_of_id(&self, id: ID) -> Option<usize> {
@@ -1205,34 +1066,9 @@ impl MovableListState {
         None
     }
 
-    fn get_value_inner(&self) -> Vec<LoroValue> {
-        let list = self
-            .inner
-            .list()
-            .iter_with_filter(|x| (x.user_len > 0, 0))
-            .filter_map(|(_, item)| {
-                item.pointed_by
-                    .map(|eid| self.elements()[&eid].value.clone())
-            })
-            .collect();
-        list
-    }
-
     pub(crate) fn get_list_item_id_at(&self, pos: usize) -> Option<IdFull> {
         let item = self.inner.get_list_item_at(pos, IndexType::ForUser);
         item.map(|x| x.id)
-    }
-
-    #[allow(unused)]
-    fn check_get_child_index_correctly(&mut self) {
-        let value = self.get_value();
-        let list = value.into_list().unwrap();
-        for (i, item) in list.iter().enumerate() {
-            if let LoroValue::Container(c) = item {
-                let child_index = self.get_child_index(c).expect("cannot find child index");
-                assert_eq!(child_index.into_seq().unwrap(), i);
-            }
-        }
     }
 
     pub fn get_creator_at(&self, pos: usize) -> Option<PeerID> {
@@ -1299,9 +1135,9 @@ impl MovableListState {
             let mut index = 0;
             for delta_item in diff.list.iter() {
                 match delta_item {
-                    DeltaItem::Retain { retain, .. } => index += retain,
-                    DeltaItem::Insert { .. } => {}
-                    DeltaItem::Delete { delete, .. } => {
+                    MovableListDeltaItem::Retain(retain) => index += retain,
+                    MovableListDeltaItem::Insert(_) => {}
+                    MovableListDeltaItem::Delete(delete) => {
                         let mut range_ctx = sink.on_delete_range_start(self, index, *delete);
                         self.inner
                             .list_drain(index..index + delete, |elem_id, elem| {
@@ -1330,13 +1166,13 @@ impl MovableListState {
             let mut index = 0;
             for delta_item in diff.list.into_iter() {
                 match delta_item {
-                    DeltaItem::Retain { retain, .. } => index += retain,
-                    DeltaItem::Insert { insert, .. } => {
+                    MovableListDeltaItem::Retain(retain) => index += retain,
+                    MovableListDeltaItem::Insert(insert) => {
                         let len = insert.len();
                         self.list_insert_batch(index, insert.into_iter());
                         index += len;
                     }
-                    DeltaItem::Delete { .. } => {}
+                    MovableListDeltaItem::Delete(_) => {}
                 }
             }
         }
@@ -1612,40 +1448,18 @@ impl ContainerState for MovableListState {
         };
 
         // List items are addressed by op index (dead items included).
-        let mut cursor = 0usize;
-        let mut projected = self.inner.len_kind(IndexType::ForOp);
-        for item in diff.list.iter() {
-            match item {
-                DeltaItem::Retain { retain, .. } => {
-                    cursor += retain;
-                    if cursor > projected {
-                        return Err(LoroError::DecodeError(
-                            format!("movable list diff retains {cursor} items but state only has {projected}")
-                                .into_boxed_str(),
-                        ));
-                    }
-                }
-                DeltaItem::Insert { insert, .. } => {
-                    if cursor > projected {
-                        return Err(LoroError::DecodeError(
-                            format!("movable list diff inserts at {cursor} but state only has {projected}")
-                                .into_boxed_str(),
-                        ));
-                    }
-                    cursor += insert.len();
-                    projected += insert.len();
-                }
-                DeltaItem::Delete { delete, .. } => {
-                    if cursor + delete > projected {
-                        return Err(LoroError::DecodeError(
-                            format!("movable list diff deletes {delete} at {cursor} but state only has {projected}")
-                                .into_boxed_str(),
-                        ));
-                    }
-                    projected -= delete;
-                }
-            }
-        }
+        use crate::state::snapshot_codec::{
+            validate_sequence_delta_bounds, SequenceBoundsKind, SequenceOp,
+        };
+        validate_sequence_delta_bounds(
+            SequenceBoundsKind::MovableList,
+            self.inner.len_kind(IndexType::ForOp),
+            diff.list.iter().map(|item| match item {
+                MovableListDeltaItem::Retain(retain) => SequenceOp::Retain(*retain),
+                MovableListDeltaItem::Insert(insert) => SequenceOp::Insert(insert.len()),
+                MovableListDeltaItem::Delete(delete) => SequenceOp::Delete(*delete),
+            }),
+        )?;
 
         // Import callers recompute such diffs in Checkout mode first
         // (`DocState::needs_checkout_diff`); reaching here means that was skipped.
@@ -1774,8 +1588,7 @@ impl ContainerState for MovableListState {
     }
 
     fn get_value(&mut self) -> LoroValue {
-        let list = self.get_value_inner();
-        LoroValue::List(list.into())
+        LoroValue::List(self.to_vec().into())
     }
 
     /// Get the index of the child container
@@ -1830,23 +1643,14 @@ struct EncodedItemForFastSnapshot {
     elem_id_eq_last_set_id: bool,
 }
 
-#[columnar(vec, ser, de, iterable)]
-#[derive(Debug, Clone)]
-struct EncodedIdFull {
-    #[columnar(strategy = "DeltaRle")]
-    peer_idx: usize,
-    #[columnar(strategy = "DeltaRle")]
-    counter: i32,
-    #[columnar(strategy = "DeltaRle")]
-    lamport_sub_counter: i32,
-}
+use crate::state::snapshot_codec::{ColumnarIdFull, IterableColumnarIdFull};
 
 #[columnar(ser, de)]
 struct EncodedFastSnapshot {
     #[columnar(class = "vec", iter = "EncodedItemForFastSnapshot")]
     items: Vec<EncodedItemForFastSnapshot>,
-    #[columnar(class = "vec", iter = "EncodedIdFull")]
-    list_item_ids: Vec<EncodedIdFull>,
+    #[columnar(class = "vec", iter = "ColumnarIdFull")]
+    list_item_ids: Vec<ColumnarIdFull>,
     #[columnar(class = "vec", iter = "EncodedId")]
     elem_ids: Vec<EncodedId>,
     #[columnar(class = "vec", iter = "EncodedId")]
@@ -1859,14 +1663,17 @@ mod snapshot {
     use crate::{
         encoding::value_register::ValueRegister,
         state::{
-            decode_lamport_from_delta, decode_peer_from_table, decode_peer_table,
-            state_decode_error, ContainerCreationContext, ContainerState, FastStateSnapshot,
+            snapshot_codec::{
+                decode_peer_from_table, decode_peer_table, state_decode_error, write_peer_table,
+                ColumnarIdFull,
+            },
+            ContainerCreationContext, ContainerState, FastStateSnapshot,
         },
     };
 
     use super::{
-        inner::PushElemInfo, EncodedFastSnapshot, EncodedId, EncodedIdFull,
-        EncodedItemForFastSnapshot, MovableListState,
+        inner::PushElemInfo, EncodedFastSnapshot, EncodedId, EncodedItemForFastSnapshot,
+        MovableListState,
     };
 
     impl FastStateSnapshot for MovableListState {
@@ -1878,7 +1685,7 @@ mod snapshot {
         ///    - invisible_list_item: Count of invisible items before this item (RLE encoded)
         ///    - pos_id_eq_elem_id: Boolean indicating if position ID equals element ID (RLE encoded)
         ///    - elem_id_eq_last_set_id: Boolean indicating if element ID equals last set ID (RLE encoded)
-        /// 3. A series of EncodedIdFull structs for list item IDs:
+        /// 3. A series of ColumnarIdFull structs for list item IDs:
         ///    - peer_idx: Index of the peer ID in a value register (delta-RLE encoded)
         ///    - counter: Operation counter (delta-RLE encoded)
         ///    - lamport: Lamport timestamp (delta-RLE encoded)
@@ -1912,11 +1719,7 @@ mod snapshot {
                         elem_id_eq_last_set_id,
                     });
 
-                    list_item_ids.push(super::EncodedIdFull {
-                        peer_idx: peers.register(&item.id.peer),
-                        counter: item.id.counter,
-                        lamport_sub_counter: (item.id.lamport as i32 - item.id.counter),
-                    });
+                    list_item_ids.push(ColumnarIdFull::encode(item.id, &mut peers));
                     if !elem_eq_list_item {
                         elem_ids.push(super::EncodedId {
                             peer_idx: peers.register(&elem_id.peer),
@@ -1931,19 +1734,11 @@ mod snapshot {
                     }
                 } else {
                     items.last_mut().unwrap().invisible_list_item += 1;
-                    list_item_ids.push(super::EncodedIdFull {
-                        peer_idx: peers.register(&item.id.peer),
-                        counter: item.id.counter,
-                        lamport_sub_counter: (item.id.lamport as i32 - item.id.counter),
-                    });
+                    list_item_ids.push(ColumnarIdFull::encode(item.id, &mut peers));
                 }
             }
 
-            let peers = peers.unwrap_vec();
-            leb128::write::unsigned(&mut w, peers.len() as u64).unwrap();
-            for peer in peers {
-                w.write_all(&peer.to_le_bytes()).unwrap();
-            }
+            write_peer_table(peers.vec(), &mut w);
 
             let v = serde_columnar::to_vec(&EncodedFastSnapshot {
                 items,
@@ -1967,121 +1762,86 @@ mod snapshot {
         where
             Self: Sized,
         {
-            let peers = decode_peer_table(&mut bytes, "Decode movable list state failed")?;
+            const CTX: &str = "Decode movable list state failed";
+            fn next_id_full<E: std::fmt::Display>(
+                iter: &mut impl Iterator<Item = Result<ColumnarIdFull, E>>,
+                peers: &[PeerID],
+                label: &str,
+            ) -> loro_common::LoroResult<IdFull> {
+                let encoded = iter
+                    .next()
+                    .ok_or_else(|| state_decode_error(format!("{CTX}: missing {label}")))?
+                    .map_err(|err| state_decode_error(format!("{CTX}: invalid {label}: {err}")))?;
+                encoded.decode(peers, CTX)
+            }
+            fn next_id_lp<E: std::fmt::Display>(
+                iter: &mut impl Iterator<Item = Result<EncodedId, E>>,
+                peers: &[PeerID],
+                label: &str,
+            ) -> loro_common::LoroResult<IdLp> {
+                let EncodedId { peer_idx, lamport } = iter
+                    .next()
+                    .ok_or_else(|| state_decode_error(format!("{CTX}: missing {label}")))?
+                    .map_err(|err| state_decode_error(format!("{CTX}: invalid {label}: {err}")))?;
+                Ok(IdLp::new(
+                    decode_peer_from_table(peers, peer_idx, CTX)?,
+                    lamport,
+                ))
+            }
+            fn ensure_exhausted<T, E: std::fmt::Display>(
+                iter: &mut impl Iterator<Item = Result<T, E>>,
+                label: &str,
+            ) -> loro_common::LoroResult<()> {
+                if iter
+                    .next()
+                    .transpose()
+                    .map_err(|err| {
+                        state_decode_error(format!("{CTX}: invalid extra {label}: {err}"))
+                    })?
+                    .is_some()
+                {
+                    return Err(state_decode_error(format!("{CTX}: unused {label}")));
+                }
+                Ok(())
+            }
 
+            let peers = decode_peer_table(&mut bytes, CTX)?;
             let mut ans = MovableListState::new(idx);
-
-            let iters =
-                serde_columnar::iter_from_bytes::<EncodedFastSnapshot>(bytes).map_err(|err| {
-                    state_decode_error(format!(
-                        "Decode movable list state failed: invalid metadata: {err}"
-                    ))
-                })?;
+            let iters = serde_columnar::iter_from_bytes::<EncodedFastSnapshot>(bytes)
+                .map_err(|err| state_decode_error(format!("{CTX}: invalid metadata: {err}")))?;
             let mut elem_iter = iters.elem_ids;
             let item_iter = iters.items;
             let mut list_item_id_iter = iters.list_item_ids;
             let mut last_set_id_iter = iters.last_set_ids;
             let mut is_first = true;
 
-            let list_value = list_value.into_list().map_err(|_| {
-                state_decode_error("Decode movable list state failed: value is not a list")
-            })?;
+            let list_value = list_value
+                .into_list()
+                .map_err(|_| state_decode_error(format!("{CTX}: value is not a list")))?;
             let mut list_value_iter = list_value.iter();
             for item in item_iter {
                 let EncodedItemForFastSnapshot {
                     invisible_list_item,
                     pos_id_eq_elem_id,
                     elem_id_eq_last_set_id,
-                } = item.map_err(|err| {
-                    state_decode_error(format!(
-                        "Decode movable list state failed: invalid item: {err}"
-                    ))
-                })?;
+                } =
+                    item.map_err(|err| state_decode_error(format!("{CTX}: invalid item: {err}")))?;
 
                 if !is_first {
-                    let EncodedIdFull {
-                        peer_idx,
-                        counter,
-                        lamport_sub_counter,
-                    } = list_item_id_iter
-                        .next()
-                        .ok_or_else(|| {
-                            state_decode_error(
-                                "Decode movable list state failed: missing list item id",
-                            )
-                        })?
-                        .map_err(|err| {
-                            state_decode_error(format!(
-                                "Decode movable list state failed: invalid list item id: {err}"
-                            ))
-                        })?;
-                    let peer = decode_peer_from_table(
-                        &peers,
-                        peer_idx,
-                        "Decode movable list state failed",
-                    )?;
-                    let id_full = IdFull::new(
-                        peer,
-                        counter,
-                        decode_lamport_from_delta(
-                            counter,
-                            lamport_sub_counter,
-                            "Decode movable list state failed",
-                        )?,
-                    );
+                    let id_full = next_id_full(&mut list_item_id_iter, &peers, "list item id")?;
                     let elem_id = if pos_id_eq_elem_id {
                         id_full.idlp()
                     } else {
-                        let EncodedId { peer_idx, lamport } = elem_iter
-                            .next()
-                            .ok_or_else(|| {
-                                state_decode_error(
-                                    "Decode movable list state failed: missing element id",
-                                )
-                            })?
-                            .map_err(|err| {
-                                state_decode_error(format!(
-                                    "Decode movable list state failed: invalid element id: {err}"
-                                ))
-                            })?;
-                        IdLp::new(
-                            decode_peer_from_table(
-                                &peers,
-                                peer_idx,
-                                "Decode movable list state failed",
-                            )?,
-                            lamport,
-                        )
+                        next_id_lp(&mut elem_iter, &peers, "element id")?
                     };
-
                     let last_set_id = if elem_id_eq_last_set_id {
                         elem_id
                     } else {
-                        let EncodedId { peer_idx, lamport } = last_set_id_iter
-                            .next()
-                            .ok_or_else(|| {
-                                state_decode_error(
-                                    "Decode movable list state failed: missing last set id",
-                                )
-                            })?
-                            .map_err(|err| {
-                                state_decode_error(format!(
-                                    "Decode movable list state failed: invalid last set id: {err}"
-                                ))
-                            })?;
-                        IdLp::new(
-                            decode_peer_from_table(
-                                &peers,
-                                peer_idx,
-                                "Decode movable list state failed",
-                            )?,
-                            lamport,
-                        )
+                        next_id_lp(&mut last_set_id_iter, &peers, "last set id")?
                     };
-
-                    let value = list_value_iter.next().ok_or_else(|| {
-                        state_decode_error("Decode movable list state failed: missing list value")
-                    })?;
+                    let value = list_value_iter
+                        .next()
+                        .ok_or_else(|| state_decode_error(format!("{CTX}: missing list value")))?;
                     ans.inner.push_inner(
                         id_full,
                         Some(PushElemInfo {
@@ -2094,91 +1854,20 @@ mod snapshot {
 
                 is_first = false;
                 for _ in 0..invisible_list_item {
-                    let EncodedIdFull {
-                        peer_idx,
-                        counter,
-                        lamport_sub_counter,
-                    } = list_item_id_iter
-                        .next()
-                        .ok_or_else(|| {
-                            state_decode_error(
-                                "Decode movable list state failed: missing invisible list item id",
-                            )
-                        })?
-                        .map_err(|err| {
-                            state_decode_error(format!(
-                                "Decode movable list state failed: invalid invisible list item id: {err}"
-                            ))
-                        })?;
-                    let peer = decode_peer_from_table(
-                        &peers,
-                        peer_idx,
-                        "Decode movable list state failed",
-                    )?;
-                    let id_full = IdFull::new(
-                        peer,
-                        counter,
-                        decode_lamport_from_delta(
-                            counter,
-                            lamport_sub_counter,
-                            "Decode movable list state failed",
-                        )?,
-                    );
+                    let id_full =
+                        next_id_full(&mut list_item_id_iter, &peers, "invisible list item id")?;
                     ans.inner.push_inner(id_full, None);
                 }
             }
 
             if is_first {
-                return Err(state_decode_error(
-                    "Decode movable list state failed: missing sentinel item",
-                ));
+                return Err(state_decode_error(format!("{CTX}: missing sentinel item")));
             }
-            if elem_iter
-                .next()
-                .transpose()
-                .map_err(|err| {
-                    state_decode_error(format!(
-                        "Decode movable list state failed: invalid extra element id: {err}"
-                    ))
-                })?
-                .is_some()
-            {
-                return Err(state_decode_error(
-                    "Decode movable list state failed: unused element id",
-                ));
-            }
-            if list_item_id_iter
-                .next()
-                .transpose()
-                .map_err(|err| {
-                    state_decode_error(format!(
-                        "Decode movable list state failed: invalid extra list item id: {err}"
-                    ))
-                })?
-                .is_some()
-            {
-                return Err(state_decode_error(
-                    "Decode movable list state failed: unused list item id",
-                ));
-            }
-            if last_set_id_iter
-                .next()
-                .transpose()
-                .map_err(|err| {
-                    state_decode_error(format!(
-                        "Decode movable list state failed: invalid extra last set id: {err}"
-                    ))
-                })?
-                .is_some()
-            {
-                return Err(state_decode_error(
-                    "Decode movable list state failed: unused last set id",
-                ));
-            }
+            ensure_exhausted(&mut elem_iter, "element id")?;
+            ensure_exhausted(&mut list_item_id_iter, "list item id")?;
+            ensure_exhausted(&mut last_set_id_iter, "last set id")?;
             if list_value_iter.next().is_some() {
-                return Err(state_decode_error(
-                    "Decode movable list state failed: unused list value",
-                ));
+                return Err(state_decode_error(format!("{CTX}: unused list value")));
             }
 
             Ok(ans)

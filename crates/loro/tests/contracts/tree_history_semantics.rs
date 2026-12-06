@@ -1,14 +1,11 @@
+use crate::common::deep_json;
 use loro::{
     ChangeTravelError, EncodedBlobMode, ExportMode, LoroDoc, LoroError, LoroList, LoroMap,
     LoroResult, ToJson, TreeParentId, ID,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::ops::ControlFlow;
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
 
 #[test]
 fn tree_shallow_snapshot_roundtrips_and_blocks_checkout_before_the_shallow_root() -> LoroResult<()>

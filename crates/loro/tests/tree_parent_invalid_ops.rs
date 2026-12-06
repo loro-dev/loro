@@ -5,22 +5,23 @@
 //! unusable. Such imports are now rejected with `Err` and leave the doc untouched and
 //! usable, whichever way they arrive and whatever the importing doc has seen.
 
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+mod invalid_ops_support;
 
-use base64::Engine;
+use std::sync::Arc;
+
+use invalid_ops_support::{
+    assert_decode_err, assert_rejected_decode_err, assert_remote_sync, decode_base64,
+    doc_from_snapshot, doc_with_peer, json_op, single_change, DocSnapshot, Victim,
+};
 use loro::{
-    ExportMode, LoroDoc, LoroError, LoroValue, Subscription, TreeID, TreeParentId, UndoManager,
-    VersionVector,
+    ExportMode, IdSpan, ImportStatus, LoroDoc, LoroError, LoroValue, Subscription, TreeID,
+    TreeParentId, UndoManager, VersionVector,
 };
 use serde_json::{json, Value};
 
 /// Peer 1 creates the root node `0@1` in root tree "tree" (counter 0, lamport 0).
 fn base() -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc_with_peer(1);
     doc.get_tree("tree").create(None).unwrap();
     doc.commit();
     doc
@@ -28,25 +29,17 @@ fn base() -> LoroDoc {
 
 const TREE: &str = "cid:root-tree:Tree";
 
-fn forged(peers: Vec<&str>, id: &str, lamport: u64, deps: Vec<&str>, ops: Vec<Value>) -> String {
-    json!({
-        "schema_version": 1,
-        "start_version": {},
-        "peers": peers,
-        "changes": [{
-            "id": id,
-            "timestamp": 0,
-            "deps": deps,
-            "lamport": lamport,
-            "msg": null,
-            "ops": ops,
-        }]
-    })
-    .to_string()
+fn tree_op(counter: i64, content: Value) -> Value {
+    json_op(TREE, counter, content)
 }
 
-fn tree_op(counter: u32, content: Value) -> Value {
-    json!({"container": TREE, "counter": counter, "content": content})
+fn tree_victim(subscribed: bool, concurrent_edit: bool) -> Victim {
+    let doc = doc_from_snapshot(3, &base());
+    if concurrent_edit {
+        doc.get_tree("tree").create(None).unwrap();
+        doc.commit();
+    }
+    Victim::from_doc(doc, subscribed)
 }
 
 /// The shapes of an op naming a parent that exists in no history.
@@ -72,33 +65,33 @@ impl Shape {
     /// unknown parent id `999999@<peer>`.
     fn json(self) -> String {
         match self {
-            Shape::CreateSamePeer => forged(
-                vec!["1", "4242"],
+            Shape::CreateSamePeer => single_change(
+                &["1", "4242"],
                 "1@0",
+                &["0@0"],
                 1,
-                vec!["0@0"],
                 vec![tree_op(
                     1,
                     json!({"type": "create", "target": "1@0", "parent": "999999@1",
                            "fractional_index": "80"}),
                 )],
             ),
-            Shape::CreateNewPeer => forged(
-                vec!["1", "2", "4242"],
+            Shape::CreateNewPeer => single_change(
+                &["1", "2", "4242"],
                 "0@1",
+                &["0@0"],
                 1,
-                vec!["0@0"],
                 vec![tree_op(
                     0,
                     json!({"type": "create", "target": "0@1", "parent": "999999@2",
                            "fractional_index": "80"}),
                 )],
             ),
-            Shape::MoveSamePeer => forged(
-                vec!["1", "4242"],
+            Shape::MoveSamePeer => single_change(
+                &["1", "4242"],
                 "1@0",
+                &["0@0"],
                 1,
-                vec!["0@0"],
                 vec![tree_op(
                     1,
                     json!({"type": "move", "target": "0@0", "parent": "999999@1",
@@ -117,11 +110,7 @@ impl Shape {
             Shape::CreateNewPeer => (NEW_PEER_UPDATE, NEW_PEER_SNAPSHOT),
             Shape::MoveSamePeer => (MOVE_UPDATE, MOVE_SNAPSHOT),
         };
-        let engine = base64::engine::general_purpose::STANDARD;
-        (
-            engine.decode(update).unwrap(),
-            engine.decode(snapshot).unwrap(),
-        )
+        (decode_base64(update), decode_base64(snapshot))
     }
 }
 
@@ -131,68 +120,6 @@ const NEW_PEER_UPDATE: &str = "bG9ybwAAAAAAAAAAAAAAAFQzRM4ABF8AAQEBASMDAgAAAAAAA
 const NEW_PEER_SNAPSHOT: &str = "bG9ybwAAAAAAAAAAAAAAAPeekiYAA8gAAABMT1JPAAQiTRhgQIKNAAAAkgABAAEBEAEBAAEAAwkA8ScFAQAAAQAGAQQBAwAABQR0cmVlCQECAgEAAwEBgA4BBAIBAAIBAAIBEAIBAQAEAAAAAQcFAAJDAGIBAQEBIwMMAEIAAJIQCQAGYAAxAQECDQAPYwAa8BYIAAAAAAG/hD0AAgBmcgECAAACAHZ2AgICAQIAAEgArwC3AAQAAAAAAPFXg0ABAAAABQAAAAwAAAAAAAAAAAEAAAAAAQIAdnZG62fcpQAAAIsAAABMT1JPAAQiTRhgQIJLAAAA9wMAAgEABHRyZWUEAAAAAQwAAgABAAgcAEEABgCDKQBTAwEAAQElAEAEAgIBQgASBQcABQYA8AQJAQICAQADAQGAAAAADQApAAMAAAAAAOUCLnMBAAAABQAAAA0AAAEAAAAAAAAAAAAAAAEGAIMEdHJlZXGWJmtjAAAAAAAAAA==";
 const MOVE_UPDATE: &str = "bG9ybwAAAAAAAAAAAAAAAGeuUC4ABFUBAQEBARkCAQAAAAAAAACSEAAAAAAAAAABAQAAAAAABQEAAAEABgEEAQMAAAUEdHJlZQkBAgIBAAMBAYAOAQQCAQACAQACARACAQEACAAAAAABv4Q9";
 const MOVE_SNAPSHOT: &str = "bG9ybwAAAAAAAAAAAAAAAHONYmEAA5wAAABMT1JPAAACAAIBGAIBAAAAAAAAAJIQAAAAAAAAAQEAAAAAAAUBAAABAAYBBAEDAAAFBHRyZWUJAQICAQADAQGADgEEAgQAAgQAAgQQAgQBAAwAAAABAAAAAAG/hD0AAgBmcgEBAgACAHZ2AQEEAABYAGAAAwC2bBUQAQAAAAUAAAAMAAAAAAAAAAABAAAAAAACAHZ2lijVh3kAAABjAAAATE9STwAAAgEABHRyZWUEAAAAAAYAgwR0cmVlAwEAAAQCAAAFAAAAAAEABQECAAEAAAAADQACANmL6eUBAAAABQAAAA0AAAEAAAAAAAAAAAAAAAAGAIMEdHJlZXHVz2Y7AAAAAAAAAA==";
-
-/// A doc at `base()`, with an optional subscriber that counts events and an optional
-/// local edit concurrent to every hostile change.
-struct Victim {
-    doc: LoroDoc,
-    events: Arc<AtomicUsize>,
-    _sub: Option<Subscription>,
-}
-
-impl Victim {
-    fn new(subscribed: bool, concurrent_edit: bool) -> Self {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(3).unwrap();
-        doc.import(&base().export(ExportMode::Snapshot).unwrap())
-            .unwrap();
-        if concurrent_edit {
-            doc.get_tree("tree").create(None).unwrap();
-            doc.commit();
-        }
-        let events = Arc::new(AtomicUsize::new(0));
-        let sub = subscribed.then(|| {
-            let events = events.clone();
-            doc.subscribe_root(Arc::new(move |_| {
-                events.fetch_add(1, Ordering::SeqCst);
-            }))
-        });
-        Self {
-            doc,
-            events,
-            _sub: sub,
-        }
-    }
-}
-
-struct Before {
-    value: LoroValue,
-    vv: VersionVector,
-    state_vv: VersionVector,
-    events: usize,
-}
-
-impl Before {
-    fn of(v: &Victim) -> Self {
-        Self {
-            value: v.doc.get_deep_value(),
-            vv: v.doc.oplog_vv(),
-            state_vv: v.doc.state_vv(),
-            events: v.events.load(Ordering::SeqCst),
-        }
-    }
-
-    fn assert_unchanged(&self, v: &Victim) {
-        assert_eq!(v.doc.get_deep_value(), self.value);
-        assert_eq!(v.doc.oplog_vv(), self.vv);
-        assert_eq!(v.doc.state_vv(), self.state_vv);
-        assert_eq!(
-            v.events.load(Ordering::SeqCst),
-            self.events,
-            "no event fires"
-        );
-    }
-}
 
 /// The doc still accepts local edits, exports, and a valid remote update.
 fn assert_usable(doc: &LoroDoc) {
@@ -205,93 +132,60 @@ fn assert_usable(doc: &LoroDoc) {
     assert!(tree.contains(local));
     tree.get_value();
     doc.get_deep_value();
-
-    let remote = LoroDoc::new();
-    remote.set_peer_id(9).unwrap();
-    remote
-        .import(&doc.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
     doc.export(ExportMode::updates(&VersionVector::default()))
         .unwrap();
-    let remote_tree = remote.get_tree("tree");
-    remote_tree.create(local).unwrap();
-    remote.commit();
-    doc.import(&remote.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
-        .unwrap();
-    assert_eq!(doc.get_deep_value(), remote.get_deep_value());
+
+    assert_remote_sync(doc, ExportMode::Snapshot, Some(9), |remote| {
+        remote.get_tree("tree").create(local).unwrap();
+    });
 }
 
-fn assert_rejected(v: &Victim, result: Result<loro::ImportStatus, LoroError>, before: &Before) {
-    let err = result.expect_err("the import must be rejected");
-    assert!(
-        matches!(err, LoroError::DecodeError(_)),
-        "unexpected error: {err:?}"
-    );
-    before.assert_unchanged(v);
-    if v.doc.is_detached() {
-        v.doc.try_attach().unwrap();
+fn assert_rejected(v: &Victim, result: Result<ImportStatus, LoroError>, before: &DocSnapshot) {
+    assert_rejected_decode_err(&v.doc, result, before, assert_usable);
+}
+
+fn assert_all_shapes_rejected(import: impl Fn(&LoroDoc, Shape) -> Result<ImportStatus, LoroError>) {
+    for shape in SHAPES {
+        for subscribed in [true, false] {
+            for concurrent_edit in [false, true] {
+                let v = tree_victim(subscribed, concurrent_edit);
+                let before = DocSnapshot::of_victim(&v);
+                let result = import(&v.doc, shape);
+                assert_rejected(&v, result, &before);
+            }
+        }
     }
-    assert_usable(&v.doc);
 }
 
 #[test]
 fn update_is_rejected_with_and_without_subscriber() {
-    for shape in SHAPES {
-        for subscribed in [true, false] {
-            for concurrent_edit in [false, true] {
-                let v = Victim::new(subscribed, concurrent_edit);
-                let before = Before::of(&v);
-                let (update, _) = shape.blobs();
-                let result = v.doc.import(&update);
-                assert_rejected(&v, result, &before);
-            }
-        }
-    }
+    assert_all_shapes_rejected(|doc, shape| doc.import(&shape.blobs().0));
 }
 
 #[test]
 fn json_updates_are_rejected_with_and_without_subscriber() {
-    for shape in SHAPES {
-        for subscribed in [true, false] {
-            for concurrent_edit in [false, true] {
-                let v = Victim::new(subscribed, concurrent_edit);
-                let before = Before::of(&v);
-                let result = v.doc.import_json_updates(shape.json());
-                assert_rejected(&v, result, &before);
-            }
-        }
-    }
+    assert_all_shapes_rejected(|doc, shape| doc.import_json_updates(shape.json()));
 }
 
 #[test]
 fn snapshot_is_rejected_with_and_without_subscriber() {
     // The doc is not empty, so the snapshot is imported as changes.
-    for shape in SHAPES {
-        for subscribed in [true, false] {
-            for concurrent_edit in [false, true] {
-                let v = Victim::new(subscribed, concurrent_edit);
-                let before = Before::of(&v);
-                let (_, snapshot) = shape.blobs();
-                let result = v.doc.import(&snapshot);
-                assert_rejected(&v, result, &before);
-            }
-        }
-    }
+    assert_all_shapes_rejected(|doc, shape| doc.import(&shape.blobs().1));
 }
 
 #[test]
 fn rejected_when_detached() {
     for shape in SHAPES {
-        let v = Victim::new(false, false);
+        let v = tree_victim(false, false);
         v.doc.detach();
-        let before = Before::of(&v);
+        let before = DocSnapshot::of_victim(&v);
         let (update, _) = shape.blobs();
         let result = v.doc.import(&update);
         assert_rejected(&v, result, &before);
 
-        let v = Victim::new(false, false);
+        let v = tree_victim(false, false);
         v.doc.detach();
-        let before = Before::of(&v);
+        let before = DocSnapshot::of_victim(&v);
         let result = v.doc.import_json_updates(shape.json());
         assert_rejected(&v, result, &before);
     }
@@ -301,13 +195,10 @@ fn rejected_when_detached() {
 fn rejected_batch_keeps_the_doc_unchanged() {
     for shape in SHAPES {
         for subscribed in [true, false] {
-            let v = Victim::new(subscribed, false);
-            let before = Before::of(&v);
+            let v = tree_victim(subscribed, false);
+            let before = DocSnapshot::of_victim(&v);
             // A valid update from another peer, then the hostile one.
-            let peer = LoroDoc::new();
-            peer.set_peer_id(9).unwrap();
-            peer.import(&v.doc.export(ExportMode::Snapshot).unwrap())
-                .unwrap();
+            let peer = doc_from_snapshot(9, &v.doc);
             peer.get_tree("tree").create(None).unwrap();
             peer.commit();
             let valid = peer.export(ExportMode::updates(&v.doc.oplog_vv())).unwrap();
@@ -320,15 +211,15 @@ fn rejected_batch_keeps_the_doc_unchanged() {
 
 #[test]
 fn hostile_change_in_a_multi_change_update_rolls_everything_back() {
-    let v = Victim::new(true, false);
-    let before = Before::of(&v);
+    let v = tree_victim(true, false);
+    let before = DocSnapshot::of_victim(&v);
     // One change by peer 9: an honest create under peer 1's root node, then a create
     // under a parent that never existed.
-    let json = forged(
-        vec!["9", "1", "4242"],
+    let json = single_change(
+        &["9", "1", "4242"],
         "0@0",
+        &["0@1"],
         1,
-        vec!["0@1"],
         vec![
             tree_op(
                 0,
@@ -353,11 +244,7 @@ fn hostile_change_in_a_multi_change_update_rolls_everything_back() {
 fn parent_known_only_through_a_concurrent_change_is_rejected_on_every_peer() {
     // Peer 2 creates `0@2` under the root; the hostile change (peer 1, depends on the
     // base only) creates a child of `0@2`.
-    let peer2 = LoroDoc::new();
-    peer2.set_peer_id(2).unwrap();
-    peer2
-        .import(&base().export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    let peer2 = doc_from_snapshot(2, &base());
     let node = peer2
         .get_tree("tree")
         .create(TreeParentId::Node(TreeID::new(1, 0)))
@@ -367,11 +254,11 @@ fn parent_known_only_through_a_concurrent_change_is_rejected_on_every_peer() {
     let concurrent = peer2
         .export(ExportMode::updates(&base().oplog_vv()))
         .unwrap();
-    let hostile = forged(
-        vec!["1", "2"],
+    let hostile = single_change(
+        &["1", "2"],
         "1@0",
+        &["0@0"],
         1,
-        vec!["0@0"],
         vec![tree_op(
             1,
             json!({"type": "create", "target": "1@0", "parent": "0@1",
@@ -381,20 +268,19 @@ fn parent_known_only_through_a_concurrent_change_is_rejected_on_every_peer() {
 
     for subscribed in [true, false] {
         // Peer A already has the concurrent change; peer B does not.
-        let a = Victim::new(subscribed, false);
+        let a = tree_victim(subscribed, false);
         a.doc.import(&concurrent).unwrap();
-        let before_a = Before::of(&a);
+        let before_a = DocSnapshot::of_victim(&a);
         let result = a.doc.import_json_updates(hostile.clone());
         assert_rejected(&a, result, &before_a);
 
-        let b = Victim::new(subscribed, false);
-        let before_b = Before::of(&b);
+        let b = tree_victim(subscribed, false);
+        let before_b = DocSnapshot::of_victim(&b);
         let result = b.doc.import_json_updates(hostile.clone());
         assert_rejected(&b, result, &before_b);
         b.doc.import(&concurrent).unwrap();
         // Arriving in the other order changes nothing.
-        let result = b.doc.import_json_updates(hostile.clone());
-        assert!(result.is_err());
+        assert!(b.doc.import_json_updates(hostile.clone()).is_err());
     }
 }
 
@@ -402,12 +288,10 @@ fn parent_known_only_through_a_concurrent_change_is_rejected_on_every_peer() {
 /// the same state.
 #[test]
 fn peers_converge_whatever_the_arrival_order() {
-    let base_vv = base().oplog_vv();
-    let snapshot = base().export(ExportMode::Snapshot).unwrap();
+    let base_doc = base();
+    let base_vv = base_doc.oplog_vv();
 
-    let p2 = LoroDoc::new();
-    p2.set_peer_id(2).unwrap();
-    p2.import(&snapshot).unwrap();
+    let p2 = doc_from_snapshot(2, &base_doc);
     let n2 = p2
         .get_tree("tree")
         .create(TreeParentId::Node(TreeID::new(1, 0)))
@@ -416,9 +300,7 @@ fn peers_converge_whatever_the_arrival_order() {
     let valid1 = p2.export(ExportMode::updates(&base_vv)).unwrap();
     let p2_vv = p2.oplog_vv();
 
-    let p4 = LoroDoc::new();
-    p4.set_peer_id(4).unwrap();
-    p4.import(&snapshot).unwrap();
+    let p4 = doc_from_snapshot(4, &base_doc);
     p4.import(&valid1).unwrap();
     p4.get_tree("tree").create(n2).unwrap();
     p4.commit();
@@ -446,7 +328,7 @@ fn peers_converge_whatever_the_arrival_order() {
 
     let mut expected: Option<(LoroValue, VersionVector)> = None;
     for (n, order) in orders.iter().enumerate() {
-        let v = Victim::new(n % 2 == 0, false);
+        let v = tree_victim(n % 2 == 0, false);
         for &i in order {
             let result = v.doc.import(&updates[i]);
             if i >= 2 {
@@ -481,21 +363,18 @@ fn assert_accepted_everywhere(from: &LoroDoc, json: bool) {
             let schema = from
                 .export_json_updates(&VersionVector::default(), &from.oplog_vv())
                 .unwrap();
-            let doc = LoroDoc::new();
-            doc.set_peer_id(77).unwrap();
+            let doc = doc_with_peer(77);
             let _sub = subscribed.then(|| doc.subscribe_root(Arc::new(|_| {})));
             doc.import_json_updates(schema).unwrap();
             assert_eq!(doc.get_deep_value(), from.get_deep_value());
         }
         for blob in blobs.drain(..) {
-            let doc = LoroDoc::new();
-            doc.set_peer_id(77).unwrap();
+            let doc = doc_with_peer(77);
             let _sub = subscribed.then(|| doc.subscribe_root(Arc::new(|_| {})));
             doc.import(&blob).unwrap();
             assert_eq!(doc.get_deep_value(), from.get_deep_value());
             // And through the non-empty path.
-            let doc = LoroDoc::new();
-            doc.set_peer_id(78).unwrap();
+            let doc = doc_with_peer(78);
             let _sub = subscribed.then(|| doc.subscribe_root(Arc::new(|_| {})));
             doc.get_tree("other").create(None).unwrap();
             doc.commit();
@@ -510,8 +389,7 @@ fn assert_accepted_everywhere(from: &LoroDoc, json: bool) {
 
 #[test]
 fn parent_created_earlier_in_the_same_change_is_accepted() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc_with_peer(1);
     let tree = doc.get_tree("tree");
     let a = tree.create(None).unwrap();
     let b = tree.create(a).unwrap();
@@ -526,19 +404,13 @@ fn parent_created_earlier_in_the_same_change_is_accepted() {
 #[test]
 fn parent_created_by_another_peer_earlier_in_history_is_accepted() {
     let doc1 = base();
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2).unwrap();
-    doc2.import(&doc1.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    let doc2 = doc_from_snapshot(2, &doc1);
     let n2 = doc2
         .get_tree("tree")
         .create(TreeParentId::Node(TreeID::new(1, 0)))
         .unwrap();
     doc2.commit();
-    let doc3 = LoroDoc::new();
-    doc3.set_peer_id(3).unwrap();
-    doc3.import(&doc2.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    let doc3 = doc_from_snapshot(3, &doc2);
     let n3 = doc3.get_tree("tree").create(n2).unwrap();
     doc3.commit();
     // Peer 1 moves its own node under a node created by peer 3.
@@ -551,8 +423,7 @@ fn parent_created_by_another_peer_earlier_in_history_is_accepted() {
 
 #[test]
 fn moves_to_root_and_into_deleted_nodes_are_accepted() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc_with_peer(1);
     let tree = doc.get_tree("tree");
     let a = tree.create(None).unwrap();
     let b = tree.create(a).unwrap();
@@ -571,14 +442,8 @@ fn moves_to_root_and_into_deleted_nodes_are_accepted() {
 #[test]
 fn concurrent_delete_of_the_parent_is_accepted() {
     let doc1 = base();
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2).unwrap();
-    doc2.import(&doc1.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    let doc3 = LoroDoc::new();
-    doc3.set_peer_id(3).unwrap();
-    doc3.import(&doc1.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    let doc2 = doc_from_snapshot(2, &doc1);
+    let doc3 = doc_from_snapshot(3, &doc1);
     let root = TreeID::new(1, 0);
 
     // Peer 2 deletes the parent while peer 3 creates a child in it.
@@ -588,8 +453,7 @@ fn concurrent_delete_of_the_parent_is_accepted() {
     doc3.commit();
 
     for subscribed in [true, false] {
-        let docs = [&doc2, &doc3];
-        let fresh: Vec<LoroDoc> = docs
+        let fresh: Vec<LoroDoc> = [&doc2, &doc3]
             .iter()
             .map(|d| {
                 let f = LoroDoc::new();
@@ -625,8 +489,7 @@ fn concurrent_delete_of_the_parent_is_accepted() {
 /// change naming it as its parent is honest.
 #[test]
 fn parent_revived_by_undo_is_accepted() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc_with_peer(1);
     let mut undo = UndoManager::new(&doc);
     let tree = doc.get_tree("tree");
     let a = tree.create(None).unwrap();
@@ -647,8 +510,7 @@ fn parent_revived_by_undo_is_accepted() {
 /// `apply_diff` creates nodes with ids of its own ops.
 #[test]
 fn parent_created_by_apply_diff_is_accepted() {
-    let src = LoroDoc::new();
-    src.set_peer_id(1).unwrap();
+    let src = doc_with_peer(1);
     let tree = src.get_tree("tree");
     let n1 = tree.create(None).unwrap();
     tree.create(n1).unwrap();
@@ -657,8 +519,7 @@ fn parent_created_by_apply_diff_is_accepted() {
         .diff(&Default::default(), &src.state_frontiers())
         .unwrap();
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(20).unwrap();
+    let doc = doc_with_peer(20);
     doc.apply_diff(diff).unwrap();
     doc.commit();
     let tree = doc.get_tree("tree");
@@ -683,17 +544,12 @@ fn parent_before_a_shallow_root_is_accepted_and_an_unknown_one_is_rejected() {
         .export(ExportMode::shallow_snapshot(&src.oplog_frontiers()))
         .unwrap();
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(5).unwrap();
+    let doc = doc_with_peer(5);
     doc.import(&shallow).unwrap();
     let _sub = doc.subscribe_root(Arc::new(|_| {}));
 
     // Honest changes after the shallow root, under nodes created before it.
-    let editor = LoroDoc::new();
-    editor.set_peer_id(6).unwrap();
-    editor
-        .import(&src.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    let editor = doc_from_snapshot(6, &src);
     editor.get_tree("tree").create(kept).unwrap();
     editor.get_tree("tree").create(root).unwrap();
     editor.commit();
@@ -707,20 +563,19 @@ fn parent_before_a_shallow_root_is_accepted_and_an_unknown_one_is_rejected() {
     // The same change shape under a parent that never existed.
     let last = doc.oplog_frontiers();
     let counter = doc.oplog_vv().get(&6).copied().unwrap_or(0);
-    let hostile = forged(
-        vec!["6", "4242"],
+    let hostile = single_change(
+        &["6", "4242"],
         &format!("{counter}@0"),
+        &[&format!("{}@0", counter - 1)],
         100,
-        vec![&format!("{}@{}", counter - 1, "0")],
         vec![tree_op(
-            counter as u32,
+            counter as i64,
             json!({"type": "create", "target": format!("{counter}@0"),
                    "parent": "999999@1", "fractional_index": "80"}),
         )],
     );
     let before = doc.get_deep_value();
-    let err = doc.import_json_updates(hostile).unwrap_err();
-    assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
+    assert_decode_err(doc.import_json_updates(hostile));
     assert_eq!(doc.get_deep_value(), before);
     assert_eq!(doc.oplog_frontiers(), last);
     doc.get_tree("tree").create(root).unwrap();
@@ -736,14 +591,13 @@ fn parent_before_a_shallow_root_is_accepted_and_an_unknown_one_is_rejected() {
 /// No subscriber: the event of such a `Move` panics on its own, before and after the
 /// parent check (its metadata container has no known parent).
 fn legacy_reused_target_doc() -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7).unwrap();
+    let doc = doc_with_peer(7);
     // Peer 2 brings back node `5@99`, whose original `Create` it never had.
-    let revive = forged(
-        vec!["2", "99"],
+    let revive = single_change(
+        &["2", "99"],
         "0@0",
+        &[],
         0,
-        vec![],
         vec![tree_op(
             0,
             json!({"type": "move", "target": "5@1", "parent": null,
@@ -752,11 +606,11 @@ fn legacy_reused_target_doc() -> LoroDoc {
     );
     doc.import_json_updates(revive).unwrap();
     // A later change of peer 2 creates a child under it.
-    let child = forged(
-        vec!["2", "99"],
+    let child = single_change(
+        &["2", "99"],
         "1@0",
+        &["0@0"],
         1,
-        vec!["0@0"],
         vec![tree_op(
             1,
             json!({"type": "create", "target": "1@0", "parent": "5@1",
@@ -781,11 +635,6 @@ fn assert_accepted_unsubscribed(from: &LoroDoc) {
     let json = from
         .export_json_updates(&VersionVector::default(), &from.oplog_vv())
         .unwrap();
-    let fresh = |peer| {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(peer).unwrap();
-        doc
-    };
     let check = |doc: &LoroDoc| {
         assert_eq!(
             doc.get_tree("tree").get_value(),
@@ -793,33 +642,33 @@ fn assert_accepted_unsubscribed(from: &LoroDoc) {
         )
     };
     for blob in [&updates, &snapshot] {
-        let doc = fresh(77);
+        let doc = doc_with_peer(77);
         doc.import(blob).unwrap();
         check(&doc);
-        let doc = fresh(78);
+        let doc = doc_with_peer(78);
         doc.get_tree("other").create(None).unwrap();
         doc.commit();
         doc.import(blob).unwrap();
         check(&doc);
-        let doc = fresh(79);
+        let doc = doc_with_peer(79);
         doc.detach();
         doc.import(blob).unwrap();
         doc.try_checkout_to_latest().unwrap();
         check(&doc);
     }
-    let doc = fresh(80);
+    let doc = doc_with_peer(80);
     doc.import_json_updates(json).unwrap();
     check(&doc);
-    let doc = fresh(81);
+    let doc = doc_with_peer(81);
     doc.import_batch(std::slice::from_ref(&updates)).unwrap();
     check(&doc);
     // One op at a time, in reverse: everything waits as pending until the first.
-    let doc = fresh(82);
+    let doc = doc_with_peer(82);
     let mut parts = Vec::new();
     for (&peer, &end) in from.oplog_vv().iter() {
         for c in 0..end {
             parts.push(
-                from.export(ExportMode::updates_in_range(vec![loro::IdSpan::new(
+                from.export(ExportMode::updates_in_range(vec![IdSpan::new(
                     peer,
                     c,
                     c + 1,
@@ -839,11 +688,7 @@ fn parent_known_only_through_an_earlier_op_on_it_is_accepted() {
     let doc = legacy_reused_target_doc();
     assert_accepted_unsubscribed(&doc);
     // A third peer, which has the history, moves a node under it and creates one.
-    let editor = LoroDoc::new();
-    editor.set_peer_id(8).unwrap();
-    editor
-        .import(&doc.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    let editor = doc_from_snapshot(8, &doc);
     let tree = editor.get_tree("tree");
     let n = tree.create(TreeID::new(99, 5)).unwrap();
     tree.mov(TreeID::new(2, 1), n).unwrap();
@@ -859,23 +704,20 @@ fn parent_known_only_through_an_earlier_op_on_it_is_accepted() {
 fn parent_known_only_through_a_concurrent_op_on_it_is_rejected() {
     let doc = legacy_reused_target_doc();
     // Peer 3, concurrent to all of peer 2, names `5@99` as its parent.
-    let hostile = forged(
-        vec!["3", "99"],
+    let hostile = single_change(
+        &["3", "99"],
         "0@0",
+        &[],
         0,
-        vec![],
         vec![tree_op(
             0,
             json!({"type": "create", "target": "0@0", "parent": "5@1",
                    "fractional_index": "80"}),
         )],
     );
-    let before = doc.get_deep_value();
-    let vv = doc.oplog_vv();
-    let err = doc.import_json_updates(hostile).unwrap_err();
-    assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
-    assert_eq!(doc.get_deep_value(), before);
-    assert_eq!(doc.oplog_vv(), vv);
+    let before = DocSnapshot::of(&doc);
+    assert_decode_err(doc.import_json_updates(hostile));
+    before.assert_unchanged(&doc);
     doc.get_tree("tree").create(None).unwrap();
     doc.commit();
 }
@@ -885,8 +727,7 @@ fn parent_known_only_through_a_concurrent_op_on_it_is_rejected() {
 /// and under their revived children, are honest on every peer.
 #[test]
 fn parents_revived_by_undo_redo_and_revert_are_accepted() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc_with_peer(1);
     let mut undo = UndoManager::new(&doc);
     let tree = doc.get_tree("tree");
     let a = tree.create(None).unwrap();
@@ -908,8 +749,7 @@ fn parents_revived_by_undo_redo_and_revert_are_accepted() {
     assert!(tree.contains(c));
 
     // Another peer that has only the exported history writes under them.
-    let other = LoroDoc::new();
-    other.set_peer_id(2).unwrap();
+    let other = doc_with_peer(2);
     other
         .import(
             &doc.export(ExportMode::updates(&VersionVector::default()))
@@ -933,25 +773,20 @@ fn parents_revived_by_undo_redo_and_revert_are_accepted() {
 #[test]
 fn delete_of_an_unknown_node_is_rejected() {
     for (subscribed, detached) in [(true, false), (false, false), (false, true)] {
-        let v = Victim::new(subscribed, false);
+        let v = tree_victim(subscribed, false);
         if detached {
             v.doc.detach();
         }
-        let before = Before::of(&v);
-        let hostile = forged(
-            vec!["1", "4242"],
+        let before = DocSnapshot::of_victim(&v);
+        let hostile = single_change(
+            &["1", "4242"],
             "1@0",
+            &["0@0"],
             1,
-            vec!["0@0"],
             vec![tree_op(1, json!({"type": "delete", "target": "999999@1"}))],
         );
-        let err = v.doc.import_json_updates(hostile).unwrap_err();
-        assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
-        before.assert_unchanged(&v);
-        if v.doc.is_detached() {
-            v.doc.try_attach().unwrap();
-        }
-        assert_usable(&v.doc);
+        let result = v.doc.import_json_updates(hostile);
+        assert_rejected(&v, result, &before);
     }
 }
 
@@ -970,11 +805,7 @@ fn deletes_of_known_nodes_are_accepted() {
         .export(ExportMode::shallow_snapshot(&src.oplog_frontiers()))
         .unwrap();
 
-    let editor = LoroDoc::new();
-    editor.set_peer_id(6).unwrap();
-    editor
-        .import(&src.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    let editor = doc_from_snapshot(6, &src);
     let tree = editor.get_tree("tree");
     tree.delete(a).unwrap();
     let c = tree.create(None).unwrap();
@@ -982,8 +813,7 @@ fn deletes_of_known_nodes_are_accepted() {
     editor.commit();
     assert_accepted_everywhere(&editor, true);
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(5).unwrap();
+    let doc = doc_with_peer(5);
     doc.import(&shallow).unwrap();
     let _sub = doc.subscribe_root(Arc::new(|_| {}));
     doc.import(&editor.export(ExportMode::updates(&src.oplog_vv())).unwrap())

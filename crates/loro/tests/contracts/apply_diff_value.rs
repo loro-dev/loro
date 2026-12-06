@@ -1,3 +1,4 @@
+use crate::common::{text_insert, text_retain};
 use std::borrow::Cow;
 use std::iter::FromIterator;
 
@@ -8,20 +9,6 @@ use loro::{
 };
 use rustc_hash::FxHashMap;
 use serde_json::json;
-
-fn text_insert(insert: &str, attributes: Option<FxHashMap<String, LoroValue>>) -> TextDelta {
-    TextDelta::Insert {
-        insert: insert.to_string(),
-        attributes,
-    }
-}
-
-fn text_retain(retain: usize) -> TextDelta {
-    TextDelta::Retain {
-        retain,
-        attributes: None,
-    }
-}
 
 #[test]
 fn apply_diff_shallow_updates_strings_lists_and_maps() -> anyhow::Result<()> {

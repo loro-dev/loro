@@ -1,9 +1,8 @@
-use generic_btree::{rle::HasLength, rle::Sliceable as _, Cursor};
-use loro_common::{ContainerID, InternalString, LoroError, LoroResult, LoroValue, ID};
+use generic_btree::rle::{HasLength, Sliceable as _};
+use loro_common::{InternalString, LoroResult, LoroValue, ID};
 use loro_delta::{DeltaRope, DeltaRopeBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use std::ops::Range;
 use std::sync::{Arc, Weak};
 
 use crate::{
@@ -11,16 +10,13 @@ use crate::{
         idx::ContainerIdx,
         list::list_op,
         richtext::{
-            config::StyleConfigMap,
-            richtext_state::{DrainInfo, EntityRanges, IterRangeItem, PosType, RichtextStateChunk},
-            AnchorType, RichtextState as InnerState, StyleKey, StyleOp, Styles,
+            richtext_state::{DrainInfo, IterRangeItem, RichtextStateChunk},
+            AnchorType, RichtextState as InnerState, StyleOp,
         },
     },
     delta::{StyleMeta, StyleMetaItem},
-    event::{Diff, Index, InternalDiff, TextDiff},
-    handler::TextDelta,
+    event::{Diff, InternalDiff, TextDiff},
     op::{Op, RawOp},
-    sync::RwLock,
     utils::{lazy::LazyLoad, string_slice::StringSlice},
     LoroDocInner,
 };
@@ -38,10 +34,9 @@ fn snapshot_scalar_count(s: &str) -> usize {
     s.chars().count()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RichtextState {
     idx: ContainerIdx,
-    config: Arc<RwLock<StyleConfigMap>>,
     state: LazyLoad<RichtextStateLoader, InnerState>,
     /// This is used to indicate whether the richtext state is changed, so the downstream has an easy way to cache
     /// NOTE: We need to ensure the invariance that the version id is always increased when the richtext state is changed
@@ -55,10 +50,9 @@ struct Pos {
 
 impl RichtextState {
     #[inline]
-    pub fn new(idx: ContainerIdx, config: Arc<RwLock<StyleConfigMap>>) -> Self {
+    pub fn new(idx: ContainerIdx) -> Self {
         Self {
             idx,
-            config,
             state: LazyLoad::Src(Default::default()),
             version_id: 0,
         }
@@ -99,67 +93,15 @@ impl RichtextState {
         }
     }
 
-    pub(crate) fn diagnose(&self) {
+    fn iter_chunks(&self) -> impl Iterator<Item = &RichtextStateChunk> + '_ {
         match &self.state {
-            LazyLoad::Src(_) => {}
-            LazyLoad::Dst(d) => d.diagnose(),
-        }
-    }
-
-    #[allow(unused)]
-    pub(crate) fn get_text_slice_by_event_index(
-        &mut self,
-        pos: usize,
-        len: usize,
-    ) -> LoroResult<String> {
-        self.state.get_mut().get_text_slice_by_event_index(pos, len)
-    }
-
-    pub(crate) fn slice_delta(
-        &mut self,
-        start_index: usize,
-        end_index: usize,
-        pos_type: PosType,
-    ) -> LoroResult<Vec<(String, StyleMeta)>> {
-        self.state
-            .get_mut()
-            .slice_delta(start_index, end_index, pos_type)
-    }
-
-    #[allow(unused)]
-    pub(crate) fn get_char_by_event_index(&mut self, pos: usize) -> Result<char, ()> {
-        self.state.get_mut().get_char_by_event_index(pos)
-    }
-
-    pub(crate) fn iter(&mut self, mut callback: impl FnMut(&str) -> bool) {
-        for span in self.state.get_mut().iter_chunk() {
-            match span {
-                RichtextStateChunk::Text(text_chunk) => {
-                    if !callback(text_chunk.as_str()) {
-                        return;
-                    }
-                }
-                RichtextStateChunk::Style { .. } => {}
-            }
+            LazyLoad::Src(s) => either::Either::Left(s.elements.iter()),
+            LazyLoad::Dst(s) => either::Either::Right(s.iter_chunk()),
         }
     }
 
     pub(crate) fn iter_raw(&self, callback: &mut dyn FnMut(&RichtextStateChunk)) {
-        let iter: &mut dyn Iterator<Item = &RichtextStateChunk>;
-        let mut a;
-        let mut b;
-        match &self.state {
-            LazyLoad::Src(s) => {
-                a = Some(s.elements.iter());
-                iter = &mut *a.as_mut().unwrap();
-            }
-            LazyLoad::Dst(s) => {
-                b = Some(s.iter_chunk());
-                iter = &mut *b.as_mut().unwrap();
-            }
-        }
-
-        for c in iter {
+        for c in self.iter_chunks() {
             callback(c);
         }
     }
@@ -213,22 +155,8 @@ impl RichtextState {
     }
 
     pub fn get_index_of_id(&self, id: ID) -> Option<usize> {
-        let iter: &mut dyn Iterator<Item = &RichtextStateChunk>;
-        let mut a;
-        let mut b;
-        match &self.state {
-            LazyLoad::Src(s) => {
-                a = Some(s.elements.iter());
-                iter = &mut *a.as_mut().unwrap();
-            }
-            LazyLoad::Dst(s) => {
-                b = Some(s.iter_chunk());
-                iter = &mut *b.as_mut().unwrap();
-            }
-        }
-
         let mut index = 0;
-        for elem in iter {
+        for elem in self.iter_chunks() {
             let span = elem.get_id_span();
             if span.contains(id) {
                 return Some(index + (id.counter - span.counter.start) as usize);
@@ -241,22 +169,8 @@ impl RichtextState {
     }
 
     pub fn get_text_index_of_id(&self, id: ID, use_event_index: bool) -> Option<usize> {
-        let iter: &mut dyn Iterator<Item = &RichtextStateChunk>;
-        let mut a;
-        let mut b;
-        match &self.state {
-            LazyLoad::Src(s) => {
-                a = Some(s.elements.iter());
-                iter = &mut *a.as_mut().unwrap();
-            }
-            LazyLoad::Dst(s) => {
-                b = Some(s.iter_chunk());
-                iter = &mut *b.as_mut().unwrap();
-            }
-        }
-
         let mut index = 0;
-        for elem in iter {
+        for elem in self.iter_chunks() {
             let span = elem.get_id_span();
             if span.contains(id) {
                 match elem {
@@ -290,23 +204,6 @@ impl RichtextState {
 
         None
     }
-
-    /// See [`InnerState::undo_style_overrides`]; positions are event positions.
-    pub(crate) fn undo_style_overrides(
-        &mut self,
-        in_step: impl Fn(&StyleOp) -> bool,
-        may_revert: impl Fn(&StyleOp) -> bool,
-        diff_styled: &[std::ops::Range<usize>],
-        has_step_ops: bool,
-    ) -> Option<crate::container::richtext::richtext_state::UndoStyleOverrides> {
-        self.state
-            .get_mut()
-            .undo_style_overrides(in_step, may_revert, diff_styled, has_step_ops)
-    }
-
-    pub(crate) fn get_delta(&mut self) -> Vec<TextDelta> {
-        self.state.get_mut().to_text_delta()
-    }
 }
 
 #[cfg(test)]
@@ -324,20 +221,20 @@ mod tests {
         let bold_key = StyleKey::Key("bold".into());
         let has_style = text
             .with_state(|state| {
-                let st = state.as_richtext_state_mut().unwrap();
+                let st = state.as_richtext_state_mut().unwrap().inner_mut();
                 let (entity_range, _) =
-                    st.get_entity_range_and_styles_at_range(1..3, PosType::Unicode);
-                Ok(st.has_style_key_in_entity_range(entity_range, &bold_key))
+                    st.get_entity_range_and_text_styles_at_range(1..3, PosType::Unicode);
+                Ok(st.range_has_style_key(entity_range, &bold_key))
             })
             .unwrap();
         assert!(has_style);
 
         let missing = text
             .with_state(|state| {
-                let st = state.as_richtext_state_mut().unwrap();
+                let st = state.as_richtext_state_mut().unwrap().inner_mut();
                 let (entity_range, _) =
-                    st.get_entity_range_and_styles_at_range(4..5, PosType::Unicode);
-                Ok(st.has_style_key_in_entity_range(entity_range, &bold_key))
+                    st.get_entity_range_and_text_styles_at_range(4..5, PosType::Unicode);
+                Ok(st.range_has_style_key(entity_range, &bold_key))
             })
             .unwrap();
         assert!(!missing);
@@ -357,20 +254,20 @@ mod tests {
 
         let has_style_across_segments = text
             .with_state(|state| {
-                let st = state.as_richtext_state_mut().unwrap();
+                let st = state.as_richtext_state_mut().unwrap().inner_mut();
                 let (entity_range, _) =
-                    st.get_entity_range_and_styles_at_range(0..5, PosType::Unicode);
-                Ok(st.has_style_key_in_entity_range(entity_range, &bold_key))
+                    st.get_entity_range_and_text_styles_at_range(0..5, PosType::Unicode);
+                Ok(st.range_has_style_key(entity_range, &bold_key))
             })
             .unwrap();
         assert!(has_style_across_segments);
 
         let gap_has_style = text
             .with_state(|state| {
-                let st = state.as_richtext_state_mut().unwrap();
+                let st = state.as_richtext_state_mut().unwrap().inner_mut();
                 let (entity_range, _) =
-                    st.get_entity_range_and_styles_at_range(6..7, PosType::Unicode);
-                Ok(st.has_style_key_in_entity_range(entity_range, &bold_key))
+                    st.get_entity_range_and_text_styles_at_range(6..7, PosType::Unicode);
+                Ok(st.range_has_style_key(entity_range, &bold_key))
             })
             .unwrap();
         assert!(!gap_has_style);
@@ -393,11 +290,12 @@ mod tests {
             },
             diff_calc::DiffMode,
             event::InternalDiff,
-            state::{richtext_state::TextDelta, ContainerState, DiffApplyContext, RichtextState},
+            handler::TextDelta,
+            state::{ContainerState, DiffApplyContext, RichtextState},
         };
 
         let idx = ContainerIdx::from_index_and_type(0, ContainerType::Text);
-        let mut state = RichtextState::new(idx, Default::default());
+        let mut state = RichtextState::new(idx);
         let doc = Weak::new();
         let ctx = || DiffApplyContext {
             mode: DiffMode::Checkout,
@@ -456,7 +354,9 @@ mod tests {
         state
             .apply_diff(InternalDiff::RichtextRaw(choppy), ctx())
             .unwrap();
-        state.check_consistency_between_content_and_style_ranges();
+        state
+            .inner_mut()
+            .check_consistency_between_content_and_style_ranges();
 
         // Now close the style anchor at the end; `unclosed_starts` must still hold its leaf.
         let end_entity = state.len_entity();
@@ -472,9 +372,11 @@ mod tests {
         state
             .apply_diff(InternalDiff::RichtextRaw(close), ctx())
             .unwrap();
-        state.check_consistency_between_content_and_style_ranges();
+        state
+            .inner_mut()
+            .check_consistency_between_content_and_style_ranges();
 
-        let delta = state.get_delta();
+        let delta = state.inner_mut().to_text_delta();
         assert_eq!(delta.len(), 1);
         match &delta[0] {
             TextDelta::Insert { insert, attributes } => {
@@ -487,39 +389,12 @@ mod tests {
     }
 }
 
-impl Clone for RichtextState {
-    fn clone(&self) -> Self {
-        Self {
-            idx: self.idx,
-            config: self.config.clone(),
-            state: self.state.clone(),
-            version_id: self.version_id,
-        }
-    }
-}
-
-impl ContainerState for RichtextState {
-    fn container_idx(&self) -> ContainerIdx {
-        self.idx
-    }
-
-    fn is_state_empty(&self) -> bool {
-        match &self.state {
-            LazyLoad::Src(s) => s.is_empty(),
-            LazyLoad::Dst(s) => s.is_empty(),
-        }
-    }
-
-    // TODO: refactor
-    fn apply_diff_and_convert(&mut self, diff: InternalDiff, _ctx: DiffApplyContext) -> Diff {
-        self.update_version();
-        let InternalDiff::RichtextRaw(richtext) = diff else {
-            unreachable!()
-        };
-
-        // tracing::info!("Self state = {:#?}", &self);
-        // PERF: compose delta
-        let mut ans: TextDiff = TextDiff::new();
+impl RichtextState {
+    fn apply_delta_incremental(
+        &mut self,
+        richtext: &DeltaRope<RichtextStateChunk, ()>,
+        mut event_out: Option<&mut TextDiff>,
+    ) {
         let mut style_delta: TextDiff = TextDiff::new();
         let mut style_starts: FxHashMap<Arc<StyleOp>, Pos> = FxHashMap::default();
         let mut entity_index = 0;
@@ -531,56 +406,45 @@ impl ContainerState for RichtextState {
                 }
                 loro_delta::DeltaItem::Replace { value, delete, .. } => {
                     if *delete > 0 {
-                        // Deletions
-                        let mut deleted_style_keys: FxHashSet<InternalString> =
-                            FxHashSet::default();
-                        let DrainInfo {
-                            start_event_index: start,
-                            end_event_index: end,
-                            affected_style_range,
-                        } = self.state.get_mut().drain_by_entity_index(
-                            entity_index,
-                            *delete,
-                            Some(&mut |c| match c {
-                                RichtextStateChunk::Style {
-                                    style,
-                                    anchor_type: AnchorType::Start,
-                                } => {
-                                    deleted_style_keys.insert(style.key.clone());
-                                }
-                                RichtextStateChunk::Style {
-                                    style,
-                                    anchor_type: AnchorType::End,
-                                } => {
-                                    deleted_style_keys.insert(style.key.clone());
-                                }
-                                _ => {}
-                            }),
-                        );
+                        if let Some(ans) = event_out.as_deref_mut() {
+                            let mut deleted_style_keys: FxHashSet<InternalString> =
+                                FxHashSet::default();
+                            let DrainInfo {
+                                start_event_index: start,
+                                end_event_index: end,
+                                affected_style_range,
+                            } = self.state.get_mut().drain_by_entity_index(
+                                entity_index,
+                                *delete,
+                                Some(&mut |c| {
+                                    if let RichtextStateChunk::Style { style, .. } = c {
+                                        deleted_style_keys.insert(style.key.clone());
+                                    }
+                                }),
+                            );
 
-                        if start > event_index {
-                            ans.push_retain(start - event_index, Default::default());
-                            event_index = start;
-                        }
+                            if start > event_index {
+                                ans.push_retain(start - event_index, Default::default());
+                                event_index = start;
+                            }
 
-                        if let Some((entity_range, event_range)) = affected_style_range {
-                            let mut delta: TextDiff = DeltaRopeBuilder::new()
-                                .retain(event_range.start, Default::default())
-                                .build();
-                            let mut entity_len_sum = 0;
-                            let expected_sum = entity_range.len();
+                            if let Some((entity_range, event_range)) = affected_style_range {
+                                let mut delta: TextDiff = DeltaRopeBuilder::new()
+                                    .retain(event_range.start, Default::default())
+                                    .build();
+                                let mut entity_len_sum = 0;
+                                let expected_sum = entity_range.len();
 
-                            for IterRangeItem {
-                                event_len,
-                                chunk,
-                                styles,
-                                entity_len,
-                                ..
-                            } in self.state.get_mut().iter_range(entity_range)
-                            {
-                                entity_len_sum += entity_len;
-                                match chunk {
-                                    RichtextStateChunk::Text(_) => {
+                                for IterRangeItem {
+                                    event_len,
+                                    chunk,
+                                    styles,
+                                    entity_len,
+                                    ..
+                                } in self.state.get_mut().iter_range(entity_range)
+                                {
+                                    entity_len_sum += entity_len;
+                                    if matches!(chunk, RichtextStateChunk::Text(_)) {
                                         let mut style_meta: StyleMeta = styles.into();
                                         for key in deleted_style_keys.iter() {
                                             if !style_meta.contains_key(key) {
@@ -599,37 +463,40 @@ impl ContainerState for RichtextState {
                                             style_meta.to_option_map().unwrap_or_default().into(),
                                         );
                                     }
-                                    RichtextStateChunk::Style { .. } => {}
                                 }
+
+                                debug_assert_eq!(entity_len_sum, expected_sum);
+                                delta.chop();
+                                style_delta.compose(&delta);
                             }
 
-                            debug_assert_eq!(entity_len_sum, expected_sum);
-                            delta.chop();
-                            style_delta.compose(&delta);
+                            ans.push_delete(end - start);
+                        } else {
+                            self.state
+                                .get_mut()
+                                .drain_by_entity_index(entity_index, *delete, None);
                         }
-
-                        ans.push_delete(end - start);
                     }
 
                     if value.rle_len() > 0 {
-                        // Insertions
                         match value {
                             RichtextStateChunk::Text(s) => {
                                 let (pos, styles) = self
                                     .state
                                     .get_mut()
                                     .insert_text_at_entity_index(entity_index, s.clone());
-                                let insert_styles =
-                                    StyleMeta::from(styles).to_option_map().unwrap_or_default();
-
-                                if pos > event_index {
-                                    ans.push_retain(pos - event_index, Default::default());
+                                if let Some(ans) = event_out.as_deref_mut() {
+                                    let insert_styles =
+                                        StyleMeta::from(styles).to_option_map().unwrap_or_default();
+                                    if pos > event_index {
+                                        ans.push_retain(pos - event_index, Default::default());
+                                    }
+                                    event_index = pos + s.event_len() as usize;
+                                    ans.push_insert(
+                                        StringSlice::from(s.bytes().clone()),
+                                        insert_styles.into(),
+                                    );
                                 }
-                                event_index = pos + s.event_len() as usize;
-                                ans.push_insert(
-                                    StringSlice::from(s.bytes().clone()),
-                                    insert_styles.into(),
-                                );
                             }
                             RichtextStateChunk::Style { anchor_type, style } => {
                                 let (new_event_index, anchor_leaf) =
@@ -639,13 +506,15 @@ impl ContainerState for RichtextState {
                                         *anchor_type,
                                     );
 
-                                if new_event_index > event_index {
-                                    ans.push_retain(
-                                        new_event_index - event_index,
-                                        Default::default(),
-                                    );
-                                    // inserting style anchor will not affect event_index's positions
-                                    event_index = new_event_index;
+                                if let Some(ans) = event_out.as_deref_mut() {
+                                    if new_event_index > event_index {
+                                        ans.push_retain(
+                                            new_event_index - event_index,
+                                            Default::default(),
+                                        );
+                                        // inserting style anchor will not affect event_index's positions
+                                        event_index = new_event_index;
+                                    }
                                 }
 
                                 match anchor_type {
@@ -664,28 +533,38 @@ impl ContainerState for RichtextState {
                                             entity_index: start_entity_index,
                                             event_index: start_event_index,
                                         } = self.get_style_start(&mut style_starts, style);
-                                        let mut delta: TextDiff = DeltaRopeBuilder::new()
-                                            .retain(start_event_index, Default::default())
-                                            .build();
                                         // we need to + 1 because we also need to annotate the end anchor
-                                        let event =
-                                            self.state.get_mut().annotate_style_range_with_event(
-                                                start_entity_index..entity_index + 1,
+                                        let range = start_entity_index..entity_index + 1;
+                                        if event_out.is_some() {
+                                            let mut delta: TextDiff = DeltaRopeBuilder::new()
+                                                .retain(start_event_index, Default::default())
+                                                .build();
+                                            let event = self
+                                                .state
+                                                .get_mut()
+                                                .annotate_style_range_with_event(
+                                                    range,
+                                                    style.clone(),
+                                                    anchor_leaf,
+                                                );
+                                            for (s, l) in event {
+                                                delta.push_retain(
+                                                    l,
+                                                    s.to_option_map().unwrap_or_default().into(),
+                                                );
+                                            }
+                                            delta.chop();
+                                            // Compose in anchor order with the removals: an
+                                            // annotation snapshots the range's styles, so a
+                                            // style removed after it must win.
+                                            style_delta.compose(&delta);
+                                        } else {
+                                            self.state.get_mut().annotate_style_range(
+                                                range,
                                                 style.clone(),
                                                 anchor_leaf,
                                             );
-                                        for (s, l) in event {
-                                            delta.push_retain(
-                                                l,
-                                                s.to_option_map().unwrap_or_default().into(),
-                                            );
                                         }
-
-                                        delta.chop();
-                                        // Compose in anchor order with the removals: an
-                                        // annotation snapshots the range's styles, so a
-                                        // style removed after it must win.
-                                        style_delta.compose(&delta);
                                     }
                                 }
                             }
@@ -697,8 +576,29 @@ impl ContainerState for RichtextState {
             }
         }
 
-        // self.check_consistency_between_content_and_style_ranges();
-        ans.compose(&style_delta);
+        if let Some(ans) = event_out {
+            ans.compose(&style_delta);
+        }
+    }
+}
+
+impl ContainerState for RichtextState {
+    fn container_idx(&self) -> ContainerIdx {
+        self.idx
+    }
+
+    fn is_state_empty(&self) -> bool {
+        self.is_empty()
+    }
+
+    fn apply_diff_and_convert(&mut self, diff: InternalDiff, _ctx: DiffApplyContext) -> Diff {
+        self.update_version();
+        let InternalDiff::RichtextRaw(richtext) = diff else {
+            unreachable!()
+        };
+
+        let mut ans: TextDiff = TextDiff::new();
+        self.apply_delta_incremental(&richtext, Some(&mut ans));
         Diff::Text(ans)
     }
 
@@ -708,38 +608,24 @@ impl ContainerState for RichtextState {
         };
 
         // Text items are addressed by entity index (style anchors included).
-        let mut cursor = 0usize;
-        let mut projected = match &self.state {
+        use crate::state::snapshot_codec::{
+            validate_sequence_delta_bounds, SequenceBoundsKind, SequenceOp,
+        };
+        let initial_len = match &self.state {
             LazyLoad::Src(s) => s.entity_index,
             LazyLoad::Dst(s) => s.len_entity(),
         };
-        for span in delta.iter() {
-            match span {
-                loro_delta::DeltaItem::Retain { len, .. } => {
-                    cursor += len;
-                    if cursor > projected {
-                        return Err(LoroError::DecodeError(
-                            format!(
-                                "text diff retains {cursor} items but state only has {projected}"
-                            )
-                            .into_boxed_str(),
-                        ));
-                    }
-                }
-                loro_delta::DeltaItem::Replace { value, delete, .. } => {
-                    if cursor + delete > projected {
-                        return Err(LoroError::DecodeError(
-                            format!("text diff deletes {delete} at {cursor} but state only has {projected}")
-                                .into_boxed_str(),
-                        ));
-                    }
-                    projected = projected - delete + value.rle_len();
-                    cursor += value.rle_len();
-                }
-            }
-        }
-
-        Ok(())
+        validate_sequence_delta_bounds(
+            SequenceBoundsKind::Text,
+            initial_len,
+            delta.iter().map(|span| match span {
+                loro_delta::DeltaItem::Retain { len, .. } => SequenceOp::Retain(*len),
+                loro_delta::DeltaItem::Replace { value, delete, .. } => SequenceOp::Replace {
+                    insert: value.rle_len(),
+                    delete: *delete,
+                },
+            }),
+        )
     }
 
     fn undo_record(&mut self, diff: &InternalDiff) -> super::undo_log::StateUndo {
@@ -891,56 +777,50 @@ impl ContainerState for RichtextState {
                 let mut cur = src_iter.next();
                 let mut cur_offset: usize = 0;
 
-                for span in richtext.iter() {
-                    match span {
-                        loro_delta::DeltaItem::Retain { len, .. } => {
-                            let mut left = *len;
-                            while left > 0 {
-                                let chunk = cur.expect("Delta retain exceeds source length");
-                                let chunk_len = chunk.rle_len();
-                                if chunk_len == 0 {
-                                    cur = src_iter.next();
-                                    cur_offset = 0;
-                                    continue;
-                                }
-                                let available = chunk_len - cur_offset;
-                                let take = left.min(available);
+                {
+                    let mut advance_src = |mut left: usize,
+                                           mut keep: Option<&mut Vec<RichtextStateChunk>>,
+                                           msg: &str| {
+                        while left > 0 {
+                            let chunk = cur.expect(msg);
+                            let chunk_len = chunk.rle_len();
+                            if chunk_len == 0 {
+                                cur = src_iter.next();
+                                cur_offset = 0;
+                                continue;
+                            }
+                            let available = chunk_len - cur_offset;
+                            let take = left.min(available);
+                            if let Some(out) = keep.as_deref_mut() {
                                 if take == chunk_len && cur_offset == 0 {
-                                    chunks.push(chunk.clone());
+                                    out.push(chunk.clone());
                                 } else {
-                                    chunks.push(chunk.slice(cur_offset..cur_offset + take));
+                                    out.push(chunk.slice(cur_offset..cur_offset + take));
                                 }
-
-                                left -= take;
-                                cur_offset += take;
-                                if cur_offset == chunk_len {
-                                    cur = src_iter.next();
-                                    cur_offset = 0;
-                                }
+                            }
+                            left -= take;
+                            cur_offset += take;
+                            if cur_offset == chunk_len {
+                                cur = src_iter.next();
+                                cur_offset = 0;
                             }
                         }
-                        loro_delta::DeltaItem::Replace { value, delete, .. } => {
-                            let mut left = *delete;
-                            while left > 0 {
-                                let chunk = cur.expect("Delta delete exceeds source length");
-                                let chunk_len = chunk.rle_len();
-                                if chunk_len == 0 {
-                                    cur = src_iter.next();
-                                    cur_offset = 0;
-                                    continue;
-                                }
-                                let available = chunk_len - cur_offset;
-                                let take = left.min(available);
-                                left -= take;
-                                cur_offset += take;
-                                if cur_offset == chunk_len {
-                                    cur = src_iter.next();
-                                    cur_offset = 0;
-                                }
-                            }
+                    };
 
-                            if value.rle_len() > 0 {
-                                chunks.push(value.clone());
+                    for span in richtext.iter() {
+                        match span {
+                            loro_delta::DeltaItem::Retain { len, .. } => {
+                                advance_src(
+                                    *len,
+                                    Some(&mut chunks),
+                                    "Delta retain exceeds source length",
+                                );
+                            }
+                            loro_delta::DeltaItem::Replace { value, delete, .. } => {
+                                advance_src(*delete, None, "Delta delete exceeds source length");
+                                if value.rle_len() > 0 {
+                                    chunks.push(value.clone());
+                                }
                             }
                         }
                     }
@@ -967,59 +847,7 @@ impl ContainerState for RichtextState {
             return Ok(());
         }
 
-        let mut style_starts: FxHashMap<Arc<StyleOp>, usize> = FxHashMap::default();
-        let mut entity_index = 0;
-        for span in richtext.iter() {
-            match span {
-                loro_delta::DeltaItem::Retain { len, .. } => {
-                    entity_index += len;
-                }
-                loro_delta::DeltaItem::Replace { value, delete, .. } => {
-                    if *delete > 0 {
-                        // Deletions
-                        self.state
-                            .get_mut()
-                            .drain_by_entity_index(entity_index, *delete, None);
-                    }
-                    if value.rle_len() > 0 {
-                        // Insertions
-                        match value {
-                            RichtextStateChunk::Text(s) => {
-                                self.state
-                                    .get_mut()
-                                    .insert_text_at_entity_index(entity_index, s.clone());
-                            }
-                            RichtextStateChunk::Style { style, anchor_type } => {
-                                let (_, anchor_leaf) =
-                                    self.state.get_mut().insert_style_anchor_at_entity_index(
-                                        entity_index,
-                                        style.clone(),
-                                        *anchor_type,
-                                    );
-
-                                if *anchor_type == AnchorType::Start {
-                                    style_starts.insert(style.clone(), entity_index);
-                                } else {
-                                    let start_pos = match style_starts.get(style) {
-                                        Some(x) => *x,
-                                        None => self.find_style_start_pos(style).entity_index,
-                                    };
-                                    // we need to + 1 because we also need to annotate the end anchor
-                                    self.state.get_mut().annotate_style_range(
-                                        start_pos..entity_index + 1,
-                                        style.clone(),
-                                        anchor_leaf,
-                                    );
-                                }
-                            }
-                        }
-                        entity_index += value.rle_len();
-                    }
-                }
-            }
-        }
-
-        // self.check_consistency_between_content_and_style_ranges()
+        self.apply_delta_incremental(&richtext, None);
         Ok(())
     }
 
@@ -1109,25 +937,9 @@ impl ContainerState for RichtextState {
         }
     }
 
-    #[doc = r" Get the index of the child container"]
-    #[allow(unused)]
-    fn get_child_index(&self, id: &ContainerID) -> Option<Index> {
-        None
-    }
-
-    #[allow(unused)]
-    fn get_child_containers(&self) -> Vec<ContainerID> {
-        Vec::new()
-    }
-
-    fn contains_child(&self, _id: &ContainerID) -> bool {
-        false
-    }
-
-    fn fork(&self, config: &crate::configure::Configure) -> Self {
+    fn fork(&self, _config: &crate::configure::Configure) -> Self {
         Self {
             idx: self.idx,
-            config: config.text_style_config.clone(),
             state: self.state.clone(),
             version_id: 0,
         }
@@ -1136,26 +948,6 @@ impl ContainerState for RichtextState {
 
 impl RichtextState {
     #[inline(always)]
-    pub fn len_utf8(&mut self) -> usize {
-        self.state.get_mut().len_utf8()
-    }
-
-    #[inline(always)]
-    pub fn len(&mut self, pos_type: PosType) -> usize {
-        self.state.get_mut().len(pos_type)
-    }
-
-    #[inline(always)]
-    pub(crate) fn validate_boundary(&mut self, pos: usize, pos_type: PosType) -> LoroResult<()> {
-        self.state.get_mut().validate_boundary(pos, pos_type)
-    }
-
-    #[inline(always)]
-    pub fn len_utf16(&mut self) -> usize {
-        self.state.get_mut().len_utf16()
-    }
-
-    #[inline(always)]
     pub fn len_entity(&self) -> usize {
         match &self.state {
             LazyLoad::Src(s) => s.entity_index,
@@ -1163,16 +955,22 @@ impl RichtextState {
         }
     }
 
+    #[inline]
     pub fn len_event(&mut self) -> usize {
-        if cfg!(feature = "wasm") {
-            self.len_utf16()
-        } else {
-            self.len_unicode()
-        }
+        self.state.get_mut().len_event()
     }
 
     #[inline]
-    #[allow(dead_code)]
+    pub fn len_unicode(&mut self) -> usize {
+        self.state.get_mut().len_unicode()
+    }
+
+    #[inline]
+    pub fn get_richtext_value(&mut self) -> LoroValue {
+        self.state.get_mut().get_richtext_value()
+    }
+
+    #[inline]
     pub(crate) fn has_styles(&self) -> bool {
         match &self.state {
             LazyLoad::Src(s) => s.has_style_anchors(),
@@ -1183,44 +981,6 @@ impl RichtextState {
     #[inline]
     pub(crate) fn is_empty_lazy_loader(&self) -> bool {
         matches!(&self.state, LazyLoad::Src(s) if s.elements.is_empty())
-    }
-
-    pub(crate) fn has_style_key_in_entity_range(
-        &mut self,
-        range: Range<usize>,
-        key: &StyleKey,
-    ) -> bool {
-        self.state.get_mut().range_has_style_key(range, key)
-    }
-
-    pub(crate) fn has_style_key_value_in_entity_range(
-        &mut self,
-        range: Range<usize>,
-        key: &str,
-        value: &LoroValue,
-    ) -> bool {
-        self.state
-            .get_mut()
-            .range_has_style_key_value(range, key, value)
-    }
-
-    /// Check if the content and style ranges are consistent.
-    ///
-    /// Panic if inconsistent.
-    #[allow(unused)]
-    pub(crate) fn check_consistency_between_content_and_style_ranges(&mut self) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-
-        self.state
-            .get_mut()
-            .check_consistency_between_content_and_style_ranges();
-    }
-
-    #[inline]
-    pub fn len_unicode(&mut self) -> usize {
-        self.state.get_mut().len_unicode()
     }
 
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
@@ -1255,96 +1015,14 @@ impl RichtextState {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn inner_state_mut(&mut self) -> &mut InnerState {
+    #[inline]
+    pub(crate) fn inner_mut(&mut self) -> &mut InnerState {
         self.state.get_mut()
     }
 
-    #[inline]
-    pub(crate) fn get_entity_index_for_text_insert(
-        &mut self,
-        index: usize,
-        pos_type: PosType,
-    ) -> Result<(usize, Option<Cursor>), LoroError> {
-        self.state
-            .get_mut()
-            .get_entity_index_for_text_insert(index, pos_type)
-    }
-
-    #[inline]
-    pub(crate) fn get_event_index_by_cursor(&mut self, cursor: Cursor) -> usize {
-        self.state.get_mut().cursor_to_event_index_cached(cursor)
-    }
-
-    pub(crate) fn get_entity_range_and_styles_at_range(
-        &mut self,
-        range: Range<usize>,
-        pos_type: PosType,
-    ) -> (Range<usize>, Option<&Styles>) {
-        self.state
-            .get_mut()
-            .get_entity_range_and_text_styles_at_range(range, pos_type)
-    }
-
-    #[inline]
-    pub(crate) fn get_styles_at_entity_index(&mut self, entity_index: usize) -> StyleMeta {
-        self.state
-            .get_mut()
-            .get_styles_at_entity_index_for_insert(entity_index)
-    }
-
-    #[inline]
-    pub(crate) fn get_text_entity_ranges_in_event_index_range(
-        &mut self,
-        pos: usize,
-        len: usize,
-    ) -> LoroResult<EntityRanges> {
-        self.state
-            .get_mut()
-            .get_text_entity_ranges(pos, len, PosType::Event)
-    }
-
-    #[inline]
-    pub fn get_richtext_value(&mut self) -> LoroValue {
-        self.state.get_mut().get_richtext_value()
-    }
-
-    #[inline]
-    pub(crate) fn get_stable_position(
-        &mut self,
-        event_index: usize,
-        get_by_event_index: bool,
-    ) -> Option<ID> {
-        self.state.get_mut().get_stable_position_at_event_index(
-            event_index,
-            if get_by_event_index {
-                PosType::Event
-            } else {
-                PosType::Unicode
-            },
-        )
-    }
-
-    pub(crate) fn entity_index_to_event_index(&mut self, entity_index: usize) -> usize {
-        self.state
-            .get_mut()
-            .entity_index_to_event_index(entity_index)
-    }
-
-    pub(crate) fn index_to_event_index(&mut self, index: usize, pos_type: PosType) -> usize {
-        self.state.get_mut().index_to_event_index(index, pos_type)
-    }
-
-    pub(crate) fn event_index_to_unicode_index(&mut self, event_index: usize) -> usize {
-        self.state
-            .get_mut()
-            .event_index_to_unicode_index(event_index)
-    }
-
-    pub(crate) fn event_index_to_index(&mut self, event_index: usize, pos_type: PosType) -> usize {
-        self.state
-            .get_mut()
-            .event_index_to_index(event_index, pos_type)
+    #[cfg(test)]
+    pub(crate) fn inner_state_mut(&mut self) -> &mut InnerState {
+        self.state.get_mut()
     }
 }
 
@@ -1397,10 +1075,6 @@ impl RichtextStateLoader {
         }
 
         state
-    }
-
-    fn is_empty(&self) -> bool {
-        self.elements.is_empty()
     }
 
     fn to_plain_string(&self) -> String {
@@ -1478,20 +1152,22 @@ impl RichtextStateLoader {
 pub(crate) use snapshot::redact_dead_style_values;
 
 mod snapshot {
-    use loro_common::{IdFull, InternalString, LoroResult, LoroValue, PeerID, ID};
+    use loro_common::{InternalString, LoroResult, LoroValue, PeerID, ID};
     use rustc_hash::{FxHashMap, FxHashSet};
     use serde_columnar::columnar;
     use std::sync::Arc;
 
     use crate::{
         container::richtext::{
-            self, richtext_state::RichtextStateChunk, str_slice::StrSlice, StyleOp,
-            TextStyleInfoFlag,
+            self, richtext_state::RichtextStateChunk, StyleOp, TextStyleInfoFlag,
         },
         encoding::value_register::ValueRegister,
         state::{
-            decode_lamport_from_delta, decode_peer_from_table, decode_peer_table,
-            state_decode_error, ContainerCreationContext, ContainerState, FastStateSnapshot,
+            snapshot_codec::{
+                decode_id_full, decode_peer_from_table, decode_peer_table, encode_id_full,
+                state_decode_error, write_peer_table,
+            },
+            ContainerCreationContext, ContainerState, FastStateSnapshot,
         },
         utils::lazy::LazyLoad,
     };
@@ -1742,41 +1418,29 @@ mod snapshot {
             let mut marks = Vec::new();
 
             let mut peers: ValueRegister<PeerID> = ValueRegister::new();
-            let iter: &mut dyn Iterator<Item = &RichtextStateChunk>;
-            let mut a;
-            let mut b;
-            match &self.state {
-                LazyLoad::Src(s) => {
-                    a = Some(s.elements.iter());
-                    iter = &mut *a.as_mut().unwrap();
-                }
-                LazyLoad::Dst(s) => {
-                    b = Some(s.iter_chunk());
-                    iter = &mut *b.as_mut().unwrap();
-                }
-            }
-
             let mut keys: ValueRegister<InternalString> = ValueRegister::new();
 
-            for chunk in iter {
+            for chunk in self.iter_chunks() {
                 match chunk {
                     RichtextStateChunk::Text(t) => {
-                        let id = t.id_full();
                         assert!(t.unicode_len() > 0);
+                        let (peer_idx, counter, lamport_sub_counter) =
+                            encode_id_full(t.id_full(), &mut peers);
                         spans.push(EncodedTextSpan {
-                            peer_idx: peers.register(&id.peer),
-                            counter: id.counter,
-                            lamport_sub_counter: id.lamport as i32 - id.counter,
+                            peer_idx,
+                            counter,
+                            lamport_sub_counter,
                             len: t.unicode_len(),
                         })
                     }
                     RichtextStateChunk::Style { style, anchor_type } => match anchor_type {
                         richtext::AnchorType::Start => {
-                            let id = style.id_full();
+                            let (peer_idx, counter, lamport_sub_counter) =
+                                encode_id_full(style.id_full(), &mut peers);
                             spans.push(EncodedTextSpan {
-                                peer_idx: peers.register(&id.peer),
-                                counter: id.counter,
-                                lamport_sub_counter: id.lamport as i32 - id.counter,
+                                peer_idx,
+                                counter,
+                                lamport_sub_counter,
                                 len: 0,
                             });
                             marks.push(EncodedMark {
@@ -1786,11 +1450,12 @@ mod snapshot {
                             })
                         }
                         richtext::AnchorType::End => {
-                            let id = style.id_full();
+                            let (peer_idx, counter, lamport_sub_counter) =
+                                encode_id_full(style.id_full(), &mut peers);
                             spans.push(EncodedTextSpan {
-                                peer_idx: peers.register(&id.peer),
-                                counter: id.counter + 1,
-                                lamport_sub_counter: id.lamport as i32 - id.counter,
+                                peer_idx,
+                                counter: counter + 1,
+                                lamport_sub_counter,
                                 len: -1,
                             })
                         }
@@ -1798,11 +1463,7 @@ mod snapshot {
                 }
             }
 
-            let peers = peers.unwrap_vec();
-            leb128::write::unsigned(&mut w, peers.len() as u64).unwrap();
-            for peer in peers {
-                w.write_all(&peer.to_le_bytes()).unwrap();
-            }
+            write_peer_table(peers.vec(), &mut w);
 
             let bytes = EncodedText {
                 spans,
@@ -1826,19 +1487,22 @@ mod snapshot {
         fn decode_snapshot_fast(
             idx: crate::container::idx::ContainerIdx,
             (string, mut bytes): (loro_common::LoroValue, &[u8]),
-            ctx: ContainerCreationContext,
+            _ctx: ContainerCreationContext,
         ) -> loro_common::LoroResult<Self>
         where
             Self: Sized,
         {
-            let mut text = RichtextState::new(idx, ctx.configure.text_style_config.clone());
+            let mut text = RichtextState::new(idx);
             let mut loader = RichtextStateLoader::default();
             let peers = decode_peer_table(&mut bytes, "Decode richtext state failed")?;
 
             let string = string.into_string().map_err(|_| {
                 state_decode_error("Decode richtext state failed: value is not a string")
             })?;
-            let mut s = StrSlice::new_from_str(&string);
+            let mut bytes_buf = append_only_bytes::AppendOnlyBytes::new();
+            bytes_buf.push_str(&string);
+            let bytes_slice = bytes_buf.slice(..);
+            let mut byte_offset = 0usize;
             let iters = EncodedText::decode(bytes).map_err(|err| {
                 state_decode_error(format!(
                     "Decode richtext state failed: invalid spans: {err}"
@@ -1848,7 +1512,7 @@ mod snapshot {
             let span_iter = iters.spans.into_iter();
             let mut mark_iter = iters.marks.into_iter();
             let mut id_to_style = FxHashMap::default();
-            let mut remaining_scalars = super::snapshot_scalar_count(s.as_str());
+            let mut remaining_scalars = super::snapshot_scalar_count(&string);
             for span in span_iter {
                 let EncodedTextSpan {
                     peer_idx,
@@ -1856,14 +1520,13 @@ mod snapshot {
                     lamport_sub_counter,
                     len,
                 } = span;
-                let peer =
-                    decode_peer_from_table(&peers, peer_idx, "Decode richtext state failed")?;
-                let lamport = decode_lamport_from_delta(
+                let id_full = decode_id_full(
+                    &peers,
+                    peer_idx,
                     counter,
                     lamport_sub_counter,
                     "Decode richtext state failed",
                 )?;
-                let id_full = IdFull::new(peer, counter, lamport);
                 let chunk = match len {
                     0 => {
                         // Style Start
@@ -1880,7 +1543,7 @@ mod snapshot {
                             )
                         })?;
                         let style_op = Arc::new(StyleOp {
-                            lamport,
+                            lamport: id_full.lamport,
                             peer: id_full.peer,
                             cnt: id_full.counter,
                             key: key.clone(),
@@ -1912,15 +1575,20 @@ mod snapshot {
                         }
 
                         remaining_scalars -= len as usize;
-                        let (new, rest) = s.split_at_unicode_pos(len as usize);
-                        s = rest;
-                        RichtextStateChunk::new_text(new.bytes().clone(), id_full)
+                        let rest = &string[byte_offset..];
+                        let rel_end = rest
+                            .char_indices()
+                            .nth(len as usize)
+                            .map_or(rest.len(), |(i, _)| i);
+                        let new = bytes_slice.slice_clone(byte_offset..byte_offset + rel_end);
+                        byte_offset += rel_end;
+                        RichtextStateChunk::new_text(new, id_full)
                     }
                 };
 
                 loader.push(chunk);
             }
-            if !s.as_str().is_empty() {
+            if byte_offset != string.len() {
                 return Err(state_decode_error(
                     "Decode richtext state failed: text value not fully covered",
                 ));
@@ -1995,7 +1663,7 @@ mod snapshot {
             )
             .is_err());
 
-            let mut text = RichtextState::new(idx, configure.text_style_config.clone());
+            let mut text = RichtextState::new(idx);
             let mut bytes = Vec::new();
             text.encode_snapshot_fast(&mut bytes);
             let (_, state_bytes) = RichtextState::decode_value(&bytes).unwrap();

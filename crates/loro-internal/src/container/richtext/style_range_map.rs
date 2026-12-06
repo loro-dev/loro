@@ -10,7 +10,7 @@ use std::{
 
 use generic_btree::{
     rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
-    BTree, BTreeTrait, ElemSlice, LeafIndex, LengthFinder, UseLengthFinder,
+    BTree, ElemSlice, LeafIndex, LengthFinder,
 };
 use loro_common::{PeerID, ID};
 use once_cell::sync::Lazy;
@@ -18,7 +18,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{change::Lamport, delta::StyleMeta};
 
-use super::{richtext_state::RichtextStateChunk, AnchorType, StyleKey, StyleOp};
+use super::{
+    richtext_state::{impl_additive_btree, RichtextStateChunk},
+    AnchorType, StyleKey, StyleOp,
+};
 
 const INITIAL_TREE_LEN: usize = usize::MAX / 4;
 
@@ -413,6 +416,7 @@ impl StyleRangeMap {
 
     /// Verify Level A, Level B, `unclosed_starts`, and `detached` invariants
     /// against an independent sweep of `tree`.
+    #[cfg(debug_assertions)]
     pub(super) fn verify_against_tree(&self, tree: &impl EntityTree) {
         assert!(
             self.detached.is_empty() && self.detached.groups.is_empty(),
@@ -479,6 +483,7 @@ impl StyleRangeMap {
         );
     }
 
+    #[cfg(debug_assertions)]
     pub(super) fn assert_tree_has_no_styles(tree: &impl EntityTree) {
         tree.for_each_chunk(&mut |_, chunk| {
             assert!(
@@ -602,31 +607,15 @@ impl StyleRangeMap {
         if range.is_empty() || !self.has_style() {
             return false;
         }
-
-        let mut query = self.tree.query::<LengthFinder>(&range.start).unwrap();
-        let mut pos = range.start;
-        loop {
-            let elem = self.tree.get_elem(query.cursor.leaf).unwrap();
-            if elem.styles.contains_key(key) {
-                return true;
+        let mut found = false;
+        self.walk_forward_from(range.start, |elem_range, styles| {
+            if elem_range.end > range.start && styles.contains_key(key) {
+                found = true;
+                return false;
             }
-
-            let remaining_in_elem = elem.len - query.cursor.offset;
-            let next_pos = pos + remaining_in_elem;
-            if next_pos >= range.end {
-                break;
-            }
-
-            match self.tree.next_elem(query.cursor) {
-                Some(next_cursor) => {
-                    pos = next_pos;
-                    query.cursor = next_cursor;
-                }
-                None => break,
-            }
-        }
-
-        false
+            elem_range.end < range.end
+        });
+        found
     }
 
     /// Whether every position in the range already resolves `key` to `value`.
@@ -639,31 +628,15 @@ impl StyleRangeMap {
         if range.is_empty() || !self.has_style() {
             return false;
         }
-
-        let mut query = self.tree.query::<LengthFinder>(&range.start).unwrap();
-        let mut pos = range.start;
-        loop {
-            let elem = self.tree.get_elem(query.cursor.leaf).unwrap();
-            let remaining_in_elem = elem.len - query.cursor.offset;
-            if remaining_in_elem > 0 && !elem.styles.has_key_value(key, value) {
+        let mut all_match = true;
+        self.walk_forward_from(range.start, |elem_range, styles| {
+            if elem_range.end > range.start && !styles.has_key_value(key, value) {
+                all_match = false;
                 return false;
             }
-
-            let next_pos = pos + remaining_in_elem;
-            if next_pos >= range.end {
-                break;
-            }
-
-            match self.tree.next_elem(query.cursor) {
-                Some(next_cursor) => {
-                    pos = next_pos;
-                    query.cursor = next_cursor;
-                }
-                None => break,
-            }
-        }
-
-        true
+            elem_range.end < range.end
+        });
+        all_match
     }
 
     fn find_highest_covering_below(
@@ -1283,12 +1256,6 @@ impl StyleRangeMap {
     }
 }
 
-impl UseLengthFinder<RangeNumMapTrait> for RangeNumMapTrait {
-    fn get_len(cache: &isize) -> usize {
-        *cache as usize
-    }
-}
-
 impl HasLength for Elem {
     fn rle_len(&self) -> usize {
         self.len
@@ -1339,42 +1306,13 @@ impl CanRemove for Elem {
     }
 }
 
-impl BTreeTrait for RangeNumMapTrait {
-    type Elem = Elem;
-    type Cache = isize;
-    type CacheDiff = isize;
-    const USE_DIFF: bool = true;
-
-    fn calc_cache_internal(
-        cache: &mut Self::Cache,
-        caches: &[generic_btree::Child<Self>],
-    ) -> isize {
-        let new_cache = caches.iter().map(|c| c.cache).sum();
-        let diff = new_cache - *cache;
-        *cache = new_cache;
-        diff
-    }
-
-    fn merge_cache_diff(diff1: &mut Self::CacheDiff, diff2: &Self::CacheDiff) {
-        *diff1 += diff2;
-    }
-
-    fn apply_cache_diff(cache: &mut Self::Cache, diff: &Self::CacheDiff) {
-        *cache += diff;
-    }
-
-    fn get_elem_cache(elem: &Self::Elem) -> Self::Cache {
-        elem.len as isize
-    }
-
-    fn new_cache_to_diff(cache: &Self::Cache) -> Self::CacheDiff {
-        *cache
-    }
-
-    fn sub_cache(cache_lhs: &Self::Cache, cache_rhs: &Self::Cache) -> Self::CacheDiff {
-        *cache_lhs - *cache_rhs
-    }
-}
+impl_additive_btree!(
+    RangeNumMapTrait,
+    elem: Elem,
+    cache: isize,
+    get_elem_cache: |elem| elem.len as isize,
+    use_length_finder: |cache| *cache as usize,
+);
 
 #[cfg(test)]
 mod test {
@@ -1614,5 +1552,29 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn range_contains_key_excludes_adjacent_left_span() {
+        use crate::container::richtext::{RichtextState, TextStyleInfoFlag};
+        use append_only_bytes::BytesSlice;
+        use loro_common::{IdFull, LoroValue};
+
+        let mut state = RichtextState::default();
+        state.insert_at_entity_index(0, BytesSlice::from_bytes(b"abcde"), IdFull::new(1, 0, 0));
+        let style = Arc::new(StyleOp {
+            lamport: 10,
+            peer: 1,
+            cnt: 10,
+            key: "bold".into(),
+            info: TextStyleInfoFlag::default(),
+            value: LoroValue::Bool(true),
+        });
+        state.mark_with_entity_index(0..3, style);
+        let bold = StyleKey::Key("bold".into());
+        // Start anchor is at entity 0, "abc" at [1, 4), End anchor at 4, "de" at [5, 7).
+        assert!(state.range_has_style_key(1..2, &bold));
+        assert!(state.range_has_style_key(3..6, &bold));
+        assert!(!state.range_has_style_key(5..7, &bold));
     }
 }

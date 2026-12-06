@@ -1,4 +1,8 @@
-use std::{io::Write, ops::RangeBounds, sync::Weak};
+use std::{
+    io::Write,
+    ops::RangeBounds,
+    sync::{Arc, Weak},
+};
 
 use super::{ApplyLocalOpReturn, ContainerState, DiffApplyContext, FastStateSnapshot};
 use crate::{
@@ -10,31 +14,18 @@ use crate::{
     LoroDocInner, LoroValue,
 };
 
-use generic_btree::{
-    iter,
-    rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
-    BTree, BTreeTrait, Cursor, LeafIndex, LengthFinder, UseLengthFinder,
-};
-use loro_common::{IdFull, LoroError, LoroResult, ID};
+use generic_btree::{iter, BTree, Cursor, LeafIndex, LengthFinder, UseLengthFinder};
+use loro_common::{IdFull, LoroResult, ID};
 use loro_delta::array_vec::ArrayVec;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 const TINY_LIST_MAX: usize = 4;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ListState {
     idx: ContainerIdx,
     list: ListEntries,
-}
-
-impl Clone for ListState {
-    fn clone(&self) -> Self {
-        Self {
-            idx: self.idx,
-            list: self.list.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,96 +34,10 @@ pub(crate) struct Elem {
     pub id: IdFull,
 }
 
-impl HasLength for Elem {
-    fn rle_len(&self) -> usize {
-        1
-    }
-}
-
-impl Sliceable for Elem {
-    fn _slice(&self, range: std::ops::Range<usize>) -> Self {
-        assert_eq!(range.start, 0);
-        assert_eq!(range.end, 1);
-        self.clone()
-    }
-
-    fn split(&mut self, _pos: usize) -> Self {
-        unreachable!()
-    }
-}
-
-impl Mergeable for Elem {
-    fn can_merge(&self, _rhs: &Self) -> bool {
-        false
-    }
-
-    fn merge_right(&mut self, _rhs: &Self) {
-        unreachable!()
-    }
-
-    fn merge_left(&mut self, _left: &Self) {
-        unreachable!()
-    }
-}
-
-impl TryInsert for Elem {
-    fn try_insert(&mut self, _pos: usize, _elem: Self) -> Result<(), Self> {
-        Err(_elem)
-    }
-}
-
-impl CanRemove for Elem {
-    fn can_remove(&self) -> bool {
-        false
-    }
-}
+crate::state::impl_unit_btree_elem!(Elem);
 
 struct ListImpl;
-impl BTreeTrait for ListImpl {
-    type Elem = Elem;
-    type Cache = isize;
-    type CacheDiff = isize;
-    const USE_DIFF: bool = true;
-
-    #[inline(always)]
-    fn calc_cache_internal(
-        cache: &mut Self::Cache,
-        caches: &[generic_btree::Child<Self>],
-    ) -> Self::CacheDiff {
-        let mut new_cache = 0;
-        for child in caches {
-            new_cache += child.cache;
-        }
-
-        let diff = new_cache - *cache;
-        *cache = new_cache;
-        diff
-    }
-
-    #[inline(always)]
-    fn apply_cache_diff(cache: &mut Self::Cache, diff: &Self::CacheDiff) {
-        *cache += diff;
-    }
-
-    #[inline(always)]
-    fn merge_cache_diff(diff1: &mut Self::CacheDiff, diff2: &Self::CacheDiff) {
-        *diff1 += diff2
-    }
-
-    #[inline(always)]
-    fn get_elem_cache(_elem: &Self::Elem) -> Self::Cache {
-        1
-    }
-
-    #[inline(always)]
-    fn new_cache_to_diff(cache: &Self::Cache) -> Self::CacheDiff {
-        *cache
-    }
-
-    fn sub_cache(cache_lhs: &Self::Cache, cache_rhs: &Self::Cache) -> Self::CacheDiff {
-        cache_lhs - cache_rhs
-    }
-}
+crate::state::impl_additive_btree_trait!(ListImpl, elem = Elem, cache = isize, elem_cache = |_e| 1);
 
 impl UseLengthFinder<ListImpl> for ListImpl {
     fn get_len(cache: &isize) -> usize {
@@ -260,49 +165,36 @@ impl ListState {
     }
 
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
+        fn value_extra_bytes(elem: &Elem) -> usize {
+            elem.v
+                .estimated_heap_bytes()
+                .saturating_sub(std::mem::size_of::<LoroValue>())
+        }
+        fn child_index_bytes<V>(map: &Option<Box<FxHashMap<ContainerID, V>>>) -> usize {
+            map.as_ref().map_or(0, |map| {
+                std::mem::size_of::<FxHashMap<ContainerID, V>>()
+                    + map.capacity()
+                        * (std::mem::size_of::<ContainerID>() + std::mem::size_of::<V>() + 8)
+            })
+        }
+
         let entries_bytes = match &self.list {
             ListEntries::Tiny {
                 entries,
                 child_container_to_index,
             } => {
                 entries.capacity() * std::mem::size_of::<Elem>()
-                    + entries
-                        .iter()
-                        .map(|elem| {
-                            elem.v
-                                .estimated_heap_bytes()
-                                .saturating_sub(std::mem::size_of::<LoroValue>())
-                        })
-                        .sum::<usize>()
-                    + child_container_to_index.as_ref().map_or(0, |map| {
-                        std::mem::size_of::<FxHashMap<ContainerID, usize>>()
-                            + map.capacity()
-                                * (std::mem::size_of::<ContainerID>()
-                                    + std::mem::size_of::<usize>()
-                                    + 8)
-                    })
+                    + entries.iter().map(value_extra_bytes).sum::<usize>()
+                    + child_index_bytes(child_container_to_index)
             }
             ListEntries::Tree {
                 tree,
                 child_container_to_index,
             } => {
                 tree.iter()
-                    .map(|elem| {
-                        std::mem::size_of::<Elem>()
-                            + 16
-                            + elem
-                                .v
-                                .estimated_heap_bytes()
-                                .saturating_sub(std::mem::size_of::<LoroValue>())
-                    })
+                    .map(|elem| std::mem::size_of::<Elem>() + 16 + value_extra_bytes(elem))
                     .sum::<usize>()
-                    + child_container_to_index.as_ref().map_or(0, |map| {
-                        std::mem::size_of::<FxHashMap<ContainerID, LeafIndex>>()
-                            + map.capacity()
-                                * (std::mem::size_of::<ContainerID>()
-                                    + std::mem::size_of::<LeafIndex>()
-                                    + 8)
-                    })
+                    + child_index_bytes(child_container_to_index)
             }
         };
         std::mem::size_of::<Self>().saturating_add(entries_bytes)
@@ -379,20 +271,20 @@ impl ListState {
         Some(index as usize)
     }
 
-    pub fn insert(&mut self, index: usize, value: LoroValue, id: IdFull) {
-        if index > self.len() {
-            panic!("Index {index} out of range. The length is {}", self.len());
+    fn insert_inner(&mut self, index: Option<usize>, value: LoroValue, id: IdFull) {
+        if let Some(index) = index {
+            if index > self.len() {
+                panic!("Index {index} out of range. The length is {}", self.len());
+            }
         }
 
         if let ListEntries::Tiny { entries, .. } = &mut self.list {
             if entries.len() < TINY_LIST_MAX {
-                entries.insert(
-                    index,
-                    Elem {
-                        v: value.clone(),
-                        id,
-                    },
-                );
+                let elem = Elem { v: value, id };
+                match index {
+                    Some(index) => entries.insert(index, elem),
+                    None => entries.push(elem),
+                }
                 self.rebuild_tiny_child_index();
                 return;
             }
@@ -407,54 +299,30 @@ impl ListState {
         else {
             unreachable!()
         };
-        let (leaf, data) = tree.insert::<LengthFinder>(
-            &index,
-            Elem {
-                v: value.clone(),
-                id,
-            },
-        );
+        let container = value.as_container().cloned();
+        let elem = Elem { v: value, id };
+        let leaf = match index {
+            Some(index) => {
+                let (leaf, data) = tree.insert::<LengthFinder>(&index, elem);
+                assert!(data.arr.is_empty());
+                leaf
+            }
+            None => tree.push(elem),
+        };
 
-        if value.is_container() {
+        if let Some(container) = container {
             child_container_to_index
                 .get_or_insert_with(Default::default)
-                .insert(value.into_container().unwrap(), leaf.leaf);
+                .insert(container, leaf.leaf);
         }
+    }
 
-        assert!(data.arr.is_empty());
+    pub fn insert(&mut self, index: usize, value: LoroValue, id: IdFull) {
+        self.insert_inner(Some(index), value, id);
     }
 
     pub fn push(&mut self, value: LoroValue, id: IdFull) {
-        if let ListEntries::Tiny { entries, .. } = &mut self.list {
-            if entries.len() < TINY_LIST_MAX {
-                entries.push(Elem {
-                    v: value.clone(),
-                    id,
-                });
-                self.rebuild_tiny_child_index();
-                return;
-            }
-
-            self.upgrade_to_tree();
-        }
-
-        let ListEntries::Tree {
-            tree,
-            child_container_to_index,
-        } = &mut self.list
-        else {
-            unreachable!()
-        };
-        let leaf = tree.push(Elem {
-            v: value.clone(),
-            id,
-        });
-
-        if value.is_container() {
-            child_container_to_index
-                .get_or_insert_with(Default::default)
-                .insert(value.into_container().unwrap(), leaf.leaf);
-        }
+        self.insert_inner(None, value, id);
     }
 
     pub fn delete(&mut self, index: usize) -> LoroValue {
@@ -582,35 +450,25 @@ impl ListState {
         ans
     }
 
-    pub fn get(&self, index: usize) -> Option<&LoroValue> {
+    fn get_elem(&self, index: usize) -> Option<&Elem> {
         match &self.list {
-            ListEntries::Tiny { entries, .. } => entries.get(index).map(|elem| &elem.v),
+            ListEntries::Tiny { entries, .. } => entries.get(index),
             ListEntries::Tree { tree, .. } => {
                 let result = tree.query::<LengthFinder>(&index)?;
-                if result.found {
-                    Some(&result.elem(tree).unwrap().v)
-                } else {
-                    None
-                }
+                result.found.then(|| result.elem(tree).unwrap())
             }
         }
+    }
+
+    pub fn get(&self, index: usize) -> Option<&LoroValue> {
+        self.get_elem(index).map(|elem| &elem.v)
     }
 
     pub fn get_id_at(&self, index: usize) -> Option<IdFull> {
-        match &self.list {
-            ListEntries::Tiny { entries, .. } => entries.get(index).map(|elem| elem.id),
-            ListEntries::Tree { tree, .. } => {
-                let result = tree.query::<LengthFinder>(&index)?;
-                if result.found {
-                    Some(result.elem(tree).unwrap().id)
-                } else {
-                    None
-                }
-            }
-        }
+        self.get_elem(index).map(|elem| elem.id)
     }
 
-    #[allow(unused)]
+    #[cfg(test)]
     pub(crate) fn check(&self) {
         for value in self.iter() {
             if let LoroValue::Container(c) = value {
@@ -626,6 +484,56 @@ impl ListState {
             }
         }
         None
+    }
+
+    fn apply_diff_inner(
+        &mut self,
+        diff: InternalDiff,
+        mut out: Option<(&mut ListDiff, &Arc<LoroDocInner>)>,
+    ) {
+        let InternalDiff::ListRaw(delta) = diff else {
+            unreachable!()
+        };
+        let mut index = 0;
+        for span in delta.iter() {
+            match span {
+                loro_delta::DeltaItem::Retain { len, .. } => {
+                    index += len;
+                    if let Some((ans, _)) = &mut out {
+                        ans.push_retain(*len, Default::default());
+                    }
+                }
+                loro_delta::DeltaItem::Replace { value, delete, .. } => {
+                    if let Some(value) = &value.0 {
+                        let mut arr = Vec::new();
+                        match &value.values {
+                            either::Either::Left(values) => {
+                                arr.extend_from_slice(values.as_slice())
+                            }
+                            either::Either::Right(v) => arr.push(v.clone()),
+                        }
+                        if let Some((ans, doc)) = &mut out {
+                            let doc = *doc;
+                            for arr in ArrayVec::from_many(
+                                arr.iter()
+                                    .map(|v| ValueOrHandler::from_value(v.clone(), doc)),
+                            ) {
+                                ans.push_insert(arr, Default::default());
+                            }
+                        }
+                        let len = arr.len();
+                        self.insert_batch(index, arr, value.id);
+                        index += len;
+                    }
+                    if *delete > 0 {
+                        self.delete_range(index..index + delete, None);
+                        if let Some((ans, _)) = &mut out {
+                            ans.push_delete(*delete);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -643,41 +551,9 @@ impl ContainerState for ListState {
         diff: InternalDiff,
         DiffApplyContext { doc, .. }: DiffApplyContext,
     ) -> Diff {
-        let InternalDiff::ListRaw(delta) = diff else {
-            unreachable!()
-        };
         let mut ans: ListDiff = ListDiff::default();
-        let mut index = 0;
-        let doc = &doc.upgrade().unwrap();
-        for span in delta.iter() {
-            match span {
-                crate::delta::DeltaItem::Retain { retain: len, .. } => {
-                    index += len;
-                    ans.push_retain(*len, Default::default());
-                }
-                crate::delta::DeltaItem::Insert { insert: value, .. } => {
-                    let mut arr = Vec::new();
-                    match &value.values {
-                        either::Either::Left(values) => arr.extend_from_slice(values.as_slice()),
-                        either::Either::Right(v) => arr.push(v.clone()),
-                    }
-                    for arr in ArrayVec::from_many(
-                        arr.iter()
-                            .map(|v| ValueOrHandler::from_value(v.clone(), doc)),
-                    ) {
-                        ans.push_insert(arr, Default::default());
-                    }
-                    let len = arr.len();
-                    self.insert_batch(index, arr, value.id);
-                    index += len;
-                }
-                crate::delta::DeltaItem::Delete { delete: len, .. } => {
-                    self.delete_range(index..index + len, None);
-                    ans.push_delete(*len);
-                }
-            }
-        }
-
+        let doc = doc.upgrade().unwrap();
+        self.apply_diff_inner(diff, Some((&mut ans, &doc)));
         Diff::List(ans)
     }
 
@@ -685,44 +561,20 @@ impl ContainerState for ListState {
         let InternalDiff::ListRaw(delta) = diff else {
             unreachable!()
         };
-
-        let mut cursor = 0usize;
-        let mut projected = self.len();
-        for span in delta.iter() {
-            match span {
-                crate::delta::DeltaItem::Retain { retain: len, .. } => {
-                    cursor += len;
-                    if cursor > projected {
-                        return Err(LoroError::internal(format!(
-                            "list diff retains {cursor} items but state only has {projected}",
-                        )));
-                    }
-                }
-                crate::delta::DeltaItem::Insert { insert: value, .. } => {
-                    let len = match &value.values {
-                        either::Either::Left(values) => values.len(),
-                        either::Either::Right(_) => 1,
-                    };
-                    if cursor > projected {
-                        return Err(LoroError::internal(format!(
-                            "list diff inserts at {cursor} but state only has {projected}",
-                        )));
-                    }
-                    cursor += len;
-                    projected += len;
-                }
-                crate::delta::DeltaItem::Delete { delete: len, .. } => {
-                    if cursor + len > projected {
-                        return Err(LoroError::internal(format!(
-                            "list diff deletes {len} at {cursor} but state only has {projected}",
-                        )));
-                    }
-                    projected -= len;
-                }
-            }
-        }
-
-        Ok(())
+        use crate::state::snapshot_codec::{
+            validate_sequence_delta_bounds, SequenceBoundsKind, SequenceOp,
+        };
+        validate_sequence_delta_bounds(
+            SequenceBoundsKind::List,
+            self.len(),
+            delta.iter().map(|span| match span {
+                loro_delta::DeltaItem::Retain { len, .. } => SequenceOp::Retain(*len),
+                loro_delta::DeltaItem::Replace { value, delete, .. } => SequenceOp::Replace {
+                    insert: value.0.as_ref().map_or(0, |v| v.len()),
+                    delete: *delete,
+                },
+            }),
+        )
     }
 
     fn undo_record(&mut self, diff: &InternalDiff) -> super::undo_log::StateUndo {
@@ -736,28 +588,27 @@ impl ContainerState for ListState {
         let (mut index, mut inserted, mut deleted) = (0usize, 0usize, 0usize);
         for span in delta.iter() {
             match span {
-                crate::delta::DeltaItem::Retain { retain: len, .. } => index += len,
-                crate::delta::DeltaItem::Insert { insert: value, .. } => {
-                    let len = match &value.values {
-                        either::Either::Left(values) => values.len(),
-                        either::Either::Right(_) => 1,
-                    };
-                    steps.push(ListUndoStep::Inserted { index, len });
-                    index += len;
-                    inserted += len;
-                }
-                crate::delta::DeltaItem::Delete { delete: len, .. } => {
-                    let old = index + deleted - inserted;
-                    let elems = (old..old + len)
-                        .map(|i| {
-                            (
-                                self.get(i).expect("validated list delete").clone(),
-                                self.get_id_at(i).expect("validated list delete"),
-                            )
-                        })
-                        .collect();
-                    steps.push(ListUndoStep::Deleted { index, elems });
-                    deleted += len;
+                loro_delta::DeltaItem::Retain { len, .. } => index += len,
+                loro_delta::DeltaItem::Replace { value, delete, .. } => {
+                    if let Some(value) = &value.0 {
+                        let len = value.len();
+                        steps.push(ListUndoStep::Inserted { index, len });
+                        index += len;
+                        inserted += len;
+                    }
+                    if *delete > 0 {
+                        let old = index + deleted - inserted;
+                        let elems = (old..old + delete)
+                            .map(|i| {
+                                (
+                                    self.get(i).expect("validated list delete").clone(),
+                                    self.get_id_at(i).expect("validated list delete"),
+                                )
+                            })
+                            .collect();
+                        steps.push(ListUndoStep::Deleted { index, elems });
+                        deleted += delete;
+                    }
                 }
             }
         }
@@ -784,35 +635,7 @@ impl ContainerState for ListState {
     }
 
     fn apply_diff(&mut self, diff: InternalDiff, _: DiffApplyContext) -> LoroResult<()> {
-        match diff {
-            InternalDiff::ListRaw(delta) => {
-                let mut index = 0;
-                for span in delta.iter() {
-                    match span {
-                        crate::delta::DeltaItem::Retain { retain: len, .. } => {
-                            index += len;
-                        }
-                        crate::delta::DeltaItem::Insert { insert: value, .. } => {
-                            let mut arr = Vec::new();
-                            match &value.values {
-                                either::Either::Left(values) => {
-                                    arr.extend_from_slice(values.as_slice())
-                                }
-                                either::Either::Right(v) => arr.push(v.clone()),
-                            }
-
-                            let len = arr.len();
-                            self.insert_batch(index, arr, value.id);
-                            index += len;
-                        }
-                        crate::delta::DeltaItem::Delete { delete: len, .. } => {
-                            self.delete_range(index..index + len, None);
-                        }
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
+        self.apply_diff_inner(diff, None);
         Ok(())
     }
 
@@ -894,27 +717,19 @@ mod snapshot {
     use crate::{
         encoding::value_register::ValueRegister,
         state::{
-            decode_lamport_from_delta, decode_peer_from_table, decode_peer_table,
-            state_decode_error, ContainerCreationContext,
+            snapshot_codec::{
+                decode_peer_table, state_decode_error, write_peer_table, ColumnarIdFull,
+            },
+            ContainerCreationContext,
         },
     };
 
     use super::*;
-    #[columnar(vec, ser, de, iterable)]
-    #[derive(Debug, Clone)]
-    struct EncodedListId {
-        #[columnar(strategy = "DeltaRle")]
-        peer_idx: usize,
-        #[columnar(strategy = "DeltaRle")]
-        counter: i32,
-        #[columnar(strategy = "DeltaRle")]
-        lamport_sub_counter: i32,
-    }
 
     #[columnar(ser, de)]
     struct EncodedListIds {
-        #[columnar(class = "vec", iter = "EncodedListId")]
-        ids: Vec<EncodedListId>,
+        #[columnar(class = "vec")]
+        ids: Vec<ColumnarIdFull>,
     }
 
     impl FastStateSnapshot for ListState {
@@ -931,21 +746,10 @@ mod snapshot {
             let mut peers: ValueRegister<PeerID> = ValueRegister::new();
             let mut ids = Vec::with_capacity(self.len());
             for elem in self.iter_with_id() {
-                let id = elem.id;
-                let peer_idx = peers.register(&id.peer);
-                ids.push(EncodedListId {
-                    peer_idx,
-                    counter: id.counter,
-                    lamport_sub_counter: (id.lamport as i32 - id.counter),
-                });
+                ids.push(ColumnarIdFull::encode(elem.id, &mut peers));
             }
 
-            let peers = peers.unwrap_vec();
-            leb128::write::unsigned(&mut w, peers.len() as u64).unwrap();
-            for peer in peers {
-                w.write_all(&peer.to_le_bytes()).unwrap();
-            }
-
+            write_peer_table(peers.vec(), &mut w);
             let id_bytes = serde_columnar::to_vec(&EncodedListIds { ids }).unwrap();
             w.write_all(&id_bytes).unwrap();
         }
@@ -961,35 +765,22 @@ mod snapshot {
         where
             Self: Sized,
         {
-            let peers = decode_peer_table(&mut bytes, "Decode list state failed")?;
+            const CTX: &str = "Decode list state failed";
+            let peers = decode_peer_table(&mut bytes, CTX)?;
 
-            let EncodedListIds { ids } = serde_columnar::from_bytes(bytes).map_err(|err| {
-                state_decode_error(format!("Decode list state failed: invalid id table: {err}"))
-            })?;
+            let EncodedListIds { ids } = serde_columnar::from_bytes(bytes)
+                .map_err(|err| state_decode_error(format!("{CTX}: invalid id table: {err}")))?;
 
             let list = v.as_list().unwrap();
             if ids.len() != list.len() {
-                return Err(state_decode_error(
-                    "Decode list state failed: id/value length mismatch",
-                ));
+                return Err(state_decode_error(format!(
+                    "{CTX}: id/value length mismatch"
+                )));
             }
 
             let mut ans = Self::new(idx);
             for (i, id) in ids.into_iter().enumerate() {
-                let peer = decode_peer_from_table(&peers, id.peer_idx, "Decode list state failed")?;
-                ans.insert(
-                    i,
-                    list[i].clone(),
-                    IdFull::new(
-                        peer,
-                        id.counter,
-                        decode_lamport_from_delta(
-                            id.counter,
-                            id.lamport_sub_counter,
-                            "Decode list state failed",
-                        )?,
-                    ),
-                );
+                ans.insert(i, list[i].clone(), id.decode(&peers, CTX)?);
             }
 
             Ok(ans)
@@ -1012,7 +803,7 @@ mod snapshot {
             bytes.extend_from_slice(&1_u64.to_le_bytes());
             bytes.extend_from_slice(
                 &serde_columnar::to_vec(&EncodedListIds {
-                    ids: vec![EncodedListId {
+                    ids: vec![ColumnarIdFull {
                         peer_idx: 0,
                         counter: -1,
                         lamport_sub_counter: 1,

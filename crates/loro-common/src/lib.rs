@@ -110,68 +110,67 @@ fn push_mergeable_escaped(out: &mut String, segment: &str) {
     }
 }
 
+fn scan_mergeable_escaped(
+    s: &str,
+    allow_slash_nul_escapes: bool,
+    mut on_char: impl FnMut(char),
+) -> Option<()> {
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        let decoded = match ch {
+            '\\' => match chars.next()? {
+                '\\' => '\\',
+                '>' => '>',
+                's' if allow_slash_nul_escapes => '/',
+                '0' if allow_slash_nul_escapes => '\0',
+                _ => return None,
+            },
+            '/' | '\0' => return None,
+            _ => ch,
+        };
+        on_char(decoded);
+    }
+    Some(())
+}
+
 fn decode_mergeable_segment(segment: &str) -> Option<String> {
     let mut out = String::with_capacity(segment.len());
-    let mut chars = segment.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => {
-                let escaped = chars.next()?;
-                match escaped {
-                    '\\' => out.push('\\'),
-                    '>' => out.push('>'),
-                    's' => out.push('/'),
-                    '0' => out.push('\0'),
-                    _ => return None,
-                }
-            }
-            '/' | '\0' => return None,
-            _ => out.push(ch),
-        }
-    }
-
+    scan_mergeable_escaped(segment, true, |ch| out.push(ch))?;
     Some(out)
 }
 
-fn find_first_mergeable_separator(payload: &str) -> Option<usize> {
+fn scan_mergeable_separators(payload: &str, mut on_sep: impl FnMut(usize) -> bool) -> bool {
     let mut escaped = false;
     for (idx, ch) in payload.char_indices() {
         if escaped {
             escaped = false;
             continue;
         }
-
         match ch {
             '\\' => escaped = true,
-            '>' => return Some(idx),
+            '>' if !on_sep(idx) => return true,
             _ => {}
         }
     }
+    !escaped
+}
 
-    None
+fn find_first_mergeable_separator(payload: &str) -> Option<usize> {
+    let mut first = None;
+    scan_mergeable_separators(payload, |idx| {
+        first = Some(idx);
+        false
+    });
+    first
 }
 
 fn find_last_mergeable_separator(payload: &str) -> Option<usize> {
     let mut last = None;
-    let mut escaped = false;
-    for (idx, ch) in payload.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-
-        match ch {
-            '\\' => escaped = true,
-            '>' => last = Some(idx),
-            _ => {}
-        }
-    }
-
-    if escaped {
-        None
-    } else {
-        last
-    }
+    scan_mergeable_separators(payload, |idx| {
+        last = Some(idx);
+        true
+    })
+    .then_some(last)?
 }
 
 fn push_u64_base36(out: &mut String, mut value: u64) {
@@ -289,21 +288,14 @@ fn validate_mergeable_payload(payload: &str) -> Option<()> {
 fn mergeable_ancestor_name_bytes(payload: &str) -> usize {
     let mut total = 0usize;
     let mut seen_first = false;
-    let mut escaped = false;
-    for (idx, ch) in payload.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
+    scan_mergeable_separators(payload, |idx| {
+        if seen_first {
+            total = total.saturating_add(MERGEABLE_NAMESPACE_PREFIX.len() + idx);
+        } else {
+            seen_first = true;
         }
-        match ch {
-            '\\' => escaped = true,
-            '>' if seen_first => {
-                total = total.saturating_add(MERGEABLE_NAMESPACE_PREFIX.len() + idx);
-            }
-            '>' => seen_first = true,
-            _ => {}
-        }
-    }
+        true
+    });
     total
 }
 
@@ -341,22 +333,8 @@ fn validate_mergeable_root_base_parent(name: &str) -> Option<()> {
     if name.is_empty() || name.starts_with(MERGEABLE_NAMESPACE_PREFIX) {
         return None;
     }
-
-    let mut chars = name.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => match chars.next()? {
-                '\\' | '>' => {}
-                // Root container names cannot contain slash or NUL after decoding.
-                's' | '0' => return None,
-                _ => return None,
-            },
-            '/' | '\0' => return None,
-            _ => {}
-        }
-    }
-
-    Some(())
+    // Root container names cannot contain slash or NUL after decoding.
+    scan_mergeable_escaped(name, false, |_| {})
 }
 
 fn validate_mergeable_normal_base_parent(segment: &str) -> Option<()> {
@@ -367,19 +345,7 @@ fn validate_mergeable_normal_base_parent(segment: &str) -> Option<()> {
 }
 
 fn validate_mergeable_key_path(path: &str) -> Option<()> {
-    let mut chars = path.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\\' => match chars.next()? {
-                '\\' | '>' | 's' | '0' => {}
-                _ => return None,
-            },
-            '/' | '\0' => return None,
-            _ => {}
-        }
-    }
-
-    Some(())
+    scan_mergeable_escaped(path, true, |_| {})
 }
 
 fn parse_mergeable_payload(payload: &str) -> Option<(ContainerID, String)> {
@@ -718,10 +684,9 @@ impl ContainerID {
     }
 
     pub fn try_from_bytes(bytes: &[u8]) -> LoroResult<Self> {
+        let decode_err = || LoroError::DecodeError("Decode container id failed".into());
         if bytes.is_empty() {
-            return Err(LoroError::DecodeError(
-                "Decode container id failed".to_string().into_boxed_str(),
-            ));
+            return Err(decode_err());
         }
 
         let first_byte = bytes[0];
@@ -729,49 +694,32 @@ impl ContainerID {
         let is_root = (first_byte & 0b10000000) != 0;
 
         let mut reader = &bytes[1..];
-        match is_root {
-            true => {
-                let name_len = leb128::read::unsigned(&mut reader).map_err(|_| {
-                    LoroError::DecodeError(
-                        "Decode container id failed".to_string().into_boxed_str(),
-                    )
-                })?;
-                let name_len = usize::try_from(name_len).map_err(|_| {
-                    LoroError::DecodeError(
-                        "Decode container id failed".to_string().into_boxed_str(),
-                    )
-                })?;
-                if reader.len() != name_len {
-                    return Err(LoroError::DecodeError(
-                        "Decode container id failed".to_string().into_boxed_str(),
-                    ));
-                }
-
-                let name = std::str::from_utf8(&reader[..name_len]).map_err(|_| {
-                    LoroError::DecodeError(
-                        "Decode container id failed".to_string().into_boxed_str(),
-                    )
-                })?;
-                Ok(Self::Root {
-                    name: InternalString::from(name),
-                    container_type,
-                })
+        if is_root {
+            let name_len = leb128::read::unsigned(&mut reader)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(decode_err)?;
+            if reader.len() != name_len {
+                return Err(decode_err());
             }
-            false => {
-                if reader.len() != 12 {
-                    return Err(LoroError::DecodeError(
-                        "Decode container id failed".to_string().into_boxed_str(),
-                    ));
-                }
 
-                let peer = PeerID::from_le_bytes(reader[..8].try_into().unwrap());
-                let counter = i32::from_le_bytes(reader[8..12].try_into().unwrap());
-                Ok(Self::Normal {
-                    peer,
-                    counter,
-                    container_type,
-                })
+            let name = std::str::from_utf8(&reader[..name_len]).map_err(|_| decode_err())?;
+            Ok(Self::Root {
+                name: InternalString::from(name),
+                container_type,
+            })
+        } else {
+            if reader.len() != 12 {
+                return Err(decode_err());
             }
+
+            let peer = PeerID::from_le_bytes(reader[..8].try_into().unwrap());
+            let counter = i32::from_le_bytes(reader[8..12].try_into().unwrap());
+            Ok(Self::Normal {
+                peer,
+                counter,
+                container_type,
+            })
         }
     }
 
@@ -854,152 +802,119 @@ impl ContainerType {
             ContainerType::Unknown(_) => LoroValue::Null,
         }
     }
-
-    pub fn to_u8(self) -> u8 {
-        match self {
-            ContainerType::Map => 0,
-            ContainerType::List => 1,
-            ContainerType::Text => 2,
-            ContainerType::Tree => 3,
-            ContainerType::MovableList => 4,
-            #[cfg(feature = "counter")]
-            ContainerType::Counter => 5,
-            ContainerType::Unknown(k) => k,
-        }
-    }
-
-    pub fn try_from_u8(v: u8) -> LoroResult<Self> {
-        match v {
-            0 => Ok(ContainerType::Map),
-            1 => Ok(ContainerType::List),
-            2 => Ok(ContainerType::Text),
-            3 => Ok(ContainerType::Tree),
-            4 => Ok(ContainerType::MovableList),
-            #[cfg(feature = "counter")]
-            5 => Ok(ContainerType::Counter),
-            x => Ok(ContainerType::Unknown(x)),
-        }
-    }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename = "ContainerType")]
-enum ContainerTypeSerdeRepr {
-    Text,
-    Map,
-    List,
-    MovableList,
-    Tree,
+macro_rules! impl_container_type_codecs {
+    ($($(#[$meta:meta])* $variant:ident => ($wire:literal, $hist:literal, $name:literal, $alias:literal),)*) => {
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename = "ContainerType")]
+        enum ContainerTypeSerdeRepr {
+            $($(#[$meta])* $variant,)*
+            Unknown(u8),
+        }
+
+        impl ContainerType {
+            pub fn to_u8(self) -> u8 {
+                match self {
+                    $($(#[$meta])* Self::$variant => $wire,)*
+                    Self::Unknown(k) => k,
+                }
+            }
+
+            pub fn try_from_u8(v: u8) -> LoroResult<Self> {
+                match v {
+                    $($(#[$meta])* $wire => Ok(Self::$variant),)*
+                    x => Ok(Self::Unknown(x)),
+                }
+            }
+        }
+
+        impl Serialize for ContainerType {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                if serializer.is_human_readable() {
+                    match *self {
+                        $($(#[$meta])* Self::$variant => ContainerTypeSerdeRepr::$variant,)*
+                        Self::Unknown(v) => ContainerTypeSerdeRepr::Unknown(v),
+                    }
+                    .serialize(serializer)
+                } else {
+                    // For historical reasons, binary serde uses a different byte order than `to_u8`.
+                    let byte = match *self {
+                        $($(#[$meta])* Self::$variant => $hist,)*
+                        Self::Unknown(k) => k,
+                    };
+                    serializer.serialize_u8(byte)
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for ContainerType {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                if deserializer.is_human_readable() {
+                    Ok(match ContainerTypeSerdeRepr::deserialize(deserializer)? {
+                        $($(#[$meta])* ContainerTypeSerdeRepr::$variant => Self::$variant,)*
+                        ContainerTypeSerdeRepr::Unknown(v) => Self::Unknown(v),
+                    })
+                } else {
+                    Ok(match u8::deserialize(deserializer)? {
+                        $($(#[$meta])* $hist => Self::$variant,)*
+                        byte => Self::Unknown(byte),
+                    })
+                }
+            }
+        }
+
+        impl Display for ContainerType {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(match self {
+                    $($(#[$meta])* Self::$variant => $name,)*
+                    Self::Unknown(k) => return f.write_fmt(format_args!("Unknown({k})")),
+                })
+            }
+        }
+
+        impl TryFrom<&str> for ContainerType {
+            type Error = LoroError;
+
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                match value {
+                    $($(#[$meta])* $name | $alias => Ok(Self::$variant),)*
+                    a if a.ends_with(')') => {
+                        let start = a.find('(').ok_or_else(|| {
+                            LoroError::DecodeError(
+                                format!("Invalid container type string \"{value}\"").into(),
+                            )
+                        })?;
+                        let k = a[start + 1..a.len() - 1].parse().map_err(|_| {
+                            LoroError::DecodeError(
+                                format!("Unknown container type \"{value}\". The valid options are Map|List|Text|Tree|MovableList.").into(),
+                            )
+                        })?;
+                        Ok(Self::try_from_u8(k).unwrap_or(Self::Unknown(k)))
+                    }
+                    _ => Err(LoroError::DecodeError(
+                        format!("Unknown container type \"{value}\". The valid options are Map|List|Text|Tree|MovableList.").into(),
+                    )),
+                }
+            }
+        }
+    };
+}
+
+impl_container_type_codecs! {
+    Text        => (2, 0, "Text", "text"),
+    Map         => (0, 1, "Map", "map"),
+    List        => (1, 2, "List", "list"),
+    MovableList => (4, 3, "MovableList", "movableList"),
+    Tree        => (3, 4, "Tree", "tree"),
     #[cfg(feature = "counter")]
-    Counter,
-    Unknown(u8),
-}
-
-// For some historical reason, we have another to_byte format for ContainerType,
-// it was used for serde of ContainerType
-fn historical_container_type_to_byte(c: ContainerType) -> u8 {
-    match c {
-        ContainerType::Text => 0,
-        ContainerType::Map => 1,
-        ContainerType::List => 2,
-        ContainerType::MovableList => 3,
-        ContainerType::Tree => 4,
-        #[cfg(feature = "counter")]
-        ContainerType::Counter => 5,
-        ContainerType::Unknown(k) => k,
-    }
-}
-
-fn historical_try_byte_to_container(byte: u8) -> ContainerType {
-    match byte {
-        0 => ContainerType::Text,
-        1 => ContainerType::Map,
-        2 => ContainerType::List,
-        3 => ContainerType::MovableList,
-        4 => ContainerType::Tree,
-        #[cfg(feature = "counter")]
-        5 => ContainerType::Counter,
-        _ => ContainerType::Unknown(byte),
-    }
-}
-
-impl From<ContainerType> for ContainerTypeSerdeRepr {
-    fn from(value: ContainerType) -> Self {
-        match value {
-            ContainerType::Text => Self::Text,
-            ContainerType::Map => Self::Map,
-            ContainerType::List => Self::List,
-            ContainerType::MovableList => Self::MovableList,
-            ContainerType::Tree => Self::Tree,
-            #[cfg(feature = "counter")]
-            ContainerType::Counter => Self::Counter,
-            ContainerType::Unknown(value) => Self::Unknown(value),
-        }
-    }
-}
-
-impl From<ContainerTypeSerdeRepr> for ContainerType {
-    fn from(value: ContainerTypeSerdeRepr) -> Self {
-        match value {
-            ContainerTypeSerdeRepr::Text => ContainerType::Text,
-            ContainerTypeSerdeRepr::Map => ContainerType::Map,
-            ContainerTypeSerdeRepr::List => ContainerType::List,
-            ContainerTypeSerdeRepr::MovableList => ContainerType::MovableList,
-            ContainerTypeSerdeRepr::Tree => ContainerType::Tree,
-            #[cfg(feature = "counter")]
-            ContainerTypeSerdeRepr::Counter => ContainerType::Counter,
-            ContainerTypeSerdeRepr::Unknown(value) => ContainerType::Unknown(value),
-        }
-    }
-}
-
-impl Serialize for ContainerType {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        if serializer.is_human_readable() {
-            ContainerTypeSerdeRepr::from(*self).serialize(serializer)
-        } else {
-            serializer.serialize_u8(historical_container_type_to_byte(*self))
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ContainerType {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        if deserializer.is_human_readable() {
-            let repr = ContainerTypeSerdeRepr::deserialize(deserializer)?;
-            Ok(repr.into())
-        } else {
-            let value = u8::deserialize(deserializer)?;
-            Ok(historical_try_byte_to_container(value))
-        }
-    }
+    Counter     => (5, 5, "Counter", "counter"),
 }
 
 pub type IdSpanVector = rustc_hash::FxHashMap<PeerID, CounterSpan>;
 
 mod container {
     use super::*;
-
-    impl Display for ContainerType {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(match self {
-                ContainerType::Map => "Map",
-                ContainerType::List => "List",
-                ContainerType::MovableList => "MovableList",
-                ContainerType::Text => "Text",
-                ContainerType::Tree => "Tree",
-                #[cfg(feature = "counter")]
-                ContainerType::Counter => "Counter",
-                ContainerType::Unknown(k) => return f.write_fmt(format_args!("Unknown({k})")),
-            })
-        }
-    }
 
     impl Display for ContainerID {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1186,44 +1101,6 @@ mod container {
             let payload = name.strip_prefix(MERGEABLE_NAMESPACE_PREFIX)?;
             let (parent, key) = parse_mergeable_payload(payload)?;
             Some((parent, key, *container_type))
-        }
-    }
-
-    impl TryFrom<&str> for ContainerType {
-        type Error = LoroError;
-
-        fn try_from(value: &str) -> Result<Self, Self::Error> {
-            match value {
-                "Map" | "map" => Ok(ContainerType::Map),
-                "List" | "list" => Ok(ContainerType::List),
-                "Text" | "text" => Ok(ContainerType::Text),
-                "Tree" | "tree" => Ok(ContainerType::Tree),
-                "MovableList" | "movableList" => Ok(ContainerType::MovableList),
-                #[cfg(feature = "counter")]
-                "Counter" | "counter" => Ok(ContainerType::Counter),
-                a => {
-                    if a.ends_with(')') {
-                        let start = a.find('(').ok_or_else(|| {
-                            LoroError::DecodeError(
-                                format!("Invalid container type string \"{value}\"").into(),
-                            )
-                        })?;
-                        let k = a[start+1..a.len() - 1].parse().map_err(|_| {
-                            LoroError::DecodeError(
-                    format!("Unknown container type \"{value}\". The valid options are Map|List|Text|Tree|MovableList.").into(),
-                )
-                        })?;
-                        match ContainerType::try_from_u8(k) {
-                            Ok(k) => Ok(k),
-                            Err(_) => Ok(ContainerType::Unknown(k)),
-                        }
-                    } else {
-                        Err(LoroError::DecodeError(
-                    format!("Unknown container type \"{value}\". The valid options are Map|List|Text|Tree|MovableList.").into(),
-                ))
-                    }
-                }
-            }
         }
     }
 }

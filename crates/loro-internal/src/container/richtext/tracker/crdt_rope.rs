@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use crate::container::richtext::{
     fugue_span::{DiffStatus, OptionalStatus, UNKNOWN_REAL_ID_UNSET},
-    FugueSpan, RichtextChunk, Status,
+    FugueSpan, RichtextChunk,
 };
 
 use super::UNKNOWN_PEER_ID;
@@ -476,11 +476,6 @@ impl CrdtRope {
         splitted
     }
 
-    #[allow(unused)]
-    pub(crate) fn diagnose(&self) {
-        println!("crdt_rope number of tree nodes = {}", self.tree.node_len());
-    }
-
     /// Update the leaf with given `id_span`
     ///
     /// Return the new leaf indexes that are created by splitting the old leaf nodes
@@ -754,76 +749,21 @@ impl Query<CrdtRopeTrait> for NonFutureQuery {
     }
 }
 
-/// Query for start position, prefer left.
+/// Query for active position.
 ///
-/// If there are zero length spans (deleted, or spans from future) at the
-/// active index, the query will return the position of the first non-zero length
-/// content before them.
-///
-/// NOTE: it may points to the end of a leaf node (with offset = rle_len) while the next leaf node is available.
-struct ActiveLenQueryPreferLeft {
+/// When `PREFER_RIGHT` is `false` (prefer left): if there are zero-length spans
+/// (deleted or future) at the active index, returns the position before them
+/// (may point to the end of a leaf node with `offset = rle_len`).
+/// When `PREFER_RIGHT` is `true` (prefer right): returns the first non-zero
+/// length span after them.
+struct ActiveLenQuery<const PREFER_RIGHT: bool> {
     left: i32,
 }
 
-impl Query<CrdtRopeTrait> for ActiveLenQueryPreferLeft {
-    type QueryArg = i32;
+type ActiveLenQueryPreferLeft = ActiveLenQuery<false>;
+type ActiveLenQueryPreferRight = ActiveLenQuery<true>;
 
-    fn init(target: &Self::QueryArg) -> Self {
-        debug_assert!(*target >= 0);
-        ActiveLenQueryPreferLeft { left: *target }
-    }
-
-    fn find_node(
-        &mut self,
-        _: &Self::QueryArg,
-        child_caches: &[generic_btree::Child<CrdtRopeTrait>],
-    ) -> generic_btree::FindResult {
-        let mut left = self.left;
-        for (i, child) in child_caches.iter().enumerate() {
-            let cache = &child.cache;
-            if left <= cache.len {
-                // Prefer left. So if both `cache.len` and `left` equal zero, return here.
-                self.left = left;
-                return generic_btree::FindResult::new_found(i, left as usize);
-            }
-
-            left -= cache.len;
-        }
-
-        if let Some(last) = child_caches.last() {
-            left += last.cache.len;
-            self.left = left;
-            FindResult::new_missing(child_caches.len() - 1, left as usize)
-        } else {
-            // TODO: this should be impossible
-            unreachable!()
-        }
-    }
-
-    fn confirm_elem(
-        &mut self,
-        _: &Self::QueryArg,
-        elem: &<CrdtRopeTrait as BTreeTrait>::Elem,
-    ) -> (usize, bool) {
-        if elem.is_activated() {
-            (self.left as usize, (self.left as usize) < elem.rle_len())
-        } else {
-            // prefer left on zero length spans
-            (0, self.left == 0)
-        }
-    }
-}
-
-/// Query for start position, prefer right
-///
-/// If there are zero length spans (deleted, or spans from future) at the
-/// active index, the query will return the position of the first non-zero length
-/// content after them.
-struct ActiveLenQueryPreferRight {
-    left: i32,
-}
-
-impl Query<CrdtRopeTrait> for ActiveLenQueryPreferRight {
+impl<const PREFER_RIGHT: bool> Query<CrdtRopeTrait> for ActiveLenQuery<PREFER_RIGHT> {
     type QueryArg = i32;
 
     fn init(target: &Self::QueryArg) -> Self {
@@ -839,8 +779,12 @@ impl Query<CrdtRopeTrait> for ActiveLenQueryPreferRight {
         let mut left = self.left;
         for (i, child) in child_caches.iter().enumerate() {
             let cache = &child.cache;
-            if left < cache.len {
-                // Prefer left. So if both `cache.len` and `left` equal zero, return here.
+            let matched = if PREFER_RIGHT {
+                left < cache.len
+            } else {
+                left <= cache.len
+            };
+            if matched {
                 self.left = left;
                 return generic_btree::FindResult::new_found(i, left as usize);
             }
@@ -866,7 +810,10 @@ impl Query<CrdtRopeTrait> for ActiveLenQueryPreferRight {
         if elem.is_activated() {
             (self.left as usize, (self.left as usize) < elem.rle_len())
         } else {
-            (self.left as usize, self.left == 0)
+            (
+                if PREFER_RIGHT { self.left as usize } else { 0 },
+                self.left == 0,
+            )
         }
     }
 }
@@ -880,16 +827,6 @@ pub(super) struct LeafUpdate {
     /// if `set_future` is `None`, the `future` field will not be changed
     pub set_future: Option<bool>,
     pub delete_times_diff: i16,
-}
-
-impl LeafUpdate {
-    #[allow(unused)]
-    fn apply_to(&self, s: &mut Status) {
-        s.delete_times += self.delete_times_diff;
-        if let Some(f) = self.set_future {
-            s.future = f;
-        }
-    }
 }
 
 #[cfg(test)]

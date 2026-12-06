@@ -294,6 +294,46 @@ impl DecodedBlockBuffers {
     }
 }
 
+fn decode_delete_seq(
+    del_iter: &mut impl Iterator<Item = Result<EncodedDeleteStartId, ColumnarError>>,
+    arenas: &dyn ValueDecodedArenasTrait,
+    pos: isize,
+) -> LoroResult<crate::op::InnerContent> {
+    let del_start = del_iter
+        .next()
+        .ok_or(LoroError::DecodeDataCorruptionError)??;
+    let peer = *arenas
+        .peers()
+        .get(del_start.peer_idx)
+        .ok_or(LoroError::DecodeDataCorruptionError)?;
+    Ok(crate::op::InnerContent::List(
+        crate::container::list::list_op::InnerListOp::Delete(
+            DeleteSpanWithId::new(
+                ID::new(peer, del_start.counter as Counter),
+                pos,
+                del_start.len,
+            )
+            .into(),
+        ),
+    ))
+}
+
+fn decode_list_insert(
+    arr: LoroValue,
+    buffers: &mut DecodedBlockBuffers,
+    pos: u32,
+) -> LoroResult<crate::op::InnerContent> {
+    let list = arr
+        .into_list()
+        .map_err(|_| LoroError::DecodeDataCorruptionError)?;
+    Ok(crate::op::InnerContent::List(
+        crate::container::list::list_op::InnerListOp::Insert {
+            slice: buffers.push_values(list),
+            pos,
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_op(
     cid: &ContainerID,
@@ -317,28 +357,7 @@ pub(crate) fn decode_op(
                     },
                 )
             }
-            Value::DeleteSeq => {
-                let del_start = del_iter
-                    .next()
-                    .ok_or(LoroError::DecodeDataCorruptionError)??;
-                let peer_idx = del_start.peer_idx;
-                let cnt = del_start.counter;
-                let len = del_start.len;
-                crate::op::InnerContent::List(crate::container::list::list_op::InnerListOp::Delete(
-                    DeleteSpanWithId::new(
-                        ID::new(
-                            *arenas
-                                .peers()
-                                .get(peer_idx)
-                                .ok_or(LoroError::DecodeDataCorruptionError)?,
-                            cnt as Counter,
-                        ),
-                        prop as isize,
-                        len,
-                    )
-                    .into(),
-                ))
-            }
+            Value::DeleteSeq => decode_delete_seq(del_iter, arenas, prop as isize)?,
             Value::MarkStart(mark) => {
                 let start =
                     u32::try_from(prop).map_err(|_| LoroError::DecodeDataCorruptionError)?;
@@ -379,51 +398,13 @@ pub(crate) fn decode_op(
                 _ => return Err(LoroError::DecodeDataCorruptionError),
             }
         }
-        ContainerType::List => {
-            let pos = prop as usize;
-            match value {
-                Value::LoroValue(arr) => {
-                    let list = arr
-                        .into_list()
-                        .map_err(|_| LoroError::DecodeDataCorruptionError)?;
-                    crate::op::InnerContent::List(
-                        crate::container::list::list_op::InnerListOp::Insert {
-                            slice: buffers.push_values(list),
-                            pos: pos as u32,
-                        },
-                    )
-                }
-                Value::DeleteSeq => {
-                    let del_start = del_iter
-                        .next()
-                        .ok_or(LoroError::DecodeDataCorruptionError)??;
-                    let peer_idx = del_start.peer_idx;
-                    let cnt = del_start.counter;
-                    let len = del_start.len;
-                    crate::op::InnerContent::List(
-                        crate::container::list::list_op::InnerListOp::Delete(
-                            DeleteSpanWithId::new(
-                                ID::new(
-                                    *arenas
-                                        .peers()
-                                        .get(peer_idx)
-                                        .ok_or(LoroError::DecodeDataCorruptionError)?,
-                                    cnt as Counter,
-                                ),
-                                pos as isize,
-                                len,
-                            )
-                            .into(),
-                        ),
-                    )
-                }
-                _ => return Err(LoroError::DecodeDataCorruptionError),
-            }
-        }
+        ContainerType::List => match value {
+            Value::LoroValue(arr) => decode_list_insert(arr, buffers, prop as u32)?,
+            Value::DeleteSeq => decode_delete_seq(del_iter, arenas, prop as isize)?,
+            _ => return Err(LoroError::DecodeDataCorruptionError),
+        },
         ContainerType::Tree => match value {
-            Value::TreeMove(op) => crate::op::InnerContent::Tree(Arc::new(
-                arenas.decode_tree_op(positions, op, op_id)?,
-            )),
+            Value::TreeMove(_) => return Err(LoroError::DecodeDataCorruptionError),
             Value::RawTreeMove(op) => {
                 let subject = TreeID::new(
                     *arenas
@@ -475,80 +456,44 @@ pub(crate) fn decode_op(
             }
             _ => return Err(LoroError::DecodeDataCorruptionError),
         },
-        ContainerType::MovableList => {
-            let pos = prop as usize;
-            match value {
-                Value::LoroValue(arr) => {
-                    let list = arr
-                        .into_list()
-                        .map_err(|_| LoroError::DecodeDataCorruptionError)?;
-                    crate::op::InnerContent::List(
-                        crate::container::list::list_op::InnerListOp::Insert {
-                            slice: buffers.push_values(list),
-                            pos: pos as u32,
-                        },
-                    )
-                }
-                Value::DeleteSeq => {
-                    let del_start = del_iter
-                        .next()
-                        .ok_or(LoroError::DecodeDataCorruptionError)??;
-                    let peer_idx = del_start.peer_idx;
-                    let cnt = del_start.counter;
-                    let len = del_start.len;
-                    crate::op::InnerContent::List(
-                        crate::container::list::list_op::InnerListOp::Delete(
-                            DeleteSpanWithId::new(
-                                ID::new(
-                                    *arenas
-                                        .peers()
-                                        .get(peer_idx)
-                                        .ok_or(LoroError::DecodeDataCorruptionError)?,
-                                    cnt as Counter,
-                                ),
-                                pos as isize,
-                                len,
-                            )
-                            .into(),
-                        ),
-                    )
-                }
-                Value::ListMove {
-                    from,
-                    from_idx,
-                    lamport,
-                } => crate::op::InnerContent::List(
-                    crate::container::list::list_op::InnerListOp::Move {
-                        from: from as u32,
-                        elem_id: IdLp::new(
-                            *arenas
-                                .peers()
-                                .get(from_idx)
-                                .ok_or(LoroError::DecodeDataCorruptionError)?,
-                            lamport as Lamport,
-                        ),
-                        to: prop as u32,
-                    },
-                ),
-                Value::ListSet {
-                    peer_idx,
-                    lamport,
-                    value,
-                } => crate::op::InnerContent::List(
-                    crate::container::list::list_op::InnerListOp::new_set(
-                        IdLp::new(
-                            *arenas
-                                .peers()
-                                .get(peer_idx)
-                                .ok_or(LoroError::DecodeDataCorruptionError)?,
-                            lamport as Lamport,
-                        ),
-                        value,
+        ContainerType::MovableList => match value {
+            Value::LoroValue(arr) => decode_list_insert(arr, buffers, prop as u32)?,
+            Value::DeleteSeq => decode_delete_seq(del_iter, arenas, prop as isize)?,
+            Value::ListMove {
+                from,
+                from_idx,
+                lamport,
+            } => {
+                crate::op::InnerContent::List(crate::container::list::list_op::InnerListOp::Move {
+                    from: from as u32,
+                    elem_id: IdLp::new(
+                        *arenas
+                            .peers()
+                            .get(from_idx)
+                            .ok_or(LoroError::DecodeDataCorruptionError)?,
+                        lamport as Lamport,
                     ),
-                ),
-                _ => return Err(LoroError::DecodeDataCorruptionError),
+                    to: prop as u32,
+                })
             }
-        }
+            Value::ListSet {
+                peer_idx,
+                lamport,
+                value,
+            } => crate::op::InnerContent::List(
+                crate::container::list::list_op::InnerListOp::new_set(
+                    IdLp::new(
+                        *arenas
+                            .peers()
+                            .get(peer_idx)
+                            .ok_or(LoroError::DecodeDataCorruptionError)?,
+                        lamport as Lamport,
+                    ),
+                    value,
+                ),
+            ),
+            _ => return Err(LoroError::DecodeDataCorruptionError),
+        },
         #[cfg(feature = "counter")]
         ContainerType::Counter => match value {
             Value::F64(c) => crate::op::InnerContent::Future(FutureInnerContent::Counter(c)),
@@ -569,8 +514,6 @@ pub(crate) fn decode_op(
     Ok(content)
 }
 
-pub type PeerIdx = usize;
-
 #[columnar(vec, ser, de, iterable)]
 #[derive(Debug, Clone)]
 pub(crate) struct EncodedDeleteStartId {
@@ -585,19 +528,35 @@ pub(crate) struct EncodedDeleteStartId {
 #[cfg(test)]
 mod test {
 
-    use loro_common::LoroValue;
-    use rustc_hash::FxHashSet;
+    use loro_common::{InternalString, LoroValue, PeerID};
 
     use crate::{
+        container::tree::tree_op::TreeOp,
         encoding::{
-            arena::EncodedRegisters,
-            value::{ValueReader, ValueWriter},
+            value::{ValueEncodeRegister, ValueReader, ValueWriter},
             value_register::ValueRegister,
         },
         fx_map,
     };
 
     use super::*;
+
+    struct TestRegisters {
+        key: ValueRegister<InternalString>,
+        peer: ValueRegister<PeerID>,
+    }
+
+    impl ValueEncodeRegister for TestRegisters {
+        fn key_mut(&mut self) -> &mut ValueRegister<InternalString> {
+            &mut self.key
+        }
+        fn peer_mut(&mut self) -> &mut ValueRegister<PeerID> {
+            &mut self.peer
+        }
+        fn encode_tree_op(&mut self, _: &TreeOp) -> Value<'static> {
+            unreachable!()
+        }
+    }
 
     fn test_loro_value_read_write(v: impl Into<LoroValue>, container_id: Option<ContainerID>) {
         let v = v.into();
@@ -607,11 +566,9 @@ mod test {
             None => ID::new(u64::MAX, 0),
         };
 
-        let mut registers = EncodedRegisters {
+        let mut registers = TestRegisters {
             key: ValueRegister::new(),
             peer: ValueRegister::new(),
-            tree_id: ValueRegister::new(),
-            position: either::Either::Left(FxHashSet::default()),
         };
 
         let mut writer = ValueWriter::new();

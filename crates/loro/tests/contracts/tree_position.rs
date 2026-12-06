@@ -1,13 +1,10 @@
+use crate::common::{assert_tree_error, deep_json, expect_tree};
 use loro::{
-    Container, ContainerTrait, ExportMode, LoroDoc, LoroMap, LoroResult, LoroTree, ToJson, TreeID,
-    TreeNode, TreeParentId, ValueOrContainer,
+    ContainerTrait, ExportMode, LoroDoc, LoroMap, LoroResult, LoroTree, ToJson, TreeID, TreeNode,
+    TreeParentId,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
 
 fn summarize_nodes(nodes: &[TreeNode]) -> Value {
     Value::Array(
@@ -23,18 +20,6 @@ fn summarize_nodes(nodes: &[TreeNode]) -> Value {
             })
             .collect(),
     )
-}
-
-fn assert_tree_error<T: core::fmt::Debug>(result: LoroResult<T>, expected: &str) {
-    let err = result.expect_err("tree operation should fail");
-    assert_eq!(err.to_string(), expected);
-}
-
-fn expect_tree(value: ValueOrContainer) -> LoroTree {
-    match value {
-        ValueOrContainer::Container(Container::Tree(tree)) => tree,
-        other => panic!("expected tree container, found {other:?}"),
-    }
 }
 
 #[test]

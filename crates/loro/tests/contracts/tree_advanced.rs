@@ -1,18 +1,7 @@
+use crate::common::{assert_tree_error, deep_json};
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroResult, LoroText, ToJson, TreeParentId};
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
-
-fn assert_tree_error<T: std::fmt::Debug>(result: LoroResult<T>, expected: &str) {
-    let err = match result {
-        Ok(value) => panic!("expected tree operation to fail, got {value:?}"),
-        Err(err) => err,
-    };
-    assert_eq!(err.to_string(), expected);
-}
+use serde_json::json;
 
 #[test]
 fn tree_lifecycle_queries_and_deleted_parent_contracts() -> LoroResult<()> {

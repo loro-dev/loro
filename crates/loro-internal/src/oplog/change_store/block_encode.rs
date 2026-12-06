@@ -177,10 +177,8 @@ fn encode_block_inner(
             for op in c.ops().iter() {
                 if let InnerContent::Tree(tree_op) = &op.content {
                     match &**tree_op {
-                        tree_op::TreeOp::Create { position, .. } => {
-                            position_set.insert(position.clone());
-                        }
-                        tree_op::TreeOp::Move { position, .. } => {
+                        tree_op::TreeOp::Create { position, .. }
+                        | tree_op::TreeOp::Move { position, .. } => {
                             position_set.insert(position.clone());
                         }
                         tree_op::TreeOp::Delete { .. } => {}
@@ -498,15 +496,8 @@ impl ValueEncodeRegister for Registers {
                 target,
                 parent,
                 position,
-            } => encoding::value::Value::RawTreeMove(RawTreeMove {
-                subject_peer_idx: self.peer_register.register(&target.peer),
-                subject_cnt: target.counter,
-                is_parent_null: parent.is_none(),
-                parent_peer_idx: parent.map_or(0, |p| self.peer_register.register(&p.peer)),
-                parent_cnt: parent.map_or(0, |p| p.counter),
-                position_idx: self.position_register.register(position),
-            }),
-            tree_op::TreeOp::Move {
+            }
+            | tree_op::TreeOp::Move {
                 target,
                 parent,
                 position,
@@ -551,10 +542,13 @@ pub(crate) struct ChangesBlockHeader {
     pub cids: OnceCell<Vec<ContainerID>>,
 }
 
-pub fn decode_header(m_bytes: &[u8]) -> LoroResult<ChangesBlockHeader> {
-    let doc = postcard::from_bytes(m_bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
+fn decode_encoded_block(bytes: &[u8]) -> LoroResult<EncodedBlock<'_>> {
+    postcard::from_bytes(bytes)
+        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))
+}
 
+pub fn decode_header(m_bytes: &[u8]) -> LoroResult<ChangesBlockHeader> {
+    let doc = decode_encoded_block(m_bytes)?;
     decode_header_from_doc(&doc)
 }
 
@@ -618,15 +612,6 @@ impl ValueDecodedArenasTrait for ValueDecodeArena<'_> {
     fn peers(&self) -> &[PeerID] {
         self.peers
     }
-
-    fn decode_tree_op(
-        &self,
-        _positions: &[Vec<u8>],
-        _op: encoding::value::EncodedTreeMove,
-        _id: ID,
-    ) -> LoroResult<tree_op::TreeOp> {
-        Err(LoroError::DecodeDataCorruptionError)
-    }
 }
 
 /// Read the counter and lamport ranges from the first fields of an encoded block
@@ -639,26 +624,16 @@ impl ValueDecodedArenasTrait for ValueDecodeArena<'_> {
 pub fn decode_block_range(
     mut bytes: &[u8],
 ) -> LoroResult<((Counter, Counter), (Lamport, Lamport))> {
-    let counter_start = leb128::read::unsigned(&mut bytes).map_err(|e| {
-        LoroError::DecodeError(format!("Failed to read counter start: {e}").into_boxed_str())
-    })?;
-    let counter_start =
-        Counter::try_from(counter_start).map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let counter_len = leb128::read::unsigned(&mut bytes).map_err(|e| {
-        LoroError::DecodeError(format!("Failed to read counter length: {e}").into_boxed_str())
-    })?;
-    let counter_len =
-        Counter::try_from(counter_len).map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let lamport_start = leb128::read::unsigned(&mut bytes).map_err(|e| {
-        LoroError::DecodeError(format!("Failed to read lamport start: {e}").into_boxed_str())
-    })?;
-    let lamport_start =
-        Lamport::try_from(lamport_start).map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let lamport_len = leb128::read::unsigned(&mut bytes).map_err(|e| {
-        LoroError::DecodeError(format!("Failed to read lamport length: {e}").into_boxed_str())
-    })?;
-    let lamport_len =
-        Lamport::try_from(lamport_len).map_err(|_| LoroError::DecodeDataCorruptionError)?;
+    fn read_varint<T: TryFrom<u64>>(bytes: &mut &[u8], name: &str) -> LoroResult<T> {
+        let v = leb128::read::unsigned(bytes).map_err(|e| {
+            LoroError::DecodeError(format!("Failed to read {name}: {e}").into_boxed_str())
+        })?;
+        T::try_from(v).map_err(|_| LoroError::DecodeDataCorruptionError)
+    }
+    let counter_start: Counter = read_varint(&mut bytes, "counter start")?;
+    let counter_len: Counter = read_varint(&mut bytes, "counter length")?;
+    let lamport_start: Lamport = read_varint(&mut bytes, "lamport start")?;
+    let lamport_len: Lamport = read_varint(&mut bytes, "lamport length")?;
     Ok((
         (
             counter_start,
@@ -682,8 +657,7 @@ pub(super) fn decode_lamport_and_timestamp_at(
     id: ID,
     header: Option<&ChangesBlockHeader>,
 ) -> LoroResult<Option<(Lamport, Timestamp)>> {
-    let doc: EncodedBlock<'_> = postcard::from_bytes(bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
+    let doc = decode_encoded_block(bytes)?;
     let n_changes = doc.n_changes as usize;
     if n_changes == 0 || n_changes - 1 > doc.header.len() {
         return Err(LoroError::DecodeDataCorruptionError);
@@ -743,21 +717,34 @@ pub(super) fn decode_lamport_and_timestamp_at(
     Ok(Some((lamport, timestamp)))
 }
 
-/// Ensure the cids in header are decoded
-#[allow(unused)]
-pub fn decode_cids(
-    bytes: &[u8],
-    header: Option<ChangesBlockHeader>,
-) -> LoroResult<ChangesBlockHeader> {
-    if let Some(h) = header.as_ref() {
-        if h.cids.get().is_some() {
-            return Ok(header.unwrap());
-        }
+fn decode_cids_for_header<'a>(
+    doc: &EncodedBlock<'_>,
+    header: &'a ChangesBlockHeader,
+) -> LoroResult<&'a [ContainerID]> {
+    if let Some(cids) = header.cids.get() {
+        return Ok(cids.as_slice());
     }
+    let keys = header
+        .keys
+        .get_or_try_init(|| decode_keys(doc.keys.as_ref()))?;
+    let decode_arena = ValueDecodeArena {
+        peers: &header.peers,
+        keys,
+    };
+    let cids = header.cids.get_or_try_init(|| {
+        ContainerArena::decode(doc.cids.as_ref())?
+            .iter()
+            .map(|x| x.as_container_id(&decode_arena))
+            .try_collect()
+    })?;
+    Ok(cids.as_slice())
+}
 
-    let doc: EncodedBlock<'_> = postcard::from_bytes(bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
-    decode_cids_from_doc(&doc, header)
+pub(super) fn decode_block_cids(bytes: &[u8]) -> LoroResult<Vec<ContainerID>> {
+    let doc = decode_encoded_block(bytes)?;
+    let header = decode_header_from_doc(&doc)?;
+    decode_cids_for_header(&doc, &header)?;
+    Ok(header.cids.into_inner().unwrap_or_default())
 }
 
 pub(crate) fn decode_cids_in_header<'a>(
@@ -767,48 +754,8 @@ pub(crate) fn decode_cids_in_header<'a>(
     if let Some(cids) = header.cids.get() {
         return Ok(cids.as_slice());
     }
-    let doc: EncodedBlock<'_> = postcard::from_bytes(bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
-    let keys = header.keys.get_or_try_init(|| decode_keys(&doc.keys))?;
-    let decode_arena = ValueDecodeArena {
-        peers: &header.peers,
-        keys,
-    };
-    let cids = header.cids.get_or_try_init(|| {
-        ContainerArena::decode(&doc.cids)?
-            .iter()
-            .map(|x| x.as_container_id(&decode_arena))
-            .try_collect()
-    })?;
-    Ok(cids.as_slice())
-}
-
-fn decode_cids_from_doc(
-    doc: &EncodedBlock<'_>,
-    header: Option<ChangesBlockHeader>,
-) -> LoroResult<ChangesBlockHeader> {
-    let header = match header {
-        Some(h) => h,
-        None => decode_header_from_doc(doc)?,
-    };
-
-    if header.cids.get().is_some() {
-        return Ok(header);
-    }
-
-    let keys = header.keys.get_or_try_init(|| decode_keys(&doc.keys))?;
-    let decode_arena = ValueDecodeArena {
-        peers: &header.peers,
-        keys,
-    };
-
-    header.cids.get_or_try_init(|| {
-        ContainerArena::decode(&doc.cids)?
-            .iter()
-            .map(|x| x.as_container_id(&decode_arena))
-            .try_collect()
-    })?;
-    Ok(header)
+    let doc = decode_encoded_block(bytes)?;
+    decode_cids_for_header(&doc, header)
 }
 
 /// Visit a Text-insert-only block without building changes or allocating arena
@@ -821,8 +768,8 @@ pub(super) fn visit_text_insert_block(
     use crate::encoding::value::{ValueKind, ValueReader};
     let doc: EncodedBlock<'_> =
         postcard::from_bytes(bytes).map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let header = decode_cids_from_doc(&doc, None)?;
-    let cids = header.cids.get().unwrap();
+    let header = decode_header_from_doc(&doc)?;
+    let cids = decode_cids_for_header(&doc, &header)?;
     let mut reader = ValueReader::new(&doc.values);
     let ops = serde_columnar::iter_from_bytes::<EncodedOps>(&doc.ops)?.ops;
     let mut counter = header.counter;
@@ -881,8 +828,7 @@ pub fn decode_block(
     shared_arena: &SharedArena,
     header: Option<&ChangesBlockHeader>,
 ) -> LoroResult<Vec<Change>> {
-    let doc = postcard::from_bytes(m_bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
+    let doc = decode_encoded_block(m_bytes)?;
     let header_on_stack;
     let header = if let Some(header) = header {
         header
@@ -899,8 +845,7 @@ pub(super) fn decode_block_bytes_once(
     arena: &SharedArena,
     covered: impl FnOnce(&ChangesBlockHeader) -> bool,
 ) -> LoroResult<Option<Vec<Change>>> {
-    let doc = postcard::from_bytes(bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
+    let doc = decode_encoded_block(bytes)?;
     let header = decode_header_from_doc(&doc)?;
     if covered(&header) {
         return Ok(None);
@@ -926,6 +871,7 @@ fn decode_block_from_doc(
         .take_n_finalize(n_changes)
         .map_err(|_| LoroError::DecodeDataCorruptionError)?;
     let mut commit_msg_index = 0u32;
+    let cids = decode_cids_for_header(doc, header)?;
     let keys = header
         .keys
         .get_or_try_init(|| decode_keys(doc.keys.as_ref()))?;
@@ -938,12 +884,6 @@ fn decode_block_from_doc(
     } else {
         PositionArena::decode_v2(doc.positions.as_ref())?.try_parse_to_positions()?
     };
-    let cids: &Vec<ContainerID> = header.cids.get_or_try_init(|| {
-        ContainerArena::decode(doc.cids.as_ref())?
-            .iter()
-            .map(|x| x.as_container_id(&decode_arena))
-            .try_collect()
-    })?;
     // Text values are substrings of `values`, so its length bounds the text.
     let mut buffers = DecodedBlockBuffers::new(doc.values.len());
     let mut value_reader = ValueReader::new(doc.values.as_ref());
@@ -1139,7 +1079,7 @@ mod test {
     use loro_common::ContainerType;
 
     use crate::encoding::value::{EncodedTreeMove, Value};
-    use crate::{cursor::PosType, delta::DeltaValue, loro::ExportMode, IdSpan, LoroDoc};
+    use crate::{cursor::PosType, loro::ExportMode, IdSpan, LoroDoc};
 
     use super::*;
 
@@ -1534,14 +1474,14 @@ mod test {
 
     fn diagnose(doc: &LoroDoc) {
         let bytes = doc.export(ExportMode::all_updates()).unwrap();
-        println!("Old Update bytes {:?}", dev_utils::ByteSize(bytes.length()));
+        println!("Old Update bytes {:?}", dev_utils::ByteSize(bytes.len()));
 
         let bytes = doc.export(ExportMode::all_updates()).unwrap();
-        println!("Update bytes {:?}", dev_utils::ByteSize(bytes.length()));
+        println!("Update bytes {:?}", dev_utils::ByteSize(bytes.len()));
         // assert!(bytes.len() < 30);
 
         let bytes = doc.export(ExportMode::Snapshot).unwrap();
-        println!("Snapshot bytes {:?}", dev_utils::ByteSize(bytes.length()));
+        println!("Snapshot bytes {:?}", dev_utils::ByteSize(bytes.len()));
         // assert!(bytes.len() < 30);
 
         let json = doc

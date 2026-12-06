@@ -1,5 +1,5 @@
 use crate::change::{Change, Lamport, Timestamp};
-use crate::dag::{Dag, DagNode};
+use crate::dag::{AncestorCoverWalker, CoverTargets, Dag, DagNode};
 use crate::id::{Counter, ID};
 use crate::span::{HasId, HasLamport};
 use crate::sync::{AtomicBool, AtomicI64, AtomicU64, Mutex};
@@ -12,9 +12,11 @@ use rle::{HasIndex, HasLength, Mergable, Sliceable};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
-use std::ops::{ControlFlow, Deref};
+#[cfg(test)]
+use std::ops::ControlFlow;
+use std::ops::Deref;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::Arc;
 use tracing::instrument;
@@ -320,7 +322,7 @@ impl AppDag {
             .or_insert(old);
     }
 
-    fn record_unhandled_dep_point_added(&self, id: ID) {
+    fn record_unhandled_dep_point(&self, entry: UnhandledDepPointLog) {
         if !self
             .import_rollback_has_journal
             .load(AtomicOrdering::Relaxed)
@@ -329,24 +331,7 @@ impl AppDag {
         }
 
         if let Some(rollback) = self.import_rollback.lock().as_mut() {
-            rollback
-                .unhandled_dep_point_log
-                .push(UnhandledDepPointLog::Added(id));
-        }
-    }
-
-    fn record_unhandled_dep_point_removed(&self, id: ID) {
-        if !self
-            .import_rollback_has_journal
-            .load(AtomicOrdering::Relaxed)
-        {
-            return;
-        }
-
-        if let Some(rollback) = self.import_rollback.lock().as_mut() {
-            rollback
-                .unhandled_dep_point_log
-                .push(UnhandledDepPointLog::Removed(id));
+            rollback.unhandled_dep_point_log.push(entry);
         }
     }
 
@@ -448,6 +433,29 @@ impl AppDag {
         pre_summary
     }
 
+    fn next_head_metric<T: Copy + Ord>(
+        new_frontiers_len: usize,
+        old_frontiers_len: usize,
+        old: T,
+        new: T,
+        uncached: T,
+        zero: T,
+    ) -> T {
+        if new_frontiers_len == 0 {
+            zero
+        } else if new_frontiers_len == 1 {
+            new
+        } else if old == uncached {
+            uncached
+        } else if new >= old {
+            new
+        } else if new_frontiers_len == old_frontiers_len + 1 {
+            old
+        } else {
+            uncached
+        }
+    }
+
     pub(super) fn finish_head_summary_after_change(
         &self,
         pre_summary: (u64, i64, usize),
@@ -457,39 +465,25 @@ impl AppDag {
     ) {
         let (old_next_lp, old_max_ts, old_frontiers_len) = pre_summary;
         let new_frontiers_len = self.frontiers.len();
-        let change_end_lp = change_end_lamport as u64;
-        let clamped_ts = stored_timestamp.max(Timestamp::default());
-
-        let new_next_lp = if new_frontiers_len == 0 {
-            0
-        } else if new_frontiers_len == 1 {
+        if new_frontiers_len == 1 {
             debug_assert_eq!(self.frontiers.as_single(), Some(change_last_id));
-            change_end_lp
-        } else if old_next_lp == HEAD_LAMPORT_UNCACHED {
-            HEAD_LAMPORT_UNCACHED
-        } else if change_end_lp >= old_next_lp {
-            change_end_lp
-        } else if new_frontiers_len == old_frontiers_len + 1 {
-            old_next_lp
-        } else {
-            HEAD_LAMPORT_UNCACHED
-        };
-
-        let new_max_ts = if new_frontiers_len == 0 {
-            Timestamp::default()
-        } else if new_frontiers_len == 1 {
-            debug_assert_eq!(self.frontiers.as_single(), Some(change_last_id));
-            clamped_ts
-        } else if old_max_ts == HEAD_TIMESTAMP_UNCACHED {
-            HEAD_TIMESTAMP_UNCACHED
-        } else if clamped_ts >= old_max_ts {
-            clamped_ts
-        } else if new_frontiers_len == old_frontiers_len + 1 {
-            old_max_ts
-        } else {
-            HEAD_TIMESTAMP_UNCACHED
-        };
-
+        }
+        let new_next_lp = Self::next_head_metric(
+            new_frontiers_len,
+            old_frontiers_len,
+            old_next_lp,
+            change_end_lamport as u64,
+            HEAD_LAMPORT_UNCACHED,
+            0,
+        );
+        let new_max_ts = Self::next_head_metric(
+            new_frontiers_len,
+            old_frontiers_len,
+            old_max_ts,
+            stored_timestamp.max(Timestamp::default()),
+            HEAD_TIMESTAMP_UNCACHED,
+            Timestamp::default(),
+        );
         self.head_next_lamport
             .store(new_next_lp, AtomicOrdering::Relaxed);
         self.head_max_timestamp
@@ -643,7 +637,7 @@ impl AppDag {
                 for break_point in break_point_ends.into_iter() {
                     let id = node.id_start().inc(break_point as Counter - 1);
                     if break_point_set.remove(&id) {
-                        self.record_unhandled_dep_point_removed(id);
+                        self.record_unhandled_dep_point(UnhandledDepPointLog::Removed(id));
                     }
                 }
             }
@@ -705,7 +699,7 @@ impl AppDag {
             } else if !handled {
                 let mut unhandled_dep_points = self.unhandled_dep_points.lock();
                 if unhandled_dep_points.insert(id) {
-                    self.record_unhandled_dep_point_added(id);
+                    self.record_unhandled_dep_point(UnhandledDepPointLog::Added(id));
                 }
             }
         }
@@ -964,11 +958,13 @@ impl AppDag {
     /// It will travel the ancestors in the reverse order (from the greatest lamport to the smallest).
     /// The callback returns `Continue(false)` to skip a node's own ancestors; they are still
     /// visited if another path reaches them.
+    #[cfg(test)]
     pub(crate) fn try_travel_ancestors(
         &self,
         id: ID,
         f: &mut dyn FnMut(&AppDagNode) -> ControlFlow<(), bool>,
     ) -> LoroResult<()> {
+        use std::collections::BinaryHeap;
         struct PendingNode(AppDagNode);
         impl PartialEq for PendingNode {
             fn eq(&self, other: &Self) -> bool {
@@ -1313,100 +1309,125 @@ impl AppDag {
         self.try_ensure_vv_for(target_node).unwrap()
     }
 
+    fn compute_vv_dfs(
+        &self,
+        mut stack: SmallVec<[AppDagNode; 4]>,
+        max_steps: Option<usize>,
+        mut load: impl FnMut(ID) -> LoroResult<Option<AppDagNode>>,
+        mut memo: Option<&mut BTreeMap<ID, ImVersionVector>>,
+    ) -> LoroResult<bool> {
+        // Iterative DFS. Skip diamond re-visits whose vv has already been computed (#929).
+        let mut steps = 0usize;
+        while let Some(top_node) = stack.pop() {
+            if let Some(limit) = max_steps {
+                steps += 1;
+                if steps > limit {
+                    return Ok(false);
+                }
+            }
+            if top_node.vv.get().is_some()
+                || memo
+                    .as_deref()
+                    .is_some_and(|m| m.contains_key(&top_node.id_start()))
+            {
+                continue;
+            }
+
+            let mut ans_vv = ImVersionVector::default();
+            if top_node.deps == self.shallow_root_frontiers_deps {
+                for (&p, &c) in self.shallow_since_vv.iter() {
+                    ans_vv.insert(p, c);
+                }
+            } else {
+                let mut all_deps_processed = true;
+                let mut dep_vvs: SmallVec<[(ID, ImVersionVector); 4]> = SmallVec::new();
+                let mut needs_shallow = false;
+                for id in top_node.deps.iter() {
+                    if self.shallow_since_vv.includes_id(id) {
+                        needs_shallow = true;
+                        continue;
+                    }
+                    let Some(node) = load(id)? else {
+                        if memo.is_some() {
+                            return Ok(false);
+                        }
+                        panic!("deps should be in the dag");
+                    };
+                    let cached = node
+                        .vv
+                        .get()
+                        .or_else(|| memo.as_deref().and_then(|m| m.get(&node.id_start())))
+                        .cloned();
+                    let Some(dep_vv) = cached else {
+                        if all_deps_processed {
+                            stack.push(top_node.clone());
+                        }
+                        all_deps_processed = false;
+                        stack.push(node);
+                        continue;
+                    };
+                    if all_deps_processed {
+                        dep_vvs.push((id, dep_vv));
+                    }
+                }
+
+                if !all_deps_processed {
+                    continue;
+                }
+
+                if needs_shallow {
+                    ans_vv = self.shallow_since_vv.clone();
+                }
+
+                // Pick the largest dep_vv as the base to preserve HAMT structural sharing
+                // and avoid O(P) insertions into a small map on multi-peer merges.
+                if let Some((best_idx, _)) =
+                    dep_vvs.iter().enumerate().max_by_key(|(_, (_, v))| v.len())
+                {
+                    let best_vv = &dep_vvs[best_idx].1;
+                    if best_vv.len() > ans_vv.len() {
+                        let prev = std::mem::replace(&mut ans_vv, best_vv.clone());
+                        if !prev.is_empty() {
+                            ans_vv.extend_to_include_vv(prev.iter());
+                        }
+                    } else if ans_vv.is_empty() {
+                        ans_vv = best_vv.clone();
+                    } else {
+                        ans_vv.extend_to_include_vv(best_vv.iter());
+                    }
+                    for (i, (dep_id, dep_vv)) in dep_vvs.iter().enumerate() {
+                        if i != best_idx {
+                            ans_vv.extend_to_include_vv(dep_vv.iter());
+                        }
+                        // Include up to `dep_id` itself: in live AppDag `dep_id` is always
+                        // `node.id_last()`, and in header walks it may point inside a change.
+                        ans_vv.extend_to_include_last_id(*dep_id);
+                    }
+                }
+            }
+
+            if let Some(m) = memo.as_deref_mut() {
+                m.insert(top_node.id_start(), ans_vv);
+            } else {
+                let _ = top_node.vv.set(ans_vv);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn try_ensure_vv_for(
         &self,
         target_node: &AppDagNode,
     ) -> LoroResult<ImVersionVector> {
-        if target_node.vv.get().is_none() {
-            // Iterative DFS. When the DAG contains a diamond, a dep can end
-            // up on the stack multiple times (once for each ancestor that
-            // re-queued the current node before its deps were ready). We
-            // skip nodes whose vv has already been computed — the original
-            // code eagerly called `OnceCell::set(..).unwrap()` on every pop
-            // and panicked on the second visit (see loro-dev/loro#929).
-            let mut stack: SmallVec<[AppDagNode; 4]> = smallvec::smallvec![target_node.clone()];
-            while let Some(top_node) = stack.pop() {
-                if top_node.vv.get().is_some() {
-                    continue;
-                }
-
-                let mut ans_vv = ImVersionVector::default();
-                if top_node.deps == self.shallow_root_frontiers_deps {
-                    for (&p, &c) in self.shallow_since_vv.iter() {
-                        ans_vv.insert(p, c);
-                    }
-                } else {
-                    let mut all_deps_processed = true;
-                    let mut dep_nodes: SmallVec<[AppDagNode; 4]> = SmallVec::new();
-                    let mut needs_shallow = false;
-                    for id in top_node.deps.iter() {
-                        let Some(node) = self.try_get(id)? else {
-                            if self.shallow_since_vv.includes_id(id) {
-                                needs_shallow = true;
-                                continue;
-                            }
-
-                            panic!("deps should be in the dag");
-                        };
-                        if node.vv.get().is_none() {
-                            if all_deps_processed {
-                                stack.push(top_node.clone());
-                            }
-                            all_deps_processed = false;
-                            stack.push(node);
-                            continue;
-                        }
-                        if all_deps_processed {
-                            dep_nodes.push(node);
-                        }
-                    }
-
-                    if !all_deps_processed {
-                        continue;
-                    }
-
-                    if needs_shallow {
-                        ans_vv = self.shallow_since_vv.clone();
-                    }
-
-                    // Pick the largest dep_vv as the base to preserve HAMT structural sharing
-                    // and avoid O(P) insertions into a small map on multi-peer merges.
-                    if let Some((best_idx, _)) = dep_nodes
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|(_, n)| n.vv.get().unwrap().len())
-                    {
-                        let best_vv = dep_nodes[best_idx].vv.get().unwrap();
-                        if best_vv.len() > ans_vv.len() {
-                            let prev = std::mem::replace(&mut ans_vv, best_vv.clone());
-                            if !prev.is_empty() {
-                                ans_vv.extend_to_include_vv(prev.iter());
-                            }
-                        } else if ans_vv.is_empty() {
-                            ans_vv = best_vv.clone();
-                        } else {
-                            ans_vv.extend_to_include_vv(best_vv.iter());
-                        }
-                        for (i, node) in dep_nodes.iter().enumerate() {
-                            if i != best_idx {
-                                let dep_vv = node.vv.get().unwrap();
-                                ans_vv.extend_to_include_vv(dep_vv.iter());
-                            }
-                            let end = node.ctr_end();
-                            if ans_vv.get(&node.peer).copied().unwrap_or(0) < end {
-                                ans_vv.insert(node.peer, end);
-                            }
-                        }
-                    }
-                }
-
-                // Tolerate a racing set from the diamond case above: if
-                // another path already initialized this cell, trust that
-                // value (it was computed from the same DAG) and move on.
-                let _ = top_node.vv.set(ans_vv);
-            }
+        if let Some(vv) = target_node.vv.get() {
+            return Ok(vv.clone());
         }
-
+        self.compute_vv_dfs(
+            smallvec::smallvec![target_node.clone()],
+            None,
+            |id| self.try_get(id),
+            None,
+        )?;
         Ok(target_node.vv.get().unwrap().clone())
     }
 
@@ -1490,6 +1511,43 @@ impl AppDag {
             && Frontiers::from_id(dep) != self.shallow_root_frontiers_deps
     }
 
+    pub(crate) fn expand_cover_node(
+        &self,
+        node: &AppDagNode,
+        targets: &mut CoverTargets,
+        push: &mut dyn FnMut(ID, Counter, Lamport, AppDagNode),
+    ) -> LoroResult<()> {
+        if let Some(vv) = node.vv.get() {
+            targets.cover_where(|id| vv.includes_id(id));
+            return Ok(());
+        }
+        if !self.shallow_since_vv.is_empty() && node.deps == self.shallow_root_frontiers_deps {
+            targets.cover_where(|id| self.shallow_since_vv.includes_id(id));
+            return Ok(());
+        }
+        for dep in node.deps.iter() {
+            targets.cover_span(dep.peer, 0, dep.counter);
+            if targets.is_empty() {
+                return Ok(());
+            }
+            if self.shallow_since_vv.includes_id(dep) {
+                targets.cover_where(|id| self.shallow_since_vv.includes_id(id));
+                if targets.is_empty() {
+                    return Ok(());
+                }
+                continue;
+            }
+            let Some(dep_node) = self.try_get(dep)? else {
+                continue;
+            };
+            if dep_node.lamport <= targets.min_lamport {
+                continue;
+            }
+            push(dep_node.id_start(), dep.counter, dep_node.lamport, dep_node);
+        }
+        Ok(())
+    }
+
     /// Whether `dep` (known to be in `self.vv`) causally covers `target` (also in `self.vv`).
     /// Returns `Ok(None)` when `dep` is trimmed below the shallow root and cannot be resolved.
     pub(crate) fn try_does_id_cover(&self, dep: ID, target: ID) -> LoroResult<Option<bool>> {
@@ -1519,41 +1577,14 @@ impl AppDag {
         if dep_node.lamport <= target_lamport {
             return Ok(Some(false));
         }
-        let mut visited = FxHashSet::default();
-        visited.insert(dep_node.id_start());
-        let mut stack = vec![dep_node];
-        while let Some(node) = stack.pop() {
-            if let Some(vv) = node.vv.get() {
-                if vv.includes_id(target) {
-                    return Ok(Some(true));
-                }
-                continue;
-            }
-            if node.deps == self.shallow_root_frontiers_deps {
-                if self.shallow_since_vv.includes_id(target) {
-                    return Ok(Some(true));
-                }
-                continue;
-            }
-            for next_dep in node.deps.iter() {
-                if next_dep.peer == target.peer && next_dep.counter >= target.counter {
-                    return Ok(Some(true));
-                }
-                if self.shallow_since_vv.includes_id(next_dep) {
-                    continue;
-                }
-                let Some(next_node) = self.try_get(next_dep)? else {
-                    continue;
-                };
-                if next_node.lamport <= target_lamport {
-                    continue;
-                }
-                if visited.insert(next_node.id_start()) {
-                    stack.push(next_node);
-                }
-            }
-        }
-        Ok(Some(false))
+        let mut targets = CoverTargets::new();
+        targets.insert(target, target_lamport);
+        let mut walker = AncestorCoverWalker::new(targets);
+        walker.push(dep_node.id_start(), dep.counter, dep_node.lamport, dep_node);
+        walker.walk_down_to(target_lamport, |node, targets, push| {
+            self.expand_cover_node(node, targets, push)
+        })?;
+        Ok(Some(walker.targets.is_empty()))
     }
 
     /// The vv of `frontiers`, without inserting DAG nodes or caching blocks.
@@ -1624,21 +1655,20 @@ impl AppDag {
     #[cfg(debug_assertions)]
     fn debug_vv_from_block_headers(&self, frontiers: &Frontiers) -> Option<VersionVector> {
         let mut nodes: BTreeMap<ID, AppDagNode> = BTreeMap::new();
-        let mut load = |id: ID| -> Option<AppDagNode> {
+        let mut load = |id: ID| -> LoroResult<Option<AppDagNode>> {
             if let Some((_, node)) = nodes.range(..=id).next_back() {
                 if node.contains_id(id) {
-                    return Some(node.clone());
+                    return Ok(Some(node.clone()));
                 }
             }
             if let Some(pending) = &self.pending_txn_node {
                 if pending.contains_id(id) {
                     nodes.insert(pending.id_start(), pending.clone());
-                    return Some(pending.clone());
+                    return Ok(Some(pending.clone()));
                 }
             }
-            let found = match self.change_store.debug_read_dag_nodes(id) {
-                DebugHeaderNodes::Found(found) => found,
-                DebugHeaderNodes::Missing | DebugHeaderNodes::Unreadable => return None,
+            let DebugHeaderNodes::Found(found) = self.change_store.debug_read_dag_nodes(id) else {
+                return Ok(None);
             };
             let mut hit = None;
             for node in found {
@@ -1647,144 +1677,37 @@ impl AppDag {
                 }
                 nodes.insert(node.id_start(), node);
             }
-            hit
+            Ok(hit)
         };
-
-        let mut memo: BTreeMap<ID, ImVersionVector> = BTreeMap::new();
-        let mut stack: Vec<AppDagNode> = Vec::new();
+        let mut initial: SmallVec<[AppDagNode; 4]> = SmallVec::new();
         for id in frontiers.iter() {
-            stack.push(load(id)?);
+            initial.push(load(id).ok()??);
         }
-        let mut steps = 0usize;
-        while let Some(top) = stack.pop() {
-            steps += 1;
-            if steps > 1_000_000 {
-                return None;
-            }
-            let key = top.id_start();
-            if memo.contains_key(&key) || top.vv.get().is_some() {
-                continue;
-            }
-            if top.deps == self.shallow_root_frontiers_deps {
-                let mut ans = ImVersionVector::default();
-                for (&peer, &counter) in self.shallow_since_vv.iter() {
-                    ans.insert(peer, counter);
-                }
-                memo.insert(key, ans);
-                continue;
-            }
-
-            let mut missing = Vec::new();
-            for dep in top.deps.iter() {
-                if self.shallow_since_vv.includes_id(dep) {
-                    continue;
-                }
-                let dep_node = load(dep)?;
-                if dep_node.vv.get().is_none() && !memo.contains_key(&dep_node.id_start()) {
-                    missing.push(dep_node);
-                }
-            }
-            if !missing.is_empty() {
-                stack.push(top);
-                stack.extend(missing);
-                continue;
-            }
-
-            let mut ans = ImVersionVector::default();
-            for dep in top.deps.iter() {
-                if self.shallow_since_vv.includes_id(dep) {
-                    ans.extend_to_include_vv(self.shallow_since_vv.iter());
-                    continue;
-                }
-                let dep_node = load(dep)?;
-                let dep_vv = if let Some(vv) = dep_node.vv.get() {
-                    vv.clone()
-                } else {
-                    memo.get(&dep_node.id_start())?.clone()
-                };
-                if ans.is_empty() {
-                    ans = dep_vv;
-                } else {
-                    ans.extend_to_include_vv(dep_vv.iter());
-                }
-                // Block headers are whole changes, and a dep can point into the
-                // middle of one. Include up to that id, not the change's end.
-                ans.extend_to_include_last_id(dep);
-            }
-            memo.insert(key, ans);
+        let mut memo: BTreeMap<ID, ImVersionVector> = BTreeMap::new();
+        if !self
+            .compute_vv_dfs(initial, Some(1_000_000), &mut load, Some(&mut memo))
+            .ok()?
+        {
+            return None;
         }
-
         let mut vv = VersionVector::default();
         for id in frontiers.iter() {
-            let node = load(id)?;
-            let node_vv = if let Some(cached) = node.vv.get() {
-                cached.clone()
-            } else {
-                memo.get(&node.id_start())?.clone()
-            };
+            let node = load(id).ok()??;
+            let node_vv = node.vv.get().or_else(|| memo.get(&node.id_start()))?;
             vv.extend_to_include_vv(node_vv.iter());
             vv.extend_to_include_last_id(id);
         }
         Some(vv)
     }
 
-    #[allow(unused)]
-    pub(crate) fn frontiers_to_im_vv(&self, frontiers: &Frontiers) -> ImVersionVector {
-        if frontiers.is_empty() {
-            return Default::default();
-        }
-
-        let mut iter = frontiers.iter();
-        let mut vv = {
-            let id = iter.next().unwrap();
-            let Some(x) = self.get(id) else {
-                unreachable!()
-            };
-            let mut vv = self.ensure_vv_for(&x);
-            vv.extend_to_include_last_id(id);
-            vv
-        };
-
-        for id in iter {
-            let Some(x) = self.get(id) else {
-                unreachable!()
-            };
-            let x = self.ensure_vv_for(&x);
-            vv.extend_to_include_vv(x.iter());
-            vv.extend_to_include_last_id(id);
-        }
-
-        vv
-    }
-
     pub fn im_vv_to_frontiers(&self, vv: &ImVersionVector) -> Frontiers {
         if vv.is_empty() {
             return Default::default();
         }
-
-        let this = vv;
-        let last_ids: Frontiers = this
-            .iter()
-            .filter_map(|(client_id, cnt)| {
-                if *cnt <= 0 {
-                    return None;
-                }
-
-                if self
-                    .shallow_since_vv
-                    .includes_id(ID::new(*client_id, *cnt - 1))
-                {
-                    return None;
-                }
-
-                Some(ID::new(*client_id, cnt - 1))
-            })
-            .collect();
-
+        let last_ids = self.last_ids_of_entries(vv.iter());
         if last_ids.is_empty() {
             return self.shallow_since_frontiers.clone();
         }
-
         shrink_frontiers(&last_ids, self).unwrap()
     }
 
@@ -1794,7 +1717,7 @@ impl AppDag {
     pub fn vv_to_frontiers(&self, vv: &VersionVector) -> Frontiers {
         match self.try_vv_to_frontiers(vv) {
             Ok(frontiers) => frontiers,
-            Err(LoroError::FrontiersNotFound(_)) => self.last_ids_of_vv(vv),
+            Err(LoroError::FrontiersNotFound(_)) => self.last_ids_of_entries(vv.iter()),
             Err(err) => panic!("{err}"),
         }
     }
@@ -1808,7 +1731,7 @@ impl AppDag {
             return Ok(Default::default());
         }
 
-        let last_ids = self.last_ids_of_vv(vv);
+        let last_ids = self.last_ids_of_entries(vv.iter());
         if last_ids.is_empty() {
             return Ok(self.shallow_since_frontiers.clone());
         }
@@ -1816,21 +1739,17 @@ impl AppDag {
         crate::version::try_shrink_frontiers(&last_ids, self)
     }
 
-    fn last_ids_of_vv(&self, vv: &VersionVector) -> Frontiers {
-        vv.iter()
-            .filter_map(|(client_id, cnt)| {
-                if *cnt <= 0 {
+    fn last_ids_of_entries<'a>(
+        &self,
+        entries: impl Iterator<Item = (&'a PeerID, &'a Counter)>,
+    ) -> Frontiers {
+        entries
+            .filter_map(|(&client_id, &cnt)| {
+                if cnt <= 0 {
                     return None;
                 }
-
-                if self
-                    .shallow_since_vv
-                    .includes_id(ID::new(*client_id, *cnt - 1))
-                {
-                    return None;
-                }
-
-                Some(ID::new(*client_id, cnt - 1))
+                let id = ID::new(client_id, cnt - 1);
+                (!self.shallow_since_vv.includes_id(id)).then_some(id)
             })
             .collect()
     }

@@ -136,21 +136,23 @@ wasm-bindgen snippets to CommonJS during the build and keep the package test's
 
 ## `toJSON` Architecture & Invariants
 
-`src/to_json/{mod,budget,fast_json,js_fallback}.rs` implements `LoroDoc.toJSON()`
+`src/to_json/{mod,budget,walker,js_fallback}.rs` implements `LoroDoc.toJSON()`
 and attached container `toJSON()` (`LoroMap`, `LoroList`, `LoroMovableList`,
-`LoroTree`):
+`LoroTree`) via a single monomorphized walker (`walker.rs`, `JsonSink` +
+`ContainerSource`):
 
-- **Fast JSON path (`fast_json.rs` + `budget.rs`)**: Streams UTF-8 JSON into a
-  `BudgetedJsonBuf` capped at `headroom / 8` before every reserve, write, escape,
-  and map key scan (`push_json_map_entries` checks `out.check_keys` **before**
-  `iter.collect()` so wide maps bail out without allocating a temporary `Vec`).
-  Drops `DocState` before calling `JSON.parse`.
-- **Two-phase fallback lock invariant (`js_fallback.rs`)**: Never hold a
-  `DocState` lock while constructing JS values or triggering re-entrant JS/GC
-  work. Every fallback entry strictly separates `collect_*_snapshot` (reads state
-  and drops `DocState` before returning) from `materialize_*_snapshot` (builds JS
-  objects iteratively from owned/shared snapshots and `ColdPostcard` bytes without
-  touching `DocState`).
+- **Fast JSON path (`budget.rs` + `walker.rs`)**: Pairs `BudgetedJsonSink` with
+  private `LiveDocSource` to stream UTF-8 JSON into its staging buffer capped at
+  `headroom / 8` before every reserve, write, escape, cold-map rehash, and
+  refcount>1 map clone (`SharedMap` streams via owned `IntoIter` without a
+  temporary `Vec`, and refcount>1 `LoroValue::Map` checks `check_cloned_map`
+  **before** collecting). Drops `DocState` before calling `JSON.parse`.
+- **Two-phase fallback lock invariant (`js_fallback.rs` + `walker.rs`)**: Never
+  hold a `DocState` lock while constructing JS values or triggering re-entrant
+  JS/GC work. Every fallback entry strictly separates `collect_*_snapshot` (reads
+  state and drops `DocState` before returning) from `JsValueSink` +
+  `SnapshotSource` (builds JS objects iteratively from owned/shared snapshots and
+  `ColdPostcard` bytes without touching `DocState`).
 - **Key enumeration order**: Independent container `toJSON()` must match
   `DocState::deep_value_of` key order without duplicating map key strings
   (`SharedMap` exact-capacity reserve / `ColdPostcard::scan_container` single-pass

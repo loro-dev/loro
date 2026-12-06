@@ -22,13 +22,12 @@ use crate::{
     dag::{Dag, DagUtils},
     diff_calc::{DiffCalculator, DiffMode},
     encoding::{
-        self, decode_snapshot, decode_snapshot_bytes, export_fast_snapshot, export_fast_updates,
-        export_fast_updates_in_range, export_shallow_snapshot, export_snapshot_at,
-        export_state_only_snapshot,
+        self, decode_oplog_changes_blob, decode_snapshot_blob, export_fast_snapshot,
+        export_fast_updates, export_fast_updates_in_range, export_shallow_snapshot,
+        export_snapshot_at, export_state_only_snapshot,
         json_schema::{encode_change_to_json, json::JsonSchema},
-        parse_header_and_body, parse_header_and_body_bytes, EncodeMode, ImportBatchDetail,
-        ImportBlobMetadata, ImportBlobOutcome, ImportStatus, ParsedHeaderAndBody,
-        ParsedHeaderAndBodyBytes,
+        parse_header_and_body_blob, BlobBytes, EncodeMode, ImportBatchDetail, ImportBlobMetadata,
+        ImportBlobOutcome, ImportStatus, ParsedHeaderAndBody,
     },
     event::{str_to_path, EventTriggerKind, Index, InternalDocDiff},
     handler::{Handler, MovableListHandler, TextHandler, TreeHandler, ValueOrHandler},
@@ -157,6 +156,40 @@ pub(crate) fn isolated_fast_path_hits_for_test() -> usize {
     ISOLATED_FAST_PATH_HITS.with(|hits| hits.get())
 }
 
+macro_rules! impl_typed_container_getters {
+    ($(
+        $(#[$meta:meta])*
+        ($try_fn:ident, $get_fn:ident, $handler:ty, $ctype:ident, $into_fn:ident)
+    ),* $(,)?) => {
+        $(
+            /// id can be a str, ContainerID, or ContainerIdRaw.
+            /// if it's str it will use Root container, which will not be None
+            $(#[$meta])*
+            #[inline]
+            pub fn $try_fn<I: IntoContainerId>(&self, id: I) -> Option<$handler> {
+                self.touch_access_tick();
+                let id = id.into_container_id(&self.arena, ContainerType::$ctype);
+                let idx = self.resolve_and_ensure_container(&id)?;
+                Handler::new_attached_with_idx(id, idx, self.clone())
+                    .$into_fn()
+                    .ok()
+            }
+
+            /// id can be a str, ContainerID, or ContainerIdRaw.
+            /// if it's str it will use Root container, which will not be None
+            $(#[$meta])*
+            #[inline]
+            pub fn $get_fn<I: IntoContainerId>(&self, id: I) -> $handler {
+                self.$try_fn(id).expect(concat!(
+                    "The container does not exist in the document. Use `",
+                    stringify!($try_fn),
+                    "` or `get_container` to check for existence."
+                ))
+            }
+        )*
+    };
+}
+
 impl LoroDoc {
     /// Run the provided closure within a commit barrier.
     ///
@@ -270,24 +303,30 @@ impl LoroDoc {
         let snapshot = self
             .with_barrier(|| encoding::fast_snapshot::encode_snapshot_inner_for_fork(self))
             .expect("forking a valid document should encode a snapshot");
+        self.fork_from_snapshot(snapshot).unwrap()
+    }
+
+    pub(crate) fn fork_from_snapshot(
+        &self,
+        snapshot: encoding::fast_snapshot::Snapshot,
+    ) -> LoroResult<Self> {
         let doc = Self::new();
         doc.set_memory_budget(self.memory_budget());
+        doc.set_config(&self.config);
         doc.with_barrier(|| {
             encoding::fast_snapshot::decode_snapshot_inner(snapshot, &doc, Default::default())
-        })
-        .unwrap();
-        doc.set_config(&self.config);
-        self.copy_tree_fractional_index_settings_to(&doc);
+        })?;
         if self.auto_commit.load(std::sync::atomic::Ordering::Relaxed) {
             doc.start_auto_commit();
         }
-        doc
+        self.copy_tree_fractional_index_settings_to(&doc);
+        Ok(doc)
     }
 
     /// Copies the trees' fractional-index settings, which are local configuration
     /// kept in their states, to a doc forked from this one. The fork has its own
     /// peer, so its jitter RNG is seeded afresh rather than copied.
-    pub(crate) fn copy_tree_fractional_index_settings_to(&self, fork: &LoroDoc) {
+    fn copy_tree_fractional_index_settings_to(&self, fork: &LoroDoc) {
         let settings = self.state.lock().tree_fractional_index_settings();
         if settings.is_empty() {
             return;
@@ -344,34 +383,24 @@ impl LoroDoc {
             return Err(LoroError::InvalidPeerID);
         }
         let next_id = self.oplog.lock().next_id(peer);
-        if self.auto_commit.load(Acquire) {
-            let doc_state = self.state.lock();
-            doc_state
-                .peer
-                .store(peer, std::sync::atomic::Ordering::Relaxed);
-
-            if doc_state.is_in_txn() {
-                drop(doc_state);
-                // Use implicit-style barrier to avoid swallowing next-commit options
-                self.with_barrier(|| {});
-            }
-            self.peer_id_change_subs.emit(&(), next_id);
-            return Ok(());
-        }
-
+        let auto_commit = self.auto_commit.load(Acquire);
         let doc_state = self.state.lock();
-        if doc_state.is_in_txn() {
+        let in_txn = doc_state.is_in_txn();
+        if !auto_commit && in_txn {
             return Err(LoroError::TransactionError(
                 "Cannot change peer id during transaction"
                     .to_string()
                     .into_boxed_str(),
             ));
         }
-
         doc_state
             .peer
             .store(peer, std::sync::atomic::Ordering::Relaxed);
         drop(doc_state);
+        if auto_commit && in_txn {
+            // Use implicit-style barrier to avoid swallowing next-commit options
+            self.with_barrier(|| {});
+        }
         self.peer_id_change_subs.emit(&(), next_id);
         Ok(())
     }
@@ -591,13 +620,7 @@ impl LoroDoc {
     }
 
     fn admit_transaction_commit(&self, txn: &mut Transaction) -> LoroResult<()> {
-        if txn.is_empty() {
-            return Ok(());
-        }
-        if txn.doc_budget_limit.is_none()
-            && !(global_budget_flags() & BUDGET_FLAG_MAX_DOC != 0
-                && txn.budget_base_scope().is_some())
-        {
+        if txn.is_empty() || !Self::txn_has_budget_enforcement(txn) {
             return Ok(());
         }
         if txn.has_rollback_scope() {
@@ -626,50 +649,36 @@ impl LoroDoc {
         Ok(())
     }
 
+    #[inline]
+    fn with_txn_mut(&self, f: impl FnOnce(&mut Transaction)) {
+        if let Some(txn) = self.txn.lock().as_mut() {
+            f(txn);
+        }
+    }
+
     /// Set the commit message of the next commit
     pub fn set_next_commit_message(&self, message: &str) {
-        let mut binding = self.txn.lock();
-        let Some(txn) = binding.as_mut() else {
-            return;
-        };
-
-        if message.is_empty() {
-            txn.set_msg(None)
-        } else {
-            txn.set_msg(Some(message.into()))
-        }
+        self.with_txn_mut(|txn| txn.set_msg((!message.is_empty()).then(|| message.into())));
     }
 
     /// Set the origin of the next commit
     pub fn set_next_commit_origin(&self, origin: &str) {
-        let mut txn = self.txn.lock();
-        if let Some(txn) = txn.as_mut() {
-            txn.set_origin(origin.into());
-        }
+        self.with_txn_mut(|txn| txn.set_origin(origin.into()));
     }
 
     /// Set the timestamp of the next commit
     pub fn set_next_commit_timestamp(&self, timestamp: Timestamp) {
-        let mut txn = self.txn.lock();
-        if let Some(txn) = txn.as_mut() {
-            txn.set_timestamp(timestamp);
-        }
+        self.with_txn_mut(|txn| txn.set_timestamp(timestamp));
     }
 
     /// Set the options of the next commit
     pub fn set_next_commit_options(&self, options: CommitOptions) {
-        let mut txn = self.txn.lock();
-        if let Some(txn) = txn.as_mut() {
-            txn.set_options(options);
-        }
+        self.with_txn_mut(|txn| txn.set_options(options));
     }
 
     /// Clear the options of the next commit
     pub fn clear_next_commit_options(&self) {
-        let mut txn = self.txn.lock();
-        if let Some(txn) = txn.as_mut() {
-            txn.set_options(CommitOptions::new());
-        }
+        self.with_txn_mut(|txn| txn.set_options(CommitOptions::new()));
     }
 
     /// Set whether to record the timestamp of each change. Default is `false`.
@@ -722,19 +731,7 @@ impl LoroDoc {
         self.config.text_style_config.write().default_style = text_style;
     }
     pub fn from_snapshot(bytes: &[u8]) -> LoroResult<Self> {
-        let doc = Self::new();
-        let ParsedHeaderAndBody { mode, body, .. } = parse_header_and_body(bytes, true)?;
-        if mode.is_snapshot() {
-            doc.with_barrier(|| -> Result<(), LoroError> {
-                decode_snapshot(&doc, mode, body, Default::default())?;
-                Ok(())
-            })?;
-            Ok(doc)
-        } else {
-            Err(LoroError::DecodeError(
-                "Invalid encode mode".to_string().into(),
-            ))
-        }
+        Self::from_snapshot_input(BlobBytes::Slice(bytes))
     }
 
     /// Like [`Self::from_snapshot`], but keeps references into `bytes` instead
@@ -742,12 +739,15 @@ impl LoroDoc {
     /// may hold slices of `bytes` for its whole lifetime, so the caller must
     /// not mutate the underlying memory; see `context/internal-encoding.md`.
     pub fn from_snapshot_bytes(bytes: Bytes) -> LoroResult<Self> {
+        Self::from_snapshot_input(BlobBytes::Bytes(bytes))
+    }
+
+    fn from_snapshot_input(input: BlobBytes<'_>) -> LoroResult<Self> {
         let doc = Self::new();
-        let ParsedHeaderAndBody { mode, body, .. } = parse_header_and_body(&bytes, true)?;
+        let (mode, body) = parse_header_and_body_blob(input, true)?;
         if mode.is_snapshot() {
-            let body = bytes.slice_ref(body);
             doc.with_barrier(|| -> Result<(), LoroError> {
-                decode_snapshot_bytes(&doc, mode, body, Default::default())?;
+                decode_snapshot_blob(&doc, mode, body, Default::default())?;
                 Ok(())
             })?;
             Ok(doc)
@@ -883,7 +883,7 @@ impl LoroDoc {
         origin: InternalString,
         json_lossy: bool,
     ) -> Result<ImportStatus, LoroError> {
-        self.import_input_with_history_mode(ImportInput::Slice(bytes), origin, json_lossy)
+        self.import_input_with_history_mode(BlobBytes::Slice(bytes), origin, json_lossy)
     }
 
     /// Like [`Self::import_with_history_mode`], taking owned ref-counted [`bytes::Bytes`].
@@ -893,12 +893,12 @@ impl LoroDoc {
         origin: InternalString,
         json_lossy: bool,
     ) -> Result<ImportStatus, LoroError> {
-        self.import_input_with_history_mode(ImportInput::Bytes(bytes), origin, json_lossy)
+        self.import_input_with_history_mode(BlobBytes::Bytes(bytes), origin, json_lossy)
     }
 
     fn import_input_with_history_mode(
         &self,
-        input: ImportInput<'_>,
+        input: BlobBytes<'_>,
         origin: InternalString,
         json_lossy: bool,
     ) -> Result<ImportStatus, LoroError> {
@@ -910,7 +910,7 @@ impl LoroDoc {
     #[tracing::instrument(skip_all)]
     fn _import_with_input(
         &self,
-        input: ImportInput<'_>,
+        input: BlobBytes<'_>,
         origin: InternalString,
         values: ImportedValues,
     ) -> Result<ImportStatus, LoroError> {
@@ -924,158 +924,77 @@ impl LoroDoc {
 
     fn import_without_emitting_input(
         &self,
-        input: ImportInput<'_>,
+        input: BlobBytes<'_>,
         origin: InternalString,
         values: ImportedValues,
         preflight_global: bool,
     ) -> Result<ImportStatus, LoroError> {
         ensure_cov::notify_cov("loro_internal::import");
         self.touch_access_tick();
-        let len = match &input {
-            ImportInput::Slice(bytes) => bytes.len(),
-            ImportInput::Bytes(bytes) => bytes.len(),
-        };
+        let len = input.as_slice().len();
         if preflight_global {
             self.check_import_blob_limit(len)?;
         } else {
             self.check_import_blob_size_only(len)?;
         }
-        match input {
-            ImportInput::Slice(bytes) => {
-                let parsed = parse_header_and_body(bytes, true)?;
-                loro_common::info!("Importing with mode={:?}", &parsed.mode);
-                match parsed.mode {
-                    EncodeMode::OutdatedRle => {
-                        let s = tracing::span!(
-                            tracing::Level::INFO,
-                            "Import updates ",
-                            peer = self.peer_id()
-                        );
-                        let _e = s.enter();
-                        self.update_oplog_and_apply_delta_to_state_if_needed(
-                            |oplog| oplog.decode(parsed, values),
-                            origin,
-                        )
-                    }
-                    EncodeMode::OutdatedSnapshot => {
-                        if self.can_reset_with_snapshot() {
-                            loro_common::info!("Init by snapshot {}", self.peer_id());
-                            decode_snapshot(self, parsed.mode, parsed.body, origin)
-                        } else {
-                            self.update_oplog_and_apply_delta_to_state_if_needed(
-                                |oplog| oplog.decode(parsed, values),
-                                origin,
-                            )
-                        }
-                    }
-                    EncodeMode::FastSnapshot => {
-                        if self.can_reset_with_snapshot() {
-                            ensure_cov::notify_cov("loro_internal::import::snapshot");
-                            loro_common::info!("Init by fast snapshot {}", self.peer_id());
-                            self.init_snapshot_preserving_pending(
-                                parsed.mode,
-                                parsed.body,
-                                origin,
-                                values,
-                            )
-                        } else {
-                            self.import_changes_and_apply_delta_to_state_if_needed(
-                                |oplog| encoding::decode_oplog_changes(oplog, parsed, values),
-                                values,
-                                origin,
-                            )
-                        }
-                    }
-                    EncodeMode::FastUpdates => self
-                        .import_changes_and_apply_delta_to_state_if_needed(
-                            |oplog| encoding::decode_oplog_changes(oplog, parsed, values),
+        let (mode, body) = parse_header_and_body_blob(input, true)?;
+        loro_common::info!("Importing with mode={:?}", &mode);
+        match mode {
+            EncodeMode::OutdatedRle => {
+                let s = tracing::span!(
+                    tracing::Level::INFO,
+                    "Import updates ",
+                    peer = self.peer_id()
+                );
+                let _e = s.enter();
+                self.update_oplog_and_apply_delta_to_state_if_needed(
+                    |oplog| {
+                        oplog.decode(
+                            ParsedHeaderAndBody::from_mode_and_body(mode, body.as_slice()),
                             values,
-                            origin,
-                        ),
-                    EncodeMode::Auto => unreachable!(),
+                        )
+                    },
+                    origin,
+                )
+            }
+            EncodeMode::OutdatedSnapshot => {
+                if self.can_reset_with_snapshot() {
+                    loro_common::info!("Init by snapshot {}", self.peer_id());
+                    decode_snapshot_blob(self, mode, body, origin)
+                } else {
+                    self.update_oplog_and_apply_delta_to_state_if_needed(
+                        |oplog| {
+                            oplog.decode(
+                                ParsedHeaderAndBody::from_mode_and_body(mode, body.as_slice()),
+                                values,
+                            )
+                        },
+                        origin,
+                    )
                 }
             }
-            ImportInput::Bytes(bytes) => {
-                let parsed = parse_header_and_body_bytes(bytes, true)?;
-                loro_common::info!("Importing with mode={:?}", &parsed.mode);
-                match parsed.mode {
-                    EncodeMode::OutdatedRle => {
-                        let s = tracing::span!(
-                            tracing::Level::INFO,
-                            "Import updates ",
-                            peer = self.peer_id()
-                        );
-                        let _e = s.enter();
-                        let borrowed = parsed_as_borrowed(&parsed);
-                        self.update_oplog_and_apply_delta_to_state_if_needed(
-                            |oplog| oplog.decode(borrowed, values),
-                            origin,
-                        )
-                    }
-                    EncodeMode::OutdatedSnapshot => {
-                        if self.can_reset_with_snapshot() {
-                            loro_common::info!("Init by snapshot {}", self.peer_id());
-                            decode_snapshot_bytes(self, parsed.mode, parsed.body, origin)
-                        } else {
-                            let borrowed = parsed_as_borrowed(&parsed);
-                            self.update_oplog_and_apply_delta_to_state_if_needed(
-                                |oplog| oplog.decode(borrowed, values),
-                                origin,
-                            )
-                        }
-                    }
-                    EncodeMode::FastSnapshot => {
-                        if self.can_reset_with_snapshot() {
-                            ensure_cov::notify_cov("loro_internal::import::snapshot");
-                            loro_common::info!("Init by fast snapshot {}", self.peer_id());
-                            self.init_snapshot_preserving_pending_bytes(
-                                parsed.mode,
-                                parsed.body,
-                                origin,
-                                values,
-                            )
-                        } else {
-                            self.import_changes_and_apply_delta_to_state_if_needed(
-                                |oplog| encoding::decode_oplog_changes_bytes(oplog, parsed, values),
-                                values,
-                                origin,
-                            )
-                        }
-                    }
-                    EncodeMode::FastUpdates => self
-                        .import_changes_and_apply_delta_to_state_if_needed(
-                            |oplog| encoding::decode_oplog_changes_bytes(oplog, parsed, values),
-                            values,
-                            origin,
-                        ),
-                    EncodeMode::Auto => unreachable!(),
+            EncodeMode::FastSnapshot => {
+                if self.can_reset_with_snapshot() {
+                    ensure_cov::notify_cov("loro_internal::import::snapshot");
+                    loro_common::info!("Init by fast snapshot {}", self.peer_id());
+                    self.init_snapshot_preserving_pending_with(origin, values, |doc, origin| {
+                        decode_snapshot_blob(doc, mode, body, origin)
+                    })
+                } else {
+                    self.import_changes_and_apply_delta_to_state_if_needed(
+                        |oplog| decode_oplog_changes_blob(oplog, mode, body, values),
+                        values,
+                        origin,
+                    )
                 }
             }
+            EncodeMode::FastUpdates => self.import_changes_and_apply_delta_to_state_if_needed(
+                |oplog| decode_oplog_changes_blob(oplog, mode, body, values),
+                values,
+                origin,
+            ),
+            EncodeMode::Auto => unreachable!(),
         }
-    }
-
-    fn init_snapshot_preserving_pending(
-        &self,
-        mode: EncodeMode,
-        body: &[u8],
-        origin: InternalString,
-        values: ImportedValues,
-    ) -> LoroResult<ImportStatus> {
-        self.init_snapshot_preserving_pending_with(origin, values, |doc, origin| {
-            decode_snapshot(doc, mode, body, origin)
-        })
-    }
-
-    fn init_snapshot_preserving_pending_bytes(
-        &self,
-        mode: EncodeMode,
-        body: bytes::Bytes,
-        origin: InternalString,
-        values: ImportedValues,
-    ) -> LoroResult<ImportStatus> {
-        self.init_snapshot_preserving_pending_with(origin, values, |doc, origin| {
-            decode_snapshot_bytes(doc, mode, body, origin)
-        })
     }
 
     /// Bootstrap state and history together, then replay parked changes against
@@ -1087,15 +1006,7 @@ impl LoroDoc {
         values: ImportedValues,
         decode_fn: impl FnOnce(&Self, InternalString) -> LoroResult<ImportStatus>,
     ) -> LoroResult<ImportStatus> {
-        let (checkpoint, empty_containers, pending) = {
-            let mut oplog = self.oplog.lock();
-            let mut state = self.state.lock();
-            (
-                oplog.arena.checkpoint_for_rollback(),
-                state.store.iter_all_container_ids().collect::<Vec<_>>(),
-                std::mem::take(&mut oplog.pending_changes),
-            )
-        };
+        let baseline = SnapshotRollbackBaseline::capture_taking_pending(self);
         let was_detached = self.is_detached();
         let linear_before = wasm_linear_memory_bytes();
         let result = (|| {
@@ -1103,8 +1014,8 @@ impl LoroDoc {
             // A replay-only shallow snapshot's decoder temporarily attaches to
             // its retained head. The batch still owns the final checkout.
             self.set_detached(was_detached);
-            if !pending.is_empty() {
-                let changes = pending.replay_changes();
+            if !baseline.pending.is_empty() {
+                let changes = baseline.pending.replay_changes();
                 self.import_changes_and_apply_delta_to_state_if_needed(
                     |_| Ok(changes),
                     values,
@@ -1116,7 +1027,7 @@ impl LoroDoc {
             }
             if !self.oplog.lock().batch_importing && self.has_max_doc_bytes() {
                 self.enforce_memory_watermarks_with_txn_bytes(0, false);
-                self.check_doc_budget_with_txn_bytes_and_linear(0, Some(linear_before))?;
+                self.check_doc_budget(Some(linear_before), || self.memory_stats_with_txn_bytes(0))?;
             }
             Ok(status)
         })();
@@ -1124,14 +1035,7 @@ impl LoroDoc {
         if result.is_err() {
             let mut oplog = self.oplog.lock();
             let mut state = self.state.lock();
-            state.reset_to_empty_for_failed_snapshot_import();
-            oplog.reset_to_empty_for_failed_snapshot_import(checkpoint, &mut state);
-            oplog.pending_changes = pending;
-            for id in empty_containers {
-                state.ensure_container(&id);
-            }
-            oplog.set_block_cache(self.kv_block_cache.clone());
-            state.set_block_cache(self.kv_block_cache.clone());
+            baseline.restore_locked(self, &mut oplog, &mut state);
             drop(state);
             drop(oplog);
             *self.diff_calculator.lock() = DiffCalculator::new(true);
@@ -1165,6 +1069,135 @@ impl LoroDoc {
             return Err(LoroError::ImportWhenInTxn);
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_import_budget_and_rollback_locked(
+        &self,
+        oplog: &mut OpLog,
+        state: &mut DocState,
+        enforce_budget: bool,
+        undo: Option<(crate::state::undo_log::ImportUndoLog, &Frontiers)>,
+        owns_rollback: bool,
+        has_created_journal: bool,
+        linear_before: u64,
+    ) -> LoroResult<()> {
+        if enforce_budget {
+            self.enforce_watermarks_locked(oplog, state, 0, false);
+            if let Err(budget_err) = self.check_doc_budget(Some(linear_before), || {
+                self.memory_stats_locked(oplog, state, 0)
+            }) {
+                let had_undo = undo.is_some();
+                if let Some((undo, old_frontiers)) = undo {
+                    state.undo_import(undo, old_frontiers.clone());
+                }
+                if has_created_journal {
+                    let created = state.store.take_created_journal();
+                    state.store.remove_created(&created);
+                }
+                oplog.rollback_owned_import(owns_rollback, state);
+                if had_undo {
+                    *self.diff_calculator.lock() = DiffCalculator::new(true);
+                }
+                let _ = self.memory_stats_locked(oplog, state, 0);
+                return Err(budget_err);
+            }
+        } else if !oplog.batch_importing && global_budget_flags() != 0 {
+            let _ = self.memory_stats_locked(oplog, state, 0);
+        }
+        if has_created_journal {
+            let _ = state.store.take_created_journal();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_import_diff_and_check_budget_locked(
+        &self,
+        oplog: &mut OpLog,
+        state: &mut DocState,
+        diff: Vec<crate::event::InternalContainerDiff>,
+        diff_mode: DiffMode,
+        origin: InternalString,
+        old_frontiers: &Frontiers,
+        owns_rollback: bool,
+        track_created_journal: bool,
+        panic_without_rollback: bool,
+        calc: Option<DiffCalculator>,
+        linear_before: u64,
+    ) -> LoroResult<()> {
+        if track_created_journal {
+            state.store.begin_created_journal();
+        }
+        // A quota may reject the import after the state changed; record
+        // how to undo it (see `state/undo_log.rs`).
+        let record_undo = owns_rollback && !oplog.batch_importing && self.has_max_doc_bytes();
+        if record_undo {
+            state.begin_import_undo();
+        }
+        let applied = state.apply_diff(
+            InternalDocDiff {
+                origin,
+                diff: diff.into(),
+                by: EventTriggerKind::Import,
+                new_version: Cow::Owned(oplog.frontiers().clone()),
+                local_inverse: None,
+            },
+            diff_mode,
+        );
+        let undo = state.take_import_undo();
+        if let Err(e) = applied {
+            if track_created_journal {
+                let created = state.store.take_created_journal();
+                state.store.remove_created(&created);
+            }
+            if !owns_rollback && panic_without_rollback {
+                panic!("state apply returned Err for import without rollback guard: {e}");
+            }
+            oplog.rollback_owned_import(owns_rollback, state);
+            return Err(e);
+        }
+        if let Some(calc) = calc {
+            materialize_touched_roots(state, &calc, &oplog.arena);
+            drop(calc);
+        }
+        self.check_import_budget_and_rollback_locked(
+            oplog,
+            state,
+            owns_rollback && undo.is_some(),
+            undo.map(|u| (u, old_frontiers)),
+            owns_rollback,
+            track_created_journal,
+            linear_before,
+        )
+    }
+
+    fn apply_decoded_changes_with_rollback(
+        &self,
+        oplog: &mut OpLog,
+        changes: Vec<Change>,
+        owns_rollback: bool,
+        fallback_arena: Option<SharedArenaRollback>,
+    ) -> LoroResult<encoding::ApplyDecodedChangesResult> {
+        encoding::apply_decoded_changes_to_oplog(oplog, changes).inspect_err(|_| {
+            if owns_rollback {
+                oplog.rollback_import(&mut self.state.lock());
+            } else if let Some(arena_cp) = fallback_arena {
+                oplog.rollback_arena(arena_cp, &mut self.state.lock());
+            }
+        })
+    }
+
+    fn finish_decoded_changes_import(
+        oplog: &mut OpLog,
+        owns_rollback: bool,
+        result: encoding::ApplyDecodedChangesResult,
+    ) -> LoroResult<ImportStatus> {
+        oplog.commit_owned_import_rollback(owns_rollback);
+        if result.has_deps_before_shallow_root {
+            return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
+        }
+        Ok(result.status)
     }
 
     #[tracing::instrument(skip_all)]
@@ -1206,43 +1239,19 @@ impl LoroDoc {
                     }
                 };
                 let mut state = self.state.lock();
-                // A quota may reject the import after the state changed; record
-                // how to undo it (see `state/undo_log.rs`).
-                let quota = owns_rollback && self.has_max_doc_bytes();
-                if quota {
-                    state.begin_import_undo();
-                }
-                let applied = state.apply_diff(
-                    InternalDocDiff {
-                        origin,
-                        diff: (diff).into(),
-                        by: EventTriggerKind::Import,
-                        new_version: Cow::Owned(oplog.frontiers().clone()),
-                        local_inverse: None,
-                    },
+                self.apply_import_diff_and_check_budget_locked(
+                    &mut oplog,
+                    &mut state,
+                    diff,
                     diff_mode,
-                );
-                let undo = state.take_import_undo();
-                if let Err(e) = applied {
-                    oplog.rollback_owned_import(owns_rollback, &mut state);
-                    return Err(e);
-                }
-                if let Some(undo) = undo {
-                    self.enforce_watermarks_locked(&oplog, &mut state, 0, false);
-                    if let Err(budget_err) = self.check_doc_budget_locked_with_linear(
-                        &oplog,
-                        &state,
-                        0,
-                        Some(linear_before),
-                    ) {
-                        state.undo_import(undo, old_frontiers.clone());
-                        oplog.rollback_owned_import(owns_rollback, &mut state);
-                        *self.diff_calculator.lock() = DiffCalculator::new(true);
-                        return Err(budget_err);
-                    }
-                } else if global_budget_flags() != 0 {
-                    let _ = self.memory_stats_locked(&oplog, &state, 0);
-                }
+                    origin,
+                    &old_frontiers,
+                    owns_rollback,
+                    false,
+                    false,
+                    None,
+                    linear_before,
+                )?;
             }
             match result {
                 Ok(result) => {
@@ -1324,44 +1333,27 @@ impl LoroDoc {
             if owns_rollback {
                 oplog.begin_import_rollback_with_arena(arena_checkpoint);
             }
-            let result = match encoding::apply_decoded_changes_to_oplog(&mut oplog, changes) {
-                Ok(result) => result,
-                Err(err) => {
-                    if owns_rollback {
-                        oplog.rollback_import(&mut self.state.lock());
-                    }
-                    return Err(err);
-                }
-            };
+            let result =
+                self.apply_decoded_changes_with_rollback(&mut oplog, changes, owns_rollback, None)?;
             if owns_rollback {
                 if let Err(e) = oplog.validate_op_refs_in_import_scope() {
                     oplog.rollback_import(&mut self.state.lock());
                     return Err(e);
                 }
-                if self.has_max_doc_bytes() {
+                if self.has_max_doc_bytes() || global_budget_flags() != 0 {
                     let mut state = self.state.lock();
-                    self.enforce_watermarks_locked(&oplog, &mut state, 0, false);
-                    if let Err(e) = self.check_doc_budget_locked_with_linear(
-                        &oplog,
-                        &state,
-                        0,
-                        Some(linear_before),
-                    ) {
-                        oplog.rollback_import(&mut state);
-                        let _ = self.memory_stats_locked(&oplog, &state, 0);
-                        return Err(e);
-                    }
-                } else if global_budget_flags() != 0 {
-                    let state = self.state.lock();
-                    let _ = self.memory_stats_locked(&oplog, &state, 0);
+                    self.check_import_budget_and_rollback_locked(
+                        &mut oplog,
+                        &mut state,
+                        self.has_max_doc_bytes(),
+                        None,
+                        true,
+                        false,
+                        linear_before,
+                    )?;
                 }
-                oplog.commit_import_rollback();
             }
-            if result.has_deps_before_shallow_root {
-                return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
-            }
-
-            return Ok(result.status);
+            return Self::finish_decoded_changes_import(&mut oplog, owns_rollback, result);
         }
 
         if !preflight.applies_to_dag {
@@ -1378,64 +1370,42 @@ impl LoroDoc {
             let fallback_arena = if owns_rollback {
                 oplog.begin_import_rollback_with_arena(arena_checkpoint);
                 None
-            } else if !oplog.has_import_rollback() {
-                Some(arena_checkpoint)
             } else {
-                None
+                (!oplog.has_import_rollback()).then_some(arena_checkpoint)
             };
-            let result = match encoding::apply_decoded_changes_to_oplog(&mut oplog, changes) {
-                Ok(result) => result,
-                Err(err) => {
-                    if owns_rollback {
-                        oplog.rollback_import(&mut self.state.lock());
-                    } else if let Some(arena_cp) = fallback_arena {
-                        oplog.rollback_arena(arena_cp, &mut self.state.lock());
-                    }
-                    return Err(err);
-                }
-            };
+            let result = self.apply_decoded_changes_with_rollback(
+                &mut oplog,
+                changes,
+                owns_rollback,
+                fallback_arena,
+            )?;
             if result.has_deps_before_shallow_root {
-                if owns_rollback {
-                    oplog.commit_import_rollback();
-                }
                 // Preflight rejected this import's own obsolete changes. Only
                 // pre-existing pending changes were dropped here; newly parked
                 // changes still reference this import's arena allocations.
-                return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
+                return Self::finish_decoded_changes_import(&mut oplog, owns_rollback, result);
             }
 
-            if !pending_root_containers.is_empty() || (owns_rollback && self.has_max_doc_bytes()) {
+            let check_budget = owns_rollback && self.has_max_doc_bytes();
+            if !pending_root_containers.is_empty() || check_budget {
                 let mut state = self.state.lock();
-                if owns_rollback && self.has_max_doc_bytes() {
+                if check_budget {
                     state.store.begin_created_journal();
                 }
                 for id in pending_root_containers {
                     state.ensure_container(&id);
                 }
-                if owns_rollback && self.has_max_doc_bytes() {
-                    self.enforce_watermarks_locked(&oplog, &mut state, 0, false);
-                    if let Err(e) = self.check_doc_budget_locked_with_linear(
-                        &oplog,
-                        &state,
-                        0,
-                        Some(linear_before),
-                    ) {
-                        let created = state.store.take_created_journal();
-                        state.store.remove_created(&created);
-                        oplog.rollback_import(&mut state);
-                        let _ = self.memory_stats_locked(&oplog, &state, 0);
-                        return Err(e);
-                    }
-                    let _ = state.store.take_created_journal();
-                } else if !oplog.batch_importing && global_budget_flags() != 0 {
-                    let _ = self.memory_stats_locked(&oplog, &state, 0);
-                }
+                self.check_import_budget_and_rollback_locked(
+                    &mut oplog,
+                    &mut state,
+                    check_budget,
+                    None,
+                    true,
+                    check_budget,
+                    linear_before,
+                )?;
             }
-            if owns_rollback {
-                oplog.commit_import_rollback();
-            }
-
-            return Ok(result.status);
+            return Self::finish_decoded_changes_import(&mut oplog, owns_rollback, result);
         }
 
         let old_vv = Arc::new(oplog.vv().clone());
@@ -1456,13 +1426,8 @@ impl LoroDoc {
             oplog.begin_import_rollback_with_version(arena_checkpoint, old_vv.clone());
         }
 
-        let result = match encoding::apply_decoded_changes_to_oplog(&mut oplog, changes) {
-            Ok(result) => result,
-            Err(err) => {
-                oplog.rollback_owned_import(rollback_enabled, &mut self.state.lock());
-                return Err(err);
-            }
-        };
+        let result =
+            self.apply_decoded_changes_with_rollback(&mut oplog, changes, rollback_enabled, None)?;
         if old_vv.as_ref() != oplog.vv() {
             // The preflight enables rollback whenever the imported or unlocked
             // pending changes hold movable-list or text ops, so other imports skip the scan.
@@ -1566,74 +1531,23 @@ impl LoroDoc {
                         return Err(err);
                     }
                 };
-                if rollback_enabled {
-                    state.store.begin_created_journal();
-                }
-                // See the other import path: record how to undo it under a quota.
-                if rollback_enabled && !oplog.batch_importing && self.has_max_doc_bytes() {
-                    state.begin_import_undo();
-                }
-                let applied = state.apply_diff(
-                    InternalDocDiff {
-                        origin,
-                        diff: (diff).into(),
-                        by: EventTriggerKind::Import,
-                        new_version: Cow::Owned(oplog.frontiers().clone()),
-                        local_inverse: None,
-                    },
+                self.apply_import_diff_and_check_budget_locked(
+                    &mut oplog,
+                    &mut state,
+                    diff,
                     diff_mode,
-                );
-                let undo = state.take_import_undo();
-                if let Err(e) = applied {
-                    if rollback_enabled {
-                        let created = state.store.take_created_journal();
-                        state.store.remove_created(&created);
-                        oplog.rollback_import(&mut state);
-                        return Err(e);
-                    }
-
-                    panic!("state apply returned Err for import without rollback guard: {e}");
-                }
-                materialize_touched_roots(&mut state, &calc, &oplog.arena);
-                drop(calc);
-                if rollback_enabled {
-                    if let Some(undo) = undo {
-                        self.enforce_watermarks_locked(&oplog, &mut state, 0, false);
-                        if let Err(budget_err) = self.check_doc_budget_locked_with_linear(
-                            &oplog,
-                            &state,
-                            0,
-                            Some(linear_before),
-                        ) {
-                            state.undo_import(undo, old_frontiers.clone());
-                            let created = state.store.take_created_journal();
-                            state.store.remove_created(&created);
-                            oplog.rollback_import(&mut state);
-                            *self.diff_calculator.lock() = DiffCalculator::new(true);
-                            let _ = self.memory_stats_locked(&oplog, &state, 0);
-                            return Err(budget_err);
-                        }
-                    } else if !oplog.batch_importing && global_budget_flags() != 0 {
-                        let _ = self.memory_stats_locked(&oplog, &state, 0);
-                    }
-                    let _ = state.store.take_created_journal();
-                } else if !oplog.batch_importing && global_budget_flags() != 0 {
-                    let _ = self.memory_stats_locked(&oplog, &state, 0);
-                }
+                    origin,
+                    &old_frontiers,
+                    rollback_enabled,
+                    rollback_enabled,
+                    true,
+                    Some(calc),
+                    linear_before,
+                )?;
             }
         }
 
-        if result.has_deps_before_shallow_root {
-            if rollback_enabled {
-                oplog.commit_import_rollback();
-            }
-            return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
-        }
-
-        if rollback_enabled {
-            oplog.commit_import_rollback();
-        }
-        Ok(result.status)
+        Self::finish_decoded_changes_import(&mut oplog, rollback_enabled, result)
     }
 
     fn emit_events(&self) {
@@ -1831,126 +1745,26 @@ impl LoroDoc {
         Some(self.arena.register_container(id))
     }
 
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn try_get_text<I: IntoContainerId>(&self, id: I) -> Option<TextHandler> {
-        self.touch_access_tick();
-        let id = id.into_container_id(&self.arena, ContainerType::Text);
-        let idx = self.resolve_and_ensure_container(&id)?;
-        Handler::new_attached_with_idx(id, idx, self.clone())
-            .into_text()
-            .ok()
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn get_text<I: IntoContainerId>(&self, id: I) -> TextHandler {
-        self.try_get_text(id)
-            .expect("The container does not exist in the document. Use `try_get_text` or `get_container` to check for existence.")
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn try_get_list<I: IntoContainerId>(&self, id: I) -> Option<ListHandler> {
-        self.touch_access_tick();
-        let id = id.into_container_id(&self.arena, ContainerType::List);
-        let idx = self.resolve_and_ensure_container(&id)?;
-        Handler::new_attached_with_idx(id, idx, self.clone())
-            .into_list()
-            .ok()
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn get_list<I: IntoContainerId>(&self, id: I) -> ListHandler {
-        self.try_get_list(id)
-            .expect("The container does not exist in the document. Use `try_get_list` or `get_container` to check for existence.")
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn try_get_movable_list<I: IntoContainerId>(&self, id: I) -> Option<MovableListHandler> {
-        self.touch_access_tick();
-        let id = id.into_container_id(&self.arena, ContainerType::MovableList);
-        let idx = self.resolve_and_ensure_container(&id)?;
-        Handler::new_attached_with_idx(id, idx, self.clone())
-            .into_movable_list()
-            .ok()
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn get_movable_list<I: IntoContainerId>(&self, id: I) -> MovableListHandler {
-        self.try_get_movable_list(id)
-            .expect("The container does not exist in the document. Use `try_get_movable_list` or `get_container` to check for existence.")
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn try_get_map<I: IntoContainerId>(&self, id: I) -> Option<MapHandler> {
-        self.touch_access_tick();
-        let id = id.into_container_id(&self.arena, ContainerType::Map);
-        let idx = self.resolve_and_ensure_container(&id)?;
-        Handler::new_attached_with_idx(id, idx, self.clone())
-            .into_map()
-            .ok()
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn get_map<I: IntoContainerId>(&self, id: I) -> MapHandler {
-        self.try_get_map(id)
-            .expect("The container does not exist in the document. Use `try_get_map` or `get_container` to check for existence.")
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn try_get_tree<I: IntoContainerId>(&self, id: I) -> Option<TreeHandler> {
-        self.touch_access_tick();
-        let id = id.into_container_id(&self.arena, ContainerType::Tree);
-        let idx = self.resolve_and_ensure_container(&id)?;
-        Handler::new_attached_with_idx(id, idx, self.clone())
-            .into_tree()
-            .ok()
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    #[inline]
-    pub fn get_tree<I: IntoContainerId>(&self, id: I) -> TreeHandler {
-        self.try_get_tree(id)
-            .expect("The container does not exist in the document. Use `try_get_tree` or `get_container` to check for existence.")
-    }
-
-    #[cfg(feature = "counter")]
-    pub fn try_get_counter<I: IntoContainerId>(
-        &self,
-        id: I,
-    ) -> Option<crate::handler::counter::CounterHandler> {
-        self.touch_access_tick();
-        let id = id.into_container_id(&self.arena, ContainerType::Counter);
-        let idx = self.resolve_and_ensure_container(&id)?;
-        Handler::new_attached_with_idx(id, idx, self.clone())
-            .into_counter()
-            .ok()
-    }
-
-    #[cfg(feature = "counter")]
-    pub fn get_counter<I: IntoContainerId>(
-        &self,
-        id: I,
-    ) -> crate::handler::counter::CounterHandler {
-        self.try_get_counter(id)
-            .expect("The container does not exist in the document. Use `try_get_counter` or `get_container` to check for existence.")
+    impl_typed_container_getters! {
+        (try_get_text, get_text, TextHandler, Text, into_text),
+        (try_get_list, get_list, ListHandler, List, into_list),
+        (
+            try_get_movable_list,
+            get_movable_list,
+            MovableListHandler,
+            MovableList,
+            into_movable_list
+        ),
+        (try_get_map, get_map, MapHandler, Map, into_map),
+        (try_get_tree, get_tree, TreeHandler, Tree, into_tree),
+        #[cfg(feature = "counter")]
+        (
+            try_get_counter,
+            get_counter,
+            crate::handler::counter::CounterHandler,
+            Counter,
+            into_counter
+        ),
     }
 
     #[must_use]
@@ -2025,305 +1839,228 @@ impl LoroDoc {
         // is where it was (attached, or detached with detached editing).
         let was_detached = self.is_detached();
 
-        let (options, mut txn) = self.implicit_commit_then_stop();
+        let mut barrier = TxnBarrierGuard::enter(self);
         // Undo checks out earlier versions, which `checkout` refuses while a manual
         // transaction is open. Say so before anything changes.
         if self.state.lock().is_in_txn() {
-            drop(txn);
-            self.renew_txn_if_auto_commit(options);
             return Err(LoroError::DuplicatedTransactionError);
         }
-        if !self.oplog().lock().vv().includes_id(id_span.id_last()) {
-            self.renew_txn_if_auto_commit(options);
-            return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
-        }
-        // The ops this step may revert (context/undo-log.md, "Which ops an
-        // undo may revert").
-        let Some(step) = crate::undo::provenance::StepOps::new(&self.oplog().lock(), id_span)
-        else {
-            self.renew_txn_if_auto_commit(options);
-            return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
+        let (step, spans) = {
+            let oplog = self.oplog.lock();
+            if !oplog.vv().includes_id(id_span.id_last()) {
+                return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
+            }
+            // The ops this step may revert (context/undo-log.md, "Which ops an
+            // undo may revert").
+            let Some(step) = crate::undo::provenance::StepOps::new(&oplog, id_span) else {
+                return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
+            };
+            (step, oplog.split_span_based_on_deps(id_span))
         };
 
-        let (recording_guard, latest_frontiers) = {
-            let mut state = self.state.lock();
-            let flags = state.recording_flags();
-            state.stop_and_clear_recording();
-            let latest = state.frontiers.clone();
-            drop(state);
-            (
-                RecordingSuspendGuard {
-                    state: &self.state,
-                    flags,
-                },
-                latest,
-            )
-        };
+        let latest_frontiers = self.state_frontiers();
+        let recording_guard = self.suspend_recording();
 
-        let spans = self.oplog.lock().split_span_based_on_deps(id_span);
-        // The recorded inverse replaces the checkouts only for exactly this
-        // transition, and one run.
         let verify = crate::undo::verify_recorded_inverses();
-        let mut recorded = inverse
-            .and_then(|inv| inv.seal())
-            .filter(|inv| spans.len() == 1 && inv.span == spans[0].0 && inv.deps == spans[0].1);
-        // A recorded inverse that does not fit the current state (see
-        // `undo::tree_revive`) is not used.
-        let recorded_full = recorded.as_ref().and_then(|inv| inv.full_diff(self));
-        if recorded_full.is_none() {
-            recorded = None;
-        }
-        // Every movable-list op of a recorded span is recorded, so its records
-        // name the elements `scopes` would find by reading history.
-        let scopes = match &recorded {
-            Some(inv) if !verify => {
-                let all = crate::undo::movable_list::scopes_from_records(&inv.movable);
-                Ok((
-                    vec![crate::undo::movable_list::scopes_from_records(&inv.movable)],
-                    all,
-                ))
+        let stored_remap: &FxHashMap<ContainerID, ContainerID> = container_remap;
+        // Share recorded-step preparation with `dead_steps::dead_step_inverse`
+        // so non-verified single-run undo never touches history.
+        let mut prepared = inverse.zip(post_transform_base).and_then(|(inv, later)| {
+            crate::undo::dead_steps::prepare_recorded_step(
+                self,
+                id_span,
+                &spans,
+                inv,
+                later,
+                stored_remap,
+                crate::undo::dead_steps::RecordedStepMode::Full,
+            )
+        });
+        // With `verify`, compare the recorded inverse against a checkout of the
+        // same span (skipping if a shallow root trimmed history so scopes differ).
+        let verified_scopes = if verify && prepared.is_some() {
+            let (span_scopes, all_scopes) = crate::undo::movable_list::scopes(self, &spans)?;
+            if crate::undo::movable_list::records_match_scopes(
+                &prepared.as_ref().unwrap().sealed.movable,
+                &all_scopes,
+            ) {
+                Some((span_scopes, all_scopes))
+            } else {
+                prepared = None;
+                None
             }
-            _ => crate::undo::movable_list::scopes(self, &spans),
+        } else {
+            None
         };
-        let (span_scopes, all_scopes) = match scopes {
-            Ok(scopes) => scopes,
-            Err(error) => {
-                drop(recording_guard);
-                drop(txn);
-                self.renew_txn_if_auto_commit(options);
-                return Err(error);
-            }
-        };
-        let inverse_lists = std::cell::RefCell::new(Vec::new());
-        let revived_lists = std::cell::RefCell::new(Default::default());
-        // Per tree node a checked-out inverse puts back: the op that placed it
-        // at the deps of the oldest span that touches it (with that span's
-        // index). A recorded inverse has it in its marks.
-        let placed_at_deps: std::cell::RefCell<
-            FxHashMap<(ContainerID, loro_common::TreeID), (usize, loro_common::IdLp)>,
-        > = Default::default();
-        if verify {
-            // What production takes from the records must be what history says
-            // (a shallow root trimming the deleted elements' history aside).
-            recorded = recorded.filter(|inv| {
-                crate::undo::movable_list::records_match_scopes(&inv.movable, &all_scopes)
-            });
-        }
-        let recorded = recorded.as_ref();
-        // Only read while `recorded` is set.
-        let recorded_diff = std::cell::RefCell::new(recorded_full);
-        // With `verify`: the recorded inverse in the form the checkout reports
-        // it, built while the document is at the step's last op. `None` also
-        // when other peers changed what the step brings back, which the
-        // checkout does not see: there is nothing to compare then.
-        let checkout_form = std::cell::RefCell::new(None);
-        let recorded_used = std::cell::Cell::new(false);
-        let checked_out = std::cell::Cell::new(false);
-        let checkout_calc_diff = |from: &Frontiers, to: &Frontiers| {
-            checked_out.set(true);
-            self._checkout_without_emitting(from, false, false).unwrap();
-            if let (true, Some(inv), Some(full)) =
-                (verify, recorded, recorded_diff.borrow().as_ref())
-            {
-                if *from == Frontiers::from_id(inv.span.id_last()) && *to == inv.deps {
-                    *checkout_form.borrow_mut() = inv.checkout_form(self, full);
-                }
-            }
-            let inverse_index = spans
-                .iter()
-                .position(|(span, deps)| Frontiers::from_id(span.id_last()) == *from && deps == to);
-            let after_lists: Vec<_> = inverse_index.map_or_else(Vec::new, |i| {
-                span_scopes[i]
-                    .iter()
-                    .map(|(cid, scope)| {
-                        (
-                            cid.clone(),
-                            crate::undo::movable_list::Snapshot::capture_span(
-                                self,
-                                cid,
-                                scope,
-                                &all_scopes[cid],
-                                false,
-                            ),
-                        )
-                    })
-                    .collect()
-            });
-            {
-                let mut state = self.state.lock();
-                state.start_recording();
-                state.set_record_changes_only(true);
-            }
-            self._checkout_without_emitting(to, false, false).unwrap();
-            for (cid, after) in after_lists {
-                let i = inverse_index.unwrap();
-                let before = crate::undo::movable_list::Snapshot::capture_span(
-                    self,
-                    &cid,
-                    &span_scopes[i][&cid],
-                    &all_scopes[&cid],
-                    true,
-                );
-                inverse_lists
-                    .borrow_mut()
-                    .push(crate::undo::movable_list::Inverse {
-                        span_index: inverse_index.unwrap(),
-                        cid,
-                        before,
-                        after,
-                        before_frontiers: to.clone(),
-                        losing_moves: Default::default(),
-                    });
-            }
-            let mut state = self.state.lock();
-            let e = state.take_events();
-            state.set_record_changes_only(false);
-            state.stop_and_clear_recording();
-            // Applied to this doc, which kept the state of re-activated mergeable children.
-            let diff = DiffBatch::from_changes(e);
-            if let Some(i) = inverse_index {
-                // The state is at the span's deps: who placed the nodes there.
-                let mut placed = placed_at_deps.borrow_mut();
-                for (cid, d) in diff.cid_to_events.iter() {
-                    let crate::event::Diff::Tree(items) = d else {
-                        continue;
-                    };
-                    let Some(idx) = self.arena.id_to_idx(cid) else {
-                        continue;
-                    };
-                    let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
-                        continue;
-                    };
-                    // A node's last item says what it is at the deps: only
-                    // a node that is there has a place to go back to.
-                    let mut seen = FxHashSet::default();
-                    for item in items.iter().rev() {
-                        if !seen.insert(item.target)
-                            || matches!(item.action, crate::delta::TreeExternalDiff::Delete { .. })
-                        {
-                            continue;
-                        }
-                        let Some(by) = tree.get_last_move_idlp(&item.target) else {
-                            continue;
-                        };
-                        let entry = placed.entry((cid.clone(), item.target)).or_insert((i, by));
-                        if i < entry.0 {
-                            *entry = (i, by);
-                        }
-                    }
-                }
-            }
-            drop(state);
-            if let Some(i) = inverse_index {
-                crate::undo::movable_list::capture_revivals(
-                    self,
-                    &diff,
-                    i,
-                    &mut revived_lists.borrow_mut(),
-                );
-            }
-            diff
-        };
-        let calc_diff = |from: &Frontiers, to: &Frontiers| {
-            if let Some(inv) = recorded {
-                if *from == Frontiers::from_id(inv.span.id_last())
-                    && *to == inv.deps
-                    && recorded_diff.borrow().is_some()
-                {
-                    if verify {
-                        let from_checkout = checkout_calc_diff(from, to);
-                        if let Some(recorded) = checkout_form.borrow_mut().take() {
-                            crate::undo::assert_same_undo_diff(&from_checkout, &recorded);
-                        }
-                    }
-                    let diff = recorded_diff.borrow_mut().take().unwrap();
-                    #[cfg(test)]
-                    crate::undo::RECORDED_INVERSES_USED.with(|n| n.set(n.get() + 1));
-                    recorded_used.set(true);
-                    return diff;
-                }
-            }
-            checkout_calc_diff(from, to)
-        };
-        // `before_diff` rebases the undo manager's other steps over this one,
-        // so it only runs once the step is accepted
-        let mut last_event_a = None;
-        // The containers earlier steps recreated, as this step follows them:
-        // only while the original is dead (`undo::remap`). The stored remap
-        // is written when the step succeeds.
-        let mut view = crate::undo::remap::ContainerView::new(container_remap, id_span);
-        // The containers of the inverse that the step follows to a copy.
-        let mut followed_copies = Vec::new();
-        let mut diff = crate::undo::undo(
-            spans.clone(),
-            match post_transform_base {
-                Some(d) => Either::Right(d),
-                None => Either::Left(&latest_frontiers),
-            },
-            calc_diff,
-            &mut |inverse, later| {
-                last_event_a = Some(inverse.clone());
-                if view.follows_nothing() {
-                    return None;
-                }
-                // Which copies the step follows is read from the latest
-                // state, and decided before the inverse is rebased: it is
-                // rebased over what happened to the containers it writes.
-                if checked_out.replace(false) {
-                    self._checkout_without_emitting(&latest_frontiers, false, false)
-                        .unwrap();
-                    self.set_detached(was_detached);
-                }
-                view.cover_diff(self, inverse);
-                followed_copies = view.followed(inverse);
-                crate::undo::remap::ContainerView::later_as_the_step_meets_it(
-                    &followed_copies,
-                    later?,
-                )
-            },
-        );
 
-        if checked_out.get() {
-            self._checkout_without_emitting(&latest_frontiers, false, false)?;
-            self.set_detached(was_detached);
-        }
-        view.cover_diff(self, &diff);
-        let mut inverse_lists = inverse_lists.take();
-        let revived_lists = revived_lists.take();
-        crate::undo::movable_list::cover_remaps(self, &mut view, &inverse_lists, &revived_lists);
-        if let Some(inv) = recorded.filter(|_| recorded_used.get()) {
-            let mut from_records: Vec<_> = inv
-                .movable
-                .iter()
-                .map(|r| r.to_inverse(&inv.deps))
-                .collect();
+        let (
+            mut diff,
+            mut view,
+            followed_copies,
+            last_event_a,
+            mut inverse_lists,
+            revived_lists,
+            all_scopes,
+            tree_placed_by,
+            recorded_used,
+        ) = if let Some(mut prepared) = prepared {
+            let tree_placed_by = prepared.sealed.tree.placements();
+            if let Some((span_scopes, all_scopes)) = verified_scopes {
+                let (span, deps) = &spans[0];
+                let from = Frontiers::from_id(span.id_last());
+                let mut checkout_lists = Vec::new();
+                let mut ignored_revivals = FxHashMap::default();
+                let mut placed_at_deps = FxHashMap::default();
+                let mut checkout_form = None;
+                let from_checkout = self.checkout_undo_span(
+                    &from,
+                    deps,
+                    Some(0),
+                    &span_scopes,
+                    &all_scopes,
+                    &mut checkout_lists,
+                    &mut ignored_revivals,
+                    &mut placed_at_deps,
+                    || {
+                        if let Some(full) = prepared.last_event_a.as_ref() {
+                            checkout_form = prepared.sealed.checkout_form(self, full);
+                        }
+                    },
+                );
+                self._checkout_without_emitting(&latest_frontiers, false, false)?;
+                self.set_detached(was_detached);
+                if let Some(recorded) = checkout_form {
+                    crate::undo::assert_same_undo_diff(&from_checkout, &recorded);
+                }
+                if !prepared.lists.is_empty() {
+                    crate::undo::movable_list::cover_remaps(
+                        self,
+                        &mut prepared.view,
+                        &checkout_lists,
+                        &Default::default(),
+                    );
+                    for lists in [&mut checkout_lists, &mut prepared.lists] {
+                        crate::undo::movable_list::complete_anchors(
+                            self,
+                            lists,
+                            &latest_frontiers,
+                            &all_scopes,
+                            element_remap,
+                            &prepared.view.map,
+                            &step,
+                        )?;
+                    }
+                    crate::undo::movable_list::assert_same_inverses(
+                        &checkout_lists,
+                        &prepared.lists,
+                        self.is_shallow(),
+                    );
+                }
+                for (node, by) in tree_placed_by.iter() {
+                    if let Some((_, at_deps)) = placed_at_deps.get(node) {
+                        assert_eq!(
+                            by, at_deps,
+                            "the recorded placement of {node:?} differs from the checkout's"
+                        );
+                    }
+                }
+            }
+            #[cfg(test)]
+            crate::undo::RECORDED_INVERSES_USED.with(|n| n.set(n.get() + 1));
+            (
+                prepared.diff,
+                prepared.view,
+                prepared.followed,
+                prepared.last_event_a,
+                prepared.lists,
+                Default::default(),
+                prepared.all_scopes,
+                tree_placed_by,
+                true,
+            )
+        } else {
+            let (span_scopes, all_scopes) = crate::undo::movable_list::scopes(self, &spans)?;
+            let inverse_lists = std::cell::RefCell::new(Vec::new());
+            let revived_lists = std::cell::RefCell::new(Default::default());
+            let placed_at_deps = std::cell::RefCell::new(FxHashMap::default());
+            let checked_out = std::cell::Cell::new(false);
+            let mut last_event_a = None;
+            let mut view = crate::undo::remap::ContainerView::new(stored_remap, id_span);
+            let mut followed_copies = Vec::new();
+            let diff = crate::undo::undo(
+                spans.clone(),
+                match post_transform_base {
+                    Some(d) => Either::Right(d),
+                    None => Either::Left(&latest_frontiers),
+                },
+                |from: &Frontiers, to: &Frontiers| {
+                    checked_out.set(true);
+                    let inverse_index = spans.iter().position(|(span, deps)| {
+                        Frontiers::from_id(span.id_last()) == *from && deps == to
+                    });
+                    self.checkout_undo_span(
+                        from,
+                        to,
+                        inverse_index,
+                        &span_scopes,
+                        &all_scopes,
+                        &mut inverse_lists.borrow_mut(),
+                        &mut revived_lists.borrow_mut(),
+                        &mut placed_at_deps.borrow_mut(),
+                        || {},
+                    )
+                },
+                &mut |inverse, later| {
+                    last_event_a = Some(inverse.clone());
+                    if view.follows_nothing() {
+                        return None;
+                    }
+                    // Which copies the step follows is read from the latest
+                    // state, and decided before the inverse is rebased: it is
+                    // rebased over what happened to the containers it writes.
+                    if checked_out.replace(false) {
+                        self._checkout_without_emitting(&latest_frontiers, false, false)
+                            .unwrap();
+                        self.set_detached(was_detached);
+                    }
+                    view.cover_diff(self, inverse);
+                    followed_copies = view.followed(inverse);
+                    crate::undo::remap::ContainerView::later_as_the_step_meets_it(
+                        &followed_copies,
+                        later?,
+                    )
+                },
+            );
+            if checked_out.get() {
+                self._checkout_without_emitting(&latest_frontiers, false, false)?;
+                self.set_detached(was_detached);
+            }
+            view.cover_diff(self, &diff);
+            let inverse_lists = inverse_lists.take();
+            let revived_lists = revived_lists.take();
             crate::undo::movable_list::cover_remaps(
                 self,
                 &mut view,
-                &from_records,
-                &Default::default(),
+                &inverse_lists,
+                &revived_lists,
             );
-            if verify && !from_records.is_empty() {
-                // `inverse_lists` holds what the checkout captured.
-                for lists in [&mut inverse_lists, &mut from_records] {
-                    crate::undo::movable_list::complete_anchors(
-                        self,
-                        lists,
-                        &latest_frontiers,
-                        &all_scopes,
-                        element_remap,
-                        &view.map,
-                        &step,
-                    )?;
-                }
-                crate::undo::movable_list::assert_same_inverses(
-                    &inverse_lists,
-                    &from_records,
-                    self.is_shallow(),
-                );
-            }
-            inverse_lists = from_records;
-        }
+            let tree_placed_by = placed_at_deps
+                .take()
+                .into_iter()
+                .map(|(node, (_, by))| (node, by))
+                .collect();
+            (
+                diff,
+                view,
+                followed_copies,
+                last_event_a,
+                inverse_lists,
+                revived_lists,
+                all_scopes,
+                tree_placed_by,
+                false,
+            )
+        };
         crate::undo::movable_list::complete_anchors(
             self,
             &mut inverse_lists,
@@ -2333,32 +2070,6 @@ impl LoroDoc {
             &view.map,
             &step,
         )?;
-        // Who placed each tree node the step puts back, at the step's deps.
-        let tree_placed_by = match recorded.filter(|_| recorded_used.get()) {
-            Some(inv) => {
-                let recorded = inv.tree.placements();
-                if verify {
-                    // What the checkout read at the step's deps. It also has
-                    // the nodes below a node that comes back, which the
-                    // recorded inverse does not name.
-                    let from_checkout = placed_at_deps.borrow();
-                    for (node, by) in recorded.iter() {
-                        if let Some((_, at_deps)) = from_checkout.get(node) {
-                            assert_eq!(
-                                by, at_deps,
-                                "the recorded placement of {node:?} differs from the checkout's"
-                            );
-                        }
-                    }
-                }
-                recorded
-            }
-            None => placed_at_deps
-                .take()
-                .into_iter()
-                .map(|(node, (_, by))| (node, by))
-                .collect(),
-        };
         // The one place the step is held to the collaboration rule: what it
         // may revert, and what it restores (`undo::ownership`).
         let (mut decided, mut movable_plans) = {
@@ -2369,7 +2080,7 @@ impl LoroDoc {
                     rule,
                     span: id_span,
                     deps: &spans[0].1,
-                    has_style_ops: !recorded_used.get(),
+                    has_style_ops: !recorded_used,
                     tree_placed_by: &tree_placed_by,
                 },
                 &mut diff,
@@ -2402,11 +2113,18 @@ impl LoroDoc {
             .err();
         if rejected.is_some() {
             let mut changes = DiffBatch::default();
-            for (span, deps) in spans.iter() {
-                changes.compose(&calc_diff(deps, &span.id_last().into()));
-            }
-            self._checkout_without_emitting(&latest_frontiers, false, false)?;
+            let replay_res: LoroResult<()> = (|| {
+                for (span, deps) in spans.iter() {
+                    let events =
+                        self.checkout_diff_events(deps, &span.id_last().into(), false, true)?;
+                    changes.compose(&DiffBatch::from_changes(events));
+                }
+                Ok(())
+            })();
+            let restore_res = self._checkout_without_emitting(&latest_frontiers, false, false);
             self.set_detached(was_detached);
+            replay_res?;
+            restore_res?;
             *rejected_step = Some(changes);
         }
 
@@ -2420,6 +2138,7 @@ impl LoroDoc {
             if rejected.is_some() {
                 return Ok(());
             }
+            let txn: &mut Option<Transaction> = barrier.txn_mut();
             *txn = Some(self.txn_under_lock()?);
             let transaction = txn
                 .as_mut()
@@ -2464,6 +2183,7 @@ impl LoroDoc {
             crate::undo::text_styles::apply_style_marks(self, transaction, &decided.styles)?;
             Ok(())
         })();
+        let (options, txn) = barrier.into_parts();
         drop(txn);
         self.start_auto_commit();
         let applied = native_result.and_then(|()| {
@@ -2564,6 +2284,134 @@ impl LoroDoc {
         })
     }
 
+    /// Check out `from` -> `to`, recording changes-only events, and when
+    /// `inverse_index` is `Some(i)` also capture movable-list snapshots,
+    /// revived lists, and tree node placements at `to`.
+    #[allow(clippy::too_many_arguments)]
+    fn checkout_undo_span(
+        &self,
+        from: &Frontiers,
+        to: &Frontiers,
+        inverse_index: Option<usize>,
+        span_scopes: &[crate::undo::movable_list::Scopes],
+        all_scopes: &crate::undo::movable_list::Scopes,
+        inverse_lists: &mut Vec<crate::undo::movable_list::Inverse>,
+        revived_lists: &mut crate::undo::movable_list::Revivals,
+        placed_at_deps: &mut FxHashMap<
+            (ContainerID, loro_common::TreeID),
+            (usize, loro_common::IdLp),
+        >,
+        on_from: impl FnOnce(),
+    ) -> DiffBatch {
+        self._checkout_without_emitting(from, false, false).unwrap();
+        on_from();
+        let after_lists: Vec<_> = inverse_index.map_or_else(Vec::new, |i| {
+            span_scopes[i]
+                .iter()
+                .map(|(cid, scope)| {
+                    (
+                        cid.clone(),
+                        crate::undo::movable_list::Snapshot::capture_after(
+                            self,
+                            cid,
+                            scope,
+                            &all_scopes[cid],
+                        ),
+                    )
+                })
+                .collect()
+        });
+        {
+            let mut state = self.state.lock();
+            state.start_recording();
+            state.set_record_changes_only(true);
+        }
+        self._checkout_without_emitting(to, false, false).unwrap();
+        for (cid, after) in after_lists {
+            let i = inverse_index.unwrap();
+            let scope = &span_scopes[i][&cid];
+            let all = &all_scopes[&cid];
+            inverse_lists.push(crate::undo::movable_list::Inverse::from_checkout(
+                self,
+                i,
+                cid,
+                after,
+                scope,
+                all,
+                to.clone(),
+            ));
+        }
+        let mut state = self.state.lock();
+        let e = state.take_events();
+        state.set_record_changes_only(false);
+        state.stop_and_clear_recording();
+        // Applied to this doc, which kept the state of re-activated mergeable children.
+        let diff = DiffBatch::from_changes(e);
+        if let Some(i) = inverse_index {
+            // The state is at the span's deps: who placed the nodes there.
+            for (cid, d) in diff.cid_to_events.iter() {
+                let crate::event::Diff::Tree(items) = d else {
+                    continue;
+                };
+                let Some(idx) = self.arena.id_to_idx(cid) else {
+                    continue;
+                };
+                let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
+                    continue;
+                };
+                // A node's last item says what it is at the deps: only
+                // a node that is there has a place to go back to.
+                let mut seen = FxHashSet::default();
+                for item in items.iter().rev() {
+                    if !seen.insert(item.target)
+                        || matches!(item.action, crate::delta::TreeExternalDiff::Delete { .. })
+                    {
+                        continue;
+                    }
+                    let Some(by) = tree.get_last_move_idlp(&item.target) else {
+                        continue;
+                    };
+                    let entry = placed_at_deps
+                        .entry((cid.clone(), item.target))
+                        .or_insert((i, by));
+                    if i < entry.0 {
+                        *entry = (i, by);
+                    }
+                }
+            }
+        }
+        drop(state);
+        if let Some(i) = inverse_index {
+            crate::undo::movable_list::capture_revivals(self, &diff, i, revived_lists);
+        }
+        diff
+    }
+
+    /// Check out from `from` to `to` while recording events without emitting.
+    /// Caller must hold the txn lock with event recording suspended and restore
+    /// frontiers afterwards.
+    fn checkout_diff_events(
+        &self,
+        from: &Frontiers,
+        to: &Frontiers,
+        to_shrink_frontiers: bool,
+        changes_only: bool,
+    ) -> LoroResult<Vec<DocDiff>> {
+        self._checkout_without_emitting(from, to_shrink_frontiers, false)?;
+        {
+            let mut state = self.state.lock();
+            state.start_recording();
+            state.set_record_changes_only(changes_only);
+        }
+        let checkout = self._checkout_without_emitting(to, to_shrink_frontiers, false);
+        let mut state = self.state.lock();
+        let e = checkout.map(|()| state.take_events());
+        state.set_record_changes_only(false);
+        let e = e?;
+        state.stop_and_clear_recording();
+        Ok(e)
+    }
+
     /// With `changes_only`, only [`DiffBatch::from_changes`] of the result is meaningful.
     // Both callers return a `Result`, so a history that cannot be parsed is rejected here.
     pub(crate) fn diff_events(
@@ -2572,64 +2420,28 @@ impl LoroDoc {
         b: &Frontiers,
         changes_only: bool,
     ) -> LoroResult<Vec<DocDiff>> {
-        {
-            // Check whether a and b are valid before checkout so this returns a normal error
-            // instead of panicking on shallow docs.
-            let oplog = self.oplog.lock();
-            oplog.check_history_parsable()?;
-            let validate_frontiers = |frontiers: &Frontiers| -> LoroResult<()> {
-                for id in frontiers.iter() {
-                    if !oplog.dag.contains(id) {
-                        return Err(LoroError::FrontiersNotFound(id));
-                    }
-                }
+        // Check whether a and b are valid before checkout so this returns a normal error
+        // instead of panicking on shallow docs.
+        validate_frontiers_in_retained_history(&self.oplog.lock(), &[a, b], true)?;
 
-                if oplog.dag.is_before_shallow_root(frontiers) {
-                    return Err(LoroError::SwitchToVersionBeforeShallowRoot);
-                }
-
-                Ok(())
-            };
-
-            validate_frontiers(a)?;
-            validate_frontiers(b)?;
-        }
-
-        let (options, txn) = self.implicit_commit_then_stop();
+        let barrier = TxnBarrierGuard::enter(self);
         // A checkout is refused while a manual transaction is open. Say so
         // before anything changes.
         if self.state.lock().is_in_txn() {
-            drop(txn);
-            self.renew_txn_if_auto_commit(options);
             return Err(LoroError::DuplicatedTransactionError);
         }
         let was_detached = self.is_detached();
         let old_frontiers = self.state_frontiers();
         let recording_guard = self.suspend_recording();
-        let result = (|| {
-            self._checkout_without_emitting(a, true, false)?;
-            {
-                let mut state = self.state.lock();
-                state.start_recording();
-                state.set_record_changes_only(changes_only);
-            }
-            let checkout = self._checkout_without_emitting(b, true, false);
-            let mut state = self.state.lock();
-            let e = checkout.map(|()| state.take_events());
-            state.set_record_changes_only(false);
-            let e = e?;
-            state.stop_and_clear_recording();
-            Ok::<_, LoroError>(e)
-        })();
+        let result = self.checkout_diff_events(a, b, true, changes_only);
 
         // Always restore state regardless of whether diff calculation succeeded
         self._checkout_without_emitting(&old_frontiers, false, false)
             .unwrap();
-        drop(txn);
         if !was_detached {
             self.set_detached(false);
-            self.renew_txn_if_auto_commit(options);
         }
+        barrier.finish(!was_detached);
         drop(recording_guard);
         result
     }
@@ -2675,10 +2487,7 @@ impl LoroDoc {
         if result.is_ok() {
             let guard = self.txn.lock();
             if let Some(txn) = guard.as_ref() {
-                if txn.doc_budget_limit.is_some()
-                    || (global_budget_flags() & BUDGET_FLAG_MAX_DOC != 0
-                        && txn.budget_base_scope().is_some())
-                {
+                if Self::txn_has_budget_enforcement(txn) {
                     self.enforce_memory_watermarks_with_txn_bytes(
                         txn.estimated_uncommitted_bytes(),
                         false,
@@ -2834,36 +2643,39 @@ impl LoroDoc {
 
     pub(crate) fn cleanup_rollback_transient_caches(&self, err: &LoroError) {
         let max_doc_bytes = self.memory_budget.lock().max_doc_bytes;
-        let oplog = self.oplog.lock();
-        let mut state = self.state.lock();
-        state.evict_value_cache_to_bytes(0);
-        state.reclaim_auxiliary_caches();
-        if !self.kv_block_cache.is_delegating_to_parent() {
-            self.kv_block_cache.clear();
-        } else if err
-            .memory_limit_info()
-            .is_some_and(|info| info.kind == MemoryLimitKind::GlobalBudget)
-        {
-            global_pool().global_block_cache.clear();
-        }
-        oplog.compact_history();
-        oplog.with_history_cache(|h| h.free_all());
-        self.diff_calculator.lock().reclaim_cold_caches(0);
-
         let is_global_err = err
             .memory_limit_info()
             .is_some_and(|info| info.kind == MemoryLimitKind::GlobalBudget);
+        let oplog = self.oplog.lock();
+        let mut state = self.state.lock();
+        reclaim_stage1_caches_locked(
+            self,
+            &oplog,
+            &mut state,
+            Stage1ReclaimOpts {
+                value_cache_target: 0,
+                clear_local_block_cache: true,
+                evict_flushed_history: false,
+                flush_oplog_kv: false,
+                shrink_arena: false,
+                diff_calc_retain: 0,
+                try_lock_diff_calc: false,
+            },
+        );
+        if is_global_err && self.kv_block_cache.is_delegating_to_parent() {
+            global_pool().global_block_cache.clear();
+        }
         let over_doc_limit = max_doc_bytes
             .is_some_and(|limit| self.memory_stats_locked(&oplog, &state, 0).total_bytes > limit);
         if over_doc_limit || is_global_err {
             oplog.evict_flushed_history_cache();
-        }
-        if (over_doc_limit || is_global_err) && state.state_estimated_bytes() > 0 {
-            let demote_res = state.demote_cold_states(0, &Default::default(), true);
-            if demote_res.reclaimed_bytes > 0 {
-                state.flush_kv();
+            if state.state_estimated_bytes() > 0 {
+                let demote_res = state.demote_cold_states(0, &Default::default(), true);
+                if demote_res.reclaimed_bytes > 0 {
+                    state.flush_kv();
+                }
+                oplog.flush_kv();
             }
-            oplog.flush_kv();
         }
     }
 
@@ -3092,13 +2904,9 @@ impl LoroDoc {
         // states in any batch, since the batch made the node with a `Create`
         // (see context/tree-events.md, "Undo brings deleted nodes back").
         let mut revived_full_state: FxHashSet<ContainerID> = FxHashSet::default();
-        for (mut id, diff) in diff.into_iter() {
+        for (id, diff) in diff.into_iter() {
             let batch_id = id.clone();
-            let mut remapped = false;
-            while let Some(rid) = container_remap.get(&id) {
-                remapped = true;
-                id = rid.clone();
-            }
+            let (id, remapped) = resolve_container_remap(id, container_remap);
 
             let from_revival = revived_full_state.remove(&id);
             let is_full_state =
@@ -3217,44 +3025,10 @@ impl LoroDoc {
         }
 
         // A revived node's metadata, or a child of it, with no entry in the batch is empty.
-        for id in revived_full_state {
-            if applied.contains(&id) {
-                continue;
-            }
-            let Some(h) = self.get_handler(id.clone()) else {
-                continue;
-            };
-            let mut state = self.state.lock();
-            // Deleted again later in the batch: nothing to clear.
-            let is_empty =
-                !state.get_reachable(&id) || state.is_container_state_empty(h.container_idx());
-            drop(state);
-            if !is_empty {
-                if let Err(e) = h.clear() {
-                    ans = Err(e);
-                }
-            }
-        }
-
+        self.clear_unapplied_full_states(revived_full_state, &applied, true, &mut ans);
         if align_revived_mergeable {
             // A full-state container without an entry in the batch is empty.
-            for id in full_state_targets {
-                if applied.contains(&id) {
-                    continue;
-                }
-                let Some(h) = self.get_handler(id) else {
-                    continue;
-                };
-                let is_empty = self
-                    .state
-                    .lock()
-                    .is_container_state_empty(h.container_idx());
-                if !is_empty {
-                    if let Err(e) = h.clear() {
-                        ans = Err(e);
-                    }
-                }
-            }
+            self.clear_unapplied_full_states(full_state_targets, &applied, false, &mut ans);
         }
 
         if !missing_containers.is_empty() {
@@ -3264,6 +3038,43 @@ impl LoroDoc {
         }
 
         ans
+    }
+
+    fn clear_unapplied_full_states(
+        &self,
+        targets: FxHashSet<ContainerID>,
+        applied: &FxHashSet<ContainerID>,
+        require_reachable: bool,
+        ans: &mut LoroResult<()>,
+    ) {
+        for id in targets {
+            if applied.contains(&id) {
+                continue;
+            }
+            let Some(h) = self.get_handler(id.clone()) else {
+                continue;
+            };
+            let is_empty = {
+                let mut state = self.state.lock();
+                (require_reachable && !state.get_reachable(&id))
+                    || state.is_container_state_empty(h.container_idx())
+            };
+            if !is_empty {
+                if let Err(e) = h.clear() {
+                    *ans = Err(e);
+                }
+            }
+        }
+    }
+
+    /// Return a handler for an existing container without materializing roots
+    /// that have no state yet.
+    fn existing_handler_without_materializing(&self, id: &ContainerID) -> Option<Handler> {
+        if id.is_root() && !id.is_mergeable() && self.arena.id_to_idx(id).is_none() {
+            return None;
+        }
+        self.has_container(id)
+            .then(|| Handler::new_attached(id.clone(), self.clone()))
     }
 
     /// Apply edits to a visible mergeable subtree before a map diff hides it.
@@ -3288,14 +3099,8 @@ impl LoroDoc {
             let (target, _) = resolve_container_remap(id.clone(), container_remap);
             // Like the unknown-container preflight, inspect existing state
             // without materializing a new root before the batch is accepted.
-            if (target.is_root()
-                && !target.is_mergeable()
-                && self.arena.id_to_idx(&target).is_none())
-                || !self.has_container(&target)
-            {
-                continue;
-            }
-            let Handler::Map(handler) = Handler::new_attached(target.clone(), self.clone()) else {
+            let Some(Handler::Map(handler)) = self.existing_handler_without_materializing(&target)
+            else {
                 continue;
             };
             for (key, value) in &map.updated {
@@ -3392,26 +3197,7 @@ impl LoroDoc {
         let mut fresh_targets: FxHashSet<ContainerID> = FxHashSet::default();
         for (id, diff) in diff.iter() {
             let (target, _) = resolve_container_remap(id.clone(), container_remap);
-            match diff {
-                crate::event::Diff::Map(map) => recreated.extend(
-                    map.updated
-                        .values()
-                        .filter_map(|v| v.value.as_ref().and_then(diff_value_container_id))
-                        .filter(|c| !c.is_mergeable()),
-                ),
-                crate::event::Diff::List(delta) => {
-                    recreated.extend(inserted_container_ids(delta));
-                }
-                crate::event::Diff::Tree(tree) => recreated.extend(
-                    tree.diff
-                        .iter()
-                        .filter(|item| {
-                            !matches!(item.action, crate::delta::TreeExternalDiff::Delete { .. })
-                        })
-                        .map(|item| item.target.associated_meta_container()),
-                ),
-                _ => {}
-            }
+            extend_recreated_diff_children(diff, &mut recreated);
 
             let effective = if fresh_targets.remove(&target) {
                 targets.remove(&target);
@@ -3519,16 +3305,6 @@ impl LoroDoc {
         let empty = FxHashSet::default();
         let always_applied = plan.map_or(&empty, |p| &p.always_applied);
 
-        // A handler for an existing container, without materializing roots
-        // that have no state yet
-        let existing = |id: &ContainerID| -> Option<Handler> {
-            if id.is_root() && !id.is_mergeable() && self.arena.id_to_idx(id).is_none() {
-                return None;
-            }
-            self.has_container(id)
-                .then(|| Handler::new_attached(id.clone(), self.clone()))
-        };
-
         let mut fresh: FxHashSet<ContainerID> = plan.map(|p| p.fresh.clone()).unwrap_or_default();
         let mut revived: FxHashSet<ContainerID> = FxHashSet::default();
         // Container -> index of the first diff in the batch that removes it
@@ -3538,7 +3314,7 @@ impl LoroDoc {
             let handler = if fresh.contains(id) || target.is_unknown() {
                 None
             } else {
-                existing(&target)
+                self.existing_handler_without_materializing(&target)
             };
             match diff {
                 crate::event::Diff::Map(map) => {
@@ -3568,8 +3344,6 @@ impl LoroDoc {
                                     fresh.insert(c.clone());
                                 }
                                 revived.insert(c);
-                            } else {
-                                fresh.insert(c);
                             }
                         }
                     }
@@ -3582,23 +3356,23 @@ impl LoroDoc {
                         }
                         continue;
                     }
-                    let values: FxHashSet<ContainerID> = inserted_container_ids(delta)
-                        .map(|c| resolve_container_remap(c, container_remap).0)
-                        .collect();
-                    let get = |i: usize| match &handler {
-                        Some(Handler::List(l)) => l.get(i),
-                        Some(Handler::MovableList(l)) => l.get(i),
-                        _ => None,
-                    };
-                    if handler.is_some() {
-                        let movable = matches!(handler, Some(Handler::MovableList(_)));
+                    if let Some(handler) = &handler {
+                        let values: FxHashSet<ContainerID> = inserted_container_ids(delta)
+                            .map(|c| resolve_container_remap(c, container_remap).0)
+                            .collect();
+                        let movable = matches!(handler, Handler::MovableList(_));
                         let mut index = 0;
                         for item in delta.iter() {
                             match item {
                                 loro_delta::DeltaItem::Retain { len, .. } => index += len,
                                 loro_delta::DeltaItem::Replace { delete, .. } => {
                                     for j in index..index + delete {
-                                        if let Some(LoroValue::Container(old)) = get(j) {
+                                        let old = match handler {
+                                            Handler::List(l) => l.get(j),
+                                            Handler::MovableList(l) => l.get(j),
+                                            _ => None,
+                                        };
+                                        if let Some(LoroValue::Container(old)) = old {
                                             // A MovableList may move it instead
                                             if !movable || !values.contains(&old) {
                                                 removed.entry(old).or_insert(i);
@@ -3610,23 +3384,22 @@ impl LoroDoc {
                             }
                         }
                     }
-                    // Moves are counted too, which can only check more
-                    fresh.extend(inserted_container_ids(delta));
                 }
-                crate::event::Diff::Tree(tree) => {
+                crate::event::Diff::Tree(tree) if handler.is_some() => {
                     for item in tree.diff.iter() {
-                        let meta = item.target.associated_meta_container();
                         if matches!(item.action, crate::delta::TreeExternalDiff::Delete { .. }) {
-                            if handler.is_some() && !container_remap.contains_key(&meta) {
+                            let meta = item.target.associated_meta_container();
+                            if !container_remap.contains_key(&meta) {
                                 removed.entry(meta).or_insert(i);
                             }
-                        } else {
-                            fresh.insert(meta);
                         }
                     }
                 }
                 _ => {}
             }
+            // Non-mergeable map values, list insertions (moves counted too, which
+            // only checks more), and non-deleted tree node metas.
+            extend_recreated_diff_children(diff, &mut fresh);
         }
 
         for (i, &(id, diff)) in entries.iter().enumerate() {
@@ -3642,7 +3415,7 @@ impl LoroDoc {
             let handler = if fresh.contains(id) {
                 None
             } else {
-                existing(&target)
+                self.existing_handler_without_materializing(&target)
             };
             if handler.is_some()
                 && skip_unreachable
@@ -3762,19 +3535,20 @@ impl LoroDoc {
         oplog.cmp_frontiers(a, b)
     }
 
-    pub fn subscribe_root(&self, callback: Subscriber) -> Subscription {
+    fn start_observer_recording(&self) -> LoroMutexGuard<'_, DocState> {
         let mut state = self.state.lock();
         state.sync_subscriber_recording();
         state.start_subscriber_recording();
+        state
+    }
 
+    pub fn subscribe_root(&self, callback: Subscriber) -> Subscription {
+        let _state = self.start_observer_recording();
         self.observer.subscribe_root(callback)
     }
 
     pub fn subscribe(&self, container_id: &ContainerID, callback: Subscriber) -> Subscription {
-        let mut state = self.state.lock();
-        state.sync_subscriber_recording();
-        state.start_subscriber_recording();
-
+        let _state = self.start_observer_recording();
         self.observer.subscribe(container_id, callback)
     }
 
@@ -3805,6 +3579,78 @@ impl LoroDoc {
         self.import_batch_with_history_mode_bytes(bytes, false)
     }
 
+    fn decode_batch_input<'a>(
+        &self,
+        input: BlobBytes<'a>,
+        scratch: &mut BatchUpdateScratch,
+    ) -> LoroResult<(BatchBlobSortKey, BatchBlobSource<'a>)> {
+        self.check_import_blob_size_only(input.as_slice().len())?;
+        let meta = BatchBlobSortKey::decode(&input, scratch)?;
+        Ok((meta, BatchBlobSource::Immediate(input)))
+    }
+
+    fn import_batch_inputs<'a, I>(&self, inputs: I, json_lossy: bool) -> LoroResult<ImportStatus>
+    where
+        I: IntoIterator<Item = BlobBytes<'a>>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        self.check_import_not_nested()?;
+        let mut inputs = inputs.into_iter();
+        let len = inputs.len();
+        if len == 0 {
+            return Ok(ImportStatus::default());
+        }
+        if len == 1 {
+            let input = inputs.next().expect("checked len == 1");
+            return self.import_input_with_history_mode(input, Default::default(), json_lossy);
+        }
+
+        let values = imported_values_for_mode(json_lossy);
+        // Metadata that does not decode fails the batch before anything is imported.
+        let mut scratch = BatchUpdateScratch::default();
+        let blobs = inputs
+            .enumerate()
+            .map(|(index, input)| {
+                let (meta, source) = self.decode_batch_input(input, &mut scratch)?;
+                Ok((index, meta, source))
+            })
+            .collect::<LoroResult<Vec<_>>>()?;
+        drop(scratch);
+        self.finish_batch_status(blobs, values)
+    }
+
+    fn import_batch_detailed_inputs<'a, I>(
+        &self,
+        inputs: I,
+        json_lossy: bool,
+    ) -> LoroResult<ImportBatchDetail>
+    where
+        I: IntoIterator<Item = LoroResult<BlobBytes<'a>>>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        self.check_import_not_nested()?;
+        let values = imported_values_for_mode(json_lossy);
+        let mut inputs = inputs.into_iter();
+        let len = inputs.len();
+        if len == 0 {
+            return Ok(self.no_op_batch_detail(Vec::new()));
+        }
+        if len == 1 {
+            let input = inputs.next().expect("checked len == 1");
+            return self.import_single_detailed(|| input, values);
+        }
+
+        let mut scratch = BatchUpdateScratch::default();
+        let (blobs, outcomes) = collect_detailed_blobs(
+            len,
+            inputs.map(|result| {
+                result.and_then(|input| self.decode_batch_input(input, &mut scratch))
+            }),
+        );
+        drop(scratch);
+        self.finish_batch_detailed(blobs, outcomes, values)
+    }
+
     /// Like [`Self::import_batch`]. `json_lossy` is the same opt-in as
     /// [`Self::import_with_history_mode`].
     pub fn import_batch_with_history_mode(
@@ -3812,28 +3658,10 @@ impl LoroDoc {
         bytes: &[Vec<u8>],
         json_lossy: bool,
     ) -> LoroResult<ImportStatus> {
-        self.check_import_not_nested()?;
-        if bytes.is_empty() {
-            return Ok(ImportStatus::default());
-        }
-        if bytes.len() == 1 {
-            return self.import_with_history_mode(&bytes[0], Default::default(), json_lossy);
-        }
-
-        let values = imported_values_for_mode(json_lossy);
-        // Metadata that does not decode fails the batch before anything is imported.
-        let mut scratch = BatchUpdateScratch::default();
-        let blobs = bytes
-            .iter()
-            .enumerate()
-            .map(|(index, blob)| {
-                self.check_import_blob_size_only(blob.len())?;
-                let meta = BatchBlobSortKey::decode(&ImportInput::Slice(blob), &mut scratch)?;
-                Ok((index, meta, BatchBlobSource::Slice(blob.as_slice())))
-            })
-            .collect::<LoroResult<Vec<_>>>()?;
-        drop(scratch);
-        self.finish_batch_status(blobs, values)
+        self.import_batch_inputs(
+            bytes.iter().map(|b| BlobBytes::Slice(b.as_slice())),
+            json_lossy,
+        )
     }
 
     /// Like [`Self::import_batch_with_history_mode`], taking owned [`bytes::Bytes`]
@@ -3843,29 +3671,7 @@ impl LoroDoc {
         bytes: Vec<bytes::Bytes>,
         json_lossy: bool,
     ) -> LoroResult<ImportStatus> {
-        self.check_import_not_nested()?;
-        if bytes.is_empty() {
-            return Ok(ImportStatus::default());
-        }
-        if bytes.len() == 1 {
-            let blob = bytes.into_iter().next().expect("checked len == 1");
-            return self.import_with_history_mode_bytes(blob, Default::default(), json_lossy);
-        }
-
-        let values = imported_values_for_mode(json_lossy);
-        let mut scratch = BatchUpdateScratch::default();
-        let blobs = bytes
-            .into_iter()
-            .enumerate()
-            .map(|(index, blob)| {
-                self.check_import_blob_size_only(blob.len())?;
-                let meta =
-                    BatchBlobSortKey::decode(&ImportInput::Bytes(blob.clone()), &mut scratch)?;
-                Ok((index, meta, BatchBlobSource::Bytes(blob)))
-            })
-            .collect::<LoroResult<Vec<_>>>()?;
-        drop(scratch);
-        self.finish_batch_status(blobs, values)
+        self.import_batch_inputs(bytes.into_iter().map(BlobBytes::Bytes), json_lossy)
     }
 
     /// Import a batch whose metadata has already been decoded, loading each blob's
@@ -3968,33 +3774,10 @@ impl LoroDoc {
         bytes: &[Vec<u8>],
         json_lossy: bool,
     ) -> LoroResult<ImportBatchDetail> {
-        self.check_import_not_nested()?;
-        let values = imported_values_for_mode(json_lossy);
-        if bytes.is_empty() {
-            return Ok(self.empty_batch_detail());
-        }
-        if bytes.len() == 1 {
-            return self.import_single_detailed(|| Ok(ImportInput::Slice(&bytes[0])), values);
-        }
-
-        let mut scratch = BatchUpdateScratch::default();
-        let mut outcomes: Vec<Option<ImportBlobOutcome>> = Vec::with_capacity(bytes.len());
-        let mut blobs = Vec::with_capacity(bytes.len());
-        for (index, blob) in bytes.iter().enumerate() {
-            match self
-                .check_import_blob_size_only(blob.len())
-                .and_then(|()| BatchBlobSortKey::decode(&ImportInput::Slice(blob), &mut scratch))
-            {
-                Ok(meta) => {
-                    blobs.push((index, meta, BatchBlobSource::Slice(blob.as_slice())));
-                    outcomes.push(None);
-                }
-                // Unlike `import_batch`, the other blobs are still imported.
-                Err(err) => outcomes.push(Some(ImportBlobOutcome::Failed(err))),
-            }
-        }
-        drop(scratch);
-        self.finish_batch_detailed(blobs, outcomes, values)
+        self.import_batch_detailed_inputs(
+            bytes.iter().map(|b| Ok(BlobBytes::Slice(b.as_slice()))),
+            json_lossy,
+        )
     }
 
     /// Like [`Self::import_batch_detailed_with_history_mode`], taking owned
@@ -4018,41 +3801,10 @@ impl LoroDoc {
         I: IntoIterator<Item = LoroResult<bytes::Bytes>>,
         I::IntoIter: ExactSizeIterator,
     {
-        self.check_import_not_nested()?;
-        let values = imported_values_for_mode(json_lossy);
-        let mut bytes = bytes.into_iter();
-        let len = bytes.len();
-        if len == 0 {
-            return Ok(self.empty_batch_detail());
-        }
-        if len == 1 {
-            let blob = bytes.next().expect("checked len == 1");
-            return self.import_single_detailed(|| blob.map(ImportInput::Bytes), values);
-        }
-
-        let mut scratch = BatchUpdateScratch::default();
-        let mut outcomes: Vec<Option<ImportBlobOutcome>> = Vec::with_capacity(len);
-        let mut blobs = Vec::with_capacity(len);
-        for (index, result) in bytes.enumerate() {
-            let blob = match result {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    outcomes.push(Some(ImportBlobOutcome::Failed(err)));
-                    continue;
-                }
-            };
-            match self.check_import_blob_size_only(blob.len()).and_then(|()| {
-                BatchBlobSortKey::decode(&ImportInput::Bytes(blob.clone()), &mut scratch)
-            }) {
-                Ok(meta) => {
-                    blobs.push((index, meta, BatchBlobSource::Bytes(blob)));
-                    outcomes.push(None);
-                }
-                Err(err) => outcomes.push(Some(ImportBlobOutcome::Failed(err))),
-            }
-        }
-        drop(scratch);
-        self.finish_batch_detailed(blobs, outcomes, values)
+        self.import_batch_detailed_inputs(
+            bytes.into_iter().map(|r| r.map(BlobBytes::Bytes)),
+            json_lossy,
+        )
     }
 
     /// Detailed counterpart of [`Self::import_batch_with_loaders`].
@@ -4067,31 +3819,26 @@ impl LoroDoc {
         self.check_import_not_nested()?;
         let values = imported_values_for_mode(json_lossy);
         if blobs.is_empty() {
-            return Ok(self.empty_batch_detail());
+            return Ok(self.no_op_batch_detail(Vec::new()));
         }
         if blobs.len() == 1 {
             let (_, load) = blobs.into_iter().next().expect("checked len == 1");
-            return self.import_single_detailed(|| load().map(ImportInput::Bytes), values);
+            return self.import_single_detailed(|| load().map(BlobBytes::Bytes), values);
         }
 
-        let mut outcomes: Vec<Option<ImportBlobOutcome>> = Vec::with_capacity(blobs.len());
-        let mut valid = Vec::with_capacity(blobs.len());
-        for (index, (meta, load)) in blobs.into_iter().enumerate() {
-            match meta {
-                Ok(meta) => {
-                    valid.push((index, meta.into(), BatchBlobSource::Loader(Box::new(load))));
-                    outcomes.push(None);
-                }
-                Err(err) => outcomes.push(Some(ImportBlobOutcome::Failed(err))),
-            }
-        }
+        let (valid, outcomes) = collect_detailed_blobs(
+            blobs.len(),
+            blobs
+                .into_iter()
+                .map(|(meta, load)| Ok((meta?.into(), BatchBlobSource::Loader(Box::new(load))))),
+        );
         self.finish_batch_detailed(valid, outcomes, values)
     }
 
-    fn empty_batch_detail(&self) -> ImportBatchDetail {
+    fn no_op_batch_detail(&self, blobs: Vec<ImportBlobOutcome>) -> ImportBatchDetail {
         let pending = self.oplog.lock().pending_changes.version_range();
         ImportBatchDetail {
-            blobs: Vec::new(),
+            blobs,
             status: ImportStatus {
                 success: Default::default(),
                 pending: non_empty(pending),
@@ -4102,7 +3849,7 @@ impl LoroDoc {
 
     fn import_single_detailed<'a>(
         &self,
-        load_input: impl FnOnce() -> LoroResult<ImportInput<'a>>,
+        load_input: impl FnOnce() -> LoroResult<BlobBytes<'a>>,
         values: ImportedValues,
     ) -> LoroResult<ImportBatchDetail> {
         // A plain import, as in `import_batch`. The pending range is read under
@@ -4141,18 +3888,12 @@ impl LoroDoc {
         // before this critical section; entering it would commit the local
         // transaction and, when detached editing is on, renew the peer id.
         if blobs.is_empty() {
-            let pending = self.oplog.lock().pending_changes.version_range();
-            return Ok(ImportBatchDetail {
-                blobs: outcomes
+            return Ok(self.no_op_batch_detail(
+                outcomes
                     .into_iter()
                     .map(|outcome| outcome.expect("every blob failed to decode"))
                     .collect(),
-                status: ImportStatus {
-                    success: Default::default(),
-                    pending: non_empty(pending),
-                },
-                rollback_error: None,
-            });
+            ));
         }
 
         let run = self.import_blobs_as_batch(blobs, values)?;
@@ -4196,14 +3937,13 @@ impl LoroDoc {
                 .then(b.1.change_num.cmp(&a.1.change_num))
         });
 
-        let (options, txn) = self.implicit_commit_then_stop();
+        let barrier = TxnBarrierGuard::enter(self);
         // Before anything changes. Holding the transaction lock keeps a manual
         // transaction from starting until the batch ends, so this is checked once.
         if self.state.lock().is_in_txn() {
-            drop(txn);
-            self.renew_txn_if_auto_commit(options);
             return Err(LoroError::ImportWhenInTxn);
         }
+        let (options, txn) = barrier.into_parts();
 
         // Why we should keep locking `txn` here
         //
@@ -4239,8 +3979,7 @@ impl LoroDoc {
         let max_blob_len = blobs
             .iter()
             .map(|(_, _, src)| match src {
-                BatchBlobSource::Slice(s) => s.len(),
-                BatchBlobSource::Bytes(b) => b.len(),
+                BatchBlobSource::Immediate(b) => b.as_slice().len(),
                 BatchBlobSource::Loader(_) => 0,
             })
             .max()
@@ -4256,24 +3995,16 @@ impl LoroDoc {
         // with parked changes. Keep their original claims for batch rollback.
         // Keep the pre-snapshot arena checkpoint so a failed closing checkout
         // can discard the snapshot's state as well as the following updates.
-        let snapshot_checkpoint = if was_attached
+        let snapshot_checkpoint = (was_attached
             && blobs.first().is_some_and(|blob| {
                 matches!(
                     blob.1.mode,
                     encoding::EncodedBlobMode::Snapshot
                         | encoding::EncodedBlobMode::ShallowSnapshot
                 )
-            }) {
-            let oplog = self.oplog.lock();
-            let mut state = self.state.lock();
-            (oplog.dag().is_empty() && state.can_import_snapshot()).then(|| BatchSnapshotRollback {
-                arena: oplog.arena.checkpoint_for_rollback(),
-                empty_containers: state.store.iter_all_container_ids().collect(),
-                pending: oplog.pending_changes.clone(),
-            })
-        } else {
-            None
-        };
+            }))
+        .then(|| SnapshotRollbackBaseline::capture_if_empty_for_batch(self))
+        .flatten();
         let (pre_batch_frontiers, has_created_journal) =
             if was_attached && snapshot_checkpoint.is_none() && has_doc_budget {
                 let mut state = self.state.lock();
@@ -4325,46 +4056,29 @@ impl LoroDoc {
                 #[cfg(test)]
                 take_panic_at_batch_import_blob_for_test();
                 let loaded = match source {
-                    BatchBlobSource::Slice(data) => Ok(ImportInput::Slice(data)),
-                    BatchBlobSource::Bytes(data) => Ok(ImportInput::Bytes(data)),
-                    BatchBlobSource::Loader(load) => load().map(ImportInput::Bytes),
+                    BatchBlobSource::Immediate(data) => Ok(data),
+                    BatchBlobSource::Loader(load) => load().map(BlobBytes::Bytes),
                 };
                 let result = if let Some(checkpoint) =
                     guard.snapshot_checkpoint.as_ref().filter(|_| order == 0)
                 {
                     // Do not emit the snapshot event until the closing checkout
                     // succeeds. Its state is part of the batch's rollback scope.
-                    let result = loaded.and_then(|input| match input {
-                        ImportInput::Slice(data) => {
-                            guard.doc.check_import_blob_size_only(data.len())?;
-                            parse_header_and_body(data, true).and_then(|parsed| {
-                                guard.doc.init_snapshot_preserving_pending(
-                                    parsed.mode,
-                                    parsed.body,
-                                    Default::default(),
-                                    values,
-                                )
-                            })
-                        }
-                        ImportInput::Bytes(data) => {
-                            guard.doc.check_import_blob_size_only(data.len())?;
-                            parse_header_and_body_bytes(data, true).and_then(|parsed| {
-                                guard.doc.init_snapshot_preserving_pending_bytes(
-                                    parsed.mode,
-                                    parsed.body,
-                                    Default::default(),
-                                    values,
-                                )
-                            })
-                        }
+                    let result = loaded.and_then(|input| {
+                        guard
+                            .doc
+                            .check_import_blob_size_only(input.as_slice().len())?;
+                        let (mode, body) = parse_header_and_body_blob(input, true)?;
+                        guard.doc.init_snapshot_preserving_pending_with(
+                            Default::default(),
+                            values,
+                            |doc, origin| decode_snapshot_blob(doc, mode, body, origin),
+                        )
                     });
                     if result.is_err() {
                         // The standalone decoder resets a failed snapshot to an
                         // empty store. Restore pre-existing empty handles, too.
-                        let mut state = guard.doc.state.lock();
-                        for id in &checkpoint.empty_containers {
-                            state.ensure_container(id);
-                        }
+                        checkpoint.restore_empty_containers(&mut guard.doc.state.lock());
                     }
                     let mut oplog = guard.doc.oplog.lock();
                     // Snapshot decoding installs a new DAG; start the ordinary
@@ -4462,29 +4176,17 @@ impl LoroDoc {
     /// and fail here. The doc then stays detached at its version and usable. It also
     /// fails while a manual transaction is open, see [`Self::checkout`].
     pub fn try_checkout_to_latest(&self) -> LoroResult<()> {
-        let (options, guard) = self.implicit_commit_then_stop();
-        if !self.is_detached() {
-            drop(guard);
-            self.renew_txn_if_auto_commit(options);
-            return Ok(());
-        }
-
-        let result = self._checkout_to_latest_without_commit(true);
-        if result.is_ok() {
-            self.emit_events();
-        }
-        drop(guard);
-        self.renew_txn_if_auto_commit(options);
-        result
+        self.with_barrier(|| {
+            if !self.is_detached() {
+                return Ok(());
+            }
+            self._checkout_to_latest_without_commit()
+        })
     }
 
     /// NOTE: The caller of this method should ensure the txn is locked and set to None
-    pub(crate) fn _checkout_to_latest_without_commit(
-        &self,
-        to_commit_then_renew: bool,
-    ) -> LoroResult<()> {
+    pub(crate) fn _checkout_to_latest_without_commit(&self) -> LoroResult<()> {
         self._checkout_to_latest_without_commit_with_event(
-            to_commit_then_renew,
             "checkout".into(),
             EventTriggerKind::Checkout,
             true,
@@ -4493,35 +4195,21 @@ impl LoroDoc {
 
     pub(crate) fn _checkout_to_latest_without_commit_as_import(
         &self,
-        to_commit_then_renew: bool,
+        _to_commit_then_renew: bool,
         origin: InternalString,
     ) -> LoroResult<()> {
-        self._checkout_to_latest_without_commit_with_event(
-            to_commit_then_renew,
-            origin,
-            EventTriggerKind::Import,
-            false,
-        )
+        self._checkout_to_latest_without_commit_with_event(origin, EventTriggerKind::Import, false)
     }
 
     fn _checkout_to_latest_without_commit_with_event(
         &self,
-        to_commit_then_renew: bool,
         origin: InternalString,
         triggered_by: EventTriggerKind,
         emit_events: bool,
     ) -> LoroResult<()> {
         tracing::info_span!("CheckoutToLatest", peer = self.peer_id()).in_scope(|| {
             let f = self.oplog_frontiers();
-            let this = &self;
-            let frontiers = &f;
-            this._checkout_without_emitting_with_event(
-                frontiers,
-                false,
-                to_commit_then_renew,
-                origin,
-                triggered_by,
-            )?;
+            self._checkout_without_emitting_with_event(&f, false, origin, triggered_by)?;
             // State is now at the latest version of the op log, so mark the doc
             // attached before emitting events. Subscribers (such as UndoManager)
             // observe the attached state during checkout_to_latest() / attach().
@@ -4530,10 +4218,10 @@ impl LoroDoc {
             // Snapshot replay is part of a larger atomic import. Its events
             // must stay queued until pending replay / batch validation succeeds.
             if emit_events {
-                this.emit_events();
+                self.emit_events();
             }
-            if this.config.detached_editing() {
-                this.renew_peer_id();
+            if self.config.detached_editing() {
+                self.renew_peer_id();
             }
 
             Ok(())
@@ -4582,12 +4270,11 @@ impl LoroDoc {
         &self,
         frontiers: &Frontiers,
         to_shrink_frontiers: bool,
-        to_commit_then_renew: bool,
+        _to_commit_then_renew: bool,
     ) -> Result<(), LoroError> {
         self._checkout_without_emitting_with_event(
             frontiers,
             to_shrink_frontiers,
-            to_commit_then_renew,
             "checkout".into(),
             EventTriggerKind::Checkout,
         )
@@ -4597,7 +4284,6 @@ impl LoroDoc {
         &self,
         frontiers: &Frontiers,
         to_shrink_frontiers: bool,
-        _to_commit_then_renew: bool,
         origin: InternalString,
         triggered_by: EventTriggerKind,
     ) -> Result<(), LoroError> {
@@ -4953,104 +4639,64 @@ impl LoroDoc {
                     // TODO: remove depth info
                     let depth = self.arena.get_depth(idx);
                     let (_, diff_calc) = &mut diff_calc.get_or_create_calc(idx, depth);
-                    match diff_calc {
+                    let (current_pos, side, update) = match diff_calc {
                         crate::diff_calc::ContainerDiffCalculator::Richtext(text) => {
                             let c = text.get_id_latest_pos(id).unwrap();
-                            let new_pos = c.pos;
                             let handler = self.get_text(&pos.container);
-                            let current_pos = handler.convert_entity_index_to_event_index(new_pos);
-                            Ok(PosQueryResult {
-                                update: handler.get_cursor(current_pos, c.side),
-                                current: AbsolutePosition {
-                                    pos: current_pos,
-                                    side: c.side,
-                                },
-                            })
+                            let p = handler.convert_entity_index_to_event_index(c.pos);
+                            (p, c.side, handler.get_cursor(p, c.side))
                         }
                         crate::diff_calc::ContainerDiffCalculator::List(list) => {
                             let c = list.get_id_latest_pos(id).unwrap();
-                            let new_pos = c.pos;
                             let handler = self.get_list(&pos.container);
-                            Ok(PosQueryResult {
-                                update: handler.get_cursor(new_pos, c.side),
-                                current: AbsolutePosition {
-                                    pos: new_pos,
-                                    side: c.side,
-                                },
-                            })
+                            (c.pos, c.side, handler.get_cursor(c.pos, c.side))
                         }
                         crate::diff_calc::ContainerDiffCalculator::MovableList(list) => {
                             let c = list.get_id_latest_pos(id).unwrap();
-                            let new_pos = c.pos;
                             let handler = self.get_movable_list(&pos.container);
-                            let new_pos = handler.op_pos_to_user_pos(new_pos);
-                            Ok(PosQueryResult {
-                                update: handler.get_cursor(new_pos, c.side),
-                                current: AbsolutePosition {
-                                    pos: new_pos,
-                                    side: c.side,
-                                },
-                            })
+                            let p = handler.op_pos_to_user_pos(c.pos);
+                            (p, c.side, handler.get_cursor(p, c.side))
                         }
-                        crate::diff_calc::ContainerDiffCalculator::Tree(_) => unreachable!(),
-                        crate::diff_calc::ContainerDiffCalculator::Map(_) => unreachable!(),
-                        #[cfg(feature = "counter")]
-                        crate::diff_calc::ContainerDiffCalculator::Counter(_) => unreachable!(),
-                        crate::diff_calc::ContainerDiffCalculator::Unknown(_) => unreachable!(),
-                    }
+                        _ => unreachable!(),
+                    };
+                    Ok(PosQueryResult {
+                        update,
+                        current: AbsolutePosition {
+                            pos: current_pos,
+                            side,
+                        },
+                    })
                 } else {
-                    match pos.container.container_type() {
+                    let (container, origin_pos, current_pos) = match pos.container.container_type()
+                    {
                         ContainerType::Text => {
                             let text = self.get_text(&pos.container);
-                            Ok(PosQueryResult {
-                                update: Some(Cursor {
-                                    id: None,
-                                    container: text.id(),
-                                    side: pos.side,
-                                    origin_pos: text.len_unicode(),
-                                }),
-                                current: AbsolutePosition {
-                                    pos: text.len_event(),
-                                    side: pos.side,
-                                },
-                            })
+                            (text.id(), text.len_unicode(), text.len_event())
                         }
                         ContainerType::List => {
                             let list = self.get_list(&pos.container);
-                            Ok(PosQueryResult {
-                                update: Some(Cursor {
-                                    id: None,
-                                    container: list.id(),
-                                    side: pos.side,
-                                    origin_pos: list.len(),
-                                }),
-                                current: AbsolutePosition {
-                                    pos: list.len(),
-                                    side: pos.side,
-                                },
-                            })
+                            let len = list.len();
+                            (list.id(), len, len)
                         }
                         ContainerType::MovableList => {
                             let list = self.get_movable_list(&pos.container);
-                            Ok(PosQueryResult {
-                                update: Some(Cursor {
-                                    id: None,
-                                    container: list.id(),
-                                    side: pos.side,
-                                    origin_pos: list.len(),
-                                }),
-                                current: AbsolutePosition {
-                                    pos: list.len(),
-                                    side: pos.side,
-                                },
-                            })
+                            let len = list.len();
+                            (list.id(), len, len)
                         }
-                        ContainerType::Map | ContainerType::Tree | ContainerType::Unknown(_) => {
-                            unreachable!()
-                        }
-                        #[cfg(feature = "counter")]
-                        ContainerType::Counter => unreachable!(),
-                    }
+                        _ => unreachable!(),
+                    };
+                    Ok(PosQueryResult {
+                        update: Some(Cursor {
+                            id: None,
+                            container,
+                            side: pos.side,
+                            origin_pos,
+                        }),
+                        current: AbsolutePosition {
+                            pos: current_pos,
+                            side: pos.side,
+                        },
+                    })
                 }
             });
             result
@@ -5216,17 +4862,7 @@ impl LoroDoc {
         to: &Frontiers,
     ) -> LoroResult<VersionVectorDiff> {
         let oplog = self.oplog.lock();
-        oplog.check_history_parsable()?;
-        for id in from.iter().chain(to.iter()) {
-            if !oplog.vv().includes_id(id) {
-                return Err(LoroError::FrontiersNotFound(id));
-            }
-        }
-        if from != to
-            && (oplog.dag.is_before_shallow_root(from) || oplog.dag.is_before_shallow_root(to))
-        {
-            return Err(LoroError::SwitchToVersionBeforeShallowRoot);
-        }
+        validate_frontiers_in_retained_history(&oplog, &[from, to], from != to)?;
         oplog.dag.try_find_path(from, to)
     }
 
@@ -5661,7 +5297,7 @@ struct BatchImportGuard<'a> {
     /// A full snapshot initialized a previously empty document. On checkout
     /// failure both its lazy state and its history must be reset, not just the
     /// updates recorded in the suffix journal.
-    snapshot_checkpoint: Option<BatchSnapshotRollback>,
+    snapshot_checkpoint: Option<SnapshotRollbackBaseline>,
     linear_before: u64,
     #[cfg(debug_assertions)]
     finished: bool,
@@ -5680,11 +5316,6 @@ struct BatchRun {
     rollback_error: Option<LoroError>,
 }
 
-enum ImportInput<'a> {
-    Slice(&'a [u8]),
-    Bytes(bytes::Bytes),
-}
-
 struct BatchBlobSortKey {
     mode: encoding::EncodedBlobMode,
     change_num: u32,
@@ -5700,27 +5331,19 @@ impl From<ImportBlobMetadata> for BatchBlobSortKey {
 }
 
 impl BatchBlobSortKey {
-    fn decode(input: &ImportInput<'_>, scratch: &mut BatchUpdateScratch) -> LoroResult<Self> {
-        let bytes: &[u8] = match input {
-            ImportInput::Slice(bytes) => bytes,
-            ImportInput::Bytes(bytes) => bytes,
-        };
-        let parsed = parse_header_and_body(bytes, false)?;
-        match parsed.mode {
-            EncodeMode::FastUpdates => {
-                let body = match input {
-                    ImportInput::Slice(_) => bytes::Bytes::copy_from_slice(parsed.body),
-                    ImportInput::Bytes(bytes) => bytes.slice_ref(parsed.body),
-                };
-                Ok(Self {
-                    mode: encoding::EncodedBlobMode::Updates,
-                    change_num: scratch.count_changes(body)?,
-                })
-            }
-            EncodeMode::FastSnapshot => match input {
-                ImportInput::Slice(_) => encoding::fast_snapshot::decode_snapshot_blob_meta(parsed),
-                ImportInput::Bytes(bytes) => {
-                    LoroDoc::decode_import_blob_meta_bytes(bytes.clone(), false)
+    fn decode(input: &BlobBytes<'_>, scratch: &mut BatchUpdateScratch) -> LoroResult<Self> {
+        let (mode, body) = parse_header_and_body_blob(input.clone(), false)?;
+        match mode {
+            EncodeMode::FastUpdates => Ok(Self {
+                mode: encoding::EncodedBlobMode::Updates,
+                change_num: scratch.count_changes(body.into_bytes())?,
+            }),
+            EncodeMode::FastSnapshot => match body {
+                BlobBytes::Slice(slice) => encoding::fast_snapshot::decode_snapshot_blob_meta(
+                    ParsedHeaderAndBody::from_mode_and_body(mode, slice),
+                ),
+                BlobBytes::Bytes(bytes) => {
+                    encoding::fast_snapshot::decode_snapshot_blob_meta_body(BlobBytes::Bytes(bytes))
                 }
             }
             .map(Into::into),
@@ -5753,9 +5376,31 @@ impl BatchUpdateScratch {
 }
 
 enum BatchBlobSource<'a> {
-    Slice(&'a [u8]),
-    Bytes(bytes::Bytes),
+    Immediate(BlobBytes<'a>),
     Loader(Box<dyn FnOnce() -> LoroResult<bytes::Bytes> + 'a>),
+}
+
+#[allow(clippy::type_complexity)]
+fn collect_detailed_blobs<'a>(
+    len: usize,
+    items: impl Iterator<Item = LoroResult<(BatchBlobSortKey, BatchBlobSource<'a>)>>,
+) -> (
+    Vec<(usize, BatchBlobSortKey, BatchBlobSource<'a>)>,
+    Vec<Option<ImportBlobOutcome>>,
+) {
+    let mut outcomes = Vec::with_capacity(len);
+    let mut blobs = Vec::with_capacity(len);
+    for (index, result) in items.enumerate() {
+        match result {
+            Ok((meta, source)) => {
+                blobs.push((index, meta, source));
+                outcomes.push(None);
+            }
+            // Unlike `import_batch`, the other blobs are still imported.
+            Err(err) => outcomes.push(Some(ImportBlobOutcome::Failed(err))),
+        }
+    }
+    (blobs, outcomes)
 }
 
 #[inline]
@@ -5767,25 +5412,55 @@ fn imported_values_for_mode(json_lossy: bool) -> ImportedValues {
     }
 }
 
-#[inline]
-fn parsed_as_borrowed(parsed: &ParsedHeaderAndBodyBytes) -> ParsedHeaderAndBody<'_> {
-    ParsedHeaderAndBody {
-        checksum: parsed.checksum,
-        checksum_body: &parsed.checksum_body,
-        mode: parsed.mode,
-        body: &parsed.body,
-    }
-}
-
 fn non_empty(range: VersionRange) -> Option<VersionRange> {
     (!range.is_empty()).then_some(range)
 }
 
-struct BatchSnapshotRollback {
+struct SnapshotRollbackBaseline {
     arena: SharedArenaRollback,
     // Even an empty doc may expose empty containers acquired through getters.
     empty_containers: Vec<ContainerID>,
     pending: crate::oplog::PendingChanges,
+}
+
+impl SnapshotRollbackBaseline {
+    fn capture_taking_pending(doc: &LoroDoc) -> Self {
+        let mut oplog = doc.oplog.lock();
+        let mut state = doc.state.lock();
+        Self {
+            arena: oplog.arena.checkpoint_for_rollback(),
+            empty_containers: state.store.iter_all_container_ids().collect(),
+            pending: std::mem::take(&mut oplog.pending_changes),
+        }
+    }
+
+    fn capture_if_empty_for_batch(doc: &LoroDoc) -> Option<Self> {
+        let oplog = doc.oplog.lock();
+        let mut state = doc.state.lock();
+        (oplog.dag().is_empty() && state.can_import_snapshot()).then(|| Self {
+            arena: oplog.arena.checkpoint_for_rollback(),
+            empty_containers: state.store.iter_all_container_ids().collect(),
+            pending: oplog.pending_changes.clone(),
+        })
+    }
+
+    fn restore_empty_containers(&self, state: &mut DocState) {
+        for id in &self.empty_containers {
+            state.ensure_container(id);
+        }
+    }
+
+    fn restore_locked(self, doc: &LoroDoc, oplog: &mut OpLog, state: &mut DocState) {
+        let _ = state.take_events();
+        state.reset_to_empty_for_failed_snapshot_import();
+        oplog.reset_to_empty_for_failed_snapshot_import(self.arena, state);
+        oplog.pending_changes = self.pending;
+        for id in self.empty_containers {
+            state.ensure_container(&id);
+        }
+        oplog.set_block_cache(doc.kv_block_cache.clone());
+        state.set_block_cache(doc.kv_block_cache.clone());
+    }
 }
 
 /// Forward import diffs of movable lists take untouched element fields from
@@ -5817,6 +5492,16 @@ fn recalc_in_checkout_mode_if_needed(
 }
 
 impl BatchImportGuard<'_> {
+    fn discard_or_remove_created_journal(&mut self, state: &mut DocState, remove: bool) {
+        if self.has_created_journal {
+            let created = state.store.take_created_journal();
+            if remove {
+                state.store.remove_created(&created);
+            }
+            self.has_created_journal = false;
+        }
+    }
+
     /// Leave batch-import mode, reattach if the doc was attached, and renew the txn.
     ///
     /// If the accumulated changes cannot be applied to `DocState` (malformed remote ops
@@ -5854,7 +5539,6 @@ impl BatchImportGuard<'_> {
             }
             checkout = validation.and_then(|()| {
                 doc._checkout_to_latest_without_commit_with_event(
-                    true,
                     "checkout".into(),
                     // The batch is a remote import: reporting it as a checkout
                     // would make the `UndoManager` clear its undo/redo stacks.
@@ -5869,9 +5553,9 @@ impl BatchImportGuard<'_> {
             };
             if checkout.is_ok() && self.has_doc_budget {
                 doc.enforce_memory_watermarks_with_txn_bytes(0, false);
-                if let Err(budget_err) =
-                    doc.check_doc_budget_with_txn_bytes_and_linear(0, Some(self.linear_before))
-                {
+                if let Err(budget_err) = doc.check_doc_budget(Some(self.linear_before), || {
+                    doc.memory_stats_with_txn_bytes(0)
+                }) {
                     if self.snapshot_checkpoint.is_some() {
                         let _ = doc.state.lock().take_events();
                         checkout = Err(budget_err);
@@ -5879,11 +5563,7 @@ impl BatchImportGuard<'_> {
                         let mut state = doc.state.lock();
                         let undo = undo.take().expect("a budgeted batch records its undo log");
                         state.undo_import(undo, self.pre_batch_frontiers.clone());
-                        if self.has_created_journal {
-                            let created = state.store.take_created_journal();
-                            state.store.remove_created(&created);
-                            self.has_created_journal = false;
-                        }
+                        self.discard_or_remove_created_journal(&mut state, true);
                         drop(state);
                         checkout = Err(budget_err);
                     }
@@ -5897,21 +5577,9 @@ impl BatchImportGuard<'_> {
                 let mut oplog = doc.oplog.lock();
                 let mut state = doc.state.lock();
                 if let Some(checkpoint) = self.snapshot_checkpoint.take() {
-                    let _ = state.take_events();
-                    state.reset_to_empty_for_failed_snapshot_import();
-                    oplog.reset_to_empty_for_failed_snapshot_import(checkpoint.arena, &mut state);
-                    oplog.pending_changes = checkpoint.pending;
-                    for id in checkpoint.empty_containers {
-                        state.ensure_container(&id);
-                    }
-                    oplog.set_block_cache(doc.kv_block_cache.clone());
-                    state.set_block_cache(doc.kv_block_cache.clone());
+                    checkpoint.restore_locked(doc, &mut oplog, &mut state);
                 } else {
-                    if self.has_created_journal {
-                        let created = state.store.take_created_journal();
-                        state.store.remove_created(&created);
-                        self.has_created_journal = false;
-                    }
+                    self.discard_or_remove_created_journal(&mut state, true);
                     oplog.rollback_import(&mut state);
                 }
                 drop(state);
@@ -5922,8 +5590,7 @@ impl BatchImportGuard<'_> {
                 doc.set_detached(false);
             } else {
                 if self.has_created_journal {
-                    let _ = doc.state.lock().store.take_created_journal();
-                    self.has_created_journal = false;
+                    self.discard_or_remove_created_journal(&mut doc.state.lock(), false);
                 }
                 doc.oplog.lock().commit_import_rollback();
                 if self.has_doc_budget {
@@ -5933,9 +5600,9 @@ impl BatchImportGuard<'_> {
         } else if self.has_import_rollback {
             if self.has_doc_budget {
                 doc.enforce_memory_watermarks_with_txn_bytes(0, false);
-                if let Err(budget_err) =
-                    doc.check_doc_budget_with_txn_bytes_and_linear(0, Some(self.linear_before))
-                {
+                if let Err(budget_err) = doc.check_doc_budget(Some(self.linear_before), || {
+                    doc.memory_stats_with_txn_bytes(0)
+                }) {
                     let mut oplog = doc.oplog.lock();
                     let mut state = doc.state.lock();
                     oplog.rollback_import(&mut state);
@@ -7114,6 +6781,21 @@ impl SoftBackoff {
         }
     }
 
+    fn finish_sweep(
+        &self,
+        reset: bool,
+        reached_target: bool,
+        used: u64,
+        pre_sweep: u64,
+        cleared_cache: u64,
+    ) {
+        if reset {
+            self.reset();
+        } else {
+            self.record_with_cache(reached_target, used, pre_sweep, cleared_cache);
+        }
+    }
+
     pub(crate) fn reset(&self) {
         if self.floor.load(Relaxed) != 0 {
             self.floor.store(0, Relaxed);
@@ -7166,10 +6848,6 @@ impl GlobalMemoryPool {
     #[cfg(test)]
     fn soft_reclaim_backed_off(&self, used: u64) -> bool {
         self.soft_backoff.backed_off(used)
-    }
-
-    fn record_soft_sweep_result(&self, reached_target: bool, used: u64) {
-        self.soft_backoff.record(reached_target, used);
     }
 
     fn register(&self, id: u64, weak: std::sync::Weak<LoroDocInner>) {
@@ -7298,11 +6976,11 @@ impl GlobalMemoryPool {
         }
     }
 
-    fn current_heap_or_estimated_used(&self) -> u64 {
+    fn current_used_with_active(&self, active: Option<(&LoroDocInner, usize)>) -> u64 {
         if heap_tracker_active() {
             tracked_allocated_heap_bytes()
         } else {
-            self.estimated_docs_total(None).0
+            self.estimated_docs_total(active).0
         }
     }
 
@@ -7310,6 +6988,93 @@ impl GlobalMemoryPool {
         self.total_cached_doc_bytes
             .load(Relaxed)
             .saturating_add(self.global_block_cache.used_bytes() as u64)
+    }
+
+    fn current_used_fast(&self) -> u64 {
+        if heap_tracker_active() {
+            tracked_allocated_heap_bytes()
+        } else {
+            self.cached_estimated_total()
+        }
+    }
+
+    fn preflight_projected_usage(
+        &self,
+        needed_bytes: u64,
+        cap: u64,
+        high: u64,
+        target: u64,
+        exclude: Option<u64>,
+    ) -> u64 {
+        let mut used = self.current_used_with_active(None);
+        let head_target = target.min(cap.saturating_sub(needed_bytes));
+        let projected = used.saturating_add(needed_bytes);
+        if projected > cap {
+            #[cfg(test)]
+            GLOBAL_PREFLIGHT_SWEEPS.with(|n| n.set(n.get() + 1));
+            used = self.reclaim_for_watermark_used(head_target, exclude, false, true);
+            if used <= head_target {
+                self.soft_backoff.record(true, used);
+            }
+        } else if projected > high {
+            let pre_cache = self.global_block_cache.local_used_bytes() as u64;
+            if !self
+                .soft_backoff
+                .backed_off_with_cache(projected, pre_cache)
+            {
+                #[cfg(test)]
+                GLOBAL_PREFLIGHT_SWEEPS.with(|n| n.set(n.get() + 1));
+                let after = self.reclaim_for_watermark_used(head_target, exclude, false, false);
+                let cleared_cache =
+                    pre_cache.saturating_sub(self.global_block_cache.local_used_bytes() as u64);
+                self.soft_backoff.record_with_cache(
+                    after <= head_target,
+                    after,
+                    used,
+                    cleared_cache,
+                );
+                used = after;
+            }
+        }
+        used
+    }
+
+    fn check_global_budget_limits(
+        budget: &GlobalMemoryBudget,
+        used: u64,
+        wasm_linear_bytes: u64,
+        wasm_heap_bytes: u64,
+        linear_before: Option<u64>,
+        allow_reclaimed_pages: bool,
+    ) -> LoroResult<()> {
+        if let Some(max_heap) = budget.max_heap_bytes {
+            if used > max_heap {
+                return Err(make_global_budget_err(used, max_heap));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(max_lin) = budget.max_wasm_linear_bytes {
+            let ok = if allow_reclaimed_pages {
+                linear_budget_satisfied(wasm_linear_bytes, max_lin, wasm_heap_bytes)
+            } else {
+                wasm_linear_bytes <= max_lin
+                    || linear_before.is_some_and(|before| {
+                        wasm_linear_bytes <= before
+                            && heap_fits_existing_pages(max_lin, wasm_heap_bytes)
+                    })
+            };
+            if !ok {
+                return Err(make_global_budget_err(wasm_linear_bytes, max_lin));
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (
+            wasm_linear_bytes,
+            wasm_heap_bytes,
+            linear_before,
+            allow_reclaimed_pages,
+        );
+        Ok(())
     }
 
     fn reclaim_idle_docs_to_target(
@@ -7320,21 +7085,13 @@ impl GlobalMemoryPool {
         force_full: bool,
         hard_demote: bool,
     ) -> u64 {
-        let mut cur_used = if heap_tracker_active() {
-            tracked_allocated_heap_bytes()
-        } else {
-            self.cached_estimated_total()
-        };
+        let mut cur_used = self.current_used_fast();
         if !force_full && cur_used <= target_bytes {
             return cur_used;
         }
         if self.global_block_cache.used_bytes() > 0 {
             self.global_block_cache.clear();
-            cur_used = if heap_tracker_active() {
-                tracked_allocated_heap_bytes()
-            } else {
-                self.cached_estimated_total()
-            };
+            cur_used = self.current_used_fast();
             if !force_full && cur_used <= target_bytes {
                 return cur_used;
             }
@@ -7355,11 +7112,7 @@ impl GlobalMemoryPool {
             if try_reclaim_idle_doc(doc, false, 0, false, false) {
                 stage1_done.insert(doc.pool_doc_id);
             }
-            cur_used = if heap_tracker_active() {
-                tracked_allocated_heap_bytes()
-            } else {
-                self.cached_estimated_total()
-            };
+            cur_used = self.current_used_fast();
         }
 
         if !force_full && cur_used <= target_bytes {
@@ -7384,11 +7137,7 @@ impl GlobalMemoryPool {
                 stage1_done.contains(&doc.pool_doc_id),
                 allow_hard_demote,
             );
-            cur_used = if heap_tracker_active() {
-                tracked_allocated_heap_bytes()
-            } else {
-                self.cached_estimated_total()
-            };
+            cur_used = self.current_used_fast();
         }
 
         cur_used
@@ -7447,12 +7196,7 @@ impl GlobalMemoryPool {
             return;
         };
         let target = budget.effective_target_watermark().unwrap_or(high);
-        let initial_used = if heap_tracker_active() {
-            tracked_allocated_heap_bytes()
-        } else {
-            self.estimated_docs_total(Some((active_doc, active_bytes)))
-                .0
-        };
+        let initial_used = self.current_used_with_active(Some((active_doc, active_bytes)));
         let wasm_pressure = cfg!(target_arch = "wasm32")
             && budget.wasm_heap_pressure(wasm_linear_memory_bytes(), initial_used);
         let over_global_hard = Self::is_over_global_hard_limit(&budget, initial_used);
@@ -7490,38 +7234,35 @@ impl GlobalMemoryPool {
             over_global_hard,
         );
         if cur_used <= effective_target && !Self::is_over_global_hard_limit(&budget, cur_used) {
-            if oplog.has_import_rollback() || over_global_hard {
-                self.soft_backoff.reset();
-            } else {
-                let post_cache = (self.global_block_cache.local_used_bytes() as u64)
-                    .saturating_add(stage1_cache_bytes(active_stats));
-                self.soft_backoff.record_with_cache(
-                    true,
-                    cur_used,
-                    initial_used,
-                    pre_cache.saturating_sub(post_cache),
-                );
-            }
+            let post_cache = (self.global_block_cache.local_used_bytes() as u64)
+                .saturating_add(stage1_cache_bytes(active_stats));
+            self.soft_backoff.finish_sweep(
+                oplog.has_import_rollback() || over_global_hard,
+                true,
+                cur_used,
+                initial_used,
+                pre_cache.saturating_sub(post_cache),
+            );
             return;
         }
 
         // Fallback: if idle docs alone couldn't meet target, trim Stage 1 + Stage 2 on active doc.
         #[cfg(test)]
         ACTIVE_FALLBACK_PASSES.with(|n| n.set(n.get() + 1));
-        state.evict_value_cache_to_bytes(0);
-        if over_global_hard && !active_doc.kv_block_cache.is_delegating_to_parent() {
-            active_doc.kv_block_cache.clear();
-        }
-        state.reclaim_auxiliary_caches();
-        oplog.compact_history();
-        if over_global_hard && (oplog.has_import_rollback() || oplog.dag.has_pending_txn()) {
-            oplog.evict_flushed_history_cache();
-        }
-        oplog.flush_kv();
-        oplog.with_history_cache(|h| h.free_all());
-        oplog.arena.shrink_spare_capacity();
-        active_doc.diff_calculator.lock().reclaim_cold_caches(0);
-        let _ = shrink_undo_managers_inner(active_doc);
+        reclaim_stage1_caches_locked(
+            active_doc,
+            oplog,
+            state,
+            Stage1ReclaimOpts {
+                value_cache_target: 0,
+                clear_local_block_cache: over_global_hard,
+                evict_flushed_history: over_global_hard,
+                flush_oplog_kv: true,
+                shrink_arena: true,
+                diff_calc_retain: 0,
+                try_lock_diff_calc: false,
+            },
+        );
 
         let stats_after_stage1 =
             active_doc.memory_stats_locked(oplog, state, uncommitted_txn_bytes);
@@ -7529,18 +7270,15 @@ impl GlobalMemoryPool {
             (self.global_block_cache.local_used_bytes() as u64)
                 .saturating_add(stage1_cache_bytes(&stats_after_stage1)),
         );
-        cur_used = if heap_tracker_active() {
-            tracked_allocated_heap_bytes()
-        } else {
-            self.cached_estimated_total()
-        };
+        cur_used = self.current_used_fast();
         if cur_used <= effective_target && !Self::is_over_global_hard_limit(&budget, cur_used) {
-            if oplog.has_import_rollback() || over_global_hard {
-                self.soft_backoff.reset();
-            } else {
-                self.soft_backoff
-                    .record_with_cache(true, cur_used, initial_used, cleared_cache);
-            }
+            self.soft_backoff.finish_sweep(
+                oplog.has_import_rollback() || over_global_hard,
+                true,
+                cur_used,
+                initial_used,
+                cleared_cache,
+            );
             return;
         }
 
@@ -7549,51 +7287,31 @@ impl GlobalMemoryPool {
         let state_before_demote = state.state_estimated_bytes();
         let need = usize::try_from(cur_used.saturating_sub(effective_target)).unwrap_or(usize::MAX);
         let target_state_bytes = state_before_demote.saturating_sub(need);
-        let mut demote_res = state.demote_cold_states(
+        let demote_res = demote_state_with_hard_retry(
+            active_doc,
+            oplog,
+            state,
+            uncommitted_txn_bytes,
+            state_before_demote,
             target_state_bytes,
-            &Default::default(),
             over_global_hard_after_stage1,
+            false,
+            false,
+            |_| {
+                cur_used = self.current_used_fast();
+                Self::is_over_global_hard_limit(&budget, cur_used)
+            },
         );
-        if demote_res.reclaimed_bytes > 0 {
-            state.flush_kv();
-        }
-        let _ = active_doc.memory_stats_locked(oplog, state, uncommitted_txn_bytes);
-        cur_used = if heap_tracker_active() {
-            tracked_allocated_heap_bytes()
-        } else {
-            self.cached_estimated_total()
-        };
-        if over_global_hard_after_stage1
-            && Self::is_over_global_hard_limit(&budget, cur_used)
-            && state.state_estimated_bytes() > 0
-            && target_state_bytes > 0
-            && (demote_res.reclaimed_bytes > 0 || target_state_bytes >= state_before_demote)
-        {
-            demote_res = state.demote_cold_states(0, &Default::default(), true);
-            if demote_res.reclaimed_bytes > 0 {
-                state.flush_kv();
-            }
-            let _ = active_doc.memory_stats_locked(oplog, state, uncommitted_txn_bytes);
-            cur_used = if heap_tracker_active() {
-                tracked_allocated_heap_bytes()
-            } else {
-                self.cached_estimated_total()
-            };
-        }
-        if over_global_hard_after_stage1 || oplog.has_import_rollback() {
-            self.soft_backoff.reset();
-        } else {
-            let refault_stalled = demote_res.had_refaults || had_state_refaults;
-            let reached_target = cur_used <= effective_target
-                && !refault_stalled
-                && !demote_res.blocked_by_protection;
-            self.soft_backoff.record_with_cache(
-                reached_target,
-                cur_used,
-                initial_used,
-                cleared_cache,
-            );
-        }
+        let refault_stalled = demote_res.had_refaults || had_state_refaults;
+        let reached_target =
+            cur_used <= effective_target && !refault_stalled && !demote_res.blocked_by_protection;
+        self.soft_backoff.finish_sweep(
+            over_global_hard_after_stage1 || oplog.has_import_rollback(),
+            reached_target,
+            cur_used,
+            initial_used,
+            cleared_cache,
+        );
     }
 
     fn check_global_budget_with_active(
@@ -7606,32 +7324,15 @@ impl GlobalMemoryPool {
             return Ok(());
         }
         let budget = self.budget.lock().clone();
-        let used = if heap_tracker_active() {
-            tracked_allocated_heap_bytes()
-        } else {
-            self.estimated_docs_total(active_bytes.map(|b| (active_doc, b)))
-                .0
-        };
-        if let Some(max_heap) = budget.max_heap_bytes {
-            if used > max_heap {
-                return Err(make_global_budget_err(used, max_heap));
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        if let Some(max_lin) = budget.max_wasm_linear_bytes {
-            let lin_now = wasm_linear_memory_bytes();
-            if lin_now > max_lin {
-                let fits_existing_pages = linear_before.is_some_and(|before| {
-                    lin_now <= before && heap_fits_existing_pages(max_lin, used)
-                });
-                if !fits_existing_pages {
-                    return Err(make_global_budget_err(lin_now, max_lin));
-                }
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = linear_before;
-        Ok(())
+        let used = self.current_used_with_active(active_bytes.map(|b| (active_doc, b)));
+        Self::check_global_budget_limits(
+            &budget,
+            used,
+            wasm_linear_memory_bytes(),
+            used,
+            linear_before,
+            false,
+        )
     }
 }
 
@@ -7647,6 +7348,120 @@ impl LoroDocInner {
         txn.begin_budget_rollback_scope(id);
         self.state.lock().begin_local_rollback(id);
     }
+
+    fn live_undo_managers(
+        &self,
+    ) -> Vec<Arc<parking_lot::ReentrantMutex<std::cell::RefCell<crate::undo::UndoManagerInner>>>>
+    {
+        let mut guard = self.undo_managers.lock();
+        guard.retain(|w| w.strong_count() > 0);
+        guard.iter().filter_map(|w| w.upgrade()).collect()
+    }
+}
+
+struct Stage1ReclaimOpts {
+    value_cache_target: usize,
+    clear_local_block_cache: bool,
+    evict_flushed_history: bool,
+    flush_oplog_kv: bool,
+    shrink_arena: bool,
+    diff_calc_retain: usize,
+    try_lock_diff_calc: bool,
+}
+
+fn reclaim_stage1_caches_locked(
+    doc: &LoroDocInner,
+    oplog: &OpLog,
+    state: &mut DocState,
+    opts: Stage1ReclaimOpts,
+) {
+    state.evict_value_cache_to_bytes(opts.value_cache_target);
+    if opts.clear_local_block_cache && !doc.kv_block_cache.is_delegating_to_parent() {
+        doc.kv_block_cache.clear();
+    }
+    state.reclaim_auxiliary_caches();
+    oplog.compact_history();
+    if opts.evict_flushed_history && (oplog.has_import_rollback() || oplog.dag.has_pending_txn()) {
+        oplog.evict_flushed_history_cache();
+    }
+    if opts.flush_oplog_kv {
+        oplog.flush_kv();
+    }
+    oplog.with_history_cache(|h| h.free_all());
+    if opts.shrink_arena {
+        oplog.arena.shrink_spare_capacity();
+    }
+    if opts.try_lock_diff_calc {
+        if let Some(mut diff_calc) = doc.diff_calculator.try_lock() {
+            diff_calc.reclaim_cold_caches(opts.diff_calc_retain);
+        }
+    } else {
+        doc.diff_calculator
+            .lock()
+            .reclaim_cold_caches(opts.diff_calc_retain);
+    }
+    let _ = shrink_undo_managers_inner(doc);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demote_state_with_hard_retry(
+    doc: &LoroDoc,
+    oplog: &OpLog,
+    state: &mut DocState,
+    uncommitted_txn_bytes: usize,
+    state_before_demote: usize,
+    target_state_bytes: usize,
+    hard: bool,
+    force_flush: bool,
+    flush_oplog_kv: bool,
+    mut on_stats_still_over_hard: impl FnMut(&DocMemoryStats) -> bool,
+) -> crate::state::DemoteResult {
+    let mut res = state.demote_cold_states(target_state_bytes, &Default::default(), hard);
+    if force_flush || res.reclaimed_bytes > 0 {
+        state.flush_kv();
+    }
+    if flush_oplog_kv {
+        oplog.flush_kv();
+    }
+    if force_flush {
+        return res;
+    }
+    let stats = doc.memory_stats_locked(oplog, state, uncommitted_txn_bytes);
+    let still_over = on_stats_still_over_hard(&stats);
+    if hard
+        && still_over
+        && state.state_estimated_bytes() > 0
+        && target_state_bytes > 0
+        && (res.reclaimed_bytes > 0 || target_state_bytes >= state_before_demote)
+    {
+        res = state.demote_cold_states(0, &Default::default(), true);
+        if res.reclaimed_bytes > 0 {
+            state.flush_kv();
+        }
+        let stats = doc.memory_stats_locked(oplog, state, uncommitted_txn_bytes);
+        let _ = on_stats_still_over_hard(&stats);
+    }
+    res
+}
+
+fn global_hard_cap(budget: &GlobalMemoryBudget) -> (Option<u64>, Option<u64>) {
+    let wasm_limit = if cfg!(target_arch = "wasm32") {
+        budget.max_wasm_linear_bytes
+    } else {
+        None
+    };
+    let hard_cap = match (budget.max_heap_bytes, wasm_limit) {
+        (Some(h), Some(w)) => Some(h.min(w)),
+        (h, w) => h.or(w),
+    };
+    (wasm_limit, hard_cap)
+}
+
+fn has_local_watermark_or_cache_limit(budget: &MemoryBudget) -> bool {
+    budget.effective_high_watermark().is_some()
+        || budget.max_kv_block_cache_bytes.is_some()
+        || budget.max_decoded_value_cache_bytes.is_some()
+        || budget.max_undo_bytes.is_some()
 }
 
 /// A temporary strong reference taken by the global registry without touching
@@ -7694,13 +7509,8 @@ pub(crate) fn unregister_doc_from_global_pool(
 }
 
 fn shrink_undo_managers_inner(doc: &LoroDocInner) -> usize {
-    let managers = {
-        let mut guard = doc.undo_managers.lock();
-        guard.retain(|w| w.strong_count() > 0);
-        guard.iter().filter_map(|w| w.upgrade()).collect::<Vec<_>>()
-    };
     let mut freed = 0usize;
-    for manager in managers {
+    for manager in doc.live_undo_managers() {
         if let Some(lock) = manager.try_lock() {
             if let Ok(mut inner) = lock.try_borrow_mut() {
                 let before = inner.used_bytes();
@@ -7715,14 +7525,9 @@ fn shrink_undo_managers_inner(doc: &LoroDocInner) -> usize {
 
 /// The undo managers' bytes, and whether every manager could be read.
 fn sum_undo_bytes_inner(doc: &LoroDocInner) -> (usize, bool) {
-    let managers = {
-        let mut guard = doc.undo_managers.lock();
-        guard.retain(|w| w.strong_count() > 0);
-        guard.iter().filter_map(|w| w.upgrade()).collect::<Vec<_>>()
-    };
     let mut total = 0usize;
     let mut complete = true;
-    for manager in managers {
+    for manager in doc.live_undo_managers() {
         match manager.try_lock() {
             Some(lock) => match lock.try_borrow() {
                 Ok(inner) => total = total.saturating_add(inner.used_bytes()),
@@ -7732,6 +7537,35 @@ fn sum_undo_bytes_inner(doc: &LoroDocInner) -> (usize, bool) {
         }
     }
     (total, complete)
+}
+
+type UnmarkedDocLocks<'a> = (
+    LoroMutexGuard<'a, Option<Transaction>>,
+    LoroMutexGuard<'a, OpLog>,
+    LoroMutexGuard<'a, DocState>,
+    LoroMutexGuard<'a, DiffCalculator>,
+);
+
+fn try_lock_unmarked_all(doc: &LoroDocInner) -> Option<UnmarkedDocLocks<'_>> {
+    Some((
+        doc.txn.try_lock_unmarked()?,
+        doc.oplog.try_lock_unmarked()?,
+        doc.state.try_lock_unmarked()?,
+        doc.diff_calculator.try_lock_unmarked()?,
+    ))
+}
+
+fn update_pool_cache(doc: &LoroDocInner, stats: &DocMemoryStats, write_fallback_atomics: bool) {
+    if doc.pool_doc_id == 0 {
+        return;
+    }
+    if let Some(pool) = GLOBAL_POOL.get() {
+        pool.update_cached_doc_bytes(doc, stats.total_bytes, Some(stats.spilled_disk_bytes));
+    } else if write_fallback_atomics {
+        doc.cached_doc_bytes.store(stats.total_bytes, Release);
+        doc.cached_spilled_bytes
+            .store(stats.spilled_disk_bytes, Release);
+    }
 }
 
 fn compute_doc_stats_locked_inner(
@@ -7757,15 +7591,7 @@ fn compute_doc_stats_locked_inner(
         diff_calc_bytes,
         undo_bytes,
     );
-    if doc.pool_doc_id != 0 {
-        if let Some(pool) = GLOBAL_POOL.get() {
-            pool.update_cached_doc_bytes(doc, stats.total_bytes, Some(stats.spilled_disk_bytes));
-        } else {
-            doc.cached_doc_bytes.store(stats.total_bytes, Release);
-            doc.cached_spilled_bytes
-                .store(stats.spilled_disk_bytes, Release);
-        }
-    }
+    update_pool_cache(doc, &stats, true);
     stats
 }
 
@@ -7824,16 +7650,7 @@ fn doc_stats_from_parts(
 /// locks without marking: this is the reader the marks are for (see
 /// [`DocStatsDirty`]).
 fn refresh_cached_doc_bytes_for_inner(doc: &LoroDocInner) -> bool {
-    let Some(txn) = doc.txn.try_lock_unmarked() else {
-        return false;
-    };
-    let Some(oplog) = doc.oplog.try_lock_unmarked() else {
-        return false;
-    };
-    let Some(state) = doc.state.try_lock_unmarked() else {
-        return false;
-    };
-    let Some(diff_calc) = doc.diff_calculator.try_lock_unmarked() else {
+    let Some((txn, oplog, state, diff_calc)) = try_lock_unmarked_all(doc) else {
         return false;
     };
     // Clear before reading: a change made from now on marks again.
@@ -7852,11 +7669,7 @@ fn refresh_cached_doc_bytes_for_inner(doc: &LoroDocInner) -> bool {
         diff_calc.estimated_bytes(),
         undo_bytes,
     );
-    if doc.pool_doc_id != 0 {
-        if let Some(pool) = GLOBAL_POOL.get() {
-            pool.update_cached_doc_bytes(doc, stats.total_bytes, Some(stats.spilled_disk_bytes));
-        }
-    }
+    update_pool_cache(doc, &stats, false);
     if !undo_complete {
         doc.stats_dirty
             .dirty
@@ -7870,10 +7683,7 @@ fn refresh_cached_doc_bytes_for_inner(doc: &LoroDocInner) -> bool {
 /// `None` if something is busy.
 #[cfg(debug_assertions)]
 fn fresh_doc_stats_unmarked(doc: &LoroDocInner) -> Option<DocMemoryStats> {
-    let txn = doc.txn.try_lock_unmarked()?;
-    let oplog = doc.oplog.try_lock_unmarked()?;
-    let state = doc.state.try_lock_unmarked()?;
-    let diff_calc = doc.diff_calculator.try_lock_unmarked()?;
+    let (txn, oplog, state, diff_calc) = try_lock_unmarked_all(doc)?;
     let (undo_bytes, complete) = sum_undo_bytes_inner(doc);
     if !complete {
         return None;
@@ -7961,19 +7771,20 @@ fn try_reclaim_idle_doc(
     if !stage1_completed {
         #[cfg(test)]
         IDLE_STAGE1_PASSES.with(|n| n.set(n.get() + 1));
-        state.evict_value_cache_to_bytes(0);
-        if !doc.kv_block_cache.is_delegating_to_parent() {
-            doc.kv_block_cache.clear();
-        }
-        state.reclaim_auxiliary_caches();
-        oplog.compact_history();
-        oplog.flush_kv();
-        oplog.with_history_cache(|h| h.free_all());
-        oplog.arena.shrink_spare_capacity();
-        if let Some(mut diff_calc) = doc.diff_calculator.try_lock() {
-            diff_calc.reclaim_cold_caches(0);
-        }
-        let _ = shrink_undo_managers_inner(doc);
+        reclaim_stage1_caches_locked(
+            doc,
+            &oplog,
+            &mut state,
+            Stage1ReclaimOpts {
+                value_cache_target: 0,
+                clear_local_block_cache: true,
+                evict_flushed_history: false,
+                flush_oplog_kv: true,
+                shrink_arena: true,
+                diff_calc_retain: 0,
+                try_lock_diff_calc: true,
+            },
+        );
     }
 
     if stage2 {
@@ -8031,7 +7842,7 @@ pub fn set_global_memory_budget(budget: GlobalMemoryBudget) {
             let high = pool.budget.lock().effective_high_watermark();
             let target = pool.budget.lock().effective_target_watermark();
             if let Some(h) = high {
-                let used = pool.current_heap_or_estimated_used();
+                let used = pool.current_used_with_active(None);
                 if used > h {
                     pool.reclaim_for_watermark(target.unwrap_or(h), None, false);
                 }
@@ -8073,11 +7884,7 @@ pub fn global_memory_stats() -> GlobalMemoryStats {
 /// returning the observed byte reduction.
 pub fn reclaim_global_memory(target_bytes: Option<u64>) -> u64 {
     let pool = global_pool();
-    let before = if heap_tracker_active() {
-        tracked_allocated_heap_bytes()
-    } else {
-        pool.estimated_docs_total(None).0
-    };
+    let before = pool.current_used_with_active(None);
     let live = pool.snapshot_live_docs();
     let (target, force_full) = match target_bytes {
         Some(t) => (t, false),
@@ -8135,7 +7942,6 @@ fn preflight_wasm_linear_alloc_in_pool(
     let Some(max_lin) = budget.max_wasm_linear_bytes else {
         return Ok(());
     };
-    let mut used = pool.current_heap_or_estimated_used();
     let high = budget
         .high_watermark_bytes
         .unwrap_or_else(|| max_lin.saturating_mul(80) / 100)
@@ -8144,32 +7950,7 @@ fn preflight_wasm_linear_alloc_in_pool(
         .target_watermark_bytes
         .unwrap_or_else(|| max_lin.saturating_mul(65) / 100)
         .min(high);
-    let head_target = target.min(max_lin.saturating_sub(needed_bytes));
-    let projected = used.saturating_add(needed_bytes);
-    if projected > max_lin {
-        #[cfg(test)]
-        GLOBAL_PREFLIGHT_SWEEPS.with(|n| n.set(n.get() + 1));
-        let after = pool.reclaim_for_watermark_used(head_target, None, false, true);
-        used = after;
-        if used <= head_target {
-            pool.record_soft_sweep_result(true, used);
-        }
-    } else if projected > high {
-        let pre_cache = pool.global_block_cache.local_used_bytes() as u64;
-        if !pool
-            .soft_backoff
-            .backed_off_with_cache(projected, pre_cache)
-        {
-            #[cfg(test)]
-            GLOBAL_PREFLIGHT_SWEEPS.with(|n| n.set(n.get() + 1));
-            let after = pool.reclaim_for_watermark_used(head_target, None, false, false);
-            let cleared_cache =
-                pre_cache.saturating_sub(pool.global_block_cache.local_used_bytes() as u64);
-            pool.soft_backoff
-                .record_with_cache(after <= head_target, after, used, cleared_cache);
-            used = after;
-        }
-    }
+    let used = pool.preflight_projected_usage(needed_bytes, max_lin, high, target, None);
     let projected = used.saturating_add(needed_bytes);
     if projected > max_lin {
         return Err(make_global_budget_err(projected, max_lin));
@@ -8183,29 +7964,19 @@ pub fn try_reclaim_global_to_budget() -> LoroResult<GlobalMemoryStats> {
     let _ = reclaim_global_memory(None);
     let stats = global_memory_stats();
     let budget = global_memory_budget();
-    if let Some(max_heap) = budget.max_heap_bytes {
-        let used = if heap_tracker_active() {
-            stats.allocated_heap_bytes
-        } else {
-            stats.docs_estimated_bytes
-        };
-        if used > max_heap {
-            return Err(make_global_budget_err(used, max_heap));
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    if let Some(max_lin) = budget.max_wasm_linear_bytes {
-        if !linear_budget_satisfied(
-            stats.wasm_linear_memory_bytes,
-            max_lin,
-            stats.allocated_heap_bytes,
-        ) {
-            return Err(make_global_budget_err(
-                stats.wasm_linear_memory_bytes,
-                max_lin,
-            ));
-        }
-    }
+    let used = if heap_tracker_active() {
+        stats.allocated_heap_bytes
+    } else {
+        stats.docs_estimated_bytes
+    };
+    GlobalMemoryPool::check_global_budget_limits(
+        &budget,
+        used,
+        stats.wasm_linear_memory_bytes,
+        stats.allocated_heap_bytes,
+        None,
+        true,
+    )?;
     Ok(stats)
 }
 
@@ -8301,11 +8072,7 @@ impl LoroDoc {
         if budget.max_doc_bytes.is_some() {
             flags |= BUDGET_FLAG_MAX_DOC;
         }
-        if budget.effective_high_watermark().is_some()
-            || budget.max_kv_block_cache_bytes.is_some()
-            || budget.max_decoded_value_cache_bytes.is_some()
-            || budget.max_undo_bytes.is_some()
-        {
+        if has_local_watermark_or_cache_limit(&budget) {
             flags |= BUDGET_FLAG_WATERMARKS;
         }
         if budget.max_import_blob_bytes.is_some() {
@@ -8355,35 +8122,29 @@ impl LoroDoc {
     /// log and state locks, so a failure leaves the current stores in place.
     #[cfg(not(target_arch = "wasm32"))]
     fn switch_spill_backend(&self, dir: Option<&std::path::Path>) -> Result<(), String> {
-        let block_cache = self.kv_block_cache.clone();
+        let oplog_cfg =
+            crate::kv_store::MemKvConfig::default().block_cache(self.kv_block_cache.clone());
+        let state_cfg = crate::kv_store::MemKvConfig::default()
+            .should_encode_none(false)
+            .block_cache(self.kv_block_cache.clone());
         let (oplog_kv, state_kv): (
             Box<dyn crate::kv_store::KvStore>,
             Arc<crate::sync::Mutex<dyn crate::kv_store::KvStore>>,
         ) = match dir {
             Some(dir) => {
-                let make = |config: crate::kv_store::MemKvConfig| {
+                let make = |config| {
                     crate::kv_store::FileKvStore::new(dir, config)
                         .map_err(|e| format!("{}: {e}", dir.display()))
                 };
                 (
-                    Box::new(make(
-                        crate::kv_store::MemKvConfig::default().block_cache(block_cache.clone()),
-                    )?),
-                    Arc::new(crate::sync::Mutex::new(make(
-                        crate::kv_store::MemKvConfig::default()
-                            .should_encode_none(false)
-                            .block_cache(block_cache.clone()),
-                    )?)),
+                    Box::new(make(oplog_cfg)?),
+                    Arc::new(crate::sync::Mutex::new(make(state_cfg)?)),
                 )
             }
             None => (
-                Box::new(crate::kv_store::MemKvStore::new(
-                    crate::kv_store::MemKvConfig::default().block_cache(block_cache.clone()),
-                )),
+                Box::new(crate::kv_store::MemKvStore::new(oplog_cfg)),
                 Arc::new(crate::sync::Mutex::new(crate::kv_store::MemKvStore::new(
-                    crate::kv_store::MemKvConfig::default()
-                        .should_encode_none(false)
-                        .block_cache(block_cache.clone()),
+                    state_cfg,
                 ))),
             ),
         };
@@ -8399,6 +8160,114 @@ impl LoroDoc {
     /// Returns a clone of the current [`MemoryBudget`] configuration.
     pub fn memory_budget(&self) -> MemoryBudget {
         self.memory_budget.lock().clone()
+    }
+}
+
+/// Validate that history is parsable, every id in `frontiers` exists in the op
+/// log, and (when `check_shallow_root`) none lies before the shallow root.
+fn validate_frontiers_in_retained_history(
+    oplog: &OpLog,
+    frontiers: &[&Frontiers],
+    check_shallow_root: bool,
+) -> LoroResult<()> {
+    oplog.check_history_parsable()?;
+    for f in frontiers {
+        for id in f.iter() {
+            if !oplog.vv().includes_id(id) {
+                return Err(LoroError::FrontiersNotFound(id));
+            }
+        }
+    }
+    if check_shallow_root {
+        for f in frontiers {
+            if oplog.dag.is_before_shallow_root(f) {
+                return Err(LoroError::SwitchToVersionBeforeShallowRoot);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collect containers that applying `diff` may recreate under a new id:
+/// non-mergeable Map container values, inserted List container values, and
+/// metadata maps of non-deleted Tree items.
+fn extend_recreated_diff_children(diff: &crate::event::Diff, out: &mut FxHashSet<ContainerID>) {
+    match diff {
+        crate::event::Diff::Map(map) => out.extend(
+            map.updated
+                .values()
+                .filter_map(|v| v.value.as_ref().and_then(diff_value_container_id))
+                .filter(|c| !c.is_mergeable()),
+        ),
+        crate::event::Diff::List(delta) => out.extend(inserted_container_ids(delta)),
+        crate::event::Diff::Tree(tree) => out.extend(
+            tree.diff
+                .iter()
+                .filter(|item| {
+                    !matches!(item.action, crate::delta::TreeExternalDiff::Delete { .. })
+                })
+                .map(|item| item.target.associated_meta_container()),
+        ),
+        _ => {}
+    }
+}
+
+/// RAII guard for an implicit-commit barrier (`implicit_commit_then_stop`):
+/// keeps the `txn` lock held across the critical section and renews the
+/// auto-commit transaction via `_renew_txn_if_auto_commit_with_guard` on drop
+/// (unless released early via `into_parts` or suppressed via `finish(false)`).
+struct TxnBarrierGuard<'a> {
+    doc: &'a LoroDoc,
+    options: Option<CommitOptions>,
+    txn: Option<LoroMutexGuard<'a, Option<Transaction>>>,
+}
+
+impl<'a> TxnBarrierGuard<'a> {
+    fn enter(doc: &'a LoroDoc) -> Self {
+        let (options, txn) = doc.implicit_commit_then_stop();
+        Self {
+            doc,
+            options,
+            txn: Some(txn),
+        }
+    }
+
+    fn txn_mut(&mut self) -> &mut LoroMutexGuard<'a, Option<Transaction>> {
+        self.txn.as_mut().expect("TxnBarrierGuard already finished")
+    }
+
+    fn into_parts(
+        mut self,
+    ) -> (
+        Option<CommitOptions>,
+        LoroMutexGuard<'a, Option<Transaction>>,
+    ) {
+        (
+            self.options.take(),
+            self.txn.take().expect("TxnBarrierGuard already finished"),
+        )
+    }
+
+    fn finish(mut self, renew: bool) {
+        if let Some(txn) = self.txn.take() {
+            let options = self.options.take();
+            if renew {
+                self.doc._renew_txn_if_auto_commit_with_guard(options, txn);
+            } else {
+                drop(txn);
+            }
+        }
+    }
+}
+
+impl Drop for TxnBarrierGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(txn) = self.txn.take() {
+            let options = self.options.take();
+            if !std::thread::panicking() {
+                self.doc._renew_txn_if_auto_commit_with_guard(options, txn);
+            }
+        }
     }
 }
 
@@ -8513,17 +8382,7 @@ impl LoroDoc {
                     ));
                 }
             }
-            let wasm_limit = if cfg!(target_arch = "wasm32") {
-                budget.max_wasm_linear_bytes
-            } else {
-                None
-            };
-            let hard_cap = match (budget.max_heap_bytes, wasm_limit) {
-                (Some(h), Some(w)) => Some(h.min(w)),
-                (Some(h), None) => Some(h),
-                (None, Some(w)) => Some(w),
-                (None, None) => None,
-            };
+            let (_, hard_cap) = global_hard_cap(&budget);
             if let Some(cap) = hard_cap {
                 let len_u64 = len as u64;
                 if len_u64 > cap {
@@ -8554,60 +8413,16 @@ impl LoroDoc {
         include_buffer_alloc: bool,
     ) -> LoroResult<()> {
         let budget = pool.budget.lock().clone();
-        let wasm_limit = if cfg!(target_arch = "wasm32") {
-            budget.max_wasm_linear_bytes
-        } else {
-            None
-        };
-        let hard_cap = match (budget.max_heap_bytes, wasm_limit) {
-            (Some(h), Some(w)) => Some(h.min(w)),
-            (Some(h), None) => Some(h),
-            (None, Some(w)) => Some(w),
-            (None, None) => None,
-        };
+        let (wasm_limit, hard_cap) = global_hard_cap(&budget);
         if let Some(cap) = hard_cap {
             let len_u64 = len as u64;
-            let mut used = pool.current_heap_or_estimated_used();
             let high = budget.effective_high_watermark().unwrap_or(cap);
             let target = budget.effective_target_watermark().unwrap_or(high);
-            let head_target = target.min(cap.saturating_sub(len_u64));
-            let exclude = if self.txn.is_held_by_current_thread()
+            let exclude = (self.txn.is_held_by_current_thread()
                 || self.oplog.is_locked()
-                || self.state.is_locked()
-            {
-                Some(self.pool_doc_id)
-            } else {
-                None
-            };
-            let projected = used.saturating_add(len_u64);
-            if projected > cap {
-                #[cfg(test)]
-                GLOBAL_PREFLIGHT_SWEEPS.with(|n| n.set(n.get() + 1));
-                let after = pool.reclaim_for_watermark_used(head_target, exclude, false, true);
-                used = after;
-                if used <= head_target {
-                    pool.record_soft_sweep_result(true, used);
-                }
-            } else if projected > high.min(cap) {
-                let pre_cache = pool.global_block_cache.local_used_bytes() as u64;
-                if !pool
-                    .soft_backoff
-                    .backed_off_with_cache(projected, pre_cache)
-                {
-                    #[cfg(test)]
-                    GLOBAL_PREFLIGHT_SWEEPS.with(|n| n.set(n.get() + 1));
-                    let after = pool.reclaim_for_watermark_used(head_target, exclude, false, false);
-                    let cleared_cache =
-                        pre_cache.saturating_sub(pool.global_block_cache.local_used_bytes() as u64);
-                    pool.soft_backoff.record_with_cache(
-                        after <= head_target,
-                        after,
-                        used,
-                        cleared_cache,
-                    );
-                    used = after;
-                }
-            }
+                || self.state.is_locked())
+            .then_some(self.pool_doc_id);
+            let used = pool.preflight_projected_usage(len_u64, cap, high.min(cap), target, exclude);
             if include_buffer_alloc {
                 let projected = used.saturating_add(len_u64);
                 if let Some(max_heap) = budget.max_heap_bytes {
@@ -8679,30 +8494,20 @@ impl LoroDoc {
         Ok(())
     }
 
-    fn live_undo_managers(
-        &self,
-    ) -> Vec<Arc<parking_lot::ReentrantMutex<std::cell::RefCell<crate::undo::UndoManagerInner>>>>
-    {
-        let mut guard = self.undo_managers.lock();
-        guard.retain(|w| w.strong_count() > 0);
-        guard.iter().filter_map(|w| w.upgrade()).collect()
-    }
-
-    fn shrink_undo_managers(&self) -> usize {
-        shrink_undo_managers_inner(self)
-    }
-
-    /// Returns a snapshot of estimated RAM and disk usage across all document subsystems.
-    pub fn memory_stats(&self) -> DocMemoryStats {
-        let uncommitted_txn_bytes = if self.txn.is_held_by_current_thread() {
+    fn uncommitted_txn_bytes(&self) -> usize {
+        if self.txn.is_held_by_current_thread() {
             0
         } else {
             self.txn
                 .lock()
                 .as_ref()
                 .map_or(0, Transaction::estimated_uncommitted_bytes)
-        };
-        self.memory_stats_with_txn_bytes(uncommitted_txn_bytes)
+        }
+    }
+
+    /// Returns a snapshot of estimated RAM and disk usage across all document subsystems.
+    pub fn memory_stats(&self) -> DocMemoryStats {
+        self.memory_stats_with_txn_bytes(self.uncommitted_txn_bytes())
     }
 
     fn memory_stats_with_txn_bytes(&self, uncommitted_txn_bytes: usize) -> DocMemoryStats {
@@ -8720,20 +8525,41 @@ impl LoroDoc {
         compute_doc_stats_locked_inner(self, oplog, state, uncommitted_txn_bytes, false)
     }
 
-    pub(crate) fn check_doc_budget_with_limit(
+    fn txn_has_budget_enforcement(txn: &Transaction) -> bool {
+        txn.doc_budget_limit.is_some()
+            || (global_budget_flags() & BUDGET_FLAG_MAX_DOC != 0
+                && txn.budget_base_scope().is_some())
+    }
+
+    fn check_budget_core(
         &self,
-        uncommitted_txn_bytes: usize,
-        limit: usize,
-    ) -> LoroResult<()> {
-        let stats = self.memory_stats_with_txn_bytes(uncommitted_txn_bytes);
-        if stats.total_bytes > limit {
-            return Err(LoroError::memory_limit_exceeded(
-                MemoryLimitKind::DocBudget,
-                stats.total_bytes,
-                limit,
-            ));
+        local_limit: Option<usize>,
+        check_global: bool,
+        linear_before: Option<u64>,
+        get_stats: impl FnOnce() -> DocMemoryStats,
+    ) -> LoroResult<Option<DocMemoryStats>> {
+        if local_limit.is_none() && !check_global {
+            return Ok(None);
         }
-        Ok(())
+        let need_stats = local_limit.is_some() || (check_global && !heap_tracker_active());
+        let stats = need_stats.then(get_stats);
+        if let (Some(limit), Some(stats)) = (local_limit, stats) {
+            if stats.total_bytes > limit {
+                return Err(LoroError::memory_limit_exceeded(
+                    MemoryLimitKind::DocBudget,
+                    stats.total_bytes,
+                    limit,
+                ));
+            }
+        }
+        if check_global {
+            global_pool().check_global_budget_with_active(
+                self,
+                stats.map(|s| s.total_bytes),
+                linear_before,
+            )?;
+        }
+        Ok(stats)
     }
 
     pub(crate) fn check_transaction_budget(
@@ -8741,94 +8567,26 @@ impl LoroDoc {
         txn: &Transaction,
         linear_before: Option<u64>,
     ) -> LoroResult<()> {
-        if let Some(limit) = txn.doc_budget_limit {
-            self.check_doc_budget_with_limit(txn.estimated_uncommitted_bytes(), limit)?;
-        }
-        if global_budget_flags() & BUDGET_FLAG_MAX_DOC != 0 && txn.budget_base_scope().is_some() {
-            let active_bytes = if heap_tracker_active() {
-                None
-            } else {
-                Some(
-                    self.memory_stats_with_txn_bytes(txn.estimated_uncommitted_bytes())
-                        .total_bytes,
-                )
-            };
-            global_pool().check_global_budget_with_active(self, active_bytes, linear_before)?;
-        }
+        let check_global =
+            global_budget_flags() & BUDGET_FLAG_MAX_DOC != 0 && txn.budget_base_scope().is_some();
+        self.check_budget_core(txn.doc_budget_limit, check_global, linear_before, || {
+            self.memory_stats_with_txn_bytes(txn.estimated_uncommitted_bytes())
+        })?;
         Ok(())
     }
 
-    fn check_doc_budget_with_txn_bytes_and_linear(
+    fn check_doc_budget(
         &self,
-        uncommitted_txn_bytes: usize,
         linear_before: Option<u64>,
+        get_stats: impl FnOnce() -> DocMemoryStats,
     ) -> LoroResult<()> {
         let local_limit = if self.budget_flags.load(Acquire) & BUDGET_FLAG_MAX_DOC != 0 {
             self.memory_budget.lock().max_doc_bytes
         } else {
             None
         };
-        let has_global = global_budget_flags() & BUDGET_FLAG_MAX_DOC != 0;
-        if local_limit.is_none() && !has_global {
-            return Ok(());
-        }
-        let need_stats = local_limit.is_some() || (has_global && !heap_tracker_active());
-        let active_bytes = if need_stats {
-            let stats = self.memory_stats_with_txn_bytes(uncommitted_txn_bytes);
-            if let Some(limit) = local_limit {
-                if stats.total_bytes > limit {
-                    return Err(LoroError::memory_limit_exceeded(
-                        MemoryLimitKind::DocBudget,
-                        stats.total_bytes,
-                        limit,
-                    ));
-                }
-            }
-            Some(stats.total_bytes)
-        } else {
-            None
-        };
-        if has_global {
-            global_pool().check_global_budget_with_active(self, active_bytes, linear_before)?;
-        }
-        Ok(())
-    }
-
-    fn check_doc_budget_locked_with_linear(
-        &self,
-        oplog: &OpLog,
-        state: &DocState,
-        uncommitted_txn_bytes: usize,
-        linear_before: Option<u64>,
-    ) -> LoroResult<()> {
-        let local_limit = if self.budget_flags.load(Acquire) & BUDGET_FLAG_MAX_DOC != 0 {
-            self.memory_budget.lock().max_doc_bytes
-        } else {
-            None
-        };
-        let has_global = global_budget_flags() & BUDGET_FLAG_MAX_DOC != 0;
-        if local_limit.is_none() && !has_global {
-            return Ok(());
-        }
-        let need_stats = local_limit.is_some() || (has_global && !heap_tracker_active());
-        let active_bytes = if need_stats {
-            let stats = self.memory_stats_locked(oplog, state, uncommitted_txn_bytes);
-            if let Some(limit) = local_limit {
-                if stats.total_bytes > limit {
-                    return Err(LoroError::memory_limit_exceeded(
-                        MemoryLimitKind::DocBudget,
-                        stats.total_bytes,
-                        limit,
-                    ));
-                }
-            }
-            Some(stats.total_bytes)
-        } else {
-            None
-        };
-        if has_global {
-            global_pool().check_global_budget_with_active(self, active_bytes, linear_before)?;
-        }
+        let check_global = global_budget_flags() & BUDGET_FLAG_MAX_DOC != 0;
+        self.check_budget_core(local_limit, check_global, linear_before, get_stats)?;
         Ok(())
     }
 
@@ -8836,15 +8594,21 @@ impl LoroDoc {
         if !self.has_watermark_budget() {
             return;
         }
-        let uncommitted_txn_bytes = if self.txn.is_held_by_current_thread() {
-            0
-        } else {
-            self.txn
-                .lock()
-                .as_ref()
-                .map_or(0, Transaction::estimated_uncommitted_bytes)
-        };
-        self.enforce_memory_watermarks_with_txn_bytes(uncommitted_txn_bytes, false);
+        self.enforce_memory_watermarks_with_txn_bytes(self.uncommitted_txn_bytes(), false);
+    }
+
+    fn resolve_watermark_budget(&self, force_full: bool) -> Option<MemoryBudget> {
+        if !force_full && !self.has_watermark_budget() {
+            return None;
+        }
+        let budget = self.memory_budget.lock().clone();
+        if !force_full
+            && !global_watermarks_active()
+            && !has_local_watermark_or_cache_limit(&budget)
+        {
+            return None;
+        }
+        Some(budget)
     }
 
     pub(crate) fn enforce_memory_watermarks_with_txn_bytes(
@@ -8852,10 +8616,9 @@ impl LoroDoc {
         uncommitted_txn_bytes: usize,
         force_full: bool,
     ) {
-        if !force_full && !self.has_watermark_budget() {
+        let Some(budget) = self.resolve_watermark_budget(force_full) else {
             return;
-        }
-        let budget = self.memory_budget.lock().clone();
+        };
         if !force_full
             && heap_tracker_active()
             && budget == MemoryBudget::default()
@@ -8871,15 +8634,6 @@ impl LoroDoc {
             {
                 return;
             }
-        }
-        if !force_full
-            && !global_watermarks_active()
-            && budget.effective_high_watermark().is_none()
-            && budget.max_kv_block_cache_bytes.is_none()
-            && budget.max_decoded_value_cache_bytes.is_none()
-            && budget.max_undo_bytes.is_none()
-        {
-            return;
         }
         let oplog = self.oplog.lock();
         let mut state = self.state.lock();
@@ -8899,19 +8653,9 @@ impl LoroDoc {
         uncommitted_txn_bytes: usize,
         force_full: bool,
     ) {
-        if !force_full && !self.has_watermark_budget() {
+        let Some(budget) = self.resolve_watermark_budget(force_full) else {
             return;
-        }
-        let budget = self.memory_budget.lock().clone();
-        if !force_full
-            && !global_watermarks_active()
-            && budget.effective_high_watermark().is_none()
-            && budget.max_kv_block_cache_bytes.is_none()
-            && budget.max_decoded_value_cache_bytes.is_none()
-            && budget.max_undo_bytes.is_none()
-        {
-            return;
-        }
+        };
         self.enforce_watermarks_with_budget_locked(
             &budget,
             oplog,
@@ -8970,41 +8714,36 @@ impl LoroDoc {
                 #[cfg(test)]
                 DOC_STAGE1_PASSES.with(|n| n.set(n.get() + 1));
                 let defer_history_compaction = oplog.has_import_rollback();
+                let oplog_flushed = {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        hard_rescue || budget.spill_dir.is_some()
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        hard_rescue
+                    }
+                };
                 // Stage 1: Reclaim caches and soft buffers before touching materialized states.
-                state.evict_value_cache_to_bytes(if hard_rescue {
-                    0
-                } else {
-                    budget.max_decoded_value_cache_bytes.unwrap_or(0)
-                });
-                if (hard_rescue || budget.max_kv_block_cache_bytes.is_none())
-                    && !self.kv_block_cache.is_delegating_to_parent()
-                {
-                    self.kv_block_cache.clear();
-                }
-                state.reclaim_auxiliary_caches();
-                oplog.compact_history();
-                if hard_rescue && (defer_history_compaction || oplog.dag.has_pending_txn()) {
-                    oplog.evict_flushed_history_cache();
-                }
-                let mut oplog_flushed = false;
-                #[cfg(not(target_arch = "wasm32"))]
-                if hard_rescue || budget.spill_dir.is_some() {
-                    oplog.flush_kv();
-                    oplog_flushed = true;
-                }
-                #[cfg(target_arch = "wasm32")]
-                if hard_rescue {
-                    oplog.flush_kv();
-                    oplog_flushed = true;
-                }
-                oplog.with_history_cache(|h| h.free_all());
-                if hard_rescue {
-                    oplog.arena.shrink_spare_capacity();
-                }
-                self.diff_calculator
-                    .lock()
-                    .reclaim_cold_caches(if hard_rescue { 0 } else { 4 });
-                let _ = self.shrink_undo_managers();
+                reclaim_stage1_caches_locked(
+                    self,
+                    oplog,
+                    state,
+                    Stage1ReclaimOpts {
+                        value_cache_target: if hard_rescue {
+                            0
+                        } else {
+                            budget.max_decoded_value_cache_bytes.unwrap_or(0)
+                        },
+                        clear_local_block_cache: hard_rescue
+                            || budget.max_kv_block_cache_bytes.is_none(),
+                        evict_flushed_history: hard_rescue,
+                        flush_oplog_kv: oplog_flushed,
+                        shrink_arena: hard_rescue,
+                        diff_calc_retain: if hard_rescue { 0 } else { 4 },
+                        try_lock_diff_calc: false,
+                    },
+                );
 
                 let target_limit = target.unwrap_or(high);
                 let stats_after_stage1 =
@@ -9043,52 +8782,32 @@ impl LoroDoc {
                     } else {
                         state_before_demote.saturating_sub(need)
                     };
-                    demote_res = state.demote_cold_states(
+                    demote_res = demote_state_with_hard_retry(
+                        self,
+                        oplog,
+                        state,
+                        uncommitted_txn_bytes,
+                        state_before_demote,
                         target_state_bytes,
-                        &Default::default(),
                         stage2_hard,
-                    );
-                    if force_full || demote_res.reclaimed_bytes > 0 {
-                        state.flush_kv();
-                    }
-                    if !oplog_flushed {
-                        oplog.flush_kv();
-                    }
-                    if !force_full {
-                        left = self
-                            .memory_stats_locked(oplog, state, uncommitted_txn_bytes)
-                            .total_bytes;
-                        if over_doc_hard_after_stage1
-                            && budget.max_doc_bytes.is_some_and(|max| left > max)
-                            && state.state_estimated_bytes() > 0
-                            && target_state_bytes > 0
-                            && (demote_res.reclaimed_bytes > 0
-                                || target_state_bytes >= state_before_demote)
-                        {
-                            demote_res = state.demote_cold_states(0, &Default::default(), true);
-                            if demote_res.reclaimed_bytes > 0 {
-                                state.flush_kv();
-                            }
-                            left = self
-                                .memory_stats_locked(oplog, state, uncommitted_txn_bytes)
-                                .total_bytes;
-                        }
-                    }
-                }
-                if force_full || over_doc_hard_after_stage1 || defer_history_compaction {
-                    self.soft_backoff.reset();
-                } else {
-                    let refault_stalled = demote_res.had_refaults || had_refaults_before_stage2;
-                    let reached_target = left <= target_limit
-                        && !refault_stalled
-                        && !demote_res.blocked_by_protection;
-                    self.soft_backoff.record_with_cache(
-                        reached_target,
-                        left as u64,
-                        stats.total_bytes as u64,
-                        cleared_cache,
+                        force_full,
+                        !oplog_flushed,
+                        |stats| {
+                            left = stats.total_bytes;
+                            budget.max_doc_bytes.is_some_and(|max| left > max)
+                        },
                     );
                 }
+                let refault_stalled = demote_res.had_refaults || had_refaults_before_stage2;
+                let reached_target =
+                    left <= target_limit && !refault_stalled && !demote_res.blocked_by_protection;
+                self.soft_backoff.finish_sweep(
+                    force_full || over_doc_hard_after_stage1 || defer_history_compaction,
+                    reached_target,
+                    left as u64,
+                    stats.total_bytes as u64,
+                    cleared_cache,
+                );
             }
         }
 
@@ -9123,14 +8842,7 @@ impl LoroDoc {
     /// Reclaims caches and demotes cold container states, returning estimated freed bytes.
     pub fn reclaim_memory(&self) -> usize {
         let before = self.memory_stats().total_bytes;
-        let uncommitted_txn_bytes = if self.txn.is_held_by_current_thread() {
-            0
-        } else {
-            self.txn
-                .lock()
-                .as_ref()
-                .map_or(0, Transaction::estimated_uncommitted_bytes)
-        };
+        let uncommitted_txn_bytes = self.uncommitted_txn_bytes();
         self.enforce_memory_watermarks_with_txn_bytes(uncommitted_txn_bytes, true);
         let after = self
             .memory_stats_with_txn_bytes(uncommitted_txn_bytes)
@@ -9142,15 +8854,9 @@ impl LoroDoc {
     pub fn try_reclaim_to_budget(&self) -> LoroResult<DocMemoryStats> {
         let _ = self.reclaim_memory();
         let stats = self.memory_stats();
-        if let Some(limit) = self.memory_budget.lock().max_doc_bytes {
-            if stats.total_bytes > limit {
-                return Err(LoroError::memory_limit_exceeded(
-                    MemoryLimitKind::DocBudget,
-                    stats.total_bytes,
-                    limit,
-                ));
-            }
-        }
+        self.check_budget_core(self.memory_budget.lock().max_doc_bytes, false, None, || {
+            stats
+        })?;
         Ok(stats)
     }
 }

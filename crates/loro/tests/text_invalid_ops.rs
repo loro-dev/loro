@@ -3,13 +3,20 @@
 //! and leave the document untouched and usable, like out-of-bounds List and
 //! MovableList ops.
 
-use loro::{ExportMode, LoroDoc, LoroError, LoroValue, VersionVector};
+mod invalid_ops_support;
+
+use invalid_ops_support::{
+    assert_rejected_any_err, assert_rejected_decode_err, assert_remote_sync, doc_with_peer,
+    json_change, json_op, json_updates, single_change, DocSnapshot,
+};
+use loro::{ExportMode, LoroDoc, LoroError, LoroValue};
 use serde_json::{json, Value};
+
+const TEXT: &str = "cid:root-t:Text";
 
 /// Peer 1 writes `"ab"` (counters/lamports 0..=1).
 fn base() -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc_with_peer(1);
     doc.get_text("t").insert(0, "ab").unwrap();
     doc.commit();
     doc
@@ -18,8 +25,7 @@ fn base() -> LoroDoc {
 /// `base()` plus a concurrent edit by peer 2, so the forged op is not a plain
 /// fast-forward of the state.
 fn base_with_concurrent_edit() -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2).unwrap();
+    let doc = doc_with_peer(2);
     doc.get_text("t").insert(0, "xy").unwrap();
     doc.commit();
     doc.import(&base().export(ExportMode::all_updates()).unwrap())
@@ -33,8 +39,7 @@ fn forged_ops(ops: &[Value]) -> String {
     let ops: Vec<Value> = ops
         .iter()
         .map(|content| {
-            let op =
-                json!({"container": "cid:root-t:Text", "content": content, "counter": counter});
+            let op = json_op(TEXT, counter, content.clone());
             counter += match content["type"].as_str().unwrap() {
                 "insert" => content["text"].as_str().unwrap().chars().count() as i64,
                 "delete" => content["len"].as_i64().unwrap().abs(),
@@ -43,20 +48,7 @@ fn forged_ops(ops: &[Value]) -> String {
             op
         })
         .collect();
-    json!({
-        "schema_version": 1,
-        "start_version": {},
-        "peers": ["1"],
-        "changes": [{
-            "id": "2@0",
-            "timestamp": 0,
-            "deps": ["1@0"],
-            "lamport": 2,
-            "msg": null,
-            "ops": ops
-        }]
-    })
-    .to_string()
+    single_change(&["1"], "2@0", &["1@0"], 2, ops)
 }
 
 fn forged(op: Value) -> String {
@@ -70,28 +62,6 @@ fn mark(start: u32, end: u32) -> Vec<Value> {
     ]
 }
 
-struct Snapshot {
-    value: LoroValue,
-    richtext: LoroValue,
-    vv: VersionVector,
-}
-
-impl Snapshot {
-    fn of(doc: &LoroDoc) -> Self {
-        Self {
-            value: doc.get_deep_value(),
-            richtext: doc.get_text("t").get_richtext_value(),
-            vv: doc.oplog_vv(),
-        }
-    }
-
-    fn assert_unchanged(&self, doc: &LoroDoc) {
-        assert_eq!(doc.get_deep_value(), self.value);
-        assert_eq!(doc.get_text("t").get_richtext_value(), self.richtext);
-        assert_eq!(doc.oplog_vv(), self.vv);
-    }
-}
-
 /// The doc still accepts local edits and valid remote updates after a rejected import.
 fn assert_usable(doc: &LoroDoc) {
     let text = doc.get_text("t");
@@ -102,26 +72,15 @@ fn assert_usable(doc: &LoroDoc) {
     doc.commit();
     assert_eq!(text.len_unicode(), len);
 
-    let remote = LoroDoc::new();
-    remote
-        .import(&doc.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
-    remote.get_text("t").insert(0, "r").unwrap();
-    remote.commit();
-    doc.import(&remote.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
-        .unwrap();
-    assert_eq!(doc.get_deep_value(), remote.get_deep_value());
+    assert_remote_sync(doc, ExportMode::all_updates(), None, |remote| {
+        remote.get_text("t").insert(0, "r").unwrap();
+    });
 }
 
 fn assert_rejected(doc: &LoroDoc, json: String) {
-    let before = Snapshot::of(doc);
-    let err = doc.import_json_updates(json).unwrap_err();
-    assert!(
-        matches!(err, loro::LoroError::DecodeError(_)),
-        "unexpected error: {err:?}"
-    );
-    before.assert_unchanged(doc);
-    assert_usable(doc);
+    let before = DocSnapshot::of_text(doc, "t");
+    let result = doc.import_json_updates(json);
+    assert_rejected_decode_err(doc, result, &before, assert_usable);
 }
 
 /// Detached imports only touch the oplog, which lets us export a forged op as binary.
@@ -178,23 +137,18 @@ fn out_of_bounds_text_ops_are_rejected_in_binary_imports() {
         let update = forged_binary(forged_ops(&ops));
 
         let doc = base();
-        let before = Snapshot::of(&doc);
-        doc.import(&update).unwrap_err();
-        before.assert_unchanged(&doc);
-        assert_usable(&doc);
+        let before = DocSnapshot::of_text(&doc, "t");
+        assert_rejected_any_err(&doc, doc.import(&update), &before, assert_usable);
 
         let doc = base();
-        let before = Snapshot::of(&doc);
-        doc.import_batch(std::slice::from_ref(&update)).unwrap_err();
+        let before = DocSnapshot::of_text(&doc, "t");
+        let res = doc.import_batch(std::slice::from_ref(&update));
         assert!(!doc.is_detached());
-        before.assert_unchanged(&doc);
-        assert_usable(&doc);
+        assert_rejected_any_err(&doc, res, &before, assert_usable);
 
         let doc = base_with_concurrent_edit();
-        let before = Snapshot::of(&doc);
-        doc.import(&update).unwrap_err();
-        before.assert_unchanged(&doc);
-        assert_usable(&doc);
+        let before = DocSnapshot::of_text(&doc, "t");
+        assert_rejected_any_err(&doc, doc.import(&update), &before, assert_usable);
     }
 }
 
@@ -232,44 +186,57 @@ fn in_bounds_text_ops_still_import() {
 fn out_of_bounds_text_op_after_map_change_in_same_import_is_rejected() {
     // The forged change depends on a map-only change of the same import, so its
     // deps are not in the DAG when the import starts.
-    let json = json!({
-        "schema_version": 1, "start_version": {}, "peers": ["1"],
-        "changes": [
-            {"id": "2@0", "timestamp": 0, "deps": ["1@0"], "lamport": 2, "msg": null,
-             "ops": [{"container": "cid:root-meta:Map",
-                      "content": {"type": "insert", "key": "k", "value": 1}, "counter": 2}]},
-            {"id": "3@0", "timestamp": 0, "deps": ["2@0"], "lamport": 3, "msg": null,
-             "ops": [{"container": "cid:root-t:Text",
-                      "content": {"type": "insert", "pos": 3, "text": "x"}, "counter": 3}]}
-        ]
-    })
-    .to_string();
+    let json = json_updates(
+        &["1"],
+        vec![
+            json_change(
+                "2@0",
+                &["1@0"],
+                2,
+                vec![json_op(
+                    "cid:root-meta:Map",
+                    2,
+                    json!({"type": "insert", "key": "k", "value": 1}),
+                )],
+            ),
+            json_change(
+                "3@0",
+                &["2@0"],
+                3,
+                vec![json_op(
+                    TEXT,
+                    3,
+                    json!({"type": "insert", "pos": 3, "text": "x"}),
+                )],
+            ),
+        ],
+    );
     assert_rejected(&base(), json);
 }
 
 #[test]
 fn map_only_import_that_unlocks_parked_out_of_bounds_text_op_is_rejected() {
-    let change = |id: &str, dep: &str, lamport: u32, op: Value| {
-        json!({
-            "schema_version": 1, "start_version": {}, "peers": ["1"],
-            "changes": [{"id": id, "timestamp": 0, "deps": [dep], "lamport": lamport,
-                         "msg": null, "ops": [op]}]
-        })
-        .to_string()
-    };
-    let map_change = change(
+    let map_change = single_change(
+        &["1"],
         "2@0",
-        "1@0",
+        &["1@0"],
         2,
-        json!({"container": "cid:root-meta:Map",
-               "content": {"type": "insert", "key": "k", "value": 1}, "counter": 2}),
+        vec![json_op(
+            "cid:root-meta:Map",
+            2,
+            json!({"type": "insert", "key": "k", "value": 1}),
+        )],
     );
-    let forged_text = change(
+    let forged_text = single_change(
+        &["1"],
         "3@0",
-        "2@0",
+        &["2@0"],
         3,
-        json!({"container": "cid:root-t:Text",
-               "content": {"type": "insert", "pos": 3, "text": "x"}, "counter": 3}),
+        vec![json_op(
+            TEXT,
+            3,
+            json!({"type": "insert", "pos": 3, "text": "x"}),
+        )],
     );
 
     let doc = base();
@@ -295,11 +262,9 @@ fn empty_and_inverted_text_mark_ranges_are_rejected() {
 
         let detached = base();
         detached.detach();
-        let before = Snapshot::of(&detached);
-        assert!(detached.import_json_updates(forged_ops(&ops)).is_err());
-        before.assert_unchanged(&detached);
-        detached.try_attach().unwrap();
-        assert_usable(&detached);
+        let before = DocSnapshot::of_text(&detached, "t");
+        let res = detached.import_json_updates(forged_ops(&ops));
+        assert_rejected_any_err(&detached, res, &before, assert_usable);
     }
 }
 
@@ -320,16 +285,13 @@ fn malformed_binary_mark_start_length_overflow_is_rejected() {
         .collect();
 
     for doc in [base(), base_with_concurrent_edit()] {
-        let before = Snapshot::of(&doc);
-        assert!(doc.import(&bytes).is_err());
-        before.assert_unchanged(&doc);
-        assert_usable(&doc);
+        let before = DocSnapshot::of_text(&doc, "t");
+        assert_rejected_any_err(&doc, doc.import(&bytes), &before, assert_usable);
 
-        let before = Snapshot::of(&doc);
-        assert!(doc.import_batch(std::slice::from_ref(&bytes)).is_err());
+        let before = DocSnapshot::of_text(&doc, "t");
+        let res = doc.import_batch(std::slice::from_ref(&bytes));
         assert!(!doc.is_detached());
-        before.assert_unchanged(&doc);
-        assert_usable(&doc);
+        assert_rejected_any_err(&doc, res, &before, assert_usable);
     }
 
     let empty = LoroDoc::new();
@@ -340,9 +302,6 @@ fn malformed_binary_mark_start_length_overflow_is_rejected() {
 
     let detached = base();
     detached.detach();
-    let before = Snapshot::of(&detached);
-    assert!(detached.import(&bytes).is_err());
-    before.assert_unchanged(&detached);
-    detached.try_attach().unwrap();
-    assert_usable(&detached);
+    let before = DocSnapshot::of_text(&detached, "t");
+    assert_rejected_any_err(&detached, detached.import(&bytes), &before, assert_usable);
 }

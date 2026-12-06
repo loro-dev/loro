@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, ops::RangeInclusive, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
+    sync::Arc,
+};
 
 use fractional_index::FractionalIndex;
 use loro_common::{ContainerID, IdFull, IdLp, Lamport, PeerID, TreeID, ID};
@@ -8,12 +12,13 @@ use crate::{
     container::{idx::ContainerIdx, tree::tree_op::TreeOp},
     delta::{TreeDelta, TreeDeltaItem, TreeInternalDiff},
     event::InternalDiff,
+    history_cache::GroupedTreeOpInfo,
     state::TreeParentId,
     version::Frontiers,
     OpLog, VersionVector,
 };
 
-use super::{DiffCalcVersionInfo, DiffCalculatorTrait, DiffMode};
+use super::{DiffCalcVersionInfo, DiffCalculatorMemory, DiffCalculatorTrait, DiffMode};
 
 #[derive(Debug)]
 pub(crate) struct TreeDiffCalculator {
@@ -30,20 +35,13 @@ enum TreeDiffCalculatorMode {
 
 impl DiffCalculatorTrait for TreeDiffCalculator {
     fn start_tracking(&mut self, _oplog: &OpLog, _vv: &crate::VersionVector, mode: DiffMode) {
-        match mode {
-            DiffMode::Checkout => {
-                self.mode = TreeDiffCalculatorMode::Crdt;
-            }
-            DiffMode::Import => {
-                self.mode = TreeDiffCalculatorMode::Crdt;
-            }
+        self.mode = match mode {
+            DiffMode::Checkout | DiffMode::Import => TreeDiffCalculatorMode::Crdt,
             DiffMode::ImportGreaterUpdates => {
-                self.mode = TreeDiffCalculatorMode::ImportGreaterUpdates(TreeDelta::default());
+                TreeDiffCalculatorMode::ImportGreaterUpdates(TreeDelta::default())
             }
-            DiffMode::Linear => {
-                self.mode = TreeDiffCalculatorMode::Linear(TreeDelta::default());
-            }
-        }
+            DiffMode::Linear => TreeDiffCalculatorMode::Linear(TreeDelta::default()),
+        };
     }
 
     fn apply_change(
@@ -52,52 +50,48 @@ impl DiffCalculatorTrait for TreeDiffCalculator {
         op: crate::op::RichOp,
         _vv: Option<&crate::VersionVector>,
     ) {
-        match &mut self.mode {
-            TreeDiffCalculatorMode::Crdt => {}
-            TreeDiffCalculatorMode::Linear(ref mut delta)
-            | TreeDiffCalculatorMode::ImportGreaterUpdates(ref mut delta) => {
-                let id_full = op.id_full();
-                let op = op.op();
-                let content = op.content.as_tree().unwrap();
-
-                let item: TreeDeltaItem = match &**content {
-                    crate::container::tree::tree_op::TreeOp::Create {
-                        target,
-                        parent,
-                        position,
-                    } => TreeDeltaItem {
-                        target: *target,
-                        action: TreeInternalDiff::Create {
-                            parent: (*parent).into(),
-                            position: position.clone(),
-                        },
-                        last_effective_move_op_id: id_full,
-                    },
-                    crate::container::tree::tree_op::TreeOp::Move {
-                        target,
-                        parent,
-                        position,
-                    } => TreeDeltaItem {
-                        target: *target,
-                        action: TreeInternalDiff::Move {
-                            parent: (*parent).into(),
-                            position: position.clone(),
-                        },
-                        last_effective_move_op_id: id_full,
-                    },
-                    crate::container::tree::tree_op::TreeOp::Delete { target } => TreeDeltaItem {
-                        target: *target,
-                        action: TreeInternalDiff::Delete {
-                            parent: TreeParentId::Deleted,
-                            position: None,
-                        },
-                        last_effective_move_op_id: id_full,
-                    },
-                };
-
-                delta.diff.push(item);
-            }
-        }
+        let (TreeDiffCalculatorMode::Linear(delta)
+        | TreeDiffCalculatorMode::ImportGreaterUpdates(delta)) = &mut self.mode
+        else {
+            return;
+        };
+        let id_full = op.id_full();
+        let (target, action) = match &**op.op().content.as_tree().unwrap() {
+            TreeOp::Create {
+                target,
+                parent,
+                position,
+            } => (
+                *target,
+                TreeInternalDiff::Create {
+                    parent: (*parent).into(),
+                    position: position.clone(),
+                },
+            ),
+            TreeOp::Move {
+                target,
+                parent,
+                position,
+            } => (
+                *target,
+                TreeInternalDiff::Move {
+                    parent: (*parent).into(),
+                    position: position.clone(),
+                },
+            ),
+            TreeOp::Delete { target } => (
+                *target,
+                TreeInternalDiff::Delete {
+                    parent: TreeParentId::Deleted,
+                    position: None,
+                },
+            ),
+        };
+        delta.diff.push(TreeDeltaItem {
+            target,
+            action,
+            last_effective_move_op_id: id_full,
+        });
     }
 
     fn finish_this_round(&mut self) {
@@ -129,15 +123,11 @@ impl DiffCalculatorTrait for TreeDiffCalculator {
             }
             TreeDiffCalculatorMode::ImportGreaterUpdates(ans) => {
                 let mut ans = std::mem::take(ans);
-                ans.diff.sort_unstable_by(|a, b| {
-                    a.last_effective_move_op_id
-                        .lamport
-                        .cmp(&b.last_effective_move_op_id.lamport)
-                        .then_with(|| {
-                            a.last_effective_move_op_id
-                                .peer
-                                .cmp(&b.last_effective_move_op_id.peer)
-                        })
+                ans.diff.sort_unstable_by_key(|a| {
+                    (
+                        a.last_effective_move_op_id.lamport,
+                        a.last_effective_move_op_id.peer,
+                    )
                 });
                 (InternalDiff::Tree(ans), DiffMode::ImportGreaterUpdates)
             }
@@ -154,167 +144,136 @@ impl TreeDiffCalculator {
     }
 
     fn diff(&mut self, oplog: &OpLog, info: DiffCalcVersionInfo) -> TreeDelta {
-        self.checkout(info.from_vv, info.from_frontiers, oplog);
-        self.checkout_diff(info, oplog)
-    }
-
-    /// Moves the diff cache to `to` without recording diffs.
-    fn checkout(&mut self, to: &VersionVector, to_frontiers: &Frontiers, oplog: &OpLog) {
         oplog.with_history_cache(|h| {
             let mark = h.ensure_importing_caches_exist();
             let tree_ops = h.get_tree(&self.container, mark).unwrap();
             let mut tree_cache = tree_ops.tree().lock();
             tree_cache.init_current_vv(oplog);
-            let s = tracing::span!(tracing::Level::INFO, "checkout");
-            let _e = s.enter();
-            if to == &tree_cache.current_vv {
-                return;
-            }
-            let Some(min_lamport) = min_lamport_of_version_diff(&tree_cache.current_vv, to, oplog)
-            else {
-                tree_cache.current_vv = to.clone();
-                return;
-            };
-
             let ops = tree_ops.ops();
-            let retreat = tree_cache.retreat_range(min_lamport);
-            for (idlp, op) in retreat.map(|r| ops.range(r)).into_iter().flatten() {
-                tree_cache.take(IdFull::new(idlp.peer, op.counter, idlp.lamport), &op.value);
-            }
-            tree_cache.retreated_from(min_lamport);
-
-            let max_lamport = self
-                .get_max_lamport_by_frontiers(to_frontiers, oplog)
-                .max(min_lamport);
-            for (idlp, op) in
-                ops.range(IdLp::new(0, min_lamport)..=IdLp::new(PeerID::MAX, max_lamport))
-            {
-                if to.includes_id(ID::new(idlp.peer, op.counter)) {
-                    tree_cache.apply(MoveLamportAndID {
-                        id: IdFull::new(idlp.peer, op.counter, idlp.lamport),
-                        op: op.value.clone(),
-                        effected: false,
-                    });
-                }
-            }
-            tree_cache.current_vv = to.clone();
-        });
+            self.transition_cache(
+                &mut tree_cache,
+                ops,
+                info.from_vv,
+                info.from_frontiers,
+                oplog,
+                None,
+            );
+            debug_assert_eq!(&tree_cache.current_vv, info.from_vv);
+            let mut diffs = Vec::new();
+            self.transition_cache(
+                &mut tree_cache,
+                ops,
+                info.to_vv,
+                info.to_frontiers,
+                oplog,
+                Some(&mut diffs),
+            );
+            TreeDelta { diff: diffs }
+        })
     }
 
-    fn checkout_diff(&mut self, info: DiffCalcVersionInfo, oplog: &OpLog) -> TreeDelta {
-        oplog.with_history_cache(|h| {
-            let mark = h.ensure_importing_caches_exist();
-            let tree_ops = h.get_tree(&self.container, mark).unwrap();
-            let mut tree_cache = tree_ops.tree().lock();
-            debug_assert_eq!(&tree_cache.current_vv, info.from_vv);
-            let s = tracing::span!(tracing::Level::INFO, "checkout_diff");
-            let _e = s.enter();
-            // CORRECTNESS: `effected` (the cycle check) of each cached op
-            // depends on every op ordered before it, so the cache must always
-            // hold ops applied in (lamport, peer) order. Ops below
-            // `min_lamport` are the same in `from` and `to`; everything at or
-            // above it is retreated from `from` and replayed for `to` in that
-            // order. The window is taken from the versions themselves, not
-            // from a replay base: in `Checkout` mode `find_replay_base` may
-            // return a meet that is not a critical version, and ops concurrent
-            // with that meet can have lower lamports than it. See
-            // `context/tree-checkout-window.md`.
-            let Some(min_lamport) = min_lamport_of_version_diff(info.from_vv, info.to_vv, oplog)
+    /// Moves `tree_cache` to `to`, optionally recording diffs into `diffs`.
+    ///
+    /// CORRECTNESS: `effected` (the cycle check) of each cached op depends on
+    /// every op ordered before it, so the cache must always hold ops applied in
+    /// (lamport, peer) order. Ops below `min_lamport` are the same in both
+    /// versions; everything at or above it is retreated and replayed for `to`
+    /// in that order. The window is taken from the versions themselves, not
+    /// from a replay base: in `Checkout` mode `find_replay_base` may return a
+    /// meet that is not a critical version, and ops concurrent with that meet
+    /// can have lower lamports than it. See `context/tree-checkout-window.md`.
+    fn transition_cache(
+        &self,
+        tree_cache: &mut TreeCacheForDiff,
+        ops: &BTreeMap<IdLp, GroupedTreeOpInfo>,
+        to: &VersionVector,
+        to_frontiers: &Frontiers,
+        oplog: &OpLog,
+        mut diffs: Option<&mut Vec<TreeDeltaItem>>,
+    ) {
+        let s = if diffs.is_some() {
+            tracing::span!(tracing::Level::INFO, "checkout_diff")
+        } else {
+            tracing::span!(tracing::Level::INFO, "checkout")
+        };
+        let _e = s.enter();
+        if to == &tree_cache.current_vv {
+            return;
+        }
+        let Some(min_lamport) = min_lamport_of_version_diff(&tree_cache.current_vv, to, oplog)
+        else {
+            tree_cache.current_vv = to.clone();
+            return;
+        };
+
+        // retreat, newest first
+        let retreat = tree_cache.retreat_range(min_lamport);
+        for (idlp, op) in retreat.map(|r| ops.range(r)).into_iter().flatten().rev() {
+            let Some(op) =
+                tree_cache.take(IdFull::new(idlp.peer, op.counter, idlp.lamport), &op.value)
             else {
-                tree_cache.current_vv = info.to_vv.clone();
-                return TreeDelta::default();
+                continue;
             };
-            // `max` keeps the forward range well-formed when `to` only drops ops.
-            let to_max_lamport = self
-                .get_max_lamport_by_frontiers(info.to_frontiers, oplog)
-                .max(min_lamport);
-            let ops = tree_ops.ops();
-
-            let mut diffs = vec![];
-            // retreat, newest first
-            let retreat = tree_cache.retreat_range(min_lamport);
-            for (idlp, op) in retreat.map(|r| ops.range(r)).into_iter().flatten().rev() {
-                let Some(op) =
-                    tree_cache.take(IdFull::new(idlp.peer, op.counter, idlp.lamport), &op.value)
-                else {
-                    continue;
-                };
-                if !op.effected {
-                    continue;
-                }
-                let (old_parent, position, last_effective_move_op_id) =
-                    tree_cache.get_parent_with_id(op.op.target());
-                // we need to know whether old_parent is deleted
-                let is_parent_deleted = tree_cache.is_parent_deleted(op.op.parent_id());
-                let is_old_parent_deleted = tree_cache.is_parent_deleted(old_parent);
-                if op.op.target().id() == op.id.id() {
-                    assert_eq!(
-                        old_parent,
-                        TreeParentId::Unexist,
-                        "old_parent = {:?} instead",
-                        &old_parent
-                    );
-                }
-                let this_diff = TreeDeltaItem::new(
-                    op.op.target(),
-                    old_parent,
-                    op.op.parent_id(),
-                    last_effective_move_op_id,
-                    is_old_parent_deleted,
-                    is_parent_deleted,
-                    position,
-                );
-                let is_create = matches!(this_diff.action, TreeInternalDiff::Create { .. });
-                diffs.push(this_diff);
-                if is_create {
-                    tree_cache.push_children_creation(op.op.target(), &mut diffs);
-                }
+            let Some(diffs) = diffs.as_deref_mut() else {
+                continue;
+            };
+            if !op.effected {
+                continue;
             }
+            let (old_parent, position, last_effective_move_op_id) =
+                tree_cache.get_parent_with_id(op.op.target());
+            if op.op.target().id() == op.id.id() {
+                assert_eq!(
+                    old_parent,
+                    TreeParentId::Unexist,
+                    "old_parent = {:?} instead",
+                    &old_parent
+                );
+            }
+            tree_cache.push_diff_item(
+                diffs,
+                op.op.target(),
+                old_parent,
+                op.op.parent_id(),
+                last_effective_move_op_id,
+                position,
+            );
+        }
+        tree_cache.retreated_from(min_lamport);
 
-            tree_cache.retreated_from(min_lamport);
-
-            // forward, oldest first
-            for (idlp, op) in
-                ops.range(IdLp::new(0, min_lamport)..=IdLp::new(PeerID::MAX, to_max_lamport))
-            {
-                let id = ID::new(idlp.peer, op.counter);
-                if !info.to_vv.includes_id(id) {
-                    continue;
-                }
-                let op = MoveLamportAndID {
-                    id: IdFull {
-                        peer: id.peer,
-                        lamport: idlp.lamport,
-                        counter: id.counter,
-                    },
-                    op: op.value.clone(),
-                    effected: false,
-                };
+        // `max` keeps the forward range well-formed when `to` only drops ops.
+        let max_lamport = self
+            .get_max_lamport_by_frontiers(to_frontiers, oplog)
+            .max(min_lamport);
+        // forward, oldest first
+        for (idlp, op) in ops.range(IdLp::new(0, min_lamport)..=IdLp::new(PeerID::MAX, max_lamport))
+        {
+            if !to.includes_id(ID::new(idlp.peer, op.counter)) {
+                continue;
+            }
+            let op = MoveLamportAndID {
+                id: IdFull::new(idlp.peer, op.counter, idlp.lamport),
+                op: op.value.clone(),
+                effected: false,
+            };
+            if let Some(diffs) = diffs.as_deref_mut() {
                 let old_parent = tree_cache.get_parent_only(op.op.target());
-                let is_parent_deleted = tree_cache.is_parent_deleted(op.op.parent_id());
-                let is_old_parent_deleted = tree_cache.is_parent_deleted(old_parent);
-                let effected = tree_cache.apply(op.clone());
-                if effected {
-                    let this_diff = TreeDeltaItem::new(
+                if tree_cache.apply(op.clone()) {
+                    tree_cache.push_diff_item(
+                        diffs,
                         op.op.target(),
                         op.op.parent_id(),
                         old_parent,
-                        op.id_full(),
-                        is_parent_deleted,
-                        is_old_parent_deleted,
+                        op.id,
                         op.op.fractional_index(),
                     );
-                    let is_create = matches!(this_diff.action, TreeInternalDiff::Create { .. });
-                    diffs.push(this_diff);
-                    if is_create {
-                        tree_cache.push_children_creation(op.op.target(), &mut diffs);
-                    }
                 }
+            } else {
+                tree_cache.apply(op);
             }
+        }
 
-            tree_cache.current_vv = info.to_vv.clone();
-            TreeDelta { diff: diffs }
-        })
+        tree_cache.current_vv = to.clone();
     }
 
     fn get_max_lamport_by_frontiers(&self, frontiers: &Frontiers, oplog: &OpLog) -> Lamport {
@@ -358,12 +317,6 @@ pub struct MoveLamportAndID {
     pub(crate) effected: bool,
 }
 
-impl MoveLamportAndID {
-    fn id_full(&self) -> IdFull {
-        self.id
-    }
-}
-
 impl PartialEq for MoveLamportAndID {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
@@ -380,10 +333,7 @@ impl PartialOrd for MoveLamportAndID {
 
 impl Ord for MoveLamportAndID {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.id
-            .lamport
-            .cmp(&other.id.lamport)
-            .then_with(|| self.id.peer.cmp(&other.id.peer))
+        (self.id.lamport, self.id.peer).cmp(&(other.id.lamport, other.id.peer))
     }
 }
 
@@ -430,45 +380,51 @@ impl TreeCacheForDiff {
         }
         self.parent_to_children
             .record_change(target, old_parent, new_parent);
-        if new_parent.is_unexist() {
-            let old_deleted = self
-                .effective_parent
-                .remove(&target)
-                .is_some_and(|(_, d)| d);
-            if old_deleted {
-                self.propagate_deleted(TreeParentId::Node(target), false);
+        let (old_deleted, new_deleted) = if new_parent.is_unexist() {
+            (self.effective_parent.remove(&target).map(|(_, d)| d), false)
+        } else {
+            let d = self.is_parent_deleted(new_parent);
+            (
+                self.effective_parent
+                    .insert(target, (new_parent, d))
+                    .map(|(_, d)| d),
+                d,
+            )
+        };
+        let needs_propagate = match old_deleted {
+            Some(d) => d != new_deleted,
+            None => {
+                new_deleted
+                    && self
+                        .parent_to_children
+                        .get_children(TreeParentId::Node(target))
+                        .is_some()
             }
-            return;
-        }
-        let new_deleted = self.is_parent_deleted(new_parent);
-        let old_deleted = self
-            .effective_parent
-            .insert(target, (new_parent, new_deleted))
-            .map(|(_, d)| d);
-        if old_deleted.is_some_and(|d| d != new_deleted)
-            || (old_deleted.is_none()
-                && new_deleted
-                && self
-                    .parent_to_children
-                    .get_children(TreeParentId::Node(target))
-                    .is_some())
-        {
+        };
+        if needs_propagate {
             self.propagate_deleted(TreeParentId::Node(target), new_deleted);
         }
     }
 
     fn propagate_deleted(&mut self, root: TreeParentId, deleted: bool) {
-        let mut stack = Vec::new();
-        if let Some(children) = self.parent_to_children.get_children(root) {
-            stack.extend(children.iter().copied());
-        }
+        let mut stack: Vec<TreeID> = self
+            .parent_to_children
+            .get_children(root)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        let mut remaining = self.effective_parent.len();
         while let Some(child) = stack.pop() {
-            if let Some((_, d)) = self.effective_parent.get_mut(&child) {
-                if *d == deleted {
-                    continue;
-                }
-                *d = deleted;
+            let Some((_, d)) = self.effective_parent.get_mut(&child) else {
+                continue;
+            };
+            if *d == deleted {
+                continue;
             }
+            assert!(remaining > 0, "tree diff cache parent cycle");
+            remaining -= 1;
+            *d = deleted;
             if let Some(grandchildren) = self
                 .parent_to_children
                 .get_children(TreeParentId::Node(child))
@@ -522,6 +478,31 @@ impl TreeCacheForDiff {
         }
     }
 
+    fn push_diff_item(
+        &self,
+        diffs: &mut Vec<TreeDeltaItem>,
+        target: TreeID,
+        parent: TreeParentId,
+        old_parent: TreeParentId,
+        op_id: IdFull,
+        position: Option<FractionalIndex>,
+    ) {
+        let this_diff = TreeDeltaItem::new(
+            target,
+            parent,
+            old_parent,
+            op_id,
+            self.is_parent_deleted(parent),
+            self.is_parent_deleted(old_parent),
+            position,
+        );
+        let is_create = matches!(this_diff.action, TreeInternalDiff::Create { .. });
+        diffs.push(this_diff);
+        if is_create {
+            self.push_children_creation(target, diffs);
+        }
+    }
+
     /// After `target` is (re)created, pushes a `Create` for each node of its
     /// current subtree.
     fn push_children_creation(&self, target: TreeID, diffs: &mut Vec<TreeDeltaItem>) {
@@ -547,29 +528,20 @@ impl TreeCacheForDiff {
         let mut parent = *node_id;
         // One extra hop allows an unknown parent to resolve to Unexist.
         let mut remaining = self.tree.len() + 1;
-        loop {
-            match parent {
-                TreeParentId::Node(id) => {
-                    assert!(remaining > 0, "tree diff cache parent cycle");
-                    remaining -= 1;
-                    if &id == maybe_ancestor {
-                        return true;
-                    }
-                    parent = self.get_parent_only(id);
-                }
-                TreeParentId::Deleted | TreeParentId::Root | TreeParentId::Unexist => {
-                    return false;
-                }
+        while let TreeParentId::Node(id) = parent {
+            assert!(remaining > 0, "tree diff cache parent cycle");
+            remaining -= 1;
+            if &id == maybe_ancestor {
+                return true;
             }
+            parent = self.get_parent_only(id);
         }
+        false
     }
 
     fn apply(&mut self, mut node: MoveLamportAndID) -> bool {
         let target = node.op.target();
-        let mut effected = true;
-        if self.is_ancestor_of(&target, &node.op.parent_id()) {
-            effected = false;
-        }
+        let effected = !self.is_ancestor_of(&target, &node.op.parent_id());
         let old_parent = if effected {
             self.get_parent_only(target)
         } else {
@@ -627,15 +599,16 @@ impl TreeCacheForDiff {
             .map_or(TreeParentId::Unexist, |&(p, _)| p)
     }
 
-    fn compute_parent_only(&self, tree_id: TreeID) -> TreeParentId {
-        if let Some(cache) = self.tree.get(&tree_id) {
-            for op in cache.iter().rev() {
-                if op.effected {
-                    return op.op.parent_id();
-                }
-            }
+    fn last_effective_move(&self, tree_id: TreeID) -> Option<&MoveLamportAndID> {
+        if TreeID::is_deleted_root(&tree_id) {
+            return None;
         }
-        TreeParentId::Unexist
+        self.tree.get(&tree_id)?.iter().rev().find(|op| op.effected)
+    }
+
+    fn compute_parent_only(&self, tree_id: TreeID) -> TreeParentId {
+        self.last_effective_move(tree_id)
+            .map_or(TreeParentId::Unexist, |op| op.op.parent_id())
     }
 
     /// get the parent of the first effected op and its id
@@ -643,39 +616,10 @@ impl TreeCacheForDiff {
         &self,
         tree_id: TreeID,
     ) -> (TreeParentId, Option<FractionalIndex>, IdFull) {
-        let mut ans = (TreeParentId::Unexist, None, IdFull::NONE_ID);
-        if let Some(cache) = self.tree.get(&tree_id) {
-            for op in cache.iter().rev() {
-                if op.effected {
-                    ans = (
-                        op.op.parent_id(),
-                        op.op.fractional_index().clone(),
-                        op.id_full(),
-                    );
-                    break;
-                }
-            }
-        }
-        ans
-    }
-
-    /// get the parent of the last effected op
-    fn get_last_effective_move(&self, tree_id: TreeID) -> Option<&MoveLamportAndID> {
-        if TreeID::is_deleted_root(&tree_id) {
-            return None;
-        }
-
-        let mut ans = None;
-        if let Some(set) = self.tree.get(&tree_id) {
-            for op in set.iter().rev() {
-                if op.effected {
-                    ans = Some(op);
-                    break;
-                }
-            }
-        }
-
-        ans
+        self.last_effective_move(tree_id)
+            .map_or((TreeParentId::Unexist, None, IdFull::NONE_ID), |op| {
+                (op.op.parent_id(), op.op.fractional_index(), op.id)
+            })
     }
 
     fn get_children_with_id(
@@ -686,19 +630,18 @@ impl TreeCacheForDiff {
             return vec![];
         };
         let mut ans = Vec::with_capacity(children_ids.len());
-        for child in children_ids.iter() {
-            let Some(op) = self.get_last_effective_move(*child) else {
-                panic!("child {:?} has no last effective move", child);
-            };
-
+        for &child in children_ids.iter() {
+            let op = self
+                .last_effective_move(child)
+                .unwrap_or_else(|| panic!("child {child:?} has no last effective move"));
             assert_eq!(op.op.parent_id(), parent);
-            ans.push((*child, op.op.fractional_index().clone(), op.id_full()));
+            ans.push((child, op.op.fractional_index(), op.id));
         }
         // The children should be sorted by the position.
         // If the fractional index is the same, then sort by the lamport and peer.
         ans.sort_by(|a, b| {
             a.1.cmp(&b.1)
-                .then(a.2.lamport.cmp(&b.2.lamport).then(a.2.peer.cmp(&b.2.peer)))
+                .then_with(|| (a.2.lamport, a.2.peer).cmp(&(b.2.lamport, b.2.peer)))
         });
         ans
     }
@@ -721,29 +664,25 @@ impl TreeParentToChildrenCache {
         new_parent: TreeParentId,
     ) {
         if !old_parent.is_unexist() {
-            let removed = if let Some(children) = self.cache.get_mut(&old_parent) {
-                children.remove(&target)
-            } else {
-                false
-            };
-
-            if !removed {
-                let removed = self
+            let removed = self
+                .cache
+                .get_mut(&old_parent)
+                .is_some_and(|children| children.remove(&target))
+                || self
                     .cache
                     .values_mut()
                     .any(|children| children.remove(&target));
-                assert!(
-                    removed,
-                    "target {target:?} should be present in TreeParentToChildrenCache before moving from {old_parent:?} to {new_parent:?}",
-                );
-            }
+            assert!(
+                removed,
+                "target {target:?} should be present in TreeParentToChildrenCache before moving from {old_parent:?} to {new_parent:?}",
+            );
         }
         self.cache.entry(new_parent).or_default().insert(target);
     }
 }
 
-impl TreeDiffCalculator {
-    pub(crate) fn estimated_bytes(&self) -> usize {
+impl DiffCalculatorMemory for TreeDiffCalculator {
+    fn estimated_bytes(&self) -> usize {
         let mode_bytes = match &self.mode {
             TreeDiffCalculatorMode::Crdt => 0,
             TreeDiffCalculatorMode::Linear(delta)
@@ -752,6 +691,10 @@ impl TreeDiffCalculator {
             }
         };
         std::mem::size_of::<Self>().saturating_add(mode_bytes)
+    }
+
+    fn release_transient_memory(&mut self, idx: ContainerIdx) {
+        *self = Self::new(idx);
     }
 }
 

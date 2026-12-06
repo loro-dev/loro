@@ -127,33 +127,53 @@ fn values_eq_map(a: &LoroMapValue, b: &LoroMapValue) -> bool {
                 .all(|(k, a)| b.get(k).is_some_and(|b| values_eq(a, b))))
 }
 
-impl From<Vec<u8>> for LoroBinaryValue {
-    fn from(value: Vec<u8>) -> Self {
-        LoroBinaryValue(Arc::new(value))
-    }
+macro_rules! impl_loro_arc_wrapper {
+    ($name:ident, $inner:ty, move) => {
+        impl_loro_arc_wrapper!(@common $name, $inner);
+        impl $name {
+            pub fn unwrap(self) -> $inner {
+                Arc::try_unwrap(self.0).unwrap_or_else(|arc| (*arc).clone())
+            }
+        }
+    };
+    ($name:ident, $inner:ty, take) => {
+        impl_loro_arc_wrapper!(@common $name, $inner);
+        impl $name {
+            pub fn unwrap(mut self) -> $inner {
+                Arc::try_unwrap(std::mem::take(&mut self.0)).unwrap_or_else(|arc| (*arc).clone())
+            }
+        }
+    };
+    (@common $name:ident, $inner:ty) => {
+        impl From<$inner> for $name {
+            fn from(value: $inner) -> Self {
+                Self(Arc::new(value))
+            }
+        }
+
+        impl std::ops::Deref for $name {
+            type Target = $inner;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl $name {
+            pub fn make_mut(&mut self) -> &mut $inner {
+                Arc::make_mut(&mut self.0)
+            }
+        }
+    };
 }
 
-impl From<String> for LoroStringValue {
-    fn from(value: String) -> Self {
-        LoroStringValue(Arc::new(value))
-    }
-}
+impl_loro_arc_wrapper!(LoroBinaryValue, Vec<u8>, move);
+impl_loro_arc_wrapper!(LoroStringValue, String, move);
+impl_loro_arc_wrapper!(LoroListValue, Vec<LoroValue>, take);
+impl_loro_arc_wrapper!(LoroMapValue, FxHashMap<String, LoroValue>, take);
 
 impl From<&str> for LoroStringValue {
     fn from(value: &str) -> Self {
         LoroStringValue(Arc::new(value.to_string()))
-    }
-}
-
-impl From<Vec<LoroValue>> for LoroListValue {
-    fn from(value: Vec<LoroValue>) -> Self {
-        LoroListValue(Arc::new(value))
-    }
-}
-
-impl From<FxHashMap<String, LoroValue>> for LoroMapValue {
-    fn from(value: FxHashMap<String, LoroValue>) -> Self {
-        LoroMapValue(Arc::new(value))
     }
 }
 
@@ -169,96 +189,10 @@ impl From<Vec<(String, LoroValue)>> for LoroMapValue {
     }
 }
 
-impl std::ops::Deref for LoroBinaryValue {
-    type Target = Vec<u8>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for LoroStringValue {
-    type Target = String;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for LoroListValue {
-    type Target = Vec<LoroValue>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for LoroMapValue {
-    type Target = FxHashMap<String, LoroValue>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl LoroBinaryValue {
-    pub fn make_mut(&mut self) -> &mut Vec<u8> {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-impl LoroStringValue {
-    pub fn make_mut(&mut self) -> &mut String {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
 impl LoroListValue {
-    pub fn make_mut(&mut self) -> &mut Vec<LoroValue> {
-        Arc::make_mut(&mut self.0)
-    }
-
     /// The shared list, without copying it.
     pub fn into_arc(mut self) -> Arc<Vec<LoroValue>> {
         std::mem::take(&mut self.0)
-    }
-}
-
-impl LoroMapValue {
-    pub fn make_mut(&mut self) -> &mut FxHashMap<String, LoroValue> {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-impl LoroBinaryValue {
-    pub fn unwrap(self) -> Vec<u8> {
-        match Arc::try_unwrap(self.0) {
-            Ok(v) => v,
-            Err(arc) => (*arc).clone(),
-        }
-    }
-}
-
-impl LoroStringValue {
-    pub fn unwrap(self) -> String {
-        match Arc::try_unwrap(self.0) {
-            Ok(v) => v,
-            Err(arc) => (*arc).clone(),
-        }
-    }
-}
-
-impl LoroListValue {
-    pub fn unwrap(mut self) -> Vec<LoroValue> {
-        match Arc::try_unwrap(std::mem::take(&mut self.0)) {
-            Ok(v) => v,
-            Err(arc) => (*arc).clone(),
-        }
-    }
-}
-
-impl LoroMapValue {
-    pub fn unwrap(mut self) -> FxHashMap<String, LoroValue> {
-        match Arc::try_unwrap(std::mem::take(&mut self.0)) {
-            Ok(v) => v,
-            Err(arc) => (*arc).clone(),
-        }
     }
 }
 
@@ -451,15 +385,15 @@ impl LoroValue {
 
     pub fn is_empty_collection(&self) -> bool {
         match self {
-            LoroValue::Null => false,
-            LoroValue::Bool(_) => false,
-            LoroValue::Double(_) => false,
-            LoroValue::I64(_) => false,
-            LoroValue::Binary(loro_binary_value) => loro_binary_value.is_empty(),
-            LoroValue::String(loro_string_value) => loro_string_value.is_empty(),
-            LoroValue::List(loro_list_value) => loro_list_value.is_empty(),
-            LoroValue::Map(loro_map_value) => loro_map_value.is_empty(),
-            LoroValue::Container(_) => false,
+            LoroValue::Binary(v) => v.is_empty(),
+            LoroValue::String(v) => v.is_empty(),
+            LoroValue::List(v) => v.is_empty(),
+            LoroValue::Map(v) => v.is_empty(),
+            LoroValue::Null
+            | LoroValue::Bool(_)
+            | LoroValue::Double(_)
+            | LoroValue::I64(_)
+            | LoroValue::Container(_) => false,
         }
     }
 }
@@ -486,26 +420,31 @@ impl Index<usize> for LoroValue {
     }
 }
 
-impl TryFrom<LoroValue> for bool {
-    type Error = &'static str;
+macro_rules! impl_try_from_loro_value {
+    ($($ty:ty => $variant:ident ($bind:ident => $expr:expr), $err:literal;)*) => {
+        $(
+            impl TryFrom<LoroValue> for $ty {
+                type Error = &'static str;
 
-    fn try_from(value: LoroValue) -> Result<Self, Self::Error> {
-        match value {
-            LoroValue::Bool(v) => Ok(v),
-            _ => Err("not a bool"),
-        }
-    }
+                fn try_from(value: LoroValue) -> Result<Self, Self::Error> {
+                    match value {
+                        LoroValue::$variant($bind) => Ok($expr),
+                        _ => Err($err),
+                    }
+                }
+            }
+        )*
+    };
 }
 
-impl TryFrom<LoroValue> for f64 {
-    type Error = &'static str;
-
-    fn try_from(value: LoroValue) -> Result<Self, Self::Error> {
-        match value {
-            LoroValue::Double(v) => Ok(v),
-            _ => Err("not a double"),
-        }
-    }
+impl_try_from_loro_value! {
+    bool => Bool(v => v), "not a bool";
+    f64 => Double(v => v), "not a double";
+    Arc<Vec<u8>> => Binary(v => Arc::clone(&v.0)), "not a binary";
+    Arc<String> => String(v => Arc::clone(&v.0)), "not a string";
+    Arc<Vec<LoroValue>> => List(v => Arc::clone(&v.0)), "not a list";
+    Arc<FxHashMap<String, LoroValue>> => Map(v => Arc::clone(&v.0)), "not a map";
+    ContainerID => Container(v => v), "not a container";
 }
 
 impl TryFrom<LoroValue> for i32 {
@@ -515,61 +454,6 @@ impl TryFrom<LoroValue> for i32 {
         match value {
             LoroValue::I64(v) => i32::try_from(v).map_err(|_| "i64 out of i32 range"),
             _ => Err("not a i32"),
-        }
-    }
-}
-
-impl TryFrom<LoroValue> for Arc<Vec<u8>> {
-    type Error = &'static str;
-
-    fn try_from(value: LoroValue) -> Result<Self, Self::Error> {
-        match value {
-            LoroValue::Binary(v) => Ok(Arc::clone(&v.0)),
-            _ => Err("not a binary"),
-        }
-    }
-}
-
-impl TryFrom<LoroValue> for Arc<String> {
-    type Error = &'static str;
-
-    fn try_from(value: LoroValue) -> Result<Self, Self::Error> {
-        match value {
-            LoroValue::String(v) => Ok(Arc::clone(&v.0)),
-            _ => Err("not a string"),
-        }
-    }
-}
-
-impl TryFrom<LoroValue> for Arc<Vec<LoroValue>> {
-    type Error = &'static str;
-
-    fn try_from(value: LoroValue) -> Result<Self, Self::Error> {
-        match value {
-            LoroValue::List(v) => Ok(Arc::clone(&v.0)),
-            _ => Err("not a list"),
-        }
-    }
-}
-
-impl TryFrom<LoroValue> for Arc<FxHashMap<String, LoroValue>> {
-    type Error = &'static str;
-
-    fn try_from(value: LoroValue) -> Result<Self, Self::Error> {
-        match value {
-            LoroValue::Map(v) => Ok(Arc::clone(&v.0)),
-            _ => Err("not a map"),
-        }
-    }
-}
-
-impl TryFrom<LoroValue> for ContainerID {
-    type Error = &'static str;
-
-    fn try_from(value: LoroValue) -> Result<Self, Self::Error> {
-        match value {
-            LoroValue::Container(v) => Ok(v),
-            _ => Err("not a container"),
         }
     }
 }
@@ -640,63 +524,37 @@ impl<S: Into<String>, M> From<HashMap<S, LoroValue, M>> for LoroValue {
     }
 }
 
-impl From<Vec<u8>> for LoroValue {
-    fn from(vec: Vec<u8>) -> Self {
-        LoroValue::Binary(vec.into())
-    }
+macro_rules! impl_from_for_loro_value {
+    ($($ty:ty => |$v:ident| $expr:expr;)*) => {
+        $(
+            impl From<$ty> for LoroValue {
+                fn from($v: $ty) -> Self {
+                    $expr
+                }
+            }
+        )*
+    };
 }
 
-impl From<&'_ [u8]> for LoroValue {
-    fn from(vec: &[u8]) -> Self {
-        LoroValue::Binary(vec.to_vec().into())
-    }
+impl_from_for_loro_value! {
+    Vec<u8> => |v| LoroValue::Binary(v.into());
+    &[u8] => |v| LoroValue::Binary(v.to_vec().into());
+    i32 => |v| LoroValue::I64(v as i64);
+    u32 => |v| LoroValue::I64(v as i64);
+    i64 => |v| LoroValue::I64(v);
+    u16 => |v| LoroValue::I64(v as i64);
+    i16 => |v| LoroValue::I64(v as i64);
+    f64 => |v| LoroValue::Double(v);
+    bool => |v| LoroValue::Bool(v);
+    &str => |v| LoroValue::String(v.to_string().into());
+    String => |v| LoroValue::String(v.into());
+    &[LoroValue] => |v| LoroValue::List(v.to_vec().into());
+    ContainerID => |v| LoroValue::Container(v);
 }
 
 impl<const N: usize> From<&'_ [u8; N]> for LoroValue {
     fn from(vec: &[u8; N]) -> Self {
         LoroValue::Binary(vec.to_vec().into())
-    }
-}
-
-impl From<i32> for LoroValue {
-    fn from(v: i32) -> Self {
-        LoroValue::I64(v as i64)
-    }
-}
-
-impl From<u32> for LoroValue {
-    fn from(v: u32) -> Self {
-        LoroValue::I64(v as i64)
-    }
-}
-
-impl From<i64> for LoroValue {
-    fn from(v: i64) -> Self {
-        LoroValue::I64(v)
-    }
-}
-
-impl From<u16> for LoroValue {
-    fn from(v: u16) -> Self {
-        LoroValue::I64(v as i64)
-    }
-}
-
-impl From<i16> for LoroValue {
-    fn from(v: i16) -> Self {
-        LoroValue::I64(v as i64)
-    }
-}
-
-impl From<f64> for LoroValue {
-    fn from(v: f64) -> Self {
-        LoroValue::Double(v)
-    }
-}
-
-impl From<bool> for LoroValue {
-    fn from(v: bool) -> Self {
-        LoroValue::Bool(v)
     }
 }
 
@@ -707,36 +565,21 @@ impl<T: Into<LoroValue>> From<Vec<T>> for LoroValue {
     }
 }
 
-impl From<&str> for LoroValue {
-    fn from(v: &str) -> Self {
-        LoroValue::String(v.to_string().into())
-    }
-}
-
-impl From<String> for LoroValue {
-    fn from(v: String) -> Self {
-        LoroValue::String(v.into())
-    }
-}
-
-impl<'a> From<&'a [LoroValue]> for LoroValue {
-    fn from(v: &'a [LoroValue]) -> Self {
-        LoroValue::List(v.to_vec().into())
-    }
-}
-
-impl From<ContainerID> for LoroValue {
-    fn from(v: ContainerID) -> Self {
-        LoroValue::Container(v)
-    }
-}
-
 impl LoroValue {
     /// Iteratively estimates the in-memory footprint (stack header + heap allocations)
     /// of this value without risking stack overflow on deeply nested structures.
     pub fn estimated_heap_bytes(&self) -> usize {
+        self.estimated_heap_bytes_capped(usize::MAX)
+    }
+
+    /// Like [`Self::estimated_heap_bytes`], stopping early once the accumulated estimate
+    /// reaches or exceeds `cap`.
+    pub fn estimated_heap_bytes_capped(&self, cap: usize) -> usize {
         const ARC_HEADER_BYTES: usize = 16;
         let mut total = std::mem::size_of::<Self>();
+        if total >= cap {
+            return total;
+        }
         let mut stack: SmallVec<[&LoroValue; 8]> = smallvec::smallvec![self];
         while let Some(v) = stack.pop() {
             match v {
@@ -758,21 +601,30 @@ impl LoroValue {
                     total = total
                         .saturating_add(ARC_HEADER_BYTES)
                         .saturating_add(std::mem::size_of::<Vec<LoroValue>>())
-                        .saturating_add(list.capacity() * std::mem::size_of::<LoroValue>());
+                        .saturating_add(
+                            list.capacity()
+                                .saturating_mul(std::mem::size_of::<LoroValue>()),
+                        );
+                    if total >= cap {
+                        return total;
+                    }
                     stack.extend(list.iter());
                 }
                 LoroValue::Map(map) => {
                     total = total
                         .saturating_add(ARC_HEADER_BYTES)
                         .saturating_add(std::mem::size_of::<FxHashMap<String, LoroValue>>())
-                        .saturating_add(
-                            map.len()
-                                * (std::mem::size_of::<String>()
-                                    + std::mem::size_of::<LoroValue>()
-                                    + 16),
-                        );
+                        .saturating_add(map.len().saturating_mul(
+                            std::mem::size_of::<String>() + std::mem::size_of::<LoroValue>() + 16,
+                        ));
+                    if total >= cap {
+                        return total;
+                    }
                     for (k, child) in map.iter() {
                         total = total.saturating_add(k.capacity());
+                        if total >= cap {
+                            return total;
+                        }
                         stack.push(child);
                     }
                 }
@@ -781,6 +633,9 @@ impl LoroValue {
                         total = total.saturating_add(name.len());
                     }
                 }
+            }
+            if total >= cap {
+                return total;
             }
         }
         total
@@ -1022,6 +877,35 @@ pub fn try_decode_loro_binary_string(s: &str) -> Option<Vec<u8>> {
         .and_then(|b64| decode_loro_binary_base64(b64).ok())
 }
 
+fn serialize_human_readable<S: serde::Serializer>(
+    value: &LoroValue,
+    serializer: S,
+    json_schema: bool,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        LoroValue::Null => serializer.serialize_unit(),
+        LoroValue::Bool(b) => serializer.serialize_bool(*b),
+        LoroValue::Double(d) => serializer.serialize_f64(*d),
+        LoroValue::I64(i) => serializer.serialize_i64(*i),
+        LoroValue::String(s) => serializer.serialize_str(s),
+        LoroValue::Binary(b) if json_schema => {
+            serializer.serialize_str(&encode_loro_binary_string(b))
+        }
+        LoroValue::Binary(b) => serializer.collect_seq(b.iter()),
+        LoroValue::List(l) if json_schema => {
+            serializer.collect_seq(l.iter().map(JsonSchemaValueRef))
+        }
+        LoroValue::List(l) => serializer.collect_seq(l.iter()),
+        LoroValue::Map(m) if json_schema => {
+            serializer.collect_map(m.iter().map(|(k, v)| (k, JsonSchemaValueRef(v))))
+        }
+        LoroValue::Map(m) => serializer.collect_map(m.iter()),
+        LoroValue::Container(id) => {
+            serializer.serialize_str(&format!("{LORO_CONTAINER_ID_PREFIX}{id}"))
+        }
+    }
+}
+
 struct JsonSchemaValueRef<'a>(&'a LoroValue);
 
 impl Serialize for JsonSchemaValueRef<'_> {
@@ -1032,21 +916,7 @@ impl Serialize for JsonSchemaValueRef<'_> {
         if !serializer.is_human_readable() {
             return self.0.serialize(serializer);
         }
-        match self.0 {
-            LoroValue::Null => serializer.serialize_unit(),
-            LoroValue::Bool(b) => serializer.serialize_bool(*b),
-            LoroValue::Double(d) => serializer.serialize_f64(*d),
-            LoroValue::I64(i) => serializer.serialize_i64(*i),
-            LoroValue::String(s) => serializer.serialize_str(s),
-            LoroValue::Binary(b) => serializer.serialize_str(&encode_loro_binary_string(b)),
-            LoroValue::List(l) => serializer.collect_seq(l.iter().map(JsonSchemaValueRef)),
-            LoroValue::Map(m) => {
-                serializer.collect_map(m.iter().map(|(k, v)| (k, JsonSchemaValueRef(v))))
-            }
-            LoroValue::Container(id) => {
-                serializer.serialize_str(&format!("{LORO_CONTAINER_ID_PREFIX}{id}"))
-            }
-        }
+        serialize_human_readable(self.0, serializer, true)
     }
 }
 
@@ -1077,20 +947,7 @@ impl Serialize for LoroValue {
         S: serde::Serializer,
     {
         if serializer.is_human_readable() {
-            // json type
-            match self {
-                LoroValue::Null => serializer.serialize_unit(),
-                LoroValue::Bool(b) => serializer.serialize_bool(*b),
-                LoroValue::Double(d) => serializer.serialize_f64(*d),
-                LoroValue::I64(i) => serializer.serialize_i64(*i),
-                LoroValue::String(s) => serializer.serialize_str(s),
-                LoroValue::Binary(b) => serializer.collect_seq(b.iter()),
-                LoroValue::List(l) => serializer.collect_seq(l.iter()),
-                LoroValue::Map(m) => serializer.collect_map(m.iter()),
-                LoroValue::Container(id) => {
-                    serializer.serialize_str(&format!("{LORO_CONTAINER_ID_PREFIX}{id}"))
-                }
-            }
+            serialize_human_readable(self, serializer, false)
         } else {
             // binary type
             match self {
@@ -1105,7 +962,6 @@ impl Serialize for LoroValue {
                 LoroValue::String(s) => {
                     serializer.serialize_newtype_variant("LoroValue", 4, "String", &**s)
                 }
-
                 LoroValue::List(l) => {
                     serializer.serialize_newtype_variant("LoroValue", 5, "List", &**l)
                 }
@@ -1123,30 +979,44 @@ impl Serialize for LoroValue {
     }
 }
 
+impl LoroValue {
+    pub fn deserialize_with_max_depth<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+        max_depth: usize,
+    ) -> Result<LoroValue, D::Error> {
+        LoroValueSeed {
+            remaining_depth: max_depth,
+            max_depth,
+        }
+        .deserialize(deserializer)
+    }
+}
+
 impl<'de> Deserialize<'de> for LoroValue {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        LoroValueSeed {
-            remaining_depth: MAX_DEPTH,
-        }
-        .deserialize(deserializer)
+        Self::deserialize_with_max_depth(deserializer, MAX_DEPTH)
     }
 }
 
 #[derive(Clone, Copy)]
 struct LoroValueSeed {
     remaining_depth: usize,
+    max_depth: usize,
 }
 
 impl LoroValueSeed {
     fn nested<E: serde::de::Error>(self) -> Result<Self, E> {
         Ok(Self {
-            remaining_depth: self
-                .remaining_depth
-                .checked_sub(1)
-                .ok_or_else(|| E::custom("LoroValue nesting depth exceeds 128"))?,
+            remaining_depth: self.remaining_depth.checked_sub(1).ok_or_else(|| {
+                E::custom(format_args!(
+                    "LoroValue nesting depth exceeds {}",
+                    self.max_depth
+                ))
+            })?,
+            max_depth: self.max_depth,
         })
     }
 }
@@ -1203,6 +1073,20 @@ impl<'de> DeserializeSeed<'de> for LoroCollectionSeed {
     }
 }
 
+fn parse_prefixed_str<E: serde::de::Error>(v: &str) -> Result<Option<LoroValue>, E> {
+    if let Some(b64) = v.strip_prefix(LORO_BINARY_PREFIX) {
+        return decode_loro_binary_base64(b64)
+            .map(|bytes| Some(LoroValue::Binary(bytes.into())))
+            .map_err(E::custom);
+    }
+    if let Some(id) = v.strip_prefix(LORO_CONTAINER_ID_PREFIX) {
+        return ContainerID::try_from(id)
+            .map(|cid| Some(LoroValue::Container(cid)))
+            .map_err(|_| E::custom("Invalid container id"));
+    }
+    Ok(None)
+}
+
 impl<'de> serde::de::Visitor<'de> for LoroValueVisitor {
     type Value = LoroValue;
 
@@ -1210,98 +1094,41 @@ impl<'de> serde::de::Visitor<'de> for LoroValueVisitor {
         formatter.write_str("a LoroValue")
     }
 
-    fn visit_unit<E>(self) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
         Ok(LoroValue::Null)
     }
 
-    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
         Ok(LoroValue::Bool(v))
     }
 
-    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
         Ok(LoroValue::I64(v))
     }
 
-    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
         Ok(i64::try_from(v)
             .map(LoroValue::I64)
             .unwrap_or_else(|_| LoroValue::Double(v as f64)))
     }
 
-    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
         Ok(LoroValue::Double(v))
     }
 
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        if let Some(b64) = v.strip_prefix(LORO_BINARY_PREFIX) {
-            let bytes = decode_loro_binary_base64(b64).map_err(E::custom)?;
-            return Ok(LoroValue::Binary(bytes.into()));
-        }
-        if let Some(id) = v.strip_prefix(LORO_CONTAINER_ID_PREFIX) {
-            return Ok(LoroValue::Container(
-                ContainerID::try_from(id)
-                    .map_err(|_| serde::de::Error::custom("Invalid container id"))?,
-            ));
-        }
-        Ok(LoroValue::String(v.to_owned().into()))
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(parse_prefixed_str(v)?.unwrap_or_else(|| LoroValue::String(v.to_owned().into())))
     }
 
-    fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        if let Some(b64) = v.strip_prefix(LORO_BINARY_PREFIX) {
-            let bytes = decode_loro_binary_base64(b64).map_err(E::custom)?;
-            return Ok(LoroValue::Binary(bytes.into()));
-        }
-        if let Some(id) = v.strip_prefix(LORO_CONTAINER_ID_PREFIX) {
-            return Ok(LoroValue::Container(
-                ContainerID::try_from(id)
-                    .map_err(|_| serde::de::Error::custom("Invalid container id"))?,
-            ));
-        }
-
-        Ok(LoroValue::String(v.into()))
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(parse_prefixed_str(&v)?.unwrap_or_else(|| LoroValue::String(v.into())))
     }
 
-    fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        let binary = Vec::from_iter(v.iter().copied());
-        Ok(LoroValue::Binary(binary.into()))
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        Ok(LoroValue::Binary(v.to_vec().into()))
     }
 
-    fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        let binary = Vec::from_iter(v.iter().copied());
-        Ok(LoroValue::Binary(binary.into()))
-    }
-
-    fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
+    fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
         Ok(LoroValue::Binary(v.into()))
     }
 
@@ -1556,6 +1383,8 @@ mod stack_safety_tests {
                 let deep = nested(100_000);
                 let deep_bytes = deep.estimated_heap_bytes();
                 assert!(deep_bytes > 100_000 * std::mem::size_of::<LoroValue>());
+                assert!(deep.estimated_heap_bytes_capped(1024) >= 1024);
+                assert!(deep.estimated_heap_bytes_capped(1024) < deep_bytes);
             })
             .unwrap()
             .join()

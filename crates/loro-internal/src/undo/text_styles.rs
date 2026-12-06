@@ -133,7 +133,12 @@ pub(crate) fn restyle_text_diffs(
             }
             state.with_state_mut(idx, |state| {
                 state.as_richtext_state_mut().and_then(|text| {
-                    text.undo_style_overrides(in_step, may_revert, &styled, has_step_ops)
+                    text.inner_mut().undo_style_overrides(
+                        in_step,
+                        may_revert,
+                        &styled,
+                        has_step_ops,
+                    )
                 })
             })
         };

@@ -9,7 +9,7 @@ use std::sync::{
     Arc,
 };
 
-use loro::{ExportMode, LoroDoc, LoroMap, LoroText, ToJson, TreeParentId, UndoManager};
+use loro::{ExportMode, LoroDoc, LoroText, ToJson, TreeParentId, UndoManager};
 use serde_json::json;
 
 fn peer(id: u64) -> LoroDoc {

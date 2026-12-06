@@ -54,35 +54,11 @@ impl MovableListHandler {
         >,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
     ) -> LoroResult<()> {
-        {
-            // Test whether the delta is valid
-            let len = self.len();
-            let mut index = 0;
-            for delta_item in delta.iter() {
-                match delta_item {
-                    loro_delta::DeltaItem::Retain { len, .. } => {
-                        index += *len;
-                    }
-                    loro_delta::DeltaItem::Replace { delete, .. } => {
-                        index += *delete;
-                    }
-                }
-
-                if index > len {
-                    return Err(LoroError::OutOfBound {
-                        pos: index,
-                        len,
-                        info: "apply_delta".into(),
-                    });
-                }
-            }
-        }
-
         if let MaybeDetached::Detached(_) = &self.inner {
             unimplemented!();
         }
 
-        let plan = self.plan_moves(&delta, container_remap)?;
+        let plan = self.plan_moves(&delta, container_remap, true)?;
         self.delete_unclaimed(&plan)?;
         self.place_inserted_values(&delta, container_remap, plan)
     }
@@ -94,30 +70,47 @@ impl MovableListHandler {
             crate::event::ListDeltaMeta,
         >,
         container_remap: &FxHashMap<ContainerID, ContainerID>,
+        check_bounds: bool,
     ) -> LoroResult<MovePlan> {
         let mut deleted = Vec::new();
         let mut deleted_children: FxHashMap<ContainerID, usize> = FxHashMap::default();
         self.with_state(|state| {
             let list = state.as_movable_list_state().unwrap();
+            let len = list.len();
             let mut index = 0;
             for delta_item in delta.iter() {
                 match delta_item {
-                    loro_delta::DeltaItem::Retain { len, .. } => {
-                        index += *len;
+                    loro_delta::DeltaItem::Retain { len: n, .. } => {
+                        index += *n;
                     }
                     loro_delta::DeltaItem::Replace { delete, .. } => {
-                        if *delete == 0 {
-                            continue;
-                        }
-
-                        for i in index..index + *delete {
-                            if let Some(LoroValue::Container(c)) = list.get(i, IndexType::ForUser) {
-                                deleted_children.insert(c.clone(), i);
+                        if *delete > 0 {
+                            let end = index + *delete;
+                            if check_bounds && end > len {
+                                return Err(LoroError::OutOfBound {
+                                    pos: end,
+                                    len,
+                                    info: "apply_delta".into(),
+                                });
                             }
+                            for i in index..end {
+                                if let Some(LoroValue::Container(c)) =
+                                    list.get(i, IndexType::ForUser)
+                                {
+                                    deleted_children.insert(c.clone(), i);
+                                }
+                            }
+                            deleted.push(index..end);
+                            index = end;
                         }
-                        deleted.push(index..index + *delete);
-                        index += *delete;
                     }
+                }
+                if check_bounds && index > len {
+                    return Err(LoroError::OutOfBound {
+                        pos: index,
+                        len,
+                        info: "apply_delta".into(),
+                    });
                 }
             }
             Ok(())
@@ -131,7 +124,7 @@ impl MovableListHandler {
                     continue;
                 };
                 for v in value.iter() {
-                    let Some(mut id) = inserted_container_id(v) else {
+                    let Some(mut id) = v.container_id() else {
                         continue;
                     };
                     if !deleted_children.contains_key(&id) {
@@ -226,14 +219,13 @@ impl MovableListHandler {
                     }
 
                     for v in value.iter() {
-                        let id = match v {
-                            ValueOrHandler::Value(LoroValue::Container(id)) => id.clone(),
-                            ValueOrHandler::Handler(h) => h.id(),
-                            ValueOrHandler::Value(v) => {
-                                self.insert(cursor, v.clone())?;
-                                cursor += 1;
-                                continue;
-                            }
+                        let Some(id) = v.container_id() else {
+                            let ValueOrHandler::Value(v) = v else {
+                                unreachable!();
+                            };
+                            self.insert(cursor, v.clone())?;
+                            cursor += 1;
+                            continue;
                         };
 
                         match claims.next().flatten() {
@@ -252,10 +244,8 @@ impl MovableListHandler {
                                 }
                             }
                             None => {
-                                let mut id = id;
-                                while let Some(new_id) = container_remap.get(&id) {
-                                    id = new_id.clone();
-                                }
+                                let (id, _) =
+                                    crate::loro::resolve_container_remap(id, container_remap);
                                 if !attr.from_move || !self.contains_child(&id)? {
                                     let new_handler = self.insert_container(
                                         cursor,
@@ -300,7 +290,7 @@ impl MovableListHandler {
         >,
         container_remap: &FxHashMap<ContainerID, ContainerID>,
     ) -> LoroResult<Option<ContainerID>> {
-        let plan = self.plan_moves(delta, container_remap)?;
+        let plan = self.plan_moves(delta, container_remap, false)?;
         let mut claims = plan.claims.iter();
         // Children deleted by the delta and not claimed; only read when needed
         let mut deleted_unclaimed: Option<FxHashSet<ContainerID>> = None;
@@ -308,14 +298,11 @@ impl MovableListHandler {
             let loro_delta::DeltaItem::Replace { value, attr, .. } = delta_item else {
                 continue;
             };
-            for id in value.iter().filter_map(inserted_container_id) {
+            for id in value.iter().filter_map(ValueOrHandler::container_id) {
                 if claims.next().is_some_and(|c| c.is_some()) || !id.is_unknown() {
                     continue;
                 }
-                let mut id = id;
-                while let Some(new_id) = container_remap.get(&id) {
-                    id = new_id.clone();
-                }
+                let (id, _) = crate::loro::resolve_container_remap(id, container_remap);
                 if attr.from_move && self.contains_child(&id)? {
                     let deleted_unclaimed = match &mut deleted_unclaimed {
                         Some(x) => x,
@@ -349,13 +336,5 @@ impl MovableListHandler {
 
     fn contains_child(&self, id: &ContainerID) -> LoroResult<bool> {
         self.with_state(|state| Ok(state.contains_child(id)))
-    }
-}
-
-fn inserted_container_id(v: &ValueOrHandler) -> Option<ContainerID> {
-    match v {
-        ValueOrHandler::Value(LoroValue::Container(id)) => Some(id.clone()),
-        ValueOrHandler::Handler(h) => Some(h.id()),
-        ValueOrHandler::Value(_) => None,
     }
 }

@@ -1,15 +1,69 @@
 mod budget;
-mod fast_json;
 mod js_fallback;
+mod walker;
 
 use js_sys::{Array, Object};
 use loro_internal::{
-    loro_common::{ContainerID, LoroValue},
+    loro_common::{self, ContainerID, LoroValue},
     HandlerTrait, LoroDoc as InnerLoroDoc,
 };
 use wasm_bindgen::JsValue;
 
+pub(crate) use js_fallback::KeyCache;
+
 use crate::JsResult;
+
+pub(super) enum ScalarRef<'a> {
+    Null,
+    Bool(bool),
+    I64(i64),
+    F64(f64),
+    Str(&'a str),
+    Binary(&'a [u8]),
+    Container(&'a ContainerID),
+}
+
+impl<'a> ScalarRef<'a> {
+    #[inline]
+    pub(super) fn from_loro_value(value: &'a LoroValue) -> Option<Self> {
+        Some(match value {
+            LoroValue::Null => Self::Null,
+            LoroValue::Bool(b) => Self::Bool(*b),
+            LoroValue::I64(i) => Self::I64(*i),
+            LoroValue::Double(f) => Self::F64(*f),
+            LoroValue::String(s) => Self::Str(s),
+            LoroValue::Binary(b) => Self::Binary(b.as_slice()),
+            LoroValue::Container(id) => Self::Container(id),
+            LoroValue::List(_) | LoroValue::Map(_) => return None,
+        })
+    }
+}
+
+#[inline]
+pub(super) fn map_entry_child_cid(
+    parent_id: &ContainerID,
+    key: &str,
+    v: &LoroValue,
+) -> Option<ContainerID> {
+    if let Some(child_kind) = loro_common::parse_mergeable_marker(parent_id, key, v) {
+        Some(ContainerID::new_mergeable(parent_id, key, child_kind))
+    } else if let LoroValue::Container(child_cid) = v {
+        Some(child_cid.clone())
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(super) fn map_has_child<'a, K: AsRef<str> + 'a>(
+    parent_id: &ContainerID,
+    mut iter: impl Iterator<Item = (&'a K, &'a LoroValue)>,
+) -> bool {
+    iter.any(|(k, v)| {
+        matches!(v, LoroValue::Container(_))
+            || loro_common::parse_mergeable_marker(parent_id, k.as_ref(), v).is_some()
+    })
+}
 
 /// Convert the document state directly into a JS JSON value without allocating an
 /// intermediate whole-document deep `LoroValue` tree. Runs strictly iteratively
@@ -21,7 +75,7 @@ use crate::JsResult;
 /// memory-budget cap is encountered.
 pub(crate) fn doc_to_json_js_value(doc: &InnerLoroDoc) -> JsResult<JsValue> {
     doc.touch_access_tick();
-    if let Some(json) = fast_json::try_doc_to_json_string(doc)? {
+    if let Some(json) = budget::try_doc_to_json_string(doc)? {
         return js_sys::JSON::parse(&json);
     }
 
@@ -38,7 +92,7 @@ pub(crate) fn container_to_json_js_value(
     id: &ContainerID,
 ) -> JsResult<JsValue> {
     doc.touch_access_tick();
-    if let Some(json) = fast_json::try_container_to_json_string(doc, id)? {
+    if let Some(json) = budget::try_container_to_json_string(doc, id)? {
         return js_sys::JSON::parse(&json);
     }
 
@@ -66,11 +120,13 @@ pub(crate) fn loro_value_to_js_fast(value: LoroValue) -> JsResult<JsValue> {
         LoroValue::Map(_) => return Ok(Object::new().into()),
         LoroValue::List(_) => return Ok(Array::new().into()),
         other => {
-            return Ok(js_fallback::scalar_to_js_or_none(other).unwrap_or(JsValue::NULL));
+            return Ok(ScalarRef::from_loro_value(other)
+                .map(js_fallback::scalar_ref_to_js)
+                .unwrap_or(JsValue::NULL));
         }
     }
 
-    if let Some(json) = fast_json::try_plain_value_to_json_string(&value) {
+    if let Some(json) = budget::try_plain_value_to_json_string(&value) {
         return js_sys::JSON::parse(&json);
     }
     js_fallback::materialize_plain_value(&value)

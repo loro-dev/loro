@@ -134,108 +134,73 @@ impl<'a> From<&'a ContainerDiffInner> for ContainerDiff<'a> {
     }
 }
 
-impl<'a> From<&'a DiffInner> for Diff<'a> {
-    fn from(value: &'a DiffInner) -> Self {
-        match value {
-            DiffInner::List(l) => {
-                let mut ans = Vec::new();
-                for item in l.iter() {
-                    match item {
-                        delta::DeltaItem::Retain { len, .. } => {
-                            ans.push(ListDiffItem::Retain { retain: *len });
+fn convert_diff_inner<'a, 'b>(
+    value: &'a DiffInner,
+    map_key: impl Fn(&'a str) -> Cow<'b, str>,
+    tree: impl FnOnce(&'a TreeDiff) -> Cow<'b, TreeDiff>,
+) -> Diff<'b> {
+    match value {
+        DiffInner::List(l) => {
+            let mut ans = Vec::new();
+            for item in l.iter() {
+                match item {
+                    delta::DeltaItem::Retain { len, .. } => {
+                        ans.push(ListDiffItem::Retain { retain: *len });
+                    }
+                    delta::DeltaItem::Replace {
+                        value,
+                        delete,
+                        attr,
+                    } => {
+                        if !value.is_empty() {
+                            ans.push(ListDiffItem::Insert {
+                                insert: value
+                                    .iter()
+                                    .map(|v| ValueOrContainer::from(v.clone()))
+                                    .collect(),
+                                is_move: attr.from_move,
+                            });
                         }
-                        delta::DeltaItem::Replace {
-                            value,
-                            delete,
-                            attr,
-                        } => {
-                            if !value.is_empty() {
-                                ans.push(ListDiffItem::Insert {
-                                    insert: value
-                                        .iter()
-                                        .map(|v| ValueOrContainer::from(v.clone()))
-                                        .collect(),
-                                    is_move: attr.from_move,
-                                });
-                            }
-                            if *delete > 0 {
-                                ans.push(ListDiffItem::Delete { delete: *delete });
-                            }
+                        if *delete > 0 {
+                            ans.push(ListDiffItem::Delete { delete: *delete });
                         }
                     }
                 }
+            }
 
-                Diff::List(ans)
-            }
-            DiffInner::Map(m) => Diff::Map(MapDelta {
-                updated: m
-                    .updated
-                    .iter()
-                    .map(|(k, v)| (Cow::Borrowed(k.as_str()), v.value.clone().map(|v| v.into())))
-                    .collect(),
-            }),
-            DiffInner::Text(t) => {
-                let text = TextDelta::from_text_diff(t.iter());
-                Diff::Text(text)
-            }
-            DiffInner::Tree(t) => Diff::Tree(Cow::Borrowed(t)),
-            #[cfg(feature = "counter")]
-            DiffInner::Counter(c) => Diff::Counter(*c),
-            DiffInner::Unknown => Diff::Unknown,
-            _ => todo!(),
+            Diff::List(ans)
         }
+        DiffInner::Map(m) => Diff::Map(MapDelta {
+            updated: m
+                .updated
+                .iter()
+                .map(|(k, v)| (map_key(k.as_str()), v.value.clone().map(|v| v.into())))
+                .collect(),
+        }),
+        DiffInner::Text(t) => Diff::Text(TextDelta::from_text_diff(t.iter())),
+        DiffInner::Tree(t) => Diff::Tree(tree(t)),
+        #[cfg(feature = "counter")]
+        DiffInner::Counter(c) => Diff::Counter(*c),
+        DiffInner::Unknown => Diff::Unknown,
+        _ => todo!(),
+    }
+}
+
+impl<'a> From<&'a DiffInner> for Diff<'a> {
+    fn from(value: &'a DiffInner) -> Self {
+        convert_diff_inner(value, Cow::Borrowed, Cow::Borrowed)
     }
 }
 
 impl From<DiffInner> for Diff<'static> {
     fn from(value: DiffInner) -> Self {
         match value {
-            DiffInner::List(l) => {
-                let mut ans = Vec::new();
-                for item in l.iter() {
-                    match item {
-                        delta::DeltaItem::Retain { len, .. } => {
-                            ans.push(ListDiffItem::Retain { retain: *len });
-                        }
-                        delta::DeltaItem::Replace {
-                            value,
-                            delete,
-                            attr,
-                        } => {
-                            if !value.is_empty() {
-                                ans.push(ListDiffItem::Insert {
-                                    insert: value
-                                        .iter()
-                                        .map(|v| ValueOrContainer::from(v.clone()))
-                                        .collect(),
-                                    is_move: attr.from_move,
-                                });
-                            }
-                            if *delete > 0 {
-                                ans.push(ListDiffItem::Delete { delete: *delete });
-                            }
-                        }
-                    }
-                }
-
-                Diff::List(ans)
-            }
-            DiffInner::Map(m) => Diff::Map(MapDelta {
-                updated: m
-                    .updated
-                    .iter()
-                    .map(|(k, v)| (Cow::Owned(k.to_string()), v.value.clone().map(|v| v.into())))
-                    .collect(),
-            }),
-            DiffInner::Text(t) => {
-                let text = TextDelta::from_text_diff(t.iter());
-                Diff::Text(text)
-            }
-            DiffInner::Tree(t) => Diff::Tree(Cow::Owned(t.clone())),
-            #[cfg(feature = "counter")]
-            DiffInner::Counter(c) => Diff::Counter(c),
-            DiffInner::Unknown => Diff::Unknown,
-            _ => todo!(),
+            DiffInner::Tree(t) => Diff::Tree(Cow::Owned(t)),
+            ref other => convert_diff_inner(
+                other,
+                |k| Cow::Owned(k.to_string()),
+                |t| Cow::Owned(t.clone()),
+            ),
         }
     }
 }
@@ -329,15 +294,22 @@ impl DiffBatch {
 
 fn validate_diff_for_apply(diff: &Diff<'_>) -> LoroResult<()> {
     let mut index = 0usize;
+    let mut advance = |len: usize| -> LoroResult<()> {
+        index = index
+            .checked_add(len)
+            .ok_or_else(|| LoroError::OutOfBound {
+                pos: usize::MAX,
+                len: usize::MAX,
+                info: "apply_diff".into(),
+            })?;
+        Ok(())
+    };
     match diff {
         Diff::Text(delta) => {
             for item in delta {
                 match item {
-                    TextDelta::Retain { retain, .. } => {
-                        index = checked_apply_diff_index_end(index, *retain)?;
-                    }
-                    TextDelta::Delete { delete } => {
-                        index = checked_apply_diff_index_end(index, *delete)?;
+                    TextDelta::Retain { retain: n, .. } | TextDelta::Delete { delete: n } => {
+                        advance(*n)?
                     }
                     TextDelta::Insert { .. } => {}
                 }
@@ -346,11 +318,8 @@ fn validate_diff_for_apply(diff: &Diff<'_>) -> LoroResult<()> {
         Diff::List(delta) => {
             for item in delta {
                 match item {
-                    ListDiffItem::Retain { retain } => {
-                        index = checked_apply_diff_index_end(index, *retain)?;
-                    }
-                    ListDiffItem::Delete { delete } => {
-                        index = checked_apply_diff_index_end(index, *delete)?;
+                    ListDiffItem::Retain { retain: n } | ListDiffItem::Delete { delete: n } => {
+                        advance(*n)?
                     }
                     ListDiffItem::Insert { .. } => {}
                 }
@@ -364,24 +333,14 @@ fn validate_diff_for_apply(diff: &Diff<'_>) -> LoroResult<()> {
     Ok(())
 }
 
-fn checked_apply_diff_index_end(pos: usize, len: usize) -> LoroResult<usize> {
-    pos.checked_add(len).ok_or_else(|| LoroError::OutOfBound {
-        pos: usize::MAX,
-        len: usize::MAX,
-        info: "apply_diff".into(),
-    })
-}
-
 impl From<InnerDiffBatch> for DiffBatch {
     fn from(value: InnerDiffBatch) -> Self {
-        let mut map =
-            FxHashMap::with_capacity_and_hasher(value.cid_to_events.len(), Default::default());
-        for (id, diff) in value.cid_to_events.into_iter() {
-            map.insert(id.clone(), diff.into());
-        }
-
         DiffBatch {
-            cid_to_events: map,
+            cid_to_events: value
+                .cid_to_events
+                .into_iter()
+                .map(|(id, diff)| (id, diff.into()))
+                .collect(),
             order: value.order,
             full_state: value.full_state,
         }
@@ -447,12 +406,14 @@ impl From<Diff<'static>> for DiffInner {
 
 impl From<DiffBatch> for InnerDiffBatch {
     fn from(value: DiffBatch) -> Self {
-        let mut map =
-            FxHashMap::with_capacity_and_hasher(value.cid_to_events.len(), Default::default());
-        for (id, diff) in value.cid_to_events.into_iter() {
-            map.insert(id.clone(), diff.into());
-        }
-
-        InnerDiffBatch::from_parts(map, value.order, value.full_state)
+        InnerDiffBatch::from_parts(
+            value
+                .cid_to_events
+                .into_iter()
+                .map(|(id, diff)| (id, diff.into()))
+                .collect(),
+            value.order,
+            value.full_state,
+        )
     }
 }

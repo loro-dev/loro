@@ -1,28 +1,13 @@
 #![cfg(feature = "jsonpath")]
 
-use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroValue, ToJson, ValueOrContainer};
+use crate::common::{results_json as deep_json, strings as titles};
+use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroValue};
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-
-fn titles(values: Vec<ValueOrContainer>) -> Vec<String> {
-    values
-        .into_iter()
-        .map(|value| value.as_value().unwrap().as_string().unwrap().to_string())
-        .collect()
-}
-
-fn deep_json(values: Vec<ValueOrContainer>) -> Value {
-    Value::Array(
-        values
-            .into_iter()
-            .map(|value| value.get_deep_value().to_json_value())
-            .collect(),
-    )
-}
 
 fn build_doc() -> anyhow::Result<LoroDoc> {
     let doc = LoroDoc::new();

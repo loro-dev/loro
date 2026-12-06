@@ -1,30 +1,13 @@
 #![cfg(feature = "jsonpath")]
 
-use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroValue, ToJson};
+use crate::common::{results_json as to_json, sorted_strings};
+use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroValue};
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-
-fn to_json(values: Vec<loro::ValueOrContainer>) -> Value {
-    Value::Array(
-        values
-            .into_iter()
-            .map(|value| value.get_deep_value().to_json_value())
-            .collect(),
-    )
-}
-
-fn sorted_strings(values: Vec<loro::ValueOrContainer>) -> Vec<String> {
-    let mut strings: Vec<_> = values
-        .into_iter()
-        .map(|value| value.as_value().unwrap().as_string().unwrap().to_string())
-        .collect();
-    strings.sort();
-    strings
-}
 
 fn insert_book(
     books: &loro::LoroList,

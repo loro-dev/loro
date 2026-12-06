@@ -7,8 +7,6 @@ use crate::container::richtext::{Style, Styles};
 use crate::event::TextMeta;
 use crate::ToJson;
 
-use super::Meta;
-
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleMeta {
     map: FxHashMap<InternalString, StyleMetaItem>,
@@ -57,47 +55,16 @@ impl From<Styles> for StyleMeta {
     }
 }
 
-impl Meta for StyleMeta {
-    fn is_empty(&self) -> bool {
+impl StyleMeta {
+    pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
-
-    fn compose(&mut self, other: &Self, _type_pair: (super::DeltaType, super::DeltaType)) {
-        for (key, value) in other.map.iter() {
-            match self.map.get_mut(key) {
-                Some(old_value) => {
-                    old_value.try_replace(value);
-                }
-                None => {
-                    self.map.insert(key.clone(), value.clone());
-                }
-            }
-        }
-    }
-
-    fn is_mergeable(&self, other: &Self) -> bool {
-        self.map == other.map
-    }
-
-    fn merge(&mut self, _: &Self) {}
 }
 
-impl Meta for TextMeta {
-    fn is_empty(&self) -> bool {
+impl TextMeta {
+    pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-
-    fn compose(&mut self, other: &Self, _: (super::DeltaType, super::DeltaType)) {
-        for (key, value) in other.0.iter() {
-            self.0.insert(key.clone(), value.clone());
-        }
-    }
-
-    fn is_mergeable(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-
-    fn merge(&mut self, _: &Self) {}
 }
 
 impl StyleMeta {
@@ -203,10 +170,10 @@ impl ToJson for TextMeta {
 
 #[cfg(test)]
 mod tests {
+    use loro_delta::delta_trait::DeltaAttr;
     use rustc_hash::FxHashMap;
 
     use super::*;
-    use crate::delta::{DeltaType, Meta};
 
     fn key(value: &str) -> InternalString {
         value.into()
@@ -231,33 +198,6 @@ mod tests {
 
         item.try_replace(&style_item(2, 0, LoroValue::String("lamport-wins".into())));
         assert_eq!(item.value, LoroValue::String("lamport-wins".into()));
-    }
-
-    #[test]
-    fn style_meta_compose_keeps_latest_value_per_key_and_preserves_new_keys() {
-        let mut left = StyleMeta::default();
-        left.insert(key("bold"), style_item(2, 1, LoroValue::Bool(true)));
-        left.insert(
-            key("color"),
-            style_item(1, 1, LoroValue::String("red".into())),
-        );
-
-        let mut right = StyleMeta::default();
-        right.insert(key("bold"), style_item(1, 99, LoroValue::Bool(false)));
-        right.insert(
-            key("color"),
-            style_item(3, 0, LoroValue::String("blue".into())),
-        );
-        right.insert(
-            key("link"),
-            style_item(1, 1, LoroValue::String("docs".into())),
-        );
-
-        left.compose(&right, (DeltaType::Retain, DeltaType::Retain));
-        let values = left.to_map();
-        assert_eq!(values.get("bold"), Some(&LoroValue::Bool(true)));
-        assert_eq!(values.get("color"), Some(&LoroValue::String("blue".into())));
-        assert_eq!(values.get("link"), Some(&LoroValue::String("docs".into())));
     }
 
     #[test]
@@ -303,13 +243,12 @@ mod tests {
             (String::from("author"), LoroValue::String("loro".into())),
         ]));
 
-        left.compose(&right, (DeltaType::Retain, DeltaType::Retain));
+        left.compose(&right);
         assert_eq!(left.0.get("lang"), Some(&LoroValue::String("fr".into())));
         assert_eq!(
             left.0.get("author"),
             Some(&LoroValue::String("loro".into()))
         );
-        assert!(left.is_mergeable(&left.clone()));
 
         let json = left.to_json_value();
         let decoded = TextMeta::from_json(&json.to_string());

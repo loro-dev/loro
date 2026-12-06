@@ -16,11 +16,7 @@ use append_only_bytes::BytesSlice;
 use loro_common::{PeerID, ID};
 use rustc_hash::FxHashMap;
 use std::fmt;
-use std::{
-    num::NonZeroU32,
-    ops::{Range, RangeBounds},
-    sync::Arc,
-};
+use std::{num::NonZeroU32, ops::RangeBounds, sync::Arc};
 
 pub(crate) struct LoadAllFlag;
 type ParentResolver = dyn Fn(ContainerID) -> Option<ContainerID> + Send + Sync + 'static;
@@ -175,6 +171,14 @@ pub struct StrAllocResult {
     pub end: usize,
 }
 
+#[derive(Clone, Copy)]
+enum ParentStep {
+    Depth(NonZeroU32),
+    Root,
+    Parent(ContainerIdx),
+    Unknown,
+}
+
 impl ArenaContainers {
     /// Add a freshly-registered cid to the retention-root tracking vectors.
     ///
@@ -313,47 +317,28 @@ impl ArenaContainers {
         }
     }
 
-    /// The parent to compute `target`'s depth from: `Some(None)` for a top-level root, `None`
-    /// when the parent cannot be determined.
-    fn parent_for_depth(&mut self, target: ContainerIdx) -> Option<Option<ContainerIdx>> {
-        if let Some(p) = self.parents.get(&target) {
-            return Some(*p);
+    fn depth_step(&self, c: ContainerIdx, steps: usize, target: ContainerIdx) -> ParentStep {
+        if let Some(d) = self.depth[c.to_index() as usize] {
+            return ParentStep::Depth(d);
         }
-
-        let id = self
-            .container_idx_to_id
-            .get(target.to_index() as usize)
-            .unwrap()
-            .clone();
-        if id.is_root() && !id.is_mergeable() {
-            return Some(None);
-        }
-
-        // Mergeable Roots get registered via the main `register_container` path, which
-        // already wires their parent edge — they should never reach here with a missing
-        // `parents` entry. But for ordinary children whose parent isn't in the arena
-        // yet, fall back to the resolver.
-        let resolver = self.parent_resolver.clone()?;
-        let parent_id = resolver(id)?;
-        // Route through `register_container` so a freshly-discovered parent (especially
-        // a mergeable cid) lands in `root_c_idx`, gets its own parent edge wired up,
-        // and has `parents` initialized — instead of being half-registered with just
-        // `idx_to_id` / `id_to_idx` / `depth` and silently missing from retention walks.
-        let parent_idx = if let Some(idx) = self.container_id_to_idx.get(&parent_id).copied() {
-            // Already in the arena. For a top-level root that was hand-registered
-            // somewhere else without a `parents` entry, ensure it has one.
-            if parent_id.is_root() && !parent_id.is_mergeable() {
-                self.parents.entry(idx).or_insert(None);
-                if self.depth[idx.to_index() as usize].is_none() {
-                    self.depth[idx.to_index() as usize] = NonZeroU32::new(1);
+        // A chain longer than the arena means the parent links form a cycle.
+        assert!(
+            steps <= self.container_idx_to_id.len(),
+            "InternalError: the parent links of {:?} form a cycle",
+            self.container_id(target)
+        );
+        match self.parents.get(&c).copied() {
+            Some(Some(p)) => ParentStep::Parent(p),
+            Some(None) => ParentStep::Root,
+            None => {
+                let id = &self.container_idx_to_id[c.to_index() as usize];
+                if id.is_root() && !id.is_mergeable() {
+                    ParentStep::Root
+                } else {
+                    ParentStep::Unknown
                 }
             }
-            idx
-        } else {
-            self.register_container(&parent_id)
-        };
-
-        Some(Some(parent_idx))
+        }
     }
 
     /// Iterative: container chains come from untrusted updates and can be arbitrarily deep.
@@ -362,24 +347,18 @@ impl ArenaContainers {
         let mut chain = Vec::new();
         let mut c = target;
         let mut depth = loop {
-            if let Some(d) = self.depth[c.to_index() as usize] {
-                break d;
-            }
-            chain.push(c);
-            // A chain longer than the arena means the parent links form a cycle.
-            assert!(
-                chain.len() <= self.container_idx_to_id.len(),
-                "InternalError: the parent links of {:?} form a cycle",
-                self.container_id(target)
-            );
-            match self.parent_for_depth(c)? {
-                Some(p) => c = p,
-                None => {
-                    let c = chain.pop().unwrap();
+            match self.depth_step(c, chain.len() + 1, target) {
+                ParentStep::Depth(d) => break d,
+                ParentStep::Root => {
                     let d = NonZeroU32::MIN;
                     self.depth[c.to_index() as usize] = Some(d);
                     break d;
                 }
+                ParentStep::Parent(p) => {
+                    chain.push(c);
+                    c = p;
+                }
+                ParentStep::Unknown => return None,
             }
         };
         while let Some(c) = chain.pop() {
@@ -405,11 +384,6 @@ pub(crate) struct ArenaGuards<'a> {
 impl ArenaGuards<'_> {
     pub fn register_container(&mut self, id: &ContainerID) -> ContainerIdx {
         self.containers.register_container(id)
-    }
-
-    #[allow(dead_code)]
-    pub fn set_parent(&mut self, child: ContainerIdx, parent: Option<ContainerIdx>) {
-        self.containers.set_parent(child, parent);
     }
 }
 
@@ -612,7 +586,7 @@ impl SharedArena {
 
     #[inline]
     pub fn idx_to_id(&self, id: ContainerIdx) -> Option<ContainerID> {
-        self.inner.containers.read().container_id(id)
+        self.get_container_id(id)
     }
 
     #[inline]
@@ -630,12 +604,6 @@ impl SharedArena {
     pub fn alloc_str_with_slice(&self, str: &str) -> (BytesSlice, StrAllocResult) {
         let mut text_lock = self.str_write();
         _alloc_str_with_slice(&mut text_lock, str)
-    }
-
-    /// alloc str without extra info
-    pub fn alloc_str_fast(&self, bytes: &[u8]) {
-        let mut text_lock = self.str_write();
-        text_lock.alloc(std::str::from_utf8(bytes).unwrap());
     }
 
     /// Bytes held by the string arena; it only ever grows.
@@ -676,34 +644,6 @@ impl SharedArena {
             containers.parents.remove(&idx);
             containers.depth[idx.to_index() as usize] = None;
         }
-    }
-
-    pub fn log_hierarchy(&self) {
-        if cfg!(debug_assertions) {
-            let containers = self.inner.containers.read();
-            for (c, p) in containers.parents.iter() {
-                tracing::info!(
-                    "container {:?} {:?} {:?}",
-                    c,
-                    containers.container_id(*c),
-                    p.and_then(|x| containers.container_id(x))
-                );
-            }
-        }
-    }
-
-    pub fn log_all_containers(&self) {
-        let containers = self.inner.containers.read();
-        containers.container_id_to_idx.iter().for_each(|(id, idx)| {
-            tracing::info!("container {:?} {:?}", id, idx);
-        });
-        containers
-            .container_idx_to_id
-            .iter()
-            .enumerate()
-            .for_each(|(i, id)| {
-                tracing::info!("container {} {:?}", i, id);
-            });
     }
 
     /// The parent of `child`, or `None` for a top-level root.
@@ -818,25 +758,6 @@ impl SharedArena {
         self.inner.str.lock().slice_by_unicode(range)
     }
 
-    #[inline]
-    pub fn slice_by_utf8(&self, range: impl RangeBounds<usize>) -> BytesSlice {
-        self.inner.str.lock().slice_bytes(range)
-    }
-
-    #[inline]
-    pub fn slice_str_by_unicode_range(&self, range: Range<usize>) -> String {
-        let mut s = self.inner.str.lock();
-        let s: &mut StrArena = &mut s;
-        let mut ans = String::with_capacity(range.len());
-        ans.push_str(s.slice_str_by_unicode(range));
-        ans
-    }
-
-    #[inline]
-    pub fn with_text_slice(&self, range: Range<usize>, mut f: impl FnMut(&str)) {
-        f(self.inner.str.lock().slice_str_by_unicode(range))
-    }
-
     pub fn convert_single_op(
         &self,
         container: &ContainerID,
@@ -861,96 +782,54 @@ impl SharedArena {
         _lamport: Lamport,
         container: ContainerIdx,
     ) -> Op {
-        match content {
-            crate::op::RawOpContent::Map(map) => Op {
-                counter,
-                container,
-                content: crate::op::InnerContent::Map(Arc::new(map)),
-            },
-            crate::op::RawOpContent::List(list) => match list {
-                ListOp::Insert { slice, pos } => match slice {
-                    ListSlice::RawData(values) => Op {
-                        counter,
-                        container,
-                        content: crate::op::InnerContent::List(InnerListOp::Insert {
+        let content = match content {
+            RawOpContent::Map(map) => InnerContent::Map(Arc::new(map)),
+            RawOpContent::List(list) => InnerContent::List(match list {
+                ListOp::Insert { slice, pos } => {
+                    let pos = pos.min(u32::MAX as usize) as u32;
+                    match slice {
+                        ListSlice::RawData(values) => InnerListOp::Insert {
                             slice: ValueSlice::new(values.into_owned()),
-                            pos: pos.min(u32::MAX as usize) as u32,
-                        }),
-                    },
-                    ListSlice::RawStr { str, unicode_len } => {
-                        let (slice, _) = self.alloc_str_with_slice(&str);
-                        Op {
-                            counter,
-                            container,
-                            content: crate::op::InnerContent::List(InnerListOp::InsertText {
+                            pos,
+                        },
+                        ListSlice::RawStr { str, unicode_len } => {
+                            let (slice, _) = self.alloc_str_with_slice(&str);
+                            InnerListOp::InsertText {
                                 slice,
                                 unicode_len: unicode_len as u32,
-                                pos: pos.min(u32::MAX as usize) as u32,
-                            }),
+                                pos,
+                            }
                         }
                     }
-                },
-                ListOp::Delete(span) => Op {
-                    counter,
-                    container,
-                    content: crate::op::InnerContent::List(InnerListOp::Delete(span.into())),
-                },
+                }
+                ListOp::Delete(span) => InnerListOp::Delete(span.into()),
                 ListOp::StyleStart {
                     start,
                     end,
                     info,
                     key,
                     value,
-                } => Op {
-                    counter,
-                    container,
-                    content: InnerContent::List(InnerListOp::new_style_start(
-                        start, end, key, value, info,
-                    )),
-                },
-                ListOp::StyleEnd => Op {
-                    counter,
-                    container,
-                    content: InnerContent::List(InnerListOp::StyleEnd),
-                },
-                ListOp::Move {
-                    from,
-                    to,
-                    elem_id: from_id,
-                } => Op {
-                    counter,
-                    container,
-                    content: InnerContent::List(InnerListOp::Move {
-                        from,
-                        to,
-                        elem_id: from_id,
-                    }),
-                },
-                ListOp::Set { elem_id, value } => Op {
-                    counter,
-                    container,
-                    content: InnerContent::List(InnerListOp::new_set(elem_id, value)),
-                },
-            },
-            crate::op::RawOpContent::Tree(tree) => Op {
-                counter,
-                container,
-                content: crate::op::InnerContent::Tree(tree.clone()),
-            },
+                } => InnerListOp::new_style_start(start, end, key, value, info),
+                ListOp::StyleEnd => InnerListOp::StyleEnd,
+                ListOp::Move { from, to, elem_id } => InnerListOp::Move { from, to, elem_id },
+                ListOp::Set { elem_id, value } => InnerListOp::new_set(elem_id, value),
+            }),
+            RawOpContent::Tree(tree) => InnerContent::Tree(tree),
             #[cfg(feature = "counter")]
-            crate::op::RawOpContent::Counter(c) => Op {
-                counter,
-                container,
-                content: crate::op::InnerContent::Future(crate::op::FutureInnerContent::Counter(c)),
-            },
-            crate::op::RawOpContent::Unknown { prop, value } => Op {
-                counter,
-                container,
-                content: crate::op::InnerContent::Future(crate::op::FutureInnerContent::Unknown {
+            RawOpContent::Counter(c) => {
+                InnerContent::Future(crate::op::FutureInnerContent::Counter(c))
+            }
+            RawOpContent::Unknown { prop, value } => {
+                InnerContent::Future(crate::op::FutureInnerContent::Unknown {
                     prop,
                     value: Box::new(value),
-                }),
-            },
+                })
+            }
+        };
+        Op {
+            counter,
+            container,
+            content,
         }
     }
 
@@ -1047,36 +926,21 @@ impl SharedArena {
             return Some(d);
         }
 
-        // `ArenaContainers::get_depth` runs under the arena lock, where the creator resolver
-        // cannot run, so resolve the missing parent links first.
+        // `ArenaContainers::get_depth` runs under the arena lock, where resolvers
+        // cannot run, so resolve any missing parent links first.
         let mut c = container;
-        // Every step goes one level up, and no valid chain is longer than the arena.
         let mut steps = 0usize;
         loop {
             steps += 1;
-            {
-                let containers = self.inner.containers.read();
-                // Resolving may register ancestors, so compare with the current size.
-                assert!(
-                    steps <= containers.container_idx_to_id.len() + 1,
-                    "InternalError: the parent links of {:?} form a cycle",
-                    containers.container_id(container)
-                );
-                if containers.depth[c.to_index() as usize].is_some() {
-                    break;
-                }
-                match containers.parents.get(&c).copied() {
-                    Some(Some(p)) => {
-                        c = p;
-                        continue;
-                    }
+            let step = self.inner.containers.read().depth_step(c, steps, container);
+            match step {
+                ParentStep::Depth(_) | ParentStep::Root => break,
+                ParentStep::Parent(p) => c = p,
+                ParentStep::Unknown => match self.resolve_parent(c) {
+                    Some(Some(p)) => c = p,
                     Some(None) => break,
-                    None => {}
-                }
-            }
-            match self.resolve_parent(c) {
-                Some(Some(p)) => c = p,
-                _ => break,
+                    None => return None,
+                },
             }
         }
         self.containers_write().get_depth(container)
@@ -1099,12 +963,6 @@ fn _alloc_str(text_lock: &mut MutexGuard<'_, StrArena>, str: &str) -> StrAllocRe
         start,
         end: text_lock.len_unicode(),
     }
-}
-
-fn _slice_str(range: Range<usize>, s: &mut StrArena) -> String {
-    let mut ans = String::with_capacity(range.len());
-    ans.push_str(s.slice_str_by_unicode(range));
-    ans
 }
 
 impl SharedArena {

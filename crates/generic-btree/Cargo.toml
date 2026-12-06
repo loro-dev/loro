@@ -23,10 +23,8 @@ name = "generic_btree"
 path = "src/lib.rs"
 
 [dependencies]
-arref = "0.1.0"
 heapless = "0.9.1"
 itertools = "0.11.0"
-proc-macro2 = "1.0.67"
 rustc-hash = "2.1.1"
 thunderdome = { version = "0.6.2", package = "loro-thunderdome" }
 

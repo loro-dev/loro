@@ -55,24 +55,19 @@ pub(crate) fn try_export_json<'a, 'c: 'a>(
     let diff_changes = init_encode(oplog, &actual_start_vv, &actual_end_vv);
     // Legacy iteration records a bad block and skips it. Do not return that gap.
     oplog.check_history_parsable()?;
-    if with_peer_compression {
+    let (changes, peers) = if with_peer_compression {
         let mut peer_register = ValueRegister::<PeerID>::new();
         let changes = encode_changes(&diff_changes, &oplog.arena, Some(&mut peer_register));
-        Ok(JsonSchema {
-            changes,
-            schema_version: SCHEMA_VERSION,
-            peers: Some(peer_register.unwrap_vec()),
-            start_version: frontiers,
-        })
+        (changes, Some(peer_register.unwrap_vec()))
     } else {
-        let changes = encode_changes(&diff_changes, &oplog.arena, None);
-        Ok(JsonSchema {
-            changes,
-            schema_version: SCHEMA_VERSION,
-            peers: None,
-            start_version: frontiers,
-        })
-    }
+        (encode_changes(&diff_changes, &oplog.arena, None), None)
+    };
+    Ok(JsonSchema {
+        changes,
+        schema_version: SCHEMA_VERSION,
+        peers,
+        start_version: frontiers,
+    })
 }
 
 pub(crate) fn export_json_in_id_span(oplog: &OpLog, mut id_span: IdSpan) -> Vec<json::JsonChange> {
@@ -159,72 +154,91 @@ fn init_encode<'s, 'a: 's>(
     diff_changes
 }
 
-fn register_id(id: &ID, peer_register: Option<&mut ValueRegister<PeerID>>) -> ID {
-    let peer = match peer_register {
-        Some(peer_register) => peer_register.register(&id.peer) as PeerID,
-        None => id.peer,
-    };
-    ID::new(peer as PeerID, id.counter)
-}
+trait PeerMapper {
+    type Error;
 
-fn register_idlp(idlp: &IdLp, peer_register: Option<&mut ValueRegister<PeerID>>) -> IdLp {
-    let peer = match peer_register {
-        Some(peer_register) => peer_register.register(&idlp.peer) as PeerID,
-        None => idlp.peer,
-    };
-    IdLp {
-        peer,
-        lamport: idlp.lamport,
+    fn map_peer(&mut self, peer: PeerID) -> Result<PeerID, Self::Error>;
+
+    fn map_id(&mut self, id: ID) -> Result<ID, Self::Error> {
+        Ok(ID::new(self.map_peer(id.peer)?, id.counter))
+    }
+
+    fn map_idlp(&mut self, idlp: IdLp) -> Result<IdLp, Self::Error> {
+        Ok(IdLp {
+            peer: self.map_peer(idlp.peer)?,
+            lamport: idlp.lamport,
+        })
+    }
+
+    fn map_tree_id(&mut self, tree: TreeID) -> Result<TreeID, Self::Error> {
+        Ok(TreeID {
+            peer: self.map_peer(tree.peer)?,
+            counter: tree.counter,
+        })
+    }
+
+    fn map_container_id(&mut self, container: ContainerID) -> Result<ContainerID, Self::Error> {
+        match container {
+            ContainerID::Normal {
+                peer,
+                counter,
+                container_type,
+            } => Ok(ContainerID::Normal {
+                peer: self.map_peer(peer)?,
+                counter,
+                container_type,
+            }),
+            r => Ok(r),
+        }
+    }
+
+    fn map_value(&mut self, value: &LoroValue) -> Result<LoroValue, Self::Error> {
+        if let LoroValue::Container(id) = value {
+            if id.is_normal() {
+                return Ok(LoroValue::Container(self.map_container_id(id.clone())?));
+            }
+        }
+        Ok(value.clone())
+    }
+
+    fn map_value_in_place(&mut self, value: &mut LoroValue) -> Result<(), Self::Error> {
+        if let LoroValue::Container(id) = value {
+            if id.is_normal() {
+                *id = self.map_container_id(id.clone())?;
+            }
+        }
+        Ok(())
     }
 }
 
-fn register_tree_id(tree: &TreeID, peer_register: Option<&mut ValueRegister<PeerID>>) -> TreeID {
-    TreeID {
-        peer: match peer_register {
-            Some(peer_register) => peer_register.register(&tree.peer) as PeerID,
-            None => tree.peer,
-        },
-        counter: tree.counter,
+impl PeerMapper for Option<&mut ValueRegister<PeerID>> {
+    type Error = std::convert::Infallible;
+
+    fn map_peer(&mut self, peer: PeerID) -> Result<PeerID, Self::Error> {
+        Ok(match self {
+            Some(peer_register) => peer_register.register(&peer) as PeerID,
+            None => peer,
+        })
     }
 }
 
-fn register_container_id(
-    container: ContainerID,
-    peer_register: Option<&mut ValueRegister<PeerID>>,
-) -> ContainerID {
-    match container {
-        ContainerID::Normal {
-            peer,
-            counter,
-            container_type,
-        } => ContainerID::Normal {
-            peer: match peer_register {
-                Some(peer_register) => peer_register.register(&peer) as PeerID,
-                None => peer,
-            },
-            counter,
-            container_type,
-        },
-        r => r,
+impl PeerMapper for &Option<Vec<PeerID>> {
+    type Error = LoroError;
+
+    fn map_peer(&mut self, peer: PeerID) -> LoroResult<PeerID> {
+        get_peer_from_peers(self, peer)
     }
 }
 
-fn convert_container_id(
-    container: ContainerID,
-    peers: &Option<Vec<PeerID>>,
-) -> LoroResult<ContainerID> {
-    match container {
-        ContainerID::Normal {
-            peer,
-            counter,
-            container_type,
-        } => Ok(ContainerID::Normal {
-            peer: get_peer_from_peers(peers, peer)?,
-            counter,
-            container_type,
-        }),
-        r => Ok(r),
-    }
+fn encode_list_values(
+    slice: &ValueSlice,
+    peer_register: &mut Option<&mut ValueRegister<PeerID>>,
+) -> Vec<LoroValue> {
+    slice
+        .as_slice()
+        .iter()
+        .map(|v| peer_register.map_value(v).unwrap())
+        .collect()
 }
 
 pub(crate) fn get_peer_from_peers(peers: &Option<Vec<PeerID>>, peer: PeerID) -> LoroResult<PeerID> {
@@ -234,27 +248,6 @@ pub(crate) fn get_peer_from_peers(peers: &Option<Vec<PeerID>>, peer: PeerID) -> 
         }),
         None => Ok(peer),
     }
-}
-
-fn convert_id(id: &ID, peers: &Option<Vec<PeerID>>) -> LoroResult<ID> {
-    Ok(ID {
-        peer: get_peer_from_peers(peers, id.peer)?,
-        counter: id.counter,
-    })
-}
-
-fn convert_idlp(idlp: &IdLp, peers: &Option<Vec<PeerID>>) -> LoroResult<IdLp> {
-    Ok(IdLp {
-        lamport: idlp.lamport,
-        peer: get_peer_from_peers(peers, idlp.peer)?,
-    })
-}
-
-fn convert_tree_id(tree: &TreeID, peers: &Option<Vec<PeerID>>) -> LoroResult<TreeID> {
-    Ok(TreeID {
-        peer: get_peer_from_peers(peers, tree.peer)?,
-        counter: tree.counter,
-    })
 }
 pub(crate) fn encode_change_to_json(change: ChangeRef<'_>, arena: &SharedArena) -> JsonSchema {
     let f = change.deps.clone();
@@ -300,34 +293,20 @@ pub(crate) fn encode_change(
         content,
     } in change.ops.iter()
     {
-        let mut container = arena.get_container_id(*container).unwrap();
-        if container.is_normal() {
-            container = register_container_id(container, peer_register.as_deref_mut());
-        }
+        let container = peer_register
+            .map_container_id(arena.get_container_id(*container).unwrap())
+            .unwrap();
         let op = match container.container_type() {
             ContainerType::List => match content {
                 InnerContent::List(list) => JsonOpContent::List(match list {
-                    InnerListOp::Insert { slice, pos } => {
-                        let mut values = slice.as_slice().to_vec();
-                        values.iter_mut().for_each(|x| {
-                            if let LoroValue::Container(id) = x {
-                                if id.is_normal() {
-                                    *id = register_container_id(
-                                        id.clone(),
-                                        peer_register.as_deref_mut(),
-                                    );
-                                }
-                            }
-                        });
-                        json::ListOp::Insert {
-                            pos: *pos,
-                            value: values,
-                        }
-                    }
+                    InnerListOp::Insert { slice, pos } => json::ListOp::Insert {
+                        pos: *pos,
+                        value: encode_list_values(slice, &mut peer_register),
+                    },
                     InnerListOp::Delete(span) => json::ListOp::Delete {
                         pos: span.pos,
                         len: span.signed_len,
-                        start_id: register_id(&span.id_start, peer_register.as_deref_mut()),
+                        start_id: peer_register.map_id(span.id_start).unwrap(),
                     },
                     _ => unreachable!(),
                 }),
@@ -335,27 +314,14 @@ pub(crate) fn encode_change(
             },
             ContainerType::MovableList => match content {
                 InnerContent::List(list) => JsonOpContent::MovableList(match list {
-                    InnerListOp::Insert { slice, pos } => {
-                        let mut values = slice.as_slice().to_vec();
-                        values.iter_mut().for_each(|x| {
-                            if let LoroValue::Container(id) = x {
-                                if id.is_normal() {
-                                    *id = register_container_id(
-                                        id.clone(),
-                                        peer_register.as_deref_mut(),
-                                    );
-                                }
-                            }
-                        });
-                        json::MovableListOp::Insert {
-                            pos: *pos,
-                            value: values,
-                        }
-                    }
+                    InnerListOp::Insert { slice, pos } => json::MovableListOp::Insert {
+                        pos: *pos,
+                        value: encode_list_values(slice, &mut peer_register),
+                    },
                     InnerListOp::Delete(span) => json::MovableListOp::Delete {
                         pos: span.pos,
                         len: span.signed_len,
-                        start_id: register_id(&span.id_start, peer_register.as_deref_mut()),
+                        start_id: peer_register.map_id(span.id_start).unwrap(),
                     },
                     InnerListOp::Move {
                         from,
@@ -364,28 +330,12 @@ pub(crate) fn encode_change(
                     } => json::MovableListOp::Move {
                         from: *from,
                         to: *to,
-                        elem_id: register_idlp(from_id, peer_register.as_deref_mut()),
+                        elem_id: peer_register.map_idlp(*from_id).unwrap(),
                     },
-                    InnerListOp::Set(set) => {
-                        let elem_id = &set.elem_id;
-                        let value = &set.value;
-                        let value = if let LoroValue::Container(id) = value {
-                            if id.is_normal() {
-                                LoroValue::Container(register_container_id(
-                                    id.clone(),
-                                    peer_register.as_deref_mut(),
-                                ))
-                            } else {
-                                value.clone()
-                            }
-                        } else {
-                            value.clone()
-                        };
-                        json::MovableListOp::Set {
-                            elem_id: register_idlp(elem_id, peer_register.as_deref_mut()),
-                            value,
-                        }
-                    }
+                    InnerListOp::Set(set) => json::MovableListOp::Set {
+                        elem_id: peer_register.map_idlp(set.elem_id).unwrap(),
+                        value: peer_register.map_value(&set.value).unwrap(),
+                    },
                     _ => unreachable!(),
                 }),
                 _ => unreachable!(),
@@ -403,7 +353,7 @@ pub(crate) fn encode_change(
                     InnerListOp::Delete(span) => json::TextOp::Delete {
                         pos: span.pos,
                         len: span.signed_len,
-                        start_id: register_id(&span.id_start, peer_register.as_deref_mut()),
+                        start_id: peer_register.map_id(span.id_start).unwrap(),
                     },
                     InnerListOp::StyleStart(style) => json::TextOp::Mark {
                         start: style.start,
@@ -418,58 +368,48 @@ pub(crate) fn encode_change(
                 _ => unreachable!(),
             },
             ContainerType::Map => match content {
-                InnerContent::Map(map) => {
-                    let key = &map.key;
-                    let value = &map.value;
-                    JsonOpContent::Map(if let Some(v) = value {
-                        let value = if let LoroValue::Container(id) = v {
-                            if id.is_normal() {
-                                LoroValue::Container(register_container_id(
-                                    id.clone(),
-                                    peer_register.as_deref_mut(),
-                                ))
-                            } else {
-                                v.clone()
-                            }
-                        } else {
-                            v.clone()
-                        };
-                        json::MapOp::Insert {
-                            key: key.to_string(),
-                            value,
-                        }
-                    } else {
-                        json::MapOp::Delete {
-                            key: key.to_string(),
-                        }
-                    })
-                }
-
+                InnerContent::Map(map) => JsonOpContent::Map(match &map.value {
+                    Some(v) => json::MapOp::Insert {
+                        key: map.key.to_string(),
+                        value: peer_register.map_value(v).unwrap(),
+                    },
+                    None => json::MapOp::Delete {
+                        key: map.key.to_string(),
+                    },
+                }),
                 _ => unreachable!(),
             },
-
             ContainerType::Tree => match content {
                 InnerContent::Tree(op) => JsonOpContent::Tree(match &**op {
                     TreeOp::Create {
                         target,
                         parent,
                         position,
-                    } => json::TreeOp::Create {
-                        target: register_tree_id(target, peer_register.as_deref_mut()),
-                        parent: parent.map(|p| register_tree_id(&p, peer_register.as_deref_mut())),
-                        fractional_index: position.clone(),
-                    },
-                    TreeOp::Move {
+                    }
+                    | TreeOp::Move {
                         target,
                         parent,
                         position,
-                    } => json::TreeOp::Move {
-                        target: register_tree_id(target, peer_register.as_deref_mut()),
-                        parent: parent.map(|p| register_tree_id(&p, peer_register.as_deref_mut())),
-                        fractional_index: position.clone(),
-                    },
+                    } => {
+                        let target = peer_register.map_tree_id(*target).unwrap();
+                        let parent = parent.map(|p| peer_register.map_tree_id(p).unwrap());
+                        let fractional_index = position.clone();
+                        if matches!(&**op, TreeOp::Create { .. }) {
+                            json::TreeOp::Create {
+                                target,
+                                parent,
+                                fractional_index,
+                            }
+                        } else {
+                            json::TreeOp::Move {
+                                target,
+                                parent,
+                                fractional_index,
+                            }
+                        }
+                    }
                     TreeOp::Delete { target } => json::TreeOp::Delete {
-                        target: register_tree_id(target, peer_register.as_deref_mut()),
+                        target: peer_register.map_tree_id(*target).unwrap(),
                     },
                 }),
                 _ => unreachable!(),
@@ -506,21 +446,20 @@ pub(crate) fn encode_change(
             content: op,
         });
     }
-    let c = json::JsonChange {
-        id: register_id(change.id, peer_register.as_deref_mut()),
+    json::JsonChange {
+        id: peer_register.map_id(*change.id).unwrap(),
         ops,
         deps: change
             .deps
             .iter()
             // Make sure the order is deterministic
             .sorted()
-            .map(|id| register_id(&id, peer_register.as_deref_mut()))
+            .map(|id| peer_register.map_id(id).unwrap())
             .collect(),
         lamport: *change.lamport,
         timestamp: *change.timestamp,
         msg: change.commit_msg.as_deref().map(|x| x.to_string()),
-    };
-    c
+    }
 }
 
 fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Change>> {
@@ -540,6 +479,7 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
     }
     validate_json_frontiers(&start_version)?;
 
+    let mut peer_map = &peers;
     let mut ans = Vec::with_capacity(changes.len());
     for json::JsonChange {
         id,
@@ -550,7 +490,7 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
         ops: json_ops,
     } in changes
     {
-        let id = convert_id(&id, &peers)?;
+        let id = peer_map.map_id(id)?;
         validate_json_id_counter(id, "change id")?;
         let mut ops: RleVec<[Op; 1]> = RleVec::new();
         let mut expected_counter = id.counter;
@@ -561,8 +501,10 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
         }
 
         for op in json_ops {
-            let next_counter = validate_json_op_counter(expected_counter, &op)?;
-            let op = decode_op(op, arena, &peers)?;
+            let next_counter = validate_json_op_step(expected_counter, &op).map_err(|msg| {
+                LoroError::DecodeError(format!("invalid json op counter: {msg}").into_boxed_str())
+            })?;
+            let op = decode_op(op, arena, peer_map)?;
             validate_json_op_created_container_ids(id.peer, &op)?;
             ops.push(op);
             expected_counter = next_counter;
@@ -570,7 +512,7 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
 
         let deps = deps
             .into_iter()
-            .map(|id| convert_id(&id, &peers))
+            .map(|id| peer_map.map_id(id))
             .collect::<LoroResult<Vec<_>>>()?;
         for dep in &deps {
             validate_json_id_counter(*dep, "dependency id")?;
@@ -589,73 +531,58 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
     Ok(ans)
 }
 
+fn validate_non_negative_counter(counter: Counter, name: &str) -> LoroResult<()> {
+    if counter < 0 {
+        return Err(LoroError::DecodeError(
+            format!("invalid json counter: {name} counter must be non-negative").into_boxed_str(),
+        ));
+    }
+
+    Ok(())
+}
+
 fn validate_json_frontiers(frontiers: &Frontiers) -> LoroResult<()> {
     for id in frontiers.iter() {
-        validate_json_id_counter(id, "start version id")?;
+        validate_non_negative_counter(id.counter, "start version id")?;
     }
 
     Ok(())
 }
 
 fn validate_json_id_counter(id: ID, name: &str) -> LoroResult<()> {
-    if id.counter < 0 {
-        return Err(LoroError::DecodeError(
-            format!("invalid json counter: {name} counter must be non-negative").into_boxed_str(),
-        ));
-    }
-
-    Ok(())
-}
-
-fn validate_json_tree_id_counter(id: &TreeID, name: &str) -> LoroResult<()> {
-    if id.counter < 0 {
-        return Err(LoroError::DecodeError(
-            format!("invalid json counter: {name} counter must be non-negative").into_boxed_str(),
-        ));
-    }
-
-    Ok(())
+    validate_non_negative_counter(id.counter, name)
 }
 
 fn validate_json_container_id_counter(id: &ContainerID, name: &str) -> LoroResult<()> {
     if let ContainerID::Normal { counter, .. } = id {
-        if *counter < 0 {
-            return Err(LoroError::DecodeError(
-                format!("invalid json counter: {name} counter must be non-negative")
-                    .into_boxed_str(),
-            ));
-        }
+        validate_non_negative_counter(*counter, name)?;
     }
 
     Ok(())
 }
 
-fn validate_json_op_counter(expected_counter: Counter, op: &json::JsonOp) -> LoroResult<Counter> {
+fn checked_json_op_len(op: &json::JsonOp) -> Result<Counter, &'static str> {
     let op_len = op.content.op_len();
     if op_len == 0 {
-        return Err(LoroError::DecodeError(
-            "invalid json op counter: op length must be greater than zero".into(),
-        ));
+        return Err("op length must be greater than zero");
     }
+    Counter::try_from(op_len).map_err(|_| "op length is too large")
+}
 
+fn validate_json_op_step(
+    expected_counter: Counter,
+    op: &json::JsonOp,
+) -> Result<Counter, &'static str> {
     if expected_counter < 0 || op.counter < 0 {
-        return Err(LoroError::DecodeError(
-            "invalid json op counter: op counters must be non-negative".into(),
-        ));
+        return Err("op counters must be non-negative");
     }
-
-    let op_len = Counter::try_from(op_len).map_err(|_| {
-        LoroError::DecodeError("invalid json op counter: op length is too large".into())
-    })?;
+    let op_len = checked_json_op_len(op)?;
     if op.counter != expected_counter {
-        return Err(LoroError::DecodeError(
-            "invalid json op counter: op counters must be contiguous with the change id".into(),
-        ));
+        return Err("op counters must be contiguous with the change id");
     }
-
     expected_counter
         .checked_add(op_len)
-        .ok_or_else(|| LoroError::DecodeError("invalid json op counter: counter overflow".into()))
+        .ok_or("op counter overflow")
 }
 
 fn validate_json_op_created_container_ids(peer: PeerID, op: &Op) -> LoroResult<()> {
@@ -766,13 +693,72 @@ fn validate_json_tree_create_target(target: &TreeID, expected_id: ID) -> LoroRes
     Ok(())
 }
 
-fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>) -> LoroResult<Op> {
+fn decode_list_insert_op(
+    pos: u32,
+    mut values: Vec<LoroValue>,
+    mut peers: &Option<Vec<PeerID>>,
+) -> LoroResult<InnerContent> {
+    for v in values.iter_mut() {
+        peers.map_value_in_place(v)?;
+    }
+    Ok(InnerContent::List(InnerListOp::Insert {
+        slice: ValueSlice::new(values),
+        pos,
+    }))
+}
+
+fn decode_delete_op(
+    pos: i32,
+    len: i32,
+    start_id: ID,
+    mut peers: &Option<Vec<PeerID>>,
+    name: &str,
+) -> LoroResult<InnerContent> {
+    let id_start = peers.map_id(start_id)?;
+    validate_non_negative_counter(id_start.counter, name)?;
+    Ok(InnerContent::List(InnerListOp::Delete(
+        DeleteSpanWithId {
+            id_start,
+            span: DeleteSpan {
+                pos: pos as isize,
+                signed_len: len as isize,
+            },
+        }
+        .into(),
+    )))
+}
+
+fn decode_tree_target_and_parent(
+    target: TreeID,
+    parent: Option<TreeID>,
+    mut peers: &Option<Vec<PeerID>>,
+    target_name: &str,
+    parent_name: &str,
+) -> LoroResult<(TreeID, Option<TreeID>)> {
+    let target = peers.map_tree_id(target)?;
+    validate_non_negative_counter(target.counter, target_name)?;
+    let parent = match parent {
+        Some(p) => {
+            let parent = peers.map_tree_id(p)?;
+            validate_non_negative_counter(parent.counter, parent_name)?;
+            Some(parent)
+        }
+        None => None,
+    };
+    Ok((target, parent))
+}
+
+fn decode_op(
+    op: json::JsonOp,
+    arena: &SharedArena,
+    mut peers: &Option<Vec<PeerID>>,
+) -> LoroResult<Op> {
     let json::JsonOp {
         counter,
         container,
         content,
     } = op;
-    let container = convert_container_id(container, peers)?;
+    let container = peers.map_container_id(container)?;
     validate_json_container_id_counter(&container, "op container")?;
     let idx = arena.register_container(&container);
     let content = match container.container_type() {
@@ -786,23 +772,8 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                         pos,
                     })
                 }
-                json::TextOp::Delete {
-                    pos,
-                    len,
-                    start_id: id_start,
-                } => {
-                    let id_start = convert_id(&id_start, peers)?;
-                    validate_json_id_counter(id_start, "text delete start id")?;
-                    InnerContent::List(InnerListOp::Delete(
-                        DeleteSpanWithId {
-                            id_start,
-                            span: DeleteSpan {
-                                pos: pos as isize,
-                                signed_len: len as isize,
-                            },
-                        }
-                        .into(),
-                    ))
+                json::TextOp::Delete { pos, len, start_id } => {
+                    decode_delete_op(pos, len, start_id, peers, "text delete start id")?
                 }
                 json::TextOp::Mark {
                     start,
@@ -827,35 +798,9 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
         },
         ContainerType::List => match content {
             JsonOpContent::List(list) => match list {
-                json::ListOp::Insert {
-                    pos,
-                    value: mut values,
-                } => {
-                    for v in values.iter_mut() {
-                        if let LoroValue::Container(id) = v {
-                            if id.is_normal() {
-                                *id = convert_container_id(id.clone(), peers)?;
-                            }
-                        }
-                    }
-                    InnerContent::List(InnerListOp::Insert {
-                        slice: ValueSlice::new(values),
-                        pos,
-                    })
-                }
+                json::ListOp::Insert { pos, value } => decode_list_insert_op(pos, value, peers)?,
                 json::ListOp::Delete { pos, len, start_id } => {
-                    let start_id = convert_id(&start_id, peers)?;
-                    validate_json_id_counter(start_id, "list delete start id")?;
-                    InnerContent::List(InnerListOp::Delete(
-                        DeleteSpanWithId {
-                            id_start: start_id,
-                            span: DeleteSpan {
-                                pos: pos as isize,
-                                signed_len: len as isize,
-                            },
-                        }
-                        .into(),
-                    ))
+                    decode_delete_op(pos, len, start_id, peers, "list delete start id")?
                 }
             },
             _ => {
@@ -866,53 +811,24 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
         },
         ContainerType::MovableList => match content {
             JsonOpContent::MovableList(list) => match list {
-                json::MovableListOp::Insert {
-                    pos,
-                    value: mut values,
-                } => {
-                    for v in values.iter_mut() {
-                        if let LoroValue::Container(id) = v {
-                            if id.is_normal() {
-                                *id = convert_container_id(id.clone(), peers)?;
-                            }
-                        }
-                    }
-                    InnerContent::List(InnerListOp::Insert {
-                        slice: ValueSlice::new(values),
-                        pos,
-                    })
+                json::MovableListOp::Insert { pos, value } => {
+                    decode_list_insert_op(pos, value, peers)?
                 }
                 json::MovableListOp::Delete { pos, len, start_id } => {
-                    let start_id = convert_id(&start_id, peers)?;
-                    validate_json_id_counter(start_id, "movable list delete start id")?;
-                    InnerContent::List(InnerListOp::Delete(
-                        DeleteSpanWithId {
-                            id_start: start_id,
-                            span: DeleteSpan {
-                                pos: pos as isize,
-                                signed_len: len as isize,
-                            },
-                        }
-                        .into(),
-                    ))
+                    decode_delete_op(pos, len, start_id, peers, "movable list delete start id")?
                 }
                 json::MovableListOp::Move {
                     from,
                     elem_id: from_id,
                     to,
-                } => {
-                    let from_id = convert_idlp(&from_id, peers)?;
-                    InnerContent::List(InnerListOp::Move {
-                        from,
-                        elem_id: from_id,
-                        to,
-                    })
-                }
+                } => InnerContent::List(InnerListOp::Move {
+                    from,
+                    elem_id: peers.map_idlp(from_id)?,
+                    to,
+                }),
                 json::MovableListOp::Set { elem_id, mut value } => {
-                    let elem_id = convert_idlp(&elem_id, peers)?;
-                    if let LoroValue::Container(id) = &mut value {
-                        *id = convert_container_id(id.clone(), peers)?;
-                    }
+                    let elem_id = peers.map_idlp(elem_id)?;
+                    peers.map_value_in_place(&mut value)?;
                     InnerContent::List(InnerListOp::new_set(elem_id, value))
                 }
             },
@@ -925,9 +841,7 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
         ContainerType::Map => match content {
             JsonOpContent::Map(map) => match map {
                 json::MapOp::Insert { key, mut value } => {
-                    if let LoroValue::Container(id) = &mut value {
-                        *id = convert_container_id(id.clone(), peers)?;
-                    }
+                    peers.map_value_in_place(&mut value)?;
                     InnerContent::Map(std::sync::Arc::new(MapSet {
                         key: key.into(),
                         value: Some(value),
@@ -951,16 +865,13 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                     parent,
                     fractional_index,
                 } => {
-                    let target = convert_tree_id(&target, peers)?;
-                    validate_json_tree_id_counter(&target, "tree create target")?;
-                    let parent = match parent {
-                        Some(p) => {
-                            let parent = convert_tree_id(&p, peers)?;
-                            validate_json_tree_id_counter(&parent, "tree create parent")?;
-                            Some(parent)
-                        }
-                        None => None,
-                    };
+                    let (target, parent) = decode_tree_target_and_parent(
+                        target,
+                        parent,
+                        peers,
+                        "tree create target",
+                        "tree create parent",
+                    )?;
                     InnerContent::Tree(Arc::new(TreeOp::Create {
                         target,
                         parent,
@@ -972,16 +883,13 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                     parent,
                     fractional_index,
                 } => {
-                    let target = convert_tree_id(&target, peers)?;
-                    validate_json_tree_id_counter(&target, "tree move target")?;
-                    let parent = match parent {
-                        Some(p) => {
-                            let parent = convert_tree_id(&p, peers)?;
-                            validate_json_tree_id_counter(&parent, "tree move parent")?;
-                            Some(parent)
-                        }
-                        None => None,
-                    };
+                    let (target, parent) = decode_tree_target_and_parent(
+                        target,
+                        parent,
+                        peers,
+                        "tree move target",
+                        "tree move parent",
+                    )?;
                     InnerContent::Tree(Arc::new(TreeOp::Move {
                         target,
                         parent,
@@ -989,8 +897,8 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                     }))
                 }
                 json::TreeOp::Delete { target } => {
-                    let target = convert_tree_id(&target, peers)?;
-                    validate_json_tree_id_counter(&target, "tree delete target")?;
+                    let target = peers.map_tree_id(target)?;
+                    validate_non_negative_counter(target.counter, "tree delete target")?;
                     InnerContent::Tree(Arc::new(TreeOp::Delete { target }))
                 }
             },
@@ -1577,28 +1485,50 @@ pub mod json {
             }
         }
 
-        pub mod id {
-            use loro_common::ID;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(id: &ID, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.serialize_str(&id.to_string())
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<ID, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                // NOTE: https://github.com/serde-rs/serde/issues/2467    we use String here
-                let str: String = Deserialize::deserialize(d)?;
-                let id: ID = ID::try_from(str.as_str())
-                    .map_err(|_| serde::de::Error::custom("invalid ID format"))?;
-                Ok(id)
-            }
+        macro_rules! string_serde_mod {
+            (single $mod_name:ident, $ty:path, $err:literal) => {
+                pub mod $mod_name {
+                    use serde::{Deserialize, Deserializer, Serializer};
+                    pub fn serialize<S: Serializer>(v: &$ty, s: S) -> Result<S::Ok, S::Error> {
+                        s.serialize_str(&v.to_string())
+                    }
+                    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<$ty, D::Error> {
+                        // NOTE: https://github.com/serde-rs/serde/issues/2467 we use String here
+                        let s = String::deserialize(d)?;
+                        <$ty>::try_from(s.as_str()).map_err(|_| serde::de::Error::custom($err))
+                    }
+                }
+            };
+            (option $mod_name:ident, $ty:path, $err:literal) => {
+                pub mod $mod_name {
+                    use serde::{Deserialize, Deserializer, Serializer};
+                    pub fn serialize<S: Serializer>(
+                        v: &Option<$ty>,
+                        s: S,
+                    ) -> Result<S::Ok, S::Error> {
+                        match v {
+                            Some(v) => s.serialize_str(&v.to_string()),
+                            None => s.serialize_none(),
+                        }
+                    }
+                    pub fn deserialize<'de, D: Deserializer<'de>>(
+                        d: D,
+                    ) -> Result<Option<$ty>, D::Error> {
+                        Option::<String>::deserialize(d)?
+                            .map(|s| {
+                                <$ty>::try_from(s.as_str())
+                                    .map_err(|_| serde::de::Error::custom($err))
+                            })
+                            .transpose()
+                    }
+                }
+            };
         }
+
+        string_serde_mod!(single id, loro_common::ID, "invalid ID format");
+        string_serde_mod!(single idlp, loro_common::IdLp, "invalid IdLp format");
+        string_serde_mod!(single tree_id, loro_common::TreeID, "invalid TreeID format");
+        string_serde_mod!(option option_tree_id, loro_common::TreeID, "invalid TreeID format");
 
         pub mod frontiers {
             use itertools::Itertools;
@@ -1622,7 +1552,7 @@ pub mod json {
                 map.end()
             }
 
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<Frontiers, D::Error>
+            pub fn deserialize<'de, D>(d: D) -> Result<Frontiers, D::Error>
             where
                 D: Deserializer<'de>,
             {
@@ -1657,24 +1587,18 @@ pub mod json {
             use loro_common::ID;
             use serde::{Deserialize, Deserializer, Serializer};
 
-            pub fn serialize<S>(deps: &[ID], s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.collect_seq(deps.iter().map(|x| x.to_string()))
+            pub fn serialize<S: Serializer>(deps: &[ID], s: S) -> Result<S::Ok, S::Error> {
+                s.collect_seq(deps.iter().map(ToString::to_string))
             }
 
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<Vec<ID>, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let deps: Vec<String> = Deserialize::deserialize(d)?;
-                deps.into_iter()
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ID>, D::Error> {
+                Vec::<String>::deserialize(d)?
+                    .into_iter()
                     .map(|x| {
                         ID::try_from(x.as_str())
                             .map_err(|_| serde::de::Error::custom("invalid ID in deps"))
                     })
-                    .collect::<Result<Vec<_>, _>>()
+                    .collect()
             }
         }
 
@@ -1682,105 +1606,29 @@ pub mod json {
             use loro_common::PeerID;
             use serde::{Deserialize, Deserializer, Serializer};
 
-            pub fn serialize<S>(peers: &Option<Vec<PeerID>>, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
+            pub fn serialize<S: Serializer>(
+                peers: &Option<Vec<PeerID>>,
+                s: S,
+            ) -> Result<S::Ok, S::Error> {
                 match peers {
-                    Some(peers) => s.collect_seq(peers.iter().map(|x| x.to_string())),
+                    Some(peers) => s.collect_seq(peers.iter().map(ToString::to_string)),
                     None => s.serialize_none(),
                 }
             }
 
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<Option<Vec<PeerID>>, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let peers: Option<Vec<String>> = Deserialize::deserialize(d)?;
-                peers
+            pub fn deserialize<'de, D: Deserializer<'de>>(
+                d: D,
+            ) -> Result<Option<Vec<PeerID>>, D::Error> {
+                Option::<Vec<String>>::deserialize(d)?
                     .map(|x| {
                         x.into_iter()
                             .map(|x| {
                                 x.parse()
                                     .map_err(|_| serde::de::Error::custom("invalid peer id"))
                             })
-                            .collect::<Result<Vec<_>, _>>()
+                            .collect()
                     })
                     .transpose()
-            }
-        }
-
-        pub mod idlp {
-            use loro_common::IdLp;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(idlp: &IdLp, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.serialize_str(&idlp.to_string())
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<IdLp, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let str: String = Deserialize::deserialize(d)?;
-                let id: IdLp = IdLp::try_from(str.as_str())
-                    .map_err(|_| serde::de::Error::custom("invalid IdLp format"))?;
-                Ok(id)
-            }
-        }
-
-        pub mod tree_id {
-            use loro_common::TreeID;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(id: &TreeID, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.serialize_str(&id.to_string())
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<TreeID, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let str: String = Deserialize::deserialize(d)?;
-                let id: TreeID = TreeID::try_from(str.as_str())
-                    .map_err(|_| serde::de::Error::custom("invalid TreeID format"))?;
-                Ok(id)
-            }
-        }
-
-        pub mod option_tree_id {
-            use loro_common::TreeID;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(id: &Option<TreeID>, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                match id {
-                    Some(id) => s.serialize_str(&id.to_string()),
-                    None => s.serialize_none(),
-                }
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<Option<TreeID>, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let str: Option<String> = Deserialize::deserialize(d)?;
-                match str {
-                    Some(str) => {
-                        let id: TreeID = TreeID::try_from(str.as_str())
-                            .map_err(|_| serde::de::Error::custom("invalid TreeID format"))?;
-                        Ok(Some(id))
-                    }
-                    None => Ok(None),
-                }
             }
         }
 
@@ -1831,15 +1679,6 @@ pub mod json {
         RedactError::InvalidSchema(message.into())
     }
 
-    fn checked_redact_op_len(op: &JsonOp) -> Result<Counter, RedactError> {
-        let len = op.content.op_len();
-        if len == 0 {
-            return Err(invalid_schema("op length must be greater than zero"));
-        }
-
-        Counter::try_from(len).map_err(|_| invalid_schema("op length is too large"))
-    }
-
     fn validate_redactable_change(change: &JsonChange) -> Result<usize, RedactError> {
         if change.id.counter < 0 {
             return Err(invalid_schema("change id counter must be non-negative"));
@@ -1847,19 +1686,8 @@ pub mod json {
 
         let mut expected_counter = change.id.counter;
         for op in &change.ops {
-            if op.counter < 0 {
-                return Err(invalid_schema("op counter must be non-negative"));
-            }
-            if op.counter != expected_counter {
-                return Err(invalid_schema(
-                    "op counters must be contiguous with the change id",
-                ));
-            }
-
-            let len = checked_redact_op_len(op)?;
-            expected_counter = expected_counter
-                .checked_add(len)
-                .ok_or_else(|| invalid_schema("op counter overflow"))?;
+            expected_counter =
+                super::validate_json_op_step(expected_counter, op).map_err(invalid_schema)?;
         }
 
         let len = expected_counter
@@ -1902,7 +1730,7 @@ pub mod json {
                     break;
                 }
 
-                let len = checked_redact_op_len(op)?;
+                let len = super::checked_json_op_len(op).map_err(invalid_schema)?;
                 let op_end = op
                     .counter
                     .checked_add(len)

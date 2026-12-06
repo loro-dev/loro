@@ -10,12 +10,102 @@ use crate::state::counter_state::CounterState;
 use crate::{
     arena::SharedArena,
     container::idx::ContainerIdx,
+    cursor::PosType,
     state::{
         unknown_state::UnknownState, ContainerCreationContext, ContainerState, FastStateSnapshot,
         IndexType, ListState, MapState, MovableListState, RichtextState, State, TreeState,
     },
     utils::utf16::{count_unicode_chars, count_utf16_len},
 };
+
+/// Borrowed read-only view over either a materialized `MapState` or a lazy
+/// `BTreeMap` cache, avoiding `OnceCell` materialization of the full `LoroValue`.
+pub(crate) enum MapReadView<'a> {
+    State(&'a MapState),
+    Lazy(&'a BTreeMap<String, LoroValue>),
+}
+
+impl<'a> MapReadView<'a> {
+    #[inline]
+    pub(crate) fn get(&self, key: &str) -> Option<&'a LoroValue> {
+        match self {
+            Self::State(map) => map.get(key),
+            Self::Lazy(map) => map.get(key),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::State(map) => map.len(),
+            Self::Lazy(map) => map.len(),
+        }
+    }
+
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&str, &LoroValue)) {
+        match self {
+            Self::State(map) => {
+                for (key, value) in map.iter() {
+                    if let Some(v) = value.value.as_ref() {
+                        f(key.as_ref(), v);
+                    }
+                }
+            }
+            Self::Lazy(map) => {
+                for (key, value) in map.iter() {
+                    f(key.as_str(), value);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn keys(&self) -> Vec<InternalString> {
+        match self {
+            Self::State(map) => map
+                .iter()
+                .filter(|(_, value)| value.value.is_some())
+                .map(|(key, _)| key.clone())
+                .collect(),
+            Self::Lazy(map) => map.keys().map(|key| key.as_str().into()).collect(),
+        }
+    }
+}
+
+/// Borrowed read-only view over either a materialized `ListState` /
+/// `MovableListState` or a lazy decoded list slice.
+pub(crate) enum ListReadView<'a> {
+    List(&'a ListState),
+    MovableList(&'a MovableListState),
+    Slice(&'a [LoroValue]),
+}
+
+impl<'a> ListReadView<'a> {
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Option<&'a LoroValue> {
+        match self {
+            Self::List(l) => l.get(index),
+            Self::MovableList(l) => l.get(index, IndexType::ForUser),
+            Self::Slice(s) => s.get(index),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::List(l) => l.len(),
+            Self::MovableList(l) => l.len(),
+            Self::Slice(s) => s.len(),
+        }
+    }
+
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&LoroValue)) {
+        match self {
+            Self::List(l) => l.iter().for_each(&mut f),
+            Self::MovableList(l) => l.iter().for_each(&mut f),
+            Self::Slice(s) => s.iter().for_each(&mut f),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ContainerWrapper {
@@ -163,26 +253,22 @@ impl LazyDecodedValue {
         }
     }
 
-    fn unicode_len(&self) -> Option<usize> {
-        match &self.kind {
-            LazyDecodedValueKind::Text { unicode_len, .. } => Some(*unicode_len),
-            _ => None,
-        }
-    }
-
-    fn utf16_len(&self) -> Option<usize> {
-        match &self.kind {
-            LazyDecodedValueKind::Text { utf16_len, .. } => Some(*utf16_len),
-            _ => None,
-        }
-    }
-
-    fn utf8_len(&self) -> Option<usize> {
-        match &self.kind {
-            // The decoded text value is the string itself, so its byte length
-            // is a cheap `str::len` — no need to cache a separate field.
-            LazyDecodedValueKind::Text { value, .. } => value.as_string().map(|s| s.len()),
-            _ => None,
+    fn text_len(&self, pos_type: PosType) -> Option<usize> {
+        let LazyDecodedValueKind::Text {
+            value,
+            unicode_len,
+            utf16_len,
+        } = &self.kind
+        else {
+            return None;
+        };
+        match pos_type {
+            PosType::Unicode => Some(*unicode_len),
+            PosType::Utf16 => Some(*utf16_len),
+            PosType::Event if cfg!(feature = "wasm") => Some(*utf16_len),
+            PosType::Event => Some(*unicode_len),
+            PosType::Bytes => value.as_string().map(|s| s.len()),
+            PosType::Entity => None,
         }
     }
 
@@ -344,11 +430,11 @@ impl ContainerWrapper {
         }
     }
 
-    pub(crate) fn shallow_value_from_cold_bytes(
+    pub(crate) fn parent_and_shallow_value_from_cold_bytes(
         bytes: Bytes,
         idx: ContainerIdx,
         ctx: ContainerCreationContext,
-    ) -> LoroResult<crate::state::ContainerShallowValue> {
+    ) -> LoroResult<(Option<ContainerID>, crate::state::ContainerShallowValue)> {
         let expected_kind = idx.get_type();
         let cold_kind = match expected_kind {
             ContainerType::Map => Some(crate::state::ColdCollectionKind::Map),
@@ -367,12 +453,23 @@ impl ContainerWrapper {
                 ));
             }
             let cold = crate::state::ColdPostcard::parse(bytes, header.payload_offset, cold_kind)?;
-            return Ok(crate::state::ContainerShallowValue::ColdPostcard(cold));
+            return Ok((
+                header.parent,
+                crate::state::ContainerShallowValue::ColdPostcard(cold),
+            ));
         }
         let mut temporary = Self::try_new_from_bytes(bytes)?;
-        temporary
-            .try_get_value(idx, ctx)
-            .map(crate::state::ContainerShallowValue::Value)
+        let parent = temporary.parent().cloned();
+        let value = temporary.try_get_value(idx, ctx)?;
+        Ok((parent, crate::state::ContainerShallowValue::Value(value)))
+    }
+
+    pub(crate) fn shallow_value_from_cold_bytes(
+        bytes: Bytes,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+    ) -> LoroResult<crate::state::ContainerShallowValue> {
+        Self::parent_and_shallow_value_from_cold_bytes(bytes, idx, ctx).map(|(_, value)| value)
     }
 
     pub(crate) fn try_get_shallow_value_shared_ephemeral(
@@ -435,282 +532,72 @@ impl ContainerWrapper {
         }
     }
 
-    pub fn map_get(
+    pub(crate) fn with_map_read<R>(
         &mut self,
         idx: ContainerIdx,
         ctx: ContainerCreationContext,
-        key: &str,
-    ) -> Option<LoroValue> {
-        self.map_with_value(idx, ctx, key, Clone::clone)
-    }
-
-    pub fn map_with_value<R>(
-        &mut self,
-        idx: ContainerIdx,
-        ctx: ContainerCreationContext,
-        key: &str,
-        f: impl FnOnce(&LoroValue) -> R,
+        f: impl FnOnce(MapReadView<'_>) -> R,
     ) -> Option<R> {
-        match &mut self.data {
-            ContainerData::State(state) => state.as_map_state().unwrap().get(key).map(f),
-            ContainerData::Lazy(_) => {
-                self.decode_value(idx, ctx).unwrap();
-                match &self.data {
-                    ContainerData::Lazy(lazy) => lazy.value.as_ref()?.as_map()?.get(key).map(f),
-                    ContainerData::State(state) => state.as_map_state().unwrap().get(key).map(f),
-                }
-            }
-        }
-    }
-
-    pub fn for_each_map_entry(
-        &mut self,
-        idx: ContainerIdx,
-        ctx: ContainerCreationContext,
-        mut f: impl FnMut(&str, &LoroValue),
-    ) {
-        match &mut self.data {
+        self.decode_value(idx, ctx).unwrap();
+        match &self.data {
             ContainerData::State(state) => {
-                for (key, value) in state.as_map_state().unwrap().iter() {
-                    if let Some(v) = value.value.as_ref() {
-                        f(key.as_ref(), v);
-                    }
-                }
+                Some(f(MapReadView::State(state.as_map_state().unwrap())))
             }
-            ContainerData::Lazy(_) => {
-                self.decode_value(idx, ctx).unwrap();
-                match &self.data {
-                    ContainerData::Lazy(lazy) => {
-                        if let Some(map) = lazy.value.as_ref().and_then(|v| v.as_map()) {
-                            for (key, value) in map.iter() {
-                                f(key.as_str(), value);
-                            }
-                        }
-                    }
-                    ContainerData::State(state) => {
-                        for (key, value) in state.as_map_state().unwrap().iter() {
-                            if let Some(v) = value.value.as_ref() {
-                                f(key.as_ref(), v);
-                            }
-                        }
-                    }
-                }
-            }
+            ContainerData::Lazy(lazy) => Some(f(MapReadView::Lazy(lazy.value.as_ref()?.as_map()?))),
         }
     }
 
-    pub fn map_len(&mut self, idx: ContainerIdx, ctx: ContainerCreationContext) -> usize {
-        match &mut self.data {
-            ContainerData::State(state) => state.as_map_state().unwrap().len(),
-            ContainerData::Lazy(_) => {
-                self.decode_value(idx, ctx).unwrap();
-                match &self.data {
-                    ContainerData::Lazy(lazy) => lazy
-                        .value
-                        .as_ref()
-                        .and_then(|value| value.as_map())
-                        .map_or(0, BTreeMap::len),
-                    ContainerData::State(state) => state.as_map_state().unwrap().len(),
-                }
-            }
-        }
-    }
-
-    pub fn map_keys(
+    pub(crate) fn with_list_read<R>(
         &mut self,
         idx: ContainerIdx,
         ctx: ContainerCreationContext,
-    ) -> Vec<InternalString> {
-        match &mut self.data {
-            ContainerData::State(state) => state
-                .as_map_state()
-                .unwrap()
-                .iter()
-                .filter(|(_, value)| value.value.is_some())
-                .map(|(key, _)| key.clone())
-                .collect(),
-            ContainerData::Lazy(_) => {
-                self.decode_value(idx, ctx).unwrap();
-                match &self.data {
-                    ContainerData::Lazy(lazy) => lazy
-                        .value
-                        .as_ref()
-                        .and_then(|value| value.as_map())
-                        .map(|map| map.keys().map(|key| key.as_str().into()).collect())
-                        .unwrap_or_default(),
-                    ContainerData::State(state) => state
-                        .as_map_state()
-                        .unwrap()
-                        .iter()
-                        .filter(|(_, value)| value.value.is_some())
-                        .map(|(key, _)| key.clone())
-                        .collect(),
-                }
-            }
+        f: impl FnOnce(ListReadView<'_>) -> R,
+    ) -> Option<R> {
+        if matches!(self.data, ContainerData::Lazy(_)) {
+            self.decode_value(idx, ctx).unwrap();
         }
-    }
-
-    pub fn map_entries(
-        &mut self,
-        idx: ContainerIdx,
-        ctx: ContainerCreationContext,
-    ) -> Vec<(InternalString, LoroValue)> {
-        match &mut self.data {
-            ContainerData::State(state) => state
-                .as_map_state()
-                .unwrap()
-                .iter()
-                .filter_map(|(key, value)| value.value.clone().map(|value| (key.clone(), value)))
-                .collect(),
-            ContainerData::Lazy(_) => {
-                self.decode_value(idx, ctx).unwrap();
-                match &self.data {
-                    ContainerData::Lazy(lazy) => lazy
-                        .value
-                        .as_ref()
-                        .and_then(|value| value.as_map())
-                        .map(|map| {
-                            map.iter()
-                                .map(|(key, value)| (key.as_str().into(), value.clone()))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    ContainerData::State(state) => state
-                        .as_map_state()
-                        .unwrap()
-                        .iter()
-                        .filter_map(|(key, value)| {
-                            value.value.clone().map(|value| (key.clone(), value))
-                        })
-                        .collect(),
-                }
-            }
-        }
-    }
-
-    pub fn text_unicode_len(
-        &mut self,
-        idx: ContainerIdx,
-        ctx: ContainerCreationContext,
-    ) -> Option<usize> {
-        match &mut self.data {
-            ContainerData::State(state) => {
-                Some(state.as_richtext_state_mut().unwrap().len_unicode())
-            }
-            ContainerData::Lazy(_) => {
-                self.decode_value(idx, ctx).unwrap();
-                match &mut self.data {
-                    ContainerData::State(state) => {
-                        Some(state.as_richtext_state_mut().unwrap().len_unicode())
-                    }
-                    ContainerData::Lazy(lazy) => lazy.value.as_ref()?.unicode_len(),
-                }
-            }
-        }
-    }
-
-    pub fn text_utf16_len(
-        &mut self,
-        idx: ContainerIdx,
-        ctx: ContainerCreationContext,
-    ) -> Option<usize> {
-        match &mut self.data {
-            ContainerData::State(state) => Some(state.as_richtext_state_mut().unwrap().len_utf16()),
-            ContainerData::Lazy(_) => {
-                self.decode_value(idx, ctx).unwrap();
-                match &mut self.data {
-                    ContainerData::State(state) => {
-                        Some(state.as_richtext_state_mut().unwrap().len_utf16())
-                    }
-                    ContainerData::Lazy(lazy) => lazy.value.as_ref()?.utf16_len(),
-                }
-            }
-        }
-    }
-
-    pub fn text_utf8_len(
-        &mut self,
-        idx: ContainerIdx,
-        ctx: ContainerCreationContext,
-    ) -> Option<usize> {
-        match &mut self.data {
-            ContainerData::State(state) => Some(state.as_richtext_state_mut().unwrap().len_utf8()),
-            ContainerData::Lazy(_) => {
-                self.decode_value(idx, ctx).unwrap();
-                match &mut self.data {
-                    ContainerData::State(state) => {
-                        Some(state.as_richtext_state_mut().unwrap().len_utf8())
-                    }
-                    ContainerData::Lazy(lazy) => lazy.value.as_ref()?.utf8_len(),
-                }
-            }
-        }
-    }
-
-    pub fn list_get(
-        &mut self,
-        idx: ContainerIdx,
-        ctx: ContainerCreationContext,
-        index: usize,
-    ) -> Option<LoroValue> {
-        match &mut self.data {
+        match &self.data {
             ContainerData::State(state) => match self.kind {
-                ContainerType::List => state.as_list_state().unwrap().get(index).cloned(),
-                ContainerType::MovableList => state
-                    .as_movable_list_state()
+                ContainerType::List => Some(f(ListReadView::List(state.as_list_state().unwrap()))),
+                ContainerType::MovableList => Some(f(ListReadView::MovableList(
+                    state.as_movable_list_state().unwrap(),
+                ))),
+                _ => None,
+            },
+            ContainerData::Lazy(lazy) => match lazy.value.as_ref()? {
+                LazyDecodedValue {
+                    kind: LazyDecodedValueKind::Value(LoroValue::List(list)),
+                    ..
+                } => Some(f(ListReadView::Slice(list.as_slice()))),
+                _ => None,
+            },
+        }
+    }
+
+    pub(crate) fn text_len(
+        &mut self,
+        idx: ContainerIdx,
+        ctx: ContainerCreationContext,
+        pos_type: PosType,
+    ) -> Option<usize> {
+        if pos_type == PosType::Entity {
+            return Some(
+                self.get_state(idx, ctx)
+                    .as_richtext_state()
                     .unwrap()
-                    .get(index, IndexType::ForUser)
-                    .cloned(),
-                _ => None,
-            },
-            ContainerData::Lazy(_) => match self.get_value(idx, ctx) {
-                LoroValue::List(list) => list.get(index).cloned(),
-                _ => None,
-            },
+                    .len_entity(),
+            );
         }
-    }
-
-    pub fn list_len(&mut self, idx: ContainerIdx, ctx: ContainerCreationContext) -> usize {
+        self.decode_value(idx, ctx).unwrap();
         match &mut self.data {
-            ContainerData::State(state) => match self.kind {
-                ContainerType::List => state.as_list_state().unwrap().len(),
-                ContainerType::MovableList => state.as_movable_list_state().unwrap().len(),
-                _ => 0,
-            },
-            ContainerData::Lazy(_) => match self.get_value(idx, ctx) {
-                LoroValue::List(list) => list.len(),
-                _ => 0,
-            },
-        }
-    }
-
-    pub fn for_each_list_value(
-        &mut self,
-        idx: ContainerIdx,
-        ctx: ContainerCreationContext,
-        mut f: impl FnMut(&LoroValue),
-    ) {
-        match &mut self.data {
-            ContainerData::State(state) => match self.kind {
-                ContainerType::List => {
-                    for v in state.as_list_state().unwrap().iter() {
-                        f(v);
-                    }
-                }
-                ContainerType::MovableList => {
-                    for v in state.as_movable_list_state().unwrap().iter() {
-                        f(v);
-                    }
-                }
-                _ => {}
-            },
-            ContainerData::Lazy(_) => {
-                if let LoroValue::List(list) = self.get_value(idx, ctx) {
-                    for v in list.iter() {
-                        f(v);
-                    }
-                }
-            }
+            ContainerData::State(state) => Some(
+                state
+                    .as_richtext_state_mut()
+                    .unwrap()
+                    .inner_mut()
+                    .len(pos_type),
+            ),
+            ContainerData::Lazy(lazy) => lazy.value.as_ref()?.text_len(pos_type),
         }
     }
 
@@ -989,6 +876,15 @@ impl ContainerWrapper {
             return Ok((LazyDecodedValue::plain(self.kind.default_value()), 0, None));
         };
         let b = &bytes[value_offset..];
+        macro_rules! decode_plain {
+            ($ty:ty) => {{
+                let (v, rest) = <$ty>::decode_value(b)?;
+                (
+                    LazyDecodedValue::plain(v),
+                    b.len() - rest.len() + value_offset,
+                )
+            }};
+        }
 
         let mut decoded_state = None;
         let (v, state_offset) = match self.kind {
@@ -1006,41 +902,17 @@ impl ContainerWrapper {
                     b.len() - rest.len() + value_offset,
                 )
             }
-            ContainerType::List => {
-                let (v, rest) = ListState::decode_value(b)?;
-                (
-                    LazyDecodedValue::plain(v),
-                    b.len() - rest.len() + value_offset,
-                )
-            }
-            ContainerType::MovableList => {
-                let (v, rest) = MovableListState::decode_value(b)?;
-                (
-                    LazyDecodedValue::plain(v),
-                    b.len() - rest.len() + value_offset,
-                )
-            }
             ContainerType::Tree => {
                 let mut state = TreeState::decode_snapshot_fast(idx, (LoroValue::Null, b), ctx)?;
                 let value = state.get_value();
                 decoded_state = Some(State::TreeState(Box::new(state)));
                 (LazyDecodedValue::plain(value), value_offset)
             }
+            ContainerType::List => decode_plain!(ListState),
+            ContainerType::MovableList => decode_plain!(MovableListState),
             #[cfg(feature = "counter")]
-            ContainerType::Counter => {
-                let (v, rest) = CounterState::decode_value(b)?;
-                (
-                    LazyDecodedValue::plain(v),
-                    b.len() - rest.len() + value_offset,
-                )
-            }
-            ContainerType::Unknown(_) => {
-                let (v, rest) = UnknownState::decode_value(b)?;
-                (
-                    LazyDecodedValue::plain(v),
-                    b.len() - rest.len() + value_offset,
-                )
-            }
+            ContainerType::Counter => decode_plain!(CounterState),
+            ContainerType::Unknown(_) => decode_plain!(UnknownState),
         };
 
         Ok((v, state_offset, decoded_state))
@@ -1055,10 +927,7 @@ impl ContainerWrapper {
             return Ok(());
         }
 
-        let need_value = match &self.data {
-            ContainerData::Lazy(lazy) => lazy.value.is_none(),
-            ContainerData::State(_) => false,
-        };
+        let need_value = matches!(&self.data, ContainerData::Lazy(lazy) if lazy.value.is_none());
         if need_value {
             self.decode_value(idx, ctx)?;
         }
@@ -1074,19 +943,20 @@ impl ContainerWrapper {
         let offset = lazy.bytes_offset_for_state.unwrap();
         let b = &bytes[offset..];
         let v = lazy.value.as_ref().unwrap().to_loro_value();
+        macro_rules! decode_state_arm {
+            ($ty:ty) => {
+                <$ty>::decode_snapshot_fast(idx, (v, b), ctx)?.into()
+            };
+        }
         let state: State = match self.kind {
-            ContainerType::Text => RichtextState::decode_snapshot_fast(idx, (v, b), ctx)?.into(),
-            ContainerType::Map => MapState::decode_snapshot_fast(idx, (v, b), ctx)?.into(),
-            ContainerType::List => ListState::decode_snapshot_fast(idx, (v, b), ctx)?.into(),
-            ContainerType::MovableList => {
-                MovableListState::decode_snapshot_fast(idx, (v, b), ctx)?.into()
-            }
-            ContainerType::Tree => TreeState::decode_snapshot_fast(idx, (v, b), ctx)?.into(),
+            ContainerType::Text => decode_state_arm!(RichtextState),
+            ContainerType::Map => decode_state_arm!(MapState),
+            ContainerType::List => decode_state_arm!(ListState),
+            ContainerType::MovableList => decode_state_arm!(MovableListState),
+            ContainerType::Tree => decode_state_arm!(TreeState),
             #[cfg(feature = "counter")]
-            ContainerType::Counter => CounterState::decode_snapshot_fast(idx, (v, b), ctx)?.into(),
-            ContainerType::Unknown(_) => {
-                UnknownState::decode_snapshot_fast(idx, (v, b), ctx)?.into()
-            }
+            ContainerType::Counter => decode_state_arm!(CounterState),
+            ContainerType::Unknown(_) => decode_state_arm!(UnknownState),
         };
         self.data = ContainerData::State(state);
         self.state_referenced = true;
@@ -1105,30 +975,14 @@ impl ContainerWrapper {
     }
 
     pub(crate) fn is_deleted_root_value_cleared(&mut self) -> bool {
-        fn value_is_cleared(kind: ContainerType, value: &LoroValue) -> bool {
-            match kind {
-                ContainerType::Text => value.as_string().is_some_and(|value| value.is_empty()),
-                ContainerType::Map | ContainerType::List | ContainerType::MovableList => {
-                    value.is_empty_collection()
-                }
-                ContainerType::Tree => value.as_list().is_some_and(|value| value.is_empty()),
-                #[cfg(feature = "counter")]
-                ContainerType::Counter => value.as_double().is_some_and(|value| *value == 0.0),
-                ContainerType::Unknown(_) => false,
-            }
-        }
-
+        use crate::state::deleted_root_container_value_is_cleared as is_cleared;
         match &mut self.data {
-            ContainerData::State(state) => value_is_cleared(self.kind, &state.get_value()),
+            ContainerData::State(state) => is_cleared(self.kind, &state.get_value()),
             ContainerData::Lazy(lazy) => lazy
                 .value
                 .as_ref()
-                .is_some_and(|value| value_is_cleared(self.kind, &value.to_loro_value())),
+                .is_some_and(|value| is_cleared(self.kind, &value.to_loro_value())),
         }
-    }
-
-    pub(crate) fn clear_bytes(&mut self) {
-        assert!(matches!(self.data, ContainerData::State(_)));
     }
 
     pub(crate) fn is_flushed(&self) -> bool {

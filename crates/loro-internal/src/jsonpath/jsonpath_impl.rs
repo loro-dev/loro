@@ -119,18 +119,46 @@ enum ExprValue<'a, N> {
     Nodes(NodesVal<N>),
 }
 
-enum LiteralRef<'a> {
+#[derive(Copy, Clone)]
+enum ValRef<'a> {
     Int(i64),
     Float(f64),
     Str(&'a str),
     Bool(bool),
     Null,
+    List(&'a [LoroValue]),
+    Other,
+}
+
+impl<'a> ValRef<'a> {
+    #[inline(always)]
+    fn from_loro(v: &'a LoroValue) -> Self {
+        match v {
+            LoroValue::I64(i) => Self::Int(*i),
+            LoroValue::Double(f) => Self::Float(*f),
+            LoroValue::String(s) => Self::Str(s.as_str()),
+            LoroValue::Bool(b) => Self::Bool(*b),
+            LoroValue::Null => Self::Null,
+            LoroValue::List(l) => Self::List(l.as_slice()),
+            _ => Self::Other,
+        }
+    }
+
+    #[inline(always)]
+    fn from_expr<N>(v: &'a ExprValue<'_, N>) -> Self {
+        match v {
+            ExprValue::Value(v) => Self::from_loro(v),
+            ExprValue::Str(s) => Self::Str(s),
+            ExprValue::Bool(b) => Self::Bool(*b),
+            ExprValue::Nodes(_) => Self::Null,
+        }
+    }
 }
 
 trait EvalBackend {
     type Node: Clone;
 
-    fn root(&mut self) -> Option<Self::Node>;
+    fn root(&mut self) -> Self::Node;
     fn get_by_key(&mut self, node: &Self::Node, key: &str) -> Option<Self::Node>;
     fn get_by_index(&mut self, node: &Self::Node, index: isize) -> Option<Self::Node>;
     fn length_for_path(&mut self, node: &Self::Node) -> usize;
@@ -143,29 +171,18 @@ trait EvalBackend {
     }
 
     #[inline]
-    fn try_compare_field_literal(
+    fn try_compare_field(
         &mut self,
         _node: &Self::Node,
         _field: &str,
-        _op: &ComparisonOperator,
-        _lit: &LiteralRef<'_>,
+        _op: ComparisonOperator,
+        _rhs: ValRef<'_>,
     ) -> Option<bool> {
         None
     }
 
     #[inline]
-    fn try_compare_field_value(
-        &mut self,
-        _node: &Self::Node,
-        _field: &str,
-        _op: &ComparisonOperator,
-        _rhs: &LoroValue,
-    ) -> Option<bool> {
-        None
-    }
-
-    #[inline]
-    fn try_node_plain_value<'n>(&self, _node: &'n Self::Node) -> Option<&'n LoroValue> {
+    fn try_node_plain_value(_node: &Self::Node) -> Option<&LoroValue> {
         None
     }
 
@@ -203,37 +220,31 @@ impl<B: EvalBackend> Evaluator<B> {
         if self.backend.is_aborted() {
             return;
         }
-        match segment {
+        let (left, selectors, recursive) = match segment {
             Segment::Root {} => {
                 results.push(base.clone());
+                return;
             }
-            Segment::Child { left, selectors } => {
-                if left.is_singular() && matches!(**left, Segment::Root {}) {
-                    self.apply_selectors(base, selectors, results);
-                } else {
-                    let mut intermediate = NodeSet::new();
-                    self.evaluate_segment(base, left, &mut intermediate);
-                    for node in &intermediate {
-                        if self.backend.is_aborted() {
-                            return;
-                        }
-                        self.apply_selectors(node, selectors, results);
-                    }
-                }
+            Segment::Child { left, selectors } => (left, selectors, false),
+            Segment::Recursive { left, selectors } => (left, selectors, true),
+        };
+        let step = |this: &mut Self, node: &B::Node, out: &mut NodeSet<B::Node>| {
+            if recursive {
+                this.recursive_descent(node, selectors, out);
+            } else {
+                this.apply_selectors(node, selectors, out);
             }
-            Segment::Recursive { left, selectors } => {
-                if left.is_singular() && matches!(**left, Segment::Root {}) {
-                    self.recursive_descent(base, selectors, results);
-                } else {
-                    let mut intermediate = NodeSet::new();
-                    self.evaluate_segment(base, left, &mut intermediate);
-                    for node in &intermediate {
-                        if self.backend.is_aborted() {
-                            return;
-                        }
-                        self.recursive_descent(node, selectors, results);
-                    }
+        };
+        if matches!(**left, Segment::Root {}) {
+            step(self, base, results);
+        } else {
+            let mut intermediate = NodeSet::new();
+            self.evaluate_segment(base, left, &mut intermediate);
+            for node in &intermediate {
+                if self.backend.is_aborted() {
+                    return;
                 }
+                step(self, node, results);
             }
         }
     }
@@ -277,47 +288,26 @@ impl<B: EvalBackend> Evaluator<B> {
                     if eff_step == 0 {
                         continue;
                     }
-                    let eff_start = start.unwrap_or(if eff_step > 0 { 0 } else { len - 1 });
-                    let eff_stop = stop.unwrap_or(if eff_step > 0 { len } else { -len - 1 });
-
-                    let start_idx = (if eff_start < 0 {
-                        eff_start + len
+                    let norm = |v: i64| if v < 0 { v + len } else { v };
+                    let start_idx =
+                        norm(start.unwrap_or(if eff_step > 0 { 0 } else { len - 1 })).clamp(0, len);
+                    let stop_idx = norm(stop.unwrap_or(if eff_step > 0 { len } else { -len - 1 }))
+                        .clamp(-1, len);
+                    let approx = if eff_step > 0 {
+                        (stop_idx - start_idx) / eff_step
                     } else {
-                        eff_start
-                    })
-                    .clamp(0, len);
-                    let stop_idx = (if eff_stop < 0 {
-                        eff_stop + len
-                    } else {
-                        eff_stop
-                    })
-                    .clamp(-1, len);
-
-                    if eff_step > 0 {
-                        let approx_count = ((stop_idx - start_idx) / eff_step).max(0) as usize;
-                        results.reserve(approx_count);
-                        let mut i = start_idx;
-                        while i < stop_idx {
-                            if let Some(child) = self.backend.get_by_index(node, i as isize) {
-                                results.push(child);
-                            }
-                            i += eff_step;
+                        (start_idx - stop_idx) / -eff_step
+                    };
+                    results.reserve(approx.max(0) as usize);
+                    let mut i = start_idx;
+                    while (eff_step > 0 && i < stop_idx) || (eff_step < 0 && i > stop_idx) {
+                        if let Some(child) = self.backend.get_by_index(node, i as isize) {
+                            results.push(child);
                         }
-                    } else {
-                        let approx_count = ((start_idx - stop_idx) / -eff_step).max(0) as usize;
-                        results.reserve(approx_count);
-                        let mut i = start_idx;
-                        while i > stop_idx {
-                            if let Some(child) = self.backend.get_by_index(node, i as isize) {
-                                results.push(child);
-                            }
-                            i += eff_step;
-                        }
+                        i += eff_step;
                     }
                 }
-                Selector::Wild {} => {
-                    self.backend.collect_children(node, results);
-                }
+                Selector::Wild {} => self.backend.collect_children(node, results),
                 Selector::Filter { expression } => {
                     let mut children = NodeSet::new();
                     self.backend.collect_children(node, &mut children);
@@ -365,11 +355,11 @@ impl<B: EvalBackend> Evaluator<B> {
         let Segment::Child { left, selectors } = &query.segments else {
             return None;
         };
-        if !matches!(**left, Segment::Root {}) || selectors.len() != 1 {
+        if !matches!(**left, Segment::Root {}) {
             return None;
         }
-        match &selectors[0] {
-            Selector::Name { name } => Some(name.as_str()),
+        match selectors.as_slice() {
+            [Selector::Name { name }] => Some(name.as_str()),
             _ => None,
         }
     }
@@ -380,9 +370,8 @@ impl<B: EvalBackend> Evaluator<B> {
             return cached.clone();
         }
         let mut query_results = NodeSet::new();
-        if let Some(root) = self.backend.root() {
-            self.evaluate_segment(&root, &query.segments, &mut query_results);
-        }
+        let root = self.backend.root();
+        self.evaluate_segment(&root, &query.segments, &mut query_results);
         let shared = Arc::new(query_results);
         if !self.backend.is_aborted() {
             self.root_query_cache.insert(key, shared.clone());
@@ -394,34 +383,36 @@ impl<B: EvalBackend> Evaluator<B> {
         &mut self,
         current: &B::Node,
         field: &str,
-        op: &ComparisonOperator,
+        op: ComparisonOperator,
         rhs: &FilterExpression,
     ) -> Option<bool> {
-        let lit = match rhs {
-            FilterExpression::Int { value } => LiteralRef::Int(*value),
-            FilterExpression::Float { value } => LiteralRef::Float(*value),
-            FilterExpression::StringLiteral { value } => LiteralRef::Str(value.as_str()),
-            FilterExpression::True_ {} => LiteralRef::Bool(true),
-            FilterExpression::False_ {} => LiteralRef::Bool(false),
-            FilterExpression::Null {} => LiteralRef::Null,
+        let rhs_ref = match rhs {
+            FilterExpression::Int { value } => ValRef::Int(*value),
+            FilterExpression::Float { value } => ValRef::Float(*value),
+            FilterExpression::StringLiteral { value } => ValRef::Str(value.as_str()),
+            FilterExpression::True_ {} => ValRef::Bool(true),
+            FilterExpression::False_ {} => ValRef::Bool(false),
+            FilterExpression::Null {} => ValRef::Null,
             FilterExpression::RootQuery { query } => {
                 let shared = self.eval_root_query_cached(query);
                 if self.backend.is_aborted() || shared.is_empty() {
                     return Some(false);
                 }
                 if shared.len() == 1 {
-                    if let Some(rhs_val) = self.backend.try_node_plain_value(&shared[0]).cloned() {
-                        return self
-                            .backend
-                            .try_compare_field_value(current, field, op, &rhs_val);
+                    if let Some(rhs_val) = B::try_node_plain_value(&shared[0]) {
+                        return self.backend.try_compare_field(
+                            current,
+                            field,
+                            op,
+                            ValRef::from_loro(rhs_val),
+                        );
                     }
                 }
                 return None;
             }
             _ => return None,
         };
-        self.backend
-            .try_compare_field_literal(current, field, op, &lit)
+        self.backend.try_compare_field(current, field, op, rhs_ref)
     }
 
     fn eval_filter_expr(&mut self, current: &B::Node, expr: &FilterExpression) -> bool {
@@ -433,8 +424,7 @@ impl<B: EvalBackend> Evaluator<B> {
                 return exists;
             }
         }
-        let v = self.eval_expr(current, expr);
-        expr_to_logical(v)
+        expr_to_logical(self.eval_expr(current, expr))
     }
 
     fn eval_expr<'b>(
@@ -473,20 +463,10 @@ impl<B: EvalBackend> Evaluator<B> {
                 right,
             } => {
                 let l = self.eval_filter_expr(current, left);
-                match operator {
-                    LogicalOperator::And => {
-                        if !l {
-                            return ExprValue::Bool(false);
-                        }
-                        ExprValue::Bool(self.eval_filter_expr(current, right))
-                    }
-                    LogicalOperator::Or => {
-                        if l {
-                            return ExprValue::Bool(true);
-                        }
-                        ExprValue::Bool(self.eval_filter_expr(current, right))
-                    }
-                }
+                ExprValue::Bool(match operator {
+                    LogicalOperator::And => l && self.eval_filter_expr(current, right),
+                    LogicalOperator::Or => l || self.eval_filter_expr(current, right),
+                })
             }
             FilterExpression::Comparison {
                 left,
@@ -495,7 +475,7 @@ impl<B: EvalBackend> Evaluator<B> {
             } => {
                 if let Some(field) = Self::single_relative_field(left) {
                     if let Some(res) =
-                        self.try_compare_single_field(current, field, operator, right)
+                        self.try_compare_single_field(current, field, *operator, right)
                     {
                         return ExprValue::Bool(res);
                     }
@@ -505,7 +485,7 @@ impl<B: EvalBackend> Evaluator<B> {
                 if self.backend.is_aborted() {
                     return ExprValue::Bool(false);
                 }
-                ExprValue::Bool(self.compare_expr(l, operator, r))
+                ExprValue::Bool(self.compare_expr(l, *operator, r))
             }
             FilterExpression::RelativeQuery { query } => {
                 let mut query_results = NodeSet::new();
@@ -527,37 +507,26 @@ impl<B: EvalBackend> Evaluator<B> {
     ) -> ExprValue<'b, B::Node> {
         match name {
             "count" if args.len() == 1 => {
-                let arg = self.eval_expr(current, &args[0]);
-                match arg {
-                    ExprValue::Nodes(ns) => {
-                        ExprValue::Value(LoroValue::I64(ns.as_slice().len() as i64))
-                    }
-                    _ => ExprValue::Value(LoroValue::I64(0)),
-                }
+                let count = match self.eval_expr(current, &args[0]) {
+                    ExprValue::Nodes(ns) => ns.as_slice().len() as i64,
+                    _ => 0,
+                };
+                ExprValue::Value(LoroValue::I64(count))
             }
             "length" if args.len() == 1 => {
-                let arg = self.eval_expr(current, &args[0]);
-                let len = match arg {
-                    ExprValue::Value(v) => match v {
-                        LoroValue::List(l) => l.len(),
-                        LoroValue::Map(m) => m.len(),
-                        LoroValue::String(s) => s.len(),
-                        _ => 0,
-                    },
+                let len = match self.eval_expr(current, &args[0]) {
+                    ExprValue::Value(v) => v.length_for_path(),
                     ExprValue::Str(s) => s.len(),
                     _ => 0,
                 };
                 ExprValue::Value(LoroValue::I64(len as i64))
             }
-            "value" if args.len() == 1 => {
-                let arg = self.eval_expr(current, &args[0]);
-                match arg {
-                    ExprValue::Nodes(ns) if ns.as_slice().len() == 1 => {
-                        ExprValue::Value(self.backend.node_value(&ns.as_slice()[0]))
-                    }
-                    _ => ExprValue::Value(LoroValue::Null),
+            "value" if args.len() == 1 => match self.eval_expr(current, &args[0]) {
+                ExprValue::Nodes(ns) if ns.as_slice().len() == 1 => {
+                    ExprValue::Value(self.backend.node_value(&ns.as_slice()[0]))
                 }
-            }
+                _ => ExprValue::Value(LoroValue::Null),
+            },
             "match" => {
                 self.backend.report_unimplemented(
                     "JSONPath function `match()` is declared but not implemented".into(),
@@ -582,24 +551,10 @@ impl<B: EvalBackend> Evaluator<B> {
     fn compare_expr(
         &mut self,
         l: ExprValue<'_, B::Node>,
-        op: &ComparisonOperator,
+        op: ComparisonOperator,
         r: ExprValue<'_, B::Node>,
     ) -> bool {
         match (l, r) {
-            (ExprValue::Str(a), ExprValue::Str(b)) => compare_strs(a, op, b),
-            (ExprValue::Value(l), ExprValue::Str(b)) => compare_value_with_str(&l, op, b),
-            (ExprValue::Str(a), ExprValue::Value(r)) => compare_str_with_value(a, op, &r),
-            (ExprValue::Value(l), ExprValue::Value(r)) => compare_values(&l, op, &r),
-            (ExprValue::Value(l), ExprValue::Bool(r)) => {
-                compare_values(&l, op, &LoroValue::Bool(r))
-            }
-            (ExprValue::Bool(l), ExprValue::Value(r)) => {
-                compare_values(&LoroValue::Bool(l), op, &r)
-            }
-            (ExprValue::Bool(l), ExprValue::Bool(r)) => compare_bools(l, op, r),
-            (ExprValue::Bool(_), ExprValue::Str(_)) | (ExprValue::Str(_), ExprValue::Bool(_)) => {
-                false
-            }
             (ExprValue::Nodes(ls), ExprValue::Nodes(rs)) => {
                 let (ls, rs) = (ls.as_slice(), rs.as_slice());
                 if ls.is_empty() || rs.is_empty() {
@@ -607,44 +562,30 @@ impl<B: EvalBackend> Evaluator<B> {
                 }
                 let r_vals: SmallVec<[LoroValue; 1]> =
                     rs.iter().map(|b| self.backend.node_value(b)).collect();
-                for a in ls {
+                ls.iter().any(|a| {
                     let a_val = self.backend.node_value(a);
-                    if r_vals.iter().any(|b| compare_values(&a_val, op, b)) {
-                        return true;
-                    }
-                }
-                false
+                    let lv = ValRef::from_loro(&a_val);
+                    r_vals
+                        .iter()
+                        .any(|b| compare_val_ref(lv, op, ValRef::from_loro(b)))
+                })
             }
-            (ExprValue::Nodes(ls), ExprValue::Str(b)) => {
-                let ls = ls.as_slice();
-                if ls.is_empty() || matches!(op, ComparisonOperator::In) {
+            (ExprValue::Nodes(ls), r) => {
+                let rv = ValRef::from_expr(&r);
+                if matches!(op, ComparisonOperator::In) && !matches!(rv, ValRef::List(_)) {
                     return false;
                 }
-                ls.iter()
-                    .any(|a| compare_value_with_str(&self.backend.node_value(a), op, b))
+                ls.as_slice().iter().any(|a| {
+                    compare_val_ref(ValRef::from_loro(&self.backend.node_value(a)), op, rv)
+                })
             }
-            (ExprValue::Str(a), ExprValue::Nodes(rs)) => rs
-                .as_slice()
-                .iter()
-                .any(|b| compare_str_with_value(a, op, &self.backend.node_value(b))),
-            (ExprValue::Nodes(ls), v) => {
-                let ls = ls.as_slice();
-                if ls.is_empty() {
-                    return false;
-                }
-                let r_val = expr_scalar_value(&v);
-                ls.iter()
-                    .any(|a| compare_values(&self.backend.node_value(a), op, &r_val))
+            (l, ExprValue::Nodes(rs)) => {
+                let lv = ValRef::from_expr(&l);
+                rs.as_slice().iter().any(|b| {
+                    compare_val_ref(lv, op, ValRef::from_loro(&self.backend.node_value(b)))
+                })
             }
-            (v, ExprValue::Nodes(rs)) => {
-                let rs = rs.as_slice();
-                if rs.is_empty() {
-                    return false;
-                }
-                let l_val = expr_scalar_value(&v);
-                rs.iter()
-                    .any(|b| compare_values(&l_val, op, &self.backend.node_value(b)))
-            }
+            (l, r) => compare_val_ref(ValRef::from_expr(&l), op, ValRef::from_expr(&r)),
         }
     }
 }
@@ -656,10 +597,8 @@ fn expr_to_logical<N>(v: ExprValue<'_, N>) -> bool {
         ExprValue::Str(s) => !s.is_empty(),
         ExprValue::Value(v) => match v {
             LoroValue::Bool(b) => b,
-            LoroValue::Null => false,
             LoroValue::String(s) => !s.is_empty(),
-            LoroValue::I64(0) => false,
-            LoroValue::I64(_) => true,
+            LoroValue::I64(n) => n != 0,
             LoroValue::Double(f) => f != 0.0 && !f.is_nan(),
             LoroValue::List(l) => !l.is_empty(),
             LoroValue::Map(m) => !m.is_empty(),
@@ -670,33 +609,54 @@ fn expr_to_logical<N>(v: ExprValue<'_, N>) -> bool {
 }
 
 #[inline(always)]
-fn expr_scalar_value<N>(v: &ExprValue<'_, N>) -> LoroValue {
-    match v {
-        ExprValue::Value(v) => v.clone(),
-        ExprValue::Str(s) => LoroValue::String((*s).into()),
-        ExprValue::Bool(b) => LoroValue::Bool(*b),
-        ExprValue::Nodes(_) => LoroValue::Null,
+fn compare_val_ref(l: ValRef<'_>, op: ComparisonOperator, r: ValRef<'_>) -> bool {
+    if matches!(op, ComparisonOperator::In) {
+        return matches!(
+            r,
+            ValRef::List(list)
+                if list
+                    .iter()
+                    .any(|item| compare_val_ref(l, ComparisonOperator::Eq, ValRef::from_loro(item)))
+        );
     }
-}
-
-#[inline(always)]
-fn compare_value_with_str(l: &LoroValue, op: &ComparisonOperator, b: &str) -> bool {
-    match op {
-        ComparisonOperator::In => false,
-        _ => matches!(l, LoroValue::String(a) if compare_strs(a.as_ref(), op, b)),
-    }
-}
-
-#[inline(always)]
-fn compare_str_with_value(a: &str, op: &ComparisonOperator, r: &LoroValue) -> bool {
-    match op {
-        ComparisonOperator::In => match r {
-            LoroValue::List(list) => list
-                .iter()
-                .any(|item| matches!(item, LoroValue::String(s) if s.as_ref() == a)),
+    match (l, r) {
+        (ValRef::Int(a), ValRef::Int(b)) => compare_ord(a, op, b),
+        (ValRef::Float(a), ValRef::Float(b)) => compare_nums(a, op, b),
+        (ValRef::Float(a), ValRef::Int(b)) => compare_nums(a, op, b as f64),
+        (ValRef::Int(a), ValRef::Float(b)) => compare_nums(a as f64, op, b),
+        (ValRef::Str(a), ValRef::Str(b)) => match op {
+            ComparisonOperator::Contains => a.contains(b),
+            _ => compare_ord(a, op, b),
+        },
+        (ValRef::Bool(a), ValRef::Bool(b)) => match op {
+            ComparisonOperator::Eq => a == b,
+            ComparisonOperator::Ne => a != b,
             _ => false,
         },
-        _ => matches!(r, LoroValue::String(b) if compare_strs(a, op, b.as_ref())),
+        (ValRef::Null, ValRef::Null) => matches!(op, ComparisonOperator::Eq),
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn compare_ord<T: PartialOrd>(a: T, op: ComparisonOperator, b: T) -> bool {
+    match op {
+        ComparisonOperator::Eq => a == b,
+        ComparisonOperator::Ne => a != b,
+        ComparisonOperator::Lt => a < b,
+        ComparisonOperator::Le => a <= b,
+        ComparisonOperator::Gt => a > b,
+        ComparisonOperator::Ge => a >= b,
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn compare_nums(a: f64, op: ComparisonOperator, b: f64) -> bool {
+    match op {
+        ComparisonOperator::Eq => (a - b).abs() < f64::EPSILON,
+        ComparisonOperator::Ne => (a - b).abs() >= f64::EPSILON,
+        _ => compare_ord(a, op, b),
     }
 }
 
@@ -724,6 +684,22 @@ impl DocBackend<'_> {
         }
     }
 
+    fn push_value_or_defer_cid(
+        v: &LoroValue,
+        positions: &mut SmallVec<[usize; 8]>,
+        cids: &mut SmallVec<[ContainerID; 8]>,
+        out: &mut NodeSet<DocNode>,
+    ) {
+        match v {
+            LoroValue::Container(c) => {
+                positions.push(out.len());
+                out.push(DocNode::Value(LoroValue::Null));
+                cids.push(c.clone());
+            }
+            other => out.push(DocNode::Value(other.clone())),
+        }
+    }
+
     fn resolve_cids(
         arena: &SharedArena,
         positions: &[usize],
@@ -744,35 +720,28 @@ impl EvalBackend for DocBackend<'_> {
     type Node = DocNode;
 
     #[inline]
-    fn root(&mut self) -> Option<DocNode> {
-        Some(DocNode::DocRoot)
+    fn root(&mut self) -> DocNode {
+        DocNode::DocRoot
     }
 
     fn get_by_key(&mut self, node: &DocNode, key: &str) -> Option<DocNode> {
         match node {
             DocNode::DocRoot => {
                 let key_str: InternalString = key.into();
-                let idx = self.state.preferred_root_container_idx_by_key(&key_str)?;
-                Some(DocNode::Container(idx))
+                self.state
+                    .preferred_root_container_idx_by_key(&key_str)
+                    .map(DocNode::Container)
             }
-            DocNode::Container(idx) => match idx.get_type() {
-                ContainerType::Map => {
-                    let val = self.state.get_map_value_by_key(*idx, key)?;
-                    if matches!(val, LoroValue::Binary(_)) {
-                        let cid = self.arena.idx_to_id(*idx).unwrap();
-                        let translated =
-                            loro_common::translate_mergeable_marker_value(&cid, key, val);
-                        Some(self.value_to_node(translated))
-                    } else {
-                        Some(self.value_to_node(val))
-                    }
+            DocNode::Container(idx) if idx.get_type() == ContainerType::Map => {
+                let mut val = self.state.get_map_value_by_key(*idx, key)?;
+                if matches!(val, LoroValue::Binary(_)) {
+                    let cid = self.arena.idx_to_id(*idx).unwrap();
+                    val = loro_common::translate_mergeable_marker_value(&cid, key, val);
                 }
-                _ => None,
-            },
-            DocNode::Value(v) => match v {
-                LoroValue::Map(map) => map.get(key).cloned().map(DocNode::Value),
-                _ => None,
-            },
+                Some(self.value_to_node(val))
+            }
+            DocNode::Container(_) => None,
+            DocNode::Value(v) => LoroValue::get_by_key(v, key).cloned().map(DocNode::Value),
         }
     }
 
@@ -783,17 +752,19 @@ impl EvalBackend for DocBackend<'_> {
         let idx_u = index as usize;
         match node {
             DocNode::DocRoot => None,
-            DocNode::Container(idx) => match idx.get_type() {
-                ContainerType::List | ContainerType::MovableList => self
-                    .state
+            DocNode::Container(idx)
+                if matches!(
+                    idx.get_type(),
+                    ContainerType::List | ContainerType::MovableList
+                ) =>
+            {
+                self.state
                     .get_list_value_at(*idx, idx_u)
-                    .map(|v| self.value_to_node(v)),
-                _ => None,
-            },
-            DocNode::Value(v) => match v {
-                LoroValue::List(list) => list.get(idx_u).cloned().map(DocNode::Value),
-                _ => None,
-            },
+                    .map(|v| self.value_to_node(v))
+            }
+            DocNode::Container(_) => None,
+            DocNode::Value(LoroValue::List(list)) => list.get(idx_u).cloned().map(DocNode::Value),
+            DocNode::Value(_) => None,
         }
     }
 
@@ -817,11 +788,12 @@ impl EvalBackend for DocBackend<'_> {
     fn collect_children(&mut self, node: &DocNode, out: &mut NodeSet<DocNode>) {
         match node {
             DocNode::DocRoot => {
-                let roots = self.state.preferred_root_containers();
-                out.reserve(roots.len());
-                for c in roots {
-                    out.push(DocNode::Container(c));
-                }
+                out.extend(
+                    self.state
+                        .preferred_root_containers()
+                        .into_iter()
+                        .map(DocNode::Container),
+                );
             }
             DocNode::Container(idx) => match idx.get_type() {
                 ContainerType::Map => {
@@ -836,14 +808,7 @@ impl EvalBackend for DocBackend<'_> {
                             out.push(DocNode::Value(LoroValue::Null));
                             binary_entries.push((pos, k.to_string(), v.clone()));
                         } else {
-                            match v {
-                                LoroValue::Container(c) => {
-                                    positions.push(out.len());
-                                    out.push(DocNode::Value(LoroValue::Null));
-                                    cids.push(c.clone());
-                                }
-                                other => out.push(DocNode::Value(other.clone())),
-                            }
+                            Self::push_value_or_defer_cid(v, &mut positions, &mut cids, out);
                         }
                     });
                     Self::resolve_cids(self.arena, &positions, &cids, out);
@@ -861,13 +826,8 @@ impl EvalBackend for DocBackend<'_> {
                     // locks are strictly sequential and never nested.
                     let mut positions: SmallVec<[usize; 8]> = SmallVec::new();
                     let mut cids: SmallVec<[ContainerID; 8]> = SmallVec::new();
-                    self.state.for_each_list_value(*idx, |v| match v {
-                        LoroValue::Container(c) => {
-                            positions.push(out.len());
-                            out.push(DocNode::Value(LoroValue::Null));
-                            cids.push(c.clone());
-                        }
-                        other => out.push(DocNode::Value(other.clone())),
+                    self.state.for_each_list_value(*idx, |v| {
+                        Self::push_value_or_defer_cid(v, &mut positions, &mut cids, out);
                     });
                     Self::resolve_cids(self.arena, &positions, &cids, out);
                 }
@@ -876,21 +836,13 @@ impl EvalBackend for DocBackend<'_> {
                 }
                 _ => {}
             },
-            DocNode::Value(v) => match v {
-                LoroValue::List(list) => {
-                    out.reserve(list.len());
-                    for item in list.iter() {
-                        out.push(DocNode::Value(item.clone()));
-                    }
-                }
-                LoroValue::Map(map) => {
-                    out.reserve(map.len());
-                    for (_, value) in map.iter() {
-                        out.push(DocNode::Value(value.clone()));
-                    }
-                }
-                _ => {}
-            },
+            DocNode::Value(LoroValue::List(list)) => {
+                out.extend(list.iter().cloned().map(DocNode::Value));
+            }
+            DocNode::Value(LoroValue::Map(map)) => {
+                out.extend(map.values().cloned().map(DocNode::Value));
+            }
+            DocNode::Value(_) => {}
         }
     }
 
@@ -907,22 +859,19 @@ impl EvalBackend for DocBackend<'_> {
         let DocNode::Container(idx) = node else {
             return None;
         };
-        if idx.get_type() != ContainerType::Map {
-            return None;
-        }
-        Some(
+        (idx.get_type() == ContainerType::Map).then(|| {
             self.state
-                .with_map_value_by_key(*idx, field, |_| true)
-                .is_some(),
-        )
+                .with_map_value_by_key(*idx, field, |_| ())
+                .is_some()
+        })
     }
 
-    fn try_compare_field_literal(
+    fn try_compare_field(
         &mut self,
         node: &DocNode,
         field: &str,
-        op: &ComparisonOperator,
-        lit: &LiteralRef<'_>,
+        op: ComparisonOperator,
+        rhs: ValRef<'_>,
     ) -> Option<bool> {
         let DocNode::Container(idx) = node else {
             return None;
@@ -936,46 +885,13 @@ impl EvalBackend for DocBackend<'_> {
                 handled = false;
                 return false;
             }
-            match (val, lit) {
-                (LoroValue::I64(a), LiteralRef::Int(b)) => compare_i64(*a, op, *b),
-                (LoroValue::Double(a), LiteralRef::Float(b)) => compare_nums(*a, op, *b),
-                (LoroValue::Double(a), LiteralRef::Int(b)) => compare_nums(*a, op, *b as f64),
-                (LoroValue::I64(a), LiteralRef::Float(b)) => compare_nums(*a as f64, op, *b),
-                (LoroValue::String(a), LiteralRef::Str(b)) => compare_strs(a.as_ref(), op, b),
-                (LoroValue::Bool(a), LiteralRef::Bool(b)) => compare_bools(*a, op, *b),
-                (LoroValue::Null, LiteralRef::Null) => matches!(op, ComparisonOperator::Eq),
-                _ => false,
-            }
-        });
-        handled.then(|| cmp.unwrap_or(false))
-    }
-
-    fn try_compare_field_value(
-        &mut self,
-        node: &DocNode,
-        field: &str,
-        op: &ComparisonOperator,
-        rhs: &LoroValue,
-    ) -> Option<bool> {
-        let DocNode::Container(idx) = node else {
-            return None;
-        };
-        if idx.get_type() != ContainerType::Map {
-            return None;
-        }
-        let mut handled = true;
-        let cmp = self.state.with_map_value_by_key(*idx, field, |val| {
-            if matches!(val, LoroValue::Binary(_) | LoroValue::Container(_)) {
-                handled = false;
-                return false;
-            }
-            compare_values(val, op, rhs)
+            compare_val_ref(ValRef::from_loro(val), op, rhs)
         });
         handled.then(|| cmp.unwrap_or(false))
     }
 
     #[inline]
-    fn try_node_plain_value<'n>(&self, node: &'n DocNode) -> Option<&'n LoroValue> {
+    fn try_node_plain_value(node: &DocNode) -> Option<&LoroValue> {
         match node {
             DocNode::Value(v) => Some(v),
             _ => None,
@@ -1010,21 +926,17 @@ fn evaluate_doc_parsed(doc: &LoroDoc, query: &ParsedJsonPath) -> Vec<ValueOrHand
     }
 
     let arena = doc.arena();
-    let mut out = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        match node {
-            DocNode::DocRoot => out.push(ValueOrHandler::Value(doc.get_deep_value())),
-            DocNode::Container(idx) => {
-                if let Some(cid) = arena.idx_to_id(idx) {
-                    if let Some(h) = doc.get_handler(cid) {
-                        out.push(ValueOrHandler::Handler(h));
-                    }
-                }
-            }
-            DocNode::Value(v) => out.push(ValueOrHandler::Value(v)),
-        }
-    }
-    out
+    nodes
+        .into_iter()
+        .filter_map(|node| match node {
+            DocNode::DocRoot => Some(ValueOrHandler::Value(doc.get_deep_value())),
+            DocNode::Container(idx) => arena
+                .idx_to_id(idx)
+                .and_then(|cid| doc.get_handler(cid))
+                .map(ValueOrHandler::Handler),
+            DocNode::Value(v) => Some(ValueOrHandler::Value(v)),
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -1051,8 +963,8 @@ impl EvalBackend for PathValueBackend<'_> {
     type Node = PathNode;
 
     #[inline]
-    fn root(&mut self) -> Option<PathNode> {
-        Some(PathNode::Root)
+    fn root(&mut self) -> PathNode {
+        PathNode::Root
     }
 
     fn get_by_key(&mut self, node: &PathNode, key: &str) -> Option<PathNode> {
@@ -1096,99 +1008,17 @@ pub fn evaluate_jsonpath(
     Ok(evaluate_parsed_jsonpath(root, &query))
 }
 
-/// Evaluate a reusable query without parsing it or retaining document values.
-/// Every invocation traverses the supplied root and returns fresh owned results.
 fn evaluate_parsed_jsonpath(root: &dyn PathValue, query: &ParsedJsonPath) -> Vec<ValueOrHandler> {
     let mut eval = Evaluator::new(PathValueBackend { root });
     let mut nodes = NodeSet::new();
     eval.evaluate_segment(&PathNode::Root, &query.query.segments, &mut nodes);
-    let mut out = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        match node {
-            PathNode::Root => {
-                if let Ok(cloned) = root.clone_this() {
-                    out.push(cloned);
-                }
-            }
-            PathNode::Item(v) => out.push(v),
-        }
-    }
-    out
-}
-
-#[inline(always)]
-fn compare_values(l: &LoroValue, op: &ComparisonOperator, r: &LoroValue) -> bool {
-    match op {
-        ComparisonOperator::In => {
-            if let LoroValue::List(list) = r {
-                list.iter()
-                    .any(|item| compare_values(l, &ComparisonOperator::Eq, item))
-            } else {
-                false
-            }
-        }
-        _ => match (l, r) {
-            (LoroValue::Double(a), LoroValue::Double(b)) => compare_nums(*a, op, *b),
-            (LoroValue::I64(a), LoroValue::I64(b)) => compare_i64(*a, op, *b),
-            (LoroValue::Double(a), LoroValue::I64(b)) => compare_nums(*a, op, *b as f64),
-            (LoroValue::I64(a), LoroValue::Double(b)) => compare_nums(*a as f64, op, *b),
-            (LoroValue::String(a), LoroValue::String(b)) => {
-                compare_strs(a.as_ref(), op, b.as_ref())
-            }
-            (LoroValue::Bool(a), LoroValue::Bool(b)) => compare_bools(*a, op, *b),
-            (LoroValue::Null, LoroValue::Null) => matches!(op, ComparisonOperator::Eq),
-            _ => false,
-        },
-    }
-}
-
-#[inline(always)]
-fn compare_i64(a: i64, op: &ComparisonOperator, b: i64) -> bool {
-    match op {
-        ComparisonOperator::Eq => a == b,
-        ComparisonOperator::Ne => a != b,
-        ComparisonOperator::Lt => a < b,
-        ComparisonOperator::Le => a <= b,
-        ComparisonOperator::Gt => a > b,
-        ComparisonOperator::Ge => a >= b,
-        _ => false,
-    }
-}
-
-#[inline(always)]
-fn compare_nums(a: f64, op: &ComparisonOperator, b: f64) -> bool {
-    match op {
-        ComparisonOperator::Eq => (a - b).abs() < f64::EPSILON,
-        ComparisonOperator::Ne => (a - b).abs() >= f64::EPSILON,
-        ComparisonOperator::Lt => a < b,
-        ComparisonOperator::Le => a <= b,
-        ComparisonOperator::Gt => a > b,
-        ComparisonOperator::Ge => a >= b,
-        _ => false,
-    }
-}
-
-#[inline(always)]
-fn compare_strs(a: &str, op: &ComparisonOperator, b: &str) -> bool {
-    match op {
-        ComparisonOperator::Eq => a == b,
-        ComparisonOperator::Ne => a != b,
-        ComparisonOperator::Lt => a < b,
-        ComparisonOperator::Le => a <= b,
-        ComparisonOperator::Gt => a > b,
-        ComparisonOperator::Ge => a >= b,
-        ComparisonOperator::Contains => a.contains(b),
-        _ => false,
-    }
-}
-
-#[inline(always)]
-fn compare_bools(a: bool, op: &ComparisonOperator, b: bool) -> bool {
-    match op {
-        ComparisonOperator::Eq => a == b,
-        ComparisonOperator::Ne => a != b,
-        _ => false,
-    }
+    nodes
+        .into_iter()
+        .filter_map(|node| match node {
+            PathNode::Root => root.clone_this().ok(),
+            PathNode::Item(v) => Some(v),
+        })
+        .collect()
 }
 
 #[inline(always)]
@@ -1199,27 +1029,31 @@ fn get_value(node: &ValueOrHandler) -> LoroValue {
     }
 }
 
-// Implement necessary trait bounds for PathValue
 pub trait PathValue {
-    fn get_by_key(&self, key: &str) -> Option<ValueOrHandler>;
-    fn get_by_index(&self, index: isize) -> Option<ValueOrHandler>;
-    fn for_each_for_path(&self, f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>);
-    fn length_for_path(&self) -> usize;
+    fn get_by_key(&self, _key: &str) -> Option<ValueOrHandler> {
+        None
+    }
+    fn get_by_index(&self, _index: isize) -> Option<ValueOrHandler> {
+        None
+    }
+    fn for_each_for_path(&self, _f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>) {}
+    fn length_for_path(&self) -> usize {
+        0
+    }
     fn clone_this(&self) -> Result<ValueOrHandler, JsonPathError>;
 }
 
-// Implement PathValue for ValueOrHandler
 impl PathValue for ValueOrHandler {
     fn get_by_key(&self, key: &str) -> Option<ValueOrHandler> {
         match self {
-            ValueOrHandler::Value(v) => v.get_by_key(key).cloned().map(ValueOrHandler::Value),
+            ValueOrHandler::Value(v) => PathValue::get_by_key(v, key),
             ValueOrHandler::Handler(h) => h.get_by_key(key),
         }
     }
 
     fn get_by_index(&self, index: isize) -> Option<ValueOrHandler> {
         match self {
-            ValueOrHandler::Value(v) => v.get_by_index(index).cloned().map(ValueOrHandler::Value),
+            ValueOrHandler::Value(v) => PathValue::get_by_index(v, index),
             ValueOrHandler::Handler(h) => h.get_by_index(index),
         }
     }
@@ -1239,22 +1073,14 @@ impl PathValue for ValueOrHandler {
     }
 
     fn clone_this(&self) -> Result<ValueOrHandler, JsonPathError> {
-        match self {
-            ValueOrHandler::Value(v) => Ok(ValueOrHandler::Value(v.clone())),
-            ValueOrHandler::Handler(h) => Ok(ValueOrHandler::Handler(h.clone())),
-        }
+        Ok(self.clone())
     }
 }
 
-// Implement PathValue for LoroDoc
 impl PathValue for LoroDoc {
     fn get_by_key(&self, key: &str) -> Option<ValueOrHandler> {
         // JSONPath names are literal keys, not slash-separated document paths.
         self.get_by_path(&[crate::event::Index::Key(key.into())])
-    }
-
-    fn get_by_index(&self, _index: isize) -> Option<ValueOrHandler> {
-        None // LoroDoc doesn't support index-based access
     }
 
     fn for_each_for_path(&self, f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>) {
@@ -1263,7 +1089,7 @@ impl PathValue for LoroDoc {
         for c in roots {
             let cid = arena.idx_to_id(c).unwrap();
             let h = self.get_handler(cid).unwrap();
-            if f(ValueOrHandler::Handler(h)) == ControlFlow::Break(()) {
+            if f(ValueOrHandler::Handler(h)).is_break() {
                 break;
             }
         }
@@ -1278,12 +1104,10 @@ impl PathValue for LoroDoc {
     }
 }
 
-// Implement PathValue for Handler
 impl PathValue for Handler {
     fn get_by_key(&self, key: &str) -> Option<ValueOrHandler> {
         match self {
             Handler::Map(h) => h.get_by_key(key),
-            Handler::Tree(h) => h.get_by_key(key),
             _ => None,
         }
     }
@@ -1322,27 +1146,33 @@ impl PathValue for Handler {
     }
 }
 
-// Implementations for specific handlers
+#[inline]
+fn resolve_list_index(len: usize, index: isize) -> Option<usize> {
+    if index < 0 {
+        len.checked_sub(index.unsigned_abs())
+    } else {
+        Some(index as usize)
+    }
+}
+
+fn stoppable_cb<'a>(
+    f: &'a mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>,
+) -> impl FnMut(ValueOrHandler) + 'a {
+    let mut done = false;
+    move |v| {
+        if !done && f(v).is_break() {
+            done = true;
+        }
+    }
+}
+
 impl PathValue for MapHandler {
     fn get_by_key(&self, key: &str) -> Option<ValueOrHandler> {
         self.get_(key)
     }
 
-    fn get_by_index(&self, _index: isize) -> Option<ValueOrHandler> {
-        None
-    }
-
     fn for_each_for_path(&self, f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>) {
-        let mut done = false;
-        self.for_each_value_for_path(|v| {
-            if done {
-                return;
-            }
-
-            if let ControlFlow::Break(_) = f(v) {
-                done = true;
-            }
-        });
+        self.for_each_value_for_path(stoppable_cb(f));
     }
 
     fn length_for_path(&self) -> usize {
@@ -1354,93 +1184,32 @@ impl PathValue for MapHandler {
     }
 }
 
-impl PathValue for ListHandler {
-    fn get_by_key(&self, _key: &str) -> Option<ValueOrHandler> {
-        None
-    }
+macro_rules! impl_list_path_value {
+    ($handler:ty, $variant:ident) => {
+        impl PathValue for $handler {
+            fn get_by_index(&self, index: isize) -> Option<ValueOrHandler> {
+                resolve_list_index(self.len(), index).and_then(|i| self.get_(i))
+            }
 
-    fn get_by_index(&self, index: isize) -> Option<ValueOrHandler> {
-        if index < 0 {
-            self.get_(self.len() - (-index) as usize)
-        } else {
-            self.get_(index as usize)
+            fn for_each_for_path(&self, f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>) {
+                self.for_each(stoppable_cb(f));
+            }
+
+            fn length_for_path(&self) -> usize {
+                self.len()
+            }
+
+            fn clone_this(&self) -> Result<ValueOrHandler, JsonPathError> {
+                Ok(ValueOrHandler::Handler(Handler::$variant(self.clone())))
+            }
         }
-    }
-
-    fn for_each_for_path(&self, f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>) {
-        let mut done = false;
-        self.for_each(|v| {
-            if done {
-                return;
-            }
-
-            if let ControlFlow::Break(_) = f(v) {
-                done = true;
-            }
-        });
-    }
-
-    fn length_for_path(&self) -> usize {
-        self.len()
-    }
-
-    fn clone_this(&self) -> Result<ValueOrHandler, JsonPathError> {
-        Ok(ValueOrHandler::Handler(Handler::List(self.clone())))
-    }
+    };
 }
 
-impl PathValue for MovableListHandler {
-    fn get_by_key(&self, _key: &str) -> Option<ValueOrHandler> {
-        None
-    }
-
-    fn get_by_index(&self, index: isize) -> Option<ValueOrHandler> {
-        if index < 0 {
-            if self.len() > (-index) as usize {
-                self.get_(self.len() - (-index) as usize)
-            } else {
-                None
-            }
-        } else {
-            self.get_(index as usize)
-        }
-    }
-
-    fn for_each_for_path(&self, f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>) {
-        let mut done = false;
-        self.for_each(|v| {
-            if done {
-                return;
-            }
-
-            if let ControlFlow::Break(_) = f(v) {
-                done = true;
-            }
-        })
-    }
-
-    fn length_for_path(&self) -> usize {
-        self.len()
-    }
-
-    fn clone_this(&self) -> Result<ValueOrHandler, JsonPathError> {
-        Ok(ValueOrHandler::Handler(Handler::MovableList(self.clone())))
-    }
-}
+impl_list_path_value!(ListHandler, List);
+impl_list_path_value!(MovableListHandler, MovableList);
 
 impl PathValue for TextHandler {
-    fn get_by_key(&self, _key: &str) -> Option<ValueOrHandler> {
-        None
-    }
-
-    fn get_by_index(&self, _index: isize) -> Option<ValueOrHandler> {
-        None
-    }
-
-    fn for_each_for_path(&self, _f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>) {
-        // TextHandler doesn't have children to iterate over
-    }
-
     fn length_for_path(&self) -> usize {
         self.len_unicode()
     }
@@ -1451,14 +1220,6 @@ impl PathValue for TextHandler {
 }
 
 impl PathValue for TreeHandler {
-    fn get_by_key(&self, _key: &str) -> Option<ValueOrHandler> {
-        None
-    }
-
-    fn get_by_index(&self, _index: isize) -> Option<ValueOrHandler> {
-        None
-    }
-
     fn for_each_for_path(&self, _f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>) {
         unimplemented!()
     }
@@ -1474,45 +1235,28 @@ impl PathValue for TreeHandler {
 
 impl PathValue for LoroValue {
     fn get_by_key(&self, key: &str) -> Option<ValueOrHandler> {
-        match self {
-            LoroValue::Map(map) => map.get(key).map(|v| ValueOrHandler::Value(v.clone())),
-            _ => None,
-        }
+        LoroValue::get_by_key(self, key)
+            .cloned()
+            .map(ValueOrHandler::Value)
     }
 
     fn get_by_index(&self, index: isize) -> Option<ValueOrHandler> {
-        match self {
-            LoroValue::List(list) => {
-                let index = if index < 0 {
-                    if list.len() > (-index) as usize {
-                        list.len() - (-index) as usize
-                    } else {
-                        return None;
-                    }
-                } else {
-                    index as usize
-                };
-                list.get(index).map(|v| ValueOrHandler::Value(v.clone()))
-            }
-            _ => None,
-        }
+        LoroValue::get_by_index(self, index)
+            .cloned()
+            .map(ValueOrHandler::Value)
     }
 
     fn for_each_for_path(&self, f: &mut dyn FnMut(ValueOrHandler) -> ControlFlow<()>) {
         match self {
             LoroValue::List(list) => {
-                for item in list.iter() {
-                    if let ControlFlow::Break(_) = f(ValueOrHandler::Value(item.clone())) {
-                        break;
-                    }
-                }
+                let _ = list
+                    .iter()
+                    .try_for_each(|item| f(ValueOrHandler::Value(item.clone())));
             }
             LoroValue::Map(map) => {
-                for (_, value) in map.iter() {
-                    if let ControlFlow::Break(_) = f(ValueOrHandler::Value(value.clone())) {
-                        break;
-                    }
-                }
+                let _ = map
+                    .values()
+                    .try_for_each(|v| f(ValueOrHandler::Value(v.clone())));
             }
             _ => {}
         }
