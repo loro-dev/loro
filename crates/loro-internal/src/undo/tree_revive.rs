@@ -192,7 +192,7 @@ impl Marks {
         // they are only recorded where they are visible on both sides.
         if movable
             .iter()
-            .any(|cid| ends.hides(state, cid) || is_deleted(state, cid))
+            .any(|cid| ends.hides(state, cid) || super::remap::is_dead(state, cid))
         {
             return false;
         }
@@ -201,7 +201,7 @@ impl Marks {
             {
                 continue;
             }
-            if is_deleted(state, cid) {
+            if super::remap::is_dead(state, cid) {
                 return false;
             }
         }
@@ -244,15 +244,6 @@ fn tree_state<'a>(state: &'a mut DocState, tree: &ContainerID) -> Option<&'a Tre
         .container_state_mut(idx)
         .as_tree_state()
         .map(|tree| &**tree)
-}
-
-/// Whether `cid` is deleted, by the cached check when the container is
-/// registered.
-fn is_deleted(state: &mut DocState, cid: &ContainerID) -> bool {
-    match state.arena.id_to_idx(cid) {
-        Some(idx) => state.is_deleted_uncached(idx),
-        None => !state.get_reachable(cid),
-    }
 }
 
 /// Where the nodes of each tree end after an inverse's tree items, and which

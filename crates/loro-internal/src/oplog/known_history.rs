@@ -413,25 +413,15 @@ impl OpLog {
                 break;
             }
 
-            if deps_at(change, ctr) != deps_at(&local, ctr) {
-                return Err(LoroError::UsedOpID {
-                    id: ID::new(peer, ctr),
-                });
-            }
-
-            if let Some(bad) = first_mismatch(
-                imported_arena,
-                &self.arena,
-                values,
+            check_change_segment_eq(
                 change,
                 &local,
                 ctr,
                 seg_end,
-            ) {
-                return Err(LoroError::UsedOpID {
-                    id: ID::new(peer, bad),
-                });
-            }
+                imported_arena,
+                &self.arena,
+                values,
+            )?;
 
             ctr = seg_end;
         }
@@ -622,6 +612,36 @@ impl OpLog {
     }
 }
 
+fn check_change_segment_eq(
+    change: &Change,
+    other: &Change,
+    ctr: Counter,
+    seg_end: Counter,
+    change_arena: &SharedArena,
+    other_arena: &SharedArena,
+    values: ImportedValues,
+) -> LoroResult<()> {
+    let mismatch = if deps_at(change, ctr) != deps_at(other, ctr) {
+        Some(ctr)
+    } else {
+        first_mismatch(
+            change_arena,
+            other_arena,
+            values,
+            change,
+            other,
+            ctr,
+            seg_end,
+        )
+    };
+    if let Some(bad) = mismatch {
+        return Err(LoroError::UsedOpID {
+            id: ID::new(change.id.peer, bad),
+        });
+    }
+    Ok(())
+}
+
 /// Compare `change` over `start..end` with the changes that hold those ids.
 fn check_holders_of_change<'a>(
     change: &Change,
@@ -633,26 +653,15 @@ fn check_holders_of_change<'a>(
     values: ImportedValues,
 ) -> LoroResult<()> {
     for (claim_start, claim_end, holder) in holders {
-        let ctr = claim_start.max(start);
-        let seg_end = claim_end.min(end);
-        let mismatch = if deps_at(change, ctr) != deps_at(holder, ctr) {
-            Some(ctr)
-        } else {
-            first_mismatch(
-                change_arena,
-                holder_arena,
-                values,
-                change,
-                holder,
-                ctr,
-                seg_end,
-            )
-        };
-        if let Some(bad) = mismatch {
-            return Err(LoroError::UsedOpID {
-                id: ID::new(change.id.peer, bad),
-            });
-        }
+        check_change_segment_eq(
+            change,
+            holder,
+            claim_start.max(start),
+            claim_end.min(end),
+            change_arena,
+            holder_arena,
+            values,
+        )?;
     }
 
     Ok(())
@@ -949,10 +958,7 @@ struct Frame<'a> {
 #[derive(Default)]
 struct CausalWorkspace<'a> {
     memo: FxHashMap<ID, CausalSummary>,
-    indices: FxHashMap<ID, u32>,
-    lowlink: FxHashMap<ID, u32>,
     on_stack: FxHashSet<ID>,
-    scc_stack: Vec<(ID, CausalSummary)>,
     call_stack: Vec<Frame<'a>>,
 }
 
@@ -967,17 +973,9 @@ impl<'a> CausalWorkspace<'a> {
             return Ok(cached.clone());
         }
 
-        self.indices.clear();
-        self.lowlink.clear();
         self.on_stack.clear();
-        self.scc_stack.clear();
         self.call_stack.clear();
-
-        let mut next_index: u32 = 1;
-        self.indices.insert(root.id, 0);
-        self.lowlink.insert(root.id, 0);
         self.on_stack.insert(root.id);
-        self.scc_stack.push((root.id, CausalSummary::default()));
         self.call_stack.push(Frame {
             node: root,
             deps: root.deps.iter().collect(),
@@ -989,12 +987,7 @@ impl<'a> CausalWorkspace<'a> {
         while let Some(frame) = self.call_stack.last_mut() {
             let node_id = frame.node.id;
             if let Some(child_id) = frame.pending_child.take() {
-                let child_low = self.lowlink[&child_id];
-                let cur_low = self.lowlink.get_mut(&node_id).unwrap();
-                *cur_low = (*cur_low).min(child_low);
-                if let Some(child_sum) = self.memo.get(&child_id) {
-                    frame.local.merge(child_sum);
-                }
+                frame.local.merge(&self.memo[&child_id]);
             }
 
             if frame.dep_idx < frame.deps.len() {
@@ -1019,16 +1012,8 @@ impl<'a> CausalWorkspace<'a> {
                 let child_id = child.id;
                 if let Some(child_sum) = self.memo.get(&child_id) {
                     frame.local.merge(child_sum);
-                } else if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.indices.entry(child_id)
-                {
+                } else if self.on_stack.insert(child_id) {
                     frame.pending_child = Some(child_id);
-                    let idx = next_index;
-                    next_index += 1;
-                    entry.insert(idx);
-                    self.lowlink.insert(child_id, idx);
-                    self.on_stack.insert(child_id);
-                    self.scc_stack.push((child_id, CausalSummary::default()));
                     self.call_stack.push(Frame {
                         node: child,
                         deps: child.deps.iter().collect(),
@@ -1036,34 +1021,18 @@ impl<'a> CausalWorkspace<'a> {
                         pending_child: None,
                         local: CausalSummary::default(),
                     });
-                } else if self.on_stack.contains(&child_id) {
-                    let child_idx = self.indices[&child_id];
-                    let cur_low = self.lowlink.get_mut(&node_id).unwrap();
-                    *cur_low = (*cur_low).min(child_idx);
+                } else {
+                    return Err(LoroError::DecodeError(
+                        format!("Invalid change {child_id}: cyclic causal dependency")
+                            .into_boxed_str(),
+                    ));
                 }
                 continue;
             }
 
             let finished = self.call_stack.pop().unwrap();
-            if self.lowlink[&node_id] == self.indices[&node_id] {
-                if self.scc_stack.last().map(|(id, _)| *id) == Some(node_id) {
-                    self.scc_stack.pop();
-                    self.on_stack.remove(&node_id);
-                    self.memo.insert(node_id, finished.local);
-                } else {
-                    return Err(LoroError::DecodeError(
-                        format!("Invalid change {node_id}: cyclic causal dependency")
-                            .into_boxed_str(),
-                    ));
-                }
-            } else if let Some((_, slot)) = self
-                .scc_stack
-                .iter_mut()
-                .rev()
-                .find(|(id, _)| *id == node_id)
-            {
-                *slot = finished.local;
-            }
+            self.on_stack.remove(&node_id);
+            self.memo.insert(node_id, finished.local);
         }
 
         Ok(self.memo[&root.id].clone())

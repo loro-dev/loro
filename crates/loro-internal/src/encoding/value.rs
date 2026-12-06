@@ -1,8 +1,7 @@
 use enum_as_inner::EnumAsInner;
-use fractional_index::FractionalIndex;
 use loro_common::{
     ContainerID, ContainerType, Counter, InternalString, LoroError, LoroResult, LoroValue, PeerID,
-    TreeID, ID,
+    ID,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -13,20 +12,11 @@ use crate::{
     encoding::outdated_encode_reordered::MAX_COLLECTION_SIZE,
 };
 
-use super::{
-    arena::{EncodedRegisters, EncodedTreeID},
-    value_register::ValueRegister,
-};
+use super::value_register::ValueRegister;
 
 pub trait ValueDecodedArenasTrait {
     fn keys(&self) -> &[InternalString];
     fn peers(&self) -> &[PeerID];
-    fn decode_tree_op(
-        &self,
-        positions: &[Vec<u8>],
-        op: super::value::EncodedTreeMove,
-        id: ID,
-    ) -> LoroResult<crate::container::tree::tree_op::TreeOp>;
 }
 
 pub trait ValueEncodeRegister {
@@ -58,18 +48,19 @@ pub enum ValueKind {
     RawTreeMove, // 17
 }
 
-#[derive(Debug)]
+#[repr(u8)]
+#[derive(Debug, Clone, Copy)]
 pub enum LoroValueKind {
-    Null,
-    True,
-    False,
-    I64,
-    F64,
-    Binary,
-    Str,
-    List,
-    Map,
-    ContainerType,
+    Null = 0,
+    True = 1,
+    False = 2,
+    I64 = 3,
+    F64 = 4,
+    Str = 5,
+    Binary = 6,
+    List = 7,
+    Map = 8,
+    ContainerType = 9,
 }
 impl LoroValueKind {
     fn from_u8(kind: u8) -> Option<Self> {
@@ -88,19 +79,9 @@ impl LoroValueKind {
         }
     }
 
-    fn to_u8(&self) -> u8 {
-        match self {
-            LoroValueKind::Null => 0,
-            LoroValueKind::True => 1,
-            LoroValueKind::False => 2,
-            LoroValueKind::I64 => 3,
-            LoroValueKind::F64 => 4,
-            LoroValueKind::Str => 5,
-            LoroValueKind::Binary => 6,
-            LoroValueKind::List => 7,
-            LoroValueKind::Map => 8,
-            LoroValueKind::ContainerType => 9,
-        }
+    #[inline]
+    fn to_u8(self) -> u8 {
+        self as u8
     }
 }
 
@@ -237,95 +218,118 @@ pub enum OwnedFutureValue {
     Unknown { kind: u8, data: Arc<Vec<u8>> },
 }
 
-impl<'a> Value<'a> {
-    pub fn from_owned(owned_value: &'a OwnedValue) -> Self {
-        match owned_value {
-            OwnedValue::Null => Value::Null,
-            OwnedValue::True => Value::True,
-            OwnedValue::False => Value::False,
-            OwnedValue::DeleteOnce => Value::DeleteOnce,
-            OwnedValue::I64(x) => Value::I64(*x),
-            OwnedValue::ContainerIdx(x) => Value::ContainerIdx(*x),
-            OwnedValue::F64(x) => Value::F64(*x),
-            OwnedValue::Str(x) => Value::Str(x.as_str()),
-            OwnedValue::DeleteSeq => Value::DeleteSeq,
-            OwnedValue::DeltaInt(x) => Value::DeltaInt(*x),
-            OwnedValue::LoroValue(x) => Value::LoroValue(x.clone()),
-            OwnedValue::MarkStart(x) => Value::MarkStart(x.clone()),
-            OwnedValue::Binary(x) => Value::Binary(x.as_slice()),
-            OwnedValue::TreeMove(x) => Value::TreeMove(x.clone()),
-            OwnedValue::ListMove {
+impl OwnedValue {
+    /// Iteratively estimates the in-memory footprint (stack header + heap allocations)
+    /// of this value, stopping early once the accumulated estimate reaches or exceeds `cap`.
+    pub(crate) fn estimated_heap_bytes_capped(&self, cap: usize) -> usize {
+        const ARC_HEADER_BYTES: usize = 16;
+        let base = std::mem::size_of::<Self>();
+        if base >= cap {
+            return base;
+        }
+        let rem = cap - base;
+        let loro_value_payload = |v: &LoroValue, budget: usize| {
+            v.estimated_heap_bytes_capped(budget.saturating_add(std::mem::size_of::<LoroValue>()))
+                .saturating_sub(std::mem::size_of::<LoroValue>())
+        };
+        let payload = match self {
+            OwnedValue::Str(s) => ARC_HEADER_BYTES
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(s.capacity()),
+            OwnedValue::Binary(b) => ARC_HEADER_BYTES
+                .saturating_add(std::mem::size_of::<Vec<u8>>())
+                .saturating_add(b.capacity()),
+            OwnedValue::LoroValue(v) | OwnedValue::ListSet { value: v, .. } => {
+                loro_value_payload(v, rem)
+            }
+            OwnedValue::MarkStart(mark) => {
+                let key_bytes = mark.key.len();
+                if key_bytes >= rem {
+                    key_bytes
+                } else {
+                    key_bytes.saturating_add(loro_value_payload(&mark.value, rem - key_bytes))
+                }
+            }
+            OwnedValue::Future(OwnedFutureValue::Unknown { data, .. }) => ARC_HEADER_BYTES
+                .saturating_add(std::mem::size_of::<Vec<u8>>())
+                .saturating_add(data.capacity()),
+            _ => 0,
+        };
+        base.saturating_add(payload)
+    }
+}
+
+macro_rules! map_common_value_variants {
+    ($val:expr, $src:ident => $dst:ident, $map:path, $($rest:tt)*) => {
+        match $val {
+            $src::Null => $dst::Null,
+            $src::True => $dst::True,
+            $src::False => $dst::False,
+            $src::DeleteOnce => $dst::DeleteOnce,
+            $src::DeleteSeq => $dst::DeleteSeq,
+            $src::I64(x) => $dst::I64($map(x)),
+            $src::ContainerIdx(x) => $dst::ContainerIdx($map(x)),
+            $src::F64(x) => $dst::F64($map(x)),
+            $src::DeltaInt(x) => $dst::DeltaInt($map(x)),
+            $src::LoroValue(x) => $dst::LoroValue($map(x)),
+            $src::MarkStart(x) => $dst::MarkStart($map(x)),
+            $src::TreeMove(x) => $dst::TreeMove($map(x)),
+            $src::RawTreeMove(x) => $dst::RawTreeMove($map(x)),
+            $src::ListMove {
                 from,
                 from_idx,
                 lamport,
-            } => Value::ListMove {
-                from: *from,
-                from_idx: *from_idx,
-                lamport: *lamport,
+            } => $dst::ListMove {
+                from: $map(from),
+                from_idx: $map(from_idx),
+                lamport: $map(lamport),
             },
-            OwnedValue::ListSet {
+            $src::ListSet {
                 peer_idx,
                 lamport,
                 value,
-            } => Value::ListSet {
-                peer_idx: *peer_idx,
-                lamport: *lamport,
-                value: value.clone(),
+            } => $dst::ListSet {
+                peer_idx: $map(peer_idx),
+                lamport: $map(lamport),
+                value: $map(value),
             },
-            OwnedValue::Future(value) => match value {
-                OwnedFutureValue::Unknown { kind, data } => Value::Future(FutureValue::Unknown {
+            $($rest)*
+        }
+    };
+}
+
+impl<'a> Value<'a> {
+    #[allow(clippy::clone_on_copy)]
+    pub fn from_owned(owned_value: &'a OwnedValue) -> Self {
+        map_common_value_variants!(
+            owned_value,
+            OwnedValue => Value,
+            Clone::clone,
+            OwnedValue::Str(x) => Value::Str(x.as_str()),
+            OwnedValue::Binary(x) => Value::Binary(x.as_slice()),
+            OwnedValue::Future(OwnedFutureValue::Unknown { kind, data }) => {
+                Value::Future(FutureValue::Unknown {
                     kind: *kind,
                     data: data.as_slice(),
-                }),
-            },
-            OwnedValue::RawTreeMove(t) => Value::RawTreeMove(t.clone()),
-        }
+                })
+            }
+        )
     }
 
     pub fn into_owned(self) -> OwnedValue {
-        match self {
-            Value::Null => OwnedValue::Null,
-            Value::True => OwnedValue::True,
-            Value::False => OwnedValue::False,
-            Value::DeleteOnce => OwnedValue::DeleteOnce,
-            Value::I64(x) => OwnedValue::I64(x),
-            Value::ContainerIdx(x) => OwnedValue::ContainerIdx(x),
-            Value::F64(x) => OwnedValue::F64(x),
+        map_common_value_variants!(
+            self,
+            Value => OwnedValue,
+            std::convert::identity,
             Value::Str(x) => OwnedValue::Str(Arc::new(x.to_owned())),
-            Value::DeleteSeq => OwnedValue::DeleteSeq,
-            Value::DeltaInt(x) => OwnedValue::DeltaInt(x),
-            Value::LoroValue(x) => OwnedValue::LoroValue(x),
-            Value::MarkStart(x) => OwnedValue::MarkStart(x),
             Value::Binary(x) => OwnedValue::Binary(Arc::new(x.to_owned())),
-            Value::TreeMove(x) => OwnedValue::TreeMove(x),
-            Value::ListMove {
-                from,
-                from_idx,
-                lamport,
-            } => OwnedValue::ListMove {
-                from,
-                from_idx,
-                lamport,
-            },
-            Value::ListSet {
-                peer_idx,
-                lamport,
-                value,
-            } => OwnedValue::ListSet {
-                peer_idx,
-                lamport,
-                value,
-            },
-            Value::Future(value) => match value {
-                FutureValue::Unknown { kind, data } => {
-                    OwnedValue::Future(OwnedFutureValue::Unknown {
-                        kind,
-                        data: Arc::new(data.to_owned()),
-                    })
-                }
-            },
-            Value::RawTreeMove(t) => OwnedValue::RawTreeMove(t),
-        }
+            Value::Future(FutureValue::Unknown { kind, data }) => {
+                OwnedValue::Future(OwnedFutureValue::Unknown {
+                    kind,
+                    data: Arc::new(data.to_owned()),
+                })
+            }
+        )
     }
 
     fn decode_without_arena<'r: 'a>(
@@ -486,114 +490,6 @@ pub struct EncodedTreeMove {
     pub position: usize,
 }
 
-impl EncodedTreeMove {
-    pub fn as_tree_op(
-        &self,
-        peer_ids: &[u64],
-        positions: &[Vec<u8>],
-        tree_ids: &[EncodedTreeID],
-        op_id: ID,
-    ) -> LoroResult<TreeOp> {
-        let parent = if self.is_parent_null {
-            None
-        } else {
-            let EncodedTreeID { peer_idx, counter } = tree_ids[self.parent_idx];
-            Some(TreeID::new(
-                *(peer_ids
-                    .get(peer_idx)
-                    .ok_or(LoroError::DecodeDataCorruptionError)?),
-                counter as Counter,
-            ))
-        };
-        let is_delete = parent.is_some_and(|p| TreeID::is_deleted_root(&p));
-        let position = if is_delete {
-            None
-        } else {
-            let bytes = &positions[self.position];
-            Some(FractionalIndex::from_bytes(bytes.clone()))
-        };
-        let EncodedTreeID { peer_idx, counter } = tree_ids[self.target_idx];
-        let target = TreeID::new(
-            *(peer_ids
-                .get(peer_idx)
-                .ok_or(LoroError::DecodeDataCorruptionError)?),
-            counter as Counter,
-        );
-
-        let is_create = target.id() == op_id;
-        let op = if is_delete {
-            TreeOp::Delete { target }
-        } else if is_create {
-            TreeOp::Create {
-                target,
-                parent,
-                position: position.unwrap(),
-            }
-        } else {
-            TreeOp::Move {
-                target,
-                parent,
-                position: position.unwrap(),
-            }
-        };
-        Ok(op)
-    }
-
-    pub fn from_tree_op(op: &TreeOp, registers: &mut EncodedRegisters<'_>) -> Self {
-        match op {
-            TreeOp::Create {
-                target,
-                parent,
-                position,
-            }
-            | TreeOp::Move {
-                target,
-                parent,
-                position,
-            } => {
-                let bytes = position.as_bytes();
-                let either::Right(position_register) = &mut registers.position else {
-                    unreachable!()
-                };
-                let position = position_register.get(bytes).unwrap();
-                let target_idx = registers.tree_id.register(&EncodedTreeID {
-                    peer_idx: registers.peer.register(&target.peer),
-                    counter: target.counter,
-                });
-
-                let parent_idx = parent.map(|x| {
-                    registers.tree_id.register(&EncodedTreeID {
-                        peer_idx: registers.peer.register(&x.peer),
-                        counter: x.counter,
-                    })
-                });
-                EncodedTreeMove {
-                    target_idx,
-                    is_parent_null: parent.is_none(),
-                    parent_idx: parent_idx.unwrap_or(0),
-                    position,
-                }
-            }
-            TreeOp::Delete { target } => {
-                let target_idx = registers.tree_id.register(&EncodedTreeID {
-                    peer_idx: registers.peer.register(&target.peer),
-                    counter: target.counter,
-                });
-                let parent_idx = registers.tree_id.register(&EncodedTreeID {
-                    peer_idx: registers.peer.register(&TreeID::delete_root().peer),
-                    counter: TreeID::delete_root().counter,
-                });
-                EncodedTreeMove {
-                    target_idx,
-                    is_parent_null: false,
-                    parent_idx,
-                    position: 0,
-                }
-            }
-        }
-    }
-}
-
 pub struct ValueWriter {
     buffer: smallvec::SmallVec<[u8; 128]>,
 }
@@ -638,19 +534,36 @@ impl<'a> ValueReader<'a> {
         self.read_value_content(kind, keys, id)
     }
 
+    fn read_scalar_value(&mut self, kind: LoroValueKind, id: ID) -> LoroResult<Option<LoroValue>> {
+        Ok(Some(match kind {
+            LoroValueKind::Null => LoroValue::Null,
+            LoroValueKind::True => LoroValue::Bool(true),
+            LoroValueKind::False => LoroValue::Bool(false),
+            LoroValueKind::I64 => LoroValue::I64(self.read_i64()?),
+            LoroValueKind::F64 => LoroValue::Double(self.read_f64()?),
+            LoroValueKind::Str => LoroValue::String(self.read_str()?.to_owned().into()),
+            LoroValueKind::Binary => LoroValue::Binary(self.read_binary()?.to_owned().into()),
+            LoroValueKind::ContainerType => {
+                let u8 = self.read_u8()?;
+                LoroValue::Container(ContainerID::new_normal(
+                    id,
+                    ContainerType::try_from_u8(u8).unwrap_or(ContainerType::Unknown(u8)),
+                ))
+            }
+            LoroValueKind::List | LoroValueKind::Map => return Ok(None),
+        }))
+    }
+
     pub fn read_value_content(
         &mut self,
         kind: LoroValueKind,
         keys: &[InternalString],
         id: ID,
     ) -> LoroResult<LoroValue> {
+        if let Some(value) = self.read_scalar_value(kind, id)? {
+            return Ok(value);
+        }
         Ok(match kind {
-            LoroValueKind::Null => LoroValue::Null,
-            LoroValueKind::True => LoroValue::Bool(true),
-            LoroValueKind::False => LoroValue::Bool(false),
-            LoroValueKind::I64 => LoroValue::I64(self.read_i64()?),
-            LoroValueKind::F64 => LoroValue::Double(self.read_f64()?),
-            LoroValueKind::Str => LoroValue::String((self.read_str()?.to_owned()).into()),
             LoroValueKind::List => {
                 let len = self.read_collection_len(1)?;
                 let mut ans = Vec::with_capacity(len);
@@ -673,16 +586,7 @@ impl<'a> ValueReader<'a> {
                 }
                 ans.into()
             }
-            LoroValueKind::Binary => LoroValue::Binary(self.read_binary()?.to_owned().into()),
-            LoroValueKind::ContainerType => {
-                let u8 = self.read_u8()?;
-                let container_id = ContainerID::new_normal(
-                    id,
-                    ContainerType::try_from_u8(u8).unwrap_or(ContainerType::Unknown(u8)),
-                );
-
-                LoroValue::Container(container_id)
-            }
+            _ => unreachable!(),
         })
     }
 
@@ -695,185 +599,95 @@ impl<'a> ValueReader<'a> {
         keys: &[InternalString],
         id: ID,
     ) -> LoroResult<LoroValue> {
-        #[derive(Debug)]
-        enum Task {
-            Init,
-            ReadList {
-                left: usize,
-                vec: Vec<LoroValue>,
-                key_idx_in_parent: usize,
-            },
-            ReadMap {
-                left: usize,
-                map: FxHashMap<String, LoroValue>,
-                key_idx_in_parent: usize,
-            },
+        enum Container {
+            List(Vec<LoroValue>),
+            Map(FxHashMap<String, LoroValue>),
         }
-        impl Task {
-            fn should_read(&self) -> bool {
-                !matches!(
-                    self,
-                    Self::ReadList { left: 0, .. } | Self::ReadMap { left: 0, .. }
-                )
-            }
-
-            fn key_idx(&self) -> usize {
-                match self {
-                    Self::ReadList {
-                        key_idx_in_parent, ..
-                    } => *key_idx_in_parent,
-                    Self::ReadMap {
-                        key_idx_in_parent, ..
-                    } => *key_idx_in_parent,
-                    _ => unreachable!(),
-                }
-            }
-
+        impl Container {
             fn into_value(self) -> LoroValue {
                 match self {
-                    Self::ReadList { vec, .. } => vec.into(),
-                    Self::ReadMap { map, .. } => map.into(),
-                    _ => unreachable!(),
+                    Self::List(vec) => vec.into(),
+                    Self::Map(map) => map.into(),
                 }
             }
         }
-        let mut stack = vec![Task::Init];
-        while let Some(mut task) = stack.pop() {
-            if task.should_read() {
-                let key_idx = if matches!(task, Task::ReadMap { .. }) {
-                    self.read_usize()?
-                } else {
-                    0
-                };
-                let kind = self.read_u8()?;
-                let kind =
-                    LoroValueKind::from_u8(kind).ok_or(LoroError::DecodeDataCorruptionError)?;
-                let value = match kind {
-                    LoroValueKind::Null => LoroValue::Null,
-                    LoroValueKind::True => LoroValue::Bool(true),
-                    LoroValueKind::False => LoroValue::Bool(false),
-                    LoroValueKind::I64 => LoroValue::I64(self.read_i64()?),
-                    LoroValueKind::F64 => LoroValue::Double(self.read_f64()?),
-                    LoroValueKind::Str => LoroValue::String((self.read_str()?.to_owned()).into()),
-                    LoroValueKind::List => {
-                        let len = self.read_collection_len(1)?;
-                        let ans = Vec::with_capacity(len);
-                        stack.push(task);
-                        stack.push(Task::ReadList {
+        struct Frame {
+            left: usize,
+            container: Container,
+            key_idx: usize,
+        }
+
+        let mut stack: Vec<Frame> = Vec::new();
+        loop {
+            let key_idx = match stack.last() {
+                Some(Frame {
+                    container: Container::Map(_),
+                    ..
+                }) => self.read_usize()?,
+                _ => 0,
+            };
+            let kind = LoroValueKind::from_u8(self.read_u8()?)
+                .ok_or(LoroError::DecodeDataCorruptionError)?;
+            let mut value = match self.read_scalar_value(kind, id)? {
+                Some(value) => value,
+                None => {
+                    let (len, container) = match kind {
+                        LoroValueKind::List => {
+                            let len = self.read_collection_len(1)?;
+                            (len, Container::List(Vec::with_capacity(len)))
+                        }
+                        LoroValueKind::Map => {
+                            let len = self.read_collection_len(2)?;
+                            (
+                                len,
+                                Container::Map(FxHashMap::with_capacity_and_hasher(
+                                    len,
+                                    Default::default(),
+                                )),
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+                    if len > 0 {
+                        stack.push(Frame {
                             left: len,
-                            vec: ans,
-                            key_idx_in_parent: key_idx,
+                            container,
+                            key_idx,
                         });
                         continue;
                     }
-                    LoroValueKind::Map => {
-                        let len = self.read_collection_len(2)?;
-                        let ans = FxHashMap::with_capacity_and_hasher(len, Default::default());
-                        stack.push(task);
-                        stack.push(Task::ReadMap {
-                            left: len,
-                            map: ans,
-                            key_idx_in_parent: key_idx,
-                        });
-                        continue;
-                    }
-                    LoroValueKind::Binary => {
-                        LoroValue::Binary(self.read_binary()?.to_owned().into())
-                    }
-                    LoroValueKind::ContainerType => {
-                        let u8 = self.read_u8()?;
-                        let container_id = ContainerID::new_normal(
-                            id,
-                            ContainerType::try_from_u8(u8).unwrap_or(ContainerType::Unknown(u8)),
-                        );
+                    container.into_value()
+                }
+            };
 
-                        LoroValue::Container(container_id)
-                    }
+            let mut cur_key_idx = key_idx;
+            loop {
+                let Some(parent) = stack.last_mut() else {
+                    return Ok(value);
                 };
-
-                task = match task {
-                    Task::Init => {
-                        return Ok(value);
-                    }
-                    Task::ReadList {
-                        mut left,
-                        mut vec,
-                        key_idx_in_parent,
-                    } => {
-                        left -= 1;
-                        vec.push(value);
-                        let task = Task::ReadList {
-                            left,
-                            vec,
-                            key_idx_in_parent,
-                        };
-                        if left != 0 {
-                            stack.push(task);
-                            continue;
-                        }
-
-                        task
-                    }
-                    Task::ReadMap {
-                        mut left,
-                        mut map,
-                        key_idx_in_parent,
-                    } => {
-                        left -= 1;
+                parent.left -= 1;
+                match &mut parent.container {
+                    Container::List(vec) => vec.push(value),
+                    Container::Map(map) => {
                         let key = keys
-                            .get(key_idx)
-                            .ok_or(LoroError::DecodeDataCorruptionError)?
-                            .to_string();
-                        map.insert(key, value);
-                        let task = Task::ReadMap {
-                            left,
-                            map,
-                            key_idx_in_parent,
-                        };
-                        if left != 0 {
-                            stack.push(task);
-                            continue;
-                        }
-                        task
-                    }
-                };
-            }
-
-            let key_index = task.key_idx();
-            let value = task.into_value();
-            if let Some(last) = stack.last_mut() {
-                match last {
-                    Task::Init => {
-                        return Ok(value);
-                    }
-                    Task::ReadList { left, vec, .. } => {
-                        *left -= 1;
-                        vec.push(value);
-                    }
-                    Task::ReadMap { left, map, .. } => {
-                        *left -= 1;
-                        let key = keys
-                            .get(key_index)
+                            .get(cur_key_idx)
                             .ok_or(LoroError::DecodeDataCorruptionError)?
                             .to_string();
                         map.insert(key, value);
                     }
                 }
-            } else {
-                return Ok(value);
+                if parent.left > 0 {
+                    break;
+                }
+                let done = stack.pop().unwrap();
+                cur_key_idx = done.key_idx;
+                value = done.container.into_value();
             }
         }
-
-        unreachable!();
     }
 
     pub fn read_i64(&mut self) -> LoroResult<i64> {
         leb128::read::signed(&mut self.raw).map_err(|_| LoroError::DecodeDataCorruptionError)
-    }
-
-    #[allow(unused)]
-    pub fn read_u64(&mut self) -> LoroResult<u64> {
-        leb128::read::unsigned(&mut self.raw).map_err(|_| LoroError::DecodeDataCorruptionError)
     }
 
     #[allow(unused)]
@@ -907,17 +721,6 @@ impl<'a> ValueReader<'a> {
             .map_err(|_| LoroError::DecodeDataCorruptionError)?;
         self.raw = &self.raw[len..];
         Ok(ans)
-    }
-
-    #[allow(unused)]
-    fn read_binary_vec(&mut self) -> LoroResult<Vec<u8>> {
-        let len = self.read_usize()?;
-        if self.raw.len() < len {
-            return Err(LoroError::DecodeDataCorruptionError);
-        }
-        let ans = &self.raw[..len];
-        self.raw = &self.raw[len..];
-        Ok(ans.to_vec())
     }
 
     fn read_u8(&mut self) -> LoroResult<u8> {
@@ -1088,13 +891,6 @@ impl ValueWriter {
         self.buffer.len() - len
     }
 
-    #[allow(unused)]
-    fn write_u64(&mut self, value: u64) -> usize {
-        let len = self.buffer.len();
-        leb128::write::unsigned(&mut self.buffer, value).unwrap();
-        self.buffer.len() - len
-    }
-
     fn write_usize(&mut self, value: usize) -> usize {
         let len = self.buffer.len();
         leb128::write::unsigned(&mut self.buffer, value as u64).unwrap();
@@ -1235,15 +1031,6 @@ mod tests {
 
         fn peers(&self) -> &[PeerID] {
             &self.peers
-        }
-
-        fn decode_tree_op(
-            &self,
-            positions: &[Vec<u8>],
-            op: EncodedTreeMove,
-            id: ID,
-        ) -> LoroResult<TreeOp> {
-            op.as_tree_op(&self.peers, positions, &[], id)
         }
     }
 

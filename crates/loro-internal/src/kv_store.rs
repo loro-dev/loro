@@ -63,25 +63,104 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
 #[derive(Debug)]
 struct SharedKvStore(Arc<Mutex<dyn KvStore>>);
 
+macro_rules! impl_kv_store_common {
+    (@target $self:ident, locked) => {
+        $self.0.lock()
+    };
+    (@target $self:ident, direct) => {
+        $self
+    };
+    ($mode:ident) => {
+        fn get(&self, key: &[u8]) -> Option<Bytes> {
+            impl_kv_store_common!(@target self, $mode).get(key)
+        }
+        fn set(&mut self, key: &[u8], value: Bytes) {
+            impl_kv_store_common!(@target self, $mode).set(key, value)
+        }
+        fn compare_and_swap(&mut self, key: &[u8], old: Option<Bytes>, new: Bytes) -> bool {
+            impl_kv_store_common!(@target self, $mode).compare_and_swap(key, old, new)
+        }
+        fn contains_key(&self, key: &[u8]) -> bool {
+            impl_kv_store_common!(@target self, $mode).contains_key(key)
+        }
+        fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
+            impl_kv_store_common!(@target self, $mode).scan_keys(start, end)
+        }
+        fn len(&self) -> usize {
+            impl_kv_store_common!(@target self, $mode).len()
+        }
+        fn is_empty(&self) -> bool {
+            impl_kv_store_common!(@target self, $mode).is_empty()
+        }
+        fn size(&self) -> usize {
+            impl_kv_store_common!(@target self, $mode).size()
+        }
+        fn export_all(&mut self) -> Bytes {
+            impl_kv_store_common!(@target self, $mode).export_all()
+        }
+        fn import_all(&mut self, bytes: Bytes) -> Result<(), String> {
+            impl_kv_store_common!(@target self, $mode).import_all(bytes)
+        }
+        fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
+            impl_kv_store_common!(@target self, $mode).import_all_unchecked(bytes)
+        }
+        fn estimated_memory_bytes(&self) -> usize {
+            impl_kv_store_common!(@target self, $mode).estimated_memory_bytes()
+        }
+        fn set_block_cache(&mut self, cache: SharedBlockCache) {
+            impl_kv_store_common!(@target self, $mode).set_block_cache(cache)
+        }
+        fn flush(&mut self) {
+            impl_kv_store_common!(@target self, $mode).flush()
+        }
+    };
+}
+
+macro_rules! impl_kv_store_backend {
+    ($ty:ty $(, { $($extra:tt)* })?) => {
+        impl KvStore for $ty {
+            impl_kv_store_common!(direct);
+
+            fn remove(&mut self, key: &[u8]) -> Option<Bytes> {
+                let ans = self.get(key);
+                self.remove(key);
+                ans
+            }
+
+            fn scan(
+                &self,
+                start: Bound<&[u8]>,
+                end: Bound<&[u8]>,
+            ) -> Box<dyn DoubleEndedIterator<Item = (Bytes, Bytes)> + '_> {
+                self.scan(start, end)
+            }
+
+            fn clone_store(&self) -> Arc<Mutex<dyn KvStore>> {
+                Arc::new(Mutex::new(self.clone()))
+            }
+
+            fn clone_boxed(&self) -> Box<dyn KvStore> {
+                Box::new(self.clone())
+            }
+
+            fn new_empty_same_backend(&self) -> Arc<Mutex<dyn KvStore>> {
+                Arc::new(Mutex::new(self.empty_like()))
+            }
+
+            fn new_empty_boxed(&self) -> Box<dyn KvStore> {
+                Box::new(self.empty_like())
+            }
+
+            $($($extra)*)?
+        }
+    };
+}
+
 impl KvStore for SharedKvStore {
-    fn get(&self, key: &[u8]) -> Option<Bytes> {
-        self.0.lock().get(key)
-    }
-
-    fn set(&mut self, key: &[u8], value: Bytes) {
-        self.0.lock().set(key, value)
-    }
-
-    fn compare_and_swap(&mut self, key: &[u8], old: Option<Bytes>, new: Bytes) -> bool {
-        self.0.lock().compare_and_swap(key, old, new)
-    }
+    impl_kv_store_common!(locked);
 
     fn remove(&mut self, key: &[u8]) -> Option<Bytes> {
         self.0.lock().remove(key)
-    }
-
-    fn contains_key(&self, key: &[u8]) -> bool {
-        self.0.lock().contains_key(key)
     }
 
     fn scan(
@@ -91,34 +170,6 @@ impl KvStore for SharedKvStore {
     ) -> Box<dyn DoubleEndedIterator<Item = (Bytes, Bytes)> + '_> {
         let entries: Vec<(Bytes, Bytes)> = self.0.lock().scan(start, end).collect();
         Box::new(entries.into_iter())
-    }
-
-    fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
-        self.0.lock().scan_keys(start, end)
-    }
-
-    fn len(&self) -> usize {
-        self.0.lock().len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.lock().is_empty()
-    }
-
-    fn size(&self) -> usize {
-        self.0.lock().size()
-    }
-
-    fn export_all(&mut self) -> Bytes {
-        self.0.lock().export_all()
-    }
-
-    fn import_all(&mut self, bytes: Bytes) -> Result<(), String> {
-        self.0.lock().import_all(bytes)
-    }
-
-    fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
-        self.0.lock().import_all_unchecked(bytes)
     }
 
     fn clone_store(&self) -> Arc<Mutex<dyn KvStore>> {
@@ -137,20 +188,8 @@ impl KvStore for SharedKvStore {
         self.0.lock().new_empty_boxed()
     }
 
-    fn estimated_memory_bytes(&self) -> usize {
-        self.0.lock().estimated_memory_bytes()
-    }
-
     fn spilled_disk_bytes(&self) -> usize {
         self.0.lock().spilled_disk_bytes()
-    }
-
-    fn set_block_cache(&mut self, cache: SharedBlockCache) {
-        self.0.lock().set_block_cache(cache)
-    }
-
-    fn flush(&mut self) {
-        self.0.lock().flush()
     }
 
     fn take_spill_error(&mut self) -> Option<String> {
@@ -174,190 +213,18 @@ fn get_common_prefix_len_and_strip<'a, T: AsRef<[u8]> + ?Sized>(
     (common_prefix_len as u8, suffix)
 }
 
-impl KvStore for MemKvStore {
-    fn get(&self, key: &[u8]) -> Option<Bytes> {
-        self.get(key)
-    }
-
-    fn set(&mut self, key: &[u8], value: Bytes) {
-        self.set(key, value)
-    }
-
-    fn compare_and_swap(&mut self, key: &[u8], old: Option<Bytes>, new: Bytes) -> bool {
-        self.compare_and_swap(key, old, new)
-    }
-
-    fn remove(&mut self, key: &[u8]) -> Option<Bytes> {
-        let ans = self.get(key);
-        self.remove(key);
-        ans
-    }
-
-    fn contains_key(&self, key: &[u8]) -> bool {
-        self.contains_key(key)
-    }
-
-    fn scan(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-    ) -> Box<dyn DoubleEndedIterator<Item = (Bytes, Bytes)> + '_> {
-        self.scan(start, end)
-    }
-
-    fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
-        self.scan_keys(start, end)
-    }
-
-    fn len(&self) -> usize {
-        self.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.is_empty()
-    }
-
-    fn size(&self) -> usize {
-        self.size()
-    }
-
-    fn export_all(&mut self) -> Bytes {
-        self.export_all()
-    }
-
-    fn import_all(&mut self, bytes: Bytes) -> Result<(), String> {
-        self.import_all(bytes)
-    }
-
-    fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
-        self.import_all_unchecked(bytes)
-    }
-
-    fn clone_store(&self) -> Arc<Mutex<dyn KvStore>> {
-        Arc::new(Mutex::new(self.clone()))
-    }
-
-    fn clone_boxed(&self) -> Box<dyn KvStore> {
-        Box::new(self.clone())
-    }
-
-    fn new_empty_same_backend(&self) -> Arc<Mutex<dyn KvStore>> {
-        Arc::new(Mutex::new(self.empty_like()))
-    }
-
-    fn new_empty_boxed(&self) -> Box<dyn KvStore> {
-        Box::new(self.empty_like())
-    }
-
-    fn estimated_memory_bytes(&self) -> usize {
-        self.estimated_memory_bytes()
-    }
-
-    fn set_block_cache(&mut self, cache: SharedBlockCache) {
-        self.set_block_cache(cache)
-    }
-
-    fn flush(&mut self) {
-        self.flush()
-    }
-}
+impl_kv_store_backend!(MemKvStore);
 
 #[cfg(not(target_arch = "wasm32"))]
-impl KvStore for FileKvStore {
-    fn get(&self, key: &[u8]) -> Option<Bytes> {
-        self.get(key)
-    }
-
-    fn set(&mut self, key: &[u8], value: Bytes) {
-        self.set(key, value)
-    }
-
-    fn compare_and_swap(&mut self, key: &[u8], old: Option<Bytes>, new: Bytes) -> bool {
-        self.compare_and_swap(key, old, new)
-    }
-
-    fn remove(&mut self, key: &[u8]) -> Option<Bytes> {
-        let ans = self.get(key);
-        self.remove(key);
-        ans
-    }
-
-    fn contains_key(&self, key: &[u8]) -> bool {
-        self.contains_key(key)
-    }
-
-    fn scan(
-        &self,
-        start: Bound<&[u8]>,
-        end: Bound<&[u8]>,
-    ) -> Box<dyn DoubleEndedIterator<Item = (Bytes, Bytes)> + '_> {
-        self.scan(start, end)
-    }
-
-    fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
-        self.scan_keys(start, end)
-    }
-
-    fn len(&self) -> usize {
-        self.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.is_empty()
-    }
-
-    fn size(&self) -> usize {
-        self.size()
-    }
-
-    fn export_all(&mut self) -> Bytes {
-        self.export_all()
-    }
-
-    fn import_all(&mut self, bytes: Bytes) -> Result<(), String> {
-        self.import_all(bytes)
-    }
-
-    fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
-        self.import_all_unchecked(bytes)
-    }
-
-    fn clone_store(&self) -> Arc<Mutex<dyn KvStore>> {
-        Arc::new(Mutex::new(self.clone()))
-    }
-
-    fn clone_boxed(&self) -> Box<dyn KvStore> {
-        Box::new(self.clone())
-    }
-
-    fn new_empty_same_backend(&self) -> Arc<Mutex<dyn KvStore>> {
-        Arc::new(Mutex::new(self.empty_like()))
-    }
-
-    fn new_empty_boxed(&self) -> Box<dyn KvStore> {
-        Box::new(self.empty_like())
-    }
-
-    fn estimated_memory_bytes(&self) -> usize {
-        self.estimated_memory_bytes()
-    }
-
+impl_kv_store_backend!(FileKvStore, {
     fn spilled_disk_bytes(&self) -> usize {
         self.spilled_disk_bytes()
-    }
-
-    fn set_block_cache(&mut self, cache: SharedBlockCache) {
-        self.set_block_cache(cache)
-    }
-
-    fn flush(&mut self) {
-        self.flush()
     }
 
     fn take_spill_error(&mut self) -> Option<String> {
         self.take_spill_error()
     }
-}
+});
 
 mod default_binary_format {
     //! Default binary format for the key-value store.

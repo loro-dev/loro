@@ -1,11 +1,11 @@
 use std::sync::Weak;
 
-use loro_common::{ContainerID, LoroResult, LoroValue};
+use loro_common::{LoroResult, LoroValue};
 
 use crate::{
     configure::Configure,
     container::idx::ContainerIdx,
-    event::{Diff, Index, InternalDiff},
+    event::{Diff, InternalDiff},
     op::{Op, RawOp},
     LoroDocInner,
 };
@@ -69,21 +69,6 @@ impl ContainerState for UnknownState {
         // `ValueOrContainer::get_deep_value` (crates/loro/src/lib.rs) and
         // `decode_value` below.
         LoroValue::Null
-    }
-
-    #[doc = r" Get the index of the child container"]
-    #[allow(unused)]
-    fn get_child_index(&self, id: &ContainerID) -> Option<Index> {
-        None
-    }
-
-    fn contains_child(&self, _id: &ContainerID) -> bool {
-        false
-    }
-
-    #[allow(unused)]
-    fn get_child_containers(&self) -> Vec<ContainerID> {
-        vec![]
     }
 
     fn fork(&self, _config: &Configure) -> Self {

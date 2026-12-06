@@ -1,14 +1,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     marker::PhantomData,
-    ops::Bound,
     sync::Arc,
 };
 
 use crate::sync::Mutex;
 use either::Either;
-use enum_as_inner::EnumAsInner;
-use enum_dispatch::enum_dispatch;
 use generic_btree::rle::{HasLength as _, Sliceable};
 use loro_common::{
     ContainerType, Counter, HasLamport, IdFull, IdLp, InternalString, LoroValue, PeerID, ID,
@@ -43,7 +40,7 @@ pub(crate) struct ContainerHistoryCache {
     change_store: ChangeStore,
     shallow_root_state: Option<Arc<GcStore>>,
     for_checkout: Option<ForCheckout>,
-    for_importing: Option<FxHashMap<ContainerIdx, HistoryCacheForImporting>>,
+    for_importing: Option<FxHashMap<ContainerIdx, TreeOpGroup>>,
     /// Maps whose shallow-root entries are already in the checkout index.
     /// Map entries are seeded per container on first use; see
     /// [`Self::ensure_shallow_map_seeded`].
@@ -61,7 +58,7 @@ pub(crate) struct HasImportingCacheMark {
     _private: PhantomData<()>,
 }
 
-impl HistoryCacheTrait for ForCheckout {
+impl ForCheckout {
     fn insert(&mut self, op: &RichOp) {
         match op.raw_op().container.get_type() {
             ContainerType::Map => self.map.insert(op),
@@ -82,6 +79,32 @@ impl ContainerHistoryCache {
         }
     }
 
+    fn insert_change_ops(
+        for_checkout: &mut Option<ForCheckout>,
+        for_importing: &mut Option<FxHashMap<ContainerIdx, TreeOpGroup>>,
+        change: &Change,
+        record_checkout: bool,
+        record_importing: bool,
+    ) {
+        for op in change.ops.iter() {
+            match op.container.get_type() {
+                ContainerType::Map | ContainerType::MovableList if record_checkout => {
+                    if let Some(cache) = for_checkout.as_mut() {
+                        let rich_op = RichOp::new_by_change(change, op);
+                        cache.insert(&rich_op);
+                    }
+                }
+                ContainerType::Tree if record_importing => {
+                    if let Some(map) = for_importing.as_mut() {
+                        let rich_op = RichOp::new_by_change(change, op);
+                        map.entry(op.container).or_default().insert(&rich_op);
+                    }
+                }
+                _ => continue,
+            }
+        }
+    }
+
     pub(crate) fn insert_by_new_change(
         &mut self,
         change: &Change,
@@ -91,34 +114,13 @@ impl ContainerHistoryCache {
         if self.for_checkout.is_none() && self.for_importing.is_none() {
             return;
         }
-
-        for op in change.ops.iter() {
-            match op.container.get_type() {
-                ContainerType::Map | ContainerType::MovableList
-                    if self.for_checkout.is_some() && for_checkout =>
-                {
-                    let rich_op = RichOp::new_by_change(change, op);
-                    self.for_checkout.as_mut().unwrap().insert(&rich_op)
-                }
-                ContainerType::Tree if self.for_importing.is_some() && for_importing => {
-                    let container_idx = op.container;
-                    let rich_op = RichOp::new_by_change(change, op);
-                    let manager = self
-                        .for_importing
-                        .as_mut()
-                        .unwrap()
-                        .entry(container_idx)
-                        .or_insert_with(|| match op.container.get_type() {
-                            ContainerType::Tree => {
-                                HistoryCacheForImporting::Tree(TreeOpGroup::default())
-                            }
-                            _ => unreachable!(),
-                        });
-                    manager.insert(&rich_op)
-                }
-                _ => continue,
-            }
-        }
+        Self::insert_change_ops(
+            &mut self.for_checkout,
+            &mut self.for_importing,
+            change,
+            for_checkout,
+            for_importing,
+        );
     }
 
     pub(crate) fn get_checkout_index(&mut self) -> &ForCheckout {
@@ -169,34 +171,16 @@ impl ContainerHistoryCache {
             return;
         }
 
+        let (for_checkout_cache, for_importing_cache) =
+            (&mut self.for_checkout, &mut self.for_importing);
         self.change_store.visit_all_changes(&mut |c| {
-            for op in c.ops.iter() {
-                match op.container.get_type() {
-                    ContainerType::Map | ContainerType::MovableList
-                        if self.for_checkout.is_some() && for_checkout =>
-                    {
-                        let rich_op = RichOp::new_by_change(c, op);
-                        self.for_checkout.as_mut().unwrap().insert(&rich_op)
-                    }
-                    ContainerType::Tree if self.for_importing.is_some() && for_importing => {
-                        let container_idx = op.container;
-                        let rich_op = RichOp::new_by_change(c, op);
-                        let manager = self
-                            .for_importing
-                            .as_mut()
-                            .unwrap()
-                            .entry(container_idx)
-                            .or_insert_with(|| match op.container.get_type() {
-                                ContainerType::Tree => {
-                                    HistoryCacheForImporting::Tree(TreeOpGroup::default())
-                                }
-                                _ => unreachable!(),
-                            });
-                        manager.insert(&rich_op)
-                    }
-                    _ => continue,
-                }
-            }
+            Self::insert_change_ops(
+                for_checkout_cache,
+                for_importing_cache,
+                c,
+                for_checkout,
+                for_importing,
+            );
         });
 
         let default_ctx = ContainerCreationContext {
@@ -216,32 +200,18 @@ impl ContainerHistoryCache {
                 let Some(c) = store.get_mut(idx) else {
                     continue;
                 };
-                match idx.get_type() {
-                    ContainerType::Text | ContainerType::List | ContainerType::Unknown(_) => {
-                        continue
-                    }
-                    #[cfg(feature = "counter")]
-                    ContainerType::Counter => continue,
-                    ContainerType::Map => continue,
-                    ContainerType::MovableList => {}
-                    ContainerType::Tree => {}
+                if !matches!(
+                    idx.get_type(),
+                    ContainerType::MovableList | ContainerType::Tree
+                ) {
+                    continue;
                 }
 
-                let state = c.get_state_mut(idx, default_ctx);
-
-                match state {
-                    crate::state::State::MapState(m) => {
+                match c.get_state(idx, default_ctx) {
+                    crate::state::State::MovableListState(l) => {
                         if for_checkout {
                             let c = self.for_checkout.as_mut().unwrap();
-                            for (k, v) in m.iter() {
-                                c.map.record_shallow_root_state_entry(idx, k, v);
-                            }
-                        }
-                    }
-                    crate::state::State::MovableListState(l) => {
-                        for (idlp, elem) in l.elements() {
-                            if for_checkout {
-                                let c = self.for_checkout.as_mut().unwrap();
+                            for (idlp, elem) in l.elements() {
                                 let item = l.get_list_item(elem.pos).unwrap();
                                 c.movable_list.record_shallow_root_state(
                                     item.id,
@@ -255,15 +225,12 @@ impl ContainerHistoryCache {
                     }
                     crate::state::State::TreeState(t) => {
                         if for_importing {
-                            let c = self.for_importing.as_mut().unwrap();
-                            let tree = c.entry(idx).or_insert_with(|| {
-                                HistoryCacheForImporting::Tree(Default::default())
-                            });
+                            let tree = self.for_importing.as_mut().unwrap().entry(idx).or_default();
                             // Deleted nodes are seeded too: a retained op can revive a node
                             // deleted before the shallow root (e.g. move a child out of a
                             // deleted parent), and the diff calculator then needs the node's
                             // subtree at the root to re-create it and to retreat later moves.
-                            tree.as_tree_mut().unwrap().record_shallow_root_state(
+                            tree.record_shallow_root_state(
                                 t.tree_nodes()
                                     .into_iter()
                                     .chain(t.deleted_tree_nodes())
@@ -295,13 +262,7 @@ impl ContainerHistoryCache {
         container_idx: &ContainerIdx,
         _: HasImportingCacheMark,
     ) -> Option<&TreeOpGroup> {
-        self.for_importing
-            .as_ref()
-            .unwrap()
-            .get(container_idx)
-            .map(|group| match group {
-                HistoryCacheForImporting::Tree(tree) => tree,
-            })
+        self.for_importing.as_ref().unwrap().get(container_idx)
     }
 
     pub(crate) fn has_cache(&self) -> bool {
@@ -330,22 +291,19 @@ impl ContainerHistoryCache {
                     c.movable_list
                         .move_set
                         .len()
-                        .saturating_mul(std::mem::size_of::<MovableListInnerDeltaEntry>() + 32),
+                        .saturating_mul(std::mem::size_of::<MovableListDeltaEntry<Counter>>() + 32),
                 )
-                .saturating_add(
-                    c.movable_list
-                        .set_set
-                        .len()
-                        .saturating_mul(std::mem::size_of::<MovableListSetDeltaEntry>() + 32),
-                )
+                .saturating_add(c.movable_list.set_set.len().saturating_mul(
+                    std::mem::size_of::<MovableListDeltaEntry<Either<Counter, Box<LoroValue>>>>()
+                        + 32,
+                ))
         });
         let importing_bytes = self.for_importing.as_ref().map_or(0, |map| {
             map.values()
-                .map(|v| match v {
-                    HistoryCacheForImporting::Tree(t) => t
-                        .ops
+                .map(|t| {
+                    t.ops
                         .len()
-                        .saturating_mul(std::mem::size_of::<(IdLp, GroupedTreeOpInfo)>() + 48),
+                        .saturating_mul(std::mem::size_of::<(IdLp, GroupedTreeOpInfo)>() + 48)
                 })
                 .sum::<usize>()
                 .saturating_add(map.capacity().saturating_mul(48))
@@ -364,6 +322,21 @@ impl ContainerHistoryCache {
         self.shallow_maps_seeded.clear();
     }
 
+    fn with_shallow_root_state<R>(
+        shallow_root_state: Option<&Arc<GcStore>>,
+        idx: ContainerIdx,
+        f: impl FnOnce(&crate::state::State) -> R,
+    ) -> Option<R> {
+        let state = shallow_root_state?;
+        let mut store = state.store.lock();
+        let wrapper = store.get_mut(idx)?;
+        let ctx = ContainerCreationContext {
+            configure: &Default::default(),
+            peer: 0,
+        };
+        Some(f(wrapper.get_state(idx, ctx)))
+    }
+
     /// Ensure the checkout index exists and holds `idx`'s shallow-root map entries.
     ///
     /// Map entries are only read per container (`MapDiffCalculator` asks for its
@@ -374,23 +347,14 @@ impl ContainerHistoryCache {
         if !self.shallow_maps_seeded.insert(idx) {
             return;
         }
-        let Some(state) = self.shallow_root_state.as_ref() else {
-            return;
-        };
-        let default_ctx = ContainerCreationContext {
-            configure: &Default::default(),
-            peer: 0,
-        };
-        let mut store = state.store.lock();
-        let Some(c) = store.get_mut(idx) else {
-            return;
-        };
-        if let crate::state::State::MapState(m) = c.get_state_mut(idx, default_ctx) {
-            let cache = self.for_checkout.as_mut().unwrap();
-            for (k, v) in m.iter() {
-                cache.map.record_shallow_root_state_entry(idx, k, v);
+        let cache = self.for_checkout.as_mut().unwrap();
+        Self::with_shallow_root_state(self.shallow_root_state.as_ref(), idx, |state| {
+            if let crate::state::State::MapState(m) = state {
+                for (k, v) in m.iter() {
+                    cache.map.record_shallow_root_state_entry(idx, k, v);
+                }
             }
-        }
+        });
     }
 
     /// Whether the tree `idx` holds node `target` in the shallow root state, deleted
@@ -401,21 +365,10 @@ impl ContainerHistoryCache {
         idx: ContainerIdx,
         target: loro_common::TreeID,
     ) -> bool {
-        let Some(state) = self.shallow_root_state.as_ref() else {
-            return false;
-        };
-        let mut store = state.store.lock();
-        let Some(c) = store.get_mut(idx) else {
-            return false;
-        };
-        let ctx = ContainerCreationContext {
-            configure: &Default::default(),
-            peer: 0,
-        };
-        match c.get_state_mut(idx, ctx) {
-            crate::state::State::TreeState(t) => !t.is_node_unexist(&target),
-            _ => false,
-        }
+        Self::with_shallow_root_state(self.shallow_root_state.as_ref(), idx, |state| {
+            matches!(state, crate::state::State::TreeState(t) if !t.is_node_unexist(&target))
+        })
+        .unwrap_or(false)
     }
 
     /// Whether the movable list `idx` holds `elem_id` in the shallow root state.
@@ -428,23 +381,13 @@ impl ContainerHistoryCache {
         idx: ContainerIdx,
         elem_id: IdLp,
     ) -> bool {
-        let Some(state) = self.shallow_root_state.as_ref() else {
-            return false;
-        };
-        let mut store = state.store.lock();
-        let Some(c) = store.get_mut(idx) else {
-            return false;
-        };
-        let ctx = ContainerCreationContext {
-            configure: &Default::default(),
-            peer: 0,
-        };
-        match c.get_state_mut(idx, ctx) {
-            crate::state::State::MovableListState(l) => {
-                l.elements().contains_key(&elem_id.compact())
-            }
-            _ => false,
-        }
+        Self::with_shallow_root_state(self.shallow_root_state.as_ref(), idx, |state| {
+            matches!(
+                state,
+                crate::state::State::MovableListState(l) if l.elements().contains_key(&elem_id.compact())
+            )
+        })
+        .unwrap_or(false)
     }
 
     pub(crate) fn find_text_chunks_in(
@@ -453,56 +396,37 @@ impl ContainerHistoryCache {
         target_span: loro_common::IdSpan,
     ) -> Vec<RichtextStateChunk> {
         ensure_cov::notify_cov("loro_internal::history_cache::find_text_chunks_in");
-        let Some(state) = self.shallow_root_state.as_ref() else {
-            return Vec::new();
-        };
+        Self::with_shallow_root_state(self.shallow_root_state.as_ref(), idx, |state| {
+            let text_state = state.as_richtext_state().unwrap();
+            // TODO: FIXME: This could be super slow in some cases
+            let mut ans = Vec::new();
+            text_state.iter_raw(&mut |chunk| {
+                let c_span = chunk.get_id_span();
+                if let Some(range) = target_span.get_slice_range_on(&c_span) {
+                    ans.push(chunk.slice(range.0..range.1));
+                }
+            });
 
-        let mut binding = state.store.lock();
-        let Some(text) = binding.get_mut(idx) else {
-            return Vec::new();
-        };
+            ans.sort_unstable_by_key(|x| x.counter());
+            let mut normalized = Vec::with_capacity(ans.len());
+            let mut covered_end = target_span.counter.start;
+            for chunk in ans {
+                let span = chunk.get_id_span();
+                let start = span.counter.start.max(covered_end);
+                let end = span.counter.end.min(target_span.counter.end);
+                if start >= end {
+                    continue;
+                }
 
-        let text_state = text
-            .get_state(
-                idx,
-                ContainerCreationContext {
-                    configure: &Default::default(),
-                    peer: 0,
-                },
-            )
-            .as_richtext_state()
-            .unwrap();
-
-        // TODO: FIXME: This could be super slow in some cases
-        let mut ans = Vec::new();
-        text_state.iter_raw(&mut |chunk| {
-            let c_span = chunk.get_id_span();
-            if let Some(range) = target_span.get_slice_range_on(&c_span) {
-                let c = chunk.slice(range.0..range.1);
-                ans.push(c);
-            }
-        });
-
-        ans.sort_unstable_by_key(|x| x.counter());
-        let mut normalized = Vec::with_capacity(ans.len());
-        let mut covered_end = target_span.counter.start;
-        for chunk in ans {
-            let span = chunk.get_id_span();
-            let start = span.counter.start.max(covered_end);
-            let end = span.counter.end.min(target_span.counter.end);
-            if start >= end {
-                continue;
-            }
-
-            normalized.push(
-                chunk.slice(
+                normalized.push(chunk.slice(
                     (start - span.counter.start) as usize..(end - span.counter.start) as usize,
-                ),
-            );
-            covered_end = end;
-        }
+                ));
+                covered_end = end;
+            }
 
-        normalized
+            normalized
+        })
+        .unwrap_or_default()
     }
 
     pub(crate) fn find_text_chunks_in_shallow_root_order(
@@ -512,32 +436,15 @@ impl ContainerHistoryCache {
         ensure_cov::notify_cov(
             "loro_internal::history_cache::find_text_chunks_in_shallow_root_order",
         );
-        let Some(state) = self.shallow_root_state.as_ref() else {
-            return Vec::new();
-        };
-
-        let mut binding = state.store.lock();
-        let Some(text) = binding.get_mut(idx) else {
-            return Vec::new();
-        };
-
-        let text_state = text
-            .get_state(
-                idx,
-                ContainerCreationContext {
-                    configure: &Default::default(),
-                    peer: 0,
-                },
-            )
-            .as_richtext_state()
-            .unwrap();
-
-        let mut ans = Vec::new();
-        text_state.iter_raw(&mut |chunk| {
-            ans.push(chunk.slice(0..chunk.rle_len()));
-        });
-
-        ans
+        Self::with_shallow_root_state(self.shallow_root_state.as_ref(), idx, |state| {
+            let text_state = state.as_richtext_state().unwrap();
+            let mut ans = Vec::new();
+            text_state.iter_raw(&mut |chunk| {
+                ans.push(chunk.slice(0..chunk.rle_len()));
+            });
+            ans
+        })
+        .unwrap_or_default()
     }
 
     pub(crate) fn find_text_style_end_in_shallow_root(
@@ -546,43 +453,30 @@ impl ContainerHistoryCache {
         style_start_id: ID,
     ) -> Option<(StyleOp, usize)> {
         ensure_cov::notify_cov("loro_internal::history_cache::find_text_style_end_in_shallow_root");
-        let state = self.shallow_root_state.as_ref()?;
-
-        let mut binding = state.store.lock();
-        let text = binding.get_mut(idx)?;
-
-        let text_state = text
-            .get_state(
-                idx,
-                ContainerCreationContext {
-                    configure: &Default::default(),
-                    peer: 0,
-                },
-            )
-            .as_richtext_state()
-            .unwrap();
-
-        let mut entity_index = 0;
-        let mut ans = None;
-        text_state.iter_raw(&mut |chunk| {
-            if ans.is_some() {
-                return;
-            }
-
-            match chunk {
-                RichtextStateChunk::Text(text) => {
-                    entity_index += text.unicode_len() as usize;
+        Self::with_shallow_root_state(self.shallow_root_state.as_ref(), idx, |state| {
+            let text_state = state.as_richtext_state().unwrap();
+            let mut entity_index = 0;
+            let mut ans = None;
+            text_state.iter_raw(&mut |chunk| {
+                if ans.is_some() {
+                    return;
                 }
-                RichtextStateChunk::Style { style, anchor_type } => {
-                    if style.id() == style_start_id && *anchor_type == AnchorType::End {
-                        ans = Some((style.as_ref().clone(), entity_index.saturating_sub(1)));
+
+                match chunk {
+                    RichtextStateChunk::Text(text) => {
+                        entity_index += text.unicode_len() as usize;
                     }
-                    entity_index += 1;
+                    RichtextStateChunk::Style { style, anchor_type } => {
+                        if style.id() == style_start_id && *anchor_type == AnchorType::End {
+                            ans = Some((style.as_ref().clone(), entity_index.saturating_sub(1)));
+                        }
+                        entity_index += 1;
+                    }
                 }
-            }
-        });
-
-        ans
+            });
+            ans
+        })
+        .flatten()
     }
 
     pub(crate) fn find_list_chunks_in(
@@ -591,72 +485,39 @@ impl ContainerHistoryCache {
         target_span: loro_common::IdSpan,
     ) -> Vec<SliceWithId> {
         ensure_cov::notify_cov("loro_internal::history_cache::find_list_chunks_in");
-        let Some(state) = self.shallow_root_state.as_ref() else {
-            return Vec::new();
-        };
-
-        let mut binding = state.store.lock();
-        let Some(list) = binding.get_mut(idx) else {
-            return Vec::new();
-        };
-
-        let list_state = list.get_state(
-            idx,
-            ContainerCreationContext {
-                configure: &Default::default(),
-                peer: 0,
-            },
-        );
-
-        let mut ans = Vec::with_capacity(target_span.atom_len());
-        match list_state {
-            crate::state::State::ListState(list) => {
-                for v in list.iter_with_id() {
-                    if target_span.contains(v.id.id()) {
-                        ans.push(SliceWithId {
-                            values: Either::Right(v.v.clone()),
-                            id: v.id,
-                            elem_id: None,
-                        })
+        Self::with_shallow_root_state(self.shallow_root_state.as_ref(), idx, |list_state| {
+            let mut ans = Vec::with_capacity(target_span.atom_len());
+            match list_state {
+                crate::state::State::ListState(list) => {
+                    for v in list.iter_with_id() {
+                        if target_span.contains(v.id.id()) {
+                            ans.push(SliceWithId {
+                                values: Either::Right(v.v.clone()),
+                                id: v.id,
+                                elem_id: None,
+                            })
+                        }
                     }
                 }
-            }
-            crate::state::State::MovableListState(list) => {
-                for (move_id, elem_id, v) in list.iter_with_last_move_id_and_elem_id() {
-                    if target_span.contains(move_id.id()) {
-                        ans.push(SliceWithId {
-                            values: Either::Right(v.clone()),
-                            id: move_id,
-                            elem_id: Some(elem_id),
-                        })
+                crate::state::State::MovableListState(list) => {
+                    for (move_id, elem_id, v) in list.iter_with_last_move_id_and_elem_id() {
+                        if target_span.contains(move_id.id()) {
+                            ans.push(SliceWithId {
+                                values: Either::Right(v.clone()),
+                                id: move_id,
+                                elem_id: Some(elem_id),
+                            })
+                        }
                     }
                 }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
-        }
 
-        ans.sort_unstable_by_key(|x| x.id.counter);
-        ans
+            ans.sort_unstable_by_key(|x| x.id.counter);
+            ans
+        })
+        .unwrap_or_default()
     }
-}
-
-#[enum_dispatch(OpGroupTrait)]
-#[derive(Debug, EnumAsInner)]
-pub(crate) enum HistoryCacheForImporting {
-    Tree(TreeOpGroup),
-}
-
-impl HistoryCacheForImporting {
-    fn insert(&mut self, op: &RichOp) {
-        match self {
-            HistoryCacheForImporting::Tree(t) => t.insert(op),
-        }
-    }
-}
-
-#[enum_dispatch]
-trait HistoryCacheTrait {
-    fn insert(&mut self, op: &RichOp);
 }
 
 #[derive(Debug, Clone)]
@@ -666,63 +527,67 @@ pub(crate) struct GroupedMapOpInfo<T = Option<LoroValue>> {
     pub(crate) peer: PeerID,
 }
 
-impl<T> PartialEq for GroupedMapOpInfo<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.lamport == other.lamport && self.peer == other.peer
-    }
-}
-
-impl<T> Eq for GroupedMapOpInfo<T> {}
-
-impl<T> PartialOrd for GroupedMapOpInfo<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T> Ord for GroupedMapOpInfo<T> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.lamport
-            .cmp(&other.lamport)
-            .then_with(|| self.peer.cmp(&other.peer))
-    }
-}
-
 #[derive(Debug, Clone)]
-struct MapHistoryCacheEntry {
-    container: ContainerIdx,
-    key: u32,
+struct HistoryCacheEntry<K, V> {
+    key: K,
     lamport: Lamport,
     peer: PeerID,
-    counter_or_value: Either<Counter, Box<Option<LoroValue>>>,
+    value: V,
 }
 
-impl PartialEq for MapHistoryCacheEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.container == other.container
-            && self.key == other.key
-            && self.lamport == other.lamport
-            && self.peer == other.peer
+impl<K: Ord, V> HistoryCacheEntry<K, V> {
+    fn sort_key(&self) -> (&K, Lamport, PeerID) {
+        (&self.key, self.lamport, self.peer)
     }
 }
 
-impl Eq for MapHistoryCacheEntry {}
+impl<K: Ord, V> PartialEq for HistoryCacheEntry<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.sort_key() == other.sort_key()
+    }
+}
 
-impl PartialOrd for MapHistoryCacheEntry {
+impl<K: Ord, V> Eq for HistoryCacheEntry<K, V> {}
+
+impl<K: Ord, V> PartialOrd for HistoryCacheEntry<K, V> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for MapHistoryCacheEntry {
+impl<K: Ord, V> Ord for HistoryCacheEntry<K, V> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.container
-            .cmp(&other.container)
-            .then_with(|| self.key.cmp(&other.key))
-            .then_with(|| self.lamport.cmp(&other.lamport))
-            .then_with(|| self.peer.cmp(&other.peer))
+        self.sort_key().cmp(&other.sort_key())
     }
 }
+
+fn latest_visible_entry<'a, K: Ord + Copy, V>(
+    set: &'a BTreeSet<HistoryCacheEntry<K, V>>,
+    key: K,
+    max_lamport: Lamport,
+    vv: &VersionVector,
+    mut dummy_value: impl FnMut() -> V,
+    counter_of: impl Fn(&V) -> Option<Counter>,
+) -> Option<&'a HistoryCacheEntry<K, V>> {
+    let lo = HistoryCacheEntry {
+        key,
+        lamport: 0,
+        peer: 0,
+        value: dummy_value(),
+    };
+    let hi = HistoryCacheEntry {
+        key,
+        lamport: max_lamport,
+        peer: PeerID::MAX,
+        value: dummy_value(),
+    };
+    set.range(lo..=hi).rev().find(|e| {
+        counter_of(&e.value).is_none_or(|cnt| vv.get(&e.peer).copied().unwrap_or(0) > cnt)
+    })
+}
+
+type MapHistoryCacheEntry =
+    HistoryCacheEntry<(ContainerIdx, u32), Either<Counter, Box<Option<LoroValue>>>>;
 
 #[derive(Debug, Default)]
 pub(crate) struct MapHistoryCache {
@@ -730,7 +595,7 @@ pub(crate) struct MapHistoryCache {
     map: BTreeSet<MapHistoryCacheEntry>,
 }
 
-impl HistoryCacheTrait for MapHistoryCache {
+impl MapHistoryCache {
     fn insert(&mut self, op: &RichOp) {
         let container = op.raw_op().container;
         let key = match &op.raw_op().content {
@@ -739,17 +604,13 @@ impl HistoryCacheTrait for MapHistoryCache {
         };
 
         let key_idx = self.keys.register(&key);
-        self.map.insert(MapHistoryCacheEntry {
-            container,
-            key: key_idx as u32,
+        self.map.insert(HistoryCacheEntry {
+            key: (container, key_idx as u32),
             lamport: op.lamport(),
             peer: op.peer,
-            counter_or_value: Either::Left(op.counter()),
+            value: Either::Left(op.counter()),
         });
     }
-}
-
-impl MapHistoryCache {
     fn record_shallow_root_state_entry(
         &mut self,
         idx: ContainerIdx,
@@ -757,12 +618,11 @@ impl MapHistoryCache {
         v: &MapValue,
     ) {
         let key_idx = self.keys.register(k);
-        self.map.insert(MapHistoryCacheEntry {
-            container: idx,
-            key: key_idx as u32,
+        self.map.insert(HistoryCacheEntry {
+            key: (idx, key_idx as u32),
             lamport: v.lamport(),
             peer: v.peer,
-            counter_or_value: Either::Right(Box::new(v.value.clone())),
+            value: Either::Right(Box::new(v.value.clone())),
         });
     }
 
@@ -774,25 +634,22 @@ impl MapHistoryCache {
         vv: &VersionVector,
         max_lamport: Lamport,
     ) -> Option<&MapHistoryCacheEntry> {
-        let bound = |lamport, peer| MapHistoryCacheEntry {
-            container,
-            key,
-            lamport,
-            peer,
-            counter_or_value: Either::Left(0),
-        };
-        self.map
-            .range(bound(0, 0)..=bound(max_lamport, PeerID::MAX))
-            .rev()
-            .find(|entry| match &entry.counter_or_value {
-                Either::Left(cnt) => vv.get(&entry.peer).copied().unwrap_or(0) > *cnt,
-                // Shallow-root entries are part of every version the doc can reach.
-                Either::Right(_) => true,
-            })
+        // Shallow-root (`Either::Right`) entries are part of every version the doc can reach.
+        latest_visible_entry(
+            &self.map,
+            (container, key),
+            max_lamport,
+            vv,
+            || Either::Left(0),
+            |v| match v {
+                Either::Left(cnt) => Some(*cnt),
+                Either::Right(_) => None,
+            },
+        )
     }
 
     fn entry_info(entry: &MapHistoryCacheEntry, oplog: &OpLog) -> GroupedMapOpInfo {
-        let value = match &entry.counter_or_value {
+        let value = match &entry.value {
             Either::Left(cnt) => {
                 let op = oplog
                     .get_op_that_includes(ID::new(entry.peer, *cnt))
@@ -873,7 +730,7 @@ pub(crate) struct TreeOpGroup {
     tree_for_diff: Mutex<TreeCacheForDiff>,
 }
 
-impl HistoryCacheTrait for TreeOpGroup {
+impl TreeOpGroup {
     fn insert(&mut self, op: &RichOp) {
         let tree_op = op.raw_op().content.as_tree().unwrap();
         self.ops.insert(
@@ -884,9 +741,7 @@ impl HistoryCacheTrait for TreeOpGroup {
             },
         );
     }
-}
 
-impl TreeOpGroup {
     pub fn ops(&self) -> &BTreeMap<IdLp, GroupedTreeOpInfo> {
         &self.ops
     }
@@ -910,84 +765,34 @@ impl TreeOpGroup {
     }
 }
 
+type MovableListDeltaEntry<V> = HistoryCacheEntry<(Lamport, PeerID), V>;
+
 #[derive(Debug, Default)]
 pub(crate) struct MovableListHistoryCache {
-    move_set: BTreeSet<MovableListInnerDeltaEntry>,
-    set_set: BTreeSet<MovableListSetDeltaEntry>,
+    move_set: BTreeSet<MovableListDeltaEntry<Counter>>,
+    set_set: BTreeSet<MovableListDeltaEntry<Either<Counter, Box<LoroValue>>>>,
 }
 
-#[derive(Debug, Eq, PartialEq, Clone)]
-struct MovableListInnerDeltaEntry {
-    element_lamport: Lamport,
-    element_peer: PeerID,
-    lamport: Lamport,
-    peer: PeerID,
-    counter: Counter,
-}
-
-#[derive(Debug, Eq, PartialEq, Clone)]
-struct MovableListSetDeltaEntry {
-    element_lamport: Lamport,
-    element_peer: PeerID,
-    lamport: Lamport,
-    peer: PeerID,
-    counter_or_value: Either<Counter, Box<LoroValue>>,
-}
-
-impl Ord for MovableListInnerDeltaEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.element_lamport
-            .cmp(&other.element_lamport)
-            .then_with(|| self.element_peer.cmp(&other.element_peer))
-            .then_with(|| self.lamport.cmp(&other.lamport))
-            .then_with(|| self.peer.cmp(&other.peer))
-    }
-}
-
-impl PartialOrd for MovableListInnerDeltaEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialOrd for MovableListSetDeltaEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for MovableListSetDeltaEntry {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.element_lamport
-            .cmp(&other.element_lamport)
-            .then_with(|| self.element_peer.cmp(&other.element_peer))
-            .then_with(|| self.lamport.cmp(&other.lamport))
-            .then_with(|| self.peer.cmp(&other.peer))
-    }
-}
-
-impl HistoryCacheTrait for MovableListHistoryCache {
+impl MovableListHistoryCache {
     fn insert(&mut self, op: &RichOp) {
         let cur_id = op.id_full();
         match &op.op().content {
             InnerContent::List(l) => match l {
                 crate::container::list::list_op::InnerListOp::Move { elem_id, .. } => {
-                    self.move_set.insert(MovableListInnerDeltaEntry {
-                        element_lamport: elem_id.lamport,
-                        element_peer: elem_id.peer,
+                    self.move_set.insert(HistoryCacheEntry {
+                        key: (elem_id.lamport, elem_id.peer),
                         lamport: cur_id.lamport,
                         peer: cur_id.peer,
-                        counter: cur_id.counter,
+                        value: cur_id.counter,
                     });
                 }
                 crate::container::list::list_op::InnerListOp::Set(set) => {
                     let elem_id = &set.elem_id;
-                    self.set_set.insert(MovableListSetDeltaEntry {
-                        element_lamport: elem_id.lamport,
-                        element_peer: elem_id.peer,
+                    self.set_set.insert(HistoryCacheEntry {
+                        key: (elem_id.lamport, elem_id.peer),
                         lamport: cur_id.lamport,
                         peer: cur_id.peer,
-                        counter_or_value: Either::Left(cur_id.counter),
+                        value: Either::Left(cur_id.counter),
                     });
                 }
                 _ => {}
@@ -995,9 +800,7 @@ impl HistoryCacheTrait for MovableListHistoryCache {
             _ => unreachable!(),
         }
     }
-}
 
-impl MovableListHistoryCache {
     /// `id` is the winning move of the element and `value_id` its winning
     /// set. They can come from different peers, so they are seeded apart.
     pub(crate) fn record_shallow_root_state(
@@ -1008,19 +811,18 @@ impl MovableListHistoryCache {
         elem_lamport: Lamport,
         value: LoroValue,
     ) {
-        self.set_set.insert(MovableListSetDeltaEntry {
-            element_lamport: elem_lamport,
-            element_peer: elem_peer,
+        let key = (elem_lamport, elem_peer);
+        self.set_set.insert(HistoryCacheEntry {
+            key,
             lamport: value_id.lamport,
             peer: value_id.peer,
-            counter_or_value: Either::Right(Box::new(value.clone())),
+            value: Either::Right(Box::new(value)),
         });
-        self.move_set.insert(MovableListInnerDeltaEntry {
-            element_lamport: elem_lamport,
-            element_peer: elem_peer,
+        self.move_set.insert(HistoryCacheEntry {
+            key,
             lamport: id.lamport,
             peer: id.peer,
-            counter: id.counter,
+            value: id.counter,
         });
     }
 
@@ -1031,78 +833,60 @@ impl MovableListHistoryCache {
         max_lamport: Lamport,
         oplog: &OpLog,
     ) -> Option<GroupedMapOpInfo<LoroValue>> {
-        self.set_set
-            .range((
-                Bound::Included(MovableListSetDeltaEntry {
-                    element_lamport: key.lamport,
-                    element_peer: key.peer,
-                    lamport: 0,
-                    peer: 0,
-                    counter_or_value: Either::Left(0),
-                }),
-                Bound::Excluded(MovableListSetDeltaEntry {
-                    element_lamport: key.lamport,
-                    element_peer: key.peer,
-                    lamport: max_lamport,
-                    peer: PeerID::MAX,
-                    counter_or_value: Either::Left(Counter::MAX),
-                }),
-            ))
-            .rev()
-            .find(|e| {
-                let counter = match &e.counter_or_value {
-                    Either::Left(c) => *c,
-                    Either::Right(_) => -1,
-                };
-                vv.get(&e.peer).copied().unwrap_or(0) > counter
-            })
-            .map_or_else(
-                || {
-                    let id = oplog.idlp_to_id(key).unwrap();
-                    if vv.get(&id.peer).copied().unwrap_or(0) <= id.counter {
-                        return None;
+        latest_visible_entry(
+            &self.set_set,
+            (key.lamport, key.peer),
+            max_lamport,
+            vv,
+            || Either::Left(0),
+            |v| match v {
+                Either::Left(c) => Some(*c),
+                Either::Right(_) => None,
+            },
+        )
+        .map_or_else(
+            || {
+                let id = oplog.idlp_to_id(key).unwrap();
+                if vv.get(&id.peer).copied().unwrap_or(0) <= id.counter {
+                    return None;
+                }
+                let op = oplog.get_op_that_includes(id).unwrap();
+                let offset = id.counter - op.counter;
+                match &op.content {
+                    InnerContent::List(InnerListOp::Insert { slice, .. }) => {
+                        let value = slice.as_slice()[offset as usize].clone();
+                        Some(GroupedMapOpInfo {
+                            value,
+                            lamport: key.lamport,
+                            peer: id.peer,
+                        })
                     }
-                    let op = oplog.get_op_that_includes(id).unwrap();
-                    let offset = id.counter - op.counter;
-                    match &op.content {
-                        InnerContent::List(InnerListOp::Insert { slice, .. }) => {
-                            let value = slice.as_slice()[offset as usize].clone();
-                            Some(GroupedMapOpInfo {
-                                value,
-                                lamport: key.lamport,
-                                peer: id.peer,
-                            })
-                        }
-                        _ => {
-                            unreachable!()
-                        }
-                    }
-                },
-                |e| {
-                    let (lamport, value) = match &e.counter_or_value {
-                        Either::Left(c) => {
-                            let id = ID::new(e.peer, *c);
-                            let op = oplog.get_op_that_includes(id).unwrap();
-                            debug_assert_eq!(op.atom_len(), 1);
-                            let lamport = op.lamport();
-                            match &op.content {
-                                InnerContent::List(InnerListOp::Set(set)) => {
-                                    (lamport, set.value.clone())
-                                }
-                                _ => {
-                                    unreachable!()
-                                }
+                    _ => unreachable!(),
+                }
+            },
+            |e| {
+                let (lamport, value) = match &e.value {
+                    Either::Left(c) => {
+                        let id = ID::new(e.peer, *c);
+                        let op = oplog.get_op_that_includes(id).unwrap();
+                        debug_assert_eq!(op.atom_len(), 1);
+                        let lamport = op.lamport();
+                        match &op.content {
+                            InnerContent::List(InnerListOp::Set(set)) => {
+                                (lamport, set.value.clone())
                             }
+                            _ => unreachable!(),
                         }
-                        Either::Right(v) => (e.lamport, v.as_ref().clone()),
-                    };
-                    Some(GroupedMapOpInfo {
-                        value: value.clone(),
-                        lamport,
-                        peer: e.peer,
-                    })
-                },
-            )
+                    }
+                    Either::Right(v) => (e.lamport, v.as_ref().clone()),
+                };
+                Some(GroupedMapOpInfo {
+                    value,
+                    lamport,
+                    peer: e.peer,
+                })
+            },
+        )
     }
 
     pub(crate) fn last_pos(
@@ -1112,36 +896,25 @@ impl MovableListHistoryCache {
         max_lamport: Lamport,
         oplog: &OpLog,
     ) -> Option<IdFull> {
-        self.move_set
-            .range((
-                Bound::Included(MovableListInnerDeltaEntry {
-                    element_lamport: key.lamport,
-                    element_peer: key.peer,
-                    lamport: 0,
-                    peer: 0,
-                    counter: 0,
-                }),
-                Bound::Excluded(MovableListInnerDeltaEntry {
-                    element_lamport: key.lamport,
-                    element_peer: key.peer,
-                    lamport: max_lamport,
-                    peer: PeerID::MAX,
-                    counter: Counter::MAX,
-                }),
-            ))
-            .rev()
-            .find(|e| vv.get(&e.peer).copied().unwrap_or(0) > e.counter)
-            .map_or_else(
-                || {
-                    let id = oplog.idlp_to_id(key).unwrap();
-                    if vv.get(&id.peer).copied().unwrap_or(0) > id.counter {
-                        Some(IdFull::new(id.peer, id.counter, key.lamport))
-                    } else {
-                        None
-                    }
-                },
-                |e| Some(IdFull::new(e.peer, e.counter, e.lamport)),
-            )
+        latest_visible_entry(
+            &self.move_set,
+            (key.lamport, key.peer),
+            max_lamport,
+            vv,
+            || 0,
+            |c| Some(*c),
+        )
+        .map_or_else(
+            || {
+                let id = oplog.idlp_to_id(key).unwrap();
+                if vv.get(&id.peer).copied().unwrap_or(0) > id.counter {
+                    Some(IdFull::new(id.peer, id.counter, key.lamport))
+                } else {
+                    None
+                }
+            },
+            |e| Some(IdFull::new(e.peer, e.value, e.lamport)),
+        )
     }
 }
 

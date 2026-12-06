@@ -1,9 +1,7 @@
 use crate::{
     container::richtext::richtext_state::{unicode_to_utf8_index, utf16_to_utf8_index},
-    delta::{Delta, DeltaItem, Meta},
     event::{Diff, Index, Path, TextDiff, TextDiffItem, TextMeta},
     handler::ValueOrHandler,
-    utils::string_slice::StringSlice,
 };
 use generic_btree::rle::HasLength;
 use loro_common::ContainerType;
@@ -37,78 +35,6 @@ impl ToJson for LoroValue {
     #[allow(unused)]
     fn from_json(s: &str) -> Self {
         serde_json::from_str(s).unwrap()
-    }
-}
-
-impl ToJson for DeltaItem<StringSlice, TextMeta> {
-    fn to_json_value(&self) -> serde_json::Value {
-        match self {
-            DeltaItem::Retain {
-                retain: len,
-                attributes: meta,
-            } => {
-                let mut map = serde_json::Map::new();
-                map.insert("retain".into(), serde_json::to_value(len).unwrap());
-                if !meta.is_empty() {
-                    map.insert("attributes".into(), meta.to_json_value());
-                }
-                serde_json::Value::Object(map)
-            }
-            DeltaItem::Insert {
-                insert: value,
-                attributes: meta,
-            } => {
-                let mut map = serde_json::Map::new();
-                map.insert("insert".into(), serde_json::to_value(value).unwrap());
-                if !meta.is_empty() {
-                    map.insert("attributes".into(), meta.to_json_value());
-                }
-                serde_json::Value::Object(map)
-            }
-            DeltaItem::Delete {
-                delete: len,
-                attributes: _,
-            } => {
-                let mut map = serde_json::Map::new();
-                map.insert("delete".into(), serde_json::to_value(len).unwrap());
-                serde_json::Value::Object(map)
-            }
-        }
-    }
-
-    fn from_json(s: &str) -> Self {
-        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(s).unwrap();
-        if map.contains_key("retain") {
-            let len = map["retain"].as_u64().unwrap();
-            let meta = if let Some(meta) = map.get("attributes") {
-                TextMeta::from_json(meta.to_string().as_str())
-            } else {
-                TextMeta::default()
-            };
-            DeltaItem::Retain {
-                retain: len as usize,
-                attributes: meta,
-            }
-        } else if map.contains_key("insert") {
-            let value = map["insert"].as_str().unwrap().to_string().into();
-            let meta = if let Some(meta) = map.get("attributes") {
-                TextMeta::from_json(meta.to_string().as_str())
-            } else {
-                TextMeta::default()
-            };
-            DeltaItem::Insert {
-                insert: value,
-                attributes: meta,
-            }
-        } else if map.contains_key("delete") {
-            let len = map["delete"].as_u64().unwrap();
-            DeltaItem::Delete {
-                delete: len as usize,
-                attributes: Default::default(),
-            }
-        } else {
-            panic!("Invalid delta item: {}", s);
-        }
     }
 }
 
@@ -214,25 +140,6 @@ impl ToJson for TextDiff {
     }
 }
 
-impl ToJson for Delta<StringSlice, TextMeta> {
-    fn to_json_value(&self) -> serde_json::Value {
-        let mut vec = Vec::new();
-        for item in self.iter() {
-            vec.push(item.to_json_value());
-        }
-        serde_json::Value::Array(vec)
-    }
-
-    fn from_json(s: &str) -> Self {
-        let vec: Vec<serde_json::Value> = serde_json::from_str(s).unwrap();
-        let mut ans = Delta::new();
-        for item in vec.into_iter() {
-            ans.push(DeltaItem::from_json(item.to_string().as_str()));
-        }
-        ans
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum TypeHint {
     Map,
@@ -249,196 +156,93 @@ pub trait ApplyDiff {
     fn apply(&mut self, path: &Path, diff: &[Diff]);
 }
 
+fn apply_diff_inner(target: &mut LoroValue, diff: &[Diff], shallow: bool) {
+    let resolve = |v: &ValueOrHandler| {
+        if shallow {
+            v.to_value()
+        } else {
+            unresolved_to_collection(v)
+        }
+    };
+    match target {
+        LoroValue::String(value) => {
+            let mut s = value.to_string();
+            for item in diff.iter() {
+                let delta = item.as_text().unwrap();
+                let mut index = 0;
+                for delta_item in delta.iter() {
+                    match delta_item {
+                        loro_delta::DeltaItem::Retain { len, .. } => index += len,
+                        loro_delta::DeltaItem::Replace { value, delete, .. } => {
+                            let (start, end) = if !shallow {
+                                (index, index + *delete)
+                            } else if cfg!(feature = "wasm") {
+                                (
+                                    utf16_to_utf8_index(&s, index).unwrap(),
+                                    utf16_to_utf8_index(&s, index + *delete).unwrap(),
+                                )
+                            } else {
+                                (
+                                    unicode_to_utf8_index(&s, index).unwrap(),
+                                    unicode_to_utf8_index(&s, index + *delete).unwrap(),
+                                )
+                            };
+                            s.replace_range(start..end, value.as_str());
+                            index += value.len_bytes();
+                        }
+                    }
+                }
+            }
+            *value = s.into();
+        }
+        LoroValue::List(seq) => {
+            if matches!(diff.first(), Some(Diff::Tree(_))) {
+                unimplemented!()
+            }
+            let seq = seq.make_mut();
+            for item in diff.iter() {
+                let delta = item.as_list().unwrap();
+                let mut index = 0;
+                for delta_item in delta.iter() {
+                    match delta_item {
+                        loro_delta::DeltaItem::Retain { len, .. } => index += len,
+                        loro_delta::DeltaItem::Replace { value, delete, .. } => {
+                            seq.splice(index..index + *delete, value.iter().map(&resolve));
+                            index += value.len();
+                        }
+                    }
+                }
+            }
+        }
+        LoroValue::Map(map) => {
+            for item in diff.iter() {
+                let Diff::Map(diff) = item else {
+                    unreachable!();
+                };
+                let map = map.make_mut();
+                for (key, value) in diff.updated.iter() {
+                    match &value.value {
+                        Some(value) => {
+                            map.insert(key.to_string(), resolve(value));
+                        }
+                        None => {
+                            map.remove(key.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 impl ApplyDiff for LoroValue {
     fn apply_diff_shallow(&mut self, diff: &[Diff]) {
-        match self {
-            LoroValue::String(value) => {
-                let mut s = value.to_string();
-                for item in diff.iter() {
-                    let delta = item.as_text().unwrap();
-                    let mut index = 0;
-                    for delta_item in delta.iter() {
-                        match delta_item {
-                            loro_delta::DeltaItem::Retain { len, attr: _ } => {
-                                index += len;
-                            }
-                            loro_delta::DeltaItem::Replace {
-                                value,
-                                attr: _,
-                                delete,
-                            } => {
-                                let (start, end) = if cfg!(feature = "wasm") {
-                                    (
-                                        utf16_to_utf8_index(&s, index).unwrap(),
-                                        utf16_to_utf8_index(&s, index + *delete).unwrap(),
-                                    )
-                                } else {
-                                    (
-                                        unicode_to_utf8_index(&s, index).unwrap(),
-                                        unicode_to_utf8_index(&s, index + *delete).unwrap(),
-                                    )
-                                };
-                                s.replace_range(start..end, value.as_str());
-                                index += value.len_bytes();
-                            }
-                        }
-                    }
-                }
-                *value = s.into()
-            }
-            LoroValue::List(seq) => {
-                let is_tree = matches!(diff.first(), Some(Diff::Tree(_)));
-                if !is_tree {
-                    let seq = seq.make_mut();
-                    for item in diff.iter() {
-                        let delta = item.as_list().unwrap();
-                        let mut index = 0;
-                        for delta_item in delta.iter() {
-                            match delta_item {
-                                loro_delta::DeltaItem::Retain { len, attr: _ } => {
-                                    index += len;
-                                }
-                                loro_delta::DeltaItem::Replace {
-                                    value,
-                                    attr: _,
-                                    delete,
-                                } => {
-                                    let len = value.len();
-                                    seq.splice(
-                                        index..index + delete,
-                                        value.iter().map(|x| x.to_value()),
-                                    );
-                                    index += len;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // let seq = Arc::make_mut(seq);
-                    // for item in diff.iter() {
-                    //     match item {
-                    //         Diff::Tree(tree) => {
-                    //             let mut v = TreeValue(seq);
-                    //             v.apply_diff(tree);
-                    //         }
-                    //         _ => unreachable!(),
-                    //     }
-                    // }
-                    unimplemented!()
-                }
-            }
-            LoroValue::Map(map) => {
-                for item in diff.iter() {
-                    match item {
-                        Diff::Map(diff) => {
-                            let map = map.make_mut();
-                            for (key, value) in diff.updated.iter() {
-                                match &value.value {
-                                    Some(value) => {
-                                        map.insert(key.to_string(), value.to_value());
-                                    }
-                                    None => {
-                                        map.remove(&key.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
+        apply_diff_inner(self, diff, true);
     }
 
     fn apply_diff(&mut self, diff: &[Diff]) {
-        match self {
-            LoroValue::String(value) => {
-                let mut s = value.to_string();
-                for item in diff.iter() {
-                    let delta = item.as_text().unwrap();
-                    let mut index = 0;
-                    for delta_item in delta.iter() {
-                        match delta_item {
-                            loro_delta::DeltaItem::Retain { len, attr: _ } => {
-                                index += len;
-                            }
-                            loro_delta::DeltaItem::Replace {
-                                value,
-                                attr: _,
-                                delete,
-                            } => {
-                                s.replace_range(index..index + *delete, value.as_str());
-                                index += value.len_bytes();
-                            }
-                        }
-                    }
-                }
-                *value = s.into();
-            }
-            LoroValue::List(seq) => {
-                let is_tree = matches!(diff.first(), Some(Diff::Tree(_)));
-                if !is_tree {
-                    let seq = seq.make_mut();
-                    for item in diff.iter() {
-                        let delta = item.as_list().unwrap();
-                        let mut index = 0;
-                        for delta_item in delta.iter() {
-                            match delta_item {
-                                loro_delta::DeltaItem::Retain { len, .. } => {
-                                    index += len;
-                                }
-                                loro_delta::DeltaItem::Replace {
-                                    value,
-                                    attr: _,
-                                    delete,
-                                } => {
-                                    let value_iter = value.iter().map(unresolved_to_collection);
-                                    seq.splice(index..index + *delete, value_iter);
-                                    index += value.len();
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // let seq = Arc::make_mut(seq);
-                    // for item in diff.iter() {
-                    //     match item {
-                    //         Diff::Tree(tree) => {
-                    //             let mut v = TreeValue(seq);
-                    //             v.apply_diff(tree);
-                    //         }
-                    //         _ => unreachable!(),
-                    //     }
-                    // }
-                    unimplemented!()
-                }
-            }
-            LoroValue::Map(map) => {
-                for item in diff.iter() {
-                    match item {
-                        Diff::Map(diff) => {
-                            let map = map.make_mut();
-                            for (key, value) in diff.updated.iter() {
-                                match &value.value {
-                                    Some(value) => {
-                                        map.insert(
-                                            key.to_string(),
-                                            unresolved_to_collection(value),
-                                        );
-                                    }
-                                    None => {
-                                        map.remove(&key.to_string());
-                                    }
-                                }
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
+        apply_diff_inner(self, diff, false);
     }
 
     fn apply(&mut self, path: &Path, diff: &[Diff]) {
@@ -525,9 +329,9 @@ mod tests {
     use rustc_hash::FxHashMap;
 
     use crate::{
-        delta::{Delta, DeltaItem},
         event::{ListDeltaMeta, ListDiff, ListDiffInsertItem},
         handler::{Handler, HandlerTrait},
+        utils::string_slice::StringSlice,
         LoroDoc,
     };
 
@@ -562,53 +366,6 @@ mod tests {
             value: value.map(ValueOrHandler::Value),
             idlp: IdLp::new(1, lamport),
         }
-    }
-
-    #[test]
-    fn text_delta_json_roundtrip_preserves_attributes_and_operation_order() {
-        let mut attributes = FxHashMap::default();
-        attributes.insert("bold".to_string(), LoroValue::Bool(true));
-        let meta = TextMeta(attributes);
-
-        let item = DeltaItem::Insert {
-            insert: StringSlice::from("hi"),
-            attributes: meta.clone(),
-        };
-        assert_eq!(
-            item.to_json_value(),
-            serde_json::json!({"insert": "hi", "attributes": {"bold": true}})
-        );
-        assert_eq!(
-            DeltaItem::<StringSlice, TextMeta>::from_json(
-                r#"{"insert":"hi","attributes":{"bold":true}}"#
-            ),
-            item
-        );
-
-        let mut delta = Delta::<StringSlice, TextMeta>::new();
-        delta.push(DeltaItem::Retain {
-            retain: 2,
-            attributes: meta.clone(),
-        });
-        delta.push(DeltaItem::Insert {
-            insert: StringSlice::from("!"),
-            attributes: TextMeta::default(),
-        });
-        delta.push(DeltaItem::Delete {
-            delete: 1,
-            attributes: TextMeta::default(),
-        });
-
-        let json = delta.to_json();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
-            serde_json::json!([
-                {"retain": 2, "attributes": {"bold": true}},
-                {"insert": "!"},
-                {"delete": 1}
-            ])
-        );
-        assert_eq!(Delta::<StringSlice, TextMeta>::from_json(&json), delta);
     }
 
     #[test]
@@ -766,9 +523,8 @@ mod tests {
 #[cfg(feature = "wasm")]
 pub mod wasm {
     use crate::{
-        delta::{Delta, DeltaItem, Meta, StyleMeta, TreeDiff, TreeDiffItem, TreeExternalDiff},
+        delta::{StyleMeta, TreeDiff, TreeDiffItem, TreeExternalDiff},
         event::{Index, TextDiff, TextDiffItem, TextMeta},
-        utils::string_slice::StringSlice,
         TreeParentId,
     };
     use fractional_index::FractionalIndex;
@@ -787,46 +543,74 @@ pub mod wasm {
         }
     }
 
+    fn set_prop(obj: &Object, key: &str, val: &JsValue) {
+        js_sys::Reflect::set(obj, &JsValue::from_str(key), val).unwrap();
+    }
+
+    fn set_parent_pos(
+        obj: &Object,
+        parent: &TreeParentId,
+        index: usize,
+        position: &FractionalIndex,
+    ) {
+        set_prop(obj, "parent", &JsValue::from(parent.tree_id()));
+        set_prop(obj, "index", &index.into());
+        set_prop(obj, "fractionalIndex", &position.to_string().into());
+    }
+
+    fn set_old_parent(obj: &Object, old_parent: &TreeParentId, old_index: usize) {
+        set_prop(obj, "oldParent", &JsValue::from(old_parent.tree_id()));
+        set_prop(obj, "oldIndex", &old_index.into());
+    }
+
+    fn get_prop(obj: &Object, key: &str) -> Result<JsValue, String> {
+        js_sys::Reflect::get(obj, &JsValue::from_str(key))
+            .map_err(|e| format!("Failed to get {key}: {e:?}"))
+    }
+
+    fn get_string(obj: &Object, key: &str) -> Result<String, String> {
+        get_prop(obj, key)?
+            .as_string()
+            .ok_or_else(|| format!("{key} is not a string"))
+    }
+
+    fn get_usize(obj: &Object, key: &str) -> Result<usize, String> {
+        Ok(get_prop(obj, key)?
+            .as_f64()
+            .ok_or_else(|| format!("{key} is not a number"))? as usize)
+    }
+
+    fn get_parent(obj: &Object, key: &str) -> Result<TreeParentId, String> {
+        let v = get_prop(obj, key)?;
+        let id = if v.is_null() || v.is_undefined() {
+            None
+        } else {
+            Some(TreeID::try_from(v).map_err(|e| format!("Failed to parse {key}: {e:?}"))?)
+        };
+        Ok(TreeParentId::from(id))
+    }
+
     impl From<&TreeDiff> for JsValue {
         fn from(value: &TreeDiff) -> Self {
             let array = Array::new();
             for diff in value.diff.iter() {
                 let obj = Object::new();
-                js_sys::Reflect::set(&obj, &"target".into(), &diff.target.into()).unwrap();
+                set_prop(&obj, "target", &diff.target.into());
                 match &diff.action {
                     TreeExternalDiff::Create {
                         parent,
                         index,
                         position,
                     } => {
-                        js_sys::Reflect::set(&obj, &"action".into(), &"create".into()).unwrap();
-                        js_sys::Reflect::set(
-                            &obj,
-                            &"parent".into(),
-                            &JsValue::from(parent.tree_id()),
-                        )
-                        .unwrap();
-                        js_sys::Reflect::set(&obj, &"index".into(), &(*index).into()).unwrap();
-                        js_sys::Reflect::set(
-                            &obj,
-                            &"fractionalIndex".into(),
-                            &position.to_string().into(),
-                        )
-                        .unwrap();
+                        set_prop(&obj, "action", &"create".into());
+                        set_parent_pos(&obj, parent, *index, position);
                     }
                     TreeExternalDiff::Delete {
                         old_parent,
                         old_index,
                     } => {
-                        js_sys::Reflect::set(&obj, &"action".into(), &"delete".into()).unwrap();
-                        js_sys::Reflect::set(
-                            &obj,
-                            &"oldParent".into(),
-                            &JsValue::from(old_parent.tree_id()),
-                        )
-                        .unwrap();
-                        js_sys::Reflect::set(&obj, &"oldIndex".into(), &(*old_index).into())
-                            .unwrap();
+                        set_prop(&obj, "action", &"delete".into());
+                        set_old_parent(&obj, old_parent, *old_index);
                     }
                     TreeExternalDiff::Move {
                         parent,
@@ -835,28 +619,9 @@ pub mod wasm {
                         old_parent,
                         old_index,
                     } => {
-                        js_sys::Reflect::set(&obj, &"action".into(), &"move".into()).unwrap();
-                        js_sys::Reflect::set(
-                            &obj,
-                            &"parent".into(),
-                            &JsValue::from(parent.tree_id()),
-                        )
-                        .unwrap();
-                        js_sys::Reflect::set(&obj, &"index".into(), &(*index).into()).unwrap();
-                        js_sys::Reflect::set(
-                            &obj,
-                            &"fractionalIndex".into(),
-                            &position.to_string().into(),
-                        )
-                        .unwrap();
-                        js_sys::Reflect::set(
-                            &obj,
-                            &"oldParent".into(),
-                            &JsValue::from(old_parent.tree_id()),
-                        )
-                        .unwrap();
-                        js_sys::Reflect::set(&obj, &"oldIndex".into(), &(*old_index).into())
-                            .unwrap();
+                        set_prop(&obj, "action", &"move".into());
+                        set_parent_pos(&obj, parent, *index, position);
+                        set_old_parent(&obj, old_parent, *old_index);
                     }
                 }
                 array.push(&obj);
@@ -883,129 +648,33 @@ pub mod wasm {
                 }
 
                 let obj = js_sys::Object::from(item);
-                let target = js_sys::Reflect::get(&obj, &"target".into())
-                    .map_err(|e| format!("Failed to get target: {:?}", e))?;
-                let target = TreeID::try_from(target)
+                let target = TreeID::try_from(get_prop(&obj, "target")?)
                     .map_err(|e| format!("Failed to parse target: {:?}", e))?;
-
-                let action = js_sys::Reflect::get(&obj, &"action".into())
-                    .map_err(|e| format!("Failed to get action: {:?}", e))?;
-                let action = action
-                    .as_string()
-                    .ok_or_else(|| "action is not a string".to_string())?;
+                let action = get_string(&obj, "action")?;
 
                 let action = match action.as_str() {
-                    "create" => {
-                        let parent = js_sys::Reflect::get(&obj, &"parent".into())
-                            .map_err(|e| format!("Failed to get parent: {:?}", e))?;
-                        let parent_id = if parent.is_null() || parent.is_undefined() {
-                            None
-                        } else {
-                            Some(
-                                TreeID::try_from(parent)
-                                    .map_err(|e| format!("Failed to parse parent: {:?}", e))?,
-                            )
-                        };
-                        let parent = TreeParentId::from(parent_id);
-                        let index = js_sys::Reflect::get(&obj, &"index".into())
-                            .map_err(|e| format!("Failed to get index: {:?}", e))?;
-                        let index = index
-                            .as_f64()
-                            .ok_or_else(|| "index is not a number".to_string())?
-                            as usize;
-
-                        let position = js_sys::Reflect::get(&obj, &"fractionalIndex".into())
-                            .map_err(|e| format!("Failed to get fractionalIndex: {:?}", e))?;
-                        let position = position
-                            .as_string()
-                            .ok_or_else(|| "fractionalIndex is not a string".to_string())?;
-                        let position = FractionalIndex::from_hex_string(position);
-
-                        TreeExternalDiff::Create {
-                            parent,
-                            index,
-                            position,
-                        }
-                    }
-                    "move" => {
-                        let parent = js_sys::Reflect::get(&obj, &"parent".into())
-                            .map_err(|e| format!("Failed to get parent: {:?}", e))?;
-                        let parent_id = if parent.is_null() || parent.is_undefined() {
-                            None
-                        } else {
-                            Some(
-                                TreeID::try_from(parent)
-                                    .map_err(|e| format!("Failed to parse parent: {:?}", e))?,
-                            )
-                        };
-                        let parent = TreeParentId::from(parent_id);
-
-                        let index = js_sys::Reflect::get(&obj, &"index".into())
-                            .map_err(|e| format!("Failed to get index: {:?}", e))?;
-                        let index = index
-                            .as_f64()
-                            .ok_or_else(|| "index is not a number".to_string())?
-                            as usize;
-
-                        let position = js_sys::Reflect::get(&obj, &"fractionalIndex".into())
-                            .map_err(|e| format!("Failed to get fractionalIndex: {:?}", e))?;
-                        let position = position
-                            .as_string()
-                            .ok_or_else(|| "fractionalIndex is not a string".to_string())?;
-                        let position = FractionalIndex::from_hex_string(position);
-
-                        let old_parent = js_sys::Reflect::get(&obj, &"oldParent".into())
-                            .map_err(|e| format!("Failed to get oldParent: {:?}", e))?;
-                        let old_parent_id = if old_parent.is_null() || old_parent.is_undefined() {
-                            None
-                        } else {
-                            Some(
-                                TreeID::try_from(old_parent)
-                                    .map_err(|e| format!("Failed to parse oldParent: {:?}", e))?,
-                            )
-                        };
-                        let old_parent = TreeParentId::from(old_parent_id);
-
-                        let old_index = js_sys::Reflect::get(&obj, &"oldIndex".into())
-                            .map_err(|e| format!("Failed to get oldIndex: {:?}", e))?;
-                        let old_index = old_index
-                            .as_f64()
-                            .ok_or_else(|| "oldIndex is not a number".to_string())?
-                            as usize;
-
-                        TreeExternalDiff::Move {
-                            parent,
-                            index,
-                            position,
-                            old_parent,
-                            old_index,
-                        }
-                    }
-                    "delete" => {
-                        let old_parent = js_sys::Reflect::get(&obj, &"oldParent".into())
-                            .map_err(|e| format!("Failed to get oldParent: {:?}", e))?;
-                        let old_parent_id = if old_parent.is_null() || old_parent.is_undefined() {
-                            None
-                        } else {
-                            Some(
-                                TreeID::try_from(old_parent)
-                                    .map_err(|e| format!("Failed to parse oldParent: {:?}", e))?,
-                            )
-                        };
-                        let old_parent = TreeParentId::from(old_parent_id);
-
-                        let old_index = js_sys::Reflect::get(&obj, &"oldIndex".into())
-                            .map_err(|e| format!("Failed to get oldIndex: {:?}", e))?;
-                        let old_index = old_index
-                            .as_f64()
-                            .ok_or_else(|| "oldIndex is not a number".to_string())?
-                            as usize;
-
-                        TreeExternalDiff::Delete {
-                            old_parent,
-                            old_index,
-                        }
-                    }
+                    "create" => TreeExternalDiff::Create {
+                        parent: get_parent(&obj, "parent")?,
+                        index: get_usize(&obj, "index")?,
+                        position: FractionalIndex::from_hex_string(get_string(
+                            &obj,
+                            "fractionalIndex",
+                        )?),
+                    },
+                    "move" => TreeExternalDiff::Move {
+                        parent: get_parent(&obj, "parent")?,
+                        index: get_usize(&obj, "index")?,
+                        position: FractionalIndex::from_hex_string(get_string(
+                            &obj,
+                            "fractionalIndex",
+                        )?),
+                        old_parent: get_parent(&obj, "oldParent")?,
+                        old_index: get_usize(&obj, "oldIndex")?,
+                    },
+                    "delete" => TreeExternalDiff::Delete {
+                        old_parent: get_parent(&obj, "oldParent")?,
+                        old_index: get_usize(&obj, "oldIndex")?,
+                    },
                     action => Err(format!("Unknown tree diff action: {action}"))?,
                 };
 
@@ -1013,76 +682,6 @@ pub mod wasm {
             }
 
             Ok(TreeDiff { diff })
-        }
-    }
-
-    impl From<&Delta<StringSlice, StyleMeta>> for JsValue {
-        fn from(value: &Delta<StringSlice, StyleMeta>) -> Self {
-            let arr = Array::new_with_length(value.len() as u32);
-            for (i, v) in value.iter().enumerate() {
-                arr.set(i as u32, JsValue::from(v.clone()));
-            }
-
-            arr.into_js_result().unwrap()
-        }
-    }
-
-    impl From<DeltaItem<StringSlice, StyleMeta>> for JsValue {
-        fn from(value: DeltaItem<StringSlice, StyleMeta>) -> Self {
-            let obj = Object::new();
-            match value {
-                DeltaItem::Retain {
-                    retain: len,
-                    attributes: meta,
-                } => {
-                    js_sys::Reflect::set(
-                        &obj,
-                        &JsValue::from_str("retain"),
-                        &JsValue::from_f64(len as f64),
-                    )
-                    .unwrap();
-                    if !meta.is_empty() {
-                        js_sys::Reflect::set(
-                            &obj,
-                            &JsValue::from_str("attributes"),
-                            &JsValue::from(&meta),
-                        )
-                        .unwrap();
-                    }
-                }
-                DeltaItem::Insert {
-                    insert: value,
-                    attributes: meta,
-                } => {
-                    js_sys::Reflect::set(
-                        &obj,
-                        &JsValue::from_str("insert"),
-                        &JsValue::from_str(value.as_str()),
-                    )
-                    .unwrap();
-                    if !meta.is_empty() {
-                        js_sys::Reflect::set(
-                            &obj,
-                            &JsValue::from_str("attributes"),
-                            &JsValue::from(&meta),
-                        )
-                        .unwrap();
-                    }
-                }
-                DeltaItem::Delete {
-                    delete: len,
-                    attributes: _,
-                } => {
-                    js_sys::Reflect::set(
-                        &obj,
-                        &JsValue::from_str("delete"),
-                        &JsValue::from_f64(len as f64),
-                    )
-                    .unwrap();
-                }
-            }
-
-            obj.into_js_result().unwrap()
         }
     }
 
@@ -1103,66 +702,31 @@ pub mod wasm {
     }
 
     fn text_diff_item_to_js_value(value: &TextDiffItem) -> (JsValue, Option<JsValue>) {
-        match value {
-            loro_delta::DeltaItem::Retain { len, attr } => {
-                let obj = Object::new();
-                js_sys::Reflect::set(
-                    &obj,
-                    &JsValue::from_str("retain"),
-                    &JsValue::from_f64(*len as f64),
-                )
-                .unwrap();
-                if !attr.is_empty() {
-                    js_sys::Reflect::set(
-                        &obj,
-                        &JsValue::from_str("attributes"),
-                        &JsValue::from(attr),
-                    )
-                    .unwrap();
-                }
-                (obj.into_js_result().unwrap(), None)
+        let make_obj = |key: &str, val: JsValue, attr: Option<&TextMeta>| {
+            let obj = Object::new();
+            set_prop(&obj, key, &val);
+            if let Some(attr) = attr.filter(|a| !a.is_empty()) {
+                set_prop(&obj, "attributes", &JsValue::from(attr));
             }
+            obj.into_js_result().unwrap()
+        };
+        match value {
+            loro_delta::DeltaItem::Retain { len, attr } => (
+                make_obj("retain", JsValue::from_f64(*len as f64), Some(attr)),
+                None,
+            ),
             loro_delta::DeltaItem::Replace {
                 value,
                 attr,
                 delete,
             } => {
-                let mut a = None;
-                let mut b = None;
-                if value.rle_len() > 0 {
-                    let obj = Object::new();
-                    js_sys::Reflect::set(
-                        &obj,
-                        &JsValue::from_str("insert"),
-                        &JsValue::from_str(value.as_str()),
-                    )
-                    .unwrap();
-                    if !attr.is_empty() {
-                        js_sys::Reflect::set(
-                            &obj,
-                            &JsValue::from_str("attributes"),
-                            &JsValue::from(attr),
-                        )
-                        .unwrap();
-                    }
-                    a = Some(obj.into_js_result().unwrap());
-                }
-
-                if *delete > 0 {
-                    let obj = Object::new();
-                    js_sys::Reflect::set(
-                        &obj,
-                        &JsValue::from_str("delete"),
-                        &JsValue::from_f64(*delete as f64),
-                    )
-                    .unwrap();
-                    b = Some(obj.into_js_result().unwrap());
-                }
-
+                let mut a = (value.rle_len() > 0)
+                    .then(|| make_obj("insert", JsValue::from_str(value.as_str()), Some(attr)));
+                let mut b = (*delete > 0)
+                    .then(|| make_obj("delete", JsValue::from_f64(*delete as f64), None));
                 if a.is_none() {
                     a = std::mem::take(&mut b);
                 }
-
                 (a.unwrap(), b)
             }
         }
@@ -1170,13 +734,10 @@ pub mod wasm {
 
     impl From<&StyleMeta> for JsValue {
         fn from(value: &StyleMeta) -> Self {
-            // TODO: refactor: should we extract the common code of ToJson and ToJsValue
             let obj = Object::new();
             for (key, style) in value.iter() {
-                let value = JsValue::from(style.data);
-                js_sys::Reflect::set(&obj, &JsValue::from_str(&key), &value).unwrap();
+                set_prop(&obj, &key, &JsValue::from(style.data));
             }
-
             obj.into_js_result().unwrap()
         }
     }
@@ -1185,10 +746,8 @@ pub mod wasm {
         fn from(value: &TextMeta) -> Self {
             let obj = Object::new();
             for (key, value) in value.0.iter() {
-                js_sys::Reflect::set(&obj, &JsValue::from_str(key), &JsValue::from(value.clone()))
-                    .unwrap();
+                set_prop(&obj, key, &JsValue::from(value.clone()));
             }
-
             obj.into_js_result().unwrap()
         }
     }

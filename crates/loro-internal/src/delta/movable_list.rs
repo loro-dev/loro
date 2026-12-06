@@ -2,30 +2,17 @@ use loro_common::{CompactIdLp, IdFull, IdLp, LoroValue};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{Delta, DeltaValue};
+#[derive(Clone, Debug)]
+pub(crate) enum MovableListDeltaItem {
+    Retain(usize),
+    Insert(SmallVec<[IdFull; 1]>),
+    Delete(usize),
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct MovableListInnerDelta {
-    pub list: Delta<SmallVec<[IdFull; 1]>, ()>,
+    pub list: Vec<MovableListDeltaItem>,
     pub elements: FxHashMap<CompactIdLp, ElementDelta>,
-}
-
-impl DeltaValue for SmallVec<[IdFull; 1]> {
-    fn value_extend(&mut self, other: Self) -> Result<(), Self> {
-        for v in other {
-            self.push(v)
-        }
-
-        Ok(())
-    }
-
-    fn take(&mut self, length: usize) -> Self {
-        self.drain(..length).collect()
-    }
-
-    fn length(&self) -> usize {
-        self.len()
-    }
 }
 
 impl MovableListInnerDelta {

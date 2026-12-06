@@ -35,9 +35,9 @@ pub(crate) fn thread_mark() -> usize {
     MARK.with(|mark| mark as *const u8 as usize)
 }
 
-#[cfg(loom)]
+#[cfg(all(debug_assertions, loom))]
 pub(crate) use my_thread_local::ThreadLocal;
-#[cfg(not(loom))]
+#[cfg(all(debug_assertions, not(loom)))]
 pub(crate) use thread_local::ThreadLocal;
 
 fn expect_not_poisoned<T>(result: raw::LockResult<T>, lock_kind: &str) -> T {
@@ -124,7 +124,7 @@ impl<T: Default> Default for RwLock<T> {
     }
 }
 
-#[cfg(loom)]
+#[cfg(all(debug_assertions, loom))]
 mod my_thread_local {
     use std::sync::Arc;
 

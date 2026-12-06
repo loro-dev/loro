@@ -1,10 +1,7 @@
 use fractional_index::FractionalIndex;
 use loro_delta::{array_vec::ArrayVec, delta_trait::DeltaAttr};
 use loro_internal::{
-    delta::{
-        DeltaType, Meta, ResolvedMapDelta, ResolvedMapValue, TreeDiff, TreeDiffItem,
-        TreeExternalDiff,
-    },
+    delta::{ResolvedMapDelta, ResolvedMapValue, TreeDiff, TreeDiffItem, TreeExternalDiff},
     event::{
         path_to_str, str_to_path, Diff, Index, ListDeltaMeta, ListDiff, ListDiffInsertItem,
         TextDiff, TextMeta,
@@ -84,20 +81,6 @@ fn event_diff_helpers_compose_transform_and_report_empty_by_kind() {
     let roundtrip_attrs: FxHashMap<String, LoroValue> = text_meta.clone().into();
     assert_eq!(roundtrip_attrs, attrs);
     assert_eq!(TextMeta::from(attrs), text_meta);
-
-    let mut list_meta = ListDeltaMeta::default();
-    assert!(<ListDeltaMeta as Meta>::is_empty(&list_meta));
-    <ListDeltaMeta as Meta>::compose(
-        &mut list_meta,
-        &ListDeltaMeta { from_move: true },
-        (DeltaType::Retain, DeltaType::Retain),
-    );
-    assert!(list_meta.from_move);
-    assert!(<ListDeltaMeta as Meta>::is_mergeable(
-        &list_meta,
-        &ListDeltaMeta { from_move: true }
-    ));
-    <ListDeltaMeta as Meta>::merge(&mut list_meta, &ListDeltaMeta { from_move: true });
 
     let mut delta_attr = ListDeltaMeta::default();
     assert!(DeltaAttr::attr_is_empty(&delta_attr));

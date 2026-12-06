@@ -30,33 +30,18 @@ impl<'a, V: DeltaValue, Attr: DeltaAttr> Iter<'a, V, Attr> {
         self.current.as_ref()
     }
 
-    pub fn peek_is_replace(&self) -> bool {
-        self.peek().map(|x| x.is_replace()).unwrap_or(false)
-    }
-
-    pub fn peek_is_insert(&self) -> bool {
-        self.peek().map(|x| x.is_insert()).unwrap_or(false)
-    }
-
-    pub fn peek_is_delete(&self) -> bool {
-        self.peek().map(|x| x.is_delete()).unwrap_or(false)
-    }
-
-    pub fn peek_is_retain(&self) -> bool {
-        self.peek().map(|x| x.is_retain()).unwrap_or(false)
-    }
-
-    pub fn peek_length(&self) -> usize {
-        self.peek().map(|x| x.delta_len()).unwrap_or(usize::MAX)
-    }
-
-    pub fn peek_insert_length(&self) -> usize {
-        self.peek()
-            .map(|x| match x {
-                DeltaItem::Retain { .. } => 0,
-                DeltaItem::Replace { value, .. } => value.rle_len(),
+    fn advance_cursor(&mut self) {
+        self.cursor = self
+            .delta
+            .tree
+            .next_elem(Cursor {
+                leaf: self.cursor.unwrap(),
+                offset: 0,
             })
-            .unwrap_or(0)
+            .map(|x| x.leaf);
+        self.current = self
+            .cursor
+            .and_then(|leaf| self.delta.tree.get_elem(leaf).cloned());
     }
 
     pub fn next_with(&mut self, mut len: usize) -> Result<(), usize> {
@@ -67,32 +52,11 @@ impl<'a, V: DeltaValue, Attr: DeltaAttr> Iter<'a, V, Attr> {
 
             if len >= current.delta_len() {
                 len -= current.delta_len();
-                self.cursor = self
-                    .delta
-                    .tree
-                    .next_elem(Cursor {
-                        leaf: self.cursor.unwrap(),
-                        offset: 0,
-                    })
-                    .map(|x| x.leaf);
-                if let Some(leaf) = self.cursor {
-                    self.current = self.delta.tree.get_elem(leaf).cloned();
-                } else {
-                    self.current = None;
-                }
+                self.advance_cursor();
             } else {
                 match current {
-                    DeltaItem::Retain {
-                        len: retain,
-                        attr: _,
-                    } => {
-                        *retain -= len;
-                    }
-                    DeltaItem::Replace {
-                        value,
-                        attr: _,
-                        delete,
-                    } => {
+                    DeltaItem::Retain { len: retain, .. } => *retain -= len,
+                    DeltaItem::Replace { value, delete, .. } => {
                         if value.rle_len() > 0 {
                             value.slice_(len..);
                         } else {
@@ -116,13 +80,9 @@ impl<'a, V: DeltaValue, Attr: DeltaAttr> Iter<'a, V, Attr> {
         match current {
             DeltaItem::Retain { .. } => return Err(len),
             DeltaItem::Replace { delete, .. } => {
-                if *delete >= len {
-                    *delete -= len;
-                    len = 0;
-                } else {
-                    len -= *delete;
-                    *delete = 0;
-                }
+                let take = (*delete).min(len);
+                *delete -= take;
+                len -= take;
             }
         }
 
@@ -142,20 +102,8 @@ impl<V: DeltaValue, Attr: DeltaAttr> Iterator for Iter<'_, V, Attr> {
     type Item = DeltaItem<V, Attr>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.cursor = self
-            .delta
-            .tree
-            .next_elem(Cursor {
-                leaf: self.cursor.unwrap(),
-                offset: 0,
-            })
-            .map(|x| x.leaf);
         let old_current = std::mem::take(&mut self.current);
-        if let Some(c) = self.cursor {
-            self.current = self.delta.tree.get_elem(c).cloned();
-        } else {
-            self.current = None;
-        }
+        self.advance_cursor();
         old_current
     }
 }

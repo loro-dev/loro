@@ -4,176 +4,6 @@ use std::{collections::BTreeMap, ops::Range};
 
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct IdHeapItem {
-    id: ID,
-    lamport: Lamport,
-}
-
-impl PartialOrd for IdHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for IdHeapItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.lamport.cmp(&other.lamport).reverse()
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn iter_dag_with_vv<T, D: Dag<Node = T>>(dag: &D) -> DagIteratorVV<'_, T> {
-    DagIteratorVV {
-        dag,
-        vv_map: Default::default(),
-        heap: BinaryHeap::new(),
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn iter_dag<T>(dag: &dyn Dag<Node = T>) -> DagIterator<'_, T> {
-    DagIterator {
-        dag,
-        visited: VersionVector::new(),
-        heap: BinaryHeap::new(),
-    }
-}
-
-pub struct DagIterator<'a, T> {
-    dag: &'a dyn Dag<Node = T>,
-    /// Because all deps' lamports are smaller than current node's lamport.
-    /// We can use the lamport to sort the nodes so that each node's deps are processed before itself.
-    ///
-    /// The ids in this heap are start ids of nodes. It won't be a id pointing to the middle of a node.
-    heap: BinaryHeap<IdHeapItem>,
-    visited: VersionVector,
-}
-
-/// Should only use it on debug, because it's slow and likely to use lots of mem
-impl<T: DagNode> Iterator for DagIterator<'_, T> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.visited.is_empty() {
-            if self.dag.vv().is_empty() {
-                return None;
-            }
-
-            for (&client_id, _) in self.dag.vv().iter() {
-                if let Some(node) = self.dag.get(ID::new(client_id, 0)) {
-                    self.heap.push(IdHeapItem {
-                        id: ID::new(client_id, 0),
-                        lamport: node.lamport(),
-                    });
-                }
-
-                self.visited.insert(client_id, 0);
-            }
-        }
-
-        if !self.heap.is_empty() {
-            let item = self.heap.pop().unwrap();
-            let id = item.id;
-            let node = self.dag.get(id).unwrap();
-            // push next node from the same client to the heap
-            let next_id = id.inc(node.content_len() as i32);
-            if self.dag.contains(next_id) {
-                let next_node = self.dag.get(next_id).unwrap();
-                self.heap.push(IdHeapItem {
-                    id: next_id,
-                    lamport: next_node.lamport(),
-                });
-            }
-
-            return Some(node);
-        }
-
-        None
-    }
-}
-
-pub(crate) struct DagIteratorVV<'a, T> {
-    dag: &'a dyn Dag<Node = T>,
-    /// we should keep every nodes starting id inside this map
-    vv_map: FxHashMap<ID, VersionVector>,
-    /// Because all deps' lamports are smaller than current node's lamport.
-    /// We can use the lamport to sort the nodes so that each node's deps are processed before itself.
-    ///
-    /// The ids in this heap are start ids of nodes. It won't be a id pointing to the middle of a node.
-    heap: BinaryHeap<IdHeapItem>,
-}
-
-/// Should only use it on debug, because it's slow and likely to use lots of mem
-impl<T: DagNode> Iterator for DagIteratorVV<'_, T> {
-    type Item = (T, VersionVector);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.vv_map.is_empty() {
-            if self.dag.vv().is_empty() {
-                return None;
-            }
-
-            for (&client_id, _) in self.dag.vv().iter() {
-                let vv = VersionVector::new();
-                if let Some(node) = self.dag.get(ID::new(client_id, 0)) {
-                    if node.lamport() == 0 {
-                        self.vv_map.insert(ID::new(client_id, 0), vv.clone());
-                    }
-
-                    self.heap.push(IdHeapItem {
-                        id: ID::new(client_id, 0),
-                        lamport: node.lamport(),
-                    });
-                }
-            }
-        }
-
-        if !self.heap.is_empty() {
-            let item = self.heap.pop().unwrap();
-            let id = item.id;
-            let node = self.dag.get(id).unwrap();
-            debug_assert_eq!(id, node.id_start());
-            let mut vv = {
-                // calculate vv
-                let mut vv: Option<VersionVector> = None;
-                for dep_id in node.deps().iter() {
-                    let dep = self.dag.get(dep_id).unwrap();
-                    let dep_vv = self.vv_map.get(&dep.id_start()).unwrap();
-                    if let Some(vv) = vv.as_mut() {
-                        vv.merge(dep_vv);
-                    } else {
-                        vv = Some(dep_vv.clone());
-                    }
-
-                    if dep.id_start() != dep_id {
-                        vv.as_mut().unwrap().set_last(dep_id);
-                    }
-                }
-
-                vv.unwrap_or_default()
-            };
-
-            vv.try_update_last(id);
-            self.vv_map.insert(id, vv.clone());
-
-            // push next node from the same client to the heap
-            let next_id = id.inc(node.content_len() as i32);
-            if self.dag.contains(next_id) {
-                let next_node = self.dag.get(next_id).unwrap();
-                self.heap.push(IdHeapItem {
-                    id: next_id,
-                    lamport: next_node.lamport(),
-                });
-            }
-
-            return Some((node, vv));
-        }
-
-        None
-    }
-}
-
 /// LIFO stack of unique `ID`s that keeps its membership set synchronized by construction.
 struct UniqueStack {
     stack: Vec<ID>,
@@ -213,7 +43,6 @@ impl UniqueStack {
 /// When visiting a span, we will checkout to the version where the span was created
 pub(crate) struct DagCausalIter<'a, Dag> {
     dag: &'a Dag,
-    frontier: Frontiers,
     target: IdSpanVector,
     /// how many dependencies are inside target for each id
     out_degrees: FxHashMap<ID, usize>,
@@ -236,7 +65,7 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
         Self::try_new(dag, from, target).unwrap()
     }
 
-    pub fn try_new(dag: &'a D, from: Frontiers, target: IdSpanVector) -> LoroResult<Self> {
+    pub fn try_new(dag: &'a D, _from: Frontiers, target: IdSpanVector) -> LoroResult<Self> {
         let mut out_degrees: FxHashMap<ID, usize> = FxHashMap::default();
         let mut succ: BTreeMap<ID, Vec<ID>> = BTreeMap::default();
         let mut stack = Vec::new();
@@ -324,7 +153,6 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
 
         Ok(Self {
             dag,
-            frontier: from,
             target,
             out_degrees,
             succ,
@@ -399,9 +227,6 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
                     self.stack.push(next_id);
                 }
             }
-
-            // NOTE: we expect user to update the tracker, to apply node, after visiting the node
-            self.frontier = Frontiers::from_id(node.id_start().inc(slice_end - 1));
 
             let current_peer = node_id.peer;
             let mut keys = Vec::new();
@@ -645,7 +470,6 @@ mod tests {
         target.insert(1, CounterSpan::new(0, 7));
         let mut iter = DagCausalIter {
             dag: &dag,
-            frontier: Frontiers::default(),
             target,
             out_degrees: Default::default(),
             succ: BTreeMap::default(),
@@ -755,7 +579,6 @@ mod tests {
         target.insert(1, CounterSpan::new(0, 7));
         let mut iter = DagCausalIter {
             dag: &dag,
-            frontier: Frontiers::default(),
             target,
             out_degrees: Default::default(),
             succ: BTreeMap::default(),

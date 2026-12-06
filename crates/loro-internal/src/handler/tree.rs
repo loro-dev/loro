@@ -2,8 +2,8 @@ use std::{collections::VecDeque, sync::Arc};
 
 use fractional_index::FractionalIndex;
 use loro_common::{
-    ContainerID, ContainerType, Counter, IdFull, IdLp, LoroError, LoroResult, LoroTreeError,
-    LoroValue, PeerID, TreeID, ID,
+    ContainerID, Counter, IdFull, IdLp, LoroError, LoroResult, LoroTreeError, LoroValue, PeerID,
+    TreeID, ID,
 };
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
@@ -13,13 +13,13 @@ use crate::{
     delta::{TreeDiffItem, TreeExternalDiff},
     state::{
         FiIfNotConfigured, FractionalIndexGenResult, NodePosition, TreeNode, TreeNodeWithChildren,
-        TreeParentId,
+        TreeParentId, TreeState,
     },
     txn::{EventHint, Transaction},
     BasicHandler, HandlerTrait, MapHandler,
 };
 
-use super::{create_handler, Handler, MaybeDetached};
+use super::{create_handler, MaybeDetached};
 
 #[derive(Clone)]
 pub struct TreeHandler {
@@ -108,90 +108,93 @@ impl TreeInner {
             .and_then(|children| children.iter().position(|x| x == target))
     }
 
-    fn get_value(&self, deep: bool) -> LoroValue {
-        let mut ans = vec![];
-
-        let empty_vec = vec![];
-        let mut q = VecDeque::from_iter(
-            self.children_links
-                .get(&None)
-                .unwrap_or(&empty_vec)
-                .iter()
-                .enumerate()
-                .zip(std::iter::repeat(None::<TreeID>)),
-        );
-
-        while let Some(((idx, target), parent)) = q.pop_front() {
-            let map = self.map.get(target).unwrap();
-            let mut loro_map_value = FxHashMap::default();
-            loro_map_value.insert("id".to_string(), target.to_string().into());
-            let parent = parent
-                .map(|p| p.to_string().into())
-                .unwrap_or(LoroValue::Null);
-            loro_map_value.insert("parent".to_string(), parent);
-            loro_map_value.insert(
-                "meta".to_string(),
-                if deep {
-                    map.get_deep_value()
-                } else {
-                    String::from("UnResolved").into()
-                },
+    fn bfs_under<P: Clone, E>(
+        &self,
+        root: Option<TreeID>,
+        root_parent: P,
+        mut visit: impl FnMut(usize, TreeID, P) -> Result<P, E>,
+    ) -> Result<(), E> {
+        let mut q = VecDeque::new();
+        if let Some(children) = self.children_links.get(&root) {
+            q.extend(
+                children
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &id)| (idx, id, root_parent.clone())),
             );
-            loro_map_value.insert("index".to_string(), (idx as i64).into());
-            ans.push(loro_map_value);
-            if let Some(children) = self.children_links.get(&Some(*target)) {
-                for (idx, child) in children.iter().enumerate() {
-                    q.push_back(((idx, child), Some(*target)));
-                }
-            }
         }
-        ans.into()
-    }
 
-    fn get_nodes_under(&self, root: TreeParentId) -> Vec<TreeNode> {
-        let root_id = root.tree_id();
-        let mut ans = vec![];
-        let empty_vec = vec![];
-        let mut q = VecDeque::from_iter(
-            self.children_links
-                .get(&root_id)
-                .unwrap_or(&empty_vec)
-                .iter()
-                .enumerate()
-                .zip(std::iter::repeat(root)),
-        );
-
-        while let Some(((index, target), parent)) = q.pop_front() {
-            ans.push(TreeNode {
-                id: *target,
-                parent,
-                fractional_index: FractionalIndex::default(),
-                index,
-                last_move_op: IdFull {
-                    peer: target.peer,
-                    lamport: 0,
-                    counter: target.counter,
-                },
-            });
-            if let Some(children) = self.children_links.get(&Some(*target)) {
-                let parent = TreeParentId::Node(*target);
+        while let Some((idx, target, parent)) = q.pop_front() {
+            let child_parent = visit(idx, target, parent)?;
+            if let Some(children) = self.children_links.get(&Some(target)) {
                 q.extend(
                     children
                         .iter()
                         .enumerate()
-                        .map(|(index, target)| ((index, target), parent)),
+                        .map(|(idx, &child)| (idx, child, child_parent.clone())),
                 );
             }
         }
+        Ok(())
+    }
 
+    fn get_value(&self, deep: bool) -> LoroValue {
+        let mut ans = vec![];
+        self.bfs_under::<Option<TreeID>, std::convert::Infallible>(
+            None,
+            None,
+            |idx, target, parent| {
+                let map = self.map.get(&target).unwrap();
+                let mut loro_map_value = FxHashMap::default();
+                loro_map_value.insert("id".to_string(), target.to_string().into());
+                let parent = parent
+                    .map(|p| p.to_string().into())
+                    .unwrap_or(LoroValue::Null);
+                loro_map_value.insert("parent".to_string(), parent);
+                loro_map_value.insert(
+                    "meta".to_string(),
+                    if deep {
+                        map.get_deep_value()
+                    } else {
+                        String::from("UnResolved").into()
+                    },
+                );
+                loro_map_value.insert("index".to_string(), (idx as i64).into());
+                ans.push(loro_map_value);
+                Ok(Some(target))
+            },
+        )
+        .unwrap();
+        ans.into()
+    }
+
+    fn get_nodes_under(&self, root: TreeParentId) -> Vec<TreeNode> {
+        let mut ans = vec![];
+        self.bfs_under::<_, std::convert::Infallible>(
+            root.tree_id(),
+            root,
+            |index, target, parent| {
+                ans.push(TreeNode {
+                    id: target,
+                    parent,
+                    fractional_index: FractionalIndex::default(),
+                    index,
+                    last_move_op: IdFull {
+                        peer: target.peer,
+                        lamport: 0,
+                        counter: target.counter,
+                    },
+                });
+                Ok(TreeParentId::Node(target))
+            },
+        )
+        .unwrap();
         ans
     }
 }
 
 impl HandlerTrait for TreeHandler {
-    fn to_handler(&self) -> Handler {
-        Handler::Tree(self.clone())
-    }
+    impl_handler_trait_common!(Tree);
 
     fn attach(
         &self,
@@ -205,32 +208,22 @@ impl HandlerTrait for TreeHandler {
                 let inner = create_handler(parent, self_id);
                 let tree = inner.into_tree().unwrap();
 
-                let children = t.value.children_links.get(&None);
-                let mut q = children
-                    .map(|c| {
-                        VecDeque::from_iter(
-                            c.iter()
-                                .enumerate()
-                                .zip(std::iter::repeat(TreeParentId::Root)),
-                        )
-                    })
-                    .unwrap_or_default();
-                while let Some(((idx, target), parent)) = q.pop_front() {
-                    let real_id =
-                        tree.create_with_txn(txn, parent, idx, FiIfNotConfigured::UseJitterZero)?;
-                    let map = t.value.map.get(target).unwrap();
-                    map.attach(
-                        txn,
-                        tree.inner.try_attached_state()?,
-                        real_id.associated_meta_container(),
-                    )?;
-
-                    if let Some(children) = t.value.children_links.get(&Some(*target)) {
-                        for (idx, child) in children.iter().enumerate() {
-                            q.push_back(((idx, child), TreeParentId::Node(real_id)));
-                        }
-                    }
-                }
+                t.value
+                    .bfs_under(None, TreeParentId::Root, |idx, target, parent| {
+                        let real_id = tree.create_with_txn(
+                            txn,
+                            parent,
+                            idx,
+                            FiIfNotConfigured::UseJitterZero,
+                        )?;
+                        let map = t.value.map.get(&target).unwrap();
+                        map.attach(
+                            txn,
+                            tree.inner.try_attached_state()?,
+                            real_id.associated_meta_container(),
+                        )?;
+                        Ok::<_, LoroError>(TreeParentId::Node(real_id))
+                    })?;
                 t.attached = tree.attached_handler().cloned();
                 Ok(tree)
             }
@@ -268,72 +261,72 @@ impl HandlerTrait for TreeHandler {
         }
     }
 
-    fn is_attached(&self) -> bool {
-        self.inner.is_attached()
-    }
-
-    fn attached_handler(&self) -> Option<&BasicHandler> {
-        self.inner.attached_handler()
-    }
-
     fn get_value(&self) -> LoroValue {
         match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.get_value(false)
-            }
+            MaybeDetached::Detached(t) => t.lock().value.get_value(false),
             MaybeDetached::Attached(a) => a.get_value(),
         }
     }
 
     fn get_deep_value(&self) -> LoroValue {
         match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.get_value(true)
-            }
+            MaybeDetached::Detached(t) => t.lock().value.get_value(true),
             MaybeDetached::Attached(a) => a.get_deep_value(),
         }
     }
-
-    fn kind(&self) -> ContainerType {
-        ContainerType::Tree
-    }
-
-    fn get_attached(&self) -> Option<Self> {
-        match &self.inner {
-            MaybeDetached::Detached(d) => d.lock().attached.clone().map(|x| Self {
-                inner: MaybeDetached::Attached(x),
-            }),
-            MaybeDetached::Attached(_a) => Some(self.clone()),
-        }
-    }
-
-    fn from_handler(h: Handler) -> Option<Self> {
-        match h {
-            Handler::Tree(x) => Some(x),
-            _ => None,
-        }
-    }
-
-    fn doc(&self) -> Option<crate::LoroDoc> {
-        match &self.inner {
-            MaybeDetached::Detached(_) => None,
-            MaybeDetached::Attached(a) => Some(a.doc()),
-        }
-    }
 }
 
-impl std::fmt::Debug for TreeHandler {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.inner {
-            MaybeDetached::Detached(_) => write!(f, "TreeHandler Detached"),
-            MaybeDetached::Attached(a) => write!(f, "TreeHandler {}", a.id),
-        }
-    }
+impl_detached_debug!(TreeHandler, "TreeHandler");
+
+fn apply_tree_op(
+    inner: &BasicHandler,
+    txn: &mut Transaction,
+    op: TreeOp,
+    target: TreeID,
+    action: TreeExternalDiff,
+) -> LoroResult<()> {
+    txn.apply_local_op(
+        inner.container_idx,
+        crate::op::RawOpContent::Tree(Arc::new(op)),
+        EventHint::Tree(smallvec![TreeDiffItem { target, action }]),
+        &inner.doc,
+    )
 }
 
 impl TreeHandler {
+    fn with_tree_state<R>(
+        &self,
+        on_detached: impl FnOnce(&TreeInner) -> R,
+        on_attached: impl FnOnce(&TreeState) -> R,
+    ) -> R {
+        match &self.inner {
+            MaybeDetached::Detached(t) => on_detached(&t.lock().value),
+            MaybeDetached::Attached(a) => {
+                a.with_state(|state| on_attached(state.as_tree_state().unwrap()))
+            }
+        }
+    }
+
+    fn with_tree_state_mut<R>(
+        &self,
+        on_detached: impl FnOnce() -> R,
+        on_attached: impl FnOnce(&mut TreeState) -> R,
+    ) -> R {
+        match &self.inner {
+            MaybeDetached::Detached(_) => on_detached(),
+            MaybeDetached::Attached(a) => {
+                a.with_state(|state| on_attached(state.as_tree_state_mut().unwrap()))
+            }
+        }
+    }
+
+    fn with_attached_tree_state<R>(&self, f: impl FnOnce(&TreeState) -> R) -> R {
+        let MaybeDetached::Attached(a) = &self.inner else {
+            unreachable!()
+        };
+        a.with_state(|state| f(state.as_tree_state().unwrap()))
+    }
+
     /// Create a new container that is detached from the document.
     ///
     /// The edits on a detached container will not be persisted/synced.
@@ -357,90 +350,86 @@ impl TreeHandler {
     /// `{ cid, value }` map. Each node in `value` carries the deep value of its
     /// associated meta map under the `meta` field.
     pub fn get_deep_value_with_id(&self) -> LoroResult<LoroValue> {
-        let inner = self.inner.try_attached_state()?;
-        Ok(inner.with_doc_state(|state| {
-            state.get_container_deep_value_with_id(inner.container_idx, None)
-        }))
+        self.inner.get_deep_value_with_id()
     }
 
     pub fn delete(&self, target: TreeID) -> LoroResult<()> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let mut t = t.lock();
-                t.value.delete(target)?;
-                Ok(())
-            }
-            MaybeDetached::Attached(a) => a.with_txn(|txn| self.delete_with_txn(txn, target)),
-        }
+        self.inner.edit_with_txn(
+            |t| t.delete(target),
+            |txn| self.delete_with_txn(txn, target),
+        )
     }
 
     pub(crate) fn delete_with_txn(&self, txn: &mut Transaction, target: TreeID) -> LoroResult<()> {
         let inner = self.inner.try_attached_state()?;
-        let index = match self.get_index_by_tree_id(&target) {
-            Some(i) => i,
-            None => {
-                return Err(LoroTreeError::TreeNodeDeletedOrNotExist(target).into());
+        let index = self
+            .get_index_by_tree_id(&target)
+            .ok_or(LoroTreeError::TreeNodeDeletedOrNotExist(target))?;
+        apply_tree_op(
+            inner,
+            txn,
+            TreeOp::Delete { target },
+            target,
+            TreeExternalDiff::Delete {
+                old_parent: self
+                    .get_node_parent(&target)
+                    .ok_or(LoroTreeError::TreeNodeDeletedOrNotExist(target))?,
+                old_index: index,
+            },
+        )
+    }
+
+    fn create_inner(
+        &self,
+        parent: TreeParentId,
+        index: Option<usize>,
+        cfg: FiIfNotConfigured,
+    ) -> LoroResult<TreeID> {
+        if matches!(parent, TreeParentId::Deleted | TreeParentId::Unexist) {
+            return Err(LoroTreeError::InvalidParent.into());
+        }
+        let children_len = self.children_num(&parent).unwrap_or(0);
+        let index = match index {
+            Some(i) if i > children_len => {
+                return Err(LoroTreeError::IndexOutOfBound {
+                    len: children_len,
+                    index: i,
+                }
+                .into());
             }
+            Some(i) => i,
+            None => children_len,
         };
-        txn.apply_local_op(
-            inner.container_idx,
-            crate::op::RawOpContent::Tree(Arc::new(TreeOp::Delete { target })),
-            EventHint::Tree(smallvec![TreeDiffItem {
-                target,
-                action: TreeExternalDiff::Delete {
-                    old_parent: self
-                        .get_node_parent(&target)
-                        .ok_or(LoroTreeError::TreeNodeDeletedOrNotExist(target))?,
-                    old_index: index
-                },
-            }]),
-            &inner.doc,
+        self.inner.edit_with_txn(
+            |t| Ok(t.create(parent.tree_id(), index)),
+            |txn| self.create_with_txn(txn, parent, index, cfg),
         )
     }
 
     pub fn create(&self, parent: TreeParentId) -> LoroResult<TreeID> {
-        match parent {
-            TreeParentId::Deleted | TreeParentId::Unexist => {
-                return Err(LoroTreeError::InvalidParent.into());
-            }
-            _ => {}
-        }
-        let index: usize = self.children_num(&parent).unwrap_or(0);
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = &mut t.lock().value;
-                Ok(t.create(parent.tree_id(), index))
-            }
-            MaybeDetached::Attached(a) => {
-                a.with_txn(|txn| self.create_with_txn(txn, parent, index, FiIfNotConfigured::Zero))
-            }
-        }
+        self.create_inner(parent, None, FiIfNotConfigured::Zero)
     }
 
     pub fn create_at(&self, parent: TreeParentId, index: usize) -> LoroResult<TreeID> {
-        match parent {
-            TreeParentId::Deleted | TreeParentId::Unexist => {
-                return Err(LoroTreeError::InvalidParent.into());
-            }
-            _ => {}
-        }
-        let children_len = self.children_num(&parent).unwrap_or(0);
-        if index > children_len {
-            return Err(LoroTreeError::IndexOutOfBound {
-                len: children_len,
-                index,
-            }
-            .into());
-        }
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = &mut t.lock().value;
-                Ok(t.create(parent.tree_id(), index))
-            }
-            MaybeDetached::Attached(a) => {
-                a.with_txn(|txn| self.create_with_txn(txn, parent, index, FiIfNotConfigured::Throw))
-            }
-        }
+        self.create_inner(parent, Some(index), FiIfNotConfigured::Throw)
+    }
+
+    fn is_parent_alive(&self, parent: &TreeParentId) -> LoroResult<bool> {
+        Ok(match parent.tree_id() {
+            Some(p) => !self.is_node_deleted(&p)?,
+            None => true,
+        })
+    }
+
+    fn index_for_position(&self, parent: &TreeParentId, position: &FractionalIndex) -> usize {
+        self.get_index_by_fractional_index(
+            parent,
+            &NodePosition {
+                position: position.clone(),
+                idlp: self.next_idlp(),
+            },
+        )
+        .unwrap_or(0)
     }
 
     /// For undo/redo, Specify the TreeID of the created node
@@ -474,51 +463,13 @@ impl TreeHandler {
 
         // A diff made for another version of the doc can name a parent this doc
         // doesn't have: an error, which `apply_diff` rolls back.
-        let with_event = match parent.tree_id() {
-            Some(p) => !self.is_node_deleted(&p)?,
-            None => true,
-        };
-        if !with_event {
+        if !self.is_parent_alive(&parent)? {
             return Ok(false);
         }
 
-        // println!(
-        //     "create_at_with_target_for_apply_diff: {:?} {:?}",
-        //     target, parent
-        // );
-
-        let index = self
-            .get_index_by_fractional_index(
-                &parent,
-                &NodePosition {
-                    position: position.clone(),
-                    idlp: self.next_idlp(),
-                },
-            )
-            // TODO: parent has deleted？
-            .unwrap_or(0);
-
+        let index = self.index_for_position(&parent, &position);
         let children = a.with_txn(|txn| {
-            let inner = self.inner.try_attached_state()?;
-
-            txn.apply_local_op(
-                inner.container_idx,
-                crate::op::RawOpContent::Tree(Arc::new(TreeOp::Create {
-                    target,
-                    parent: parent.tree_id(),
-                    position: position.clone(),
-                })),
-                EventHint::Tree(smallvec![TreeDiffItem {
-                    target,
-                    action: TreeExternalDiff::Create {
-                        parent,
-                        index,
-                        position: position.clone(),
-                    },
-                }]),
-                &inner.doc,
-            )?;
-
+            self.create_with_position(a, txn, target, parent, index, position.clone())?;
             Ok(self
                 .children(&TreeParentId::Node(target))
                 .unwrap_or_default())
@@ -545,20 +496,10 @@ impl TreeHandler {
         let MaybeDetached::Attached(a) = &self.inner else {
             unreachable!();
         };
-        if let Some(p) = parent.tree_id() {
-            if self.is_node_deleted(&p)? {
-                return Ok(false);
-            }
+        if !self.is_parent_alive(&parent)? {
+            return Ok(false);
         }
-        let index = self
-            .get_index_by_fractional_index(
-                &parent,
-                &NodePosition {
-                    position: position.clone(),
-                    idlp: self.next_idlp(),
-                },
-            )
-            .unwrap_or(0);
+        let index = self.index_for_position(&parent, &position);
         let mut items = vec![TreeDiffItem {
             target,
             action: TreeExternalDiff::Create {
@@ -578,18 +519,17 @@ impl TreeHandler {
             .iter()
             .map(|item| item.target.associated_meta_container())
             .collect();
-        let inner = self.inner.try_attached_state()?;
-        let contents = inner.with_doc_state(|state| state.full_states_below(metas));
+        let contents = a.with_doc_state(|state| state.full_states_below(metas));
         a.with_txn(|txn| {
             txn.apply_local_op(
-                inner.container_idx,
+                a.container_idx,
                 crate::op::RawOpContent::Tree(Arc::new(TreeOp::Move {
                     target,
                     parent: parent.tree_id(),
                     position: position.clone(),
                 })),
                 EventHint::TreeRevive { items, contents },
-                &inner.doc,
+                &a.doc,
             )
         })?;
         Ok(true)
@@ -605,11 +545,6 @@ impl TreeHandler {
             unreachable!();
         };
 
-        // // the move node does not exist, create it
-        // if self.is_node_unexist(&target) || self.is_node_deleted(&target).unwrap() {
-        //     return self.create_at_with_target_for_apply_diff(parent, position, target);
-        // }
-
         if let (Some(p), Some(fi)) = (
             self.get_node_parent(&target),
             self.get_position_by_tree_id(&target),
@@ -621,24 +556,11 @@ impl TreeHandler {
 
         let old_parent = self.get_node_parent(&target).unwrap();
         let old_index = self.get_index_by_tree_id(&target).unwrap();
-        let mut index = self
-            .get_index_by_fractional_index(
-                &parent,
-                &NodePosition {
-                    position: position.clone(),
-                    idlp: self.next_idlp(),
-                },
-            )
-            .unwrap_or(0);
+        let mut index = self.index_for_position(&parent, &position);
         if old_parent == parent && old_index < index {
             index -= 1;
         }
-        let with_event = match parent.tree_id() {
-            Some(p) => !self.is_node_deleted(&p)?,
-            None => true,
-        };
-
-        if !with_event {
+        if !self.is_parent_alive(&parent)? {
             return Ok(false);
         }
 
@@ -655,35 +577,50 @@ impl TreeHandler {
             return Ok(false);
         }
 
-        // println!(
-        //     "move_at_with_target_for_apply_diff: {:?} {:?}",
-        //     target, parent
-        // );
-
         a.with_txn(|txn| {
-            let inner = self.inner.try_attached_state()?;
-            txn.apply_local_op(
-                inner.container_idx,
-                crate::op::RawOpContent::Tree(Arc::new(TreeOp::Move {
-                    target,
-                    parent: parent.tree_id(),
-                    position: position.clone(),
-                })),
-                EventHint::Tree(smallvec![TreeDiffItem {
-                    target,
-                    action: TreeExternalDiff::Move {
-                        parent,
-                        index,
-                        position: position.clone(),
-                        // the old parent should be exist, so we can unwrap
-                        old_parent,
-                        old_index,
-                    },
-                }]),
-                &inner.doc,
+            self.mov_with_position_inner(
+                a,
+                txn,
+                target,
+                parent,
+                index,
+                position.clone(),
+                old_parent,
+                old_index,
             )
         })?;
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_generated_position(
+        &self,
+        inner: &BasicHandler,
+        txn: &mut Transaction,
+        target: TreeID,
+        parent: TreeParentId,
+        index: usize,
+        cfg: FiIfNotConfigured,
+        rearrange_old_index: Option<usize>,
+        first: impl FnOnce(&mut Transaction, TreeID, FractionalIndex) -> LoroResult<()>,
+    ) -> LoroResult<()> {
+        match self.generate_position_at(&target, &parent, index, cfg) {
+            FractionalIndexGenResult::Ok(position) => first(txn, target, position),
+            FractionalIndexGenResult::Rearrange(ids) => {
+                let mut iter = ids.into_iter().enumerate();
+                if let Some((_, (id, position))) = iter.next() {
+                    first(txn, id, position)?;
+                }
+                for (i, (id, position)) in iter {
+                    let old_idx = rearrange_old_index.unwrap_or(index + i);
+                    self.mov_with_position(inner, txn, id, parent, index + i, position, old_idx)?;
+                }
+                Ok(())
+            }
+            FractionalIndexGenResult::NotConfigured => {
+                Err(LoroTreeError::FractionalIndexNotEnabled.into())
+            }
+        }
     }
 
     pub(crate) fn create_with_txn(
@@ -695,56 +632,40 @@ impl TreeHandler {
     ) -> LoroResult<TreeID> {
         let inner = self.inner.try_attached_state()?;
         let target = TreeID::from_id(txn.next_id());
-
-        match self.generate_position_at(&target, &parent, index, cfg) {
-            FractionalIndexGenResult::Ok(position) => {
-                self.create_with_position(inner, txn, target, parent, index, position)
-            }
-            FractionalIndexGenResult::Rearrange(ids) => {
-                for (i, (id, position)) in ids.into_iter().enumerate() {
-                    if i == 0 {
-                        self.create_with_position(inner, txn, id, parent, index, position)?;
-                        continue;
-                    }
-                    self.mov_with_position(inner, txn, id, parent, index + i, position, index + i)?;
-                }
-                Ok(target)
-            }
-            FractionalIndexGenResult::NotConfigured => {
-                Err(LoroTreeError::FractionalIndexNotEnabled.into())
-            }
-        }
+        self.apply_generated_position(
+            inner,
+            txn,
+            target,
+            parent,
+            index,
+            cfg,
+            None,
+            |txn, id, position| self.create_with_position(inner, txn, id, parent, index, position),
+        )?;
+        Ok(target)
     }
 
     pub fn mov(&self, target: TreeID, parent: TreeParentId) -> LoroResult<()> {
+        let mut index = self.children_num(&parent).unwrap_or(0);
+        if self.is_parent(&target, &parent) {
+            index -= 1;
+        }
         match &self.inner {
-            MaybeDetached::Detached(_) => {
-                let mut index: usize = self.children_num(&parent).unwrap_or(0);
-                if self.is_parent(&target, &parent) {
-                    index -= 1;
-                }
-                self.move_to(target, parent, index)
-            }
-            MaybeDetached::Attached(a) => {
-                let mut index: usize = self.children_num(&parent).unwrap_or(0);
-                if self.is_parent(&target, &parent) {
-                    index -= 1;
-                }
-                a.with_txn(|txn| {
-                    self.mov_with_txn(txn, target, parent, index, FiIfNotConfigured::Zero)
-                })
-            }
+            MaybeDetached::Detached(_) => self.move_to(target, parent, index),
+            MaybeDetached::Attached(a) => a.with_txn(|txn| {
+                self.mov_with_txn(txn, target, parent, index, FiIfNotConfigured::Zero)
+            }),
         }
     }
 
-    pub fn mov_after(&self, target: TreeID, other: TreeID) -> LoroResult<()> {
+    fn mov_relative(&self, target: TreeID, other: TreeID, after: bool) -> LoroResult<()> {
         let parent = self
             .get_node_parent(&other)
             .ok_or(LoroTreeError::TreeNodeNotExist(other))?;
         let mut index = self
             .get_index_by_tree_id(&other)
             .ok_or(LoroTreeError::TreeNodeDeletedOrNotExist(other))?
-            + 1;
+            + usize::from(after);
         if self.is_parent(&target, &parent) {
             if let Some(target_index) = self.get_index_by_tree_id(&target) {
                 if target_index < index {
@@ -755,33 +676,19 @@ impl TreeHandler {
         self.move_to(target, parent, index)
     }
 
+    pub fn mov_after(&self, target: TreeID, other: TreeID) -> LoroResult<()> {
+        self.mov_relative(target, other, true)
+    }
+
     pub fn mov_before(&self, target: TreeID, other: TreeID) -> LoroResult<()> {
-        let parent = self
-            .get_node_parent(&other)
-            .ok_or(LoroTreeError::TreeNodeNotExist(other))?;
-        let mut index = self
-            .get_index_by_tree_id(&other)
-            .ok_or(LoroTreeError::TreeNodeDeletedOrNotExist(other))?;
-        if self.is_parent(&target, &parent) && index >= 1 {
-            if let Some(target_index) = self.get_index_by_tree_id(&target) {
-                if target_index < index {
-                    index -= 1;
-                }
-            }
-        }
-        self.move_to(target, parent, index)
+        self.mov_relative(target, other, false)
     }
 
     pub fn move_to(&self, target: TreeID, parent: TreeParentId, index: usize) -> LoroResult<()> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let mut t = t.lock();
-                t.value.mov(target, parent.tree_id(), index)
-            }
-            MaybeDetached::Attached(a) => a.with_txn(|txn| {
-                self.mov_with_txn(txn, target, parent, index, FiIfNotConfigured::Throw)
-            }),
-        }
+        self.inner.edit_with_txn(
+            |t| t.mov(target, parent.tree_id(), index),
+            |txn| self.mov_with_txn(txn, target, parent, index, FiIfNotConfigured::Throw),
+        )
     }
 
     pub(crate) fn mov_with_txn(
@@ -825,20 +732,18 @@ impl TreeHandler {
             self.delete_position(&parent, &target);
         }
 
-        match self.generate_position_at(&target, &parent, index, cfg) {
-            FractionalIndexGenResult::Ok(position) => {
-                self.mov_with_position(inner, txn, target, parent, index, position, old_index)
-            }
-            FractionalIndexGenResult::Rearrange(ids) => {
-                for (i, (id, position)) in ids.into_iter().enumerate() {
-                    self.mov_with_position(inner, txn, id, parent, index + i, position, old_index)?;
-                }
-                Ok(())
-            }
-            FractionalIndexGenResult::NotConfigured => {
-                Err(LoroTreeError::FractionalIndexNotEnabled.into())
-            }
-        }
+        self.apply_generated_position(
+            inner,
+            txn,
+            target,
+            parent,
+            index,
+            cfg,
+            Some(old_index),
+            |txn, id, position| {
+                self.mov_with_position(inner, txn, id, parent, index, position, old_index)
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -850,25 +755,22 @@ impl TreeHandler {
         parent: TreeParentId,
         index: usize,
         position: FractionalIndex,
-    ) -> LoroResult<TreeID> {
-        txn.apply_local_op(
-            inner.container_idx,
-            crate::op::RawOpContent::Tree(Arc::new(TreeOp::Create {
+    ) -> LoroResult<()> {
+        apply_tree_op(
+            inner,
+            txn,
+            TreeOp::Create {
                 target: tree_id,
                 parent: parent.tree_id(),
                 position: position.clone(),
-            })),
-            EventHint::Tree(smallvec![TreeDiffItem {
-                target: tree_id,
-                action: TreeExternalDiff::Create {
-                    parent,
-                    index,
-                    position,
-                },
-            }]),
-            &inner.doc,
-        )?;
-        Ok(tree_id)
+            },
+            tree_id,
+            TreeExternalDiff::Create {
+                parent,
+                index,
+                position,
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -882,26 +784,42 @@ impl TreeHandler {
         position: FractionalIndex,
         old_index: usize,
     ) -> LoroResult<()> {
-        txn.apply_local_op(
-            inner.container_idx,
-            crate::op::RawOpContent::Tree(Arc::new(TreeOp::Move {
+        let old_parent = self
+            .get_node_parent(&target)
+            .ok_or(LoroTreeError::TreeNodeDeletedOrNotExist(target))?;
+        self.mov_with_position_inner(
+            inner, txn, target, parent, index, position, old_parent, old_index,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mov_with_position_inner(
+        &self,
+        inner: &BasicHandler,
+        txn: &mut Transaction,
+        target: TreeID,
+        parent: TreeParentId,
+        index: usize,
+        position: FractionalIndex,
+        old_parent: TreeParentId,
+        old_index: usize,
+    ) -> LoroResult<()> {
+        apply_tree_op(
+            inner,
+            txn,
+            TreeOp::Move {
                 target,
                 parent: parent.tree_id(),
                 position: position.clone(),
-            })),
-            EventHint::Tree(smallvec![TreeDiffItem {
-                target,
-                action: TreeExternalDiff::Move {
-                    parent,
-                    index,
-                    position,
-                    old_parent: self
-                        .get_node_parent(&target)
-                        .ok_or(LoroTreeError::TreeNodeDeletedOrNotExist(target))?,
-                    old_index,
-                },
-            }]),
-            &inner.doc,
+            },
+            target,
+            TreeExternalDiff::Move {
+                parent,
+                index,
+                position,
+                old_parent,
+                old_index,
+            },
         )
     }
 
@@ -938,163 +856,93 @@ impl TreeHandler {
     }
 
     pub fn is_node_unexist(&self, target: &TreeID) -> bool {
-        match &self.inner {
-            MaybeDetached::Detached(d) => {
-                let d = d.lock();
-                !d.value.map.contains_key(target)
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.is_node_unexist(target)
-            }),
-        }
+        self.with_tree_state(
+            |d| !d.map.contains_key(target),
+            |a| a.is_node_unexist(target),
+        )
     }
 
     pub fn is_node_deleted(&self, target: &TreeID) -> LoroResult<bool> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value
-                    .map
+        self.with_tree_state(
+            |d| {
+                d.map
                     .get(target)
                     .and(Some(true))
                     .ok_or(LoroTreeError::TreeNodeNotExist(*target).into())
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
+            },
+            |a| {
                 a.is_node_deleted(target)
                     .ok_or(LoroTreeError::TreeNodeNotExist(*target).into())
-            }),
-        }
+            },
+        )
     }
 
     /// Get the parent of the node, if the node does not exist, return None
     pub fn get_node_parent(&self, target: &TreeID) -> Option<TreeParentId> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.get_parent(target).map(TreeParentId::from)
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.parent(target)
-            }),
-        }
+        self.with_tree_state(
+            |d| d.get_parent(target).map(TreeParentId::from),
+            |a| a.parent(target),
+        )
     }
 
     // TODO: iterator
     pub fn children(&self, parent: &TreeParentId) -> Option<Vec<TreeID>> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.get_children(parent.tree_id())
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.get_children(parent).map(|x| x.collect())
-            }),
-        }
+        self.with_tree_state(
+            |d| d.get_children(parent.tree_id()),
+            |a| a.get_children(parent).map(|x| x.collect()),
+        )
     }
 
     pub fn children_num(&self, parent: &TreeParentId) -> Option<usize> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.children_num(parent.tree_id())
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.children_num(parent)
-            }),
-        }
+        self.with_tree_state(
+            |d| d.children_num(parent.tree_id()),
+            |a| a.children_num(parent),
+        )
     }
 
     /// Check if the node is exist. include deleted node.
     pub fn contains(&self, target: TreeID) -> bool {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.map.contains_key(&target)
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                !a.is_node_unexist(&target)
-            }),
-        }
+        !self.is_node_unexist(&target)
     }
 
     pub fn get_child_at(&self, parent: &TreeParentId, index: usize) -> Option<TreeID> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.get_id_by_index(&parent.tree_id(), index)
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.get_id_by_index(parent, index)
-            }),
-        }
+        self.with_tree_state(
+            |d| d.get_id_by_index(&parent.tree_id(), index),
+            |a| a.get_id_by_index(parent, index),
+        )
     }
 
     pub fn is_parent(&self, target: &TreeID, parent: &TreeParentId) -> bool {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.is_parent(target, &parent.tree_id())
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.is_parent(target, parent)
-            }),
-        }
+        self.with_tree_state(
+            |d| d.is_parent(target, &parent.tree_id()),
+            |a| a.is_parent(target, parent),
+        )
     }
 
     /// Get all nodes in the tree, including deleted nodes
     pub fn nodes(&self) -> Vec<TreeID> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.map.keys().cloned().collect()
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.nodes()
-            }),
-        }
+        self.with_tree_state(|d| d.map.keys().cloned().collect(), TreeState::nodes)
     }
 
     pub fn get_nodes_under(&self, parent: TreeParentId) -> Vec<TreeNode> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => t.lock().value.get_nodes_under(parent),
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.get_all_tree_nodes_under(parent)
-            }),
-        }
+        self.with_tree_state(
+            |d| d.get_nodes_under(parent),
+            |a| a.get_all_tree_nodes_under(parent),
+        )
     }
+
     pub fn roots(&self) -> Vec<TreeID> {
         self.children(&TreeParentId::Root).unwrap_or_default()
     }
 
     pub fn get_all_hierarchy_nodes_under(&self, parent: TreeParentId) -> Vec<TreeNodeWithChildren> {
-        match &self.inner {
-            MaybeDetached::Detached(_t) => {
-                unreachable!()
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.get_all_hierarchy_nodes_under(parent)
-            }),
-        }
+        self.with_attached_tree_state(|a| a.get_all_hierarchy_nodes_under(parent))
     }
 
     #[allow(non_snake_case)]
     pub fn __internal__next_tree_id(&self) -> TreeID {
         match &self.inner {
-            MaybeDetached::Detached(d) => {
-                let d = d.lock();
-                TreeID::new(PeerID::MAX, d.value.next_counter)
-            }
+            MaybeDetached::Detached(d) => TreeID::new(PeerID::MAX, d.lock().value.next_counter),
             MaybeDetached::Attached(a) => a
                 .with_txn(|txn| Ok(TreeID::from_id(txn.next_id())))
                 .unwrap(),
@@ -1108,54 +956,38 @@ impl TreeHandler {
         index: usize,
         cfg: FiIfNotConfigured,
     ) -> FractionalIndexGenResult {
-        let MaybeDetached::Attached(a) = &self.inner else {
-            unreachable!()
-        };
-        a.with_state(|state| {
-            let a = state.as_tree_state_mut().unwrap();
-            a.generate_position_at(target, parent, index, cfg)
-        })
+        self.with_tree_state_mut(
+            || unreachable!(),
+            |a| a.generate_position_at(target, parent, index, cfg),
+        )
     }
 
     /// Get the index of the target node in the parent node
     ///
     /// O(logN)
     pub fn get_index_by_tree_id(&self, target: &TreeID) -> Option<usize> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.get_index_by_tree_id(target)
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.get_index_by_tree_id(target)
-            }),
-        }
+        self.with_tree_state(
+            |d| d.get_index_by_tree_id(target),
+            |a| a.get_index_by_tree_id(target),
+        )
     }
 
     pub fn get_position_by_tree_id(&self, target: &TreeID) -> Option<FractionalIndex> {
-        match &self.inner {
-            MaybeDetached::Detached(t) => t
-                .lock()
-                .value
-                .parent_links
-                .contains_key(target)
-                .then(FractionalIndex::default),
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.get_position(target)
-            }),
-        }
+        self.with_tree_state(
+            |d| {
+                d.parent_links
+                    .contains_key(target)
+                    .then(FractionalIndex::default)
+            },
+            |a| a.get_position(target),
+        )
     }
 
     fn delete_position(&self, parent: &TreeParentId, target: &TreeID) {
-        let MaybeDetached::Attached(a) = &self.inner else {
-            unreachable!()
-        };
-        a.with_state(|state| {
-            let a = state.as_tree_state_mut().unwrap();
-            a.try_delete_position_cache(parent, target)
-        })
+        self.with_tree_state_mut(
+            || unreachable!(),
+            |a| a.try_delete_position_cache(parent, target),
+        )
     }
 
     // use for apply diff
@@ -1164,34 +996,18 @@ impl TreeHandler {
         parent: &TreeParentId,
         node_position: &NodePosition,
     ) -> Option<usize> {
-        match &self.inner {
-            MaybeDetached::Detached(_) => {
-                unreachable!();
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.get_index_by_position(parent, node_position)
-            }),
-        }
+        self.with_attached_tree_state(|a| a.get_index_by_position(parent, node_position))
     }
 
     pub(crate) fn next_idlp(&self) -> IdLp {
-        match &self.inner {
-            MaybeDetached::Detached(_) => {
-                unreachable!()
-            }
-            MaybeDetached::Attached(a) => a.with_txn(|txn| Ok(txn.next_idlp())).unwrap(),
-        }
+        let MaybeDetached::Attached(a) = &self.inner else {
+            unreachable!()
+        };
+        a.with_txn(|txn| Ok(txn.next_idlp())).unwrap()
     }
 
     pub fn is_fractional_index_enabled(&self) -> bool {
-        match &self.inner {
-            MaybeDetached::Detached(_) => true,
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.is_fractional_index_enabled()
-            }),
-        }
+        self.with_tree_state(|_| true, TreeState::is_fractional_index_enabled)
     }
 
     /// Set whether to generate fractional index for Tree Position. The LoroDoc is set to use jitter 0 by default.
@@ -1202,16 +1018,8 @@ impl TreeHandler {
     /// Generally speaking, jitter will affect the growth rate of document size.
     /// [Read more about it](https://www.loro.dev/blog/movable-tree#implementation-and-encoding-size)
     pub fn enable_fractional_index(&self, jitter: u8) {
-        match &self.inner {
-            MaybeDetached::Detached(_) => {
-                // No-op on detached trees
-                let _ = jitter;
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state_mut().unwrap();
-                a.enable_generate_fractional_index(jitter);
-            }),
-        }
+        // No-op on detached trees
+        self.with_tree_state_mut(|| {}, |a| a.enable_generate_fractional_index(jitter));
     }
 
     /// Disable the fractional index generation for Tree Position when
@@ -1219,45 +1027,20 @@ impl TreeHandler {
     ///
     /// The LoroDoc is set to disable fractional index by default.
     pub fn disable_fractional_index(&self) {
-        match &self.inner {
-            MaybeDetached::Detached(_) => {
-                // No-op on detached trees
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state_mut().unwrap();
-                a.disable_generate_fractional_index();
-            }),
-        }
+        // No-op on detached trees
+        self.with_tree_state_mut(|| {}, TreeState::disable_generate_fractional_index);
     }
 
     pub fn is_deleted(&self) -> bool {
-        match &self.inner {
-            MaybeDetached::Detached(_) => false,
-            MaybeDetached::Attached(a) => a.is_deleted(),
-        }
+        self.inner.is_deleted()
     }
 
     pub fn is_empty(&self) -> bool {
-        match &self.inner {
-            MaybeDetached::Detached(t) => {
-                let t = t.lock();
-                t.value.map.is_empty()
-            }
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.is_empty()
-            }),
-        }
+        self.with_tree_state(|d| d.map.is_empty(), TreeState::is_empty)
     }
 
     pub fn get_last_move_id(&self, target: &TreeID) -> Option<ID> {
-        match &self.inner {
-            MaybeDetached::Detached(_) => None,
-            MaybeDetached::Attached(a) => a.with_state(|state| {
-                let a = state.as_tree_state().unwrap();
-                a.get_last_move_id(target)
-            }),
-        }
+        self.with_tree_state(|_| None, |a| a.get_last_move_id(target))
     }
 
     pub fn clear(&self) -> LoroResult<()> {

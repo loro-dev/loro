@@ -45,11 +45,6 @@ impl TreeDiff {
         self
     }
 
-    pub(crate) fn extend<I: IntoIterator<Item = TreeDiffItem>>(mut self, other: I) -> Self {
-        self.diff.extend(other);
-        self
-    }
-
     fn to_hash_map_mut(&mut self) -> FxHashMap<TreeID, usize> {
         let mut ans = FxHashSet::default();
         for index in (0..self.diff.len()).rev() {

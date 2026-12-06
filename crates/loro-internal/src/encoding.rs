@@ -19,7 +19,6 @@ use crate::{arena::SharedArena, change::Change};
 use crate::{oplog::OpLog, LoroError, VersionVector};
 use bytes::Bytes;
 use loro_common::{IdSpan, InternalString, LoroEncodeError, LoroResult, ID};
-use num_traits::{FromPrimitive, ToPrimitive};
 use std::borrow::Cow;
 
 /// The mode of the export.
@@ -169,47 +168,9 @@ pub(crate) enum EncodeMode {
     FastUpdates = 4,
 }
 
-impl num_traits::FromPrimitive for EncodeMode {
-    #[allow(trivial_numeric_casts)]
-    #[inline]
-    fn from_i64(n: i64) -> Option<Self> {
-        match n {
-            n if n == EncodeMode::Auto as i64 => Some(EncodeMode::Auto),
-            n if n == EncodeMode::OutdatedRle as i64 => Some(EncodeMode::OutdatedRle),
-            n if n == EncodeMode::OutdatedSnapshot as i64 => Some(EncodeMode::OutdatedSnapshot),
-            n if n == EncodeMode::FastSnapshot as i64 => Some(EncodeMode::FastSnapshot),
-            n if n == EncodeMode::FastUpdates as i64 => Some(EncodeMode::FastUpdates),
-            _ => None,
-        }
-    }
-    #[inline]
-    fn from_u64(n: u64) -> Option<Self> {
-        Self::from_i64(n as i64)
-    }
-}
-
-impl num_traits::ToPrimitive for EncodeMode {
-    #[inline]
-    #[allow(trivial_numeric_casts)]
-    fn to_i64(&self) -> Option<i64> {
-        Some(match *self {
-            EncodeMode::Auto => EncodeMode::Auto as i64,
-            EncodeMode::OutdatedRle => EncodeMode::OutdatedRle as i64,
-            EncodeMode::OutdatedSnapshot => EncodeMode::OutdatedSnapshot as i64,
-            EncodeMode::FastSnapshot => EncodeMode::FastSnapshot as i64,
-            EncodeMode::FastUpdates => EncodeMode::FastUpdates as i64,
-        })
-    }
-    #[inline]
-    fn to_u64(&self) -> Option<u64> {
-        self.to_i64().map(|x| x as u64)
-    }
-}
-
 impl EncodeMode {
     pub fn to_bytes(self) -> [u8; 2] {
-        let value = self.to_u16().unwrap();
-        value.to_be_bytes()
+        (self as u16).to_be_bytes()
     }
 
     pub fn is_snapshot(self) -> bool {
@@ -224,8 +185,14 @@ impl TryFrom<[u8; 2]> for EncodeMode {
     type Error = LoroError;
 
     fn try_from(value: [u8; 2]) -> Result<Self, Self::Error> {
-        let value = u16::from_be_bytes(value);
-        Self::from_u16(value).ok_or(LoroError::IncompatibleFutureEncodingError(value as usize))
+        match u16::from_be_bytes(value) {
+            1 => Ok(EncodeMode::OutdatedRle),
+            2 => Ok(EncodeMode::OutdatedSnapshot),
+            3 => Ok(EncodeMode::FastSnapshot),
+            4 => Ok(EncodeMode::FastUpdates),
+            255 => Ok(EncodeMode::Auto),
+            v => Err(LoroError::IncompatibleFutureEncodingError(v as usize)),
+        }
     }
 }
 
@@ -277,7 +244,8 @@ pub(crate) fn decode_oplog(
     parsed: ParsedHeaderAndBody,
     values: ImportedValues,
 ) -> Result<ImportStatus, LoroError> {
-    let changes = decode_oplog_changes(oplog, parsed, values)?;
+    let changes =
+        decode_oplog_changes_blob(oplog, parsed.mode, BlobBytes::Slice(parsed.body), values)?;
     // Outdated decoders do not go through `import_changes_and_apply`. Compare
     // here so a restored outdated import still honors the caller's mode.
     let changes = oplog.check_and_trim_known_part_of_changes(changes, values)?;
@@ -289,36 +257,85 @@ pub(crate) fn decode_oplog(
     Ok(result.status)
 }
 
+fn dispatch_import_mode<A, T>(
+    mode: EncodeMode,
+    arg: A,
+    on_snapshot: impl FnOnce(A) -> LoroResult<T>,
+    on_updates: impl FnOnce(A) -> LoroResult<T>,
+) -> LoroResult<T> {
+    match mode {
+        EncodeMode::Auto => unreachable!(),
+        EncodeMode::OutdatedRle | EncodeMode::OutdatedSnapshot => {
+            Err(LoroError::ImportUnsupportedEncodingMode)
+        }
+        EncodeMode::FastSnapshot => on_snapshot(arg),
+        EncodeMode::FastUpdates => on_updates(arg),
+    }
+}
+
+/// Borrowed or ref-counted encoded blob bytes.
+///
+/// Callers MUST validate section bounds on [`Self::as_slice`] before calling
+/// [`Self::slice_range`] or [`Self::into_bytes`], so malformed borrowed inputs
+/// never trigger allocations before validation fails.
+#[derive(Clone)]
+pub(crate) enum BlobBytes<'a> {
+    Slice(&'a [u8]),
+    Bytes(Bytes),
+}
+
+impl<'a> BlobBytes<'a> {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Slice(bytes) => bytes,
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn slice_range(&self, range: std::ops::Range<usize>) -> Bytes {
+        match self {
+            Self::Slice(bytes) => Bytes::copy_from_slice(&bytes[range]),
+            Self::Bytes(bytes) => bytes.slice(range),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Slice(bytes) => Bytes::copy_from_slice(bytes),
+            Self::Bytes(bytes) => bytes,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_owned(&self) -> bool {
+        matches!(self, Self::Bytes(_))
+    }
+}
+
+pub(crate) fn decode_oplog_changes_blob(
+    oplog: &mut OpLog,
+    mode: EncodeMode,
+    body: BlobBytes<'_>,
+    values: ImportedValues,
+) -> Result<Vec<Change>, LoroError> {
+    dispatch_import_mode(
+        mode,
+        (oplog, body),
+        |(oplog, body)| fast_snapshot::decode_oplog(oplog, body, values),
+        |(oplog, body)| fast_snapshot::decode_updates(oplog, body.as_slice()),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn decode_oplog_changes(
     oplog: &mut OpLog,
     parsed: ParsedHeaderAndBody,
     values: ImportedValues,
 ) -> Result<Vec<Change>, LoroError> {
-    let ParsedHeaderAndBody { mode, body, .. } = parsed;
-    match mode {
-        EncodeMode::OutdatedRle | EncodeMode::OutdatedSnapshot => {
-            Err(LoroError::ImportUnsupportedEncodingMode)
-        }
-        EncodeMode::FastSnapshot => fast_snapshot::decode_oplog(oplog, body, values),
-        EncodeMode::FastUpdates => fast_snapshot::decode_updates_slice(oplog, body),
-        EncodeMode::Auto => unreachable!(),
-    }
-}
-
-pub(crate) fn decode_oplog_changes_bytes(
-    oplog: &mut OpLog,
-    parsed: ParsedHeaderAndBodyBytes,
-    values: ImportedValues,
-) -> Result<Vec<Change>, LoroError> {
-    let ParsedHeaderAndBodyBytes { mode, body, .. } = parsed;
-    match mode {
-        EncodeMode::OutdatedRle | EncodeMode::OutdatedSnapshot => {
-            Err(LoroError::ImportUnsupportedEncodingMode)
-        }
-        EncodeMode::FastSnapshot => fast_snapshot::decode_oplog_bytes(oplog, body, values),
-        EncodeMode::FastUpdates => fast_snapshot::decode_updates(oplog, body),
-        EncodeMode::Auto => unreachable!(),
-    }
+    decode_oplog_changes_blob(oplog, parsed.mode, BlobBytes::Slice(parsed.body), values)
 }
 
 pub(crate) struct ApplyDecodedChangesResult {
@@ -356,18 +373,23 @@ pub(crate) fn apply_decoded_changes_to_oplog(
 }
 
 pub(crate) struct ParsedHeaderAndBody<'a> {
+    #[allow(dead_code)]
     pub checksum: [u8; 16],
+    #[allow(dead_code)]
     pub checksum_body: &'a [u8],
     pub mode: EncodeMode,
     pub body: &'a [u8],
 }
 
-pub(crate) struct ParsedHeaderAndBodyBytes {
-    #[allow(dead_code)]
-    pub checksum: [u8; 16],
-    pub checksum_body: Bytes,
-    pub mode: EncodeMode,
-    pub body: Bytes,
+impl<'a> ParsedHeaderAndBody<'a> {
+    pub(crate) fn from_mode_and_body(mode: EncodeMode, body: &'a [u8]) -> Self {
+        Self {
+            checksum: [0; 16],
+            checksum_body: &[],
+            mode,
+            body,
+        }
+    }
 }
 
 const XXH_SEED: u32 = u32::from_le_bytes(*b"LORO");
@@ -398,83 +420,54 @@ fn verify_checksum(mode: EncodeMode, checksum: &[u8; 16], checksum_body: &[u8]) 
     Ok(())
 }
 
-impl ParsedHeaderAndBody<'_> {
-    /// Return if the checksum is correct.
-    fn check_checksum(&self) -> LoroResult<()> {
-        verify_checksum(self.mode, &self.checksum, self.checksum_body)
-    }
-}
-
-impl ParsedHeaderAndBodyBytes {
-    /// Return if the checksum is correct.
-    fn check_checksum(&self) -> LoroResult<()> {
-        verify_checksum(self.mode, &self.checksum, &self.checksum_body)
-    }
-}
-
 const MIN_HEADER_SIZE: usize = 22;
-fn parse_header_parts(bytes: &[u8]) -> Result<([u8; 16], EncodeMode), LoroError> {
-    let reader = &bytes;
+fn parse_header_parts(
+    bytes: &[u8],
+    check_checksum: bool,
+) -> Result<([u8; 16], EncodeMode), LoroError> {
     if bytes.len() < MIN_HEADER_SIZE {
         return Err(LoroError::DecodeError("Invalid import data".into()));
     }
-
-    let (magic_bytes, reader) = reader.split_at(4);
-    if magic_bytes != MAGIC_BYTES {
+    if bytes[..4] != MAGIC_BYTES {
         return Err(LoroError::DecodeError("Invalid magic bytes".into()));
     }
-
-    let (checksum, reader) = reader.split_at(16);
-    let (mode_bytes, _) = reader.split_at(2);
-    let mode: EncodeMode = [mode_bytes[0], mode_bytes[1]].try_into()?;
+    let checksum: [u8; 16] = bytes[4..20].try_into().unwrap();
+    let mode: EncodeMode = [bytes[20], bytes[21]].try_into()?;
     if mode == EncodeMode::Auto {
         return Err(LoroError::DecodeError(
-            "Invalid import mode `Auto` in encoded blob"
-                .to_string()
-                .into_boxed_str(),
+            "Invalid import mode `Auto` in encoded blob".into(),
         ));
     }
-    let mut checksum_arr = [0; 16];
-    checksum_arr.copy_from_slice(checksum);
-    Ok((checksum_arr, mode))
+    if check_checksum {
+        verify_checksum(mode, &checksum, &bytes[20..])?;
+    }
+    Ok((checksum, mode))
 }
 
+pub(crate) fn parse_header_and_body_blob(
+    blob: BlobBytes<'_>,
+    check_checksum: bool,
+) -> Result<(EncodeMode, BlobBytes<'_>), LoroError> {
+    let (_, mode) = parse_header_parts(blob.as_slice(), check_checksum)?;
+    let body = match blob {
+        BlobBytes::Slice(bytes) => BlobBytes::Slice(&bytes[MIN_HEADER_SIZE..]),
+        BlobBytes::Bytes(bytes) => BlobBytes::Bytes(bytes.slice(MIN_HEADER_SIZE..)),
+    };
+    Ok((mode, body))
+}
+
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn parse_header_and_body(
     bytes: &[u8],
     check_checksum: bool,
 ) -> Result<ParsedHeaderAndBody<'_>, LoroError> {
-    let (checksum, mode) = parse_header_parts(bytes)?;
-    let ans = ParsedHeaderAndBody {
+    let (checksum, mode) = parse_header_parts(bytes, check_checksum)?;
+    Ok(ParsedHeaderAndBody {
         mode,
         checksum_body: &bytes[20..],
         checksum,
         body: &bytes[MIN_HEADER_SIZE..],
-    };
-
-    if check_checksum {
-        ans.check_checksum()?;
-    }
-    Ok(ans)
-}
-
-pub(crate) fn parse_header_and_body_bytes(
-    bytes: Bytes,
-    check_checksum: bool,
-) -> Result<ParsedHeaderAndBodyBytes, LoroError> {
-    let (checksum, mode) = parse_header_parts(&bytes)?;
-    let checksum_body = bytes.slice(20..);
-    let body = bytes.slice(MIN_HEADER_SIZE..);
-    let ans = ParsedHeaderAndBodyBytes {
-        mode,
-        checksum_body,
-        checksum,
-        body,
-    };
-
-    if check_checksum {
-        ans.check_checksum()?;
-    }
-    Ok(ans)
+    })
 }
 
 fn encode_snapshot_envelope(
@@ -645,51 +638,25 @@ fn encode_with_capacity(
     Ok(ans)
 }
 
-fn finish_snapshot_import(doc: &LoroDoc) -> ImportStatus {
-    ImportStatus {
-        success: VersionRange::from_vv(&doc.oplog_vv()),
-        pending: None,
-    }
-}
-
-pub(crate) fn decode_snapshot(
+pub(crate) fn decode_snapshot_blob(
     doc: &LoroDoc,
     mode: EncodeMode,
-    body: &[u8],
+    body: BlobBytes<'_>,
     origin: InternalString,
 ) -> Result<ImportStatus, LoroError> {
     match mode {
-        EncodeMode::OutdatedSnapshot => {
-            return Err(LoroError::ImportUnsupportedEncodingMode);
-        }
-        EncodeMode::FastSnapshot => fast_snapshot::decode_snapshot_slice(doc, body, origin)?,
-        _ => {
-            return Err(LoroError::DecodeError(
-                format!("Invalid snapshot encoding mode: {mode:?}").into_boxed_str(),
-            ));
-        }
-    };
-    Ok(finish_snapshot_import(doc))
-}
-
-pub(crate) fn decode_snapshot_bytes(
-    doc: &LoroDoc,
-    mode: EncodeMode,
-    body: Bytes,
-    origin: InternalString,
-) -> Result<ImportStatus, LoroError> {
-    match mode {
-        EncodeMode::OutdatedSnapshot => {
-            return Err(LoroError::ImportUnsupportedEncodingMode);
-        }
+        EncodeMode::OutdatedSnapshot => return Err(LoroError::ImportUnsupportedEncodingMode),
         EncodeMode::FastSnapshot => fast_snapshot::decode_snapshot(doc, body, origin)?,
         _ => {
             return Err(LoroError::DecodeError(
                 format!("Invalid snapshot encoding mode: {mode:?}").into_boxed_str(),
             ));
         }
-    };
-    Ok(finish_snapshot_import(doc))
+    }
+    Ok(ImportStatus {
+        success: VersionRange::from_vv(&doc.oplog_vv()),
+        pending: None,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -745,21 +712,26 @@ pub struct ImportBlobMetadata {
     pub mode: EncodedBlobMode,
 }
 
+fn decode_import_blob_meta_inner(
+    blob: BlobBytes<'_>,
+    check_checksum: bool,
+) -> LoroResult<ImportBlobMetadata> {
+    let (mode, body) = parse_header_and_body_blob(blob, check_checksum)?;
+    dispatch_import_mode(
+        mode,
+        body,
+        fast_snapshot::decode_snapshot_blob_meta_body,
+        |body| fast_snapshot::decode_updates_blob_meta_body(body.as_slice()),
+    )
+}
+
 impl LoroDoc {
     /// Decodes the metadata for an imported blob from the provided bytes.
     pub fn decode_import_blob_meta(
         blob: &[u8],
         check_checksum: bool,
     ) -> LoroResult<ImportBlobMetadata> {
-        let parsed = parse_header_and_body(blob, check_checksum)?;
-        match parsed.mode {
-            EncodeMode::Auto => unreachable!(),
-            EncodeMode::OutdatedRle | EncodeMode::OutdatedSnapshot => {
-                Err(LoroError::ImportUnsupportedEncodingMode)
-            }
-            EncodeMode::FastSnapshot => fast_snapshot::decode_snapshot_blob_meta(parsed),
-            EncodeMode::FastUpdates => fast_snapshot::decode_updates_blob_meta(parsed),
-        }
+        decode_import_blob_meta_inner(BlobBytes::Slice(blob), check_checksum)
     }
 
     /// Decodes the metadata for an imported blob from owned ref-counted bytes without extra copies.
@@ -767,15 +739,7 @@ impl LoroDoc {
         blob: Bytes,
         check_checksum: bool,
     ) -> LoroResult<ImportBlobMetadata> {
-        let parsed = parse_header_and_body_bytes(blob, check_checksum)?;
-        match parsed.mode {
-            EncodeMode::Auto => unreachable!(),
-            EncodeMode::OutdatedRle | EncodeMode::OutdatedSnapshot => {
-                Err(LoroError::ImportUnsupportedEncodingMode)
-            }
-            EncodeMode::FastSnapshot => fast_snapshot::decode_snapshot_blob_meta_bytes(parsed),
-            EncodeMode::FastUpdates => fast_snapshot::decode_updates_blob_meta_bytes(parsed),
-        }
+        decode_import_blob_meta_inner(BlobBytes::Bytes(blob), check_checksum)
     }
 }
 

@@ -7,10 +7,10 @@ use smallvec::SmallVec;
 
 use crate::{
     container::richtext::richtext_state::RichtextStateChunk,
-    delta::{Delta, MapDelta, Meta, MovableListInnerDelta, ResolvedMapDelta, TreeDelta, TreeDiff},
+    delta::{MapDelta, MovableListInnerDelta, ResolvedMapDelta, TreeDelta, TreeDiff},
     diff_calc::DiffMode,
     handler::ValueOrHandler,
-    op::SliceWithId,
+    op::ListRawSlice,
     utils::string_slice::StringSlice,
     InternalString,
 };
@@ -279,7 +279,7 @@ impl DiffVariant {
 #[non_exhaustive]
 #[derive(Clone, Debug, EnumAsInner)]
 pub(crate) enum InternalDiff {
-    ListRaw(Delta<SliceWithId>),
+    ListRaw(DeltaRope<ListRawSlice, ()>),
     /// This always uses entity indexes.
     RichtextRaw(DeltaRope<RichtextStateChunk, ()>),
     Map(MapDelta),
@@ -306,32 +306,6 @@ pub struct ListDeltaMeta {
     /// have this flag, because the insert content may not
     /// be moved from a deletion in the same delta.
     pub from_move: bool,
-}
-
-impl Meta for ListDeltaMeta {
-    fn is_empty(&self) -> bool {
-        !self.from_move
-    }
-
-    fn compose(
-        &mut self,
-        other: &Self,
-        type_pair: (crate::delta::DeltaType, crate::delta::DeltaType),
-    ) {
-        // We can't have two Some because we don't have `move_from` for Retain.
-        // And this function is only called when composing a insert/retain with a retain.
-        if let (crate::delta::DeltaType::Insert, crate::delta::DeltaType::Insert) = type_pair {
-            unreachable!()
-        }
-
-        self.from_move = self.from_move || other.from_move;
-    }
-
-    fn is_mergeable(&self, other: &Self) -> bool {
-        self.from_move == other.from_move
-    }
-
-    fn merge(&mut self, _other: &Self) {}
 }
 
 impl DeltaAttr for ListDeltaMeta {
@@ -425,8 +399,9 @@ impl InternalDiff {
     pub(crate) fn compose(self, diff: InternalDiff) -> Result<Self, Self> {
         // PERF: avoid clone
         match (self, diff) {
-            (InternalDiff::ListRaw(a), InternalDiff::ListRaw(b)) => {
-                Ok(InternalDiff::ListRaw(a.compose(b)))
+            (InternalDiff::ListRaw(mut a), InternalDiff::ListRaw(b)) => {
+                a.compose(&b);
+                Ok(InternalDiff::ListRaw(a))
             }
             (InternalDiff::RichtextRaw(mut a), InternalDiff::RichtextRaw(b)) => {
                 a.compose(&b);
@@ -509,32 +484,6 @@ impl Diff {
             #[cfg(feature = "counter")]
             Diff::Counter(c) => *c == 0.0,
             Diff::Unknown => true,
-        }
-    }
-
-    #[allow(unused)]
-    pub(crate) fn concat(self, diff: Diff) -> Diff {
-        match (self, diff) {
-            (Diff::List(mut a), Diff::List(b)) => {
-                a.compose(&b);
-                Diff::List(a)
-            }
-            (Diff::Text(mut a), Diff::Text(b)) => {
-                a.compose(&b);
-                Diff::Text(a)
-            }
-            (Diff::Map(a), Diff::Map(b)) => {
-                let mut a = a;
-                for (k, v) in b.updated {
-                    a = a.with_entry(k, v);
-                }
-                Diff::Map(a)
-            }
-
-            (Diff::Tree(a), Diff::Tree(b)) => Diff::Tree(a.extend(b.diff)),
-            #[cfg(feature = "counter")]
-            (Diff::Counter(a), Diff::Counter(b)) => Diff::Counter(a + b),
-            _ => unreachable!(),
         }
     }
 

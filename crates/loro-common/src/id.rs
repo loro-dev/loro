@@ -7,53 +7,45 @@ use std::{
     ops::RangeBounds,
 };
 
-impl Debug for ID {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(format!("{}@{}", self.counter, self.peer).as_str())
-    }
-}
-
-impl Debug for IdLp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(format!("L{}@{}", self.lamport, self.peer).as_str())
-    }
-}
-
 impl Display for ID {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(format!("{}@{}", self.counter, self.peer).as_str())
+        write!(f, "{}@{}", self.counter, self.peer)
+    }
+}
+
+impl Debug for ID {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self, f)
     }
 }
 
 impl Display for IdLp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(format!("L{}@{}", self.lamport, self.peer).as_str())
+        write!(f, "L{}@{}", self.lamport, self.peer)
     }
+}
+
+impl Debug for IdLp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
+fn parse_id_pair<T: std::str::FromStr>(value: &str) -> Result<(T, PeerID), LoroError> {
+    let err = || LoroError::DecodeError("Invalid ID format".into());
+    let (head, peer) = value.split_once('@').ok_or_else(err)?;
+    Ok((
+        head.parse().map_err(|_| err())?,
+        peer.parse().map_err(|_| err())?,
+    ))
 }
 
 impl TryFrom<&str> for ID {
     type Error = LoroError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        if value.split('@').count() != 2 {
-            return Err(LoroError::DecodeError("Invalid ID format".into()));
-        }
-
-        let mut iter = value.split('@');
-        let counter = iter
-            .next()
-            .unwrap()
-            .parse::<Counter>()
-            .map_err(|_| LoroError::DecodeError("Invalid ID format".into()))?;
-        let client_id = iter
-            .next()
-            .unwrap()
-            .parse::<u64>()
-            .map_err(|_| LoroError::DecodeError("Invalid ID format".into()))?;
-        Ok(ID {
-            peer: client_id,
-            counter,
-        })
+        let (counter, peer) = parse_id_pair(value)?;
+        Ok(ID { peer, counter })
     }
 }
 
@@ -61,25 +53,11 @@ impl TryFrom<&str> for IdLp {
     type Error = LoroError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        if value.split('@').count() != 2 || !value.starts_with('L') {
-            return Err(LoroError::DecodeError("Invalid ID format".into()));
-        }
-
-        let mut iter = value[1..].split('@');
-        let lamport = iter
-            .next()
-            .unwrap()
-            .parse::<Lamport>()
-            .map_err(|_| LoroError::DecodeError("Invalid ID format".into()))?;
-        let client_id = iter
-            .next()
-            .unwrap()
-            .parse::<u64>()
-            .map_err(|_| LoroError::DecodeError("Invalid ID format".into()))?;
-        Ok(IdLp {
-            peer: client_id,
-            lamport,
-        })
+        let rest = value
+            .strip_prefix('L')
+            .ok_or_else(|| LoroError::DecodeError("Invalid ID format".into()))?;
+        let (lamport, peer) = parse_id_pair(rest)?;
+        Ok(IdLp { peer, lamport })
     }
 }
 
@@ -150,12 +128,6 @@ impl ID {
     #[inline]
     pub fn is_unknown(&self) -> bool {
         self.peer == UNKNOWN
-    }
-
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn is_connected_id(&self, other: &Self, self_len: usize) -> bool {
-        self.peer == other.peer && self.counter + self_len as Counter == other.counter
     }
 
     #[inline]
