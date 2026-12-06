@@ -646,9 +646,12 @@ impl ChangeStoreInner {
 
     /// Reverse-scan cached blocks for `idlp.peer`, returning the greatest block
     /// whose start lamport is `<= idlp.lamport` (`(id, counter_end, lamport_end)`)
-    /// along with the smallest start counter seen above `idlp.lamport`.
-    fn scan_mem_for_lamport(&self, idlp: IdLp) -> (Option<(ID, Counter, Lamport)>, Counter) {
-        let mut upper_bound = Counter::MAX;
+    /// along with the smallest start counter seen above `idlp.lamport`, if any.
+    fn scan_mem_for_lamport(
+        &self,
+        idlp: IdLp,
+    ) -> (Option<(ID, Counter, Lamport)>, Option<Counter>) {
+        let mut upper_bound = None;
         for (&id, block) in self
             .mem_parsed_kv
             .range(ID::new(idlp.peer, 0)..=ID::new(idlp.peer, Counter::MAX))
@@ -660,7 +663,7 @@ impl ChangeStoreInner {
                     upper_bound,
                 );
             }
-            upper_bound = id.counter;
+            upper_bound = Some(id.counter);
         }
         (None, upper_bound)
     }
@@ -2172,9 +2175,9 @@ mod mut_inner_kv {
         pub fn get_change_by_lamport_lte(&self, idlp: IdLp) -> Option<BlockChangeRef> {
             let try_definitive_mem = |inner: &mut ChangeStoreInner| {
                 let (mem_hit, upper_bound) = inner.scan_mem_for_lamport(idlp);
-                if let Some((block_id, _, _)) = mem_hit.filter(|&(_, end, lp_end)| {
-                    idlp.lamport < lp_end || (upper_bound != Counter::MAX && upper_bound == end)
-                }) {
+                if let Some((block_id, _, _)) = mem_hit
+                    .filter(|&(_, end, lp_end)| idlp.lamport < lp_end || upper_bound == Some(end))
+                {
                     let block = inner.mem_parsed_kv.get_mut(&block_id).unwrap();
                     Ok(self.parse_block_for_lamport(block_id, block, idlp.lamport))
                 } else {
@@ -2203,11 +2206,16 @@ mod mut_inner_kv {
             };
 
             let lower_bound = mem_hit.map_or(0, |(_, end, _)| end);
-            if lower_bound < upper_bound {
+            if upper_bound.is_none_or(|upper| lower_bound < upper) {
                 let start_key = ID::new(idlp.peer, lower_bound).to_bytes();
-                let end_key = ID::new(idlp.peer, upper_bound).to_bytes();
+                let end_key = ID::new(idlp.peer, upper_bound.unwrap_or(Counter::MAX)).to_bytes();
+                let end_bound = if upper_bound.is_some() {
+                    Bound::Excluded(end_key.as_slice())
+                } else {
+                    Bound::Included(end_key.as_slice())
+                };
                 for (key, bytes) in kv_store
-                    .scan(Bound::Included(&start_key), Bound::Excluded(&end_key))
+                    .scan(Bound::Included(start_key.as_slice()), end_bound)
                     .rev()
                 {
                     if key.len() != 12 {
@@ -2218,7 +2226,7 @@ mod mut_inner_kv {
                         Ok((_, (lp_start, _))) => lp_start,
                         Err(err) => {
                             let _ = self.record_parse_err(block_id, &err);
-                            continue;
+                            return None;
                         }
                     };
                     if lamport_start <= idlp.lamport {

@@ -2113,13 +2113,18 @@ impl LoroDoc {
             .err();
         if rejected.is_some() {
             let mut changes = DiffBatch::default();
-            for (span, deps) in spans.iter() {
-                let events =
-                    self.checkout_diff_events(deps, &span.id_last().into(), false, true)?;
-                changes.compose(&DiffBatch::from_changes(events));
-            }
-            self._checkout_without_emitting(&latest_frontiers, false, false)?;
+            let replay_res: LoroResult<()> = (|| {
+                for (span, deps) in spans.iter() {
+                    let events =
+                        self.checkout_diff_events(deps, &span.id_last().into(), false, true)?;
+                    changes.compose(&DiffBatch::from_changes(events));
+                }
+                Ok(())
+            })();
+            let restore_res = self._checkout_without_emitting(&latest_frontiers, false, false);
             self.set_detached(was_detached);
+            replay_res?;
+            restore_res?;
             *rejected_step = Some(changes);
         }
 

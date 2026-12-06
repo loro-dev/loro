@@ -1637,25 +1637,25 @@ impl LoroDoc {
         from: Vec<JsID>,
         to: Vec<JsID>,
     ) -> JsResult<JsVersionVectorDiff> {
-        fn id_span_vector_to_js(v: IdSpanVector) -> JsValue {
+        fn id_span_vector_to_js(v: IdSpanVector) -> JsResult<JsValue> {
             let arr = Array::new();
             for (peer, span) in v.iter() {
-                let item = js_obj!(@unwrap
+                let item = js_obj!(
                     "peer" => peer.to_string(),
                     "counter" => span.start,
                     "length" => span.end - span.start,
                 );
                 arr.push(&item);
             }
-            arr.into()
+            Ok(arr.into())
         }
 
         let from = ids_to_frontiers(from)?;
         let to = ids_to_frontiers(to)?;
         let diff = self.doc.try_find_id_spans_between(&from, &to)?;
-        let obj = js_obj!(@unwrap
-            "retreat" => id_span_vector_to_js(diff.retreat),
-            "forward" => id_span_vector_to_js(diff.forward),
+        let obj = js_obj!(
+            "retreat" => id_span_vector_to_js(diff.retreat)?,
+            "forward" => id_span_vector_to_js(diff.forward)?,
         );
         Ok(JsValue::from(obj).into())
     }

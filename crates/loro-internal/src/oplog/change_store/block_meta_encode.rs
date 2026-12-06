@@ -140,6 +140,9 @@ impl<'a> HeaderColumnCursor<'a> {
         counter_len: Counter,
         mut on_change: impl FnMut(usize, Counter, Counter),
     ) -> LoroResult<Counter> {
+        if counter_len < 0 {
+            return Err(block_err("Decode block error: invalid counter length"));
+        }
         self.check_min_len(n_changes)?;
         let mut cur_counter = first_counter;
         let mut known_len: Counter = 0;
@@ -157,6 +160,7 @@ impl<'a> HeaderColumnCursor<'a> {
         }
         let last_len = counter_len
             .checked_sub(known_len)
+            .filter(|&l| l >= 0)
             .ok_or_else(|| block_err("Decode block error: invalid counter length"))?;
         let final_counter = cur_counter
             .checked_add(last_len)
@@ -230,9 +234,11 @@ fn compute_last_lamport(
     lamport_len: Lamport,
     last_len: Counter,
 ) -> LoroResult<Lamport> {
+    let last_len =
+        u32::try_from(last_len).map_err(|_| block_err("Decode block error: invalid lamport"))?;
     lamport_start
         .checked_add(lamport_len)
-        .and_then(|end| end.checked_sub(last_len as u32))
+        .and_then(|end| end.checked_sub(last_len))
         .ok_or_else(|| block_err("Decode block error: invalid lamport"))
 }
 
@@ -608,5 +614,18 @@ mod tests {
         *overflow.last_mut().unwrap() |= 0b00000101;
         overflow.push(0);
         assert!(decode_delta_of_delta::<i64>(&overflow, 3).is_err());
+    }
+
+    #[test]
+    fn reject_negative_counter_len_and_last_len() {
+        assert!(compute_last_lamport(0, 10, -1).is_err());
+        let mut cursor = HeaderColumnCursor {
+            peer_bytes: &[],
+            peer_num: 1,
+            bytes: &[5],
+        };
+        assert!(cursor.read_lengths(2, 0, -1, |_, _, _| {}).is_err());
+        // known_len = 5 > counter_len = 3 -> last_len would be -2
+        assert!(cursor.read_lengths(2, 0, 3, |_, _, _| {}).is_err());
     }
 }

@@ -339,6 +339,12 @@ fn open_cold<'a, C, S: JsonSink>(
             index: 0,
         }
     } else if rehash_if_map && is_map {
+        let est_rehash_bytes = len.saturating_mul(
+            std::mem::size_of::<(&str, usize, usize, usize)>()
+                + 3 * (std::mem::size_of::<(&str, ColdMapEntryOffsets)>() + 2)
+                + std::mem::size_of::<ColdMapEntryOffsets>(),
+        );
+        sink.check_worklist(stack_cap_bytes(stack).saturating_add(est_rehash_bytes))?;
         match cold.rehash_map_for_deep_value(&id)? {
             Some(entries) => ColdRoot::Reordered {
                 entries: Cow::Owned(entries),

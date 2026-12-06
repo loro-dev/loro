@@ -44,12 +44,16 @@ impl<const CAP: usize> Default for BoundedEpochMap<CAP> {
 impl<const CAP: usize> BoundedEpochMap<CAP> {
     fn upsert(&mut self, idx: ContainerIdx, epoch: u64, keep_max: bool) {
         let stored = if let Some(existing) = self.map.get_mut(&idx) {
-            *existing = if keep_max {
+            let next = if keep_max {
                 (*existing).max(epoch)
             } else {
                 epoch
             };
-            *existing
+            if next == *existing {
+                return;
+            }
+            *existing = next;
+            next
         } else {
             while self.map.len() >= CAP {
                 let Some((old_idx, old_epoch)) = self.order.pop_front() else {

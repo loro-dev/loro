@@ -89,6 +89,7 @@ impl JSONPathParser {
             src: query,
             bytes: query.as_bytes(),
             pos: 0,
+            depth: 0,
             parser: self,
         };
         if cursor.peek() != Some(b'$') {
@@ -140,7 +141,7 @@ impl JSONPathParser {
     fn assert_well_typed(
         &self,
         func_name: &str,
-        args: Vec<FilterExpression>,
+        args: Vec<(FilterExpression, bool)>,
     ) -> Result<Vec<FilterExpression>, JSONPathError> {
         let sig = self
             .function_signatures
@@ -155,10 +156,11 @@ impl JSONPathParser {
             )));
         }
         for (idx, typ) in sig.param_types.iter().enumerate() {
+            let (ref arg, logical_only) = args[idx];
             let (ok, label) = match typ {
-                ExpressionType::Value => (self.is_value_type(&args[idx]), "Value"),
-                ExpressionType::Logical => (self.is_logical_type(&args[idx]), "Logical"),
-                ExpressionType::Nodes => (self.is_nodes_type(&args[idx]), "Nodes"),
+                ExpressionType::Value => (!logical_only && self.is_value_type(arg), "Value"),
+                ExpressionType::Logical => (self.is_logical_type(arg), "Logical"),
+                ExpressionType::Nodes => (!logical_only && self.is_nodes_type(arg), "Nodes"),
             };
             if !ok {
                 return Err(JSONPathError::typ(format!(
@@ -167,7 +169,7 @@ impl JSONPathParser {
                 )));
             }
         }
-        Ok(args)
+        Ok(args.into_iter().map(|(arg, _)| arg).collect())
     }
 
     fn is_value_type(&self, expr: &FilterExpression) -> bool {
@@ -230,14 +232,31 @@ fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+const MAX_PARSE_DEPTH: usize = 256;
+
 struct Cursor<'a, 'p> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
     parser: &'p JSONPathParser,
 }
 
 impl<'a, 'p> Cursor<'a, 'p> {
+    fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, JSONPathError>,
+    ) -> Result<T, JSONPathError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(JSONPathError::syntax(
+                "JSONPath nesting depth exceeds maximum".into(),
+            ));
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
@@ -366,13 +385,13 @@ impl<'a, 'p> Cursor<'a, 'p> {
                 self.pos += 1;
                 Ok(Selector::Wild {})
             }
-            Some(b'?') => {
-                self.pos += 1;
-                self.skip_ws();
+            Some(b'?') => self.with_depth(|this| {
+                this.pos += 1;
+                this.skip_ws();
                 Ok(Selector::Filter {
-                    expression: Box::new(self.parse_logical_or_expr()?),
+                    expression: Box::new(this.parse_logical_or_expr()?),
                 })
-            }
+            }),
             Some(b':') => {
                 self.pos += 1;
                 self.parse_slice_after_colon(None)
@@ -499,9 +518,12 @@ impl<'a, 'p> Cursor<'a, 'p> {
                     b't' => '\t',
                     b'u' => self.parse_unicode_escape()?,
                     _ => {
+                        let bad_ch = self.src[self.pos - 1..]
+                            .chars()
+                            .next()
+                            .unwrap_or(esc as char);
                         return Err(Self::lexer_err(format!(
-                            "invalid escape sequence `\\{}`",
-                            esc as char
+                            "invalid escape sequence `\\{bad_ch}`"
                         )));
                     }
                 };
@@ -631,15 +653,17 @@ impl<'a, 'p> Cursor<'a, 'p> {
     }
 
     fn parse_paren_inner(&mut self) -> Result<FilterExpression, JSONPathError> {
-        self.pos += 1;
-        self.skip_ws();
-        let inner = self.parse_logical_or_expr()?;
-        self.skip_ws();
-        if self.peek() != Some(b')') {
-            return Err(self.syntax_err("expected `)`"));
-        }
-        self.pos += 1;
-        Ok(inner)
+        self.with_depth(|this| {
+            this.pos += 1;
+            this.skip_ws();
+            let inner = this.parse_logical_or_expr()?;
+            this.skip_ws();
+            if this.peek() != Some(b')') {
+                return Err(this.syntax_err("expected `)`"));
+            }
+            this.pos += 1;
+            Ok(inner)
+        })
     }
 
     fn try_parse_comparison_op(&mut self) -> Option<ComparisonOperator> {
@@ -754,8 +778,10 @@ impl<'a, 'p> Cursor<'a, 'p> {
             Some(b'"' | b'\'') => Ok(FilterExpression::StringLiteral {
                 value: self.parse_string()?,
             }),
-            Some(b'[') => Ok(FilterExpression::Array {
-                values: self.parse_delimited(b']', true, Self::parse_literal)?.0,
+            Some(b'[') => self.with_depth(|this| {
+                Ok(FilterExpression::Array {
+                    values: this.parse_delimited(b']', true, Self::parse_literal)?.0,
+                })
             }),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
             Some(b't' | b'f' | b'n') => self
@@ -803,41 +829,109 @@ impl<'a, 'p> Cursor<'a, 'p> {
     }
 
     fn parse_function_expr(&mut self) -> Result<FilterExpression, JSONPathError> {
-        let start = self.pos;
-        if !self.peek().is_some_and(|b| b.is_ascii_lowercase()) {
-            return Err(self.syntax_err("expected function name"));
-        }
-        self.pos += 1;
-        while self
-            .peek()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        {
-            self.pos += 1;
-        }
-        let end = self.pos;
-        if self.peek() != Some(b'(') {
-            return Err(self.syntax_err("expected `(` after function name"));
-        }
-        let args = self
-            .parse_delimited(b')', true, Self::parse_function_argument)?
-            .0;
-        let name = &self.src[start..end];
-        let args = self.parser.assert_well_typed(name, args)?;
-        Ok(FilterExpression::Function {
-            name: name.to_owned(),
-            args,
+        self.with_depth(|this| {
+            let start = this.pos;
+            if !this.peek().is_some_and(|b| b.is_ascii_lowercase()) {
+                return Err(this.syntax_err("expected function name"));
+            }
+            this.pos += 1;
+            while this
+                .peek()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                this.pos += 1;
+            }
+            let end = this.pos;
+            if this.peek() != Some(b'(') {
+                return Err(this.syntax_err("expected `(` after function name"));
+            }
+            let args = this
+                .parse_delimited(b')', true, Self::parse_function_argument)?
+                .0;
+            let name = &this.src[start..end];
+            let args = this.parser.assert_well_typed(name, args)?;
+            Ok(FilterExpression::Function {
+                name: name.to_owned(),
+                args,
+            })
         })
     }
 
-    fn parse_function_argument(&mut self) -> Result<FilterExpression, JSONPathError> {
+    fn parse_function_argument(&mut self) -> Result<(FilterExpression, bool), JSONPathError> {
         if matches!(self.peek(), Some(b'!' | b'(')) {
-            return self.parse_logical_or_expr();
+            return Ok((self.parse_logical_or_expr()?, true));
         }
         let (atom, kind) = self.parse_atom()?;
         let (expr, is_cmp) = self.try_finish_comparison(atom, kind)?;
         if matches!(kind, AtomKind::Literal) && !is_cmp {
-            return Ok(expr);
+            return Ok((expr, false));
         }
-        self.finish_logical(expr)
+        Ok((self.finish_logical(expr)?, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parenthesized_query_is_logical_only_in_function_args() {
+        let mut parser = JSONPathParser::new();
+        parser.add_function(
+            "as_bool",
+            vec![ExpressionType::Logical],
+            ExpressionType::Logical,
+        );
+
+        for invalid in [
+            "$[?length((@.a)) == 1]",
+            "$[?count((@.a)) == 1]",
+            "$[?value((@.a)) == 1]",
+            "$[?length(((@.a))) == 1]",
+        ] {
+            let err = parser
+                .parse(invalid)
+                .expect_err(&format!("should reject {invalid}"));
+            assert!(
+                matches!(err.kind, JSONPathErrorType::TypeError),
+                "expected TypeError for {invalid}, got {err:?}"
+            );
+        }
+
+        assert!(parser.parse("$[?as_bool((@.a))]").is_ok());
+        assert!(parser.parse("$[?length(@.a) == 1]").is_ok());
+        assert!(parser.parse("$[?count(@.a) == 1]").is_ok());
+    }
+
+    #[test]
+    fn deep_nesting_returns_syntax_error_instead_of_stack_overflow() {
+        let parser = JSONPathParser::standard();
+        let depth = 10_000;
+
+        let parens = format!("$[?{}@.a{}]", "(".repeat(depth), ")".repeat(depth));
+        assert!(matches!(
+            parser.parse(&parens).unwrap_err().kind,
+            JSONPathErrorType::SyntaxError
+        ));
+
+        let arrays = format!("$[?@.a == {}1{}]", "[".repeat(depth), "]".repeat(depth));
+        assert!(matches!(
+            parser.parse(&arrays).unwrap_err().kind,
+            JSONPathErrorType::SyntaxError
+        ));
+
+        let filters = format!("${}@.a{}", "[?@[".repeat(depth), "]]".repeat(depth));
+        assert!(matches!(
+            parser.parse(&filters).unwrap_err().kind,
+            JSONPathErrorType::SyntaxError
+        ));
+    }
+
+    #[test]
+    fn invalid_non_ascii_escape_formats_full_char() {
+        let parser = JSONPathParser::standard();
+        let err = parser.parse("$['\\é']").unwrap_err();
+        assert!(matches!(err.kind, JSONPathErrorType::LexerError));
+        assert!(err.to_string().contains("\\é"), "unexpected err: {err}");
     }
 }

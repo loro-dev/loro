@@ -609,7 +609,7 @@ impl StyleRangeMap {
         }
         let mut found = false;
         self.walk_forward_from(range.start, |elem_range, styles| {
-            if styles.contains_key(key) {
+            if elem_range.end > range.start && styles.contains_key(key) {
                 found = true;
                 return false;
             }
@@ -1552,5 +1552,29 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn range_contains_key_excludes_adjacent_left_span() {
+        use crate::container::richtext::{RichtextState, TextStyleInfoFlag};
+        use append_only_bytes::BytesSlice;
+        use loro_common::{IdFull, LoroValue};
+
+        let mut state = RichtextState::default();
+        state.insert_at_entity_index(0, BytesSlice::from_bytes(b"abcde"), IdFull::new(1, 0, 0));
+        let style = Arc::new(StyleOp {
+            lamport: 10,
+            peer: 1,
+            cnt: 10,
+            key: "bold".into(),
+            info: TextStyleInfoFlag::default(),
+            value: LoroValue::Bool(true),
+        });
+        state.mark_with_entity_index(0..3, style);
+        let bold = StyleKey::Key("bold".into());
+        // Start anchor is at entity 0, "abc" at [1, 4), End anchor at 4, "de" at [5, 7).
+        assert!(state.range_has_style_key(1..2, &bold));
+        assert!(state.range_has_style_key(3..6, &bold));
+        assert!(!state.range_has_style_key(5..7, &bold));
     }
 }

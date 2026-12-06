@@ -142,11 +142,11 @@ and attached container `toJSON()` (`LoroMap`, `LoroList`, `LoroMovableList`,
 `ContainerSource`):
 
 - **Fast JSON path (`budget.rs` + `walker.rs`)**: Pairs `BudgetedJsonSink` with
-  private `LiveDocSource` to stream UTF-8 JSON into a `BudgetedJsonBuf` capped at
-  `headroom / 8` before every reserve, write, escape, and refcount>1 map clone
-  (`SharedMap` streams via owned `IntoIter` without a temporary `Vec`, and
-  refcount>1 `LoroValue::Map` checks `check_cloned_map` **before** collecting).
-  Drops `DocState` before calling `JSON.parse`.
+  private `LiveDocSource` to stream UTF-8 JSON into its staging buffer capped at
+  `headroom / 8` before every reserve, write, escape, cold-map rehash, and
+  refcount>1 map clone (`SharedMap` streams via owned `IntoIter` without a
+  temporary `Vec`, and refcount>1 `LoroValue::Map` checks `check_cloned_map`
+  **before** collecting). Drops `DocState` before calling `JSON.parse`.
 - **Two-phase fallback lock invariant (`js_fallback.rs` + `walker.rs`)**: Never
   hold a `DocState` lock while constructing JS values or triggering re-entrant
   JS/GC work. Every fallback entry strictly separates `collect_*_snapshot` (reads

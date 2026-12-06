@@ -1521,7 +1521,7 @@ impl AppDag {
             targets.cover_where(|id| vv.includes_id(id));
             return Ok(());
         }
-        if node.deps == self.shallow_root_frontiers_deps {
+        if !self.shallow_since_vv.is_empty() && node.deps == self.shallow_root_frontiers_deps {
             targets.cover_where(|id| self.shallow_since_vv.includes_id(id));
             return Ok(());
         }
@@ -1531,6 +1531,10 @@ impl AppDag {
                 return Ok(());
             }
             if self.shallow_since_vv.includes_id(dep) {
+                targets.cover_where(|id| self.shallow_since_vv.includes_id(id));
+                if targets.is_empty() {
+                    return Ok(());
+                }
                 continue;
             }
             let Some(dep_node) = self.try_get(dep)? else {

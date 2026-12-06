@@ -398,6 +398,26 @@ impl LocalInverseRecorder {
                 *self = Self::Recording { ops, bytes };
             }
             Self::Recording { ops, bytes } => {
+                if let RecordedOp::CompactInsert {
+                    container,
+                    pos,
+                    len,
+                } = op
+                {
+                    if let Some(RecordedOp::CompactInsert {
+                        container: last_c,
+                        pos: last_pos,
+                        len: last_len,
+                    }) = ops.last_mut()
+                    {
+                        if *last_c == container && last_pos.checked_add(*last_len) == Some(pos) {
+                            if let Some(new_len) = last_len.checked_add(len) {
+                                *last_len = new_len;
+                                return;
+                            }
+                        }
+                    }
+                }
                 *bytes += op.estimated_bytes();
                 ops.push(op);
             }
