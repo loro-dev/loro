@@ -51,7 +51,10 @@ pub(crate) fn write_json_str(
 }
 
 /// Write `v` in base 10 via `emit`.
-pub(crate) fn write_json_i64(v: i64, emit: &mut dyn FnMut(&[u8]) -> Result<(), ()>) -> Result<(), ()> {
+pub(crate) fn write_json_i64(
+    v: i64,
+    emit: &mut dyn FnMut(&[u8]) -> Result<(), ()>,
+) -> Result<(), ()> {
     if v == 0 {
         return emit(b"0");
     }
@@ -72,7 +75,10 @@ pub(crate) fn write_json_i64(v: i64, emit: &mut dyn FnMut(&[u8]) -> Result<(), (
 }
 
 /// Write a finite `f64` as a JSON number via `emit`. Returns `Err(())` for NaN/Inf.
-pub(crate) fn write_json_f64(v: f64, emit: &mut dyn FnMut(&[u8]) -> Result<(), ()>) -> Result<(), ()> {
+pub(crate) fn write_json_f64(
+    v: f64,
+    emit: &mut dyn FnMut(&[u8]) -> Result<(), ()>,
+) -> Result<(), ()> {
     if !v.is_finite() {
         return Err(());
     }
@@ -89,6 +95,14 @@ pub(crate) fn write_json_f64(v: f64, emit: &mut dyn FnMut(&[u8]) -> Result<(), (
 
 #[inline]
 pub(crate) fn write_json_str_vec(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.reserve(bytes.len() + 2);
+        out.push(b'"');
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        return;
+    }
     let _ = write_json_str(s, &mut |bytes| {
         out.extend_from_slice(bytes);
         Ok(())

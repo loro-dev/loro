@@ -5,10 +5,10 @@ use std::sync::Weak;
 use tracing::{instrument, warn};
 
 use generic_btree::BTree;
+use loro_common::FxHashMap;
 use loro_common::{
     CompactIdLp, ContainerID, IdFull, IdLp, LoroError, LoroResult, LoroValue, PeerID, ID,
 };
-use loro_common::FxHashMap;
 
 use crate::{
     configure::Configure,
@@ -1300,7 +1300,8 @@ impl MovableListDiffSink for NoEventDiffSink {
     #[inline(always)]
     fn on_value_updated(&mut self, _: &MovableListState, _: CompactIdLp) {}
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn on_pos_updated(
         &mut self,
         _: &MovableListState,
@@ -1313,7 +1314,8 @@ impl MovableListDiffSink for NoEventDiffSink {
         }
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn for_each_redundant(&self, mut f: impl FnMut(&CompactIdLp)) {
         for elem_id in &self.maybe_moved {
             f(elem_id);

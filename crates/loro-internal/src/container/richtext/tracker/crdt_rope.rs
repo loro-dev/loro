@@ -484,7 +484,7 @@ impl CrdtRope {
         mut updates: Vec<LeafUpdate>,
         on_diff_status: bool,
     ) -> Vec<LeafIndex> {
-        loro_common::compact_sort::sort_by_key(&mut updates, |x| x.leaf);
+        updates.sort_by_key(|x| x.leaf);
         // Coalesce adjacent updates that target the same leaf with the same
         // effect and contiguous id spans. A single large op is stored as many
         // fragments in `IdToCursor` (MAX_FRAGMENT_LEN each), so a checkout
@@ -668,7 +668,8 @@ impl BTreeTrait for CrdtRopeTrait {
     type CacheDiff = Cache;
     const USE_DIFF: bool = true;
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn calc_cache_internal(
         cache: &mut Self::Cache,
         caches: &[generic_btree::Child<Self>],
@@ -694,7 +695,8 @@ impl BTreeTrait for CrdtRopeTrait {
         Self::apply_cache_diff(diff1, diff2);
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn get_elem_cache(elem: &Self::Elem) -> Self::Cache {
         Cache {
             len: elem.activated_len() as i32,

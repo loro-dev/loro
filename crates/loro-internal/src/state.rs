@@ -16,8 +16,8 @@ use dead_containers_cache::{DeadContainersCache, ParentChainOutcome};
 use enum_as_inner::EnumAsInner;
 use enum_dispatch::enum_dispatch;
 use loro_common::{ContainerID, LoroError, LoroResult, TreeID, ID};
-use loro_delta::DeltaItem;
 use loro_common::{FxHashMap, FxHashSet};
+use loro_delta::DeltaItem;
 use smallvec::SmallVec;
 use tracing::{info_span, instrument, warn};
 
@@ -129,7 +129,8 @@ macro_rules! impl_additive_btree_trait {
             type CacheDiff = $cache;
             const USE_DIFF: bool = true;
 
-            #[inline]
+            #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+            #[cfg_attr(target_arch = "wasm32", inline)]
             fn calc_cache_internal(
                 cache: &mut Self::Cache,
                 caches: &[::generic_btree::Child<Self>],
@@ -2021,7 +2022,8 @@ impl DocState {
         Ok(())
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     #[allow(unused)]
     pub(crate) fn with_state<F, R>(&mut self, idx: ContainerIdx, f: F) -> R
     where
@@ -2032,7 +2034,8 @@ impl DocState {
         f(state)
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub(crate) fn with_state_mut<F, R>(&mut self, idx: ContainerIdx, f: F) -> R
     where
         F: FnOnce(&mut State) -> R,

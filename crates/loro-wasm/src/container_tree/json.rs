@@ -42,14 +42,22 @@ impl JsonSink {
     }
 
     fn wrapper(&mut self, kind: &str, id: Option<&ContainerID>) -> LoroResult<()> {
-        self.emit(Event::Object(if id.is_some() { 3 } else { 2 }))?;
-        self.emit(Event::Key("type"))?;
-        self.emit(Event::String(kind))?;
+        self.before_value();
+        self.output.reserve(64);
+        self.output.extend_from_slice(b"{\"type\":\"");
+        self.output.extend_from_slice(kind.as_bytes());
+        self.output.push(b'"');
         if let Some(id) = id {
-            self.emit(Event::Key("cid"))?;
-            self.emit(Event::String(&id.to_string()))?;
+            self.output.extend_from_slice(b",\"cid\":");
+            let cid = id.to_string();
+            crate::json_write::write_json_str_vec(&mut self.output, &cid);
         }
-        self.emit(Event::Key("value"))
+        self.output.extend_from_slice(b",\"value\":");
+        self.stack.push(Frame {
+            array: false,
+            first: false,
+        });
+        Ok(())
     }
 }
 

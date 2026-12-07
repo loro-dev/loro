@@ -19,12 +19,6 @@ mod macros;
 mod span;
 mod value;
 
-pub use error::{
-    LoroEncodeError, LoroError, LoroResult, LoroTreeError, MemoryLimitExceeded, MemoryLimitKind,
-};
-pub use internal_string::InternalString;
-#[cfg(feature = "logging")]
-pub use logging::log::*;
 #[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
 #[doc(hidden)]
 pub use compact_btree::{
@@ -37,9 +31,16 @@ pub use compact_map::{
     CompactHashMap as FxHashMap, CompactHashSet as FxHashSet, Entry as HashMapEntry,
     IntoIter as HashMapIntoIter, Iter as HashMapIter,
 };
+pub use error::{
+    LoroEncodeError, LoroError, LoroResult, LoroTreeError, MemoryLimitExceeded, MemoryLimitKind,
+};
+pub use internal_string::InternalString;
+#[cfg(feature = "logging")]
+pub use logging::log::*;
 #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
 #[doc(hidden)]
 pub use rustc_hash::{FxHashMap, FxHashSet};
+pub use span::*;
 #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
 #[doc(hidden)]
 pub use std::collections::{
@@ -47,7 +48,6 @@ pub use std::collections::{
     hash_map::{Entry as HashMapEntry, IntoIter as HashMapIntoIter, Iter as HashMapIter},
     BTreeMap as OrderedMap, BTreeSet as OrderedSet,
 };
-pub use span::*;
 #[cfg(feature = "wasm")]
 #[doc(hidden)]
 pub use value::wasm::try_convert as try_loro_value_to_js_value;
@@ -116,7 +116,7 @@ pub struct CompactId {
 /// every op header, snapshot, and event path.
 pub const MERGEABLE_NAMESPACE_PREFIX: &str = "🤝:";
 
-#[inline(never)]
+#[inline]
 pub fn write_uleb128(out: &mut Vec<u8>, mut val: u64) {
     loop {
         let mut byte = (val & 0x7f) as u8;

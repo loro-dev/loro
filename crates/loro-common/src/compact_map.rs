@@ -138,7 +138,10 @@ impl RawMap {
                 .slot_size
                 .checked_mul(cap)
                 .expect("hash map capacity overflow");
-            Some(Layout::from_size_align(data_bytes, ops.slot_align).expect("hash map layout overflow"))
+            Some(
+                Layout::from_size_align(data_bytes, ops.slot_align)
+                    .expect("hash map layout overflow"),
+            )
         };
 
         // SAFETY: `cap >= MIN_CAP > 0`.
@@ -177,7 +180,7 @@ impl RawMap {
         }
     }
 
-    #[inline(never)]
+    #[inline]
     unsafe fn find_slot(
         &self,
         slot_size: usize,
@@ -574,11 +577,7 @@ impl RawMap {
     }
 
     #[inline(never)]
-    unsafe fn clone_with(
-        &self,
-        ops: &MapOps,
-        clone_entry: unsafe fn(*const u8, *mut u8),
-    ) -> Self {
+    unsafe fn clone_with(&self, ops: &MapOps, clone_entry: unsafe fn(*const u8, *mut u8)) -> Self {
         if self.len == 0 {
             return Self::empty();
         }
@@ -600,10 +599,7 @@ impl RawMap {
             }
         }
 
-        let guard = Guard {
-            raw: &mut out,
-            ops,
-        };
+        let guard = Guard { raw: &mut out, ops };
         let mask = new_cap - 1;
         for i in 0..self.cap {
             let tag = unsafe { *self.ctrl.add(i) };
@@ -801,8 +797,12 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
         let q_ptr: *const u8 = (&key as *const &Q).cast();
         // SAFETY: `q_ptr` points to `&Q` on the stack for the duration of the call.
         unsafe {
-            self.raw
-                .find_slot(size_of::<EntryPair<K, V>>(), hash, q_ptr, Self::eq_borrowed::<Q>)
+            self.raw.find_slot(
+                size_of::<EntryPair<K, V>>(),
+                hash,
+                q_ptr,
+                Self::eq_borrowed::<Q>,
+            )
         }
     }
 
@@ -1721,7 +1721,13 @@ impl<T: Eq + Hash> CompactHashSet<T> {
         // SAFETY: `slot` is vacant (`EMPTY` or `DELETED`).
         unsafe {
             let dst = self.0.raw.data.cast::<EntryPair<T, ()>>().add(slot);
-            ptr::write(dst, EntryPair { key: value, val: () });
+            ptr::write(
+                dst,
+                EntryPair {
+                    key: value,
+                    val: (),
+                },
+            );
             self.0.raw.commit_insert(slot, hash, was_empty);
         }
         None
@@ -1941,7 +1947,8 @@ impl<'de, T: Eq + Hash + Deserialize<'de>> Deserialize<'de> for CompactHashSet<T
                 f.write_str("a set")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut set = CompactHashSet::with_capacity(access.size_hint().unwrap_or(0).min(4096));
+                let mut set =
+                    CompactHashSet::with_capacity(access.size_hint().unwrap_or(0).min(4096));
                 while let Some(v) = access.next_element()? {
                     set.insert(v);
                 }
@@ -2036,7 +2043,12 @@ mod tests {
             let map = CompactHashMap::<u32, u32>::with_capacity(len);
             let expected_exact =
                 len == 3 || (len >= 7 && len.is_multiple_of(7) && (len / 7).is_power_of_two());
-            assert_eq!(map.capacity() == len && len > 0, expected_exact, "len={len}, cap={}", map.capacity());
+            assert_eq!(
+                map.capacity() == len && len > 0,
+                expected_exact,
+                "len={len}, cap={}",
+                map.capacity()
+            );
         }
     }
 
@@ -2150,7 +2162,8 @@ mod tests {
 
     #[test]
     fn with_capacity_and_reserve_overflow_panic_fast() {
-        let res = std::panic::catch_unwind(|| CompactHashMap::<u64, u64>::with_capacity(usize::MAX));
+        let res =
+            std::panic::catch_unwind(|| CompactHashMap::<u64, u64>::with_capacity(usize::MAX));
         assert!(res.is_err());
 
         let mut set = CompactHashSet::<u8>::new();
@@ -2190,7 +2203,13 @@ mod tests {
             assert_eq!(map.get(k).unwrap().id, *k);
             // Re-inserting an already-present key must overwrite, never duplicate.
             assert!(map
-                .insert(*k, Bomb { id: *k, panic_on: usize::MAX })
+                .insert(
+                    *k,
+                    Bomb {
+                        id: *k,
+                        panic_on: usize::MAX
+                    }
+                )
                 .is_some());
         }
         assert_eq!(map.len(), map.iter().count());

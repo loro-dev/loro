@@ -13,11 +13,7 @@ unsafe fn swap_bytes(base: *mut u8, elem_size: usize, i: usize, j: usize) {
     // SAFETY: Caller guarantees `i < len`, `j < len`, `i != j`, and `base` points to a
     // contiguous initialized array of `len` elements of size `elem_size` bytes.
     unsafe {
-        ptr::swap_nonoverlapping(
-            base.add(i * elem_size),
-            base.add(j * elem_size),
-            elem_size,
-        );
+        ptr::swap_nonoverlapping(base.add(i * elem_size), base.add(j * elem_size), elem_size);
     }
 }
 
@@ -36,12 +32,7 @@ unsafe fn insertion_sort_raw(
         while j > 0 {
             // SAFETY: `j - 1 < j < len` and `base` spans `len * elem_size` bytes; no
             // mutable reference exists to `base` while `cmp` inspects shared elements.
-            let ord = unsafe {
-                cmp(
-                    base.add((j - 1) * elem_size),
-                    base.add(j * elem_size),
-                )
-            };
+            let ord = unsafe { cmp(base.add((j - 1) * elem_size), base.add(j * elem_size)) };
             if ord != Ordering::Greater {
                 break;
             }
@@ -96,6 +87,28 @@ unsafe fn sift_down_raw(
 }
 
 /// # Safety
+/// `base` must point to a valid allocation holding `len` contiguous initialized elements of size
+/// `elem_size` bytes, and `cmp` must only read its `*const u8` arguments inside that slice.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[inline(never)]
+unsafe fn is_sorted_raw(
+    base: *const u8,
+    len: usize,
+    elem_size: usize,
+    cmp: &mut dyn FnMut(*const u8, *const u8) -> Ordering,
+) -> bool {
+    for i in 1..len {
+        // SAFETY: `i - 1 < i < len` and `base` spans `len * elem_size` bytes.
+        if unsafe { cmp(base.add((i - 1) * elem_size), base.add(i * elem_size)) }
+            == Ordering::Greater
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// # Safety
 /// `base` must point to a valid, writable allocation holding `len` contiguous initialized
 /// elements of size `elem_size` bytes (`len * elem_size` addressable), and `cmp` must treat
 /// each `*const u8` argument as an immutable pointer to an element in that slice.
@@ -113,6 +126,10 @@ pub(crate) unsafe fn heapsort_raw(
     if len <= 16 {
         // SAFETY: Caller guarantees `base` spans `len * elem_size` bytes; `aux_base` is null.
         unsafe { insertion_sort_raw(base, len, elem_size, ptr::null_mut(), 0, cmp) };
+        return;
+    }
+    // SAFETY: Caller guarantees `base` spans `len * elem_size` bytes.
+    if unsafe { is_sorted_raw(base, len, elem_size, cmp) } {
         return;
     }
     for start in (0..len / 2).rev() {
@@ -151,28 +168,61 @@ pub(crate) unsafe fn mergesort_indices_raw(
         unsafe { insertion_sort_raw(base, len, elem_size, aux_base, aux_size, cmp) };
         return;
     }
+    // SAFETY: Caller guarantees `base` spans `len * elem_size` bytes.
+    if unsafe { is_sorted_raw(base, len, elem_size, cmp) } {
+        return;
+    }
 
+    const RUN: usize = 16;
     let mut idx: Vec<usize> = (0..len).collect();
     let mut tmp: Vec<usize> = vec![0; len];
-    let mut width = 1usize;
+    let mut chunk_start = 0usize;
+    while chunk_start < len {
+        let chunk_end = (chunk_start + RUN).min(len);
+        for i in (chunk_start + 1)..chunk_end {
+            let mut j = i;
+            while j > chunk_start {
+                // SAFETY: `idx[j - 1]` and `idx[j]` are valid indices in `0..len`.
+                let ord = unsafe {
+                    cmp(
+                        base.add(idx[j - 1] * elem_size),
+                        base.add(idx[j] * elem_size),
+                    )
+                };
+                if ord != Ordering::Greater {
+                    break;
+                }
+                idx.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        chunk_start = chunk_end;
+    }
+
+    let mut width = RUN;
     while width < len {
         let mut start = 0usize;
         while start < len {
             let mid = (start + width).min(len);
             let end = (mid + width).min(len);
-            if mid < end {
+            // Skip merging when adjacent runs are already ordered, preserving stability.
+            // SAFETY: `idx[mid - 1]` and `idx[mid]` are valid indices in `0..len` when `mid < end`.
+            if mid < end
+                && unsafe {
+                    cmp(
+                        base.add(idx[mid - 1] * elem_size),
+                        base.add(idx[mid] * elem_size),
+                    )
+                } == Ordering::Greater
+            {
                 let mut l = start;
                 let mut r = mid;
                 let mut k = start;
                 while l < mid && r < end {
                     // Take left on Equal to preserve stability.
                     // SAFETY: `idx[l]` and `idx[r]` are valid indices in `0..len`.
-                    let ord = unsafe {
-                        cmp(
-                            base.add(idx[l] * elem_size),
-                            base.add(idx[r] * elem_size),
-                        )
-                    };
+                    let ord =
+                        unsafe { cmp(base.add(idx[l] * elem_size), base.add(idx[r] * elem_size)) };
                     if ord != Ordering::Greater {
                         tmp[k] = idx[l];
                         l += 1;
@@ -393,9 +443,7 @@ mod tests {
     #[test]
     fn compact_sort_edge_and_large_cases() {
         for len in [0usize, 1, 2, 15, 16, 17, 18, 100, 1000] {
-            let pattern: Vec<i32> = (0..len as i32)
-                .map(|i| ((i * 73 + 19) % 41) - 20)
-                .collect();
+            let pattern: Vec<i32> = (0..len as i32).map(|i| ((i * 73 + 19) % 41) - 20).collect();
 
             // Unstable heapsort against std
             for input in [
@@ -412,31 +460,36 @@ mod tests {
             }
 
             // Stable mergesort with (key, original_index) pairs
-            let pairs: Vec<(i32, usize)> =
-                pattern.iter().copied().enumerate().map(|(idx, k)| (k, idx)).collect();
+            let pairs: Vec<(i32, usize)> = pattern
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(idx, k)| (k, idx))
+                .collect();
             let mut got_pairs = pairs.clone();
             let mut expected_pairs = pairs;
             run_mergesort(&mut got_pairs, |a, b| a.0.cmp(&b.0));
             expected_pairs.sort_by_key(|a| a.0);
-            assert_eq!(got_pairs, expected_pairs, "mergesort stability mismatch at len={len}");
+            assert_eq!(
+                got_pairs, expected_pairs,
+                "mergesort stability mismatch at len={len}"
+            );
         }
     }
 
     #[test]
     fn compact_sort_cached_key_logic_is_stable_and_calls_once() {
         for len in [0usize, 5, 16, 17, 64] {
-            let mut slice: Vec<(i32, usize)> = (0..len)
-                .map(|i| (((i * 11 + 3) % 7) as i32, i))
-                .collect();
+            let mut slice: Vec<(i32, usize)> =
+                (0..len).map(|i| (((i * 11 + 3) % 7) as i32, i)).collect();
             let mut calls = 0usize;
             run_cached_key(&mut slice, |(k, _)| {
                 calls += 1;
                 *k
             });
             assert_eq!(calls, len);
-            let mut expected: Vec<(i32, usize)> = (0..len)
-                .map(|i| (((i * 11 + 3) % 7) as i32, i))
-                .collect();
+            let mut expected: Vec<(i32, usize)> =
+                (0..len).map(|i| (((i * 11 + 3) % 7) as i32, i)).collect();
             expected.sort_by_key(|(k, _)| *k);
             assert_eq!(slice, expected);
         }
