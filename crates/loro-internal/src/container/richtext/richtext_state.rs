@@ -7,7 +7,7 @@ use loro_common::{
     Counter, IdFull, IdLp, IdSpan, InternalString, LoroError, LoroResult, LoroValue, ID,
 };
 use query::{ByteQuery, ByteQueryT};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use serde::{ser::SerializeStruct, Serialize};
 use smallvec::SmallVec;
 use std::{
@@ -178,9 +178,9 @@ impl<'a> Decider<'a> {
         if self.ans.keep.is_empty() {
             return None;
         }
-        self.ans
-            .marks
-            .sort_by(|a, b| (a.start, &a.key).cmp(&(b.start, &b.key)));
+        loro_common::compact_sort::sort_by(&mut self.ans.marks, |a, b| {
+            (a.start, &a.key).cmp(&(b.start, &b.key))
+        });
         Some(self.ans)
     }
 }
@@ -2097,7 +2097,7 @@ impl RichtextState {
             return Err(LoroError::OutOfBound {
                 pos: pos + len,
                 len: self.len_event(),
-                info: format!("Position: {}:{}", file!(), line!()).into_boxed_str(),
+                info: crate::utils::source_position_info!(file!(), line!()),
             });
         }
 
@@ -2410,7 +2410,7 @@ impl RichtextState {
 
         let merge_ranges = |mut ranges: Vec<Range<usize>>| -> Vec<Range<usize>> {
             ranges.retain(|r| r.start < r.end);
-            ranges.sort_unstable_by_key(|w| w.start);
+            loro_common::compact_sort::sort_unstable_by_key(&mut ranges, |w| w.start);
             let mut merged: Vec<Range<usize>> = Vec::new();
             for w in ranges {
                 match merged.last_mut() {

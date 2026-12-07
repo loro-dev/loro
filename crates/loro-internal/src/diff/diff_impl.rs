@@ -16,7 +16,7 @@
 //! Brandon Williams.
 use crate::change::get_sys_timestamp;
 use loro_common::LoroError;
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::iter::zip;

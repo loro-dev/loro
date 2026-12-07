@@ -21,7 +21,7 @@
 
 use super::*;
 use crate::{event::Index, state::ContainerState};
-use rustc_hash::FxHashSet;
+use loro_common::FxHashSet;
 use std::ops::Range;
 
 /// Pass 1 output of [`MovableListHandler::apply_delta`].
@@ -142,7 +142,7 @@ impl MovableListHandler {
                     claims.push(claim);
                 }
             }
-            claimed.sort_unstable();
+            loro_common::compact_sort::sort_unstable(&mut claimed);
         }
 
         Ok(MovePlan {

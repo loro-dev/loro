@@ -14,7 +14,6 @@ use crate::{
     OpLog, VersionVector,
 };
 use either::Either;
-use itertools::Itertools;
 use json::{JsonChange, JsonOpContent, JsonSchema};
 use loro_common::{
     ContainerID, ContainerType, Counter, HasCounterSpan, HasId, IdLp, IdSpan, LoroError,
@@ -147,7 +146,7 @@ fn init_encode<'s, 'a: 's>(
             diff_changes.push(Either::Left(change));
         }
     }
-    diff_changes.sort_by_key(|x| match x {
+    loro_common::compact_sort::sort_by_key(&mut diff_changes, |x| match x {
         Either::Left(c) => c.lamport,
         Either::Right(c) => c.lamport,
     });
@@ -446,14 +445,14 @@ pub(crate) fn encode_change(
             content: op,
         });
     }
+    let mut deps: Vec<ID> = change.deps.iter().collect();
+    // Make sure the order is deterministic
+    loro_common::compact_sort::sort(&mut deps);
     json::JsonChange {
         id: peer_register.map_id(*change.id).unwrap(),
         ops,
-        deps: change
-            .deps
-            .iter()
-            // Make sure the order is deterministic
-            .sorted()
+        deps: deps
+            .into_iter()
             .map(|id| peer_register.map_id(id).unwrap())
             .collect(),
         lamport: *change.lamport,
@@ -998,7 +997,7 @@ pub mod json {
         pub schema_version: u8,
         #[serde(with = "self::serde_impl::frontiers")]
         pub start_version: Frontiers,
-        #[serde(with = "self::serde_impl::peer_id")]
+        #[serde(default, with = "self::serde_impl::peer_id")]
         pub peers: Option<Vec<PeerID>>,
         pub changes: Vec<JsonChange>,
     }
@@ -1041,15 +1040,13 @@ pub mod json {
         pub counter: i32,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(untagged)]
+    #[derive(Debug, Clone)]
     pub enum JsonOpContent {
         List(ListOp),
         MovableList(MovableListOp),
         Map(MapOp),
         Text(TextOp),
         Tree(TreeOp),
-        // #[serde(with = "self::serde_impl::future_op")]
         Future(FutureOpWrapper),
     }
 
@@ -1066,25 +1063,21 @@ pub mod json {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone)]
     pub struct FutureOpWrapper {
-        #[serde(flatten)]
         pub value: FutureOp,
         pub prop: i32,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum ListOp {
         Insert {
             pos: u32,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_values")]
             value: Vec<LoroValue>,
         },
         Delete {
             pos: i32,
             len: i32,
-            #[serde(with = "self::serde_impl::id")]
             start_id: ID,
         },
     }
@@ -1098,30 +1091,24 @@ pub mod json {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum MovableListOp {
         Insert {
             pos: u32,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_values")]
             value: Vec<LoroValue>,
         },
         Delete {
             pos: i32,
             len: i32,
-            #[serde(with = "self::serde_impl::id")]
             start_id: ID,
         },
         Move {
             from: u32,
             to: u32,
-            #[serde(with = "self::serde_impl::idlp")]
             elem_id: IdLp,
         },
         Set {
-            #[serde(with = "self::serde_impl::idlp")]
             elem_id: IdLp,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_value")]
             value: LoroValue,
         },
     }
@@ -1137,21 +1124,13 @@ pub mod json {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum MapOp {
-        Insert {
-            key: String,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_value")]
-            value: LoroValue,
-        },
-        Delete {
-            key: String,
-        },
+        Insert { key: String, value: LoroValue },
+        Delete { key: String },
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum TextOp {
         Insert {
             pos: u32,
@@ -1160,14 +1139,12 @@ pub mod json {
         Delete {
             pos: i32,
             len: i32,
-            #[serde(with = "self::serde_impl::id")]
             start_id: ID,
         },
         Mark {
             start: u32,
             end: u32,
             style_key: String,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_value")]
             style_value: LoroValue,
             info: u8,
         },
@@ -1185,33 +1162,24 @@ pub mod json {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum TreeOp {
         Create {
-            #[serde(with = "self::serde_impl::tree_id")]
             target: TreeID,
-            #[serde(with = "self::serde_impl::option_tree_id")]
             parent: Option<TreeID>,
-            #[serde(default, with = "self::serde_impl::fractional_index")]
             fractional_index: FractionalIndex,
         },
         Move {
-            #[serde(with = "self::serde_impl::tree_id")]
             target: TreeID,
-            #[serde(with = "self::serde_impl::option_tree_id")]
             parent: Option<TreeID>,
-            #[serde(default, with = "self::serde_impl::fractional_index")]
             fractional_index: FractionalIndex,
         },
         Delete {
-            #[serde(with = "self::serde_impl::tree_id")]
             target: TreeID,
         },
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum FutureOp {
         #[cfg(feature = "counter")]
         Counter(OwnedValue),
@@ -1220,12 +1188,16 @@ pub mod json {
 
     mod serde_impl {
 
-        use loro_common::{encode_loro_binary_string, ContainerID, ContainerType};
+        use loro_common::{
+            encode_loro_binary_string, ContainerID, ContainerType, IdLp, LoroValue, TreeID, ID,
+        };
+        use super::FractionalIndex;
         use serde::{
-            de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
-            ser::SerializeStruct,
+            de::{DeserializeOwned, DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
+            ser::{SerializeMap, SerializeStruct},
             Deserialize, Deserializer, Serialize, Serializer,
         };
+        use serde_json::{Map, Value};
 
         #[allow(unused_imports)]
         use crate::encoding::OwnedValue;
@@ -1445,43 +1417,535 @@ pub mod json {
             }
         }
 
+        struct DisplayStr<'a, T: std::fmt::Display>(&'a T);
+        impl<T: std::fmt::Display> Serialize for DisplayStr<'_, T> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(&self.0.to_string())
+            }
+        }
+
+        struct OptDisplayStr<'a, T: std::fmt::Display>(&'a Option<T>);
+        impl<T: std::fmt::Display> Serialize for OptDisplayStr<'_, T> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self.0 {
+                    Some(v) => s.serialize_str(&v.to_string()),
+                    None => s.serialize_none(),
+                }
+            }
+        }
+
+        struct JsonSchemaValueRef<'a>(&'a LoroValue);
+        impl Serialize for JsonSchemaValueRef<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                loro_common::serialize_json_schema_value(self.0, s)
+            }
+        }
+
+        struct JsonSchemaValuesRef<'a>(&'a [LoroValue]);
+        impl Serialize for JsonSchemaValuesRef<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                loro_common::serialize_json_schema_values(self.0, s)
+            }
+        }
+
+        fn take_object<E: Error>(value: Value) -> Result<Map<String, Value>, E> {
+            match value {
+                Value::Object(map) => Ok(map),
+                _ => Err(E::custom("expected JSON object")),
+            }
+        }
+
+        fn take_field<T: DeserializeOwned, E: Error>(
+            map: &mut Map<String, Value>,
+            field: &'static str,
+        ) -> Result<T, E> {
+            let val = map.remove(field).ok_or_else(|| E::missing_field(field))?;
+            serde_json::from_value(val).map_err(E::custom)
+        }
+
+        fn take_str_field<E: Error>(
+            map: &mut Map<String, Value>,
+            field: &'static str,
+        ) -> Result<String, E> {
+            match map.remove(field).ok_or_else(|| E::missing_field(field))? {
+                Value::String(s) => Ok(s),
+                _ => Err(E::custom(format!("expected string for field `{field}`"))),
+            }
+        }
+
+        fn take_parsed<T, E: Error>(
+            map: &mut Map<String, Value>,
+            field: &'static str,
+            err_msg: &'static str,
+        ) -> Result<T, E>
+        where
+            T: for<'a> TryFrom<&'a str>,
+        {
+            let s = take_str_field(map, field)?;
+            T::try_from(s.as_str()).map_err(|_| E::custom(err_msg))
+        }
+
+        fn take_opt_tree_id<E: Error>(
+            map: &mut Map<String, Value>,
+            field: &'static str,
+        ) -> Result<Option<TreeID>, E> {
+            match map.remove(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => TreeID::try_from(s.as_str())
+                    .map(Some)
+                    .map_err(|_| E::custom("invalid TreeID format")),
+                Some(_) => Err(E::custom(format!("expected string or null for `{field}`"))),
+            }
+        }
+
+        fn hex_nibble<E: Error>(b: u8) -> Result<u8, E> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(E::custom("invalid fractional index hex")),
+            }
+        }
+
+        fn parse_fractional_index_hex<E: Error>(s: &str) -> Result<FractionalIndex, E> {
+            let raw = s.as_bytes();
+            if !raw.len().is_multiple_of(2) {
+                return Err(E::custom("invalid fractional index hex length"));
+            }
+            let mut bytes = Vec::with_capacity(raw.len() / 2);
+            for pair in raw.chunks_exact(2) {
+                let hi = hex_nibble(pair[0])?;
+                let lo = hex_nibble(pair[1])?;
+                bytes.push((hi << 4) | lo);
+            }
+            Ok(FractionalIndex::from_bytes(bytes))
+        }
+
+        fn take_fractional_index<E: Error>(map: &mut Map<String, Value>) -> Result<FractionalIndex, E> {
+            match map.remove("fractional_index") {
+                None | Some(Value::Null) => Ok(FractionalIndex::default()),
+                Some(Value::String(s)) => parse_fractional_index_hex(&s),
+                Some(_) => Err(E::custom("expected string for field `fractional_index`")),
+            }
+        }
+
+        fn list_op_from_value<E: Error>(value: Value) -> Result<super::ListOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "insert" => Ok(super::ListOp::Insert {
+                    pos: take_field(&mut map, "pos")?,
+                    value: take_field(&mut map, "value")?,
+                }),
+                "delete" => Ok(super::ListOp::Delete {
+                    pos: take_field(&mut map, "pos")?,
+                    len: take_field(&mut map, "len")?,
+                    start_id: take_parsed::<ID, E>(&mut map, "start_id", "invalid ID format")?,
+                }),
+                _ => Err(E::unknown_variant(&ty, &["insert", "delete"])),
+            }
+        }
+
+        fn movable_list_op_from_value<E: Error>(value: Value) -> Result<super::MovableListOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "insert" => Ok(super::MovableListOp::Insert {
+                    pos: take_field(&mut map, "pos")?,
+                    value: take_field(&mut map, "value")?,
+                }),
+                "delete" => Ok(super::MovableListOp::Delete {
+                    pos: take_field(&mut map, "pos")?,
+                    len: take_field(&mut map, "len")?,
+                    start_id: take_parsed::<ID, E>(&mut map, "start_id", "invalid ID format")?,
+                }),
+                "move" => Ok(super::MovableListOp::Move {
+                    from: take_field(&mut map, "from")?,
+                    to: take_field(&mut map, "to")?,
+                    elem_id: take_parsed::<IdLp, E>(&mut map, "elem_id", "invalid IdLp format")?,
+                }),
+                "set" => Ok(super::MovableListOp::Set {
+                    elem_id: take_parsed::<IdLp, E>(&mut map, "elem_id", "invalid IdLp format")?,
+                    value: take_field(&mut map, "value")?,
+                }),
+                _ => Err(E::unknown_variant(&ty, &["insert", "delete", "move", "set"])),
+            }
+        }
+
+        fn map_op_from_value<E: Error>(value: Value) -> Result<super::MapOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "insert" => Ok(super::MapOp::Insert {
+                    key: take_str_field(&mut map, "key")?,
+                    value: take_field(&mut map, "value")?,
+                }),
+                "delete" => Ok(super::MapOp::Delete {
+                    key: take_str_field(&mut map, "key")?,
+                }),
+                _ => Err(E::unknown_variant(&ty, &["insert", "delete"])),
+            }
+        }
+
+        fn text_op_from_value<E: Error>(value: Value) -> Result<super::TextOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "insert" => Ok(super::TextOp::Insert {
+                    pos: take_field(&mut map, "pos")?,
+                    text: take_str_field(&mut map, "text")?,
+                }),
+                "delete" => Ok(super::TextOp::Delete {
+                    pos: take_field(&mut map, "pos")?,
+                    len: take_field(&mut map, "len")?,
+                    start_id: take_parsed::<ID, E>(&mut map, "start_id", "invalid ID format")?,
+                }),
+                "mark" => Ok(super::TextOp::Mark {
+                    start: take_field(&mut map, "start")?,
+                    end: take_field(&mut map, "end")?,
+                    style_key: take_str_field(&mut map, "style_key")?,
+                    style_value: take_field(&mut map, "style_value")?,
+                    info: take_field(&mut map, "info")?,
+                }),
+                "mark_end" => Ok(super::TextOp::MarkEnd),
+                _ => Err(E::unknown_variant(&ty, &["insert", "delete", "mark", "mark_end"])),
+            }
+        }
+
+        fn tree_op_from_value<E: Error>(value: Value) -> Result<super::TreeOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "create" => Ok(super::TreeOp::Create {
+                    target: take_parsed::<TreeID, E>(&mut map, "target", "invalid TreeID format")?,
+                    parent: take_opt_tree_id(&mut map, "parent")?,
+                    fractional_index: take_fractional_index(&mut map)?,
+                }),
+                "move" => Ok(super::TreeOp::Move {
+                    target: take_parsed::<TreeID, E>(&mut map, "target", "invalid TreeID format")?,
+                    parent: take_opt_tree_id(&mut map, "parent")?,
+                    fractional_index: take_fractional_index(&mut map)?,
+                }),
+                "delete" => Ok(super::TreeOp::Delete {
+                    target: take_parsed::<TreeID, E>(&mut map, "target", "invalid TreeID format")?,
+                }),
+                _ => Err(E::unknown_variant(&ty, &["create", "move", "delete"])),
+            }
+        }
+
+        fn future_op_from_map<E: Error>(mut map: Map<String, Value>) -> Result<super::FutureOp, E> {
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                #[cfg(feature = "counter")]
+                "counter" => serde_json::from_value::<OwnedValue>(Value::Object(map))
+                    .map(super::FutureOp::Counter)
+                    .map_err(E::custom),
+                "unknown" => serde_json::from_value::<OwnedValue>(Value::Object(map))
+                    .map(super::FutureOp::Unknown)
+                    .map_err(E::custom),
+                _ => Err(E::unknown_variant(&ty, &["counter", "unknown"])),
+            }
+        }
+
+        fn future_op_wrapper_from_value<E: Error>(value: Value) -> Result<super::FutureOpWrapper, E> {
+            let mut map = take_object(value)?;
+            let prop: i32 = take_field(&mut map, "prop")?;
+            let value = future_op_from_map(map)?;
+            Ok(super::FutureOpWrapper { value, prop })
+        }
+
+        impl Serialize for super::JsonOpContent {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    super::JsonOpContent::List(v) => v.serialize(s),
+                    super::JsonOpContent::MovableList(v) => v.serialize(s),
+                    super::JsonOpContent::Map(v) => v.serialize(s),
+                    super::JsonOpContent::Text(v) => v.serialize(s),
+                    super::JsonOpContent::Tree(v) => v.serialize(s),
+                    super::JsonOpContent::Future(v) => v.serialize(s),
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::JsonOpContent {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let value = BufferedJsonValue::deserialize(d)?.0;
+                list_op_from_value::<D::Error>(value.clone())
+                    .map(super::JsonOpContent::List)
+                    .or_else(|_| movable_list_op_from_value::<D::Error>(value.clone()).map(super::JsonOpContent::MovableList))
+                    .or_else(|_| map_op_from_value::<D::Error>(value.clone()).map(super::JsonOpContent::Map))
+                    .or_else(|_| text_op_from_value::<D::Error>(value.clone()).map(super::JsonOpContent::Text))
+                    .or_else(|_| tree_op_from_value::<D::Error>(value.clone()).map(super::JsonOpContent::Tree))
+                    .or_else(|_| future_op_wrapper_from_value::<D::Error>(value).map(super::JsonOpContent::Future))
+            }
+        }
+
+        impl Serialize for super::ListOp {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    super::ListOp::Insert { pos, value } => {
+                        let mut m = s.serialize_map(Some(3))?;
+                        m.serialize_entry("type", "insert")?;
+                        m.serialize_entry("pos", pos)?;
+                        m.serialize_entry("value", &JsonSchemaValuesRef(value))?;
+                        m.end()
+                    }
+                    super::ListOp::Delete { pos, len, start_id } => {
+                        let mut m = s.serialize_map(Some(4))?;
+                        m.serialize_entry("type", "delete")?;
+                        m.serialize_entry("pos", pos)?;
+                        m.serialize_entry("len", len)?;
+                        m.serialize_entry("start_id", &DisplayStr(start_id))?;
+                        m.end()
+                    }
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::ListOp {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                list_op_from_value(BufferedJsonValue::deserialize(d)?.0)
+            }
+        }
+
+        impl Serialize for super::MovableListOp {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    super::MovableListOp::Insert { pos, value } => {
+                        let mut m = s.serialize_map(Some(3))?;
+                        m.serialize_entry("type", "insert")?;
+                        m.serialize_entry("pos", pos)?;
+                        m.serialize_entry("value", &JsonSchemaValuesRef(value))?;
+                        m.end()
+                    }
+                    super::MovableListOp::Delete { pos, len, start_id } => {
+                        let mut m = s.serialize_map(Some(4))?;
+                        m.serialize_entry("type", "delete")?;
+                        m.serialize_entry("pos", pos)?;
+                        m.serialize_entry("len", len)?;
+                        m.serialize_entry("start_id", &DisplayStr(start_id))?;
+                        m.end()
+                    }
+                    super::MovableListOp::Move { from, to, elem_id } => {
+                        let mut m = s.serialize_map(Some(4))?;
+                        m.serialize_entry("type", "move")?;
+                        m.serialize_entry("from", from)?;
+                        m.serialize_entry("to", to)?;
+                        m.serialize_entry("elem_id", &DisplayStr(elem_id))?;
+                        m.end()
+                    }
+                    super::MovableListOp::Set { elem_id, value } => {
+                        let mut m = s.serialize_map(Some(3))?;
+                        m.serialize_entry("type", "set")?;
+                        m.serialize_entry("elem_id", &DisplayStr(elem_id))?;
+                        m.serialize_entry("value", &JsonSchemaValueRef(value))?;
+                        m.end()
+                    }
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::MovableListOp {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                movable_list_op_from_value(BufferedJsonValue::deserialize(d)?.0)
+            }
+        }
+
+        impl Serialize for super::MapOp {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    super::MapOp::Insert { key, value } => {
+                        let mut m = s.serialize_map(Some(3))?;
+                        m.serialize_entry("type", "insert")?;
+                        m.serialize_entry("key", key)?;
+                        m.serialize_entry("value", &JsonSchemaValueRef(value))?;
+                        m.end()
+                    }
+                    super::MapOp::Delete { key } => {
+                        let mut m = s.serialize_map(Some(2))?;
+                        m.serialize_entry("type", "delete")?;
+                        m.serialize_entry("key", key)?;
+                        m.end()
+                    }
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::MapOp {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                map_op_from_value(BufferedJsonValue::deserialize(d)?.0)
+            }
+        }
+
+        impl Serialize for super::TextOp {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    super::TextOp::Insert { pos, text } => {
+                        let mut m = s.serialize_map(Some(3))?;
+                        m.serialize_entry("type", "insert")?;
+                        m.serialize_entry("pos", pos)?;
+                        m.serialize_entry("text", text)?;
+                        m.end()
+                    }
+                    super::TextOp::Delete { pos, len, start_id } => {
+                        let mut m = s.serialize_map(Some(4))?;
+                        m.serialize_entry("type", "delete")?;
+                        m.serialize_entry("pos", pos)?;
+                        m.serialize_entry("len", len)?;
+                        m.serialize_entry("start_id", &DisplayStr(start_id))?;
+                        m.end()
+                    }
+                    super::TextOp::Mark {
+                        start,
+                        end,
+                        style_key,
+                        style_value,
+                        info,
+                    } => {
+                        let mut m = s.serialize_map(Some(6))?;
+                        m.serialize_entry("type", "mark")?;
+                        m.serialize_entry("start", start)?;
+                        m.serialize_entry("end", end)?;
+                        m.serialize_entry("style_key", style_key)?;
+                        m.serialize_entry("style_value", &JsonSchemaValueRef(style_value))?;
+                        m.serialize_entry("info", info)?;
+                        m.end()
+                    }
+                    super::TextOp::MarkEnd => {
+                        let mut m = s.serialize_map(Some(1))?;
+                        m.serialize_entry("type", "mark_end")?;
+                        m.end()
+                    }
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::TextOp {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                text_op_from_value(BufferedJsonValue::deserialize(d)?.0)
+            }
+        }
+
+        impl Serialize for super::TreeOp {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    super::TreeOp::Create {
+                        target,
+                        parent,
+                        fractional_index,
+                    } => {
+                        let mut m = s.serialize_map(Some(4))?;
+                        m.serialize_entry("type", "create")?;
+                        m.serialize_entry("target", &DisplayStr(target))?;
+                        m.serialize_entry("parent", &OptDisplayStr(parent))?;
+                        m.serialize_entry("fractional_index", &DisplayStr(fractional_index))?;
+                        m.end()
+                    }
+                    super::TreeOp::Move {
+                        target,
+                        parent,
+                        fractional_index,
+                    } => {
+                        let mut m = s.serialize_map(Some(4))?;
+                        m.serialize_entry("type", "move")?;
+                        m.serialize_entry("target", &DisplayStr(target))?;
+                        m.serialize_entry("parent", &OptDisplayStr(parent))?;
+                        m.serialize_entry("fractional_index", &DisplayStr(fractional_index))?;
+                        m.end()
+                    }
+                    super::TreeOp::Delete { target } => {
+                        let mut m = s.serialize_map(Some(2))?;
+                        m.serialize_entry("type", "delete")?;
+                        m.serialize_entry("target", &DisplayStr(target))?;
+                        m.end()
+                    }
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::TreeOp {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                tree_op_from_value(BufferedJsonValue::deserialize(d)?.0)
+            }
+        }
+
+        impl Serialize for super::FutureOp {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut m = s.serialize_map(None)?;
+                match self {
+                    #[cfg(feature = "counter")]
+                    super::FutureOp::Counter(v) => {
+                        m.serialize_entry("type", "counter")?;
+                        v.serialize_fields(&mut m)?;
+                    }
+                    super::FutureOp::Unknown(v) => {
+                        m.serialize_entry("type", "unknown")?;
+                        v.serialize_fields(&mut m)?;
+                    }
+                }
+                m.end()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::FutureOp {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let map = take_object(BufferedJsonValue::deserialize(d)?.0)?;
+                future_op_from_map(map)
+            }
+        }
+
+        impl Serialize for super::FutureOpWrapper {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut m = s.serialize_map(None)?;
+                match &self.value {
+                    #[cfg(feature = "counter")]
+                    super::FutureOp::Counter(v) => {
+                        m.serialize_entry("type", "counter")?;
+                        v.serialize_fields(&mut m)?;
+                    }
+                    super::FutureOp::Unknown(v) => {
+                        m.serialize_entry("type", "unknown")?;
+                        v.serialize_fields(&mut m)?;
+                    }
+                }
+                m.serialize_entry("prop", &self.prop)?;
+                m.end()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::FutureOpWrapper {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                future_op_wrapper_from_value(BufferedJsonValue::deserialize(d)?.0)
+            }
+        }
+
         fn json_op_content_from_value<E: Error>(
             container: &ContainerID,
             value: serde_json::Value,
         ) -> Result<super::JsonOpContent, E> {
             match container.container_type() {
-                ContainerType::List => serde_json::from_value(value)
-                    .map(super::JsonOpContent::List)
-                    .map_err(E::custom),
-                ContainerType::MovableList => serde_json::from_value(value)
-                    .map(super::JsonOpContent::MovableList)
-                    .map_err(E::custom),
-                ContainerType::Map => serde_json::from_value(value)
-                    .map(super::JsonOpContent::Map)
-                    .map_err(E::custom),
-                ContainerType::Text => serde_json::from_value(value)
-                    .map(super::JsonOpContent::Text)
-                    .map_err(E::custom),
-                ContainerType::Tree => serde_json::from_value(value)
-                    .map(super::JsonOpContent::Tree)
-                    .map_err(E::custom),
-                ContainerType::Unknown(_) => serde_json::from_value(value)
-                    .map(super::JsonOpContent::Future)
-                    .map_err(E::custom),
-                #[cfg(feature = "counter")]
-                ContainerType::Counter => {
-                    match serde_json::from_value::<super::FutureOpWrapper>(value.clone()) {
-                        Ok(op) => Ok(super::JsonOpContent::Future(op)),
-                        Err(_) => {
-                            let value =
-                                serde_json::from_value::<OwnedValue>(value).map_err(E::custom)?;
-                            Ok(super::JsonOpContent::Future(super::FutureOpWrapper {
-                                prop: 0,
-                                value: super::FutureOp::Counter(value),
-                            }))
-                        }
-                    }
+                ContainerType::List => list_op_from_value(value).map(super::JsonOpContent::List),
+                ContainerType::MovableList => {
+                    movable_list_op_from_value(value).map(super::JsonOpContent::MovableList)
                 }
+                ContainerType::Map => map_op_from_value(value).map(super::JsonOpContent::Map),
+                ContainerType::Text => text_op_from_value(value).map(super::JsonOpContent::Text),
+                ContainerType::Tree => tree_op_from_value(value).map(super::JsonOpContent::Tree),
+                ContainerType::Unknown(_) => {
+                    future_op_wrapper_from_value(value).map(super::JsonOpContent::Future)
+                }
+                #[cfg(feature = "counter")]
+                ContainerType::Counter => match future_op_wrapper_from_value::<E>(value.clone()) {
+                    Ok(op) => Ok(super::JsonOpContent::Future(op)),
+                    Err(_) => {
+                        let value =
+                            serde_json::from_value::<OwnedValue>(value).map_err(E::custom)?;
+                        Ok(super::JsonOpContent::Future(super::FutureOpWrapper {
+                            prop: 0,
+                            value: super::FutureOp::Counter(value),
+                        }))
+                    }
+                },
             }
         }
 
@@ -1499,39 +1963,11 @@ pub mod json {
                     }
                 }
             };
-            (option $mod_name:ident, $ty:path, $err:literal) => {
-                pub mod $mod_name {
-                    use serde::{Deserialize, Deserializer, Serializer};
-                    pub fn serialize<S: Serializer>(
-                        v: &Option<$ty>,
-                        s: S,
-                    ) -> Result<S::Ok, S::Error> {
-                        match v {
-                            Some(v) => s.serialize_str(&v.to_string()),
-                            None => s.serialize_none(),
-                        }
-                    }
-                    pub fn deserialize<'de, D: Deserializer<'de>>(
-                        d: D,
-                    ) -> Result<Option<$ty>, D::Error> {
-                        Option::<String>::deserialize(d)?
-                            .map(|s| {
-                                <$ty>::try_from(s.as_str())
-                                    .map_err(|_| serde::de::Error::custom($err))
-                            })
-                            .transpose()
-                    }
-                }
-            };
         }
 
         string_serde_mod!(single id, loro_common::ID, "invalid ID format");
-        string_serde_mod!(single idlp, loro_common::IdLp, "invalid IdLp format");
-        string_serde_mod!(single tree_id, loro_common::TreeID, "invalid TreeID format");
-        string_serde_mod!(option option_tree_id, loro_common::TreeID, "invalid TreeID format");
 
         pub mod frontiers {
-            use itertools::Itertools;
             use loro_common::ID;
             use serde::{ser::SerializeMap, Deserializer, Serializer};
 
@@ -1542,11 +1978,10 @@ pub mod json {
                 S: Serializer,
             {
                 let mut map = s.serialize_map(Some(f.len()))?;
-                for id in f
-                    .iter()
-                    // Make sure the order is deterministic
-                    .sorted()
-                {
+                let mut ids: Vec<ID> = f.iter().collect();
+                // Make sure the order is deterministic
+                loro_common::compact_sort::sort(&mut ids);
+                for id in ids {
                     map.serialize_entry(&id.peer.to_string(), &id.counter)?;
                 }
                 map.end()
@@ -1629,40 +2064,6 @@ pub mod json {
                             .collect()
                     })
                     .transpose()
-            }
-        }
-
-        pub mod fractional_index {
-            use fractional_index::FractionalIndex;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(fi: &FractionalIndex, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.serialize_str(&fi.to_string())
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<FractionalIndex, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let str: String = Deserialize::deserialize(d)?;
-                if !str.len().is_multiple_of(2) {
-                    return Err(serde::de::Error::custom(
-                        "invalid fractional index hex length",
-                    ));
-                }
-
-                let mut bytes = Vec::with_capacity(str.len() / 2);
-                for i in 0..str.len() / 2 {
-                    let byte = u8::from_str_radix(&str[i * 2..i * 2 + 2], 16).map_err(|e| {
-                        serde::de::Error::custom(format!("invalid fractional index hex: {e}"))
-                    })?;
-                    bytes.push(byte);
-                }
-
-                Ok(FractionalIndex::from_bytes(bytes))
             }
         }
     }

@@ -1,17 +1,13 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    marker::PhantomData,
-    sync::Arc,
-};
+use std::{marker::PhantomData, sync::Arc};
 
 use crate::sync::Mutex;
 use either::Either;
 use generic_btree::rle::{HasLength as _, Sliceable};
 use loro_common::{
-    ContainerType, Counter, HasLamport, IdFull, IdLp, InternalString, LoroValue, PeerID, ID,
+    ContainerType, Counter, FxHashMap, FxHashSet, HasLamport, IdFull, IdLp, InternalString,
+    LoroValue, OrderedMap, OrderedSet, PeerID, ID,
 };
 use rle::HasLength;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     change::{Change, Lamport},
@@ -407,7 +403,7 @@ impl ContainerHistoryCache {
                 }
             });
 
-            ans.sort_unstable_by_key(|x| x.counter());
+            loro_common::compact_sort::sort_unstable_by_key(&mut ans, |x| x.counter());
             let mut normalized = Vec::with_capacity(ans.len());
             let mut covered_end = target_span.counter.start;
             for chunk in ans {
@@ -513,7 +509,7 @@ impl ContainerHistoryCache {
                 _ => unreachable!(),
             }
 
-            ans.sort_unstable_by_key(|x| x.id.counter);
+            loro_common::compact_sort::sort_unstable_by_key(&mut ans, |x| x.id.counter);
             ans
         })
         .unwrap_or_default()
@@ -562,7 +558,7 @@ impl<K: Ord, V> Ord for HistoryCacheEntry<K, V> {
 }
 
 fn latest_visible_entry<'a, K: Ord + Copy, V>(
-    set: &'a BTreeSet<HistoryCacheEntry<K, V>>,
+    set: &'a OrderedSet<HistoryCacheEntry<K, V>>,
     key: K,
     max_lamport: Lamport,
     vv: &VersionVector,
@@ -592,7 +588,7 @@ type MapHistoryCacheEntry =
 #[derive(Debug, Default)]
 pub(crate) struct MapHistoryCache {
     keys: ValueRegister<InternalString>,
-    map: BTreeSet<MapHistoryCacheEntry>,
+    map: OrderedSet<MapHistoryCacheEntry>,
 }
 
 impl MapHistoryCache {
@@ -726,7 +722,7 @@ pub(crate) struct GroupedTreeOpInfo {
 
 #[derive(Debug, Default)]
 pub(crate) struct TreeOpGroup {
-    ops: BTreeMap<IdLp, GroupedTreeOpInfo>,
+    ops: OrderedMap<IdLp, GroupedTreeOpInfo>,
     tree_for_diff: Mutex<TreeCacheForDiff>,
 }
 
@@ -742,7 +738,7 @@ impl TreeOpGroup {
         );
     }
 
-    pub fn ops(&self) -> &BTreeMap<IdLp, GroupedTreeOpInfo> {
+    pub fn ops(&self) -> &OrderedMap<IdLp, GroupedTreeOpInfo> {
         &self.ops
     }
 
@@ -769,8 +765,8 @@ type MovableListDeltaEntry<V> = HistoryCacheEntry<(Lamport, PeerID), V>;
 
 #[derive(Debug, Default)]
 pub(crate) struct MovableListHistoryCache {
-    move_set: BTreeSet<MovableListDeltaEntry<Counter>>,
-    set_set: BTreeSet<MovableListDeltaEntry<Either<Counter, Box<LoroValue>>>>,
+    move_set: OrderedSet<MovableListDeltaEntry<Counter>>,
+    set_set: OrderedSet<MovableListDeltaEntry<Either<Counter, Box<LoroValue>>>>,
 }
 
 impl MovableListHistoryCache {

@@ -164,7 +164,7 @@ impl CrdtRope {
         if has_future {
             let mut scanning = false;
             let mut last_visited_span: Option<IdSpan> = None;
-            let mut visited_leaves: Option<rustc_hash::FxHashSet<LeafIndex>> = None;
+            let mut visited_leaves: Option<loro_common::FxHashSet<LeafIndex>> = None;
             let future = || {
                 self.tree
                     .iter_range(start.cursor..)
@@ -668,7 +668,8 @@ impl BTreeTrait for CrdtRopeTrait {
     type CacheDiff = Cache;
     const USE_DIFF: bool = true;
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn calc_cache_internal(
         cache: &mut Self::Cache,
         caches: &[generic_btree::Child<Self>],
@@ -694,7 +695,8 @@ impl BTreeTrait for CrdtRopeTrait {
         Self::apply_cache_diff(diff1, diff2);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn get_elem_cache(elem: &Self::Elem) -> Self::Cache {
         Cache {
             len: elem.activated_len() as i32,

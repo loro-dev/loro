@@ -37,7 +37,7 @@ use pre_commit::{
     FirstCommitFromPeerCallback, FirstCommitFromPeerPayload, PreCommitCallback,
     PreCommitCallbackPayload,
 };
-pub use rustc_hash::FxHashMap;
+pub use loro_common::{FxHashMap, FxHashSet};
 pub use state::{
     fx_map_at_exact_capacity, ColdCollectionKind, ColdMapEntryOffsets, ColdPostcard,
     ColdPostcardCursor, ContainerShallowValue, DocState, PostcardValueHeader,
@@ -110,7 +110,8 @@ pub use loro_common::{LoroBinaryValue, LoroListValue, LoroMapValue, LoroStringVa
 pub use memory::{DocMemoryStats, GlobalMemoryBudget, GlobalMemoryStats, MemoryBudget};
 #[cfg(feature = "wasm")]
 pub use value::wasm;
-pub use value::{ApplyDiff, LoroValue, ToJson};
+pub use value::ToJson;
+pub use value::{ApplyDiff, LoroValue};
 pub use version::VersionVector;
 
 /// [`LoroDoc`] serves as the library's primary entry point.

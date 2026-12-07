@@ -8,6 +8,12 @@ use enum_as_inner::EnumAsInner;
 use nonmax::{NonMaxI32, NonMaxU32};
 use serde::{Deserialize, Serialize};
 
+#[doc(hidden)]
+pub mod compact_btree;
+#[doc(hidden)]
+pub mod compact_map;
+#[doc(hidden)]
+pub mod compact_sort;
 mod error;
 mod id;
 mod internal_string;
@@ -16,15 +22,35 @@ mod macros;
 mod span;
 mod value;
 
+#[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+#[doc(hidden)]
+pub use compact_btree::{
+    CompactBTreeMap as OrderedMap, CompactBTreeSet as OrderedSet, Entry as OrderedMapEntry,
+    Iter as OrderedMapIter,
+};
+#[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+#[doc(hidden)]
+pub use compact_map::{
+    CompactHashMap as FxHashMap, CompactHashSet as FxHashSet, Entry as HashMapEntry,
+    IntoIter as HashMapIntoIter, Iter as HashMapIter,
+};
 pub use error::{
     LoroEncodeError, LoroError, LoroResult, LoroTreeError, MemoryLimitExceeded, MemoryLimitKind,
 };
 pub use internal_string::InternalString;
 #[cfg(feature = "logging")]
 pub use logging::log::*;
+#[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
 #[doc(hidden)]
-pub use rustc_hash::FxHashMap;
+pub use rustc_hash::{FxHashMap, FxHashSet};
 pub use span::*;
+#[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
+#[doc(hidden)]
+pub use std::collections::{
+    btree_map::{Entry as OrderedMapEntry, Iter as OrderedMapIter},
+    hash_map::{Entry as HashMapEntry, IntoIter as HashMapIntoIter, Iter as HashMapIter},
+    BTreeMap as OrderedMap, BTreeSet as OrderedSet,
+};
 #[cfg(feature = "wasm")]
 #[doc(hidden)]
 pub use value::wasm::try_convert as try_loro_value_to_js_value;
@@ -93,8 +119,92 @@ pub struct CompactId {
 /// every op header, snapshot, and event path.
 pub const MERGEABLE_NAMESPACE_PREFIX: &str = "🤝:";
 
+#[inline]
+pub fn write_uleb128(out: &mut Vec<u8>, mut val: u64) {
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+#[inline(never)]
+pub fn write_sleb128(out: &mut Vec<u8>, val: i64) {
+    let mut buf = [0u8; 10];
+    let len = encode_sleb128_buf(val, &mut buf);
+    out.extend_from_slice(&buf[..len]);
+}
+
+#[inline(never)]
+fn encode_sleb128_buf(mut val: i64, buf: &mut [u8; 10]) -> usize {
+    let mut i = 0;
+    loop {
+        let mut byte = (val as u8) & 0x7f;
+        val >>= 7;
+        let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+        if !done {
+            byte |= 0x80;
+        }
+        buf[i] = byte;
+        i += 1;
+        if done {
+            return i;
+        }
+    }
+}
+
+#[inline(never)]
+fn encode_uleb128_buf(mut val: u64, buf: &mut [u8; 10]) -> usize {
+    let mut i = 0;
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        buf[i] = byte;
+        i += 1;
+        if val == 0 {
+            return i;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn io_write_failed() -> ! {
+    panic!("io write failed")
+}
+
+#[inline]
+pub fn write_all_infallible<W: Write + ?Sized>(w: &mut W, buf: &[u8]) {
+    if w.write_all(buf).is_err() {
+        io_write_failed();
+    }
+}
+
+#[inline]
+pub fn write_uleb128_io<W: Write + ?Sized>(w: &mut W, val: u64) {
+    let mut buf = [0u8; 10];
+    let len = encode_uleb128_buf(val, &mut buf);
+    write_all_infallible(w, &buf[..len]);
+}
+
+#[inline]
+pub fn write_sleb128_io<W: Write + ?Sized>(w: &mut W, val: i64) {
+    let mut buf = [0u8; 10];
+    let len = encode_sleb128_buf(val, &mut buf);
+    write_all_infallible(w, &buf[..len]);
+}
+
 fn write_len_prefixed_segment(out: &mut Vec<u8>, bytes: &[u8]) {
-    leb128::write::unsigned(out, bytes.len() as u64).unwrap();
+    write_uleb128(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
 
@@ -675,7 +785,9 @@ impl ContainerID {
     pub fn to_bytes(&self) -> Vec<u8> {
         // normal need 13 bytes
         let mut bytes = Vec::with_capacity(13);
-        self.encode(&mut bytes).unwrap();
+        if self.encode(&mut bytes).is_err() {
+            io_write_failed();
+        }
         bytes
     }
 
@@ -911,7 +1023,7 @@ impl_container_type_codecs! {
     Counter     => (5, 5, "Counter", "counter"),
 }
 
-pub type IdSpanVector = rustc_hash::FxHashMap<PeerID, CounterSpan>;
+pub type IdSpanVector = FxHashMap<PeerID, CounterSpan>;
 
 mod container {
     use super::*;
@@ -1513,5 +1625,41 @@ mod test {
         let mut root_bytes = root.to_bytes();
         root_bytes.push(0);
         assert!(ContainerID::try_from_bytes(&root_bytes).is_err());
+    }
+
+    #[test]
+    fn leb128_helpers_match_leb128_crate() {
+        for val in [0u64, 1, 63, 64, 127, 128, 16383, 16384, u64::MAX] {
+            let mut expected = Vec::new();
+            leb128::write::unsigned(&mut expected, val).unwrap();
+            let mut got = Vec::new();
+            crate::write_uleb128(&mut got, val);
+            assert_eq!(got, expected, "uleb128 mismatch for {val}");
+            let mut got_io = Vec::new();
+            crate::write_uleb128_io(&mut got_io, val);
+            assert_eq!(got_io, expected, "uleb128_io mismatch for {val}");
+        }
+        for val in [
+            i64::MIN,
+            -16385,
+            -128,
+            -65,
+            -64,
+            -1,
+            0,
+            63,
+            64,
+            127,
+            i64::MAX,
+        ] {
+            let mut expected = Vec::new();
+            leb128::write::signed(&mut expected, val).unwrap();
+            let mut got = Vec::new();
+            crate::write_sleb128(&mut got, val);
+            assert_eq!(got, expected, "sleb128 mismatch for {val}");
+            let mut got_io = Vec::new();
+            crate::write_sleb128_io(&mut got_io, val);
+            assert_eq!(got_io, expected, "sleb128_io mismatch for {val}");
+        }
     }
 }

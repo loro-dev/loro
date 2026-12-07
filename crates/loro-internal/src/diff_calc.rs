@@ -20,7 +20,7 @@ use loro_common::{
     CompactIdLp, ContainerID, Counter, HasCounterSpan, IdFull, IdLp, IdSpan, LoroValue, PeerID, ID,
 };
 use loro_delta::DeltaRope;
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use tracing::{info_span, instrument};
 
@@ -219,8 +219,9 @@ impl DiffCalculator {
                     })
                     .collect();
                 // Keep the `keep_hot` most recently used trackers; break ties by smaller size.
-                by_recency
-                    .sort_by_key(|(idx, tick, bytes)| (std::cmp::Reverse(*tick), *bytes, *idx));
+                loro_common::compact_sort::sort_by_key(&mut by_recency, |(idx, tick, bytes)| {
+                    (std::cmp::Reverse(*tick), *bytes, *idx)
+                });
                 for (idx, _, _) in by_recency.into_iter().skip(keep_hot) {
                     self.calculators.remove(&idx);
                 }
@@ -440,7 +441,7 @@ impl DiffCalculator {
         };
         while !all.is_empty() {
             // sort by depth and lamport, ensure we iterate from top to bottom
-            all.sort_by_key(|x| x.0);
+            loro_common::compact_sort::sort_by_key(&mut all, |x| x.0);
             for (_, container_idx) in std::mem::take(&mut all) {
                 if ans.contains_key(&container_idx) {
                     continue;
@@ -1636,7 +1637,10 @@ impl RichtextDiffCalculator {
                             return;
                         }
 
-                        segments.sort_unstable_by_key(|(_, pos, _)| *pos);
+                        loro_common::compact_sort::sort_unstable_by_key(
+                            &mut segments,
+                            |(_, pos, _)| *pos,
+                        );
                         if del.is_reversed() {
                             for (target_id, pos, len) in segments.into_iter().rev() {
                                 let target_offset =
@@ -1865,7 +1869,9 @@ impl RichtextDiffCalculator {
             }
         }
 
-        seed_items.sort_unstable_by_key(|item| (item.id.peer, item.id.counter));
+        loro_common::compact_sort::sort_unstable_by_key(&mut seed_items, |item| {
+            (item.id.peer, item.id.counter)
+        });
         let mut seen_end_by_peer: FxHashMap<PeerID, Counter> = FxHashMap::default();
         let mut normalized_items = Vec::with_capacity(seed_items.len());
         for mut item in seed_items {

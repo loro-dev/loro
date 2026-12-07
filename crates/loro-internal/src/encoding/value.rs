@@ -3,7 +3,7 @@ use loro_common::{
     ContainerID, ContainerType, Counter, InternalString, LoroError, LoroResult, LoroValue, PeerID,
     ID,
 };
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -178,8 +178,7 @@ pub enum FutureValue<'a> {
     Unknown { kind: u8, data: &'a [u8] },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "value_type", content = "value", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OwnedValue {
     Null,
     True,
@@ -192,7 +191,7 @@ pub enum OwnedValue {
     DeleteOnce,
     DeleteSeq,
     DeltaInt(i32),
-    LoroValue(#[serde(serialize_with = "loro_common::serialize_json_schema_value")] LoroValue),
+    LoroValue(LoroValue),
     MarkStart(MarkStart),
     TreeMove(EncodedTreeMove),
     RawTreeMove(RawTreeMove),
@@ -204,18 +203,478 @@ pub enum OwnedValue {
     ListSet {
         peer_idx: usize,
         lamport: Lamport,
-        #[serde(serialize_with = "loro_common::serialize_json_schema_value")]
         value: LoroValue,
     },
-    #[serde(untagged)]
     Future(OwnedFutureValue),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "value_type", content = "value")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OwnedFutureValue {
     // The future value cannot depend on the arena for encoding.
     Unknown { kind: u8, data: Arc<Vec<u8>> },
+}
+
+mod json_schema_serde {
+    use super::*;
+
+    struct JsonSchemaLoroValueRef<'a>(&'a LoroValue);
+
+    impl Serialize for JsonSchemaLoroValueRef<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            loro_common::serialize_json_schema_value(self.0, serializer)
+        }
+    }
+
+    #[derive(Serialize)]
+    struct OwnedListMoveRef {
+        from: usize,
+        from_idx: usize,
+        lamport: usize,
+    }
+
+    #[derive(Serialize)]
+    struct OwnedListSetRef<'a> {
+        peer_idx: usize,
+        lamport: Lamport,
+        value: JsonSchemaLoroValueRef<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct OwnedUnknownRef<'a> {
+        kind: u8,
+        data: &'a Arc<Vec<u8>>,
+    }
+
+    #[derive(Deserialize)]
+    struct OwnedListMoveDe {
+        from: usize,
+        from_idx: usize,
+        lamport: usize,
+    }
+
+    #[derive(Deserialize)]
+    struct OwnedListSetDe {
+        peer_idx: usize,
+        lamport: Lamport,
+        value: LoroValue,
+    }
+
+    fn deserialize_bytes_or_base64<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Arc<Vec<u8>>, D::Error> {
+        use serde::de::{Error, SeqAccess, Visitor};
+        struct BytesOrBase64Visitor;
+        impl<'de> Visitor<'de> for BytesOrBase64Visitor {
+            type Value = Arc<Vec<u8>>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a byte array or binary string")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    vec.push(b);
+                }
+                Ok(Arc::new(vec))
+            }
+
+            fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(Arc::new(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(Arc::new(v))
+            }
+
+            fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
+                let b64 = v.strip_prefix(loro_common::LORO_BINARY_PREFIX).ok_or_else(|| {
+                    E::custom("expected byte sequence or 🦜:binary:... string")
+                })?;
+                let bytes = loro_common::decode_loro_binary_base64(b64).map_err(E::custom)?;
+                Ok(Arc::new(bytes))
+            }
+        }
+        d.deserialize_any(BytesOrBase64Visitor)
+    }
+
+    #[derive(Deserialize)]
+    struct OwnedUnknownDe {
+        kind: u8,
+        #[serde(deserialize_with = "deserialize_bytes_or_base64")]
+        data: Arc<Vec<u8>>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum OwnedValueTag {
+        Null,
+        True,
+        False,
+        I64,
+        F64,
+        Str,
+        Binary,
+        ContainerIdx,
+        DeleteOnce,
+        DeleteSeq,
+        DeltaInt,
+        LoroValue,
+        MarkStart,
+        TreeMove,
+        RawTreeMove,
+        ListMove,
+        ListSet,
+        FutureUnknown,
+    }
+
+    impl OwnedValueTag {
+        fn from_tag(s: &str) -> Option<Self> {
+            Some(match s {
+                "null" => Self::Null,
+                "true" => Self::True,
+                "false" => Self::False,
+                "i64" => Self::I64,
+                "f64" => Self::F64,
+                "str" => Self::Str,
+                "binary" => Self::Binary,
+                "container_idx" => Self::ContainerIdx,
+                "delete_once" => Self::DeleteOnce,
+                "delete_seq" => Self::DeleteSeq,
+                "delta_int" => Self::DeltaInt,
+                "loro_value" => Self::LoroValue,
+                "mark_start" => Self::MarkStart,
+                "tree_move" => Self::TreeMove,
+                "raw_tree_move" => Self::RawTreeMove,
+                "list_move" => Self::ListMove,
+                "list_set" => Self::ListSet,
+                "Unknown" => Self::FutureUnknown,
+                _ => return None,
+            })
+        }
+
+        fn unit_value(self) -> Option<OwnedValue> {
+            Some(match self {
+                Self::Null => OwnedValue::Null,
+                Self::True => OwnedValue::True,
+                Self::False => OwnedValue::False,
+                Self::DeleteOnce => OwnedValue::DeleteOnce,
+                Self::DeleteSeq => OwnedValue::DeleteSeq,
+                _ => return None,
+            })
+        }
+    }
+
+    impl<'de> Deserialize<'de> for OwnedValueTag {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct TagVisitor;
+            impl<'de> serde::de::Visitor<'de> for TagVisitor {
+                type Value = OwnedValueTag;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an OwnedValue value_type tag")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<OwnedValueTag, E> {
+                    OwnedValueTag::from_tag(v).ok_or_else(|| {
+                        E::unknown_variant(
+                            v,
+                            &[
+                                "null",
+                                "true",
+                                "false",
+                                "i64",
+                                "f64",
+                                "str",
+                                "binary",
+                                "container_idx",
+                                "delete_once",
+                                "delete_seq",
+                                "delta_int",
+                                "loro_value",
+                                "mark_start",
+                                "tree_move",
+                                "raw_tree_move",
+                                "list_move",
+                                "list_set",
+                                "Unknown",
+                            ],
+                        )
+                    })
+                }
+            }
+            d.deserialize_str(TagVisitor)
+        }
+    }
+
+    struct OwnedValuePayloadSeed(OwnedValueTag);
+
+    impl<'de> serde::de::DeserializeSeed<'de> for OwnedValuePayloadSeed {
+        type Value = OwnedValue;
+
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<OwnedValue, D::Error> {
+            Ok(match self.0 {
+                OwnedValueTag::Null
+                | OwnedValueTag::True
+                | OwnedValueTag::False
+                | OwnedValueTag::DeleteOnce
+                | OwnedValueTag::DeleteSeq => {
+                    let _ = serde::de::IgnoredAny::deserialize(d)?;
+                    self.0.unit_value().unwrap()
+                }
+                OwnedValueTag::I64 => OwnedValue::I64(i64::deserialize(d)?),
+                OwnedValueTag::F64 => OwnedValue::F64(f64::deserialize(d)?),
+                OwnedValueTag::Str => OwnedValue::Str(Arc::<String>::deserialize(d)?),
+                OwnedValueTag::Binary => OwnedValue::Binary(deserialize_bytes_or_base64(d)?),
+                OwnedValueTag::ContainerIdx => OwnedValue::ContainerIdx(usize::deserialize(d)?),
+                OwnedValueTag::DeltaInt => OwnedValue::DeltaInt(i32::deserialize(d)?),
+                OwnedValueTag::LoroValue => OwnedValue::LoroValue(LoroValue::deserialize(d)?),
+                OwnedValueTag::MarkStart => OwnedValue::MarkStart(MarkStart::deserialize(d)?),
+                OwnedValueTag::TreeMove => OwnedValue::TreeMove(EncodedTreeMove::deserialize(d)?),
+                OwnedValueTag::RawTreeMove => OwnedValue::RawTreeMove(RawTreeMove::deserialize(d)?),
+                OwnedValueTag::ListMove => {
+                    let v = OwnedListMoveDe::deserialize(d)?;
+                    OwnedValue::ListMove {
+                        from: v.from,
+                        from_idx: v.from_idx,
+                        lamport: v.lamport,
+                    }
+                }
+                OwnedValueTag::ListSet => {
+                    let v = OwnedListSetDe::deserialize(d)?;
+                    OwnedValue::ListSet {
+                        peer_idx: v.peer_idx,
+                        lamport: v.lamport,
+                        value: v.value,
+                    }
+                }
+                OwnedValueTag::FutureUnknown => {
+                    let v = OwnedUnknownDe::deserialize(d)?;
+                    OwnedValue::Future(OwnedFutureValue::Unknown {
+                        kind: v.kind,
+                        data: v.data,
+                    })
+                }
+            })
+        }
+    }
+
+    impl OwnedValue {
+        pub(crate) fn serialize_fields<M: serde::ser::SerializeMap>(
+            &self,
+            map: &mut M,
+        ) -> Result<(), M::Error> {
+            match self {
+                OwnedValue::Null => map.serialize_entry("value_type", "null"),
+                OwnedValue::True => map.serialize_entry("value_type", "true"),
+                OwnedValue::False => map.serialize_entry("value_type", "false"),
+                OwnedValue::DeleteOnce => map.serialize_entry("value_type", "delete_once"),
+                OwnedValue::DeleteSeq => map.serialize_entry("value_type", "delete_seq"),
+                OwnedValue::I64(v) => {
+                    map.serialize_entry("value_type", "i64")?;
+                    map.serialize_entry("value", v)
+                }
+                OwnedValue::F64(v) => {
+                    map.serialize_entry("value_type", "f64")?;
+                    map.serialize_entry("value", v)
+                }
+                OwnedValue::Str(v) => {
+                    map.serialize_entry("value_type", "str")?;
+                    map.serialize_entry("value", v)
+                }
+                OwnedValue::Binary(v) => {
+                    map.serialize_entry("value_type", "binary")?;
+                    map.serialize_entry("value", v)
+                }
+                OwnedValue::ContainerIdx(v) => {
+                    map.serialize_entry("value_type", "container_idx")?;
+                    map.serialize_entry("value", v)
+                }
+                OwnedValue::DeltaInt(v) => {
+                    map.serialize_entry("value_type", "delta_int")?;
+                    map.serialize_entry("value", v)
+                }
+                OwnedValue::LoroValue(v) => {
+                    map.serialize_entry("value_type", "loro_value")?;
+                    map.serialize_entry("value", &JsonSchemaLoroValueRef(v))
+                }
+                OwnedValue::MarkStart(v) => {
+                    map.serialize_entry("value_type", "mark_start")?;
+                    map.serialize_entry("value", v)
+                }
+                OwnedValue::TreeMove(v) => {
+                    map.serialize_entry("value_type", "tree_move")?;
+                    map.serialize_entry("value", v)
+                }
+                OwnedValue::RawTreeMove(v) => {
+                    map.serialize_entry("value_type", "raw_tree_move")?;
+                    map.serialize_entry("value", v)
+                }
+                OwnedValue::ListMove {
+                    from,
+                    from_idx,
+                    lamport,
+                } => {
+                    map.serialize_entry("value_type", "list_move")?;
+                    map.serialize_entry(
+                        "value",
+                        &OwnedListMoveRef {
+                            from: *from,
+                            from_idx: *from_idx,
+                            lamport: *lamport,
+                        },
+                    )
+                }
+                OwnedValue::ListSet {
+                    peer_idx,
+                    lamport,
+                    value,
+                } => {
+                    map.serialize_entry("value_type", "list_set")?;
+                    map.serialize_entry(
+                        "value",
+                        &OwnedListSetRef {
+                            peer_idx: *peer_idx,
+                            lamport: *lamport,
+                            value: JsonSchemaLoroValueRef(value),
+                        },
+                    )
+                }
+                OwnedValue::Future(f) => f.serialize_fields(map),
+            }
+        }
+    }
+
+    impl Serialize for OwnedValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let len = match self {
+                OwnedValue::Null
+                | OwnedValue::True
+                | OwnedValue::False
+                | OwnedValue::DeleteOnce
+                | OwnedValue::DeleteSeq => 1,
+                _ => 2,
+            };
+            let mut map = serializer.serialize_map(Some(len))?;
+            self.serialize_fields(&mut map)?;
+            map.end()
+        }
+    }
+
+    impl OwnedFutureValue {
+        pub(crate) fn serialize_fields<M: serde::ser::SerializeMap>(
+            &self,
+            map: &mut M,
+        ) -> Result<(), M::Error> {
+            match self {
+                OwnedFutureValue::Unknown { kind, data } => {
+                    map.serialize_entry("value_type", "Unknown")?;
+                    map.serialize_entry("value", &OwnedUnknownRef { kind: *kind, data })
+                }
+            }
+        }
+    }
+
+    impl Serialize for OwnedFutureValue {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(2))?;
+            self.serialize_fields(&mut map)?;
+            map.end()
+        }
+    }
+
+    enum OwnedValueField {
+        ValueType,
+        Value,
+        Ignore,
+    }
+
+    impl<'de> Deserialize<'de> for OwnedValueField {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl<'de> serde::de::Visitor<'de> for FieldVisitor {
+                type Value = OwnedValueField;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("OwnedValue field")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<OwnedValueField, E> {
+                    Ok(match v {
+                        "value_type" => OwnedValueField::ValueType,
+                        "value" => OwnedValueField::Value,
+                        _ => OwnedValueField::Ignore,
+                    })
+                }
+            }
+            d.deserialize_identifier(FieldVisitor)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for OwnedValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor};
+
+            struct OwnedValueVisitor;
+            impl<'de> Visitor<'de> for OwnedValueVisitor {
+                type Value = OwnedValue;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an OwnedValue object")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OwnedValue, A::Error> {
+                    let mut tag: Option<OwnedValueTag> = None;
+                    let mut parsed: Option<OwnedValue> = None;
+                    let mut buffered_value: Option<serde_json::Value> = None;
+
+                    while let Some(key) = map.next_key::<OwnedValueField>()? {
+                        match key {
+                            OwnedValueField::ValueType => {
+                                if tag.is_some() {
+                                    return Err(A::Error::duplicate_field("value_type"));
+                                }
+                                tag = Some(map.next_value()?);
+                            }
+                            OwnedValueField::Value => {
+                                if parsed.is_some() || buffered_value.is_some() {
+                                    return Err(A::Error::duplicate_field("value"));
+                                }
+                                if let Some(tag) = tag {
+                                    parsed = Some(map.next_value_seed(OwnedValuePayloadSeed(tag))?);
+                                } else {
+                                    buffered_value = Some(map.next_value()?);
+                                }
+                            }
+                            OwnedValueField::Ignore => {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+
+                    if let Some(parsed) = parsed {
+                        return Ok(parsed);
+                    }
+                    let tag = tag.ok_or_else(|| A::Error::missing_field("value_type"))?;
+                    if let Some(value) = buffered_value {
+                        return OwnedValuePayloadSeed(tag)
+                            .deserialize(value)
+                            .map_err(A::Error::custom);
+                    }
+                    tag.unit_value()
+                        .ok_or_else(|| A::Error::missing_field("value"))
+                }
+            }
+
+            deserializer.deserialize_map(OwnedValueVisitor)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for OwnedFutureValue {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            use serde::de::Error;
+            match OwnedValue::deserialize(deserializer)? {
+                OwnedValue::Future(f) => Ok(f),
+                _ => Err(D::Error::custom("expected Unknown OwnedFutureValue")),
+            }
+        }
+    }
 }
 
 impl OwnedValue {
@@ -881,19 +1340,19 @@ impl ValueWriter {
 
     pub fn write_i64(&mut self, value: i64) -> usize {
         let len = self.buffer.len();
-        leb128::write::signed(&mut self.buffer, value).unwrap();
+        loro_common::write_sleb128_io(&mut self.buffer, value);
         self.buffer.len() - len
     }
 
     fn write_i32(&mut self, value: i32) -> usize {
         let len = self.buffer.len();
-        leb128::write::signed(&mut self.buffer, value as i64).unwrap();
+        loro_common::write_sleb128_io(&mut self.buffer, value as i64);
         self.buffer.len() - len
     }
 
     fn write_usize(&mut self, value: usize) -> usize {
         let len = self.buffer.len();
-        leb128::write::unsigned(&mut self.buffer, value as u64).unwrap();
+        loro_common::write_uleb128_io(&mut self.buffer, value as u64);
         self.buffer.len() - len
     }
 
@@ -1439,5 +1898,28 @@ mod tests {
         assert!(reader
             .read_value_content(LoroValueKind::Map, &[], ID::new(1, 0))
             .is_err());
+    }
+
+    #[test]
+    fn owned_unknown_deserializes_byte_array_and_binary_string() {
+        let from_seq: OwnedValue = serde_json::from_str(
+            r#"{"value_type":"Unknown","value":{"kind":99,"data":[1,2,3]}}"#,
+        )
+        .unwrap();
+        let from_b64: OwnedValue = serde_json::from_str(
+            r#"{"value_type":"Unknown","value":{"kind":99,"data":"🦜:binary:AQID"}}"#,
+        )
+        .unwrap();
+        let expected = OwnedValue::Future(OwnedFutureValue::Unknown {
+            kind: 99,
+            data: Arc::new(vec![1, 2, 3]),
+        });
+        assert_eq!(from_seq, expected);
+        assert_eq!(from_b64, expected);
+
+        assert!(serde_json::from_str::<OwnedValue>(
+            r#"{"value_type":"Unknown","value":{"kind":99,"data":"hello"}}"#
+        )
+        .is_err());
     }
 }

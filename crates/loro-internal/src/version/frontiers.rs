@@ -221,7 +221,7 @@ impl Frontiers {
     #[inline]
     pub fn encode(&self) -> Vec<u8> {
         let mut vec: Vec<ID> = self.iter().collect();
-        vec.sort();
+        loro_common::compact_sort::sort(&mut vec);
         postcard::to_allocvec(&vec).unwrap()
     }
 

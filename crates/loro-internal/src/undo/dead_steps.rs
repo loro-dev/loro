@@ -88,7 +88,7 @@ use std::cell::RefCell;
 use either::Either;
 use loro_common::{ContainerID, HasIdSpan, IdSpan};
 use loro_delta::DeltaItem;
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 
 use super::{
     movable_list::{self, ElementRemap},

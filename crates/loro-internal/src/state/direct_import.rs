@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 
 use loro_common::{ContainerType, Counter, HasCounterSpan, LoroError, LoroResult, LoroValue, ID};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::{

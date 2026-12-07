@@ -33,7 +33,7 @@ use loro_internal::{
     TextHandler as InnerTextHandler, TreeHandler as InnerTreeHandler,
     UnknownHandler as InnerUnknownHandler,
 };
-use rustc_hash::FxHashSet;
+use loro_internal::FxHashSet;
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 use std::ops::Range;

@@ -37,12 +37,12 @@ impl UseLengthFinder<RopeTrait> for RopeTrait {
 impl Rope {
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.tree.root_cache as usize
+        self.tree.internal.root_cache as usize
     }
 
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.tree.root_cache == 0
+        self.tree.internal.root_cache == 0
     }
 
     pub fn insert(&mut self, index: usize, elem: &str) {
@@ -99,7 +99,7 @@ impl Rope {
                 if f.slot == 0 {
                     None
                 } else {
-                    let node = self.tree.in_nodes.get(f.parent?).unwrap();
+                    let node = self.tree.internal.in_nodes.get(f.parent?).unwrap();
                     let child = &node.children[f.slot as usize - 1];
                     Some(Cursor {
                         pos: index - child.cache as usize,

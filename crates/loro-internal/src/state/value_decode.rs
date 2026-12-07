@@ -2,10 +2,8 @@
 //! stack. Keep the shallow header variants in the same order as LoroValue's
 //! binary Serialize implementation in loro-common/src/value.rs.
 
-use loro_common::{ContainerID, LoroError, LoroResult, LoroValue};
-use rustc_hash::FxHashMap;
+use loro_common::{ContainerID, FxHashMap, LoroError, LoroResult, LoroValue, OrderedMap};
 use serde::Deserialize;
-use std::collections::BTreeMap;
 
 fn decode_error(err: postcard::Error) -> LoroError {
     LoroError::DecodeError(format!("Decode snapshot value failed: {err}").into_boxed_str())
@@ -65,11 +63,11 @@ pub(super) fn decode_collection(bytes: &[u8], is_map: bool) -> LoroResult<(LoroV
 
 /// Read a bare postcard map directly into the ordered lazy-value cache.
 /// Nested values still use heap frames; never reserve an untrusted map length.
-pub(super) fn decode_btree_map(bytes: &[u8]) -> LoroResult<(BTreeMap<String, LoroValue>, &[u8])> {
+pub(super) fn decode_btree_map(bytes: &[u8]) -> LoroResult<(OrderedMap<String, LoroValue>, &[u8])> {
     let mut cursor = ColdPostcardCursor::new(bytes);
     let len = cursor.read_len()?;
     validate_collection_len(len, cursor.remaining_bytes(), true)?;
-    let mut map = BTreeMap::new();
+    let mut map = OrderedMap::new();
     for _ in 0..len {
         let key = cursor.read_str()?.to_string();
         let value = decode(&mut cursor, None)?;
@@ -497,7 +495,7 @@ impl ColdPostcard {
         // Match `MapState::to_map()` / `LazyDecodedValue::Map` alphabetical
         // insertion into `FxHashMap::with_capacity(len)` followed by
         // `deep_value.rs`'s `map.insert` (`reserve(1)`).
-        root_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        loro_common::compact_sort::sort_unstable_by(&mut root_entries, |a, b| a.0.cmp(b.0));
         let mut map: FxHashMap<&str, ColdMapEntryOffsets> =
             FxHashMap::with_capacity_and_hasher(root_entries.len(), Default::default());
         for (k, ks, ke, vo) in root_entries {
@@ -615,7 +613,7 @@ mod tests {
             LoroValue::Map(vec![].into()),
             LoroValue::List(vec![].into()),
         ];
-        let expected: BTreeMap<_, _> = values
+        let expected: OrderedMap<_, _> = values
             .into_iter()
             .enumerate()
             .map(|(i, value)| (format!("key{i}"), value))
@@ -625,7 +623,7 @@ mod tests {
         let (decoded, rest) = decode_btree_map(&bytes).unwrap();
         assert_eq!(decoded, expected);
         assert_eq!(rest, &[99, 100]);
-        let (old, old_rest): (BTreeMap<String, LoroValue>, _) =
+        let (old, old_rest): (OrderedMap<String, LoroValue>, _) =
             postcard::take_from_bytes(&bytes).unwrap();
         assert_eq!(decoded, old);
         assert_eq!(rest, old_rest);
@@ -636,9 +634,9 @@ mod tests {
             encode_value(&LoroValue::I64(value), &mut duplicate).unwrap();
         }
         let (decoded, rest) = decode_btree_map(&duplicate).unwrap();
-        assert_eq!(decoded, BTreeMap::from([("same".into(), 2.into())]));
+        assert_eq!(decoded, OrderedMap::from([("same".into(), 2.into())]));
         assert!(rest.is_empty());
-        let old: BTreeMap<String, LoroValue> = postcard::from_bytes(&duplicate).unwrap();
+        let old: OrderedMap<String, LoroValue> = postcard::from_bytes(&duplicate).unwrap();
         assert_eq!(decoded, old);
         let (empty, rest) = decode_btree_map(&[0, 99]).unwrap();
         assert!(empty.is_empty());
@@ -647,7 +645,7 @@ mod tests {
 
     #[test]
     fn ordered_map_rejects_truncated_values_and_untrusted_lengths() {
-        let map = BTreeMap::from([
+        let map = OrderedMap::from([
             ("first".to_string(), LoroValue::from("a complete string")),
             (
                 "second".to_string(),
@@ -696,7 +694,7 @@ mod tests {
                 bytes.extend(postcard::to_stdvec("value").unwrap());
                 encode_value(&LoroValue::I64(7), &mut bytes).unwrap();
                 let (map, rest) = decode_btree_map(&bytes).unwrap();
-                assert_eq!(map, BTreeMap::from([("value".into(), 7.into())]));
+                assert_eq!(map, OrderedMap::from([("value".into(), 7.into())]));
                 assert!(rest.is_empty());
                 bytes[0] = 3;
                 bytes.extend(postcard::to_stdvec("broken").unwrap());

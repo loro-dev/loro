@@ -9,7 +9,7 @@ use generic_btree::rle::{HasLength as RleHasLength, Mergeable as GBSliceable};
 use loro_common::{ContainerType, IdLp, IdSpan, LoroResult, TreeID};
 use loro_delta::DeltaRopeBuilder;
 use rle::{HasLength, Mergable, RleVec, Sliceable};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::utils::subscription::DeferredPanic;
@@ -894,7 +894,10 @@ impl Transaction {
     /// holds it as uncommitted. The commit is finished as if the callback had
     /// returned, and its panic is put in `panic` to be raised once no doc lock
     /// is held.
-    #[tracing::instrument(level = "debug", skip(self, panic))]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        tracing::instrument(level = "debug", skip(self, panic))
+    )]
     fn _commit(
         &mut self,
         panic: &mut DeferredPanic,
@@ -1479,7 +1482,7 @@ impl Transaction {
 }
 
 impl Drop for Transaction {
-    #[tracing::instrument(level = "debug", skip(self))]
+    #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(level = "debug", skip(self)))]
     fn drop(&mut self) {
         if !self.finished {
             // TODO: should we abort here or commit here?

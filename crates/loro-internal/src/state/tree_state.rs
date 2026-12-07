@@ -7,7 +7,7 @@ use loro_common::{
     DELETED_TREE_ROOT, ID,
 };
 use rand::SeedableRng;
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fmt::Debug;
@@ -356,7 +356,7 @@ mod btree {
         BTree, BTreeTrait, Cursor, FindResult, LeafIndex, LengthFinder, Query, UseLengthFinder,
     };
     use loro_common::TreeID;
-    use rustc_hash::FxHashMap;
+    use loro_common::FxHashMap;
 
     use super::NodePosition;
 
@@ -1801,11 +1801,11 @@ mod traversal_tests {
 }
 
 mod snapshot {
-    use std::{borrow::Cow, collections::BTreeSet};
+    use std::borrow::Cow;
 
     use fractional_index::FractionalIndex;
     use loro_common::{IdFull, PeerID, TreeID};
-    use rustc_hash::{FxHashMap, FxHashSet};
+    use loro_common::{FxHashMap, FxHashSet};
 
     use serde_columnar::columnar;
 
@@ -1864,14 +1864,14 @@ mod snapshot {
         deleted_nodes: Vec<TreeNode>,
     ) -> (ValueRegister<PeerID>, EncodedTree<'_>) {
         let mut peers: ValueRegister<PeerID> = ValueRegister::new();
-        let mut position_set = BTreeSet::default();
         let total = input.len() + deleted_nodes.len();
+        let mut position_list = Vec::with_capacity(total);
         let mut nodes = Vec::with_capacity(total);
         let mut node_ids = Vec::with_capacity(total);
         let mut position_register = ValueRegister::new();
         let mut id_to_idx = FxHashMap::default();
         for node in input.iter().chain(deleted_nodes.iter()) {
-            position_set.insert(node.fractional_index.clone());
+            position_list.push(node.fractional_index.clone());
             let idx = node_ids.len();
             node_ids.push(EncodedTreeNodeId {
                 peer_idx: peers.register(&node.id.peer),
@@ -1880,7 +1880,9 @@ mod snapshot {
             id_to_idx.insert(node.id, idx);
         }
 
-        for p in position_set {
+        loro_common::compact_sort::sort_unstable(&mut position_list);
+        position_list.dedup();
+        for p in position_list {
             position_register.register(&p);
         }
 
@@ -1964,8 +1966,9 @@ mod snapshot {
             let (peers, encoded) = encode(self, all_alive_nodes, all_deleted_nodes);
             write_peer_table(peers.vec(), &mut w);
 
-            let vec = serde_columnar::to_vec(&encoded).unwrap();
-            w.write_all(&vec).unwrap();
+            let vec = serde_columnar::to_vec(&encoded)
+                .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+            loro_common::write_all_infallible(&mut w, &vec);
         }
 
         fn decode_value(_: &[u8]) -> loro_common::LoroResult<(loro_common::LoroValue, &[u8])> {
@@ -2054,7 +2057,9 @@ mod snapshot {
             // that order, but other encoders (loro.js <= 0.2.0, loro-dev/loro#1088) may
             // not; sort instead of tripping `push_child_in_order` on the first read.
             if !siblings_in_order(&decoded)? {
-                decoded.sort_by(|a, b| a.node_position.cmp(&b.node_position));
+                loro_common::compact_sort::sort_by(&mut decoded, |a, b| {
+                    a.node_position.cmp(&b.node_position)
+                });
                 // Out-of-order duplicates only become adjacent after sorting.
                 let sorted = siblings_in_order(&decoded)?;
                 debug_assert!(sorted);

@@ -10,7 +10,7 @@ use crate::{
 use loro_common::{HasCounter, HasCounterSpan, IdSpanVector};
 #[cfg(test)]
 use loro_common::{HasIdSpan, HasLamportSpan, IdFull};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 #[cfg(test)]
@@ -39,7 +39,7 @@ pub struct VersionRange(pub(crate) FxHashMap<PeerID, (Counter, Counter)>);
 #[macro_export]
 macro_rules! version_range {
     ($($peer:expr => ($start:expr, $end:expr)),* $(,)?) => {{
-        let mut map = ::rustc_hash::FxHashMap::default();
+        let mut map = $crate::FxHashMap::default();
         $(
             map.insert($peer, ($start, $end));
         )*
@@ -150,6 +150,307 @@ impl VersionRange {
 /// can be created from cloning and modifying other similar version vectors.
 const IM_VV_INLINE_CAP: usize = 4;
 
+#[cfg(any(test, all(target_arch = "wasm32", feature = "compact-map")))]
+mod persistent_vv {
+    use super::{Counter, PeerID};
+    use std::iter::FusedIterator;
+    use std::sync::Arc;
+
+    // SplitMix64 bijective mixer: distinct `PeerID`s always produce distinct 64-bit hashes,
+    // so 13 levels of 5-bit branching (`shift = 0..=60`) always separate any two keys.
+    #[inline]
+    const fn vv_hash(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        x
+    }
+
+    #[inline]
+    const fn slot_bit_and_idx(bitmap: u32, hash: u64, shift: u32) -> (u32, usize) {
+        let chunk = ((hash >> shift) & 0x1f) as u32;
+        let bit = 1u32 << chunk;
+        let idx = (bitmap & (bit - 1)).count_ones() as usize;
+        (bit, idx)
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum HamtEntry {
+        Leaf(PeerID, Counter),
+        Branch(Arc<HamtNode>),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct HamtNode {
+        bitmap: u32,
+        entries: Vec<HamtEntry>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct PersistentVvMap {
+        root: Option<Arc<HamtNode>>,
+        len: usize,
+    }
+
+    #[derive(Debug)]
+    pub struct PersistentVvIter<'a> {
+        stack: [(&'a [HamtEntry], usize); 14],
+        depth: usize,
+        remaining: usize,
+    }
+
+    impl<'a> Iterator for PersistentVvIter<'a> {
+        type Item = (&'a PeerID, &'a Counter);
+
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            while self.depth > 0 {
+                let top = &mut self.stack[self.depth - 1];
+                if top.1 >= top.0.len() {
+                    self.depth -= 1;
+                    continue;
+                }
+                let entry = &top.0[top.1];
+                top.1 += 1;
+                match entry {
+                    HamtEntry::Leaf(k, v) => {
+                        self.remaining -= 1;
+                        return Some((k, v));
+                    }
+                    HamtEntry::Branch(child) => {
+                        self.stack[self.depth] = (&child.entries, 0);
+                        self.depth += 1;
+                    }
+                }
+            }
+            None
+        }
+
+        #[inline]
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.remaining, Some(self.remaining))
+        }
+    }
+
+    impl ExactSizeIterator for PersistentVvIter<'_> {}
+    impl FusedIterator for PersistentVvIter<'_> {}
+
+    fn split_leaves(k1: PeerID, v1: Counter, k2: PeerID, v2: Counter, shift: u32) -> HamtNode {
+        debug_assert!(k1 != k2 && shift <= 60);
+        let h1 = vv_hash(k1);
+        let h2 = vv_hash(k2);
+        let c1 = ((h1 >> shift) & 0x1f) as u32;
+        let c2 = ((h2 >> shift) & 0x1f) as u32;
+        if c1 == c2 {
+            let child = split_leaves(k1, v1, k2, v2, shift + 5);
+            HamtNode {
+                bitmap: 1u32 << c1,
+                entries: vec![HamtEntry::Branch(Arc::new(child))],
+            }
+        } else {
+            let bitmap = (1u32 << c1) | (1u32 << c2);
+            let entries = if c1 < c2 {
+                vec![HamtEntry::Leaf(k1, v1), HamtEntry::Leaf(k2, v2)]
+            } else {
+                vec![HamtEntry::Leaf(k2, v2), HamtEntry::Leaf(k1, v1)]
+            };
+            HamtNode { bitmap, entries }
+        }
+    }
+
+    fn get_mut_rec<'a>(
+        node: &'a mut HamtNode,
+        key: &PeerID,
+        hash: u64,
+        shift: u32,
+    ) -> &'a mut Counter {
+        let (_, idx) = slot_bit_and_idx(node.bitmap, hash, shift);
+        match &mut node.entries[idx] {
+            HamtEntry::Leaf(k, v) => {
+                debug_assert_eq!(k, key);
+                v
+            }
+            HamtEntry::Branch(child) => get_mut_rec(Arc::make_mut(child), key, hash, shift + 5),
+        }
+    }
+
+    fn insert_rec(
+        node: &mut HamtNode,
+        key: PeerID,
+        val: Counter,
+        hash: u64,
+        shift: u32,
+    ) -> Option<Counter> {
+        let (bit, idx) = slot_bit_and_idx(node.bitmap, hash, shift);
+        if node.bitmap & bit == 0 {
+            node.bitmap |= bit;
+            node.entries.insert(idx, HamtEntry::Leaf(key, val));
+            return None;
+        }
+        match &mut node.entries[idx] {
+            HamtEntry::Branch(child) => insert_rec(Arc::make_mut(child), key, val, hash, shift + 5),
+            HamtEntry::Leaf(k, v) => {
+                if *k == key {
+                    Some(std::mem::replace(v, val))
+                } else {
+                    let branch = split_leaves(*k, *v, key, val, shift + 5);
+                    node.entries[idx] = HamtEntry::Branch(Arc::new(branch));
+                    None
+                }
+            }
+        }
+    }
+
+    fn remove_rec(
+        node: &mut HamtNode,
+        key: &PeerID,
+        hash: u64,
+        shift: u32,
+    ) -> Option<(PeerID, Counter)> {
+        let (_, idx) = slot_bit_and_idx(node.bitmap, hash, shift);
+        match &mut node.entries[idx] {
+            HamtEntry::Leaf(k, _) => {
+                debug_assert_eq!(k, key);
+                let chunk = ((hash >> shift) & 0x1f) as u32;
+                node.bitmap &= !(1u32 << chunk);
+                node.entries.remove(idx);
+            }
+            HamtEntry::Branch(child) => {
+                if let Some((ck, cv)) = remove_rec(Arc::make_mut(child), key, hash, shift + 5) {
+                    node.entries[idx] = HamtEntry::Leaf(ck, cv);
+                }
+            }
+        }
+        if node.entries.len() == 1 {
+            if let HamtEntry::Leaf(k, v) = node.entries[0] {
+                return Some((k, v));
+            }
+        }
+        None
+    }
+
+    impl PersistentVvMap {
+        #[cfg(test)]
+        #[inline]
+        pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+            match (&self.root, &other.root) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        }
+
+        #[inline]
+        pub(crate) fn contains_key(&self, key: &PeerID) -> bool {
+            self.get(key).is_some()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn shared_top_branches(&self, other: &Self) -> usize {
+            match (&self.root, &other.root) {
+                (Some(a), Some(b)) => a
+                    .entries
+                    .iter()
+                    .zip(b.entries.iter())
+                    .filter(|(ea, eb)| match (ea, eb) {
+                        (HamtEntry::Branch(ca), HamtEntry::Branch(cb)) => Arc::ptr_eq(ca, cb),
+                        _ => false,
+                    })
+                    .count(),
+                _ => 0,
+            }
+        }
+
+        #[inline]
+        pub(crate) fn len(&self) -> usize {
+            self.len
+        }
+
+        #[inline]
+        pub(crate) fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline]
+        pub(crate) fn get(&self, key: &PeerID) -> Option<&Counter> {
+            let mut node = self.root.as_deref()?;
+            let hash = vv_hash(*key);
+            let mut shift = 0u32;
+            loop {
+                let (bit, idx) = slot_bit_and_idx(node.bitmap, hash, shift);
+                if node.bitmap & bit == 0 {
+                    return None;
+                }
+                match &node.entries[idx] {
+                    HamtEntry::Leaf(k, v) => return (k == key).then_some(v),
+                    HamtEntry::Branch(child) => {
+                        node = child;
+                        shift += 5;
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn get_mut(&mut self, key: &PeerID) -> Option<&mut Counter> {
+            self.get(key)?;
+            let root = Arc::make_mut(self.root.as_mut()?);
+            Some(get_mut_rec(root, key, vv_hash(*key), 0))
+        }
+
+        pub(crate) fn insert(&mut self, key: PeerID, val: Counter) -> Option<Counter> {
+            let hash = vv_hash(key);
+            let Some(root) = self.root.as_mut() else {
+                let bit = 1u32 << ((hash & 0x1f) as u32);
+                self.root = Some(Arc::new(HamtNode {
+                    bitmap: bit,
+                    entries: vec![HamtEntry::Leaf(key, val)],
+                }));
+                self.len = 1;
+                return None;
+            };
+            let prev = insert_rec(Arc::make_mut(root), key, val, hash, 0);
+            if prev.is_none() {
+                self.len += 1;
+            }
+            prev
+        }
+
+        pub(crate) fn remove(&mut self, key: &PeerID) -> Option<Counter> {
+            let prev = *self.get(key)?;
+            self.len -= 1;
+            if self.len == 0 {
+                self.root = None;
+                return Some(prev);
+            }
+            let root = self.root.as_mut().unwrap();
+            remove_rec(Arc::make_mut(root), key, vv_hash(*key), 0);
+            Some(prev)
+        }
+
+        #[inline]
+        pub(crate) fn iter(&self) -> PersistentVvIter<'_> {
+            let mut stack = [(&[][..], 0); 14];
+            let depth = if let Some(root) = self.root.as_deref() {
+                stack[0] = (&root.entries, 0);
+                1
+            } else {
+                0
+            };
+            PersistentVvIter {
+                stack,
+                depth,
+                remaining: self.len,
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+type ImVvHeapMap = persistent_vv::PersistentVvMap;
+
+#[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
 type ImVvHeapMap = imbl::GenericHashMap<
     PeerID,
     Counter,
@@ -174,6 +475,9 @@ pub struct ImVersionVector(ImVersionVectorInner);
 
 pub enum ImVersionVectorIter<'a> {
     Inline(std::slice::Iter<'a, (PeerID, Counter)>),
+    #[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+    Heap(persistent_vv::PersistentVvIter<'a>),
+    #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
     Heap(imbl::hashmap::Iter<'a, PeerID, Counter, imbl::shared_ptr::DefaultSharedPtr>),
 }
 
@@ -484,7 +788,7 @@ trait VvRead {
 }
 
 impl VvRead for VersionVector {
-    type Iter<'a> = std::collections::hash_map::Iter<'a, PeerID, Counter>;
+    type Iter<'a> = loro_common::HashMapIter<'a, PeerID, Counter>;
     #[inline]
     fn vv_get(&self, peer: &PeerID) -> Option<&Counter> {
         self.0.get(peer)
@@ -1003,12 +1307,12 @@ impl VersionVector {
         });
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn encode(&self) -> Vec<u8> {
         postcard::to_allocvec(self).unwrap()
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn decode(bytes: &[u8]) -> Result<Self, LoroError> {
         postcard::from_bytes(bytes).map_err(|_| LoroError::DecodeVersionVectorError)
     }
@@ -1057,7 +1361,7 @@ pub(crate) fn try_shrink_frontiers(
 
     // Visit each ancestor node at most once across all kept heads, resolving
     // cached version vectors early via `AppDag::expand_cover_node`.
-    candidates.sort_by_key(|(_, lamport, _)| *lamport);
+    loro_common::compact_sort::sort_by_key(&mut candidates, |(_, lamport, _)| *lamport);
     let mut walker = AncestorCoverWalker::new(targets);
     let mut frontiers = Vec::with_capacity(candidates.len());
     for (id, lamport, node) in candidates.into_iter().rev() {
@@ -1453,5 +1757,106 @@ mod im_version_vector_merge_tests {
         let mut merged: Vec<_> = vv.iter().map(|(&p, &c)| (p, c)).collect();
         merged.sort();
         assert_eq!(merged, vec![(1, 5), (2, 8), (3, 2), (4, 1)]);
+    }
+
+    #[test]
+    fn persistent_vv_map_parity_collisions_and_structural_sharing() {
+        use super::persistent_vv::PersistentVvMap;
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let mut map = PersistentVvMap::default();
+        let mut model: FxHashMap<PeerID, Counter> = FxHashMap::default();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert!(map.get_mut(&123).is_none());
+        assert!(map.remove(&123).is_none());
+
+        // Populate 1,024 peers so multiple HAMT levels exist and share structure on clone+update.
+        for peer in 0..1024u64 {
+            let val = peer as Counter * 3 + 1;
+            assert_eq!(map.insert(peer, val), model.insert(peer, val));
+        }
+        assert_eq!(map.len(), 1024);
+        assert!(!map.is_empty());
+
+        let base = map.clone();
+        assert!(base.ptr_eq(&map));
+
+        // Misses on a shared clone must not detach root.
+        assert!(map.get_mut(&99_999_999).is_none());
+        assert!(map.remove(&99_999_999).is_none());
+        assert!(base.ptr_eq(&map));
+
+        // Updating one peer clones only one root-to-leaf path (31 of 32 top-level branches stay shared).
+        assert_eq!(map.insert(42, 777), model.insert(42, 777));
+        assert!(!base.ptr_eq(&map));
+        assert_eq!(base.shared_top_branches(&map), 31);
+        assert_eq!(*base.get(&42).unwrap(), 42 * 3 + 1);
+        assert_eq!(*map.get(&42).unwrap(), 777);
+
+        if let Some(v) = map.get_mut(&42) {
+            *v = 888;
+        }
+        model.insert(42, 888);
+        assert_eq!(*map.get(&42).unwrap(), 888);
+
+        // Randomized ops (inserts, overwrites, get_mut, removes) across deep prefix keys and 64-bit ids.
+        let mut rng = StdRng::seed_from_u64(0x5eed_c0de_2026);
+        let pool: Vec<PeerID> = (0..1800)
+            .map(|i| {
+                if i < 200 {
+                    (i as u64) << 59
+                } else {
+                    rng.gen::<u64>()
+                }
+            })
+            .collect();
+
+        for step in 0..5000 {
+            let key = pool[rng.gen_range(0..pool.len())];
+            match rng.gen_range(0..4) {
+                0 => {
+                    let val = rng.gen_range(0..100_000);
+                    assert_eq!(map.insert(key, val), model.insert(key, val));
+                }
+                1 => {
+                    let old_model = model.get(&key).copied();
+                    assert_eq!(map.get(&key).copied(), old_model);
+                    assert_eq!(map.contains_key(&key), model.contains_key(&key));
+                }
+                2 => {
+                    let new_val = step;
+                    let m_mut = map.get_mut(&key);
+                    let ref_mut = model.get_mut(&key);
+                    assert_eq!(m_mut.as_deref().copied(), ref_mut.as_deref().copied());
+                    if let (Some(a), Some(b)) = (m_mut, ref_mut) {
+                        *a = new_val;
+                        *b = new_val;
+                    }
+                }
+                _ => {
+                    assert_eq!(map.remove(&key), model.remove(&key));
+                }
+            }
+            if step % 250 == 0 {
+                let mut got: Vec<(PeerID, Counter)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+                let mut expected: Vec<(PeerID, Counter)> =
+                    model.iter().map(|(&k, &v)| (k, v)).collect();
+                got.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(got, expected);
+                assert_eq!(map.len(), model.len());
+            }
+        }
+
+        // Drain everything via remove and verify empty state and branch collapse.
+        let keys: Vec<PeerID> = model.keys().copied().collect();
+        for k in keys {
+            assert_eq!(map.remove(&k), model.remove(&k));
+        }
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.iter().count(), 0);
+        assert!(map.ptr_eq(&PersistentVvMap::default()));
     }
 }

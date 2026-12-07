@@ -14,7 +14,7 @@ use crate::{
 };
 use append_only_bytes::BytesSlice;
 use loro_common::{PeerID, ID};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use std::fmt;
 use std::{num::NonZeroU32, ops::RangeBounds, sync::Arc};
 

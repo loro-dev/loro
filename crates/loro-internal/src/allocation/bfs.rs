@@ -5,7 +5,7 @@ use crate::{
     version::Frontiers,
 };
 
-use rustc_hash::FxHashSet;
+use loro_common::FxHashSet;
 use std::collections::BinaryHeap;
 
 #[derive(Debug, PartialEq, Eq)]

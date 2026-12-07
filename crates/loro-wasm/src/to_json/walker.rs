@@ -1,56 +1,70 @@
 use std::borrow::Cow;
-use std::collections::hash_map;
 use std::sync::Arc;
 
 use loro_internal::{
-    container::idx::ContainerIdx,
     loro_common::{
-        self, ContainerID, ContainerType, InternalString, LoroError, LoroListValue, LoroMapValue,
-        LoroValue,
+        self, ContainerID, ContainerType, HashMapIntoIter, HashMapIter, InternalString, LoroError,
+        LoroListValue, LoroMapValue, LoroValue,
     },
-    ColdMapEntryOffsets, ColdPostcard, ContainerShallowValue, DocState, FxHashMap,
-    PostcardValueHeader,
+    ColdMapEntryOffsets, ColdPostcard, ContainerShallowValue, FxHashMap, PostcardValueHeader,
+};
+use wasm_bindgen::JsValue;
+
+use crate::JsResult;
+
+use super::{
+    budget::{BudgetedJsonSink, JsonStreamErr, LiveContainer, LiveDocSource},
+    js_fallback::{JsValueSink, SnapshotSource},
+    map_entry_child_cid, map_has_child, ScalarRef,
 };
 
-use super::{map_entry_child_cid, map_has_child, ScalarRef};
+enum WalkErr {
+    Fallback,
+    Loro(LoroError),
+    Js(JsValue),
+}
 
-pub(super) trait JsonSink {
-    type Err: From<LoroError>;
+impl From<LoroError> for WalkErr {
+    #[inline]
+    fn from(e: LoroError) -> Self {
+        Self::Loro(e)
+    }
+}
 
-    fn start(&mut self, is_map: bool, len: usize) -> Result<(), Self::Err>;
-    fn end(&mut self, is_map: bool) -> Result<(), Self::Err>;
-    fn key(&mut self, key: &str) -> Result<(), Self::Err>;
-    fn scalar(&mut self, value: ScalarRef<'_>) -> Result<(), Self::Err>;
+impl From<JsonStreamErr> for WalkErr {
+    #[inline]
+    fn from(e: JsonStreamErr) -> Self {
+        match e {
+            JsonStreamErr::Fallback => Self::Fallback,
+            JsonStreamErr::Loro(e) => Self::Loro(e),
+        }
+    }
+}
+
+impl From<JsValue> for WalkErr {
+    #[inline]
+    fn from(e: JsValue) -> Self {
+        Self::Js(e)
+    }
+}
+
+impl WalkErr {
+    #[inline]
+    fn into_json_stream_err(self) -> JsonStreamErr {
+        match self {
+            Self::Fallback => JsonStreamErr::Fallback,
+            Self::Loro(e) => JsonStreamErr::Loro(e),
+            Self::Js(_) => unreachable!("JsValue error from BudgetedJsonSink"),
+        }
+    }
 
     #[inline]
-    fn refresh_cap(&mut self) -> Result<(), Self::Err> {
-        Ok(())
-    }
-    #[inline]
-    fn check_frames(&self, _frames_bytes: usize) -> Result<(), Self::Err> {
-        Ok(())
-    }
-    #[inline]
-    fn check_worklist(&self, _stack_cap_bytes: usize) -> Result<(), Self::Err> {
-        Ok(())
-    }
-    #[inline]
-    fn check_cloned_map<'k>(
-        &self,
-        _map_cap: usize,
-        _double_cap: bool,
-        _keys: impl ExactSizeIterator<Item = &'k str>,
-        _stack_cap_bytes: usize,
-    ) -> Result<(), Self::Err> {
-        Ok(())
-    }
-    #[inline]
-    fn try_stream_decoded_list(
-        &mut self,
-        _state: &mut DocState,
-        _idx: ContainerIdx,
-    ) -> Result<bool, Self::Err> {
-        Ok(false)
+    fn into_js_err(self) -> JsValue {
+        match self {
+            Self::Js(e) => e,
+            Self::Loro(e) => e.into(),
+            Self::Fallback => unreachable!("Fallback error from JsValueSink"),
+        }
     }
 }
 
@@ -73,31 +87,122 @@ pub(super) enum ContainerData<'a> {
     },
 }
 
-pub(super) trait ContainerSource<'a> {
-    type ContainerRef;
-
-    fn make_child_ref(&self, id: ContainerID) -> Self::ContainerRef;
-    fn fetch<S: JsonSink>(
-        &mut self,
-        cref: Self::ContainerRef,
-        sink: &mut S,
-    ) -> Result<ContainerData<'a>, S::Err>;
+enum WalkRef<'a> {
+    Live(LiveContainer),
+    Snapshot(Cow<'a, ContainerID>),
 }
 
-struct PlainSource;
+enum AnySink<'s> {
+    Budgeted(&'s mut BudgetedJsonSink),
+    Js(&'s mut JsValueSink),
+}
 
-impl<'a> ContainerSource<'a> for PlainSource {
-    type ContainerRef = std::convert::Infallible;
-
-    fn make_child_ref(&self, _id: ContainerID) -> Self::ContainerRef {
-        unreachable!("PlainSource never resolves containers")
+impl AnySink<'_> {
+    #[inline]
+    fn start(&mut self, is_map: bool, len: usize) -> Result<(), WalkErr> {
+        match self {
+            Self::Budgeted(s) => s.start(is_map, len).map_err(WalkErr::from),
+            Self::Js(s) => s.start(is_map, len).map_err(WalkErr::from),
+        }
     }
-    fn fetch<S: JsonSink>(
+
+    #[inline]
+    fn end(&mut self, is_map: bool) -> Result<(), WalkErr> {
+        match self {
+            Self::Budgeted(s) => s.end(is_map).map_err(WalkErr::from),
+            Self::Js(s) => s.end(is_map).map_err(WalkErr::from),
+        }
+    }
+
+    #[inline]
+    fn key(&mut self, key: &str) -> Result<(), WalkErr> {
+        match self {
+            Self::Budgeted(s) => s.key(key).map_err(WalkErr::from),
+            Self::Js(s) => s.key(key).map_err(WalkErr::from),
+        }
+    }
+
+    #[inline]
+    fn scalar(&mut self, value: ScalarRef<'_>) -> Result<(), WalkErr> {
+        match self {
+            Self::Budgeted(s) => s.scalar(value).map_err(WalkErr::from),
+            Self::Js(s) => s.scalar(value).map_err(WalkErr::from),
+        }
+    }
+
+    #[inline]
+    fn refresh_cap(&mut self) -> Result<(), WalkErr> {
+        match self {
+            Self::Budgeted(s) => s.refresh_cap().map_err(WalkErr::from),
+            Self::Js(_) => Ok(()),
+        }
+    }
+
+    #[inline]
+    fn check_frames(&self, frames_bytes: usize) -> Result<(), WalkErr> {
+        match self {
+            Self::Budgeted(s) => s.check_frames(frames_bytes).map_err(WalkErr::from),
+            Self::Js(_) => Ok(()),
+        }
+    }
+
+    #[inline]
+    fn check_worklist(&self, stack_cap_bytes: usize) -> Result<(), WalkErr> {
+        match self {
+            Self::Budgeted(s) => s.check_worklist(stack_cap_bytes).map_err(WalkErr::from),
+            Self::Js(_) => Ok(()),
+        }
+    }
+
+    #[inline]
+    fn check_cloned_owned_map(
+        &self,
+        map: &LoroMapValue,
+        double_cap: bool,
+        stack_cap_bytes: usize,
+    ) -> Result<(), WalkErr> {
+        match self {
+            Self::Budgeted(s) => s
+                .check_cloned_map(
+                    map.capacity(),
+                    double_cap,
+                    map.keys().map(|k| k.as_str()),
+                    stack_cap_bytes,
+                )
+                .map_err(WalkErr::from),
+            Self::Js(_) => Ok(()),
+        }
+    }
+}
+
+enum AnySource<'a, 'd, 's> {
+    Plain,
+    Live(&'s mut LiveDocSource<'d>),
+    Snapshot(&'s mut SnapshotSource<'a>),
+}
+
+impl<'a> AnySource<'a, '_, '_> {
+    #[inline]
+    fn make_child_ref(&self, id: ContainerID) -> WalkRef<'a> {
+        match self {
+            Self::Plain => unreachable!("PlainSource never resolves containers"),
+            Self::Live(src) => WalkRef::Live(src.make_child_ref(id)),
+            Self::Snapshot(src) => WalkRef::Snapshot(src.make_child_ref(id)),
+        }
+    }
+
+    fn fetch(
         &mut self,
-        cref: Self::ContainerRef,
-        _sink: &mut S,
-    ) -> Result<ContainerData<'a>, S::Err> {
-        match cref {}
+        cref: WalkRef<'a>,
+        sink: &mut AnySink<'_>,
+    ) -> Result<ContainerData<'a>, WalkErr> {
+        match (self, cref, sink) {
+            (Self::Live(src), WalkRef::Live(cref), AnySink::Budgeted(sink)) => {
+                src.fetch(cref, sink).map_err(WalkErr::from)
+            }
+            (Self::Snapshot(src), WalkRef::Snapshot(cref), AnySink::Js(_)) => Ok(src.fetch(cref)),
+            _ => unreachable!("mismatched toJSON source/sink pairing"),
+        }
     }
 }
 
@@ -119,10 +224,10 @@ impl MapKey<'_> {
 }
 
 enum MapCursor<'a> {
-    BorrowedShared(hash_map::Iter<'a, InternalString, LoroValue>),
-    BorrowedOwned(hash_map::Iter<'a, String, LoroValue>),
-    OwnedShared(hash_map::IntoIter<InternalString, LoroValue>),
-    OwnedStringMap(hash_map::IntoIter<String, LoroValue>),
+    BorrowedShared(HashMapIter<'a, InternalString, LoroValue>),
+    BorrowedOwned(HashMapIter<'a, String, LoroValue>),
+    OwnedShared(HashMapIntoIter<InternalString, LoroValue>),
+    OwnedStringMap(HashMapIntoIter<String, LoroValue>),
 }
 
 impl<'a> MapCursor<'a> {
@@ -223,10 +328,10 @@ enum ColdRoot<'a> {
     },
 }
 
-enum WalkTask<'a, C> {
+enum WalkTask<'a> {
     End(bool),
-    DocRoots(Vec<(InternalString, C)>),
-    Container(C),
+    DocRoots(Vec<(InternalString, WalkRef<'a>)>),
+    Container(WalkRef<'a>),
     ColdPostcard {
         id: Cow<'a, ContainerID>,
         cold: Cow<'a, ColdPostcard>,
@@ -245,18 +350,20 @@ enum WalkTask<'a, C> {
 }
 
 #[inline]
-fn stack_cap_bytes<T>(stack: &Vec<T>) -> usize {
-    stack.capacity().saturating_mul(std::mem::size_of::<T>())
+fn stack_cap_bytes<'a>(stack: &Vec<WalkTask<'a>>) -> usize {
+    stack
+        .capacity()
+        .saturating_mul(std::mem::size_of::<WalkTask<'a>>())
 }
 
 #[inline]
-fn open_map<'a, C, S: JsonSink>(
+fn open_map<'a>(
     mode: MapMode<'a>,
     len: usize,
     cursor: MapCursor<'a>,
-    sink: &mut S,
-    stack: &mut Vec<WalkTask<'a, C>>,
-) -> Result<(), S::Err> {
+    sink: &mut AnySink<'_>,
+    stack: &mut Vec<WalkTask<'a>>,
+) -> Result<(), WalkErr> {
     sink.start(true, len)?;
     if len == 0 {
         return sink.end(true);
@@ -266,13 +373,13 @@ fn open_map<'a, C, S: JsonSink>(
 }
 
 #[inline]
-fn open_owned_map<'a, C, S: JsonSink>(
+fn open_owned_map<'a>(
     map: LoroMapValue,
     rehash: bool,
     mode: MapMode<'a>,
-    sink: &mut S,
-    stack: &mut Vec<WalkTask<'a, C>>,
-) -> Result<(), S::Err> {
+    sink: &mut AnySink<'_>,
+    stack: &mut Vec<WalkTask<'a>>,
+) -> Result<(), WalkErr> {
     let len = map.len();
     if len == 0 {
         return open_map(
@@ -283,12 +390,7 @@ fn open_owned_map<'a, C, S: JsonSink>(
             stack,
         );
     }
-    sink.check_cloned_map(
-        map.capacity(),
-        rehash,
-        map.keys().map(|k| k.as_str()),
-        stack_cap_bytes(stack),
-    )?;
+    sink.check_cloned_owned_map(&map, rehash, stack_cap_bytes(stack))?;
     let mut owned = map.unwrap();
     if rehash {
         owned.reserve(1);
@@ -303,12 +405,12 @@ fn open_owned_map<'a, C, S: JsonSink>(
 }
 
 #[inline]
-fn open_list<'a, C, S: JsonSink>(
+fn open_list<'a>(
     cursor: ListCursor<'a>,
     mode: ListMode,
-    sink: &mut S,
-    stack: &mut Vec<WalkTask<'a, C>>,
-) -> Result<(), S::Err> {
+    sink: &mut AnySink<'_>,
+    stack: &mut Vec<WalkTask<'a>>,
+) -> Result<(), WalkErr> {
     let len = cursor.len();
     sink.start(false, len)?;
     if len == 0 {
@@ -319,14 +421,14 @@ fn open_list<'a, C, S: JsonSink>(
 }
 
 #[inline]
-fn open_cold<'a, C, S: JsonSink>(
+fn open_cold<'a>(
     id: Cow<'a, ContainerID>,
     cold: Cow<'a, ColdPostcard>,
     reordered: Option<&'a [ColdMapEntryOffsets]>,
     rehash_if_map: bool,
-    sink: &mut S,
-    stack: &mut Vec<WalkTask<'a, C>>,
-) -> Result<(), S::Err> {
+    sink: &mut AnySink<'_>,
+    stack: &mut Vec<WalkTask<'a>>,
+) -> Result<(), WalkErr> {
     let is_map = reordered.is_some() || cold.is_map();
     let len = reordered.map_or_else(|| cold.len(), |e| e.len());
     sink.start(is_map, len)?;
@@ -383,13 +485,13 @@ fn list_mode_for_container(kind: ContainerType) -> ListMode {
 }
 
 #[inline]
-fn open_value<'a, C, S: JsonSink>(
+fn open_value<'a>(
     value: Cow<'a, LoroValue>,
     list_mode: ListMode,
     map_mode: MapMode<'a>,
-    sink: &mut S,
-    stack: &mut Vec<WalkTask<'a, C>>,
-) -> Result<(), S::Err> {
+    sink: &mut AnySink<'_>,
+    stack: &mut Vec<WalkTask<'a>>,
+) -> Result<(), WalkErr> {
     if let Some(scalar) = ScalarRef::from_loro_value(value.as_ref()) {
         return sink.scalar(scalar);
     }
@@ -415,11 +517,11 @@ fn open_value<'a, C, S: JsonSink>(
     }
 }
 
-fn open_container_data<'a, C, S: JsonSink>(
+fn open_container_data<'a>(
     data: ContainerData<'a>,
-    sink: &mut S,
-    stack: &mut Vec<WalkTask<'a, C>>,
-) -> Result<(), S::Err> {
+    sink: &mut AnySink<'_>,
+    stack: &mut Vec<WalkTask<'a>>,
+) -> Result<(), WalkErr> {
     match data {
         ContainerData::Missing => sink.scalar(ScalarRef::Null),
         ContainerData::Emitted => Ok(()),
@@ -526,11 +628,11 @@ fn open_container_data<'a, C, S: JsonSink>(
 }
 
 #[inline]
-fn emit_cold_plain_header<S: JsonSink>(
+fn emit_cold_plain_header(
     header: PostcardValueHeader<'_>,
-    sink: &mut S,
+    sink: &mut AnySink<'_>,
     nested_frames: &mut Vec<ColdFrame>,
-) -> Result<bool, S::Err> {
+) -> Result<bool, WalkErr> {
     let (n, is_map) = match header {
         PostcardValueHeader::Null => return sink.scalar(ScalarRef::Null).map(|()| false),
         PostcardValueHeader::Bool(b) => return sink.scalar(ScalarRef::Bool(b)).map(|()| false),
@@ -559,7 +661,11 @@ fn emit_cold_plain_header<S: JsonSink>(
 }
 
 #[inline]
-fn pause_with_parent<T>(stack: &mut Vec<T>, before: usize, parent: T) -> bool {
+fn pause_with_parent<'a>(
+    stack: &mut Vec<WalkTask<'a>>,
+    before: usize,
+    parent: WalkTask<'a>,
+) -> bool {
     if stack.len() > before {
         debug_assert_eq!(stack.len(), before + 1);
         if let Some(child) = stack.pop() {
@@ -572,11 +678,12 @@ fn pause_with_parent<T>(stack: &mut Vec<T>, before: usize, parent: T) -> bool {
     }
 }
 
-fn walk<'a, Src: ContainerSource<'a>, S: JsonSink>(
-    source: &mut Src,
-    sink: &mut S,
-    stack: &mut Vec<WalkTask<'a, Src::ContainerRef>>,
-) -> Result<(), S::Err> {
+#[inline(never)]
+fn walk<'a>(
+    source: &mut AnySource<'a, '_, '_>,
+    sink: &mut AnySink<'_>,
+    stack: &mut Vec<WalkTask<'a>>,
+) -> Result<(), WalkErr> {
     while let Some(task) = stack.pop() {
         sink.check_worklist(stack_cap_bytes(stack))?;
         match task {
@@ -605,7 +712,7 @@ fn walk<'a, Src: ContainerSource<'a>, S: JsonSink>(
                 mut nested_offset,
                 mut nested_frames,
             } => {
-                let mut paused_child: Option<Src::ContainerRef> = None;
+                let mut paused_child: Option<WalkRef<'a>> = None;
                 let is_root_map = matches!(
                     root,
                     ColdRoot::Reordered { .. } | ColdRoot::Sequential { is_map: true, .. }
@@ -800,11 +907,11 @@ fn walk<'a, Src: ContainerSource<'a>, S: JsonSink>(
     Ok(())
 }
 
-pub(super) fn walk_doc_roots<'a, Src: ContainerSource<'a>, S: JsonSink>(
-    source: &mut Src,
-    sink: &mut S,
-    mut roots: Vec<(InternalString, Src::ContainerRef)>,
-) -> Result<(), S::Err> {
+fn walk_doc_roots_inner<'a>(
+    source: &mut AnySource<'a, '_, '_>,
+    sink: &mut AnySink<'_>,
+    mut roots: Vec<(InternalString, WalkRef<'a>)>,
+) -> Result<(), WalkErr> {
     sink.start(true, roots.len())?;
     if roots.is_empty() {
         return sink.end(true);
@@ -815,21 +922,18 @@ pub(super) fn walk_doc_roots<'a, Src: ContainerSource<'a>, S: JsonSink>(
     walk(source, sink, &mut stack)
 }
 
-pub(super) fn walk_container<'a, Src: ContainerSource<'a>, S: JsonSink>(
-    source: &mut Src,
-    sink: &mut S,
-    root: Src::ContainerRef,
-) -> Result<(), S::Err> {
+fn walk_container_inner<'a>(
+    source: &mut AnySource<'a, '_, '_>,
+    sink: &mut AnySink<'_>,
+    root: WalkRef<'a>,
+) -> Result<(), WalkErr> {
     let mut stack = Vec::with_capacity(16);
     stack.push(WalkTask::Container(root));
     walk(source, sink, &mut stack)
 }
 
-pub(super) fn walk_plain<'a, S: JsonSink>(
-    value: &'a LoroValue,
-    sink: &mut S,
-) -> Result<(), S::Err> {
-    let mut stack: Vec<WalkTask<'a, std::convert::Infallible>> = Vec::with_capacity(16);
+fn walk_plain_inner(value: &LoroValue, sink: &mut AnySink<'_>) -> Result<(), WalkErr> {
+    let mut stack: Vec<WalkTask<'_>> = Vec::with_capacity(16);
     open_value(
         Cow::Borrowed(value),
         ListMode::Plain,
@@ -837,5 +941,68 @@ pub(super) fn walk_plain<'a, S: JsonSink>(
         sink,
         &mut stack,
     )?;
-    walk(&mut PlainSource, sink, &mut stack)
+    walk(&mut AnySource::Plain, sink, &mut stack)
+}
+
+pub(super) fn walk_budgeted_doc_roots(
+    source: &mut LiveDocSource<'_>,
+    sink: &mut BudgetedJsonSink,
+    roots: Vec<(InternalString, LiveContainer)>,
+) -> Result<(), JsonStreamErr> {
+    let roots = roots
+        .into_iter()
+        .map(|(k, c)| (k, WalkRef::Live(c)))
+        .collect();
+    walk_doc_roots_inner(&mut AnySource::Live(source), &mut AnySink::Budgeted(sink), roots)
+        .map_err(WalkErr::into_json_stream_err)
+}
+
+pub(super) fn walk_budgeted_container(
+    source: &mut LiveDocSource<'_>,
+    sink: &mut BudgetedJsonSink,
+    root: LiveContainer,
+) -> Result<(), JsonStreamErr> {
+    walk_container_inner(
+        &mut AnySource::Live(source),
+        &mut AnySink::Budgeted(sink),
+        WalkRef::Live(root),
+    )
+    .map_err(WalkErr::into_json_stream_err)
+}
+
+pub(super) fn walk_budgeted_plain(
+    value: &LoroValue,
+    sink: &mut BudgetedJsonSink,
+) -> Result<(), JsonStreamErr> {
+    walk_plain_inner(value, &mut AnySink::Budgeted(sink)).map_err(WalkErr::into_json_stream_err)
+}
+
+pub(super) fn walk_snapshot_doc_roots<'a>(
+    source: &mut SnapshotSource<'a>,
+    sink: &mut JsValueSink,
+    roots: Vec<(InternalString, Cow<'a, ContainerID>)>,
+) -> JsResult<()> {
+    let roots = roots
+        .into_iter()
+        .map(|(k, c)| (k, WalkRef::Snapshot(c)))
+        .collect();
+    walk_doc_roots_inner(&mut AnySource::Snapshot(source), &mut AnySink::Js(sink), roots)
+        .map_err(WalkErr::into_js_err)
+}
+
+pub(super) fn walk_snapshot_container<'a>(
+    source: &mut SnapshotSource<'a>,
+    sink: &mut JsValueSink,
+    root: Cow<'a, ContainerID>,
+) -> JsResult<()> {
+    walk_container_inner(
+        &mut AnySource::Snapshot(source),
+        &mut AnySink::Js(sink),
+        WalkRef::Snapshot(root),
+    )
+    .map_err(WalkErr::into_js_err)
+}
+
+pub(super) fn walk_js_plain(value: &LoroValue, sink: &mut JsValueSink) -> JsResult<()> {
+    walk_plain_inner(value, &mut AnySink::Js(sink)).map_err(WalkErr::into_js_err)
 }

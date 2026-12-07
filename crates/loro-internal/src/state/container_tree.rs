@@ -32,11 +32,22 @@ impl DocState {
         rich: bool,
         selected_roots: Option<&[String]>,
     ) -> LoroResult<()> {
+        self.read_container_tree_dyn(s, cid, rich, selected_roots)
+    }
+
+    #[inline(never)]
+    fn read_container_tree_dyn(
+        &mut self,
+        s: &mut dyn Sink,
+        cid: Option<&ContainerID>,
+        rich: bool,
+        selected_roots: Option<&[String]>,
+    ) -> LoroResult<()> {
         if let Some(id) = cid {
             let idx = self.arena.register_container(id);
             return self.read_container_node(s, idx, rich, None, None, 0);
         }
-        let selected: Option<std::collections::HashSet<&str>> =
+        let selected: Option<loro_common::FxHashSet<&str>> =
             selected_roots.map(|names| names.iter().map(String::as_str).collect());
         let visible = self.for_each_visible_root(
             Vec::with_capacity,
@@ -66,10 +77,23 @@ impl DocState {
         }
         s.emit(Event::End)
     }
+
     /// Read a list window and its coordinates under the same state lock.
     pub fn read_container_tree_slice<S: Sink>(
         &mut self,
         sink: &mut S,
+        cid: &ContainerID,
+        rich: bool,
+        start: usize,
+        end: usize,
+    ) -> LoroResult<(usize, usize)> {
+        self.read_container_tree_slice_dyn(sink, cid, rich, start, end)
+    }
+
+    #[inline(never)]
+    fn read_container_tree_slice_dyn(
+        &mut self,
+        sink: &mut dyn Sink,
         cid: &ContainerID,
         rich: bool,
         start: usize,
@@ -92,9 +116,11 @@ impl DocState {
         self.read_container_node(sink, idx, rich, Some((start, end)), Some(value), 0)?;
         Ok((start, total))
     }
-    fn read_container_node<S: Sink>(
+
+    #[inline(never)]
+    fn read_container_node(
         &mut self,
-        s: &mut S,
+        s: &mut dyn Sink,
         idx: ContainerIdx,
         rich: bool,
         range: Option<(usize, usize)>,
@@ -159,9 +185,11 @@ impl DocState {
         };
         s.container_end()
     }
-    fn read_container_edge<S: Sink>(
+
+    #[inline(never)]
+    fn read_container_edge(
         &mut self,
-        s: &mut S,
+        s: &mut dyn Sink,
         v: &LoroValue,
         rich: bool,
         depth: usize,
@@ -174,9 +202,11 @@ impl DocState {
         raw(s, v, depth + 1)?;
         s.value_end()
     }
-    fn read_tree_nodes<S: Sink>(
+
+    #[inline(never)]
+    fn read_tree_nodes(
         &mut self,
-        s: &mut S,
+        s: &mut dyn Sink,
         v: &LoroValue,
         rich: bool,
         depth: usize,
@@ -209,7 +239,8 @@ impl DocState {
 pub fn err(s: &str) -> LoroError {
     LoroError::JsError(s.to_string().into_boxed_str())
 }
-fn raw<S: Sink>(s: &mut S, v: &LoroValue, depth: usize) -> LoroResult<()> {
+#[inline(never)]
+fn raw(s: &mut dyn Sink, v: &LoroValue, depth: usize) -> LoroResult<()> {
     check_depth(depth)?;
     match v {
         LoroValue::Null => s.emit(Event::Null),

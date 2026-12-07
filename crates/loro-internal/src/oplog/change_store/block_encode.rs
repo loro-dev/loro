@@ -65,7 +65,6 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -172,14 +171,14 @@ fn encode_block_inner(
 
     if has_tree {
         // Init position register, making it ordered by fractional index
-        let mut position_set = BTreeSet::default();
+        let mut position_list = Vec::new();
         for c in block {
             for op in c.ops().iter() {
                 if let InnerContent::Tree(tree_op) = &op.content {
                     match &**tree_op {
                         tree_op::TreeOp::Create { position, .. }
                         | tree_op::TreeOp::Move { position, .. } => {
-                            position_set.insert(position.clone());
+                            position_list.push(position.clone());
                         }
                         tree_op::TreeOp::Delete { .. } => {}
                     }
@@ -187,7 +186,9 @@ fn encode_block_inner(
             }
         }
 
-        for position in position_set {
+        loro_common::compact_sort::sort_unstable(&mut position_list);
+        position_list.dedup();
+        for position in position_list {
             registers.position_register.register(&position);
         }
     }
@@ -236,7 +237,8 @@ fn encode_block_inner(
     //      │          │          │       │                                │
     //      └──────────┴──────────┴───────┴────────────────────────────────┘
 
-    let ops_bytes = serde_columnar::to_vec(&EncodedOps { ops: encoded_ops }).unwrap();
+    let ops_bytes = serde_columnar::to_vec(&EncodedOps { ops: encoded_ops })
+        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
 
     let delete_id_starts_bytes = if del_starts.is_empty() {
         Vec::new()
@@ -244,7 +246,7 @@ fn encode_block_inner(
         serde_columnar::to_vec(&EncodedDeleteStartIds {
             delete_start_ids: del_starts.into_vec(),
         })
-        .unwrap()
+        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed())
     };
     //      ┌────────────────┬─────────────────────────────────────────────┐
     //      │Value Bytes Size│                Value Bytes                  │
@@ -334,7 +336,7 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
     );
 
     let mut header = smallvec::SmallVec::<[u8; 64]>::new();
-    postcard::to_io(&registers.peer_register.len(), &mut header).unwrap();
+    push_uleb128_small(&mut header, registers.peer_register.len() as u64);
     for peer in registers.peer_register.vec() {
         header.extend_from_slice(&peer.to_le_bytes());
     }
@@ -344,12 +346,14 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
     header.extend_from_slice(&[1, 0, 0, 0, 0, 0]);
 
     let msg = change.commit_msg.as_deref().unwrap_or("");
+    let ts = change.timestamp();
     let mut meta = smallvec::SmallVec::<[u8; 64]>::new();
-    postcard::to_io(
-        &(Some(change.timestamp()), 0u8, -1isize, msg.len() as u32),
-        &mut meta,
-    )
-    .unwrap();
+    // Wire-equivalent to `postcard::to_io(&(Some(ts), 0u8, -1isize, msg.len() as u32), &mut meta)`.
+    meta.push(1);
+    push_uleb128_small(&mut meta, ((ts >> 63) as u64) ^ ((ts as u64) << 1));
+    meta.push(0);
+    meta.push(1);
+    push_uleb128_small(&mut meta, msg.len() as u64);
     meta.extend_from_slice(msg.as_bytes());
 
     let mut keys = smallvec::SmallVec::<[u8; 64]>::new();
@@ -393,27 +397,30 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
         &[]
     };
 
-    let block = EncodedBlock {
-        counter_start: change.id.counter as u32,
-        counter_len: op.atom_len() as u32,
-        lamport_start: change.lamport(),
-        lamport_len: op.atom_len() as u32,
-        n_changes: 1,
-        header: Cow::Borrowed(&header),
-        change_meta: Cow::Borrowed(&meta),
-        cids: Cow::Borrowed(cid_bytes),
-        keys: Cow::Borrowed(&keys),
-        positions: Cow::Borrowed(&[]),
-        ops: Cow::Borrowed(op_bytes),
-        delete_start_ids: Cow::Borrowed(delete_bytes),
-        values: Cow::Borrowed(values.as_bytes()),
-    };
-    let update = encoding::encode_update_block(&block);
+    let update = encoding::encode_update_slices(
+        [
+            change.id.counter as u32,
+            op.atom_len() as u32,
+            change.lamport(),
+            op.atom_len() as u32,
+            1,
+        ],
+        [
+            &header,
+            &meta,
+            cid_bytes,
+            &keys,
+            &[],
+            op_bytes,
+            delete_bytes,
+            values.as_bytes(),
+        ],
+    );
     #[cfg(debug_assertions)]
     {
         let general = encode_block(std::slice::from_ref(change), arena);
         let mut body = Vec::new();
-        leb128::write::unsigned(&mut body, general.len() as u64).unwrap();
+        loro_common::write_uleb128(&mut body, general.len() as u64);
         body.extend_from_slice(&general);
         assert_eq!(
             encoding::parse_header_and_body(&update, true).unwrap().body,
@@ -421,6 +428,24 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
         );
     }
     Some(update)
+}
+
+#[inline]
+fn push_uleb128_small<A: smallvec::Array<Item = u8>>(
+    out: &mut smallvec::SmallVec<A>,
+    mut val: u64,
+) {
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
 }
 
 fn bool_column(value: bool) -> &'static [u8] {
@@ -444,8 +469,8 @@ fn encode_keys(keys: &[loro_common::InternalString]) -> Vec<u8> {
 fn write_keys(keys: &[InternalString], mut output: impl Write) {
     for key in keys {
         let bytes = key.as_bytes();
-        leb128::write::unsigned(&mut output, bytes.len() as u64).unwrap();
-        output.write_all(bytes).unwrap();
+        loro_common::write_uleb128_io(&mut output, bytes.len() as u64);
+        loro_common::write_all_infallible(&mut output, bytes);
     }
 }
 
@@ -1470,6 +1495,64 @@ mod test {
         let third = LoroDoc::new();
         third.import(&again).unwrap();
         assert_eq!(third.get_deep_value(), value);
+    }
+
+    #[test]
+    fn single_op_local_update_matches_general_encoder_across_edges() {
+        use crate::handler::HandlerTrait;
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        let receiver = LoroDoc::new();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let captured_clone = captured.clone();
+        let _sub = doc.subscribe_local_update(Box::new(move |bytes| {
+            captured_clone.lock().unwrap().push(bytes.to_vec());
+            true
+        }));
+
+        let map = doc.get_map("map");
+        let text = doc.get_text("text");
+        for (i, ts) in [0i64, 1, -1, -123456789, i64::MIN, i64::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            doc.set_next_commit_options(
+                crate::loro::CommitOptions::new()
+                    .timestamp(ts)
+                    .commit_msg(&format!("msg-{i}")),
+            );
+            map.insert(&format!("k{i}"), i as i64).unwrap();
+            doc.commit_then_renew();
+        }
+
+        // Trigger self_dep = true and delete ops
+        text.insert_unicode(0, "hello world").unwrap();
+        doc.commit_then_renew();
+        text.delete(1, 3, PosType::Unicode).unwrap();
+        doc.commit_then_renew();
+
+        // Trigger foreign peer inside ContainerID
+        let peer2 = LoroDoc::new_auto_commit();
+        peer2.set_peer_id(2).unwrap();
+        let sub_map = peer2
+            .get_map("root")
+            .insert_container("child", crate::MapHandler::new_detached())
+            .unwrap();
+        sub_map.insert("a", 1).unwrap();
+        let peer2_snap = peer2.export(ExportMode::Snapshot).unwrap();
+        doc.import(&peer2_snap).unwrap();
+        receiver.import(&peer2_snap).unwrap();
+        let imported_child = doc.get_map(sub_map.id());
+        imported_child.insert("b", 2).unwrap();
+        doc.commit_then_renew();
+
+        let updates = captured.lock().unwrap();
+        assert!(!updates.is_empty());
+        for u in updates.iter() {
+            receiver.import(u).unwrap();
+        }
+        assert_eq!(receiver.get_deep_value(), doc.get_deep_value());
     }
 
     fn diagnose(doc: &LoroDoc) {

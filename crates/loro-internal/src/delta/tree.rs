@@ -1,7 +1,6 @@
 use fractional_index::FractionalIndex;
-use itertools::Itertools;
 use loro_common::{IdFull, TreeID};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
 
@@ -69,13 +68,13 @@ impl TreeDiff {
         }
         if !left_prior {
             let mut self_update = self.to_hash_map_mut();
-            for i in b
+            let mut to_remove: Vec<_> = b
                 .iter()
                 .map(|x| x.target)
                 .filter_map(|x| self_update.remove(&x))
-                .sorted()
-                .rev()
-            {
+                .collect();
+            loro_common::compact_sort::sort_unstable(&mut to_remove);
+            for i in to_remove.into_iter().rev() {
                 self.remove(i);
             }
         }

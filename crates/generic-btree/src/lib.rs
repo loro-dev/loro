@@ -2,14 +2,13 @@
 #![forbid(unsafe_code)]
 
 use core::{fmt::Debug, ops::Range};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::ops::AddAssign;
 use std::{cmp::Ordering, mem::take, ops::RangeBounds};
 
 pub(crate) use heapless::Vec as HeaplessVec;
 use itertools::Itertools;
 use rle::{CanRemove, TryInsert};
-use rustc_hash::{FxHashMap, FxHashSet};
 use thunderdome::Arena;
 use thunderdome::Index as RawArenaIndex;
 
@@ -59,24 +58,36 @@ pub trait Query<B: BTreeTrait> {
     fn confirm_elem(&mut self, q: &Self::QueryArg, elem: &B::Elem) -> (usize, bool);
 }
 
-pub struct BTree<B: BTreeTrait> {
+struct InternalTree<C> {
     /// internal nodes
-    in_nodes: Arena<Node<B>>,
-    /// leaf nodes
-    leaf_nodes: Arena<LeafNode<B::Elem>>,
+    in_nodes: Arena<RawNode<C>>,
     /// root is always a internal node
     /// TODO: we may use a constant as root index
     root: ArenaIndex,
-    root_cache: B::Cache,
+    root_cache: C,
+}
+
+impl<C: Clone> Clone for InternalTree<C> {
+    fn clone(&self) -> Self {
+        Self {
+            in_nodes: self.in_nodes.clone(),
+            root: self.root,
+            root_cache: self.root_cache.clone(),
+        }
+    }
+}
+
+pub struct BTree<B: BTreeTrait> {
+    internal: InternalTree<B::Cache>,
+    /// leaf nodes
+    leaf_nodes: Arena<LeafNode<B::Elem>>,
 }
 
 impl<Elem: Clone, B: BTreeTrait<Elem = Elem>> Clone for BTree<B> {
     fn clone(&self) -> Self {
         Self {
-            in_nodes: self.in_nodes.clone(),
+            internal: self.internal.clone(),
             leaf_nodes: self.leaf_nodes.clone(),
-            root: self.root,
-            root_cache: self.root_cache.clone(),
         }
     }
 }
@@ -265,11 +276,14 @@ impl<T: Sliceable> LeafNode<T> {
     }
 }
 
-pub struct Node<B: BTreeTrait> {
+pub struct RawNode<C> {
     parent: Option<ArenaIndex>,
     parent_slot: u8,
-    children: HeaplessVec<Child<B>, MAX_CHILDREN_NUM>,
+    children: HeaplessVec<RawChild<C>, MAX_CHILDREN_NUM>,
 }
+
+#[allow(type_alias_bounds)]
+pub type Node<B: BTreeTrait> = RawNode<<B as BTreeTrait>::Cache>;
 
 #[repr(transparent)]
 #[derive(Debug, Default, Clone)]
@@ -277,17 +291,61 @@ pub struct SplittedLeaves {
     pub arr: HeaplessVec<LeafIndex, 2>,
 }
 
+#[cold]
+#[inline(never)]
+fn btree_cap_overflow() -> ! {
+    panic!("btree capacity exceeded")
+}
+
+#[inline]
+fn push_cap<T, const N: usize>(v: &mut HeaplessVec<T, N>, item: T) {
+    if v.push(item).is_err() {
+        btree_cap_overflow();
+    }
+}
+
+#[inline]
+fn insert_cap<T, const N: usize>(v: &mut HeaplessVec<T, N>, index: usize, item: T) {
+    if v.insert(index, item).is_err() {
+        btree_cap_overflow();
+    }
+}
+
+#[inline]
+fn from_slice_cap<T: Clone, const N: usize>(slice: &[T]) -> HeaplessVec<T, N> {
+    HeaplessVec::from_slice(slice).unwrap_or_else(|_| btree_cap_overflow())
+}
+
+#[inline]
+fn extend_from_slice_cap<T: Clone, const N: usize>(v: &mut HeaplessVec<T, N>, slice: &[T]) {
+    if v.extend_from_slice(slice).is_err() {
+        btree_cap_overflow();
+    }
+}
+
 impl SplittedLeaves {
     #[inline]
     fn push_option(&mut self, leaf: Option<ArenaIndex>) {
         if let Some(leaf) = leaf {
-            self.arr.push(leaf.unwrap().into()).unwrap();
+            push_cap(&mut self.arr, leaf.unwrap().into());
         }
     }
 
     #[inline]
     fn push(&mut self, leaf: ArenaIndex) {
-        self.arr.push(leaf.unwrap().into()).unwrap();
+        push_cap(&mut self.arr, leaf.unwrap().into());
+    }
+
+    #[inline(never)]
+    fn remove_dead(&mut self, dead: LeafIndex) {
+        let mut i = 0;
+        while i < self.arr.len() {
+            if self.arr[i] == dead {
+                self.arr.remove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
 }
 
@@ -337,13 +395,13 @@ impl<Cache: Debug, Elem: Debug, B: BTreeTrait<Elem = Elem, Cache = Cache>> Debug
         indent(f, 1)?;
         f.write_fmt(format_args!(
             "Root Arena({:?}) Cache: {:?}\n",
-            &self.root, &self.root_cache
+            &self.internal.root, &self.internal.root_cache
         ))?;
-        fmt_node::<Cache, Elem, B>(self, self.root, f, 1)
+        fmt_node::<Cache, Elem, B>(self, self.internal.root, f, 1)
     }
 }
 
-impl<Cache: Debug, Elem: Debug, B: BTreeTrait<Elem = Elem, Cache = Cache>> Debug for Node<B> {
+impl<C: Debug> Debug for RawNode<C> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Node")
             .field("children", &self.children)
@@ -351,7 +409,7 @@ impl<Cache: Debug, Elem: Debug, B: BTreeTrait<Elem = Elem, Cache = Cache>> Debug
     }
 }
 
-impl<Cache: Debug, Elem: Debug, B: BTreeTrait<Elem = Elem, Cache = Cache>> Debug for Child<B> {
+impl<C: Debug> Debug for RawChild<C> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Child")
             .field("index", &self.arena)
@@ -360,7 +418,7 @@ impl<Cache: Debug, Elem: Debug, B: BTreeTrait<Elem = Elem, Cache = Cache>> Debug
     }
 }
 
-impl<Elem: Clone, B: BTreeTrait<Elem = Elem>> Clone for Node<B> {
+impl<C: Clone> Clone for RawNode<C> {
     fn clone(&self) -> Self {
         Self {
             parent: self.parent,
@@ -370,12 +428,15 @@ impl<Elem: Clone, B: BTreeTrait<Elem = Elem>> Clone for Node<B> {
     }
 }
 
-pub struct Child<B: ?Sized + BTreeTrait> {
+pub struct RawChild<C> {
     pub arena: ArenaIndex,
-    pub cache: B::Cache,
+    pub cache: C,
 }
 
-impl<B: ?Sized + BTreeTrait> Child<B> {
+#[allow(type_alias_bounds)]
+pub type Child<B: ?Sized + BTreeTrait> = RawChild<<B as BTreeTrait>::Cache>;
+
+impl<C> RawChild<C> {
     #[inline]
     fn is_internal(&self) -> bool {
         matches!(self.arena, ArenaIndex::Internal(_))
@@ -386,9 +447,19 @@ impl<B: ?Sized + BTreeTrait> Child<B> {
     fn is_leaf(&self) -> bool {
         matches!(self.arena, ArenaIndex::Leaf(_))
     }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
+    pub fn cache(&self) -> &C {
+        &self.cache
+    }
+
+    fn new(arena: ArenaIndex, cache: C) -> Self {
+        Self { arena, cache }
+    }
 }
 
-impl<B: BTreeTrait> Clone for Child<B> {
+impl<C: Clone> Clone for RawChild<C> {
     fn clone(&self) -> Self {
         Self {
             arena: self.arena,
@@ -397,17 +468,7 @@ impl<B: BTreeTrait> Clone for Child<B> {
     }
 }
 
-impl<B: BTreeTrait> Child<B> {
-    pub fn cache(&self) -> &B::Cache {
-        &self.cache
-    }
-
-    fn new(arena: ArenaIndex, cache: B::Cache) -> Self {
-        Self { arena, cache }
-    }
-}
-
-impl<B: BTreeTrait> Node<B> {
+impl<C> RawNode<C> {
     #[inline(always)]
     pub fn new() -> Self {
         Self {
@@ -437,7 +498,7 @@ impl<B: BTreeTrait> Node<B> {
         self.len() == 0
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn is_child_leaf(&self) -> bool {
         if self.children.is_empty() {
             return true;
@@ -445,27 +506,729 @@ impl<B: BTreeTrait> Node<B> {
 
         self.children[0].is_leaf()
     }
-
-    /// if diff is not provided, the cache will be calculated from scratch
-    #[inline(always)]
-    fn calc_cache(&self, cache: &mut B::Cache, diff: Option<B::CacheDiff>) -> B::CacheDiff {
-        match diff {
-            Some(inner) => {
-                B::apply_cache_diff(cache, &inner);
-                inner
-            }
-            None => B::calc_cache_internal(cache, &self.children),
-        }
-    }
 }
 
-impl<B: BTreeTrait> Default for Node<B> {
+impl<C> Default for RawNode<C> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-type LeafDirtyMap<Diff> = FxHashMap<ArenaIndex, Diff>;
+impl<C: Default> InternalTree<C> {
+    fn new() -> Self {
+        let mut arena = Arena::new();
+        let root = arena.insert(RawNode::new());
+        Self {
+            in_nodes: arena,
+            root: ArenaIndex::Internal(root),
+            root_cache: C::default(),
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
+    fn get_internal_mut(&mut self, index: ArenaIndex) -> &mut RawNode<C> {
+        self.in_nodes.get_mut(index.unwrap_internal()).unwrap()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
+    fn get_internal(&self, index: ArenaIndex) -> &RawNode<C> {
+        self.in_nodes.get(index.unwrap_internal()).unwrap()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
+    fn get2_mut(&mut self, a: ArenaIndex, b: ArenaIndex) -> (&mut RawNode<C>, &mut RawNode<C>) {
+        let (a, b) = self
+            .in_nodes
+            .get2_mut(a.unwrap_internal(), b.unwrap_internal());
+        (a.unwrap(), b.unwrap())
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    fn get_leaf_slot(leaf_arena_index: RawArenaIndex, parent: &RawNode<C>) -> usize {
+        parent
+            .children
+            .iter()
+            .position(|x| x.arena.unwrap_leaf() == leaf_arena_index)
+            .unwrap()
+    }
+}
+
+trait InternalNodeOps {
+    fn root(&self) -> ArenaIndex;
+    fn is_node_empty(&self, node: ArenaIndex) -> bool;
+    fn is_node_lack(&self, node: ArenaIndex) -> bool;
+    fn is_node_full(&self, node: ArenaIndex) -> bool;
+    fn is_child_leaf(&self, node: ArenaIndex) -> bool;
+    fn children_len(&self, node: ArenaIndex) -> usize;
+    fn child_arena(&self, node: ArenaIndex, slot: usize) -> ArenaIndex;
+    fn children_arenas(&self, node: ArenaIndex) -> HeaplessVec<ArenaIndex, MAX_CHILDREN_NUM>;
+    #[cfg(target_arch = "wasm32")]
+    fn first_child_arena(&self, node: ArenaIndex) -> Option<ArenaIndex>;
+    #[cfg(target_arch = "wasm32")]
+    fn last_child_arena(&self, node: ArenaIndex) -> Option<ArenaIndex>;
+    fn parent(&self, node: ArenaIndex) -> Option<ArenaIndex>;
+    fn parent_slot(&self, node: ArenaIndex) -> u8;
+    fn set_internal_parent_and_slot(
+        &mut self,
+        node: ArenaIndex,
+        parent: Option<ArenaIndex>,
+        slot: u8,
+    );
+    fn set_leaf_parent(&mut self, leaf: RawArenaIndex, parent: RawArenaIndex);
+    fn set_internal_parent_slot(&mut self, node: ArenaIndex, slot: u8);
+    #[cfg(target_arch = "wasm32")]
+    fn alloc_empty_internal(&mut self) -> RawArenaIndex;
+    fn remove_internal_and_take_children(&mut self, node: RawArenaIndex, out: &mut Vec<ArenaIndex>);
+    fn remove_internal_get_parent(
+        &mut self,
+        node: RawArenaIndex,
+    ) -> Option<(Option<ArenaIndex>, u8)>;
+    fn remove_leaf_if_present(&mut self, leaf: RawArenaIndex);
+    fn remove_child(&mut self, parent: ArenaIndex, slot: usize);
+    fn split_children_into(
+        &mut self,
+        node_idx: ArenaIndex,
+        at: Option<usize>,
+    ) -> (Option<ArenaIndex>, u8, RawArenaIndex);
+    fn move_children_b_head_to_a_tail(&mut self, a: ArenaIndex, b: ArenaIndex, move_len: usize);
+    fn move_children_a_tail_to_b_head(&mut self, a: ArenaIndex, b: ArenaIndex, move_len: usize);
+    fn merge_children(&mut self, a: ArenaIndex, b: ArenaIndex, keep_in_b: bool);
+    fn promote_child_to_root(&mut self, child_arena: RawArenaIndex);
+    fn split_root_setup(
+        &mut self,
+        right: ArenaIndex,
+    ) -> (RawArenaIndex, HeaplessVec<ArenaIndex, MAX_CHILDREN_NUM>);
+    fn insert_recalculated_internal_child(
+        &mut self,
+        parent: ArenaIndex,
+        at: usize,
+        child: ArenaIndex,
+    );
+    #[cfg(target_arch = "wasm32")]
+    fn push_recalculated_internal_child(&mut self, parent: RawArenaIndex, child: RawArenaIndex);
+    fn recalc_child_cache(&mut self, parent: ArenaIndex, slot: usize);
+    #[cfg(target_arch = "wasm32")]
+    fn recalc_node_as_root(&mut self, new_root: ArenaIndex);
+    #[cfg(target_arch = "wasm32")]
+    fn recalc_root_cache(&mut self);
+    #[cfg(target_arch = "wasm32")]
+    fn swap_root_remove_old(&mut self, new_root: RawArenaIndex);
+}
+
+impl<B: BTreeTrait> InternalNodeOps for BTree<B> {
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn root(&self) -> ArenaIndex {
+        self.internal.root
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn is_node_empty(&self, node: ArenaIndex) -> bool {
+        self.internal.get_internal(node).is_empty()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn is_node_lack(&self, node: ArenaIndex) -> bool {
+        self.internal.get_internal(node).is_lack()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn is_node_full(&self, node: ArenaIndex) -> bool {
+        self.internal.get_internal(node).is_full()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn is_child_leaf(&self, node: ArenaIndex) -> bool {
+        self.internal.get_internal(node).is_child_leaf()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn children_len(&self, node: ArenaIndex) -> usize {
+        self.internal.get_internal(node).len()
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn child_arena(&self, node: ArenaIndex, slot: usize) -> ArenaIndex {
+        self.internal.get_internal(node).children[slot].arena
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn children_arenas(&self, node: ArenaIndex) -> HeaplessVec<ArenaIndex, MAX_CHILDREN_NUM> {
+        self.internal
+            .get_internal(node)
+            .children
+            .iter()
+            .map(|c| c.arena)
+            .collect()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn first_child_arena(&self, node: ArenaIndex) -> Option<ArenaIndex> {
+        self.internal
+            .get_internal(node)
+            .children
+            .first()
+            .map(|c| c.arena)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn last_child_arena(&self, node: ArenaIndex) -> Option<ArenaIndex> {
+        self.internal
+            .get_internal(node)
+            .children
+            .last()
+            .map(|c| c.arena)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn parent(&self, node: ArenaIndex) -> Option<ArenaIndex> {
+        match node {
+            ArenaIndex::Leaf(leaf) => Some(self.leaf_nodes.get(leaf).unwrap().parent()),
+            ArenaIndex::Internal(i) => self.internal.in_nodes.get(i).unwrap().parent,
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn parent_slot(&self, node: ArenaIndex) -> u8 {
+        self.internal.get_internal(node).parent_slot
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn set_internal_parent_and_slot(
+        &mut self,
+        node: ArenaIndex,
+        parent: Option<ArenaIndex>,
+        slot: u8,
+    ) {
+        let n = self.internal.get_internal_mut(node);
+        n.parent = parent;
+        n.parent_slot = slot;
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn set_leaf_parent(&mut self, leaf: RawArenaIndex, parent: RawArenaIndex) {
+        self.leaf_nodes.get_mut(leaf).unwrap().parent = parent;
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn set_internal_parent_slot(&mut self, node: ArenaIndex, slot: u8) {
+        self.internal.get_internal_mut(node).parent_slot = slot;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn alloc_empty_internal(&mut self) -> RawArenaIndex {
+        self.internal.in_nodes.insert(Default::default())
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn remove_internal_and_take_children(
+        &mut self,
+        node: RawArenaIndex,
+        out: &mut Vec<ArenaIndex>,
+    ) {
+        let Some(removed) = self.internal.in_nodes.remove(node) else {
+            return;
+        };
+        for child in removed.children.iter() {
+            out.push(child.arena);
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn remove_internal_get_parent(
+        &mut self,
+        node: RawArenaIndex,
+    ) -> Option<(Option<ArenaIndex>, u8)> {
+        self.internal
+            .in_nodes
+            .remove(node)
+            .map(|n| (n.parent, n.parent_slot))
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn remove_leaf_if_present(&mut self, leaf: RawArenaIndex) {
+        self.leaf_nodes.remove(leaf);
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn remove_child(&mut self, parent: ArenaIndex, slot: usize) {
+        self.internal.get_internal_mut(parent).children.remove(slot);
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn split_children_into(
+        &mut self,
+        node_idx: ArenaIndex,
+        at: Option<usize>,
+    ) -> (Option<ArenaIndex>, u8, RawArenaIndex) {
+        let node = self.internal.get_internal_mut(node_idx);
+        let node_parent = node.parent;
+        let node_parent_slot = node.parent_slot;
+        let split = at.unwrap_or(node.children.len() / 2);
+        let right_children = from_slice_cap(&node.children[split..]);
+        delete_range(&mut node.children, split..);
+        let right = RawNode {
+            parent: node_parent,
+            parent_slot: u8::MAX,
+            children: right_children,
+        };
+        let right_arena_idx = self.internal.in_nodes.insert(right);
+        (node_parent, node_parent_slot, right_arena_idx)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn move_children_b_head_to_a_tail(&mut self, a: ArenaIndex, b: ArenaIndex, move_len: usize) {
+        let (a_node, b_node) = self.internal.get2_mut(a, b);
+        extend_from_slice_cap(&mut a_node.children, &b_node.children[..move_len]);
+        delete_range(&mut b_node.children, ..move_len);
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn move_children_a_tail_to_b_head(&mut self, a: ArenaIndex, b: ArenaIndex, move_len: usize) {
+        let (a_node, b_node) = self.internal.get2_mut(a, b);
+        let split = a_node.children.len() - move_len;
+        let mut b_children = from_slice_cap(&a_node.children[split..]);
+        for child in take(&mut b_node.children) {
+            push_cap(&mut b_children, child);
+        }
+        b_node.children = b_children;
+        delete_range(&mut a_node.children, split..);
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn merge_children(&mut self, a: ArenaIndex, b: ArenaIndex, keep_in_b: bool) {
+        let (a_node, b_node) = self.internal.get2_mut(a, b);
+        for child in take(&mut b_node.children) {
+            push_cap(&mut a_node.children, child);
+        }
+        if keep_in_b {
+            b_node.children = take(&mut a_node.children);
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn promote_child_to_root(&mut self, child_arena: RawArenaIndex) {
+        let child = self.internal.in_nodes.remove(child_arena).unwrap();
+        let root = self.internal.get_internal_mut(self.internal.root);
+        let _ = core::mem::replace(root, child);
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn split_root_setup(
+        &mut self,
+        right: ArenaIndex,
+    ) -> (RawArenaIndex, HeaplessVec<ArenaIndex, MAX_CHILDREN_NUM>) {
+        let root_idx = self.internal.root;
+        let right_node = self.internal.get_internal_mut(right);
+        right_node.parent_slot = 1;
+        right_node.parent = Some(root_idx);
+        let mut right_cache = B::Cache::default();
+        B::calc_cache_internal(&mut right_cache, &right_node.children);
+
+        let root = self.internal.get_internal_mut(root_idx);
+        let mut left_node: RawNode<B::Cache> = core::mem::replace(
+            root,
+            RawNode {
+                parent: None,
+                parent_slot: 0,
+                children: Default::default(),
+            },
+        );
+        left_node.parent_slot = 0;
+        left_node.parent = Some(root_idx);
+
+        let left_arenas: HeaplessVec<ArenaIndex, MAX_CHILDREN_NUM> =
+            left_node.children.iter().map(|c| c.arena).collect();
+        let mut left_cache = B::Cache::default();
+        B::calc_cache_internal(&mut left_cache, &left_node.children);
+        let left_arena = self.internal.in_nodes.insert(left_node);
+
+        let left = RawChild::new(ArenaIndex::Internal(left_arena), left_cache);
+        let right = RawChild::new(right, right_cache);
+        let mut cache = core::mem::take(&mut self.internal.root_cache);
+        let root = self.internal.get_internal_mut(root_idx);
+        push_cap(&mut root.children, left);
+        push_cap(&mut root.children, right);
+        B::calc_cache_internal(&mut cache, &root.children);
+        self.internal.root_cache = cache;
+        (left_arena, left_arenas)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn insert_recalculated_internal_child(
+        &mut self,
+        parent: ArenaIndex,
+        at: usize,
+        child: ArenaIndex,
+    ) {
+        let child_node = self.internal.get_internal(child);
+        let mut cache = B::Cache::default();
+        B::calc_cache_internal(&mut cache, &child_node.children);
+        insert_cap(
+            &mut self.internal.get_internal_mut(parent).children,
+            at,
+            RawChild::new(child, cache),
+        );
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn push_recalculated_internal_child(&mut self, parent: RawArenaIndex, child: RawArenaIndex) {
+        let child_node = self.internal.in_nodes.get(child).unwrap();
+        let mut cache = B::Cache::default();
+        B::calc_cache_internal(&mut cache, &child_node.children);
+        push_cap(
+            &mut self.internal.in_nodes.get_mut(parent).unwrap().children,
+            RawChild::new(ArenaIndex::Internal(child), cache),
+        );
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn recalc_child_cache(&mut self, parent: ArenaIndex, slot: usize) {
+        let child_idx = self.internal.get_internal(parent).children[slot].arena;
+        let (p, c) = self.internal.get2_mut(parent, child_idx);
+        B::calc_cache_internal(&mut p.children[slot].cache, &c.children);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn recalc_node_as_root(&mut self, new_root: ArenaIndex) {
+        let mut cache = B::Cache::default();
+        B::calc_cache_internal(&mut cache, &self.internal.get_internal(new_root).children);
+        self.internal.root_cache = cache;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn recalc_root_cache(&mut self) {
+        let mut root_cache = core::mem::take(&mut self.internal.root_cache);
+        let root = self.internal.get_internal(self.internal.root);
+        B::calc_cache_internal(&mut root_cache, &root.children);
+        self.internal.root_cache = root_cache;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn swap_root_remove_old(&mut self, new_root: RawArenaIndex) {
+        let old = self.internal.root.unwrap_internal();
+        if old != new_root {
+            self.internal.in_nodes.remove(old);
+            self.internal.root = ArenaIndex::Internal(new_root);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn sync_children_parent_slots_impl<O: InternalNodeOps + ?Sized>(ops: &mut O, parent: ArenaIndex) {
+    let parent_arena = parent.unwrap_internal();
+    let arenas = ops.children_arenas(parent);
+    for (i, &child) in arenas.iter().enumerate() {
+        match child {
+            ArenaIndex::Leaf(leaf) => ops.set_leaf_parent(leaf, parent_arena),
+            ArenaIndex::Internal(_) => {
+                ops.set_internal_parent_and_slot(child, Some(parent), i as u8)
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn split_at_impl<O: InternalNodeOps + ?Sized>(
+    ops: &mut O,
+    node_idx: ArenaIndex,
+    at: Option<usize>,
+) {
+    let (node_parent, node_parent_slot, right_arena_idx) = split_node_impl(ops, node_idx, at);
+    inner_insert_node_impl(
+        ops,
+        node_parent,
+        node_parent_slot as usize,
+        ArenaIndex::Internal(right_arena_idx),
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn split_node_impl<O: InternalNodeOps + ?Sized>(
+    ops: &mut O,
+    node_idx: ArenaIndex,
+    at: Option<usize>,
+) -> (Option<ArenaIndex>, u8, RawArenaIndex) {
+    let (node_parent, node_parent_slot, right_arena_idx) = ops.split_children_into(node_idx, at);
+    let right_idx = ArenaIndex::Internal(right_arena_idx);
+    sync_children_parent_slots_impl(ops, right_idx);
+    (node_parent, node_parent_slot, right_arena_idx)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn inner_insert_node_impl<O: InternalNodeOps + ?Sized>(
+    ops: &mut O,
+    parent_idx: Option<ArenaIndex>,
+    index: usize,
+    right_node: ArenaIndex,
+) {
+    if let Some(parent_idx) = parent_idx {
+        ops.recalc_child_cache(parent_idx, index);
+        ops.insert_recalculated_internal_child(parent_idx, index + 1, right_node);
+        let is_full = ops.is_node_full(parent_idx);
+        update_children_parent_slot_from_impl(ops, parent_idx, index + 1);
+        if is_full {
+            split_at_impl(ops, parent_idx, None);
+        }
+    } else {
+        split_root_impl(ops, right_node);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn update_children_parent_slot_from_impl<O: InternalNodeOps + ?Sized>(
+    ops: &mut O,
+    parent_idx: ArenaIndex,
+    index: usize,
+) {
+    if ops.children_len(parent_idx) <= index || ops.is_child_leaf(parent_idx) {
+        return;
+    }
+    let arenas = ops.children_arenas(parent_idx);
+    for (i, &child) in arenas[index..].iter().enumerate() {
+        ops.set_internal_parent_slot(child, (index + i) as u8);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn split_root_impl<O: InternalNodeOps + ?Sized>(ops: &mut O, right: ArenaIndex) {
+    let (left_arena, left_arenas) = ops.split_root_setup(right);
+    let left_idx = ArenaIndex::Internal(left_arena);
+    for (i, &child) in left_arenas.iter().enumerate() {
+        match child {
+            ArenaIndex::Leaf(leaf) => ops.set_leaf_parent(leaf, left_arena),
+            ArenaIndex::Internal(_) => {
+                ops.set_internal_parent_and_slot(child, Some(left_idx), i as u8)
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn handle_lack_recursively_impl<O: InternalNodeOps + ?Sized>(ops: &mut O, node_idx: ArenaIndex) {
+    let mut lack_info = handle_lack_single_layer_impl(ops, node_idx);
+    while let Some(parent) = lack_info.parent_lack {
+        lack_info = handle_lack_single_layer_impl(ops, parent);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn handle_lack_single_layer_impl<O: InternalNodeOps + ?Sized>(
+    ops: &mut O,
+    node_idx: ArenaIndex,
+) -> LackInfo {
+    if ops.root() == node_idx {
+        try_reduce_levels_impl(ops);
+        return LackInfo { parent_lack: None };
+    }
+
+    let parent_idx = ops.parent(node_idx).unwrap();
+    let slot = ops.parent_slot(node_idx) as usize;
+    debug_assert_eq!(ops.child_arena(parent_idx, slot), node_idx);
+    if ops.is_node_empty(node_idx) {
+        ops.remove_child(parent_idx, slot);
+        ops.remove_internal_get_parent(node_idx.unwrap_internal());
+        update_children_parent_slot_from_impl(ops, parent_idx, slot);
+        return LackInfo {
+            parent_lack: Some(parent_idx),
+        };
+    }
+
+    let Some((a_idx, b_idx)) = pair_neighbor_impl(ops, node_idx) else {
+        return LackInfo {
+            parent_lack: Some(parent_idx),
+        };
+    };
+
+    let a_len = ops.children_len(a_idx.arena);
+    let b_len = ops.children_len(b_idx.arena);
+    let is_parent_lack = if a_len + b_len >= MAX_CHILDREN_NUM {
+        if a_len < b_len {
+            let move_len = (b_len - a_len) / 2;
+            ops.move_children_b_head_to_a_tail(a_idx.arena, b_idx.arena, move_len);
+        } else {
+            let move_len = (a_len - b_len) / 2;
+            ops.move_children_a_tail_to_b_head(a_idx.arena, b_idx.arena, move_len);
+        }
+        ops.recalc_child_cache(parent_idx, a_idx.arr as usize);
+        ops.recalc_child_cache(parent_idx, b_idx.arr as usize);
+        sync_children_parent_slots_impl(ops, a_idx.arena);
+        sync_children_parent_slots_impl(ops, b_idx.arena);
+        ops.is_node_lack(parent_idx)
+    } else {
+        let keep_in_b = node_idx != a_idx.arena;
+        let (keep_idx, drop_idx) = if !keep_in_b {
+            (a_idx, b_idx)
+        } else {
+            (b_idx, a_idx)
+        };
+        ops.merge_children(a_idx.arena, b_idx.arena, keep_in_b);
+        ops.recalc_child_cache(parent_idx, keep_idx.arr as usize);
+        ops.remove_child(parent_idx, drop_idx.arr as usize);
+        let is_lack = ops.is_node_lack(parent_idx);
+        purge_impl(ops, drop_idx.arena);
+        update_children_parent_slot_from_impl(ops, parent_idx, drop_idx.arr as usize);
+        sync_children_parent_slots_impl(ops, keep_idx.arena);
+        is_lack
+    };
+
+    LackInfo {
+        parent_lack: is_parent_lack.then_some(parent_idx),
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn remove_internal_node_impl<O: InternalNodeOps + ?Sized>(ops: &mut O, node: RawArenaIndex) {
+    if node == ops.root().unwrap() {
+        return;
+    }
+
+    let (parent_opt, parent_slot) = ops.remove_internal_get_parent(node).unwrap();
+    if let Some(parent_idx) = parent_opt {
+        let slot = parent_slot as usize;
+        ops.remove_child(parent_idx, slot);
+        let is_lack = ops.is_node_lack(parent_idx);
+        let is_empty = ops.is_node_empty(parent_idx);
+        update_children_parent_slot_from_impl(ops, parent_idx, slot);
+        if is_empty {
+            remove_internal_node_impl(ops, parent_idx.unwrap_internal());
+        } else if is_lack {
+            handle_lack_recursively_impl(ops, parent_idx);
+        }
+    } else {
+        unreachable!()
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn try_reduce_levels_impl<O: InternalNodeOps + ?Sized>(ops: &mut O) {
+    let root = ops.root();
+    let mut reduced = false;
+    while ops.children_len(root) == 1 && !ops.is_child_leaf(root) {
+        let child_arena = ops.child_arena(root, 0).unwrap_internal();
+        ops.promote_child_to_root(child_arena);
+        reduced = true;
+    }
+    if reduced {
+        ops.set_internal_parent_and_slot(root, None, u8::MAX);
+        reset_children_parent_pointer_impl(ops, root);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn reset_children_parent_pointer_impl<O: InternalNodeOps + ?Sized>(
+    ops: &mut O,
+    parent_idx: ArenaIndex,
+) {
+    let parent_arena = parent_idx.unwrap_internal();
+    let children = ops.children_arenas(parent_idx);
+    for child in children {
+        match child {
+            ArenaIndex::Leaf(leaf) => ops.set_leaf_parent(leaf, parent_arena),
+            ArenaIndex::Internal(_) => {
+                let slot = ops.parent_slot(child);
+                ops.set_internal_parent_and_slot(child, Some(parent_idx), slot);
+            }
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn pair_neighbor_impl<O: InternalNodeOps + ?Sized>(
+    ops: &O,
+    this: ArenaIndex,
+) -> Option<(Idx, Idx)> {
+    let arr = ops.parent_slot(this) as usize;
+    let parent = ops.parent(this).unwrap();
+    let len = ops.children_len(parent);
+
+    if arr == 0 {
+        if len > 1 {
+            let right = ops.child_arena(parent, 1);
+            Some((Idx::new(this, 0), Idx::new(right, 1)))
+        } else {
+            None
+        }
+    } else if arr - 1 < len {
+        let left = ops.child_arena(parent, arr - 1);
+        Some((Idx::new(left, arr as u8 - 1), Idx::new(this, arr as u8)))
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn purge_impl<O: InternalNodeOps + ?Sized>(ops: &mut O, index: ArenaIndex) {
+    let mut stack = vec![index];
+    while let Some(x) = stack.pop() {
+        if let ArenaIndex::Leaf(leaf) = x {
+            ops.remove_leaf_if_present(leaf);
+            continue;
+        }
+        ops.remove_internal_and_take_children(x.unwrap(), &mut stack);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn edge_leaf_dyn(ops: &dyn InternalNodeOps, back: bool) -> Option<LeafIndex> {
+    let mut cur = ops.root();
+    loop {
+        let child = if back {
+            ops.last_child_arena(cur)?
+        } else {
+            ops.first_child_arena(cur)?
+        };
+        match child {
+            ArenaIndex::Leaf(leaf) => return Some(leaf.into()),
+            ArenaIndex::Internal(_) => cur = child,
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn recalc_cache_upwards_dyn(ops: &mut dyn InternalNodeOps, node_idx: ArenaIndex) {
+    let mut this_idx = node_idx;
+    let mut this_arr = ops.parent_slot(this_idx);
+    while let Some(parent_idx) = ops.parent(this_idx) {
+        ops.recalc_child_cache(parent_idx, this_arr as usize);
+        this_idx = parent_idx;
+        this_arr = ops.parent_slot(this_idx);
+    }
+    ops.recalc_root_cache();
+}
+
+#[inline]
+fn arena_sort_key(idx: ArenaIndex) -> (bool, u64) {
+    match idx {
+        ArenaIndex::Leaf(i) => (false, i.to_bits()),
+        ArenaIndex::Internal(i) => (true, i.to_bits()),
+    }
+}
+
+fn coalesce_dirty<D>(entries: &mut Vec<(ArenaIndex, D)>, mut merge: impl FnMut(&mut D, &D)) {
+    if entries.len() <= 1 {
+        return;
+    }
+    entries.sort_unstable_by_key(|(idx, _)| arena_sort_key(*idx));
+    let mut write = 0usize;
+    for read in 1..entries.len() {
+        if entries[read].0 == entries[write].0 {
+            let (head, tail) = entries.split_at_mut(read);
+            merge(&mut head[write].1, &tail[0].1);
+        } else {
+            write += 1;
+            if write != read {
+                entries.swap(write, read);
+            }
+        }
+    }
+    entries.truncate(write + 1);
+}
 
 /// Whether the parent node is lack of children
 #[repr(transparent)]
@@ -476,13 +1239,9 @@ struct LackInfo {
 
 impl<B: BTreeTrait> BTree<B> {
     pub fn new() -> Self {
-        let mut arena = Arena::new();
-        let root = arena.insert(Node::new());
         Self {
-            in_nodes: arena,
+            internal: InternalTree::new(),
             leaf_nodes: Arena::new(),
-            root: ArenaIndex::Internal(root),
-            root_cache: B::Cache::default(),
         }
     }
 
@@ -490,7 +1249,7 @@ impl<B: BTreeTrait> BTree<B> {
     /// It includes all the internal nodes and the leaf nodes.
     #[inline(always)]
     pub fn node_len(&self) -> usize {
-        self.in_nodes.len() + self.leaf_nodes.len()
+        self.internal.in_nodes.len() + self.leaf_nodes.len()
     }
 
     /// Insert new element to the tree.
@@ -571,8 +1330,8 @@ impl<B: BTreeTrait> BTree<B> {
                     let child = self.alloc_leaf_child(data, parent_index);
                     let ans = child.arena;
                     splitted.push_option(new_leaf);
-                    let parent = self.in_nodes.get_mut(parent_index).unwrap();
-                    parent.children.insert(insert_index, child).unwrap();
+                    let parent = self.internal.in_nodes.get_mut(parent_index).unwrap();
+                    insert_cap(&mut parent.children, insert_index, child);
                     is_full = parent.is_full();
                     Cursor {
                         leaf: ans.unwrap().into(),
@@ -600,7 +1359,7 @@ impl<B: BTreeTrait> BTree<B> {
             elem: data,
             parent: parent_index,
         });
-        Child {
+        RawChild {
             arena: new_leaf_index,
             cache: elem_cache,
         }
@@ -621,7 +1380,7 @@ impl<B: BTreeTrait> BTree<B> {
     fn split_leaf_if_needed_inner(&mut self, pos: Cursor, bias: SplitBias) -> SplitInfo {
         let leaf = self.leaf_nodes.get_mut(pos.leaf.0).unwrap();
         let parent_idx = leaf.parent;
-        let parent = self.in_nodes.get_mut(leaf.parent).unwrap();
+        let parent = self.internal.in_nodes.get_mut(leaf.parent).unwrap();
         let mut new_pos = Some(pos);
         let mut rt_new_leaf = None;
         let leaf_slot = parent
@@ -643,6 +1402,14 @@ impl<B: BTreeTrait> BTree<B> {
             leaf_slot + 1
         } else {
             let total_len = leaf.elem.rle_len();
+            #[cfg(target_arch = "wasm32")]
+            assert!(
+                pos.offset < total_len,
+                "elem.rle_len={} but pos.offset={}",
+                total_len,
+                pos.offset,
+            );
+            #[cfg(not(target_arch = "wasm32"))]
             assert!(
                 pos.offset < total_len,
                 "elem.rle_len={} but pos.offset={} Elem:{:?}",
@@ -681,16 +1448,14 @@ impl<B: BTreeTrait> BTree<B> {
                 });
             }
             parent.children[leaf_slot].cache = kept_cache;
-            parent
-                .children
-                .insert(
-                    insert_slot,
-                    Child {
-                        arena: new_arena_index,
-                        cache: new_cache,
-                    },
-                )
-                .unwrap();
+            insert_cap(
+                &mut parent.children,
+                insert_slot,
+                RawChild {
+                    arena: new_arena_index,
+                    cache: new_cache,
+                },
+            );
             leaf_slot + 1
         };
 
@@ -739,7 +1504,7 @@ impl<B: BTreeTrait> BTree<B> {
         }
 
         let mut parent_idx = leaf.parent;
-        let mut parent = self.in_nodes.get(leaf.parent).unwrap();
+        let mut parent = self.internal.in_nodes.get(leaf.parent).unwrap();
         let mut elem_slot_index = Self::get_leaf_slot(path.leaf.0, parent);
         path.offset += 1;
         loop {
@@ -748,7 +1513,7 @@ impl<B: BTreeTrait> BTree<B> {
                     elem_slot_index = 0;
                     path.offset = 0;
                     parent_idx = next.unwrap_internal();
-                    parent = self.in_nodes.get(parent_idx).unwrap();
+                    parent = self.internal.in_nodes.get(parent_idx).unwrap();
                 } else {
                     return None;
                 }
@@ -769,12 +1534,25 @@ impl<B: BTreeTrait> BTree<B> {
         Some(path)
     }
 
+    #[inline]
     fn get_leaf_slot(leaf_arena_index: RawArenaIndex, parent: &Node<B>) -> usize {
-        parent
-            .children
-            .iter()
-            .position(|x| x.arena.unwrap_leaf() == leaf_arena_index)
-            .unwrap()
+        InternalTree::<B::Cache>::get_leaf_slot(leaf_arena_index, parent)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
+    fn calc_node_cache(
+        node: &Node<B>,
+        cache: &mut B::Cache,
+        diff: Option<B::CacheDiff>,
+    ) -> B::CacheDiff {
+        match diff {
+            Some(inner) => {
+                B::apply_cache_diff(cache, &inner);
+                inner
+            }
+            None => B::calc_cache_internal(cache, &node.children),
+        }
     }
 
     /// Query the tree by custom query type
@@ -796,7 +1574,11 @@ impl<B: BTreeTrait> BTree<B> {
             return (None, finder);
         }
 
-        let mut node = self.in_nodes.get(self.root.unwrap()).unwrap();
+        let mut node = self
+            .internal
+            .in_nodes
+            .get(self.internal.root.unwrap())
+            .unwrap();
         let mut index;
         let mut found = true;
         loop {
@@ -807,7 +1589,7 @@ impl<B: BTreeTrait> BTree<B> {
             index = node.children[i].arena;
             match index {
                 ArenaIndex::Internal(index) => {
-                    node = self.in_nodes.get(index).unwrap();
+                    node = self.internal.in_nodes.get(index).unwrap();
                 }
                 ArenaIndex::Leaf(_) => {
                     let (offset, leaf_found) = finder.confirm_elem(
@@ -844,7 +1626,7 @@ impl<B: BTreeTrait> BTree<B> {
     pub fn remove_leaf(&mut self, path: Cursor) -> Option<B::Elem> {
         let leaf = self.leaf_nodes.get_mut(path.leaf.0)?;
         let parent_idx = leaf.parent();
-        let parent = self.in_nodes.get_mut(leaf.parent).unwrap();
+        let parent = self.internal.in_nodes.get_mut(leaf.parent).unwrap();
         let index = Self::get_leaf_slot(path.leaf.0, parent);
         let child = parent.children.remove(index);
         let is_lack = parent.is_lack();
@@ -863,26 +1645,10 @@ impl<B: BTreeTrait> BTree<B> {
     }
 
     fn remove_internal_node(&mut self, node: RawArenaIndex) {
-        if node == self.root.unwrap() {
-            return;
-        }
-
-        let node = self.in_nodes.remove(node).unwrap();
-        if let Some(parent_idx) = node.parent {
-            let parent = self.in_nodes.get_mut(parent_idx.unwrap_internal()).unwrap();
-            parent.children.remove(node.parent_slot as usize);
-            let is_lack = parent.is_lack();
-            let is_empty = parent.is_empty();
-            self.update_children_parent_slot_from(parent_idx, node.parent_slot as usize);
-            if is_empty {
-                self.remove_internal_node(parent_idx.unwrap_internal());
-            } else if is_lack {
-                self.handle_lack_recursively(parent_idx);
-            }
-        } else {
-            // ignore remove root
-            unreachable!()
-        }
+        #[cfg(target_arch = "wasm32")]
+        remove_internal_node_impl(self as &mut dyn InternalNodeOps, node);
+        #[cfg(not(target_arch = "wasm32"))]
+        remove_internal_node_impl(self, node);
     }
 
     /// Update the elements in place.
@@ -912,10 +1678,38 @@ impl<B: BTreeTrait> BTree<B> {
         self.update_inner::<true, F>(range, f)
     }
 
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn update_inner_dyn<const MERGE: bool>(
+        &mut self,
+        range: Range<Cursor>,
+        f: &mut dyn FnMut(&mut B::Elem) -> Option<B::CacheDiff>,
+    ) -> SplittedLeaves {
+        self.update_inner_impl::<MERGE, _>(range, f)
+    }
+
     fn update_inner<const MERGE: bool, F>(
         &mut self,
         range: Range<Cursor>,
         f: &mut F,
+    ) -> SplittedLeaves
+    where
+        F: FnMut(&mut B::Elem) -> Option<B::CacheDiff>,
+    {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.update_inner_dyn::<MERGE>(range, f)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.update_inner_impl::<MERGE, _>(range, f)
+        }
+    }
+
+    fn update_inner_impl<const MERGE: bool, F>(
+        &mut self,
+        range: Range<Cursor>,
+        mut f: F,
     ) -> SplittedLeaves
     where
         F: FnMut(&mut B::Elem) -> Option<B::CacheDiff>,
@@ -945,7 +1739,7 @@ impl<B: BTreeTrait> BTree<B> {
             }
         }
         let mut path = self.get_path(start_leaf.into());
-        let mut dirty_map: LeafDirtyMap<B::CacheDiff> = FxHashMap::default();
+        let mut dirty_entries: Vec<(ArenaIndex, B::CacheDiff)> = Vec::new();
         let mut to_remove = Vec::default();
 
         loop {
@@ -966,7 +1760,7 @@ impl<B: BTreeTrait> BTree<B> {
                 to_remove.push(current_leaf.arena);
             } else {
                 if let Some(diff) = cache_diff {
-                    add_leaf_dirty_map(current_leaf.arena, &mut dirty_map, diff);
+                    dirty_entries.push((current_leaf.arena, diff));
                 }
                 if MERGE && candidates.last().copied() != Some(leaf_idx) {
                     candidates.push(leaf_idx);
@@ -986,25 +1780,11 @@ impl<B: BTreeTrait> BTree<B> {
             }
         }
 
-        if !dirty_map.is_empty() {
-            self.update_dirty_cache_map(dirty_map);
+        if !dirty_entries.is_empty() {
+            self.update_dirty_cache_map(dirty_entries);
         } else {
-            self.in_nodes
-                .get(self.root.unwrap_internal())
-                .unwrap()
-                .calc_cache(&mut self.root_cache, None);
+            self.update_root_cache();
         }
-
-        let remove_from_splitted = |splitted: &mut SplittedLeaves, dead: LeafIndex| {
-            let mut i = 0;
-            while i < splitted.arr.len() {
-                if splitted.arr[i] == dead {
-                    splitted.arr.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-        };
 
         for leaf in to_remove {
             let leaf_idx: LeafIndex = leaf.unwrap().into();
@@ -1012,7 +1792,7 @@ impl<B: BTreeTrait> BTree<B> {
                 leaf: leaf_idx,
                 offset: 0,
             });
-            remove_from_splitted(&mut splitted, leaf_idx);
+            splitted.remove_dead(leaf_idx);
         }
 
         if MERGE {
@@ -1023,7 +1803,7 @@ impl<B: BTreeTrait> BTree<B> {
             for cand in candidates {
                 if let Some(target) = cur_target {
                     if self.try_absorb_leaf(target, cand) {
-                        remove_from_splitted(&mut splitted, cand);
+                        splitted.remove_dead(cand);
                         dirty_target = true;
                         continue;
                     }
@@ -1137,10 +1917,22 @@ impl<B: BTreeTrait> BTree<B> {
         node_idx: LeafIndex,
         f: impl FnOnce(&mut B::Elem) -> (bool, Option<B::Elem>, Option<B::Elem>),
     ) -> (bool, SplittedLeaves) {
+        let node = self.leaf_nodes.get_mut(node_idx.0).unwrap();
+        let (need_update_cache, new_insert_1, new_insert_2) = f(&mut node.elem);
+        self.finish_update_leaf(node_idx, need_update_cache, new_insert_1, new_insert_2)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn finish_update_leaf(
+        &mut self,
+        node_idx: LeafIndex,
+        need_update_cache: bool,
+        mut new_insert_1: Option<B::Elem>,
+        mut new_insert_2: Option<B::Elem>,
+    ) -> (bool, SplittedLeaves) {
         let mut splitted = SplittedLeaves::default();
         let node = self.leaf_nodes.get_mut(node_idx.0).unwrap();
         let mut parent_idx = node.parent();
-        let (need_update_cache, mut new_insert_1, mut new_insert_2) = f(&mut node.elem);
         {
             // Normalize returned values
             //
@@ -1185,7 +1977,7 @@ impl<B: BTreeTrait> BTree<B> {
             debug_assert!(new_insert_1.is_none());
             debug_assert!(new_insert_2.is_none());
             self.leaf_nodes.remove(node_idx.0).unwrap();
-            let parent = self.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
+            let parent = self.internal.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
             let slot = Self::get_leaf_slot(node_idx.0, parent);
             parent.children.remove(slot);
             let is_lack = parent.is_lack();
@@ -1200,7 +1992,7 @@ impl<B: BTreeTrait> BTree<B> {
         } else {
             if let (Some(new), None) = (&new_insert_1, &new_insert_2) {
                 // try merge new insert to next element
-                let parent = self.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
+                let parent = self.internal.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
                 let slot = Self::get_leaf_slot(node_idx.0, parent);
                 if slot + 1 < parent.children.len() {
                     let next_idx = parent.children[slot + 1].arena.unwrap().into();
@@ -1216,41 +2008,29 @@ impl<B: BTreeTrait> BTree<B> {
 
             let count = if new_insert_1.is_some() { 1 } else { 0 }
                 + if new_insert_2.is_some() { 1 } else { 0 };
-            let parent = self.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
-            let parent = if parent.children.len() + count >= MAX_CHILDREN_NUM {
+            if self
+                .internal
+                .in_nodes
+                .get(parent_idx.unwrap())
+                .unwrap()
+                .children
+                .len()
+                + count
+                >= MAX_CHILDREN_NUM
+            {
                 self.split(parent_idx);
                 let node = self.leaf_nodes.get(node_idx.0).unwrap();
                 parent_idx = node.parent();
-                self.in_nodes.get_mut(parent_idx.unwrap()).unwrap()
-            } else {
-                parent
-            };
+            }
 
-            let new: HeaplessVec<_, 2> = new_insert_1
-                .into_iter()
-                .chain(new_insert_2)
-                .map(|elem| {
-                    // Allocate new leaf node
-                    let parent_index = parent_idx.unwrap();
-                    let elem_cache = B::get_elem_cache(&elem);
-                    let new_leaf_index = {
-                        let leaf = LeafNode {
-                            elem,
-                            parent: parent_index,
-                        };
-                        let arena_index = self.leaf_nodes.insert(leaf);
-                        ArenaIndex::Leaf(arena_index)
-                    };
-                    Child {
-                        arena: new_leaf_index,
-                        cache: elem_cache,
-                    }
-                })
-                .collect();
-            let slot = Self::get_leaf_slot(node_idx.0, parent);
-            for (i, v) in new.into_iter().enumerate() {
-                splitted.push(v.arena);
-                parent.children.insert(slot + 1 + i, v).unwrap();
+            let parent_index = parent_idx.unwrap();
+            let c1 = new_insert_1.map(|e| self.alloc_leaf_child(e, parent_index));
+            let c2 = new_insert_2.map(|e| self.alloc_leaf_child(e, parent_index));
+            let parent = self.internal.in_nodes.get_mut(parent_index).unwrap();
+            let base_slot = Self::get_leaf_slot(node_idx.0, parent) + 1;
+            for (i, child) in [c1, c2].into_iter().flatten().enumerate() {
+                splitted.push(child.arena);
+                insert_cap(&mut parent.children, base_slot + i, child);
             }
 
             assert!(!parent.is_full());
@@ -1272,10 +2052,12 @@ impl<B: BTreeTrait> BTree<B> {
         mut args: Vec<(LeafIndex, Range<usize>, A)>,
         mut f: impl FnMut(&mut B::Elem, &A),
     ) -> Vec<LeafIndex> {
-        args.sort_by_key(|x| x.0);
+        if !args.windows(2).all(|w| w[0].0 <= w[1].0) {
+            args.sort_by_key(|x| x.0);
+        }
         let mut new_leaves = Vec::new();
-        let mut dirty_map: LeafDirtyMap<B::CacheDiff> = Default::default();
-        let mut new_elems_at_cursor: FxHashMap<Cursor, Vec<B::Elem>> = Default::default();
+        let mut dirty_entries: Vec<(ArenaIndex, B::CacheDiff)> = Vec::new();
+        let mut new_elems_at_cursor: Vec<(Cursor, Vec<B::Elem>)> = Vec::new();
         for (leaf, group) in &args.into_iter().group_by(|x| x.0) {
             // This loop doesn't change the shape of the tree.  It only changes each leaf element.
             // A leaf element may be splitted into several parts. The first part stay in the tree,
@@ -1283,16 +2065,19 @@ impl<B: BTreeTrait> BTree<B> {
             // into the tree later.
             let leaf_node = self.leaf_nodes.get_mut(leaf.0).unwrap();
             let len = leaf_node.elem().rle_len();
-            let mut split_at = BTreeSet::new();
             // PERF we can avoid this alloc and `group_by`
             let group: Vec<_> = group.into_iter().collect();
+            let mut split_at = Vec::with_capacity(group.len() * 2);
             for (_, range, _) in group.iter() {
-                split_at.insert(range.start);
-                split_at.insert(range.end);
+                if range.start != 0 && range.start != len {
+                    split_at.push(range.start);
+                }
+                if range.end != 0 && range.end != len {
+                    split_at.push(range.end);
+                }
             }
-
-            split_at.remove(&0);
-            split_at.remove(&len);
+            split_at.sort_unstable();
+            split_at.dedup();
 
             // leaf_node.elem is the first elem
             let old_cache = B::get_elem_cache(&leaf_node.elem);
@@ -1359,22 +2144,22 @@ impl<B: BTreeTrait> BTree<B> {
                 }
 
                 new_elems.push(elem);
-                new_elems_at_cursor.insert(
+                new_elems_at_cursor.push((
                     Cursor {
                         leaf,
                         offset: leaf_node.elem().rle_len(),
                     },
                     new_elems,
-                );
+                ));
             }
 
             let new_cache = B::get_elem_cache(&leaf_node.elem);
             let diff = B::sub_cache(&new_cache, &old_cache);
-            dirty_map.insert(leaf.into(), diff);
+            dirty_entries.push((leaf.into(), diff));
         }
 
         // update cache
-        self.update_dirty_cache_map(dirty_map);
+        self.update_dirty_cache_map(dirty_entries);
 
         // PERF we can use batch insert to optimize this
         // insert the new leaf nodes
@@ -1396,85 +2181,75 @@ impl<B: BTreeTrait> BTree<B> {
     }
 
     fn update_root_cache(&mut self) {
-        self.in_nodes
-            .get(self.root.unwrap_internal())
-            .unwrap()
-            .calc_cache(&mut self.root_cache, None);
+        let root = self
+            .internal
+            .in_nodes
+            .get(self.internal.root.unwrap_internal())
+            .unwrap();
+        Self::calc_node_cache(root, &mut self.internal.root_cache, None);
     }
 
-    fn update_dirty_cache_map(&mut self, mut diff_map: LeafDirtyMap<B::CacheDiff>) {
-        // diff_map only contains leaf nodes when this function is called
-        let mut visit_set: FxHashSet<ArenaIndex> = diff_map.keys().copied().collect();
-        while !visit_set.is_empty() {
-            for child_idx in take(&mut visit_set) {
-                let (parent_idx, cache_diff) = match child_idx {
+    fn update_dirty_cache_map(&mut self, mut level: Vec<(ArenaIndex, B::CacheDiff)>) {
+        // Leaves are all at the same depth, so bottom-up coalescence touches each level once.
+        while !level.is_empty() {
+            coalesce_dirty(&mut level, B::merge_cache_diff);
+            let mut next_level: Vec<(ArenaIndex, B::CacheDiff)> = Vec::new();
+            for (child_idx, child_diff) in level {
+                match child_idx {
                     ArenaIndex::Leaf(leaf_idx) => {
                         let node = self.leaf_nodes.get(leaf_idx).unwrap();
                         let parent_idx = node.parent;
-                        let parent = self.in_nodes.get_mut(parent_idx).unwrap();
-                        let cache_diff = diff_map.remove(&child_idx).unwrap();
+                        let parent = self.internal.in_nodes.get_mut(parent_idx).unwrap();
                         for child in parent.children.iter_mut() {
                             if child.arena == child_idx {
-                                B::apply_cache_diff(&mut child.cache, &cache_diff);
+                                B::apply_cache_diff(&mut child.cache, &child_diff);
                                 break;
                             }
                         }
-
-                        (ArenaIndex::Internal(parent_idx), cache_diff)
+                        next_level.push((ArenaIndex::Internal(parent_idx), child_diff));
                     }
-                    ArenaIndex::Internal(_) => {
-                        let node = self.in_nodes.get(child_idx.unwrap_internal()).unwrap();
+                    ArenaIndex::Internal(inner_idx) => {
+                        let node = self.internal.in_nodes.get(inner_idx).unwrap();
                         let Some(parent_idx) = node.parent else {
                             continue;
                         };
-                        let (child, parent) = self.get2_mut(child_idx, parent_idx);
-                        let cache_diff = child.calc_cache(
+                        let (child, parent) = self.internal.get2_mut(child_idx, parent_idx);
+                        let cache_diff = Self::calc_node_cache(
+                            child,
                             &mut parent.children[child.parent_slot as usize].cache,
-                            diff_map.remove(&child_idx),
+                            Some(child_diff),
                         );
-
-                        (parent_idx, cache_diff)
+                        next_level.push((parent_idx, cache_diff));
                     }
-                };
-
-                visit_set.insert(parent_idx);
-                if let Some(e) = diff_map.get_mut(&parent_idx) {
-                    B::merge_cache_diff(e, &cache_diff);
-                } else {
-                    diff_map.insert(parent_idx, cache_diff);
                 }
             }
+            level = next_level;
         }
 
-        self.in_nodes
-            .get(self.root.unwrap_internal())
-            .unwrap()
-            .calc_cache(&mut self.root_cache, None);
+        self.update_root_cache();
     }
 
     /// Removed deleted children. `deleted` means they are removed from the arena.
     fn filter_deleted_children(&mut self, internal_node: ArenaIndex) {
-        let node = self
-            .in_nodes
-            .get_mut(internal_node.unwrap_internal())
-            .unwrap();
-        // PERF: I hate this pattern...
-        let mut children = take(&mut node.children);
+        let idx = internal_node.unwrap_internal();
+        let in_node = self.internal.in_nodes.get_mut(idx).unwrap();
+        let mut children = take(&mut in_node.children);
+        let leaf_nodes = &self.leaf_nodes;
+        let in_nodes = &self.internal.in_nodes;
         children.retain(|x| match x.arena {
-            ArenaIndex::Leaf(leaf) => self.leaf_nodes.contains(leaf),
-            ArenaIndex::Internal(index) => self.in_nodes.contains(index),
+            ArenaIndex::Leaf(leaf) => leaf_nodes.contains(leaf),
+            ArenaIndex::Internal(index) => in_nodes.contains(index),
         });
-        let node = self
-            .in_nodes
-            .get_mut(internal_node.unwrap_internal())
-            .unwrap();
-        node.children = children;
+        self.internal.in_nodes.get_mut(idx).unwrap().children = children;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &B::Elem> + '_ {
         let mut path = self.first_path().unwrap_or_default();
         path.pop();
-        let idx = path.last().copied().unwrap_or(Idx::new(self.root, 0));
+        let idx = path
+            .last()
+            .copied()
+            .unwrap_or(Idx::new(self.internal.root, 0));
         debug_assert!(matches!(idx.arena, ArenaIndex::Internal(_)));
         let node = self.get_internal(idx.arena);
         let mut iter = node.children.iter();
@@ -1512,62 +2287,69 @@ impl<B: BTreeTrait> BTree<B> {
         iter::Drain::new(self, start, end)
     }
 
-    fn edge_path<const BACK: bool>(&self) -> Option<NodePath> {
-        let mut index = self.root;
-        let mut node = self.in_nodes.get(index.unwrap_internal()).unwrap();
-        if node.is_empty() {
+    fn edge_path(&self, back: bool) -> Option<NodePath> {
+        let mut index = self.internal.root;
+        if self.internal.get_internal(index).is_empty() {
             return None;
         }
 
         let mut path = NodePath::new();
         let mut pos_in_parent = 0;
         loop {
-            path.push(Idx::new(index, pos_in_parent)).unwrap();
+            push_cap(&mut path, Idx::new(index, pos_in_parent));
             match index {
                 ArenaIndex::Leaf(_) => break,
                 ArenaIndex::Internal(_) => {
-                    let child_pos = if BACK { node.children.len() - 1 } else { 0 };
+                    let node = self.internal.get_internal(index);
+                    let child_pos = if back { node.children.len() - 1 } else { 0 };
                     pos_in_parent = child_pos as u8;
                     index = node.children[child_pos].arena;
-                    if let ArenaIndex::Internal(i) = index {
-                        node = self.in_nodes.get(i).unwrap();
-                    }
                 }
             }
         }
-
         Some(path)
     }
 
-    fn first_path(&self) -> Option<NodePath> {
-        self.edge_path::<false>()
-    }
-
-    fn last_path(&self) -> Option<NodePath> {
-        self.edge_path::<true>()
-    }
-
-    fn edge_leaf<const BACK: bool>(&self) -> Option<LeafIndex> {
-        let mut node = self.in_nodes.get(self.root.unwrap_internal()).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn edge_leaf(&self, back: bool) -> Option<LeafIndex> {
+        let mut cur = self.internal.root;
         loop {
-            let child = if BACK {
-                node.children.last()?
+            let children = &self.internal.get_internal(cur).children;
+            let child = if back {
+                children.last()?.arena
             } else {
-                node.children.first()?
+                children.first()?.arena
             };
-            match child.arena {
+            match child {
                 ArenaIndex::Leaf(leaf) => return Some(leaf.into()),
-                ArenaIndex::Internal(index) => node = self.in_nodes.get(index).unwrap(),
+                ArenaIndex::Internal(_) => cur = child,
             }
         }
     }
 
-    pub fn first_leaf(&self) -> Option<LeafIndex> {
-        self.edge_leaf::<false>()
+    fn first_path(&self) -> Option<NodePath> {
+        self.edge_path(false)
     }
 
+    fn last_path(&self) -> Option<NodePath> {
+        self.edge_path(true)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    pub fn first_leaf(&self) -> Option<LeafIndex> {
+        #[cfg(target_arch = "wasm32")]
+        return edge_leaf_dyn(self, false);
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.edge_leaf(false);
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn last_leaf(&self) -> Option<LeafIndex> {
-        self.edge_leaf::<true>()
+        #[cfg(target_arch = "wasm32")]
+        return edge_leaf_dyn(self, true);
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.edge_leaf(true);
     }
 
     pub fn range<Q>(&self, range: Range<Q::QueryArg>) -> Option<Range<QueryResult>>
@@ -1657,16 +2439,10 @@ impl<B: BTreeTrait> BTree<B> {
     }
 
     fn split_at(&mut self, node_idx: ArenaIndex, at: Option<usize>) {
-        let (node_parent, node_parent_slot, this_cache, right_child) =
-            self.split_node(node_idx, at);
-
-        self.inner_insert_node(
-            node_parent,
-            node_parent_slot as usize,
-            this_cache,
-            right_child,
-        );
-        // don't need to recursive update cache
+        #[cfg(target_arch = "wasm32")]
+        split_at_impl(self as &mut dyn InternalNodeOps, node_idx, at);
+        #[cfg(not(target_arch = "wasm32"))]
+        split_at_impl(self, node_idx, at);
     }
 
     fn split_node(
@@ -1674,358 +2450,119 @@ impl<B: BTreeTrait> BTree<B> {
         node_idx: ArenaIndex,
         at: Option<usize>,
     ) -> (Option<ArenaIndex>, u8, <B as BTreeTrait>::Cache, Child<B>) {
-        let node = self.in_nodes.get_mut(node_idx.unwrap_internal()).unwrap();
-        let node_parent = node.parent;
-        let node_parent_slot = node.parent_slot;
-        let right: Node<B> = Node {
-            parent: node.parent,
-            parent_slot: u8::MAX,
-            children: HeaplessVec::new(),
-        };
-
-        // split
-        let split = at.unwrap_or(node.children.len() / 2);
-        let right_children = HeaplessVec::from_slice(&node.children[split..]).unwrap();
-        delete_range(&mut node.children, split..);
-
-        // update cache
+        #[cfg(target_arch = "wasm32")]
+        let (node_parent, node_parent_slot, right_arena_idx) =
+            split_node_impl(self as &mut dyn InternalNodeOps, node_idx, at);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (node_parent, node_parent_slot, right_arena_idx) = split_node_impl(self, node_idx, at);
+        let mut this_cache = B::Cache::default();
+        B::calc_cache_internal(
+            &mut this_cache,
+            &self.internal.get_internal(node_idx).children,
+        );
         let mut right_cache = B::Cache::default();
-        let right_arena_idx = self.in_nodes.insert(right);
-        let this_cache = {
-            let node = self.get_internal_mut(node_idx);
-            let mut cache = Default::default();
-            node.calc_cache(&mut cache, None);
-            cache
-        };
-
-        // update children's parent info
-        for (i, child) in right_children.iter().enumerate() {
-            if matches!(child.arena, ArenaIndex::Internal(_)) {
-                let child = self.get_internal_mut(child.arena);
-                child.parent = Some(ArenaIndex::Internal(right_arena_idx));
-                child.parent_slot = i as u8;
-            } else {
-                self.get_leaf_mut(child.arena).parent = right_arena_idx;
-            }
-        }
-
-        let right = self.in_nodes.get_mut(right_arena_idx).unwrap();
-        right.children = right_children;
-        // update parent cache
-        right.calc_cache(&mut right_cache, None);
-        let right_child = Child {
+        B::calc_cache_internal(
+            &mut right_cache,
+            &self
+                .internal
+                .in_nodes
+                .get(right_arena_idx)
+                .unwrap()
+                .children,
+        );
+        let right_child = RawChild {
             arena: ArenaIndex::Internal(right_arena_idx),
             cache: right_cache,
         };
         (node_parent, node_parent_slot, this_cache, right_child)
     }
 
-    // call site should ensure the cache is up-to-date after this method
-    fn inner_insert_node(
-        &mut self,
-        parent_idx: Option<ArenaIndex>,
-        index: usize,
-        new_cache: B::Cache,
-        node: Child<B>,
-    ) {
-        if let Some(parent_idx) = parent_idx {
-            let parent = self.get_internal_mut(parent_idx);
-            parent.children[index].cache = new_cache;
-            parent.children.insert(index + 1, node).unwrap();
-            let is_full = parent.is_full();
-            self.update_children_parent_slot_from(parent_idx, index + 1);
-            if is_full {
-                self.split(parent_idx);
-            }
-        } else {
-            self.split_root(new_cache, node);
-        }
-    }
-
     /// Update the `parent_slot` fields in `children[index..]`
     fn update_children_parent_slot_from(&mut self, parent_idx: ArenaIndex, index: usize) {
-        let parent = self.get_internal_mut(parent_idx);
-        if parent.children.len() <= index || parent.is_child_leaf() {
-            return;
-        }
-
-        // PERF: Is there a way to avoid `take` like this?
-        let children = take(&mut parent.children);
-        for (i, child) in children[index..].iter().enumerate() {
-            let idx = index + i;
-            let child = self.get_internal_mut(child.arena);
-            child.parent_slot = idx as u8;
-        }
-        let parent = self.get_internal_mut(parent_idx);
-        parent.children = children;
+        #[cfg(target_arch = "wasm32")]
+        update_children_parent_slot_from_impl(self as &mut dyn InternalNodeOps, parent_idx, index);
+        #[cfg(not(target_arch = "wasm32"))]
+        update_children_parent_slot_from_impl(self, parent_idx, index);
     }
 
     /// right's cache should be up-to-date
-    fn split_root(&mut self, new_cache: B::Cache, right: Child<B>) {
-        let root_idx = self.root;
-        // set right parent
-        let right_node = &mut self.get_internal_mut(right.arena);
-        right_node.parent_slot = 1;
-        right_node.parent = Some(root_idx);
-        let root = self.get_internal_mut(self.root);
-        // let left be root
-        let mut left_node: Node<B> = core::mem::replace(
-            root,
-            Node {
-                parent: None,
-                parent_slot: 0,
-                children: Default::default(),
-            },
-        );
-        left_node.parent_slot = 0;
-        // set left parent
-        left_node.parent = Some(root_idx);
-
-        // push left and right to root.children
-        root.children = Default::default();
-        let left_children = left_node.children.clone();
-        let left_arena = self.in_nodes.insert(left_node);
-        let left = Child::new(ArenaIndex::Internal(left_arena), new_cache);
-        let mut cache = std::mem::take(&mut self.root_cache);
-        let root = self.get_internal_mut(self.root);
-        root.children.push(left).unwrap();
-        root.children.push(right).unwrap();
-
-        // update new root cache
-        root.calc_cache(&mut cache, None);
-
-        for (i, child) in left_children.iter().enumerate() {
-            if child.is_internal() {
-                let node = self.get_internal_mut(child.arena);
-                node.parent = Some(ArenaIndex::Internal(left_arena));
-                node.parent_slot = i as u8;
-            } else {
-                self.get_leaf_mut(child.arena).parent = left_arena;
-            }
-        }
-
-        self.root_cache = cache;
+    fn split_root(&mut self, _new_cache: B::Cache, right: Child<B>) {
+        #[cfg(target_arch = "wasm32")]
+        split_root_impl(self as &mut dyn InternalNodeOps, right.arena);
+        #[cfg(not(target_arch = "wasm32"))]
+        split_root_impl(self, right.arena);
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn get_internal_mut(&mut self, index: ArenaIndex) -> &mut Node<B> {
-        self.in_nodes.get_mut(index.unwrap_internal()).unwrap()
+        self.internal.get_internal_mut(index)
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn get_leaf_mut(&mut self, index: ArenaIndex) -> &mut LeafNode<B::Elem> {
         self.leaf_nodes.get_mut(index.unwrap_leaf()).unwrap()
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn get2_mut(&mut self, a: ArenaIndex, b: ArenaIndex) -> (&mut Node<B>, &mut Node<B>) {
-        let (a, b) = self
-            .in_nodes
-            .get2_mut(a.unwrap_internal(), b.unwrap_internal());
-        (a.unwrap(), b.unwrap())
+        self.internal.get2_mut(a, b)
     }
 
     /// # Panic
     ///
     /// If the given index is not valid or deleted
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn get_internal(&self, index: ArenaIndex) -> &Node<B> {
-        self.in_nodes.get(index.unwrap_internal()).unwrap()
+        self.internal.get_internal(index)
     }
 
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn get_leaf(&self, index: ArenaIndex) -> &LeafNode<B::Elem> {
         self.leaf_nodes.get(index.unwrap_leaf()).unwrap()
     }
 
-    /// The given node is lack of children.
-    /// We should merge it into its neighbor or borrow from its neighbor.
-    ///
-    /// Given a random neighbor is neither full or lack, it's guaranteed
-    /// that we can either merge into or borrow from it without breaking
-    /// the balance rule.
-    ///
-    /// - The caches in parent's subtree should be up-to-date when calling this.
-    /// - The caches in the parent node will be updated
     fn handle_lack_recursively(&mut self, node_idx: ArenaIndex) {
-        let mut lack_info = self.handle_lack_single_layer(node_idx);
-        while let Some(parent) = lack_info.parent_lack {
-            lack_info = self.handle_lack_single_layer(parent);
-        }
+        #[cfg(target_arch = "wasm32")]
+        handle_lack_recursively_impl(self as &mut dyn InternalNodeOps, node_idx);
+        #[cfg(not(target_arch = "wasm32"))]
+        handle_lack_recursively_impl(self, node_idx);
     }
 
-    /// The given node is lack of children. This method doesn't handle parent's lack.
-    ///
-    /// - The caches in parent's subtree should be up-to-date when calling this.
-    /// - The caches in the parent node will be updated
     fn handle_lack_single_layer(&mut self, node_idx: ArenaIndex) -> LackInfo {
-        if self.root == node_idx {
-            self.try_reduce_levels();
-            return LackInfo { parent_lack: None };
+        #[cfg(target_arch = "wasm32")]
+        {
+            handle_lack_single_layer_impl(self as &mut dyn InternalNodeOps, node_idx)
         }
-
-        let node = self.get_internal(node_idx);
-        let parent_idx = node.parent.unwrap();
-        let parent = self.get_internal(parent_idx);
-        debug_assert_eq!(parent.children[node.parent_slot as usize].arena, node_idx);
-        if node.children.is_empty() {
-            let slot = node.parent_slot as usize;
-            self.get_internal_mut(parent_idx).children.remove(slot);
-            self.in_nodes.remove(node_idx.unwrap_internal());
-            self.update_children_parent_slot_from(parent_idx, slot);
-            return LackInfo {
-                parent_lack: Some(parent_idx),
-            };
-        }
-        let Some((a_idx, b_idx)) = self.pair_neighbor(node_idx) else {
-            return LackInfo {
-                parent_lack: Some(parent_idx),
-            };
-        };
-        let parent = self.get_internal_mut(parent_idx);
-        let mut a_cache = std::mem::take(&mut parent.children[a_idx.arr as usize].cache);
-        let mut b_cache = std::mem::take(&mut parent.children[b_idx.arr as usize].cache);
-        let mut re_parent: HeaplessVec<(ArenaIndex, (ArenaIndex, u8)), MAX_CHILDREN_NUM> =
-            HeaplessVec::new();
-
-        let is_parent_lack = {
-            let mut record_re_parent =
-                |children: &[Child<B>], parent: ArenaIndex, start_slot: usize| {
-                    for (i, child) in children.iter().enumerate() {
-                        re_parent
-                            .push((child.arena, (parent, (start_slot + i) as u8)))
-                            .unwrap();
-                    }
-                };
-            let (a, b) = self.get2_mut(a_idx.arena, b_idx.arena);
-            if a.len() + b.len() >= MAX_CHILDREN_NUM {
-                // Borrow children from the fuller sibling
-                if a.len() < b.len() {
-                    let move_len = (b.len() - a.len()) / 2;
-                    let old_a_len = a.children.len();
-                    a.children
-                        .extend_from_slice(&b.children[..move_len])
-                        .unwrap();
-                    delete_range(&mut b.children, ..move_len);
-                    record_re_parent(&a.children[old_a_len..], a_idx.arena, old_a_len);
-                    record_re_parent(&b.children, b_idx.arena, 0);
-                } else {
-                    let move_len = (a.len() - b.len()) / 2;
-                    let split = a.children.len() - move_len;
-                    let mut b_children = HeaplessVec::from_slice(&a.children[split..]).unwrap();
-                    for child in take(&mut b.children) {
-                        b_children.push(child).unwrap();
-                    }
-                    b.children = b_children;
-                    delete_range(&mut a.children, split..);
-                    record_re_parent(&b.children, b_idx.arena, 0);
-                }
-                a.calc_cache(&mut a_cache, None);
-                b.calc_cache(&mut b_cache, None);
-                let parent = self.get_internal_mut(parent_idx);
-                parent.children[a_idx.arr as usize].cache = a_cache;
-                parent.children[b_idx.arr as usize].cache = b_cache;
-                parent.is_lack()
-            } else {
-                // Merge a and b into `node_idx` and delete the other
-                let old_a_len = a.children.len();
-                for child in take(&mut b.children) {
-                    a.children.push(child).unwrap();
-                }
-                let (keep_idx, drop_idx, keep_cache) = if node_idx == a_idx.arena {
-                    record_re_parent(&a.children[old_a_len..], a_idx.arena, old_a_len);
-                    a.calc_cache(&mut a_cache, None);
-                    (a_idx, b_idx, a_cache)
-                } else {
-                    b.children = take(&mut a.children);
-                    record_re_parent(&b.children, b_idx.arena, 0);
-                    b.calc_cache(&mut b_cache, None);
-                    (b_idx, a_idx, b_cache)
-                };
-                let parent = self.get_internal_mut(parent_idx);
-                parent.children[keep_idx.arr as usize].cache = keep_cache;
-                parent.children.remove(drop_idx.arr as usize);
-                let is_lack = parent.is_lack();
-                self.purge(drop_idx.arena);
-                self.update_children_parent_slot_from(parent_idx, drop_idx.arr as usize);
-                is_lack
-            }
-        };
-
-        for (child, (parent, slot)) in re_parent {
-            match child {
-                ArenaIndex::Leaf(_) => {
-                    self.get_leaf_mut(child).parent = parent.unwrap_internal();
-                }
-                ArenaIndex::Internal(_) => {
-                    let child = self.get_internal_mut(child);
-                    child.parent = Some(parent);
-                    child.parent_slot = slot;
-                }
-            }
-        }
-        LackInfo {
-            parent_lack: is_parent_lack.then_some(parent_idx),
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        handle_lack_single_layer_impl(self, node_idx)
     }
 
     fn try_reduce_levels(&mut self) {
-        let mut reduced = false;
-        while self.get_internal(self.root).children.len() == 1 {
-            let root = self.get_internal(self.root);
-            if root.is_child_leaf() {
+        #[cfg(target_arch = "wasm32")]
+        try_reduce_levels_impl(self as &mut dyn InternalNodeOps);
+        #[cfg(not(target_arch = "wasm32"))]
+        try_reduce_levels_impl(self);
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
+    fn propagate_cache_diff(&mut self, mut node_idx: ArenaIndex, diff: &B::CacheDiff) {
+        loop {
+            let node = self.internal.get_internal(node_idx);
+            let Some(parent_idx) = node.parent else {
                 break;
-            }
-
-            let child_arena = root.children[0].arena;
-            let child = self.in_nodes.remove(child_arena.unwrap_internal()).unwrap();
-            let root = self.get_internal_mut(self.root);
-            let _ = core::mem::replace(root, child);
-            reduced = true;
-            // root cache should be the same as child cache because there is only one child
+            };
+            let this_arr = node.parent_slot;
+            let parent = self.internal.get_internal_mut(parent_idx);
+            B::apply_cache_diff(&mut parent.children[this_arr as usize].cache, diff);
+            node_idx = parent_idx;
         }
-        if reduced {
-            let root_idx = self.root;
-            let root = self.get_internal_mut(self.root);
-            root.parent = None;
-            root.parent_slot = u8::MAX;
-            self.reset_children_parent_pointer(root_idx);
-        }
-    }
-
-    fn reset_children_parent_pointer(&mut self, parent_idx: ArenaIndex) {
-        let parent = self.in_nodes.get(parent_idx.unwrap_internal()).unwrap();
-        let children = parent.children.clone();
-        for child in children {
-            match child.arena {
-                ArenaIndex::Leaf(_) => {
-                    let child = self.get_leaf_mut(child.arena);
-                    child.parent = parent_idx.unwrap_internal();
-                }
-                ArenaIndex::Internal(_) => {
-                    let child = self.get_internal_mut(child.arena);
-                    child.parent = Some(parent_idx);
-                }
-            }
-        }
-    }
-
-    fn pair_neighbor(&self, this: ArenaIndex) -> Option<(Idx, Idx)> {
-        let node = self.get_internal(this);
-        let arr = node.parent_slot as usize;
-        let parent = self.get_internal(node.parent.unwrap());
-
-        if arr == 0 {
-            parent
-                .children
-                .get(1)
-                .map(|x| (Idx::new(this, arr as u8), Idx::new(x.arena, 1)))
-        } else {
-            parent
-                .children
-                .get(arr - 1)
-                .map(|x| (Idx::new(x.arena, arr as u8 - 1), Idx::new(this, arr as u8)))
-        }
+        B::apply_cache_diff(&mut self.internal.root_cache, diff);
     }
 
     /// Sometimes we cannot use diff because no only the given node is changed, but also its siblings.
@@ -2050,123 +2587,102 @@ impl<B: BTreeTrait> BTree<B> {
 
         if can_use_diff {
             if let Some(diff) = cache_diff {
-                return self.recursive_update_cache_with_diff(node_idx, diff);
+                self.propagate_cache_diff(node_idx, &diff);
+                return;
             }
-        }
-
-        let mut this_idx = node_idx;
-        let mut node = self.get_internal_mut(node_idx);
-        let mut this_arr = node.parent_slot;
-        if can_use_diff {
+            let node = self.get_internal_mut(node_idx);
+            let this_arr = node.parent_slot;
             if let Some(parent_idx) = node.parent {
-                let (parent, this) = self.get2_mut(parent_idx, this_idx);
-                let diff =
-                    this.calc_cache(&mut parent.children[this_arr as usize].cache, cache_diff);
-                return self.recursive_update_cache_with_diff(parent_idx, diff);
+                let (parent, this) = self.internal.get2_mut(parent_idx, node_idx);
+                let diff = B::calc_cache_internal(
+                    &mut parent.children[this_arr as usize].cache,
+                    &this.children,
+                );
+                self.propagate_cache_diff(parent_idx, &diff);
+                return;
             }
-        } else {
-            while let Some(parent_idx) = node.parent {
-                let (parent, this) = self.get2_mut(parent_idx, this_idx);
-                this.calc_cache(&mut parent.children[this_arr as usize].cache, None);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        recalc_cache_upwards_dyn(self, node_idx);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut this_idx = node_idx;
+            loop {
+                let node = self.internal.get_internal(this_idx);
+                let Some(parent_idx) = node.parent else {
+                    break;
+                };
+                let this_arr = node.parent_slot as usize;
+                let (parent, child) = self.internal.get2_mut(parent_idx, this_idx);
+                B::calc_cache_internal(&mut parent.children[this_arr].cache, &child.children);
                 this_idx = parent_idx;
-                this_arr = parent.parent_slot;
-                node = parent;
             }
+            let mut root_cache = core::mem::take(&mut self.internal.root_cache);
+            let root = self.internal.get_internal(self.internal.root);
+            B::calc_cache_internal(&mut root_cache, &root.children);
+            self.internal.root_cache = root_cache;
         }
-
-        let mut root_cache = std::mem::take(&mut self.root_cache);
-        let root = self.root_mut();
-        root.calc_cache(
-            &mut root_cache,
-            if can_use_diff { cache_diff } else { None },
-        );
-        self.root_cache = root_cache;
-    }
-
-    fn recursive_update_cache_with_diff(&mut self, node_idx: ArenaIndex, diff: B::CacheDiff) {
-        let mut node = self.get_internal_mut(node_idx);
-        let mut this_arr = node.parent_slot;
-        while node.parent.is_some() {
-            let parent_idx = node.parent.unwrap();
-            let parent = self.get_internal_mut(parent_idx);
-            B::apply_cache_diff(&mut parent.children[this_arr as usize].cache, &diff);
-            this_arr = parent.parent_slot;
-            node = parent;
-        }
-
-        B::apply_cache_diff(&mut self.root_cache, &diff);
     }
 
     fn purge(&mut self, index: ArenaIndex) {
-        let mut stack = vec![index];
-        while let Some(x) = stack.pop() {
-            if let ArenaIndex::Leaf(index) = x {
-                self.leaf_nodes.remove(index);
-
-                continue;
-            }
-
-            let Some(node) = self.in_nodes.remove(x.unwrap()) else {
-                continue;
-            };
-
-            for x in node.children.iter() {
-                stack.push(x.arena);
-            }
-        }
+        #[cfg(target_arch = "wasm32")]
+        purge_impl(self as &mut dyn InternalNodeOps, index);
+        #[cfg(not(target_arch = "wasm32"))]
+        purge_impl(self, index);
     }
 
     /// find the next sibling at the same level
     ///
     /// return false if there is no next sibling
     #[must_use]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn next_sibling(&self, path: &mut [Idx]) -> bool {
         if path.len() <= 1 {
             return false;
         }
-
         let depth = path.len();
         let parent_idx = path[depth - 2];
         let this_idx = path[depth - 1];
-        let parent = self.get_internal(parent_idx.arena);
-        match parent.children.get(this_idx.arr as usize + 1) {
-            Some(next) => {
-                path[depth - 1] = Idx::new(next.arena, this_idx.arr + 1);
+        let next_slot = this_idx.arr as usize + 1;
+        let parent = self.internal.get_internal(parent_idx.arena);
+        if next_slot < parent.children.len() {
+            let next = parent.children[next_slot].arena;
+            path[depth - 1] = Idx::new(next, this_idx.arr + 1);
+        } else {
+            if !self.next_sibling(&mut path[..depth - 1]) {
+                return false;
             }
-            None => {
-                if !self.next_sibling(&mut path[..depth - 1]) {
-                    return false;
-                }
-
-                let parent = self.get_internal(path[depth - 2].arena);
-                path[depth - 1] = Idx::new(parent.children[0].arena, 0);
-            }
+            let first = self.internal.get_internal(path[depth - 2].arena).children[0].arena;
+            path[depth - 1] = Idx::new(first, 0);
         }
-
         true
     }
 
-    fn adjacent_same_level_in_node<const BACK: bool>(
-        &self,
-        node_idx: ArenaIndex,
-    ) -> Option<ArenaIndex> {
-        let (parent_idx, parent, slot) = match node_idx {
+    fn next_same_level_in_node(&self, node_idx: ArenaIndex) -> Option<ArenaIndex> {
+        self.adjacent_same_level_in_node(node_idx, false)
+    }
+
+    fn prev_same_level_in_node(&self, node_idx: ArenaIndex) -> Option<ArenaIndex> {
+        self.adjacent_same_level_in_node(node_idx, true)
+    }
+
+    fn adjacent_same_level_in_node(&self, node_idx: ArenaIndex, back: bool) -> Option<ArenaIndex> {
+        let (parent_idx, slot) = match node_idx {
             ArenaIndex::Leaf(leaf_idx) => {
                 let parent_idx = self.leaf_nodes.get(leaf_idx).unwrap().parent();
-                let parent = self.get_internal(parent_idx);
-                (parent_idx, parent, Self::get_leaf_slot(leaf_idx, parent))
+                let parent = self.internal.get_internal(parent_idx);
+                let slot = InternalTree::<B::Cache>::get_leaf_slot(leaf_idx, parent);
+                (parent_idx, slot)
             }
             ArenaIndex::Internal(_) => {
-                let node = self.get_internal(node_idx);
+                let node = self.internal.get_internal(node_idx);
                 let parent_idx = node.parent?;
-                (
-                    parent_idx,
-                    self.get_internal(parent_idx),
-                    node.parent_slot as usize,
-                )
+                (parent_idx, node.parent_slot as usize)
             }
         };
-        let sibling_slot = if BACK {
+        let parent = self.internal.get_internal(parent_idx);
+        let sibling_slot = if back {
             slot.checked_sub(1)
         } else {
             (slot + 1 < parent.children.len()).then_some(slot + 1)
@@ -2174,21 +2690,13 @@ impl<B: BTreeTrait> BTree<B> {
         if let Some(s) = sibling_slot {
             return Some(parent.children[s].arena);
         }
-        let parent_adj = self.get_internal(self.adjacent_same_level_in_node::<BACK>(parent_idx)?);
-        let child = if BACK {
-            parent_adj.children.last()
+        let parent_adj = self.adjacent_same_level_in_node(parent_idx, back)?;
+        let adj_node = self.internal.get_internal(parent_adj);
+        if back {
+            adj_node.children.last().map(|c| c.arena)
         } else {
-            parent_adj.children.first()
-        };
-        child.map(|x| x.arena)
-    }
-
-    fn next_same_level_in_node(&self, node_idx: ArenaIndex) -> Option<ArenaIndex> {
-        self.adjacent_same_level_in_node::<false>(node_idx)
-    }
-
-    fn prev_same_level_in_node(&self, node_idx: ArenaIndex) -> Option<ArenaIndex> {
-        self.adjacent_same_level_in_node::<true>(node_idx)
+            adj_node.children.first().map(|c| c.arena)
+        }
     }
 
     /// find the next element in the tree
@@ -2210,60 +2718,56 @@ impl<B: BTreeTrait> BTree<B> {
 
     #[inline(always)]
     pub fn root_cache(&self) -> &B::Cache {
-        &self.root_cache
+        &self.internal.root_cache
     }
 
     /// This method will release the memory back to OS.
     /// Currently, it's just `*self = Self::new()`
-    #[inline(always)]
+    #[inline]
     pub fn clear(&mut self) {
         *self = Self::new();
     }
 
     #[inline(always)]
-    fn root_mut(&mut self) -> &mut Node<B> {
-        self.get_internal_mut(self.root)
-    }
-
-    #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.get_internal(self.root).is_empty()
+        self.get_internal(self.internal.root).is_empty()
     }
 
     fn get_path(&self, idx: ArenaIndex) -> NodePath {
         let mut path = NodePath::new();
         let mut node_idx = idx;
-        while node_idx != self.root {
+        let root = self.internal.root;
+        while node_idx != root {
             match node_idx {
-                ArenaIndex::Leaf(inner_node_idx) => {
-                    let node = self.leaf_nodes.get(inner_node_idx).unwrap();
-                    let parent = self.in_nodes.get(node.parent).unwrap();
-                    let index = Self::get_leaf_slot(inner_node_idx, parent);
-                    path.push(Idx::new(node_idx, index as u8)).unwrap();
-                    node_idx = ArenaIndex::Internal(node.parent);
+                ArenaIndex::Leaf(leaf_idx) => {
+                    let parent_idx = self.leaf_nodes.get(leaf_idx).unwrap().parent();
+                    let parent = self.internal.get_internal(parent_idx);
+                    let index = InternalTree::<B::Cache>::get_leaf_slot(leaf_idx, parent);
+                    push_cap(&mut path, Idx::new(node_idx, index as u8));
+                    node_idx = parent_idx;
                 }
                 ArenaIndex::Internal(_) => {
-                    let node = self.get_internal(node_idx);
-                    path.push(Idx::new(node_idx, node.parent_slot)).unwrap();
+                    let node = self.internal.get_internal(node_idx);
+                    push_cap(&mut path, Idx::new(node_idx, node.parent_slot));
                     node_idx = node.parent.unwrap();
                 }
             }
         }
-        path.push(Idx::new(self.root, 0)).unwrap();
+        push_cap(&mut path, Idx::new(root, 0));
         path.reverse();
         path
     }
 
     pub fn push(&mut self, elem: B::Elem) -> Cursor {
         let mut is_full = false;
-        let mut parent_idx = self.root;
+        let mut parent_idx = self.internal.root;
         let mut update_cache_idx = parent_idx;
         let cache = B::get_elem_cache(&elem);
         let ans = if self.is_empty() {
             let data = self.alloc_leaf_child(elem, parent_idx.unwrap());
-            let parent = self.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
+            let parent = self.internal.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
             let ans = data.arena;
-            parent.children.push(data).unwrap();
+            push_cap(&mut parent.children, data);
             Cursor {
                 leaf: ans.unwrap().into(),
                 offset: 0,
@@ -2282,10 +2786,10 @@ impl<B: BTreeTrait> BTree<B> {
                 }
             } else {
                 let data = self.alloc_leaf_child(elem, parent_idx.unwrap());
-                let parent = self.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
+                let parent = self.internal.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
                 let ans = data.arena;
                 update_cache_idx = parent_idx;
-                parent.children.push(data).unwrap();
+                push_cap(&mut parent.children, data);
                 is_full = parent.is_full();
                 Cursor {
                     leaf: ans.unwrap().into(),
@@ -2324,18 +2828,19 @@ impl<B: BTreeTrait> BTree<B> {
             panic!("update_leaf_by_search called on empty tree");
         }
 
-        let mut splitted = SplittedLeaves::default();
         let mut finder = Q::init(q);
         let mut path = NodePath::default();
-        let mut node_idx = self.root;
+        let mut node_idx = self.internal.root;
         let mut child_arr_pos = 0;
         while let ArenaIndex::Internal(node_idx_inner) = node_idx {
-            path.push(Idx {
-                arena: ArenaIndex::Internal(node_idx_inner),
-                arr: child_arr_pos,
-            })
-            .unwrap();
-            let node = self.in_nodes.get(node_idx_inner).unwrap();
+            push_cap(
+                &mut path,
+                Idx {
+                    arena: ArenaIndex::Internal(node_idx_inner),
+                    arr: child_arr_pos,
+                },
+            );
+            let node = self.internal.in_nodes.get(node_idx_inner).unwrap();
             let result = finder.find_node(q, &node.children);
             child_arr_pos = result.index as u8;
             node_idx = node.children[result.index].arena;
@@ -2351,14 +2856,44 @@ impl<B: BTreeTrait> BTree<B> {
             found,
         };
         let Some((diff, new_insert_1, new_insert_2)) = f(&mut leaf.elem, ans) else {
-            return (Some(ans.cursor), splitted);
+            return (Some(ans.cursor), SplittedLeaves::default());
         };
 
+        self.finish_update_leaf_by_search(
+            ans,
+            path,
+            node_idx,
+            child_arr_pos,
+            diff,
+            new_insert_1,
+            new_insert_2,
+        )
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_update_leaf_by_search(
+        &mut self,
+        ans: QueryResult,
+        mut path: NodePath,
+        node_idx: ArenaIndex,
+        mut child_arr_pos: u8,
+        diff: B::CacheDiff,
+        new_insert_1: Option<B::Elem>,
+        new_insert_2: Option<B::Elem>,
+    ) -> (Option<Cursor>, SplittedLeaves) {
+        let mut splitted = SplittedLeaves::default();
         if new_insert_2.is_some() {
             unimplemented!()
         }
 
-        if leaf.elem.can_remove() {
+        if self
+            .leaf_nodes
+            .get(node_idx.unwrap())
+            .unwrap()
+            .elem
+            .can_remove()
+        {
             assert!(new_insert_1.is_none());
             assert!(new_insert_2.is_none());
             self.leaf_nodes.remove(node_idx.unwrap()).unwrap();
@@ -2390,10 +2925,10 @@ impl<B: BTreeTrait> BTree<B> {
                 child_arr_pos = parent_arr_pos;
             }
 
-            B::apply_cache_diff(&mut self.root_cache, &diff);
+            B::apply_cache_diff(&mut self.internal.root_cache, &diff);
 
             if is_child_lack {
-                let root = self.get_internal_mut(self.root);
+                let root = self.get_internal_mut(self.internal.root);
                 if root.children.len() == 1 && !root.is_child_leaf() {
                     self.try_reduce_levels();
                 }
@@ -2404,7 +2939,7 @@ impl<B: BTreeTrait> BTree<B> {
 
         let mut new_cache_and_child = None;
         if let Some(new_insert_1) = new_insert_1 {
-            let cache = B::get_elem_cache(&leaf.elem);
+            let cache = B::get_elem_cache(&self.leaf_nodes.get(node_idx.unwrap()).unwrap().elem);
             let child = self.alloc_leaf_child(new_insert_1, path.last().unwrap().arena.unwrap());
             splitted.push(child.arena);
             new_cache_and_child = Some((cache, child));
@@ -2419,10 +2954,7 @@ impl<B: BTreeTrait> BTree<B> {
             match take(&mut new_cache_and_child) {
                 Some((cache, child)) => {
                     parent.children[child_arr_pos as usize].cache = cache;
-                    parent
-                        .children
-                        .insert(child_arr_pos as usize + 1, child)
-                        .unwrap();
+                    insert_cap(&mut parent.children, child_arr_pos as usize + 1, child);
                     let is_full = parent.is_full();
                     if !parent.is_child_leaf() {
                         self.update_children_parent_slot_from(
@@ -2446,41 +2978,47 @@ impl<B: BTreeTrait> BTree<B> {
         if let Some((cache, child)) = new_cache_and_child {
             self.split_root(cache, child);
         } else {
-            B::apply_cache_diff(&mut self.root_cache, &diff);
+            B::apply_cache_diff(&mut self.internal.root_cache, &diff);
         }
 
         (Some(ans.cursor), splitted)
     }
 
     pub fn diagnose_balance(&self) {
-        let mut size_counter: FxHashMap<usize, usize> = Default::default();
-        for (_, node) in self.in_nodes.iter() {
-            *size_counter.entry(node.children.len()).or_default() += 1;
+        fn count_lengths(iter: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
+            let mut counts: Vec<(usize, usize)> = Vec::new();
+            for len in iter {
+                match counts.binary_search_by_key(&len, |(k, _)| *k) {
+                    Ok(idx) => counts[idx].1 += 1,
+                    Err(idx) => counts.insert(idx, (len, 1)),
+                }
+            }
+            counts
         }
+
+        let size_counter =
+            count_lengths(self.internal.in_nodes.iter().map(|(_, n)| n.children.len()));
         dbg!(size_counter);
 
-        let mut size_counter: FxHashMap<usize, usize> = Default::default();
-        for (_, node) in self.leaf_nodes.iter() {
-            *size_counter.entry(node.elem.rle_len()).or_default() += 1;
-        }
+        let size_counter = count_lengths(self.leaf_nodes.iter().map(|(_, n)| n.elem.rle_len()));
         dbg!(size_counter);
     }
 
     pub fn internal_avg_children_num(&self) -> f64 {
         let mut sum = 0;
-        for (_, node) in self.in_nodes.iter() {
+        for (_, node) in self.internal.in_nodes.iter() {
             sum += node.children.len();
         }
-        sum as f64 / self.in_nodes.len() as f64
+        sum as f64 / self.internal.in_nodes.len() as f64
     }
 
     pub fn prepend(&mut self, elem: B::Elem) -> Cursor {
         let Some(leaf_idx) = self.first_leaf() else {
-            let parent_idx = self.root;
+            let parent_idx = self.internal.root;
             let data = self.alloc_leaf_child(elem, parent_idx.unwrap());
-            let parent = self.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
+            let parent = self.internal.in_nodes.get_mut(parent_idx.unwrap()).unwrap();
             let ans = data.arena;
-            parent.children.push(data).unwrap();
+            push_cap(&mut parent.children, data);
             return Cursor {
                 leaf: ans.unwrap().into(),
                 offset: 0,
@@ -2498,9 +3036,9 @@ impl<B: BTreeTrait> BTree<B> {
         } else {
             let parent_idx = leaf.parent;
             let data = self.alloc_leaf_child(elem, parent_idx);
-            let parent = self.in_nodes.get_mut(parent_idx).unwrap();
+            let parent = self.internal.in_nodes.get_mut(parent_idx).unwrap();
             let ans = data.arena;
-            parent.children.insert(0, data).unwrap();
+            insert_cap(&mut parent.children, 0, data);
             is_full = parent.is_full();
             Cursor {
                 leaf: ans.unwrap().into(),
@@ -2550,7 +3088,28 @@ impl<B: BTreeTrait> BTree<B> {
     /// For example, if all nodes in a subtree need to be visited, we will only visit the root cache.
     ///
     /// f: (node_cache, previous_sibling_elem, (this_elem, offset))
+    #[allow(unused_mut)]
     pub fn visit_previous_caches<F>(&self, cursor: Cursor, mut f: F)
+    where
+        F: FnMut(PreviousCache<'_, B>),
+    {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.visit_previous_caches_dyn(cursor, &mut f);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.visit_previous_caches_impl(cursor, f);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn visit_previous_caches_dyn(&self, cursor: Cursor, f: &mut dyn FnMut(PreviousCache<'_, B>)) {
+        self.visit_previous_caches_impl(cursor, f);
+    }
+
+    fn visit_previous_caches_impl<F>(&self, cursor: Cursor, mut f: F)
     where
         F: FnMut(PreviousCache<'_, B>),
     {
@@ -2593,7 +3152,7 @@ impl<B: BTreeTrait> BTree<B> {
         mut f: impl FnMut(&B::Cache) -> (bool, R) + 'a,
     ) -> impl Iterator<Item = (R, &'a B::Elem)> + 'a {
         let mut queue = VecDeque::new();
-        queue.push_back((self.root, R::default()));
+        queue.push_back((self.internal.root, R::default()));
         std::iter::from_fn(move || {
             while let Some((node_idx, mut r)) = queue.pop_front() {
                 match node_idx {
@@ -2602,7 +3161,7 @@ impl<B: BTreeTrait> BTree<B> {
                         return Some((r, &node.elem));
                     }
                     ArenaIndex::Internal(idx) => {
-                        let node = self.in_nodes.get(idx).unwrap();
+                        let node = self.internal.in_nodes.get(idx).unwrap();
                         for child in node.children.iter() {
                             let (drill, new_r) = f(&child.cache);
                             if drill {
@@ -2628,7 +3187,7 @@ impl<B: BTreeTrait> BTree<B> {
         mut f: impl FnMut(&mut B::Cache) -> bool + 'a,
         mut g: impl FnMut(&mut B::Elem) + 'a,
     ) {
-        let mut stack = vec![self.root];
+        let mut stack = vec![self.internal.root];
         while let Some(node_idx) = stack.pop() {
             match node_idx {
                 ArenaIndex::Leaf(leaf) => {
@@ -2636,7 +3195,7 @@ impl<B: BTreeTrait> BTree<B> {
                     g(&mut node.elem);
                 }
                 ArenaIndex::Internal(idx) => {
-                    let node = self.in_nodes.get_mut(idx).unwrap();
+                    let node = self.internal.in_nodes.get_mut(idx).unwrap();
                     for child in node.children.iter_mut() {
                         if f(&mut child.cache) {
                             stack.push(child.arena);
@@ -2649,15 +3208,15 @@ impl<B: BTreeTrait> BTree<B> {
 
     pub fn depth(&self) -> usize {
         let mut depth = 0;
-        let mut index = self.root;
-        let mut node = self.in_nodes.get(index.unwrap_internal()).unwrap();
+        let mut index = self.internal.root;
+        let mut node = self.internal.in_nodes.get(index.unwrap_internal()).unwrap();
         loop {
             depth += 1;
             index = node.children.first().unwrap().arena;
             match index {
                 ArenaIndex::Leaf(_) => return depth,
                 ArenaIndex::Internal(index) => {
-                    node = self.in_nodes.get(index).unwrap();
+                    node = self.internal.in_nodes.get(index).unwrap();
                 }
             }
         }
@@ -2670,17 +3229,12 @@ pub enum PreviousCache<'a, B: BTreeTrait> {
     ThisElemAndOffset { elem: &'a B::Elem, offset: usize },
 }
 
-#[inline(always)]
-fn add_leaf_dirty_map<T>(leaf: ArenaIndex, dirty_map: &mut LeafDirtyMap<T>, leaf_diff: T) {
-    dirty_map.insert(leaf, leaf_diff);
-}
-
 impl<B: BTreeTrait> BTree<B> {
     pub fn check(&self) {
         // check cache
         let mut leaf_level = None;
-        for (index, node) in self.in_nodes.iter() {
-            if index != self.root.unwrap() {
+        for (index, node) in self.internal.in_nodes.iter() {
+            if index != self.internal.root.unwrap() {
                 assert!(!node.is_empty());
             }
 
@@ -2689,7 +3243,7 @@ impl<B: BTreeTrait> BTree<B> {
                     assert!(!node.is_child_leaf());
                     let child = self.get_internal(child_info.arena);
                     let mut cache = Default::default();
-                    child.calc_cache(&mut cache, None);
+                    Self::calc_node_cache(child, &mut cache, None);
                     assert_eq!(child.parent_slot, i as u8);
                     assert_eq!(child.parent, Some(ArenaIndex::Internal(index)));
                     assert_eq!(
@@ -2708,25 +3262,19 @@ impl<B: BTreeTrait> BTree<B> {
                 );
                 self.get_path(ArenaIndex::Internal(index));
             } else {
-                assert_eq!(index, self.root.unwrap_internal())
+                assert_eq!(index, self.internal.root.unwrap_internal())
             }
-
-            // if index != self.root.unwrap() {
-            //     assert!(!node.is_lack(), "len={}\n", node.len());
-            // }
-            //
-            // assert!(!node.is_full(), "len={}", node.len());
         }
 
-        let root = self.get_internal(self.root);
+        let root = self.get_internal(self.internal.root);
         let mut root_cache = Default::default();
-        root.calc_cache(&mut root_cache, None);
-        assert_eq!(&self.root_cache, &root_cache);
+        Self::calc_node_cache(root, &mut root_cache, None);
+        assert_eq!(&self.internal.root_cache, &root_cache);
 
         for (leaf_index, leaf_node) in self.leaf_nodes.iter() {
             let mut length = 1;
             let mut node_idx = leaf_node.parent;
-            while node_idx != self.root.unwrap() {
+            while node_idx != self.internal.root.unwrap() {
                 let node = self.get_internal(ArenaIndex::Internal(node_idx));
                 length += 1;
                 node_idx = node.parent.unwrap().unwrap();
@@ -2759,6 +3307,103 @@ impl<B: BTreeTrait> BTree<B> {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn finish_from_iter_dyn(
+    ops: &mut dyn InternalNodeOps,
+    mut level_nodes: Vec<RawArenaIndex>,
+    max_child_size: usize,
+) {
+    // Recursively create internal nodes at higher levels until we reach root.
+    while level_nodes.len() > 1 {
+        let parent_num = level_nodes.len().div_ceil(max_child_size);
+        let children = core::mem::replace(&mut level_nodes, Vec::with_capacity(parent_num));
+        level_nodes.push(ops.alloc_empty_internal());
+
+        let mut parent_slot = 0usize;
+        for child_arena in children {
+            let cur_parent = *level_nodes.last().unwrap();
+            if ops.children_len(ArenaIndex::Internal(cur_parent)) >= max_child_size {
+                level_nodes.push(ops.alloc_empty_internal());
+            }
+            let parent_arena = *level_nodes.last().unwrap();
+            ops.set_internal_parent_and_slot(
+                ArenaIndex::Internal(child_arena),
+                Some(ArenaIndex::Internal(parent_arena)),
+                parent_slot as u8,
+            );
+            parent_slot = (parent_slot + 1) % max_child_size;
+            ops.push_recalculated_internal_child(parent_arena, child_arena);
+        }
+
+        debug_assert_eq!(parent_num, level_nodes.len());
+    }
+
+    debug_assert_eq!(level_nodes.len(), 1);
+    let root_arena = level_nodes[0];
+    ops.recalc_node_as_root(ArenaIndex::Internal(root_arena));
+    ops.swap_root_remove_old(root_arena);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_from_iter_direct<B: BTreeTrait>(
+    tree: &mut BTree<B>,
+    mut level_nodes: Vec<RawArenaIndex>,
+    max_child_size: usize,
+) {
+    while level_nodes.len() > 1 {
+        let parent_num = level_nodes.len().div_ceil(max_child_size);
+        let children = core::mem::replace(&mut level_nodes, Vec::with_capacity(parent_num));
+        let mut parent_arena = tree.internal.in_nodes.insert(Default::default());
+        level_nodes.push(parent_arena);
+        let mut parent_children: HeaplessVec<RawChild<B::Cache>, MAX_CHILDREN_NUM> =
+            HeaplessVec::new();
+
+        for child_arena in children {
+            if parent_children.len() >= max_child_size {
+                tree.internal
+                    .in_nodes
+                    .get_mut(parent_arena)
+                    .unwrap()
+                    .children = core::mem::take(&mut parent_children);
+                parent_arena = tree.internal.in_nodes.insert(Default::default());
+                level_nodes.push(parent_arena);
+            }
+            let parent_slot = parent_children.len() as u8;
+            let child_node = tree.internal.in_nodes.get_mut(child_arena).unwrap();
+            child_node.parent = Some(ArenaIndex::Internal(parent_arena));
+            child_node.parent_slot = parent_slot;
+            let mut cache = B::Cache::default();
+            B::calc_cache_internal(&mut cache, &child_node.children);
+            push_cap(
+                &mut parent_children,
+                RawChild::new(ArenaIndex::Internal(child_arena), cache),
+            );
+        }
+        tree.internal
+            .in_nodes
+            .get_mut(parent_arena)
+            .unwrap()
+            .children = parent_children;
+
+        debug_assert_eq!(parent_num, level_nodes.len());
+    }
+
+    debug_assert_eq!(level_nodes.len(), 1);
+    let root_arena = level_nodes[0];
+    let mut root_cache = B::Cache::default();
+    B::calc_cache_internal(
+        &mut root_cache,
+        &tree.internal.in_nodes.get(root_arena).unwrap().children,
+    );
+    tree.internal.root_cache = root_cache;
+    let old = tree.internal.root.unwrap_internal();
+    if old != root_arena {
+        tree.internal.in_nodes.remove(old);
+        tree.internal.root = ArenaIndex::Internal(root_arena);
+    }
+}
+
 impl<B: BTreeTrait, T: Into<B::Elem>> FromIterator<T> for BTree<B> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut tree = Self::new();
@@ -2767,100 +3412,41 @@ impl<B: BTreeTrait, T: Into<B::Elem>> FromIterator<T> for BTree<B> {
         tree.leaf_nodes.reserve(min_size);
         let max_child_size = MAX_CHILDREN_NUM - 2;
 
-        struct TempInternalNode<B: BTreeTrait> {
-            children: HeaplessVec<Child<B>, MAX_CHILDREN_NUM>,
-            cache: B::Cache,
-            arena_index: RawArenaIndex,
-        }
-
-        impl<B: BTreeTrait> TempInternalNode<B> {
-            fn push_new(nodes: &mut Vec<Self>, in_nodes: &mut Arena<Node<B>>) {
-                let arena_index = in_nodes.insert(Default::default());
-                nodes.push(Self {
-                    children: Default::default(),
-                    cache: Default::default(),
-                    arena_index,
-                });
-            }
-
-            fn current_parent<'a>(
-                nodes: &'a mut Vec<Self>,
-                in_nodes: &mut Arena<Node<B>>,
-                max_child_size: usize,
-            ) -> &'a mut Self {
-                if nodes.last().unwrap().children.len() >= max_child_size {
-                    let last = nodes.last_mut().unwrap();
-                    B::calc_cache_internal(&mut last.cache, &last.children);
-                    Self::push_new(nodes, in_nodes);
-                }
-                nodes.last_mut().unwrap()
-            }
-        }
-
         let parent_num = min_size.div_ceil(max_child_size);
-        let mut internal_nodes: Vec<TempInternalNode<B>> = Vec::with_capacity(parent_num);
-        TempInternalNode::push_new(&mut internal_nodes, &mut tree.in_nodes);
+        let mut cur_parent = tree.internal.in_nodes.insert(Default::default());
+        let mut level_nodes: Vec<RawArenaIndex> = Vec::with_capacity(parent_num.max(1));
+        level_nodes.push(cur_parent);
+        let mut cur_children: HeaplessVec<RawChild<B::Cache>, MAX_CHILDREN_NUM> =
+            HeaplessVec::new();
 
-        // create all leaf nodes and their parents
+        // Create all leaf nodes and buffer each direct internal parent's child list locally.
         for elem in iter {
-            let parent = TempInternalNode::current_parent(
-                &mut internal_nodes,
-                &mut tree.in_nodes,
-                max_child_size,
-            );
+            if cur_children.len() >= max_child_size {
+                tree.internal.in_nodes.get_mut(cur_parent).unwrap().children =
+                    core::mem::take(&mut cur_children);
+                cur_parent = tree.internal.in_nodes.insert(Default::default());
+                level_nodes.push(cur_parent);
+            }
             let leaf = LeafNode {
                 elem: elem.into(),
-                parent: parent.arena_index,
+                parent: cur_parent,
             };
             let cache = B::get_elem_cache(&leaf.elem);
             let leaf_index = tree.leaf_nodes.insert(leaf);
-            parent
-                .children
-                .push(Child {
+            push_cap(
+                &mut cur_children,
+                RawChild {
                     arena: ArenaIndex::Leaf(leaf_index),
                     cache,
-                })
-                .unwrap();
+                },
+            );
         }
+        tree.internal.in_nodes.get_mut(cur_parent).unwrap().children = cur_children;
 
-        // recursively create the internal nodes in higher level, until we reach root
-        while internal_nodes.len() > 1 {
-            let parent_num = internal_nodes.len().div_ceil(max_child_size);
-            let children = std::mem::replace(&mut internal_nodes, Vec::with_capacity(parent_num));
-            TempInternalNode::push_new(&mut internal_nodes, &mut tree.in_nodes);
-
-            let mut parent_slot = 0;
-            for mut child in children {
-                let parent = TempInternalNode::current_parent(
-                    &mut internal_nodes,
-                    &mut tree.in_nodes,
-                    max_child_size,
-                );
-                B::calc_cache_internal(&mut child.cache, &child.children);
-                let child_node = tree.in_nodes.get_mut(child.arena_index).unwrap();
-                child_node.children = child.children;
-                child_node.parent = Some(ArenaIndex::Internal(parent.arena_index));
-                child_node.parent_slot = parent_slot;
-                parent_slot = (parent_slot + 1) % (max_child_size as u8);
-                parent
-                    .children
-                    .push(Child {
-                        arena: ArenaIndex::Internal(child.arena_index),
-                        cache: child.cache,
-                    })
-                    .unwrap();
-            }
-
-            debug_assert_eq!(parent_num, internal_nodes.len());
-        }
-
-        debug_assert_eq!(internal_nodes.len(), 1);
-        let node = internal_nodes.remove(0);
-        B::calc_cache_internal(&mut tree.root_cache, &node.children);
-        tree.in_nodes.remove(tree.root.unwrap());
-        tree.root = ArenaIndex::Internal(node.arena_index);
-        let root = tree.root.unwrap();
-        tree.in_nodes.get_mut(root).unwrap().children = node.children;
+        #[cfg(target_arch = "wasm32")]
+        finish_from_iter_dyn(&mut tree, level_nodes, max_child_size);
+        #[cfg(not(target_arch = "wasm32"))]
+        finish_from_iter_direct(&mut tree, level_nodes, max_child_size);
         tree
     }
 }
@@ -2893,7 +3479,7 @@ fn delete_range<T: Clone, const N: usize>(
         return;
     }
 
-    let mut ans = heapless::Vec::from_slice(&arr[..start]).unwrap();
-    ans.extend_from_slice(&arr[end..]).unwrap();
+    let mut ans = from_slice_cap(&arr[..start]);
+    extend_from_slice_cap(&mut ans, &arr[end..]);
     *arr = ans;
 }

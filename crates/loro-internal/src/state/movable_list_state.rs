@@ -5,10 +5,10 @@ use std::sync::Weak;
 use tracing::{instrument, warn};
 
 use generic_btree::BTree;
+use loro_common::FxHashMap;
 use loro_common::{
     CompactIdLp, ContainerID, IdFull, IdLp, LoroError, LoroResult, LoroValue, PeerID, ID,
 };
-use rustc_hash::FxHashMap;
 
 use crate::{
     configure::Configure,
@@ -205,7 +205,7 @@ enum MovableListUndoStep {
 mod inner {
     use generic_btree::{BTree, Cursor, LeafIndex, Query};
     use loro_common::{CompactIdLp, ContainerID, IdFull, IdLp, LoroValue, PeerID};
-    use rustc_hash::{FxHashMap, FxHashSet};
+    use loro_common::{FxHashMap, FxHashSet};
     use tracing::error;
 
     use super::{
@@ -1275,7 +1275,7 @@ trait MovableListDiffSink {
 
 #[derive(Default)]
 struct NoEventDiffSink {
-    maybe_moved: rustc_hash::FxHashSet<CompactIdLp>,
+    maybe_moved: loro_common::FxHashSet<CompactIdLp>,
 }
 
 impl MovableListDiffSink for NoEventDiffSink {
@@ -1300,7 +1300,8 @@ impl MovableListDiffSink for NoEventDiffSink {
     #[inline(always)]
     fn on_value_updated(&mut self, _: &MovableListState, _: CompactIdLp) {}
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn on_pos_updated(
         &mut self,
         _: &MovableListState,
@@ -1313,7 +1314,8 @@ impl MovableListDiffSink for NoEventDiffSink {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     fn for_each_redundant(&self, mut f: impl FnMut(&CompactIdLp)) {
         for elem_id in &self.maybe_moved {
             f(elem_id);
@@ -1746,8 +1748,8 @@ mod snapshot {
                 elem_ids,
                 last_set_ids,
             })
-            .unwrap();
-            w.write_all(&v).unwrap();
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+            loro_common::write_all_infallible(&mut w, &v);
         }
 
         fn decode_value(bytes: &[u8]) -> loro_common::LoroResult<(loro_common::LoroValue, &[u8])> {

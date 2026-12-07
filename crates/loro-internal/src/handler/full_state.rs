@@ -20,7 +20,7 @@ use crate::{
 use fractional_index::FractionalIndex;
 use loro_common::{ContainerID, InternalString, LoroValue, TreeID};
 use loro_delta::{array_vec::ArrayVec, DeltaItem, DeltaRope};
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 
 /// Given `target`, a full-state diff for `handler`, and `current`, the handler's current state
 /// as a full-state diff, returns the edit that turns `current` into `target`, or `None` if

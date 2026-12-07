@@ -17,7 +17,7 @@ use crate::{
 use generic_btree::{iter, BTree, Cursor, LeafIndex, LengthFinder, UseLengthFinder};
 use loro_common::{IdFull, LoroResult, ID};
 use loro_delta::array_vec::ArrayVec;
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use smallvec::SmallVec;
 
 const TINY_LIST_MAX: usize = 4;
@@ -750,8 +750,9 @@ mod snapshot {
             }
 
             write_peer_table(peers.vec(), &mut w);
-            let id_bytes = serde_columnar::to_vec(&EncodedListIds { ids }).unwrap();
-            w.write_all(&id_bytes).unwrap();
+            let id_bytes = serde_columnar::to_vec(&EncodedListIds { ids })
+                .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+            loro_common::write_all_infallible(&mut w, &id_bytes);
         }
         fn decode_value(bytes: &[u8]) -> LoroResult<(LoroValue, &[u8])> {
             crate::state::value_decode::decode_collection(bytes, false)

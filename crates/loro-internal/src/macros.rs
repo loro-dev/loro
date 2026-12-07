@@ -12,7 +12,7 @@
 macro_rules! fx_map {
     ($($key:expr => $value:expr),*) => {
         {
-            let mut m = rustc_hash::FxHashMap::default();
+            let mut m = $crate::FxHashMap::default();
             $(
                 m.insert($key, $value);
             )*

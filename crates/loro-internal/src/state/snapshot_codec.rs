@@ -12,9 +12,9 @@ pub(crate) fn state_decode_error(message: impl Into<Box<str>>) -> LoroError {
 }
 
 pub(crate) fn write_peer_table<W: Write>(peers: &[PeerID], mut w: W) {
-    leb128::write::unsigned(&mut w, peers.len() as u64).unwrap();
+    loro_common::write_uleb128_io(&mut w, peers.len() as u64);
     for peer in peers {
-        w.write_all(&peer.to_le_bytes()).unwrap();
+        loro_common::write_all_infallible(&mut w, &peer.to_le_bytes());
     }
 }
 

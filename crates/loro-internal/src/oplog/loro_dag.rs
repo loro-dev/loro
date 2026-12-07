@@ -5,14 +5,13 @@ use crate::span::{HasId, HasLamport};
 use crate::sync::{AtomicBool, AtomicI64, AtomicU64, Mutex};
 use crate::version::{shrink_frontiers, Frontiers, ImVersionVector, VersionVector};
 use loro_common::{
-    HasCounter, HasCounterSpan, HasIdSpan, HasLamportSpan, LoroError, LoroResult, PeerID,
+    FxHashMap, FxHashSet, HasCounter, HasCounterSpan, HasIdSpan, HasLamportSpan, LoroError,
+    LoroResult, OrderedMap, OrderedSet, PeerID,
 };
 use once_cell::sync::OnceCell;
 use rle::{HasIndex, HasLength, Mergable, Sliceable};
-use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 #[cfg(test)]
 use std::ops::ControlFlow;
@@ -38,7 +37,7 @@ pub struct AppDag {
     ///
     /// - All the unparsed op ids must be included in `unparsed_vv`.
     /// - All the parsed and unparsed op ids must be included in `vv`.
-    map: Mutex<BTreeMap<ID, AppDagNode>>,
+    map: Mutex<OrderedMap<ID, AppDagNode>>,
     /// The latest known frontiers
     frontiers: Frontiers,
     /// The latest known version vector
@@ -58,7 +57,7 @@ pub struct AppDag {
     /// It's a set of points which are deps of some parsed ops.
     /// But the ops in this set are not parsed yet. When they are parsed,
     /// we need to make sure it breaks at the given point.
-    unhandled_dep_points: Mutex<BTreeSet<ID>>,
+    unhandled_dep_points: Mutex<OrderedSet<ID>>,
     pending_txn_node: Option<AppDagNode>,
     /// Cached `frontiers_to_next_lamport(&self.frontiers)` when no pending txn is open,
     /// or `HEAD_LAMPORT_UNCACHED` when invalidated.
@@ -83,7 +82,7 @@ pub(crate) struct AppDagRollback {
     head_next_lamport: u64,
     head_max_timestamp: i64,
     pre_txn_head_summary: Option<(u64, i64, usize)>,
-    map_entries_before_mutation: BTreeMap<ID, Option<AppDagNode>>,
+    map_entries_before_mutation: FxHashMap<ID, Option<AppDagNode>>,
     unhandled_dep_point_log: Vec<UnhandledDepPointLog>,
 }
 
@@ -140,11 +139,11 @@ impl AppDag {
     pub(super) fn new(change_store: ChangeStore) -> Self {
         Self {
             change_store,
-            map: Mutex::new(BTreeMap::new()),
+            map: Mutex::new(OrderedMap::new()),
             frontiers: Frontiers::default(),
             vv: VersionVector::default(),
             unparsed_vv: Mutex::new(VersionVector::default()),
-            unhandled_dep_points: Mutex::new(BTreeSet::new()),
+            unhandled_dep_points: Mutex::new(OrderedSet::new()),
             shallow_since_frontiers: Default::default(),
             shallow_root_frontiers_deps: Default::default(),
             shallow_since_vv: Default::default(),
@@ -212,7 +211,7 @@ impl AppDag {
             head_next_lamport: self.head_next_lamport.load(AtomicOrdering::Relaxed),
             head_max_timestamp: self.head_max_timestamp.load(AtomicOrdering::Relaxed),
             pre_txn_head_summary: self.pre_txn_head_summary,
-            map_entries_before_mutation: BTreeMap::new(),
+            map_entries_before_mutation: FxHashMap::default(),
             unhandled_dep_point_log: Vec::new(),
         });
         self.import_rollback_has_journal
@@ -287,7 +286,7 @@ impl AppDag {
         self.pre_txn_head_summary = checkpoint.pre_txn_head_summary;
     }
 
-    fn record_map_entry_before_mutation(&self, map: &BTreeMap<ID, AppDagNode>, id: ID) {
+    fn record_map_entry_before_mutation(&self, map: &OrderedMap<ID, AppDagNode>, id: ID) {
         if !self
             .import_rollback_has_journal
             .load(AtomicOrdering::Relaxed)
@@ -502,7 +501,7 @@ impl AppDag {
 
     fn try_with_node_mut<R>(
         &self,
-        map: &mut BTreeMap<ID, AppDagNode>,
+        map: &mut OrderedMap<ID, AppDagNode>,
         id: ID,
         f: impl FnOnce(Option<(ID, &mut AppDagNode)>) -> R,
     ) -> R {
@@ -576,7 +575,7 @@ impl AppDag {
         &self,
         nodes: Vec<AppDagNode>,
         peer: u64,
-        map_input: Option<&mut BTreeMap<ID, AppDagNode>>,
+        map_input: Option<&mut OrderedMap<ID, AppDagNode>>,
     ) {
         assert!(!nodes.is_empty());
         let mut map_guard = None;
@@ -657,7 +656,7 @@ impl AppDag {
         &self,
         ids: impl IntoIterator<Item = ID>,
         skip_peer: PeerID,
-        map: Option<&mut BTreeMap<ID, AppDagNode>>,
+        map: Option<&mut OrderedMap<ID, AppDagNode>>,
     ) {
         let mut map_guard = None;
         let map = map.unwrap_or_else(|| {
@@ -1093,7 +1092,7 @@ impl AppDag {
     }
 }
 
-fn check_always_dep_on_last_id(map: &BTreeMap<ID, AppDagNode>) {
+fn check_always_dep_on_last_id(map: &OrderedMap<ID, AppDagNode>) {
     for (_, node) in map.iter() {
         for dep in node.deps.iter() {
             let Some((&dep_id, dep_node)) = map.range(..=dep).next_back() else {
@@ -1314,7 +1313,7 @@ impl AppDag {
         mut stack: SmallVec<[AppDagNode; 4]>,
         max_steps: Option<usize>,
         mut load: impl FnMut(ID) -> LoroResult<Option<AppDagNode>>,
-        mut memo: Option<&mut BTreeMap<ID, ImVersionVector>>,
+        mut memo: Option<&mut FxHashMap<ID, ImVersionVector>>,
     ) -> LoroResult<bool> {
         // Iterative DFS. Skip diamond re-visits whose vv has already been computed (#929).
         let mut steps = 0usize;
@@ -1654,7 +1653,7 @@ impl AppDag {
     /// the check instead of panicking.
     #[cfg(debug_assertions)]
     fn debug_vv_from_block_headers(&self, frontiers: &Frontiers) -> Option<VersionVector> {
-        let mut nodes: BTreeMap<ID, AppDagNode> = BTreeMap::new();
+        let mut nodes: OrderedMap<ID, AppDagNode> = OrderedMap::new();
         let mut load = |id: ID| -> LoroResult<Option<AppDagNode>> {
             if let Some((_, node)) = nodes.range(..=id).next_back() {
                 if node.contains_id(id) {
@@ -1683,7 +1682,7 @@ impl AppDag {
         for id in frontiers.iter() {
             initial.push(load(id).ok()??);
         }
-        let mut memo: BTreeMap<ID, ImVersionVector> = BTreeMap::new();
+        let mut memo: FxHashMap<ID, ImVersionVector> = FxHashMap::default();
         if !self
             .compute_vv_dfs(initial, Some(1_000_000), &mut load, Some(&mut memo))
             .ok()?

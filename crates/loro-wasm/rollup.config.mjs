@@ -48,12 +48,15 @@ const createConfig = (format, tsTarget, outputDir) => ({
         declaration: true,
         outDir: outputDir,
         inlineSources: true,
+        paths: {
+          'loro-wasm': ['./nodejs/loro_wasm.d.ts'],
+        },
       },
       exclude: ['tests/**/*', 'vite.config.*']
     }),
     nodeResolve()
   ],
-  external: [/loro_wasm/]
+  external: ['loro-wasm', /loro_wasm/]
 });
 
 // Create different bundle configurations

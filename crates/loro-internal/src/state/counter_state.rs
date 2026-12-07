@@ -104,7 +104,7 @@ mod snapshot {
     impl FastStateSnapshot for CounterState {
         fn encode_snapshot_fast<W: std::io::Write>(&mut self, mut w: W) {
             let bytes = self.value.to_le_bytes();
-            w.write_all(&bytes).unwrap();
+            loro_common::write_all_infallible(&mut w, &bytes);
         }
 
         fn decode_value(bytes: &[u8]) -> LoroResult<(LoroValue, &[u8])> {

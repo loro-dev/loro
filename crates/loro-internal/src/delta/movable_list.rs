@@ -1,5 +1,5 @@
 use loro_common::{CompactIdLp, IdFull, IdLp, LoroValue};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use smallvec::SmallVec;
 
 #[derive(Clone, Debug)]

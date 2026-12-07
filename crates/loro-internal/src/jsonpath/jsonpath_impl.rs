@@ -10,7 +10,7 @@ use crate::jsonpath::{JSONPathParser, Query};
 use crate::state::DocState;
 use crate::{HandlerTrait, LoroDoc};
 use loro_common::{ContainerID, ContainerType, InternalString, LoroValue};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::ops::ControlFlow;
@@ -131,7 +131,7 @@ enum ValRef<'a> {
 }
 
 impl<'a> ValRef<'a> {
-    #[inline(always)]
+    #[inline]
     fn from_loro(v: &'a LoroValue) -> Self {
         match v {
             LoroValue::I64(i) => Self::Int(*i),
@@ -144,7 +144,7 @@ impl<'a> ValRef<'a> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn from_expr<N>(v: &'a ExprValue<'_, N>) -> Self {
         match v {
             ExprValue::Value(v) => Self::from_loro(v),
@@ -590,7 +590,7 @@ impl<B: EvalBackend> Evaluator<B> {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn expr_to_logical<N>(v: ExprValue<'_, N>) -> bool {
     match v {
         ExprValue::Bool(b) => b,
@@ -608,7 +608,7 @@ fn expr_to_logical<N>(v: ExprValue<'_, N>) -> bool {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn compare_val_ref(l: ValRef<'_>, op: ComparisonOperator, r: ValRef<'_>) -> bool {
     if matches!(op, ComparisonOperator::In) {
         return matches!(
@@ -638,7 +638,7 @@ fn compare_val_ref(l: ValRef<'_>, op: ComparisonOperator, r: ValRef<'_>) -> bool
     }
 }
 
-#[inline(always)]
+#[inline]
 fn compare_ord<T: PartialOrd>(a: T, op: ComparisonOperator, b: T) -> bool {
     match op {
         ComparisonOperator::Eq => a == b,
@@ -651,7 +651,7 @@ fn compare_ord<T: PartialOrd>(a: T, op: ComparisonOperator, b: T) -> bool {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn compare_nums(a: f64, op: ComparisonOperator, b: f64) -> bool {
     match op {
         ComparisonOperator::Eq => (a - b).abs() < f64::EPSILON,
@@ -1021,7 +1021,7 @@ fn evaluate_parsed_jsonpath(root: &dyn PathValue, query: &ParsedJsonPath) -> Vec
         .collect()
 }
 
-#[inline(always)]
+#[inline]
 fn get_value(node: &ValueOrHandler) -> LoroValue {
     match node {
         ValueOrHandler::Value(v) => v.clone(),

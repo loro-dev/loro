@@ -26,7 +26,7 @@ use loro_common::{
     CompactIdLp, ContainerID, ContainerType, IdFull, IdLp, InternalString, LoroError, LoroResult,
     LoroValue, PeerID, TreeID, ID,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, fmt::Debug, ops::Deref, sync::Arc};
 use tracing::{error, instrument};
@@ -192,12 +192,11 @@ fn ensure_no_regular_container_value(value: &LoroValue) -> LoroResult<()> {
 
 #[track_caller]
 fn out_of_bound(pos: usize, len: usize) -> LoroError {
-    let loc = std::panic::Location::caller();
-    LoroError::OutOfBound {
-        pos,
-        len,
-        info: format!("Position: {}:{}", loc.file(), loc.line()).into_boxed_str(),
-    }
+    let info = {
+        let loc = std::panic::Location::caller();
+        crate::utils::source_position_info!(loc.file(), loc.line())
+    };
+    LoroError::OutOfBound { pos, len, info }
 }
 
 #[track_caller]
@@ -288,16 +287,20 @@ pub trait HandlerTrait: Clone + Sized {
     }
 
     fn with_state<R>(&self, f: impl FnOnce(&mut State) -> LoroResult<R>) -> LoroResult<R> {
-        let inner = self
-            .attached_handler()
-            .ok_or(LoroError::MisuseDetachedContainer {
-                method: "with_state",
-            })?;
-        inner.doc.touch_access_tick();
+        let inner = attached_for_with_state(self.attached_handler())?;
         let state = inner.doc.state.clone();
         let mut guard = state.lock();
         guard.with_state_mut(inner.container_idx, f)
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn attached_for_with_state(inner: Option<&BasicHandler>) -> LoroResult<&BasicHandler> {
+    let inner = inner.ok_or(LoroError::MisuseDetachedContainer {
+        method: "with_state",
+    })?;
+    inner.doc.touch_access_tick();
+    Ok(inner)
 }
 
 fn create_handler(inner: &BasicHandler, id: ContainerID) -> Handler {
@@ -739,8 +742,7 @@ impl std::fmt::Debug for TextHandler {
     }
 }
 
-#[derive(Debug, Clone, EnumAsInner, Deserialize, Serialize, PartialEq)]
-#[serde(untagged)]
+#[derive(Debug, Clone, EnumAsInner, PartialEq)]
 pub enum TextDelta {
     Retain {
         retain: usize,
@@ -753,6 +755,134 @@ pub enum TextDelta {
     Delete {
         delete: usize,
     },
+}
+
+impl Serialize for TextDelta {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            TextDelta::Retain { retain, attributes } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("retain", retain)?;
+                map.serialize_entry("attributes", attributes)?;
+                map.end()
+            }
+            TextDelta::Insert { insert, attributes } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("insert", insert)?;
+                map.serialize_entry("attributes", attributes)?;
+                map.end()
+            }
+            TextDelta::Delete { delete } => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("delete", delete)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TextDelta {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, IgnoredAny, MapAccess, Visitor};
+
+        enum Field {
+            Retain,
+            Insert,
+            Delete,
+            Attributes,
+            Ignore,
+        }
+
+        impl<'de> Deserialize<'de> for Field {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct FieldVisitor;
+                impl<'de> Visitor<'de> for FieldVisitor {
+                    type Value = Field;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a TextDelta field")
+                    }
+                    fn visit_str<E: Error>(self, v: &str) -> Result<Field, E> {
+                        Ok(match v {
+                            "retain" => Field::Retain,
+                            "insert" => Field::Insert,
+                            "delete" => Field::Delete,
+                            "attributes" => Field::Attributes,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+                d.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct TextDeltaVisitor;
+        impl<'de> Visitor<'de> for TextDeltaVisitor {
+            type Value = TextDelta;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a TextDelta object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TextDelta, A::Error> {
+                let mut retain: Option<usize> = None;
+                let mut insert: Option<String> = None;
+                let mut delete: Option<usize> = None;
+                let mut attributes: Option<Option<FxHashMap<String, LoroValue>>> = None;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::Retain => {
+                            if retain.is_some() {
+                                return Err(A::Error::duplicate_field("retain"));
+                            }
+                            retain = Some(map.next_value()?);
+                        }
+                        Field::Insert => {
+                            if insert.is_some() {
+                                return Err(A::Error::duplicate_field("insert"));
+                            }
+                            insert = Some(map.next_value()?);
+                        }
+                        Field::Delete => {
+                            if delete.is_some() {
+                                return Err(A::Error::duplicate_field("delete"));
+                            }
+                            delete = Some(map.next_value()?);
+                        }
+                        Field::Attributes => {
+                            if attributes.is_some() {
+                                return Err(A::Error::duplicate_field("attributes"));
+                            }
+                            attributes = Some(map.next_value()?);
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                if let Some(retain) = retain {
+                    Ok(TextDelta::Retain {
+                        retain,
+                        attributes: attributes.flatten(),
+                    })
+                } else if let Some(insert) = insert {
+                    Ok(TextDelta::Insert {
+                        insert,
+                        attributes: attributes.flatten(),
+                    })
+                } else if let Some(delete) = delete {
+                    Ok(TextDelta::Delete { delete })
+                } else {
+                    Err(A::Error::custom(
+                        "data did not match any variant of TextDelta",
+                    ))
+                }
+            }
+        }
+
+        deserializer.deserialize_map(TextDeltaVisitor)
+    }
 }
 
 impl TextDelta {
@@ -1066,7 +1196,7 @@ impl HandlerTrait for UnknownHandler {
     }
 }
 
-#[derive(Clone, EnumAsInner, Debug)]
+#[derive(Debug, Clone, EnumAsInner)]
 pub enum Handler {
     Text(TextHandler),
     Map(MapHandler),
@@ -2760,12 +2890,9 @@ macro_rules! impl_list_handler_common {
             };
             match value {
                 ValueOrHandler::Handler(handler) => Ok(handler),
-                ValueOrHandler::Value(value) => Err(LoroError::ArgErr(
-                    format!(
-                        "Expected container at index {}, but found {:?}",
-                        index, value
-                    )
-                    .into_boxed_str(),
+                ValueOrHandler::Value(_value) => Err(LoroError::ArgErr(
+                    format!("Expected container at index {}, but found {:?}", index, _value)
+                        .into_boxed_str(),
                 )),
             }
         }
@@ -3694,8 +3821,8 @@ impl MapHandler {
                 let m = m.lock();
                 let value = m.value.get(key).unwrap();
                 match value {
-                    ValueOrHandler::Value(v) => Err(LoroError::ArgErr(
-                        format!("Expected Handler but found {:?}", v).into_boxed_str(),
+                    ValueOrHandler::Value(_v) => Err(LoroError::ArgErr(
+                        format!("Expected Handler but found {:?}", _v).into_boxed_str(),
                     )),
                     ValueOrHandler::Handler(h) => Ok(h.clone()),
                 }
@@ -3708,8 +3835,8 @@ impl MapHandler {
                 };
                 match value {
                     ValueOrHandler::Handler(handler) => Ok(handler),
-                    ValueOrHandler::Value(value) => Err(LoroError::ArgErr(
-                        format!("Expected Handler but found {:?}", value).into_boxed_str(),
+                    ValueOrHandler::Value(_value) => Err(LoroError::ArgErr(
+                        format!("Expected Handler but found {:?}", _value).into_boxed_str(),
                     )),
                 }
             }
@@ -3801,7 +3928,8 @@ impl MapHandler {
     /// Returns [`LoroError::ArgErr`] if the parent slot already holds a non-mergeable value, or if
     /// `C::from_handler` rejects the handler built from the deterministic cid (unreachable by
     /// construction; guards against future drift between `from_handler` and `kind`).
-    fn ensure_mergeable_container<C: HandlerTrait>(&self, key: &str, child: C) -> LoroResult<C> {
+    #[inline(never)]
+    fn ensure_mergeable_handler(&self, key: &str, kind: ContainerType) -> LoroResult<Handler> {
         let MaybeDetached::Attached(parent) = &self.inner else {
             return Err(LoroError::MisuseDetachedContainer {
                 method: "ensure_mergeable_container",
@@ -3825,18 +3953,18 @@ impl MapHandler {
                 return Err(LoroError::ArgErr(
                     format!(
                         "Cannot create a mergeable {} at key {key:?}: the key already holds a non-mergeable value",
-                        child.kind()
+                        kind
                     )
                     .into_boxed_str(),
                 ));
             }
         }
 
-        let cid = ContainerID::new_mergeable(&parent.id, key, child.kind());
+        let cid = ContainerID::new_mergeable(&parent.id, key, kind);
         if !cid.is_mergeable() {
             return Err(mergeable_too_deep_error(&parent.id));
         }
-        let marker = loro_common::mergeable_marker(&parent.id, key, child.kind());
+        let marker = loro_common::mergeable_marker(&parent.id, key, kind);
 
         // Idempotent-skip on same marker: `MapHandler::get` translates markers to Container, so
         // `insert_with_txn`'s equality check can't see this collision — do it directly.
@@ -3845,14 +3973,17 @@ impl MapHandler {
             self.insert(key, marker)?;
         }
 
-        C::from_handler(create_handler(parent, cid.clone())).ok_or_else(|| {
+        Ok(create_handler(parent, cid))
+    }
+
+    fn ensure_mergeable_container<C: HandlerTrait>(&self, key: &str, child: C) -> LoroResult<C> {
+        let expected_kind = child.kind();
+        let h = self.ensure_mergeable_handler(key, expected_kind)?;
+        let actual_kind = h.kind();
+        C::from_handler(h).ok_or_else(|| {
             LoroError::ArgErr(
-                format!(
-                    "Expected value type {} but found {}",
-                    child.kind(),
-                    cid.container_type()
-                )
-                .into_boxed_str(),
+                format!("Expected value type {} but found {}", expected_kind, actual_kind)
+                    .into_boxed_str(),
             )
         })
     }
@@ -4003,12 +4134,14 @@ impl MapHandler {
     }
 }
 
-fn with_txn<R>(doc: &LoroDoc, f: impl FnOnce(&mut Transaction) -> LoroResult<R>) -> LoroResult<R> {
-    let txn = &doc.txn;
-    let mut txn = txn.lock();
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn lock_or_start_txn<'a>(
+    doc: &'a LoroDoc,
+) -> LoroResult<crate::lock::LoroMutexGuard<'a, Option<Transaction>>> {
+    let mut txn = doc.txn.lock();
     loop {
-        if let Some(txn) = &mut *txn {
-            return f(txn);
+        if txn.is_some() {
+            return Ok(txn);
         } else if !doc.can_edit() {
             return Err(LoroError::AutoCommitNotStarted);
         } else {
@@ -4019,6 +4152,11 @@ fn with_txn<R>(doc: &LoroDoc, f: impl FnOnce(&mut Transaction) -> LoroResult<R>)
             txn = doc.txn.lock();
         }
     }
+}
+
+fn with_txn<R>(doc: &LoroDoc, f: impl FnOnce(&mut Transaction) -> LoroResult<R>) -> LoroResult<R> {
+    let mut txn = lock_or_start_txn(doc)?;
+    f(txn.as_mut().unwrap())
 }
 
 #[cfg(feature = "counter")]

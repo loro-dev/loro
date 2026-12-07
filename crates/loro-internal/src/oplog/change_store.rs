@@ -18,19 +18,17 @@ use crate::{
 use block_encode::decode_block_range;
 use bytes::Bytes;
 use loro_common::{
-    ContainerID, Counter, HasCounterSpan, HasId, HasIdSpan, IdLp, IdSpan, Lamport, LoroError,
-    LoroResult, PeerID, ID,
+    ContainerID, Counter, FxHashMap, FxHashSet, HasCounterSpan, HasId, HasIdSpan, IdLp, IdSpan,
+    Lamport, LoroError, LoroResult, OrderedMap, PeerID, ID,
 };
 use loro_kv_store::{mem_store::MemKvConfig, MemKvStore};
 use once_cell::sync::OnceCell;
 use rle::{HasLength, Mergable, RlePush, RleVec, Sliceable};
-use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering as AtomicOrdering};
 use std::{
     cmp::Ordering,
-    collections::BTreeMap,
     ops::{Bound, Deref},
     sync::Arc,
 };
@@ -166,7 +164,7 @@ struct ChangeStoreInner {
     /// The last version of the shallow history.
     start_frontiers: Frontiers,
     /// It's more like a parsed cache for binary_kv.
-    mem_parsed_kv: BTreeMap<ID, Arc<ChangesBlock>>,
+    mem_parsed_kv: OrderedMap<ID, Arc<ChangesBlock>>,
     /// Set by [`ChangeStore::retire`]: the op log replaced this store, so loading from it
     /// must not register anything in the arena any more.
     retired: bool,
@@ -187,7 +185,7 @@ pub(crate) struct ChangeStoreRollback {
     old_vv: Arc<VersionVector>,
     /// Pre-scope blocks that an import appended to, keyed by block id. `None` means the
     /// block was flushed, so its KV copy is the pre-scope version.
-    blocks_before_mutation: BTreeMap<ID, Option<BlockShape>>,
+    blocks_before_mutation: FxHashMap<ID, Option<BlockShape>>,
 }
 
 /// What an unflushed block looked like before an import appended to it.
@@ -212,7 +210,7 @@ impl ChangeStoreRollback {
     pub(crate) fn new(old_vv: Arc<VersionVector>) -> Self {
         Self {
             old_vv,
-            blocks_before_mutation: BTreeMap::new(),
+            blocks_before_mutation: FxHashMap::default(),
         }
     }
 
@@ -437,7 +435,7 @@ impl ChangeStore {
             inner: Arc::new(Mutex::new(ChangeStoreInner {
                 start_vv: ImVersionVector::new(),
                 start_frontiers: Frontiers::default(),
-                mem_parsed_kv: BTreeMap::new(),
+                mem_parsed_kv: OrderedMap::new(),
                 retired: false,
                 may_have_unparsed_bodies: false,
                 flushed_meta: None,
@@ -508,7 +506,7 @@ impl ChangeStore {
 
         let mut layers: Vec<Vec<IdSpan>> = Vec::new();
         for (peer, mut peer_ranges) in ranges {
-            peer_ranges.sort_unstable();
+            loro_common::compact_sort::sort_unstable(&mut peer_ranges);
             let mut merged: Vec<(Counter, Counter)> = Vec::with_capacity(peer_ranges.len());
             for (start, end) in peer_ranges {
                 match merged.last_mut() {
@@ -769,7 +767,7 @@ impl ChangeStore {
         }
         drop(inner);
         drop(external);
-        changes.sort_unstable_by_key(|c| c.lamport);
+        loro_common::compact_sort::sort_unstable_by_key(&mut changes, |c| c.lamport);
         let changes = oplog.check_and_trim_known_part_in_arena(changes, values, &arena)?;
         Ok(changes
             .into_iter()
@@ -1409,7 +1407,7 @@ impl ChangeStore {
             inner: Arc::new(Mutex::new(ChangeStoreInner {
                 start_vv: inner.start_vv.clone(),
                 start_frontiers: inner.start_frontiers.clone(),
-                mem_parsed_kv: BTreeMap::new(),
+                mem_parsed_kv: OrderedMap::new(),
                 retired: false,
                 may_have_unparsed_bodies: !vv.is_empty(),
                 flushed_meta: inner.flushed_meta.clone(),
@@ -1669,8 +1667,8 @@ impl ChangeStore {
                 either::Either::Left(b) => b.as_ref(),
                 either::Either::Right(v) => v.as_slice(),
             };
-            leb128::write::unsigned(w, bytes.len() as u64).unwrap();
-            w.write_all(bytes).unwrap();
+            loro_common::write_uleb128_io(w, bytes.len() as u64);
+            loro_common::write_all_infallible(w, bytes);
         })
     }
 
@@ -1707,7 +1705,7 @@ impl ChangeStore {
             })
             .collect();
         // Sort by peer so SSTable lookups advance sequentially instead of thrashing block cache.
-        spans.sort_unstable_by_key(|s| s.peer);
+        loro_common::compact_sort::sort_unstable_by_key(&mut spans, |s| s.peer);
         for span in spans {
             if self.stream_span_blocks(span, w).is_err() {
                 return;
@@ -1866,7 +1864,7 @@ mod mut_external_kv {
             }
 
             let mut ids: Vec<ID> = frontiers.iter().collect();
-            ids.sort_unstable_by_key(|id| (id.peer, id.counter));
+            loro_common::compact_sort::sort_unstable_by_key(&mut ids, |id| (id.peer, id.counter));
             if ids.iter().any(|id| id.counter < 0) {
                 return Err(LoroError::DecodeDataCorruptionError);
             }

@@ -1,8 +1,4 @@
-use std::{
-    collections::{hash_map::Entry, BTreeMap},
-    ops::Deref,
-    sync::Arc,
-};
+use std::{ops::Deref, sync::Arc};
 
 use crate::{
     change::Change,
@@ -12,11 +8,10 @@ use crate::{
     OpLog, VersionVector,
 };
 use loro_common::{
-    Counter, CounterSpan, HasCounterSpan, HasIdSpan, IdSpan, LoroEncodeError, LoroError,
-    LoroResult, MemoryLimitKind, PeerID, ID,
+    Counter, CounterSpan, FxHashMap, HasCounterSpan, HasIdSpan, HashMapEntry, IdSpan,
+    LoroEncodeError, LoroError, LoroResult, MemoryLimitKind, OrderedMap, PeerID, ID,
 };
 use rle::{HasLength, Sliceable};
-use rustc_hash::FxHashMap;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingChange {
@@ -55,7 +50,7 @@ impl Deref for PendingChange {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PendingChanges {
-    changes: FxHashMap<PeerID, BTreeMap<Counter, Vec<PendingChange>>>,
+    changes: FxHashMap<PeerID, OrderedMap<Counter, Vec<PendingChange>>>,
     /// Which parked change holds each parked op id, because `changes` is keyed by the
     /// dep a change waits for. The first change to park an id holds it: imports that
     /// overlap it were compared with it, so one holder per id is enough. Dropped once
@@ -95,7 +90,7 @@ fn change_estimated_bytes(change: &Change) -> usize {
 /// claimed it first.
 #[derive(Debug, Clone)]
 pub(super) struct ClaimedSpans<C> {
-    spans: BTreeMap<Counter, Claim<C>>,
+    spans: OrderedMap<Counter, Claim<C>>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,7 +102,7 @@ struct Claim<C> {
 impl<C> Default for ClaimedSpans<C> {
     fn default() -> Self {
         Self {
-            spans: BTreeMap::new(),
+            spans: OrderedMap::new(),
         }
     }
 }
@@ -165,7 +160,9 @@ impl PendingChanges {
                 changes.push(change.slice(offset, (claim.end - change.id.counter) as usize));
             }
         }
-        changes.sort_by_key(|change| (change.id.peer, change.id.counter));
+        loro_common::compact_sort::sort_by_key(&mut changes, |change| {
+            (change.id.peer, change.id.counter)
+        });
         changes
     }
 
@@ -182,7 +179,7 @@ impl PendingChanges {
             .flatten()
             .map(|change| &**change)
             .collect();
-        pending.sort_by_key(|change| {
+        loro_common::compact_sort::sort_by_key(&mut pending, |change| {
             (
                 change.id.peer,
                 change.id.counter,
@@ -554,10 +551,10 @@ impl PendingChangesRollback {
     /// Record the slot while `[peer][counter]` is removed wholesale.
     fn record_removed(&mut self, peer: PeerID, counter: Counter, removed: &[PendingChange]) {
         match self.slots.entry((peer, counter)) {
-            Entry::Vacant(e) => {
+            HashMapEntry::Vacant(e) => {
                 e.insert(PendingSlot::Restore(removed.to_vec()));
             }
-            Entry::Occupied(mut e) => {
+            HashMapEntry::Occupied(mut e) => {
                 // `Absent` stays absent (nothing here predates the scope) and
                 // `Restore` already holds the pre-scope content. Only `Truncate`
                 // has to materialize, and just the prefix it was pointing at:

@@ -1,5 +1,5 @@
 use loro_common::{InternalString, LoroValue, PeerID};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::change::Lamport;
@@ -171,7 +171,7 @@ impl ToJson for TextMeta {
 #[cfg(test)]
 mod tests {
     use loro_delta::delta_trait::DeltaAttr;
-    use rustc_hash::FxHashMap;
+    use loro_common::FxHashMap;
 
     use super::*;
 

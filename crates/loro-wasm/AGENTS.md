@@ -102,7 +102,10 @@ are documented in
 - Do not hand-edit generated package output. Regenerate with `build-dev`,
   `build-release`, or `pnpm release-wasm`.
 - Package entrypoint changes must consider `bundler`, `browser`, `nodejs`,
-  `web`, and `base64` outputs.
+  `web`, and `base64` outputs. See
+  [context/wasm-size-optimization.md](../../context/wasm-size-optimization.md)
+  for `[profile.wasm-release]`, `compact-map`, `cdylib`-only release builds,
+  and `strip-dwarf`/`wasm-opt`/LLVM size optimization flags.
 - Vite and Webpack can emit the `.wasm` asset from `new URL(...)`; plain esbuild
   and Rollup need either the `base64` entry or an explicit asset copy. Keep the
   bundler smoke tests aligned with these expectations.

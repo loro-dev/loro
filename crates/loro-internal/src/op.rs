@@ -16,6 +16,8 @@ use std::{borrow::Cow, sync::Arc};
 
 mod content;
 pub use content::*;
+#[doc(hidden)]
+pub use crate::container::{list::list_op::ListOp, tree::tree_op::TreeOp};
 
 /// Operation is a unit of change.
 ///
@@ -39,11 +41,10 @@ impl EstimatedSize for Op {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "wasm", derive(Serialize, Deserialize))]
 pub struct RemoteOp<'a> {
-    pub(crate) counter: Counter,
-    pub(crate) container: ContainerID,
-    pub(crate) content: RawOpContent<'a>,
+    pub counter: Counter,
+    pub container: ContainerID,
+    pub content: RawOpContent<'a>,
 }
 
 /// This is used to propagate messages between inner module.

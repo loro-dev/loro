@@ -88,16 +88,13 @@ impl Snapshot {
 }
 
 pub(super) fn _encode_snapshot<W: Write>(s: &Snapshot, w: &mut W) {
-    w.write_all(&(s.oplog_bytes.len() as u32).to_le_bytes())
-        .unwrap();
-    w.write_all(&s.oplog_bytes).unwrap();
+    loro_common::write_all_infallible(w, &(s.oplog_bytes.len() as u32).to_le_bytes());
+    loro_common::write_all_infallible(w, &s.oplog_bytes);
     let state_bytes = s.state_bytes.as_deref().unwrap_or(EMPTY_MARK);
-    w.write_all(&(state_bytes.len() as u32).to_le_bytes())
-        .unwrap();
-    w.write_all(state_bytes).unwrap();
-    w.write_all(&(s.shallow_root_state_bytes.len() as u32).to_le_bytes())
-        .unwrap();
-    w.write_all(&s.shallow_root_state_bytes).unwrap();
+    loro_common::write_all_infallible(w, &(state_bytes.len() as u32).to_le_bytes());
+    loro_common::write_all_infallible(w, state_bytes);
+    loro_common::write_all_infallible(w, &(s.shallow_root_state_bytes.len() as u32).to_le_bytes());
+    loro_common::write_all_infallible(w, &s.shallow_root_state_bytes);
 }
 
 struct SnapshotSectionRanges {
@@ -455,7 +452,7 @@ pub(crate) fn decode_oplog(
     let end = parse_oplog_len_range(bytes.as_slice())?;
     let oplog_bytes = bytes.slice_range(4..end);
     let mut changes = ChangeStore::decode_snapshot_for_updates(oplog_bytes, oplog, values)?;
-    changes.sort_unstable_by_key(|x| x.lamport);
+    loro_common::compact_sort::sort_unstable_by_key(&mut changes, |x| x.lamport);
     Ok(changes)
 }
 
@@ -508,7 +505,7 @@ pub(crate) fn decode_updates(
             .decode_update_block_slice(bytes, oplog.vv())
     })?;
     if changes.len() > 1 {
-        changes.sort_unstable_by_key(|x| x.lamport);
+        loro_common::compact_sort::sort_unstable_by_key(&mut changes, |x| x.lamport);
     }
     Ok(changes)
 }

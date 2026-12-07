@@ -49,7 +49,7 @@
 use loro_common::{
     CompactIdLp, ContainerID, IdLp, IdSpan, InternalString, Lamport, LoroValue, TreeID, ID,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 
 use super::{
     movable_list,

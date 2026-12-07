@@ -10,7 +10,8 @@ pub(crate) use outdated_encode_reordered::{
     IterableEncodedDeleteStartId,
 };
 use outdated_encode_reordered::{import_changes_to_oplog, ImportChangesResult};
-pub(crate) use value::OwnedValue;
+#[doc(hidden)]
+pub use value::{EncodedTreeMove, MarkStart, OwnedFutureValue, OwnedValue, RawTreeMove};
 
 use crate::oplog::ImportedValues;
 use crate::version::{Frontiers, VersionRange};
@@ -514,6 +515,12 @@ pub(crate) fn export_fast_updates(doc: &LoroDoc, vv: &VersionVector) -> Vec<u8> 
     .unwrap()
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn columnar_encode_failed() -> ! {
+    panic!("columnar encode failed")
+}
+
 pub(crate) fn export_pending_updates(oplog: &OpLog) -> Result<Option<Vec<u8>>, LoroEncodeError> {
     let changes = oplog.pending_changes.export_changes(oplog.vv())?;
     if changes.is_empty() {
@@ -526,7 +533,7 @@ pub(crate) fn export_pending_updates(oplog: &OpLog) -> Result<Option<Vec<u8>>, L
         for change in &changes {
             let bytes =
                 crate::oplog::encode_change_block(std::slice::from_ref(change), &oplog.arena);
-            leb128::write::unsigned(ans, bytes.len() as u64).unwrap();
+            loro_common::write_uleb128(ans, bytes.len() as u64);
             ans.extend_from_slice(&bytes);
         }
         Ok(())
@@ -544,7 +551,7 @@ pub(crate) fn encode_single_change_fast_update(change: &Change, arena: &SharedAr
         EncodeMode::FastUpdates,
         MIN_HEADER_SIZE + prefix_len + block.len(),
         &mut |output| {
-            leb128::write::unsigned(output, block.len() as u64).unwrap();
+            loro_common::write_uleb128(output, block.len() as u64);
             output.extend_from_slice(&block);
             Ok(())
         },
@@ -552,19 +559,38 @@ pub(crate) fn encode_single_change_fast_update(change: &Change, arena: &SharedAr
     .unwrap()
 }
 
-pub(crate) fn encode_update_block(block: &impl serde::Serialize) -> Vec<u8> {
-    let len = postcard::experimental::serialized_size(block).unwrap();
-    let prefix_len = (u64::BITS - (len as u64).leading_zeros()).div_ceil(7) as usize;
-    encode_with_capacity(
+#[inline]
+fn uleb128_len(v: u64) -> usize {
+    if v == 0 {
+        1
+    } else {
+        (u64::BITS - v.leading_zeros()).div_ceil(7) as usize
+    }
+}
+
+pub(crate) fn encode_update_slices(u32s: [u32; 5], slices: [&[u8]; 8]) -> Vec<u8> {
+    let mut block_len = 0usize;
+    for v in u32s {
+        block_len += uleb128_len(v as u64);
+    }
+    for s in slices {
+        block_len += uleb128_len(s.len() as u64) + s.len();
+    }
+    let prefix_len = uleb128_len(block_len as u64);
+    let mut out = init_encoded_buf(
         EncodeMode::FastUpdates,
-        MIN_HEADER_SIZE + prefix_len + len,
-        &mut |out| {
-            leb128::write::unsigned(out, len as u64).unwrap();
-            postcard::to_io(block, out).unwrap();
-            Ok(())
-        },
-    )
-    .unwrap()
+        MIN_HEADER_SIZE + prefix_len + block_len,
+    );
+    loro_common::write_uleb128(&mut out, block_len as u64);
+    for v in u32s {
+        loro_common::write_uleb128(&mut out, v as u64);
+    }
+    for s in slices {
+        loro_common::write_uleb128(&mut out, s.len() as u64);
+        out.extend_from_slice(s);
+    }
+    finish_encoded_checksum(&mut out);
+    out
 }
 
 pub(crate) fn export_fast_updates_in_range(oplog: &OpLog, spans: &[IdSpan]) -> Vec<u8> {
@@ -616,25 +642,34 @@ pub(crate) fn encode_with(
     encode_with_capacity(mode, MIN_HEADER_SIZE, f)
 }
 
+fn init_encoded_buf(mode: EncodeMode, capacity: usize) -> Vec<u8> {
+    let mut ans = Vec::with_capacity(capacity);
+    let mut header = [0u8; MIN_HEADER_SIZE];
+    header[..4].copy_from_slice(&MAGIC_BYTES);
+    header[20..22].copy_from_slice(&mode.to_bytes());
+    ans.extend_from_slice(&header);
+    ans
+}
+
+fn finish_encoded_checksum(ans: &mut [u8]) {
+    let checksum_body = &ans[20..];
+    let checksum = xxhash_rust::xxh32::xxh32(checksum_body, XXH_SEED);
+    ans[16..20].copy_from_slice(&checksum.to_le_bytes());
+}
+
 fn encode_with_capacity(
     mode: EncodeMode,
     capacity: usize,
     f: &mut dyn FnMut(&mut Vec<u8>) -> Result<(), LoroEncodeError>,
 ) -> Result<Vec<u8>, LoroEncodeError> {
     // HEADER
-    let mut ans = Vec::with_capacity(capacity);
-    ans.extend(MAGIC_BYTES);
-    let checksum = [0; 16];
-    ans.extend(checksum);
-    ans.extend(mode.to_bytes());
+    let mut ans = init_encoded_buf(mode, capacity);
 
     // BODY
     f(&mut ans)?;
 
     // CHECKSUM in HEADER
-    let checksum_body = &ans[20..];
-    let checksum = xxhash_rust::xxh32::xxh32(checksum_body, XXH_SEED);
-    ans[16..20].copy_from_slice(&checksum.to_le_bytes());
+    finish_encoded_checksum(&mut ans);
     Ok(ans)
 }
 

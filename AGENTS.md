@@ -121,6 +121,11 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   [context/wasm-error-reporting.md](context/wasm-error-reporting.md).
 - WASM container id wrapper identity, lazy caching, and benchmark:
   [context/wasm-container-id-cache.md](context/wasm-container-id-cache.md).
+- WASM binary size optimizations (`[profile.wasm-release]`, `compact-map`,
+  `generic-btree` internal-node de-monomorphization, `wasm-opt` / LLVM flags,
+  Safari `reference-types` strip, Miri hardening, and Lean 4 proofs in
+  [CompactCollections.lean](crates/loro-common/proofs/CompactCollections.lean)):
+  [context/wasm-size-optimization.md](context/wasm-size-optimization.md).
 - Bounded decoded-value cache in `InnerStore` (second-chance FIFO, eviction
   safety contract, loro-dev/loro#1092):
   [context/container-value-cache.md](context/container-value-cache.md).

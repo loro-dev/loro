@@ -7,7 +7,7 @@ use loro_common::{
     ID,
 };
 use parking_lot::lock_api::ReentrantMutex;
-use rustc_hash::{FxHashMap, FxHashSet};
+use loro_common::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use tracing::{debug_span, info_span, instrument};
 
@@ -3600,6 +3600,7 @@ mod budget_work_tests {
 /// Whether undo also checks the document out for steps that have a recorded
 /// inverse, and asserts both agree: always in this crate's tests, and in debug
 /// builds with `LORO_VERIFY_UNDO_LOG` set.
+#[inline(always)]
 pub(crate) fn verify_recorded_inverses() -> bool {
     #[cfg(test)]
     return !SKIP_VERIFY.with(|s| s.get());

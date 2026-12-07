@@ -3,7 +3,7 @@ mod json;
 
 use super::*;
 use loro_internal::container_tree::{err, Event, Sink};
-use std::collections::HashMap;
+use loro_internal::FxHashMap as HashMap;
 #[wasm_bindgen(inline_js = "
 const kinds = ['Map', 'List', 'MovableList', 'Text', 'Tree', 'Counter'];
 export function stateOptions(options, document) {
@@ -170,35 +170,67 @@ impl Sink for FixedSink {
     }
 }
 
-#[derive(Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default)]
 struct Options {
-    #[serde(default)]
     text: TextMode,
 }
-#[derive(Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Default)]
 struct DocumentOptions {
-    #[serde(default)]
     text: TextMode,
     roots: Option<Vec<String>>,
 }
-#[derive(Default, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Default)]
 enum TextMode {
     #[default]
     Plain,
     Delta,
 }
-fn options<T: Default + serde::de::DeserializeOwned>(
-    value: Option<JsValue>,
-    document: bool,
-) -> JsResult<T> {
-    match value {
-        None => Ok(T::default()),
-        Some(value) => serde_wasm_bindgen::from_value(stateOptions(value, document)?)
-            .map_err(|e| JsValue::from_str(&format!("Invalid toContainerTree options: {e}"))),
+fn parse_text_mode(obj: &JsValue) -> JsResult<TextMode> {
+    let v = crate::js_get_prop(obj, "text")?;
+    if v.is_undefined() {
+        return Ok(TextMode::Plain);
     }
+    match v.as_string().as_deref() {
+        Some("plain") => Ok(TextMode::Plain),
+        Some("delta") => Ok(TextMode::Delta),
+        _ => Err(JsValue::from_str(
+            "Invalid toContainerTree options: text must be \"plain\" or \"delta\"",
+        )),
+    }
+}
+fn parse_container_options(value: Option<JsValue>) -> JsResult<Options> {
+    let Some(value) = value else {
+        return Ok(Options::default());
+    };
+    let obj = stateOptions(value, false)?;
+    Ok(Options {
+        text: parse_text_mode(&obj)?,
+    })
+}
+fn parse_document_options(value: Option<JsValue>) -> JsResult<DocumentOptions> {
+    let Some(value) = value else {
+        return Ok(DocumentOptions::default());
+    };
+    let obj = stateOptions(value, true)?;
+    let text = parse_text_mode(&obj)?;
+    let roots_val = crate::js_get_prop(&obj, "roots")?;
+    let roots = if roots_val.is_undefined() {
+        None
+    } else {
+        let arr = roots_val
+            .dyn_ref::<js_sys::Array>()
+            .ok_or_else(|| JsValue::from_str("Invalid toContainerTree options: roots must be an array"))?;
+        let len = crate::convert::js_array_len(arr)?;
+        let mut out = Vec::with_capacity((len as usize).min(1024));
+        for i in 0..len {
+            let s = crate::convert::js_array_get(arr, i)?.as_string().ok_or_else(|| {
+                JsValue::from_str("Invalid toContainerTree options: roots entries must be strings")
+            })?;
+            out.push(s);
+        }
+        Some(out)
+    };
+    Ok(DocumentOptions { text, roots })
 }
 fn read_container_tree<S: Sink + Default>(
     doc: &LoroDocInner,
@@ -216,7 +248,7 @@ fn container_tree<H: HandlerTrait>(
     handler: &H,
     opts: Option<JsValue>,
 ) -> JsResult<JsContainerNode> {
-    let opts: Options = options(opts, false)?;
+    let opts = parse_container_options(opts)?;
     let doc = handler
         .doc()
         .ok_or_else(|| JsValue::from_str("toContainerTree requires an attached container"))?;
@@ -241,7 +273,7 @@ fn list_slice<H: HandlerTrait>(
             "Slice bounds must be nonnegative u32 integers",
         ));
     }
-    let opts: Options = options(opts, false)?;
+    let opts = parse_container_options(opts)?;
     let doc = handler
         .doc()
         .ok_or_else(|| JsValue::from_str("toContainerTreeSlice requires an attached container"))?;
@@ -265,7 +297,7 @@ impl LoroDoc {
         &self,
         opts: Option<JsDocumentContainerTreeOptions>,
     ) -> JsResult<String> {
-        let opts: DocumentOptions = options(opts.map(Into::into), true)?;
+        let opts = parse_document_options(opts.map(Into::into))?;
         let sink: json::JsonSink = read_container_tree(
             &self.doc,
             None,
@@ -284,7 +316,7 @@ impl LoroDoc {
         &self,
         opts: Option<JsDocumentContainerTreeOptions>,
     ) -> JsResult<JsDocumentContainerTree> {
-        let opts: DocumentOptions = options(opts.map(Into::into), true)?;
+        let opts = parse_document_options(opts.map(Into::into))?;
         let sink: FixedSink = read_container_tree(
             &self.doc,
             None,

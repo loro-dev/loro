@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 
 use loro_common::{LoroValue, PeerID};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::change::{get_sys_timestamp, Timestamp};

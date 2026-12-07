@@ -16,8 +16,8 @@ use dead_containers_cache::{DeadContainersCache, ParentChainOutcome};
 use enum_as_inner::EnumAsInner;
 use enum_dispatch::enum_dispatch;
 use loro_common::{ContainerID, LoroError, LoroResult, TreeID, ID};
+use loro_common::{FxHashMap, FxHashSet};
 use loro_delta::DeltaItem;
-use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use tracing::{info_span, instrument, warn};
 
@@ -129,7 +129,8 @@ macro_rules! impl_additive_btree_trait {
             type CacheDiff = $cache;
             const USE_DIFF: bool = true;
 
-            #[inline(always)]
+            #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+            #[cfg_attr(target_arch = "wasm32", inline)]
             fn calc_cache_internal(
                 cache: &mut Self::Cache,
                 caches: &[::generic_btree::Child<Self>],
@@ -1174,7 +1175,9 @@ impl DocState {
         let by_import = diff.by == EventTriggerKind::Import;
         self.register_meta_parents_of_created_tree_nodes(&diffs);
         // We need to ensure diff is processed in order
-        diffs.sort_by_cached_key(|diff| self.arena.get_depth(diff.idx));
+        loro_common::compact_sort::sort_by_cached_key(&mut diffs, |diff| {
+            self.arena.get_depth(diff.idx)
+        });
         let mut to_revive_in_next_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
         let mut to_revive_in_this_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
         // Revived containers that kept their id and state: a mergeable child re-activated by
@@ -2019,7 +2022,8 @@ impl DocState {
         Ok(())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     #[allow(unused)]
     pub(crate) fn with_state<F, R>(&mut self, idx: ContainerIdx, f: F) -> R
     where
@@ -2030,7 +2034,8 @@ impl DocState {
         f(state)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub(crate) fn with_state_mut<F, R>(&mut self, idx: ContainerIdx, f: F) -> R
     where
         F: FnOnce(&mut State) -> R,
@@ -2902,7 +2907,7 @@ impl DocState {
         // Sort by path length, so caller can apply the diff from the root to the leaf.
         // Otherwise, the caller may use a wrong path to apply the diff.
 
-        diff.sort_by_key(|x| {
+        loro_common::compact_sort::sort_by_key(&mut diff, |x| {
             (
                 if self.record_changes_only {
                     self.arena.get_depth(x.idx).map_or(0, |d| d.get() as usize)
@@ -3080,7 +3085,7 @@ impl DocState {
                 }
             };
 
-            pretty_assertions::assert_eq!(
+            assert_eq!(
                 this_value,
                 other_value,
                 "[self!=other] id: {:?}, path: {:?}",

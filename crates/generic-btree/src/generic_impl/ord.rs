@@ -29,7 +29,7 @@ impl<Key: Clone + Ord + Debug + 'static, Value: Clone + Debug + 'static> OrdTree
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn insert(&mut self, key: Key, value: Value) {
         let Some(result) = self.tree.query::<OrdTrait<Key, Value>>(&key) else {
             self.len += 1;
@@ -59,7 +59,7 @@ impl<Key: Clone + Ord + Debug + 'static, Value: Clone + Debug + 'static> OrdTree
                     insert_slot: insert_index,
                     ..
                 } = tree.split_leaf_if_needed(result.cursor);
-                let parent = tree.in_nodes.get_mut(parent_index).unwrap();
+                let parent = tree.internal.in_nodes.get_mut(parent_index).unwrap();
                 parent.children.insert(insert_index, child).unwrap();
                 is_full = parent.is_full();
             }
@@ -74,7 +74,7 @@ impl<Key: Clone + Ord + Debug + 'static, Value: Clone + Debug + 'static> OrdTree
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn delete(&mut self, key: &Key) -> Option<(Key, Value)> {
         let q = self.tree.query::<OrdTrait<Key, Value>>(key)?;
         match self.tree.remove_leaf(q.cursor) {
@@ -224,7 +224,7 @@ impl<Key: Clone + Ord + Debug + 'static, Value: Clone + Debug> BTreeTrait for Or
     type CacheDiff = ();
     const USE_DIFF: bool = false;
 
-    #[inline(always)]
+    #[inline]
     fn calc_cache_internal(cache: &mut Self::Cache, caches: &[crate::Child<Self>]) {
         if caches.is_empty() {
             return;

@@ -1,7 +1,7 @@
 use enum_as_inner::EnumAsInner;
 use itertools::Itertools;
 use loro_delta::{array_vec::ArrayVec, delta_trait::DeltaAttr, DeltaItem, DeltaRope};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -277,7 +277,7 @@ impl DiffVariant {
 }
 
 #[non_exhaustive]
-#[derive(Clone, Debug, EnumAsInner)]
+#[derive(Debug, Clone, EnumAsInner)]
 pub(crate) enum InternalDiff {
     ListRaw(DeltaRope<ListRawSlice, ()>),
     /// This always uses entity indexes.
@@ -362,7 +362,7 @@ impl DeltaAttr for TextMeta {
 /// - When `wasm` is enabled, it should use utf16 indexes.
 /// - When `wasm` is disabled, it should use unicode indexes.
 #[non_exhaustive]
-#[derive(Clone, Debug, EnumAsInner)]
+#[derive(Debug, Clone, EnumAsInner)]
 pub enum Diff {
     List(ListDiff),
     /// - When feature `wasm` is enabled, it should use utf16 indexes.

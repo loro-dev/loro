@@ -13,7 +13,7 @@
 //! the rule to a step.
 
 use loro_common::{HasIdSpan, IdLp, IdSpan, Lamport, PeerID, ID};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 
 use crate::OpLog;
 

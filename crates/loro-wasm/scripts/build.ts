@@ -18,15 +18,17 @@ const __dirname = path.dirname(path.fromFileUrl(import.meta.url));
 // deno run -A build.ts release browser
 // deno run -A build.ts release web
 // deno run -A build.ts release nodejs
+const isRelease = Deno.args[0] == "release";
 let profile = "dev";
 let profileDir = "debug";
-if (Deno.args[0] == "release") {
-  profile = "release";
-  profileDir = "release";
+if (isRelease) {
+  profile = "wasm-release";
+  profileDir = "wasm-release";
 }
 const TARGETS = ["bundler", "browser", "nodejs", "web"];
 const startTime = performance.now();
 const LoroWasmDir = path.resolve(__dirname, "..");
+const WorkspaceRoot = path.resolve(LoroWasmDir, "..", "..");
 const WorkspaceCargoToml = path.resolve(__dirname, "../../../Cargo.toml");
 const RawWasmPath = path.resolve(
   LoroWasmDir,
@@ -56,37 +58,37 @@ console.log({
   githubToken: !!githubToken,
   githubEventPath: githubEventPath,
 });
+
+async function measureWasm(wasmPath: string) {
+  const wasm = await Deno.readFile(wasmPath);
+  const wasmSize = (wasm.length / 1024).toFixed(2);
+  const gzipped = await gzip(wasm);
+  const gzipSize = (gzipped.length / 1024).toFixed(2);
+  const brotli = await brotliPromise;
+  const brotliCompressed = brotli.compress(wasm);
+  const brotliSize = (brotliCompressed.length / 1024).toFixed(2);
+  return { wasmSize, gzipSize, brotliSize };
+}
+
 async function build() {
-  await cargoBuild();
-  await stripReferenceTypesFeatureHint();
   const target = Deno.args[1];
   if (target != null) {
     if (!TARGETS.includes(target)) {
       throw new Error(`Invalid target ${target}`);
     }
 
+    await cargoBuild();
+    await stripReferenceTypesFeatureHint();
     await buildTarget(target);
     await embedSourcemap(target);
     return;
   }
 
+  await cargoBuild();
+  await stripReferenceTypesFeatureHint();
   for (const t of TARGETS) {
     await buildTarget(t);
     await embedSourcemap(t);
-  }
-
-  if (profile !== "dev") {
-    await Promise.all(
-      TARGETS.map(async (target) => {
-        // --snip-rust-panicking-code --snip-rust-fmt-code
-        // const snip = `wasm-snip ./${target}/loro_wasm_bg.wasm -o ./${target}/loro_wasm_bg.wasm`;
-        // console.log(">", snip);
-        // await Deno.run({ cmd: snip.split(" "), cwd: LoroWasmDir }).status();
-        // const cmd = `wasm-opt -O4 ./${target}/loro_wasm_bg.wasm -o ./${target}/loro_wasm_bg.wasm`;
-        // console.log(">", cmd);
-        // await Deno.run({ cmd: cmd.split(" "), cwd: LoroWasmDir }).status();
-      }),
-    );
   }
 
   console.log("\n");
@@ -97,22 +99,13 @@ async function build() {
     "s",
   );
 
-  if (profile === "release") {
-    const wasm = await Deno.readFile(
+  if (isRelease) {
+    const defaultSizes = await measureWasm(
       path.resolve(LoroWasmDir, "bundler", "loro_wasm_bg.wasm"),
     );
-    const wasmSize = (wasm.length / 1024).toFixed(2);
-    console.log("Wasm size: ", wasmSize, "KB");
-
-    const gzipped = await gzip(wasm);
-    const gzipSize = (gzipped.length / 1024).toFixed(2);
-    console.log("Gzipped size: ", gzipSize, "KB");
-
-    // Use brotli-wasm for brotli compression
-    const brotli = await brotliPromise;
-    const brotliCompressed = brotli.compress(wasm);
-    const brotliSize = (brotliCompressed.length / 1024).toFixed(2);
-    console.log("Brotli size: ", brotliSize, "KB");
+    console.log("Wasm size: ", defaultSizes.wasmSize, "KB");
+    console.log("Gzipped size: ", defaultSizes.gzipSize, "KB");
+    console.log("Brotli size: ", defaultSizes.brotliSize, "KB");
 
     // Report sizes to PR if in CI
     if (isCI && githubToken && githubEventPath) {
@@ -128,9 +121,9 @@ async function build() {
 
           const commentBody = `## WASM Size Report
 <!-- loro-wasm-size-report -->
-- Original size: ${wasmSize} KB
-- Gzipped size: ${gzipSize} KB
-- Brotli size: ${brotliSize} KB`;
+- Original size: ${defaultSizes.wasmSize} KB
+- Gzipped size: ${defaultSizes.gzipSize} KB
+- Brotli size: ${defaultSizes.brotliSize} KB`;
 
           // Initialize Octokit client
           const octokit = getOctokit(githubToken);
@@ -174,31 +167,81 @@ async function build() {
   }
 }
 
+async function externalRemapFlags(): Promise<string[]> {
+  const flags: string[] = [];
+  const candidates: Array<[string | undefined, string]> = [];
+  const homeDir = Deno.env.get("HOME") ?? Deno.env.get("USERPROFILE");
+  const cargoHome =
+    Deno.env.get("CARGO_HOME") ??
+    (homeDir ? path.resolve(homeDir, ".cargo") : undefined);
+  candidates.push([cargoHome, "/cargo"]);
+
+  try {
+    const sysrootOut = await new Deno.Command("rustc", {
+      args: ["--print", "sysroot"],
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    if (sysrootOut.success) {
+      const sysroot = textDecoder.decode(sysrootOut.stdout).trim();
+      candidates.push([sysroot, "/rust"]);
+    }
+  } catch {
+    // Ignore if rustc sysroot probe fails; cargo itself will still build.
+  }
+
+  for (const [dir, replacement] of candidates) {
+    if (!dir || dir.includes(" ")) {
+      continue;
+    }
+    const resolved = path.resolve(dir);
+    if (
+      resolved === WorkspaceRoot ||
+      WorkspaceRoot.startsWith(`${resolved}${path.sep}`) ||
+      resolved.startsWith(`${WorkspaceRoot}${path.sep}`)
+    ) {
+      continue;
+    }
+    flags.push(`--remap-path-prefix=${resolved}=${replacement}`);
+  }
+  return flags;
+}
+
 async function cargoBuild() {
-  const cmd = [
-    "cargo",
-    "build",
-    "--target",
-    "wasm32-unknown-unknown",
-    "--profile",
-    profile,
-  ];
+  const cmd = isRelease
+    ? [
+        "cargo",
+        "rustc",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--profile",
+        profile,
+        "--crate-type",
+        "cdylib",
+      ]
+    : [
+        "cargo",
+        "build",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--profile",
+        profile,
+      ];
   console.log(cmd.join(" "));
-  const env: Record<string, string> | undefined =
-    profile === "release"
-      ? (() => {
-          const existing = Deno.env.get("RUSTFLAGS");
-          const next = ["-C debuginfo=2"];
-          if (existing && existing.length > 0) {
-            next.unshift(existing);
-          }
-          return {
-            RUSTFLAGS: next.join(" "),
-            CARGO_PROFILE_RELEASE_DEBUG: "true",
-            CARGO_PROFILE_RELEASE_STRIP: "none",
-          };
-        })()
-      : undefined;
+  const env: Record<string, string> | undefined = isRelease
+    ? await (async () => {
+        const existing = Deno.env.get("RUSTFLAGS");
+        const next = ["-C debuginfo=1", ...(await externalRemapFlags())];
+        if (existing && existing.length > 0) {
+          next.unshift(existing);
+        }
+        return {
+          RUSTFLAGS: next.join(" "),
+          CARGO_PROFILE_WASM_RELEASE_DEBUG: "1",
+          CARGO_PROFILE_WASM_RELEASE_STRIP: "none",
+        };
+      })()
+    : undefined;
   const status = await Deno.run({
     cmd,
     cwd: LoroWasmDir,
@@ -218,6 +261,7 @@ async function cargoBuild() {
 async function buildTarget(target: string) {
   console.log("🏗️  Building target", `[${target}]`);
   const targetDirPath = path.resolve(LoroWasmDir, target);
+  await Deno.mkdir(path.dirname(targetDirPath), { recursive: true });
   try {
     await Deno.remove(targetDirPath, { recursive: true });
     console.log("Clear directory " + targetDirPath);
@@ -229,7 +273,10 @@ async function buildTarget(target: string) {
   const bindgenTarget = target === "browser" ? "bundler" : target;
   const cmd = `wasm-bindgen --keep-debug --weak-refs --target ${bindgenTarget} --out-dir ${target} ${RawWasmPath}`;
   console.log(">", cmd);
-  await Deno.run({ cmd: cmd.split(" "), cwd: LoroWasmDir }).status();
+  const bindgenStatus = await Deno.run({ cmd: cmd.split(" "), cwd: LoroWasmDir }).status();
+  if (!bindgenStatus.success) {
+    throw new Error(`wasm-bindgen failed for ${target} with code ${bindgenStatus.code}`);
+  }
   console.log();
 
   await postProcessWasm(targetDirPath, target);
@@ -361,11 +408,73 @@ async function stripReferenceTypesFeatureHint() {
 }
 
 const resolveSourcemapReference = (target: string): string => {
-  if (profile === "release") {
+  if (isRelease) {
     return `${WASM_SOURCEMAP_BASE}/${target}/loro_wasm_bg.wasm.map`;
   }
   return "./loro_wasm_bg.wasm.map";
 };
+
+const SOURCE_MAPPING_URL_BYTES = new TextEncoder().encode("sourceMappingURL");
+
+function hasSubslice(haystack: Uint8Array, needle: Uint8Array): boolean {
+  if (needle.length === 0 || haystack.length < needle.length) {
+    return false;
+  }
+  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) {
+        continue outer;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+async function removeIfExists(filePath: string) {
+  try {
+    await Deno.remove(filePath);
+  } catch (err) {
+    if (!(err instanceof Deno.errors.NotFound)) {
+      throw err;
+    }
+  }
+}
+
+async function runWasmOpt(args: string[]) {
+  let result;
+  try {
+    result =
+      Deno.build.os === "windows"
+        ? await new Deno.Command("cmd", {
+            args: ["/c", "wasm-opt", ...args],
+            cwd: LoroWasmDir,
+            stdout: "piped",
+            stderr: "piped",
+          }).output()
+        : await new Deno.Command("wasm-opt", {
+            args,
+            cwd: LoroWasmDir,
+            stdout: "piped",
+            stderr: "piped",
+          }).output();
+  } catch (error) {
+    throw new Error(
+      `failed to invoke wasm-opt (ensure wasm-opt is installed and on PATH): ${error}`,
+    );
+  }
+  const stdoutText = result.stdout.length ? textDecoder.decode(result.stdout) : "";
+  const stderrText = result.stderr.length ? textDecoder.decode(result.stderr) : "";
+  if (stdoutText.trim().length > 0) {
+    console.log(stdoutText);
+  }
+  if (stderrText.trim().length > 0) {
+    console.log(stderrText);
+  }
+  if (!result.success) {
+    throw new Error(`wasm-opt failed with code ${result.code}`);
+  }
+}
 
 async function postProcessWasm(targetDirPath: string, target: string) {
   const wasmPath = path.resolve(targetDirPath, "loro_wasm_bg.wasm");
@@ -377,15 +486,69 @@ async function postProcessWasm(targetDirPath: string, target: string) {
   }
 
   const sourcemapPath = path.resolve(targetDirPath, "loro_wasm_bg.wasm.map");
+  const sourcemapUrl = resolveSourcemapReference(target);
   await runWasmTools([
     "sourcemap",
     wasmPath,
     sourcemapPath,
-    resolveSourcemapReference(target),
+    sourcemapUrl,
   ]);
 
-  if (profile === "release") {
-    await runWasmTools(["strip-debug", wasmPath, wasmPath]);
+  if (isRelease) {
+    await runWasmTools(["strip-dwarf", wasmPath, wasmPath]);
+    const optWasmPath = `${wasmPath}.opt`;
+    const optSourcemapPath = `${sourcemapPath}.opt`;
+    await removeIfExists(optWasmPath);
+    await removeIfExists(optSourcemapPath);
+    try {
+      await runWasmOpt([
+        "-Oz",
+        "-c",
+        "--always-inline-max-function-size=0",
+        "--flexible-inline-max-function-size=0",
+        "--one-caller-inline-max-function-size=0",
+        "--low-memory-unused",
+        "--gufa-optimizing",
+        "--reorder-locals",
+        "--reorder-functions-by-name",
+        "--strip-producers",
+        "--enable-bulk-memory",
+        "--enable-sign-ext",
+        "--enable-mutable-globals",
+        "--enable-nontrapping-float-to-int",
+        "-ism",
+        sourcemapPath,
+        "-osm",
+        optSourcemapPath,
+        "-osu",
+        sourcemapUrl,
+        wasmPath,
+        "-o",
+        optWasmPath,
+      ]);
+
+      const optWasmBytes = await Deno.readFile(optWasmPath);
+      if (optWasmBytes.length === 0) {
+        throw new Error(`wasm-opt produced empty output: ${optWasmPath}`);
+      }
+      const optMapStat = await Deno.stat(optSourcemapPath);
+      if (optMapStat.size === 0) {
+        throw new Error(
+          `wasm-opt produced empty sourcemap: ${optSourcemapPath}`,
+        );
+      }
+      if (!hasSubslice(optWasmBytes, SOURCE_MAPPING_URL_BYTES)) {
+        throw new Error(
+          `wasm-opt output missing sourceMappingURL section: ${optWasmPath}`,
+        );
+      }
+      await Deno.rename(optSourcemapPath, sourcemapPath);
+      await Deno.rename(optWasmPath, wasmPath);
+    } catch (err) {
+      await removeIfExists(optWasmPath).catch(() => {});
+      await removeIfExists(optSourcemapPath).catch(() => {});
+      throw err;
+    }
   }
 }
 
@@ -400,14 +563,13 @@ async function embedSourcemap(target: string) {
   } catch (_err) {
     return;
   }
-  const workspaceRoot = path.resolve(LoroWasmDir, "..", "..");
   const cmd = [
     "node",
     EMBED_SCRIPT,
     "--map",
     sourcemapPath,
     "--workspace-root",
-    workspaceRoot,
+    WorkspaceRoot,
   ];
   console.log(">", cmd.join(" "));
   const status = await Deno.run({
@@ -422,7 +584,7 @@ async function embedSourcemap(target: string) {
 }
 
 async function exportSourcemap(target: string, sourcemapPath: string) {
-  if (profile !== "release") {
+  if (!isRelease) {
     return;
   }
 

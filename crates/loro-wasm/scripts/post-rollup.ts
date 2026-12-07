@@ -1,6 +1,11 @@
 import { walk } from "https://deno.land/std@0.224.0/fs/mod.ts";
 
-const DIRS_TO_SCAN = ["./nodejs", "./bundler", "./browser", "./web"];
+const DIRS_TO_SCAN = [
+  "./nodejs",
+  "./bundler",
+  "./browser",
+  "./web",
+];
 const FILES_TO_PROCESS = ["index.js", "index.d.ts"];
 
 async function replaceInFile(filePath: string) {
@@ -140,27 +145,26 @@ async function rollupBase64() {
       ? new Deno.Command("cmd", { args: ["/c", "rollup", ...rollupArgs] })
       : new Deno.Command("rollup", { args: rollupArgs });
 
-  try {
-    const { code, stdout, stderr } = await command.output();
-    if (code === 0) {
-      console.log("✓ Rollup base64 build completed successfully");
-    } else {
-      console.error("Error running rollup base64 build:");
-      console.error(new TextDecoder().decode(stdout));
-      console.error(new TextDecoder().decode(stderr));
-    }
-  } catch (error) {
-    console.error("Failed to execute rollup command:", error);
+  const { code, stdout, stderr } = await command.output();
+  if (code !== 0) {
+    console.error("Error running rollup base64 build:");
+    console.error(new TextDecoder().decode(stdout));
+    console.error(new TextDecoder().decode(stderr));
+    throw new Error(`rollup base64 build failed with code ${code}`);
   }
+  console.log("✓ Rollup base64 build completed successfully");
 
-  const base64IndexPath = "./base64/index.js";
-  const content = await Deno.readTextFile(base64IndexPath);
-  let nextContent = injectBase64WasmBranch(content, base64IndexPath);
-  nextContent = simplifyBase64WasmInitialization(nextContent, base64IndexPath);
-  nextContent = patchBase64NodeRequires(nextContent, base64IndexPath);
-  await Deno.writeTextFile(base64IndexPath, nextContent);
-
-  await Deno.copyFile("./bundler/loro_wasm.d.ts", "./base64/loro_wasm.d.ts");
+  for (const [base64Dir, bundlerDts] of [
+    ["./base64", "./bundler/loro_wasm.d.ts"],
+  ] as const) {
+    const base64IndexPath = `${base64Dir}/index.js`;
+    const content = await Deno.readTextFile(base64IndexPath);
+    let nextContent = injectBase64WasmBranch(content, base64IndexPath);
+    nextContent = simplifyBase64WasmInitialization(nextContent, base64IndexPath);
+    nextContent = patchBase64NodeRequires(nextContent, base64IndexPath);
+    await Deno.writeTextFile(base64IndexPath, nextContent);
+    await Deno.copyFile(bundlerDts, `${base64Dir}/loro_wasm.d.ts`);
+  }
 }
 
 function injectBase64WasmBranch(content: string, filePath: string): string {

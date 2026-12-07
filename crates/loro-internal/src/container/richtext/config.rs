@@ -1,5 +1,5 @@
 use loro_common::InternalString;
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 
 use super::{ExpandType, TextStyleInfoFlag};
 

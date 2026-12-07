@@ -3,7 +3,6 @@
 //! recovery, boundary intersections, and undo queries.
 
 use std::{
-    collections::BTreeMap,
     ops::{Deref, DerefMut, Range, RangeBounds},
     sync::Arc,
 };
@@ -12,9 +11,8 @@ use generic_btree::{
     rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
     BTree, ElemSlice, LeafIndex, LengthFinder,
 };
-use loro_common::{PeerID, ID};
+use loro_common::{FxHashMap, FxHashSet, OrderedMap, PeerID, ID};
 use once_cell::sync::Lazy;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{change::Lamport, delta::StyleMeta};
 
@@ -159,18 +157,18 @@ impl DetachedStarts {
 struct ContentSweep {
     elems: Vec<Elem>,
     total_len: usize,
-    active_by_key: FxHashMap<StyleKey, BTreeMap<StylePriority, ActiveStyle>>,
+    active_by_key: FxHashMap<StyleKey, OrderedMap<StylePriority, ActiveStyle>>,
     active_count: usize,
     unclosed_starts: FxHashMap<ID, LeafIndex>,
 }
 
 fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) -> ContentSweep {
-    let mut active_sets: FxHashMap<StyleKey, BTreeMap<StylePriority, Arc<StyleOp>>> =
+    let mut active_sets: FxHashMap<StyleKey, Vec<(StylePriority, Arc<StyleOp>)>> =
         FxHashMap::default();
     let mut cur_styles = Styles::default();
     let mut elems: Vec<Elem> = Vec::new();
     let mut total_len: usize = 0;
-    let mut active_by_key: FxHashMap<StyleKey, BTreeMap<StylePriority, ActiveStyle>> =
+    let mut active_by_key: FxHashMap<StyleKey, OrderedMap<StylePriority, ActiveStyle>> =
         FxHashMap::default();
     let mut active_count: usize = 0;
     let mut start_leaves: FxHashMap<ID, LeafIndex> = FxHashMap::default();
@@ -209,10 +207,11 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
                     start_leaves.insert(id, leaf);
                     let key = style.get_style_key();
                     let prio = StylePriority::from(style.as_ref());
-                    active_sets
-                        .entry(key.clone())
-                        .or_default()
-                        .insert(prio, style.clone());
+                    let set = active_sets.entry(key.clone()).or_default();
+                    match set.binary_search_by_key(&prio, |(p, _)| *p) {
+                        Ok(pos) => set[pos].1 = style.clone(),
+                        Err(pos) => set.insert(pos, (prio, style.clone())),
+                    }
                     match cur_styles.get_mut(&key) {
                         Some(existing) => {
                             if style.as_ref() > existing.winner.as_ref() {
@@ -250,8 +249,10 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
                     active_count += 1;
                 }
                 if let Some(set) = active_sets.get_mut(&key) {
-                    set.remove(&prio);
-                    if let Some((_, new_winner)) = set.last_key_value() {
+                    if let Ok(pos) = set.binary_search_by_key(&prio, |(p, _)| *p) {
+                        set.remove(pos);
+                    }
+                    if let Some((_, new_winner)) = set.last() {
                         cur_styles.insert(key, StyleValue::new(new_winner.clone()));
                     } else {
                         cur_styles.remove(&key);
@@ -280,7 +281,7 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
 #[derive(Debug, Clone)]
 pub(super) struct StyleRangeMap {
     tree: BTree<RangeNumMapTrait>,
-    active_by_key: FxHashMap<StyleKey, BTreeMap<StylePriority, ActiveStyle>>,
+    active_by_key: FxHashMap<StyleKey, OrderedMap<StylePriority, ActiveStyle>>,
     active_count: usize,
     unclosed_starts: FxHashMap<ID, LeafIndex>,
     detached: DetachedStarts,
@@ -1013,7 +1014,7 @@ impl StyleRangeMap {
                 tree.visit_start_anchors_in_range(gap_lo..gap_hi, key, &mut |op| {
                     candidates.push(StylePriority::from(op));
                 });
-                candidates.sort_unstable_by(|a, b| b.cmp(a));
+                loro_common::compact_sort::sort_unstable_by(&mut candidates, |a, b| b.cmp(a));
                 self.fill_gaps_from_iter(
                     &mut uncovered,
                     &mut patches,
@@ -1032,7 +1033,7 @@ impl StyleRangeMap {
         for gap in uncovered {
             patches.push((gap, None));
         }
-        patches.sort_unstable_by_key(|(r, _)| r.start);
+        loro_common::compact_sort::sort_unstable_by_key(&mut patches, |(r, _)| r.start);
 
         for (patch_range, new_winner) in patches {
             let r = self.tree.range::<LengthFinder>(patch_range).unwrap();
@@ -1225,7 +1226,7 @@ impl StyleRangeMap {
         for gap in uncovered {
             patches.push((gap, None));
         }
-        patches.sort_unstable_by_key(|(r, _)| r.start);
+        loro_common::compact_sort::sort_unstable_by_key(&mut patches, |(r, _)| r.start);
         patches
     }
 

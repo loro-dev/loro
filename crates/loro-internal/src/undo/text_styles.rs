@@ -22,7 +22,7 @@ use std::ops::Range;
 
 use loro_common::{ContainerID, IdSpan, InternalString, LoroResult};
 use loro_delta::DeltaItem;
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{ownership::Ownership, remap::resolve as resolve_remap};
@@ -194,7 +194,7 @@ pub(crate) fn apply_style_marks(
 /// The texts the style ops in `span` mark, in first-seen order.
 fn marked_texts(doc: &LoroDoc, span: IdSpan) -> Vec<ContainerID> {
     let mut texts: Vec<ContainerID> = Vec::new();
-    let mut seen: rustc_hash::FxHashSet<ContainerIdx> = Default::default();
+    let mut seen: loro_common::FxHashSet<ContainerIdx> = Default::default();
     let oplog = doc.oplog.lock();
     for op in oplog.iter_ops(span) {
         if !matches!(

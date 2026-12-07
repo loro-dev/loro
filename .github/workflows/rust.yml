@@ -63,6 +63,15 @@ jobs:
         uses: oven-sh/setup-bun@v1
         with:
           bun-version: 1.3.0
+      - name: Install wasm-opt (Binaryen version_119)
+        run: |
+          mkdir -p "$HOME/.local"
+          curl -fsSL -o /tmp/binaryen.tar.gz https://github.com/WebAssembly/binaryen/releases/download/version_119/binaryen-version_119-arm64-macos.tar.gz
+          echo "c12dffafb3e3274026268e90577bd86d98186f7be32457618672f8ca437d8d53  /tmp/binaryen.tar.gz" | shasum -a 256 -c -
+          tar -xzf /tmp/binaryen.tar.gz -C "$HOME/.local" binaryen-version_119/bin/wasm-opt binaryen-version_119/lib
+          rm -f /tmp/binaryen.tar.gz
+          echo "$HOME/.local/binaryen-version_119/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/binaryen-version_119/bin/wasm-opt" --version
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -77,9 +86,15 @@ jobs:
         with:
           version: "0.2.100"
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test packaged loro-delta with registry dependencies
         run: bash scripts/test-delta-published-deps.sh
       # - name: Clippy Check
       #   run: cargo clippy --all-features -- -Dwarnings
       - name: Run rust tests
         run: GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }} deno task test-all
+      - name: Prune WASM release target before cache save
+        if: always()
+        run: rm -rf target/wasm32-unknown-unknown/wasm-release target/wasm-release
