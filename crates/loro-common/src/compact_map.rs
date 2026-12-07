@@ -32,9 +32,26 @@ const DELETED: u8 = 0x01;
 const MIN_CAP: usize = 4;
 const MAX_CAP: usize = 1 << (usize::BITS - 2);
 
+#[cfg(any(target_pointer_width = "32", test))]
+#[inline]
+const fn h2_32(hash: u64) -> u8 {
+    (((hash >> 25) ^ (hash >> 57)) as u8) | 0x80
+}
+
 #[inline]
 const fn h2(hash: u64) -> u8 {
-    ((hash >> 57) as u8) | 0x80
+    // On 32-bit targets (including `wasm32`), `rustc_hash::FxHasher` only
+    // populates the low 32 bits (`usize as u64`), leaving `hash >> 57 == 0`.
+    // Mix bits `25..32` so `h2` stays independent of the low-bit bucket
+    // index `h1 = hash as usize & mask` while preserving full 64-bit mixing.
+    #[cfg(target_pointer_width = "32")]
+    {
+        h2_32(hash)
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        ((hash >> 57) as u8) | 0x80
+    }
 }
 
 #[inline]
@@ -2181,5 +2198,26 @@ mod tests {
         for v in map.values_mut() {
             v.panic_on = usize::MAX;
         }
+    }
+
+    #[test]
+    fn h2_32_produces_diverse_fingerprints_for_32bit_truncated_fxhash() {
+        let mut seen = [false; 128];
+        let mut distinct = 0usize;
+        for i in 0..256u32 {
+            let key = format!("id-{i}");
+            let truncated = hash_val(&key) & 0xffff_ffff;
+            let fp = h2_32(truncated);
+            assert!(fp >= 0x80);
+            let slot = (fp - 0x80) as usize;
+            if !seen[slot] {
+                seen[slot] = true;
+                distinct += 1;
+            }
+        }
+        assert!(
+            distinct >= 64,
+            "expected diverse 7-bit h2 fingerprints on 32-bit hashes, got {distinct}"
+        );
     }
 }

@@ -2154,19 +2154,24 @@ impl LoroDoc {
             None => false,
         };
         let diff: JsValue = diff.into();
-        let arr: js_sys::Array = diff.into();
+        if !diff.is_array() {
+            return Err(JsValue::from_str("Expected an array"));
+        }
+        let arr = js_sys::Array::unchecked_from_js(diff);
+        let len = convert::js_array_len(&arr)?;
         let mut cid_to_events = FxHashMap::default();
-        let mut order = Vec::default();
-        for entry in js_sys::Array::iter(&arr) {
-            let entry = entry.unchecked_into::<js_sys::Array>();
-            let cid: ContainerID = entry
-                .get(0)
+        let mut order = Vec::with_capacity((len as usize).min(1024));
+        for i in 0..len {
+            let entry = convert::js_array_get(&arr, i)?
+                .dyn_into::<js_sys::Array>()
+                .map_err(|_| JsValue::from_str("Expected diff tuple array"))?;
+            let cid: ContainerID = convert::js_array_get(&entry, 0)?
                 .as_string()
                 .ok_or("Expected string key")?
                 .as_str()
                 .try_into()
                 .map_err(|_| "Failed to convert key")?;
-            let diff = js_diff_to_inner_diff(entry.get(1))?;
+            let diff = js_diff_to_inner_diff(convert::js_array_get(&entry, 1)?)?;
             order.push(cid.clone());
             cid_to_events.insert(cid, diff);
         }

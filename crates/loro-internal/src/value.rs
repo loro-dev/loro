@@ -648,12 +648,21 @@ pub mod wasm {
                 return Err("Expected an array".to_string());
             }
 
-            let array = js_sys::Array::from(value);
-            let mut diff = Vec::new();
+            let len_val = js_sys::Reflect::get(value, &JsValue::from_str("length"))
+                .map_err(|e| format!("Failed to read array length: {e:?}"))?;
+            let Some(len_f64) = len_val.as_f64() else {
+                return Err("Expected array length to be a number".to_string());
+            };
+            if !len_f64.is_finite() || len_f64 < 0.0 || len_f64 > u32::MAX as f64 {
+                return Err("Array length out of range".to_string());
+            }
+            let len = len_f64 as u32;
+            let mut diff = Vec::with_capacity((len as usize).min(1024));
 
-            for i in 0..array.length() {
-                let item = array.get(i);
-                if !item.is_object() {
+            for i in 0..len {
+                let item = js_sys::Reflect::get(value, &JsValue::from_f64(i as f64))
+                    .map_err(|e| format!("Failed to read item at index {i}: {e:?}"))?;
+                if !item.is_object() || item.is_null() {
                     return Err(format!("Item at index {i} is not an object"));
                 }
 

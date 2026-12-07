@@ -1283,4 +1283,155 @@ describe("JS interop safety & JsonSchema undefined/edge inputs", () => {
     map.free();
     doc.free();
   });
+
+  it("rejects out-of-safe-range i64 on exportJsonUpdates/exportJsonInIdSpan and accepts safe edges and -0 in JsonSchema", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId("1");
+    const safeJson = JSON.stringify({
+      schema_version: 1,
+      start_version: {},
+      peers: ["1"],
+      changes: [
+        {
+          id: "0@0",
+          timestamp: 100,
+          deps: [],
+          lamport: 0,
+          msg: null,
+          ops: [
+            {
+              container: "cid:root-m:Map",
+              counter: 0,
+              content: { type: "insert", key: "max", value: 9007199254740991 },
+            },
+            {
+              container: "cid:root-m:Map",
+              counter: 1,
+              content: { type: "insert", key: "min", value: -9007199254740991 },
+            },
+          ],
+        },
+      ],
+    });
+    doc.importJsonUpdates(safeJson);
+    const exportedSafe = doc.exportJsonUpdates();
+    expect((exportedSafe.changes[0].ops[0].content as any).value).toBe(9007199254740991);
+    expect((exportedSafe.changes[0].ops[1].content as any).value).toBe(-9007199254740991);
+    const spanSafe = doc.exportJsonInIdSpan({ peer: "1", counter: 0, length: 2 });
+    expect((spanSafe[0].ops[0].content as any).value).toBe(9007199254740991);
+
+    for (const unsafeVal of ["9007199254740993", "-9007199254740993"]) {
+      const unsafeDoc = new LoroDoc();
+      const rawJson = `{"schema_version":1,"start_version":{},"peers":["1"],"changes":[{"id":"0@0","timestamp":0,"deps":[],"lamport":0,"msg":null,"ops":[{"container":"cid:root-m:Map","counter":0,"content":{"type":"insert","key":"big","value":${unsafeVal}}}]}]}`;
+      unsafeDoc.importJsonUpdates(rawJson);
+      expect(() => unsafeDoc.exportJsonUpdates()).toThrow(
+        /can't be represented as a JavaScript number/,
+      );
+      expect(() =>
+        unsafeDoc.exportJsonInIdSpan({ peer: "1", counter: 0, length: 1 }),
+      ).toThrow(/can't be represented as a JavaScript number/);
+      unsafeDoc.free();
+    }
+
+    const negZeroDoc = new LoroDoc();
+    const negZeroSchema = {
+      schema_version: 1,
+      start_version: {},
+      peers: ["1"],
+      changes: [
+        {
+          id: "0@0",
+          timestamp: -0,
+          deps: [],
+          lamport: -0,
+          msg: null,
+          ops: [
+            {
+              container: "cid:root-t:Text",
+              counter: -0,
+              content: { type: "insert", pos: -0, text: "hi" },
+            },
+          ],
+        },
+      ],
+    };
+    negZeroDoc.importJsonUpdates(negZeroSchema as any);
+    expect(negZeroDoc.toJSON().t).toBe("hi");
+    const redacted = redactJsonUpdates(negZeroSchema as any, { "1": [0, 2] });
+    expect((redacted.changes[0].ops[0].content as any).text).toBe("\uFFFD\uFFFD");
+    negZeroDoc.free();
+    doc.free();
+  });
+
+  it("keeps BigInt types for usize/isize fields in getOpsInChange", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId("1");
+    const text = doc.getText("text");
+    text.insert(0, "hello");
+    doc.commit();
+    text.delete(1, 2);
+    doc.commit();
+
+    const ops = doc.getOpsInChange({ peer: "1", counter: 0 }) as any[];
+    const insertOp = ops.find((op) => op.content?.List?.Insert);
+    const deleteOp = ops.find((op) => op.content?.List?.Delete);
+    expect(typeof insertOp.content.List.Insert.pos).toBe("bigint");
+    expect(insertOp.content.List.Insert.pos).toBe(0n);
+    expect(typeof insertOp.content.List.Insert.slice.RawStr.unicode_len).toBe("bigint");
+    expect(insertOp.content.List.Insert.slice.RawStr.unicode_len).toBe(5n);
+
+    expect(typeof deleteOp.content.List.Delete.span.pos).toBe("bigint");
+    expect(deleteOp.content.List.Delete.span.pos).toBe(1n);
+    expect(typeof deleteOp.content.List.Delete.span.signed_len).toBe("bigint");
+    expect(deleteOp.content.List.Delete.span.signed_len).toBe(2n);
+
+    text.free();
+    doc.free();
+  });
+
+  it("releases WasmRefCell borrows when applyDiff throws in outer array, text attributes, or tree diff", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("t");
+    const tree = doc.getTree("tr");
+
+    const throwingOuter: any[] = [];
+    Object.defineProperty(throwingOuter, 0, {
+      enumerable: true,
+      get() {
+        throw new Error("boom outer diff");
+      },
+    });
+    expect(() => doc.applyDiff(throwingOuter)).toThrow("boom outer diff");
+    doc.commit();
+
+    const throwingAttr = {};
+    Object.defineProperty(throwingAttr, "bold", {
+      enumerable: true,
+      get() {
+        throw new Error("boom text attr");
+      },
+    });
+    expect(() =>
+      doc.applyDiff([
+        [text.id, { type: "text", diff: [{ insert: "hi", attributes: throwingAttr }] }],
+      ]),
+    ).toThrow("boom text attr");
+    doc.commit();
+
+    const throwingTreeArr: any[] = [];
+    Object.defineProperty(throwingTreeArr, 0, {
+      enumerable: true,
+      get() {
+        throw new Error("boom tree diff");
+      },
+    });
+    expect(() =>
+      doc.applyDiff([[tree.id, { type: "tree", diff: throwingTreeArr }]]),
+    ).toThrow("boom tree diff");
+    doc.commit();
+
+    tree.free();
+    text.free();
+    doc.free();
+  });
 });

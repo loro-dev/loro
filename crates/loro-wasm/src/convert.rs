@@ -488,7 +488,27 @@ fn parse_delta_array<V: DeltaValue, A: DeltaAttr>(
 
 fn read_text_meta(obj: &Object) -> JsResult<TextMeta> {
     let js_meta = crate::js_get_prop(obj, "attributes")?;
-    Ok(TextMeta::try_from(&js_meta).unwrap_or_default())
+    if js_meta.is_null() || js_meta.is_undefined() {
+        return Ok(TextMeta::default());
+    }
+    let Some(meta_obj) = js_meta.dyn_ref::<Object>() else {
+        return Ok(TextMeta::default());
+    };
+    let entries = object_entries_checked(meta_obj)?;
+    let len = js_array_len(&entries)?;
+    let mut meta = TextMeta::default();
+    for i in 0..len {
+        let entry = js_array_get(&entries, i)?;
+        let entry_arr = entry
+            .dyn_ref::<Array>()
+            .ok_or_else(|| JsValue::from_str("Expected an array"))?;
+        let key = js_array_get(entry_arr, 0)?
+            .as_string()
+            .ok_or_else(|| JsValue::from_str("Expected a string key"))?;
+        let val = js_array_get(entry_arr, 1)?;
+        meta.0.insert(key, js_value_to_loro_value(&val)?);
+    }
+    Ok(meta)
 }
 
 pub(crate) fn js_value_to_text_diff(js: &JsValue) -> Result<TextDiff, JsValue> {
@@ -758,7 +778,9 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
                 } else if let Some(b) = val.as_bool() {
                     out.extend_from_slice(if b { b"true" } else { b"false" });
                 } else if let Some(n) = val.as_f64() {
-                    if n.is_finite() {
+                    if n == 0.0 {
+                        out.push(b'0');
+                    } else if n.is_finite() {
                         crate::json_write::write_json_f64_vec(&mut out, n)
                             .map_err(|()| JsValue::from_str("Failed to format number in JsonSchema"))?;
                     } else {
@@ -1011,7 +1033,7 @@ pub(crate) fn json_changes_to_js(changes: &[JsonChange], missing_as_null: bool) 
         };
         let obj = js_obj! {
             "id" => ch.id.to_string(),
-            "timestamp" => ch.timestamp as f64,
+            "timestamp" => i64_to_safe_js_number(ch.timestamp)?,
             "deps" => deps,
             "lamport" => ch.lamport,
             "msg" => msg,
@@ -1238,6 +1260,27 @@ fn bytes_seq_to_js(bytes: &[u8]) -> JsValue {
     arr.into()
 }
 
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+fn i64_to_safe_js_number(v: i64) -> JsResult<JsValue> {
+    if (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&v) {
+        Ok(JsValue::from_f64(v as f64))
+    } else {
+        Err(JsValue::from_str(&format!(
+            "{v} can't be represented as a JavaScript number"
+        )))
+    }
+}
+
+#[inline]
+fn usize_to_js(v: usize, bigints: bool) -> JsValue {
+    if bigints {
+        JsValue::from(BigInt::from(v as u64))
+    } else {
+        JsValue::from_f64(v as f64)
+    }
+}
+
 /// Serialize `LoroValue` to JS matching `serde_wasm_bindgen` options.
 fn loro_value_to_serde_js(
     root: &LoroValue,
@@ -1268,7 +1311,7 @@ fn loro_value_to_serde_js(
                 if bigints {
                     JsValue::from(BigInt::from(*i))
                 } else {
-                    JsValue::from_f64(*i as f64)
+                    i64_to_safe_js_number(*i)?
                 }
             }
             LoroValue::String(s) => JsValue::from_str(s),
@@ -1342,13 +1385,13 @@ fn write_owned_value_fields(
             Some(if bigints {
                 JsValue::from(BigInt::from(*v))
             } else {
-                JsValue::from_f64(*v as f64)
+                i64_to_safe_js_number(*v)?
             }),
         ),
         OwnedValue::F64(v) => ("f64", Some(JsValue::from_f64(*v))),
         OwnedValue::Str(s) => ("str", Some(JsValue::from_str(s))),
         OwnedValue::Binary(b) => ("binary", Some(bytes_seq_to_js(b))),
-        OwnedValue::ContainerIdx(idx) => ("container_idx", Some(JsValue::from_f64(*idx as f64))),
+        OwnedValue::ContainerIdx(idx) => ("container_idx", Some(usize_to_js(*idx, bigints))),
         OwnedValue::DeltaInt(v) => ("delta_int", Some(JsValue::from_f64(*v as f64))),
         OwnedValue::LoroValue(v) => (
             "loro_value",
@@ -1376,10 +1419,10 @@ fn write_owned_value_fields(
             "tree_move",
             Some(
                 js_obj! {
-                    "target_idx" => t.target_idx as f64,
+                    "target_idx" => usize_to_js(t.target_idx, bigints),
                     "is_parent_null" => t.is_parent_null,
-                    "parent_idx" => t.parent_idx as f64,
-                    "position" => t.position as f64,
+                    "parent_idx" => usize_to_js(t.parent_idx, bigints),
+                    "position" => usize_to_js(t.position, bigints),
                 }
                 .into(),
             ),
@@ -1388,12 +1431,12 @@ fn write_owned_value_fields(
             "raw_tree_move",
             Some(
                 js_obj! {
-                    "subject_peer_idx" => t.subject_peer_idx as f64,
+                    "subject_peer_idx" => usize_to_js(t.subject_peer_idx, bigints),
                     "subject_cnt" => t.subject_cnt,
                     "is_parent_null" => t.is_parent_null,
-                    "parent_peer_idx" => t.parent_peer_idx as f64,
+                    "parent_peer_idx" => usize_to_js(t.parent_peer_idx, bigints),
                     "parent_cnt" => t.parent_cnt,
-                    "position_idx" => t.position_idx as f64,
+                    "position_idx" => usize_to_js(t.position_idx, bigints),
                 }
                 .into(),
             ),
@@ -1406,9 +1449,9 @@ fn write_owned_value_fields(
             "list_move",
             Some(
                 js_obj! {
-                    "from" => *from as f64,
-                    "from_idx" => *from_idx as f64,
-                    "lamport" => *lamport as f64,
+                    "from" => usize_to_js(*from, bigints),
+                    "from_idx" => usize_to_js(*from_idx, bigints),
+                    "lamport" => usize_to_js(*lamport, bigints),
                 }
                 .into(),
             ),
@@ -1421,7 +1464,7 @@ fn write_owned_value_fields(
             "list_set",
             Some(
                 js_obj! {
-                    "peer_idx" => *peer_idx as f64,
+                    "peer_idx" => usize_to_js(*peer_idx, bigints),
                     "lamport" => *lamport,
                     "value" => loro_value_to_serde_js(value, true, maps_as_objects, bigints, missing_as_null)?,
                 }
@@ -1481,7 +1524,7 @@ pub(crate) fn remote_op_to_js(op: &RemoteOp<'_>) -> JsResult<JsValue> {
                         ListSlice::RawStr { str, unicode_len } => js_obj! {
                             "RawStr" => js_obj! {
                                 "str" => str.as_ref(),
-                                "unicode_len" => *unicode_len as f64,
+                                "unicode_len" => JsValue::from(BigInt::from(*unicode_len as u64)),
                             }
                         }
                         .into(),
@@ -1489,7 +1532,7 @@ pub(crate) fn remote_op_to_js(op: &RemoteOp<'_>) -> JsResult<JsValue> {
                     js_obj! {
                         "Insert" => js_obj! {
                             "slice" => slice_js,
-                            "pos" => *pos as f64,
+                            "pos" => JsValue::from(BigInt::from(*pos as u64)),
                         }
                     }
                     .into()
@@ -1498,8 +1541,8 @@ pub(crate) fn remote_op_to_js(op: &RemoteOp<'_>) -> JsResult<JsValue> {
                     "Delete" => js_obj! {
                         "id_start" => id_serde_to_js(del.id_start)?,
                         "span" => js_obj! {
-                            "pos" => del.span.pos as f64,
-                            "signed_len" => del.span.signed_len as f64,
+                            "pos" => JsValue::from(BigInt::from(del.span.pos as i64)),
+                            "signed_len" => JsValue::from(BigInt::from(del.span.signed_len as i64)),
                         },
                     }
                 }
