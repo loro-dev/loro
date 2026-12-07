@@ -190,19 +190,19 @@ fn ensure_no_regular_container_value(value: &LoroValue) -> LoroResult<()> {
     Ok(())
 }
 
-#[cfg_attr(not(feature = "min"), track_caller)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
 fn out_of_bound(pos: usize, len: usize) -> LoroError {
-    #[cfg(not(feature = "min"))]
+    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
     let info = {
         let loc = std::panic::Location::caller();
         crate::utils::source_position_info!(loc.file(), loc.line())
     };
-    #[cfg(feature = "min")]
+    #[cfg(all(target_arch = "wasm32", feature = "min"))]
     let info = crate::utils::source_position_info!("", 0);
     LoroError::OutOfBound { pos, len, info }
 }
 
-#[cfg_attr(not(feature = "min"), track_caller)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
 fn checked_range_end(pos: usize, len: usize, container_len: usize) -> LoroResult<usize> {
     let Some(end) = pos.checked_add(len) else {
         return Err(out_of_bound(usize::MAX, container_len));
@@ -2776,7 +2776,7 @@ fn str_pos_metrics(s: &str, pos: usize, pos_type: PosType) -> Option<StrPosMetri
     None
 }
 
-#[cfg_attr(not(feature = "min"), track_caller)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
 fn text_boundary_error(pos: usize, pos_type: PosType) -> LoroError {
     match normalize_pos_type(pos_type) {
         PosType::Bytes => LoroError::UTF8InUnicodeCodePoint { pos },
@@ -2787,7 +2787,7 @@ fn text_boundary_error(pos: usize, pos_type: PosType) -> LoroError {
 
 // These read from the cached string value and only scan up to the requested
 // positions. The full length is counted only to report an error.
-#[cfg_attr(not(feature = "min"), track_caller)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
 fn text_char_at(s: &str, pos: usize, pos_type: PosType) -> LoroResult<char> {
     if let Some(m) = str_pos_metrics(s, pos, pos_type) {
         if let Some(c) = s[m.byte..].chars().next() {
@@ -2797,7 +2797,7 @@ fn text_char_at(s: &str, pos: usize, pos_type: PosType) -> LoroResult<char> {
     Err(out_of_bound(pos, text_len(s, pos_type).unwrap_or(0)))
 }
 
-#[cfg_attr(not(feature = "min"), track_caller)]
+#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
 fn text_slice(s: &str, start: usize, end: usize, pos_type: PosType) -> LoroResult<String> {
     if end < start {
         return Err(LoroError::EndIndexLessThanStartIndex { start, end });

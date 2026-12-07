@@ -67,8 +67,7 @@ unsafe fn sift_down_raw(
     elem_size: usize,
     cmp: &mut dyn FnMut(*const u8, *const u8) -> Ordering,
 ) {
-    loop {
-        let left = root * 2 + 1;
+    while let Some(left) = root.checked_mul(2).and_then(|x| x.checked_add(1)) {
         if left >= end {
             break;
         }
@@ -108,7 +107,7 @@ pub(crate) unsafe fn heapsort_raw(
     elem_size: usize,
     cmp: &mut dyn FnMut(*const u8, *const u8) -> Ordering,
 ) {
-    if len <= 1 {
+    if elem_size == 0 || len <= 1 {
         return;
     }
     if len <= 16 {
@@ -237,6 +236,9 @@ pub fn sort_by<T, F>(slice: &mut [T], mut compare: F)
 where
     F: FnMut(&T, &T) -> Ordering,
 {
+    if core::mem::size_of::<T>() == 0 {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     slice.sort_by(&mut compare);
     #[cfg(target_arch = "wasm32")]
@@ -308,6 +310,9 @@ pub fn sort_unstable_by<T, F>(slice: &mut [T], mut compare: F)
 where
     F: FnMut(&T, &T) -> Ordering,
 {
+    if core::mem::size_of::<T>() == 0 {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     slice.sort_unstable_by(&mut compare);
     #[cfg(target_arch = "wasm32")]

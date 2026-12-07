@@ -978,7 +978,7 @@ unsafe fn unreachable_hash(_: *const u8) -> u64 {
     unreachable!("drop_all must never hash entries")
 }
 
-impl<K: Eq + Hash, V> Default for CompactHashMap<K, V> {
+impl<K, V> Default for CompactHashMap<K, V> {
     #[inline]
     fn default() -> Self {
         Self::new()
@@ -1777,7 +1777,7 @@ impl<T: Eq + Hash> CompactHashSet<T> {
     }
 }
 
-impl<T: Eq + Hash> Default for CompactHashSet<T> {
+impl<T> Default for CompactHashSet<T> {
     #[inline]
     fn default() -> Self {
         Self::new()

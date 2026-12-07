@@ -1968,6 +1968,7 @@ dependencies = [
  "loro-internal 1.20.0",
  "loro-rle 1.6.0",
  "parking_lot",
+ "ryu",
  "serde",
  "serde_json",
  "tracing",

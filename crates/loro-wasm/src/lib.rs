@@ -1913,19 +1913,7 @@ impl LoroDoc {
             self.doc
                 .with_barrier(|| self.doc.export_json_in_id_span(id_span))
         };
-        let s = serde_json::to_string(&json)
-            .map_err(|e| JsValue::from_str(&format!("Failed to serialize JsonChange: {e}")))?;
-        let v = js_sys::JSON::parse(&s)?;
-        if let Some(arr) = v.dyn_ref::<Array>() {
-            let msg_key = JsValue::from_str("msg");
-            for (i, ch) in json.iter().enumerate() {
-                if ch.msg.is_none() {
-                    let el = arr.get(i as u32);
-                    Reflect::set(&el, &msg_key, &JsValue::UNDEFINED)?;
-                }
-            }
-        }
-        Ok(v)
+        convert::json_changes_to_js(&json, false)
     }
 
     /// Import updates from the JSON format.
@@ -4330,32 +4318,36 @@ impl ChangeModifier {
 
 #[cfg(feature = "json-schema")]
 fn js_value_to_version_range(value: JsValue) -> JsResult<VersionRange> {
-    let obj = js_sys::Object::from(value);
-    let entries = js_sys::Object::entries(&obj);
+    if !value.is_object() || value.is_null() || value.is_array() {
+        return Err(JsValue::from_str("Version range must be an object"));
+    }
+    let obj = js_sys::Object::unchecked_from_js(value);
+    let entries = convert::object_entries_checked(&obj)?;
+    let entries_len = convert::js_array_len(&entries)?;
     let mut range = VersionRange::new();
 
-    for i in 0..entries.length() {
-        let entry = entries.get(i);
-        let key_value = js_sys::Array::from(&entry);
+    for i in 0..entries_len {
+        let key_value = convert::js_array_get(&entries, i)?
+            .dyn_into::<Array>()
+            .map_err(|_| JsValue::from_str("Invalid version range entry"))?;
 
-        let peer_str = key_value
-            .get(0)
+        let peer_str = convert::js_array_get(&key_value, 0)?
             .as_string()
             .ok_or_else(|| JsValue::from_str("Version range peer key must be a string"))?;
 
-        let range_array = js_sys::Array::from(&key_value.get(1));
-        if range_array.length() != 2 {
+        let range_array = convert::js_array_get(&key_value, 1)?
+            .dyn_into::<Array>()
+            .map_err(|_| JsValue::from_str("Version range must be [start, end]"))?;
+        if convert::js_array_len(&range_array)? != 2 {
             return Err(JsValue::from_str("Version range must be [start, end]"));
         }
 
-        let start = range_array
-            .get(0)
+        let start = convert::js_array_get(&range_array, 0)?
             .as_f64()
             .ok_or_else(|| JsValue::from_str("Range start must be a number"))?
             as Counter;
 
-        let end = range_array
-            .get(1)
+        let end = convert::js_array_get(&range_array, 1)?
             .as_f64()
             .ok_or_else(|| JsValue::from_str("Range end must be a number"))?
             as Counter;

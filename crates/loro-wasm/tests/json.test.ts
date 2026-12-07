@@ -8,6 +8,7 @@ import {
   TextOp,
   LoroTree,
   isContainerId,
+  redactJsonUpdates,
   Value,
   Container,
 } from "../bundler/index";
@@ -1084,6 +1085,202 @@ describe("JS interop safety & JsonSchema undefined/edge inputs", () => {
     ).toThrow(/fractional index/);
 
     expect(doc.getTree("tree").nodes().length).toBe(1);
+    doc.free();
+  });
+
+  it("does not invoke Number.prototype.toString while holding Rust locks", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("x", 1.5);
+    map.set("i", 42);
+    doc.commit();
+
+    const orig = Number.prototype.toString;
+    let called = false;
+    Number.prototype.toString = function (...args: any[]) {
+      called = true;
+      map.set("reenter", 1);
+      return orig.apply(this, args as any);
+    };
+    try {
+      expect(doc.toJSON()).toStrictEqual({ m: { x: 1.5, i: 42 } });
+      expect(JSON.parse(doc.toContainerTreeJson())).toStrictEqual(
+        doc.toContainerTree(),
+      );
+      expect(called).toBe(false);
+    } finally {
+      Number.prototype.toString = orig;
+    }
+
+    map.set("after", 2);
+    doc.commit();
+    expect(doc.toJSON()).toStrictEqual({ m: { x: 1.5, i: 42, after: 2 } });
+    map.free();
+    doc.free();
+  });
+
+  it("preserves non-finite floats in exportJsonUpdates and exportJsonInIdSpan", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId("1");
+    const m = doc.getMap("m");
+    m.set("inf", Infinity);
+    m.set("ninf", -Infinity);
+    m.set("nan", NaN);
+    m.set("neg0", -0);
+    doc.commit();
+
+    const exported = doc.exportJsonUpdates() as any;
+    expect(exported.changes[0].msg).toBeNull();
+    const exportedVals = Object.fromEntries(
+      exported.changes[0].ops.map((op: any) => [
+        op.content.key,
+        op.content.value,
+      ]),
+    );
+    expect(exportedVals.inf).toBe(Infinity);
+    expect(exportedVals.ninf).toBe(-Infinity);
+    expect(Number.isNaN(exportedVals.nan)).toBe(true);
+
+    const spanChanges = doc.exportJsonInIdSpan({
+      peer: "1",
+      counter: 0,
+      length: 4,
+    }) as any[];
+    expect(spanChanges).toHaveLength(1);
+    expect(spanChanges[0].msg).toBeUndefined();
+    const spanVals = Object.fromEntries(
+      spanChanges[0].ops.map((op: any) => [op.content.key, op.content.value]),
+    );
+    expect(spanVals.inf).toBe(Infinity);
+    expect(spanVals.ninf).toBe(-Infinity);
+    expect(Number.isNaN(spanVals.nan)).toBe(true);
+    doc.free();
+  });
+
+  it("preserves getOpsInChange Future/Unknown shapes and accepts Uint8Array in UnknownOp.data", () => {
+    const schema = {
+      schema_version: 1,
+      start_version: new Map(),
+      peers: ["1"],
+      changes: [
+        {
+          id: "0@0",
+          timestamp: 0,
+          deps: [],
+          lamport: 0,
+          msg: null,
+          ops: [
+            {
+              container: "cid:root-map:Map",
+              counter: 0,
+              content: {
+                type: "insert",
+                key: "secret",
+                value: "redact-me",
+              },
+            },
+            {
+              container: "cid:root-unknown:Unknown(99)",
+              counter: 1,
+              content: {
+                type: "unknown",
+                prop: 7,
+                value_type: "Unknown",
+                value: { kind: 99, data: new Uint8Array([1, 2, 3]) },
+              },
+            },
+            {
+              container: "cid:root-unknown:Unknown(99)",
+              counter: 2,
+              content: {
+                type: "unknown",
+                prop: 8,
+                value_type: "loro_value",
+                value: { bin: new Uint8Array([4, 5]), nil: null },
+              },
+            },
+          ],
+        },
+      ],
+    } as any;
+
+    // Non-overlapping range redacts the map op while preserving UnknownOp Uint8Array data.
+    const redacted = redactJsonUpdates(schema, { "1": [0, 1] }) as any;
+    expect(redacted.changes[0].ops[0].content.value).toBeNull();
+    expect(redacted.changes[0].ops[1].content.value).toStrictEqual({
+      kind: 99,
+      data: [1, 2, 3],
+    });
+    expect(() => redactJsonUpdates(schema, { "1": [1, 2] })).toThrow(
+      /unknown operation type/,
+    );
+
+    const doc = new LoroDoc();
+    doc.importJsonUpdates(schema);
+    const ops = doc.getOpsInChange({ peer: "1", counter: 0 }) as any[];
+    expect(ops).toHaveLength(3);
+
+    const unknownOwned = ops[1].content.Unknown.value;
+    expect(unknownOwned instanceof Map).toBe(false);
+    expect(unknownOwned).toStrictEqual({
+      value_type: "Unknown",
+      value: { kind: 99, data: [1, 2, 3] },
+    });
+
+    const loroValOwned = ops[2].content.Unknown.value;
+    expect(loroValOwned instanceof Map).toBe(false);
+    expect(loroValOwned.value_type).toBe("loro_value");
+    expect(loroValOwned.value instanceof Map).toBe(true);
+    expect(loroValOwned.value.get("bin")).toBe("🦜:binary:BAU=");
+    expect(loroValOwned.value.get("nil")).toBeUndefined();
+    doc.free();
+  });
+
+  it("releases WasmRefCell borrows when applyDiff or redactJsonUpdates throws", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("k", "v");
+    doc.commit();
+
+    const throwingMapDiff = {};
+    Object.defineProperty(throwingMapDiff, "bad", {
+      enumerable: true,
+      get() {
+        throw new Error("boom diff map");
+      },
+    });
+    expect(() =>
+      doc.applyDiff([[map.id, { type: "map", updated: throwingMapDiff }]]),
+    ).toThrow("boom diff map");
+
+    const throwingListArr: any[] = [];
+    Object.defineProperty(throwingListArr, 0, {
+      enumerable: true,
+      get() {
+        throw new Error("boom diff list");
+      },
+    });
+    const list = doc.getList("l");
+    expect(() =>
+      doc.applyDiff([
+        [list.id, { type: "list", diff: [{ insert: throwingListArr }] }],
+      ]),
+    ).toThrow("boom diff list");
+
+    const exported = doc.exportJsonUpdates();
+    const throwingRange = {};
+    Object.defineProperty(throwingRange, "1", {
+      enumerable: true,
+      get() {
+        throw new Error("boom version range");
+      },
+    });
+    expect(() =>
+      redactJsonUpdates(exported, throwingRange as any),
+    ).toThrow("boom version range");
+
+    list.free();
+    map.free();
     doc.free();
   });
 });

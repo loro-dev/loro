@@ -260,9 +260,49 @@ mod json_schema_serde {
         value: LoroValue,
     }
 
+    fn deserialize_bytes_or_base64<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Arc<Vec<u8>>, D::Error> {
+        use serde::de::{Error, SeqAccess, Visitor};
+        struct BytesOrBase64Visitor;
+        impl<'de> Visitor<'de> for BytesOrBase64Visitor {
+            type Value = Arc<Vec<u8>>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a byte array or binary string")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    vec.push(b);
+                }
+                Ok(Arc::new(vec))
+            }
+
+            fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(Arc::new(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(Arc::new(v))
+            }
+
+            fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
+                let b64 = v.strip_prefix(loro_common::LORO_BINARY_PREFIX).ok_or_else(|| {
+                    E::custom("expected byte sequence or 🦜:binary:... string")
+                })?;
+                let bytes = loro_common::decode_loro_binary_base64(b64).map_err(E::custom)?;
+                Ok(Arc::new(bytes))
+            }
+        }
+        d.deserialize_any(BytesOrBase64Visitor)
+    }
+
     #[derive(Deserialize)]
     struct OwnedUnknownDe {
         kind: u8,
+        #[serde(deserialize_with = "deserialize_bytes_or_base64")]
         data: Arc<Vec<u8>>,
     }
 
@@ -383,7 +423,7 @@ mod json_schema_serde {
                 OwnedValueTag::I64 => OwnedValue::I64(i64::deserialize(d)?),
                 OwnedValueTag::F64 => OwnedValue::F64(f64::deserialize(d)?),
                 OwnedValueTag::Str => OwnedValue::Str(Arc::<String>::deserialize(d)?),
-                OwnedValueTag::Binary => OwnedValue::Binary(Arc::<Vec<u8>>::deserialize(d)?),
+                OwnedValueTag::Binary => OwnedValue::Binary(deserialize_bytes_or_base64(d)?),
                 OwnedValueTag::ContainerIdx => OwnedValue::ContainerIdx(usize::deserialize(d)?),
                 OwnedValueTag::DeltaInt => OwnedValue::DeltaInt(i32::deserialize(d)?),
                 OwnedValueTag::LoroValue => OwnedValue::LoroValue(LoroValue::deserialize(d)?),
@@ -1859,5 +1899,29 @@ mod tests {
         assert!(reader
             .read_value_content(LoroValueKind::Map, &[], ID::new(1, 0))
             .is_err());
+    }
+
+    #[cfg(feature = "json-schema")]
+    #[test]
+    fn owned_unknown_deserializes_byte_array_and_binary_string() {
+        let from_seq: OwnedValue = serde_json::from_str(
+            r#"{"value_type":"Unknown","value":{"kind":99,"data":[1,2,3]}}"#,
+        )
+        .unwrap();
+        let from_b64: OwnedValue = serde_json::from_str(
+            r#"{"value_type":"Unknown","value":{"kind":99,"data":"🦜:binary:AQID"}}"#,
+        )
+        .unwrap();
+        let expected = OwnedValue::Future(OwnedFutureValue::Unknown {
+            kind: 99,
+            data: Arc::new(vec![1, 2, 3]),
+        });
+        assert_eq!(from_seq, expected);
+        assert_eq!(from_b64, expected);
+
+        assert!(serde_json::from_str::<OwnedValue>(
+            r#"{"value_type":"Unknown","value":{"kind":99,"data":"hello"}}"#
+        )
+        .is_err());
     }
 }

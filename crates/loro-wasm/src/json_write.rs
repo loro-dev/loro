@@ -1,9 +1,6 @@
 //! Lightweight RFC 8259 JSON formatting helpers that do not pull `serde_json`
 //! into `loro-wasm` read paths.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::fmt::{self, Write};
-
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Write `s` as a JSON string literal through `emit` without pulling in `serde_json`.
@@ -74,47 +71,20 @@ pub(crate) fn write_json_i64(v: i64, emit: &mut dyn FnMut(&[u8]) -> Result<(), (
     emit(&buf[i..])
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-struct EmitFmt<'a> {
-    emit: &'a mut dyn FnMut(&[u8]) -> Result<(), ()>,
-    err: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Write for EmitFmt<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        if self.err {
-            return Err(fmt::Error);
-        }
-        if (self.emit)(s.as_bytes()).is_err() {
-            self.err = true;
-            return Err(fmt::Error);
-        }
-        Ok(())
-    }
-}
-
 /// Write a finite `f64` as a JSON number via `emit`. Returns `Err(())` for NaN/Inf.
 pub(crate) fn write_json_f64(v: f64, emit: &mut dyn FnMut(&[u8]) -> Result<(), ()>) -> Result<(), ()> {
     if !v.is_finite() {
         return Err(());
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        if v == 0.0 {
-            return emit(if v.is_sign_negative() { b"-0" } else { b"0" });
-        }
-        let s: String = js_sys::Number::from(v)
-            .to_string(10)
-            .map_err(|_| ())?
-            .into();
-        emit(s.as_bytes())
+    if v == 0.0 {
+        return emit(if v.is_sign_negative() { b"-0" } else { b"0" });
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut sink = EmitFmt { emit, err: false };
-        fmt::write(&mut sink, format_args!("{v}")).map_err(|_| ())
+    const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
+    if v.fract() == 0.0 && (-MAX_SAFE_INT_F64..=MAX_SAFE_INT_F64).contains(&v) {
+        return write_json_i64(v as i64, emit);
     }
+    let mut buf = ryu::Buffer::new();
+    emit(buf.format_finite(v).as_bytes())
 }
 
 #[inline]

@@ -36,8 +36,18 @@ impl From<CompressionType> for u8 {
     }
 }
 
-const DEFAULT_MAX_BLOCK_SIZE: usize = 64 * 1024;
 const MAX_DICT_SIZE: usize = 64 * 1024;
+
+#[inline]
+fn select_block_size(len: usize) -> (usize, u8) {
+    if len > 256 * 1024 {
+        (4 * 1024 * 1024, 7 << 4)
+    } else if len > 64 * 1024 {
+        (256 * 1024, 5 << 4)
+    } else {
+        (64 * 1024, 4 << 4)
+    }
+}
 
 pub fn compress(w: &mut Vec<u8>, data: &[u8], compression_type: CompressionType) {
     match compression_type {
@@ -45,21 +55,22 @@ pub fn compress(w: &mut Vec<u8>, data: &[u8], compression_type: CompressionType)
             w.extend_from_slice(data);
         }
         CompressionType::LZ4 => {
-            // Standard LZ4 frame header matching `lz4_flex::frame::FrameEncoder::new`:
-            // magic (4B LE), FLG = 0x60 (v01 + independent blocks), BD = 0x40 (64 KiB max block),
+            // Standard LZ4 frame header matching `lz4_flex::frame::FrameEncoder::new`
+            // (`BlockSize::from_buf_length` selects 64 KiB / 256 KiB / 4 MiB blocks):
+            // magic (4B LE), FLG = 0x60 (v01 + independent blocks), BD = block size code,
             // HC = (xxh32([FLG, BD], 0) >> 8) as u8.
             const FLG: u8 = FLG_SUPPORTED_VERSION_BITS | FLG_INDEPENDENT_BLOCKS;
-            const BD: u8 = 4 << 4;
+            let (max_block_size, bd) = select_block_size(data.len());
             w.extend_from_slice(&LZ4F_MAGIC_NUMBER.to_le_bytes());
             w.push(FLG);
-            w.push(BD);
-            let hc = (xxhash_rust::xxh32::xxh32(&[FLG, BD], 0) >> 8) as u8;
+            w.push(bd);
+            let hc = (xxhash_rust::xxh32::xxh32(&[FLG, bd], 0) >> 8) as u8;
             w.push(hc);
 
             if !data.is_empty() {
-                let first_len = data.len().min(DEFAULT_MAX_BLOCK_SIZE);
+                let first_len = data.len().min(max_block_size);
                 let mut scratch = vec![0u8; lz4_flex::block::get_maximum_output_size(first_len)];
-                for chunk in data.chunks(DEFAULT_MAX_BLOCK_SIZE) {
+                for chunk in data.chunks(max_block_size) {
                     let needed = lz4_flex::block::get_maximum_output_size(chunk.len());
                     if scratch.len() < needed {
                         scratch.resize(needed, 0);
@@ -676,5 +687,46 @@ mod tests {
         let mut ok_out = Vec::new();
         decompress_slice(&mut ok_out, &compressed, CompressionType::LZ4).unwrap();
         assert_eq!(ok_out, b"hello after malformed");
+    }
+
+    #[test]
+    fn compresses_large_cross_64k_repetitive_payload_with_4mib_block() {
+        use std::io::Read;
+
+        // 48 KiB incompressible pattern repeated 20x (~960 KiB): 64 KiB independent blocks
+        // only compress 16 KiB of each 64 KiB slice before resetting, whereas a 4 MiB block
+        // matches every repeat after the first 48 KiB within LZ4's 64 KiB offset window.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut pattern = vec![0u8; 48 * 1024];
+        for b in &mut pattern {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state >> 24) as u8;
+        }
+        let raw: Vec<u8> = std::iter::repeat_n(&pattern, 20)
+            .flat_map(|s| s.iter().copied())
+            .collect();
+        assert_eq!(raw.len(), 960 * 1024);
+
+        let mut compressed = Vec::new();
+        compress(&mut compressed, &raw, CompressionType::LZ4);
+        assert_eq!(compressed[5], 7 << 4);
+        assert!(
+            compressed.len() < raw.len() / 5,
+            "expected cross-64K repetition compression, got {} of {} bytes",
+            compressed.len(),
+            raw.len()
+        );
+
+        let mut fast_out = Vec::new();
+        decompress_slice(&mut fast_out, &compressed, CompressionType::LZ4).unwrap();
+        assert_eq!(fast_out, raw);
+
+        let mut ref_out = Vec::new();
+        lz4_flex::frame::FrameDecoder::new(compressed.as_slice())
+            .read_to_end(&mut ref_out)
+            .unwrap();
+        assert_eq!(ref_out, raw);
     }
 }
