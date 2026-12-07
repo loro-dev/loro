@@ -179,8 +179,7 @@ impl FutureInnerContent {
 }
 
 // Note: It will be encoded into binary format, so the order of its fields should not be changed.
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
-#[derive(EnumAsInner, Clone, PartialEq)]
+#[derive(EnumAsInner, Debug, Clone, PartialEq)]
 pub enum RawOpContent<'a> {
     Map(MapSet),
     List(ListOp<'a>),
@@ -191,13 +190,6 @@ pub enum RawOpContent<'a> {
         prop: i32,
         value: OwnedValue,
     },
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "min"))]
-impl std::fmt::Debug for RawOpContent<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("")
-    }
 }
 
 impl RawOpContent<'_> {

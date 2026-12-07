@@ -13,7 +13,6 @@ use loro_internal::encoding::{
 };
 use loro_internal::event::{Diff, ListDeltaMeta, ListDiff, TextDiff, TextMeta};
 use loro_internal::handler::{Handler, TextDelta, ValueOrHandler};
-#[cfg(feature = "json-schema")]
 use loro_internal::{
     json::{
         FutureOp, JsonChange, JsonOp, JsonOpContent, JsonSchema, ListOp as JsonListOp,
@@ -27,7 +26,6 @@ use loro_internal::version::VersionRange;
 use loro_internal::{Counter, CounterSpan, FxHashMap, ListDiffItem, StringSlice};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 
-#[cfg(feature = "json-schema")]
 use crate::{JsIdSpan, JsJsonSchema, JsJsonSchemaOrString};
 use crate::{
     frontiers_to_ids, is_non_neg_int, js_set, Container, Cursor, JsContainer, JsImportBlobMetadata,
@@ -76,9 +74,6 @@ where
 
 fn js_wbg_object_kind(js: &JsValue) -> JsResult<(u32, String)> {
     if !js.is_object() {
-        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-        return Err(JsValue::from_str("Value supplied is not an object"));
-        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         return Err(JsValue::from_str(&format!(
             "Value supplied is not an object, but {:?}",
             js
@@ -129,7 +124,6 @@ pub(crate) fn js_to_container(js: JsContainer) -> JsResult<Container> {
     Ok(for_each_wasm_container!(from_kind))
 }
 
-#[cfg(feature = "json-schema")]
 pub(crate) fn js_to_id_span(js: JsIdSpan) -> JsResult<IdSpan> {
     let value: JsValue = js.into();
     let peer = crate::js_get_prop(&value, "peer")?
@@ -150,9 +144,6 @@ pub(crate) fn js_to_version_vector(
     js: JsValue,
 ) -> JsResult<wasm_bindgen::__rt::RcRef<VersionVector>> {
     if !js.is_object() || js.is_null() || js.is_undefined() {
-        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-        return Err(JsValue::from_str("Value supplied is not an object"));
-        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         return Err(JsValue::from_str(&format!(
             "Value supplied is not an object, but {:?}",
             js
@@ -663,10 +654,8 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
     Err(JsValue::from_str("Unsupported value type"))
 }
 
-#[cfg(feature = "json-schema")]
 const MAX_JS_JSON_DEPTH: usize = 160;
 
-#[cfg(feature = "json-schema")]
 fn push_json_entries(
     entries: Array,
     depth: usize,
@@ -701,7 +690,6 @@ fn push_json_entries(
     Ok(())
 }
 
-#[cfg(feature = "json-schema")]
 enum JsonWork {
     Value {
         val: JsValue,
@@ -720,7 +708,6 @@ enum JsonWork {
     },
 }
 
-#[cfg(feature = "json-schema")]
 pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
     const VALUE_SIZE: usize = std::mem::size_of::<serde_json::Value>();
     const STEP_BYTES: usize = if VALUE_SIZE > 16 { VALUE_SIZE } else { 16 };
@@ -817,7 +804,6 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
 }
 
 /// Convert a JavaScript JsonSchema (or string) to Loro's internal JsonSchema
-#[cfg(feature = "json-schema")]
 pub(crate) fn js_json_schema_to_loro_json_schema(
     json: JsJsonSchemaOrString,
 ) -> JsResult<JsonSchema> {
@@ -856,7 +842,6 @@ pub(crate) fn js_json_schema_to_loro_json_schema(
     }
 }
 
-#[cfg(feature = "json-schema")]
 fn id_slice_to_js_strings<'a>(ids: impl Iterator<Item = &'a ID>) -> Array {
     let arr = Array::new();
     for id in ids {
@@ -865,7 +850,6 @@ fn id_slice_to_js_strings<'a>(ids: impl Iterator<Item = &'a ID>) -> Array {
     arr
 }
 
-#[cfg(feature = "json-schema")]
 fn json_values_to_js_array(vals: &[LoroValue], missing_as_null: bool) -> JsResult<Array> {
     let arr = Array::new_with_length(vals.len() as u32);
     for (i, v) in vals.iter().enumerate() {
@@ -877,7 +861,6 @@ fn json_values_to_js_array(vals: &[LoroValue], missing_as_null: bool) -> JsResul
     Ok(arr)
 }
 
-#[cfg(feature = "json-schema")]
 fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsResult<JsValue> {
     let missing_js = if missing_as_null {
         JsValue::NULL
@@ -1004,7 +987,6 @@ fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsRe
     Ok(obj.into())
 }
 
-#[cfg(feature = "json-schema")]
 fn json_op_to_js(op: &JsonOp, missing_as_null: bool) -> JsResult<JsValue> {
     Ok(js_obj! {
         "container" => op.container.to_string(),
@@ -1014,7 +996,6 @@ fn json_op_to_js(op: &JsonOp, missing_as_null: bool) -> JsResult<JsValue> {
     .into())
 }
 
-#[cfg(feature = "json-schema")]
 pub(crate) fn json_changes_to_js(changes: &[JsonChange], missing_as_null: bool) -> JsResult<JsValue> {
     let arr = Array::new_with_length(changes.len() as u32);
     for (i, ch) in changes.iter().enumerate() {
@@ -1042,7 +1023,6 @@ pub(crate) fn json_changes_to_js(changes: &[JsonChange], missing_as_null: bool) 
 }
 
 /// Convert Loro's internal JsonSchema to JavaScript JsonSchema
-#[cfg(feature = "json-schema")]
 pub(crate) fn loro_json_schema_to_js_json_schema(
     json_schema: JsonSchema,
 ) -> JsResult<JsJsonSchema> {

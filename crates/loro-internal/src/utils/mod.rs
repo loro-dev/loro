@@ -7,20 +7,11 @@ pub(crate) mod utf16;
 
 use bytes::Bytes;
 
-#[cfg(not(all(target_arch = "wasm32", feature = "min")))]
 #[inline(never)]
 pub(crate) fn source_position_info_impl(file: &str, line: u32) -> Box<str> {
     format!("Position: {file}:{line}").into_boxed_str()
 }
 
-#[cfg(all(target_arch = "wasm32", feature = "min"))]
-macro_rules! source_position_info {
-    ($file:expr, $line:expr) => {
-        Box::<str>::default()
-    };
-}
-
-#[cfg(not(all(target_arch = "wasm32", feature = "min")))]
 macro_rules! source_position_info {
     ($file:expr, $line:expr) => {
         $crate::utils::source_position_info_impl($file, $line)

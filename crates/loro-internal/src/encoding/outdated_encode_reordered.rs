@@ -20,7 +20,6 @@ use crate::{
 
 use super::value::{Value, ValueDecodedArenasTrait};
 
-#[cfg(feature = "json-schema")]
 pub(crate) use crate::encoding::value_register::ValueRegister;
 
 #[allow(unused_imports)]

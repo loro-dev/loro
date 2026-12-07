@@ -1,4 +1,3 @@
-#[cfg(feature = "json-schema")]
 use crate::encoding::json_schema::{encode_change, export_json_in_id_span};
 pub use crate::encoding::ExportMode;
 use crate::kv_store::SharedBlockCache;
@@ -42,11 +41,8 @@ use crate::{
     ChangeMeta, DocDiff, HandlerTrait, InternalString, ListHandler, LoroDoc, LoroError, MapHandler,
     VersionVector,
 };
-#[cfg(feature = "json-schema")]
 use crate::change::ChangeRef;
-#[cfg(feature = "json-schema")]
 use crate::encoding::json_schema::{encode_change_to_json, json::JsonSchema};
-#[cfg(feature = "json-schema")]
 use crate::json::JsonChange;
 use crate::lock::LockKind;
 use crate::{lock::LoroMutexGuard, pre_commit::PreCommitCallback};
@@ -1590,7 +1586,6 @@ impl LoroDoc {
     /// Import the json schema updates.
     ///
     /// only supports backward compatibility but not forward compatibility.
-    #[cfg(feature = "json-schema")]
     #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(skip_all))]
     pub fn import_json_updates<T: TryInto<JsonSchema>>(&self, json: T) -> LoroResult<ImportStatus> {
         let json = json.try_into().map_err(|_| LoroError::InvalidJsonSchema)?;
@@ -1607,7 +1602,6 @@ impl LoroDoc {
         })
     }
 
-    #[cfg(feature = "json-schema")]
     pub fn export_json_updates(
         &self,
         start_vv: &VersionVector,
@@ -1617,7 +1611,6 @@ impl LoroDoc {
         self.try_export_json_updates(start_vv, end_vv, with_peer_compression)
     }
 
-    #[cfg(feature = "json-schema")]
     pub fn try_export_json_updates(
         &self,
         start_vv: &VersionVector,
@@ -1656,7 +1649,6 @@ impl LoroDoc {
         })
     }
 
-    #[cfg(feature = "json-schema")]
     pub fn export_json_in_id_span(&self, id_span: IdSpan) -> Vec<JsonChange> {
         let oplog = self.oplog.lock();
         let mut changes = export_json_in_id_span(&oplog, id_span);
@@ -1723,7 +1715,6 @@ impl LoroDoc {
         self.get_by_path(&path)
     }
 
-    #[cfg(feature = "json-schema")]
     pub fn get_uncommitted_ops_as_json(&self) -> Option<JsonSchema> {
         let arena = &self.arena;
         let txn = self.txn.lock();
@@ -1982,9 +1973,6 @@ impl LoroDoc {
                 }
                 for (node, by) in tree_placed_by.iter() {
                     if let Some((_, at_deps)) = placed_at_deps.get(node) {
-                        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                        assert_eq!(by, at_deps);
-                        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                         assert_eq!(
                             by, at_deps,
                             "the recorded placement of {node:?} differs from the checkout's"
@@ -4371,11 +4359,6 @@ impl LoroDoc {
             .dag
             .try_frontiers_to_vv(&state.frontiers)?
             .ok_or_else(|| {
-                #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                return LoroError::NotFoundError(
-                    "Cannot find the current state version".into(),
-                );
-                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                 LoroError::NotFoundError(
                     format!(
                         "Cannot find the current state version {:?}",
@@ -4385,11 +4368,6 @@ impl LoroDoc {
                 )
             })?;
         let Some(after) = &oplog.dag.try_frontiers_to_vv(&frontiers)? else {
-            #[cfg(all(target_arch = "wasm32", feature = "min"))]
-            return Err(LoroError::NotFoundError(
-                "Cannot find the specified version".into(),
-            ));
-            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             return Err(LoroError::NotFoundError(
                 format!("Cannot find the specified version {:?}", frontiers).into_boxed_str(),
             ));
@@ -5000,11 +4978,6 @@ fn frontiers_to_vv_or_not_found(oplog: &OpLog, frontiers: &Frontiers) -> LoroRes
                     return Err(LoroError::FrontiersNotFound(id));
                 }
             }
-            #[cfg(all(target_arch = "wasm32", feature = "min"))]
-            return Err(LoroError::NotFoundError(
-                "Cannot find the specified version".into(),
-            ));
-            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             Err(LoroError::NotFoundError(
                 format!("Cannot find the specified version {frontiers:?}").into_boxed_str(),
             ))
@@ -5237,9 +5210,6 @@ impl LoroDoc {
             .insert(cid.clone());
         if let Err(e) = h.clear() {
             self.config.deleted_root_containers.lock().remove(&cid);
-            #[cfg(all(target_arch = "wasm32", feature = "min"))]
-            eprintln!("Failed to clear handler: {e}");
-            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             eprintln!("Failed to clear handler: {:?}", e);
         }
     }
@@ -8492,7 +8462,6 @@ impl LoroDoc {
         self.preflight_global_watermark_for_import(len, include_buffer_alloc)
     }
 
-    #[cfg(feature = "json-schema")]
     fn check_import_json_limit(&self, json: &JsonSchema) -> LoroResult<()> {
         if !self.has_max_import_blob_bytes() {
             return Ok(());

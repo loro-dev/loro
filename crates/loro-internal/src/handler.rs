@@ -190,19 +190,16 @@ fn ensure_no_regular_container_value(value: &LoroValue) -> LoroResult<()> {
     Ok(())
 }
 
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
+#[track_caller]
 fn out_of_bound(pos: usize, len: usize) -> LoroError {
-    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
     let info = {
         let loc = std::panic::Location::caller();
         crate::utils::source_position_info!(loc.file(), loc.line())
     };
-    #[cfg(all(target_arch = "wasm32", feature = "min"))]
-    let info = crate::utils::source_position_info!("", 0);
     LoroError::OutOfBound { pos, len, info }
 }
 
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
+#[track_caller]
 fn checked_range_end(pos: usize, len: usize, container_len: usize) -> LoroResult<usize> {
     let Some(end) = pos.checked_add(len) else {
         return Err(out_of_bound(usize::MAX, container_len));
@@ -1199,8 +1196,7 @@ impl HandlerTrait for UnknownHandler {
     }
 }
 
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
-#[derive(Clone, EnumAsInner)]
+#[derive(Debug, Clone, EnumAsInner)]
 pub enum Handler {
     Text(TextHandler),
     Map(MapHandler),
@@ -1210,13 +1206,6 @@ pub enum Handler {
     #[cfg(feature = "counter")]
     Counter(counter::CounterHandler),
     Unknown(UnknownHandler),
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "min"))]
-impl std::fmt::Debug for Handler {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("")
-    }
 }
 
 impl HandlerTrait for Handler {
@@ -2776,7 +2765,7 @@ fn str_pos_metrics(s: &str, pos: usize, pos_type: PosType) -> Option<StrPosMetri
     None
 }
 
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
+#[track_caller]
 fn text_boundary_error(pos: usize, pos_type: PosType) -> LoroError {
     match normalize_pos_type(pos_type) {
         PosType::Bytes => LoroError::UTF8InUnicodeCodePoint { pos },
@@ -2787,7 +2776,7 @@ fn text_boundary_error(pos: usize, pos_type: PosType) -> LoroError {
 
 // These read from the cached string value and only scan up to the requested
 // positions. The full length is counted only to report an error.
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
+#[track_caller]
 fn text_char_at(s: &str, pos: usize, pos_type: PosType) -> LoroResult<char> {
     if let Some(m) = str_pos_metrics(s, pos, pos_type) {
         if let Some(c) = s[m.byte..].chars().next() {
@@ -2797,7 +2786,7 @@ fn text_char_at(s: &str, pos: usize, pos_type: PosType) -> LoroResult<char> {
     Err(out_of_bound(pos, text_len(s, pos_type).unwrap_or(0)))
 }
 
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), track_caller)]
+#[track_caller]
 fn text_slice(s: &str, start: usize, end: usize, pos_type: PosType) -> LoroResult<String> {
     if end < start {
         return Err(LoroError::EndIndexLessThanStartIndex { start, end });
@@ -2901,17 +2890,10 @@ macro_rules! impl_list_handler_common {
             };
             match value {
                 ValueOrHandler::Handler(handler) => Ok(handler),
-                ValueOrHandler::Value(_value) => Err(LoroError::ArgErr({
-                    #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                    {
-                        format!("Expected container at index {index}").into_boxed_str()
-                    }
-                    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
-                    {
-                        format!("Expected container at index {}, but found {:?}", index, _value)
-                            .into_boxed_str()
-                    }
-                })),
+                ValueOrHandler::Value(_value) => Err(LoroError::ArgErr(
+                    format!("Expected container at index {}, but found {:?}", index, _value)
+                        .into_boxed_str(),
+                )),
             }
         }
 
@@ -3839,16 +3821,9 @@ impl MapHandler {
                 let m = m.lock();
                 let value = m.value.get(key).unwrap();
                 match value {
-                    ValueOrHandler::Value(_v) => Err(LoroError::ArgErr({
-                        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                        {
-                            "Expected Handler".into()
-                        }
-                        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
-                        {
-                            format!("Expected Handler but found {:?}", _v).into_boxed_str()
-                        }
-                    })),
+                    ValueOrHandler::Value(_v) => Err(LoroError::ArgErr(
+                        format!("Expected Handler but found {:?}", _v).into_boxed_str(),
+                    )),
                     ValueOrHandler::Handler(h) => Ok(h.clone()),
                 }
             }
@@ -3860,16 +3835,9 @@ impl MapHandler {
                 };
                 match value {
                     ValueOrHandler::Handler(handler) => Ok(handler),
-                    ValueOrHandler::Value(_value) => Err(LoroError::ArgErr({
-                        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                        {
-                            "Expected Handler".into()
-                        }
-                        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
-                        {
-                            format!("Expected Handler but found {:?}", _value).into_boxed_str()
-                        }
-                    })),
+                    ValueOrHandler::Value(_value) => Err(LoroError::ArgErr(
+                        format!("Expected Handler but found {:?}", _value).into_boxed_str(),
+                    )),
                 }
             }
         }
@@ -3925,33 +3893,18 @@ impl MapHandler {
             if let ValueOrHandler::Handler(h) = ans {
                 let kind = h.kind();
                 return C::from_handler(h).ok_or_else(move || {
-                    LoroError::ArgErr({
-                        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                        {
-                            format!("Expected value type {} but found {}", child.kind(), kind)
-                                .into_boxed_str()
-                        }
-                        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
-                        {
-                            format!("Expected value type {} but found {:?}", child.kind(), kind)
-                                .into_boxed_str()
-                        }
-                    })
+                    LoroError::ArgErr(
+                        format!("Expected value type {} but found {:?}", child.kind(), kind)
+                            .into_boxed_str(),
+                    )
                 });
             } else if let ValueOrHandler::Value(LoroValue::Null) = ans {
                 // do nothing
             } else {
-                return Err(LoroError::ArgErr({
-                    #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                    {
-                        format!("Expected value type {}", child.kind()).into_boxed_str()
-                    }
-                    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
-                    {
-                        format!("Expected value type {} but found {:?}", child.kind(), ans)
-                            .into_boxed_str()
-                    }
-                }));
+                return Err(LoroError::ArgErr(
+                    format!("Expected value type {} but found {:?}", child.kind(), ans)
+                        .into_boxed_str(),
+                ));
             }
         }
 

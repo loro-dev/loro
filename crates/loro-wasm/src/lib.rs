@@ -238,16 +238,12 @@ mod container_tree;
 mod to_json;
 
 use bytes::Bytes;
-#[cfg(feature = "json-schema")]
-use convert::{
-    js_json_schema_to_loro_json_schema, js_to_id_span, loro_json_schema_to_js_json_schema,
-};
 use convert::{
     import_batch_detail_to_js_value, import_blob_metadata_to_js, import_status_to_js_value,
-    js_diff_to_inner_diff, js_to_version_vector, js_value_to_loro_value, resolved_diff_to_js,
+    js_diff_to_inner_diff, js_json_schema_to_loro_json_schema, js_to_id_span, js_to_version_vector,
+    js_value_to_loro_value, loro_json_schema_to_js_json_schema, resolved_diff_to_js,
 };
 use js_sys::{Array, Object, Promise, Reflect, Uint8Array};
-#[cfg(feature = "json-schema")]
 use loro_internal::version::VersionRange;
 use loro_internal::{
     change::Lamport,
@@ -272,7 +268,6 @@ use loro_internal::{
 };
 use parking_lot::lock_api::ReentrantMutex;
 use rle::HasLength;
-#[cfg(feature = "debug-hooks")]
 use std::sync::atomic::{self, AtomicBool};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -327,17 +322,14 @@ pub fn is_valid_container_id(value: &str) -> bool {
 ///   }
 /// }
 /// ```
-#[cfg(feature = "debug-hooks")]
 const LAST_PANIC_ERROR_GLOBAL_KEY: &str = "__LORO_WASM_LAST_PANIC__";
 
 #[wasm_bindgen(start)]
 fn run() {
     loro_internal::memory::enable_global_heap_tracker();
-    #[cfg(feature = "debug-hooks")]
     init_panic_hook();
 }
 
-#[cfg(feature = "debug-hooks")]
 fn init_panic_hook() {
     // Clear the slot only when it is absent: if another loro-crdt instance in
     // this realm already trapped and recorded a panic, keep that first record.
@@ -361,7 +353,6 @@ fn init_panic_hook() {
 ///
 /// This function must never panic or recurse into a failing allocation:
 /// avoid unwrap/expect and ignore all fallible JS reflection results.
-#[cfg(feature = "debug-hooks")]
 fn report_trap_to_js(message: String) {
     let global = js_sys::global();
 
@@ -419,7 +410,6 @@ unsafe impl GlobalAlloc for ReportingAlloc {
     #[inline(always)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
-        #[cfg(feature = "debug-hooks")]
         if ptr.is_null() {
             report_oom_and_trap(layout.size());
         }
@@ -439,7 +429,6 @@ unsafe impl GlobalAlloc for ReportingAlloc {
     #[inline(always)]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        #[cfg(feature = "debug-hooks")]
         if new_ptr.is_null() {
             report_oom_and_trap(new_size);
         }
@@ -450,7 +439,6 @@ unsafe impl GlobalAlloc for ReportingAlloc {
     #[inline(always)]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc_zeroed(layout) };
-        #[cfg(feature = "debug-hooks")]
         if ptr.is_null() {
             report_oom_and_trap(layout.size());
         }
@@ -462,7 +450,6 @@ unsafe impl GlobalAlloc for ReportingAlloc {
 /// Reporting allocates (formatting + JS interop), which can fail again when
 /// the heap is exhausted; the guard turns that infinite recursion into an
 /// immediate trap.
-#[cfg(feature = "debug-hooks")]
 #[cold]
 #[inline(never)]
 fn report_oom_and_trap(size: usize) -> ! {
@@ -519,7 +506,6 @@ pub fn decodeFrontiers(bytes: &[u8]) -> JsResult<JsIDs> {
 }
 
 /// Enable debug info of Loro
-#[cfg(feature = "debug-hooks")]
 #[wasm_bindgen(js_name = setDebug)]
 pub fn set_debug() {
     log::set_debug_subscriber();
@@ -643,7 +629,6 @@ wasm_ts_types! {
     pub type JsGlobalMemoryStats = "GlobalMemoryStats";
 }
 
-#[cfg(feature = "json-schema")]
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(typescript_type = "{ peer: PeerID, counter: number, length: number }")]
@@ -1560,13 +1545,6 @@ delegate_wasm!(LoroDoc {
     /// Debug the size of the history
     #[wasm_bindgen(js_name = "debugHistory")]
     fn debug_history(&self) => {
-        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-        console_log!(
-            "changes={}, ops={}",
-            self.doc.oplog().lock().len_changes(),
-            self.doc.len_ops()
-        );
-        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         console_log!("{:#?}", self.doc.oplog().lock().diagnose_size());
     };
     /// Get the number of changes in the oplog.
@@ -1580,7 +1558,6 @@ delegate_wasm!(LoroDoc {
     #[wasm_bindgen(js_name = "revertTo")]
     fn revert_to(&self, frontiers: Vec<JsID>) -> JsResult<()> => self.doc.revert_to(&ids_to_frontiers(frontiers)?).map_err(Into::into);
     /// Get the pending operations from the current transaction in JSON format
-    #[cfg(feature = "json-schema")]
     fn getUncommittedOpsAsJson(&self) -> JsResult<Option<JsJsonSchema>> => self.doc.get_uncommitted_ops_as_json().map(loro_json_schema_to_js_json_schema).transpose();
     /// Delete all content from a root container and hide it from the document.
     fn deleteRootContainer(&self, cid: JsContainerID) -> JsResult<()> => { self.doc.delete_root_container(cid.to_owned().try_into()?); Ok(()) };
@@ -1802,7 +1779,6 @@ impl LoroDoc {
     }
 
     /// Evaluate JSONPath against a LoroDoc
-    #[cfg(feature = "jsonpath")]
     #[wasm_bindgen(js_name = "JSONPath")]
     pub fn json_path(&self, jsonpath: &str) -> JsResult<Array> {
         let ans = Array::new();
@@ -1821,7 +1797,6 @@ impl LoroDoc {
     }
 
     /// Subscribe to changes that may affect a JSONPath query.
-    #[cfg(feature = "jsonpath")]
     #[wasm_bindgen(js_name = "subscribeJsonpath", skip_typescript)]
     pub fn subscribe_jsonpath(&self, jsonpath: &str, f: js_sys::Function) -> JsResult<JsValue> {
         let observer = observer::Observer::new(f);
@@ -1852,25 +1827,12 @@ impl LoroDoc {
 
     /// Export the document based on the specified ExportMode.
     pub fn export(&self, mode: JsExportMode) -> JsResult<Vec<u8>> {
-        let export_mode = js_to_export_mode(mode).map_err(|e| {
-            #[cfg(all(target_arch = "wasm32", feature = "min"))]
-            {
-                let msg = e
-                    .as_string()
-                    .map(|s| format!("Invalid export mode: {s}"))
-                    .unwrap_or_else(|| "Invalid export mode".into());
-                JsValue::from_str(&msg)
-            }
-            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
-            {
-                JsValue::from_str(&format!("Invalid export mode. Error: {:?}", e))
-            }
-        })?;
+        let export_mode = js_to_export_mode(mode)
+            .map_err(|e| JsValue::from_str(&format!("Invalid export mode. Error: {:?}", e)))?;
         Ok(self.doc.export(export_mode)?)
     }
 
     /// Export updates in the given range in JSON format.
-    #[cfg(feature = "json-schema")]
     #[wasm_bindgen(js_name = "exportJsonUpdates", skip_typescript)]
     pub fn export_json_updates(
         &self,
@@ -1899,7 +1861,6 @@ impl LoroDoc {
         loro_json_schema_to_js_json_schema(json_schema)
     }
 
-    #[cfg(feature = "json-schema")]
     #[wasm_bindgen(js_name = "exportJsonInIdSpan", skip_typescript)]
     pub fn exportJsonInIdSpan(&self, idSpan: JsIdSpan) -> JsResult<JsValue> {
         let id_span = js_to_id_span(idSpan)?;
@@ -1917,7 +1878,6 @@ impl LoroDoc {
     }
 
     /// Import updates from the JSON format.
-    #[cfg(feature = "json-schema")]
     #[wasm_bindgen(js_name = "importJsonUpdates")]
     pub fn import_json_updates(&self, json: JsJsonSchemaOrString) -> JsResult<JsImportStatus> {
         let js_val: &JsValue = json.as_ref();
@@ -1993,9 +1953,6 @@ impl LoroDoc {
                 }
                 match diff_event_to_js_value(e, false) {
                     Ok(event) => set.emit(&(), SafeJsValue(event)),
-                    #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                    Err(_e) => console_error!("Failed to convert event"),
-                    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                     Err(e) => console_error!("Failed to convert event: {:?}", e),
                 }
                 if set.inner().is_empty() {
@@ -2080,12 +2037,7 @@ impl LoroDoc {
         let oplog = self.doc.oplog().lock();
         let change = oplog
             .try_get_change_at(id)?
-            .ok_or_else(|| {
-                #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                return JsError::new(&format!("Change {id} not found"));
-                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
-                JsError::new(&format!("Change {:?} not found", id))
-            })?;
+            .ok_or_else(|| JsError::new(&format!("Change {:?} not found", id)))?;
         Ok(ChangeMeta::from_change(&change).to_js().into())
     }
 
@@ -2113,12 +2065,7 @@ impl LoroDoc {
         let oplog = self.doc.oplog().lock();
         let change = oplog
             .try_get_remote_change_at(id)?
-            .ok_or_else(|| {
-                #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                return JsError::new(&format!("Change {id} not found"));
-                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
-                JsError::new(&format!("Change {:?} not found", id))
-            })?;
+            .ok_or_else(|| JsError::new(&format!("Change {:?} not found", id)))?;
         let ops = change
             .ops()
             .iter()
@@ -2282,11 +2229,6 @@ impl LoroDoc {
                 f.set(prev);
                 res
             });
-            #[cfg(all(target_arch = "wasm32", feature = "min"))]
-            if let Err(_e) = res {
-                console_error!("Error");
-            }
-            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             if let Err(e) = res {
                 console_error!("Error: {:?}", e);
             }
@@ -2465,9 +2407,6 @@ pub(crate) fn put_js_value_in_pending_queue(observer: observer::Observer, value:
 fn put_event_in_pending_queue(ob: observer::Observer, event: DiffEvent) {
     match diff_event_to_js_value(event, false) {
         Ok(event) => put_js_value_in_pending_queue(ob, event),
-        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-        Err(_e) => console_error!("Failed to convert event"),
-        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         Err(e) => console_error!("Failed to convert event: {:?}", e),
     }
 }
@@ -2549,9 +2488,6 @@ fn diff_event_to_js_value(event: DiffEvent, for_json: bool) -> JsResult<JsValue>
             Ok(v) => {
                 events.push(&v);
             }
-            #[cfg(all(target_arch = "wasm32", feature = "min"))]
-            Err(_e) => console_error!("Skipped the event of container {}", event.id),
-            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
             Err(e) => console_error!("Skipped the event of container {}: {:?}", event.id, e),
         }
     }
@@ -3862,9 +3798,6 @@ impl UndoManager {
                 let js_event = event.and_then(|e| {
                     diff_event_to_js_value(e, false)
                         .map_err(|_e| {
-                            #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                            console_error!("Failed to convert event in undo/redo");
-                            #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                             console_error!("Failed to convert event in undo/redo: {:?}", _e);
                         })
                         .ok()
@@ -4316,7 +4249,6 @@ impl ChangeModifier {
     }
 }
 
-#[cfg(feature = "json-schema")]
 fn js_value_to_version_range(value: JsValue) -> JsResult<VersionRange> {
     if !value.is_object() || value.is_null() || value.is_array() {
         return Err(JsValue::from_str("Version range must be an object"));
@@ -4376,7 +4308,6 @@ fn js_value_to_version_range(value: JsValue) -> JsResult<VersionRange> {
 /// @param {Object} versionRange - Version range defining what content to redact,
 ///                  format: { peerId: [startCounter, endCounter], ... }
 /// @returns {Object} The redacted JSON updates
-#[cfg(feature = "json-schema")]
 #[wasm_bindgen(js_name = "redactJsonUpdates")]
 pub fn redact_json_updates(
     json_updates: JsJsonSchemaOrString,
@@ -5938,7 +5869,6 @@ interface EphemeralStoreEvent {
 
 "#;
 
-#[cfg(feature = "jsonpath")]
 #[wasm_bindgen(typescript_custom_section)]
 const JSONPATH_TYPES: &'static str = r#"
 interface LoroDoc<T extends Record<string, Container> = Record<string, Container>> {
@@ -5951,7 +5881,6 @@ interface LoroDoc<T extends Record<string, Container> = Record<string, Container
 }
 "#;
 
-#[cfg(feature = "json-schema")]
 #[wasm_bindgen(typescript_custom_section)]
 const JSON_SCHEMA_TYPES: &'static str = r#"
 export type JsonOpID = `${number}@${PeerID}`;

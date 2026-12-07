@@ -1,16 +1,12 @@
 use crate::{
     container::richtext::richtext_state::{unicode_to_utf8_index, utf16_to_utf8_index},
-    event::{Diff, Index, Path},
+    event::{Diff, Index, Path, TextDiff, TextDiffItem, TextMeta},
     handler::ValueOrHandler,
 };
-#[cfg(feature = "json-schema")]
-use crate::event::{TextDiff, TextDiffItem, TextMeta};
-#[cfg(feature = "json-schema")]
 use generic_btree::rle::HasLength;
 use loro_common::ContainerType;
 pub use loro_common::LoroValue;
 
-#[cfg(feature = "json-schema")]
 mod to_json_impl {
     use super::*;
 
@@ -150,9 +146,8 @@ mod to_json_impl {
     }
 }
 
-#[cfg(feature = "json-schema")]
 pub use to_json_impl::ToJson;
-#[cfg(all(test, feature = "json-schema"))]
+#[cfg(test)]
 use to_json_impl::diff_item_to_json_value;
 
 #[derive(Debug, PartialEq, Eq)]

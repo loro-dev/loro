@@ -2239,9 +2239,6 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                                                 (),
                                             );
                                         }
-                                        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                                        _ => unreachable!(),
-                                        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                                         _ => unreachable!("{:?}", content),
                                     }
                                 },

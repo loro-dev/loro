@@ -240,9 +240,6 @@ struct EphemeralStoreInner {
 
 impl std::fmt::Debug for EphemeralStoreInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-        return f.write_str("");
-        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         write!(
             f,
             "AwarenessV2 {{ states: {:?}, timeout: {:?} }}",

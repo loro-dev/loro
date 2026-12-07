@@ -1,14 +1,8 @@
-#[cfg(feature = "debug-hooks")]
 use std::fmt::{self, Write};
-#[cfg(feature = "debug-hooks")]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "debug-hooks")]
 use loro_internal::FxHashMap;
-#[cfg(feature = "debug-hooks")]
 use parking_lot::Mutex;
-#[cfg(feature = "debug-hooks")]
 use tracing::field::{Field, Visit};
-#[cfg(feature = "debug-hooks")]
 use tracing::{span, Event, Level, Metadata, Subscriber};
 use wasm_bindgen::prelude::wasm_bindgen;
 
@@ -23,23 +17,18 @@ extern "C" {
     #[wasm_bindgen(js_namespace = console)]
     pub fn error(s: &str);
 
-    #[cfg(feature = "debug-hooks")]
     #[wasm_bindgen(catch, js_namespace = performance)]
     fn mark(name: &str) -> Result<(), wasm_bindgen::JsValue>;
-    #[cfg(feature = "debug-hooks")]
     #[wasm_bindgen(catch, js_namespace = performance)]
     fn measure(name: &str, start_mark: &str) -> Result<(), wasm_bindgen::JsValue>;
-    #[cfg(feature = "debug-hooks")]
     #[wasm_bindgen(catch, js_namespace = performance, js_name = clearMarks)]
     fn clear_marks(name: &str) -> Result<(), wasm_bindgen::JsValue>;
 }
 
-#[cfg(feature = "debug-hooks")]
 struct EventFormatter {
     out: String,
 }
 
-#[cfg(feature = "debug-hooks")]
 impl Visit for EventFormatter {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "message" {
@@ -50,15 +39,12 @@ impl Visit for EventFormatter {
     }
 }
 
-#[cfg(feature = "debug-hooks")]
 struct ConsoleSubscriber {
-    spans: Mutex<FxHashMap<u64, String>>,
+    spans: Mutex<FxHashMap<u64, (String, usize)>>,
 }
 
-#[cfg(feature = "debug-hooks")]
 static NEXT_SPAN_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(feature = "debug-hooks")]
 impl ConsoleSubscriber {
     fn new() -> Self {
         Self {
@@ -71,7 +57,6 @@ impl ConsoleSubscriber {
     }
 }
 
-#[cfg(feature = "debug-hooks")]
 impl Subscriber for ConsoleSubscriber {
     fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
         true
@@ -86,7 +71,7 @@ impl Subscriber for ConsoleSubscriber {
         if !fmt.out.is_empty() {
             label.push_str(&fmt.out);
         }
-        self.spans.lock().insert(raw_id, label);
+        self.spans.lock().insert(raw_id, (label, 1));
         span::Id::from_u64(raw_id)
     }
 
@@ -94,13 +79,20 @@ impl Subscriber for ConsoleSubscriber {
         let mut fmt = EventFormatter { out: String::new() };
         values.record(&mut fmt);
         if !fmt.out.is_empty() {
-            if let Some(label) = self.spans.lock().get_mut(&span.into_u64()) {
+            if let Some((label, _)) = self.spans.lock().get_mut(&span.into_u64()) {
                 label.push_str(&fmt.out);
             }
         }
     }
 
     fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+
+    fn clone_span(&self, id: &span::Id) -> span::Id {
+        if let Some((_, ref_count)) = self.spans.lock().get_mut(&id.into_u64()) {
+            *ref_count = ref_count.saturating_add(1);
+        }
+        id.clone()
+    }
 
     fn event(&self, event: &Event<'_>) {
         let meta = event.metadata();
@@ -121,7 +113,7 @@ impl Subscriber for ConsoleSubscriber {
 
     fn exit(&self, span: &span::Id) {
         let mark_name = Self::mark_name(span);
-        let label = self.spans.lock().get(&span.into_u64()).cloned();
+        let label = self.spans.lock().get(&span.into_u64()).map(|(l, _)| l.clone());
         if let Some(label) = label {
             let _ = measure(&label, &mark_name);
         }
@@ -129,12 +121,19 @@ impl Subscriber for ConsoleSubscriber {
     }
 
     fn try_close(&self, id: span::Id) -> bool {
-        self.spans.lock().remove(&id.into_u64());
+        let mut spans = self.spans.lock();
+        if let Some((_, ref_count)) = spans.get_mut(&id.into_u64()) {
+            *ref_count -= 1;
+            if *ref_count == 0 {
+                spans.remove(&id.into_u64());
+                return true;
+            }
+            return false;
+        }
         true
     }
 }
 
-#[cfg(feature = "debug-hooks")]
 pub(crate) fn set_debug_subscriber() {
     let _ = tracing::subscriber::set_global_default(ConsoleSubscriber::new());
 }

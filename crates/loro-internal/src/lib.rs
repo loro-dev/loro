@@ -95,7 +95,6 @@ pub(crate) mod value;
 pub(crate) use loro_common::InternalString;
 
 pub use container::ContainerType;
-#[cfg(feature = "json-schema")]
 pub use encoding::json_schema::json;
 pub use fractional_index::FractionalIndex;
 pub use loro::{
@@ -111,7 +110,6 @@ pub use loro_common::{LoroBinaryValue, LoroListValue, LoroMapValue, LoroStringVa
 pub use memory::{DocMemoryStats, GlobalMemoryBudget, GlobalMemoryStats, MemoryBudget};
 #[cfg(feature = "wasm")]
 pub use value::wasm;
-#[cfg(feature = "json-schema")]
 pub use value::ToJson;
 pub use value::{ApplyDiff, LoroValue};
 pub use version::VersionVector;

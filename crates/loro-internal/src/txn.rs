@@ -1545,9 +1545,6 @@ fn change_to_diff(
             let mut total_len = 0;
             while total_len < hint.rle_len() {
                 let Some(op) = container_ops.get_mut(op_index) else {
-                    #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                    unreachable!("Op/hint length mismatch");
-                    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                     unreachable!("Op/hint length mismatch: {hint:?}");
                 };
                 let op_len = op.atom_len();

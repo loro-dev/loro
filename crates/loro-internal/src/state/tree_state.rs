@@ -67,8 +67,7 @@ pub(crate) struct NodePosition {
     pub(crate) idlp: IdLp,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, EnumAsInner, Serialize)]
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumAsInner, Serialize)]
 pub enum TreeParentId {
     Node(TreeID),
     Root,
@@ -76,13 +75,6 @@ pub enum TreeParentId {
     // We use `Unexist` as the old parent of a new node created
     // so we can infer the retreat internal diff is `Uncreate`
     Unexist,
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "min"))]
-impl std::fmt::Debug for TreeParentId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("")
-    }
 }
 
 impl From<Option<TreeID>> for TreeParentId {

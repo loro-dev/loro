@@ -2,12 +2,12 @@ import typescript from '@rollup/plugin-typescript';
 import { nodeResolve } from '@rollup/plugin-node-resolve';
 import { wasm } from '@rollup/plugin-wasm';
 
-const createBase64Config = (inputPath, outputDir, syncWasmPath, wasmDtsPath) => ({
+export default {
     input: {
-        'index': inputPath,
+        'index': 'bundler/index.js',
     },
     output: {
-        dir: outputDir,
+        dir: 'base64',
         format: 'es',
         sourcemap: false,
         entryFileNames: '[name].js',
@@ -18,9 +18,9 @@ const createBase64Config = (inputPath, outputDir, syncWasmPath, wasmDtsPath) => 
             compilerOptions: {
                 target: 'ES2020',
                 declaration: true,
-                outDir: outputDir,
+                outDir: 'base64',
                 paths: {
-                    'loro-wasm': [wasmDtsPath],
+                    'loro-wasm': ['./nodejs/loro_wasm.d.ts'],
                 },
             },
             exclude: ['tests/**/*', 'vite.config.*']
@@ -28,12 +28,7 @@ const createBase64Config = (inputPath, outputDir, syncWasmPath, wasmDtsPath) => 
         nodeResolve(),
         wasm({
             maxFileSize: 1024 * 1024 * 10,
-            sync: ["*", "loro_wasm_bg.wasm", syncWasmPath]
+            sync: ["*", "loro_wasm_bg.wasm", "bundler/loro_wasm_bg.wasm"]
         }),
     ]
-});
-
-export default [
-    createBase64Config('bundler/index.js', 'base64', 'bundler/loro_wasm_bg.wasm', './nodejs/loro_wasm.d.ts'),
-    createBase64Config('min/bundler/index.js', 'min/base64', 'min/bundler/loro_wasm_bg.wasm', './min/nodejs/loro_wasm.d.ts'),
-];
+};

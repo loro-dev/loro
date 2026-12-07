@@ -1022,9 +1022,6 @@ impl<K: Eq + Hash, V: Eq> Eq for CompactHashMap<K, V> {}
 
 impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for CompactHashMap<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-        return f.write_str("");
-        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         f.debug_map().entries(self.iter()).finish()
     }
 }
@@ -1786,9 +1783,6 @@ impl<T> Default for CompactHashSet<T> {
 
 impl<T: fmt::Debug> fmt::Debug for CompactHashSet<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-        return f.write_str("");
-        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         f.debug_set().entries(self.iter()).finish()
     }
 }

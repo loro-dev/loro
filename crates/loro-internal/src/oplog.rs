@@ -1022,7 +1022,6 @@ impl OpLog {
         self.uncommitted_change = Some(change);
     }
 
-    #[cfg(feature = "json-schema")]
     pub(crate) fn get_uncommitted_change_in_span(
         &self,
         id_span: IdSpan,

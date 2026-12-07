@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use crate::change::Lamport;
 use crate::container::richtext::{Style, Styles};
 use crate::event::TextMeta;
-#[cfg(feature = "json-schema")]
 use crate::ToJson;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,7 +151,6 @@ impl StyleMeta {
     }
 }
 
-#[cfg(feature = "json-schema")]
 impl ToJson for TextMeta {
     fn to_json_value(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();

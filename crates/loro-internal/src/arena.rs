@@ -322,15 +322,6 @@ impl ArenaContainers {
             return ParentStep::Depth(d);
         }
         // A chain longer than the arena means the parent links form a cycle.
-        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-        {
-            let _ = target;
-            assert!(
-                steps <= self.container_idx_to_id.len(),
-                "InternalError: parent links form a cycle"
-            );
-        }
-        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         assert!(
             steps <= self.container_idx_to_id.len(),
             "InternalError: the parent links of {:?} form a cycle",

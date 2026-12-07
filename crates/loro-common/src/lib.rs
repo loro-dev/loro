@@ -848,9 +848,6 @@ impl ContainerID {
 
 impl std::fmt::Debug for ContainerID {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[cfg(all(target_arch = "wasm32", feature = "min"))]
-        return f.write_str("");
-        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         match self {
             Self::Root {
                 name,

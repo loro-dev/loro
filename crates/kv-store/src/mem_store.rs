@@ -8,7 +8,7 @@ use loro_common::OrderedMap;
 use std::cmp::Ordering;
 use std::ops::Bound;
 
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
+#[derive(Debug)]
 pub struct MemKvStore {
     mem_table: OrderedMap<Bytes, Bytes>,
     mem_table_bytes: usize,
@@ -20,13 +20,6 @@ pub struct MemKvStore {
     /// Otherwise, importing and exporting GC snapshot relies on this field being false to work.
     should_encode_none: bool,
     block_cache: SharedBlockCache,
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "min"))]
-impl std::fmt::Debug for MemKvStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("")
-    }
 }
 
 impl Clone for MemKvStore {

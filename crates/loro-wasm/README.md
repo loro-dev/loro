@@ -131,13 +131,6 @@ Vite and Webpack understand `new URL("./loro_wasm_bg.wasm", import.meta.url)` an
 
 Next.js Turbopack can use the default browser entry. If a Next.js Webpack build resolves the `bundler` entry instead of the package `browser` remap, use `loro-crdt/base64`.
 
-### Slim `min` entries (`loro-crdt/min`)
-
-For size-sensitive browser, edge worker, or bundle-constrained apps, `loro-crdt/min` provides slim builds across every target (`loro-crdt/min`, `loro-crdt/min/bundler`, `loro-crdt/min/browser`, `loro-crdt/min/nodejs`, `loro-crdt/min/web`, and `loro-crdt/min/base64`) with matching stripped TypeScript declarations:
-
-- **Included**: all CRDT containers (`LoroDoc`, `LoroText`, `LoroMap`, `LoroList`, `LoroMovableList`, `LoroTree`, `LoroCounter`), binary `export`/`import` (snapshot, updates, shallow snapshots), `checkout`, `forkAt`, `diff`, `UndoManager`, `EphemeralStore`/`Awareness`, memory budgets/stats, `toJSON`, `toContainerTree`, and `toContainerTreeJson`.
-- **Omitted in `min`**: `jsonpath` (`doc.JSONPath`, `doc.subscribeJsonpath`), `json-schema` (`exportJsonUpdates`, `importJsonUpdates`, `exportJsonInIdSpan`, `getUncommittedOpsAsJson`, `redactJsonUpdates`), and `debug-hooks` (`setDebug`, tracing logs, panic/OOM JS hook formatting, and external `.wasm.map` source maps).
-
 # Example
 
 [![Open in StackBlitz](https://developer.stackblitz.com/img/open_in_stackblitz.svg)](https://stackblitz.com/edit/loro-basic-test?file=test%2Floro-sync.test.ts)

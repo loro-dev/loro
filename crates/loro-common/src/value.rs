@@ -18,8 +18,7 @@ use crate::{ContainerID, FxHashMap};
 /// [LoroValue] is used to represents the state of CRDT at a given version.
 ///
 /// This struct is cheap to clone, the time complexity is O(1).
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
-#[derive(Clone, EnumAsInner, Default)]
+#[derive(Debug, Clone, EnumAsInner, Default)]
 pub enum LoroValue {
     #[default]
     Null,
@@ -94,43 +93,14 @@ fn values_eq<'a>(a: &'a LoroValue, b: &'a LoroValue) -> bool {
     true
 }
 
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
-#[derive(Default, PartialEq, Clone, Arbitrary)]
+#[derive(Debug, Default, PartialEq, Clone, Arbitrary)]
 pub struct LoroBinaryValue(Arc<Vec<u8>>);
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
-#[derive(Default, PartialEq, Clone, Arbitrary)]
+#[derive(Debug, Default, PartialEq, Clone, Arbitrary)]
 pub struct LoroStringValue(Arc<String>);
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
-#[derive(Default, Clone, Arbitrary)]
+#[derive(Debug, Default, Clone, Arbitrary)]
 pub struct LoroListValue(Arc<Vec<LoroValue>>);
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
-#[derive(Default, Clone, Arbitrary)]
+#[derive(Debug, Default, Clone, Arbitrary)]
 pub struct LoroMapValue(Arc<FxHashMap<String, LoroValue>>);
-
-#[cfg(all(target_arch = "wasm32", feature = "min"))]
-mod min_debug {
-    use core::fmt;
-
-    macro_rules! stub_debug {
-        ($($ty:ty),* $(,)?) => {
-            $(
-                impl fmt::Debug for $ty {
-                    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("")
-                    }
-                }
-            )*
-        };
-    }
-
-    stub_debug!(
-        super::LoroValue,
-        super::LoroBinaryValue,
-        super::LoroStringValue,
-        super::LoroListValue,
-        super::LoroMapValue,
-    );
-}
 
 impl PartialEq for LoroListValue {
     fn eq(&self, other: &Self) -> bool {
@@ -778,9 +748,6 @@ pub mod wasm {
 
                 LoroValue::Map(map.into())
             } else {
-                #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                panic!("Fail to convert JsValue to LoroValue");
-                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                 panic!("Fail to convert JsValue {js_value:?} to LoroValue ")
             }
         }

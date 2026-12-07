@@ -38,7 +38,6 @@ pub struct Change<O = Op> {
     pub(crate) ops: RleVec<[O; 1]>,
 }
 
-#[cfg(feature = "json-schema")]
 pub(crate) struct ChangeRef<'a, O = Op> {
     pub(crate) id: &'a ID,
     pub(crate) lamport: &'a Lamport,
@@ -48,7 +47,6 @@ pub(crate) struct ChangeRef<'a, O = Op> {
     pub(crate) ops: &'a RleVec<[O; 1]>,
 }
 
-#[cfg(feature = "json-schema")]
 impl<'a, O> ChangeRef<'a, O> {
     pub fn from_change(change: &'a Change<O>) -> Self {
         Self {

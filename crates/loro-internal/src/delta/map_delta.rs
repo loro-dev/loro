@@ -51,31 +51,15 @@ impl MapValue {
     }
 }
 
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
-#[derive(Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct ResolvedMapDelta {
     pub updated: FxHashMap<InternalString, ResolvedMapValue>,
 }
 
-#[cfg_attr(not(all(target_arch = "wasm32", feature = "min")), derive(Debug))]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ResolvedMapValue {
     pub value: Option<ValueOrHandler>,
     pub idlp: IdLp,
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "min"))]
-impl std::fmt::Debug for ResolvedMapDelta {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("")
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", feature = "min"))]
-impl std::fmt::Debug for ResolvedMapValue {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("")
-    }
 }
 
 impl ResolvedMapValue {

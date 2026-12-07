@@ -2631,12 +2631,6 @@ impl DocState {
                     continue;
                 };
                 if header_parent.as_ref() != Some(&parent_id) {
-                    #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                    return Err(LoroError::DecodeError(
-                        format!("container {child_id} parent mismatch with {parent_id}")
-                            .into_boxed_str(),
-                    ));
-                    #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                     return Err(LoroError::DecodeError(
                         format!(
                             "container {child_id:?} is referenced by {parent_id:?}, but its snapshot state encodes parent {header_parent:?}"
@@ -2702,11 +2696,6 @@ impl DocState {
         let expected_parent_id = expected_parent.and_then(|idx| self.arena.get_container_id(idx));
         if let Some(encoded_parent) = encoded_parent {
             if encoded_parent != expected_parent_id {
-                #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                return Err(LoroError::DecodeError(
-                    format!("container {child_id} encoded parent mismatch").into_boxed_str(),
-                ));
-                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
                 return Err(LoroError::DecodeError(
                     format!(
                         "container {child_id:?} expects parent {expected_parent_id:?}, but its snapshot state encodes parent {encoded_parent:?}"
@@ -2719,25 +2708,14 @@ impl DocState {
         match self.arena.get_registered_parent(child_idx) {
             Some(registered_parent) if registered_parent == expected_parent => {}
             Some(registered_parent) => {
-                #[cfg(all(target_arch = "wasm32", feature = "min"))]
-                {
-                    let _ = registered_parent;
-                    return Err(LoroError::DecodeError(
-                        format!("container {child_id} registered parent mismatch")
-                            .into_boxed_str(),
-                    ));
-                }
-                #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
-                {
-                    let registered_parent =
-                        registered_parent.and_then(|idx| self.arena.get_container_id(idx));
-                    return Err(LoroError::DecodeError(
-                        format!(
-                            "container {child_id:?} expects parent {expected_parent_id:?}, but its registered parent is {registered_parent:?}"
-                        )
-                        .into_boxed_str(),
-                    ));
-                }
+                let registered_parent =
+                    registered_parent.and_then(|idx| self.arena.get_container_id(idx));
+                return Err(LoroError::DecodeError(
+                    format!(
+                        "container {child_id:?} expects parent {expected_parent_id:?}, but its registered parent is {registered_parent:?}"
+                    )
+                    .into_boxed_str(),
+                ));
             }
             None => self.arena.set_parent(child_idx, expected_parent),
         }

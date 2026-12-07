@@ -5,10 +5,6 @@ const DIRS_TO_SCAN = [
   "./bundler",
   "./browser",
   "./web",
-  "./min/nodejs",
-  "./min/bundler",
-  "./min/browser",
-  "./min/web",
 ];
 const FILES_TO_PROCESS = ["index.js", "index.d.ts"];
 
@@ -160,7 +156,6 @@ async function rollupBase64() {
 
   for (const [base64Dir, bundlerDts] of [
     ["./base64", "./bundler/loro_wasm.d.ts"],
-    ["./min/base64", "./min/bundler/loro_wasm.d.ts"],
   ] as const) {
     const base64IndexPath = `${base64Dir}/index.js`;
     const content = await Deno.readTextFile(base64IndexPath);
@@ -273,7 +268,6 @@ async function main() {
 
   await rollupBase64();
   await transform("./base64");
-  await transform("./min/base64");
 }
 
 if (import.meta.main) {

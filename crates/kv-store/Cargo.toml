@@ -36,4 +36,3 @@ dev-utils = { path = "../dev-utils" }
 
 [features]
 compact-map = ["loro-common/compact-map"]
-min = ["loro-common/min"]

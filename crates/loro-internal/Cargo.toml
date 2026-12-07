@@ -27,7 +27,7 @@ rustc-hash = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 enum-as-inner = { workspace = true }
-serde_json = { workspace = true, features = ["float_roundtrip"], optional = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 bytes = { workspace = true }
 xxhash-rust = { workspace = true }
 serde_columnar = { workspace = true }
@@ -73,7 +73,6 @@ arbitrary = { version = "1" }
 miniz_oxide = "0.7.1"
 pretty_assertions = "1.4.1"
 rand = { version = "0.8.5" }
-serde_json = { workspace = true, features = ["float_roundtrip"] }
 tabled = "0.10.0"
 ctor = "0.1.23"
 bench-utils = { path = "../bench-utils" }
@@ -87,8 +86,6 @@ doctest = false
 bench = false
 
 [features]
-default = ["json-schema"]
-json-schema = ["dep:serde_json"]
 # "wasm" will use utf-16 index by default when using text related stuff; But it'll use utf-8 encoding internally.
 wasm = ["wasm-bindgen", "js-sys", "loro-common/wasm"]
 # whether to use list slice instead of raw str in text container
@@ -97,8 +94,6 @@ test_utils = ["arbitrary", "tabled"]
 counter = ["loro-common/counter"]
 logging = ["loro-common/logging"]
 jsonpath = []
-# Strip non-essential diagnostic location strings and panic/size overhead for minimal WASM builds
-min = ["tracing/release_max_level_off", "loro-common/min", "loro-kv-store/min"]
 compact-map = ["loro-common/compact-map", "loro-kv-store/compact-map"]
 
 [[bench]]

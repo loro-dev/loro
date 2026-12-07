@@ -214,7 +214,6 @@ pub enum OwnedFutureValue {
     Unknown { kind: u8, data: Arc<Vec<u8>> },
 }
 
-#[cfg(feature = "json-schema")]
 mod json_schema_serde {
     use super::*;
 
@@ -1901,7 +1900,6 @@ mod tests {
             .is_err());
     }
 
-    #[cfg(feature = "json-schema")]
     #[test]
     fn owned_unknown_deserializes_byte_array_and_binary_string() {
         let from_seq: OwnedValue = serde_json::from_str(
