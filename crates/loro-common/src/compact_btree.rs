@@ -1,23 +1,23 @@
-//! Type-erased Red-Black tree ordered map and set for small `wasm32` binaries.
+//! Safe index-based Red-Black tree ordered map and set for small `wasm32`
+//! binaries.
 //!
 //! `std::collections::BTreeMap` / `BTreeSet` monomorphize full node search,
 //! insert-rebalance, steal-left/right, merge, and remove machinery for every
 //! distinct `(K, V)` pair (~150 KB in `loro-wasm`). On `wasm32`,
-//! [`CompactBTreeMap<K, V>`] delegates tree structure, traversal, insertion,
-//! deletion, rebalancing, and range bounds to a single non-generic [`RawTree`]
-//! core using intrusive [`NodeHeader`] allocations.
+//! [`CompactBTreeMap<K, V>`] delegates all tree structure, traversal,
+//! insertion, deletion, rebalancing, and range bounds to the single non-generic
+//! safe [`RawTree`] arena core, using only one localized `unsafe` slot
+//! dereference inside [`MutCursor::take_mut`] (backed by the formally verified
+//! Lean 4 theorem `iter_yields_distinct`).
 
 use std::{
-    alloc::{alloc, dealloc, handle_alloc_error, Layout},
     borrow::Borrow,
     cmp::Ordering,
     fmt,
     hash::{Hash, Hasher},
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{align_of, size_of, MaybeUninit},
     ops::{Bound, Index, RangeBounds},
-    ptr,
 };
 
 use arbitrary::Arbitrary;
@@ -27,211 +27,176 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 
-#[repr(C)]
-struct EntryPair<K, V> {
-    key: K,
-    val: V,
-}
+const NONE: u32 = u32::MAX;
 
-#[repr(C)]
-struct NodeHeader {
-    left: *mut NodeHeader,
-    right: *mut NodeHeader,
-    parent: *mut NodeHeader,
+#[derive(Clone, Copy)]
+struct NodeLink {
+    left: u32,
+    right: u32,
+    parent: u32,
     is_red: bool,
 }
 
-struct TreeOps {
-    val_offset: usize,
-    total_size: usize,
-    total_align: usize,
-    drop_entry: Option<unsafe fn(*mut u8)>,
+#[derive(Clone)]
+enum Slot<K, V> {
+    Vacant,
+    Occupied(K, V),
 }
 
-const fn compute_node_layout(val_size: usize, val_align: usize) -> (usize, usize, usize) {
-    let hdr_size = size_of::<NodeHeader>();
-    let hdr_align = align_of::<NodeHeader>();
-    let align = if hdr_align > val_align {
-        hdr_align
-    } else {
-        val_align
-    };
-    let val_offset = (hdr_size + val_align - 1) & !(val_align - 1);
-    let unpadded = val_offset + val_size;
-    let total_size = (unpadded + align - 1) & !(align - 1);
-    (val_offset, total_size, align)
-}
-
-#[inline]
-unsafe fn is_red_ptr(node: *mut NodeHeader) -> bool {
-    !node.is_null() && unsafe { (*node).is_red }
-}
-
-#[inline]
-unsafe fn set_black_if_nonnull(node: *mut NodeHeader) {
-    if !node.is_null() {
-        unsafe { (*node).is_red = false };
+impl<K, V> Slot<K, V> {
+    #[inline]
+    fn take_pair(&mut self) -> Option<(K, V)> {
+        match std::mem::replace(self, Slot::Vacant) {
+            Slot::Occupied(k, v) => Some((k, v)),
+            Slot::Vacant => None,
+        }
     }
 }
 
+#[derive(Clone, Copy)]
+enum RawBound {
+    Unbounded,
+    Included,
+    Excluded,
+}
+
 struct InsertPos {
-    existing_or_parent: *mut NodeHeader,
+    existing_or_parent: u32,
     is_left: bool,
     found: bool,
 }
 
+/// Non-generic Red-Black tree topology backed by contiguous `u32` arena links
+/// and an intrusive singly-linked free list via `NodeLink::parent`.
+///
+/// Proven invariants (see `crates/loro-common/proofs/CompactCollections.lean`):
+/// - All live nodes form an acyclic RB-tree with symmetric parent/child links;
+/// - Live indices and `free_head` chain indices partition `0..links.len()`;
+/// - `delete_fixup` always accesses a real (`!= NONE`) sibling `w`;
+/// - `iter_next` / `iter_next_back` never yield the same node index twice even
+///   across mixed `next`/`next_back` calls or out-of-order range bounds.
+#[derive(Clone)]
 struct RawTree {
-    root: *mut NodeHeader,
+    links: Vec<NodeLink>,
+    root: u32,
+    free_head: u32,
     len: usize,
 }
 
 impl RawTree {
     const fn empty() -> Self {
         Self {
-            root: ptr::null_mut(),
+            links: Vec::new(),
+            root: NONE,
+            free_head: NONE,
             len: 0,
         }
     }
 
     #[inline(never)]
-    unsafe fn alloc_node(ops: &TreeOps) -> *mut NodeHeader {
-        let layout = Layout::from_size_align(ops.total_size, ops.total_align)
-            .expect("btree node layout overflow");
-        // SAFETY: `NodeHeader` makes `ops.total_size > 0` and `ops.total_align` power of two.
-        let raw = unsafe { alloc(layout) };
-        if raw.is_null() {
-            handle_alloc_error(layout);
+    fn clear(&mut self) {
+        self.links.clear();
+        self.root = NONE;
+        self.free_head = NONE;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn is_red(&self, node: u32) -> bool {
+        node != NONE && self.links[node as usize].is_red
+    }
+
+    #[inline]
+    fn set_black_if_some(&mut self, node: u32) {
+        if node != NONE {
+            self.links[node as usize].is_red = false;
         }
-        let node = raw.cast::<NodeHeader>();
-        // SAFETY: `raw` is properly aligned for `NodeHeader`.
-        unsafe {
-            ptr::write(
-                node,
-                NodeHeader {
-                    left: ptr::null_mut(),
-                    right: ptr::null_mut(),
-                    parent: ptr::null_mut(),
-                    is_red: true,
-                },
-            );
+    }
+
+    #[inline(never)]
+    fn leftmost(&self, mut node: u32) -> u32 {
+        if node == NONE {
+            return NONE;
+        }
+        while self.links[node as usize].left != NONE {
+            node = self.links[node as usize].left;
         }
         node
     }
 
     #[inline(never)]
-    unsafe fn dealloc_node(ops: &TreeOps, node: *mut NodeHeader) {
-        let layout = unsafe { Layout::from_size_align_unchecked(ops.total_size, ops.total_align) };
-        unsafe { dealloc(node.cast::<u8>(), layout) };
-    }
-
-    #[inline(always)]
-    unsafe fn payload(val_offset: usize, node: *mut NodeHeader) -> *mut u8 {
-        unsafe { node.cast::<u8>().add(val_offset) }
-    }
-
-    #[inline(never)]
-    fn leftmost(mut node: *mut NodeHeader) -> *mut NodeHeader {
-        if node.is_null() {
-            return ptr::null_mut();
+    fn rightmost(&self, mut node: u32) -> u32 {
+        if node == NONE {
+            return NONE;
         }
-        // SAFETY: all non-null pointers in tree nodes remain valid until removed.
-        while !unsafe { (*node).left }.is_null() {
-            node = unsafe { (*node).left };
+        while self.links[node as usize].right != NONE {
+            node = self.links[node as usize].right;
         }
         node
     }
 
     #[inline(never)]
-    fn rightmost(mut node: *mut NodeHeader) -> *mut NodeHeader {
-        if node.is_null() {
-            return ptr::null_mut();
+    fn next_node(&self, mut node: u32) -> u32 {
+        if node == NONE {
+            return NONE;
         }
-        // SAFETY: all non-null pointers in tree nodes remain valid until removed.
-        while !unsafe { (*node).right }.is_null() {
-            node = unsafe { (*node).right };
+        let r = self.links[node as usize].right;
+        if r != NONE {
+            return self.leftmost(r);
         }
-        node
+        let mut parent = self.links[node as usize].parent;
+        while parent != NONE && node == self.links[parent as usize].right {
+            node = parent;
+            parent = self.links[parent as usize].parent;
+        }
+        parent
     }
 
     #[inline(never)]
-    fn next_node(mut node: *mut NodeHeader) -> *mut NodeHeader {
-        if node.is_null() {
-            return ptr::null_mut();
+    fn prev_node(&self, mut node: u32) -> u32 {
+        if node == NONE {
+            return NONE;
         }
-        // SAFETY: `node` is a valid node in the tree.
-        unsafe {
-            if !(*node).right.is_null() {
-                return Self::leftmost((*node).right);
-            }
-            let mut parent = (*node).parent;
-            while !parent.is_null() && node == (*parent).right {
-                node = parent;
-                parent = (*parent).parent;
-            }
-            parent
+        let l = self.links[node as usize].left;
+        if l != NONE {
+            return self.rightmost(l);
         }
+        let mut parent = self.links[node as usize].parent;
+        while parent != NONE && node == self.links[parent as usize].left {
+            node = parent;
+            parent = self.links[parent as usize].parent;
+        }
+        parent
     }
 
     #[inline(never)]
-    fn prev_node(mut node: *mut NodeHeader) -> *mut NodeHeader {
-        if node.is_null() {
-            return ptr::null_mut();
-        }
-        // SAFETY: `node` is a valid node in the tree.
-        unsafe {
-            if !(*node).left.is_null() {
-                return Self::rightmost((*node).left);
-            }
-            let mut parent = (*node).parent;
-            while !parent.is_null() && node == (*parent).left {
-                node = parent;
-                parent = (*parent).parent;
-            }
-            parent
-        }
-    }
-
-    #[inline(never)]
-    unsafe fn find(
-        &self,
-        val_offset: usize,
-        query: *const u8,
-        cmp: unsafe fn(*const u8, *const u8) -> Ordering,
-    ) -> *mut NodeHeader {
+    fn find(&self, cmp: &mut dyn FnMut(u32) -> Ordering) -> u32 {
         let mut cur = self.root;
-        while !cur.is_null() {
-            // SAFETY: `cur` is an initialized node in `self`.
-            let payload = unsafe { Self::payload(val_offset, cur) };
-            match unsafe { cmp(query, payload) } {
-                Ordering::Less => cur = unsafe { (*cur).left },
-                Ordering::Greater => cur = unsafe { (*cur).right },
+        while cur != NONE {
+            match cmp(cur) {
+                Ordering::Less => cur = self.links[cur as usize].left,
+                Ordering::Greater => cur = self.links[cur as usize].right,
                 Ordering::Equal => return cur,
             }
         }
-        ptr::null_mut()
+        NONE
     }
 
     #[inline(never)]
-    unsafe fn find_insert_pos(
-        &self,
-        val_offset: usize,
-        query: *const u8,
-        cmp: unsafe fn(*const u8, *const u8) -> Ordering,
-    ) -> InsertPos {
+    fn find_insert_pos(&self, cmp: &mut dyn FnMut(u32) -> Ordering) -> InsertPos {
         let mut cur = self.root;
-        let mut parent = ptr::null_mut();
+        let mut parent = NONE;
         let mut is_left = true;
-        while !cur.is_null() {
+        while cur != NONE {
             parent = cur;
-            let payload = unsafe { Self::payload(val_offset, cur) };
-            match unsafe { cmp(query, payload) } {
+            match cmp(cur) {
                 Ordering::Less => {
                     is_left = true;
-                    cur = unsafe { (*cur).left };
+                    cur = self.links[cur as usize].left;
                 }
                 Ordering::Greater => {
                     is_left = false;
-                    cur = unsafe { (*cur).right };
+                    cur = self.links[cur as usize].right;
                 }
                 Ordering::Equal => {
                     return InsertPos {
@@ -251,24 +216,18 @@ impl RawTree {
 
     /// First node `>= query`.
     #[inline(never)]
-    unsafe fn lower_bound(
-        &self,
-        val_offset: usize,
-        query: *const u8,
-        cmp: unsafe fn(*const u8, *const u8) -> Ordering,
-    ) -> *mut NodeHeader {
+    fn lower_bound(&self, cmp: &mut dyn FnMut(u32) -> Ordering) -> u32 {
         let mut cur = self.root;
-        let mut res = ptr::null_mut();
-        while !cur.is_null() {
-            let payload = unsafe { Self::payload(val_offset, cur) };
-            match unsafe { cmp(query, payload) } {
+        let mut res = NONE;
+        while cur != NONE {
+            match cmp(cur) {
                 Ordering::Less => {
                     res = cur;
-                    cur = unsafe { (*cur).left };
+                    cur = self.links[cur as usize].left;
                 }
                 Ordering::Equal => return cur,
                 Ordering::Greater => {
-                    cur = unsafe { (*cur).right };
+                    cur = self.links[cur as usize].right;
                 }
             }
         }
@@ -277,23 +236,17 @@ impl RawTree {
 
     /// First node `> query`.
     #[inline(never)]
-    unsafe fn upper_bound(
-        &self,
-        val_offset: usize,
-        query: *const u8,
-        cmp: unsafe fn(*const u8, *const u8) -> Ordering,
-    ) -> *mut NodeHeader {
+    fn upper_bound(&self, cmp: &mut dyn FnMut(u32) -> Ordering) -> u32 {
         let mut cur = self.root;
-        let mut res = ptr::null_mut();
-        while !cur.is_null() {
-            let payload = unsafe { Self::payload(val_offset, cur) };
-            match unsafe { cmp(query, payload) } {
+        let mut res = NONE;
+        while cur != NONE {
+            match cmp(cur) {
                 Ordering::Less => {
                     res = cur;
-                    cur = unsafe { (*cur).left };
+                    cur = self.links[cur as usize].left;
                 }
                 Ordering::Equal | Ordering::Greater => {
-                    cur = unsafe { (*cur).right };
+                    cur = self.links[cur as usize].right;
                 }
             }
         }
@@ -302,24 +255,18 @@ impl RawTree {
 
     /// Greatest node `<= query`.
     #[inline(never)]
-    unsafe fn le_bound(
-        &self,
-        val_offset: usize,
-        query: *const u8,
-        cmp: unsafe fn(*const u8, *const u8) -> Ordering,
-    ) -> *mut NodeHeader {
+    fn le_bound(&self, cmp: &mut dyn FnMut(u32) -> Ordering) -> u32 {
         let mut cur = self.root;
-        let mut res = ptr::null_mut();
-        while !cur.is_null() {
-            let payload = unsafe { Self::payload(val_offset, cur) };
-            match unsafe { cmp(query, payload) } {
+        let mut res = NONE;
+        while cur != NONE {
+            match cmp(cur) {
                 Ordering::Less => {
-                    cur = unsafe { (*cur).left };
+                    cur = self.links[cur as usize].left;
                 }
                 Ordering::Equal => return cur,
                 Ordering::Greater => {
                     res = cur;
-                    cur = unsafe { (*cur).right };
+                    cur = self.links[cur as usize].right;
                 }
             }
         }
@@ -328,23 +275,17 @@ impl RawTree {
 
     /// Greatest node `< query`.
     #[inline(never)]
-    unsafe fn lt_bound(
-        &self,
-        val_offset: usize,
-        query: *const u8,
-        cmp: unsafe fn(*const u8, *const u8) -> Ordering,
-    ) -> *mut NodeHeader {
+    fn lt_bound(&self, cmp: &mut dyn FnMut(u32) -> Ordering) -> u32 {
         let mut cur = self.root;
-        let mut res = ptr::null_mut();
-        while !cur.is_null() {
-            let payload = unsafe { Self::payload(val_offset, cur) };
-            match unsafe { cmp(query, payload) } {
+        let mut res = NONE;
+        while cur != NONE {
+            match cmp(cur) {
                 Ordering::Less | Ordering::Equal => {
-                    cur = unsafe { (*cur).left };
+                    cur = self.links[cur as usize].left;
                 }
                 Ordering::Greater => {
                     res = cur;
-                    cur = unsafe { (*cur).right };
+                    cur = self.links[cur as usize].right;
                 }
             }
         }
@@ -352,430 +293,377 @@ impl RawTree {
     }
 
     #[inline(never)]
-    unsafe fn rotate_left(&mut self, x: *mut NodeHeader) {
-        // SAFETY: caller guarantees `x` and `(*x).right` are valid non-null nodes.
-        unsafe {
-            let y = (*x).right;
-            (*x).right = (*y).left;
-            if !(*y).left.is_null() {
-                (*(*y).left).parent = x;
-            }
-            (*y).parent = (*x).parent;
-            if (*x).parent.is_null() {
-                self.root = y;
-            } else if x == (*(*x).parent).left {
-                (*(*x).parent).left = y;
-            } else {
-                (*(*x).parent).right = y;
-            }
-            (*y).left = x;
-            (*x).parent = y;
+    fn rotate_left(&mut self, x: u32) {
+        let y = self.links[x as usize].right;
+        debug_assert!(y != NONE);
+        let y_left = self.links[y as usize].left;
+        self.links[x as usize].right = y_left;
+        if y_left != NONE {
+            self.links[y_left as usize].parent = x;
         }
+        let x_parent = self.links[x as usize].parent;
+        self.links[y as usize].parent = x_parent;
+        if x_parent == NONE {
+            self.root = y;
+        } else if x == self.links[x_parent as usize].left {
+            self.links[x_parent as usize].left = y;
+        } else {
+            self.links[x_parent as usize].right = y;
+        }
+        self.links[y as usize].left = x;
+        self.links[x as usize].parent = y;
     }
 
     #[inline(never)]
-    unsafe fn rotate_right(&mut self, y: *mut NodeHeader) {
-        // SAFETY: caller guarantees `y` and `(*y).left` are valid non-null nodes.
-        unsafe {
-            let x = (*y).left;
-            (*y).left = (*x).right;
-            if !(*x).right.is_null() {
-                (*(*x).right).parent = y;
-            }
-            (*x).parent = (*y).parent;
-            if (*y).parent.is_null() {
-                self.root = x;
-            } else if y == (*(*y).parent).right {
-                (*(*y).parent).right = x;
-            } else {
-                (*(*y).parent).left = x;
-            }
-            (*x).right = y;
-            (*y).parent = x;
+    fn rotate_right(&mut self, y: u32) {
+        let x = self.links[y as usize].left;
+        debug_assert!(x != NONE);
+        let x_right = self.links[x as usize].right;
+        self.links[y as usize].left = x_right;
+        if x_right != NONE {
+            self.links[x_right as usize].parent = y;
         }
+        let y_parent = self.links[y as usize].parent;
+        self.links[x as usize].parent = y_parent;
+        if y_parent == NONE {
+            self.root = x;
+        } else if y == self.links[y_parent as usize].right {
+            self.links[y_parent as usize].right = x;
+        } else {
+            self.links[y_parent as usize].left = x;
+        }
+        self.links[x as usize].right = y;
+        self.links[y as usize].parent = x;
     }
 
     #[inline(never)]
-    unsafe fn link_new_node(
-        &mut self,
-        parent: *mut NodeHeader,
-        is_left: bool,
-        new_node: *mut NodeHeader,
-    ) {
-        // SAFETY: `new_node` is freshly allocated and `parent` is either null (empty tree) or a valid leaf/one-child slot.
-        unsafe {
-            (*new_node).left = ptr::null_mut();
-            (*new_node).right = ptr::null_mut();
-            (*new_node).parent = parent;
-            (*new_node).is_red = true;
-            if parent.is_null() {
-                self.root = new_node;
-                (*new_node).is_red = false;
-                self.len += 1;
-                return;
-            }
-            if is_left {
-                (*parent).left = new_node;
-            } else {
-                (*parent).right = new_node;
-            }
+    fn pop_free_and_link(&mut self, parent: u32, is_left: bool) {
+        let idx = self.free_head;
+        debug_assert!(idx != NONE);
+        self.free_head = self.links[idx as usize].parent;
+        self.link_new_node(parent, is_left, idx);
+    }
+
+    #[inline(never)]
+    fn push_and_link(&mut self, parent: u32, is_left: bool) {
+        let idx = self.links.len();
+        debug_assert!(idx < NONE as usize);
+        self.links.push(NodeLink {
+            left: NONE,
+            right: NONE,
+            parent: NONE,
+            is_red: true,
+        });
+        self.link_new_node(parent, is_left, idx as u32);
+    }
+
+    #[inline(never)]
+    fn link_new_node(&mut self, parent: u32, is_left: bool, new_node: u32) {
+        self.links[new_node as usize] = NodeLink {
+            left: NONE,
+            right: NONE,
+            parent,
+            is_red: true,
+        };
+        if parent == NONE {
+            self.root = new_node;
+            self.links[new_node as usize].is_red = false;
             self.len += 1;
-            self.insert_fixup(new_node);
+            return;
         }
+        if is_left {
+            self.links[parent as usize].left = new_node;
+        } else {
+            self.links[parent as usize].right = new_node;
+        }
+        self.len += 1;
+        self.insert_fixup(new_node);
     }
 
     #[inline(never)]
-    unsafe fn insert_fixup(&mut self, mut z: *mut NodeHeader) {
-        // SAFETY: all reachable ancestors exist while fixing red-red violations.
-        unsafe {
-            while is_red_ptr((*z).parent) {
-                let p = (*z).parent;
-                let gp = (*p).parent;
-                debug_assert!(!gp.is_null());
-                if p == (*gp).left {
-                    let y = (*gp).right;
-                    if is_red_ptr(y) {
-                        (*p).is_red = false;
-                        (*y).is_red = false;
-                        (*gp).is_red = true;
-                        z = gp;
-                    } else {
-                        if z == (*p).right {
-                            z = p;
-                            self.rotate_left(z);
-                        }
-                        let p = (*z).parent;
-                        let gp = (*p).parent;
-                        (*p).is_red = false;
-                        (*gp).is_red = true;
-                        self.rotate_right(gp);
-                    }
+    fn insert_fixup(&mut self, mut z: u32) {
+        while self.is_red(self.links[z as usize].parent) {
+            let p = self.links[z as usize].parent;
+            let gp = self.links[p as usize].parent;
+            debug_assert!(gp != NONE);
+            if p == self.links[gp as usize].left {
+                let y = self.links[gp as usize].right;
+                if self.is_red(y) {
+                    self.links[p as usize].is_red = false;
+                    self.links[y as usize].is_red = false;
+                    self.links[gp as usize].is_red = true;
+                    z = gp;
                 } else {
-                    let y = (*gp).left;
-                    if is_red_ptr(y) {
-                        (*p).is_red = false;
-                        (*y).is_red = false;
-                        (*gp).is_red = true;
-                        z = gp;
-                    } else {
-                        if z == (*p).left {
-                            z = p;
-                            self.rotate_right(z);
-                        }
-                        let p = (*z).parent;
-                        let gp = (*p).parent;
-                        (*p).is_red = false;
-                        (*gp).is_red = true;
-                        self.rotate_left(gp);
+                    if z == self.links[p as usize].right {
+                        z = p;
+                        self.rotate_left(z);
                     }
+                    let p = self.links[z as usize].parent;
+                    let gp = self.links[p as usize].parent;
+                    self.links[p as usize].is_red = false;
+                    self.links[gp as usize].is_red = true;
+                    self.rotate_right(gp);
+                }
+            } else {
+                let y = self.links[gp as usize].left;
+                if self.is_red(y) {
+                    self.links[p as usize].is_red = false;
+                    self.links[y as usize].is_red = false;
+                    self.links[gp as usize].is_red = true;
+                    z = gp;
+                } else {
+                    if z == self.links[p as usize].left {
+                        z = p;
+                        self.rotate_right(z);
+                    }
+                    let p = self.links[z as usize].parent;
+                    let gp = self.links[p as usize].parent;
+                    self.links[p as usize].is_red = false;
+                    self.links[gp as usize].is_red = true;
+                    self.rotate_left(gp);
                 }
             }
-            if !self.root.is_null() {
-                (*self.root).is_red = false;
-            }
+        }
+        if self.root != NONE {
+            self.links[self.root as usize].is_red = false;
         }
     }
 
     #[inline(always)]
-    unsafe fn transplant(&mut self, u: *mut NodeHeader, v: *mut NodeHeader) {
-        // SAFETY: `u` is a valid non-null node in `self`; `v` may be null.
-        unsafe {
-            let p = (*u).parent;
-            if p.is_null() {
-                self.root = v;
-            } else if u == (*p).left {
-                (*p).left = v;
+    fn transplant(&mut self, u: u32, v: u32) {
+        let p = self.links[u as usize].parent;
+        if p == NONE {
+            self.root = v;
+        } else if u == self.links[p as usize].left {
+            self.links[p as usize].left = v;
+        } else {
+            self.links[p as usize].right = v;
+        }
+        if v != NONE {
+            self.links[v as usize].parent = p;
+        }
+    }
+
+    #[inline(never)]
+    fn remove_node(&mut self, z: u32) {
+        debug_assert!(z != NONE && self.len > 0);
+        let mut y = z;
+        let mut y_orig_red = self.links[y as usize].is_red;
+        let x: u32;
+        let x_parent: u32;
+
+        let z_left = self.links[z as usize].left;
+        let z_right = self.links[z as usize].right;
+        if z_left == NONE {
+            x = z_right;
+            x_parent = self.links[z as usize].parent;
+            self.transplant(z, z_right);
+        } else if z_right == NONE {
+            x = z_left;
+            x_parent = self.links[z as usize].parent;
+            self.transplant(z, z_left);
+        } else {
+            y = self.leftmost(z_right);
+            y_orig_red = self.links[y as usize].is_red;
+            x = self.links[y as usize].right;
+            if self.links[y as usize].parent == z {
+                x_parent = y;
             } else {
-                (*p).right = v;
+                x_parent = self.links[y as usize].parent;
+                self.transplant(y, x);
+                let zr = self.links[z as usize].right;
+                self.links[y as usize].right = zr;
+                self.links[zr as usize].parent = y;
             }
-            if !v.is_null() {
-                (*v).parent = p;
-            }
+            self.transplant(z, y);
+            let zl = self.links[z as usize].left;
+            self.links[y as usize].left = zl;
+            self.links[zl as usize].parent = y;
+            self.links[y as usize].is_red = self.links[z as usize].is_red;
         }
+
+        self.len -= 1;
+        if !y_orig_red {
+            self.delete_fixup(x, x_parent);
+        }
+
+        self.links[z as usize] = NodeLink {
+            left: NONE,
+            right: NONE,
+            parent: self.free_head,
+            is_red: false,
+        };
+        self.free_head = z;
     }
 
     #[inline(never)]
-    unsafe fn remove_node(&mut self, z: *mut NodeHeader) {
-        debug_assert!(!z.is_null() && self.len > 0);
-        // SAFETY: standard CLRS RB deletion using pointer relinking (never copies payload bytes).
-        unsafe {
-            let mut y = z;
-            let mut y_orig_red = (*y).is_red;
-            let x: *mut NodeHeader;
-            let x_parent: *mut NodeHeader;
-
-            if (*z).left.is_null() {
-                x = (*z).right;
-                x_parent = (*z).parent;
-                self.transplant(z, (*z).right);
-            } else if (*z).right.is_null() {
-                x = (*z).left;
-                x_parent = (*z).parent;
-                self.transplant(z, (*z).left);
+    fn delete_fixup(&mut self, mut x: u32, mut x_parent: u32) {
+        while x != self.root && !self.is_red(x) {
+            debug_assert!(x_parent != NONE);
+            if x == self.links[x_parent as usize].left {
+                let mut w = self.links[x_parent as usize].right;
+                if self.is_red(w) {
+                    self.links[w as usize].is_red = false;
+                    self.links[x_parent as usize].is_red = true;
+                    self.rotate_left(x_parent);
+                    w = self.links[x_parent as usize].right;
+                }
+                let w_left = self.links[w as usize].left;
+                let w_right = self.links[w as usize].right;
+                if !self.is_red(w_left) && !self.is_red(w_right) {
+                    self.links[w as usize].is_red = true;
+                    x = x_parent;
+                    x_parent = self.links[x as usize].parent;
+                } else {
+                    if !self.is_red(w_right) {
+                        self.set_black_if_some(w_left);
+                        self.links[w as usize].is_red = true;
+                        self.rotate_right(w);
+                        w = self.links[x_parent as usize].right;
+                    }
+                    self.links[w as usize].is_red = self.links[x_parent as usize].is_red;
+                    self.links[x_parent as usize].is_red = false;
+                    self.set_black_if_some(self.links[w as usize].right);
+                    self.rotate_left(x_parent);
+                    x = self.root;
+                    x_parent = NONE;
+                }
             } else {
-                y = Self::leftmost((*z).right);
-                y_orig_red = (*y).is_red;
-                x = (*y).right;
-                if (*y).parent == z {
-                    x_parent = y;
-                } else {
-                    x_parent = (*y).parent;
-                    self.transplant(y, (*y).right);
-                    (*y).right = (*z).right;
-                    (*(*y).right).parent = y;
+                let mut w = self.links[x_parent as usize].left;
+                if self.is_red(w) {
+                    self.links[w as usize].is_red = false;
+                    self.links[x_parent as usize].is_red = true;
+                    self.rotate_right(x_parent);
+                    w = self.links[x_parent as usize].left;
                 }
-                self.transplant(z, y);
-                (*y).left = (*z).left;
-                (*(*y).left).parent = y;
-                (*y).is_red = (*z).is_red;
-            }
-
-            self.len -= 1;
-            if !y_orig_red {
-                self.delete_fixup(x, x_parent);
-            }
-        }
-    }
-
-    #[inline(never)]
-    unsafe fn delete_fixup(&mut self, mut x: *mut NodeHeader, mut x_parent: *mut NodeHeader) {
-        // SAFETY: restores RB properties across `x` (possibly null, parent tracked explicitly).
-        unsafe {
-            while x != self.root && !is_red_ptr(x) {
-                debug_assert!(!x_parent.is_null());
-                if x == (*x_parent).left {
-                    let mut w = (*x_parent).right;
-                    if is_red_ptr(w) {
-                        (*w).is_red = false;
-                        (*x_parent).is_red = true;
-                        self.rotate_left(x_parent);
-                        w = (*x_parent).right;
-                    }
-                    if !is_red_ptr((*w).left) && !is_red_ptr((*w).right) {
-                        (*w).is_red = true;
-                        x = x_parent;
-                        x_parent = (*x).parent;
-                    } else {
-                        if !is_red_ptr((*w).right) {
-                            set_black_if_nonnull((*w).left);
-                            (*w).is_red = true;
-                            self.rotate_right(w);
-                            w = (*x_parent).right;
-                        }
-                        (*w).is_red = (*x_parent).is_red;
-                        (*x_parent).is_red = false;
-                        set_black_if_nonnull((*w).right);
-                        self.rotate_left(x_parent);
-                        x = self.root;
-                        x_parent = ptr::null_mut();
-                    }
+                let w_right = self.links[w as usize].right;
+                let w_left = self.links[w as usize].left;
+                if !self.is_red(w_right) && !self.is_red(w_left) {
+                    self.links[w as usize].is_red = true;
+                    x = x_parent;
+                    x_parent = self.links[x as usize].parent;
                 } else {
-                    let mut w = (*x_parent).left;
-                    if is_red_ptr(w) {
-                        (*w).is_red = false;
-                        (*x_parent).is_red = true;
-                        self.rotate_right(x_parent);
-                        w = (*x_parent).left;
+                    if !self.is_red(w_left) {
+                        self.set_black_if_some(w_right);
+                        self.links[w as usize].is_red = true;
+                        self.rotate_left(w);
+                        w = self.links[x_parent as usize].left;
                     }
-                    if !is_red_ptr((*w).right) && !is_red_ptr((*w).left) {
-                        (*w).is_red = true;
-                        x = x_parent;
-                        x_parent = (*x).parent;
-                    } else {
-                        if !is_red_ptr((*w).left) {
-                            set_black_if_nonnull((*w).right);
-                            (*w).is_red = true;
-                            self.rotate_left(w);
-                            w = (*x_parent).left;
-                        }
-                        (*w).is_red = (*x_parent).is_red;
-                        (*x_parent).is_red = false;
-                        set_black_if_nonnull((*w).left);
-                        self.rotate_right(x_parent);
-                        x = self.root;
-                        x_parent = ptr::null_mut();
-                    }
-                }
-            }
-            set_black_if_nonnull(x);
-        }
-    }
-
-    #[inline(never)]
-    unsafe fn drop_all(&mut self, ops: &TreeOps) {
-        let mut cur = self.root;
-        self.root = ptr::null_mut();
-        self.len = 0;
-        // Iterative parent-pointer post-order teardown: O(1) space, zero recursion.
-        while !cur.is_null() {
-            // SAFETY: parent child pointers are cleared before descending, so each node is freed once.
-            unsafe {
-                if !(*cur).left.is_null() {
-                    let next = (*cur).left;
-                    (*cur).left = ptr::null_mut();
-                    cur = next;
-                } else if !(*cur).right.is_null() {
-                    let next = (*cur).right;
-                    (*cur).right = ptr::null_mut();
-                    cur = next;
-                } else {
-                    let parent = (*cur).parent;
-                    if let Some(drop_fn) = ops.drop_entry {
-                        drop_fn(Self::payload(ops.val_offset, cur));
-                    }
-                    Self::dealloc_node(ops, cur);
-                    cur = parent;
+                    self.links[w as usize].is_red = self.links[x_parent as usize].is_red;
+                    self.links[x_parent as usize].is_red = false;
+                    self.set_black_if_some(self.links[w as usize].left);
+                    self.rotate_right(x_parent);
+                    x = self.root;
+                    x_parent = NONE;
                 }
             }
         }
+        self.set_black_if_some(x);
     }
 
     #[inline(never)]
-    unsafe fn range_bounds(
+    fn range_bounds(
         &self,
-        val_offset: usize,
-        start: Bound<*const u8>,
-        end: Bound<*const u8>,
-        cmp_query_entry: unsafe fn(*const u8, *const u8) -> Ordering,
-        cmp_queries: unsafe fn(*const u8, *const u8) -> Ordering,
-        cmp_entries: unsafe fn(*const u8, *const u8) -> Ordering,
-    ) -> (*mut NodeHeader, *mut NodeHeader) {
+        start: RawBound,
+        end: RawBound,
+        cmp_bounds: &mut dyn FnMut() -> Ordering,
+        cmp_start: &mut dyn FnMut(u32) -> Ordering,
+        cmp_end: &mut dyn FnMut(u32) -> Ordering,
+        cmp_nodes: &mut dyn FnMut(u32, u32) -> Ordering,
+    ) -> (u32, u32) {
         // Match `std::collections::BTreeMap::range` validation on inverted/degenerate bounds.
         match (start, end) {
-            (Bound::Included(s), Bound::Included(e)) => {
-                if unsafe { cmp_queries(s, e) } == Ordering::Greater {
+            (RawBound::Included, RawBound::Included)
+            | (RawBound::Included, RawBound::Excluded)
+            | (RawBound::Excluded, RawBound::Included) => {
+                if cmp_bounds() == Ordering::Greater {
                     panic!("range start is greater than range end in BTreeMap");
                 }
             }
-            (Bound::Included(s), Bound::Excluded(e))
-            | (Bound::Excluded(s), Bound::Included(e)) => {
-                if unsafe { cmp_queries(s, e) } == Ordering::Greater {
+            (RawBound::Excluded, RawBound::Excluded) => match cmp_bounds() {
+                Ordering::Greater => {
                     panic!("range start is greater than range end in BTreeMap");
                 }
-            }
-            (Bound::Excluded(s), Bound::Excluded(e)) => {
-                match unsafe { cmp_queries(s, e) } {
-                    Ordering::Greater => {
-                        panic!("range start is greater than range end in BTreeMap");
-                    }
-                    Ordering::Equal => {
-                        panic!("range start and end are equal and excluded in BTreeMap");
-                    }
-                    Ordering::Less => {}
+                Ordering::Equal => {
+                    panic!("range start and end are equal and excluded in BTreeMap");
                 }
-            }
+                Ordering::Less => {}
+            },
             _ => {}
         }
 
-        if self.root.is_null() {
-            return (ptr::null_mut(), ptr::null_mut());
+        if self.root == NONE {
+            return (NONE, NONE);
         }
 
         let front = match start {
-            Bound::Unbounded => Self::leftmost(self.root),
-            Bound::Included(q) => unsafe { self.lower_bound(val_offset, q, cmp_query_entry) },
-            Bound::Excluded(q) => unsafe { self.upper_bound(val_offset, q, cmp_query_entry) },
+            RawBound::Unbounded => self.leftmost(self.root),
+            RawBound::Included => self.lower_bound(cmp_start),
+            RawBound::Excluded => self.upper_bound(cmp_start),
         };
-        if front.is_null() {
-            return (ptr::null_mut(), ptr::null_mut());
+        if front == NONE {
+            return (NONE, NONE);
         }
 
         let back = match end {
-            Bound::Unbounded => Self::rightmost(self.root),
-            Bound::Included(q) => unsafe { self.le_bound(val_offset, q, cmp_query_entry) },
-            Bound::Excluded(q) => unsafe { self.lt_bound(val_offset, q, cmp_query_entry) },
+            RawBound::Unbounded => self.rightmost(self.root),
+            RawBound::Included => self.le_bound(cmp_end),
+            RawBound::Excluded => self.lt_bound(cmp_end),
         };
-        if back.is_null() {
-            return (ptr::null_mut(), ptr::null_mut());
+        if back == NONE {
+            return (NONE, NONE);
         }
 
-        let fp = unsafe { Self::payload(val_offset, front) };
-        let bp = unsafe { Self::payload(val_offset, back) };
-        if unsafe { cmp_entries(fp, bp) } == Ordering::Greater {
-            (ptr::null_mut(), ptr::null_mut())
+        if cmp_nodes(front, back) == Ordering::Greater {
+            (NONE, NONE)
         } else {
             (front, back)
         }
     }
 
     #[inline(never)]
-    fn iter_next(front: &mut *mut NodeHeader, back: &mut *mut NodeHeader) -> *mut NodeHeader {
+    fn iter_next(&self, front: &mut u32, back: &mut u32) -> u32 {
         let cur = *front;
-        if cur.is_null() {
-            return ptr::null_mut();
+        if cur == NONE {
+            return NONE;
         }
         if *front == *back {
-            *front = ptr::null_mut();
-            *back = ptr::null_mut();
+            *front = NONE;
+            *back = NONE;
         } else {
-            *front = Self::next_node(cur);
+            *front = self.next_node(cur);
         }
         cur
     }
 
     #[inline(never)]
-    fn iter_next_back(front: &mut *mut NodeHeader, back: &mut *mut NodeHeader) -> *mut NodeHeader {
+    fn iter_next_back(&self, front: &mut u32, back: &mut u32) -> u32 {
         let cur = *back;
-        if cur.is_null() {
-            return ptr::null_mut();
+        if cur == NONE {
+            return NONE;
         }
         if *front == *back {
-            *front = ptr::null_mut();
-            *back = ptr::null_mut();
+            *front = NONE;
+            *back = NONE;
         } else {
-            *back = Self::prev_node(cur);
+            *back = self.prev_node(cur);
         }
         cur
     }
 }
 
-/// Compact Red-Black tree ordered map backed by type-erased [`RawTree`] nodes.
+/// Compact Red-Black tree ordered map backed by [`RawTree`] arena links and typed [`Slot`] entries.
 pub struct CompactBTreeMap<K, V> {
     raw: RawTree,
-    _marker: PhantomData<(K, V)>,
+    entries: Vec<Slot<K, V>>,
 }
 
-// SAFETY: `CompactBTreeMap<K, V>` owns its keys and values just like `std::collections::BTreeMap<K, V>`.
-unsafe impl<K: Send, V: Send> Send for CompactBTreeMap<K, V> {}
-// SAFETY: Shared references expose no interior mutability.
-unsafe impl<K: Sync, V: Sync> Sync for CompactBTreeMap<K, V> {}
-
 impl<K, V> CompactBTreeMap<K, V> {
-    const LAYOUT: (usize, usize, usize) = compute_node_layout(
-        size_of::<EntryPair<K, V>>(),
-        align_of::<EntryPair<K, V>>(),
-    );
-
-    const OPS: TreeOps = TreeOps {
-        val_offset: Self::LAYOUT.0,
-        total_size: Self::LAYOUT.1,
-        total_align: Self::LAYOUT.2,
-        drop_entry: if std::mem::needs_drop::<EntryPair<K, V>>() {
-            Some(Self::drop_entry_raw)
-        } else {
-            None
-        },
-    };
-
-    unsafe fn drop_entry_raw(ptr: *mut u8) {
-        unsafe { ptr::drop_in_place(ptr.cast::<EntryPair<K, V>>()) };
-    }
-
-    #[inline(always)]
-    unsafe fn entry_of<'a>(node: *mut NodeHeader) -> &'a EntryPair<K, V> {
-        unsafe { &*RawTree::payload(Self::OPS.val_offset, node).cast::<EntryPair<K, V>>() }
-    }
-
-    #[inline(always)]
-    unsafe fn entry_of_mut<'a>(node: *mut NodeHeader) -> &'a mut EntryPair<K, V> {
-        unsafe { &mut *RawTree::payload(Self::OPS.val_offset, node).cast::<EntryPair<K, V>>() }
-    }
-
     #[inline]
     pub const fn new() -> Self {
         Self {
             raw: RawTree::empty(),
-            _marker: PhantomData,
+            entries: Vec::new(),
         }
     }
 
@@ -790,41 +678,55 @@ impl<K, V> CompactBTreeMap<K, V> {
     }
 
     pub fn clear(&mut self) {
-        // SAFETY: `Self::OPS` matches `EntryPair<K, V>`.
-        unsafe { self.raw.drop_all(&Self::OPS) };
+        self.raw.clear();
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn entry_at(&self, idx: u32) -> (&K, &V) {
+        match &self.entries[idx as usize] {
+            Slot::Occupied(k, v) => (k, v),
+            Slot::Vacant => unreachable!("btree node entry vacant"),
+        }
+    }
+
+    #[inline]
+    fn entry_at_mut(&mut self, idx: u32) -> (&K, &mut V) {
+        match &mut self.entries[idx as usize] {
+            Slot::Occupied(k, v) => (k, v),
+            Slot::Vacant => unreachable!("btree node entry vacant"),
+        }
+    }
+
+    #[inline]
+    fn edge_bounds(&self) -> (u32, u32) {
+        if self.raw.root == NONE {
+            (NONE, NONE)
+        } else {
+            (
+                self.raw.leftmost(self.raw.root),
+                self.raw.rightmost(self.raw.root),
+            )
+        }
     }
 
     pub fn iter(&self) -> Iter<'_, K, V> {
-        let (front, back) = if self.raw.root.is_null() {
-            (ptr::null_mut(), ptr::null_mut())
-        } else {
-            (
-                RawTree::leftmost(self.raw.root),
-                RawTree::rightmost(self.raw.root),
-            )
-        };
+        let (front, back) = self.edge_bounds();
         Iter {
+            raw: &self.raw,
+            entries: &self.entries,
             front,
             back,
             remaining: self.raw.len,
-            _marker: PhantomData,
         }
     }
 
     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
-        let (front, back) = if self.raw.root.is_null() {
-            (ptr::null_mut(), ptr::null_mut())
-        } else {
-            (
-                RawTree::leftmost(self.raw.root),
-                RawTree::rightmost(self.raw.root),
-            )
-        };
+        let (front, back) = self.edge_bounds();
+        let remaining = self.raw.len;
         IterMut {
-            front,
-            back,
-            remaining: self.raw.len,
-            _marker: PhantomData,
+            cursor: MutCursor::new(self, front, back),
+            remaining,
         }
     }
 
@@ -855,100 +757,100 @@ impl<K, V> CompactBTreeMap<K, V> {
     }
 
     pub fn first_key_value(&self) -> Option<(&K, &V)> {
-        let node = RawTree::leftmost(self.raw.root);
-        if node.is_null() {
+        let node = self.raw.leftmost(self.raw.root);
+        if node == NONE {
             None
         } else {
-            // SAFETY: `node` belongs to `self`.
-            let pair = unsafe { Self::entry_of(node) };
-            Some((&pair.key, &pair.val))
+            Some(self.entry_at(node))
         }
     }
 
     pub fn last_key_value(&self) -> Option<(&K, &V)> {
-        let node = RawTree::rightmost(self.raw.root);
-        if node.is_null() {
+        let node = self.raw.rightmost(self.raw.root);
+        if node == NONE {
             None
         } else {
-            // SAFETY: `node` belongs to `self`.
-            let pair = unsafe { Self::entry_of(node) };
-            Some((&pair.key, &pair.val))
+            Some(self.entry_at(node))
         }
     }
 
-    unsafe fn take_node(&mut self, node: *mut NodeHeader) -> (K, V) {
-        debug_assert!(!node.is_null());
-        unsafe {
-            self.raw.remove_node(node);
-            let pair = ptr::read(RawTree::payload(Self::OPS.val_offset, node).cast::<EntryPair<K, V>>());
-            RawTree::dealloc_node(&Self::OPS, node);
-            (pair.key, pair.val)
+    fn insert_vacant(&mut self, parent: u32, is_left: bool, key: K, val: V) -> u32 {
+        if self.raw.free_head != NONE {
+            let idx = self.raw.free_head;
+            self.entries[idx as usize] = Slot::Occupied(key, val);
+            self.raw.pop_free_and_link(parent, is_left);
+            idx
+        } else {
+            let idx = self.raw.links.len();
+            assert!(idx < NONE as usize, "btree capacity overflow");
+            self.entries.reserve(1);
+            self.raw.links.reserve(1);
+            self.entries.push(Slot::Occupied(key, val));
+            self.raw.push_and_link(parent, is_left);
+            idx as u32
         }
+    }
+
+    fn take_node(&mut self, node: u32) -> (K, V) {
+        debug_assert!(node != NONE);
+        self.raw.remove_node(node);
+        let pair = self.entries[node as usize]
+            .take_pair()
+            .expect("btree node entry vacant");
+        if self.raw.len == 0 {
+            self.raw.clear();
+            self.entries.clear();
+        }
+        pair
     }
 
     pub fn pop_first(&mut self) -> Option<(K, V)> {
-        let node = RawTree::leftmost(self.raw.root);
-        if node.is_null() {
+        let node = self.raw.leftmost(self.raw.root);
+        if node == NONE {
             None
         } else {
-            // SAFETY: `node` is the leftmost node in `self`.
-            Some(unsafe { self.take_node(node) })
+            Some(self.take_node(node))
         }
     }
 
     pub fn pop_last(&mut self) -> Option<(K, V)> {
-        let node = RawTree::rightmost(self.raw.root);
-        if node.is_null() {
+        let node = self.raw.rightmost(self.raw.root);
+        if node == NONE {
             None
         } else {
-            // SAFETY: `node` is the rightmost node in `self`.
-            Some(unsafe { self.take_node(node) })
+            Some(self.take_node(node))
         }
     }
 }
 
 #[inline]
-fn bound_to_ptr<'a, T: ?Sized>(bound: Bound<&'a T>, slot: &mut MaybeUninit<&'a T>) -> Bound<*const u8> {
+fn split_bound<T: ?Sized>(bound: Bound<&T>) -> (RawBound, Option<&T>) {
     match bound {
-        Bound::Unbounded => Bound::Unbounded,
-        Bound::Included(k) => Bound::Included((slot.write(k) as *const &T).cast::<u8>()),
-        Bound::Excluded(k) => Bound::Excluded((slot.write(k) as *const &T).cast::<u8>()),
+        Bound::Unbounded => (RawBound::Unbounded, None),
+        Bound::Included(k) => (RawBound::Included, Some(k)),
+        Bound::Excluded(k) => (RawBound::Excluded, Some(k)),
     }
 }
 
 impl<K: Ord, V> CompactBTreeMap<K, V> {
-    unsafe fn cmp_borrowed<Q: Ord + ?Sized>(q_ptr: *const u8, entry_ptr: *const u8) -> Ordering
+    #[inline]
+    fn cmp_node_with_key<Q: Ord + ?Sized>(entries: &[Slot<K, V>], query: &Q, idx: u32) -> Ordering
     where
         K: Borrow<Q>,
     {
-        let q: &Q = unsafe { *q_ptr.cast::<&Q>() };
-        let pair = unsafe { &*entry_ptr.cast::<EntryPair<K, V>>() };
-        q.cmp(pair.key.borrow())
-    }
-
-    unsafe fn cmp_queries<Q: Ord + ?Sized>(a_ptr: *const u8, b_ptr: *const u8) -> Ordering {
-        let a: &Q = unsafe { *a_ptr.cast::<&Q>() };
-        let b: &Q = unsafe { *b_ptr.cast::<&Q>() };
-        a.cmp(b)
-    }
-
-    unsafe fn cmp_entries(a_ptr: *const u8, b_ptr: *const u8) -> Ordering {
-        let a = unsafe { &*a_ptr.cast::<EntryPair<K, V>>() };
-        let b = unsafe { &*b_ptr.cast::<EntryPair<K, V>>() };
-        a.key.cmp(&b.key)
+        match &entries[idx as usize] {
+            Slot::Occupied(k, _) => query.cmp(k.borrow()),
+            Slot::Vacant => unreachable!("btree node entry vacant"),
+        }
     }
 
     #[inline]
-    fn find_node<Q: Ord + ?Sized>(&self, key: &Q) -> *mut NodeHeader
+    fn find_node<Q: Ord + ?Sized>(&self, key: &Q) -> u32
     where
         K: Borrow<Q>,
     {
-        let q_ptr: *const u8 = (&key as *const &Q).cast();
-        // SAFETY: `q_ptr` points to `&Q` on stack.
-        unsafe {
-            self.raw
-                .find(Self::OPS.val_offset, q_ptr, Self::cmp_borrowed::<Q>)
-        }
+        self.raw
+            .find(&mut |idx| Self::cmp_node_with_key(&self.entries, key, idx))
     }
 
     #[inline]
@@ -957,11 +859,10 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
         K: Borrow<Q>,
     {
         let node = self.find_node(key);
-        if node.is_null() {
+        if node == NONE {
             None
         } else {
-            // SAFETY: `node` belongs to `self`.
-            Some(unsafe { &Self::entry_of(node).val })
+            Some(self.entry_at(node).1)
         }
     }
 
@@ -971,12 +872,10 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
         K: Borrow<Q>,
     {
         let node = self.find_node(key);
-        if node.is_null() {
+        if node == NONE {
             None
         } else {
-            // SAFETY: `node` belongs to `self`.
-            let pair = unsafe { Self::entry_of(node) };
-            Some((&pair.key, &pair.val))
+            Some(self.entry_at(node))
         }
     }
 
@@ -986,11 +885,10 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
         K: Borrow<Q>,
     {
         let node = self.find_node(key);
-        if node.is_null() {
+        if node == NONE {
             None
         } else {
-            // SAFETY: `node` belongs to `self`, uniquely borrowed via `&mut self`.
-            Some(unsafe { &mut Self::entry_of_mut(node).val })
+            Some(self.entry_at_mut(node).1)
         }
     }
 
@@ -999,12 +897,12 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        !self.find_node(key).is_null()
+        self.find_node(key) != NONE
     }
 
     pub fn first_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
-        let node = RawTree::leftmost(self.raw.root);
-        if node.is_null() {
+        let node = self.raw.leftmost(self.raw.root);
+        if node == NONE {
             None
         } else {
             Some(OccupiedEntry { map: self, node })
@@ -1012,8 +910,8 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
     }
 
     pub fn last_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
-        let node = RawTree::rightmost(self.raw.root);
-        if node.is_null() {
+        let node = self.raw.rightmost(self.raw.root);
+        if node == NONE {
             None
         } else {
             Some(OccupiedEntry { map: self, node })
@@ -1021,26 +919,15 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
     }
 
     pub fn insert(&mut self, key: K, val: V) -> Option<V> {
-        let k_ref: &K = &key;
-        let k_ptr: *const u8 = (&k_ref as *const &K).cast();
-        // SAFETY: `k_ptr` points to `&K`.
-        let pos = unsafe {
-            self.raw
-                .find_insert_pos(Self::OPS.val_offset, k_ptr, Self::cmp_borrowed::<K>)
-        };
+        let pos = self
+            .raw
+            .find_insert_pos(&mut |idx| Self::cmp_node_with_key(&self.entries, &key, idx));
         if pos.found {
-            // SAFETY: `pos.existing_or_parent` is an existing node in `self`.
-            let pair = unsafe { Self::entry_of_mut(pos.existing_or_parent) };
-            return Some(std::mem::replace(&mut pair.val, val));
+            let old = std::mem::replace(self.entry_at_mut(pos.existing_or_parent).1, val);
+            drop(key);
+            return Some(old);
         }
-        // SAFETY: allocate node, initialize `EntryPair`, and link into RB tree.
-        unsafe {
-            let node = RawTree::alloc_node(&Self::OPS);
-            let dst = RawTree::payload(Self::OPS.val_offset, node).cast::<EntryPair<K, V>>();
-            ptr::write(dst, EntryPair { key, val });
-            self.raw
-                .link_new_node(pos.existing_or_parent, pos.is_left, node);
-        }
+        self.insert_vacant(pos.existing_or_parent, pos.is_left, key, val);
         None
     }
 
@@ -1056,22 +943,17 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
         K: Borrow<Q>,
     {
         let node = self.find_node(key);
-        if node.is_null() {
+        if node == NONE {
             None
         } else {
-            // SAFETY: `node` belongs to `self`.
-            Some(unsafe { self.take_node(node) })
+            Some(self.take_node(node))
         }
     }
 
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
-        let k_ref: &K = &key;
-        let k_ptr: *const u8 = (&k_ref as *const &K).cast();
-        // SAFETY: `k_ptr` points to `&K`.
-        let pos = unsafe {
-            self.raw
-                .find_insert_pos(Self::OPS.val_offset, k_ptr, Self::cmp_borrowed::<K>)
-        };
+        let pos = self
+            .raw
+            .find_insert_pos(&mut |idx| Self::cmp_node_with_key(&self.entries, &key, idx));
         if pos.found {
             Entry::Occupied(OccupiedEntry {
                 map: self,
@@ -1088,29 +970,25 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
     }
 
     #[inline]
-    fn raw_range_bounds<T, R>(&self, range: R) -> (*mut NodeHeader, *mut NodeHeader)
+    fn raw_range_bounds<T, R>(&self, range: R) -> (u32, u32)
     where
         T: Ord + ?Sized,
         K: Borrow<T>,
         R: RangeBounds<T>,
     {
-        // Keep both bound references in outer-scope slots so their addresses stay
-        // live and distinct across the `raw.range_bounds` call under LLVM optimizations.
-        let mut s_slot = MaybeUninit::<&T>::uninit();
-        let mut e_slot = MaybeUninit::<&T>::uninit();
-        let start = bound_to_ptr(range.start_bound(), &mut s_slot);
-        let end = bound_to_ptr(range.end_bound(), &mut e_slot);
-        // SAFETY: initialized slots in `s_slot` and `e_slot` remain live until this function returns.
-        unsafe {
-            self.raw.range_bounds(
-                Self::OPS.val_offset,
-                start,
-                end,
-                Self::cmp_borrowed::<T>,
-                Self::cmp_queries::<T>,
-                Self::cmp_entries,
-            )
-        }
+        let (start_kind, start_ref) = split_bound(range.start_bound());
+        let (end_kind, end_ref) = split_bound(range.end_bound());
+        self.raw.range_bounds(
+            start_kind,
+            end_kind,
+            &mut || match (start_ref, end_ref) {
+                (Some(s), Some(e)) => s.cmp(e),
+                _ => unreachable!(),
+            },
+            &mut |idx| Self::cmp_node_with_key(&self.entries, start_ref.unwrap(), idx),
+            &mut |idx| Self::cmp_node_with_key(&self.entries, end_ref.unwrap(), idx),
+            &mut |f_idx, b_idx| self.entry_at(f_idx).0.cmp(self.entry_at(b_idx).0),
+        )
     }
 
     pub fn range<T, R>(&self, range: R) -> Range<'_, K, V>
@@ -1121,9 +999,10 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
     {
         let (front, back) = self.raw_range_bounds(range);
         Range {
+            raw: &self.raw,
+            entries: &self.entries,
             front,
             back,
-            _marker: PhantomData,
         }
     }
 
@@ -1135,9 +1014,7 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
     {
         let (front, back) = self.raw_range_bounds(range);
         RangeMut {
-            front,
-            back,
-            _marker: PhantomData,
+            cursor: MutCursor::new(self, front, back),
         }
     }
 
@@ -1145,17 +1022,12 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
     where
         F: FnMut(&K, &mut V) -> bool,
     {
-        let mut cur = RawTree::leftmost(self.raw.root);
-        while !cur.is_null() {
-            let next = RawTree::next_node(cur);
-            // SAFETY: `cur` belongs to `self`, and `next` is saved before any unlink/drop of `cur`.
-            let keep = unsafe {
-                let pair = Self::entry_of_mut(cur);
-                f(&pair.key, &mut pair.val)
-            };
-            if !keep {
-                // SAFETY: `cur` is unlinked and deallocated cleanly without invalidating `next`.
-                unsafe { drop(self.take_node(cur)) };
+        let mut cur = self.raw.leftmost(self.raw.root);
+        while cur != NONE {
+            let next = self.raw.next_node(cur);
+            let (k, v) = self.entry_at_mut(cur);
+            if !f(k, v) {
+                drop(self.take_node(cur));
             }
             cur = next;
         }
@@ -1179,28 +1051,16 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
         K: Borrow<Q>,
     {
         let mut right = Self::new();
-        let q_ptr: *const u8 = (&key as *const &Q).cast();
-        // SAFETY: `q_ptr` points to `&Q`.
-        let mut cur = unsafe {
-            self.raw
-                .lower_bound(Self::OPS.val_offset, q_ptr, Self::cmp_borrowed::<Q>)
-        };
-        while !cur.is_null() {
-            let next = RawTree::next_node(cur);
-            // SAFETY: `cur` belongs to `self` and is moved into `right` preserving `(K, V)`.
-            unsafe {
-                let (k, v) = self.take_node(cur);
-                right.insert(k, v);
-            }
+        let mut cur = self
+            .raw
+            .lower_bound(&mut |idx| Self::cmp_node_with_key(&self.entries, key, idx));
+        while cur != NONE {
+            let next = self.raw.next_node(cur);
+            let (k, v) = self.take_node(cur);
+            right.insert(k, v);
             cur = next;
         }
         right
-    }
-}
-
-impl<K, V> Drop for CompactBTreeMap<K, V> {
-    fn drop(&mut self) {
-        self.clear();
     }
 }
 
@@ -1211,15 +1071,15 @@ impl<K, V> Default for CompactBTreeMap<K, V> {
     }
 }
 
-impl<K: Ord + Clone, V: Clone> Clone for CompactBTreeMap<K, V> {
+impl<K: Clone, V: Clone> Clone for CompactBTreeMap<K, V> {
     fn clone(&self) -> Self {
-        let mut out = Self::new();
-        for (k, v) in self.iter() {
-            // Note: keys are already sorted ascending, so append-right via `rightmost` would
-            // work too, and `insert` keeps `clone` tiny with zero extra helper code.
-            out.insert(k.clone(), v.clone());
+        if self.is_empty() {
+            return Self::new();
         }
-        out
+        Self {
+            raw: self.raw.clone(),
+            entries: self.entries.clone(),
+        }
     }
 }
 
@@ -1300,13 +1160,13 @@ pub enum Entry<'a, K: 'a, V: 'a> {
 
 pub struct OccupiedEntry<'a, K: 'a, V: 'a> {
     map: &'a mut CompactBTreeMap<K, V>,
-    node: *mut NodeHeader,
+    node: u32,
 }
 
 pub struct VacantEntry<'a, K: 'a, V: 'a> {
     map: &'a mut CompactBTreeMap<K, V>,
     key: K,
-    parent: *mut NodeHeader,
+    parent: u32,
     is_left: bool,
 }
 
@@ -1369,26 +1229,22 @@ impl<'a, K: Ord, V> Entry<'a, K, V> {
 impl<'a, K, V> OccupiedEntry<'a, K, V> {
     #[inline]
     pub fn key(&self) -> &K {
-        // SAFETY: `self.node` belongs to `self.map`.
-        unsafe { &CompactBTreeMap::<K, V>::entry_of(self.node).key }
+        self.map.entry_at(self.node).0
     }
 
     #[inline]
     pub fn get(&self) -> &V {
-        // SAFETY: `self.node` belongs to `self.map`.
-        unsafe { &CompactBTreeMap::<K, V>::entry_of(self.node).val }
+        self.map.entry_at(self.node).1
     }
 
     #[inline]
     pub fn get_mut(&mut self) -> &mut V {
-        // SAFETY: `self.node` belongs to `self.map`.
-        unsafe { &mut CompactBTreeMap::<K, V>::entry_of_mut(self.node).val }
+        self.map.entry_at_mut(self.node).1
     }
 
     #[inline]
     pub fn into_mut(self) -> &'a mut V {
-        // SAFETY: `self.node` lives for `'a`.
-        unsafe { &mut CompactBTreeMap::<K, V>::entry_of_mut(self.node).val }
+        self.map.entry_at_mut(self.node).1
     }
 
     #[inline]
@@ -1398,8 +1254,7 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
 
     #[inline]
     pub fn remove_entry(self) -> (K, V) {
-        // SAFETY: `self.node` is an occupied node in `self.map`.
-        unsafe { self.map.take_node(self.node) }
+        self.map.take_node(self.node)
     }
 
     #[inline]
@@ -1420,32 +1275,88 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
     }
 
     pub fn insert(self, val: V) -> &'a mut V {
-        // SAFETY: allocate node, write `EntryPair`, link at prepared `(parent, is_left)`.
-        unsafe {
-            let node = RawTree::alloc_node(&CompactBTreeMap::<K, V>::OPS);
-            let dst = RawTree::payload(CompactBTreeMap::<K, V>::OPS.val_offset, node)
-                .cast::<EntryPair<K, V>>();
-            ptr::write(dst, EntryPair { key: self.key, val });
-            self.map.raw.link_new_node(self.parent, self.is_left, node);
-            &mut (*dst).val
+        let idx = self
+            .map
+            .insert_vacant(self.parent, self.is_left, self.key, val);
+        self.map.entry_at_mut(idx).1
+    }
+}
+
+struct MutCursor<'a, K: 'a, V: 'a> {
+    raw: &'a RawTree,
+    entries_ptr: *mut Slot<K, V>,
+    entries_len: usize,
+    front: u32,
+    back: u32,
+    _marker: PhantomData<&'a mut [Slot<K, V>]>,
+}
+
+impl<'a, K, V> MutCursor<'a, K, V> {
+    #[inline]
+    fn new(map: &'a mut CompactBTreeMap<K, V>, front: u32, back: u32) -> Self {
+        Self {
+            raw: &map.raw,
+            entries_ptr: map.entries.as_mut_ptr(),
+            entries_len: map.entries.len(),
+            front,
+            back,
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline]
+    fn take_mut(&mut self, idx: u32) -> (&'a K, &'a mut V) {
+        let slot = idx as usize;
+        assert!(slot < self.entries_len, "btree cursor index out of bounds");
+        // SAFETY: `self.raw` (`RawTree`) is immutably borrowed for `'a`, keeping the
+        // tree topology frozen; `entries_ptr` holds unique mutable provenance over
+        // `map.entries[0..entries_len]`; and Lean 4 theorem `iter_yields_distinct`
+        // (`crates/loro-common/proofs/CompactCollections.lean`) proves `iter_next` /
+        // `iter_next_back` never emit the same live node index twice for `'a`.
+        let entry = unsafe { &mut *self.entries_ptr.add(slot) };
+        match entry {
+            Slot::Occupied(k, v) => (k, v),
+            Slot::Vacant => unreachable!("btree cursor points to vacant slot"),
+        }
+    }
+
+    #[inline]
+    fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
+        let idx = self.raw.iter_next(&mut self.front, &mut self.back);
+        if idx == NONE {
+            None
+        } else {
+            Some(self.take_mut(idx))
+        }
+    }
+
+    #[inline]
+    fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
+        let idx = self.raw.iter_next_back(&mut self.front, &mut self.back);
+        if idx == NONE {
+            None
+        } else {
+            Some(self.take_mut(idx))
         }
     }
 }
 
 pub struct Iter<'a, K: 'a, V: 'a> {
-    front: *mut NodeHeader,
-    back: *mut NodeHeader,
+    raw: &'a RawTree,
+    entries: &'a [Slot<K, V>],
+    front: u32,
+    back: u32,
     remaining: usize,
-    _marker: PhantomData<&'a EntryPair<K, V>>,
 }
 
 impl<K, V> Clone for Iter<'_, K, V> {
     fn clone(&self) -> Self {
         Self {
+            raw: self.raw,
+            entries: self.entries,
             front: self.front,
             back: self.back,
             remaining: self.remaining,
-            _marker: PhantomData,
         }
     }
 }
@@ -1455,14 +1366,15 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let node = RawTree::iter_next(&mut self.front, &mut self.back);
-        if node.is_null() {
+        let node = self.raw.iter_next(&mut self.front, &mut self.back);
+        if node == NONE {
             return None;
         }
         self.remaining -= 1;
-        // SAFETY: `node` lives for `'a`.
-        let pair = unsafe { CompactBTreeMap::<K, V>::entry_of(node) };
-        Some((&pair.key, &pair.val))
+        match &self.entries[node as usize] {
+            Slot::Occupied(k, v) => Some((k, v)),
+            Slot::Vacant => unreachable!("btree node entry vacant"),
+        }
     }
 
     #[inline]
@@ -1474,14 +1386,15 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
 impl<'a, K, V> DoubleEndedIterator for Iter<'a, K, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let node = RawTree::iter_next_back(&mut self.front, &mut self.back);
-        if node.is_null() {
+        let node = self.raw.iter_next_back(&mut self.front, &mut self.back);
+        if node == NONE {
             return None;
         }
         self.remaining -= 1;
-        // SAFETY: `node` lives for `'a`.
-        let pair = unsafe { CompactBTreeMap::<K, V>::entry_of(node) };
-        Some((&pair.key, &pair.val))
+        match &self.entries[node as usize] {
+            Slot::Occupied(k, v) => Some((k, v)),
+            Slot::Vacant => unreachable!("btree node entry vacant"),
+        }
     }
 }
 
@@ -1489,10 +1402,8 @@ impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
 impl<K, V> FusedIterator for Iter<'_, K, V> {}
 
 pub struct IterMut<'a, K: 'a, V: 'a> {
-    front: *mut NodeHeader,
-    back: *mut NodeHeader,
+    cursor: MutCursor<'a, K, V>,
     remaining: usize,
-    _marker: PhantomData<&'a mut EntryPair<K, V>>,
 }
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
@@ -1500,14 +1411,9 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let node = RawTree::iter_next(&mut self.front, &mut self.back);
-        if node.is_null() {
-            return None;
-        }
+        let item = self.cursor.next()?;
         self.remaining -= 1;
-        // SAFETY: each node is yielded at most once for `'a`.
-        let pair = unsafe { CompactBTreeMap::<K, V>::entry_of_mut(node) };
-        Some((&pair.key, &mut pair.val))
+        Some(item)
     }
 
     #[inline]
@@ -1519,14 +1425,9 @@ impl<'a, K, V> Iterator for IterMut<'a, K, V> {
 impl<'a, K, V> DoubleEndedIterator for IterMut<'a, K, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let node = RawTree::iter_next_back(&mut self.front, &mut self.back);
-        if node.is_null() {
-            return None;
-        }
+        let item = self.cursor.next_back()?;
         self.remaining -= 1;
-        // SAFETY: each node is yielded at most once for `'a`.
-        let pair = unsafe { CompactBTreeMap::<K, V>::entry_of_mut(node) };
-        Some((&pair.key, &mut pair.val))
+        Some(item)
     }
 }
 
@@ -1534,17 +1435,19 @@ impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {}
 impl<K, V> FusedIterator for IterMut<'_, K, V> {}
 
 pub struct Range<'a, K: 'a, V: 'a> {
-    front: *mut NodeHeader,
-    back: *mut NodeHeader,
-    _marker: PhantomData<&'a EntryPair<K, V>>,
+    raw: &'a RawTree,
+    entries: &'a [Slot<K, V>],
+    front: u32,
+    back: u32,
 }
 
 impl<K, V> Clone for Range<'_, K, V> {
     fn clone(&self) -> Self {
         Self {
+            raw: self.raw,
+            entries: self.entries,
             front: self.front,
             back: self.back,
-            _marker: PhantomData,
         }
     }
 }
@@ -1554,35 +1457,35 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let node = RawTree::iter_next(&mut self.front, &mut self.back);
-        if node.is_null() {
+        let node = self.raw.iter_next(&mut self.front, &mut self.back);
+        if node == NONE {
             return None;
         }
-        // SAFETY: `node` lives for `'a`.
-        let pair = unsafe { CompactBTreeMap::<K, V>::entry_of(node) };
-        Some((&pair.key, &pair.val))
+        match &self.entries[node as usize] {
+            Slot::Occupied(k, v) => Some((k, v)),
+            Slot::Vacant => unreachable!("btree node entry vacant"),
+        }
     }
 }
 
 impl<'a, K, V> DoubleEndedIterator for Range<'a, K, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let node = RawTree::iter_next_back(&mut self.front, &mut self.back);
-        if node.is_null() {
+        let node = self.raw.iter_next_back(&mut self.front, &mut self.back);
+        if node == NONE {
             return None;
         }
-        // SAFETY: `node` lives for `'a`.
-        let pair = unsafe { CompactBTreeMap::<K, V>::entry_of(node) };
-        Some((&pair.key, &pair.val))
+        match &self.entries[node as usize] {
+            Slot::Occupied(k, v) => Some((k, v)),
+            Slot::Vacant => unreachable!("btree node entry vacant"),
+        }
     }
 }
 
 impl<K, V> FusedIterator for Range<'_, K, V> {}
 
 pub struct RangeMut<'a, K: 'a, V: 'a> {
-    front: *mut NodeHeader,
-    back: *mut NodeHeader,
-    _marker: PhantomData<&'a mut EntryPair<K, V>>,
+    cursor: MutCursor<'a, K, V>,
 }
 
 impl<'a, K, V> Iterator for RangeMut<'a, K, V> {
@@ -1590,26 +1493,14 @@ impl<'a, K, V> Iterator for RangeMut<'a, K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let node = RawTree::iter_next(&mut self.front, &mut self.back);
-        if node.is_null() {
-            return None;
-        }
-        // SAFETY: each node is yielded at most once for `'a`.
-        let pair = unsafe { CompactBTreeMap::<K, V>::entry_of_mut(node) };
-        Some((&pair.key, &mut pair.val))
+        self.cursor.next()
     }
 }
 
 impl<'a, K, V> DoubleEndedIterator for RangeMut<'a, K, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let node = RawTree::iter_next_back(&mut self.front, &mut self.back);
-        if node.is_null() {
-            return None;
-        }
-        // SAFETY: each node is yielded at most once for `'a`.
-        let pair = unsafe { CompactBTreeMap::<K, V>::entry_of_mut(node) };
-        Some((&pair.key, &mut pair.val))
+        self.cursor.next_back()
     }
 }
 
@@ -1868,7 +1759,7 @@ impl<'a, K: Ord + Arbitrary<'a>, V: Arbitrary<'a>> Arbitrary<'a> for CompactBTre
 /// Compact Red-Black tree ordered set backed by [`CompactBTreeMap<T, ()>`].
 pub struct CompactBTreeSet<T>(CompactBTreeMap<T, ()>);
 
-impl<T: Ord + Clone> Clone for CompactBTreeSet<T> {
+impl<T: Clone> Clone for CompactBTreeSet<T> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
@@ -1972,28 +1863,17 @@ impl<T: Ord> CompactBTreeSet<T> {
     }
 
     pub fn replace(&mut self, value: T) -> Option<T> {
-        let k_ref: &T = &value;
-        let k_ptr: *const u8 = (&k_ref as *const &T).cast();
-        let pos = unsafe {
-            self.0.raw.find_insert_pos(
-                CompactBTreeMap::<T, ()>::OPS.val_offset,
-                k_ptr,
-                CompactBTreeMap::<T, ()>::cmp_borrowed::<T>,
-            )
-        };
+        let pos = self.0.raw.find_insert_pos(&mut |idx| {
+            CompactBTreeMap::<T, ()>::cmp_node_with_key(&self.0.entries, &value, idx)
+        });
         if pos.found {
-            let pair = unsafe { CompactBTreeMap::<T, ()>::entry_of_mut(pos.existing_or_parent) };
-            return Some(std::mem::replace(&mut pair.key, value));
+            match &mut self.0.entries[pos.existing_or_parent as usize] {
+                Slot::Occupied(k, _) => return Some(std::mem::replace(k, value)),
+                Slot::Vacant => unreachable!("btree node entry vacant"),
+            }
         }
-        unsafe {
-            let node = RawTree::alloc_node(&CompactBTreeMap::<T, ()>::OPS);
-            let dst = RawTree::payload(CompactBTreeMap::<T, ()>::OPS.val_offset, node)
-                .cast::<EntryPair<T, ()>>();
-            ptr::write(dst, EntryPair { key: value, val: () });
-            self.0
-                .raw
-                .link_new_node(pos.existing_or_parent, pos.is_left, node);
-        }
+        self.0
+            .insert_vacant(pos.existing_or_parent, pos.is_left, value, ());
         None
     }
 
@@ -2242,43 +2122,75 @@ mod tests {
 
     impl<K: Ord, V> CompactBTreeMap<K, V> {
         fn verify_rb_invariants(&self) {
-            unsafe fn walk<K: Ord, V>(
-                node: *mut NodeHeader,
-                parent: *mut NodeHeader,
+            let n = self.raw.links.len();
+            assert_eq!(n, self.entries.len(), "links/entries length mismatch");
+            let mut seen_live = vec![false; n];
+            let mut seen_free = vec![false; n];
+
+            fn walk<K: Ord, V>(
+                map: &CompactBTreeMap<K, V>,
+                node: u32,
+                parent: u32,
                 min_key: Option<&K>,
                 max_key: Option<&K>,
+                seen_live: &mut [bool],
             ) -> (usize, usize) {
-                if node.is_null() {
+                if node == NONE {
                     return (0, 1);
                 }
-                assert_eq!((*node).parent, parent, "parent pointer mismatch");
-                let k = &CompactBTreeMap::<K, V>::entry_of(node).key;
+                let idx = node as usize;
+                assert!(!seen_live[idx], "cycle/shared node in tree at {idx}");
+                seen_live[idx] = true;
+                let link = map.raw.links[idx];
+                assert_eq!(link.parent, parent, "parent index mismatch at {idx}");
+                let Slot::Occupied(ref k, _) = map.entries[idx] else {
+                    panic!("live tree node {idx} has Vacant slot");
+                };
                 if let Some(min) = min_key {
                     assert!(k > min, "BST lower invariant violated");
                 }
                 if let Some(max) = max_key {
                     assert!(k < max, "BST upper invariant violated");
                 }
-                if (*node).is_red {
-                    assert!(!is_red_ptr((*node).left), "red-left-red violation");
-                    assert!(!is_red_ptr((*node).right), "red-right-red violation");
+                if link.is_red {
+                    assert!(!map.raw.is_red(link.left), "red-left-red violation");
+                    assert!(!map.raw.is_red(link.right), "red-right-red violation");
                 }
-                let (lc, lb) = walk::<K, V>((*node).left, node, min_key, Some(k));
-                let (rc, rb) = walk::<K, V>((*node).right, node, Some(k), max_key);
+                let (lc, lb) = walk(map, link.left, node, min_key, Some(k), seen_live);
+                let (rc, rb) = walk(map, link.right, node, Some(k), max_key, seen_live);
                 assert_eq!(lb, rb, "black-height mismatch");
-                let bh = lb + if (*node).is_red { 0 } else { 1 };
+                let bh = lb + usize::from(!link.is_red);
                 (1 + lc + rc, bh)
             }
 
-            if self.raw.root.is_null() {
+            let live_count = if self.raw.root == NONE {
                 assert_eq!(self.raw.len, 0);
-                return;
-            }
-            unsafe {
-                assert!(!(*self.raw.root).is_red, "root must be black");
-                let (count, _) = walk::<K, V>(self.raw.root, ptr::null_mut(), None, None);
+                0
+            } else {
+                assert!(
+                    !self.raw.links[self.raw.root as usize].is_red,
+                    "root must be black"
+                );
+                let (count, _) = walk(self, self.raw.root, NONE, None, None, &mut seen_live);
                 assert_eq!(count, self.raw.len);
+                count
+            };
+
+            let mut free_count = 0usize;
+            let mut f = self.raw.free_head;
+            while f != NONE {
+                let idx = f as usize;
+                assert!(!seen_live[idx], "free node {idx} also in live tree");
+                assert!(!seen_free[idx], "cycle in free list at {idx}");
+                assert!(
+                    matches!(self.entries[idx], Slot::Vacant),
+                    "free node {idx} still Occupied"
+                );
+                seen_free[idx] = true;
+                free_count += 1;
+                f = self.raw.links[idx].parent;
             }
+            assert_eq!(live_count + free_count, n, "live + free partition mismatch");
         }
     }
 
@@ -2289,7 +2201,9 @@ mod tests {
         let mut rng = 0x1234_5678_9abc_def0u64;
 
         for step in 0..6000 {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let k = ((rng >> 32) % 180) as i32;
             let op = (rng >> 16) % 7;
             match op {
@@ -2320,8 +2234,16 @@ mod tests {
                 let r1: Vec<_> = compact.range(lo..hi).map(|(&k, &v)| (k, v)).collect();
                 let r2: Vec<_> = std_map.range(lo..hi).map(|(&k, &v)| (k, v)).collect();
                 assert_eq!(r1, r2);
-                let r1_rev: Vec<_> = compact.range(lo..=hi).rev().map(|(&k, &v)| (k, v)).collect();
-                let r2_rev: Vec<_> = std_map.range(lo..=hi).rev().map(|(&k, &v)| (k, v)).collect();
+                let r1_rev: Vec<_> = compact
+                    .range(lo..=hi)
+                    .rev()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                let r2_rev: Vec<_> = std_map
+                    .range(lo..=hi)
+                    .rev()
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
                 assert_eq!(r1_rev, r2_rev);
             }
         }
@@ -2377,7 +2299,10 @@ mod tests {
             }
             // Empty range edge cases matching std
             assert_eq!(m.range(50..50).count(), 0);
-            assert_eq!(m.range((Bound::Excluded(50), Bound::Included(50))).count(), 0);
+            assert_eq!(
+                m.range((Bound::Excluded(50), Bound::Included(50))).count(),
+                0
+            );
             assert_eq!(m.range(200..300).count(), 0);
             assert_eq!(m.range(-10..0).count(), 0);
 
@@ -2397,5 +2322,326 @@ mod tests {
         m.insert(1, 1);
         #[allow(clippy::reversed_empty_ranges)]
         let _ = m.range(5..2);
+    }
+
+    #[test]
+    fn miri_clear_and_drop_panic_no_leak() {
+        struct PanicOnDropBox {
+            armed: Arc<std::sync::atomic::AtomicBool>,
+            _payload: Box<[u8; 24]>,
+        }
+        impl Drop for PanicOnDropBox {
+            fn drop(&mut self) {
+                if self
+                    .armed
+                    .compare_exchange(true, false, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+                    .is_ok()
+                {
+                    panic!("panic inside btree node drop");
+                }
+            }
+        }
+
+        let armed1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut m1 = CompactBTreeMap::new();
+        for i in 0..16i32 {
+            m1.insert(
+                i,
+                PanicOnDropBox {
+                    armed: armed1.clone(),
+                    _payload: Box::new([i as u8; 24]),
+                },
+            );
+        }
+        armed1.store(true, AtomicOrdering::SeqCst);
+        let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            m1.clear();
+        }));
+        assert!(res1.is_err());
+        m1.verify_rb_invariants();
+        m1.insert(
+            999,
+            PanicOnDropBox {
+                armed: armed1,
+                _payload: Box::new([1; 24]),
+            },
+        );
+        m1.verify_rb_invariants();
+
+        let armed2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut m2 = CompactBTreeMap::new();
+        for i in 0..16i32 {
+            m2.insert(
+                i,
+                PanicOnDropBox {
+                    armed: armed2.clone(),
+                    _payload: Box::new([i as u8; 24]),
+                },
+            );
+        }
+        armed2.store(true, AtomicOrdering::SeqCst);
+        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            drop(m2);
+        }));
+        assert!(res2.is_err());
+    }
+
+    #[test]
+    fn miri_iter_mut_and_range_mut_simultaneous_borrows() {
+        let mut map = CompactBTreeMap::new();
+        for i in 0..30i32 {
+            map.insert(i, Box::new(i * 10));
+        }
+
+        // Mix next and next_back while keeping ALL yielded `(&K, &mut V)` live simultaneously.
+        let mut held: Vec<(&i32, &mut Box<i32>)> = Vec::new();
+        {
+            let mut it = map.iter_mut();
+            loop {
+                match it.next() {
+                    Some(x) => held.push(x),
+                    None => break,
+                }
+                if let Some(y) = it.next_back() {
+                    held.push(y);
+                }
+            }
+            assert!(it.next().is_none());
+            assert!(it.next_back().is_none());
+        }
+        assert_eq!(held.len(), 30);
+        for (k, v) in held.iter_mut().rev() {
+            ***v += *k;
+        }
+        drop(held);
+
+        let mut held_range: Vec<(&i32, &mut Box<i32>)> = Vec::new();
+        {
+            let mut r = map.range_mut(5..25);
+            while let Some(back) = r.next_back() {
+                held_range.push(back);
+                if let Some(front) = r.next() {
+                    held_range.push(front);
+                }
+            }
+            assert!(r.next().is_none());
+            assert!(r.next_back().is_none());
+        }
+        assert_eq!(held_range.len(), 20);
+        for (_, v) in held_range.into_iter().rev() {
+            **v += 1000;
+        }
+        for i in 0..30i32 {
+            let expected = i * 11 + if (5..25).contains(&i) { 1000 } else { 0 };
+            assert_eq!(**map.get(&i).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn miri_broken_ord_range_mut_disjoint_borrows() {
+        use std::cell::Cell;
+
+        #[derive(Eq, PartialEq)]
+        struct WeirdKey {
+            val: i32,
+            invert: Cell<bool>,
+        }
+        impl PartialOrd for WeirdKey {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for WeirdKey {
+            fn cmp(&self, other: &Self) -> Ordering {
+                let ord = self.val.cmp(&other.val);
+                if self.invert.get() || other.invert.get() {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            }
+        }
+
+        let mut map = CompactBTreeMap::new();
+        for i in 0..15 {
+            map.insert(
+                WeirdKey {
+                    val: i,
+                    invert: Cell::new(false),
+                },
+                Box::new(i),
+            );
+        }
+        // Flip ordering via `Cell` so `range_bounds` computes `front > back` in tree order.
+        for k in map.keys() {
+            k.invert.set(true);
+        }
+        let lo = WeirdKey {
+            val: 2,
+            invert: Cell::new(false),
+        };
+        let hi = WeirdKey {
+            val: 10,
+            invert: Cell::new(false),
+        };
+        let mut refs: Vec<(&WeirdKey, &mut Box<i32>)> = Vec::new();
+        {
+            let mut rm = map.range_mut(&lo..=&hi);
+            for step in 0..40 {
+                let item = if step % 2 == 0 {
+                    rm.next()
+                } else {
+                    rm.next_back()
+                };
+                match item {
+                    Some(pair) => refs.push(pair),
+                    None => break,
+                }
+            }
+        }
+        for (_, v) in refs.into_iter().rev() {
+            **v += 7;
+        }
+        for k in map.keys() {
+            k.invert.set(false);
+        }
+    }
+
+    #[test]
+    fn miri_entry_replace_split_off_retain_append() {
+        let mut a = CompactBTreeMap::new();
+        for i in 0..20i32 {
+            assert!(a.insert(i, Box::new(i * 2)).is_none());
+        }
+        *a.get_mut(&10).unwrap() = Box::new(1000);
+        if let Some(mut first) = a.first_entry() {
+            let old = first.insert(Box::new(-1));
+            assert_eq!(*old, 0);
+            assert_eq!(*first.into_mut(), Box::new(-1));
+        }
+        if let Some(last) = a.last_entry() {
+            let (k, v) = last.remove_entry();
+            assert_eq!((k, *v), (19, 38));
+        }
+        match a.entry(100) {
+            Entry::Vacant(v) => {
+                let r = v.insert(Box::new(500));
+                **r += 1;
+            }
+            Entry::Occupied(_) => unreachable!(),
+        }
+        a.verify_rb_invariants();
+
+        let mut b = a.split_off(&10);
+        a.verify_rb_invariants();
+        b.verify_rb_invariants();
+        b.retain(|k, v| *k % 2 == 0 && **v > 0);
+        b.verify_rb_invariants();
+        a.append(&mut b);
+        assert!(b.is_empty());
+        a.verify_rb_invariants();
+
+        let mut it = a.into_iter();
+        assert!(it.next().is_some());
+        assert!(it.next_back().is_some());
+        drop(it);
+
+        let mut set = CompactBTreeSet::new();
+        assert!(set.replace(Box::new(5)).is_none());
+        assert_eq!(set.replace(Box::new(5)).as_deref(), Some(&5));
+    }
+
+    #[test]
+    fn miri_zst_overaligned_and_dropck() {
+        use std::cell::Cell;
+
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+        #[repr(align(64))]
+        struct Align64Zst;
+
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        #[repr(align(128))]
+        struct Align128Val(u64, Box<u64>);
+
+        struct BorrowedDrop<'a>(&'a Cell<usize>);
+        impl Drop for BorrowedDrop<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let drops = Cell::new(0usize);
+        {
+            let mut m = CompactBTreeMap::new();
+            m.insert((), (Box::new(1u8), BorrowedDrop(&drops)));
+            m.verify_rb_invariants();
+
+            let mut aligned = CompactBTreeMap::new();
+            aligned.insert(Align64Zst, Align128Val(7, Box::new(14)));
+            for (k, v) in aligned.iter_mut() {
+                assert_eq!((k as *const Align64Zst as usize) % 64, 0);
+                assert_eq!((v as *const Align128Val as usize) % 128, 0);
+                *v.1 += 1;
+            }
+            aligned.verify_rb_invariants();
+        }
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn miri_btree_insert_overwrite_key_drop_panic_no_leak() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct PanicDropKey {
+            id: i32,
+            arm_panic: Rc<Cell<bool>>,
+        }
+        impl PartialEq for PanicDropKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for PanicDropKey {}
+        impl PartialOrd for PanicDropKey {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for PanicDropKey {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.id.cmp(&other.id)
+            }
+        }
+        impl Drop for PanicDropKey {
+            fn drop(&mut self) {
+                if self.arm_panic.replace(false) {
+                    panic!("panic dropping duplicate btree key");
+                }
+            }
+        }
+
+        let arm = Rc::new(Cell::new(false));
+        let mut map = CompactBTreeMap::new();
+        map.insert(
+            PanicDropKey {
+                id: 1,
+                arm_panic: arm.clone(),
+            },
+            Box::new(10i32),
+        );
+        arm.set(true);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.insert(
+                PanicDropKey {
+                    id: 1,
+                    arm_panic: arm.clone(),
+                },
+                Box::new(20i32),
+            )
+        }));
+        assert!(res.is_err());
+        map.verify_rb_invariants();
+        assert_eq!(map.len(), 1);
     }
 }

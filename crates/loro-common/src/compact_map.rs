@@ -3,18 +3,18 @@
 //! `rustc_hash::FxHashMap` (`hashbrown::HashMap`) monomorphizes full SwissTable
 //! probing, rehash, grow, drop, and iteration logic for every distinct `(K, V)`
 //! pair (~160 instantiations in `loro-wasm`). On `wasm32`, `CompactHashMap<K, V>`
-//! delegates every allocation, probe, rehash, removal, retain, clear, and drop
-//! to a single non-generic [`RawMap`] core parameterized by a tiny static
-//! [`MapOps`] descriptor.
+//! stores control bytes in a safe `Vec<u8>` and delegates allocation, probing,
+//! rehash, removal, retain, clear, and drop to a single non-generic [`RawMap`]
+//! core parameterized by a tiny static [`MapOps`] descriptor.
 
 use std::{
-    alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, Layout},
+    alloc::{alloc, dealloc, handle_alloc_error, Layout},
     borrow::Borrow,
     fmt,
     hash::{Hash, Hasher},
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{align_of, size_of, ManuallyDrop, MaybeUninit},
+    mem::{align_of, size_of, MaybeUninit},
     ops::Index,
     ptr,
 };
@@ -98,28 +98,91 @@ struct MapOps {
     slot_size: usize,
     slot_align: usize,
     val_offset: usize,
-    val_size: usize,
     hash_entry: unsafe fn(*const u8) -> u64,
     drop_entry: Option<unsafe fn(*mut u8)>,
 }
 
+/// Non-generic open-addressing core with safe `Vec<u8>` control metadata and
+/// a type-erased aligned entry slab `data`.
+///
+/// Proven metadata invariants (`crates/loro-common/proofs/CompactCollections.lean`):
+/// - `ctrl.len() == 0` or (`ctrl.len() >= MIN_CAP` is a power of two `<= MAX_CAP`);
+/// - `len` equals the count of `ctrl[i] >= 0x80` slots, matching initialized `EntryPair<K, V>` slots;
+/// - `empty_count == (cap - max_load(cap)) + growth_left >= 1` when `cap > 0`, bounding linear probes to `< cap`.
 struct RawMap {
-    ctrl: *mut u8,
+    ctrl: Vec<u8>,
     data: *mut u8,
-    cap: usize,
     len: usize,
     growth_left: usize,
+}
+
+struct DataDeallocGuard<'a> {
+    ops: &'a MapOps,
+    data: *mut u8,
+    cap: usize,
+}
+
+impl Drop for DataDeallocGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.data` was allocated via `RawMap::alloc_data(self.ops, self.cap)`
+        // and no ownership was transferred into `self.data` before this guard unwinds.
+        unsafe { RawMap::dealloc_data(self.ops, self.data, self.cap) };
+    }
+}
+
+struct DropTableGuard<'a> {
+    ctrl: Vec<u8>,
+    data: *mut u8,
+    cap: usize,
+    ops: &'a MapOps,
+    next_idx: usize,
+}
+
+impl DropTableGuard<'_> {
+    unsafe fn drain_remaining(&mut self) {
+        if let Some(drop_fn) = self.ops.drop_entry {
+            while self.next_idx < self.cap {
+                let i = self.next_idx;
+                self.next_idx += 1;
+                if self.ctrl[i] & 0x80 != 0 {
+                    // Mark `EMPTY` and advance `next_idx` before invoking `drop_fn` so
+                    // unwind recovery resumes after `i` and frees `data` and `ctrl`.
+                    self.ctrl[i] = EMPTY;
+                    // SAFETY: `i < self.cap` was occupied with a live `EntryPair`.
+                    let p = unsafe { self.data.add(i * self.ops.slot_size) };
+                    unsafe { drop_fn(p) };
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DropTableGuard<'_> {
+    fn drop(&mut self) {
+        // Install `_dealloc` before resuming drops so a panic in an element destructor
+        // still deallocates `self.data` and `self.ctrl`.
+        let _dealloc = DataDeallocGuard {
+            ops: self.ops,
+            data: self.data,
+            cap: self.cap,
+        };
+        unsafe { self.drain_remaining() };
+    }
 }
 
 impl RawMap {
     const fn empty() -> Self {
         Self {
-            ctrl: ptr::null_mut(),
+            ctrl: Vec::new(),
             data: ptr::null_mut(),
-            cap: 0,
             len: 0,
             growth_left: 0,
         }
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        self.ctrl.len()
     }
 
     #[inline(never)]
@@ -128,53 +191,31 @@ impl RawMap {
     }
 
     #[inline(never)]
-    unsafe fn alloc_table(ops: &MapOps, cap: usize) -> (*mut u8, *mut u8) {
+    unsafe fn alloc_data(ops: &MapOps, cap: usize) -> *mut u8 {
         debug_assert!(cap >= MIN_CAP && cap.is_power_of_two());
-        let ctrl_layout = Layout::from_size_align(cap, 1).expect("ctrl layout overflow");
-        let data_layout = if ops.slot_size == 0 {
-            None
-        } else {
-            let data_bytes = ops
-                .slot_size
-                .checked_mul(cap)
-                .expect("hash map capacity overflow");
-            Some(
-                Layout::from_size_align(data_bytes, ops.slot_align)
-                    .expect("hash map layout overflow"),
-            )
-        };
-
-        // SAFETY: `cap >= MIN_CAP > 0`.
-        let ctrl = unsafe { alloc_zeroed(ctrl_layout) };
-        if ctrl.is_null() {
-            handle_alloc_error(ctrl_layout);
+        if ops.slot_size == 0 {
+            return Self::dangling_data(ops.slot_align);
         }
-
-        let Some(data_layout) = data_layout else {
-            return (ctrl, Self::dangling_data(ops.slot_align));
-        };
-
+        let data_bytes = ops
+            .slot_size
+            .checked_mul(cap)
+            .expect("hash map capacity overflow");
+        let data_layout =
+            Layout::from_size_align(data_bytes, ops.slot_align).expect("hash map layout overflow");
         // SAFETY: `data_layout.size() > 0` and `ops.slot_align` is a non-zero power of two.
         let data = unsafe { alloc(data_layout) };
         if data.is_null() {
-            // SAFETY: `ctrl` was just allocated with `ctrl_layout`.
-            unsafe { dealloc(ctrl, ctrl_layout) };
             handle_alloc_error(data_layout);
         }
-        (ctrl, data)
+        data
     }
 
     #[inline(never)]
-    unsafe fn dealloc_table(ops: &MapOps, ctrl: *mut u8, data: *mut u8, cap: usize) {
-        if cap == 0 {
-            return;
-        }
-        let ctrl_layout = Layout::from_size_align_unchecked(cap, 1);
-        // SAFETY: `ctrl` was allocated with `ctrl_layout`.
-        unsafe { dealloc(ctrl, ctrl_layout) };
-        if ops.slot_size > 0 {
+    unsafe fn dealloc_data(ops: &MapOps, data: *mut u8, cap: usize) {
+        if cap > 0 && ops.slot_size > 0 {
             let data_bytes = ops.slot_size * cap;
-            let data_layout = Layout::from_size_align_unchecked(data_bytes, ops.slot_align);
+            let data_layout =
+                unsafe { Layout::from_size_align_unchecked(data_bytes, ops.slot_align) };
             // SAFETY: `data` was allocated with `data_layout`.
             unsafe { dealloc(data, data_layout) };
         }
@@ -191,14 +232,14 @@ impl RawMap {
         if self.len == 0 {
             return None;
         }
-        let mask = self.cap - 1;
+        let cap = self.ctrl.len();
+        let mask = cap - 1;
         let tag = h2(hash);
         let mut idx = (hash as usize) & mask;
-        loop {
-            // SAFETY: `idx < self.cap`, so `ctrl.add(idx)` is in bounds.
-            let c = unsafe { *self.ctrl.add(idx) };
+        for _ in 0..cap {
+            let c = self.ctrl[idx];
             if c == tag {
-                // SAFETY: `c & 0x80 != 0` marks an initialized slot within `self.cap`.
+                // SAFETY: `c & 0x80 != 0` marks an initialized slot within `cap`.
                 let entry = unsafe { self.data.add(idx * slot_size) };
                 if unsafe { eq(key, entry) } {
                     return Some(idx);
@@ -208,6 +249,7 @@ impl RawMap {
             }
             idx = (idx + 1) & mask;
         }
+        None
     }
 
     #[inline(never)]
@@ -221,51 +263,8 @@ impl RawMap {
         let Some(slot) = (unsafe { self.find_slot(ops.slot_size, hash, key, eq) }) else {
             return ptr::null_mut();
         };
-        // SAFETY: `slot < self.cap` is occupied and `ops.val_offset <= ops.slot_size`, so
-        // `data.add(slot * ops.slot_size + ops.val_offset)` stays within the allocated array
-        // and is non-null (since `alloc_table` initializes `data` as non-null/aligned).
+        // SAFETY: `slot < cap` is occupied and `ops.val_offset <= ops.slot_size`.
         unsafe { self.data.add(slot * ops.slot_size + ops.val_offset) }
-    }
-
-    /// Inserts or overwrites by raw bytes. Returns `true` when an existing key was
-    /// overwritten (moving its old value bytes into `old_val_out` and overwriting the slot
-    /// with `new_pair + ops.val_offset`; caller still drops its unused incoming key and forgets
-    /// its moved value) or `false` when freshly inserted (caller forgets all of `new_pair`).
-    #[inline(never)]
-    unsafe fn insert_raw(
-        &mut self,
-        ops: &MapOps,
-        hash: u64,
-        key_ptr: *const u8,
-        eq: unsafe fn(*const u8, *const u8) -> bool,
-        new_pair: *const u8,
-        old_val_out: *mut u8,
-    ) -> bool {
-        let (slot, already_present, was_empty) =
-            unsafe { self.prepare_insert_slot(ops, hash, key_ptr, eq) };
-        if already_present {
-            if ops.val_size > 0 {
-                // SAFETY: `slot` is an occupied `EntryPair` in `self.data`, and
-                // `old_val_out` points to uninitialized storage of `ops.val_size` bytes.
-                unsafe {
-                    let dst_val = self.data.add(slot * ops.slot_size + ops.val_offset);
-                    let src_val = new_pair.add(ops.val_offset);
-                    ptr::copy_nonoverlapping(dst_val, old_val_out, ops.val_size);
-                    ptr::copy_nonoverlapping(src_val, dst_val, ops.val_size);
-                }
-            }
-            return true;
-        }
-        if ops.slot_size > 0 {
-            // SAFETY: `slot` is vacant (`EMPTY` or `DELETED`) within `self.cap`.
-            unsafe {
-                let dst = self.data.add(slot * ops.slot_size);
-                ptr::copy_nonoverlapping(new_pair, dst, ops.slot_size);
-            }
-        }
-        // SAFETY: `dst` now holds the moved bytes of `new_pair`.
-        unsafe { self.commit_insert(slot, hash, was_empty) };
-        false
     }
 
     #[inline(never)]
@@ -274,7 +273,7 @@ impl RawMap {
             return ptr::null_mut();
         };
         *remaining -= 1;
-        // SAFETY: `slot < self.cap` is an occupied slot, so `slot * slot_size <= self.cap * slot_size`.
+        // SAFETY: `slot < cap` is an occupied slot.
         unsafe { self.data.add(slot * slot_size) }
     }
 
@@ -283,16 +282,13 @@ impl RawMap {
         let Some(slot) = self.next_occupied(idx) else {
             return ptr::null_mut();
         };
-        // SAFETY: `slot < self.cap` is occupied; mark `EMPTY` so `Drop` will not double-drop it.
-        // When `slot_size == 0`, `alloc_table` leaves `self.data` non-null and `slot_align`-aligned.
-        unsafe {
-            *self.ctrl.add(slot) = EMPTY;
-            self.len -= 1;
-            if slot_size == 0 {
-                self.data
-            } else {
-                self.data.add(slot * slot_size)
-            }
+        self.ctrl[slot] = EMPTY;
+        self.len -= 1;
+        if slot_size == 0 {
+            self.data
+        } else {
+            // SAFETY: `slot < cap` holds an occupied entry being moved out by `IntoIter`.
+            unsafe { self.data.add(slot * slot_size) }
         }
     }
 
@@ -307,60 +303,61 @@ impl RawMap {
             return ptr::null_mut();
         };
         *remaining -= 1;
-        // SAFETY: `slot < self.cap` is occupied; mark `DELETED` so tombstones remain valid.
-        unsafe {
-            *self.ctrl.add(slot) = DELETED;
-            self.len -= 1;
-            if slot_size == 0 {
-                self.data
-            } else {
-                self.data.add(slot * slot_size)
-            }
+        self.ctrl[slot] = DELETED;
+        self.len -= 1;
+        if slot_size == 0 {
+            self.data
+        } else {
+            // SAFETY: `slot < cap` holds an occupied entry being moved out by `Drain`.
+            unsafe { self.data.add(slot * slot_size) }
         }
     }
 
     #[inline(never)]
     unsafe fn rehash(&mut self, ops: &MapOps, new_cap: usize) {
-        debug_assert!(new_cap >= MIN_CAP && new_cap.is_power_of_two());
+        debug_assert!(new_cap >= MIN_CAP && new_cap.is_power_of_two() && new_cap <= MAX_CAP);
         debug_assert!(self.len <= max_load(new_cap));
-        let (new_ctrl, new_data) = unsafe { Self::alloc_table(ops, new_cap) };
-        let old_ctrl = self.ctrl;
-        let old_data = self.data;
-        let old_cap = self.cap;
+        let mut new_ctrl = vec![EMPTY; new_cap];
+        let new_data = unsafe { Self::alloc_data(ops, new_cap) };
+        let guard = DataDeallocGuard {
+            ops,
+            data: new_data,
+            cap: new_cap,
+        };
+        let old_cap = self.cap();
 
         if old_cap > 0 && self.len > 0 {
             let mask = new_cap - 1;
             let slot_size = ops.slot_size;
             for i in 0..old_cap {
-                // SAFETY: `i < old_cap`, so `old_ctrl.add(i)` is valid.
-                if unsafe { *old_ctrl.add(i) } & 0x80 != 0 {
-                    // SAFETY: slot `i` is occupied in the old table.
-                    let src = unsafe { old_data.add(i * slot_size) };
+                if self.ctrl[i] & 0x80 != 0 {
+                    // SAFETY: slot `i` is occupied in `self.data`, which still owns all entries
+                    // until `guard` is forgotten; if `hash_entry` panics, `guard` only frees
+                    // `new_data` without dropping bitwise copies, keeping `self` intact.
+                    let src = unsafe { self.data.add(i * slot_size) };
                     let hash = unsafe { (ops.hash_entry)(src) };
                     let mut idx = (hash as usize) & mask;
-                    // SAFETY: `new_cap` has free `EMPTY` slots (`len < new_cap`).
-                    while unsafe { *new_ctrl.add(idx) } != EMPTY {
+                    while new_ctrl[idx] != EMPTY {
                         idx = (idx + 1) & mask;
                     }
-                    // SAFETY: `idx < new_cap` is empty; moving raw bytes transfers ownership.
-                    unsafe {
-                        *new_ctrl.add(idx) = h2(hash);
-                        if slot_size > 0 {
-                            let dst = new_data.add(idx * slot_size);
-                            ptr::copy_nonoverlapping(src, dst, slot_size);
-                        }
+                    new_ctrl[idx] = h2(hash);
+                    if slot_size > 0 {
+                        // SAFETY: `idx < new_cap` is freshly allocated.
+                        let dst = unsafe { new_data.add(idx * slot_size) };
+                        unsafe { ptr::copy_nonoverlapping(src, dst, slot_size) };
                     }
                 }
             }
         }
 
+        std::mem::forget(guard);
+        let old_data = self.data;
         self.ctrl = new_ctrl;
         self.data = new_data;
-        self.cap = new_cap;
         self.growth_left = max_load(new_cap) - self.len;
         if old_cap > 0 {
-            // SAFETY: all occupied entries were moved out of `(old_ctrl, old_data)`.
-            unsafe { Self::dealloc_table(ops, old_ctrl, old_data, old_cap) };
+            // SAFETY: ownership of all occupied entries transferred to `(new_ctrl, new_data)`.
+            unsafe { Self::dealloc_data(ops, old_data, old_cap) };
         }
     }
 
@@ -371,20 +368,18 @@ impl RawMap {
             return;
         }
         let target_cap = cap_for_len(needed_len);
-        if self.cap == 0 || target_cap > self.cap {
+        let cap = self.cap();
+        if cap == 0 || target_cap > cap {
             unsafe { self.rehash(ops, target_cap.max(MIN_CAP)) };
         } else if additional > self.growth_left {
-            // Clearing tombstones at the same `cap` frees enough `EMPTY` slots
-            // because `cap_for_len(needed_len) <= self.cap`.
-            unsafe { self.rehash(ops, self.cap) };
+            unsafe { self.rehash(ops, cap) };
         }
     }
 
     /// Returns `(slot, already_present, was_empty)`.
     ///
-    /// When `already_present` is `false`, `ctrl[slot]` is still `EMPTY` or `DELETED`
-    /// so caller panics before [`Self::commit_insert`] cannot leave uninitialized
-    /// occupied slots.
+    /// When `already_present` is `false`, `ctrl[slot]` remains `EMPTY` or `DELETED`
+    /// until [`Self::commit_insert`] is called after initializing `data[slot]`.
     #[inline(never)]
     unsafe fn prepare_insert_slot(
         &mut self,
@@ -393,28 +388,31 @@ impl RawMap {
         key: *const u8,
         eq: unsafe fn(*const u8, *const u8) -> bool,
     ) -> (usize, bool, bool) {
-        // Match `hashbrown::HashMap::insert` (which checks `growth_left == 0`
-        // before probing): rehash in place if < 5/8 full, else grow 2x.
-        // This keeps existing-key overwrites at exact capacity boundaries
-        // (3, 7, 14, 28, ...) in exact bucket-order parity with `reserve(1)`.
-        if self.cap == 0 || self.growth_left == 0 {
-            let new_cap = if self.cap == 0 {
+        // Match `hashbrown::HashMap::insert` load-factor boundaries (`3, 7, 14, 28, ...`).
+        if self.ctrl.is_empty() || self.growth_left == 0 {
+            let new_cap = if self.ctrl.is_empty() {
                 MIN_CAP
-            } else if self.len.saturating_mul(8) < self.cap.saturating_mul(5) {
-                self.cap
+            } else if self.len.saturating_mul(8) < self.ctrl.len().saturating_mul(5) {
+                self.ctrl.len()
             } else {
-                self.cap.checked_mul(2).expect("hash map capacity overflow")
+                self.ctrl
+                    .len()
+                    .checked_mul(2)
+                    .filter(|&c| c <= MAX_CAP)
+                    .expect("hash map capacity overflow")
             };
             unsafe { self.rehash(ops, new_cap) };
         }
 
-        let mask = self.cap - 1;
+        let cap = self.ctrl.len();
+        let mask = cap - 1;
         let tag = h2(hash);
         let mut idx = (hash as usize) & mask;
         let mut first_deleted: Option<usize> = None;
-        loop {
-            let c = unsafe { *self.ctrl.add(idx) };
+        for _ in 0..cap {
+            let c = self.ctrl[idx];
             if c == tag {
+                // SAFETY: `idx < cap` is occupied.
                 let entry = unsafe { self.data.add(idx * ops.slot_size) };
                 if unsafe { eq(key, entry) } {
                     return (idx, true, false);
@@ -431,14 +429,15 @@ impl RawMap {
             }
             idx = (idx + 1) & mask;
         }
+        if let Some(del_slot) = first_deleted {
+            return (del_slot, false, false);
+        }
+        unreachable!("hash table invariant violated: no EMPTY or DELETED slot")
     }
 
     #[inline(never)]
-    unsafe fn commit_insert(&mut self, slot: usize, hash: u64, was_empty: bool) {
-        debug_assert!(slot < self.cap);
-        unsafe {
-            *self.ctrl.add(slot) = h2(hash);
-        }
+    fn commit_insert(&mut self, slot: usize, hash: u64, was_empty: bool) {
+        self.ctrl[slot] = h2(hash);
         self.len += 1;
         if was_empty {
             debug_assert!(self.growth_left > 0);
@@ -448,13 +447,13 @@ impl RawMap {
 
     #[inline(never)]
     unsafe fn remove_slot(&mut self, ops: &MapOps, slot: usize, out: *mut u8) {
-        debug_assert!(slot < self.cap);
-        debug_assert!(unsafe { *self.ctrl.add(slot) } & 0x80 != 0);
+        debug_assert!(slot < self.cap() && self.ctrl[slot] & 0x80 != 0);
         if ops.slot_size > 0 {
+            // SAFETY: `slot < cap` holds a live entry; `out` is uninitialized `EntryPair`.
             let src = unsafe { self.data.add(slot * ops.slot_size) };
             unsafe { ptr::copy_nonoverlapping(src, out, ops.slot_size) };
         }
-        unsafe { *self.ctrl.add(slot) = DELETED };
+        self.ctrl[slot] = DELETED;
         self.len -= 1;
     }
 
@@ -477,78 +476,80 @@ impl RawMap {
 
     #[inline(never)]
     unsafe fn clear(&mut self, ops: &MapOps) {
-        if self.cap == 0 {
+        let cap = self.cap();
+        if cap == 0 {
             return;
         }
         if self.len > 0 {
             if let Some(drop_fn) = ops.drop_entry {
-                for i in 0..self.cap {
-                    if unsafe { *self.ctrl.add(i) } & 0x80 != 0 {
+                for i in 0..cap {
+                    if self.ctrl[i] & 0x80 != 0 {
+                        // SAFETY: `i < cap` is occupied; mark `DELETED` and decrement `len`
+                        // before dropping so panics in `Drop` leave map invariants intact.
                         let p = unsafe { self.data.add(i * ops.slot_size) };
-                        unsafe {
-                            *self.ctrl.add(i) = DELETED;
-                            self.len -= 1;
-                            drop_fn(p);
-                        }
+                        self.ctrl[i] = DELETED;
+                        self.len -= 1;
+                        unsafe { drop_fn(p) };
                     }
                 }
             } else {
                 self.len = 0;
             }
         }
-        // Reset any tombstones (`DELETED`) back to `EMPTY` as well.
-        unsafe { ptr::write_bytes(self.ctrl, EMPTY, self.cap) };
-        self.growth_left = max_load(self.cap);
+        self.ctrl.fill(EMPTY);
+        self.growth_left = max_load(cap);
     }
 
     #[inline(never)]
     unsafe fn shrink_to_fit(&mut self, ops: &MapOps) {
         if self.len == 0 {
-            if self.cap > 0 {
-                unsafe { Self::dealloc_table(ops, self.ctrl, self.data, self.cap) };
+            if self.cap() > 0 {
+                let cap = self.cap();
+                let data = self.data;
                 *self = Self::empty();
+                unsafe { Self::dealloc_data(ops, data, cap) };
             }
             return;
         }
         let target_cap = cap_for_len(self.len).max(MIN_CAP);
-        if target_cap < self.cap {
+        if target_cap < self.cap() {
             unsafe { self.rehash(ops, target_cap) };
         }
     }
 
     #[inline(never)]
     unsafe fn drop_all(&mut self, ops: &MapOps) {
-        if self.cap == 0 {
+        let cap = self.cap();
+        if cap == 0 {
             return;
         }
-        if self.len > 0 {
-            if let Some(drop_fn) = ops.drop_entry {
-                for i in 0..self.cap {
-                    if unsafe { *self.ctrl.add(i) } & 0x80 != 0 {
-                        let p = unsafe { self.data.add(i * ops.slot_size) };
-                        unsafe {
-                            *self.ctrl.add(i) = EMPTY;
-                            drop_fn(p);
-                        }
-                    }
-                }
-            }
-            self.len = 0;
-        }
-        let cap = self.cap;
-        let ctrl = self.ctrl;
+        let had_entries = self.len > 0;
+        let ctrl = std::mem::take(&mut self.ctrl);
         let data = self.data;
-        *self = Self::empty();
-        unsafe { Self::dealloc_table(ops, ctrl, data, cap) };
+        self.data = ptr::null_mut();
+        self.len = 0;
+        self.growth_left = 0;
+
+        let mut guard = DropTableGuard {
+            ctrl,
+            data,
+            cap,
+            ops,
+            next_idx: if had_entries { 0 } else { cap },
+        };
+        // Drain outside `DropTableGuard::drop` so a first destructor panic unwinds
+        // through `DropTableGuard::drop`, which still drops `next_idx..cap` and frees `data`.
+        unsafe { guard.drain_remaining() };
+        drop(guard);
     }
 
     #[inline(never)]
     fn next_occupied(&self, idx: &mut usize) -> Option<usize> {
-        while *idx < self.cap {
+        let cap = self.ctrl.len();
+        while *idx < cap {
             let i = *idx;
             *idx += 1;
-            // SAFETY: `i < self.cap`.
-            if unsafe { *self.ctrl.add(i) } & 0x80 != 0 {
+            if self.ctrl[i] & 0x80 != 0 {
                 return Some(i);
             }
         }
@@ -560,16 +561,16 @@ impl RawMap {
         if self.len == 0 {
             return;
         }
-        for i in 0..self.cap {
-            if unsafe { *self.ctrl.add(i) } & 0x80 != 0 {
+        let cap = self.cap();
+        for i in 0..cap {
+            if self.ctrl[i] & 0x80 != 0 {
+                // SAFETY: `i < cap` holds an occupied entry.
                 let entry = unsafe { self.data.add(i * ops.slot_size) };
                 if !pred(entry) {
-                    unsafe {
-                        *self.ctrl.add(i) = DELETED;
-                        self.len -= 1;
-                        if let Some(drop_fn) = ops.drop_entry {
-                            drop_fn(entry);
-                        }
+                    self.ctrl[i] = DELETED;
+                    self.len -= 1;
+                    if let Some(drop_fn) = ops.drop_entry {
+                        unsafe { drop_fn(entry) };
                     }
                 }
             }
@@ -582,37 +583,39 @@ impl RawMap {
             return Self::empty();
         }
         let new_cap = cap_for_len(self.len).max(MIN_CAP);
-        let mut out = Self::empty();
-        let (ctrl, data) = unsafe { Self::alloc_table(ops, new_cap) };
-        out.ctrl = ctrl;
-        out.data = data;
-        out.cap = new_cap;
-        out.growth_left = max_load(new_cap);
+        let mut out = Self {
+            ctrl: vec![EMPTY; new_cap],
+            data: unsafe { Self::alloc_data(ops, new_cap) },
+            len: 0,
+            growth_left: max_load(new_cap),
+        };
 
-        struct Guard<'a> {
+        struct CloneGuard<'a> {
             raw: &'a mut RawMap,
             ops: &'a MapOps,
         }
-        impl Drop for Guard<'_> {
+        impl Drop for CloneGuard<'_> {
             fn drop(&mut self) {
                 unsafe { self.raw.drop_all(self.ops) };
             }
         }
 
-        let guard = Guard { raw: &mut out, ops };
+        let guard = CloneGuard { raw: &mut out, ops };
         let mask = new_cap - 1;
-        for i in 0..self.cap {
-            let tag = unsafe { *self.ctrl.add(i) };
-            if tag & 0x80 != 0 {
+        for i in 0..self.cap() {
+            if self.ctrl[i] & 0x80 != 0 {
+                // SAFETY: `i < self.cap()` is occupied.
                 let src = unsafe { self.data.add(i * ops.slot_size) };
                 let hash = unsafe { (ops.hash_entry)(src) };
                 let mut idx = (hash as usize) & mask;
-                while unsafe { *guard.raw.ctrl.add(idx) } != EMPTY {
+                while guard.raw.ctrl[idx] != EMPTY {
                     idx = (idx + 1) & mask;
                 }
+                // SAFETY: `idx < new_cap` is `EMPTY` (uninitialized).
                 let dst = unsafe { guard.raw.data.add(idx * ops.slot_size) };
                 unsafe { clone_entry(src, dst) };
-                unsafe { *guard.raw.ctrl.add(idx) = tag };
+                // Stamp `h2(hash)` matching `hash_entry(src)` so bucket and fingerprint agree.
+                guard.raw.ctrl[idx] = h2(hash);
                 guard.raw.len += 1;
                 guard.raw.growth_left -= 1;
             }
@@ -639,7 +642,6 @@ impl<K, V> CompactHashMap<K, V> {
             slot_size: size_of::<EntryPair<K, V>>(),
             slot_align: align_of::<EntryPair<K, V>>(),
             val_offset: std::mem::offset_of!(EntryPair<K, V>, val),
-            val_size: size_of::<V>(),
             hash_entry,
             drop_entry: if std::mem::needs_drop::<EntryPair<K, V>>() {
                 Some(Self::drop_entry_raw)
@@ -674,7 +676,7 @@ impl<K, V> CompactHashMap<K, V> {
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        max_load(self.raw.cap)
+        max_load(self.raw.cap())
     }
 
     #[inline]
@@ -812,8 +814,7 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
         K: Borrow<Q>,
     {
         let q_ptr: *const u8 = (&key as *const &Q).cast();
-        // SAFETY: `q_ptr` points to `&Q` on stack; non-null return from `find_val_ptr`
-        // points to an occupied entry's `V` field (aligned and in bounds, even for ZSTs).
+        // SAFETY: `q_ptr` points to `&Q` on stack; non-null return points to an occupied `V`.
         let val_ptr = unsafe {
             self.raw
                 .find_val_ptr(&Self::OPS, hash_val(key), q_ptr, Self::eq_borrowed::<Q>)
@@ -872,33 +873,28 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
 
     pub fn insert(&mut self, key: K, val: V) -> Option<V> {
         let hash = hash_val(&key);
-        let mut pair = ManuallyDrop::new(EntryPair { key, val });
-        let mut old_val = MaybeUninit::<V>::uninit();
-        let replaced = {
-            let pair_ptr: *const EntryPair<K, V> = &*pair;
-            // SAFETY: `pair_ptr` points to live `pair` for the duration of `insert_raw`.
-            let key_ref: &K = unsafe { &(*pair_ptr).key };
-            let key_ptr: *const u8 = (&key_ref as *const &K).cast();
-            // SAFETY: `insert_raw` either moves `pair.val` out and writes the previous `V`
-            // into `old_val` (returning `true`, leaving `pair.key` to drop below), or moves all
-            // of `pair` into a vacant table slot (returning `false`).
-            unsafe {
-                self.raw.insert_raw(
-                    &Self::OPS,
-                    hash,
-                    key_ptr,
-                    Self::eq_borrowed::<K>,
-                    pair_ptr.cast(),
-                    old_val.as_mut_ptr().cast(),
-                )
-            }
+        let key_ref: &K = &key;
+        let key_ptr: *const u8 = (&key_ref as *const &K).cast();
+        // Keep `key` and `val` as normal stack locals across `prepare_insert_slot` so
+        // panics inside `rehash` or `K::eq` drop both without leaking.
+        // SAFETY: `Self::OPS` matches `(K, V)` and `key_ptr` points to `&K`.
+        let (slot, already_present, was_empty) = unsafe {
+            self.raw
+                .prepare_insert_slot(&Self::OPS, hash, key_ptr, Self::eq_borrowed::<K>)
         };
-        if replaced {
-            // SAFETY: on overwrite `insert_raw` left `pair.key` untouched while moving `pair.val`.
-            unsafe { ptr::drop_in_place(&mut pair.key) };
-            // SAFETY: `old_val` was initialized from the slot's replaced `V`.
-            Some(unsafe { old_val.assume_init() })
+        if already_present {
+            // SAFETY: `slot` is an occupied `EntryPair<K, V>`. Drop `key` explicitly before
+            // returning `Some(old)` so an unwinding `K::drop` drops `old` too.
+            let old = unsafe { std::mem::replace(&mut self.entry_at_mut(slot).val, val) };
+            drop(key);
+            Some(old)
         } else {
+            // SAFETY: `slot` is vacant (`EMPTY` or `DELETED`) within `self.raw.cap()`.
+            unsafe {
+                let dst = self.raw.data.cast::<EntryPair<K, V>>().add(slot);
+                ptr::write(dst, EntryPair { key, val });
+            }
+            self.raw.commit_insert(slot, hash, was_empty);
             None
         }
     }
@@ -917,8 +913,8 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
         let hash = hash_val(key);
         let q_ptr: *const u8 = (&key as *const &Q).cast();
         let mut out = MaybeUninit::<EntryPair<K, V>>::uninit();
-        // SAFETY: `q_ptr` points to `&Q` on the stack; on `true`, `remove_entry_raw`
-        // copies one occupied `EntryPair<K, V>` into `out` and marks its slot `DELETED`.
+        // SAFETY: `q_ptr` points to `&Q` on stack; on `true`, `remove_entry_raw` moves one
+        // occupied `EntryPair<K, V>` into `out` and marks its slot `DELETED`.
         let found = unsafe {
             self.raw.remove_entry_raw(
                 &Self::OPS,
@@ -985,8 +981,7 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
 impl<K, V> Drop for CompactHashMap<K, V> {
     fn drop(&mut self) {
         let ops = Self::base_ops(unreachable_hash);
-        // SAFETY: `ops` has the exact layout and `drop_entry` of `EntryPair<K, V>`;
-        // `drop_all` never invokes `hash_entry`.
+        // SAFETY: `ops` has exact layout and `drop_entry` of `EntryPair<K, V>`; `drop_all` never hashes.
         unsafe { self.raw.drop_all(&ops) };
     }
 }
@@ -1728,8 +1723,8 @@ impl<T: Eq + Hash> CompactHashSet<T> {
                     val: (),
                 },
             );
-            self.0.raw.commit_insert(slot, hash, was_empty);
         }
+        self.0.raw.commit_insert(slot, hash, was_empty);
         None
     }
 
@@ -1973,6 +1968,36 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    impl<K, V> CompactHashMap<K, V> {
+        fn verify_invariants(&self) {
+            let cap = self.raw.cap();
+            if cap == 0 {
+                assert_eq!(self.raw.len, 0);
+                assert_eq!(self.raw.growth_left, 0);
+                return;
+            }
+            assert!(cap >= MIN_CAP && cap.is_power_of_two() && cap <= MAX_CAP);
+            let mut occupied = 0usize;
+            let mut empty = 0usize;
+            for &c in &self.raw.ctrl {
+                if c >= 0x80 {
+                    occupied += 1;
+                } else if c == EMPTY {
+                    empty += 1;
+                } else {
+                    assert_eq!(c, DELETED, "invalid control byte {c:#x}");
+                }
+            }
+            assert_eq!(occupied, self.raw.len, "occupied count mismatch");
+            assert!(empty >= 1, "must retain at least one EMPTY sentinel");
+            assert_eq!(
+                empty,
+                (cap - max_load(cap)) + self.raw.growth_left,
+                "growth_left accounting mismatch"
+            );
+        }
+    }
+
     #[test]
     fn replace_works_correctly() {
         #[derive(Eq)]
@@ -1996,6 +2021,7 @@ mod tests {
         let old = set.replace(TaggedKey { id: 1, tag: 20 }).unwrap();
         assert_eq!(old.tag, 10);
         assert_eq!(set.get(&TaggedKey { id: 1, tag: 0 }).unwrap().tag, 20);
+        set.0.verify_invariants();
     }
 
     #[test]
@@ -2020,19 +2046,26 @@ mod tests {
                     assert_eq!(e1, e2);
                 }
             }
+            if step % 50 == 0 {
+                compact.verify_invariants();
+            }
             assert_eq!(compact.len(), std_map.len());
             assert_eq!(compact.get(&k), std_map.get(&k));
         }
 
+        compact.verify_invariants();
         for k in 0..250u32 {
             assert_eq!(compact.get(&k), std_map.get(&k));
         }
         compact.retain(|k, v| (*k + *v as u32).is_multiple_of(2));
         std_map.retain(|k, v| (*k + *v as u32).is_multiple_of(2));
+        compact.verify_invariants();
         assert_eq!(compact.len(), std_map.len());
         let cloned = compact.clone();
+        cloned.verify_invariants();
         assert_eq!(compact, cloned);
         assert_eq!(compact.drain().count(), std_map.len());
+        compact.verify_invariants();
         assert!(compact.is_empty());
         assert_eq!(cloned.len(), std_map.len());
     }
@@ -2049,6 +2082,7 @@ mod tests {
                 "len={len}, cap={}",
                 map.capacity()
             );
+            map.verify_invariants();
         }
     }
 
@@ -2098,6 +2132,7 @@ mod tests {
             assert_eq!(drops.load(Ordering::Relaxed), 2);
             m.retain(|k, _| !k.ends_with('5'));
             assert_eq!(drops.load(Ordering::Relaxed), 7); // 5, 15, 25, 35, 45
+            m.verify_invariants();
             let mut it = m.into_iter();
             let _kept = it.next().unwrap();
             let _kept2 = it.next().unwrap();
@@ -2111,10 +2146,10 @@ mod tests {
         assert_eq!(zst_map.insert((), ()), None);
         assert_eq!(zst_map.insert((), ()), Some(()));
         assert_eq!(zst_map.len(), 1);
+        zst_map.verify_invariants();
         assert_eq!(zst_map.remove(&()), Some(()));
         assert!(zst_map.is_empty());
 
-        // Non-ZST dropping key with ZST value overwrite exercises `insert_raw`'s key drop path.
         struct KeyDrop(Arc<AtomicUsize>, u32);
         impl Eq for KeyDrop {}
         impl PartialEq for KeyDrop {
@@ -2197,11 +2232,11 @@ mod tests {
             map.clear();
         }));
         assert!(res.is_err());
+        map.verify_invariants();
         assert_eq!(map.len(), map.iter().count());
         let remaining: Vec<usize> = map.keys().copied().collect();
         for k in &remaining {
             assert_eq!(map.get(k).unwrap().id, *k);
-            // Re-inserting an already-present key must overwrite, never duplicate.
             assert!(map
                 .insert(
                     *k,
@@ -2212,8 +2247,8 @@ mod tests {
                 )
                 .is_some());
         }
+        map.verify_invariants();
         assert_eq!(map.len(), map.iter().count());
-        // Disable panic on remaining drops before cleanup.
         for v in map.values_mut() {
             v.panic_on = usize::MAX;
         }
@@ -2238,5 +2273,421 @@ mod tests {
             distinct >= 64,
             "expected diverse 7-bit h2 fingerprints on 32-bit hashes, got {distinct}"
         );
+    }
+
+    #[test]
+    fn miri_insert_eq_panic_no_leak() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct PanicEqKey {
+            id: u32,
+            _owned: Box<u32>,
+            arm_panic: Rc<Cell<bool>>,
+        }
+        impl PartialEq for PanicEqKey {
+            fn eq(&self, other: &Self) -> bool {
+                if self.arm_panic.get() || other.arm_panic.get() {
+                    panic!("panic in K::eq");
+                }
+                self.id == other.id
+            }
+        }
+        impl Eq for PanicEqKey {}
+        impl Hash for PanicEqKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                0xdead_beef_u64.hash(state);
+            }
+        }
+
+        let arm = Rc::new(Cell::new(false));
+        let mut map = CompactHashMap::new();
+        map.insert(
+            PanicEqKey {
+                id: 1,
+                _owned: Box::new(10),
+                arm_panic: arm.clone(),
+            },
+            Box::new(100),
+        );
+        arm.set(true);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.insert(
+                PanicEqKey {
+                    id: 2,
+                    _owned: Box::new(20),
+                    arm_panic: arm.clone(),
+                },
+                Box::new(200),
+            );
+        }));
+        assert!(res.is_err());
+        arm.set(false);
+        map.verify_invariants();
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn miri_insert_overwrite_key_drop_panic_no_leak() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct PanicDropKey {
+            id: u32,
+            arm_panic: Rc<Cell<bool>>,
+        }
+        impl PartialEq for PanicDropKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for PanicDropKey {}
+        impl Hash for PanicDropKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.id.hash(state);
+            }
+        }
+        impl Drop for PanicDropKey {
+            fn drop(&mut self) {
+                if self.arm_panic.replace(false) {
+                    panic!("panic dropping duplicate key");
+                }
+            }
+        }
+
+        let arm = Rc::new(Cell::new(false));
+        let mut map = CompactHashMap::new();
+        map.insert(
+            PanicDropKey {
+                id: 1,
+                arm_panic: arm.clone(),
+            },
+            Box::new(10i32),
+        );
+        arm.set(true);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.insert(
+                PanicDropKey {
+                    id: 1,
+                    arm_panic: arm.clone(),
+                },
+                Box::new(20i32),
+            )
+        }));
+        assert!(res.is_err());
+        map.verify_invariants();
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn miri_rehash_hash_panic_no_leak() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct PanicHashKey {
+            id: u32,
+            hash_calls_before_panic: Rc<Cell<usize>>,
+        }
+        impl PartialEq for PanicHashKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for PanicHashKey {}
+        impl Hash for PanicHashKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                let rem = self.hash_calls_before_panic.get();
+                if rem == 1 {
+                    self.hash_calls_before_panic.set(0);
+                    panic!("panic in K::hash during rehash");
+                } else if rem > 1 {
+                    self.hash_calls_before_panic.set(rem - 1);
+                }
+                self.id.hash(state);
+            }
+        }
+
+        let countdown = Rc::new(Cell::new(0));
+        let mut map = CompactHashMap::new();
+        for id in 0..3u32 {
+            map.insert(
+                PanicHashKey {
+                    id,
+                    hash_calls_before_panic: countdown.clone(),
+                },
+                Box::new(id),
+            );
+        }
+        countdown.set(3);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.insert(
+                PanicHashKey {
+                    id: 99,
+                    hash_calls_before_panic: countdown.clone(),
+                },
+                Box::new(99),
+            );
+        }));
+        assert!(res.is_err());
+        countdown.set(0);
+        map.verify_invariants();
+        assert_eq!(map.len(), 3);
+        for id in 0..3u32 {
+            let probe = PanicHashKey {
+                id,
+                hash_calls_before_panic: countdown.clone(),
+            };
+            assert_eq!(map.get(&probe).map(|b| **b), Some(id));
+        }
+    }
+
+    #[test]
+    fn miri_drop_panic_no_leak() {
+        struct OnceBomb {
+            armed: Arc<std::sync::atomic::AtomicBool>,
+            _payload: Box<[u8; 32]>,
+        }
+        impl Drop for OnceBomb {
+            fn drop(&mut self) {
+                if self
+                    .armed
+                    .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    panic!("panic inside OnceBomb::drop");
+                }
+            }
+        }
+
+        let armed1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut map = CompactHashMap::new();
+        for i in 0..6usize {
+            map.insert(
+                i,
+                OnceBomb {
+                    armed: armed1.clone(),
+                    _payload: Box::new([i as u8; 32]),
+                },
+            );
+        }
+        armed1.store(true, Ordering::SeqCst);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            drop(map);
+        }));
+        assert!(res.is_err());
+
+        let armed2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut map2 = CompactHashMap::new();
+        for i in 0..6usize {
+            map2.insert(
+                i,
+                OnceBomb {
+                    armed: armed2.clone(),
+                    _payload: Box::new([i as u8; 32]),
+                },
+            );
+        }
+        let mut it = map2.into_iter();
+        drop(it.next());
+        armed2.store(true, Ordering::SeqCst);
+        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            drop(it);
+        }));
+        assert!(res2.is_err());
+    }
+
+    #[test]
+    fn miri_clone_with_stateful_hash_keeps_entries_findable() {
+        use std::cell::Cell;
+
+        #[derive(Clone)]
+        struct StatefulHashKey {
+            id: u32,
+            salt: Cell<u64>,
+        }
+        impl PartialEq for StatefulHashKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for StatefulHashKey {}
+        impl Hash for StatefulHashKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.salt.get().hash(state);
+            }
+        }
+
+        let mut map = CompactHashMap::new();
+        map.insert(
+            StatefulHashKey {
+                id: 1,
+                salt: Cell::new(0x1111_2222_3333_4444),
+            },
+            10i32,
+        );
+        let (k_ref, _) = map.iter().next().unwrap();
+        k_ref.salt.set(0x9999_8888_7777_6666);
+
+        let cloned = map.clone();
+        cloned.verify_invariants();
+        let lookup_old = StatefulHashKey {
+            id: 1,
+            salt: Cell::new(0x1111_2222_3333_4444),
+        };
+        let lookup_new = StatefulHashKey {
+            id: 1,
+            salt: Cell::new(0x9999_8888_7777_6666),
+        };
+        assert_eq!(
+            cloned.get(&lookup_old).or_else(|| cloned.get(&lookup_new)),
+            Some(&10)
+        );
+    }
+
+    #[test]
+    fn miri_iter_mut_simultaneous_borrows_and_dropck() {
+        use std::cell::Cell;
+
+        struct BorrowedDrop<'a>(&'a Cell<usize>);
+        impl Drop for BorrowedDrop<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let drop_count = Cell::new(0usize);
+        {
+            let mut map = CompactHashMap::new();
+            for i in 0..24usize {
+                map.insert(format!("k_{i}"), (i, BorrowedDrop(&drop_count)));
+            }
+            let mut held: Vec<(&String, &mut (usize, BorrowedDrop<'_>))> = map.iter_mut().collect();
+            for (k, v) in held.iter_mut().rev() {
+                assert!(k.starts_with("k_"));
+                v.0 += 100;
+            }
+            drop(held);
+
+            let mut vals: Vec<&mut (usize, BorrowedDrop<'_>)> = map.values_mut().collect();
+            for v in vals.iter_mut().rev() {
+                v.0 += 1;
+            }
+            drop(vals);
+
+            for i in 0..24usize {
+                assert_eq!(map.get(&format!("k_{i}")).unwrap().0, i + 101);
+            }
+            map.verify_invariants();
+        }
+        assert_eq!(drop_count.get(), 24);
+    }
+
+    #[test]
+    fn miri_entry_get_mut_replace_and_forget_drain() {
+        let mut map = CompactHashMap::new();
+        for i in 0..12i32 {
+            match map.entry(format!("item_{i}")) {
+                Entry::Vacant(v) => {
+                    assert_eq!(v.key(), &format!("item_{i}"));
+                    let r = v.insert(Box::new(i));
+                    **r += 10;
+                }
+                Entry::Occupied(_) => unreachable!(),
+            }
+        }
+        *map.get_mut("item_3").unwrap() = Box::new(333);
+        match map.entry("item_3".to_string()) {
+            Entry::Occupied(mut o) => {
+                assert_eq!(**o.get(), 333);
+                **o.get_mut() += 1;
+                let prev = o.insert(Box::new(400));
+                assert_eq!(*prev, 334);
+                let val_ref = o.into_mut();
+                **val_ref += 5;
+            }
+            Entry::Vacant(_) => unreachable!(),
+        }
+        assert_eq!(**map.get("item_3").unwrap(), 405);
+
+        let (rk, rv) = match map.entry("item_5".to_string()) {
+            Entry::Occupied(o) => o.remove_entry(),
+            Entry::Vacant(_) => unreachable!(),
+        };
+        assert_eq!(rk, "item_5");
+        assert_eq!(*rv, 15);
+
+        let before_drain = map.len();
+        let mut drain = map.drain();
+        let first = drain.next().unwrap();
+        drop(first);
+        std::mem::forget(drain);
+        assert_eq!(map.len(), before_drain - 1);
+        map.verify_invariants();
+        map.insert("after_forget".to_string(), Box::new(999));
+        assert_eq!(map.len(), before_drain);
+        assert_eq!(**map.get("after_forget").unwrap(), 999);
+        map.verify_invariants();
+
+        let mut set = CompactHashSet::new();
+        assert!(set.replace(Box::new(10u32)).is_none());
+        assert_eq!(set.replace(Box::new(10u32)).as_deref(), Some(&10u32));
+        set.retain(|x| **x == 10);
+        assert!(set.contains(&10u32));
+    }
+
+    #[test]
+    fn miri_zst_and_overaligned() {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        #[repr(align(64))]
+        struct Align64Zst;
+
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        #[repr(align(128))]
+        struct Align128Val(u64, Box<u64>);
+
+        struct DropZst(Arc<AtomicUsize>);
+        impl PartialEq for DropZst {
+            fn eq(&self, _other: &Self) -> bool {
+                true
+            }
+        }
+        impl Eq for DropZst {}
+        impl Hash for DropZst {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                0u8.hash(state);
+            }
+        }
+        impl Drop for DropZst {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let zst_drops = Arc::new(AtomicUsize::new(0));
+        {
+            let mut m1 = CompactHashMap::new();
+            m1.insert((), Box::new(42u32));
+            assert_eq!(m1.get(&()).map(|b| **b), Some(42));
+            *m1.get_mut(&()).unwrap() = Box::new(43);
+
+            let mut m2 = CompactHashMap::new();
+            m2.insert(DropZst(zst_drops.clone()), ());
+            assert_eq!(m2.insert(DropZst(zst_drops.clone()), ()), Some(()));
+            assert_eq!(zst_drops.load(Ordering::Relaxed), 1);
+
+            let mut m3 = CompactHashMap::new();
+            for i in 0..10u64 {
+                m3.insert(Align64Zst, Align128Val(i, Box::new(i * 2)));
+            }
+            for (k, v) in m3.iter_mut() {
+                assert_eq!((k as *const Align64Zst as usize) % 64, 0);
+                assert_eq!((v as *const Align128Val as usize) % 128, 0);
+                *v.1 += 1;
+            }
+            let cloned = m3.clone();
+            assert_eq!(cloned.len(), 1);
+            drop(m3.drain());
+        }
+        assert_eq!(zst_drops.load(Ordering::Relaxed), 2);
     }
 }

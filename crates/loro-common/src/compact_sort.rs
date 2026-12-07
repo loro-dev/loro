@@ -1,49 +1,63 @@
+#![forbid(unsafe_code)]
 //! Compact sorting helpers that avoid monomorphizing `core::slice::sort`'s
 //! drift-sort/pattern-defeating-quicksort machinery across dozens of types on
 //! `wasm32`, while delegating straight to std's slice sorts on native targets.
 
-use core::ptr;
 use std::cmp::Ordering;
 
-#[inline(always)]
-unsafe fn swap_bytes(base: *mut u8, elem_size: usize, i: usize, j: usize) {
-    if elem_size == 0 || i == j {
-        return;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) trait SortTarget {
+    fn cmp(&mut self, i: usize, j: usize) -> Ordering;
+    fn swap(&mut self, i: usize, j: usize);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) struct SliceTarget<'a, T, F> {
+    pub(crate) slice: &'a mut [T],
+    pub(crate) cmp: F,
+}
+
+impl<T, F: FnMut(&T, &T) -> Ordering> SortTarget for SliceTarget<'_, T, F> {
+    #[inline]
+    fn cmp(&mut self, i: usize, j: usize) -> Ordering {
+        (self.cmp)(&self.slice[i], &self.slice[j])
     }
-    // SAFETY: Caller guarantees `i < len`, `j < len`, `i != j`, and `base` points to a
-    // contiguous initialized array of `len` elements of size `elem_size` bytes.
-    unsafe {
-        ptr::swap_nonoverlapping(base.add(i * elem_size), base.add(j * elem_size), elem_size);
+
+    #[inline]
+    fn swap(&mut self, i: usize, j: usize) {
+        self.slice.swap(i, j);
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) struct PairedTarget<'a, K, T> {
+    pub(crate) keys: &'a mut [K],
+    pub(crate) aux: &'a mut [T],
+}
+
+impl<K: Ord, T> SortTarget for PairedTarget<'_, K, T> {
+    #[inline]
+    fn cmp(&mut self, i: usize, j: usize) -> Ordering {
+        self.keys[i].cmp(&self.keys[j])
+    }
+
+    #[inline]
+    fn swap(&mut self, i: usize, j: usize) {
+        self.keys.swap(i, j);
+        self.aux.swap(i, j);
     }
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[inline(never)]
-unsafe fn insertion_sort_raw(
-    base: *mut u8,
-    len: usize,
-    elem_size: usize,
-    aux_base: *mut u8,
-    aux_size: usize,
-    cmp: &mut dyn FnMut(*const u8, *const u8) -> Ordering,
-) {
+fn insertion_sort(len: usize, target: &mut dyn SortTarget) {
     for i in 1..len {
         let mut j = i;
         while j > 0 {
-            // SAFETY: `j - 1 < j < len` and `base` spans `len * elem_size` bytes; no
-            // mutable reference exists to `base` while `cmp` inspects shared elements.
-            let ord = unsafe { cmp(base.add((j - 1) * elem_size), base.add(j * elem_size)) };
-            if ord != Ordering::Greater {
+            if target.cmp(j - 1, j) != Ordering::Greater {
                 break;
             }
-            // SAFETY: Both `j - 1` and `j` are in `0..len` and distinct; if `aux_base` is
-            // non-null it spans `len * aux_size` distinct initialized elements.
-            unsafe {
-                swap_bytes(base, elem_size, j - 1, j);
-                if !aux_base.is_null() {
-                    swap_bytes(aux_base, aux_size, j - 1, j);
-                }
-            }
+            target.swap(j - 1, j);
             j -= 1;
         }
     }
@@ -51,125 +65,71 @@ unsafe fn insertion_sort_raw(
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[inline(never)]
-unsafe fn sift_down_raw(
-    mut root: usize,
-    end: usize,
-    base: *mut u8,
-    elem_size: usize,
-    cmp: &mut dyn FnMut(*const u8, *const u8) -> Ordering,
-) {
+fn sift_down(mut root: usize, end: usize, target: &mut dyn SortTarget) {
     while let Some(left) = root.checked_mul(2).and_then(|x| x.checked_add(1)) {
         if left >= end {
             break;
         }
         let mut largest = root;
-        // SAFETY: `largest < end` and `left < end`, indexing initialized elements in `base`.
-        if unsafe { cmp(base.add(largest * elem_size), base.add(left * elem_size)) }
-            == Ordering::Less
-        {
+        if target.cmp(largest, left) == Ordering::Less {
             largest = left;
         }
         let right = left + 1;
-        // SAFETY: `largest < end` and `right < end` when `right < end`.
-        if right < end
-            && unsafe { cmp(base.add(largest * elem_size), base.add(right * elem_size)) }
-                == Ordering::Less
-        {
+        if right < end && target.cmp(largest, right) == Ordering::Less {
             largest = right;
         }
         if largest == root {
             break;
         }
-        // SAFETY: `root < end`, `largest < end`, and `largest != root`.
-        unsafe { swap_bytes(base, elem_size, root, largest) };
+        target.swap(root, largest);
         root = largest;
     }
 }
 
-/// # Safety
-/// `base` must point to a valid allocation holding `len` contiguous initialized elements of size
-/// `elem_size` bytes, and `cmp` must only read its `*const u8` arguments inside that slice.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[inline(never)]
-unsafe fn is_sorted_raw(
-    base: *const u8,
-    len: usize,
-    elem_size: usize,
-    cmp: &mut dyn FnMut(*const u8, *const u8) -> Ordering,
-) -> bool {
+fn is_sorted(len: usize, target: &mut dyn SortTarget) -> bool {
     for i in 1..len {
-        // SAFETY: `i - 1 < i < len` and `base` spans `len * elem_size` bytes.
-        if unsafe { cmp(base.add((i - 1) * elem_size), base.add(i * elem_size)) }
-            == Ordering::Greater
-        {
+        if target.cmp(i - 1, i) == Ordering::Greater {
             return false;
         }
     }
     true
 }
 
-/// # Safety
-/// `base` must point to a valid, writable allocation holding `len` contiguous initialized
-/// elements of size `elem_size` bytes (`len * elem_size` addressable), and `cmp` must treat
-/// each `*const u8` argument as an immutable pointer to an element in that slice.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[inline(never)]
-pub(crate) unsafe fn heapsort_raw(
-    base: *mut u8,
-    len: usize,
-    elem_size: usize,
-    cmp: &mut dyn FnMut(*const u8, *const u8) -> Ordering,
-) {
-    if elem_size == 0 || len <= 1 {
-        return;
-    }
-    if len <= 16 {
-        // SAFETY: Caller guarantees `base` spans `len * elem_size` bytes; `aux_base` is null.
-        unsafe { insertion_sort_raw(base, len, elem_size, ptr::null_mut(), 0, cmp) };
-        return;
-    }
-    // SAFETY: Caller guarantees `base` spans `len * elem_size` bytes.
-    if unsafe { is_sorted_raw(base, len, elem_size, cmp) } {
-        return;
-    }
-    for start in (0..len / 2).rev() {
-        // SAFETY: `start < len / 2 < len`.
-        unsafe { sift_down_raw(start, len, base, elem_size, cmp) };
-    }
-    for end in (1..len).rev() {
-        // SAFETY: `0 != end` since `end >= 1`, and both are `< len`.
-        unsafe {
-            swap_bytes(base, elem_size, 0, end);
-            sift_down_raw(0, end, base, elem_size, cmp);
-        }
-    }
-}
-
-/// # Safety
-/// `base` must point to a valid, writable allocation holding `len` contiguous initialized
-/// elements of size `elem_size` bytes; if `aux_base` is non-null it must similarly point to
-/// `len` non-overlapping elements of size `aux_size` bytes swapped in lockstep with `base`.
-/// `cmp` must only read its `*const u8` element arguments inside `base`.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[inline(never)]
-pub(crate) unsafe fn mergesort_indices_raw(
-    base: *mut u8,
-    len: usize,
-    elem_size: usize,
-    aux_base: *mut u8,
-    aux_size: usize,
-    cmp: &mut dyn FnMut(*const u8, *const u8) -> Ordering,
-) {
+pub(crate) fn heapsort(len: usize, target: &mut dyn SortTarget) {
     if len <= 1 {
         return;
     }
     if len <= 16 {
-        // SAFETY: Caller guarantees `base` (and non-null `aux_base`) span `len` elements.
-        unsafe { insertion_sort_raw(base, len, elem_size, aux_base, aux_size, cmp) };
+        insertion_sort(len, target);
         return;
     }
-    // SAFETY: Caller guarantees `base` spans `len * elem_size` bytes.
-    if unsafe { is_sorted_raw(base, len, elem_size, cmp) } {
+    if is_sorted(len, target) {
+        return;
+    }
+    for start in (0..len / 2).rev() {
+        sift_down(start, len, target);
+    }
+    for end in (1..len).rev() {
+        target.swap(0, end);
+        sift_down(0, end, target);
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[inline(never)]
+pub(crate) fn mergesort_indices(len: usize, target: &mut dyn SortTarget) {
+    if len <= 1 {
+        return;
+    }
+    if len <= 16 {
+        insertion_sort(len, target);
+        return;
+    }
+    if is_sorted(len, target) {
         return;
     }
 
@@ -178,18 +138,11 @@ pub(crate) unsafe fn mergesort_indices_raw(
     let mut tmp: Vec<usize> = vec![0; len];
     let mut chunk_start = 0usize;
     while chunk_start < len {
-        let chunk_end = (chunk_start + RUN).min(len);
+        let chunk_end = chunk_start.saturating_add(RUN).min(len);
         for i in (chunk_start + 1)..chunk_end {
             let mut j = i;
             while j > chunk_start {
-                // SAFETY: `idx[j - 1]` and `idx[j]` are valid indices in `0..len`.
-                let ord = unsafe {
-                    cmp(
-                        base.add(idx[j - 1] * elem_size),
-                        base.add(idx[j] * elem_size),
-                    )
-                };
-                if ord != Ordering::Greater {
+                if target.cmp(idx[j - 1], idx[j]) != Ordering::Greater {
                     break;
                 }
                 idx.swap(j - 1, j);
@@ -203,27 +156,16 @@ pub(crate) unsafe fn mergesort_indices_raw(
     while width < len {
         let mut start = 0usize;
         while start < len {
-            let mid = (start + width).min(len);
-            let end = (mid + width).min(len);
+            let mid = start.saturating_add(width).min(len);
+            let end = mid.saturating_add(width).min(len);
             // Skip merging when adjacent runs are already ordered, preserving stability.
-            // SAFETY: `idx[mid - 1]` and `idx[mid]` are valid indices in `0..len` when `mid < end`.
-            if mid < end
-                && unsafe {
-                    cmp(
-                        base.add(idx[mid - 1] * elem_size),
-                        base.add(idx[mid] * elem_size),
-                    )
-                } == Ordering::Greater
-            {
+            if mid < end && target.cmp(idx[mid - 1], idx[mid]) == Ordering::Greater {
                 let mut l = start;
                 let mut r = mid;
                 let mut k = start;
                 while l < mid && r < end {
                     // Take left on Equal to preserve stability.
-                    // SAFETY: `idx[l]` and `idx[r]` are valid indices in `0..len`.
-                    let ord =
-                        unsafe { cmp(base.add(idx[l] * elem_size), base.add(idx[r] * elem_size)) };
-                    if ord != Ordering::Greater {
+                    if target.cmp(idx[l], idx[r]) != Ordering::Greater {
                         tmp[k] = idx[l];
                         l += 1;
                     } else {
@@ -246,7 +188,7 @@ pub(crate) unsafe fn mergesort_indices_raw(
             }
             start = start.saturating_add(width.saturating_mul(2));
         }
-        width *= 2;
+        width = width.saturating_mul(2);
     }
 
     // Reuse `tmp` as visited flags (0 = unvisited, 1 = finalized) to apply `idx` in place.
@@ -263,14 +205,7 @@ pub(crate) unsafe fn mergesort_indices_raw(
             if next == start {
                 break;
             }
-            // SAFETY: `cur != next` and both are distinct valid indices `< len` in `base`
-            // (and non-null `aux_base`).
-            unsafe {
-                swap_bytes(base, elem_size, cur, next);
-                if !aux_base.is_null() {
-                    swap_bytes(aux_base, aux_size, cur, next);
-                }
-            }
+            target.swap(cur, next);
             cur = next;
         }
     }
@@ -282,7 +217,7 @@ pub fn sort<T: Ord>(slice: &mut [T]) {
 }
 
 #[inline]
-pub fn sort_by<T, F>(slice: &mut [T], mut compare: F)
+pub fn sort_by<T, F>(slice: &mut [T], compare: F)
 where
     F: FnMut(&T, &T) -> Ordering,
 {
@@ -290,23 +225,18 @@ where
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    slice.sort_by(&mut compare);
+    {
+        let mut compare = compare;
+        slice.sort_by(&mut compare);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         let len = slice.len();
-        let base = slice.as_mut_ptr().cast::<u8>();
-        // SAFETY: `base` owns mutable provenance over `len` initialized `T` elements; `cmp`
-        // only dereferences shared `&T` references within `0..len` when no swaps are active.
-        unsafe {
-            mergesort_indices_raw(
-                base,
-                len,
-                core::mem::size_of::<T>(),
-                ptr::null_mut(),
-                0,
-                &mut |a, b| compare(&*a.cast::<T>(), &*b.cast::<T>()),
-            );
-        }
+        let mut target = SliceTarget {
+            slice,
+            cmp: compare,
+        };
+        mergesort_indices(len, &mut target);
     }
 }
 
@@ -333,20 +263,11 @@ where
     {
         let len = slice.len();
         let mut keys: Vec<K> = slice.iter().map(f).collect();
-        let keys_base = keys.as_mut_ptr().cast::<u8>();
-        let aux_base = slice.as_mut_ptr().cast::<u8>();
-        // SAFETY: `keys_base` and `aux_base` point to disjoint initialized arrays of length
-        // `len`; `cmp` only reads `&K` elements inside `keys_base`.
-        unsafe {
-            mergesort_indices_raw(
-                keys_base,
-                len,
-                core::mem::size_of::<K>(),
-                aux_base,
-                core::mem::size_of::<T>(),
-                &mut |a, b| (*a.cast::<K>()).cmp(&*b.cast::<K>()),
-            );
-        }
+        let mut target = PairedTarget {
+            keys: &mut keys,
+            aux: slice,
+        };
+        mergesort_indices(len, &mut target);
     }
 }
 
@@ -356,7 +277,7 @@ pub fn sort_unstable<T: Ord>(slice: &mut [T]) {
 }
 
 #[inline]
-pub fn sort_unstable_by<T, F>(slice: &mut [T], mut compare: F)
+pub fn sort_unstable_by<T, F>(slice: &mut [T], compare: F)
 where
     F: FnMut(&T, &T) -> Ordering,
 {
@@ -364,18 +285,18 @@ where
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    slice.sort_unstable_by(&mut compare);
+    {
+        let mut compare = compare;
+        slice.sort_unstable_by(&mut compare);
+    }
     #[cfg(target_arch = "wasm32")]
     {
         let len = slice.len();
-        let base = slice.as_mut_ptr().cast::<u8>();
-        // SAFETY: `base` owns mutable provenance over `len` initialized `T` elements; `cmp`
-        // only reads shared `&T` references within `0..len` between swaps.
-        unsafe {
-            heapsort_raw(base, len, core::mem::size_of::<T>(), &mut |a, b| {
-                compare(&*a.cast::<T>(), &*b.cast::<T>())
-            });
-        }
+        let mut target = SliceTarget {
+            slice,
+            cmp: compare,
+        };
+        heapsort(len, &mut target);
     }
 }
 
@@ -397,47 +318,27 @@ mod tests {
 
     fn run_heapsort<T: Ord>(slice: &mut [T]) {
         let len = slice.len();
-        let base = slice.as_mut_ptr().cast::<u8>();
-        // SAFETY: Test slice owns `len` initialized `T` elements.
-        unsafe {
-            heapsort_raw(base, len, core::mem::size_of::<T>(), &mut |a, b| {
-                (&*a.cast::<T>()).cmp(&*b.cast::<T>())
-            });
-        }
+        let mut target = SliceTarget {
+            slice,
+            cmp: Ord::cmp,
+        };
+        heapsort(len, &mut target);
     }
 
-    fn run_mergesort<T, F: FnMut(&T, &T) -> Ordering>(slice: &mut [T], mut cmp: F) {
+    fn run_mergesort<T, F: FnMut(&T, &T) -> Ordering>(slice: &mut [T], cmp: F) {
         let len = slice.len();
-        let base = slice.as_mut_ptr().cast::<u8>();
-        // SAFETY: Test slice owns `len` initialized `T` elements.
-        unsafe {
-            mergesort_indices_raw(
-                base,
-                len,
-                core::mem::size_of::<T>(),
-                ptr::null_mut(),
-                0,
-                &mut |a, b| cmp(&*a.cast::<T>(), &*b.cast::<T>()),
-            );
-        }
+        let mut target = SliceTarget { slice, cmp };
+        mergesort_indices(len, &mut target);
     }
 
     fn run_cached_key<T, K: Ord, F: FnMut(&T) -> K>(slice: &mut [T], f: F) {
         let len = slice.len();
         let mut keys: Vec<K> = slice.iter().map(f).collect();
-        let keys_base = keys.as_mut_ptr().cast::<u8>();
-        let aux_base = slice.as_mut_ptr().cast::<u8>();
-        // SAFETY: Disjoint `keys` and `slice` arrays of length `len`.
-        unsafe {
-            mergesort_indices_raw(
-                keys_base,
-                len,
-                core::mem::size_of::<K>(),
-                aux_base,
-                core::mem::size_of::<T>(),
-                &mut |a, b| (&*a.cast::<K>()).cmp(&*b.cast::<K>()),
-            );
-        }
+        let mut target = PairedTarget {
+            keys: &mut keys,
+            aux: slice,
+        };
+        mergesort_indices(len, &mut target);
     }
 
     #[test]
@@ -510,5 +411,155 @@ mod tests {
             run_cached_key(&mut nums, |_| ());
             assert_eq!(nums, (0..len).rev().collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn miri_compact_sort_non_copy_and_panic_safety() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+
+        #[derive(Clone)]
+        struct DropItem {
+            key: i32,
+            seq: usize,
+            val: Box<i32>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl PartialEq for DropItem {
+            fn eq(&self, other: &Self) -> bool {
+                self.key == other.key && self.seq == other.seq && self.val == other.val
+            }
+        }
+        impl Eq for DropItem {}
+        impl Drop for DropItem {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+        impl Ord for DropItem {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.key.cmp(&other.key)
+            }
+        }
+        impl PartialOrd for DropItem {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        // 1. Non-Copy Drop elements across insertion, heap, merge, and cached_key paths.
+        for len in [0usize, 1, 2, 15, 16, 17, 18, 40] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            {
+                let mut v1: Vec<DropItem> = (0..len)
+                    .map(|i| DropItem {
+                        key: ((i * 37 + 5) % 13) as i32,
+                        seq: i,
+                        val: Box::new(i as i32),
+                        drops: drops.clone(),
+                    })
+                    .collect();
+                let mut v2 = v1.clone();
+                let mut v3 = v1.clone();
+                let mut expected: Vec<(i32, usize)> = v1.iter().map(|x| (x.key, x.seq)).collect();
+                expected.sort_by_key(|x| x.0);
+
+                run_heapsort(&mut v1);
+                let mut keys_only: Vec<i32> = v1.iter().map(|x| x.key).collect();
+                let mut exp_keys: Vec<i32> = expected.iter().map(|x| x.0).collect();
+                exp_keys.sort();
+                keys_only.sort();
+                assert_eq!(keys_only, exp_keys);
+
+                run_mergesort(&mut v2, |a, b| a.key.cmp(&b.key));
+                assert_eq!(
+                    v2.iter().map(|x| (x.key, x.seq)).collect::<Vec<_>>(),
+                    expected
+                );
+
+                run_cached_key(&mut v3, |x| Box::new(x.key));
+                assert_eq!(
+                    v3.iter().map(|x| (x.key, x.seq)).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            assert_eq!(drops.load(AtomicOrdering::Relaxed), len * 3);
+        }
+
+        // 2. Comparator panics mid-sort must never leak or double-drop elements.
+        for len in [8usize, 32] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            {
+                let mut items: Vec<DropItem> = (0..len)
+                    .map(|i| DropItem {
+                        key: (len - i) as i32,
+                        seq: i,
+                        val: Box::new(i as i32),
+                        drops: drops.clone(),
+                    })
+                    .collect();
+                let mut calls = 0usize;
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_mergesort(&mut items, |a, b| {
+                        calls += 1;
+                        if calls == 7 {
+                            panic!("boom in mergesort cmp");
+                        }
+                        a.key.cmp(&b.key)
+                    });
+                }));
+                assert!(res.is_err());
+                // All original items must remain intact once!
+                let mut vals: Vec<i32> = items.iter().map(|x| *x.val).collect();
+                vals.sort();
+                assert_eq!(vals, (0..len as i32).collect::<Vec<_>>());
+            }
+            assert_eq!(drops.load(AtomicOrdering::Relaxed), len);
+        }
+    }
+
+    #[test]
+    fn miri_compact_sort_non_transitive_cmp_and_overaligned() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        #[repr(align(128))]
+        struct Align128(i32, Box<i32>);
+        impl Ord for Align128 {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.0.cmp(&other.0)
+            }
+        }
+        impl PartialOrd for Align128 {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        #[repr(align(64))]
+        struct Align64Zst;
+
+        let mut z = vec![Align64Zst, Align64Zst, Align64Zst];
+        run_mergesort(&mut z, |_, _| Ordering::Greater);
+        assert_eq!(z.len(), 3);
+
+        let mut a1: Vec<Align128> = (0..25).rev().map(|i| Align128(i, Box::new(i))).collect();
+        run_heapsort(&mut a1);
+        assert!(a1.windows(2).all(|w| w[0].0 <= w[1].0));
+        for item in &a1 {
+            assert_eq!((item as *const Align128 as usize) % 128, 0);
+        }
+
+        // Non-transitive comparator must conserve all elements and never OOB.
+        let mut a2: Vec<usize> = (0..32).collect();
+        let mut tick = 0usize;
+        run_mergesort(&mut a2, |x, y| {
+            tick += 1;
+            if tick % 3 == 0 {
+                y.cmp(x)
+            } else {
+                x.cmp(y)
+            }
+        });
+        a2.sort();
+        assert_eq!(a2, (0..32).collect::<Vec<_>>());
     }
 }
