@@ -220,9 +220,10 @@ fn parse_document_options(value: Option<JsValue>) -> JsResult<DocumentOptions> {
         let arr = roots_val
             .dyn_ref::<js_sys::Array>()
             .ok_or_else(|| JsValue::from_str("Invalid toContainerTree options: roots must be an array"))?;
-        let mut out = Vec::with_capacity(arr.length() as usize);
-        for i in 0..arr.length() {
-            let s = arr.get(i).as_string().ok_or_else(|| {
+        let len = crate::convert::js_array_len(arr)?;
+        let mut out = Vec::with_capacity((len as usize).min(1024));
+        for i in 0..len {
+            let s = crate::convert::js_array_get(arr, i)?.as_string().ok_or_else(|| {
                 JsValue::from_str("Invalid toContainerTree options: roots entries must be strings")
             })?;
             out.push(s);

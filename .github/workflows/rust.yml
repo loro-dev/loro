@@ -63,8 +63,13 @@ jobs:
         uses: oven-sh/setup-bun@v1
         with:
           bun-version: 1.3.0
-      - name: Install wasm-opt
-        run: npm i wasm-opt -g
+      - name: Install wasm-opt (Binaryen version_119)
+        run: |
+          mkdir -p "$HOME/.local"
+          curl -fsSL https://github.com/WebAssembly/binaryen/releases/download/version_119/binaryen-version_119-arm64-macos.tar.gz \
+            | tar -xz -C "$HOME/.local" binaryen-version_119/bin/wasm-opt binaryen-version_119/lib
+          echo "$HOME/.local/binaryen-version_119/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/binaryen-version_119/bin/wasm-opt" --version
       - uses: pnpm/action-setup@v4
         with:
           version: 10

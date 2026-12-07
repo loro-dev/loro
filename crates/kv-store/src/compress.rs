@@ -424,11 +424,6 @@ fn decompress_lz4_frames_inner(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Lor
         let hdr = parse_lz4_frame_header(&data[pos..]).map_err(err)?;
         pos += hdr.data_offset;
         let frame_out_start = out.len();
-        if let Some(csize) = hdr.content_size {
-            if let Ok(exact) = usize::try_from(csize) {
-                out.reserve(exact);
-            }
-        }
 
         loop {
             let raw_size =
@@ -650,5 +645,36 @@ mod tests {
             lz4_block_uncompressed_len(&[0x10, b'a', 1, 0], 64 * 1024, 0),
             None
         );
+    }
+
+    #[test]
+    fn rejects_oversized_content_size_header_without_oom() {
+        for claimed_size in [u64::MAX, 1u64 << 30] {
+            let mut malformed = Vec::new();
+            let flg = FLG_SUPPORTED_VERSION_BITS | FLG_INDEPENDENT_BLOCKS | FLG_CONTENT_SIZE;
+            let bd = 4u8 << 4;
+            malformed.extend_from_slice(&LZ4F_MAGIC_NUMBER.to_le_bytes());
+            malformed.push(flg);
+            malformed.push(bd);
+            malformed.extend_from_slice(&claimed_size.to_le_bytes());
+            let hc = (xxhash_rust::xxh32::xxh32(&malformed[4..], 0) >> 8) as u8;
+            malformed.push(hc);
+            // 4-byte EndMark = 0 (total 19 bytes)
+            malformed.extend_from_slice(&0u32.to_le_bytes());
+            assert_eq!(malformed.len(), 19);
+
+            let mut out = b"keep".to_vec();
+            let err = decompress_slice(&mut out, &malformed, CompressionType::LZ4)
+                .expect_err("oversized header content_size must fail without OOM");
+            assert!(matches!(err, LoroError::DecodeError(_)));
+            assert_eq!(out, b"keep");
+        }
+
+        // Subsequent valid round-trip must recover cleanly.
+        let mut compressed = Vec::new();
+        compress(&mut compressed, b"hello after malformed", CompressionType::LZ4);
+        let mut ok_out = Vec::new();
+        decompress_slice(&mut ok_out, &compressed, CompressionType::LZ4).unwrap();
+        assert_eq!(ok_out, b"hello after malformed");
     }
 }

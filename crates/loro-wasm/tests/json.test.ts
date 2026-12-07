@@ -820,3 +820,270 @@ describe("toJsonWithReplacer", () => {
     }
   });
 });
+
+describe("JS interop safety & JsonSchema undefined/edge inputs", () => {
+  it("rejects sparse JS arrays without capacity-overflow panics", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("t");
+    text.insert(0, "ok");
+    doc.commit();
+
+    const sparseRoots = new Array(200_000_000) as unknown as string[];
+    expect(() => doc.toContainerTree({ roots: sparseRoots })).toThrow(
+      /roots entries must be strings/,
+    );
+    expect(() => doc.toContainerTreeJson({ roots: sparseRoots })).toThrow(
+      /roots entries must be strings/,
+    );
+
+    const sparseDelta = new Array(100_000_000) as any;
+    expect(() => text.applyDelta(sparseDelta)).toThrow(/Expected an object/);
+
+    expect(() =>
+      doc.importJsonUpdates({
+        schema_version: 1,
+        start_version: new Map(),
+        peers: null as any,
+        changes: new Array(100_000_000) as any,
+      }),
+    ).toThrow(/Invalid change/);
+
+    // Also test oversized JSON array length inside a change op value.
+    expect(() =>
+      doc.importJsonUpdates({
+        schema_version: 1,
+        start_version: new Map(),
+        peers: undefined,
+        changes: [
+          {
+            id: "0@1",
+            timestamp: 0,
+            deps: [],
+            lamport: 0,
+            msg: null,
+            ops: [
+              {
+                container: "cid:root-list:List",
+                counter: 0,
+                content: {
+                  type: "insert",
+                  pos: 0,
+                  value: new Array(200_000_000),
+                },
+              },
+            ],
+          },
+        ],
+      } as any),
+    ).toThrow(/array length exceeds limit/);
+
+    expect(text.toString()).toBe("ok");
+    text.free();
+    doc.free();
+  });
+
+  it("releases WasmRefCell borrows when JS getters or Proxies throw", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("t");
+    text.insert(0, "hi");
+    doc.commit();
+
+    const throwingDelta: any = [];
+    Object.defineProperty(throwingDelta, 0, {
+      enumerable: true,
+      get() {
+        throw new Error("boom index");
+      },
+    });
+    expect(() => text.applyDelta(throwingDelta)).toThrow("boom index");
+    expect(text.toDelta()).toStrictEqual([{ insert: "hi" }]);
+
+    const throwingAttrs = {};
+    Object.defineProperty(throwingAttrs, "bold", {
+      enumerable: true,
+      get() {
+        throw new Error("boom attr");
+      },
+    });
+    expect(() =>
+      text.applyDelta([{ insert: "x", attributes: throwingAttrs } as any]),
+    ).toThrow("boom attr");
+    text.push("!");
+    expect(text.toString()).toBe("hi!");
+
+    const throwingRoots: any[] = [undefined];
+    Object.defineProperty(throwingRoots, 0, {
+      enumerable: true,
+      get() {
+        throw new Error("boom root");
+      },
+    });
+    expect(() => doc.toContainerTree({ roots: throwingRoots as any })).toThrow(
+      "boom root",
+    );
+    expect(() =>
+      doc.toContainerTreeJson({ roots: throwingRoots as any }),
+    ).toThrow("boom root");
+
+    const badSchema = {
+      schema_version: 1,
+      start_version: new Map(),
+      peers: null,
+      changes: [],
+    } as any;
+    Object.defineProperty(badSchema, "extra", {
+      enumerable: true,
+      get() {
+        throw new Error("boom schema");
+      },
+    });
+    expect(() => doc.importJsonUpdates(badSchema)).toThrow("boom schema");
+
+    const badMapProxy = new Proxy(new Map(), {
+      get(target, prop, receiver) {
+        if (prop === "entries") {
+          throw new Error("boom map entries");
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    expect(() =>
+      doc.importJsonUpdates({
+        schema_version: 1,
+        start_version: badMapProxy,
+        peers: null,
+        changes: [],
+      } as any),
+    ).toThrow("boom map entries");
+
+    text.free();
+    doc.free();
+  });
+
+  it("accepts JsonSchema JS objects with undefined fields and rejects non-ASCII fractional_index cleanly", () => {
+    const doc = new LoroDoc();
+    doc.configTextStyle({ bold: { expand: "after" } });
+    doc.importJsonUpdates({
+      schema_version: 1,
+      start_version: new Map(),
+      peers: undefined,
+      changes: [
+        {
+          id: "0@1",
+          timestamp: 0,
+          deps: [],
+          lamport: 0,
+          msg: undefined,
+          ops: [
+            {
+              container: "cid:root-tree:Tree",
+              counter: 0,
+              content: {
+                type: "create",
+                target: "0@1",
+                parent: undefined,
+                fractional_index: "80",
+              },
+            },
+            {
+              container: "cid:root-tree:Tree",
+              counter: 1,
+              content: {
+                type: "move",
+                target: "0@1",
+                parent: undefined,
+                fractional_index: undefined,
+              },
+            },
+            {
+              container: "cid:root-map:Map",
+              counter: 2,
+              content: {
+                type: "insert",
+                key: "empty",
+                value: undefined,
+              },
+            },
+            {
+              container: "cid:root-text:Text",
+              counter: 3,
+              content: {
+                type: "insert",
+                pos: 0,
+                text: "ab",
+              },
+            },
+            {
+              container: "cid:root-text:Text",
+              counter: 5,
+              content: {
+                type: "mark",
+                start: 0,
+                end: 2,
+                style_key: "bold",
+                style_value: undefined,
+                info: 1,
+              },
+            },
+            {
+              container: "cid:root-movable:MovableList",
+              counter: 6,
+              content: {
+                type: "insert",
+                pos: 0,
+                value: [1],
+              },
+            },
+            {
+              container: "cid:root-movable:MovableList",
+              counter: 7,
+              content: {
+                type: "set",
+                elem_id: "L6@1",
+                value: undefined,
+              },
+            },
+          ],
+        },
+      ],
+    } as any);
+
+    expect(doc.getMap("map").get("empty")).toBeNull();
+    expect(doc.getMovableList("movable").get(0)).toBeNull();
+    expect(doc.getTree("tree").nodes().length).toBe(1);
+    expect(doc.getText("text").toString()).toBe("ab");
+
+    // Non-ASCII even-byte-length string in fractional_index must return Err, not trap WASM.
+    expect(() =>
+      doc.importJsonUpdates({
+        schema_version: 1,
+        start_version: new Map(),
+        peers: undefined,
+        changes: [
+          {
+            id: "0@2",
+            timestamp: 0,
+            deps: [],
+            lamport: 0,
+            msg: undefined,
+            ops: [
+              {
+                container: "cid:root-tree:Tree",
+                counter: 0,
+                content: {
+                  type: "create",
+                  target: "0@2",
+                  parent: undefined,
+                  fractional_index: "aéb",
+                },
+              },
+            ],
+          },
+        ],
+      } as any),
+    ).toThrow(/fractional index/);
+
+    expect(doc.getTree("tree").nodes().length).toBe(1);
+    doc.free();
+  });
+});

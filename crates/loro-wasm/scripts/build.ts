@@ -523,15 +523,50 @@ const resolveSourcemapReference = (target: string): string => {
   return "./loro_wasm_bg.wasm.map";
 };
 
+const SOURCE_MAPPING_URL_BYTES = new TextEncoder().encode("sourceMappingURL");
+
+function hasSubslice(haystack: Uint8Array, needle: Uint8Array): boolean {
+  if (needle.length === 0 || haystack.length < needle.length) {
+    return false;
+  }
+  outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) {
+        continue outer;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+async function removeIfExists(filePath: string) {
+  try {
+    await Deno.remove(filePath);
+  } catch (err) {
+    if (!(err instanceof Deno.errors.NotFound)) {
+      throw err;
+    }
+  }
+}
+
 async function runWasmOpt(args: string[]) {
   let result;
   try {
-    result = await new Deno.Command("wasm-opt", {
-      args,
-      cwd: LoroWasmDir,
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
+    result =
+      Deno.build.os === "windows"
+        ? await new Deno.Command("cmd", {
+            args: ["/c", "wasm-opt", ...args],
+            cwd: LoroWasmDir,
+            stdout: "piped",
+            stderr: "piped",
+          }).output()
+        : await new Deno.Command("wasm-opt", {
+            args,
+            cwd: LoroWasmDir,
+            stdout: "piped",
+            stderr: "piped",
+          }).output();
   } catch (error) {
     throw new Error(
       `failed to invoke wasm-opt (ensure wasm-opt is installed and on PATH): ${error}`,
@@ -576,28 +611,65 @@ async function postProcessWasm(
 
   if (isRelease) {
     await runWasmTools(["strip-dwarf", wasmPath, wasmPath]);
-    await runWasmOpt([
-      "-Oz",
-      "-c",
-      "--always-inline-max-function-size=0",
-      "--flexible-inline-max-function-size=0",
-      "--one-caller-inline-max-function-size=0",
-      "--low-memory-unused",
-      "--gufa-optimizing",
-      "--reorder-locals",
-      "--reorder-functions-by-name",
-      "--strip-producers",
-      "--enable-bulk-memory",
-      "--enable-sign-ext",
-      "--enable-mutable-globals",
-      "--enable-nontrapping-float-to-int",
-      ...(variant === "default"
-        ? ["-ism", sourcemapPath, "-osm", sourcemapPath, "-osu", sourcemapUrl]
-        : []),
-      wasmPath,
-      "-o",
-      wasmPath,
-    ]);
+    const optWasmPath = `${wasmPath}.opt`;
+    const optSourcemapPath = `${sourcemapPath}.opt`;
+    await removeIfExists(optWasmPath);
+    await removeIfExists(optSourcemapPath);
+    try {
+      await runWasmOpt([
+        "-Oz",
+        "-c",
+        "--always-inline-max-function-size=0",
+        "--flexible-inline-max-function-size=0",
+        "--one-caller-inline-max-function-size=0",
+        "--low-memory-unused",
+        "--gufa-optimizing",
+        "--reorder-locals",
+        "--reorder-functions-by-name",
+        "--strip-producers",
+        "--enable-bulk-memory",
+        "--enable-sign-ext",
+        "--enable-mutable-globals",
+        "--enable-nontrapping-float-to-int",
+        ...(variant === "default"
+          ? [
+              "-ism",
+              sourcemapPath,
+              "-osm",
+              optSourcemapPath,
+              "-osu",
+              sourcemapUrl,
+            ]
+          : []),
+        wasmPath,
+        "-o",
+        optWasmPath,
+      ]);
+
+      const optWasmBytes = await Deno.readFile(optWasmPath);
+      if (optWasmBytes.length === 0) {
+        throw new Error(`wasm-opt produced empty output: ${optWasmPath}`);
+      }
+      if (variant === "default") {
+        const optMapStat = await Deno.stat(optSourcemapPath);
+        if (optMapStat.size === 0) {
+          throw new Error(
+            `wasm-opt produced empty sourcemap: ${optSourcemapPath}`,
+          );
+        }
+        if (!hasSubslice(optWasmBytes, SOURCE_MAPPING_URL_BYTES)) {
+          throw new Error(
+            `wasm-opt output missing sourceMappingURL section: ${optWasmPath}`,
+          );
+        }
+        await Deno.rename(optSourcemapPath, sourcemapPath);
+      }
+      await Deno.rename(optWasmPath, wasmPath);
+    } catch (err) {
+      await removeIfExists(optWasmPath).catch(() => {});
+      await removeIfExists(optSourcemapPath).catch(() => {});
+      throw err;
+    }
   }
 }
 

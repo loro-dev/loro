@@ -632,7 +632,8 @@ impl<C: Default> InternalTree<C> {
         (a.unwrap(), b.unwrap())
     }
 
-    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn get_leaf_slot(leaf_arena_index: RawArenaIndex, parent: &RawNode<C>) -> usize {
         parent
             .children
@@ -663,6 +664,7 @@ trait InternalNodeOps {
     );
     fn set_leaf_parent(&mut self, leaf: RawArenaIndex, parent: RawArenaIndex);
     fn set_internal_parent_slot(&mut self, node: ArenaIndex, slot: u8);
+    #[cfg(target_arch = "wasm32")]
     fn find_leaf_slot(&self, parent: ArenaIndex, leaf: RawArenaIndex) -> usize;
     fn alloc_empty_internal(&mut self) -> RawArenaIndex;
     fn remove_internal_and_take_children(
@@ -779,6 +781,7 @@ impl<B: BTreeTrait> InternalNodeOps for BTree<B> {
         self.internal.get_internal_mut(node).parent_slot = slot;
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn find_leaf_slot(&self, parent: ArenaIndex, leaf: RawArenaIndex) -> usize {
         InternalTree::<B::Cache>::get_leaf_slot(leaf, self.internal.get_internal(parent))
     }
@@ -971,42 +974,6 @@ impl<B: BTreeTrait> InternalNodeOps for BTree<B> {
             self.internal.root = ArenaIndex::Internal(new_root);
         }
     }
-}
-
-trait DiffApplyOps {
-    fn parent_and_slot(&self, node: ArenaIndex) -> Option<(ArenaIndex, u8)>;
-    fn apply_child_diff(&mut self, parent: ArenaIndex, slot: usize);
-    fn apply_root_diff(&mut self);
-}
-
-struct PropagateDiffCtx<'a, B: BTreeTrait> {
-    tree: &'a mut BTree<B>,
-    diff: &'a B::CacheDiff,
-}
-
-impl<B: BTreeTrait> DiffApplyOps for PropagateDiffCtx<'_, B> {
-    fn parent_and_slot(&self, node: ArenaIndex) -> Option<(ArenaIndex, u8)> {
-        let n = self.tree.internal.get_internal(node);
-        n.parent.map(|p| (p, n.parent_slot))
-    }
-
-    fn apply_child_diff(&mut self, parent: ArenaIndex, slot: usize) {
-        let p = self.tree.internal.get_internal_mut(parent);
-        B::apply_cache_diff(&mut p.children[slot].cache, self.diff);
-    }
-
-    fn apply_root_diff(&mut self) {
-        B::apply_cache_diff(&mut self.tree.internal.root_cache, self.diff);
-    }
-}
-
-#[inline(never)]
-fn propagate_cache_diff_dyn(ops: &mut dyn DiffApplyOps, mut node_idx: ArenaIndex) {
-    while let Some((parent_idx, this_arr)) = ops.parent_and_slot(node_idx) {
-        ops.apply_child_diff(parent_idx, this_arr as usize);
-        node_idx = parent_idx;
-    }
-    ops.apply_root_diff();
 }
 
 #[inline(never)]
@@ -1277,6 +1244,7 @@ fn next_sibling_dyn(ops: &dyn InternalNodeOps, path: &mut [Idx]) -> bool {
     true
 }
 
+#[cfg(target_arch = "wasm32")]
 #[inline(never)]
 fn adjacent_same_level_in_node_dyn(
     ops: &dyn InternalNodeOps,
@@ -1311,6 +1279,7 @@ fn adjacent_same_level_in_node_dyn(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 #[inline(never)]
 fn get_path_dyn(ops: &dyn InternalNodeOps, idx: ArenaIndex) -> NodePath {
     let mut path = NodePath::new();
@@ -1864,13 +1833,40 @@ impl<B: BTreeTrait> BTree<B> {
         self.update_inner(true, range, f)
     }
 
+    #[cfg(target_arch = "wasm32")]
     #[inline(never)]
-    fn update_inner(
+    fn update_inner_dyn(
         &mut self,
         merge: bool,
         range: Range<Cursor>,
         f: &mut dyn FnMut(&mut B::Elem) -> Option<B::CacheDiff>,
     ) -> SplittedLeaves {
+        self.update_inner_impl(merge, range, f)
+    }
+
+    fn update_inner<F>(&mut self, merge: bool, range: Range<Cursor>, f: &mut F) -> SplittedLeaves
+    where
+        F: FnMut(&mut B::Elem) -> Option<B::CacheDiff>,
+    {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.update_inner_dyn(merge, range, f)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.update_inner_impl(merge, range, f)
+        }
+    }
+
+    fn update_inner_impl<F>(
+        &mut self,
+        merge: bool,
+        range: Range<Cursor>,
+        mut f: F,
+    ) -> SplittedLeaves
+    where
+        F: FnMut(&mut B::Elem) -> Option<B::CacheDiff>,
+    {
         let mut splitted = SplittedLeaves::default();
         let start = range.start;
         let SplitInfo {
@@ -2079,7 +2075,7 @@ impl<B: BTreeTrait> BTree<B> {
         self.finish_update_leaf(node_idx, need_update_cache, new_insert_1, new_insert_2)
     }
 
-    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn finish_update_leaf(
         &mut self,
         node_idx: LeafIndex,
@@ -2618,6 +2614,21 @@ impl<B: BTreeTrait> BTree<B> {
         try_reduce_levels_dyn(self);
     }
 
+    #[inline]
+    fn propagate_cache_diff(&mut self, mut node_idx: ArenaIndex, diff: &B::CacheDiff) {
+        loop {
+            let node = self.internal.get_internal(node_idx);
+            let Some(parent_idx) = node.parent else {
+                break;
+            };
+            let this_arr = node.parent_slot;
+            let parent = self.internal.get_internal_mut(parent_idx);
+            B::apply_cache_diff(&mut parent.children[this_arr as usize].cache, diff);
+            node_idx = parent_idx;
+        }
+        B::apply_cache_diff(&mut self.internal.root_cache, diff);
+    }
+
     /// Sometimes we cannot use diff because no only the given node is changed, but also its siblings.
     /// For example, after delete a range of nodes, we cannot use the diff from child to infer the diff of parent.
     pub fn recursive_update_cache(
@@ -2640,11 +2651,7 @@ impl<B: BTreeTrait> BTree<B> {
 
         if can_use_diff {
             if let Some(diff) = cache_diff {
-                let mut ctx = PropagateDiffCtx {
-                    tree: self,
-                    diff: &diff,
-                };
-                propagate_cache_diff_dyn(&mut ctx, node_idx);
+                self.propagate_cache_diff(node_idx, &diff);
                 return;
             }
             let node = self.get_internal_mut(node_idx);
@@ -2655,11 +2662,7 @@ impl<B: BTreeTrait> BTree<B> {
                     &mut parent.children[this_arr as usize].cache,
                     &this.children,
                 );
-                let mut ctx = PropagateDiffCtx {
-                    tree: self,
-                    diff: &diff,
-                };
-                propagate_cache_diff_dyn(&mut ctx, parent_idx);
+                self.propagate_cache_diff(parent_idx, &diff);
                 return;
             }
         }
@@ -2680,11 +2683,50 @@ impl<B: BTreeTrait> BTree<B> {
     }
 
     fn next_same_level_in_node(&self, node_idx: ArenaIndex) -> Option<ArenaIndex> {
-        adjacent_same_level_in_node_dyn(self, node_idx, false)
+        self.adjacent_same_level_in_node(node_idx, false)
     }
 
     fn prev_same_level_in_node(&self, node_idx: ArenaIndex) -> Option<ArenaIndex> {
-        adjacent_same_level_in_node_dyn(self, node_idx, true)
+        self.adjacent_same_level_in_node(node_idx, true)
+    }
+
+    fn adjacent_same_level_in_node(&self, node_idx: ArenaIndex, back: bool) -> Option<ArenaIndex> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            adjacent_same_level_in_node_dyn(self, node_idx, back)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (parent_idx, slot) = match node_idx {
+                ArenaIndex::Leaf(leaf_idx) => {
+                    let parent_idx = self.leaf_nodes.get(leaf_idx).unwrap().parent();
+                    let parent = self.internal.get_internal(parent_idx);
+                    let slot = InternalTree::<B::Cache>::get_leaf_slot(leaf_idx, parent);
+                    (parent_idx, slot)
+                }
+                ArenaIndex::Internal(_) => {
+                    let node = self.internal.get_internal(node_idx);
+                    let parent_idx = node.parent?;
+                    (parent_idx, node.parent_slot as usize)
+                }
+            };
+            let parent = self.internal.get_internal(parent_idx);
+            let sibling_slot = if back {
+                slot.checked_sub(1)
+            } else {
+                (slot + 1 < parent.children.len()).then_some(slot + 1)
+            };
+            if let Some(s) = sibling_slot {
+                return Some(parent.children[s].arena);
+            }
+            let parent_adj = self.adjacent_same_level_in_node(parent_idx, back)?;
+            let adj_node = self.internal.get_internal(parent_adj);
+            if back {
+                adj_node.children.last().map(|c| c.arena)
+            } else {
+                adj_node.children.first().map(|c| c.arena)
+            }
+        }
     }
 
     /// find the next element in the tree
@@ -2722,7 +2764,35 @@ impl<B: BTreeTrait> BTree<B> {
     }
 
     fn get_path(&self, idx: ArenaIndex) -> NodePath {
-        get_path_dyn(self, idx)
+        #[cfg(target_arch = "wasm32")]
+        {
+            get_path_dyn(self, idx)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut path = NodePath::new();
+            let mut node_idx = idx;
+            let root = self.internal.root;
+            while node_idx != root {
+                match node_idx {
+                    ArenaIndex::Leaf(leaf_idx) => {
+                        let parent_idx = self.leaf_nodes.get(leaf_idx).unwrap().parent();
+                        let parent = self.internal.get_internal(parent_idx);
+                        let index = InternalTree::<B::Cache>::get_leaf_slot(leaf_idx, parent);
+                        push_cap(&mut path, Idx::new(node_idx, index as u8));
+                        node_idx = parent_idx;
+                    }
+                    ArenaIndex::Internal(_) => {
+                        let node = self.internal.get_internal(node_idx);
+                        push_cap(&mut path, Idx::new(node_idx, node.parent_slot));
+                        node_idx = node.parent.unwrap();
+                    }
+                }
+            }
+            push_cap(&mut path, Idx::new(root, 0));
+            path.reverse();
+            path
+        }
     }
 
     pub fn push(&mut self, elem: B::Elem) -> Cursor {
@@ -2835,7 +2905,7 @@ impl<B: BTreeTrait> BTree<B> {
         )
     }
 
-    #[inline(never)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     #[allow(clippy::too_many_arguments)]
     fn finish_update_leaf_by_search(
         &mut self,
@@ -3047,15 +3117,31 @@ impl<B: BTreeTrait> BTree<B> {
     /// For example, if all nodes in a subtree need to be visited, we will only visit the root cache.
     ///
     /// f: (node_cache, previous_sibling_elem, (this_elem, offset))
+    #[allow(unused_mut)]
     pub fn visit_previous_caches<F>(&self, cursor: Cursor, mut f: F)
     where
         F: FnMut(PreviousCache<'_, B>),
     {
-        self.visit_previous_caches_dyn(cursor, &mut f)
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.visit_previous_caches_dyn(cursor, &mut f);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.visit_previous_caches_impl(cursor, f);
+        }
     }
 
+    #[cfg(target_arch = "wasm32")]
     #[inline(never)]
     fn visit_previous_caches_dyn(&self, cursor: Cursor, f: &mut dyn FnMut(PreviousCache<'_, B>)) {
+        self.visit_previous_caches_impl(cursor, f);
+    }
+
+    fn visit_previous_caches_impl<F>(&self, cursor: Cursor, mut f: F)
+    where
+        F: FnMut(PreviousCache<'_, B>),
+    {
         // the last index of path points to the leaf element
         let path = self.get_path(cursor.leaf.into());
         let mut path_index = 0;

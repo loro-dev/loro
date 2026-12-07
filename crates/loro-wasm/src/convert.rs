@@ -360,10 +360,26 @@ export function singlePeerImportStatus(peer, start, end) {
     setImportStatus(success, peer, { start, end });
     return { success, pending: null };
 }
+export function arrayLen(arr) { return arr.length >>> 0; }
+export function objectEntries(obj) { return Object.entries(obj); }
+export function mapEntries(map) { return Array.from(map.entries()); }
+export function hasOwnSymbols(obj) { return Object.getOwnPropertySymbols(obj).length > 0; }
 ")]
 extern "C" {
     #[wasm_bindgen(js_name = singlePeerImportStatus)]
     fn single_peer_import_status(peer: &str, start: Counter, end: Counter) -> JsValue;
+    #[wasm_bindgen(catch, js_name = arrayLen)]
+    pub(crate) fn js_array_len(arr: &Array) -> JsResult<u32>;
+    #[wasm_bindgen(catch, js_name = objectEntries)]
+    pub(crate) fn object_entries_checked(obj: &Object) -> JsResult<Array>;
+    #[wasm_bindgen(catch, js_name = mapEntries)]
+    pub(crate) fn map_entries_checked(map: &Map) -> JsResult<Array>;
+    #[wasm_bindgen(catch, js_name = hasOwnSymbols)]
+    pub(crate) fn has_own_symbols(obj: &Object) -> JsResult<bool>;
+}
+
+pub(crate) fn js_array_get(arr: &Array, index: u32) -> JsResult<JsValue> {
+    Reflect::get(arr, &JsValue::from(index))
 }
 
 pub(crate) fn import_status_to_js_value(status: ImportStatus) -> JsResult<JsValue> {
@@ -562,17 +578,16 @@ fn js_entries_to_loro_map(
     invalid_entry: &str,
     key_err: &str,
 ) -> JsResult<LoroValue> {
+    let len = js_array_len(&entries)?;
     let mut map = FxHashMap::default();
-    for i in 0..entries.length() {
-        let entry = entries
-            .get(i)
+    for i in 0..len {
+        let entry = js_array_get(&entries, i)?
             .dyn_into::<Array>()
             .map_err(|_| JsValue::from_str(invalid_entry))?;
-        let key = entry
-            .get(0)
+        let key = js_array_get(&entry, 0)?
             .as_string()
             .ok_or_else(|| JsValue::from_str(key_err))?;
-        let value = entry.get(1);
+        let value = js_array_get(&entry, 1)?;
         map.insert(key, js_value_to_loro_value(&value)?);
     }
     Ok(LoroValue::Map(LoroMapValue::from(map)))
@@ -596,10 +611,12 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
             return Ok(LoroValue::String(s.into()));
         }
     } else if js.is_array() {
-        let arr = Array::from(js);
-        let mut vec = Vec::with_capacity(arr.length() as usize);
-        for i in 0..arr.length() {
-            vec.push(js_value_to_loro_value(&arr.get(i))?);
+        let arr = js.unchecked_ref::<Array>();
+        let len = js_array_len(arr)?;
+        let mut vec = Vec::with_capacity((len as usize).min(1024));
+        for i in 0..len {
+            let item = js_array_get(arr, i)?;
+            vec.push(js_value_to_loro_value(&item)?);
         }
         return Ok(LoroValue::List(LoroListValue::from(vec)));
     } else if js.is_object() {
@@ -610,20 +627,20 @@ pub(crate) fn js_value_to_loro_value(js: &JsValue) -> JsResult<LoroValue> {
 
         if let Some(map) = js.dyn_ref::<Map>() {
             return js_entries_to_loro_map(
-                Array::from(&map.entries().into()),
+                map_entries_checked(map)?,
                 "Invalid map entry",
                 "Map keys must be strings",
             );
         }
 
         let obj = Object::from(JsValue::from(js));
-        if Object::get_own_property_symbols(&obj).length() > 0 {
+        if has_own_symbols(&obj)? {
             return Err(JsValue::from_str(
                 "Object keys must be strings; symbol properties are not supported",
             ));
         }
         return js_entries_to_loro_map(
-            Object::entries(&obj),
+            object_entries_checked(&obj)?,
             "Invalid object entry",
             "Object keys must be strings",
         );
@@ -642,20 +659,16 @@ fn push_json_entries(
     out: &mut Vec<u8>,
     stack: &mut Vec<JsonWork>,
 ) -> JsResult<()> {
-    let mut pairs = Vec::with_capacity(entries.length() as usize);
-    for i in 0..entries.length() {
-        let entry = entries
-            .get(i)
+    let len = js_array_len(&entries)?;
+    let mut pairs = Vec::with_capacity((len as usize).min(1024));
+    for i in 0..len {
+        let entry = js_array_get(&entries, i)?
             .dyn_into::<Array>()
             .map_err(|_| JsValue::from_str("Invalid entry in JsonSchema object"))?;
-        let val = entry.get(1);
-        if val.is_undefined() {
-            continue;
-        }
-        let key = entry
-            .get(0)
+        let key = js_array_get(&entry, 0)?
             .as_string()
             .ok_or_else(|| JsValue::from_str("JsonSchema object keys must be strings"))?;
+        let val = js_array_get(&entry, 1)?;
         pairs.push((key, val));
     }
     out.push(b'{');
@@ -676,13 +689,28 @@ fn push_json_entries(
 
 #[cfg(feature = "json-schema")]
 enum JsonWork {
-    Value { val: JsValue, depth: usize },
+    Value {
+        val: JsValue,
+        depth: usize,
+    },
+    ArrayNext {
+        arr: Array,
+        index: u32,
+        len: u32,
+        depth: usize,
+    },
     Byte(u8),
-    ObjectKey { key: String, need_comma: bool },
+    ObjectKey {
+        key: String,
+        need_comma: bool,
+    },
 }
 
 #[cfg(feature = "json-schema")]
 pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
+    const VALUE_SIZE: usize = std::mem::size_of::<serde_json::Value>();
+    const STEP_BYTES: usize = if VALUE_SIZE > 16 { VALUE_SIZE } else { 16 };
+    const MAX_JSON_ARRAY_LEN: usize = (isize::MAX as usize) / STEP_BYTES;
     let mut out = Vec::with_capacity(256);
     let mut stack = vec![JsonWork::Value {
         val: root.clone(),
@@ -697,6 +725,28 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
                 }
                 crate::json_write::write_json_str_vec(&mut out, &key);
                 out.push(b':');
+            }
+            JsonWork::ArrayNext {
+                arr,
+                index,
+                len,
+                depth,
+            } => {
+                if index >= len {
+                    out.push(b']');
+                } else {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    let val = js_array_get(&arr, index)?;
+                    stack.push(JsonWork::ArrayNext {
+                        arr,
+                        index: index + 1,
+                        len,
+                        depth,
+                    });
+                    stack.push(JsonWork::Value { val, depth });
+                }
             }
             JsonWork::Value { val, depth } => {
                 if depth > MAX_JS_JSON_DEPTH {
@@ -727,29 +777,22 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
                     crate::json_write::write_json_str_vec(&mut out, &encoded);
                 } else if val.is_array() {
                     let arr = val.unchecked_into::<Array>();
-                    let len = arr.length();
-                    out.push(b'[');
-                    stack.push(JsonWork::Byte(b']'));
-                    let next_depth = depth + 1;
-                    for i in (0..len).rev() {
-                        stack.push(JsonWork::Value {
-                            val: arr.get(i),
-                            depth: next_depth,
-                        });
-                        if i > 0 {
-                            stack.push(JsonWork::Byte(b','));
-                        }
+                    let len = js_array_len(&arr)?;
+                    if (len as usize) > MAX_JSON_ARRAY_LEN {
+                        return Err(JsValue::from_str("JsonSchema array length exceeds limit"));
                     }
+                    out.push(b'[');
+                    stack.push(JsonWork::ArrayNext {
+                        arr,
+                        index: 0,
+                        len,
+                        depth: depth + 1,
+                    });
                 } else if let Some(map) = val.dyn_ref::<Map>() {
-                    push_json_entries(
-                        Array::from(&map.entries().into()),
-                        depth,
-                        &mut out,
-                        &mut stack,
-                    )?;
+                    push_json_entries(map_entries_checked(map)?, depth, &mut out, &mut stack)?;
                 } else if val.is_object() {
                     let obj = val.unchecked_ref::<Object>();
-                    push_json_entries(Object::entries(obj), depth, &mut out, &mut stack)?;
+                    push_json_entries(object_entries_checked(obj)?, depth, &mut out, &mut stack)?;
                 } else {
                     return Err(JsValue::from_str("Unsupported value type in JsonSchema"));
                 }
@@ -773,6 +816,17 @@ pub(crate) fn js_json_schema_to_loro_json_schema(
         JsonSchema::try_from(json_str.as_str())
             .map_err(|e| JsValue::from_str(&format!("Invalid JSON format: {e}")))
     } else {
+        if js_value.is_object() && !js_value.is_null() {
+            let changes = Reflect::get(&js_value, &JsValue::from_str("changes"))?;
+            if let Some(arr) = changes.dyn_ref::<Array>() {
+                if js_array_len(arr)? > 0 {
+                    let first = js_array_get(arr, 0)?;
+                    if !first.is_object() || first.is_null() || first.is_array() {
+                        return Err(JsValue::from_str("Invalid change in JsonSchema"));
+                    }
+                }
+            }
+        }
         let json_str = js_value_to_json_string(&js_value)?;
         // `js_value_to_json_string` has already enforced `MAX_JS_JSON_DEPTH`
         // iteratively, so disabling `serde_json`'s 128-level limit here is safe
@@ -867,13 +921,14 @@ pub(crate) fn js_to_text_delta(val: JsValue) -> JsResult<Vec<TextDelta>> {
     let arr = val
         .dyn_ref::<Array>()
         .ok_or_else(|| JsValue::from_str("Expected an array of TextDelta"))?;
-    let mut out = Vec::with_capacity(arr.length() as usize);
+    let len = js_array_len(arr)?;
+    let mut out = Vec::with_capacity((len as usize).min(1024));
     let retain_key = JsValue::from_str("retain");
     let insert_key = JsValue::from_str("insert");
     let delete_key = JsValue::from_str("delete");
     let attrs_key = JsValue::from_str("attributes");
-    for i in 0..arr.length() {
-        let item = arr.get(i);
+    for i in 0..len {
+        let item = js_array_get(arr, i)?;
         if !item.is_object() || item.is_null() || item.is_array() {
             return Err(JsValue::from_str("Expected an object in TextDelta"));
         }

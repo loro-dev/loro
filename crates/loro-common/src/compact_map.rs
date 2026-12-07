@@ -30,6 +30,7 @@ use serde::{
 const EMPTY: u8 = 0x00;
 const DELETED: u8 = 0x01;
 const MIN_CAP: usize = 4;
+const MAX_CAP: usize = 1 << (usize::BITS - 2);
 
 #[inline]
 const fn h2(hash: u64) -> u8 {
@@ -55,8 +56,12 @@ fn cap_for_len(len: usize) -> usize {
     if len < MIN_CAP {
         return MIN_CAP;
     }
-    let min_buckets = len.saturating_mul(8).saturating_add(6) / 7;
-    min_buckets.checked_next_power_of_two().unwrap_or(usize::MAX)
+    if len > max_load(MAX_CAP) {
+        panic!("hash map capacity overflow");
+    }
+    // Exact identity: ceil(8 * len / 7) == len + ceil(len / 7), overflow-free for len <= max_load(MAX_CAP).
+    let min_buckets = len + len.div_ceil(7);
+    min_buckets.next_power_of_two()
 }
 
 #[inline]
@@ -109,27 +114,27 @@ impl RawMap {
     unsafe fn alloc_table(ops: &MapOps, cap: usize) -> (*mut u8, *mut u8) {
         debug_assert!(cap >= MIN_CAP && cap.is_power_of_two());
         let ctrl_layout = Layout::from_size_align(cap, 1).expect("ctrl layout overflow");
+        let data_layout = if ops.slot_size == 0 {
+            None
+        } else {
+            let data_bytes = ops
+                .slot_size
+                .checked_mul(cap)
+                .expect("hash map capacity overflow");
+            Some(Layout::from_size_align(data_bytes, ops.slot_align).expect("hash map layout overflow"))
+        };
+
         // SAFETY: `cap >= MIN_CAP > 0`.
         let ctrl = unsafe { alloc_zeroed(ctrl_layout) };
         if ctrl.is_null() {
             handle_alloc_error(ctrl_layout);
         }
 
-        if ops.slot_size == 0 {
+        let Some(data_layout) = data_layout else {
             return (ctrl, Self::dangling_data(ops.slot_align));
-        }
+        };
 
-        let Some(data_bytes) = ops.slot_size.checked_mul(cap) else {
-            // SAFETY: `ctrl` was just allocated with `ctrl_layout`.
-            unsafe { dealloc(ctrl, ctrl_layout) };
-            panic!("hash map capacity overflow");
-        };
-        let Ok(data_layout) = Layout::from_size_align(data_bytes, ops.slot_align) else {
-            // SAFETY: `ctrl` was just allocated with `ctrl_layout`.
-            unsafe { dealloc(ctrl, ctrl_layout) };
-            panic!("hash map layout overflow");
-        };
-        // SAFETY: `data_bytes > 0` and `ops.slot_align` is a non-zero power of two.
+        // SAFETY: `data_layout.size() > 0` and `ops.slot_align` is a non-zero power of two.
         let data = unsafe { alloc(data_layout) };
         if data.is_null() {
             // SAFETY: `ctrl` was just allocated with `ctrl_layout`.
@@ -461,13 +466,15 @@ impl RawMap {
                     if unsafe { *self.ctrl.add(i) } & 0x80 != 0 {
                         let p = unsafe { self.data.add(i * ops.slot_size) };
                         unsafe {
-                            *self.ctrl.add(i) = EMPTY;
+                            *self.ctrl.add(i) = DELETED;
+                            self.len -= 1;
                             drop_fn(p);
                         }
                     }
                 }
+            } else {
+                self.len = 0;
             }
-            self.len = 0;
         }
         // Reset any tombstones (`DELETED`) back to `EMPTY` as well.
         unsafe { ptr::write_bytes(self.ctrl, EMPTY, self.cap) };
@@ -2128,5 +2135,57 @@ mod tests {
         let bytes = serde_json::to_vec(&map).unwrap();
         let decoded: CompactHashMap<String, i32> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(map, decoded);
+    }
+
+    #[test]
+    fn with_capacity_and_reserve_overflow_panic_fast() {
+        let res = std::panic::catch_unwind(|| CompactHashMap::<u64, u64>::with_capacity(usize::MAX));
+        assert!(res.is_err());
+
+        let mut set = CompactHashSet::<u8>::new();
+        set.insert(1);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            set.reserve(usize::MAX - 1);
+        }));
+        assert!(res.is_err());
+        assert!(set.contains(&1));
+    }
+
+    #[test]
+    fn clear_drop_panic_preserves_map_invariants() {
+        struct Bomb {
+            id: usize,
+            panic_on: usize,
+        }
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                if self.id == self.panic_on {
+                    panic!("boom in drop");
+                }
+            }
+        }
+
+        let mut map = CompactHashMap::new();
+        for i in 0..8usize {
+            map.insert(i, Bomb { id: i, panic_on: 3 });
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.clear();
+        }));
+        assert!(res.is_err());
+        assert_eq!(map.len(), map.iter().count());
+        let remaining: Vec<usize> = map.keys().copied().collect();
+        for k in &remaining {
+            assert_eq!(map.get(k).unwrap().id, *k);
+            // Re-inserting an already-present key must overwrite, never duplicate.
+            assert!(map
+                .insert(*k, Bomb { id: *k, panic_on: usize::MAX })
+                .is_some());
+        }
+        assert_eq!(map.len(), map.iter().count());
+        // Disable panic on remaining drops before cleanup.
+        for v in map.values_mut() {
+            v.panic_on = usize::MAX;
+        }
     }
 }

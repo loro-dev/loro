@@ -11,8 +11,8 @@ Measured on `bundler/loro_wasm_bg.wasm` and `min/bundler/loro_wasm_bg.wasm` buil
 | Build | Raw | `build.ts` Gzip | `gzip -9` | Brotli |
 | --- | --- | --- | --- | --- |
 | Baseline (`15e0c72e`) | 4,270.68 KB | 1,450.69 KB | — | 1,008.45 KB |
-| `default` (`loro-crdt`) | 2,071.46 KB (-51.50%) | 866.56 KB (-40.27%) | 863.34 KB | 699.83 KB (-30.60%) |
-| `min` (`loro-crdt/min`) | 1,736.61 KB (-59.34%) | 719.40 KB (-50.41%) | 717.41 KB | 581.45 KB (-42.34%) |
+| `default` (`loro-crdt`) | 2,072.07 KB (-51.48%) | 867.00 KB (-40.24%) | 863.78 KB | 700.33 KB (-30.55%) |
+| `min` (`loro-crdt/min`) | 1,737.86 KB (-59.31%) | 719.87 KB (-50.38%) | 717.80 KB | 581.67 KB (-42.32%) |
 
 ## Workspace Profiles & Cargo Feature Graph
 
@@ -30,16 +30,17 @@ Measured on `bundler/loro_wasm_bg.wasm` and `min/bundler/loro_wasm_bg.wasm` buil
 
 - **`CompactHashMap`/`CompactHashSet`, `CompactBTreeMap`/`CompactBTreeSet`, and `compact_sort`** (`crates/loro-common/src/{compact_map.rs,compact_btree.rs,compact_sort.rs}`):
   - Under `cfg(all(target_arch = "wasm32", feature = "compact-map"))`, `loro_common::FxHashMap`/`FxHashSet` alias `CompactHashMap`/`CompactHashSet` and `BTreeMap`/`BTreeSet` re-exports in `loro-internal`/`loro-common` use `CompactBTreeMap`/`CompactBTreeSet`, delegating probing, rehash, RB-tree balancing, and destruction to non-generic `RawMap`/`RawTree` cores parameterized by static `MapOps`/`TreeOps` descriptors instead of monomorphizing SwissTable/`alloc::collections::BTreeMap` across every `(K, V)` pair.
-  - `RawMap::prepare_insert_slot` checks `self.cap == 0 || self.growth_left == 0` *before* probing keys so existing-key overwrites at exact hashbrown load-factor boundaries (`3, 7, 14, 28, ...`) rehash identically to `reserve(1)` and `doc.toJSON()` matches `deep_value_of` key order.
+  - `RawMap::prepare_insert_slot` checks `self.cap == 0 || self.growth_left == 0` *before* probing keys so existing-key overwrites at exact hashbrown load-factor boundaries (`3, 7, 14, 28, ...`) rehash identically to `reserve(1)` and `doc.toJSON()` matches `deep_value_of` key order; `cap_for_len` enforces `MAX_CAP = 1 << (usize::BITS - 2)` and `alloc_table` validates `data_layout` before allocating `ctrl`; `RawMap::clear` updates `ctrl` to `DELETED` and decrements `len` before each element `drop` for unwind safety.
   - `CompactBTreeMap::{range, range_mut}` store both range bounds in outer-scope `MaybeUninit<&T>` slots (`raw_range_bounds`) before taking pointers; never take `*const &T` to temporary `match`-arm bindings that LLVM stack coloring can alias under `wasm-release`.
   - In `crates/loro-internal/src/version.rs`, `VersionVector` COW uses `Arc<FxHashMap<PeerID, Counter>>` instead of pulling in `imbl` under `wasm32 + compact-map`.
 - **`generic-btree` internal-node de-monomorphization** (`crates/generic-btree/src/lib.rs`):
   - Keeps `#![forbid(unsafe_code)]`; routes structural internal-node split/merge/borrow/insert logic through `trait InternalNodeOps` (`*_dyn` helpers) and replaces `HeaplessVec` `.unwrap()` sites (which pulled `<RawChild<C> as Debug>` formatting) with `push_cap`/`insert_cap`/`from_slice_cap`/`extend_from_slice_cap` -> `btree_cap_overflow`.
+  - Native hot loops (`propagate_cache_diff`, `visit_previous_caches`, `get_path`, `adjacent_same_level_in_node`, `update_inner`) stay direct/generic on non-`wasm32` targets so native performance is preserved while `wasm32` uses `#[inline(never)]` `*_dyn` dispatch.
 - **Infallible LEB128 & block-only LZ4** (`crates/loro-common/src/lib.rs`, `crates/kv-store/src/compress.rs`):
   - `write_uleb128`, `write_sleb128`, `write_uleb128_io`, and `write_sleb128_io` replace `leb128::write` + `.unwrap()` error-formatting glue in non-test code.
-  - `loro-kv-store` replaces `lz4_flex/frame` with `lz4_flex`'s block codec (`safe-encode`, `safe-decode`) plus `xxhash_rust::xxh32` frame headers/trailers (`compress.rs`), moving `lz4_flex/frame` to `[dev-dependencies]`.
+  - `loro-kv-store` replaces `lz4_flex/frame` with `lz4_flex`'s block codec (`safe-encode`, `safe-decode`) plus `xxhash_rust::xxh32` frame headers/trailers (`compress.rs`), moving `lz4_flex/frame` to `[dev-dependencies]`; `decompress_lz4_frames_inner` never pre-allocates from untrusted `content_size` headers.
 - **Zero-`serde-wasm-bindgen` / `tracing-wasm` in `crates/loro-wasm`**:
-  - JS conversion/formatting uses manual `js_sys`/`Reflect` helpers (`src/convert.rs`, outlined `#[inline(never)]` `js_set`/`js_set_owned`/`js_set_unwrap`/`js_get_prop` in `src/lib.rs`) and `js_sys::Number::toString(10)` (`src/json_write.rs`) instead of `serde-wasm-bindgen`, `tracing-wasm`, and `flt2dec`.
+  - JS conversion/formatting uses caught `js_sys`/`Reflect` & `inline_js` helpers (`js_array_len`, `js_array_get`, `object_entries_checked`, `map_entries_checked`, `has_own_symbols`, bounded `Vec::with_capacity`, lazy `JsonWork::ArrayNext`, preserving `undefined` object properties -> `null` in `JsonSchema`) in `src/convert.rs` and `src/container_tree.rs`, outlined `#[inline(never)]` `js_set*`/`js_get_prop` in `src/lib.rs`, and `js_sys::Number::toString(10)` in `src/json_write.rs` instead of `serde-wasm-bindgen`, `tracing-wasm`, and `flt2dec`.
   - Under single-threaded `wasm32` (`not(target_feature = "atomics")`), `thread_mark()` in `crates/loro-internal/src/sync.rs` returns `1` (must be non-zero because `LoroMutex::holder` reserves `0` for unlocked).
 
 ## Post-Processing, Path Remapping, & Packaging (`scripts/build.ts`, `rollup.config.mjs`)
@@ -50,6 +51,7 @@ Measured on `bundler/loro_wasm_bg.wasm` and `min/bundler/loro_wasm_bg.wasm` buil
    - `default` keeps `-C debuginfo=1` and `CARGO_PROFILE_WASM_RELEASE_STRIP=none`, generates `.wasm.map` v3 sourcemaps into `crates/loro-wasm-map/`, strips DWARF with `loro-wasm-tools strip-dwarf`, and rewrites sourcemaps via `wasm-opt -ism/-osm/-osu`.
    - `min` builds with `--no-default-features --features min`, `CARGO_PROFILE_WASM_RELEASE_DEBUG=0`, `CARGO_PROFILE_WASM_RELEASE_STRIP=none` (retaining `"name"` until `wasm-opt --reorder-functions-by-name` strips it), plus LLVM size flags `--enable-merge-functions`, `--inlinehint-threshold=0`, `--inline-threshold=0`, and `--disable-tail-duplicate`.
 4. **`wasm-opt` flags (`postProcessWasm`)**:
-   - Runs `-Oz -c --always-inline-max-function-size=0 --flexible-inline-max-function-size=0 --one-caller-inline-max-function-size=0 --low-memory-unused --gufa-optimizing --reorder-locals --reorder-functions-by-name --strip-producers --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int`.
+   - Runs Binaryen `version_119` (pinned directly in `.github/workflows/{rust,release_wasm}.yml`; invokes `cmd /c wasm-opt` on Windows) with `-Oz -c --always-inline-max-function-size=0 --flexible-inline-max-function-size=0 --one-caller-inline-max-function-size=0 --low-memory-unused --gufa-optimizing --reorder-locals --reorder-functions-by-name --strip-producers --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int`.
+   - Writes to `.opt` temp files, validates non-empty `.wasm`/`.wasm.map` and `sourceMappingURL` (for `default`) before atomic rename so older/no-op `wasm-opt` shims cannot silently skip optimization.
    - Do **not** enable `wasm-opt --outlining`: Binaryen v119 crashes on this module with `Fatal: popping from empty stack`.
 5. **Exports & `d.ts`**: `crates/loro-wasm/package.json`, `rollup.config.mjs`, `rollup.base64.config.mjs`, and `scripts/post-rollup.ts` publish matching `./min` and `./min/{bundler,browser,nodejs,web,base64}` entrypoints, with declaration verification in `tests/declarations/consumer.ts` (`pnpm -C crates/loro-wasm test:declarations`).

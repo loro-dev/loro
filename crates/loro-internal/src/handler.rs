@@ -297,7 +297,7 @@ pub trait HandlerTrait: Clone + Sized {
     }
 }
 
-#[inline(never)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn attached_for_with_state(inner: Option<&BasicHandler>) -> LoroResult<&BasicHandler> {
     let inner = inner.ok_or(LoroError::MisuseDetachedContainer {
         method: "with_state",
@@ -4181,7 +4181,7 @@ impl MapHandler {
     }
 }
 
-#[inline(never)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn lock_or_start_txn<'a>(
     doc: &'a LoroDoc,
 ) -> LoroResult<crate::lock::LoroMutexGuard<'a, Option<Transaction>>> {

@@ -602,6 +602,16 @@ pub(crate) fn check_target_version_reachable(
 ) -> Result<(), LoroEncodeError> {
     let oplog = doc.oplog.lock();
     if !oplog.dag.can_export_shallow_snapshot_on(f) {
+        #[cfg(all(target_arch = "wasm32", feature = "min"))]
+        {
+            let ids = f
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(LoroEncodeError::FrontiersNotFound(ids));
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "min")))]
         return Err(LoroEncodeError::FrontiersNotFound(format!("{f:?}")));
     }
 

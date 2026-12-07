@@ -997,7 +997,7 @@ pub mod json {
         pub schema_version: u8,
         #[serde(with = "self::serde_impl::frontiers")]
         pub start_version: Frontiers,
-        #[serde(with = "self::serde_impl::peer_id")]
+        #[serde(default, with = "self::serde_impl::peer_id")]
         pub peers: Option<Vec<PeerID>>,
         pub changes: Vec<JsonChange>,
     }
@@ -1489,31 +1489,41 @@ pub mod json {
             map: &mut Map<String, Value>,
             field: &'static str,
         ) -> Result<Option<TreeID>, E> {
-            match map.remove(field).ok_or_else(|| E::missing_field(field))? {
-                Value::Null => Ok(None),
-                Value::String(s) => TreeID::try_from(s.as_str())
+            match map.remove(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => TreeID::try_from(s.as_str())
                     .map(Some)
                     .map_err(|_| E::custom("invalid TreeID format")),
-                _ => Err(E::custom(format!("expected string or null for `{field}`"))),
+                Some(_) => Err(E::custom(format!("expected string or null for `{field}`"))),
+            }
+        }
+
+        fn hex_nibble<E: Error>(b: u8) -> Result<u8, E> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(E::custom("invalid fractional index hex")),
             }
         }
 
         fn parse_fractional_index_hex<E: Error>(s: &str) -> Result<FractionalIndex, E> {
-            if !s.len().is_multiple_of(2) {
+            let raw = s.as_bytes();
+            if !raw.len().is_multiple_of(2) {
                 return Err(E::custom("invalid fractional index hex length"));
             }
-            let mut bytes = Vec::with_capacity(s.len() / 2);
-            for i in 0..s.len() / 2 {
-                let byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16)
-                    .map_err(|e| E::custom(format!("invalid fractional index hex: {e}")))?;
-                bytes.push(byte);
+            let mut bytes = Vec::with_capacity(raw.len() / 2);
+            for pair in raw.chunks_exact(2) {
+                let hi = hex_nibble(pair[0])?;
+                let lo = hex_nibble(pair[1])?;
+                bytes.push((hi << 4) | lo);
             }
             Ok(FractionalIndex::from_bytes(bytes))
         }
 
         fn take_fractional_index<E: Error>(map: &mut Map<String, Value>) -> Result<FractionalIndex, E> {
             match map.remove("fractional_index") {
-                None => Ok(FractionalIndex::default()),
+                None | Some(Value::Null) => Ok(FractionalIndex::default()),
                 Some(Value::String(s)) => parse_fractional_index_hex(&s),
                 Some(_) => Err(E::custom("expected string for field `fractional_index`")),
             }

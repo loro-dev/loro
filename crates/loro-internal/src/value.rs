@@ -600,7 +600,7 @@ pub mod wasm {
         let id = if v.is_null() || v.is_undefined() {
             None
         } else {
-            Some(TreeID::try_from(v).map_err(|e| format!("Failed to parse {key}: {e:?}"))?)
+            Some(TreeID::try_from(v).map_err(|e| format!("Failed to parse {key}: {e}"))?)
         };
         Ok(TreeParentId::from(id))
     }
@@ -664,7 +664,7 @@ pub mod wasm {
 
                 let obj = js_sys::Object::from(item);
                 let target = TreeID::try_from(get_prop(&obj, "target")?)
-                    .map_err(|e| format!("Failed to parse target: {:?}", e))?;
+                    .map_err(|e| format!("Failed to parse target: {e}"))?;
                 let action = get_string(&obj, "action")?;
 
                 let action = match action.as_str() {
