@@ -392,7 +392,15 @@ impl RawMap {
         if cap == 0 || target_cap > cap {
             unsafe { self.rehash(ops, target_cap.max(MIN_CAP)) };
         } else if additional > self.growth_left {
-            unsafe { self.rehash(ops, cap) };
+            // Reclaim tombstones in place when strictly below 5/8 load (or already at MAX_CAP),
+            // and double below MAX_CAP once live density reaches 5/8 (matching `prepare_insert_slot`).
+            let new_cap =
+                if cap < MAX_CAP && !should_rehash_in_place_with_max(self.len, cap, MAX_CAP) {
+                    cap * 2
+                } else {
+                    cap
+                };
+            unsafe { self.rehash(ops, new_cap) };
         }
     }
 
@@ -601,12 +609,12 @@ impl RawMap {
         if self.len == 0 {
             return Self::empty();
         }
-        let new_cap = cap_for_len(self.len).max(MIN_CAP);
+        let cap = self.cap();
         let mut out = Self {
-            ctrl: vec![EMPTY; new_cap],
-            data: unsafe { Self::alloc_data(ops, new_cap) },
+            ctrl: vec![EMPTY; cap],
+            data: unsafe { Self::alloc_data(ops, cap) },
             len: 0,
-            growth_left: max_load(new_cap),
+            growth_left: max_load(cap),
         };
 
         struct CloneGuard<'a> {
@@ -620,26 +628,21 @@ impl RawMap {
         }
 
         let guard = CloneGuard { raw: &mut out, ops };
-        let mask = new_cap - 1;
-        for i in 0..self.cap() {
+        for i in 0..cap {
             if self.ctrl[i] & 0x80 != 0 {
-                // SAFETY: `i < self.cap()` is occupied.
+                // SAFETY: `i < cap` is occupied in `self` and `EMPTY` (uninitialized) in `out`.
                 let src = unsafe { self.data.add(i * ops.slot_size) };
-                let hash = unsafe { (ops.hash_entry)(src) };
-                let mut idx = (hash as usize) & mask;
-                while guard.raw.ctrl[idx] != EMPTY {
-                    idx = (idx + 1) & mask;
-                }
-                // SAFETY: `idx < new_cap` is `EMPTY` (uninitialized).
-                let dst = unsafe { guard.raw.data.add(idx * ops.slot_size) };
+                let dst = unsafe { guard.raw.data.add(i * ops.slot_size) };
                 unsafe { clone_entry(src, dst) };
-                // Stamp `h2(hash)` matching `hash_entry(src)` so bucket and fingerprint agree.
-                guard.raw.ctrl[idx] = h2(hash);
+                // Only expose `ctrl[i]` after `clone_entry` succeeds so unwind drops only cloned slots.
+                guard.raw.ctrl[i] = self.ctrl[i];
                 guard.raw.len += 1;
-                guard.raw.growth_left -= 1;
             }
         }
         std::mem::forget(guard);
+        // Preserve tombstones and `growth_left` 1:1 with `self` so probe chains and iteration order stay identical.
+        out.ctrl.copy_from_slice(&self.ctrl);
+        out.growth_left = self.growth_left;
         out
     }
 }
@@ -695,7 +698,7 @@ impl<K, V> CompactHashMap<K, V> {
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.raw.len + self.raw.growth_left
+        max_load(self.raw.cap())
     }
 
     #[inline]
@@ -1020,7 +1023,7 @@ impl<K, V> Default for CompactHashMap<K, V> {
     }
 }
 
-impl<K: Eq + Hash + Clone, V: Clone> Clone for CompactHashMap<K, V> {
+impl<K: Clone, V: Clone> Clone for CompactHashMap<K, V> {
     fn clone(&self) -> Self {
         unsafe fn clone_pair<K: Clone, V: Clone>(src: *const u8, dst: *mut u8) {
             let pair = unsafe { &*src.cast::<EntryPair<K, V>>() };
@@ -1034,8 +1037,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Clone for CompactHashMap<K, V> {
                 );
             }
         }
-        // SAFETY: `Self::OPS` and `clone_pair` match `(K, V)`.
-        let raw = unsafe { self.raw.clone_with(&Self::OPS, clone_pair::<K, V>) };
+        let ops = Self::base_ops(unreachable_hash);
+        // SAFETY: `ops` and `clone_pair` match `(K, V)`; `clone_with` never calls `hash_entry`.
+        let raw = unsafe { self.raw.clone_with(&ops, clone_pair::<K, V>) };
         Self {
             raw,
             _marker: PhantomData,
@@ -2988,12 +2992,132 @@ mod tests {
             map.remove(&i);
         }
         assert_eq!(map.len(), 2);
-        assert_eq!(map.capacity(), map.raw.len + map.raw.growth_left);
-        assert_eq!(map.capacity(), 2);
+        // `capacity()` preserves allocated `max_load(cap)` so `is_empty() && capacity() > 0` shrink checks work.
+        assert_eq!(map.capacity(), 7);
         // Trigger `growth_left == 0` rehash while `len < 5/8 * cap`: must rehash in place at cap=8.
         map.insert(100, 100);
         assert_eq!(map.raw.cap(), 8);
         assert_eq!(map.capacity(), 7);
         map.verify_invariants();
+        for i in [5usize, 6, 100] {
+            map.remove(&i);
+        }
+        assert!(map.is_empty() && map.capacity() > 0);
+        map.shrink_to_fit();
+        assert_eq!(map.capacity(), 0);
+        map.verify_invariants();
+    }
+
+    #[test]
+    fn miri_tombstone_reserve_matches_insert_and_clone_preserves_order() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // 1. When tombstones exhaust `growth_left` at len >= 5/8 * cap (cap=8, len=5, growth_left=0),
+        // `reserve(1)` and `insert` must both double to `cap = 16` with identical key order.
+        let mut by_insert = CompactHashMap::with_capacity(7);
+        let mut by_reserve = CompactHashMap::with_capacity(7);
+        assert_eq!(by_insert.raw.cap(), 8);
+        for i in 0..7usize {
+            let k = format!("k_{i:02}");
+            by_insert.insert(k.clone(), i);
+            by_reserve.insert(k, i);
+        }
+        for i in 0..2usize {
+            let k = format!("k_{i:02}");
+            by_insert.remove(&k);
+            by_reserve.remove(&k);
+        }
+        assert_eq!(by_insert.len(), 5);
+        assert_eq!(by_insert.raw.growth_left, 0);
+
+        by_insert.insert("new_child".to_string(), 99);
+        by_reserve.reserve(1);
+        assert_eq!(by_insert.raw.cap(), 16);
+        assert_eq!(by_reserve.raw.cap(), 16);
+        let insert_keys: Vec<String> = by_insert
+            .keys()
+            .filter(|k| k.as_str() != "new_child")
+            .cloned()
+            .collect();
+        let reserve_keys: Vec<String> = by_reserve.keys().cloned().collect();
+        assert_eq!(insert_keys, reserve_keys);
+
+        // 2. Cloning a sparse tombstoned map must preserve exact iteration order and invariants.
+        let mut sparse = CompactHashMap::with_capacity(14);
+        assert_eq!(sparse.raw.cap(), 16);
+        for i in 0..14usize {
+            sparse.insert(format!("item_{i:02}"), Box::new(i));
+        }
+        for i in 0..10usize {
+            sparse.remove(&format!("item_{i:02}"));
+        }
+        let cloned = sparse.clone();
+        cloned.verify_invariants();
+        assert_eq!(cloned.raw.cap(), sparse.raw.cap());
+        assert_eq!(cloned.raw.growth_left, sparse.raw.growth_left);
+        let orig_order: Vec<(&str, usize)> =
+            sparse.iter().map(|(k, v)| (k.as_str(), **v)).collect();
+        let clone_order: Vec<(&str, usize)> =
+            cloned.iter().map(|(k, v)| (k.as_str(), **v)).collect();
+        assert_eq!(orig_order, clone_order);
+        for k in cloned.keys() {
+            assert!(sparse.contains_key(k));
+        }
+
+        // 3. Panic in `K::clone` or `V::clone` mid-`clone` must drop cloned entries without leaking or
+        // touching uninitialized tombstone/unvisited slots.
+        struct PanicCloneKey {
+            id: usize,
+            panic_after: Rc<Cell<usize>>,
+        }
+        impl PartialEq for PanicCloneKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for PanicCloneKey {}
+        impl Hash for PanicCloneKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.id.hash(state);
+            }
+        }
+        impl Clone for PanicCloneKey {
+            fn clone(&self) -> Self {
+                let left = self.panic_after.get();
+                if left == 0 {
+                    panic!("panic in K::clone");
+                }
+                self.panic_after.set(left - 1);
+                Self {
+                    id: self.id,
+                    panic_after: self.panic_after.clone(),
+                }
+            }
+        }
+
+        let countdown = Rc::new(Cell::new(usize::MAX));
+        let mut trap_map = CompactHashMap::new();
+        for i in 0..8usize {
+            trap_map.insert(
+                PanicCloneKey {
+                    id: i,
+                    panic_after: countdown.clone(),
+                },
+                Box::new(i * 10),
+            );
+        }
+        trap_map.remove(&PanicCloneKey {
+            id: 2,
+            panic_after: countdown.clone(),
+        });
+        trap_map.remove(&PanicCloneKey {
+            id: 5,
+            panic_after: countdown.clone(),
+        });
+        countdown.set(3);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trap_map.clone()));
+        assert!(res.is_err());
+        trap_map.verify_invariants();
     }
 }

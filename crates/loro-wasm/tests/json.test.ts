@@ -1434,4 +1434,19 @@ describe("JS interop safety & JsonSchema undefined/edge inputs", () => {
     text.free();
     doc.free();
   });
+
+  it("rejects objects with own Symbol properties in importJsonUpdates", () => {
+    const doc = new LoroDoc();
+    const sym = Symbol("k");
+    const withSymbol = {
+      schema_version: 1,
+      start_version: { [sym]: 1 },
+      peers: ["1"],
+      changes: [],
+    };
+    expect(() => doc.importJsonUpdates(withSymbol as any)).toThrow(
+      /symbol properties are not supported/,
+    );
+    doc.free();
+  });
 });

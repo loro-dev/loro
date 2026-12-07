@@ -597,7 +597,6 @@ trait InternalNodeOps {
     fn move_children_b_head_to_a_tail(&mut self, a: ArenaIndex, b: ArenaIndex, move_len: usize);
     fn move_children_a_tail_to_b_head(&mut self, a: ArenaIndex, b: ArenaIndex, move_len: usize);
     fn merge_children(&mut self, a: ArenaIndex, b: ArenaIndex, keep_in_b: bool);
-    fn retain_existing_children(&mut self, node: ArenaIndex);
     fn promote_child_to_root(&mut self, child_arena: RawArenaIndex);
     fn split_root_setup(
         &mut self,
@@ -808,20 +807,6 @@ impl<B: BTreeTrait> InternalNodeOps for BTree<B> {
         if keep_in_b {
             b_node.children = take(&mut a_node.children);
         }
-    }
-
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    fn retain_existing_children(&mut self, node: ArenaIndex) {
-        let idx = node.unwrap_internal();
-        let in_node = self.internal.in_nodes.get_mut(idx).unwrap();
-        let mut children = take(&mut in_node.children);
-        let leaf_nodes = &self.leaf_nodes;
-        let in_nodes = &self.internal.in_nodes;
-        children.retain(|x| match x.arena {
-            ArenaIndex::Leaf(leaf) => leaf_nodes.contains(leaf),
-            ArenaIndex::Internal(index) => in_nodes.contains(index),
-        });
-        self.internal.in_nodes.get_mut(idx).unwrap().children = children;
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
@@ -2246,7 +2231,16 @@ impl<B: BTreeTrait> BTree<B> {
 
     /// Removed deleted children. `deleted` means they are removed from the arena.
     fn filter_deleted_children(&mut self, internal_node: ArenaIndex) {
-        self.retain_existing_children(internal_node);
+        let idx = internal_node.unwrap_internal();
+        let in_node = self.internal.in_nodes.get_mut(idx).unwrap();
+        let mut children = take(&mut in_node.children);
+        let leaf_nodes = &self.leaf_nodes;
+        let in_nodes = &self.internal.in_nodes;
+        children.retain(|x| match x.arena {
+            ArenaIndex::Leaf(leaf) => leaf_nodes.contains(leaf),
+            ArenaIndex::Internal(index) => in_nodes.contains(index),
+        });
+        self.internal.in_nodes.get_mut(idx).unwrap().children = children;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &B::Elem> + '_ {
@@ -2839,11 +2833,13 @@ impl<B: BTreeTrait> BTree<B> {
         let mut node_idx = self.internal.root;
         let mut child_arr_pos = 0;
         while let ArenaIndex::Internal(node_idx_inner) = node_idx {
-            path.push(Idx {
-                arena: ArenaIndex::Internal(node_idx_inner),
-                arr: child_arr_pos,
-            })
-            .unwrap();
+            push_cap(
+                &mut path,
+                Idx {
+                    arena: ArenaIndex::Internal(node_idx_inner),
+                    arr: child_arr_pos,
+                },
+            );
             let node = self.internal.in_nodes.get(node_idx_inner).unwrap();
             let result = finder.find_node(q, &node.children);
             child_arr_pos = result.index as u8;

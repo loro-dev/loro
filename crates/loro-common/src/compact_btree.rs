@@ -101,6 +101,51 @@ impl RawTree {
         self.len = 0;
     }
 
+    #[inline(never)]
+    fn compact_preorder(&self) -> (Self, Vec<u32>) {
+        let mut links = Vec::with_capacity(self.len);
+        let mut old_order = Vec::with_capacity(self.len);
+        let mut work = Vec::with_capacity(64);
+        let mut new_root = NONE;
+        if self.root != NONE {
+            work.push((self.root, NONE, false));
+        }
+        while let Some((old_idx, new_parent, is_left)) = work.pop() {
+            let old_link = self.links[old_idx as usize];
+            let new_idx = links.len() as u32;
+            old_order.push(old_idx);
+            links.push(NodeLink {
+                left: NONE,
+                right: NONE,
+                parent: new_parent,
+                is_red: old_link.is_red,
+            });
+            if new_parent == NONE {
+                new_root = new_idx;
+            } else if is_left {
+                links[new_parent as usize].left = new_idx;
+            } else {
+                links[new_parent as usize].right = new_idx;
+            }
+            if old_link.right != NONE {
+                work.push((old_link.right, new_idx, false));
+            }
+            if old_link.left != NONE {
+                work.push((old_link.left, new_idx, true));
+            }
+        }
+        debug_assert_eq!(links.len(), self.len);
+        (
+            Self {
+                links,
+                root: new_root,
+                free_head: NONE,
+                len: self.len,
+            },
+            old_order,
+        )
+    }
+
     #[inline]
     fn is_red(&self, node: u32) -> bool {
         node != NONE && self.links[node as usize].is_red
@@ -1079,6 +1124,15 @@ impl<K: Clone, V: Clone> Clone for CompactBTreeMap<K, V> {
     fn clone(&self) -> Self {
         if self.is_empty() {
             return Self::new();
+        }
+        if self.entries.len() > self.len().saturating_mul(2) {
+            let (raw, old_order) = self.raw.compact_preorder();
+            let mut entries = Vec::with_capacity(old_order.len());
+            for old_idx in old_order {
+                let (k, v) = self.entry_at(old_idx);
+                entries.push(Slot::Occupied(k.clone(), v.clone()));
+            }
+            return Self { raw, entries };
         }
         Self {
             raw: self.raw.clone(),
@@ -2817,5 +2871,87 @@ mod tests {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ik.next()));
         arm.set(true);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ik.next_back()));
+    }
+
+    #[test]
+    fn miri_btree_clone_compacts_sparse_arena() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let mut map = CompactBTreeMap::new();
+        for i in 0..128i32 {
+            map.insert(i, Box::new(i * 3));
+        }
+        for i in 0..124i32 {
+            assert_eq!(*map.remove(&i).unwrap(), i * 3);
+        }
+        assert_eq!(map.len(), 4);
+        assert_eq!(map.entries.len(), 128);
+
+        let compacted = map.clone();
+        assert_eq!(compacted.entries.len(), 4);
+        assert_eq!(compacted.raw.links.len(), 4);
+        assert_eq!(compacted.raw.free_head, NONE);
+        compacted.verify_rb_invariants();
+        let items: Vec<(i32, i32)> = compacted.iter().map(|(&k, v)| (k, **v)).collect();
+        assert_eq!(items, vec![(124, 372), (125, 375), (126, 378), (127, 381)]);
+
+        // Unwind safety when `K::clone` panics mid-`clone_compacted`.
+        struct PanicKey {
+            id: i32,
+            countdown: Rc<Cell<usize>>,
+        }
+        impl PartialEq for PanicKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for PanicKey {}
+        impl PartialOrd for PanicKey {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for PanicKey {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.id.cmp(&other.id)
+            }
+        }
+        impl Clone for PanicKey {
+            fn clone(&self) -> Self {
+                let rem = self.countdown.get();
+                if rem == 0 {
+                    panic!("panic in PanicKey::clone");
+                }
+                self.countdown.set(rem - 1);
+                Self {
+                    id: self.id,
+                    countdown: self.countdown.clone(),
+                }
+            }
+        }
+
+        let countdown = Rc::new(Cell::new(usize::MAX));
+        let mut trap = CompactBTreeMap::new();
+        for i in 0..20i32 {
+            trap.insert(
+                PanicKey {
+                    id: i,
+                    countdown: countdown.clone(),
+                },
+                Box::new(i * 10),
+            );
+        }
+        for i in 0..15i32 {
+            trap.remove(&PanicKey {
+                id: i,
+                countdown: countdown.clone(),
+            });
+        }
+        assert!(trap.entries.len() > trap.len() * 2);
+        countdown.set(2);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trap.clone()));
+        assert!(res.is_err());
+        trap.verify_rb_invariants();
     }
 }

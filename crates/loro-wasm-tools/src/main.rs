@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use wasm2map::WASM;
-use wasmparser::{Parser as WasmParser, Payload};
+use wasmparser::Parser as WasmParser;
 
 #[derive(Parser)]
 #[command(author, version, about = "Utility helpers for loro-wasm artifacts")]
@@ -123,29 +123,61 @@ fn write_wasm_bytes(path: &PathBuf, bytes: &[u8], label: &str) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
-    fs::write(path, bytes).with_context(|| format!("failed to write {label} {}", path.display()))?;
+    fs::write(path, bytes)
+        .with_context(|| format!("failed to write {label} {}", path.display()))?;
     Ok(())
 }
 
-fn custom_section_full_range(section: &wasmparser::CustomSectionReader<'_>) -> Result<Range<usize>> {
-    let payload_range = section.range();
-    let payload_len = payload_range
-        .end
-        .checked_sub(payload_range.start)
-        .context("custom section range underflow")?;
-    // Compute length-in-bytes of the u32 LEB-encoded `size`.
-    let mut leb_len = 1usize;
-    let mut tmp = payload_len;
-    while tmp >= 0x80 {
-        leb_len += 1;
-        tmp >>= 7;
+fn read_u32_leb(bytes: &[u8], pos: &mut usize) -> Result<u32> {
+    let mut result = 0u32;
+    for shift in (0..35).step_by(7) {
+        let byte = *bytes.get(*pos).context("unexpected EOF in u32 LEB128")?;
+        *pos += 1;
+        if shift == 28 && (byte & 0xf0) != 0 {
+            anyhow::bail!("u32 LEB128 overflow");
+        }
+        result |= u32::from(byte & 0x7f) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(result);
+        }
     }
-    let header_len = 1 + leb_len; // section id + size
-    let start = payload_range
-        .start
-        .checked_sub(header_len)
-        .context("custom section header underflow")?;
-    Ok(start..payload_range.end)
+    unreachable!()
+}
+
+fn scan_custom_sections(bytes: &[u8]) -> Result<Vec<(String, Range<usize>)>> {
+    ensure!(bytes.len() >= 8, "Wasm module truncated before header");
+    for payload in WasmParser::new(0).parse_all(bytes) {
+        payload.context("failed to parse Wasm payload")?;
+    }
+
+    let mut sections = Vec::new();
+    let mut pos = 8usize;
+    while pos < bytes.len() {
+        let section_start = pos;
+        let id = bytes[pos];
+        pos += 1;
+        let payload_len = read_u32_leb(bytes, &mut pos)? as usize;
+        let payload_start = pos;
+        let payload_end = payload_start
+            .checked_add(payload_len)
+            .filter(|&end| end <= bytes.len())
+            .context("section range extends past EOF")?;
+        pos = payload_end;
+
+        if id == 0 {
+            let mut name_pos = payload_start;
+            let name_len = read_u32_leb(bytes, &mut name_pos)? as usize;
+            let name_end = name_pos
+                .checked_add(name_len)
+                .filter(|&end| end <= payload_end)
+                .context("custom section name extends past section end")?;
+            let name = std::str::from_utf8(&bytes[name_pos..name_end])
+                .context("invalid UTF-8 in custom section name")?
+                .to_string();
+            sections.push((name, section_start..payload_end));
+        }
+    }
+    Ok(sections)
 }
 
 fn split_debug(input: PathBuf, output: PathBuf, debug_output: PathBuf, url: String) -> Result<()> {
@@ -202,14 +234,9 @@ fn strip_custom(input: PathBuf, output: PathBuf, names: Vec<String>) -> Result<(
     let bytes = read_wasm_bytes(&input)?;
 
     let mut remove_ranges = Vec::new();
-    for payload in WasmParser::new(0).parse_all(&bytes) {
-        let payload = payload.context("failed to parse Wasm payload")?;
-        if let Payload::CustomSection(section) = payload {
-            let section_name = section.name();
-            if !names.iter().any(|name| name == section_name) {
-                continue;
-            }
-            remove_ranges.push(custom_section_full_range(&section)?);
+    for (section_name, full_range) in scan_custom_sections(&bytes)? {
+        if names.iter().any(|name| name == &section_name) {
+            remove_ranges.push(full_range);
         }
     }
 
@@ -235,22 +262,15 @@ fn collect_debug_sections(
     let mut remove_ranges = Vec::new();
     let mut debug_ranges = Vec::new();
 
-    for payload in WasmParser::new(0).parse_all(bytes) {
-        let payload = payload.context("failed to parse Wasm payload")?;
-        if let Payload::CustomSection(section) = payload {
-            let name = section.name();
-            let full_range = custom_section_full_range(&section)?;
-
-            let is_debug_like =
-                name.starts_with(".debug") || (strip_name_section && name == "name");
-            if is_debug_like {
-                debug_ranges.push(full_range.clone());
-                remove_ranges.push(full_range);
-            } else if name == "external_debug_info"
-                || (!strip_name_section && name == "sourceMappingURL")
-            {
-                remove_ranges.push(full_range);
-            }
+    for (name, full_range) in scan_custom_sections(bytes)? {
+        let is_debug_like = name.starts_with(".debug") || (strip_name_section && name == "name");
+        if is_debug_like {
+            debug_ranges.push(full_range.clone());
+            remove_ranges.push(full_range);
+        } else if name == "external_debug_info"
+            || (!strip_name_section && name == "sourceMappingURL")
+        {
+            remove_ranges.push(full_range);
         }
     }
 
@@ -295,5 +315,73 @@ fn write_u32_leb(buf: &mut Vec<u8>, mut value: u32) {
         if value == 0 {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmparser::Payload;
+
+    fn push_padded_5byte_u32_leb(buf: &mut Vec<u8>, mut value: u32) {
+        for i in 0..5 {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if i < 4 {
+                byte |= 0x80;
+            }
+            buf.push(byte);
+        }
+    }
+
+    fn append_padded_custom_section(buf: &mut Vec<u8>, name: &str, payload: &[u8]) {
+        let mut section_payload = Vec::new();
+        push_padded_5byte_u32_leb(&mut section_payload, name.len() as u32);
+        section_payload.extend_from_slice(name.as_bytes());
+        section_payload.extend_from_slice(payload);
+
+        buf.push(0);
+        push_padded_5byte_u32_leb(buf, section_payload.len() as u32);
+        buf.extend_from_slice(&section_payload);
+    }
+
+    #[test]
+    fn strip_handles_non_minimal_padded_leb128_custom_sections() {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        append_padded_custom_section(&mut wasm, "target_features", b"\x01+\x0fmature");
+        append_padded_custom_section(&mut wasm, "keep_me", b"ok");
+        append_padded_custom_section(&mut wasm, ".debug_info", b"\x00\x01\x02");
+        append_padded_custom_section(&mut wasm, "sourceMappingURL", b"loro.wasm.map");
+        append_padded_custom_section(&mut wasm, "name", b"\x00");
+
+        // Strip `target_features` by name.
+        let mut to_remove = Vec::new();
+        for (name, range) in scan_custom_sections(&wasm).unwrap() {
+            if name == "target_features" {
+                to_remove.push(range);
+            }
+        }
+        let after_custom = strip_custom_sections(&wasm, &to_remove).unwrap();
+        let remaining_after_custom: Vec<String> = scan_custom_sections(&after_custom)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            remaining_after_custom,
+            vec!["keep_me", ".debug_info", "sourceMappingURL", "name"]
+        );
+
+        // Strip DWARF & `sourceMappingURL` while preserving `keep_me` and `name`.
+        let (dwarf_remove, debug_ranges) = collect_debug_sections(&after_custom, false).unwrap();
+        assert_eq!(debug_ranges.len(), 1);
+        let after_dwarf = strip_custom_sections(&after_custom, &dwarf_remove).unwrap();
+        let mut names = Vec::new();
+        for payload in WasmParser::new(0).parse_all(&after_dwarf) {
+            if let Payload::CustomSection(sec) = payload.unwrap() {
+                names.push(sec.name().to_string());
+            }
+        }
+        assert_eq!(names, vec!["keep_me", "name"]);
     }
 }

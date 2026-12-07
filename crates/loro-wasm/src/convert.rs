@@ -1,6 +1,8 @@
 use js_sys::{Array, BigInt, Map, Object, Reflect, Uint8Array};
 use loro_common::encode_loro_binary_string;
-use loro_common::{ContainerID, ContainerType, IdLp, LoroListValue, LoroMapValue, LoroValue, TreeID, ID};
+use loro_common::{
+    ContainerID, ContainerType, IdLp, LoroListValue, LoroMapValue, LoroValue, TreeID, ID,
+};
 use loro_delta::{
     array_vec,
     delta_trait::{DeltaAttr, DeltaValue},
@@ -13,6 +15,8 @@ use loro_internal::encoding::{
 };
 use loro_internal::event::{Diff, ListDeltaMeta, ListDiff, TextDiff, TextMeta};
 use loro_internal::handler::{Handler, TextDelta, ValueOrHandler};
+use loro_internal::op::{ListOp, ListSlice, RawOpContent, RemoteOp, TreeOp};
+use loro_internal::version::VersionRange;
 use loro_internal::{
     json::{
         FutureOp, JsonChange, JsonOp, JsonOpContent, JsonSchema, ListOp as JsonListOp,
@@ -21,17 +25,15 @@ use loro_internal::{
     },
     IdSpan,
 };
-use loro_internal::op::{ListOp, ListSlice, RawOpContent, RemoteOp, TreeOp};
-use loro_internal::version::VersionRange;
 use loro_internal::{Counter, CounterSpan, FxHashMap, ListDiffItem, StringSlice};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 
-use crate::{JsIdSpan, JsJsonSchema, JsJsonSchemaOrString};
 use crate::{
     frontiers_to_ids, is_non_neg_int, js_set, Container, Cursor, JsContainer, JsImportBlobMetadata,
     JsResult, LoroCounter, LoroList, LoroMap, LoroMovableList, LoroText, LoroTree, MarkRange,
     VersionVector,
 };
+use crate::{JsIdSpan, JsJsonSchema, JsJsonSchemaOrString};
 use wasm_bindgen::__rt::{IntoJsResult, RcRef, WasmRefCell};
 use wasm_bindgen::convert::RefFromWasmAbi;
 
@@ -781,16 +783,17 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
                     if n == 0.0 {
                         out.push(b'0');
                     } else if n.is_finite() {
-                        crate::json_write::write_json_f64_vec(&mut out, n)
-                            .map_err(|()| JsValue::from_str("Failed to format number in JsonSchema"))?;
+                        crate::json_write::write_json_f64_vec(&mut out, n).map_err(|()| {
+                            JsValue::from_str("Failed to format number in JsonSchema")
+                        })?;
                     } else {
                         out.extend_from_slice(b"null");
                     }
                 } else if val.is_bigint() {
                     let s = val.unchecked_ref::<BigInt>().to_string(10)?;
-                    let s = s
-                        .as_string()
-                        .ok_or_else(|| JsValue::from_str("Failed to format BigInt in JsonSchema"))?;
+                    let s = s.as_string().ok_or_else(|| {
+                        JsValue::from_str("Failed to format BigInt in JsonSchema")
+                    })?;
                     out.extend_from_slice(s.as_bytes());
                 } else if let Some(s) = val.as_string() {
                     crate::json_write::write_json_str_vec(&mut out, &s);
@@ -815,6 +818,11 @@ pub(crate) fn js_value_to_json_string(root: &JsValue) -> JsResult<String> {
                     push_json_entries(map_entries_checked(map)?, depth, &mut out, &mut stack)?;
                 } else if val.is_object() {
                     let obj = val.unchecked_ref::<Object>();
+                    if has_own_symbols(obj)? {
+                        return Err(JsValue::from_str(
+                            "Object keys must be strings; symbol properties are not supported",
+                        ));
+                    }
                     push_json_entries(object_entries_checked(obj)?, depth, &mut out, &mut stack)?;
                 } else {
                     return Err(JsValue::from_str("Unsupported value type in JsonSchema"));
@@ -1018,7 +1026,10 @@ fn json_op_to_js(op: &JsonOp, missing_as_null: bool) -> JsResult<JsValue> {
     .into())
 }
 
-pub(crate) fn json_changes_to_js(changes: &[JsonChange], missing_as_null: bool) -> JsResult<JsValue> {
+pub(crate) fn json_changes_to_js(
+    changes: &[JsonChange],
+    missing_as_null: bool,
+) -> JsResult<JsValue> {
     let arr = Array::new_with_length(changes.len() as u32);
     for (i, ch) in changes.iter().enumerate() {
         let deps = id_slice_to_js_strings(ch.deps.iter());
