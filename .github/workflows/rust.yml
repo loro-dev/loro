@@ -84,9 +84,15 @@ jobs:
         with:
           version: "0.2.100"
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test packaged loro-delta with registry dependencies
         run: bash scripts/test-delta-published-deps.sh
       # - name: Clippy Check
       #   run: cargo clippy --all-features -- -Dwarnings
       - name: Run rust tests
         run: GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }} deno task test-all
+      - name: Prune WASM release target before cache save
+        if: always()
+        run: rm -rf target/wasm32-unknown-unknown/wasm-release target/wasm-release

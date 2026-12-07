@@ -68,6 +68,8 @@ jobs:
         with:
           version: "0.2.100"
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - name: Build WASM release-build
         run: pnpm release-wasm
       - name: Create Release Pull Request or Publish to npm
