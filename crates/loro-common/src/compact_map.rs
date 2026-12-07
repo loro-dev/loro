@@ -66,6 +66,12 @@ const fn max_load(cap: usize) -> usize {
 }
 
 #[inline]
+const fn should_rehash_in_place_with_max(len: usize, cap: usize, max_cap: usize) -> bool {
+    // Exact overflow-free equivalent of `len < 5/8 * cap` for all powers of two `cap >= 4`.
+    len < cap - (cap >> 2) - (cap >> 3) || (cap == max_cap && len < max_load(max_cap))
+}
+
+#[inline]
 fn cap_for_len(len: usize) -> usize {
     if len == 0 {
         return 0;
@@ -92,6 +98,28 @@ fn hash_val<Q: Hash + ?Sized>(val: &Q) -> u64 {
 struct EntryPair<K, V> {
     key: K,
     val: V,
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct ErasedRef<'stack> {
+    ptr: *const u8,
+    _marker: PhantomData<&'stack ()>,
+}
+
+impl<'stack> ErasedRef<'stack> {
+    #[inline(always)]
+    fn from_ref<Q: ?Sized>(slot: &'stack &Q) -> Self {
+        Self {
+            ptr: (slot as *const &Q).cast(),
+            _marker: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    fn as_ptr(self) -> *const u8 {
+        self.ptr
+    }
 }
 
 struct MapOps {
@@ -226,7 +254,7 @@ impl RawMap {
         &self,
         slot_size: usize,
         hash: u64,
-        key: *const u8,
+        key: ErasedRef<'_>,
         eq: unsafe fn(*const u8, *const u8) -> bool,
     ) -> Option<usize> {
         if self.len == 0 {
@@ -241,7 +269,7 @@ impl RawMap {
             if c == tag {
                 // SAFETY: `c & 0x80 != 0` marks an initialized slot within `cap`.
                 let entry = unsafe { self.data.add(idx * slot_size) };
-                if unsafe { eq(key, entry) } {
+                if unsafe { eq(key.as_ptr(), entry) } {
                     return Some(idx);
                 }
             } else if c == EMPTY {
@@ -257,7 +285,7 @@ impl RawMap {
         &self,
         ops: &MapOps,
         hash: u64,
-        key: *const u8,
+        key: ErasedRef<'_>,
         eq: unsafe fn(*const u8, *const u8) -> bool,
     ) -> *mut u8 {
         let Some(slot) = (unsafe { self.find_slot(ops.slot_size, hash, key, eq) }) else {
@@ -284,12 +312,8 @@ impl RawMap {
         };
         self.ctrl[slot] = EMPTY;
         self.len -= 1;
-        if slot_size == 0 {
-            self.data
-        } else {
-            // SAFETY: `slot < cap` holds an occupied entry being moved out by `IntoIter`.
-            unsafe { self.data.add(slot * slot_size) }
-        }
+        // SAFETY: `slot < cap` holds an occupied entry being moved out by `IntoIter`.
+        unsafe { self.data.add(slot * slot_size) }
     }
 
     #[inline(never)]
@@ -305,12 +329,8 @@ impl RawMap {
         *remaining -= 1;
         self.ctrl[slot] = DELETED;
         self.len -= 1;
-        if slot_size == 0 {
-            self.data
-        } else {
-            // SAFETY: `slot < cap` holds an occupied entry being moved out by `Drain`.
-            unsafe { self.data.add(slot * slot_size) }
-        }
+        // SAFETY: `slot < cap` holds an occupied entry being moved out by `Drain`.
+        unsafe { self.data.add(slot * slot_size) }
     }
 
     #[inline(never)]
@@ -385,19 +405,18 @@ impl RawMap {
         &mut self,
         ops: &MapOps,
         hash: u64,
-        key: *const u8,
+        key: ErasedRef<'_>,
         eq: unsafe fn(*const u8, *const u8) -> bool,
     ) -> (usize, bool, bool) {
         // Match `hashbrown::HashMap::insert` load-factor boundaries (`3, 7, 14, 28, ...`).
         if self.ctrl.is_empty() || self.growth_left == 0 {
-            let new_cap = if self.ctrl.is_empty() {
+            let cap = self.ctrl.len();
+            let new_cap = if cap == 0 {
                 MIN_CAP
-            } else if self.len.saturating_mul(8) < self.ctrl.len().saturating_mul(5) {
-                self.ctrl.len()
+            } else if should_rehash_in_place_with_max(self.len, cap, MAX_CAP) {
+                cap
             } else {
-                self.ctrl
-                    .len()
-                    .checked_mul(2)
+                cap.checked_mul(2)
                     .filter(|&c| c <= MAX_CAP)
                     .expect("hash map capacity overflow")
             };
@@ -414,7 +433,7 @@ impl RawMap {
             if c == tag {
                 // SAFETY: `idx < cap` is occupied.
                 let entry = unsafe { self.data.add(idx * ops.slot_size) };
-                if unsafe { eq(key, entry) } {
+                if unsafe { eq(key.as_ptr(), entry) } {
                     return (idx, true, false);
                 }
             } else if c == DELETED {
@@ -462,7 +481,7 @@ impl RawMap {
         &mut self,
         ops: &MapOps,
         hash: u64,
-        key: *const u8,
+        key: ErasedRef<'_>,
         eq: unsafe fn(*const u8, *const u8) -> bool,
         out: *mut u8,
     ) -> bool {
@@ -676,7 +695,7 @@ impl<K, V> CompactHashMap<K, V> {
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        max_load(self.raw.cap())
+        self.raw.len + self.raw.growth_left
     }
 
     #[inline]
@@ -796,13 +815,13 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
         K: Borrow<Q>,
     {
         let hash = hash_val(key);
-        let q_ptr: *const u8 = (&key as *const &Q).cast();
-        // SAFETY: `q_ptr` points to `&Q` on the stack for the duration of the call.
+        let q_ref = ErasedRef::from_ref(&key);
+        // SAFETY: `q_ref` borrows `key` on the stack for the duration of the call.
         unsafe {
             self.raw.find_slot(
                 size_of::<EntryPair<K, V>>(),
                 hash,
-                q_ptr,
+                q_ref,
                 Self::eq_borrowed::<Q>,
             )
         }
@@ -813,11 +832,11 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        let q_ptr: *const u8 = (&key as *const &Q).cast();
-        // SAFETY: `q_ptr` points to `&Q` on stack; non-null return points to an occupied `V`.
+        let q_ref = ErasedRef::from_ref(&key);
+        // SAFETY: `q_ref` borrows `&Q` on stack; non-null return points to an occupied `V`.
         let val_ptr = unsafe {
             self.raw
-                .find_val_ptr(&Self::OPS, hash_val(key), q_ptr, Self::eq_borrowed::<Q>)
+                .find_val_ptr(&Self::OPS, hash_val(key), q_ref, Self::eq_borrowed::<Q>)
         };
         if val_ptr.is_null() {
             None
@@ -843,11 +862,11 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        let q_ptr: *const u8 = (&key as *const &Q).cast();
+        let q_ref = ErasedRef::from_ref(&key);
         // SAFETY: same as `get`, and exclusive `&mut self` grants `&mut V`.
         let val_ptr = unsafe {
             self.raw
-                .find_val_ptr(&Self::OPS, hash_val(key), q_ptr, Self::eq_borrowed::<Q>)
+                .find_val_ptr(&Self::OPS, hash_val(key), q_ref, Self::eq_borrowed::<Q>)
         };
         if val_ptr.is_null() {
             None
@@ -862,11 +881,11 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        let q_ptr: *const u8 = (&key as *const &Q).cast();
+        let q_ref = ErasedRef::from_ref(&key);
         // SAFETY: `find_val_ptr` returns non-null iff the key is present.
         !unsafe {
             self.raw
-                .find_val_ptr(&Self::OPS, hash_val(key), q_ptr, Self::eq_borrowed::<Q>)
+                .find_val_ptr(&Self::OPS, hash_val(key), q_ref, Self::eq_borrowed::<Q>)
         }
         .is_null()
     }
@@ -874,13 +893,13 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
     pub fn insert(&mut self, key: K, val: V) -> Option<V> {
         let hash = hash_val(&key);
         let key_ref: &K = &key;
-        let key_ptr: *const u8 = (&key_ref as *const &K).cast();
+        let q_ref = ErasedRef::from_ref(&key_ref);
         // Keep `key` and `val` as normal stack locals across `prepare_insert_slot` so
         // panics inside `rehash` or `K::eq` drop both without leaking.
-        // SAFETY: `Self::OPS` matches `(K, V)` and `key_ptr` points to `&K`.
+        // SAFETY: `Self::OPS` matches `(K, V)` and `q_ref` borrows `key_ref`.
         let (slot, already_present, was_empty) = unsafe {
             self.raw
-                .prepare_insert_slot(&Self::OPS, hash, key_ptr, Self::eq_borrowed::<K>)
+                .prepare_insert_slot(&Self::OPS, hash, q_ref, Self::eq_borrowed::<K>)
         };
         if already_present {
             // SAFETY: `slot` is an occupied `EntryPair<K, V>`. Drop `key` explicitly before
@@ -903,7 +922,11 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.remove_entry(key).map(|(_, v)| v)
+        self.remove_entry(key).map(|(k, v)| {
+            // Drop `k` before moving `v` into the return slot so a panic in `K::drop` drops `v`.
+            drop(k);
+            v
+        })
     }
 
     pub fn remove_entry<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<(K, V)>
@@ -911,15 +934,15 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
         K: Borrow<Q>,
     {
         let hash = hash_val(key);
-        let q_ptr: *const u8 = (&key as *const &Q).cast();
+        let q_ref = ErasedRef::from_ref(&key);
         let mut out = MaybeUninit::<EntryPair<K, V>>::uninit();
-        // SAFETY: `q_ptr` points to `&Q` on stack; on `true`, `remove_entry_raw` moves one
+        // SAFETY: `q_ref` borrows `&Q` on stack; on `true`, `remove_entry_raw` moves one
         // occupied `EntryPair<K, V>` into `out` and marks its slot `DELETED`.
         let found = unsafe {
             self.raw.remove_entry_raw(
                 &Self::OPS,
                 hash,
-                q_ptr,
+                q_ref,
                 Self::eq_borrowed::<Q>,
                 out.as_mut_ptr().cast(),
             )
@@ -935,11 +958,11 @@ impl<K: Eq + Hash, V> CompactHashMap<K, V> {
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         let hash = hash_val(&key);
         let key_ref: &K = &key;
-        let key_ptr: *const u8 = (&key_ref as *const &K).cast();
-        // SAFETY: `Self::OPS` matches `(K, V)` and `key_ptr` is `&K`.
+        let q_ref = ErasedRef::from_ref(&key_ref);
+        // SAFETY: `Self::OPS` matches `(K, V)` and `q_ref` borrows `key_ref`.
         let (slot, already_present, was_empty) = unsafe {
             self.raw
-                .prepare_insert_slot(&Self::OPS, hash, key_ptr, Self::eq_borrowed::<K>)
+                .prepare_insert_slot(&Self::OPS, hash, q_ref, Self::eq_borrowed::<K>)
         };
         if already_present {
             Entry::Occupied(OccupiedEntry { map: self, slot })
@@ -1201,7 +1224,9 @@ impl<'a, K: Eq + Hash, V> OccupiedEntry<'a, K, V> {
 
     #[inline]
     pub fn remove(self) -> V {
-        self.remove_entry().1
+        let (k, v) = self.remove_entry();
+        drop(k);
+        v
     }
 }
 
@@ -1222,11 +1247,12 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
         unsafe {
             let dst = self.map.raw.data.cast::<EntryPair<K, V>>().add(self.slot);
             ptr::write(dst, EntryPair { key: self.key, val });
-            self.map
-                .raw
-                .commit_insert(self.slot, self.hash, self.was_empty);
-            &mut (*dst).val
         }
+        self.map
+            .raw
+            .commit_insert(self.slot, self.hash, self.was_empty);
+        // SAFETY: `self.slot` was just committed as occupied for lifetime `'a`.
+        unsafe { &mut self.map.entry_at_mut(self.slot).val }
     }
 }
 
@@ -1236,6 +1262,11 @@ pub struct Iter<'a, K: 'a, V: 'a> {
     remaining: usize,
     _marker: PhantomData<&'a EntryPair<K, V>>,
 }
+
+// SAFETY: `Iter` only yields shared references `(&K, &V)` from non-aliased occupied slots.
+unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
+// SAFETY: `Iter` has no interior mutability.
+unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
 
 impl<K, V> Clone for Iter<'_, K, V> {
     fn clone(&self) -> Self {
@@ -1281,6 +1312,11 @@ pub struct IterMut<'a, K: 'a, V: 'a> {
     remaining: usize,
     _marker: PhantomData<&'a mut EntryPair<K, V>>,
 }
+
+// SAFETY: `IterMut` yields `&K` (requires `K: Sync`) and exclusive `&mut V` (requires `V: Send`).
+unsafe impl<K: Sync, V: Send> Send for IterMut<'_, K, V> {}
+// SAFETY: `&IterMut` exposes no interior mutability.
+unsafe impl<K: Sync, V: Sync> Sync for IterMut<'_, K, V> {}
 
 impl<'a, K, V> Iterator for IterMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
@@ -1358,6 +1394,11 @@ pub struct Drain<'a, K: 'a, V: 'a> {
     remaining: usize,
     _marker: PhantomData<&'a mut EntryPair<K, V>>,
 }
+
+// SAFETY: `Drain` exclusively owns un-yielded `(K, V)` entries it yields or drops.
+unsafe impl<K: Send, V: Send> Send for Drain<'_, K, V> {}
+// SAFETY: `&Drain` exposes no interior mutability.
+unsafe impl<K: Sync, V: Sync> Sync for Drain<'_, K, V> {}
 
 impl<K, V> Iterator for Drain<'_, K, V> {
     type Item = (K, V);
@@ -1481,7 +1522,10 @@ impl<K, V> Iterator for IntoKeys<K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, _)| k)
+        self.inner.next().map(|(k, v)| {
+            drop(v);
+            k
+        })
     }
 
     #[inline]
@@ -1502,7 +1546,10 @@ impl<K, V> Iterator for IntoValues<K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
+        self.inner.next().map(|(k, v)| {
+            drop(k);
+            v
+        })
     }
 
     #[inline]
@@ -1698,13 +1745,13 @@ impl<T: Eq + Hash> CompactHashSet<T> {
     pub fn replace(&mut self, value: T) -> Option<T> {
         let hash = hash_val(&value);
         let key_ref: &T = &value;
-        let key_ptr: *const u8 = (&key_ref as *const &T).cast();
+        let q_ref = ErasedRef::from_ref(&key_ref);
         // SAFETY: `CompactHashMap::<T, ()>::OPS` matches `(T, ())`.
         let (slot, already_present, was_empty) = unsafe {
             self.0.raw.prepare_insert_slot(
                 &CompactHashMap::<T, ()>::OPS,
                 hash,
-                key_ptr,
+                q_ref,
                 CompactHashMap::<T, ()>::eq_borrowed::<T>,
             )
         };
@@ -2689,5 +2736,264 @@ mod tests {
             drop(m3.drain());
         }
         assert_eq!(zst_drops.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn miri_return_slot_drop_panic_no_leak() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct PanicDropKey {
+            id: u32,
+            arm: Rc<Cell<bool>>,
+        }
+        impl PartialEq for PanicDropKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for PanicDropKey {}
+        impl Hash for PanicDropKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.id.hash(state);
+            }
+        }
+        impl Drop for PanicDropKey {
+            fn drop(&mut self) {
+                if self.arm.replace(false) {
+                    panic!("panic in PanicDropKey::drop");
+                }
+            }
+        }
+
+        struct PanicDropVal(Rc<Cell<bool>>);
+        impl Drop for PanicDropVal {
+            fn drop(&mut self) {
+                if self.0.replace(false) {
+                    panic!("panic in PanicDropVal::drop");
+                }
+            }
+        }
+
+        let arm = Rc::new(Cell::new(false));
+        let mut map = CompactHashMap::new();
+        map.insert(
+            PanicDropKey {
+                id: 1,
+                arm: arm.clone(),
+            },
+            Box::new(123i32),
+        );
+        arm.set(true);
+        let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.remove(&PanicDropKey {
+                id: 1,
+                arm: Rc::new(Cell::new(false)),
+            })
+        }));
+        assert!(r1.is_err());
+        map.verify_invariants();
+
+        map.insert(
+            PanicDropKey {
+                id: 2,
+                arm: arm.clone(),
+            },
+            Box::new(456i32),
+        );
+        let entry = match map.entry(PanicDropKey {
+            id: 2,
+            arm: Rc::new(Cell::new(false)),
+        }) {
+            Entry::Occupied(o) => o,
+            Entry::Vacant(_) => unreachable!(),
+        };
+        arm.set(true);
+        let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || entry.remove()));
+        assert!(r2.is_err());
+        map.verify_invariants();
+
+        let mut map3 = CompactHashMap::new();
+        map3.insert(
+            PanicDropKey {
+                id: 3,
+                arm: arm.clone(),
+            },
+            Box::new(789i32),
+        );
+        let mut iv = map3.into_values();
+        arm.set(true);
+        let r3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iv.next()));
+        assert!(r3.is_err());
+
+        let mut map4 = CompactHashMap::new();
+        map4.insert(Box::new(999i32), PanicDropVal(arm.clone()));
+        let mut ik = map4.into_keys();
+        arm.set(true);
+        let r4 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ik.next()));
+        assert!(r4.is_err());
+    }
+
+    #[test]
+    fn miri_half_zst_overaligned_one_past_end_dyn_key_and_cell() {
+        use std::cell::Cell;
+
+        #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+        #[repr(align(64))]
+        struct Align64Zst;
+
+        // `EntryPair<u8, Align64Zst>` has size == 64, align == 64, and val_offset == 64 == slot_size.
+        assert_eq!(size_of::<EntryPair<u8, Align64Zst>>(), 64);
+        assert_eq!(std::mem::offset_of!(EntryPair<u8, Align64Zst>, val), 64);
+
+        let k2 = (0u8..=255)
+            .find(|k| ((hash_val(k) as usize) & 3) == 2)
+            .expect("key hitting slot 2");
+        let k3 = (0u8..=255)
+            .find(|k| *k != k2 && ((hash_val(k) as usize) & 3) == 3)
+            .expect("key hitting slot 3");
+
+        let mut last_slot_map = CompactHashMap::<u8, Align64Zst>::with_capacity(3);
+        assert_eq!(last_slot_map.raw.cap(), 4);
+        last_slot_map.insert(k2, Align64Zst);
+        last_slot_map.insert(k3, Align64Zst);
+        assert_eq!(last_slot_map.find_slot(&k3), Some(3));
+        assert!(last_slot_map.contains_key(&k3));
+        assert!(last_slot_map.get(&k3).is_some());
+        assert!(last_slot_map.get_mut(&k3).is_some());
+        for (k, v) in last_slot_map.iter_mut() {
+            assert!(*k == k2 || *k == k3);
+            assert_eq!((v as *const Align64Zst as usize) % 64, 0);
+        }
+        assert_eq!(last_slot_map.remove_entry(&k3), Some((k3, Align64Zst)));
+        last_slot_map.verify_invariants();
+
+        // Unsized trait object fat-pointer lookup (`Borrow<dyn DynKey>`).
+        trait DynKey {
+            fn id(&self) -> u64;
+        }
+        impl PartialEq for dyn DynKey + '_ {
+            fn eq(&self, other: &Self) -> bool {
+                self.id() == other.id()
+            }
+        }
+        impl Eq for dyn DynKey + '_ {}
+        impl Hash for dyn DynKey + '_ {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.id().hash(state);
+            }
+        }
+        struct ConcreteDynKey(u64);
+        impl DynKey for ConcreteDynKey {
+            fn id(&self) -> u64 {
+                self.0
+            }
+        }
+
+        let mut dyn_map: CompactHashMap<Box<dyn DynKey>, Box<u64>> = CompactHashMap::new();
+        for i in 0..8u64 {
+            dyn_map.insert(Box::new(ConcreteDynKey(i)), Box::new(i * 10));
+        }
+        let q3: &dyn DynKey = &ConcreteDynKey(3);
+        assert!(dyn_map.contains_key(q3));
+        assert_eq!(**dyn_map.get(q3).unwrap(), 30);
+        **dyn_map.get_mut(q3).unwrap() = 33;
+        assert_eq!(*dyn_map.remove(q3).unwrap(), 33);
+        dyn_map.verify_invariants();
+
+        // Interior mutability (`Cell`) inside keys alongside simultaneous `IterMut` borrows.
+        #[derive(Eq)]
+        struct CellKey {
+            id: u32,
+            hits: Cell<u32>,
+        }
+        impl PartialEq for CellKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Hash for CellKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.id.hash(state);
+            }
+        }
+        let mut cell_map = CompactHashMap::new();
+        for i in 0..12u32 {
+            cell_map.insert(
+                CellKey {
+                    id: i,
+                    hits: Cell::new(i),
+                },
+                Box::new(i * 100),
+            );
+        }
+        let held: Vec<(&CellKey, &mut Box<u32>)> = cell_map.iter_mut().collect();
+        for (k, v) in held.into_iter().rev() {
+            k.hits.set(k.hits.get() + 1);
+            **v += k.id;
+        }
+        for i in 0..12u32 {
+            let probe = CellKey {
+                id: i,
+                hits: Cell::new(0),
+            };
+            let (k, v) = cell_map.get_key_value(&probe).unwrap();
+            assert_eq!(k.hits.get(), i + 1);
+            assert_eq!(**v, i * 101);
+        }
+    }
+
+    #[test]
+    fn tombstone_rehash_threshold_overflow_free_32bit_and_capacity() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+
+        assert_send::<Iter<'static, u32, u32>>();
+        assert_sync::<Iter<'static, u32, u32>>();
+        assert_send::<IterMut<'static, u32, std::cell::Cell<u32>>>();
+        assert_sync::<IterMut<'static, u32, u32>>();
+        assert_send::<Drain<'static, u32, u32>>();
+        assert_sync::<Drain<'static, u32, u32>>();
+        assert_send::<Keys<'static, u32, u32>>();
+        assert_sync::<Values<'static, u32, u32>>();
+        assert_send::<ValuesMut<'static, u32, std::cell::Cell<u32>>>();
+        assert_send::<SetIter<'static, u32>>();
+        assert_sync::<SetDrain<'static, u32>>();
+
+        let max32 = 1usize << 30;
+        let max_load_32 = max_load(max32);
+        assert!(should_rehash_in_place_with_max(0, 4, max32));
+        assert!(should_rehash_in_place_with_max(2, 4, max32));
+        assert!(!should_rehash_in_place_with_max(3, 4, max32));
+        assert!(should_rehash_in_place_with_max(4, 8, max32));
+        assert!(!should_rehash_in_place_with_max(5, 8, max32));
+        // Previously saturated both sides to `u32::MAX` under 32-bit `saturating_mul`.
+        assert!(should_rehash_in_place_with_max(536_870_912, max32, max32));
+        assert!(should_rehash_in_place_with_max(671_088_639, max32, max32));
+        assert!(should_rehash_in_place_with_max(671_088_640, max32, max32));
+        assert!(should_rehash_in_place_with_max(
+            max_load_32 - 1,
+            max32,
+            max32
+        ));
+        assert!(!should_rehash_in_place_with_max(max_load_32, max32, max32));
+
+        let mut map = CompactHashMap::with_capacity(4);
+        assert_eq!(map.raw.cap(), 8);
+        for i in 0..7usize {
+            map.insert(i, i);
+        }
+        assert_eq!(map.capacity(), 7);
+        for i in 0..5usize {
+            map.remove(&i);
+        }
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.capacity(), map.raw.len + map.raw.growth_left);
+        assert_eq!(map.capacity(), 2);
+        // Trigger `growth_left == 0` rehash while `len < 5/8 * cap`: must rehash in place at cap=8.
+        map.insert(100, 100);
+        assert_eq!(map.raw.cap(), 8);
+        assert_eq!(map.capacity(), 7);
+        map.verify_invariants();
     }
 }

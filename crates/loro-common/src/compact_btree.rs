@@ -935,7 +935,11 @@ impl<K: Ord, V> CompactBTreeMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.remove_entry(key).map(|(_, v)| v)
+        self.remove_entry(key).map(|(k, v)| {
+            // Drop `k` before moving `v` into the return slot so a panic in `K::drop` drops `v`.
+            drop(k);
+            v
+        })
     }
 
     pub fn remove_entry<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<(K, V)>
@@ -1259,7 +1263,9 @@ impl<'a, K, V> OccupiedEntry<'a, K, V> {
 
     #[inline]
     pub fn remove(self) -> V {
-        self.remove_entry().1
+        let (k, v) = self.remove_entry();
+        drop(k);
+        v
     }
 }
 
@@ -1290,6 +1296,11 @@ struct MutCursor<'a, K: 'a, V: 'a> {
     back: u32,
     _marker: PhantomData<&'a mut [Slot<K, V>]>,
 }
+
+// SAFETY: `MutCursor` yields `&K` (requires `K: Sync`) and exclusive `&mut V` (requires `V: Send`).
+unsafe impl<K: Sync, V: Send> Send for MutCursor<'_, K, V> {}
+// SAFETY: `&MutCursor` exposes no interior mutability.
+unsafe impl<K: Sync, V: Sync> Sync for MutCursor<'_, K, V> {}
 
 impl<'a, K, V> MutCursor<'a, K, V> {
     #[inline]
@@ -1643,7 +1654,10 @@ impl<K, V> Iterator for IntoKeys<K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, _)| k)
+        self.inner.next().map(|(k, v)| {
+            drop(v);
+            k
+        })
     }
 
     #[inline]
@@ -1655,7 +1669,10 @@ impl<K, V> Iterator for IntoKeys<K, V> {
 impl<K, V> DoubleEndedIterator for IntoKeys<K, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(k, _)| k)
+        self.inner.next_back().map(|(k, v)| {
+            drop(v);
+            k
+        })
     }
 }
 
@@ -1671,7 +1688,10 @@ impl<K, V> Iterator for IntoValues<K, V> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
+        self.inner.next().map(|(k, v)| {
+            drop(k);
+            v
+        })
     }
 
     #[inline]
@@ -1683,7 +1703,10 @@ impl<K, V> Iterator for IntoValues<K, V> {
 impl<K, V> DoubleEndedIterator for IntoValues<K, V> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(_, v)| v)
+        self.inner.next_back().map(|(k, v)| {
+            drop(k);
+            v
+        })
     }
 }
 
@@ -2441,10 +2464,18 @@ mod tests {
     fn miri_broken_ord_range_mut_disjoint_borrows() {
         use std::cell::Cell;
 
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum Role {
+            Node,
+            Lo,
+            Hi,
+        }
+
         #[derive(Eq, PartialEq)]
         struct WeirdKey {
             val: i32,
-            invert: Cell<bool>,
+            role: Role,
+            cross: Cell<bool>,
         }
         impl PartialOrd for WeirdKey {
             fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
@@ -2453,11 +2484,13 @@ mod tests {
         }
         impl Ord for WeirdKey {
             fn cmp(&self, other: &Self) -> Ordering {
-                let ord = self.val.cmp(&other.val);
-                if self.invert.get() || other.invert.get() {
-                    ord.reverse()
-                } else {
-                    ord
+                match (self.role, other.role) {
+                    (Role::Lo, Role::Hi) => Ordering::Less,
+                    (Role::Hi, Role::Lo) => Ordering::Greater,
+                    (Role::Node, Role::Node) if self.cross.get() || other.cross.get() => {
+                        self.val.cmp(&other.val).reverse()
+                    }
+                    _ => self.val.cmp(&other.val),
                 }
             }
         }
@@ -2467,43 +2500,63 @@ mod tests {
             map.insert(
                 WeirdKey {
                     val: i,
-                    invert: Cell::new(false),
+                    role: Role::Node,
+                    cross: Cell::new(false),
                 },
                 Box::new(i),
             );
         }
-        // Flip ordering via `Cell` so `range_bounds` computes `front > back` in tree order.
+        // Enable `cross` after insertion so `range_bounds(&lo..=&hi)` resolves
+        // `front = rank 11` and `back = rank 4` with `cmp_nodes(front, back) == Less`.
         for k in map.keys() {
-            k.invert.set(true);
+            k.cross.set(true);
         }
         let lo = WeirdKey {
-            val: 2,
-            invert: Cell::new(false),
+            val: 11,
+            role: Role::Lo,
+            cross: Cell::new(false),
         };
         let hi = WeirdKey {
-            val: 10,
-            invert: Cell::new(false),
+            val: 4,
+            role: Role::Hi,
+            cross: Cell::new(false),
         };
         let mut refs: Vec<(&WeirdKey, &mut Box<i32>)> = Vec::new();
         {
             let mut rm = map.range_mut(&lo..=&hi);
-            for step in 0..40 {
-                let item = if step % 2 == 0 {
-                    rm.next()
-                } else {
-                    rm.next_back()
-                };
-                match item {
-                    Some(pair) => refs.push(pair),
-                    None => break,
+            loop {
+                let mut progressed = false;
+                if let Some(pair) = rm.next() {
+                    refs.push(pair);
+                    progressed = true;
+                }
+                if let Some(pair) = rm.next_back() {
+                    refs.push(pair);
+                    progressed = true;
+                }
+                if !progressed {
+                    break;
                 }
             }
+            assert!(rm.next().is_none());
+            assert!(rm.next_back().is_none());
         }
+        let visited: Vec<i32> = refs.iter().map(|(k, _)| k.val).collect();
+        assert_eq!(visited, vec![11, 4, 12, 3, 13, 2, 14, 1, 0]);
         for (_, v) in refs.into_iter().rev() {
             **v += 7;
         }
         for k in map.keys() {
-            k.invert.set(false);
+            k.cross.set(false);
+        }
+        for i in 0..15 {
+            let expected = i + if !(5..=10).contains(&i) { 7 } else { 0 };
+            let probe = WeirdKey {
+                val: i,
+                role: Role::Node,
+                cross: Cell::new(false),
+            };
+            assert_eq!(**map.get(&probe).unwrap(), expected);
         }
     }
 
@@ -2643,5 +2696,126 @@ mod tests {
         assert!(res.is_err());
         map.verify_rb_invariants();
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn miri_btree_return_slot_drop_panic_no_leak() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+
+        assert_send::<IterMut<'static, i32, Cell<i32>>>();
+        assert_sync::<IterMut<'static, i32, i32>>();
+        assert_send::<RangeMut<'static, i32, Cell<i32>>>();
+        assert_sync::<RangeMut<'static, i32, i32>>();
+        assert_send::<ValuesMut<'static, i32, Cell<i32>>>();
+        assert_sync::<ValuesMut<'static, i32, i32>>();
+
+        struct PanicDropKey {
+            id: i32,
+            arm: Rc<Cell<bool>>,
+        }
+        impl PartialEq for PanicDropKey {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Eq for PanicDropKey {}
+        impl PartialOrd for PanicDropKey {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for PanicDropKey {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.id.cmp(&other.id)
+            }
+        }
+        impl Drop for PanicDropKey {
+            fn drop(&mut self) {
+                if self.arm.replace(false) {
+                    panic!("panic in PanicDropKey::drop");
+                }
+            }
+        }
+
+        struct PanicDropVal(Rc<Cell<bool>>);
+        impl Drop for PanicDropVal {
+            fn drop(&mut self) {
+                if self.0.replace(false) {
+                    panic!("panic in PanicDropVal::drop");
+                }
+            }
+        }
+
+        let arm = Rc::new(Cell::new(false));
+        let mut map = CompactBTreeMap::new();
+        map.insert(
+            PanicDropKey {
+                id: 1,
+                arm: arm.clone(),
+            },
+            Box::new(111i32),
+        );
+        arm.set(true);
+        let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            map.remove(&PanicDropKey {
+                id: 1,
+                arm: Rc::new(Cell::new(false)),
+            })
+        }));
+        assert!(r1.is_err());
+        map.verify_rb_invariants();
+
+        map.insert(
+            PanicDropKey {
+                id: 2,
+                arm: arm.clone(),
+            },
+            Box::new(222i32),
+        );
+        let entry = match map.entry(PanicDropKey {
+            id: 2,
+            arm: Rc::new(Cell::new(false)),
+        }) {
+            Entry::Occupied(o) => o,
+            Entry::Vacant(_) => unreachable!(),
+        };
+        arm.set(true);
+        let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || entry.remove()));
+        assert!(r2.is_err());
+        map.verify_rb_invariants();
+
+        let mut map_v = CompactBTreeMap::new();
+        map_v.insert(
+            PanicDropKey {
+                id: 3,
+                arm: arm.clone(),
+            },
+            Box::new(333i32),
+        );
+        map_v.insert(
+            PanicDropKey {
+                id: 4,
+                arm: arm.clone(),
+            },
+            Box::new(444i32),
+        );
+        let mut iv = map_v.into_values();
+        arm.set(true);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iv.next()));
+        arm.set(true);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iv.next_back()));
+
+        let mut map_k = CompactBTreeMap::new();
+        map_k.insert(Box::new(555i32), PanicDropVal(arm.clone()));
+        map_k.insert(Box::new(666i32), PanicDropVal(arm.clone()));
+        let mut ik = map_k.into_keys();
+        arm.set(true);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ik.next()));
+        arm.set(true);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ik.next_back()));
     }
 }
