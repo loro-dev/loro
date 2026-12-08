@@ -21,7 +21,8 @@ on the character (`StyleValue::winner`: highest lamport, then peer):
    decide: the key is set to the latest covering op outside the step, or to no
    style. This write is not left to the diff: it is a separate mark per range
    and restored op (`StyleMark`, applied in the step's transaction by
-   `apply_style_marks` before the diff), and the diff's write of the key is
+   `apply_style_marks` before the native plans, which may remove a marked
+   text's container, and before the diff), and the diff's write of the key is
    dropped. Each mark is applied with its restored op announced to the
    transaction (`Transaction::with_restores`), so the `StyleStart` it writes is
    logged as restoring that op.

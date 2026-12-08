@@ -61,13 +61,14 @@ fn redo_deletion_of_marked_text_in_movable_list() {
     let (doc, list, mut undo) = setup();
     add_block(&list);
     doc.commit();
+    let created = rich_value(&list);
     list.delete(0, 1).unwrap();
     doc.commit();
     assert!(undo.undo().unwrap());
     assert!(undo.redo().unwrap());
     assert_eq!(list.len(), 0);
     assert!(undo.undo().unwrap());
-    assert_eq!(list.len(), 1);
+    assert_eq!(rich_value(&list), created);
 }
 
 #[test]

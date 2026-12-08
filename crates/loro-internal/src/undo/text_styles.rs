@@ -158,7 +158,8 @@ pub(crate) fn restyle_text_diffs(
     writes
 }
 
-/// Apply the step's own style writes in its transaction, before its positional
+/// Apply the step's own style writes in its transaction, before the native
+/// plans, which may remove a marked text's container, and before its positional
 /// diff (marks do not move event positions, so the diff still applies). A mark
 /// that writes an op makes it the winner of its key on its range: the
 /// transaction records which op it restored (a mark's first op is its

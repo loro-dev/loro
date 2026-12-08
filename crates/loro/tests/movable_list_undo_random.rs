@@ -1,5 +1,12 @@
-use loro::{ExportMode, LoroDoc, LoroMap, UndoManager};
+use loro::{ExportMode, LoroDoc, LoroMap, LoroText, UndoManager};
 use rand::{rngs::StdRng, Rng, SeedableRng};
+
+// Adds no random draws, so each seed keeps its sequence of list actions.
+fn add_marked_text(map: &LoroMap, step: i32) {
+    let text = map.insert_container("text", LoroText::new()).unwrap();
+    text.insert(0, "marked").unwrap();
+    text.mark(0..4, "bold", step).unwrap();
+}
 
 fn run(seed: u64) {
     let docs: Vec<_> = (1..=3)
@@ -40,10 +47,11 @@ fn run(seed: u64) {
         match action {
             0 => list.insert(random.gen_range(0..=n), step).unwrap(),
             1 => {
-                list.insert_container(random.gen_range(0..=n), LoroMap::new())
-                    .unwrap()
-                    .insert("value", step)
+                let map = list
+                    .insert_container(random.gen_range(0..=n), LoroMap::new())
                     .unwrap();
+                map.insert("value", step).unwrap();
+                add_marked_text(&map, step);
             }
             2 if n > 0 => list.delete(random.gen_range(0..n), 1).unwrap(),
             3 if n > 0 => list
@@ -51,10 +59,11 @@ fn run(seed: u64) {
                 .unwrap(),
             4 if n > 0 => list.set(random.gen_range(0..n), step).unwrap(),
             5 if n > 0 => {
-                list.set_container(random.gen_range(0..n), LoroMap::new())
-                    .unwrap()
-                    .insert("replacement", step)
+                let map = list
+                    .set_container(random.gen_range(0..n), LoroMap::new())
                     .unwrap();
+                map.insert("replacement", step).unwrap();
+                add_marked_text(&map, step);
             }
             6 if n > 0 => {
                 if let Some(map) = list
@@ -63,6 +72,13 @@ fn run(seed: u64) {
                     .and_then(|c| c.into_map().ok())
                 {
                     map.insert("edit", step).unwrap();
+                    if let Some(text) = map
+                        .get("text")
+                        .and_then(|v| v.into_container().ok())
+                        .and_then(|c| c.into_text().ok())
+                    {
+                        text.mark(1..5, "highlight", step).unwrap();
+                    }
                 }
             }
             7 => {
