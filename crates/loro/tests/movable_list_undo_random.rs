@@ -8,7 +8,7 @@ fn add_marked_text(map: &LoroMap, step: i32) {
     text.mark(0..4, "bold", step).unwrap();
 }
 
-fn run(seed: u64) {
+fn run(seed: u64, marked_texts: bool) {
     let docs: Vec<_> = (1..=3)
         .map(|peer| {
             let doc = LoroDoc::new();
@@ -51,7 +51,9 @@ fn run(seed: u64) {
                     .insert_container(random.gen_range(0..=n), LoroMap::new())
                     .unwrap();
                 map.insert("value", step).unwrap();
-                add_marked_text(&map, step);
+                if marked_texts {
+                    add_marked_text(&map, step);
+                }
             }
             2 if n > 0 => list.delete(random.gen_range(0..n), 1).unwrap(),
             3 if n > 0 => list
@@ -63,7 +65,9 @@ fn run(seed: u64) {
                     .set_container(random.gen_range(0..n), LoroMap::new())
                     .unwrap();
                 map.insert("replacement", step).unwrap();
-                add_marked_text(&map, step);
+                if marked_texts {
+                    add_marked_text(&map, step);
+                }
             }
             6 if n > 0 => {
                 if let Some(map) = list
@@ -130,13 +134,15 @@ fn run(seed: u64) {
 fn three_peer_sync_move_set_undo_redo_with_scalar_and_map_values() {
     if let Ok(count) = std::env::var("LORO_UNDO_RANDOM_SEEDS") {
         for seed in 0..count.parse::<u64>().unwrap() {
-            run(seed);
+            run(seed, false);
+            run(seed, true);
         }
     } else {
         // 740: an earlier undo recreated a map child that was deleted again before
         // this undo wrote to it (see context/undo-atomicity.md).
         for seed in [0, 1, 2, 3, 17, 203, 740, 1340] {
-            run(seed);
+            run(seed, false);
+            run(seed, true);
         }
     }
 }
