@@ -2168,6 +2168,9 @@ impl LoroDoc {
             // Each op the step writes to restore a value is logged with the
             // op it restores (context/undo-log.md, "Provenance on restore").
             transaction.record_restores(std::mem::take(&mut tree_restores));
+            // Style ranges were decided on the pre-step text. Apply them
+            // before a native list plan can hide their container (#1394).
+            crate::undo::text_styles::apply_style_marks(self, transaction, &decided.styles)?;
             let ids: Vec<_> = diff
                 .order
                 .iter()
@@ -2193,9 +2196,6 @@ impl LoroDoc {
                 diff.cid_to_events.remove(&cid);
             }
             diff.order.retain(|id| diff.cid_to_events.contains_key(id));
-            // Text styles the step writes back, one op per restored op
-            // (context/undo-text-styles.md)
-            crate::undo::text_styles::apply_style_marks(self, transaction, &decided.styles)?;
             Ok(())
         })();
         let (options, txn) = barrier.into_parts();
