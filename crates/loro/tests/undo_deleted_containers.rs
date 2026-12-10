@@ -1,5 +1,8 @@
-use loro::{LoroDoc, LoroMap, LoroText, ToJson, UndoManager};
+use loro::{
+    ContainerTrait, EventTriggerKind, ExportMode, LoroDoc, LoroMap, LoroText, ToJson, UndoManager,
+};
 use serde_json::json;
+use std::sync::Arc;
 
 #[test]
 fn undo_creating_a_movable_list_child_with_marked_text() {
@@ -65,4 +68,81 @@ fn redo_deleting_a_movable_list_child_with_marked_text() {
     assert_eq!(list.len(), 1);
     assert!(undo.redo().unwrap());
     assert!(list.is_empty());
+}
+
+#[test]
+fn undo_typing_at_the_end_of_a_deleted_tree_node() {
+    undo_typing_in_a_deleted_tree_node(3, false);
+}
+
+#[test]
+fn undo_typing_in_the_middle_of_a_deleted_tree_node() {
+    undo_typing_in_a_deleted_tree_node(2, false);
+}
+
+#[test]
+fn undo_typing_in_a_deleted_tree_node_after_import_while_detached() {
+    undo_typing_in_a_deleted_tree_node(3, true);
+}
+
+fn undo_typing_in_a_deleted_tree_node(insert_at: usize, detached: bool) {
+    for same_step in [true, false] {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(1).unwrap();
+        let tree = doc.get_tree("tree");
+        let node = tree.create(None).unwrap();
+        let text = tree
+            .get_meta(node)
+            .unwrap()
+            .insert_container("text", LoroText::new())
+            .unwrap();
+        text.insert(0, "abc").unwrap();
+        doc.commit();
+
+        let remote = doc.fork();
+        remote.set_peer_id(2).unwrap();
+        let remote_text = remote.get_text(text.id());
+        let mut undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        text.insert(insert_at, "X").unwrap();
+        if !same_step {
+            doc.commit();
+        }
+        tree.delete(node).unwrap();
+        doc.commit();
+
+        let text_id = text.id();
+        let _sub = doc.subscribe_root(Arc::new(move |event| {
+            if event.triggered_by == EventTriggerKind::Import {
+                assert!(event.events.iter().all(|diff| *diff.target != text_id));
+            }
+        }));
+        if detached {
+            undo.pause();
+            doc.detach();
+        }
+        remote_text.delete(0, 1).unwrap();
+        remote.commit();
+        doc.import(&remote.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
+            .unwrap();
+        if detached {
+            doc.try_checkout_to_latest().unwrap();
+            undo.resume();
+        }
+
+        assert!(undo.undo().unwrap());
+        assert!(!tree.is_node_deleted(&node).unwrap());
+        if !same_step {
+            assert_eq!(text.to_string(), if insert_at == 3 { "bcX" } else { "bXc" });
+            assert!(undo.undo().unwrap());
+        }
+        assert_eq!(text.to_string(), "bc");
+        assert!(undo.redo().unwrap());
+        if same_step {
+            assert!(undo.undo().unwrap());
+            assert_eq!(text.to_string(), "bc");
+        } else {
+            assert_eq!(text.to_string(), if insert_at == 3 { "bcX" } else { "bXc" });
+        }
+    }
 }

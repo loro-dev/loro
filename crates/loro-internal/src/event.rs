@@ -122,6 +122,22 @@ pub struct DiffEvent<'a> {
     pub event_meta: &'a DocDiff,
 }
 
+impl<'a> DiffEvent<'a> {
+    pub(crate) fn changes_for_undo(&self) -> Cow<'a, [&'a ContainerDiff]> {
+        if self.event_meta.hidden_changes.is_empty() {
+            Cow::Borrowed(self.events)
+        } else {
+            Cow::Owned(
+                self.events
+                    .iter()
+                    .copied()
+                    .chain(&self.event_meta.hidden_changes)
+                    .collect(),
+            )
+        }
+    }
+}
+
 /// It's the exposed event type.
 /// It's exposed to the user. The user can use this to apply the diff to their local state.
 ///
@@ -139,6 +155,9 @@ pub struct DocDiff {
     pub origin: InternalString,
     pub by: EventTriggerKind,
     pub diff: Vec<ContainerDiff>,
+    /// Changes below a hidden container, without a public event path. An undo
+    /// may make the container visible again without recreating its contents.
+    pub(crate) hidden_changes: Vec<ContainerDiff>,
     /// The inverse of the local commits in this event, when an undo manager
     /// asked for it and they are contiguous. See [`crate::undo::LocalInverse`].
     pub(crate) local_inverse: Option<std::sync::Arc<crate::undo::LocalInverse>>,

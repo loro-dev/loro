@@ -2807,6 +2807,7 @@ impl DocState {
                         path,
                         kept: container_diff.kept,
                     }],
+                    hidden_changes: Vec::new(),
                     local_inverse: diff0.local_inverse,
                 };
             }
@@ -2814,6 +2815,12 @@ impl DocState {
 
         let triggered_by = diffs[0].by;
         debug_assert!(diffs.iter().all(|x| x.by == triggered_by));
+        let track_hidden = self.record_changes_only
+            || (triggered_by != EventTriggerKind::Checkout
+                && self
+                    .doc
+                    .upgrade()
+                    .is_some_and(|doc| doc.active_undo_managers.load(Ordering::Acquire) > 0));
         let mut containers = FxHashMap::default();
         let to = (*diffs.last().unwrap().new_version).to_owned();
         let origin = diffs[0].origin.clone();
@@ -2838,7 +2845,9 @@ impl DocState {
                             && self.is_hidden_only_by_mergeable_edges(container_diff.idx))
                         .then(Vec::new)
                     });
-                    if let Some(path) = path {
+                    if path.is_some()
+                        || (track_hidden && self.presence(container_diff.idx) == Presence::Hidden)
+                    {
                         containers.insert(
                             container_diff.idx,
                             (container_diff.diff, container_diff.kept, path),
@@ -2886,20 +2895,28 @@ impl DocState {
                 };
             }
         }
+        let mut hidden_changes = Vec::new();
         let mut diff: Vec<_> = containers
             .into_iter()
-            .map(|(container, (diff, kept, path))| {
+            .filter_map(|(container, (diff, kept, path))| {
                 let idx = container;
                 let id = self.arena.get_container_id(idx).unwrap();
                 let is_unknown = id.is_unknown();
 
-                ContainerDiff {
+                let hidden = path.is_none();
+                let item = ContainerDiff {
                     id,
                     idx,
                     diff: diff.into_external().unwrap(),
                     is_unknown,
-                    path,
+                    path: path.unwrap_or_default(),
                     kept,
+                };
+                if hidden {
+                    hidden_changes.push(item);
+                    None
+                } else {
+                    Some(item)
                 }
             })
             .collect();
@@ -2927,6 +2944,7 @@ impl DocState {
             origin,
             by: triggered_by,
             diff,
+            hidden_changes,
             local_inverse,
         }
     }

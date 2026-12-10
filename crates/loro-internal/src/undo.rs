@@ -154,6 +154,15 @@ impl DiffBatch {
         })
     }
 
+    /// Unlike an inverse being applied, a stack's rebase must account for
+    /// changes to containers that aren't visible at the end of the stretch.
+    fn from_changes_including_hidden(mut diff: Vec<DocDiff>) -> Self {
+        for event in &mut diff {
+            event.diff.append(&mut event.hidden_changes);
+        }
+        Self::from_changes(diff)
+    }
+
     fn prepare_compose(&mut self, other: &Self) -> bool {
         if other.cid_to_events.is_empty() {
             return false;
@@ -2116,9 +2125,10 @@ impl UndoManagerInner {
             .as_ref()
             .and_then(|e| e.event_meta.local_inverse.clone())
             .filter(|inv| inv.span.counter == span);
+        let changes = event.as_ref().map(DiffEvent::changes_for_undo);
 
-        if let (Some(group), Some(ev)) = (&mut this.borrow_mut().group, event.as_ref()) {
-            for item in ev.events {
+        if let (Some(group), Some(changes)) = (&mut this.borrow_mut().group, changes.as_deref()) {
+            for item in changes {
                 if !group.affected_cids.contains(&item.id) {
                     group.affected_cids.insert(item.id.clone());
                 }
@@ -2130,10 +2140,10 @@ impl UndoManagerInner {
             let mut this = this.borrow_mut();
             let this: &mut Self = &mut this;
             if !this.undo_stack.is_empty() && this.group_should_merge(previous) {
-                if let Some(ev) = event.as_ref() {
+                if let Some(changes) = changes.as_deref() {
                     if this.undo_stack.try_merge_top_from_events(
                         span,
-                        ev.events,
+                        changes,
                         inverse.as_ref(),
                         this.group.as_ref(),
                     ) {
@@ -2144,9 +2154,11 @@ impl UndoManagerInner {
             }
         }
 
-        let affected_cids: FxHashSet<ContainerID> = event
+        let affected_cids: FxHashSet<ContainerID> = changes
+            .as_deref()
+            .unwrap_or_default()
             .iter()
-            .flat_map(|e| e.events.iter().map(|item| item.id.clone()))
+            .map(|item| item.id.clone())
             .collect();
 
         let now = now.unwrap_or_else(|| get_sys_timestamp() as Timestamp);
@@ -2347,7 +2359,7 @@ impl UndoManager {
     fn catch_up(&self) -> LoroResult<()> {
         let now = self.doc.state_frontiers();
         let read = |from: &Frontiers, to: &Frontiers| {
-            Ok::<_, LoroError>(DiffBatch::from_changes(
+            Ok::<_, LoroError>(DiffBatch::from_changes_including_hidden(
                 self.doc.diff_events(from, to, true)?,
             ))
         };
@@ -2551,7 +2563,7 @@ impl UndoManager {
                         // does not fold these edits into its span.
                         let mut inner = lock.borrow_mut();
                         let remap = remap_containers_local.lock();
-                        inner.compose_remote_event(event.events, &remap);
+                        inner.compose_remote_event(&event.changes_for_undo(), &remap);
                         inner.next_counter = id.counter + 1;
                     } else {
                         UndoManagerInner::record_checkpoint(&lock, id.counter + 1, Some(event));
@@ -2572,9 +2584,10 @@ impl UndoManager {
 
                 {
                     let remap = remap_containers_clone.lock();
-                    let is_import_disjoint = inner.is_disjoint_with_group(event.events);
+                    let changes = event.changes_for_undo();
+                    let is_import_disjoint = inner.is_disjoint_with_group(&changes);
 
-                    inner.compose_remote_event(event.events, &remap);
+                    inner.compose_remote_event(&changes, &remap);
 
                     // If the import is not disjoint, we end the active group
                     // all subsequent changes will be new undo items
