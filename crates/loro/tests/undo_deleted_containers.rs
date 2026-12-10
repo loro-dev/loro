@@ -1,5 +1,6 @@
 use loro::{
-    ContainerTrait, EventTriggerKind, ExportMode, LoroDoc, LoroMap, LoroText, ToJson, UndoManager,
+    ContainerTrait, EventTriggerKind, ExportMode, LoroDoc, LoroList, LoroMap, LoroMovableList,
+    LoroText, ToJson, UndoManager,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -146,3 +147,52 @@ fn undo_typing_in_a_deleted_tree_node(insert_at: usize, detached: bool) {
         }
     }
 }
+
+macro_rules! undo_edit_in_recreated_child {
+    ($name:ident, $list:ident) => {
+        #[test]
+        fn $name() {
+            let doc = LoroDoc::new();
+            doc.set_peer_id(1).unwrap();
+            let list = doc.get_map("root").insert_container("list", $list::new()).unwrap();
+            doc.commit();
+            let mut undo = UndoManager::new(&doc);
+            undo.set_merge_interval(0);
+
+            let text = list
+                .insert_container(0, LoroMap::new())
+                .unwrap()
+                .insert_container("text", LoroText::new())
+                .unwrap();
+            text.insert(0, "abcdef").unwrap();
+            doc.commit();
+            text.delete(1, 1).unwrap();
+            doc.commit();
+            list.delete(0, 1).unwrap();
+            doc.commit();
+
+            let value = || list.get_deep_value().to_json_value();
+            for _ in 0..2 {
+                assert!(undo.undo().unwrap());
+                assert_eq!(value(), json!([{"text": "acdef"}]));
+                assert!(undo.redo().unwrap());
+                assert_eq!(value(), json!([]));
+            }
+            assert!(undo.undo().unwrap());
+            assert_eq!(value(), json!([{"text": "acdef"}]));
+
+            assert!(undo.undo().unwrap());
+            assert_eq!(value(), json!([{"text": "abcdef"}]));
+            assert!(undo.redo().unwrap());
+            assert_eq!(value(), json!([{"text": "acdef"}]));
+            assert!(undo.undo().unwrap());
+            assert_eq!(value(), json!([{"text": "abcdef"}]));
+            assert!(undo.undo().unwrap());
+            assert_eq!(value(), json!([]));
+            assert!(!undo.can_undo());
+        }
+    };
+}
+
+undo_edit_in_recreated_child!(undo_edit_in_recreated_list_child, LoroList);
+undo_edit_in_recreated_child!(undo_edit_in_recreated_movable_list_child, LoroMovableList);

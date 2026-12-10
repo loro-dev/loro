@@ -8,7 +8,7 @@
 //! - the original is dead now;
 //! - the copy was made after the step's own ops;
 //! - the copy sits where the original's holder leads: in the same container,
-//!   or in the copy of it that the step follows.
+//!   or at a hop in the holder's copy chain that the step follows.
 //!
 //! Why: a remote edit can bring an original back (a concurrent move revives a
 //! movable-list element and its child, a tree node returns with everything
@@ -161,9 +161,9 @@ impl<'a> ContainerView<'a> {
     ///   its creating op's; a mergeable copy has a derived id and no age);
     /// - the original is dead;
     /// - the copy sits where the original's holder leads: in the same
-    ///   container, or in the copy of it that this view follows. When a
-    ///   container is copied, so is everything below it. If the container
-    ///   itself came back, the copies below belong to its copy: a tree node
+    ///   container, or at a hop in the holder's copy chain that this view
+    ///   follows. When a container is copied, so is everything below it. If
+    ///   the container itself came back, the copies below belong to its copy: a tree node
     ///   that a peer deletes in the revived tree is dead, but its copy is a
     ///   node of the other tree
     ///   (`undo_of_an_old_tree_move_after_the_original_tree_was_revived`).
@@ -189,10 +189,25 @@ impl<'a> ContainerView<'a> {
         let (Some(of_original), Some(of_copy)) = (holder(original), holder(copy)) else {
             return true;
         };
-        of_original == of_copy
-            || arena
-                .idx_to_id(of_original)
-                .is_some_and(|id| arena.id_to_idx(resolve(&self.map, &id)) == Some(of_copy))
+        if of_original == of_copy {
+            return true;
+        }
+        let (Some(original_holder), Some(copy_holder)) =
+            (arena.idx_to_id(of_original), arena.idx_to_id(of_copy))
+        else {
+            return false;
+        };
+        let mut holder = &original_holder;
+        // Match each child copy to a holder the view followed, not
+        // just to the final holder. With A -> B -> C for both the child
+        // and holder, the child's A -> B is valid even though B is dead.
+        while let Some(next) = self.map.get(holder) {
+            if next == &copy_holder {
+                return true;
+            }
+            holder = next;
+        }
+        false
     }
 
     /// [`Self::cover`] for every container `diff` names: its entries, the

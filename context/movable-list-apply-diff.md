@@ -1,6 +1,6 @@
 # Movable List `apply_diff` and Undo
 
-Verified against code 2026-11-30 (remaps: after the lazy-remap refactor).
+Verified against code 2026-12-11.
 
 `MovableListHandler::apply_delta`
 (`crates/loro-internal/src/handler/movable_list_apply_delta.rs`) turns a list
@@ -120,7 +120,11 @@ follows `original -> copy` only if all of these hold:
 
 3. **The copy sits where the original's holder leads** (containers,
    `ContainerView::follows`): in the same container as the original, or in
-   the copy of it that the step follows. A copied container's children are
+   a container on the holder's followed copy chain. After repeated undo/redo
+   of a deletion, the child's intermediate copy is valid even though its
+   holder is not the final copy. This lets older steps reach the newest
+   child without following copies outside the chosen holder chain (#1396).
+   A copied container's children are
    copies too. When the container itself came back, those belong to its copy:
    a tree node a peer deletes in a revived tree is dead (rule 1 holds), but
    its copy is a node of the *other* tree. Following it made an older step's
