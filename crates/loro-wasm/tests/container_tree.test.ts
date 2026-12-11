@@ -44,6 +44,25 @@ function ids(node: ContainerTreeNode): string[] {
   return [node.cid];
 }
 
+function countPrototypeSetterCalls<T>(
+  proto: object,
+  key: PropertyKey,
+  run: () => T,
+): { calls: number; result: T } {
+  let calls = 0;
+  Object.defineProperty(proto, key, {
+    configurable: true,
+    set() {
+      calls++;
+    },
+  });
+  try {
+    return { calls, result: run() };
+  } finally {
+    delete (proto as Record<PropertyKey, unknown>)[key];
+  }
+}
+
 describe("toContainerTree", () => {
   it("distinguishes containers from opaque values and preserves exact IDs", () => {
     const d = new LoroDoc();
@@ -157,21 +176,12 @@ describe("toContainerTree", () => {
     const m = d.getMap("root");
     m.set("__container_tree_probe", "data");
     m.set("array", [1, 2]);
-    let calls = 0;
     const vv = d.version().encode();
-    Object.defineProperty(Object.prototype, "__container_tree_probe", {
-      configurable: true,
-      set() {
-        calls++;
-      },
-    });
-    let result: ReturnType<LoroDoc["toContainerTree"]>;
-    try {
-      result = d.toContainerTree();
-    } finally {
-      delete (Object.prototype as Record<string, unknown>)
-        .__container_tree_probe;
-    }
+    const { calls, result } = countPrototypeSetterCalls(
+      Object.prototype,
+      "__container_tree_probe",
+      () => d.toContainerTree(),
+    );
     expect(calls).toBe(0);
     expect(d.version().encode()).toEqual(vv);
     expect(project((result as Record<string, ContainerNode>).root)).toEqual(
@@ -194,19 +204,11 @@ describe("toContainerTree", () => {
   it("constructs dense arrays without invoking inherited index setters", () => {
     const d = new LoroDoc();
     d.getList("list").push([1, 2]);
-    let calls = 0;
-    let result: unknown;
-    Object.defineProperty(Array.prototype, "0", {
-      configurable: true,
-      set() {
-        calls++;
-      },
-    });
-    try {
-      result = d.toContainerTree();
-    } finally {
-      delete (Array.prototype as unknown as Record<string, unknown>)["0"];
-    }
+    const { calls, result } = countPrototypeSetterCalls(
+      Array.prototype,
+      "0",
+      () => d.toContainerTree(),
+    );
     expect(calls).toBe(0);
     expect(result).toEqual({
       list: {

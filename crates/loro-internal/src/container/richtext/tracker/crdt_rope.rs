@@ -24,7 +24,7 @@ pub(super) struct CrdtRope {
 }
 
 pub(super) struct InsertResult {
-    #[allow(unused)]
+    #[cfg(test)]
     pub content: FugueSpan,
     pub leaf: LeafIndex,
     pub splitted: SplittedLeaves,
@@ -102,6 +102,7 @@ impl CrdtRope {
             assert_eq!(pos, 0);
             let leaf = self.tree.push(content).leaf;
             return InsertResult {
+                #[cfg(test)]
                 content,
                 leaf,
                 splitted: SplittedLeaves::default(),
@@ -286,6 +287,7 @@ impl CrdtRope {
             generic_btree::SplitBias::KeepLarger,
         );
         InsertResult {
+            #[cfg(test)]
             content,
             leaf: cursor.leaf,
             splitted,
@@ -570,36 +572,32 @@ impl CrdtRope {
                 // This index is current index of the elem (calculated by `status` field rather than `diff_status` field)
                 match elem.diff() {
                     DiffStatus::NotChanged => {}
-                    DiffStatus::Created => {
-                        let rt = Some(CrdtRopeDelta::Insert {
-                            chunk: elem.content,
-                            id: self.real_id_of(elem).unwrap(),
-                            lamport: if elem.id.peer == UNKNOWN_PEER_ID {
-                                None
-                            } else {
-                                Some(elem.id.lamport)
-                            },
+                    DiffStatus::Created | DiffStatus::Deleted => {
+                        let is_create = matches!(elem.diff(), DiffStatus::Created);
+                        let rt = Some(if is_create {
+                            CrdtRopeDelta::Insert {
+                                chunk: elem.content,
+                                id: self.real_id_of(elem).unwrap(),
+                                lamport: (elem.id.peer != UNKNOWN_PEER_ID)
+                                    .then_some(elem.id.lamport),
+                            }
+                        } else {
+                            CrdtRopeDelta::Delete(elem.rle_len())
                         });
+                        let new_last = if is_create {
+                            index
+                        } else {
+                            index + elem.rle_len() as i32
+                        };
                         if index > last_pos {
                             next = rt;
                             let len = index - last_pos;
-                            // last pos = index, because the creation has not been applied to the elem
-                            last_pos = index;
+                            last_pos = new_last;
                             return Some(CrdtRopeDelta::Retain(len as usize));
                         } else {
-                            return rt;
-                        }
-                    }
-                    DiffStatus::Deleted => {
-                        let rt = Some(CrdtRopeDelta::Delete(elem.rle_len()));
-                        if index > last_pos {
-                            next = rt;
-                            let len = index - last_pos;
-                            // last pos = index + len, because the deletion has not been applied to the elem
-                            last_pos = index + elem.rle_len() as i32;
-                            return Some(CrdtRopeDelta::Retain(len as usize));
-                        } else {
-                            last_pos = index + elem.rle_len() as i32;
+                            if !is_create {
+                                last_pos = new_last;
+                            }
                             return rt;
                         }
                     }

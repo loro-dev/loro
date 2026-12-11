@@ -6,8 +6,8 @@ use loro_common::{
     ContainerID, Counter, CounterSpan, HasIdSpan, IdSpan, LoroError, LoroResult, LoroValue, PeerID,
     ID,
 };
-use parking_lot::lock_api::ReentrantMutex;
 use loro_common::{FxHashMap, FxHashSet};
+use parking_lot::lock_api::ReentrantMutex;
 use smallvec::SmallVec;
 use tracing::{debug_span, info_span, instrument};
 
@@ -716,16 +716,42 @@ impl CompactInserts {
         true
     }
 
+    fn compose_into(&self, target: &mut DiffBatch) {
+        for entry in self.as_slice() {
+            match target.cid_to_events.get_mut(&entry.cid) {
+                Some(diff @ (Diff::Text(_) | Diff::List(_))) => {
+                    assert!(
+                        !target.full_state,
+                        "cannot compose a full-state DiffBatch with an incremental one"
+                    );
+                    match diff {
+                        Diff::Text(text) => {
+                            text.delete(entry.pos as usize, entry.len as usize);
+                        }
+                        Diff::List(list) => {
+                            list.delete(entry.pos as usize, entry.len as usize);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                Some(_) => {
+                    unreachable!("a compact insert inverse must compose with text or list")
+                }
+                None => {
+                    let op_diff = compact_insert_to_diff(
+                        entry.cid.container_type(),
+                        entry.pos as usize,
+                        entry.len as usize,
+                    );
+                    target.upsert(entry.cid.clone(), op_diff);
+                }
+            }
+        }
+    }
+
     fn to_diff_batch(&self) -> DiffBatch {
         let mut diff = DiffBatch::default();
-        for entry in self.as_slice() {
-            let op_diff = compact_insert_to_diff(
-                entry.cid.container_type(),
-                entry.pos as usize,
-                entry.len as usize,
-            );
-            diff.compose_inverse_one(entry.cid.clone(), op_diff);
-        }
+        self.compose_into(&mut diff);
         diff
     }
 
@@ -836,41 +862,8 @@ impl CommitInverse {
 
     fn compose_into(&self, target: &mut DiffBatch) {
         match &self.kind {
-            CommitInverseKind::Compact(inserts) => {
-                for entry in inserts.as_slice() {
-                    match target.cid_to_events.get_mut(&entry.cid) {
-                        Some(diff @ (Diff::Text(_) | Diff::List(_))) => {
-                            assert!(
-                                !target.full_state,
-                                "cannot compose a full-state DiffBatch with an incremental one"
-                            );
-                            match diff {
-                                Diff::Text(text) => {
-                                    text.delete(entry.pos as usize, entry.len as usize);
-                                }
-                                Diff::List(list) => {
-                                    list.delete(entry.pos as usize, entry.len as usize);
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        Some(_) => {
-                            unreachable!("a compact insert inverse must compose with text or list")
-                        }
-                        None => {
-                            let op_diff = compact_insert_to_diff(
-                                entry.cid.container_type(),
-                                entry.pos as usize,
-                                entry.len as usize,
-                            );
-                            target.upsert(entry.cid.clone(), op_diff);
-                        }
-                    }
-                }
-            }
-            CommitInverseKind::General(g) => {
-                target.compose_inverse_ref(&g.diff);
-            }
+            CommitInverseKind::Compact(inserts) => inserts.compose_into(target),
+            CommitInverseKind::General(g) => target.compose_inverse_ref(&g.diff),
         }
     }
 
@@ -915,10 +908,7 @@ impl CommitInverse {
                         container_id_estimated_bytes(cid)
                             + key.len()
                             + std::mem::size_of::<Option<LoroValue>>()
-                            + v.as_ref().map_or(0, |v| {
-                                v.estimated_heap_bytes()
-                                    .saturating_sub(std::mem::size_of::<LoroValue>())
-                            })
+                            + v.as_ref().map_or(0, LoroValue::estimated_extra_heap_bytes)
                     })
                     .sum();
                 std::mem::size_of::<GeneralCommitInverse>()
@@ -1143,6 +1133,7 @@ impl SealedInverse {
     /// compare with it. `full` is [`Self::full_diff`], whose movable-list
     /// entries are taken as they are. `None` when other peers' later changes
     /// make the two forms differ, so there is nothing to compare.
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn checkout_form(&self, doc: &LoroDoc, full: &DiffBatch) -> Option<DiffBatch> {
         self.fitted(doc, true, |record| {
             full.cid_to_events.get(&record.cid).cloned()
@@ -1469,11 +1460,7 @@ struct StackItem {
 
 impl StackItem {
     fn estimated_bytes(&self) -> usize {
-        let value_bytes = self
-            .meta
-            .value
-            .estimated_heap_bytes()
-            .saturating_sub(std::mem::size_of::<LoroValue>());
+        let value_bytes = self.meta.value.estimated_extra_heap_bytes();
         let cursors_bytes = self.meta.cursors.capacity() * std::mem::size_of::<CursorWithPos>()
             + self
                 .meta
@@ -1606,6 +1593,10 @@ impl Stack {
     /// Returns None if the stack is empty.
     fn peek_top_span(&self) -> Option<CounterSpan> {
         self.top_item().map(|item| item.span)
+    }
+
+    fn peek_top_value(&self) -> Option<LoroValue> {
+        self.top_item().map(|item| item.meta.value.clone())
     }
 
     pub fn pop(&mut self) -> Option<(StackItem, Arc<Mutex<DiffBatch>>)> {
@@ -1887,6 +1878,19 @@ impl Stack {
     }
 
     /// Returns the change to this stack's byte estimate without walking retained items.
+    fn pop_front_row(
+        stack: &mut VecDeque<(VecDeque<StackItem>, Arc<Mutex<DiffBatch>>)>,
+        account: bool,
+        freed: &mut usize,
+    ) {
+        let (items, diff) = stack.pop_front().unwrap();
+        if account {
+            *freed = freed
+                .saturating_add(items.capacity() * std::mem::size_of::<StackItem>())
+                .saturating_add(diff.lock().estimated_bytes());
+        }
+    }
+
     fn pop_front_inner(&mut self, account_bytes: bool) -> usize {
         if self.is_empty() {
             return 0;
@@ -1898,12 +1902,7 @@ impl Stack {
             .front()
             .is_some_and(|(items, _)| items.is_empty())
         {
-            let (items, diff) = self.stack.pop_front().unwrap();
-            if account {
-                freed = freed
-                    .saturating_add(items.capacity() * std::mem::size_of::<StackItem>())
-                    .saturating_add(diff.lock().estimated_bytes());
-            }
+            Self::pop_front_row(&mut self.stack, account, &mut freed);
         }
         self.size -= 1;
         let item = {
@@ -1913,12 +1912,7 @@ impl Stack {
                 freed = freed.saturating_add(item.estimated_bytes());
             }
             if first.0.is_empty() {
-                let (items, diff) = self.stack.pop_front().unwrap();
-                if account {
-                    freed = freed
-                        .saturating_add(items.capacity() * std::mem::size_of::<StackItem>())
-                        .saturating_add(diff.lock().estimated_bytes());
-                }
+                Self::pop_front_row(&mut self.stack, account, &mut freed);
             }
             item
         };
@@ -3062,12 +3056,12 @@ impl UndoManager {
 
     /// Get the value associated with the top undo stack item, if any.
     pub fn top_undo_value(&self) -> Option<LoroValue> {
-        self.top_undo_meta().map(|m| m.value)
+        self.with_stack(UndoOrRedo::Undo, Stack::peek_top_value)
     }
 
     /// Get the value associated with the top redo stack item, if any.
     pub fn top_redo_value(&self) -> Option<LoroValue> {
-        self.top_redo_meta().map(|m| m.value)
+        self.with_stack(UndoOrRedo::Redo, Stack::peek_top_value)
     }
 
     pub fn set_on_push(&self, on_push: Option<OnPush>) {
@@ -3275,6 +3269,12 @@ mod merge_timer_tests {
         UndoManagerInner::record_checkpoint_at(inner, counter, None, Some(now));
     }
 
+    fn assert_top(inner: &RefCell<UndoManagerInner>, len: usize, span: CounterSpan) {
+        let inner = inner.borrow();
+        assert_eq!(inner.undo_stack.len(), len);
+        assert_eq!(inner.undo_stack.peek_top_span(), Some(span));
+    }
+
     #[test]
     fn first_item_starts_its_own_merge_window() {
         let inner = manager();
@@ -3313,12 +3313,7 @@ mod merge_timer_tests {
         assert_eq!(inner.borrow().undo_stack.len(), 2);
         assert_eq!(inner.borrow().last_undo_time, 100_300);
         record(&inner, 3, 100_600);
-        let inner = inner.borrow();
-        assert_eq!(inner.undo_stack.len(), 2);
-        assert_eq!(
-            inner.undo_stack.peek_top_span(),
-            Some(CounterSpan::new(1, 3))
-        );
+        assert_top(&inner, 2, CounterSpan::new(1, 3));
     }
 
     #[test]
@@ -3329,12 +3324,7 @@ mod merge_timer_tests {
         record(&inner, 3, 100_300);
         assert_eq!(inner.borrow().last_undo_time, 100_300);
         record(&inner, 4, 100_600);
-        let inner = inner.borrow();
-        assert_eq!(inner.undo_stack.len(), 2);
-        assert_eq!(
-            inner.undo_stack.peek_top_span(),
-            Some(CounterSpan::new(2, 4))
-        );
+        assert_top(&inner, 2, CounterSpan::new(2, 4));
     }
 
     #[test]
@@ -3350,23 +3340,17 @@ mod merge_timer_tests {
         record(&inner, 3, 100_900);
         assert_eq!(inner.borrow().last_undo_time, 100_900);
         record(&inner, 4, 101_200);
-        let inner = inner.borrow();
-        assert_eq!(inner.undo_stack.len(), 3);
-        assert_eq!(
-            inner.undo_stack.peek_top_span(),
-            Some(CounterSpan::new(2, 4))
-        );
+        assert_top(&inner, 3, CounterSpan::new(2, 4));
     }
 }
 
 #[cfg(test)]
 mod budget_work_tests {
     use super::*;
-    #[test]
-    fn finite_byte_trim_walks_history_once_and_accounts_removed_rows() {
-        let mut manager = UndoManagerInner::new(0);
-        for i in 0..1000 {
-            manager.undo_stack.push_with_merge_cids(
+
+    fn push_default_items(stack: &mut Stack, count: i32, empty_row_every: Option<i32>) {
+        for i in 0..count {
+            stack.push_with_merge_cids(
                 CounterSpan::new(i, i + 1),
                 UndoItemMeta::default(),
                 Default::default(),
@@ -3374,10 +3358,43 @@ mod budget_work_tests {
                 false,
                 None,
             );
-            if i % 7 == 0 {
-                manager.undo_stack.stack.push_back(Default::default());
+            if empty_row_every.is_some_and(|n| i % n == 0) {
+                stack.stack.push_back(Default::default());
             }
         }
+    }
+
+    fn assert_cached_bytes_exact(undo: &UndoManager, check_redo: bool, max_bytes: Option<usize>) {
+        let lock = undo.inner.lock();
+        let inner = lock.borrow();
+        assert_eq!(
+            inner.undo_stack.cached_bytes,
+            Some(inner.undo_stack.recompute_estimated_bytes())
+        );
+        if check_redo {
+            assert_eq!(
+                inner.redo_stack.cached_bytes,
+                Some(inner.redo_stack.recompute_estimated_bytes())
+            );
+        }
+        if let Some(limit) = max_bytes {
+            assert!(inner.undo_stack.estimated_bytes() <= limit);
+        }
+    }
+
+    fn relevant_cid_index_stats(undo: &UndoManager) -> (usize, bool) {
+        let lock = undo.inner.lock();
+        let inner = lock.borrow();
+        (
+            inner.undo_stack.relevant_cids.estimated_bytes(),
+            inner.undo_stack.relevant_cids.is_zero_capacity(),
+        )
+    }
+
+    #[test]
+    fn finite_byte_trim_walks_history_once_and_accounts_removed_rows() {
+        let mut manager = UndoManagerInner::new(0);
+        push_default_items(&mut manager.undo_stack, 1000, Some(7));
         UNDO_SIZE_WALKS.with(|n| n.set(0));
         manager.set_max_undo_bytes_from_doc(0);
         UNDO_SIZE_WALKS.with(|n| assert_eq!(n.get(), 1));
@@ -3439,16 +3456,7 @@ mod budget_work_tests {
     #[test]
     fn unlimited_undo_trimming_does_not_walk_history() {
         let mut manager = UndoManagerInner::new(0);
-        for i in 0..1000 {
-            manager.undo_stack.push_with_merge_cids(
-                CounterSpan::new(i, i + 1),
-                UndoItemMeta::default(),
-                Default::default(),
-                None,
-                false,
-                None,
-            );
-        }
+        push_default_items(&mut manager.undo_stack, 1000, None);
         UNDO_SIZE_WALKS.with(|n| n.set(0));
         manager.trim_undo_stack();
         assert_eq!(manager.undo_stack.len(), 1000);
@@ -3473,18 +3481,7 @@ mod budget_work_tests {
         }
         assert_eq!(undo.undo_count(), 1500);
         UNDO_SIZE_WALKS.with(|n| assert_eq!(n.get(), 1));
-        {
-            let lock = undo.inner.lock();
-            let inner = lock.borrow();
-            assert_eq!(
-                inner.undo_stack.cached_bytes,
-                Some(inner.undo_stack.recompute_estimated_bytes())
-            );
-            assert_eq!(
-                inner.redo_stack.cached_bytes,
-                Some(inner.redo_stack.recompute_estimated_bytes())
-            );
-        }
+        assert_cached_bytes_exact(&undo, true, None);
 
         // Tighter quota that evicts on every commit also keeps incremental cached_bytes exact
         // without triggering full stack re-walks.
@@ -3496,15 +3493,7 @@ mod budget_work_tests {
             doc.commit_then_renew();
         }
         UNDO_SIZE_WALKS.with(|n| assert_eq!(n.get(), 0));
-        {
-            let lock = undo.inner.lock();
-            let inner = lock.borrow();
-            assert_eq!(
-                inner.undo_stack.cached_bytes,
-                Some(inner.undo_stack.recompute_estimated_bytes())
-            );
-            assert!(inner.undo_stack.estimated_bytes() <= 4096);
-        }
+        assert_cached_bytes_exact(&undo, false, Some(4096));
     }
 
     #[test]
@@ -3562,13 +3551,8 @@ mod budget_work_tests {
         assert_eq!(undo.undo_count(), 256);
 
         let peak_undo_bytes = doc.memory_stats().undo_bytes;
-        let peak_index_bytes = {
-            let lock = undo.inner.lock();
-            let inner = lock.borrow();
-            let idx_bytes = inner.undo_stack.relevant_cids.estimated_bytes();
-            assert!(idx_bytes > 0 && peak_undo_bytes > idx_bytes);
-            idx_bytes
-        };
+        let (peak_index_bytes, _) = relevant_cid_index_stats(&undo);
+        assert!(peak_index_bytes > 0 && peak_undo_bytes > peak_index_bytes);
 
         // Trim tightly via byte budget: public memory_stats().undo_bytes must drop below budget
         // and the relevant-cid index must shrink rather than stay at peak capacity.
@@ -3579,36 +3563,25 @@ mod budget_work_tests {
             after_trim <= tight_budget && after_trim < peak_undo_bytes,
             "trimmed undo_bytes {after_trim} exceeded budget {tight_budget} (peak {peak_undo_bytes})"
         );
-        {
-            let lock = undo.inner.lock();
-            let inner = lock.borrow();
-            assert!(inner.undo_stack.relevant_cids.estimated_bytes() < peak_index_bytes);
-        }
+        assert!(relevant_cid_index_stats(&undo).0 < peak_index_bytes);
 
         // Clearing must release the index allocation completely.
         undo.clear();
         assert!(doc.memory_stats().undo_bytes <= after_trim);
-        {
-            let lock = undo.inner.lock();
-            let inner = lock.borrow();
-            assert_eq!(inner.undo_stack.relevant_cids.estimated_bytes(), 0);
-            assert!(inner.undo_stack.relevant_cids.is_zero_capacity());
-        }
+        assert_eq!(relevant_cid_index_stats(&undo), (0, true));
     }
 }
 
 /// Whether undo also checks the document out for steps that have a recorded
 /// inverse, and asserts both agree: always in this crate's tests, and in debug
 /// builds with `LORO_VERIFY_UNDO_LOG` set.
+#[cfg(any(test, debug_assertions))]
 #[inline(always)]
 pub(crate) fn verify_recorded_inverses() -> bool {
     #[cfg(test)]
     return !SKIP_VERIFY.with(|s| s.get());
     #[cfg(not(test))]
     {
-        if !cfg!(debug_assertions) {
-            return false;
-        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("LORO_VERIFY_UNDO_LOG").is_some())
     }
@@ -3622,6 +3595,7 @@ pub(crate) fn verify_recorded_inverses() -> bool {
 /// kind merged. A checkout splits inserted text at chunk boundaries and may
 /// keep a delete and the insert after it apart; both apply and transform the
 /// same.
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn assert_same_undo_diff(from_checkout: &DiffBatch, recorded: &DiffBatch) {
     #[derive(Debug, PartialEq)]
     enum Op {
@@ -3744,6 +3718,7 @@ thread_local! {
 #[cfg(test)]
 mod recorded_inverse_tests {
     use super::*;
+    use crate::tests::{exchange, peer};
     use crate::{cursor::PosType, handler::TextHandler, loro::ExportMode, LoroDoc};
     use loro_common::TreeID;
 
@@ -3763,6 +3738,48 @@ mod recorded_inverse_tests {
         diff.push_retain(2, Default::default());
         diff.push_replace("e".into(), attributes, delete);
         diff
+    }
+
+    fn doc_from_snapshot(snapshot: &[u8], peer_id: PeerID) -> (LoroDoc, UndoManager) {
+        let doc = LoroDoc::new_auto_commit();
+        doc.import(snapshot).unwrap();
+        doc.set_peer_id(peer_id).unwrap();
+        let undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        (doc, undo)
+    }
+
+    fn sync_remote_edit(doc: &LoroDoc, remote: &LoroDoc, edit: impl FnOnce(&LoroDoc)) {
+        exchange(doc, remote);
+        edit(remote);
+        remote.commit_then_renew();
+        exchange(doc, remote);
+    }
+
+    fn reset_inverse_counters() {
+        RECORDED_INVERSES_USED.with(|n| n.set(0));
+        crate::diff_calc::DIFF_CALCS.with(|n| n.set(0));
+    }
+
+    fn with_verify_mode<R>(
+        verify: bool,
+        expected_used: usize,
+        case: &str,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        SKIP_VERIFY.with(|s| s.set(!verify));
+        reset_inverse_counters();
+        let res = f();
+        SKIP_VERIFY.with(|s| s.set(false));
+        assert_eq!(
+            RECORDED_INVERSES_USED.with(|n| n.get()),
+            expected_used,
+            "{case}"
+        );
+        if !verify {
+            assert_eq!(crate::diff_calc::DIFF_CALCS.with(|n| n.get()), 0, "{case}");
+        }
+        res
     }
 
     #[test]
@@ -3806,10 +3823,8 @@ mod recorded_inverse_tests {
     fn tree_creations_and_moves_undo_from_recorded_inverses() {
         use crate::TreeParentId;
         for verify in [true, false] {
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
-            let remote = LoroDoc::new_auto_commit();
-            remote.set_peer_id(2).unwrap();
+            let doc = peer(1);
+            let remote = peer(2);
             let tree = doc.get_tree("tree");
             let mut nodes = Vec::new();
             for _ in 0..4 {
@@ -3820,14 +3835,9 @@ mod recorded_inverse_tests {
             undo.set_merge_interval(0);
             let original = doc.get_deep_value();
             let sync = || {
-                remote
-                    .import(&doc.export(ExportMode::updates(&remote.oplog_vv())).unwrap())
-                    .unwrap();
-                let rtree = remote.get_tree("tree");
-                rtree.create(TreeParentId::Root).unwrap();
-                remote.commit_then_renew();
-                doc.import(&remote.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
-                    .unwrap();
+                sync_remote_edit(&doc, &remote, |r| {
+                    r.get_tree("tree").create(TreeParentId::Root).unwrap();
+                });
             };
             let child = tree.create(TreeParentId::Node(nodes[0])).unwrap();
             doc.commit_then_renew();
@@ -3842,25 +3852,16 @@ mod recorded_inverse_tests {
             let steps = undo.undo_count();
             assert_eq!(steps, 4);
 
-            SKIP_VERIFY.with(|s| s.set(!verify));
-            RECORDED_INVERSES_USED.with(|n| n.set(0));
-            crate::diff_calc::DIFF_CALCS.with(|n| n.set(0));
-            for _ in 0..steps {
-                assert!(undo.undo().unwrap());
-            }
-            let undone = doc.get_deep_value();
-            for _ in 0..steps {
-                assert!(undo.redo().unwrap());
-            }
-            SKIP_VERIFY.with(|s| s.set(false));
-            assert_eq!(
-                RECORDED_INVERSES_USED.with(|n| n.get()),
-                2 * steps,
-                "verify {verify}"
-            );
-            if !verify {
-                assert_eq!(crate::diff_calc::DIFF_CALCS.with(|n| n.get()), 0);
-            }
+            let undone = with_verify_mode(verify, 2 * steps, &format!("verify {verify}"), || {
+                for _ in 0..steps {
+                    assert!(undo.undo().unwrap());
+                }
+                let undone = doc.get_deep_value();
+                for _ in 0..steps {
+                    assert!(undo.redo().unwrap());
+                }
+                undone
+            });
             // Only the local nodes' places are undone; the remote nodes stay.
             let roots = |v: &loro_common::LoroValue| match v {
                 loro_common::LoroValue::Map(m) => match m.get("tree") {
@@ -3950,8 +3951,7 @@ mod recorded_inverse_tests {
             ("created and deleted", created_and_deleted, [4, 4, 4]),
         ];
 
-        let src = LoroDoc::new_auto_commit();
-        src.set_peer_id(1).unwrap();
+        let src = peer(1);
         let tree = src.get_tree("tree");
         let mut nodes = vec![tree.create(TreeParentId::Root).unwrap()];
         for i in 1..40 {
@@ -3971,39 +3971,26 @@ mod recorded_inverse_tests {
 
         for (name, step, [first_undo, later_undo, redo_ops]) in steps {
             for verify in [true, false] {
-                let doc = LoroDoc::new_auto_commit();
-                doc.import(&snapshot).unwrap();
-                doc.set_peer_id(9).unwrap();
-                let undo = UndoManager::new(&doc);
-                undo.set_merge_interval(0);
+                let (doc, undo) = doc_from_snapshot(&snapshot, 9);
                 let original = doc.get_deep_value();
-                SKIP_VERIFY.with(|s| s.set(!verify));
-                step(&doc, &undo, &nodes);
-                let edited = doc.get_deep_value();
-                RECORDED_INVERSES_USED.with(|n| n.set(0));
-                crate::diff_calc::DIFF_CALCS.with(|n| n.set(0));
-                for round in 0..2 {
-                    let ops = doc.len_ops();
-                    assert!(undo.undo().unwrap());
-                    doc.commit_then_renew();
-                    let undo_ops = if round == 0 { first_undo } else { later_undo };
-                    assert_eq!(doc.len_ops() - ops, undo_ops, "{name} {verify} {round}");
-                    assert_eq!(doc.get_deep_value(), original, "{name} {verify} {round}");
-                    let ops = doc.len_ops();
-                    assert!(undo.redo().unwrap());
-                    doc.commit_then_renew();
-                    assert_eq!(doc.len_ops() - ops, redo_ops, "{name} {verify} {round}");
-                    assert_eq!(doc.get_deep_value(), edited, "{name} {verify} {round}");
-                }
-                SKIP_VERIFY.with(|s| s.set(false));
-                assert_eq!(
-                    RECORDED_INVERSES_USED.with(|n| n.get()),
-                    4,
-                    "{name}, verify {verify}"
-                );
-                if !verify {
-                    assert_eq!(crate::diff_calc::DIFF_CALCS.with(|n| n.get()), 0, "{name}");
-                }
+                with_verify_mode(verify, 4, &format!("{name}, verify {verify}"), || {
+                    step(&doc, &undo, &nodes);
+                    let edited = doc.get_deep_value();
+                    reset_inverse_counters();
+                    for round in 0..2 {
+                        let ops = doc.len_ops();
+                        assert!(undo.undo().unwrap());
+                        doc.commit_then_renew();
+                        let undo_ops = if round == 0 { first_undo } else { later_undo };
+                        assert_eq!(doc.len_ops() - ops, undo_ops, "{name} {verify} {round}");
+                        assert_eq!(doc.get_deep_value(), original, "{name} {verify} {round}");
+                        let ops = doc.len_ops();
+                        assert!(undo.redo().unwrap());
+                        doc.commit_then_renew();
+                        assert_eq!(doc.len_ops() - ops, redo_ops, "{name} {verify} {round}");
+                        assert_eq!(doc.get_deep_value(), edited, "{name} {verify} {round}");
+                    }
+                });
             }
         }
     }
@@ -4015,25 +4002,19 @@ mod recorded_inverse_tests {
     #[test]
     fn movable_list_steps_undo_from_recorded_inverses() {
         for verify in [true, false] {
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
-            let remote = LoroDoc::new_auto_commit();
-            remote.set_peer_id(2).unwrap();
+            let doc = peer(1);
+            let remote = peer(2);
             let list = doc.get_movable_list("list");
             for i in 0..20 {
                 list.push(LoroValue::I64(i)).unwrap();
             }
             doc.commit_then_renew();
             let sync = || {
-                remote
-                    .import(&doc.export(ExportMode::updates(&remote.oplog_vv())).unwrap())
-                    .unwrap();
-                let r = remote.get_movable_list("list");
-                r.insert(0, -1).unwrap();
-                r.mov(r.len() - 1, 1).unwrap();
-                remote.commit_then_renew();
-                doc.import(&remote.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
-                    .unwrap();
+                sync_remote_edit(&doc, &remote, |remote| {
+                    let r = remote.get_movable_list("list");
+                    r.insert(0, -1).unwrap();
+                    r.mov(r.len() - 1, 1).unwrap();
+                });
             };
             sync();
             let undo = UndoManager::new(&doc);
@@ -4052,28 +4033,16 @@ mod recorded_inverse_tests {
             assert_eq!(steps, 4);
             let edited = doc.get_deep_value();
 
-            SKIP_VERIFY.with(|s| s.set(!verify));
-            RECORDED_INVERSES_USED.with(|n| n.set(0));
-            crate::diff_calc::DIFF_CALCS.with(|n| n.set(0));
-            for _ in 0..steps {
-                assert!(undo.undo().unwrap());
-            }
-            for _ in 0..steps {
-                assert!(undo.redo().unwrap());
-            }
-            SKIP_VERIFY.with(|s| s.set(false));
-            assert_eq!(
-                RECORDED_INVERSES_USED.with(|n| n.get()),
-                2 * steps,
-                "verify {verify}"
-            );
-            if !verify {
-                assert_eq!(crate::diff_calc::DIFF_CALCS.with(|n| n.get()), 0);
-            }
+            with_verify_mode(verify, 2 * steps, &format!("verify {verify}"), || {
+                for _ in 0..steps {
+                    assert!(undo.undo().unwrap());
+                }
+                for _ in 0..steps {
+                    assert!(undo.redo().unwrap());
+                }
+            });
             assert_eq!(doc.get_deep_value(), edited);
-            remote
-                .import(&doc.export(ExportMode::updates(&remote.oplog_vv())).unwrap())
-                .unwrap();
+            exchange(&doc, &remote);
             assert_eq!(remote.get_deep_value(), doc.get_deep_value());
         }
     }
@@ -4083,8 +4052,7 @@ mod recorded_inverse_tests {
     /// history or diff tracker (the first undo used to, and they stayed).
     #[test]
     fn undo_with_recorded_inverses_builds_no_history_state() {
-        let src = LoroDoc::new_auto_commit();
-        src.set_peer_id(1).unwrap();
+        let src = peer(1);
         let text = src.get_text("t");
         for i in 0..200 {
             text.insert(text.len_unicode(), &format!("{i:09} "), PosType::Unicode)
@@ -4094,11 +4062,7 @@ mod recorded_inverse_tests {
             src.commit_then_renew();
         }
         let snapshot = src.export(ExportMode::Snapshot).unwrap();
-        let doc = LoroDoc::new_auto_commit();
-        doc.import(&snapshot).unwrap();
-        doc.set_peer_id(9).unwrap();
-        let undo = UndoManager::new(&doc);
-        undo.set_merge_interval(0);
+        let (doc, undo) = doc_from_snapshot(&snapshot, 9);
         // A root acquired through a handle stays visible (empty) after undo
         // (context/root-container-visibility.md), so acquire it first.
         #[cfg(feature = "counter")]
@@ -4124,22 +4088,18 @@ mod recorded_inverse_tests {
         let steps = undo.undo_count();
         let before = doc.memory_stats();
 
-        SKIP_VERIFY.with(|s| s.set(true));
-        RECORDED_INVERSES_USED.with(|n| n.set(0));
-        crate::diff_calc::DIFF_CALCS.with(|n| n.set(0));
-        for _ in 0..steps {
-            assert!(undo.undo().unwrap());
-        }
-        assert_eq!(doc.get_deep_value(), original);
-        for _ in 0..steps {
-            assert!(undo.redo().unwrap());
-        }
-        assert_eq!(doc.get_deep_value(), edited);
-        let after = doc.memory_stats();
-        SKIP_VERIFY.with(|s| s.set(false));
+        let after = with_verify_mode(false, 2 * steps, "no history state", || {
+            for _ in 0..steps {
+                assert!(undo.undo().unwrap());
+            }
+            assert_eq!(doc.get_deep_value(), original);
+            for _ in 0..steps {
+                assert!(undo.redo().unwrap());
+            }
+            assert_eq!(doc.get_deep_value(), edited);
+            doc.memory_stats()
+        });
 
-        assert_eq!(RECORDED_INVERSES_USED.with(|n| n.get()), 2 * steps);
-        assert_eq!(crate::diff_calc::DIFF_CALCS.with(|n| n.get()), 0);
         assert_eq!(after.history_cache_bytes, before.history_cache_bytes);
         assert_eq!(after.diff_calc_bytes, before.diff_calc_bytes);
     }

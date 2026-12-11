@@ -8,12 +8,16 @@ use enum_as_inner::EnumAsInner;
 use nonmax::{NonMaxI32, NonMaxU32};
 use serde::{Deserialize, Serialize};
 
+#[macro_use]
+mod compact_macros;
 #[doc(hidden)]
 pub mod compact_btree;
 #[doc(hidden)]
 pub mod compact_map;
 #[doc(hidden)]
 pub mod compact_sort;
+#[cfg(test)]
+pub(crate) mod compact_test_support;
 mod error;
 mod id;
 mod internal_string;

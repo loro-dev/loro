@@ -1,3 +1,4 @@
+use crate::common::{peer, send};
 use loro::{
     cursor::{Cursor, Side},
     CannotFindRelativePosition, ExportMode, LoroDoc, LoroError, LoroMap, ToJson, ID,
@@ -34,8 +35,7 @@ fn cursor_decode_rejects_negative_counters() {
 
 #[test]
 fn cursor_queries_reject_negative_counters_without_poisoning_the_document() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let text = doc.get_text("text");
     text.insert(0, "hello")?;
     let list = doc.get_list("list");
@@ -80,10 +80,10 @@ fn cursor_queries_reject_negative_counters_without_poisoning_the_document() -> a
     replica.set_peer_id(2)?;
     replica.get_text("text").insert(6, "?")?;
     replica.commit();
-    doc.import(&replica.export(ExportMode::all_updates())?)?;
+    send(&replica, &doc);
     text.insert(7, ".")?;
     doc.commit();
-    replica.import(&doc.export(ExportMode::all_updates())?)?;
+    send(&doc, &replica);
     assert_eq!(text.to_string(), "hello!?.");
     assert_eq!(doc.get_deep_value(), replica.get_deep_value());
     Ok(())

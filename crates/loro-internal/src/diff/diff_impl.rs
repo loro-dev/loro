@@ -15,8 +15,8 @@
 //! The implementation of this algorithm is based on the implementation by
 //! Brandon Williams.
 use crate::change::get_sys_timestamp;
-use loro_common::LoroError;
 use loro_common::FxHashMap;
+use loro_common::LoroError;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::iter::zip;

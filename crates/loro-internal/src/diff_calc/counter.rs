@@ -62,25 +62,26 @@ impl DiffCalculatorTrait for CounterDiffCalculator {
         _idx: ContainerIdx,
         _oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        _on_new_container: impl FnMut(&ContainerID),
+        _on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         self.ensure_sorted();
         let mut diff = 0.;
         let (b, a) = info.from_vv.diff_iter(info.to_vv);
 
-        for sub in b {
-            let start = self.ops.partition_point(|(id, _)| *id < sub.norm_id_start());
+        let sum_span = |sub: loro_common::IdSpan, sign: f64, acc: &mut f64| {
+            let start = self
+                .ops
+                .partition_point(|(id, _)| *id < sub.norm_id_start());
             let end = self.ops.partition_point(|(id, _)| *id < sub.norm_id_end());
             for (_, c) in &self.ops[start..end] {
-                diff -= c;
+                *acc += sign * c;
             }
+        };
+        for sub in b {
+            sum_span(sub, -1., &mut diff);
         }
         for sub in a {
-            let start = self.ops.partition_point(|(id, _)| *id < sub.norm_id_start());
-            let end = self.ops.partition_point(|(id, _)| *id < sub.norm_id_end());
-            for (_, c) in &self.ops[start..end] {
-                diff += c;
-            }
+            sum_span(sub, 1., &mut diff);
         }
 
         (InternalDiff::Counter(diff), DiffMode::Linear)

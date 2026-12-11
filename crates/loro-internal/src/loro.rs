@@ -1,6 +1,10 @@
+use crate::change::ChangeRef;
 use crate::encoding::json_schema::{encode_change, export_json_in_id_span};
+use crate::encoding::json_schema::{encode_change_to_json, json::JsonSchema};
 pub use crate::encoding::ExportMode;
+use crate::json::JsonChange;
 use crate::kv_store::SharedBlockCache;
+use crate::lock::LockKind;
 use crate::memory::{
     heap_tracker_active, tracked_allocated_heap_bytes, tracked_peak_allocated_heap_bytes,
     wasm_linear_memory_bytes, DocMemoryStats, GlobalMemoryBudget, GlobalMemoryStats, MemoryBudget,
@@ -41,10 +45,6 @@ use crate::{
     ChangeMeta, DocDiff, HandlerTrait, InternalString, ListHandler, LoroDoc, LoroError, MapHandler,
     VersionVector,
 };
-use crate::change::ChangeRef;
-use crate::encoding::json_schema::{encode_change_to_json, json::JsonSchema};
-use crate::json::JsonChange;
-use crate::lock::LockKind;
 use crate::{lock::LoroMutexGuard, pre_commit::PreCommitCallback};
 use crate::{
     lock::{LoroLockGroup, LoroMutex},
@@ -940,15 +940,21 @@ impl LoroDoc {
         let (mode, body) = parse_header_and_body_blob(input, true)?;
         loro_common::info!("Importing with mode={:?}", &mode);
         match mode {
-            EncodeMode::OutdatedRle => {
-                let s = tracing::span!(
-                    tracing::Level::INFO,
-                    "Import updates ",
-                    peer = self.peer_id()
-                );
-                let _e = s.enter();
+            EncodeMode::OutdatedSnapshot if self.can_reset_with_snapshot() => {
+                loro_common::info!("Init by snapshot {}", self.peer_id());
+                decode_snapshot_blob(self, mode, body, origin)
+            }
+            EncodeMode::OutdatedRle | EncodeMode::OutdatedSnapshot => {
+                let _guard = (mode == EncodeMode::OutdatedRle).then(|| {
+                    let s = tracing::span!(
+                        tracing::Level::INFO,
+                        "Import updates ",
+                        peer = self.peer_id()
+                    );
+                    s.entered()
+                });
                 self.update_oplog_and_apply_delta_to_state_if_needed(
-                    |oplog| {
+                    &mut |oplog| {
                         oplog.decode(
                             ParsedHeaderAndBody::from_mode_and_body(mode, body.as_slice()),
                             values,
@@ -957,42 +963,19 @@ impl LoroDoc {
                     origin,
                 )
             }
-            EncodeMode::OutdatedSnapshot => {
-                if self.can_reset_with_snapshot() {
-                    loro_common::info!("Init by snapshot {}", self.peer_id());
-                    decode_snapshot_blob(self, mode, body, origin)
-                } else {
-                    self.update_oplog_and_apply_delta_to_state_if_needed(
-                        |oplog| {
-                            oplog.decode(
-                                ParsedHeaderAndBody::from_mode_and_body(mode, body.as_slice()),
-                                values,
-                            )
-                        },
-                        origin,
-                    )
-                }
+            EncodeMode::FastSnapshot if self.can_reset_with_snapshot() => {
+                ensure_cov::notify_cov("loro_internal::import::snapshot");
+                loro_common::info!("Init by fast snapshot {}", self.peer_id());
+                self.init_snapshot_preserving_pending_with(origin, values, |doc, origin| {
+                    decode_snapshot_blob(doc, mode, body, origin)
+                })
             }
-            EncodeMode::FastSnapshot => {
-                if self.can_reset_with_snapshot() {
-                    ensure_cov::notify_cov("loro_internal::import::snapshot");
-                    loro_common::info!("Init by fast snapshot {}", self.peer_id());
-                    self.init_snapshot_preserving_pending_with(origin, values, |doc, origin| {
-                        decode_snapshot_blob(doc, mode, body, origin)
-                    })
-                } else {
-                    self.import_changes_and_apply_delta_to_state_if_needed(
-                        |oplog| decode_oplog_changes_blob(oplog, mode, body, values),
-                        values,
-                        origin,
-                    )
-                }
-            }
-            EncodeMode::FastUpdates => self.import_changes_and_apply_delta_to_state_if_needed(
-                |oplog| decode_oplog_changes_blob(oplog, mode, body, values),
-                values,
-                origin,
-            ),
+            EncodeMode::FastSnapshot | EncodeMode::FastUpdates => self
+                .import_changes_and_apply_delta_to_state_if_needed(
+                    |oplog| decode_oplog_changes_blob(oplog, mode, body, values),
+                    values,
+                    origin,
+                ),
             EncodeMode::Auto => unreachable!(),
         }
     }
@@ -1203,7 +1186,7 @@ impl LoroDoc {
     #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(skip_all))]
     pub(crate) fn update_oplog_and_apply_delta_to_state_if_needed(
         &self,
-        f: impl FnOnce(&mut OpLog) -> Result<ImportStatus, LoroError>,
+        f: &mut dyn FnMut(&mut OpLog) -> Result<ImportStatus, LoroError>,
         origin: InternalString,
     ) -> Result<ImportStatus, LoroError> {
         let mut oplog = self.oplog.lock();
@@ -1876,10 +1859,10 @@ impl LoroDoc {
         let latest_frontiers = self.state_frontiers();
         let recording_guard = self.suspend_recording();
 
-        let verify = crate::undo::verify_recorded_inverses();
         let stored_remap: &FxHashMap<ContainerID, ContainerID> = container_remap;
         // Share recorded-step preparation with `dead_steps::dead_step_inverse`
         // so non-verified single-run undo never touches history.
+        #[cfg_attr(not(any(test, debug_assertions)), allow(unused_mut))]
         let mut prepared = inverse.zip(post_transform_base).and_then(|(inv, later)| {
             crate::undo::dead_steps::prepare_recorded_step(
                 self,
@@ -1891,22 +1874,21 @@ impl LoroDoc {
                 crate::undo::dead_steps::RecordedStepMode::Full,
             )
         });
-        // With `verify`, compare the recorded inverse against a checkout of the
-        // same span (skipping if a shallow root trimmed history so scopes differ).
-        let verified_scopes = if verify && prepared.is_some() {
-            let (span_scopes, all_scopes) = crate::undo::movable_list::scopes(self, &spans)?;
-            if crate::undo::movable_list::records_match_scopes(
-                &prepared.as_ref().unwrap().sealed.movable,
-                &all_scopes,
-            ) {
-                Some((span_scopes, all_scopes))
-            } else {
-                prepared = None;
-                None
+        #[cfg(any(test, debug_assertions))]
+        if crate::undo::verify_recorded_inverses() {
+            if let Some(p) = prepared.as_mut() {
+                if !self.verify_prepared_undo_step(
+                    p,
+                    &spans,
+                    &step,
+                    &latest_frontiers,
+                    was_detached,
+                    element_remap,
+                )? {
+                    prepared = None;
+                }
             }
-        } else {
-            None
-        };
+        }
 
         let (
             mut diff,
@@ -1918,68 +1900,8 @@ impl LoroDoc {
             all_scopes,
             tree_placed_by,
             recorded_used,
-        ) = if let Some(mut prepared) = prepared {
+        ) = if let Some(prepared) = prepared {
             let tree_placed_by = prepared.sealed.tree.placements();
-            if let Some((span_scopes, all_scopes)) = verified_scopes {
-                let (span, deps) = &spans[0];
-                let from = Frontiers::from_id(span.id_last());
-                let mut checkout_lists = Vec::new();
-                let mut ignored_revivals = FxHashMap::default();
-                let mut placed_at_deps = FxHashMap::default();
-                let mut checkout_form = None;
-                let from_checkout = self.checkout_undo_span(
-                    &from,
-                    deps,
-                    Some(0),
-                    &span_scopes,
-                    &all_scopes,
-                    &mut checkout_lists,
-                    &mut ignored_revivals,
-                    &mut placed_at_deps,
-                    || {
-                        if let Some(full) = prepared.last_event_a.as_ref() {
-                            checkout_form = prepared.sealed.checkout_form(self, full);
-                        }
-                    },
-                );
-                self._checkout_without_emitting(&latest_frontiers, false, false)?;
-                self.set_detached(was_detached);
-                if let Some(recorded) = checkout_form {
-                    crate::undo::assert_same_undo_diff(&from_checkout, &recorded);
-                }
-                if !prepared.lists.is_empty() {
-                    crate::undo::movable_list::cover_remaps(
-                        self,
-                        &mut prepared.view,
-                        &checkout_lists,
-                        &Default::default(),
-                    );
-                    for lists in [&mut checkout_lists, &mut prepared.lists] {
-                        crate::undo::movable_list::complete_anchors(
-                            self,
-                            lists,
-                            &latest_frontiers,
-                            &all_scopes,
-                            element_remap,
-                            &prepared.view.map,
-                            &step,
-                        )?;
-                    }
-                    crate::undo::movable_list::assert_same_inverses(
-                        &checkout_lists,
-                        &prepared.lists,
-                        self.is_shallow(),
-                    );
-                }
-                for (node, by) in tree_placed_by.iter() {
-                    if let Some((_, at_deps)) = placed_at_deps.get(node) {
-                        assert_eq!(
-                            by, at_deps,
-                            "the recorded placement of {node:?} differs from the checkout's"
-                        );
-                    }
-                }
-            }
             #[cfg(test)]
             crate::undo::RECORDED_INVERSES_USED.with(|n| n.set(n.get() + 1));
             (
@@ -2336,11 +2258,7 @@ impl LoroDoc {
                 })
                 .collect()
         });
-        {
-            let mut state = self.state.lock();
-            state.start_recording();
-            state.set_record_changes_only(true);
-        }
+        self.begin_recording_diffs(true);
         self._checkout_without_emitting(to, false, false).unwrap();
         for (cid, after) in after_lists {
             let i = inverse_index.unwrap();
@@ -2357,9 +2275,7 @@ impl LoroDoc {
             ));
         }
         let mut state = self.state.lock();
-        let e = state.take_events();
-        state.set_record_changes_only(false);
-        state.stop_and_clear_recording();
+        let e = Self::finish_recorded_diffs(&mut state);
         // Applied to this doc, which kept the state of re-activated mergeable children.
         let diff = DiffBatch::from_changes(e);
         if let Some(i) = inverse_index {
@@ -2402,6 +2318,97 @@ impl LoroDoc {
         diff
     }
 
+    fn begin_recording_diffs(&self, changes_only: bool) {
+        let mut state = self.state.lock();
+        state.start_recording();
+        state.set_record_changes_only(changes_only);
+    }
+
+    fn finish_recorded_diffs(state: &mut DocState) -> Vec<DocDiff> {
+        let events = state.take_events();
+        state.set_record_changes_only(false);
+        state.stop_and_clear_recording();
+        events
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn verify_prepared_undo_step(
+        &self,
+        prepared: &mut crate::undo::dead_steps::PreparedRecordedStep<'_>,
+        spans: &[(IdSpan, Frontiers)],
+        step: &crate::undo::provenance::StepOps,
+        latest_frontiers: &Frontiers,
+        was_detached: bool,
+        element_remap: &mut crate::undo::movable_list::ElementRemap,
+    ) -> LoroResult<bool> {
+        // Compare the recorded inverse against a checkout of the same span
+        // (skipping if a shallow root trimmed history so scopes differ).
+        let (span_scopes, all_scopes) = crate::undo::movable_list::scopes(self, spans)?;
+        if !crate::undo::movable_list::records_match_scopes(&prepared.sealed.movable, &all_scopes) {
+            return Ok(false);
+        }
+        let tree_placed_by = prepared.sealed.tree.placements();
+        let (span, deps) = &spans[0];
+        let from = Frontiers::from_id(span.id_last());
+        let mut checkout_lists = Vec::new();
+        let mut ignored_revivals = FxHashMap::default();
+        let mut placed_at_deps = FxHashMap::default();
+        let mut checkout_form = None;
+        let from_checkout = self.checkout_undo_span(
+            &from,
+            deps,
+            Some(0),
+            &span_scopes,
+            &all_scopes,
+            &mut checkout_lists,
+            &mut ignored_revivals,
+            &mut placed_at_deps,
+            || {
+                if let Some(full) = prepared.last_event_a.as_ref() {
+                    checkout_form = prepared.sealed.checkout_form(self, full);
+                }
+            },
+        );
+        self._checkout_without_emitting(latest_frontiers, false, false)?;
+        self.set_detached(was_detached);
+        if let Some(recorded) = checkout_form {
+            crate::undo::assert_same_undo_diff(&from_checkout, &recorded);
+        }
+        if !prepared.lists.is_empty() {
+            crate::undo::movable_list::cover_remaps(
+                self,
+                &mut prepared.view,
+                &checkout_lists,
+                &Default::default(),
+            );
+            for lists in [&mut checkout_lists, &mut prepared.lists] {
+                crate::undo::movable_list::complete_anchors(
+                    self,
+                    lists,
+                    latest_frontiers,
+                    &all_scopes,
+                    element_remap,
+                    &prepared.view.map,
+                    step,
+                )?;
+            }
+            crate::undo::movable_list::assert_same_inverses(
+                &checkout_lists,
+                &prepared.lists,
+                self.is_shallow(),
+            );
+        }
+        for (node, by) in tree_placed_by.iter() {
+            if let Some((_, at_deps)) = placed_at_deps.get(node) {
+                assert_eq!(
+                    by, at_deps,
+                    "the recorded placement of {node:?} differs from the checkout's"
+                );
+            }
+        }
+        Ok(true)
+    }
+
     /// Check out from `from` to `to` while recording events without emitting.
     /// Caller must hold the txn lock with event recording suspended and restore
     /// frontiers afterwards.
@@ -2413,18 +2420,15 @@ impl LoroDoc {
         changes_only: bool,
     ) -> LoroResult<Vec<DocDiff>> {
         self._checkout_without_emitting(from, to_shrink_frontiers, false)?;
-        {
-            let mut state = self.state.lock();
-            state.start_recording();
-            state.set_record_changes_only(changes_only);
-        }
+        self.begin_recording_diffs(changes_only);
         let checkout = self._checkout_without_emitting(to, to_shrink_frontiers, false);
         let mut state = self.state.lock();
-        let e = checkout.map(|()| state.take_events());
-        state.set_record_changes_only(false);
-        let e = e?;
-        state.stop_and_clear_recording();
-        Ok(e)
+        if let Err(err) = checkout {
+            state.set_record_changes_only(false);
+            state.stop_and_clear_recording();
+            return Err(err);
+        }
+        Ok(Self::finish_recorded_diffs(&mut state))
     }
 
     /// With `changes_only`, only [`DiffBatch::from_changes`] of the result is meaningful.
@@ -3128,7 +3132,7 @@ impl LoroDoc {
                 let new = value
                     .value
                     .as_ref()
-                    .and_then(diff_value_container_id)
+                    .and_then(ValueOrHandler::container_id)
                     .map(|cid| {
                         if cid.is_mergeable() {
                             ContainerID::new_mergeable(&target, key, cid.container_type())
@@ -3253,7 +3257,7 @@ impl LoroDoc {
             // A mergeable marker written by a Map diff makes its child a target
             if let Some(crate::event::Diff::Map(map)) = effective {
                 for (key, v) in map.updated.iter() {
-                    if let Some(c) = v.value.as_ref().and_then(diff_value_container_id) {
+                    if let Some(c) = v.value.as_ref().and_then(ValueOrHandler::container_id) {
                         if c.is_mergeable() {
                             let child =
                                 ContainerID::new_mergeable(&target, key, c.container_type());
@@ -3342,7 +3346,7 @@ impl LoroDoc {
                                 removed.entry(old).or_insert(i);
                             }
                         }
-                        if let Some(c) = v.value.as_ref().and_then(diff_value_container_id) {
+                        if let Some(c) = v.value.as_ref().and_then(ValueOrHandler::container_id) {
                             if c.is_mergeable() {
                                 // The loop writes the marker of `mergeable(target,
                                 // key)` and remaps `c` to it. Unless that is `c`
@@ -3452,7 +3456,7 @@ impl LoroDoc {
                 crate::event::Diff::Map(map) => map
                     .updated
                     .values()
-                    .filter_map(|v| v.value.as_ref().and_then(diff_value_container_id))
+                    .filter_map(|v| v.value.as_ref().and_then(ValueOrHandler::container_id))
                     .find(|c| c.is_unknown() && !c.is_mergeable()),
                 crate::event::Diff::List(delta)
                     if movable_plans.get(id).and_then(|p| p.preflight()).is_some() =>
@@ -3568,9 +3572,7 @@ impl LoroDoc {
     }
 
     pub fn subscribe_local_update(&self, callback: LocalUpdateCallback) -> Subscription {
-        let (sub, activate) = self.local_update_subs.inner().insert((), callback);
-        activate();
-        sub
+        self.local_update_subs.subscribe((), callback)
     }
 
     /// Import a batch of updates or snapshots, in any order.
@@ -4890,12 +4892,7 @@ impl LoroDoc {
         &self,
         callback: FirstCommitFromPeerCallback,
     ) -> Subscription {
-        let (s, enable) = self
-            .first_commit_from_peer_subs
-            .inner()
-            .insert((), callback);
-        enable();
-        s
+        self.first_commit_from_peer_subs.subscribe((), callback)
     }
 
     /// Subscribe to the pre-commit event.
@@ -4903,9 +4900,7 @@ impl LoroDoc {
     /// The callback will be called when the changes are committed but not yet applied to the OpLog.
     /// You can modify the commit message and timestamp in the callback by [`ChangeModifier`].
     pub fn subscribe_pre_commit(&self, callback: PreCommitCallback) -> Subscription {
-        let (s, enable) = self.pre_commit_subs.inner().insert((), callback);
-        enable();
-        s
+        self.pre_commit_subs.subscribe((), callback)
     }
 }
 
@@ -5761,9 +5756,15 @@ mod test {
 
     use crate::{
         cursor::PosType,
-        encoding::json_schema::json::{JsonOpContent, JsonSchema, ListOp},
-        encoding::{fast_snapshot::EMPTY_MARK, EncodeMode},
+        encoding::XXH_SEED,
         loro::ExportMode,
+        tests::{
+            blob_utils::{
+                assert_doc_unchanged, encode_fast_snapshot_import,
+                make_json_list_update_with_four_ops, move_last_list_insert_far_out_of_bounds,
+            },
+            peer,
+        },
         version::{Frontiers, VersionVector},
         LoroDoc, ToJson, TreeParentId,
     };
@@ -5771,27 +5772,34 @@ mod test {
     use loro_common::{ContainerID, ContainerType, ID};
     use loro_kv_store::{mem_store::MemKvConfig, MemKvStore};
 
-    const XXH_SEED: u32 = u32::from_le_bytes(*b"LORO");
-
-    fn encode_import_blob(mode: EncodeMode, body: &[u8]) -> Vec<u8> {
-        let mut ans = Vec::new();
-        ans.extend_from_slice(b"loro");
-        ans.extend_from_slice(&[0; 16]);
-        ans.extend_from_slice(&mode.to_bytes());
-        ans.extend_from_slice(body);
-        let checksum = xxhash_rust::xxh32::xxh32(&ans[20..], XXH_SEED);
-        ans[16..20].copy_from_slice(&checksum.to_le_bytes());
-        ans
+    fn assert_failpoint_rolls_back<T>(
+        doc: &LoroDoc,
+        import: impl FnOnce() -> crate::LoroResult<T>,
+    ) {
+        let vv_before = doc.oplog_vv();
+        let frontiers_before = doc.oplog_frontiers();
+        let state_before = doc.get_deep_value();
+        let Err(err) = import() else {
+            panic!("expected state apply failpoint error");
+        };
+        assert!(err.to_string().contains("state apply failpoint"), "{err:?}");
+        assert_doc_unchanged(doc, &vv_before, &frontiers_before, &state_before);
     }
 
-    fn encode_fast_snapshot_import(oplog_bytes: &[u8]) -> Vec<u8> {
-        let mut body = Vec::new();
-        body.put_u32_le(oplog_bytes.len() as u32);
-        body.extend_from_slice(oplog_bytes);
-        body.put_u32_le(EMPTY_MARK.len() as u32);
-        body.extend_from_slice(EMPTY_MARK);
-        body.put_u32_le(0);
-        encode_import_blob(EncodeMode::FastSnapshot, &body)
+    fn assert_docs_equal(actual: &LoroDoc, expected: &LoroDoc) {
+        assert_doc_unchanged(
+            actual,
+            &expected.oplog_vv(),
+            &expected.oplog_frontiers(),
+            &expected.get_deep_value(),
+        );
+    }
+
+    fn doc_from_snapshot(src: &LoroDoc) -> LoroDoc {
+        let doc = LoroDoc::new();
+        doc.import(&src.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        doc
     }
 
     fn sstable_with_huge_meta_block_count() -> Vec<u8> {
@@ -5816,9 +5824,8 @@ mod test {
         store.export_all().to_vec()
     }
 
-    fn make_json_import_stress_doc(peer: u64) -> LoroDoc {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(peer).unwrap();
+    fn make_json_import_stress_doc(peer_id: u64) -> LoroDoc {
+        let doc = peer(peer_id);
 
         let text = doc.get_text("text");
         let mut text_pos = 0;
@@ -5851,41 +5858,6 @@ mod test {
         }
 
         doc
-    }
-
-    fn make_json_list_update_with_four_ops(peer: u64) -> (LoroDoc, JsonSchema) {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(peer).unwrap();
-        let map = doc.get_map("map");
-        let list = doc.get_list("list");
-        let text = doc.get_text("text");
-
-        let mut txn = doc.txn().unwrap();
-        map.insert_with_txn(&mut txn, "prefix", "map-value".into())
-            .unwrap();
-        list.insert_with_txn(&mut txn, 0, "seed".into()).unwrap();
-        text.insert_with_txn(&mut txn, 0, "text-value", PosType::Unicode)
-            .unwrap();
-        list.insert_with_txn(&mut txn, 1, "tail".into()).unwrap();
-        txn.commit().unwrap();
-
-        let json = doc
-            .export_json_updates(&Default::default(), &doc.oplog_vv(), false)
-            .unwrap();
-        assert_eq!(json.changes.len(), 1);
-        assert_eq!(json.changes[0].ops.len(), 4);
-        (doc, json)
-    }
-
-    fn move_last_list_insert_far_out_of_bounds(json: &mut JsonSchema) {
-        let last_change = json.changes.last_mut().unwrap();
-        let last_op = last_change.ops.last_mut().unwrap();
-        match &mut last_op.content {
-            JsonOpContent::List(ListOp::Insert { pos, .. }) => {
-                *pos = 1_000;
-            }
-            other => panic!("expected list insert op, got {other:?}"),
-        }
     }
 
     #[test]
@@ -5925,14 +5897,9 @@ mod test {
         let update = src.export(ExportMode::all_updates()).unwrap();
 
         let dst = LoroDoc::new();
-        let vv_before_import = dst.oplog_vv();
-        let state_before_import = dst.get_deep_value();
-        let err = dst
-            .import_with(&update, "__loro_fail_import_state_apply".into())
-            .unwrap_err();
-        assert!(err.to_string().contains("state apply failpoint"));
-        assert_eq!(dst.oplog_vv(), vv_before_import);
-        assert_eq!(dst.get_deep_value(), state_before_import);
+        assert_failpoint_rolls_back(&dst, || {
+            dst.import_with(&update, "__loro_fail_import_state_apply".into())
+        });
         assert!(dst.oplog().lock().is_empty());
 
         dst.import(&update).unwrap();
@@ -5959,12 +5926,9 @@ mod test {
 
         let dst = LoroDoc::new();
         dst.import(&first_update).unwrap();
-        let vv_before_import = dst.oplog_vv();
-        let state_before_import = dst.get_deep_value();
-        dst.import_with(&second_update, "__loro_fail_import_state_apply".into())
-            .unwrap_err();
-        assert_eq!(dst.oplog_vv(), vv_before_import);
-        assert_eq!(dst.get_deep_value(), state_before_import);
+        assert_failpoint_rolls_back(&dst, || {
+            dst.import_with(&second_update, "__loro_fail_import_state_apply".into())
+        });
 
         dst.import(&second_update).unwrap();
         assert_eq!(dst.get_deep_value(), src.get_deep_value());
@@ -5972,16 +5936,14 @@ mod test {
 
     #[test]
     fn cross_peer_failpoint_rolls_back_before_any_write() {
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
+        let a = peer(1);
         a.get_text("text")
             .insert(0, "hello", PosType::Unicode)
             .unwrap();
         a.commit_then_renew();
         let base = a.export(ExportMode::all_updates()).unwrap();
 
-        let b = LoroDoc::new_auto_commit();
-        b.set_peer_id(2).unwrap();
+        let b = peer(2);
         b.import(&base).unwrap();
         let vv = b.oplog_vv();
         b.get_text("text")
@@ -5992,16 +5954,10 @@ mod test {
 
         let attached = LoroDoc::new();
         attached.import(&base).unwrap();
-        let before = attached.get_deep_value();
-        let vv_before = attached.oplog_vv();
         let frontiers = attached.oplog_frontiers();
-        let err = attached
-            .import_with(&extra, "__loro_fail_import_state_apply".into())
-            .unwrap_err();
-        assert!(err.to_string().contains("state apply failpoint"), "{err:?}");
-        assert_eq!(attached.get_deep_value(), before);
-        assert_eq!(attached.oplog_vv(), vv_before);
-        assert_eq!(attached.oplog_frontiers(), frontiers);
+        assert_failpoint_rolls_back(&attached, || {
+            attached.import_with(&extra, "__loro_fail_import_state_apply".into())
+        });
         assert_eq!(attached.state_frontiers(), frontiers);
 
         attached.import(&extra).unwrap();
@@ -6010,8 +5966,7 @@ mod test {
 
     #[test]
     fn checkout_then_merged_local_text_insert_then_concurrent_import_matches_oracle() {
-        let p1 = LoroDoc::new_auto_commit();
-        p1.set_peer_id(1).unwrap();
+        let p1 = peer(1);
         p1.get_text("t")
             .insert(0, "abcdef", PosType::Unicode)
             .unwrap();
@@ -6019,8 +5974,7 @@ mod test {
         let base = p1.export(ExportMode::all_updates()).unwrap();
         let p1_vv = p1.oplog_vv();
 
-        let p3 = LoroDoc::new_auto_commit();
-        p3.set_peer_id(3).unwrap();
+        let p3 = peer(3);
         p3.import(&base).unwrap();
         p3.get_text("t").insert(0, "é", PosType::Unicode).unwrap();
         p3.commit_then_renew();
@@ -6058,29 +6012,19 @@ mod test {
             .unwrap();
 
         let dst = LoroDoc::new();
-        let vv_before_import = dst.oplog_vv();
-        let frontiers_before_import = dst.oplog_frontiers();
-        let state_before_import = dst.get_deep_value();
         for _ in 0..3 {
             crate::state::fail_next_import_state_apply_for_test();
-            let err = dst.import_json_updates(json.clone()).unwrap_err();
-            assert!(err.to_string().contains("state apply failpoint"));
-            assert_eq!(dst.oplog_vv(), vv_before_import);
-            assert_eq!(dst.oplog_frontiers(), frontiers_before_import);
-            assert_eq!(dst.get_deep_value(), state_before_import);
+            assert_failpoint_rolls_back(&dst, || dst.import_json_updates(json.clone()));
             assert!(dst.oplog().lock().is_empty());
         }
 
         dst.import_json_updates(json).unwrap();
-        assert_eq!(dst.oplog_vv(), src.oplog_vv());
-        assert_eq!(dst.oplog_frontiers(), src.oplog_frontiers());
-        assert_eq!(dst.get_deep_value(), src.get_deep_value());
+        assert_docs_equal(&dst, &src);
     }
 
     #[test]
     fn failed_incremental_import_json_updates_restores_previous_change_store_block() {
-        let src = LoroDoc::new_auto_commit();
-        src.set_peer_id(12).unwrap();
+        let src = peer(12);
         let text = src.get_text("text");
         text.insert_unicode(0, "a").unwrap();
         let list = src.get_list("list");
@@ -6119,23 +6063,14 @@ mod test {
 
         let dst = LoroDoc::new();
         dst.import_json_updates(first_json).unwrap();
-        let vv_before_import = dst.oplog_vv();
-        let frontiers_before_import = dst.oplog_frontiers();
-        let state_before_import = dst.get_deep_value();
 
         for _ in 0..2 {
             crate::state::fail_next_import_state_apply_for_test();
-            let err = dst.import_json_updates(second_json.clone()).unwrap_err();
-            assert!(err.to_string().contains("state apply failpoint"));
-            assert_eq!(dst.oplog_vv(), vv_before_import);
-            assert_eq!(dst.oplog_frontiers(), frontiers_before_import);
-            assert_eq!(dst.get_deep_value(), state_before_import);
+            assert_failpoint_rolls_back(&dst, || dst.import_json_updates(second_json.clone()));
         }
 
         dst.import_json_updates(second_json).unwrap();
-        assert_eq!(dst.oplog_vv(), src.oplog_vv());
-        assert_eq!(dst.oplog_frontiers(), src.oplog_frontiers());
-        assert_eq!(dst.get_deep_value(), src.get_deep_value());
+        assert_docs_equal(&dst, &src);
     }
 
     #[test]
@@ -6179,9 +6114,12 @@ mod test {
             err.to_string().contains("list diff"),
             "expected state list bounds validation, got {err:?}"
         );
-        assert_eq!(prefix_dst.oplog_vv(), vv_before_bad_suffix);
-        assert_eq!(prefix_dst.oplog_frontiers(), frontiers_before_bad_suffix);
-        assert_eq!(prefix_dst.get_deep_value(), state_before_bad_suffix);
+        assert_doc_unchanged(
+            &prefix_dst,
+            &vv_before_bad_suffix,
+            &frontiers_before_bad_suffix,
+            &state_before_bad_suffix,
+        );
 
         prefix_dst.import_json_updates(good_suffix_json).unwrap();
         assert_eq!(prefix_dst.get_deep_value(), src.get_deep_value());
@@ -6197,9 +6135,12 @@ mod test {
             err.to_string().contains("list diff"),
             "expected state list bounds validation, got {err:?}"
         );
-        assert_eq!(dst.oplog_vv(), vv_before_import);
-        assert_eq!(dst.oplog_frontiers(), frontiers_before_import);
-        assert_eq!(dst.get_deep_value(), state_before_import);
+        assert_doc_unchanged(
+            &dst,
+            &vv_before_import,
+            &frontiers_before_import,
+            &state_before_import,
+        );
         assert!(dst.oplog().lock().is_empty());
     }
 
@@ -6226,21 +6167,12 @@ mod test {
         let status = dst.import(&second_update).unwrap();
         assert!(status.success.is_empty());
         assert!(status.pending.is_some());
-        let vv_before_dependency = dst.oplog_vv();
-        let frontiers_before_dependency = dst.oplog_frontiers();
-        let state_before_dependency = dst.get_deep_value();
 
         crate::state::fail_next_import_state_apply_for_test();
-        let err = dst.import(&first_update).unwrap_err();
-        assert!(err.to_string().contains("state apply failpoint"));
-        assert_eq!(dst.oplog_vv(), vv_before_dependency);
-        assert_eq!(dst.oplog_frontiers(), frontiers_before_dependency);
-        assert_eq!(dst.get_deep_value(), state_before_dependency);
+        assert_failpoint_rolls_back(&dst, || dst.import(&first_update));
 
         dst.import(&first_update).unwrap();
-        assert_eq!(dst.oplog_vv(), src.oplog_vv());
-        assert_eq!(dst.oplog_frontiers(), src.oplog_frontiers());
-        assert_eq!(dst.get_deep_value(), src.get_deep_value());
+        assert_docs_equal(&dst, &src);
     }
 
     #[test]
@@ -6364,8 +6296,7 @@ mod test {
 
     #[test]
     fn repeated_independent_scalar_root_imports_scan_history_once() {
-        let base = LoroDoc::new_auto_commit();
-        base.set_peer_id(1).unwrap();
+        let base = peer(1);
         for i in 0..64 {
             base.get_map("existing")
                 .insert(&format!("key-{i}"), i)
@@ -6373,15 +6304,11 @@ mod test {
             base.commit_then_renew();
         }
 
-        let target = LoroDoc::new();
-        target
-            .import(&base.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        let target = doc_from_snapshot(&base);
         assert!(!target.has_history_cache());
 
         for i in 0_u64..8 {
-            let remote = LoroDoc::new_auto_commit();
-            remote.set_peer_id(2 + i).unwrap();
+            let remote = peer(2 + i);
             remote
                 .get_map(format!("isolated-{i}"))
                 .insert("value", i as i32)
@@ -6413,8 +6340,7 @@ mod test {
             crate::encoding::fast_snapshot::encode_snapshot_inner(doc).unwrap()
         }
 
-        let base = LoroDoc::new_auto_commit();
-        base.set_peer_id(1).unwrap();
+        let base = peer(1);
         base.get_map("existing").insert("value", "base").unwrap();
         let base_sections = snapshot_sections(&base);
 
@@ -6422,8 +6348,7 @@ mod test {
         // ops below (same lamport, lower peer), so both the general path and a
         // wrongly-taken fast path would end with "winner"; the fast-path
         // counter is what proves the rejection.
-        let state_donor = LoroDoc::new_auto_commit();
-        state_donor.set_peer_id(0).unwrap();
+        let state_donor = peer(0);
         state_donor
             .get_map("isolated")
             .insert("value", "stale")
@@ -6443,11 +6368,9 @@ mod test {
         .unwrap();
         assert!(!target.has_history_cache());
 
-        let left = LoroDoc::new_auto_commit();
-        left.set_peer_id(2).unwrap();
+        let left = peer(2);
         left.get_map("isolated").insert("value", "left").unwrap();
-        let right = LoroDoc::new_auto_commit();
-        right.set_peer_id(3).unwrap();
+        let right = peer(3);
         right.get_map("isolated").insert("value", "winner").unwrap();
         let aggregate = LoroDoc::new();
         aggregate
@@ -6471,27 +6394,17 @@ mod test {
 
     #[test]
     fn independent_scalar_root_import_rolls_back_after_state_failure() {
-        let base = LoroDoc::new_auto_commit();
-        base.set_peer_id(1).unwrap();
+        let base = peer(1);
         base.get_map("existing").insert("value", "base").unwrap();
 
-        let target = LoroDoc::new();
-        target
-            .import(&base.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
-        let vv_before = target.oplog_vv();
-        let state_before = target.get_deep_value();
+        let target = doc_from_snapshot(&base);
 
-        let remote = LoroDoc::new_auto_commit();
-        remote.set_peer_id(2).unwrap();
+        let remote = peer(2);
         remote.get_map("isolated").insert("value", 7).unwrap();
         let update = remote.export(ExportMode::all_updates()).unwrap();
 
         crate::state::fail_next_import_state_apply_for_test();
-        let err = target.import(&update).unwrap_err();
-        assert!(err.to_string().contains("state apply failpoint"));
-        assert_eq!(target.oplog_vv(), vv_before);
-        assert_eq!(target.get_deep_value(), state_before);
+        assert_failpoint_rolls_back(&target, || target.import(&update));
         assert!(!target.has_history_cache());
 
         target.import(&update).unwrap();
@@ -6500,18 +6413,13 @@ mod test {
 
     #[test]
     fn independent_fast_path_rejects_root_name_seen_in_history() {
-        let base = LoroDoc::new_auto_commit();
-        base.set_peer_id(1).unwrap();
+        let base = peer(1);
         base.get_map("shared").insert("value", "base").unwrap();
 
-        let target = LoroDoc::new();
-        target
-            .import(&base.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        let target = doc_from_snapshot(&base);
         assert!(!target.has_history_cache());
 
-        let remote = LoroDoc::new_auto_commit();
-        remote.set_peer_id(999).unwrap();
+        let remote = peer(999);
         remote.get_map("shared").insert("value", "remote").unwrap();
         let hits = super::isolated_fast_path_hits_for_test();
         target
@@ -6524,20 +6432,15 @@ mod test {
 
     #[test]
     fn independent_fast_path_rejects_deleted_root_name() {
-        let base = LoroDoc::new_auto_commit();
-        base.set_peer_id(1).unwrap();
+        let base = peer(1);
         let root_id = ContainerID::new_root("deleted", ContainerType::Map);
         base.get_map("deleted").insert("value", "base").unwrap();
         base.delete_root_container(root_id);
 
-        let target = LoroDoc::new();
-        target
-            .import(&base.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        let target = doc_from_snapshot(&base);
         assert!(!target.has_history_cache());
 
-        let remote = LoroDoc::new_auto_commit();
-        remote.set_peer_id(2).unwrap();
+        let remote = peer(2);
         remote.get_map("deleted").insert("value", "remote").unwrap();
         let hits = super::isolated_fast_path_hits_for_test();
         target
@@ -6721,13 +6624,7 @@ impl SoftBackoff {
     /// checks were skipped.
     #[cfg(test)]
     fn backed_off(&self, used: u64) -> bool {
-        let floor = self.floor.load(Relaxed);
-        if floor == 0 {
-            return false;
-        }
-        let growth = (floor / SOFT_BACKOFF_GROWTH_DIVISOR).max(SOFT_BACKOFF_MIN_GROWTH);
-        used <= floor.saturating_add(growth)
-            && self.skips.fetch_add(1, Relaxed) < SOFT_BACKOFF_MAX_SKIPS
+        self.backed_off_with_cache(used, 0)
     }
 
     /// Detects both stalled-floor backoff and Stage 1 cache-rebuild thrashing
@@ -8213,7 +8110,7 @@ fn extend_recreated_diff_children(diff: &crate::event::Diff, out: &mut FxHashSet
         crate::event::Diff::Map(map) => out.extend(
             map.updated
                 .values()
-                .filter_map(|v| v.value.as_ref().and_then(diff_value_container_id))
+                .filter_map(|v| v.value.as_ref().and_then(ValueOrHandler::container_id))
                 .filter(|c| !c.is_mergeable()),
         ),
         crate::event::Diff::List(delta) => out.extend(inserted_container_ids(delta)),
@@ -8301,6 +8198,12 @@ impl Drop for RecordingSuspendGuard<'_> {
     }
 }
 
+struct ImportBlobLimits {
+    local: Option<usize>,
+    global_blob: Option<usize>,
+    global_hard_cap: Option<u64>,
+}
+
 impl LoroDoc {
     fn suspend_recording(&self) -> RecordingSuspendGuard<'_> {
         let mut state = self.state.lock();
@@ -8372,39 +8275,49 @@ impl LoroDoc {
         self.preflight_import_bytes(len, true)
     }
 
+    fn resolve_import_blob_limits(&self) -> ImportBlobLimits {
+        let local = (self.budget_flags.load(Acquire) & BUDGET_FLAG_MAX_IMPORT_BLOB != 0)
+            .then(|| self.memory_budget.lock().max_import_blob_bytes)
+            .flatten();
+        let (global_blob, global_hard_cap) =
+            if global_budget_flags() & BUDGET_FLAG_MAX_IMPORT_BLOB != 0 {
+                let budget = global_pool().budget.lock().clone();
+                let (_, hard_cap) = global_hard_cap(&budget);
+                (budget.max_import_blob_bytes, hard_cap)
+            } else {
+                (None, None)
+            };
+        ImportBlobLimits {
+            local,
+            global_blob,
+            global_hard_cap,
+        }
+    }
+
+    fn check_import_blob_limit_against(len: usize, limit: Option<usize>) -> LoroResult<()> {
+        if let Some(limit) = limit {
+            if len > limit {
+                return Err(LoroError::memory_limit_exceeded(
+                    MemoryLimitKind::ImportBlob,
+                    len,
+                    limit,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn check_import_blob_size_only(&self, len: usize) -> LoroResult<()> {
         if !self.has_max_import_blob_bytes() {
             return Ok(());
         }
-        if self.budget_flags.load(Acquire) & BUDGET_FLAG_MAX_IMPORT_BLOB != 0 {
-            if let Some(limit) = self.memory_budget.lock().max_import_blob_bytes {
-                if len > limit {
-                    return Err(LoroError::memory_limit_exceeded(
-                        MemoryLimitKind::ImportBlob,
-                        len,
-                        limit,
-                    ));
-                }
-            }
-        }
-        if global_budget_flags() & BUDGET_FLAG_MAX_IMPORT_BLOB != 0 {
-            let pool = global_pool();
-            let budget = pool.budget.lock().clone();
-            if let Some(limit) = budget.max_import_blob_bytes {
-                if len > limit {
-                    return Err(LoroError::memory_limit_exceeded(
-                        MemoryLimitKind::ImportBlob,
-                        len,
-                        limit,
-                    ));
-                }
-            }
-            let (_, hard_cap) = global_hard_cap(&budget);
-            if let Some(cap) = hard_cap {
-                let len_u64 = len as u64;
-                if len_u64 > cap {
-                    return Err(make_global_budget_err(len_u64, cap));
-                }
+        let limits = self.resolve_import_blob_limits();
+        Self::check_import_blob_limit_against(len, limits.local)?;
+        Self::check_import_blob_limit_against(len, limits.global_blob)?;
+        if let Some(cap) = limits.global_hard_cap {
+            let len_u64 = len as u64;
+            if len_u64 > cap {
+                return Err(make_global_budget_err(len_u64, cap));
             }
         }
         Ok(())
@@ -8483,17 +8396,8 @@ impl LoroDoc {
             }
         }
 
-        let local_limit = if self.budget_flags.load(Acquire) & BUDGET_FLAG_MAX_IMPORT_BLOB != 0 {
-            self.memory_budget.lock().max_import_blob_bytes
-        } else {
-            None
-        };
-        let global_limit = if global_budget_flags() & BUDGET_FLAG_MAX_IMPORT_BLOB != 0 {
-            global_pool().budget.lock().max_import_blob_bytes
-        } else {
-            None
-        };
-        let effective_limit = match (local_limit, global_limit) {
+        let limits = self.resolve_import_blob_limits();
+        let effective_limit = match (limits.local, limits.global_blob) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -8892,14 +8796,6 @@ pub(crate) fn resolve_container_remap(
     (id, remapped)
 }
 
-fn diff_value_container_id(v: &ValueOrHandler) -> Option<ContainerID> {
-    match v {
-        ValueOrHandler::Value(LoroValue::Container(id)) => Some(id.clone()),
-        ValueOrHandler::Handler(h) => Some(h.id()),
-        ValueOrHandler::Value(_) => None,
-    }
-}
-
 fn inserted_container_ids(
     delta: &crate::event::ListDiff,
 ) -> impl Iterator<Item = ContainerID> + '_ {
@@ -8907,7 +8803,7 @@ fn inserted_container_ids(
         .iter()
         .flat_map(|item| match item {
             loro_delta::DeltaItem::Replace { value, .. } => {
-                Some(value.iter().filter_map(diff_value_container_id))
+                Some(value.iter().filter_map(ValueOrHandler::container_id))
             }
             loro_delta::DeltaItem::Retain { .. } => None,
         })
@@ -8919,7 +8815,7 @@ fn diff_has_unknown_value(diff: &crate::event::Diff) -> bool {
         crate::event::Diff::Map(map) => map.updated.values().any(|v| {
             v.value
                 .as_ref()
-                .and_then(diff_value_container_id)
+                .and_then(ValueOrHandler::container_id)
                 .is_some_and(|c| c.is_unknown())
         }),
         crate::event::Diff::List(delta) => inserted_container_ids(delta).any(|c| c.is_unknown()),
@@ -8951,6 +8847,74 @@ struct PlannedAlignment {
 #[cfg(test)]
 mod reclamation_work_tests {
     use super::*;
+    use crate::tests::peer;
+
+    fn make_irred_doc(peer_id: u64, seed: u64, len: usize) -> (LoroDoc, u64) {
+        let doc = peer(peer_id);
+        doc.get_map("irred")
+            .insert(
+                "k",
+                LoroValue::String(pseudo_random_ascii(seed, len).into()),
+            )
+            .unwrap();
+        doc.commit_then_renew();
+        let _ = doc.reclaim_memory();
+        let bytes = doc.memory_stats().total_bytes as u64;
+        (doc, bytes)
+    }
+
+    fn setup_pool_with_docs(docs: &[&LoroDoc], total_cached_bytes: u64) -> GlobalMemoryPool {
+        let pool = GlobalMemoryPool::new();
+        for doc in docs {
+            pool.register(doc.pool_doc_id, Arc::downgrade(&doc.inner));
+        }
+        let _ = pool.estimated_docs_total(None);
+        pool.total_cached_doc_bytes
+            .store(total_cached_bytes, Relaxed);
+        pool
+    }
+
+    fn enforce_global_on_active(pool: &GlobalMemoryPool, doc: &LoroDoc) {
+        let oplog = doc.oplog.lock();
+        let mut state = doc.state.lock();
+        let stats = doc.memory_stats_locked(&oplog, &state, 0);
+        // `cached_doc_bytes` is shared with the process-wide pool; start this
+        // private pool's total from the active document alone.
+        doc.cached_doc_bytes.store(0, Relaxed);
+        pool.total_cached_doc_bytes.store(0, Relaxed);
+        pool.enforce_global_watermarks_for_active(doc, &oplog, &mut state, 0, &stats);
+    }
+
+    fn make_2000_map_snapshot() -> (LoroDoc, Vec<u8>) {
+        let peer_doc = peer(1);
+        let val = pseudo_random_ascii(42, 256);
+        for i in 0..2000 {
+            peer_doc
+                .get_map(format!("m{i}"))
+                .insert("v", LoroValue::String(val.clone().into()))
+                .unwrap();
+        }
+        peer_doc.commit_then_renew();
+        let snap = peer_doc.export(ExportMode::Snapshot).unwrap();
+        (peer_doc, snap)
+    }
+
+    fn sync_map_entry(peer_doc: &LoroDoc, target: &LoroDoc, key: &str, value: i64) {
+        let vv = peer_doc.oplog_vv();
+        peer_doc
+            .get_map("m0")
+            .insert(key, LoroValue::I64(value))
+            .unwrap();
+        peer_doc.commit_then_renew();
+        let update = peer_doc.export(ExportMode::updates(&vv)).unwrap();
+        target.import(&update).unwrap();
+    }
+
+    fn touch_cold_texts(doc: &LoroDoc) {
+        for i in 0..16 {
+            let _ = doc.get_text(format!("cold_{i}")).len_unicode();
+        }
+    }
 
     #[test]
     fn the_linear_ceiling_is_met_by_pages_or_by_heap_within_existing_pages() {
@@ -9125,14 +9089,7 @@ mod reclamation_work_tests {
         let edit_and_check = |s: &str| {
             text.insert(0, s, crate::cursor::PosType::Unicode).unwrap();
             doc.commit_then_renew();
-            let oplog = doc.oplog.lock();
-            let mut state = doc.state.lock();
-            let stats = doc.memory_stats_locked(&oplog, &state, 0);
-            // `cached_doc_bytes` is shared with the process-wide pool; start this
-            // private pool's total from the active document alone.
-            doc.cached_doc_bytes.store(0, Relaxed);
-            pool.total_cached_doc_bytes.store(0, Relaxed);
-            pool.enforce_global_watermarks_for_active(&doc, &oplog, &mut state, 0, &stats);
+            enforce_global_on_active(&pool, &doc);
         };
         let passes = || ACTIVE_FALLBACK_PASSES.with(|n| n.get());
         let start = passes();
@@ -9202,27 +9159,28 @@ mod reclamation_work_tests {
     /// still bypasses refault protection and demotes all states cleanly.
     #[test]
     fn hot_container_anti_thrashing_blocks_ping_pong_and_allows_force_full() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
-        let peer = LoroDoc::new_auto_commit();
-        peer.set_peer_id(2).unwrap();
+        let doc = peer(1);
+        let peer_doc = peer(2);
 
         // Populate a hot Text (~64 KiB) and hot Map (~16 KiB) plus cold padding
         // containers that stay idle after setup.
         let base_text = "h".repeat(64 * 1024);
-        peer.get_text("hot_text")
+        peer_doc
+            .get_text("hot_text")
             .insert(0, &base_text, crate::cursor::PosType::Unicode)
             .unwrap();
-        peer.get_map("hot_map")
+        peer_doc
+            .get_map("hot_map")
             .insert("payload", LoroValue::String("m".repeat(16 * 1024).into()))
             .unwrap();
         for i in 0..8 {
-            peer.get_map(format!("cold_pad_{i}"))
+            peer_doc
+                .get_map(format!("cold_pad_{i}"))
                 .insert("k", LoroValue::String("c".repeat(4096).into()))
                 .unwrap();
         }
-        peer.commit_then_renew();
-        let init_snapshot = peer.export(ExportMode::Snapshot).unwrap();
+        peer_doc.commit_then_renew();
+        let init_snapshot = peer_doc.export(ExportMode::Snapshot).unwrap();
         doc.import(&init_snapshot).unwrap();
         // Materialize hot containers and keep them active.
         assert_eq!(doc.get_text("hot_text").len_unicode(), 64 * 1024);
@@ -9243,8 +9201,8 @@ mod reclamation_work_tests {
         let start_passes = passes();
 
         for i in 0..100usize {
-            let from = peer.oplog_vv();
-            let hot_text = peer.get_text("hot_text");
+            let from = peer_doc.oplog_vv();
+            let hot_text = peer_doc.get_text("hot_text");
             let pos = hot_text.len_unicode();
             hot_text
                 .insert(
@@ -9253,11 +9211,12 @@ mod reclamation_work_tests {
                     crate::cursor::PosType::Unicode,
                 )
                 .unwrap();
-            peer.get_map("hot_map")
+            peer_doc
+                .get_map("hot_map")
                 .insert("tick", LoroValue::I64(i as i64))
                 .unwrap();
-            peer.commit_then_renew();
-            let update = peer.export(ExportMode::updates(&from)).unwrap();
+            peer_doc.commit_then_renew();
+            let update = peer_doc.export(ExportMode::updates(&from)).unwrap();
             doc.import(&update).unwrap();
         }
 
@@ -9271,12 +9230,12 @@ mod reclamation_work_tests {
             sweeps <= 12,
             "expected soft backoff after protected hot containers prevented hitting target; got {sweeps} sweeps"
         );
-        assert_eq!(doc.get_deep_value(), peer.get_deep_value());
+        assert_eq!(doc.get_deep_value(), peer_doc.get_deep_value());
 
         // Forced `reclaim_memory()` bypasses refault/epoch protection completely.
         let _ = doc.reclaim_memory();
         assert_eq!(doc.memory_stats().state_bytes, 0);
-        assert_eq!(doc.get_deep_value(), peer.get_deep_value());
+        assert_eq!(doc.get_deep_value(), peer_doc.get_deep_value());
     }
 
     fn pseudo_random_ascii(seed: u64, len: usize) -> String {
@@ -9298,37 +9257,13 @@ mod reclamation_work_tests {
     /// reclaimable idle docs before returning `GlobalBudget`.
     #[test]
     fn preflight_respects_soft_backoff_and_rescues_before_global_oom() {
-        let pool = GlobalMemoryPool::new();
         // `idle_irreducible` holds > 48 KiB of incompressible KV data that cannot
         // shrink below target.
-        let idle_irreducible = LoroDoc::new_auto_commit();
-        idle_irreducible.set_peer_id(10).unwrap();
-        idle_irreducible
-            .get_map("irred")
-            .insert(
-                "k",
-                LoroValue::String(pseudo_random_ascii(1, 64 * 1024).into()),
-            )
-            .unwrap();
-        idle_irreducible.commit_then_renew();
-        let _ = idle_irreducible.reclaim_memory();
-        let irred_bytes = idle_irreducible.memory_stats().total_bytes as u64;
+        let (idle_irreducible, irred_bytes) = make_irred_doc(10, 1, 64 * 1024);
         assert!(irred_bytes >= 48 * 1024);
 
-        pool.register(
-            idle_irreducible.pool_doc_id,
-            Arc::downgrade(&idle_irreducible.inner),
-        );
-        // Flush dirty doc bookkeeping to the global pool first, then seed our
-        // isolated pool's cached total.
-        let _ = pool.estimated_docs_total(None);
-        pool.total_cached_doc_bytes.store(irred_bytes, Relaxed);
-
-        let active_doc = LoroDoc::new_auto_commit();
-        active_doc.set_peer_id(11).unwrap();
-        pool.register(active_doc.pool_doc_id, Arc::downgrade(&active_doc.inner));
-        let _ = pool.estimated_docs_total(None);
-        pool.total_cached_doc_bytes.store(irred_bytes, Relaxed);
+        let active_doc = peer(11);
+        let pool = setup_pool_with_docs(&[&idle_irreducible, &active_doc], irred_bytes);
 
         let soft_cap = irred_bytes + 512 * 1024;
         *pool.budget.lock() = GlobalMemoryBudget {
@@ -9353,8 +9288,7 @@ mod reclamation_work_tests {
 
         // Add a second idle doc holding plenty of reclaimable materialized container
         // state (~96 KiB), within backoff growth margin (max(floor/8, 256 KiB)).
-        let idle_reclaimable = LoroDoc::new_auto_commit();
-        idle_reclaimable.set_peer_id(12).unwrap();
+        let idle_reclaimable = peer(12);
         for i in 0..8 {
             idle_reclaimable
                 .get_map(format!("cold_{i}"))
@@ -9411,8 +9345,7 @@ mod reclamation_work_tests {
     /// per batch (not once during metadata decoding AND again for every blob).
     #[test]
     fn batch_import_runs_single_global_preflight() {
-        let src = LoroDoc::new_auto_commit();
-        src.set_peer_id(1).unwrap();
+        let src = peer(1);
         let mut blobs_vec: Vec<Vec<u8>> = Vec::with_capacity(25);
         for i in 0..25 {
             let from = src.oplog_vv();
@@ -9468,8 +9401,7 @@ mod reclamation_work_tests {
     /// reclaimable caches/cold states instead of falsely failing with `DocBudget`.
     #[test]
     fn hard_limit_rescue_bypasses_soft_backoff_before_doc_oom() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         doc.get_map("irred")
             .insert(
                 "k",
@@ -9519,9 +9451,7 @@ mod reclamation_work_tests {
             .backed_off(doc.memory_stats().total_bytes as u64 + 16 * 1024));
 
         // Materialize all 16 cold texts into RAM while `soft_backoff` remains armed.
-        for i in 0..16 {
-            let _ = doc.get_text(format!("cold_{i}")).len_unicode();
-        }
+        touch_cold_texts(&doc);
         let bloated = doc.memory_stats().total_bytes;
         assert!(
             bloated > max_doc,
@@ -9534,31 +9464,29 @@ mod reclamation_work_tests {
             .expect("try_commit must bypass soft_backoff and rescue cold caches/states");
 
         // Same for `import` while backed off and holding bloated cold states:
-        for i in 0..16 {
-            let _ = doc.get_text(format!("cold_{i}")).len_unicode();
-        }
+        touch_cold_texts(&doc);
         assert!(doc.memory_stats().total_bytes > max_doc);
-        let peer = LoroDoc::new_auto_commit();
-        peer.set_peer_id(2).unwrap();
-        peer.get_map("tiny").insert("remote", 1i64).unwrap();
-        peer.commit_then_renew();
-        let u1 = peer
+        let peer_doc = peer(2);
+        peer_doc.get_map("tiny").insert("remote", 1i64).unwrap();
+        peer_doc.commit_then_renew();
+        let u1 = peer_doc
             .export(ExportMode::updates(&Default::default()))
             .unwrap();
         doc.import(&u1)
             .expect("import must bypass soft_backoff and rescue cold caches/states");
 
         // Same for `import_batch`:
-        for i in 0..16 {
-            let _ = doc.get_text(format!("cold_{i}")).len_unicode();
-        }
+        touch_cold_texts(&doc);
         assert!(doc.memory_stats().total_bytes > max_doc);
         let mut batch = Vec::new();
         for step in 2..4 {
-            let from = peer.oplog_vv();
-            peer.get_map("tiny").insert("remote", step as i64).unwrap();
-            peer.commit_then_renew();
-            batch.push(peer.export(ExportMode::updates(&from)).unwrap());
+            let from = peer_doc.oplog_vv();
+            peer_doc
+                .get_map("tiny")
+                .insert("remote", step as i64)
+                .unwrap();
+            peer_doc.commit_then_renew();
+            batch.push(peer_doc.export(ExportMode::updates(&from)).unwrap());
         }
         doc.import_batch(&batch)
             .expect("import_batch must bypass soft_backoff and rescue cold caches/states");
@@ -9583,17 +9511,8 @@ mod reclamation_work_tests {
     /// post-rollback sweep compacts `mem_parsed_kv` right after the scope closes.
     #[test]
     fn import_rollback_does_not_starve_post_import_compact_history() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
-        doc.get_map("irred")
-            .insert(
-                "k",
-                LoroValue::String(pseudo_random_ascii(3, 32 * 1024).into()),
-            )
-            .unwrap();
-        doc.commit_then_renew();
-        let _ = doc.reclaim_memory();
-        let base_bytes = doc.memory_stats().total_bytes;
+        let (doc, base_u64) = make_irred_doc(1, 3, 32 * 1024);
+        let base_bytes = base_u64 as usize;
 
         // Place `high` slightly above `base_bytes` so `set_memory_budget` does not
         // pre-arm `soft_backoff`. Then importing 24 KiB crosses `high` inside the
@@ -9610,17 +9529,17 @@ mod reclamation_work_tests {
         });
         assert!(!doc.inner.soft_backoff.backed_off(base_bytes as u64));
 
-        let peer = LoroDoc::new_auto_commit();
-        peer.set_peer_id(2).unwrap();
-        let from = peer.oplog_vv();
-        peer.get_map("stream")
+        let peer_doc = peer(2);
+        let from = peer_doc.oplog_vv();
+        peer_doc
+            .get_map("stream")
             .insert(
                 "k0",
                 LoroValue::String(pseudo_random_ascii(50, 24 * 1024).into()),
             )
             .unwrap();
-        peer.commit_then_renew();
-        let update = peer.export(ExportMode::updates(&from)).unwrap();
+        peer_doc.commit_then_renew();
+        let update = peer_doc.export(ExportMode::updates(&from)).unwrap();
         doc.import(&update).unwrap();
 
         let after_import = doc.memory_stats();
@@ -9632,17 +9551,8 @@ mod reclamation_work_tests {
         );
 
         // Same invariant across `import_batch` after clearing backoff via a fresh doc.
-        let doc2 = LoroDoc::new_auto_commit();
-        doc2.set_peer_id(10).unwrap();
-        doc2.get_map("irred")
-            .insert(
-                "k",
-                LoroValue::String(pseudo_random_ascii(4, 32 * 1024).into()),
-            )
-            .unwrap();
-        doc2.commit_then_renew();
-        let _ = doc2.reclaim_memory();
-        let base2 = doc2.memory_stats().total_bytes;
+        let (doc2, base2_u64) = make_irred_doc(10, 4, 32 * 1024);
+        let base2 = base2_u64 as usize;
         doc2.set_memory_budget(MemoryBudget {
             max_doc_bytes: Some(4 * 1024 * 1024),
             high_watermark_bytes: Some(base2 + 4 * 1024),
@@ -9651,15 +9561,16 @@ mod reclamation_work_tests {
         });
         let mut batch = Vec::new();
         for step in 1..=3 {
-            let from = peer.oplog_vv();
-            peer.get_map("stream")
+            let from = peer_doc.oplog_vv();
+            peer_doc
+                .get_map("stream")
                 .insert(
                     &format!("b{step}"),
                     LoroValue::String(pseudo_random_ascii(60 + step as u64, 12 * 1024).into()),
                 )
                 .unwrap();
-            peer.commit_then_renew();
-            batch.push(peer.export(ExportMode::updates(&from)).unwrap());
+            peer_doc.commit_then_renew();
+            batch.push(peer_doc.export(ExportMode::updates(&from)).unwrap());
         }
         doc2.import_batch(&batch).unwrap();
         let after_batch = doc2.memory_stats();
@@ -9759,23 +9670,8 @@ mod reclamation_work_tests {
     /// backoff to rescue idle docs before rejecting with `GlobalBudget`.
     #[test]
     fn wasm_linear_preflight_honors_watermarks_backoff_and_hard_rescue() {
-        let pool = GlobalMemoryPool::new();
-        let idle_irred = LoroDoc::new_auto_commit();
-        idle_irred.set_peer_id(101).unwrap();
-        idle_irred
-            .get_map("irred")
-            .insert(
-                "k",
-                LoroValue::String(pseudo_random_ascii(7, 64 * 1024).into()),
-            )
-            .unwrap();
-        idle_irred.commit_then_renew();
-        let _ = idle_irred.reclaim_memory();
-        let irred_bytes = idle_irred.memory_stats().total_bytes as u64;
-
-        pool.register(idle_irred.pool_doc_id, Arc::downgrade(&idle_irred.inner));
-        let _ = pool.estimated_docs_total(None);
-        pool.total_cached_doc_bytes.store(irred_bytes, Relaxed);
+        let (idle_irred, irred_bytes) = make_irred_doc(101, 7, 64 * 1024);
+        let pool = setup_pool_with_docs(&[&idle_irred], irred_bytes);
 
         // Configure `max_wasm_linear_bytes` > `max_heap_bytes` + custom watermarks:
         // moderate allocations exceeding `max_heap_bytes` remain eligible for `try_commit`
@@ -9825,19 +9721,9 @@ mod reclamation_work_tests {
     /// briefly pushed usage below `target`.
     #[test]
     fn stage1_block_cache_rebuild_thrashing_enters_soft_backoff() {
-        let peer = LoroDoc::new_auto_commit();
-        peer.set_peer_id(1).unwrap();
-        let val = pseudo_random_ascii(42, 256);
-        for i in 0..2000 {
-            peer.get_map(format!("m{i}"))
-                .insert("v", LoroValue::String(val.clone().into()))
-                .unwrap();
-        }
-        peer.commit_then_renew();
-        let snap = peer.export(ExportMode::Snapshot).unwrap();
+        let (peer_doc, snap) = make_2000_map_snapshot();
 
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(2).unwrap();
+        let doc = peer(2);
         doc.import(&snap).unwrap();
         let _ = doc.get_deep_value();
         let full = doc.memory_stats().total_bytes;
@@ -9854,13 +9740,7 @@ mod reclamation_work_tests {
 
         let stage1_before = DOC_STAGE1_PASSES.with(|n| n.get());
         for i in 0..100 {
-            let vv = peer.oplog_vv();
-            peer.get_map("m0")
-                .insert("k", LoroValue::I64(i as i64))
-                .unwrap();
-            peer.commit_then_renew();
-            let update = peer.export(ExportMode::updates(&vv)).unwrap();
-            doc.import(&update).unwrap();
+            sync_map_entry(&peer_doc, &doc, "k", i as i64);
             let _ = doc.get_deep_value();
         }
         let stage1_passes = DOC_STAGE1_PASSES.with(|n| n.get()) - stage1_before;
@@ -9884,13 +9764,7 @@ mod reclamation_work_tests {
         });
         let stage1_case2_before = DOC_STAGE1_PASSES.with(|n| n.get());
         for i in 100..200 {
-            let vv = peer.oplog_vv();
-            peer.get_map("m0")
-                .insert("k", LoroValue::I64(i as i64))
-                .unwrap();
-            peer.commit_then_renew();
-            let update = peer.export(ExportMode::updates(&vv)).unwrap();
-            doc.import(&update).unwrap();
+            sync_map_entry(&peer_doc, &doc, "k", i as i64);
             let _ = doc.get_deep_value();
         }
         let stage1_case2_passes = DOC_STAGE1_PASSES.with(|n| n.get()) - stage1_case2_before;
@@ -9901,13 +9775,7 @@ mod reclamation_work_tests {
 
         // Once reads stop, the periodic probe after SOFT_BACKOFF_MAX_SKIPS still reclaims block_cache.
         for i in 200..270 {
-            let vv = peer.oplog_vv();
-            peer.get_map("m0")
-                .insert("k", LoroValue::I64(i as i64))
-                .unwrap();
-            peer.commit_then_renew();
-            let update = peer.export(ExportMode::updates(&vv)).unwrap();
-            doc.import(&update).unwrap();
+            sync_map_entry(&peer_doc, &doc, "k", i as i64);
         }
         assert!(
             doc.memory_stats().block_cache_bytes < (warm_full - cold_base) / 2,
@@ -9924,22 +9792,12 @@ mod reclamation_work_tests {
     /// - the global watermark path (`enforce_global_watermarks_for_active`) behaves consistently.
     #[test]
     fn stage1_sparse_periodic_reads_thrash_backoff_and_global_consistency() {
-        let peer = LoroDoc::new_auto_commit();
-        peer.set_peer_id(1).unwrap();
-        let val = pseudo_random_ascii(42, 256);
-        for i in 0..2000 {
-            peer.get_map(format!("m{i}"))
-                .insert("v", LoroValue::String(val.clone().into()))
-                .unwrap();
-        }
-        peer.commit_then_renew();
-        let snap = peer.export(ExportMode::Snapshot).unwrap();
+        let (peer_doc, snap) = make_2000_map_snapshot();
 
         let run_sparse_case = |read_every: usize, n: usize, max_expected_sweeps: usize| {
-            let p = peer.fork();
+            let p = peer_doc.fork();
             p.set_peer_id(10 + read_every as u64).unwrap();
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(20 + read_every as u64).unwrap();
+            let doc = peer(20 + read_every as u64);
             doc.import(&snap).unwrap();
             let _ = doc.get_deep_value();
             let full = doc.memory_stats().total_bytes;
@@ -9953,13 +9811,7 @@ mod reclamation_work_tests {
 
             let stage1_before = DOC_STAGE1_PASSES.with(|c| c.get());
             for i in 0..n {
-                let vv = p.oplog_vv();
-                p.get_map("m0")
-                    .insert("tick", LoroValue::I64(i as i64))
-                    .unwrap();
-                p.commit_then_renew();
-                let update = p.export(ExportMode::updates(&vv)).unwrap();
-                doc.import(&update).unwrap();
+                sync_map_entry(&p, &doc, "tick", i as i64);
                 if i % read_every == 0 {
                     let _ = doc.get_deep_value();
                 }
@@ -9974,13 +9826,7 @@ mod reclamation_work_tests {
             // Once reads stop, within SOFT_BACKOFF_MAX_SKIPS + 6 imports the periodic probe
             // clears block_cache and total_bytes drops back below `high` near `target`.
             for i in n..n + (SOFT_BACKOFF_MAX_SKIPS as usize) + 6 {
-                let vv = p.oplog_vv();
-                p.get_map("m0")
-                    .insert("tick", LoroValue::I64(i as i64))
-                    .unwrap();
-                p.commit_then_renew();
-                let update = p.export(ExportMode::updates(&vv)).unwrap();
-                doc.import(&update).unwrap();
+                sync_map_entry(&p, &doc, "tick", i as i64);
             }
             let stats = doc.memory_stats();
             assert!(
@@ -10019,10 +9865,9 @@ mod reclamation_work_tests {
         // Global watermark path consistency (`enforce_global_watermarks_for_active`):
         // sparse periodic reads (`read_every = 6`) on a private GlobalMemoryPool.
         let pool = GlobalMemoryPool::new();
-        let g_peer = peer.fork();
+        let g_peer = peer_doc.fork();
         g_peer.set_peer_id(88).unwrap();
-        let g_doc = LoroDoc::new_auto_commit();
-        g_doc.set_peer_id(89).unwrap();
+        let g_doc = peer(89);
         g_doc.import(&snap).unwrap();
         g_doc
             .kv_block_cache
@@ -10037,26 +9882,10 @@ mod reclamation_work_tests {
             ..Default::default()
         };
 
-        let check_global = |doc: &LoroDoc| {
-            let oplog = doc.oplog.lock();
-            let mut state = doc.state.lock();
-            let stats = doc.memory_stats_locked(&oplog, &state, 0);
-            doc.cached_doc_bytes.store(0, Relaxed);
-            pool.total_cached_doc_bytes.store(0, Relaxed);
-            pool.enforce_global_watermarks_for_active(doc, &oplog, &mut state, 0, &stats);
-        };
-
         let global_before = ACTIVE_FALLBACK_PASSES.with(|c| c.get());
         for i in 0..300 {
-            let vv = g_peer.oplog_vv();
-            g_peer
-                .get_map("m0")
-                .insert("tick", LoroValue::I64(i as i64))
-                .unwrap();
-            g_peer.commit_then_renew();
-            let update = g_peer.export(ExportMode::updates(&vv)).unwrap();
-            g_doc.import(&update).unwrap();
-            check_global(&g_doc);
+            sync_map_entry(&g_peer, &g_doc, "tick", i as i64);
+            enforce_global_on_active(&pool, &g_doc);
             if i % 6 == 0 {
                 let _ = g_doc.get_deep_value();
             }
@@ -10068,15 +9897,8 @@ mod reclamation_work_tests {
         );
 
         for i in 300..300 + (SOFT_BACKOFF_MAX_SKIPS as usize) + 6 {
-            let vv = g_peer.oplog_vv();
-            g_peer
-                .get_map("m0")
-                .insert("tick", LoroValue::I64(i as i64))
-                .unwrap();
-            g_peer.commit_then_renew();
-            let update = g_peer.export(ExportMode::updates(&vv)).unwrap();
-            g_doc.import(&update).unwrap();
-            check_global(&g_doc);
+            sync_map_entry(&g_peer, &g_doc, "tick", i as i64);
+            enforce_global_on_active(&pool, &g_doc);
         }
         assert!(
             pool.global_block_cache.used_bytes() < 16 * 1024,
@@ -10091,25 +9913,9 @@ mod reclamation_work_tests {
     /// still deferring any `MemoryLimitExceeded` error to post-decode admission.
     #[test]
     fn import_preflight_without_buffer_alloc_bypasses_backoff_when_projected_exceeds_cap() {
-        let pool = GlobalMemoryPool::new();
-        let active = LoroDoc::new_auto_commit();
-        active.set_peer_id(1).unwrap();
-        let idle = LoroDoc::new_auto_commit();
-        idle.set_peer_id(2).unwrap();
-        idle.get_map("irred")
-            .insert(
-                "k",
-                LoroValue::String(pseudo_random_ascii(19, 64 * 1024).into()),
-            )
-            .unwrap();
-        idle.commit_then_renew();
-        let _ = idle.reclaim_memory();
-        let irred_bytes = idle.memory_stats().total_bytes as u64;
-
-        pool.register(active.pool_doc_id, Arc::downgrade(&active.inner));
-        pool.register(idle.pool_doc_id, Arc::downgrade(&idle.inner));
-        let _ = pool.estimated_docs_total(None);
-        pool.total_cached_doc_bytes.store(irred_bytes, Relaxed);
+        let active = peer(1);
+        let (idle, irred_bytes) = make_irred_doc(2, 19, 64 * 1024);
+        let pool = setup_pool_with_docs(&[&active, &idle], irred_bytes);
 
         let cap = irred_bytes + 128 * 1024;
         *pool.budget.lock() = GlobalMemoryBudget {

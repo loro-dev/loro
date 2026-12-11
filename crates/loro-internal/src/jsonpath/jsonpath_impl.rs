@@ -9,8 +9,8 @@ use crate::jsonpath::ast::{
 use crate::jsonpath::{JSONPathParser, Query};
 use crate::state::DocState;
 use crate::{HandlerTrait, LoroDoc};
-use loro_common::{ContainerID, ContainerType, InternalString, LoroValue};
 use loro_common::FxHashMap;
+use loro_common::{ContainerID, ContainerType, InternalString, LoroValue};
 use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::ops::ControlFlow;
@@ -527,16 +527,10 @@ impl<B: EvalBackend> Evaluator<B> {
                 }
                 _ => ExprValue::Value(LoroValue::Null),
             },
-            "match" => {
-                self.backend.report_unimplemented(
-                    "JSONPath function `match()` is declared but not implemented".into(),
-                );
-                ExprValue::Bool(false)
-            }
-            "search" => {
-                self.backend.report_unimplemented(
-                    "JSONPath function `search()` is declared but not implemented".into(),
-                );
+            "match" | "search" => {
+                self.backend.report_unimplemented(format!(
+                    "JSONPath function `{name}()` is declared but not implemented"
+                ));
                 ExprValue::Bool(false)
             }
             other => {
@@ -1283,6 +1277,7 @@ mod tests {
 
     mod value_iteration_contract {
         use super::*;
+        use crate::tests::peer;
 
         fn ordered_public_values(map: &MapHandler) -> Vec<LoroValue> {
             let mut values = Vec::new();
@@ -1300,8 +1295,7 @@ mod tests {
         }
 
         fn fixture(n: usize) -> (LoroDoc, MapHandler) {
-            let doc = LoroDoc::new_auto_commit();
-            doc.set_peer_id(1).unwrap();
+            let doc = peer(1);
             let map = doc.get_map("scope");
             for index in 0..n {
                 map.insert(&format!("κ/{index:02}"), index as i64).unwrap();
@@ -1440,8 +1434,7 @@ mod tests {
             for limit in [0, 8] {
                 for preparation in 0..3 {
                     let restore = || {
-                        let doc = LoroDoc::new_auto_commit();
-                        doc.set_peer_id(2).unwrap();
+                        let doc = peer(2);
                         doc.import(&bytes).unwrap();
                         doc.set_decoded_value_cache_limit(limit);
                         let map = doc.get_map("scope");
@@ -1480,107 +1473,64 @@ mod tests {
             .insert_container("books", ListHandler::new_detached())
             .unwrap();
 
-        // Book 1: 1984
-        let book = books
-            .insert_container(0, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "1984").unwrap();
-        book.insert("author", "George Orwell").unwrap();
-        book.insert("price", 10).unwrap();
-        book.insert("available", true).unwrap();
-        book.insert("isbn", "978-0451524935").unwrap();
-
-        // Book 2: Animal Farm
-        let book = books
-            .insert_container(1, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "Animal Farm").unwrap();
-        book.insert("author", "George Orwell").unwrap();
-        book.insert("price", 8).unwrap();
-        book.insert("available", true).unwrap();
-
-        // Book 3: Brave New World
-        let book = books
-            .insert_container(2, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "Brave New World").unwrap();
-        book.insert("author", "Aldous Huxley").unwrap();
-        book.insert("price", 12).unwrap();
-        book.insert("available", false).unwrap();
-        book.insert("isbn", "978-0060850524").unwrap();
-
-        // Book 4: Fahrenheit 451
-        let book = books
-            .insert_container(3, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "Fahrenheit 451").unwrap();
-        book.insert("author", "Ray Bradbury").unwrap();
-        book.insert("price", 9).unwrap();
-        book.insert("available", true).unwrap();
-        book.insert("isbn", "978-1451673319").unwrap();
-
-        // Book 5: The Great Gatsby
-        let book = books
-            .insert_container(4, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "The Great Gatsby").unwrap();
-        book.insert("author", "F. Scott Fitzgerald").unwrap();
-        book.insert("price", LoroValue::Null).unwrap();
-        book.insert("available", true).unwrap();
-
-        // Book 6: To Kill a Mockingbird
-        let book = books
-            .insert_container(5, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "To Kill a Mockingbird").unwrap();
-        book.insert("author", "Harper Lee").unwrap();
-        book.insert("price", 11).unwrap();
-        book.insert("available", true).unwrap();
-
-        // Book 7: The Catcher in the Rye
-        let book = books
-            .insert_container(6, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "The Catcher in the Rye").unwrap();
-        book.insert("author", "J.D. Salinger").unwrap();
-        book.insert("price", 10).unwrap();
-        book.insert("available", false).unwrap();
-
-        // Book 8: Lord of the Flies
-        let book = books
-            .insert_container(7, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "Lord of the Flies").unwrap();
-        book.insert("author", "William Golding").unwrap();
-        book.insert("price", 9).unwrap();
-        book.insert("available", true).unwrap();
-
-        // Book 9: Pride and Prejudice
-        let book = books
-            .insert_container(8, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "Pride and Prejudice").unwrap();
-        book.insert("author", "Jane Austen").unwrap();
-        book.insert("price", 7).unwrap();
-        book.insert("available", true).unwrap();
-
-        // Book 10: The Hobbit
-        let book = books
-            .insert_container(9, MapHandler::new_detached())
-            .unwrap();
-        book.insert("title", "The Hobbit").unwrap();
-        book.insert("author", "J.R.R. Tolkien").unwrap();
-        book.insert("price", 14).unwrap();
-        book.insert("available", true).unwrap();
+        let books_data = [
+            (
+                "1984",
+                "George Orwell",
+                Some(10),
+                true,
+                Some("978-0451524935"),
+            ),
+            ("Animal Farm", "George Orwell", Some(8), true, None),
+            (
+                "Brave New World",
+                "Aldous Huxley",
+                Some(12),
+                false,
+                Some("978-0060850524"),
+            ),
+            (
+                "Fahrenheit 451",
+                "Ray Bradbury",
+                Some(9),
+                true,
+                Some("978-1451673319"),
+            ),
+            ("The Great Gatsby", "F. Scott Fitzgerald", None, true, None),
+            ("To Kill a Mockingbird", "Harper Lee", Some(11), true, None),
+            (
+                "The Catcher in the Rye",
+                "J.D. Salinger",
+                Some(10),
+                false,
+                None,
+            ),
+            ("Lord of the Flies", "William Golding", Some(9), true, None),
+            ("Pride and Prejudice", "Jane Austen", Some(7), true, None),
+            ("The Hobbit", "J.R.R. Tolkien", Some(14), true, None),
+        ];
+        for (i, &(title, author, price, available, isbn)) in books_data.iter().enumerate() {
+            let book = books
+                .insert_container(i, MapHandler::new_detached())
+                .unwrap();
+            book.insert("title", title).unwrap();
+            book.insert("author", author).unwrap();
+            book.insert("price", price.map_or(LoroValue::Null, LoroValue::from))
+                .unwrap();
+            book.insert("available", available).unwrap();
+            if let Some(isbn) = isbn {
+                book.insert("isbn", isbn).unwrap();
+            }
+        }
 
         // Additional metadata
         store.insert("featured_author", "George Orwell").unwrap();
         let featured_authors = store
             .insert_container("featured_authors", ListHandler::new_detached())
             .unwrap();
-        featured_authors.push("George Orwell").unwrap();
-        featured_authors.push("Aldous Huxley").unwrap();
-        featured_authors.push("Ray Bradbury").unwrap();
+        for author in ["George Orwell", "Aldous Huxley", "Ray Bradbury"] {
+            featured_authors.push(author).unwrap();
+        }
         store.insert("min_price", 10).unwrap();
         doc
     }
@@ -1636,15 +1586,6 @@ mod tests {
                 &["Pride and Prejudice", "The Hobbit"],
             ),
         ];
-        for &(path, expected) in ordered_cases {
-            let expected: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
-            assert_eq!(eval_strings(&doc, path, false)?, expected, "hot `{path}`");
-            assert_eq!(
-                eval_strings(&cold_doc, path, false)?,
-                expected,
-                "cold `{path}`"
-            );
-        }
 
         let sorted_cases: &[(&str, &[&str])] = &[
             (
@@ -1818,15 +1759,19 @@ mod tests {
             ("$.store.books[?(!@.price)].title", &[]),
             ("$.store.books[?($.store.nonexistent)].title", &[]),
         ];
-        for &(path, expected) in sorted_cases {
-            let mut expected: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
-            expected.sort();
-            assert_eq!(eval_strings(&doc, path, true)?, expected, "hot `{path}`");
-            assert_eq!(
-                eval_strings(&cold_doc, path, true)?,
-                expected,
-                "cold `{path}`"
-            );
+        for (sort, cases) in [(false, ordered_cases), (true, sorted_cases)] {
+            for &(path, expected) in cases {
+                let mut expected: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+                if sort {
+                    expected.sort();
+                }
+                assert_eq!(eval_strings(&doc, path, sort)?, expected, "hot `{path}`");
+                assert_eq!(
+                    eval_strings(&cold_doc, path, sort)?,
+                    expected,
+                    "cold `{path}`"
+                );
+            }
         }
 
         // Quoted keys containing special characters (`-`, `$`).

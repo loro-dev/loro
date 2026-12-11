@@ -1,8 +1,6 @@
 use std::sync::{Arc, Weak};
 
-use loro_common::{
-    ContainerID, FxHashMap, IdLp, LoroResult, OrderedMap, OrderedMapIter, PeerID,
-};
+use loro_common::{ContainerID, FxHashMap, IdLp, LoroResult, OrderedMap, OrderedMapIter, PeerID};
 use smallvec::SmallVec;
 
 use crate::{
@@ -626,22 +624,15 @@ mod snapshot {
         where
             Self: Sized,
         {
+            const CTX: &str = "Decode map state failed";
             let value = value.into_map().unwrap();
             // keys_with_none_value
             let (keys_with_none_value, mut bytes) =
-                postcard::take_from_bytes::<Vec<InternalString>>(bytes).map_err(|_| {
-                    loro_common::LoroError::DecodeError(
-                        "Decode map keys_with_none_value failed"
-                            .to_string()
-                            .into_boxed_str(),
-                    )
-                })?;
+                postcard::take_from_bytes::<Vec<InternalString>>(bytes)
+                    .map_err(|_| state_decode_error("Decode map keys_with_none_value failed"))?;
             let keys_with_none_value: FxHashSet<_> = keys_with_none_value.into_iter().collect();
 
-            // peers
-            let peers = decode_peer_table(&mut bytes, "Decode map state failed")?;
-
-            //
+            let peers = decode_peer_table(&mut bytes, CTX)?;
             let mut ans = MapState::new(idx);
             let mut keys: Vec<_> = value.keys().map(|x| x.as_str().into()).collect();
             keys.extend(keys_with_none_value.iter().cloned());
@@ -649,43 +640,26 @@ mod snapshot {
 
             for key in keys {
                 let peer_idx =
-                    usize::try_from(read_state_leb_u64(&mut bytes, "Decode map state failed")?)
-                        .map_err(|_| {
-                            state_decode_error("Decode map state failed: peer index overflow")
-                        })?;
-                let lamp =
-                    u32::try_from(read_state_leb_u64(&mut bytes, "Decode map state failed")?)
-                        .map_err(|_| {
-                            state_decode_error("Decode map state failed: lamport overflow")
-                        })?;
-                let peer = decode_peer_from_table(&peers, peer_idx, "Decode map state failed")?;
-
-                if keys_with_none_value.contains(&key) {
-                    ans.insert(
-                        key,
-                        MapValue {
-                            value: None,
-                            lamp,
-                            peer,
-                        },
-                    );
-                } else {
-                    let value = value.get(&*key).unwrap();
-                    ans.insert(
-                        key,
-                        MapValue {
-                            value: Some(value.clone()),
-                            lamp,
-                            peer,
-                        },
-                    );
-                }
+                    usize::try_from(read_state_leb_u64(&mut bytes, CTX)?).map_err(|_| {
+                        state_decode_error("Decode map state failed: peer index overflow")
+                    })?;
+                let lamp = u32::try_from(read_state_leb_u64(&mut bytes, CTX)?)
+                    .map_err(|_| state_decode_error("Decode map state failed: lamport overflow"))?;
+                let peer = decode_peer_from_table(&peers, peer_idx, CTX)?;
+                let entry_value = (!keys_with_none_value.contains(&key))
+                    .then(|| value.get(&*key).unwrap().clone());
+                ans.insert(
+                    key,
+                    MapValue {
+                        value: entry_value,
+                        lamp,
+                        peer,
+                    },
+                );
             }
 
             if !bytes.is_empty() {
-                return Err(loro_common::LoroError::DecodeError(
-                    "Decode map state failed".to_string().into_boxed_str(),
-                ));
+                return Err(state_decode_error(CTX));
             }
 
             Ok(ans)

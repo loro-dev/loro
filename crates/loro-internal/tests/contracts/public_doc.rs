@@ -1,35 +1,25 @@
 use std::sync::{Arc, Mutex};
 
+use crate::common::{deep_json, doc, snapshot_of};
+use crate::contract_common::value_or_handler_json;
 use loro_common::{ContainerID, ContainerType, LoroResult, TreeID, ID};
 use loro_internal::{
     cursor::Side,
     event::{path_to_str, str_to_path, EventTriggerKind, Index},
-    handler::{Handler, ListHandler, MapHandler, MovableListHandler, TextHandler, ValueOrHandler},
+    handler::{Handler, ListHandler, MapHandler, MovableListHandler, TextHandler},
     loro::ExportMode,
     version::VersionVector,
     HandlerTrait, LoroDoc, ToJson, TreeParentId,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
-
-fn value_or_handler_deep_json(value: ValueOrHandler) -> Value {
-    match value {
-        ValueOrHandler::Value(value) => value.to_json_value(),
-        ValueOrHandler::Handler(handler) => handler.get_deep_value().to_json_value(),
-    }
-}
+use serde_json::json;
 
 #[test]
 fn internal_doc_introspection_uses_the_same_container_path_contracts() -> LoroResult<()> {
     let pristine = LoroDoc::new();
     assert!(pristine.can_reset_with_snapshot());
 
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(901)?;
+    let doc = doc(901);
 
     let root = doc.get_map("root");
     root.insert("title", "draft")?;
@@ -61,8 +51,11 @@ fn internal_doc_introspection_uses_the_same_container_path_contracts() -> LoroRe
     assert!(doc.get_uncommitted_ops_as_json().is_none());
     assert!(!doc.can_reset_with_snapshot());
 
-    let value_with_ids = doc.app_state().lock().get_deep_value_with_id();
-    let value_with_ids_json = value_with_ids.to_json_value();
+    let value_with_ids_json = doc
+        .app_state()
+        .lock()
+        .get_deep_value_with_id()
+        .to_json_value();
     assert_eq!(
         value_with_ids_json["root"]["value"]["title"],
         json!("draft")
@@ -72,8 +65,11 @@ fn internal_doc_introspection_uses_the_same_container_path_contracts() -> LoroRe
         .expect("cid should be a string")
         .contains("cid:"));
 
-    let flat = doc.app_state().lock().get_all_container_value_flat();
-    let flat_json = flat.to_json_value();
+    let flat_json = doc
+        .app_state()
+        .lock()
+        .get_all_container_value_flat()
+        .to_json_value();
     assert_eq!(flat_json[body.id().to_string()], json!("hello"));
     assert_eq!(
         flat_json[nested_map.id().to_string()],
@@ -90,7 +86,7 @@ fn internal_doc_introspection_uses_the_same_container_path_contracts() -> LoroRe
     assert_eq!(path_to_str(&indexes), "root/body");
     assert_eq!(str_to_path("root/body"), Some(indexes.clone()));
     assert_eq!(
-        value_or_handler_deep_json(doc.get_by_path(&indexes).expect("body path should resolve")),
+        value_or_handler_json(doc.get_by_path(&indexes).expect("body path should resolve")),
         json!("hello")
     );
     assert!(doc
@@ -100,12 +96,16 @@ fn internal_doc_introspection_uses_the_same_container_path_contracts() -> LoroRe
         ))
         .is_none());
 
-    assert_eq!(EventTriggerKind::Local.to_string(), "local");
-    assert_eq!(EventTriggerKind::Import.to_string(), "import");
-    assert_eq!(EventTriggerKind::Checkout.to_string(), "checkout");
-    assert!(EventTriggerKind::Local.is_local());
-    assert!(EventTriggerKind::Import.is_import());
-    assert!(EventTriggerKind::Checkout.is_checkout());
+    for (kind, label, local, import, checkout) in [
+        (EventTriggerKind::Local, "local", true, false, false),
+        (EventTriggerKind::Import, "import", false, true, false),
+        (EventTriggerKind::Checkout, "checkout", false, false, true),
+    ] {
+        assert_eq!(kind.to_string(), label);
+        assert_eq!(kind.is_local(), local);
+        assert_eq!(kind.is_import(), import);
+        assert_eq!(kind.is_checkout(), checkout);
+    }
 
     assert_eq!(Index::try_from("").unwrap(), Index::Key("".into()));
     assert_eq!(Index::try_from("12").unwrap(), Index::Seq(12));
@@ -124,11 +124,9 @@ fn internal_doc_introspection_uses_the_same_container_path_contracts() -> LoroRe
         ])
     );
 
-    let fork = doc.fork();
-    assert_eq!(deep_json(&fork), deep_json(&doc));
+    assert_eq!(deep_json(&doc.fork()), deep_json(&doc));
     doc.detach();
-    let detached_fork = doc.fork();
-    assert_eq!(deep_json(&detached_fork), deep_json(&doc));
+    assert_eq!(deep_json(&doc.fork()), deep_json(&doc));
     doc.attach();
 
     let text_cursor = body
@@ -147,8 +145,7 @@ fn internal_doc_introspection_uses_the_same_container_path_contracts() -> LoroRe
 
 #[test]
 fn import_diff_apply_and_checkout_events_follow_doc_contracts() -> LoroResult<()> {
-    let source = LoroDoc::new_auto_commit();
-    source.set_peer_id(902)?;
+    let source = doc(902);
 
     let source_events = Arc::new(Mutex::new(Vec::<(EventTriggerKind, String, usize)>::new()));
     let source_events_ref = Arc::clone(&source_events);
@@ -169,8 +166,8 @@ fn import_diff_apply_and_checkout_events_follow_doc_contracts() -> LoroResult<()
     text.insert_unicode(1, "b")?;
     let list = source.get_list("list");
     list.insert(0, "item")?;
-    let nested = list.insert_container(1, TextHandler::new_detached())?;
-    nested.insert_unicode(0, "nested")?;
+    list.insert_container(1, TextHandler::new_detached())?
+        .insert_unicode(0, "nested")?;
     source.set_next_commit_origin("second");
     source.commit_then_renew();
     let v2 = source.state_frontiers();
@@ -184,28 +181,24 @@ fn import_diff_apply_and_checkout_events_follow_doc_contracts() -> LoroResult<()
     );
 
     let observed = source_events.lock().unwrap().clone();
-    assert!(observed
-        .iter()
-        .any(|(kind, origin, _)| kind.is_local() && origin == "seed"));
-    assert!(observed
-        .iter()
-        .any(|(kind, origin, _)| kind.is_local() && origin == "second"));
+    for origin in ["seed", "second"] {
+        assert!(observed
+            .iter()
+            .any(|(kind, seen_origin, _)| kind.is_local() && seen_origin == origin));
+    }
     assert!(observed.iter().any(|(kind, _, _)| kind.is_checkout()));
 
     let at_v1 = source.fork_at(&v1)?;
     assert_eq!(deep_json(&at_v1), json!({"text": "a", "list": []}));
-    let diff = source.diff(&v1, &v2)?;
-    at_v1.apply_diff(diff)?;
+    at_v1.apply_diff(source.diff(&v1, &v2)?)?;
     assert_eq!(
         deep_json(&at_v1),
         json!({"text": "ab", "list": ["item", "nested"]})
     );
-
-    let reverse = source.diff(&v2, &v1)?;
-    at_v1.apply_diff(reverse)?;
+    at_v1.apply_diff(source.diff(&v2, &v1)?)?;
     assert_eq!(deep_json(&at_v1), json!({"text": "a", "list": []}));
 
-    let snapshot = source.export(ExportMode::Snapshot)?;
+    let snapshot = snapshot_of(&source);
     let imported = LoroDoc::new_auto_commit();
     let import_events = Arc::new(Mutex::new(Vec::<(EventTriggerKind, String)>::new()));
     let import_events_ref = Arc::clone(&import_events);

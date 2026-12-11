@@ -1,8 +1,28 @@
-import { LoroDoc, LoroMap } from "../bundler/index";
+import { LoroDoc } from "../bundler/index";
 import { beforeEach, describe, expect, it } from "vitest";
 
 describe("JSONPath", () => {
     let doc: LoroDoc;
+
+    function expectSingleResult(path: string, expected: unknown) {
+        const result = doc.JSONPath(path);
+        expect(result).toHaveLength(1);
+        expect(result[0]).toBe(expected);
+    }
+
+    function expectContainsResults(path: string, expectedLen: number, expected: unknown[]) {
+        const result = doc.JSONPath(path);
+        expect(result).toHaveLength(expectedLen);
+        for (const item of expected) {
+            expect(result).toContain(item);
+        }
+    }
+
+    function expectSortedResults(path: string, expectedLen: number, expected: string[]) {
+        const result = doc.JSONPath(path) as string[];
+        expect(result).toHaveLength(expectedLen);
+        expect(result.sort()).toEqual([...expected].sort());
+    }
 
     beforeEach(() => {
         doc = new LoroDoc();
@@ -51,19 +71,13 @@ describe("JSONPath", () => {
 
     describe("basic jsonpath parsing", () => {
         it("parses basic path correctly", () => {
-            const path = "$['store'].books[0].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(1);
-            expect(result[0]).toBe("1984");
+            expectSingleResult("$['store'].books[0].title", "1984");
         });
     });
 
     describe("jsonpath selectors", () => {
         it("handles child selectors", () => {
-            const path = "$['store'].books[0].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(1);
-            expect(result[0]).toBe("1984");
+            expectSingleResult("$['store'].books[0].title", "1984");
         });
 
         it("handles wildcard selector", () => {
@@ -91,63 +105,56 @@ describe("JSONPath", () => {
         });
 
         it("handles quoted keys", () => {
-            const path = "$['store']['books'][0]['title']";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(1);
-            expect(result[0]).toBe("1984");
+            expectSingleResult("$['store']['books'][0]['title']", "1984");
         });
     });
 
     describe("string filters", () => {
         it("filters by exact string match", () => {
-            const path = "$['store'].books[?(@.title == '1984')].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(1);
-            expect(result[0]).toBe("1984");
+            expectSingleResult("$['store'].books[?(@.title == '1984')].title", "1984");
         });
 
         it("filters by string contains", () => {
-            const path = "$['store'].books[?(@.title contains 'Farm')].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(1);
-            expect(result[0]).toBe("Animal Farm");
+            expectSingleResult("$['store'].books[?(@.title contains 'Farm')].title", "Animal Farm");
         });
 
         it("filters by recursive string match", () => {
-            const path = "$..[?(@.author contains 'Orwell')].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(2); // 2 Orwell books
-            expect(result).toContain("1984");
-            expect(result).toContain("Animal Farm");
+            expectContainsResults("$..[?(@.author contains 'Orwell')].title", 2, [
+                "1984",
+                "Animal Farm",
+            ]);
         });
     });
 
     describe("logical operators", () => {
         it("filters with AND operator", () => {
-            const path = `$['store'].books[?(@.author == "George Orwell" && @.price < 10)].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(1);
-            expect(result[0]).toBe("Animal Farm");
+            expectSingleResult(
+                `$['store'].books[?(@.author == "George Orwell" && @.price < 10)].title`,
+                "Animal Farm",
+            );
         });
 
         it("filters with OR operator", () => {
-            const path = `$['store'].books[?(@.author == "George Orwell" || @.price >= 10)].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(6);
-            expect(result).toContain("1984");
-            expect(result).toContain("Animal Farm");
-            expect(result).toContain("Brave New World");
-            expect(result).toContain("To Kill a Mockingbird");
-            expect(result).toContain("The Catcher in the Rye");
-            expect(result).toContain("The Hobbit");
+            expectContainsResults(
+                `$['store'].books[?(@.author == "George Orwell" || @.price >= 10)].title`,
+                6,
+                [
+                    "1984",
+                    "Animal Farm",
+                    "Brave New World",
+                    "To Kill a Mockingbird",
+                    "The Catcher in the Rye",
+                    "The Hobbit",
+                ],
+            );
         });
 
         it("filters with complex AND/OR combination", () => {
-            const path = `$['store'].books[?(@.author == "George Orwell" && (@.price < 10 || @.available == true))].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(2);
-            expect(result).toContain("1984");
-            expect(result).toContain("Animal Farm");
+            expectContainsResults(
+                `$['store'].books[?(@.author == "George Orwell" && (@.price < 10 || @.available == true))].title`,
+                2,
+                ["1984", "Animal Farm"],
+            );
         });
 
         it("filters with NOT operator", () => {
@@ -169,50 +176,43 @@ describe("JSONPath", () => {
 
     describe("in operator", () => {
         it("filters by author in list", () => {
-            const path = `$['store'].books[?(@.author in ["George Orwell", "Jane Austen"])].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(3);
-            expect(result).toContain("1984");
-            expect(result).toContain("Animal Farm");
-            expect(result).toContain("Pride and Prejudice");
+            expectContainsResults(
+                `$['store'].books[?(@.author in ["George Orwell", "Jane Austen"])].title`,
+                3,
+                ["1984", "Animal Farm", "Pride and Prejudice"],
+            );
         });
 
         it("filters by price in list", () => {
-            const path = `$['store'].books[?(@.price in [7, 10, 14])].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(4);
-            expect(result).toContain("1984");
-            expect(result).toContain("Pride and Prejudice");
-            expect(result).toContain("The Catcher in the Rye");
-            expect(result).toContain("The Hobbit");
+            expectContainsResults(
+                `$['store'].books[?(@.price in [7, 10, 14])].title`,
+                4,
+                ["1984", "Pride and Prejudice", "The Catcher in the Rye", "The Hobbit"],
+            );
         });
 
         it("filters with in operator and null values", () => {
-            const path = `$['store'].books[?(@.price in [null, 9])].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(3);
-            expect(result).toContain("Fahrenheit 451");
-            expect(result).toContain("Lord of the Flies");
-            expect(result).toContain("The Great Gatsby");
+            expectContainsResults(
+                `$['store'].books[?(@.price in [null, 9])].title`,
+                3,
+                ["Fahrenheit 451", "Lord of the Flies", "The Great Gatsby"],
+            );
         });
 
         it("filters with in operator in recursive descent", () => {
-            const path = `$..[?(@.author in ["George Orwell", "Ray Bradbury"])].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(3);
-            expect(result).toContain("1984");
-            expect(result).toContain("Animal Farm");
-            expect(result).toContain("Fahrenheit 451");
+            expectContainsResults(
+                `$..[?(@.author in ["George Orwell", "Ray Bradbury"])].title`,
+                3,
+                ["1984", "Animal Farm", "Fahrenheit 451"],
+            );
         });
 
         it("filters with root list in", () => {
-            const path = "$.store.books[?(@.author in $.store.featured_authors)].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(3);
-            result.sort();
-            const expected = ["1984", "Animal Farm", "Pride and Prejudice"];
-            expected.sort();
-            expect(result).toEqual(expected);
+            expectSortedResults(
+                "$.store.books[?(@.author in $.store.featured_authors)].title",
+                3,
+                ["1984", "Animal Farm", "Pride and Prejudice"],
+            );
         });
     });
 
@@ -266,48 +266,53 @@ describe("JSONPath", () => {
 
     describe("complex and recursive filters", () => {
         it("filters with multiple conditions", () => {
-            const path = "$['store'].books[?(@.price >= 10 && @.available == true && @.title contains '1984')].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(1);
-            expect(result[0]).toBe("1984");
+            expectSingleResult(
+                "$['store'].books[?(@.price >= 10 && @.available == true && @.title contains '1984')].title",
+                "1984",
+            );
         });
 
         it("filters with path expressions", () => {
-            const path = `$['store'].books[?(@.author == "George Orwell" && @.title != "1984")].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(1);
-            expect(result[0]).toBe("Animal Farm");
+            expectSingleResult(
+                `$['store'].books[?(@.author == "George Orwell" && @.title != "1984")].title`,
+                "Animal Farm",
+            );
         });
 
         it("filters with null checks", () => {
-            const path = "$['store'].books[?(@.price == null || @.price < 10)].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(5);
-            expect(result).toContain("Animal Farm");
-            expect(result).toContain("Fahrenheit 451");
-            expect(result).toContain("The Great Gatsby");
-            expect(result).toContain("Pride and Prejudice");
-            expect(result).toContain("Lord of the Flies");
+            expectContainsResults(
+                "$['store'].books[?(@.price == null || @.price < 10)].title",
+                5,
+                [
+                    "Animal Farm",
+                    "Fahrenheit 451",
+                    "The Great Gatsby",
+                    "Pride and Prejudice",
+                    "Lord of the Flies",
+                ],
+            );
         });
 
         it("handles recursive filter with price condition", () => {
-            const path = "$..[?(@.price > 10)].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(3);
-            expect(result).toContain("Brave New World");
-            expect(result).toContain("The Hobbit");
-            expect(result).toContain("To Kill a Mockingbird");
+            expectContainsResults("$..[?(@.price > 10)].title", 3, [
+                "Brave New World",
+                "The Hobbit",
+                "To Kill a Mockingbird",
+            ]);
         });
 
         it("handles recursive filter with logical operators", () => {
-            const path = `$..[?(@.author == "George Orwell" || @.price > 10)].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(5);
-            expect(result).toContain("1984");
-            expect(result).toContain("Animal Farm");
-            expect(result).toContain("Brave New World");
-            expect(result).toContain("To Kill a Mockingbird");
-            expect(result).toContain("The Hobbit");
+            expectContainsResults(
+                `$..[?(@.author == "George Orwell" || @.price > 10)].title`,
+                5,
+                [
+                    "1984",
+                    "Animal Farm",
+                    "Brave New World",
+                    "To Kill a Mockingbird",
+                    "The Hobbit",
+                ],
+            );
         });
     });
 
@@ -368,62 +373,54 @@ describe("JSONPath", () => {
             const specialDoc = new LoroDoc();
             specialDoc.getMap("root").set("book", { map: { 'book-with-"quote"': { 'price-"10"': "moderate" } } });
             specialDoc.commit();
-            const path = `$['store'].books[?(@.author == "George Orwell")].title`;
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(2);
-            expect(result).toContain("1984");
-            expect(result).toContain("Animal Farm");
+            expectContainsResults(
+                `$['store'].books[?(@.author == "George Orwell")].title`,
+                2,
+                ["1984", "Animal Farm"],
+            );
         });
     });
 
     describe("filters with root references", () => {
         it("filters with root reference", () => {
-            const path = "$.store.books[?(@.author == $.store.featured_author)].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(2);
-            result.sort();
-            const expected = ["1984", "Animal Farm"];
-            expected.sort();
-            expect(result).toEqual(expected);
+            expectSortedResults(
+                "$.store.books[?(@.author == $.store.featured_author)].title",
+                2,
+                ["1984", "Animal Farm"],
+            );
         });
 
         it("filters with root numerical comparison", () => {
-            const path = "$.store.books[?(@.price > $.store.min_price)].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(3);
-            result.sort();
-            const expected = ["Brave New World", "The Hobbit", "To Kill a Mockingbird"];
-            expected.sort();
-            expect(result).toEqual(expected);
+            expectSortedResults(
+                "$.store.books[?(@.price > $.store.min_price)].title",
+                3,
+                ["Brave New World", "The Hobbit", "To Kill a Mockingbird"],
+            );
         });
 
         it("filters with root not equal", () => {
-            const path = "$.store.books[?(@.author != $.store.featured_author)].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(8);
-            result.sort();
-            const expected = [
-                "Brave New World",
-                "Fahrenheit 451",
-                "The Great Gatsby",
-                "To Kill a Mockingbird",
-                "The Catcher in the Rye",
-                "Lord of the Flies",
-                "Pride and Prejudice",
-                "The Hobbit"
-            ];
-            expected.sort();
-            expect(result).toEqual(expected);
+            expectSortedResults(
+                "$.store.books[?(@.author != $.store.featured_author)].title",
+                8,
+                [
+                    "Brave New World",
+                    "Fahrenheit 451",
+                    "The Great Gatsby",
+                    "To Kill a Mockingbird",
+                    "The Catcher in the Rye",
+                    "Lord of the Flies",
+                    "Pride and Prejudice",
+                    "The Hobbit",
+                ],
+            );
         });
 
         it("filters with root complex", () => {
-            const path = "$.store.books[?(@.author == $.store.featured_author && @.price <= $.store.min_price)].title";
-            const result = doc.JSONPath(path);
-            expect(result).toHaveLength(2);
-            result.sort();
-            const expected = ["1984", "Animal Farm"];
-            expected.sort();
-            expect(result).toEqual(expected);
+            expectSortedResults(
+                "$.store.books[?(@.author == $.store.featured_author && @.price <= $.store.min_price)].title",
+                2,
+                ["1984", "Animal Farm"],
+            );
         });
     });
 

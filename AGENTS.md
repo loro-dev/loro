@@ -2,7 +2,7 @@
 
 ## Project Snapshot
 
-Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
+Loro is a Rust CRDT workspace with JS/WASM packaging.
 
 - `crates/loro`: public Rust API; avoid breaking downstream users.
 - `crates/loro-internal`: core CRDT logic. Read its
@@ -14,7 +14,6 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - `crates/delta`, `crates/rle`, `crates/kv-store`, `crates/fractional_index`,
   `crates/loro-common`, and `packages/fractional-index`: shared primitives and
   packages.
-- `moon/`: MoonBit Loro binary codec; use [skills/moonbit/SKILL.md](skills/moonbit/SKILL.md).
 
 ## Context Index
 
@@ -174,8 +173,6 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   `pnpm --dir examples/bundler-smoke-tests run test:browser`.
 - Fractional-index TS: `pnpm test-fractional-index`.
 - Fuzz smoke: `pnpm run-fuzz-corpus`.
-- MoonBit codec, when `moon` is available: from `moon/`, run `moon check`,
-  `moon test`, `moon fmt`.
 
 Use narrow checks first. Ask before broad fuzzing or long browser matrices.
 
@@ -192,8 +189,7 @@ Use narrow checks first. Ask before broad fuzzing or long browser matrices.
   `Err`. Returning wrong state is worse than panicking on an impossible internal
   invariant.
 - Add regression tests near behavior: `crates/loro/tests`,
-  `crates/loro-internal/tests`, module tests, `crates/loro-wasm/tests`, or
-  `moon/loro_codec/*_test.mbt`.
+  `crates/loro-internal/tests`, module tests, or `crates/loro-wasm/tests`.
 - Add a changeset for publishing behavior or package output changes.
 - Do not hand-edit generated WASM package output; regenerate it with package
   scripts.

@@ -1,7 +1,7 @@
 use generic_btree::rle::{HasLength, Sliceable as _};
+use loro_common::{FxHashMap, FxHashSet};
 use loro_common::{InternalString, LoroResult, LoroValue, ID};
 use loro_delta::{DeltaRope, DeltaRopeBuilder};
-use loro_common::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::sync::{Arc, Weak};
 
@@ -1152,8 +1152,8 @@ impl RichtextStateLoader {
 pub(crate) use snapshot::redact_dead_style_values;
 
 mod snapshot {
-    use loro_common::{InternalString, LoroResult, LoroValue, PeerID, ID};
     use loro_common::{FxHashMap, FxHashSet};
+    use loro_common::{InternalString, LoroResult, LoroValue, PeerID, ID};
     use serde_columnar::columnar;
     use std::sync::Arc;
 
@@ -1492,22 +1492,21 @@ mod snapshot {
         where
             Self: Sized,
         {
+            const CTX: &str = "Decode richtext state failed";
+            let err = |msg: &str| state_decode_error(format!("{CTX}: {msg}"));
             let mut text = RichtextState::new(idx);
             let mut loader = RichtextStateLoader::default();
-            let peers = decode_peer_table(&mut bytes, "Decode richtext state failed")?;
+            let peers = decode_peer_table(&mut bytes, CTX)?;
 
-            let string = string.into_string().map_err(|_| {
-                state_decode_error("Decode richtext state failed: value is not a string")
-            })?;
+            let string = string
+                .into_string()
+                .map_err(|_| err("value is not a string"))?;
             let mut bytes_buf = append_only_bytes::AppendOnlyBytes::new();
             bytes_buf.push_str(&string);
             let bytes_slice = bytes_buf.slice(..);
             let mut byte_offset = 0usize;
-            let iters = EncodedText::decode(bytes).map_err(|err| {
-                state_decode_error(format!(
-                    "Decode richtext state failed: invalid spans: {err}"
-                ))
-            })?;
+            let iters = EncodedText::decode(bytes)
+                .map_err(|e| state_decode_error(format!("{CTX}: invalid spans: {e}")))?;
             let keys = iters.keys;
             let span_iter = iters.spans.into_iter();
             let mut mark_iter = iters.marks.into_iter();
@@ -1520,13 +1519,7 @@ mod snapshot {
                     lamport_sub_counter,
                     len,
                 } = span;
-                let id_full = decode_id_full(
-                    &peers,
-                    peer_idx,
-                    counter,
-                    lamport_sub_counter,
-                    "Decode richtext state failed",
-                )?;
+                let id_full = decode_id_full(&peers, peer_idx, counter, lamport_sub_counter, CTX)?;
                 let chunk = match len {
                     0 => {
                         // Style Start
@@ -1534,14 +1527,10 @@ mod snapshot {
                             key_idx,
                             value,
                             info,
-                        } = mark_iter.next().ok_or_else(|| {
-                            state_decode_error("Decode richtext state failed: missing style mark")
-                        })?;
-                        let key = keys.get(key_idx).ok_or_else(|| {
-                            state_decode_error(
-                                "Decode richtext state failed: style key index out of range",
-                            )
-                        })?;
+                        } = mark_iter.next().ok_or_else(|| err("missing style mark"))?;
+                        let key = keys
+                            .get(key_idx)
+                            .ok_or_else(|| err("style key index out of range"))?;
                         let style_op = Arc::new(StyleOp {
                             lamport: id_full.lamport,
                             peer: id_full.peer,
@@ -1555,23 +1544,19 @@ mod snapshot {
                     }
                     -1 => {
                         // Style End
-                        let style = id_to_style.remove(&id_full.id().inc(-1)).ok_or_else(|| {
-                            state_decode_error("Decode richtext state failed: unmatched style end")
-                        })?;
+                        let style = id_to_style
+                            .remove(&id_full.id().inc(-1))
+                            .ok_or_else(|| err("unmatched style end"))?;
                         RichtextStateChunk::new_style(style, richtext::AnchorType::End)
                     }
                     len => {
                         if len < -1 {
-                            return Err(state_decode_error(
-                                "Decode richtext state failed: invalid text span length",
-                            ));
+                            return Err(err("invalid text span length"));
                         }
 
                         // Text
                         if remaining_scalars < len as usize {
-                            return Err(state_decode_error(
-                                "Decode richtext state failed: text span exceeds value length",
-                            ));
+                            return Err(err("text span exceeds value length"));
                         }
 
                         remaining_scalars -= len as usize;
@@ -1589,14 +1574,10 @@ mod snapshot {
                 loader.push(chunk);
             }
             if byte_offset != string.len() {
-                return Err(state_decode_error(
-                    "Decode richtext state failed: text value not fully covered",
-                ));
+                return Err(err("text value not fully covered"));
             }
             if mark_iter.next().is_some() {
-                return Err(state_decode_error(
-                    "Decode richtext state failed: unused style mark",
-                ));
+                return Err(err("unused style mark"));
             }
             // A `StyleStart` without its `StyleEnd` is valid: a version can include the
             // start op but not the end op (their counters are consecutive), and

@@ -358,10 +358,7 @@ impl AppDag {
                 self.frontiers.len(),
             )
         };
-        self.head_next_lamport
-            .store(HEAD_LAMPORT_UNCACHED, AtomicOrdering::Relaxed);
-        self.head_max_timestamp
-            .store(HEAD_TIMESTAMP_UNCACHED, AtomicOrdering::Relaxed);
+        self.invalidate_head_summary();
 
         let len = change.content_len();
         self.update_version_on_new_change(change, from_local);
@@ -823,7 +820,7 @@ impl AppDag {
         {
             // check property 3: Lamport is correctly calculated
             let map = self.map.lock();
-            'outer: for (_, node) in map.iter() {
+            'outer: for node in map.values() {
                 let mut this_lamport = 0;
                 for dep in node.deps.iter() {
                     if self.shallow_since_vv.includes_id(dep) {
@@ -840,7 +837,7 @@ impl AppDag {
         {
             // check property 4: VV for each node is correctly calculated
             let map = self.map.lock().clone();
-            'outer: for (_, node) in map.iter() {
+            'outer: for node in map.values() {
                 let actual_vv = self.ensure_vv_for(node);
                 let mut expected_vv = ImVersionVector::default();
                 for dep in node.deps.iter() {
@@ -861,11 +858,11 @@ impl AppDag {
             // check property 5: Frontiers are correctly calculated
             let mut maybe_frontiers = FxHashSet::default();
             let map = self.map.lock();
-            for (_, node) in map.iter() {
+            for node in map.values() {
                 maybe_frontiers.insert(node.id_last());
             }
 
-            for (_, node) in map.iter() {
+            for node in map.values() {
                 for dep in node.deps.iter() {
                     maybe_frontiers.remove(&dep);
                 }
@@ -919,7 +916,7 @@ impl AppDag {
 
     /// Panics when a dependency block cannot be parsed. Production callers use
     /// [`Self::try_import_deps_before_shallow_root`].
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn import_deps_before_shallow_root(&self, deps: &Frontiers) -> bool {
         self.try_import_deps_before_shallow_root(deps).unwrap()
     }
@@ -1025,10 +1022,7 @@ impl AppDag {
                 self.head_max_timestamp.load(AtomicOrdering::Relaxed),
                 self.frontiers.len(),
             ));
-            self.head_next_lamport
-                .store(HEAD_LAMPORT_UNCACHED, AtomicOrdering::Relaxed);
-            self.head_max_timestamp
-                .store(HEAD_TIMESTAMP_UNCACHED, AtomicOrdering::Relaxed);
+            self.invalidate_head_summary();
         }
         let last_id = start_id.inc(len as Counter - 1);
         // PERF: we can cache this last_id - this is a hot path
@@ -1080,11 +1074,16 @@ impl AppDag {
             self.head_next_lamport.store(lp, AtomicOrdering::Relaxed);
             self.head_max_timestamp.store(ts, AtomicOrdering::Relaxed);
         } else {
-            self.head_next_lamport
-                .store(HEAD_LAMPORT_UNCACHED, AtomicOrdering::Relaxed);
-            self.head_max_timestamp
-                .store(HEAD_TIMESTAMP_UNCACHED, AtomicOrdering::Relaxed);
+            self.invalidate_head_summary();
         }
+    }
+
+    #[inline]
+    fn invalidate_head_summary(&self) {
+        self.head_next_lamport
+            .store(HEAD_LAMPORT_UNCACHED, AtomicOrdering::Relaxed);
+        self.head_max_timestamp
+            .store(HEAD_TIMESTAMP_UNCACHED, AtomicOrdering::Relaxed);
     }
 
     pub(crate) fn latest_vv_contains_peer(&self, peer: PeerID) -> bool {
@@ -1093,7 +1092,7 @@ impl AppDag {
 }
 
 fn check_always_dep_on_last_id(map: &OrderedMap<ID, AppDagNode>) {
-    for (_, node) in map.iter() {
+    for node in map.values() {
         for dep in node.deps.iter() {
             let Some((&dep_id, dep_node)) = map.range(..=dep).next_back() else {
                 // It's shallow

@@ -953,8 +953,12 @@ pub(super) fn walk_budgeted_doc_roots(
         .into_iter()
         .map(|(k, c)| (k, WalkRef::Live(c)))
         .collect();
-    walk_doc_roots_inner(&mut AnySource::Live(source), &mut AnySink::Budgeted(sink), roots)
-        .map_err(WalkErr::into_json_stream_err)
+    walk_doc_roots_inner(
+        &mut AnySource::Live(source),
+        &mut AnySink::Budgeted(sink),
+        roots,
+    )
+    .map_err(WalkErr::into_json_stream_err)
 }
 
 pub(super) fn walk_budgeted_container(
@@ -986,8 +990,12 @@ pub(super) fn walk_snapshot_doc_roots<'a>(
         .into_iter()
         .map(|(k, c)| (k, WalkRef::Snapshot(c)))
         .collect();
-    walk_doc_roots_inner(&mut AnySource::Snapshot(source), &mut AnySink::Js(sink), roots)
-        .map_err(WalkErr::into_js_err)
+    walk_doc_roots_inner(
+        &mut AnySource::Snapshot(source),
+        &mut AnySink::Js(sink),
+        roots,
+    )
+    .map_err(WalkErr::into_js_err)
 }
 
 pub(super) fn walk_snapshot_container<'a>(

@@ -1,27 +1,17 @@
-use loro_common::{LoroError, LoroValue};
+use crate::common::{attrs, doc, td_del, td_ins, td_ret};
+use crate::contract_common::{first_text_chunk, richtext_json};
+use loro_common::LoroError;
 use loro_internal::{
     cursor::PosType,
-    handler::{TextDelta, TextHandler, UpdateOptions},
-    HandlerTrait, LoroDoc, ToJson,
+    handler::{TextHandler, UpdateOptions},
+    HandlerTrait, LoroResult, ToJson,
 };
 use pretty_assertions::assert_eq;
-use rustc_hash::FxHashMap;
 use serde_json::json;
 
-fn attrs(
-    pairs: impl IntoIterator<Item = (&'static str, LoroValue)>,
-) -> FxHashMap<String, LoroValue> {
-    pairs
-        .into_iter()
-        .map(|(key, value)| (key.to_string(), value))
-        .collect()
-}
-
 #[test]
-fn attached_text_versions_styles_and_coordinate_errors_follow_contract(
-) -> loro_internal::LoroResult<()> {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(78)?;
+fn attached_text_versions_styles_and_coordinate_errors_follow_contract() -> LoroResult<()> {
+    let doc = doc(78);
     let text = doc.get_text("text");
 
     let initial_version = text.version_id().expect("attached text has a version id");
@@ -61,7 +51,7 @@ fn attached_text_versions_styles_and_coordinate_errors_follow_contract(
     text.mark(1, 3, "bold", true.into(), PosType::Unicode)?;
     assert_eq!(text.version_id(), after_mark);
     assert_eq!(
-        text.get_richtext_value().to_json_value(),
+        richtext_json(&text),
         json!([
             { "insert": "A" },
             { "insert": "😀文", "attributes": { "bold": true } }
@@ -70,20 +60,14 @@ fn attached_text_versions_styles_and_coordinate_errors_follow_contract(
     assert_eq!(
         text.slice_delta(0, text.len_unicode(), PosType::Unicode)?,
         vec![
-            TextDelta::Insert {
-                insert: "A".to_string(),
-                attributes: None,
-            },
-            TextDelta::Insert {
-                insert: "😀文".to_string(),
-                attributes: Some(attrs([("bold", true.into())])),
-            },
+            td_ins("A", None),
+            td_ins("😀文", Some(attrs([("bold", true.into())]))),
         ]
     );
 
     text.unmark(2, 3, "bold", PosType::Unicode)?;
     assert_eq!(
-        text.get_richtext_value().to_json_value(),
+        richtext_json(&text),
         json!([
             { "insert": "A" },
             { "insert": "😀", "attributes": { "bold": true } },
@@ -97,37 +81,24 @@ fn attached_text_versions_styles_and_coordinate_errors_follow_contract(
 }
 
 #[test]
-fn apply_delta_and_update_keep_text_and_attribute_contracts() -> loro_internal::LoroResult<()> {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(79)?;
+fn apply_delta_and_update_keep_text_and_attribute_contracts() -> LoroResult<()> {
+    let doc = doc(79);
     let text = doc.get_text("patch");
 
-    text.apply_delta(&[TextDelta::Insert {
-        insert: "hello".to_string(),
-        attributes: Some(attrs([("bold", true.into())])),
-    }])?;
+    text.apply_delta(&[td_ins("hello", Some(attrs([("bold", true.into())])))])?;
     assert_eq!(
         text.get_delta(),
-        vec![TextDelta::Insert {
-            insert: "hello".to_string(),
-            attributes: Some(attrs([("bold", true.into())])),
-        }]
+        vec![td_ins("hello", Some(attrs([("bold", true.into())])))]
     );
 
     text.apply_delta(&[
-        TextDelta::Retain {
-            retain: 2,
-            attributes: Some(attrs([("italic", true.into())])),
-        },
-        TextDelta::Delete { delete: 2 },
-        TextDelta::Insert {
-            insert: "Y".to_string(),
-            attributes: None,
-        },
+        td_ret(2, Some(attrs([("italic", true.into())]))),
+        td_del(2),
+        td_ins("Y", None),
     ])?;
     assert_eq!(text.to_string(), "heYo");
     assert_eq!(
-        text.get_richtext_value().to_json_value(),
+        richtext_json(&text),
         json!([
             { "insert": "he", "attributes": { "bold": true, "italic": true } },
             { "insert": "Y" },
@@ -146,7 +117,7 @@ fn apply_delta_and_update_keep_text_and_attribute_contracts() -> loro_internal::
 }
 
 #[test]
-fn detached_text_richtext_state_survives_attach() -> loro_internal::LoroResult<()> {
+fn detached_text_richtext_state_survives_attach() -> LoroResult<()> {
     let detached = TextHandler::new_detached();
     assert_eq!(detached.version_id(), None);
     assert!(detached.is_empty());
@@ -170,32 +141,16 @@ fn detached_text_richtext_state_survives_attach() -> loro_internal::LoroResult<(
     assert_eq!(detached.slice(0, 0, PosType::Unicode)?, "");
 
     let expected_delta = vec![
-        TextDelta::Insert {
-            insert: "a".to_string(),
-            attributes: None,
-        },
-        TextDelta::Insert {
-            insert: "bc".to_string(),
-            attributes: Some(attrs([("bold", true.into())])),
-        },
-        TextDelta::Insert {
-            insert: "文".to_string(),
-            attributes: None,
-        },
+        td_ins("a", None),
+        td_ins("bc", Some(attrs([("bold", true.into())]))),
+        td_ins("文", None),
     ];
     assert_eq!(detached.get_delta(), expected_delta);
-
-    let mut first_chunk = String::new();
-    detached.iter(|chunk| {
-        first_chunk.push_str(chunk);
-        false
-    });
-    assert_eq!(first_chunk, "a");
+    assert_eq!(first_text_chunk(&detached), "a");
     detached.check();
     detached.diagnose();
 
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(80)?;
+    let doc = doc(80);
     let root = doc.get_map("root");
     let attached = root.insert_container("body", detached.clone())?;
     let attached_from_detached = detached

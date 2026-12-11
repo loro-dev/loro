@@ -385,7 +385,6 @@ impl CanRemove for FugueSpan {
 }
 
 impl FugueSpan {
-    #[allow(unused)]
     pub fn new(mut id: IdFull, content: RichtextChunk) -> Self {
         if id.peer == UNKNOWN_PEER_ID {
             id.lamport = UNKNOWN_REAL_ID_UNSET;

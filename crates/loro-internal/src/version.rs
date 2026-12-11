@@ -7,10 +7,11 @@ use crate::{
     span::{CounterSpan, IdSpan},
     LoroError, PeerID,
 };
+use loro_common::FxHashMap;
 use loro_common::{HasCounter, HasCounterSpan, IdSpanVector};
 #[cfg(test)]
 use loro_common::{HasIdSpan, HasLamportSpan, IdFull};
-use loro_common::FxHashMap;
+use rle::HasLength;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 #[cfg(test)]
@@ -977,56 +978,10 @@ impl DerefMut for VersionVector {
 
 impl VersionVector {
     pub fn diff(&self, rhs: &Self) -> VersionVectorDiff {
-        let mut ans: VersionVectorDiff = Default::default();
-        for (client_id, &counter) in self.iter() {
-            let counter = normalize_vv_counter(counter);
-            if let Some(&rhs_counter) = rhs.get(client_id) {
-                let rhs_counter = normalize_vv_counter(rhs_counter);
-                match counter.cmp(&rhs_counter) {
-                    Ordering::Less => {
-                        ans.forward.insert(
-                            *client_id,
-                            CounterSpan {
-                                start: counter,
-                                end: rhs_counter,
-                            },
-                        );
-                    }
-                    Ordering::Greater => {
-                        ans.retreat.insert(
-                            *client_id,
-                            CounterSpan {
-                                start: rhs_counter,
-                                end: counter,
-                            },
-                        );
-                    }
-                    Ordering::Equal => {}
-                }
-            } else if counter > 0 {
-                ans.retreat.insert(
-                    *client_id,
-                    CounterSpan {
-                        start: 0,
-                        end: counter,
-                    },
-                );
-            }
+        VersionVectorDiff {
+            retreat: self.sub_vec(rhs),
+            forward: rhs.sub_vec(self),
         }
-        for (client_id, &rhs_counter) in rhs.iter() {
-            let rhs_counter = normalize_vv_counter(rhs_counter);
-            if rhs_counter > 0 && !self.contains_key(client_id) {
-                ans.forward.insert(
-                    *client_id,
-                    CounterSpan {
-                        start: 0,
-                        end: rhs_counter,
-                    },
-                );
-            }
-        }
-
-        ans
     }
 
     /// Returns two iterators that cover the differences between two version vectors.
@@ -1081,24 +1036,7 @@ impl VersionVector {
     }
 
     pub fn distance_between(&self, other: &Self) -> usize {
-        let mut ans = 0usize;
-        for (client_id, &counter) in self.iter() {
-            let counter = counter.max(0) as i64;
-            if let Some(&other_counter) = other.get(client_id) {
-                let other_counter = other_counter.max(0) as i64;
-                ans += counter.abs_diff(other_counter) as usize;
-            } else {
-                ans += counter as usize;
-            }
-        }
-
-        for (client_id, &counter) in other.iter() {
-            if !self.contains_key(client_id) {
-                ans += counter.max(0) as usize;
-            }
-        }
-
-        ans
+        self.iter_between(other).map(|s| s.atom_len()).sum()
     }
 
     pub fn to_spans(&self) -> IdSpanVector {
@@ -1159,38 +1097,25 @@ impl VersionVector {
         }
     }
 
+    fn extend_peer_normalized(&mut self, peer: PeerID, end: Counter) -> bool {
+        if end == 0 {
+            if self.0.get(&peer).is_some_and(|counter| *counter < 0) {
+                self.0.remove(&peer);
+            }
+            return false;
+        }
+        self.extend_peer(peer, end)
+    }
+
     /// Update the end counter of the given client if the end is greater.
     /// Return whether updated
     #[inline]
     pub fn try_update_last(&mut self, id: ID) -> bool {
-        let new_end = last_id_to_vv_end(id);
-        if new_end == 0 {
-            if self.0.get(&id.peer).is_some_and(|counter| *counter < 0) {
-                self.0.remove(&id.peer);
-            }
-            return false;
-        }
-        self.extend_peer(id.peer, new_end)
+        self.extend_peer_normalized(id.peer, last_id_to_vv_end(id))
     }
 
     pub fn get_missing_span(&self, target: &Self) -> Vec<IdSpan> {
-        let mut ans = vec![];
-        for (client_id, other_end) in target.iter() {
-            let other_end = normalize_vv_counter(*other_end);
-            if other_end == 0 {
-                continue;
-            }
-
-            let my_end = self
-                .get(client_id)
-                .map(|counter| normalize_vv_counter(*counter))
-                .unwrap_or(0);
-            if my_end < other_end {
-                ans.push(IdSpan::new(*client_id, my_end, other_end));
-            }
-        }
-
-        ans
+        target.sub_iter(self).collect()
     }
 
     #[inline]
@@ -1224,14 +1149,7 @@ impl VersionVector {
     }
 
     pub fn extend_to_include(&mut self, span: IdSpan) {
-        let end = normalize_vv_counter(span.counter.norm_end());
-        if end == 0 {
-            if self.0.get(&span.peer).is_some_and(|counter| *counter < 0) {
-                self.0.remove(&span.peer);
-            }
-            return;
-        }
-        self.extend_peer(span.peer, end);
+        self.extend_peer_normalized(span.peer, normalize_vv_counter(span.counter.norm_end()));
     }
 
     pub fn shrink_to_exclude(&mut self, span: IdSpan) {
@@ -1318,11 +1236,11 @@ impl VersionVector {
     }
 
     pub fn to_im_vv(&self) -> ImVersionVector {
-        self.0.iter().map(|(&k, &v)| (k, v)).collect()
+        ImVersionVector::from_vv(self)
     }
 
     pub fn from_im_vv(im_vv: &ImVersionVector) -> Self {
-        VersionVector(im_vv.iter().map(|(&k, &v)| (k, v)).collect())
+        im_vv.to_vv()
     }
 }
 
@@ -1466,12 +1384,7 @@ impl From<FxHashMap<PeerID, Counter>> for VersionVector {
 
 impl From<Vec<ID>> for VersionVector {
     fn from(vec: Vec<ID>) -> Self {
-        let mut vv = VersionVector::new();
-        for id in vec {
-            vv.set_last(id);
-        }
-
-        vv
+        vec.into_iter().collect()
     }
 }
 
@@ -1502,13 +1415,21 @@ impl FromIterator<(PeerID, Counter)> for VersionVector {
 mod tests {
     #![allow(clippy::neg_cmp_op_on_partial_ord)]
     use super::*;
+    use crate::tests::{exchange, peer, Lcg};
+    use crate::{loro::ExportMode, LoroDoc};
+
+    fn snapshot_clone(doc: &LoroDoc) -> LoroDoc {
+        let cold = LoroDoc::new_auto_commit();
+        cold.import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        cold
+    }
+
     /// Spec D6/D7 and L5: remove ancestors, retain every concurrent maximum,
     /// and keep the maintained current frontier equivalent to the history.
     #[test]
     fn frontier_contract_with_tied_heads_and_same_peer_prefixes() {
-        use crate::{loro::ExportMode, LoroDoc};
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
+        let a = peer(1);
         a.get_text("t").insert_unicode(0, "abc").unwrap();
         a.commit_then_renew();
         let historical = a.oplog_vv();
@@ -1518,11 +1439,8 @@ mod tests {
         a.commit_then_renew();
         b.get_text("t").insert_unicode(3, "fg").unwrap();
         b.commit_then_renew();
-        a.import(&b.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
-        let cold = LoroDoc::new_auto_commit();
-        cold.import(&a.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        exchange(&a, &b);
+        let cold = snapshot_clone(&a);
         for doc in [&a, &cold] {
             let oplog = doc.oplog().lock();
             let dag = &oplog.dag;
@@ -1554,14 +1472,7 @@ mod tests {
 
     #[test]
     fn frontier_walk_matches_reference_on_branched_history() {
-        use crate::{loro::ExportMode, LoroDoc};
-        let docs: Vec<_> = (1..=5)
-            .map(|peer| {
-                let doc = LoroDoc::new_auto_commit();
-                doc.set_peer_id(peer).unwrap();
-                doc
-            })
-            .collect();
+        let docs: Vec<_> = (1..=5).map(peer).collect();
         let merged = LoroDoc::new_auto_commit();
         for step in 0..80 {
             let i = step % docs.len();
@@ -1573,26 +1484,23 @@ mod tests {
                 docs[(i + 1) % docs.len()].import(&update).unwrap();
             }
         }
-        let cold = LoroDoc::new_auto_commit();
-        cold.import(&merged.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        let cold = snapshot_clone(&merged);
         let oplog = cold.oplog().lock();
         let dag = &oplog.dag;
-        let mut random = 42u64;
+        let mut rng = Lcg(42);
         let peers: Vec<_> = dag.vv().iter().map(|(&p, &c)| (p, c)).collect();
         for _ in 0..1000 {
             // Warm one node's cached version vector per round, so the walk
             // runs against cold, partially warm and mostly warm caches.
-            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let (peer, count) = peers[(random >> 33) as usize % peers.len()];
-            let id = ID::new(peer, (random % count as u64) as Counter);
+            let (peer, count) = peers[rng.below(peers.len())];
+            let id = ID::new(peer, (rng.next_u64() % count as u64) as Counter);
             let node = crate::dag::Dag::get(dag, id).unwrap();
             dag.ensure_vv_for(&node);
             let mut ids = Frontiers::default();
             for (&peer, &count) in dag.vv().iter() {
-                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-                if !random.is_multiple_of(4) {
-                    ids.push(ID::new(peer, (random % count as u64) as i32));
+                let r = rng.next_u64();
+                if !r.is_multiple_of(4) {
+                    ids.push(ID::new(peer, (r % count as u64) as i32));
                 }
             }
             assert_eq!(
@@ -1608,30 +1516,31 @@ mod tests {
         use super::*;
         #[test]
         fn test() {
-            let a: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            let b: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            assert_eq!(a.partial_cmp(&b), Some(Ordering::Equal));
-            assert!(a == b);
-
-            let a: VersionVector = vec![ID::new(1, 2), ID::new(2, 1)].into();
-            let b: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            assert_eq!(a.partial_cmp(&b), None);
-
-            assert!(!(a > b));
-            assert!(!(b > a));
-            assert!(!(b == a));
-
-            let a: VersionVector = vec![ID::new(1, 2), ID::new(2, 3)].into();
-            let b: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            assert_eq!(a.partial_cmp(&b), Some(Ordering::Greater));
-            assert!(a > b);
-            assert!(a >= b);
-
-            let a: VersionVector = vec![ID::new(1, 0), ID::new(2, 2)].into();
-            let b: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            assert_eq!(a.partial_cmp(&b), Some(Ordering::Less));
-            assert!(a < b);
-            assert!(a <= b);
+            let vv = |pairs: &[(PeerID, Counter)]| -> VersionVector {
+                pairs.iter().map(|&(p, c)| ID::new(p, c)).collect()
+            };
+            for (a_pairs, b_pairs, expected) in [
+                ([(1, 1), (2, 2)], [(1, 1), (2, 2)], Some(Ordering::Equal)),
+                ([(1, 2), (2, 1)], [(1, 1), (2, 2)], None),
+                ([(1, 2), (2, 3)], [(1, 1), (2, 2)], Some(Ordering::Greater)),
+                ([(1, 0), (2, 2)], [(1, 1), (2, 2)], Some(Ordering::Less)),
+            ] {
+                let (a, b) = (vv(&a_pairs), vv(&b_pairs));
+                assert_eq!(a.partial_cmp(&b), expected);
+                assert_eq!(a == b, expected == Some(Ordering::Equal));
+                assert_eq!(b == a, expected == Some(Ordering::Equal));
+                assert_eq!(a > b, expected == Some(Ordering::Greater));
+                assert_eq!(b > a, expected == Some(Ordering::Less));
+                assert_eq!(
+                    a >= b,
+                    matches!(expected, Some(Ordering::Greater | Ordering::Equal))
+                );
+                assert_eq!(a < b, expected == Some(Ordering::Less));
+                assert_eq!(
+                    a <= b,
+                    matches!(expected, Some(Ordering::Less | Ordering::Equal))
+                );
+            }
         }
     }
 
@@ -1742,15 +1651,13 @@ mod im_version_vector_merge_tests {
     #[test]
     fn merging_raises_lower_counters_only() {
         let mut vv = ImVersionVector::new();
-        vv.insert(1, 5);
-        vv.insert(2, 5);
-        vv.insert(3, -1);
+        for (p, c) in [(1, 5), (2, 5), (3, -1)] {
+            vv.insert(p, c);
+        }
         let mut other = ImVersionVector::new();
-        other.insert(1, 3);
-        other.insert(2, 8);
-        other.insert(3, 2);
-        other.insert(4, 1);
-        other.insert(5, 0);
+        for (p, c) in [(1, 3), (2, 8), (3, 2), (4, 1), (5, 0)] {
+            other.insert(p, c);
+        }
 
         vv.extend_to_include_vv(other.iter());
 

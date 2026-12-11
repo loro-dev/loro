@@ -1,6 +1,6 @@
 use bytes::Bytes;
-use rle::HasLength;
 use loro_common::FxHashSet;
+use rle::HasLength;
 
 use loro_common::{ContainerID, ContainerType, IdSpan, LoroEncodeError, LoroError, ID};
 
@@ -640,18 +640,6 @@ fn has_unknown_container_key<'a>(mut keys: impl Iterator<Item = &'a Vec<u8>>) ->
     keys.any(|key| ContainerID::from_bytes(key).is_unknown())
 }
 
-/// Nulls the values of rich-text style pairs that are dead in this state (no
-/// text between the anchors). In a document whose history is trimmed at this
-/// state such a pair can never style anything again, but its value would
-/// otherwise ship in the export even though no read API can reach it. See
-/// `context/shallow-snapshot-style-redaction.md`.
-///
-/// Containers are keyed by `ContainerID` bytes whose first byte is the
-/// container type, so the scan stays within the two Text key ranges and blocks
-/// holding other containers are passed through in their compressed form.
-///
-/// Returns the ids of the redacted `StyleStart` ops, or `None` when the KV was
-/// left untouched.
 /// Applies dead-style redaction to the states being exported.
 ///
 /// The root state is fully redacted; the optional overlay (the encoded
@@ -956,39 +944,53 @@ mod tests {
     use crate::container::idx::ContainerIdx;
     use crate::container::richtext::richtext_state::{PosType, RichtextStateChunk};
     use crate::container::richtext::AnchorType;
-    use crate::encoding::fast_snapshot::{_decode_snapshot, _encode_snapshot};
-    use crate::encoding::BlobBytes;
-    use crate::encoding::EncodeMode;
     use crate::encoding::ExportMode;
     use crate::handler::MapHandler;
     use crate::handler::TextHandler;
     use crate::state::{ContainerCreationContext, FastStateSnapshot, RichtextState};
+    use crate::tests::{
+        blob_utils::{assemble_snapshot_blob, shallow_sections},
+        peer,
+    };
     use crate::HandlerTrait;
     use crate::LoroDoc;
     use loro_common::LoroValue;
 
-    fn shallow_sections(blob: &[u8]) -> Snapshot {
-        let parsed = crate::encoding::parse_header_and_body(blob, true).unwrap();
-        _decode_snapshot(BlobBytes::Slice(parsed.body)).unwrap()
+    fn import_doc(bytes: &[u8]) -> LoroDoc {
+        let doc = LoroDoc::new();
+        doc.import(bytes).unwrap();
+        doc
     }
 
-    /// Reassemble decomposed sections into a complete importable blob
-    /// (magic + checksum + mode header, matching `encode_with`).
-    fn assemble_snapshot_blob(sections: &Snapshot) -> Vec<u8> {
-        let mut blob = Vec::new();
-        blob.extend(crate::encoding::MAGIC_BYTES);
-        blob.extend([0u8; 16]);
-        blob.extend(EncodeMode::FastSnapshot.to_bytes());
-        _encode_snapshot(sections, &mut blob);
-        let checksum = xxhash_rust::xxh32::xxh32(&blob[20..], crate::encoding::XXH_SEED);
-        blob[16..20].copy_from_slice(&checksum.to_le_bytes());
-        blob
+    fn kv_from(bytes: Bytes) -> KvWrapper {
+        let kv = KvWrapper::new_mem();
+        kv.import(bytes).unwrap();
+        kv
+    }
+
+    fn add_overlay_filler(doc: &LoroDoc) {
+        let filler = doc.get_map("filler");
+        for i in 0..(MAX_OPS_NUM_TO_ENCODE_WITHOUT_LATEST_STATE + 1) {
+            filler.insert(&i.to_string(), i as i64).unwrap();
+        }
+        doc.commit_then_renew();
+    }
+
+    fn doc_with_dead_root_style(secret: &str) -> LoroDoc {
+        let doc = peer(1);
+        let text = doc.get_text("text");
+        text.insert(0, "abc", PosType::Unicode).unwrap();
+        text.mark(0, 3, "comment", secret.into(), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+        text.delete(0, 3, PosType::Unicode).unwrap();
+        doc.commit_then_renew();
+        doc
     }
 
     #[test]
     fn snapshot_at_alive_walk_error_restores_source() {
-        let document = LoroDoc::new_auto_commit();
-        document.set_peer_id(42).unwrap();
+        let document = peer(42);
         let child = document
             .get_map("parent-a")
             .insert_container("child", MapHandler::new_detached())
@@ -1000,11 +1002,9 @@ mod tests {
         document.commit_then_renew();
         let head = document.oplog_frontiers();
         let mut sections = shallow_sections(&document.export(ExportMode::Snapshot).unwrap());
-        let state = crate::utils::kv_wrapper::KvWrapper::new_mem();
-        state.import(sections.state_bytes.take().unwrap()).unwrap();
+        let state = kv_from(sections.state_bytes.take().unwrap());
 
-        let other = LoroDoc::new_auto_commit();
-        other.set_peer_id(42).unwrap();
+        let other = peer(42);
         let other_child = other
             .get_map("parent-b")
             .insert_container("child", MapHandler::new_detached())
@@ -1012,10 +1012,7 @@ mod tests {
         other_child.insert("value", 1).unwrap();
         assert_eq!(child.id(), other_child.id());
         let other_sections = shallow_sections(&other.export(ExportMode::Snapshot).unwrap());
-        let other_state = crate::utils::kv_wrapper::KvWrapper::new_mem();
-        other_state
-            .import(other_sections.state_bytes.unwrap())
-            .unwrap();
+        let other_state = kv_from(other_sections.state_bytes.unwrap());
         let child_key = child.id().to_bytes();
         state.insert(&child_key, other_state.get(&child_key).unwrap());
         sections.state_bytes = Some(state.export());
@@ -1044,8 +1041,7 @@ mod tests {
     /// state KV bytes, so assertions don't depend on whether the secret is
     /// visible through LZ4 compression.
     fn text_style_values(kv_bytes: &Bytes, cid: &ContainerID) -> Vec<(ID, LoroValue)> {
-        let kv = KvWrapper::new_mem();
-        kv.import(kv_bytes.clone()).unwrap();
+        let kv = kv_from(kv_bytes.clone());
         let value = kv
             .get(&cid.to_bytes())
             .expect("text container should be present in the exported state");
@@ -1077,8 +1073,7 @@ mod tests {
 
     #[test]
     fn shallow_export_nulls_dead_style_values_for_root_and_nested_text() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let root_text = doc.get_text("text");
         root_text.insert(0, "abc", PosType::Unicode).unwrap();
         root_text
@@ -1111,8 +1106,7 @@ mod tests {
 
     #[test]
     fn overlay_keeps_style_values_that_die_after_the_root() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let text = doc.get_text("text");
         text.insert(0, "hello", PosType::Unicode).unwrap();
         text.mark(0, 5, "comment", "keep-me".into(), PosType::Unicode)
@@ -1123,11 +1117,7 @@ mod tests {
         // The style dies after the shallow root...
         text.delete(0, 5, PosType::Unicode).unwrap();
         // ...and enough tail ops force the export to carry the latest state.
-        let filler = doc.get_map("filler");
-        for i in 0..(MAX_OPS_NUM_TO_ENCODE_WITHOUT_LATEST_STATE + 1) {
-            filler.insert(&i.to_string(), i as i64).unwrap();
-        }
-        doc.commit_then_renew();
+        add_overlay_filler(&doc);
 
         let blob = doc.export(ExportMode::shallow_snapshot(&start)).unwrap();
         let sections = shallow_sections(&blob);
@@ -1149,25 +1139,15 @@ mod tests {
 
     #[test]
     fn overlay_redacts_pairs_dead_at_the_root() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
-        let text = doc.get_text("text");
-        text.insert(0, "abc", PosType::Unicode).unwrap();
-        text.mark(0, 3, "comment", "dead-secret".into(), PosType::Unicode)
-            .unwrap();
-        doc.commit_then_renew();
-        text.delete(0, 3, PosType::Unicode).unwrap();
-        doc.commit_then_renew();
+        let doc = doc_with_dead_root_style("dead-secret");
         let start = doc.oplog_frontiers();
 
         // Make the latest text entry differ from the root entry so it survives
         // `remove_same` and must be redacted via the root's pair whitelist.
-        text.insert(0, "later", PosType::Unicode).unwrap();
-        let filler = doc.get_map("filler");
-        for i in 0..(MAX_OPS_NUM_TO_ENCODE_WITHOUT_LATEST_STATE + 1) {
-            filler.insert(&i.to_string(), i as i64).unwrap();
-        }
-        doc.commit_then_renew();
+        doc.get_text("text")
+            .insert(0, "later", PosType::Unicode)
+            .unwrap();
+        add_overlay_filler(&doc);
 
         let blob = doc.export(ExportMode::shallow_snapshot(&start)).unwrap();
         let sections = shallow_sections(&blob);
@@ -1184,15 +1164,7 @@ mod tests {
 
     #[test]
     fn legacy_unredacted_shallow_blob_is_cleaned_on_reexport() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
-        let text = doc.get_text("text");
-        text.insert(0, "abc", PosType::Unicode).unwrap();
-        text.mark(0, 3, "comment", "legacy-secret".into(), PosType::Unicode)
-            .unwrap();
-        doc.commit_then_renew();
-        text.delete(0, 3, PosType::Unicode).unwrap();
-        doc.commit_then_renew();
+        let doc = doc_with_dead_root_style("legacy-secret");
 
         let blob = doc
             .export(ExportMode::shallow_snapshot(&doc.oplog_frontiers()))
@@ -1219,10 +1191,7 @@ mod tests {
 
         // Import the legacy-shaped blob; re-exporting must clean the stored
         // root bytes on the reuse branch.
-        let legacy_doc = LoroDoc::new();
-        legacy_doc
-            .import(&assemble_snapshot_blob(&sections))
-            .unwrap();
+        let legacy_doc = import_doc(&assemble_snapshot_blob(&sections));
         let reexported = legacy_doc
             .export(ExportMode::shallow_snapshot(&legacy_doc.oplog_frontiers()))
             .unwrap();
@@ -1242,8 +1211,7 @@ mod tests {
     #[test]
     fn reexport_same_shallow_root_after_walk_eviction_keeps_overlay_containers() {
         // Doc A: base content behind the shallow root.
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
+        let a = peer(1);
         a.get_text("text")
             .insert(0, "base", PosType::Unicode)
             .unwrap();
@@ -1252,8 +1220,7 @@ mod tests {
 
         // Doc B: import the shallow snapshot, then create containers that live
         // only in the latest-state overlay (they are not in the root KV).
-        let b = LoroDoc::new_auto_commit();
-        b.set_peer_id(2).unwrap();
+        let b = peer(2);
         b.import(&a.export(ExportMode::shallow_snapshot(&start)).unwrap())
             .unwrap();
         let n = 64;
@@ -1272,8 +1239,7 @@ mod tests {
         // Doc C imports the blob (store is AllLoaded with lazy wrappers) and
         // walks every overlay container, evicting most of them from the
         // bounded value cache.
-        let c = LoroDoc::new_auto_commit();
-        c.import(&blob).unwrap();
+        let c = import_doc(&blob);
         let list = c.get_list("list");
         for i in 0..n {
             let child_id = list.get(i).unwrap().as_container().unwrap().clone();
@@ -1289,8 +1255,7 @@ mod tests {
             "test setup must take the overlay export path"
         );
 
-        let d = LoroDoc::new_auto_commit();
-        d.import(&reexported).unwrap();
+        let d = import_doc(&reexported);
         let list = d.get_list("list");
         assert_eq!(list.len(), n);
         for i in 0..n {
@@ -1331,8 +1296,7 @@ mod tests {
     /// still be correct.
     #[test]
     fn byte_heavy_low_op_prefix_exports_correctly() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let map = doc.get_map("m");
         let big = "v".repeat(MAX_PRE_ROOT_BYTES_FOR_FORWARD_REPLAY + 1024);
         // Nested one level down: the estimator must recurse into it.
@@ -1353,16 +1317,14 @@ mod tests {
         doc.commit_then_renew();
 
         let blob = doc.export(ExportMode::shallow_snapshot(&f)).unwrap();
-        let imported = LoroDoc::new();
-        imported.import(&blob).unwrap();
+        let imported = import_doc(&blob);
         assert_eq!(imported.get_deep_value(), doc.get_deep_value());
         assert_eq!(imported.shallow_since_frontiers(), f);
     }
 
     #[test]
     fn prefix_content_bytes_estimate_counts_value_bytes() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         // One atom carrying 2 MiB of payload.
         let big = "v".repeat(2 << 20);
         doc.get_map("m").insert("k", big.as_str()).unwrap();
@@ -1385,8 +1347,7 @@ mod tests {
 
     #[test]
     fn prefix_content_bytes_estimate_counts_nested_style_and_commit_msg_bytes() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let big = "v".repeat(1 << 20);
 
         // One atom whose payload is a nested map/list holding the big string.
@@ -1423,8 +1384,7 @@ mod tests {
 
     #[test]
     fn prefix_content_bytes_estimate_counts_style_keys_and_root_names() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let big = "k".repeat(1 << 20);
 
         // A huge style key: the block encoder copies keys into the block's
@@ -1521,9 +1481,7 @@ mod tests {
             sections.state_bytes.is_none(),
             "fixture must use the replay path"
         );
-        let kv = KvWrapper::new_mem();
-        kv.import(sections.shallow_root_state_bytes.clone())
-            .unwrap();
+        let kv = kv_from(sections.shallow_root_state_bytes.clone());
         edit(&kv);
         sections.shallow_root_state_bytes = kv.export();
         assemble_snapshot_blob(&sections)
@@ -1547,10 +1505,7 @@ mod tests {
     }
 
     fn root_state_keys(blob: &[u8]) -> FxHashSet<Vec<u8>> {
-        let kv = KvWrapper::new_mem();
-        kv.import(shallow_sections(blob).shallow_root_state_bytes)
-            .unwrap();
-        kv.keys()
+        kv_from(shallow_sections(blob).shallow_root_state_bytes).keys()
     }
 
     /// Every export of a doc whose cached root has a forged header must succeed
@@ -1564,8 +1519,7 @@ mod tests {
             let bytes = doc
                 .export(mode)
                 .unwrap_or_else(|e| panic!("{case}: export failed: {e}"));
-            let again = LoroDoc::new();
-            again.import(&bytes).unwrap();
+            let again = import_doc(&bytes);
             assert_eq!(
                 &again.get_deep_value(),
                 expected,
@@ -1578,8 +1532,7 @@ mod tests {
 
     #[test]
     fn cached_root_with_forged_parent_header_never_drops_referenced_containers() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         doc.get_map("decoy").insert("k", 1).unwrap();
         let fill = |map: &MapHandler| -> ContainerID {
             map.insert("secret", "KEEP-ME").unwrap();
@@ -1639,8 +1592,7 @@ mod tests {
                 let case = format!("{name} claims parent {how}");
                 let forged =
                     forge_root_state(&blob, |kv| set_header_parent(kv, &target, parent.clone()));
-                let shallow = LoroDoc::new();
-                shallow.import(&forged).unwrap();
+                let shallow = import_doc(&forged);
                 assert_eq!(shallow.get_deep_value(), expected, "{case}: import");
                 assert_exports_keep_content(&shallow, &expected, &case);
                 cases += 1;
@@ -1651,8 +1603,7 @@ mod tests {
 
     #[test]
     fn cached_root_keeps_children_of_unknown_containers() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let tmp = ContainerID::new_root("tmp", ContainerType::Map);
         let row = doc
             .get_map("tmp")
@@ -1676,8 +1627,7 @@ mod tests {
             kv.insert(&unknown.to_bytes(), header.into());
             set_header_parent(kv, &row.id(), Some(unknown.clone()));
         });
-        let shallow = LoroDoc::new();
-        shallow.import(&forged).unwrap();
+        let shallow = import_doc(&forged);
         assert!(root_state_keys(&forged).contains(&row.id().to_bytes()));
         for mode in [
             ExportMode::shallow_snapshot(&shallow.shallow_since_frontiers()),
@@ -1688,7 +1638,7 @@ mod tests {
                 root_state_keys(&bytes).contains(&row.id().to_bytes()),
                 "child of an unknown container was dropped"
             );
-            LoroDoc::new().import(&bytes).unwrap();
+            let _ = import_doc(&bytes);
         }
     }
 
@@ -1702,8 +1652,7 @@ mod tests {
 
     #[test]
     fn unknown_types_do_not_shield_unrelated_dead_containers() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         // Op 0@1 is a scalar write, so no real container has id 0@1.
         doc.get_map("decoy").insert("k", 1).unwrap();
         let row = doc
@@ -1760,8 +1709,7 @@ mod tests {
                 }
             });
             assert!(root_state_keys(&forged).contains(&dead.to_bytes()));
-            let shallow = LoroDoc::new();
-            shallow.import(&forged).unwrap();
+            let shallow = import_doc(&forged);
             // An unknown root shows up as `Null`; everything else is unchanged.
             let imported = shallow.get_deep_value();
             for key in ["decoy", "rows", "other"] {
@@ -1783,8 +1731,7 @@ mod tests {
                     // Roots are always retained; an unreferenced normal entry is not.
                     assert_eq!(keys.contains(&id.to_bytes()), id.is_root(), "{case}");
                 }
-                let again = LoroDoc::new();
-                again.import(&bytes).unwrap();
+                let again = import_doc(&bytes);
                 assert_eq!(again.get_deep_value(), imported, "{case}");
             }
         }

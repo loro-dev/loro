@@ -300,10 +300,7 @@ impl Frontiers {
                 }
                 Frontiers::Map(internal_map) => {
                     let mut map = internal_map.clone();
-                    Arc::make_mut(&mut map.0)
-                        .entry(id.peer)
-                        .and_modify(|c| *c = (*c).max(id.counter))
-                        .or_insert(id.counter);
+                    map.insert(id);
                     *self = Frontiers::Map(map);
                 }
             }
@@ -314,11 +311,8 @@ impl Frontiers {
         let Frontiers::Map(map) = self else {
             unreachable!()
         };
-        let map = Arc::make_mut(&mut map.0);
         for id in other.iter() {
-            map.entry(id.peer)
-                .and_modify(|c| *c = (*c).max(id.counter))
-                .or_insert(id.counter);
+            map.insert(id);
         }
     }
 

@@ -1,5 +1,6 @@
 import { decodeAssert } from "./errors";
 import { assertId, readPostcardId, writePostcardId } from "./id";
+import { compareIds, decodePostcard, encodePostcard } from "./internal";
 import { PostcardReader, PostcardWriter } from "./postcard";
 import type { Frontiers, Id, VersionVector } from "./types";
 
@@ -28,16 +29,11 @@ export function writePostcardVersionVector(
 }
 
 export function decodePostcardVersionVector(bytes: Uint8Array): Id[] {
-  const reader = new PostcardReader(bytes);
-  const version = readPostcardVersionVector(reader);
-  reader.assertEnd();
-  return version;
+  return decodePostcard(bytes, readPostcardVersionVector);
 }
 
 export function encodePostcardVersionVector(version: VersionVector): Uint8Array {
-  const writer = new PostcardWriter();
-  writePostcardVersionVector(writer, version);
-  return writer.toUint8Array();
+  return encodePostcard(version, writePostcardVersionVector);
 }
 
 export function readPostcardFrontiers(reader: PostcardReader): Id[] {
@@ -57,24 +53,9 @@ export function writePostcardFrontiers(
 }
 
 export function decodePostcardFrontiers(bytes: Uint8Array): Id[] {
-  const reader = new PostcardReader(bytes);
-  const frontiers = readPostcardFrontiers(reader);
-  reader.assertEnd();
-  return frontiers;
+  return decodePostcard(bytes, readPostcardFrontiers);
 }
 
 export function encodePostcardFrontiers(frontiers: Frontiers): Uint8Array {
-  const writer = new PostcardWriter();
-  writePostcardFrontiers(writer, frontiers);
-  return writer.toUint8Array();
-}
-
-function compareIds(left: Id, right: Id): number {
-  if (left.peer < right.peer) {
-    return -1;
-  }
-  if (left.peer > right.peer) {
-    return 1;
-  }
-  return left.counter - right.counter;
+  return encodePostcard(frontiers, writePostcardFrontiers);
 }

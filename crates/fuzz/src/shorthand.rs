@@ -2,13 +2,14 @@
 
 pub use crate::actions::Action::SyncAll;
 pub use crate::crdt_fuzzer::FuzzValue::{Container, I32};
-pub use crate::{acts, h};
+pub use crate::{acts, fuzz_case, h};
 pub use loro::ContainerType::*;
 
 use crate::{
     actions::{Action, ActionInner, ActionWrapper},
     container::{MapAction, TextAction, TextActionInner, TreeAction, TreeActionInner},
-    crdt_fuzzer::FuzzValue,
+    crdt_fuzzer::{test_multi_sites, test_multi_sites_with_gc, FuzzTarget, FuzzValue},
+    one_doc_fuzzer::test_multi_sites_on_one_doc,
 };
 
 /// Build a generic `Action::Handle` on a single line without rustfmt wrapping.
@@ -34,11 +35,96 @@ macro_rules! h {
 /// Build a `Vec<Action>` from individual `Action`s and `rep(action, n)` runs.
 #[macro_export]
 macro_rules! acts {
-    ($($item:expr),* $(,)?) => {{
+    () => {
+        ::std::vec::Vec::<$crate::actions::Action>::new()
+    };
+    ($($item:expr),+ $(,)?) => {{
         let mut v = ::std::vec::Vec::new();
-        $($crate::shorthand::PushAction::push_into($item, &mut v);)*
+        $($crate::shorthand::PushAction::push_into($item, &mut v);)+
         v
     }};
+}
+
+/// Declare a `#[test]` case from a sequence of actions without rustfmt wrapping.
+#[macro_export]
+macro_rules! fuzz_case {
+    ($(#[$meta:meta])* $name:ident => $sites:expr, [$($target:expr),+ $(,)?]; $($item:expr),* $(,)?) => {
+        $(#[$meta])*
+        #[test]
+        fn $name() {
+            let mut actions = $crate::acts![$($item),*];
+            $crate::crdt_fuzzer::test_multi_sites(
+                $sites,
+                ::std::vec![$($target),+],
+                &mut actions,
+            );
+        }
+    };
+    ($(#[$meta:meta])* $name:ident => $runner:expr; $($item:expr),* $(,)?) => {
+        $(#[$meta])*
+        #[test]
+        fn $name() {
+            let mut actions = $crate::acts![$($item),*];
+            let slice: &mut [$crate::actions::Action] = &mut actions;
+            let runner = $runner;
+            runner(slice);
+        }
+    };
+    ($(#[$meta:meta])* kv $name:ident; $($item:expr),* $(,)?) => {
+        $(#[$meta])*
+        #[test]
+        fn $name() {
+            let mut actions = [$($item),*];
+            $crate::test_mem_kv_fuzzer(&mut actions);
+        }
+    };
+}
+
+pub fn run_all(actions: &mut [Action]) {
+    test_multi_sites(5, vec![FuzzTarget::All], actions);
+}
+
+pub fn run_gc(actions: &mut [Action]) {
+    test_multi_sites_with_gc(5, vec![FuzzTarget::All], actions);
+}
+
+pub fn run_tree(actions: &mut [Action]) {
+    test_multi_sites(5, vec![FuzzTarget::Tree], actions);
+}
+
+pub fn run_text(actions: &mut [Action]) {
+    test_multi_sites(5, vec![FuzzTarget::Text], actions);
+}
+
+pub fn run_one(actions: &mut [Action]) {
+    test_multi_sites_on_one_doc(5, actions);
+}
+
+pub fn run_no_counter(actions: &mut [Action]) {
+    test_multi_sites(
+        5,
+        vec![
+            FuzzTarget::Map,
+            FuzzTarget::List,
+            FuzzTarget::Text,
+            FuzzTarget::Tree,
+            FuzzTarget::MovableList,
+        ],
+        actions,
+    );
+}
+
+pub fn run_four(actions: &mut [Action]) {
+    test_multi_sites(
+        5,
+        vec![
+            FuzzTarget::Map,
+            FuzzTarget::List,
+            FuzzTarget::Tree,
+            FuzzTarget::Text,
+        ],
+        actions,
+    );
 }
 
 pub trait PushAction {

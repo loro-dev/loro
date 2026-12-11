@@ -254,7 +254,9 @@ use loro_internal::{
     encoding::ImportBlobMetadata,
     event::Index,
     global_memory_budget, global_memory_stats,
-    handler::{Handler, ListHandler, MapHandler, TextHandler, TreeHandler, UpdateOptions, ValueOrHandler},
+    handler::{
+        Handler, ListHandler, MapHandler, TextHandler, TreeHandler, UpdateOptions, ValueOrHandler,
+    },
     id::{Counter, PeerID, TreeID, ID},
     loro::{CommitOptions, ExportMode},
     loro_common::{check_root_container_name, IdSpanVector},
@@ -558,8 +560,6 @@ wasm_ts_types! {
     pub type JsStrPeerID = "PeerID";
     pub type JsContainerID = "ContainerID";
     pub type JsIntoContainerID = "ContainerID | string";
-    pub type JsTransaction = "Transaction | LoroDoc";
-    pub type JsOrigin = "string | undefined";
     pub type JsID = "{ peer: PeerID, counter: number }";
     pub type JsIDs = "{ peer: PeerID, counter: number }[]";
     /// Stable MovableList element id. `lamport` is the insert op's lamport, not an op counter.
@@ -569,7 +569,6 @@ wasm_ts_types! {
     pub type JsIdLp = "ElemId";
     pub type JsIdLps = "ElemId[]";
     pub type JsRange = "{ start: number, end: number }";
-    pub type JsMarkValue = "number|bool|string|null";
     pub type JsTreeID = "TreeID";
     pub type JsParentTreeID = "TreeID | undefined";
     pub type JsGetNodesProp = "{ withDeleted: boolean }";
@@ -595,7 +594,6 @@ wasm_ts_types! {
     pub type JsTextStyle = "{ expand: 'before'|'after'|'none'|'both' } | undefined";
     pub type JsDelta = "Delta<string>[]";
     pub type JsPartialOrd = "-1 | 1 | 0 | undefined";
-    pub type JsContainerKind = "'Tree'|'Map'|'List'|'Text'";
     pub type JsTextStr = "'Text'";
     pub type JsTreeStr = "'Tree'";
     pub type JsMapStr = "'Map'";
@@ -627,20 +625,11 @@ wasm_ts_types! {
     pub type JsDocMemoryStats = "DocMemoryStats";
     pub type JsGlobalMemoryBudget = "GlobalMemoryBudget";
     pub type JsGlobalMemoryStats = "GlobalMemoryStats";
-}
-
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(typescript_type = "{ peer: PeerID, counter: number, length: number }")]
-    pub type JsIdSpan;
-    #[wasm_bindgen(typescript_type = "JsonSchema")]
-    pub type JsJsonSchema;
-    #[wasm_bindgen(typescript_type = "JsonChange")]
-    pub type JsJsonChange;
-    #[wasm_bindgen(typescript_type = "JsonChange[]")]
-    pub type JsJsonChanges;
-    #[wasm_bindgen(typescript_type = "string | JsonSchema")]
-    pub type JsJsonSchemaOrString;
+    pub type JsIdSpan = "{ peer: PeerID, counter: number, length: number }";
+    pub type JsJsonSchema = "JsonSchema";
+    pub type JsJsonChange = "JsonChange";
+    pub type JsJsonChanges = "JsonChange[]";
+    pub type JsJsonSchemaOrString = "string | JsonSchema";
 }
 
 mod observer {
@@ -950,8 +939,8 @@ fn ordering_to_i32(ord: Ordering) -> i32 {
 }
 
 fn parse_style_config(value: &JsValue) -> JsResult<StyleConfig> {
-    let expand = crate::js_get_prop(value, "expand")
-        .map_err(|_| JsError::new("`expand` not specified"))?;
+    let expand =
+        crate::js_get_prop(value, "expand").map_err(|_| JsError::new("`expand` not specified"))?;
     let expand_str = expand
         .as_string()
         .ok_or_else(|| JsError::new("`expand` must be a string"))?;
@@ -1021,7 +1010,7 @@ fn js_to_idlp(id: JsIdLp) -> JsResult<IdLp> {
     Ok(IdLp::new(peer, lamport as u32))
 }
 
-fn peer_id_to_js(peer: PeerID) -> JsStrPeerID {
+pub(crate) fn peer_id_to_js(peer: PeerID) -> JsStrPeerID {
     let v: JsValue = peer.to_string().into();
     v.into()
 }
@@ -1274,7 +1263,7 @@ fn js_value_to_container_id(
     }
 }
 
-fn container_type_to_str(ty: ContainerType) -> &'static str {
+pub(crate) fn container_type_to_str(ty: ContainerType) -> &'static str {
     match ty {
         ContainerType::Text => "Text",
         ContainerType::Map => "Map",
@@ -1316,98 +1305,61 @@ fn resolve_typed_container_id(
     Ok(container_id)
 }
 
-#[derive(Debug, Clone)]
-struct StringID {
-    peer: String,
-    counter: Counter,
-}
-
-#[derive(Debug, Clone)]
-struct ChangeMeta {
+fn change_meta_to_js(
     lamport: Lamport,
     length: u32,
-    peer: String,
-    counter: Counter,
-    deps: Vec<StringID>,
-    timestamp: f64,
-    message: Option<Arc<str>>,
+    id: ID,
+    deps: &Frontiers,
+    timestamp: i64,
+    message: Option<&Arc<str>>,
+) -> JsValue {
+    let deps_arr = Array::new_with_length(deps.len() as u32);
+    for (i, dep) in deps.iter().enumerate() {
+        deps_arr.set(
+            i as u32,
+            js_obj!(@unwrap
+                "peer" => peer_id_to_js(dep.peer),
+                "counter" => dep.counter,
+            )
+            .into(),
+        );
+    }
+    let message = match message {
+        Some(m) => JsValue::from_str(m),
+        None => JsValue::UNDEFINED,
+    };
+    js_obj!(@unwrap
+        "lamport" => lamport,
+        "length" => length,
+        "peer" => peer_id_to_js(id.peer),
+        "counter" => id.counter,
+        "deps" => deps_arr,
+        "timestamp" => timestamp as f64,
+        "message" => message,
+    )
+    .into()
 }
 
-impl ChangeMeta {
-    fn from_parts(
-        lamport: Lamport,
-        length: u32,
-        id: ID,
-        deps: &Frontiers,
-        timestamp: i64,
-        message: Option<Arc<str>>,
-    ) -> Self {
-        Self {
-            lamport,
-            length,
-            peer: id.peer.to_string(),
-            counter: id.counter,
-            deps: deps
-                .iter()
-                .map(|dep| StringID {
-                    peer: dep.peer.to_string(),
-                    counter: dep.counter,
-                })
-                .collect(),
-            timestamp: timestamp as f64,
-            message,
-        }
-    }
+fn loro_change_meta_to_js(meta: &loro_internal::ChangeMeta) -> JsValue {
+    change_meta_to_js(
+        meta.lamport,
+        meta.len as u32,
+        meta.id,
+        &meta.deps,
+        meta.timestamp,
+        meta.message.as_ref(),
+    )
+}
 
-    fn from_loro(meta: &loro_internal::ChangeMeta) -> Self {
-        Self::from_parts(
-            meta.lamport,
-            meta.len as u32,
-            meta.id,
-            &meta.deps,
-            meta.timestamp,
-            meta.message.clone(),
-        )
-    }
-
-    fn from_change(c: &loro_internal::change::Change) -> Self {
-        Self::from_parts(
-            c.lamport(),
-            c.atom_len() as u32,
-            c.id(),
-            c.deps(),
-            c.timestamp(),
-            c.message().cloned(),
-        )
-    }
-
-    fn to_js(&self) -> JsValue {
-        let deps = Array::new_with_length(self.deps.len() as u32);
-        for (i, dep) in self.deps.iter().enumerate() {
-            deps.set(
-                i as u32,
-                js_obj!(@unwrap
-                    "peer" => dep.peer.as_str(),
-                    "counter" => dep.counter,
-                )
-                .into(),
-            );
-        }
-        let message = match &self.message {
-            Some(m) => JsValue::from_str(m),
-            None => JsValue::UNDEFINED,
-        };
-        js_obj!(@unwrap
-            "lamport" => self.lamport,
-            "length" => self.length,
-            "peer" => self.peer.as_str(),
-            "counter" => self.counter,
-            "deps" => deps,
-            "timestamp" => self.timestamp,
-            "message" => message,
-        )
-        .into()
-    }
+fn change_to_meta_js(c: &loro_internal::change::Change) -> JsValue {
+    change_meta_to_js(
+        c.lamport(),
+        c.atom_len() as u32,
+        c.id(),
+        c.deps(),
+        c.timestamp(),
+        c.message(),
+    )
 }
 
 impl_doc_get_container! {
@@ -1565,6 +1517,30 @@ delegate_wasm!(LoroDoc {
     fn setHideEmptyRootContainers(&self, hide: bool) -> JsResult<()> => { self.doc.set_hide_empty_root_containers(hide); Ok(()) };
 });
 
+fn clear_empty_root_sub(slot: &Mutex<Option<RootEventSubState>>) {
+    let removed = {
+        let mut guard = slot.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_some_and(|state| state.set.inner().is_empty())
+        {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    drop(removed);
+}
+
+impl LoroDoc {
+    fn from_inner(doc: LoroDocInner) -> Self {
+        Self {
+            doc,
+            root_event_sub: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
 #[wasm_bindgen]
 impl LoroDoc {
     /// Create a new loro document.
@@ -1574,10 +1550,7 @@ impl LoroDoc {
     pub fn new() -> Self {
         let doc = LoroDocInner::new();
         doc.start_auto_commit();
-        Self {
-            doc,
-            root_event_sub: Arc::new(Mutex::new(None)),
-        }
+        Self::from_inner(doc)
     }
 
     /// Set how many lazily loaded container values handler reads may cache.
@@ -1628,27 +1601,20 @@ impl LoroDoc {
     pub fn from_snapshot(snapshot: Vec<u8>) -> JsResult<LoroDoc> {
         let doc = LoroDocInner::from_snapshot_bytes(Bytes::from(snapshot))?;
         doc.start_auto_commit();
-        Ok(Self {
-            doc,
-            root_event_sub: Arc::new(Mutex::new(None)),
-        })
+        Ok(Self::from_inner(doc))
     }
 
     /// Duplicate the document with a different PeerID.
     pub fn fork(&self) -> Self {
-        Self {
-            doc: self.doc.fork(),
-            root_event_sub: Arc::new(Mutex::new(None)),
-        }
+        Self::from_inner(self.doc.fork())
     }
 
     /// Creates a new LoroDoc at a specified version (Frontiers)
     #[wasm_bindgen(js_name = "forkAt")]
     pub fn fork_at(&self, frontiers: Vec<JsID>) -> JsResult<LoroDoc> {
-        Ok(Self {
-            doc: self.doc.fork_at(&ids_to_frontiers(frontiers)?)?,
-            root_event_sub: Arc::new(Mutex::new(None)),
-        })
+        Ok(Self::from_inner(
+            self.doc.fork_at(&ids_to_frontiers(frontiers)?)?,
+        ))
     }
 
     /// Visit all the ancestors of the changes in causal order.
@@ -1665,7 +1631,7 @@ impl LoroDoc {
         let ids: Vec<_> = ids.into_iter().map(js_id_to_id).collect::<Result<_, _>>()?;
         self.doc
             .travel_change_ancestors(&ids, &mut |meta| {
-                let Ok(res) = observer.call1(&ChangeMeta::from_loro(&meta).to_js()) else {
+                let Ok(res) = observer.call1(&loro_change_meta_to_js(&meta)) else {
                     return ControlFlow::Continue(());
                 };
                 if res.as_bool().unwrap_or(true) {
@@ -1947,8 +1913,7 @@ impl LoroDoc {
                     return;
                 };
                 if set.inner().is_empty() {
-                    let removed = root_sub_set_clone.lock().unwrap().take();
-                    drop(removed);
+                    clear_empty_root_sub(&root_sub_set_clone);
                     return;
                 }
                 match diff_event_to_js_value(e, false) {
@@ -1956,8 +1921,7 @@ impl LoroDoc {
                     Err(e) => console_error!("Failed to convert event: {:?}", e),
                 }
                 if set.inner().is_empty() {
-                    let removed = root_sub_set_clone.lock().unwrap().take();
-                    drop(removed);
+                    clear_empty_root_sub(&root_sub_set_clone);
                 }
             }));
             *sub_state = Some(RootEventSubState {
@@ -1967,30 +1931,18 @@ impl LoroDoc {
         }
 
         let state_ref = sub_state.as_mut().unwrap();
-        let (sub, activate) = state_ref.set.inner().insert(
+        let sub = state_ref.set.subscribe(
             (),
             Box::new(move |e| {
                 put_js_value_in_pending_queue(observer.clone(), e.0.clone());
                 true
             }),
         );
-        activate();
         drop(sub_state);
 
         let root_sub_for_unsub = Arc::clone(&self.root_event_sub);
         subscription_to_js_function_callback_with_cleanup(sub, move || {
-            let removed = {
-                let mut guard = root_sub_for_unsub.lock().unwrap();
-                if guard
-                    .as_ref()
-                    .is_some_and(|state| state.set.inner().is_empty())
-                {
-                    guard.take()
-                } else {
-                    None
-                }
-            };
-            drop(removed);
+            clear_empty_root_sub(&root_sub_for_unsub);
         })
     }
 
@@ -2010,21 +1962,15 @@ impl LoroDoc {
     #[wasm_bindgen(js_name = "getAllChanges")]
     pub fn get_all_changes(&self) -> JsChanges {
         let oplog = self.doc.oplog().lock();
-        let mut changes: FxHashMap<PeerID, Vec<ChangeMeta>> = FxHashMap::default();
+        let mut rows: FxHashMap<PeerID, js_sys::Array> = FxHashMap::default();
         oplog.change_store().visit_all_changes(&mut |c| {
-            changes
-                .entry(c.peer())
-                .or_default()
-                .push(ChangeMeta::from_change(c));
+            let row = rows.entry(c.peer()).or_default();
+            row.push(&change_to_meta_js(c));
         });
 
         let ans = js_sys::Map::new();
-        for (peer_id, changes) in changes {
-            let row = js_sys::Array::new_with_length(changes.len() as u32);
-            for (i, change) in changes.iter().enumerate() {
-                row.set(i as u32, change.to_js());
-            }
-            ans.set(&peer_id.to_string().into(), &row);
+        for (peer_id, row) in rows {
+            ans.set(&peer_id_to_js(peer_id), &row);
         }
 
         JsValue::from(ans).into()
@@ -2038,7 +1984,7 @@ impl LoroDoc {
         let change = oplog
             .try_get_change_at(id)?
             .ok_or_else(|| JsError::new(&format!("Change {:?} not found", id)))?;
-        Ok(ChangeMeta::from_change(&change).to_js().into())
+        Ok(change_to_meta_js(&change).into())
     }
 
     /// Get the change of with specific peer_id and lamport <= given lamport
@@ -2055,7 +2001,7 @@ impl LoroDoc {
         let Some(change) = oplog.try_get_change_with_lamport_lte(peer_id, lamport)? else {
             return Ok(JsValue::UNDEFINED.into());
         };
-        Ok(ChangeMeta::from_change(&change).to_js().into())
+        Ok(change_to_meta_js(&change).into())
     }
 
     /// Get all ops of the change that contains the specific ID
@@ -2224,7 +2170,7 @@ impl LoroDoc {
         let observer = observer::Observer::new(f);
         let sub = self.doc.subscribe_pre_commit(Box::new(move |e| {
             let obj = js_obj!(@unwrap
-                "changeMeta" => ChangeMeta::from_loro(&e.change_meta).to_js(),
+                "changeMeta" => loro_change_meta_to_js(&e.change_meta),
                 "origin" => JsValue::from_str(&e.origin),
                 "modifier" => ChangeModifier(e.modifier.clone()),
             );
@@ -3215,6 +3161,31 @@ pub struct LoroTreeNode {
     tree: TreeHandler,
 }
 
+fn create_tree_node(
+    tree: &TreeHandler,
+    parent: TreeParentId,
+    index: Option<usize>,
+) -> JsResult<LoroTreeNode> {
+    let id = match index {
+        Some(index) => tree.create_at(parent, index)?,
+        None => tree.create(parent)?,
+    };
+    Ok(LoroTreeNode::from_tree(id, tree.clone()))
+}
+
+fn move_tree_node(
+    tree: &TreeHandler,
+    target: TreeID,
+    parent: TreeParentId,
+    index: Option<usize>,
+) -> JsResult<()> {
+    match index {
+        Some(index) => tree.move_to(target, parent, index)?,
+        None => tree.mov(target, parent)?,
+    }
+    Ok(())
+}
+
 fn parse_js_parent(parent: &JsParentTreeID) -> JsResult<Option<TreeID>> {
     let js_value: JsValue = parent.into();
     let parent: Option<TreeID> = if js_value.is_undefined() {
@@ -3290,24 +3261,14 @@ impl LoroTreeNode {
     /// Create a new node as the child of the current node and return an instance of `LoroTreeNode`.
     #[wasm_bindgen(js_name = "createNode", skip_typescript)]
     pub fn create_node(&self, index: Option<usize>) -> JsResult<LoroTreeNode> {
-        let id = if let Some(index) = index {
-            self.tree.create_at(TreeParentId::Node(self.id), index)?
-        } else {
-            self.tree.create(TreeParentId::Node(self.id))?
-        };
-        Ok(LoroTreeNode::from_tree(id, self.tree.clone()))
+        create_tree_node(&self.tree, TreeParentId::Node(self.id), index)
     }
 
     // Using custom typescript for generic parameter & optional argument
     #[wasm_bindgen(js_name = "move", skip_typescript)]
     pub fn mov(&self, parent: &JsTreeNodeOrUndefined, index: Option<usize>) -> JsResult<()> {
         let parent = parse_js_tree_node(parent)?.map(|x| x.id).into();
-        if let Some(index) = index {
-            self.tree.move_to(self.id, parent, index)?;
-        } else {
-            self.tree.mov(self.id, parent)?;
-        }
-        Ok(())
+        move_tree_node(&self.tree, self.id, parent, index)
     }
 
     /// Get the `Fractional Index` of the node.
@@ -3484,12 +3445,7 @@ impl LoroTree {
         index: Option<usize>,
     ) -> JsResult<LoroTreeNode> {
         let parent: Option<TreeID> = parse_js_parent(parent)?;
-        let id = if let Some(index) = index {
-            self.handler.create_at(parent.into(), index)?
-        } else {
-            self.handler.create(parent.into())?
-        };
-        Ok(LoroTreeNode::from_tree(id, self.handler.clone()))
+        create_tree_node(&self.handler, parent.into(), index)
     }
 
     /// Move the target tree node to be a child of the parent.
@@ -3502,12 +3458,7 @@ impl LoroTree {
     ) -> JsResult<()> {
         let target = parse_js_tree_id(target)?;
         let parent = parse_js_parent(parent)?;
-        if let Some(index) = index {
-            self.handler.move_to(target, parent.into(), index)?;
-        } else {
-            self.handler.mov(target, parent.into())?;
-        }
-        Ok(())
+        move_tree_node(&self.handler, target, parent.into(), index)
     }
 
     /// Get LoroTreeNode by the TreeID.
@@ -3575,53 +3526,33 @@ pub struct Cursor {
     pos: cursor::Cursor,
 }
 
-#[wasm_bindgen]
-impl Cursor {
+delegate_wasm!(Cursor {
     /// Get the id of the given container.
-    pub fn containerId(&self) -> JsContainerID {
-        let js_value: JsValue = self.pos.container.to_string().into();
-        JsContainerID::from(js_value)
-    }
+    fn containerId(&self) -> JsContainerID => JsValue::from(self.pos.container.to_string()).into();
 
     /// Get the ID that represents the position.
     ///
     /// It can be undefined if it's not bind into a specific ID.
-    pub fn pos(&self) -> JsResult<Option<JsID>> {
-        match self.pos.id {
-            Some(id) => {
-                let value: JsValue = id_to_js(&id)?;
-                Ok(Some(value.into()))
-            }
-            None => Ok(None),
-        }
-    }
+    fn pos(&self) -> JsResult<Option<JsID>> =>
+        self.pos.id.map(|id| id_to_js(&id).map(JsID::from)).transpose();
 
     /// Get which side of the character/list item the cursor is on.
-    pub fn side(&self) -> JsSide {
-        JsValue::from(match self.pos.side {
-            cursor::Side::Left => -1,
-            cursor::Side::Middle => 0,
-            cursor::Side::Right => 1,
-        })
-        .into()
-    }
+    fn side(&self) -> JsSide => JsValue::from(match self.pos.side {
+        cursor::Side::Left => -1,
+        cursor::Side::Middle => 0,
+        cursor::Side::Right => 1,
+    }).into();
 
     /// Encode the cursor into a Uint8Array.
-    pub fn encode(&self) -> Vec<u8> {
-        self.pos.encode()
-    }
+    fn encode(&self) -> Vec<u8> => self.pos.encode();
 
     /// Decode the cursor from a Uint8Array.
-    pub fn decode(data: &[u8]) -> JsResult<Cursor> {
-        let pos = cursor::Cursor::decode(data).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        Ok(Cursor { pos })
-    }
+    fn decode(data: &[u8]) -> JsResult<Cursor> =>
+        Ok(Cursor { pos: cursor::Cursor::decode(data).map_err(|e| JsValue::from_str(&e.to_string()))? });
 
     /// "Cursor"
-    pub fn kind(&self) -> JsValue {
-        JsValue::from_str("Cursor")
-    }
-}
+    fn kind(&self) -> JsValue => JsValue::from_str("Cursor");
+});
 
 fn loro_value_to_js_value_or_container(value: ValueOrHandler, for_json: bool) -> JsResult<JsValue> {
     match value {
@@ -3993,55 +3924,46 @@ impl VersionVector {
         let value: JsValue = map.into();
         JsVersionVectorMap::from(value)
     }
+}
 
+delegate_wasm!(VersionVector {
     /// Encode the version vector into a Uint8Array.
-    pub fn encode(&self) -> Vec<u8> {
-        self.0.encode()
-    }
+    fn encode(&self) -> Vec<u8> => self.0.encode();
 
     /// Decode the version vector from a Uint8Array.
-    pub fn decode(bytes: &[u8]) -> JsResult<VersionVector> {
-        let vv = InternalVersionVector::decode(bytes)?;
-        Ok(Self(vv))
-    }
+    fn decode(bytes: &[u8]) -> JsResult<VersionVector> =>
+        Ok(Self(InternalVersionVector::decode(bytes)?));
 
     /// Get the counter of a peer.
-    pub fn get(&self, peer_id: JsIntoPeerID) -> JsResult<Option<Counter>> {
-        let id = js_peer_to_peer(peer_id.into())?;
-        Ok(self.0.get(&id).copied())
-    }
+    fn get(&self, peer_id: JsIntoPeerID) -> JsResult<Option<Counter>> =>
+        Ok(self.0.get(&js_peer_to_peer(peer_id.into())?).copied());
 
     /// Compare the version vector with another version vector.
     ///
     /// If they are concurrent, return undefined.
-    pub fn compare(&self, other: &VersionVector) -> Option<i32> {
-        self.0.partial_cmp(&other.0).map(ordering_to_i32)
-    }
+    fn compare(&self, other: &VersionVector) -> Option<i32> =>
+        self.0.partial_cmp(&other.0).map(ordering_to_i32);
 
     /// set the exclusive ending point. target id will NOT be included by self
-    pub fn setEnd(&mut self, id: JsID) -> JsResult<()> {
-        let id = js_id_to_id(id)?;
-        self.0.set_end(id);
+    fn setEnd(&mut self, id: JsID) -> JsResult<()> => {
+        self.0.set_end(js_id_to_id(id)?);
         Ok(())
-    }
+    };
 
     /// set the inclusive ending point. target id will be included
-    pub fn setLast(&mut self, id: JsID) -> JsResult<()> {
-        let id = js_id_to_id(id)?;
-        self.0.set_last(id);
+    fn setLast(&mut self, id: JsID) -> JsResult<()> => {
+        self.0.set_last(js_id_to_id(id)?);
         Ok(())
-    }
+    };
 
-    pub fn remove(&mut self, peer: JsStrPeerID) -> LoroResult<()> {
+    fn remove(&mut self, peer: JsStrPeerID) -> LoroResult<()> => {
         let peer = js_peer_to_peer(peer.into())?;
         self.0.remove(&peer);
         Ok(())
-    }
+    };
 
-    pub fn length(&self) -> usize {
-        self.0.len()
-    }
-}
+    fn length(&self) -> usize => self.0.len();
+});
 
 const ID_CONVERT_ERROR: &str = "Invalid peer id. It must be a number, a BigInt, or a decimal string that can be parsed to a unsigned 64-bit integer";
 fn js_peer_to_peer(value: JsValue) -> JsResult<u64> {
@@ -4260,38 +4182,35 @@ fn js_value_to_version_range(value: JsValue) -> JsResult<VersionRange> {
     }
     let obj = js_sys::Object::unchecked_from_js(value);
     let entries = convert::object_entries_checked(&obj)?;
-    let entries_len = convert::js_array_len(&entries)?;
     let mut range = VersionRange::new();
 
-    for i in 0..entries_len {
-        let key_value = convert::js_array_get(&entries, i)?
-            .dyn_into::<Array>()
-            .map_err(|_| JsValue::from_str("Invalid version range entry"))?;
+    convert::for_each_js_entry(
+        &entries,
+        "Invalid version range entry",
+        "Version range peer key must be a string",
+        &mut |peer_str, range_val| {
+            let range_array = range_val
+                .dyn_into::<Array>()
+                .map_err(|_| JsValue::from_str("Version range must be [start, end]"))?;
+            if convert::js_array_len(&range_array)? != 2 {
+                return Err(JsValue::from_str("Version range must be [start, end]"));
+            }
 
-        let peer_str = convert::js_array_get(&key_value, 0)?
-            .as_string()
-            .ok_or_else(|| JsValue::from_str("Version range peer key must be a string"))?;
+            let start = convert::js_array_get(&range_array, 0)?
+                .as_f64()
+                .ok_or_else(|| JsValue::from_str("Range start must be a number"))?
+                as Counter;
 
-        let range_array = convert::js_array_get(&key_value, 1)?
-            .dyn_into::<Array>()
-            .map_err(|_| JsValue::from_str("Version range must be [start, end]"))?;
-        if convert::js_array_len(&range_array)? != 2 {
-            return Err(JsValue::from_str("Version range must be [start, end]"));
-        }
+            let end = convert::js_array_get(&range_array, 1)?
+                .as_f64()
+                .ok_or_else(|| JsValue::from_str("Range end must be a number"))?
+                as Counter;
 
-        let start = convert::js_array_get(&range_array, 0)?
-            .as_f64()
-            .ok_or_else(|| JsValue::from_str("Range start must be a number"))?
-            as Counter;
-
-        let end = convert::js_array_get(&range_array, 1)?
-            .as_f64()
-            .ok_or_else(|| JsValue::from_str("Range end must be a number"))?
-            as Counter;
-
-        let peer_id = js_peer_to_peer(JsValue::from_str(&peer_str))?;
-        range.insert(peer_id, start, end);
-    }
+            let peer_id = js_peer_to_peer(JsValue::from_str(&peer_str))?;
+            range.insert(peer_id, start, end);
+            Ok(())
+        },
+    )?;
 
     Ok(range)
 }
@@ -4599,6 +4518,7 @@ interface LoroDoc {
     diff(from: OpId[], to: OpId[], for_json: true): [ContainerID, JsonDiff][];
     diff(from: OpId[], to: OpId[], for_json: undefined): [ContainerID, JsonDiff][];
     diff(from: OpId[], to: OpId[], for_json?: boolean): [ContainerID, JsonDiff|Diff][];
+    subscribe(listener: Listener): Subscription;
 }
 
 /**
@@ -4849,11 +4769,6 @@ export interface ImportBlobMetadata {
 
 interface LoroText {
     /**
-     * Convert a position between coordinate systems.
-     */
-    convertPos(index: number, from: TextPosType, to: TextPosType): number | undefined;
-
-    /**
      * Get the cursor position at the given pos.
      *
      * When expressing the position of a cursor, using "index" can be unstable
@@ -4891,40 +4806,7 @@ interface LoroText {
 }
 
 interface LoroList {
-    /**
-     * Get the cursor position at the given pos.
-     *
-     * When expressing the position of a cursor, using "index" can be unstable
-     * because the cursor's position may change due to other deletions and insertions,
-     * requiring updates with each edit. To stably represent a position or range within
-     * a list structure, we can utilize the ID of each item/character on List CRDT or
-     * Text CRDT for expression.
-     *
-     * Loro optimizes State metadata by not storing the IDs of deleted elements. This
-     * approach complicates tracking cursors since they rely on these IDs. The solution
-     * recalculates position by replaying relevant history to update cursors
-     * accurately. To minimize the performance impact of history replay, the system
-     * updates cursor info to reference only the IDs of currently present elements,
-     * thereby reducing the need for replay.
-     *
-     * @example
-     * ```ts
-     *
-     * const doc = new LoroDoc();
-     * const text = doc.getList("list");
-     * text.insert(0, "1");
-     * const pos0 = text.getCursor(0, 0);
-     * {
-     *   const ans = doc.getCursorPos(pos0!);
-     *   expect(ans.offset).toBe(0);
-     * }
-     * text.insert(0, "1");
-     * {
-     *   const ans = doc.getCursorPos(pos0!);
-     *   expect(ans.offset).toBe(1);
-     * }
-     * ```
-     */
+    /** Get the cursor position at the given index (see `LoroText.getCursor`). */
     getCursor(pos: number, side?: Side): Cursor | undefined;
 }
 
@@ -4952,40 +4834,7 @@ export type TreeNodeJSON<T> = Omit<TreeNodeValue, 'meta' | 'children'> & {
 }
 
 interface LoroMovableList {
-    /**
-     * Get the cursor position at the given pos.
-     *
-     * When expressing the position of a cursor, using "index" can be unstable
-     * because the cursor's position may change due to other deletions and insertions,
-     * requiring updates with each edit. To stably represent a position or range within
-     * a list structure, we can utilize the ID of each item/character on List CRDT or
-     * Text CRDT for expression.
-     *
-     * Loro optimizes State metadata by not storing the IDs of deleted elements. This
-     * approach complicates tracking cursors since they rely on these IDs. The solution
-     * recalculates position by replaying relevant history to update cursors
-     * accurately. To minimize the performance impact of history replay, the system
-     * updates cursor info to reference only the IDs of currently present elements,
-     * thereby reducing the need for replay.
-     *
-     * @example
-     * ```ts
-     *
-     * const doc = new LoroDoc();
-     * const text = doc.getMovableList("text");
-     * text.insert(0, "1");
-     * const pos0 = text.getCursor(0, 0);
-     * {
-     *   const ans = doc.getCursorPos(pos0!);
-     *   expect(ans.offset).toBe(0);
-     * }
-     * text.insert(0, "1");
-     * {
-     *   const ans = doc.getCursorPos(pos0!);
-     *   expect(ans.offset).toBe(1);
-     * }
-     * ```
-     */
+    /** Get the cursor position at the given index (see `LoroText.getCursor`). */
     getCursor(pos: number, side?: Side): Cursor | undefined;
 }
 
@@ -5178,10 +5027,6 @@ interface Listener {
     (event: LoroEventBatch): void;
 }
 
-interface LoroDoc {
-    subscribe(listener: Listener): Subscription;
-}
-
 interface UndoManager {
     /**
      * Set the callback function that is called when an undo/redo step is pushed.
@@ -5292,6 +5137,37 @@ interface LoroDoc<T extends Record<string, Container> = Record<string, Container
      */
     getTree<Key extends keyof T | ContainerID>(name: Key): T[Key] extends LoroTree ? T[Key] : LoroTree;
     getText(key: string | ContainerID): LoroText;
+    /**
+     * Subscribe to changes that may affect a JSONPath query.
+     * Callback may fire false positives and carries no query result.
+     * You can debounce/throttle the callback before running `JSONPath(...)` to optimize heavy reads.
+     */
+    subscribeJsonpath(path: string, callback: () => void): Subscription;
+    /**
+     * Export the updates in the given range.
+     *
+     * @param start - The start version vector.
+     * @param end - The end version vector.
+     * @param withPeerCompression - Whether to compress the peer IDs in the updates. Defaults to true. If you want to process the operations in application code, set this to false.
+     * @returns The updates in the given range.
+     */
+    exportJsonUpdates(start?: VersionVector, end?: VersionVector, withPeerCompression?: boolean): JsonSchema;
+    /**
+     * Exports changes within the specified ID span to JSON schema format.
+     *
+     * The JSON schema format produced by this method is identical to the one generated by `export_json_updates`.
+     * It ensures deterministic output, making it ideal for hash calculations and integrity checks.
+     *
+     * This method can also export pending changes from the uncommitted transaction that have not yet been applied to the OpLog.
+     *
+     * This method will implicitly commit pending local operations (like `export(...)`) so callers can
+     * observe the latest local edits. When called inside `subscribePreCommit(...)`, it will NOT trigger
+     * an additional implicit commit.
+     *
+     * @param idSpan - The id span to export.
+     * @returns The changes in the given id span.
+     */
+    exportJsonInIdSpan(idSpan: IdSpan): JsonChange[];
 }
 interface LoroList<T = unknown> {
     new(): LoroList<T>;
@@ -5872,22 +5748,6 @@ interface EphemeralStoreEvent {
     removed: string[];
 }
 
-"#;
-
-#[wasm_bindgen(typescript_custom_section)]
-const JSONPATH_TYPES: &'static str = r#"
-interface LoroDoc<T extends Record<string, Container> = Record<string, Container>> {
-    /**
-     * Subscribe to changes that may affect a JSONPath query.
-     * Callback may fire false positives and carries no query result.
-     * You can debounce/throttle the callback before running `JSONPath(...)` to optimize heavy reads.
-     */
-    subscribeJsonpath(path: string, callback: () => void): Subscription;
-}
-"#;
-
-#[wasm_bindgen(typescript_custom_section)]
-const JSON_SCHEMA_TYPES: &'static str = r#"
 export type JsonOpID = `${number}@${PeerID}`;
 export type JsonValue  =
   | JsonContainerID
@@ -6012,32 +5872,4 @@ export type UnknownOp = {
     data: Uint8Array
   }
 };
-
-interface LoroDoc<T extends Record<string, Container> = Record<string, Container>> {
-    /**
-     * Export the updates in the given range.
-     *
-     * @param start - The start version vector.
-     * @param end - The end version vector.
-     * @param withPeerCompression - Whether to compress the peer IDs in the updates. Defaults to true. If you want to process the operations in application code, set this to false.
-     * @returns The updates in the given range.
-     */
-    exportJsonUpdates(start?: VersionVector, end?: VersionVector, withPeerCompression?: boolean): JsonSchema;
-    /**
-     * Exports changes within the specified ID span to JSON schema format.
-     *
-     * The JSON schema format produced by this method is identical to the one generated by `export_json_updates`.
-     * It ensures deterministic output, making it ideal for hash calculations and integrity checks.
-     *
-     * This method can also export pending changes from the uncommitted transaction that have not yet been applied to the OpLog.
-     *
-     * This method will implicitly commit pending local operations (like `export(...)`) so callers can
-     * observe the latest local edits. When called inside `subscribePreCommit(...)`, it will NOT trigger
-     * an additional implicit commit.
-     *
-     * @param idSpan - The id span to export.
-     * @returns The changes in the given id span.
-     */
-    exportJsonInIdSpan(idSpan: IdSpan): JsonChange[];
-}
 "#;

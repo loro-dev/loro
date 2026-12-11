@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import { describe, expect, test } from "vitest";
 
 import {
@@ -17,20 +15,21 @@ import {
   UndoManager,
   type LoroEventBatch,
 } from "../src/index";
+import {
+  createFixtureLoader,
+  exchangeUpdates,
+  lcg32,
+  makeDoc,
+  syncDocs,
+} from "./support/test-utils";
 
 /**
  * MovableList regressions against the Rust model. Expected values were taken
  * from the Rust implementation (loro-crdt); see context/loro-js-movable-list.md.
  */
 
-const fixture = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(new URL(`./fixtures/rust/${name}`, import.meta.url)));
-
-function doc(peer: number): LoroDoc {
-  const created = new LoroDoc();
-  created.setPeerId(peer);
-  return created;
-}
+const fixtures = createFixtureLoader(import.meta.url);
+const fixture = (name: string): Uint8Array => fixtures.bytes(`./fixtures/rust/${name}`);
 
 function metadata(list: LoroMovableList): (string | undefined)[][] {
   return Array.from({ length: list.length }, (_, index) => [
@@ -40,34 +39,26 @@ function metadata(list: LoroMovableList): (string | undefined)[][] {
   ]);
 }
 
-function sync(...docs: LoroDoc[]): void {
-  for (const source of docs) {
-    for (const target of docs) {
-      if (source !== target) target.import(source.export({ mode: "update" }));
-    }
-  }
-}
-
 describe("MovableList positions and elements", () => {
   test("a concurrent move keeps an element another peer deleted", () => {
-    const a = doc(1);
+    const a = makeDoc(1);
     const list = a.getMovableList("list");
     for (const value of ["a", "b", "c"]) list.push(value);
     a.commit();
-    const b = doc(2);
-    b.import(a.export({ mode: "update" }));
+    const b = makeDoc(2);
+    exchangeUpdates(a, b);
 
     list.delete(1, 1);
     a.commit();
     b.getMovableList("list").move(1, 2);
     b.getMovableList("list").set(2, "B");
     b.commit();
-    sync(a, b);
+    syncDocs(a, b);
 
     expect(a.toJSON()).toEqual({ list: ["a", "c", "B"] });
     expect(b.toJSON()).toEqual({ list: ["a", "c", "B"] });
-    const c = doc(3);
-    c.import(a.export({ mode: "update" }));
+    const c = makeDoc(3);
+    exchangeUpdates(a, c);
     expect(c.toJSON()).toEqual({ list: ["a", "c", "B"] });
   });
 
@@ -76,7 +67,7 @@ describe("MovableList positions and elements", () => {
     imported.import(fixture("movable-move-delete.blob"));
     expect(imported.toJSON()).toEqual({ list: ["b"] });
 
-    const local = doc(1);
+    const local = makeDoc(1);
     const list = local.getMovableList("list");
     list.push("a");
     list.push("b");
@@ -86,39 +77,39 @@ describe("MovableList positions and elements", () => {
     list.delete(1, 1);
     local.commit();
     const replica = new LoroDoc();
-    replica.import(local.export({ mode: "update" }));
+    exchangeUpdates(local, replica);
     expect(replica.toJSON()).toEqual({ list: ["b"] });
   });
 
   test("the later of two concurrent moves wins; the loser position stays dead", () => {
-    const a = doc(1);
+    const a = makeDoc(1);
     const list = a.getMovableList("list");
     for (const value of ["a", "b", "c"]) list.push(value);
     a.commit();
-    const b = doc(2);
-    b.import(a.export({ mode: "update" }));
+    const b = makeDoc(2);
+    exchangeUpdates(a, b);
     list.move(0, 2);
     a.commit();
     b.getMovableList("list").move(0, 1);
     b.commit();
-    sync(a, b);
+    syncDocs(a, b);
     expect(a.toJSON()).toEqual(b.toJSON());
     expect(a.toJSON()).toEqual({ list: ["b", "a", "c"] });
     // Inserting at the end goes after the dead position of the losing move.
     list.push("d");
     a.commit();
-    sync(a, b);
+    syncDocs(a, b);
     expect(b.toJSON()).toEqual({ list: ["b", "a", "c", "d"] });
   });
 
   test("reports the creator, last mover and last editor", () => {
-    const a = doc(1);
+    const a = makeDoc(1);
     const list = a.getMovableList("list");
     list.push("a");
     list.push("b");
     a.commit();
-    const b = doc(2);
-    b.import(a.export({ mode: "update" }));
+    const b = makeDoc(2);
+    exchangeUpdates(a, b);
     const other = b.getMovableList("list");
     other.set(0, "A");
     other.move(1, 0);
@@ -128,17 +119,13 @@ describe("MovableList positions and elements", () => {
       ["1", "2", "1"],
       ["1", "1", "2"],
     ]);
-    a.import(b.export({ mode: "update" }));
+    exchangeUpdates(b, a);
     expect(metadata(list)).toEqual(metadata(other));
   });
 
   test("concurrent branches converge in any import order", () => {
-    let seed = 7;
-    const next = (limit: number): number => {
-      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
-      return seed % limit;
-    };
-    const base = doc(1);
+    const next = lcg32(7);
+    const base = makeDoc(1);
     for (let index = 0; index < 20; index += 1) base.getMovableList("list").push(index);
     base.commit();
     const version = base.oplogVersion();
@@ -180,7 +167,7 @@ describe("MovableList positions and elements", () => {
   });
 
   test("replacing a MovableList value with a plain object emits its event", () => {
-    const d = doc(1);
+    const d = makeDoc(1);
     const events: LoroEventBatch[] = [];
     d.subscribe((event) => events.push(event));
     const map = d.getMap("m");
@@ -195,15 +182,15 @@ describe("MovableList positions and elements", () => {
   });
 
   test("records a set even when the value does not change", () => {
-    const a = doc(1);
+    const a = makeDoc(1);
     const list = a.getMovableList("list");
     list.push("same");
     a.commit();
-    const b = doc(2);
-    b.import(a.export({ mode: "update" }));
+    const b = makeDoc(2);
+    exchangeUpdates(a, b);
     b.getMovableList("list").set(0, "same");
     b.commit();
-    a.import(b.export({ mode: "update" }));
+    exchangeUpdates(b, a);
     expect(list.getLastEditorAt(0)).toBe("2");
   });
 });
@@ -258,7 +245,7 @@ describe("MovableList snapshots use Rust's layout", () => {
 
 describe("MovableList versions, undo and diffs", () => {
   test("checkout selects the winning position and value at each version", () => {
-    const a = doc(1);
+    const a = makeDoc(1);
     const list = a.getMovableList("list");
     for (const value of ["a", "b", "c"]) list.push(value);
     a.commit();
@@ -293,7 +280,7 @@ describe("MovableList versions, undo and diffs", () => {
   });
 
   test("diff reports a child created in the range by its ops", () => {
-    const a = doc(1);
+    const a = makeDoc(1);
     const list = a.getMovableList("list");
     list.push(0);
     a.commit();
@@ -313,7 +300,7 @@ describe("MovableList versions, undo and diffs", () => {
   });
 
   test("applyDiff writes Rust's ops: deletes first, then inserts", () => {
-    const d = doc(1);
+    const d = makeDoc(1);
     const list = d.getMovableList("l");
     for (const value of ["a", "b", "c"]) list.push(value);
     d.commit();
@@ -344,28 +331,28 @@ describe("MovableList versions, undo and diffs", () => {
   });
 
   test("revertTo deletes before it inserts, like Rust's apply_delta", () => {
-    const p3 = doc(3);
+    const p3 = makeDoc(3);
     p3.getMovableList("list").insert(0, "v2");
     p3.commit();
-    const p1 = doc(1);
-    p1.import(p3.export({ mode: "update" }));
+    const p1 = makeDoc(1);
+    exchangeUpdates(p3, p1);
     const withV2 = p1.frontiers();
     p1.getMovableList("list").delete(0, 1);
     p1.getMovableList("list").insert(0, "v6");
     p1.commit();
-    p3.import(p1.export({ mode: "update" }));
+    exchangeUpdates(p1, p3);
     p1.revertTo(withV2);
     p1.commit();
     p3.getMovableList("list").insert(0, "x");
     p3.commit();
-    p1.import(p3.export({ mode: "update" }));
+    exchangeUpdates(p3, p1);
     // Since loro-dev/loro#1138 Rust deletes unclaimed elements first, so the
     // restored "v2" lands after the deleted positions and "x" before it.
     expect(p1.toJSON()).toEqual({ list: ["v2", "x"] });
   });
 
   test("undo of a move or set preserves the element identity, like Rust", () => {
-    const d = doc(1);
+    const d = makeDoc(1);
     const undo = new UndoManager(d, { mergeInterval: 0 });
     const list = d.getMovableList("list");
     for (const value of ["a", "b", "c"]) list.push(value);
@@ -384,17 +371,17 @@ describe("MovableList versions, undo and diffs", () => {
   });
 
   test("a shallow document keeps root-time winners when it retreats", () => {
-    const d = doc(1);
+    const d = makeDoc(1);
     const list = d.getMovableList("list");
     list.push("a");
     list.push("b");
     d.commit();
-    const other = doc(2);
-    other.import(d.export({ mode: "update" }));
+    const other = makeDoc(2);
+    exchangeUpdates(d, other);
     other.getMovableList("list").set(0, "A");
     other.getMovableList("list").move(1, 0);
     other.commit();
-    d.import(other.export({ mode: "update" }));
+    exchangeUpdates(other, d);
     list.push("c");
     d.commit();
     const root = d.frontiers();
@@ -417,21 +404,21 @@ describe("MovableList versions, undo and diffs", () => {
   });
 
   test("a child container revived by a concurrent move reports its content", () => {
-    const a = doc(1);
+    const a = makeDoc(1);
     const list = a.getMovableList("list");
     list.push("a");
     const text = list.insertContainer(1, new LoroText());
     text.insert(0, "hi");
     a.commit();
-    const b = doc(2);
-    b.import(a.export({ mode: "update" }));
+    const b = makeDoc(2);
+    exchangeUpdates(a, b);
     list.delete(1, 1);
     a.commit();
     b.getMovableList("list").move(1, 0);
     b.commit();
     const events: LoroEventBatch[] = [];
     a.subscribe((event) => events.push(event));
-    a.import(b.export({ mode: "update" }));
+    exchangeUpdates(b, a);
     expect(a.toJSON()).toEqual({ list: ["hi", "a"] });
     const textEvent = events
       .flatMap((batch) => batch.events)
@@ -442,7 +429,7 @@ describe("MovableList versions, undo and diffs", () => {
   test("checkout and diff stay linear in the number of inserts", () => {
     /** Best of three checkout round trips plus a diff over n scattered inserts. */
     function transitionsMs(size: number): number {
-      const a = doc(1);
+      const a = makeDoc(1);
       const list = a.getMovableList("list");
       list.push(-1);
       a.commit();
@@ -473,7 +460,7 @@ describe("MovableList versions, undo and diffs", () => {
 
 describe("MovableList cursors", () => {
   test("anchor the list item, which a move leaves in place", () => {
-    const d = doc(1);
+    const d = makeDoc(1);
     const list = d.getMovableList("list");
     for (const value of ["a", "b", "c"]) list.push(value);
     d.commit();
@@ -496,11 +483,11 @@ describe("snapshot-hydrated documents replay history for concurrent imports", ()
     for (const kind of ["List", "MovableList"] as const) {
       const get = (target: LoroDoc): LoroList | LoroMovableList =>
         kind === "List" ? target.getList("list") : target.getMovableList("list");
-      const a = doc(1);
+      const a = makeDoc(1);
       for (const value of ["a", "b", "c"]) get(a).push(value);
       a.commit();
-      const c = doc(3);
-      c.import(a.export({ mode: "update" }));
+      const c = makeDoc(3);
+      exchangeUpdates(a, c);
       get(a).delete(1, 1);
       a.commit();
       // Inserted after "b", which the snapshot below no longer contains.
@@ -510,20 +497,20 @@ describe("snapshot-hydrated documents replay history for concurrent imports", ()
       const hydrated = new LoroDoc();
       hydrated.import(a.export({ mode: "snapshot" }));
       hydrated.import(c.export({ mode: "update" }));
-      a.import(c.export({ mode: "update" }));
+      exchangeUpdates(c, a);
       expect(hydrated.toJSON()).toEqual(a.toJSON());
       expect(hydrated.toJSON()).toEqual({ list: ["a", "z", "c"] });
     }
   });
 
   test("the import's event comes from its ops, as in Rust", () => {
-    const b = doc(2);
+    const b = makeDoc(2);
     const list = b.getMovableList("list");
     list.insertContainer(0, new LoroText());
     list.insert(1, "v8");
     b.commit();
-    const c = doc(3);
-    c.import(b.export({ mode: "update" }));
+    const c = makeDoc(3);
+    exchangeUpdates(b, c);
     list.insert(2, 12);
     list.move(0, 2);
     b.commit();
@@ -545,10 +532,10 @@ describe("snapshot-hydrated documents replay history for concurrent imports", ()
 
 describe("shallow imports", () => {
   test("a root at the empty version accepts changes without dependencies", () => {
-    const empty = doc(1);
+    const empty = makeDoc(1);
     const shallow = new LoroDoc();
     shallow.import(empty.export({ mode: "shallow-snapshot", frontiers: [] }));
-    const other = doc(2);
+    const other = makeDoc(2);
     other.getMovableList("list").push("x");
     other.commit();
     shallow.import(other.export({ mode: "update" }));
@@ -556,7 +543,7 @@ describe("shallow imports", () => {
   });
 
   test("changes already inside the shallow root are skipped", () => {
-    const source = doc(3);
+    const source = makeDoc(3);
     source.getMovableList("list").push("v");
     source.commit();
     const shallow = new LoroDoc();
@@ -568,11 +555,11 @@ describe("shallow imports", () => {
   });
 
   test("the part of a change after the root must not depend on trimmed history", () => {
-    const a = doc(3);
+    const a = makeDoc(3);
     a.getMovableList("list").push("a");
     a.commit();
-    const b = doc(1);
-    b.import(a.export({ mode: "update" }));
+    const b = makeDoc(1);
+    exchangeUpdates(a, b);
     b.getMovableList("list").push("x");
     b.commit();
     const shallow = new LoroDoc();
@@ -586,17 +573,17 @@ describe("shallow imports", () => {
   });
 
   test("a root at a peer's first op rejects only changes without dependencies", () => {
-    const a = doc(1);
+    const a = makeDoc(1);
     a.getMovableList("list").push("x");
     a.commit();
     const shallow = new LoroDoc();
     shallow.import(a.export({ mode: "shallow-snapshot", frontiers: a.frontiers() }));
-    const other = doc(2);
+    const other = makeDoc(2);
     other.getMovableList("list").push("y");
     other.commit();
     expect(() => shallow.import(other.export({ mode: "update" }))).toThrow(/outdated/u);
-    const next = doc(4);
-    next.import(a.export({ mode: "update" }));
+    const next = makeDoc(4);
+    exchangeUpdates(a, next);
     next.getMovableList("list").push("z");
     next.commit();
     shallow.import(next.export({ mode: "update" }));
@@ -604,7 +591,7 @@ describe("shallow imports", () => {
   });
 
   test("writes a zero start-version entry for a root at a peer's first op", () => {
-    const source = doc(3);
+    const source = makeDoc(3);
     source.getMovableList("list").push("v");
     source.commit();
     const bytes = source.export({

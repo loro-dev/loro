@@ -6,6 +6,7 @@
 
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
+use super::peer;
 use crate::{
     cursor::PosType, loro::ExportMode, ContainerType, LoroDoc, LoroValue, MemoryBudget,
     TreeParentId,
@@ -182,10 +183,8 @@ fn a_rejected_import_undone_by_the_log_matches_a_fork_that_never_imported() {
     let mut rejected = 0;
     for seed in 0..40u64 {
         let mut rng = StdRng::seed_from_u64(seed);
-        let src = LoroDoc::new_auto_commit();
-        src.set_peer_id(1).unwrap();
-        let dst = LoroDoc::new_auto_commit();
-        dst.set_peer_id(2).unwrap();
+        let src = peer(1);
+        let dst = peer(2);
         random_edits(&src, &mut rng, 30);
         dst.import(&src.export(ExportMode::all_updates()).unwrap())
             .unwrap();
@@ -260,8 +259,7 @@ fn a_rejected_import_undone_by_the_log_matches_a_fork_that_never_imported() {
 /// Rolling back reads no history: only the forward diff is computed.
 #[test]
 fn rolling_back_a_rejected_import_computes_no_diff() {
-    let src = LoroDoc::new_auto_commit();
-    src.set_peer_id(1).unwrap();
+    let src = peer(1);
     let text = src.get_text("t");
     text.insert(0, "hello world", PosType::Unicode).unwrap();
     src.commit_then_renew();

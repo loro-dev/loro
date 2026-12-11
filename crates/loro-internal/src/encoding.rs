@@ -157,7 +157,7 @@ impl<'a> ExportMode<'a> {
     }
 }
 
-const MAGIC_BYTES: [u8; 4] = *b"loro";
+pub(crate) const MAGIC_BYTES: [u8; 4] = *b"loro";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EncodeMode {
@@ -374,26 +374,17 @@ pub(crate) fn apply_decoded_changes_to_oplog(
 }
 
 pub(crate) struct ParsedHeaderAndBody<'a> {
-    #[allow(dead_code)]
-    pub checksum: [u8; 16],
-    #[allow(dead_code)]
-    pub checksum_body: &'a [u8],
     pub mode: EncodeMode,
     pub body: &'a [u8],
 }
 
 impl<'a> ParsedHeaderAndBody<'a> {
     pub(crate) fn from_mode_and_body(mode: EncodeMode, body: &'a [u8]) -> Self {
-        Self {
-            checksum: [0; 16],
-            checksum_body: &[],
-            mode,
-            body,
-        }
+        Self { mode, body }
     }
 }
 
-const XXH_SEED: u32 = u32::from_le_bytes(*b"LORO");
+pub(crate) const XXH_SEED: u32 = u32::from_le_bytes(*b"LORO");
 fn verify_checksum(mode: EncodeMode, checksum: &[u8; 16], checksum_body: &[u8]) -> LoroResult<()> {
     match mode {
         EncodeMode::OutdatedRle | EncodeMode::OutdatedSnapshot => {
@@ -462,11 +453,9 @@ pub(crate) fn parse_header_and_body(
     bytes: &[u8],
     check_checksum: bool,
 ) -> Result<ParsedHeaderAndBody<'_>, LoroError> {
-    let (checksum, mode) = parse_header_parts(bytes, check_checksum)?;
+    let (_, mode) = parse_header_parts(bytes, check_checksum)?;
     Ok(ParsedHeaderAndBody {
         mode,
-        checksum_body: &bytes[20..],
-        checksum,
         body: &bytes[MIN_HEADER_SIZE..],
     })
 }
@@ -546,7 +535,7 @@ pub(crate) fn encode_single_change_fast_update(change: &Change, arena: &SharedAr
         return update;
     }
     let block = crate::oplog::encode_change_block(std::slice::from_ref(change), arena);
-    let prefix_len = (u64::BITS - (block.len() as u64).leading_zeros()).div_ceil(7) as usize;
+    let prefix_len = uleb128_len(block.len() as u64);
     encode_with_capacity(
         EncodeMode::FastUpdates,
         MIN_HEADER_SIZE + prefix_len + block.len(),

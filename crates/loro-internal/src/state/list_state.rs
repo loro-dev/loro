@@ -15,9 +15,9 @@ use crate::{
 };
 
 use generic_btree::{iter, BTree, Cursor, LeafIndex, LengthFinder, UseLengthFinder};
+use loro_common::FxHashMap;
 use loro_common::{IdFull, LoroResult, ID};
 use loro_delta::array_vec::ArrayVec;
-use loro_common::FxHashMap;
 use smallvec::SmallVec;
 
 const TINY_LIST_MAX: usize = 4;

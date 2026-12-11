@@ -1,23 +1,10 @@
 import { describe, expect, it } from "vitest";
-import {
-    Delta,
-    getType,
-    ListDiff,
-    Loro,
-    LoroDoc,
-    LoroEventBatch,
-    LoroList,
-    LoroMap,
-    LoroText,
-    MapDiff,
-    TextDiff,
-    UndoManager,
-} from "../bundler/index";
+import { LoroDoc, LoroText, UndoManager } from "../bundler/index";
+import { makeDoc, nextTick } from "./helpers";
 
 describe("detached editing", () => {
     it("basic tests", async () => {
-        const doc = new LoroDoc();
-        doc.setPeerId(1);
+        const doc = makeDoc(1);
         let string = ""
         doc.subscribe((batch) => {
             for (const e of batch.events) {
@@ -47,7 +34,7 @@ describe("detached editing", () => {
         doc.getText("text").insert(5, " alice!");
         doc.commit();
         expect(doc.getText("text").toString()).toBe("Hello alice!");
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await nextTick();
         expect(string).toBe("Hello alice!");
         expect(doc.frontiers()).not.toEqual(doc.oplogFrontiers());
         expect(doc.oplogVersion().toJSON()).not.toEqual(doc.version().toJSON());
@@ -59,7 +46,7 @@ describe("detached editing", () => {
         doc.checkoutToLatest();
         expect(doc.peerId).not.toBe(0n);
         expect(doc.getText("text").toString()).toBe("Hello alice! world!");
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await nextTick();
         expect(string).toBe("Hello alice! world!");
         expect(doc.version().toJSON()).toEqual(doc.oplogVersion().toJSON());
     });
@@ -94,8 +81,7 @@ describe("detached editing", () => {
     });
 
     it("a peer with later ops gets an error from the write, not a trap", () => {
-        const doc = new LoroDoc();
-        doc.setPeerId(7);
+        const doc = makeDoc(7);
         const text = doc.getText("text");
         text.insert(0, "abc");
         doc.commit();

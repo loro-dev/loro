@@ -1,18 +1,14 @@
-import { readFileSync } from "node:fs";
-
 import { describe, expect, test } from "vitest";
 
 import {
   ContainerType,
   EncodeMode,
   decodeFastSnapshot,
-  decodePostcardVersionVector,
   decodeSstable,
   encodeChangeBlock,
   encodeDocument,
   encodeFastUpdatesBody,
   encodeFastSnapshot,
-  encodePostcardVersionVector,
   encodeSstable,
 } from "../src/codec";
 
@@ -37,9 +33,25 @@ import {
   UndoManager,
   VersionVector,
 } from "../src/index";
+import {
+  corruptSnapshotVv,
+  createFixtureLoader,
+  exchangeUpdates,
+  makeDoc,
+  makePeers,
+  syncDocs,
+  xorshift32,
+} from "./support/test-utils";
 
-const fixture = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(new URL(`./fixtures/rust/${name}`, import.meta.url)));
+const fixtures = createFixtureLoader(import.meta.url);
+const fixture = (name: string): Uint8Array => fixtures.bytes(`./fixtures/rust/${name}`);
+
+function undoDoc(options: ConstructorParameters<typeof UndoManager>[1] = {}) {
+  const doc = makeDoc(1);
+  const text = doc.getText("text");
+  const undo = new UndoManager(doc, { mergeInterval: 0, ...options });
+  return { doc, text, undo };
+}
 
 describe("loro-wasm-compatible runtime", () => {
   test("keeps existing container handlers usable after freeing the doc wrapper", () => {
@@ -59,8 +71,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("edits map, list, text, movable-list, tree and counter containers", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
 
     doc.getMap("map").set("answer", 42);
     const list = doc.getList("list");
@@ -98,8 +109,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("returns wasm-shaped shallow values and deep values with container ids", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const map = doc.getMap("map");
     map.set("plain", 1);
     const child = map.setContainer("body", new LoroText());
@@ -214,27 +224,22 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("syncs updates in both directions", () => {
-    const left = new LoroDoc();
-    left.setPeerId(1);
+    const [left, right] = makePeers(1, 2);
     left.getList("list").push("A");
     left.getList("list").push("B");
     left.getText("text").insert(0, "hello");
 
-    const right = new LoroDoc();
-    right.setPeerId(2);
-    right.import(left.export({ mode: "update" }));
+    exchangeUpdates(left, right);
     expect(right.toJSON()).toEqual(left.toJSON());
 
-    const from = right.oplogVersion();
     right.getMap("map").set("x", true);
     right.getList("list").delete(0, 1);
-    left.import(right.export({ mode: "update", from }));
+    exchangeUpdates(right, left);
     expect(left.toJSON()).toEqual(right.toJSON());
   });
 
   test("slices update exports at operation boundaries", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     source.getText("text").insert(0, "abcde");
     source.commit();
 
@@ -253,17 +258,12 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("converges when updates are imported in opposite orders", () => {
-    const base = new LoroDoc();
-    base.setPeerId(1);
+    const [base, left, right] = makePeers(1, 2, 3);
     base.getList("list").push("base");
     base.getText("text").insert(0, "x");
     const initial = base.export({ mode: "update" });
 
-    const left = new LoroDoc();
-    left.setPeerId(2);
     left.import(initial);
-    const right = new LoroDoc();
-    right.setPeerId(3);
     right.import(initial);
     const version = left.oplogVersion();
 
@@ -283,47 +283,35 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("keeps concurrent backward insertions in Fugue order", () => {
-    const left = new LoroDoc();
-    left.setPeerId(1);
+    const [left, right] = makePeers(1, 2);
     for (const character of ["o", "l", "l", "e", "H"]) {
       left.getText("text").insert(0, character);
     }
 
-    const right = new LoroDoc();
-    right.setPeerId(2);
     for (const character of ["!", "d", "l", "r", "o", "W", " "]) {
       right.getText("text").insert(0, character);
     }
 
-    const leftUpdate = left.export({ mode: "update" });
-    const rightUpdate = right.export({ mode: "update" });
-    left.import(rightUpdate);
-    right.import(leftUpdate);
+    syncDocs(left, right);
 
     expect(left.getText("text").toString()).toBe("Hello World!");
     expect(right.getText("text").toString()).toBe("Hello World!");
   });
 
   test("does not interleave a concurrent insertion into an existing Fugue run", () => {
-    const first = new LoroDoc();
-    first.setPeerId(1);
-    const concurrent = new LoroDoc();
-    concurrent.setPeerId(2);
-    const seed = new LoroDoc();
-    seed.setPeerId(3);
+    const [first, concurrent, seed] = makePeers(1, 2, 3);
     seed.getText("text").insert(0, "2");
 
-    first.import(seed.export({ mode: "update" }));
+    exchangeUpdates(seed, first);
     first.getText("text").insert(0, "1");
     concurrent.getText("text").insert(0, "b");
-    first.import(concurrent.export({ mode: "update" }));
+    exchangeUpdates(concurrent, first);
 
     expect(first.getText("text").toString()).toBe("b12");
   });
 
   test("checks out partial changes and attaches back to the latest state", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const text = doc.getText("text");
     text.insert(0, "abc");
     doc.commit();
@@ -341,18 +329,13 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("records imports in the oplog while the state is detached", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const [source, doc] = makePeers(1, 2);
     source.getText("text").insert(0, "base");
-    const base = source.export({ mode: "update" });
-
-    const doc = new LoroDoc();
-    doc.setPeerId(2);
-    doc.import(base);
+    exchangeUpdates(source, doc);
     doc.detach();
 
     source.getText("text").push(" latest");
-    doc.import(source.export({ mode: "update", from: doc.oplogVersion() }));
+    exchangeUpdates(source, doc);
     expect(doc.getText("text").toString()).toBe("base");
     expect(doc.oplogVersion().compare(doc.version())).toBe(1);
 
@@ -363,8 +346,7 @@ describe("loro-wasm-compatible runtime", () => {
   // Rust's checkout returns early when the target is the current version and
   // re-attaches when that version is the latest one.
   test("keeps a checkout of the current version attached like loro-crdt", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     doc.getText("text").insert(0, "x");
     doc.commit();
     doc.getText("text").insert(1, "y");
@@ -375,11 +357,10 @@ describe("loro-wasm-compatible runtime", () => {
     doc.checkout(doc.frontiers());
     expect(doc.isDetached()).toBe(false);
     expect(batches).toHaveLength(0);
-    const remote = new LoroDoc();
-    remote.setPeerId(2);
+    const remote = makeDoc(2);
     remote.getText("text").insert(0, "B");
     remote.commit();
-    doc.import(remote.export({ mode: "update" }));
+    exchangeUpdates(remote, doc);
     expect(doc.getText("text").toString()).toBe("xyB");
 
     // A dominated extra frontier still names the current version.
@@ -407,8 +388,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("holds causally incomplete updates pending until dependencies arrive", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     source.getList("list").push("first");
     source.commit();
     const firstVersion = source.oplogVersion();
@@ -430,8 +410,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("imports the unseen suffix of a change that overlaps local history", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     source.getText("text").insert(0, "a");
     source.commit();
     const prefix = source.export({ mode: "update" });
@@ -450,8 +429,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("forkAt keeps only history reachable from the requested frontiers", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     doc.getList("list").push("first");
     doc.commit();
     const first = doc.frontiers();
@@ -464,8 +442,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("queries version spans, ancestors and changed containers", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     doc.getText("text").insert(0, "Hello");
     doc.commit({ message: "first" });
     const first = doc.frontiers();
@@ -566,8 +543,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("applies raw and serialized diffs with fresh child and tree ids", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     const map = source.getMap("map");
     const child = map.setContainer("child", new LoroText());
     child.insert(0, "Hello🙂");
@@ -603,8 +579,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("reverts by generating operations, including recreated child containers", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const list = doc.getList("list");
     list.push("item1");
     list.push("item2");
@@ -633,8 +608,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("reverts child containers whose content did not change in the range", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const map = doc.getMap("map");
     const sub = map.setContainer("sub", new LoroMap());
     sub.set("k", "v");
@@ -662,12 +636,9 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("undoes and redoes local commit groups", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
     const pushed: [boolean, number, number][] = [];
     const popped: boolean[] = [];
-    const undo = new UndoManager(doc, {
-      mergeInterval: 0,
+    const { doc, undo } = undoDoc({
       onPush: (isUndo, range) => {
         pushed.push([isUndo, range.start, range.end]);
         return { value: range.end, cursors: [] };
@@ -696,10 +667,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("trims undo history from the front", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const text = doc.getText("text");
-    const undo = new UndoManager(doc, { mergeInterval: 0, maxUndoSteps: 2 });
+    const { doc, text, undo } = undoDoc({ maxUndoSteps: 2 });
     for (const value of ["a", "b", "c"]) {
       text.push(value);
       doc.commit();
@@ -712,13 +680,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("undo preserves remote and excluded text edits", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const text = doc.getText("text");
-    const undo = new UndoManager(doc, {
-      mergeInterval: 0,
-      excludeOriginPrefixes: ["sys:"],
-    });
+    const { doc, text, undo } = undoDoc({ excludeOriginPrefixes: ["sys:"] });
     text.insert(0, "hello");
     doc.commit();
     text.insert(0, "1");
@@ -733,22 +695,18 @@ describe("loro-wasm-compatible runtime", () => {
     expect(undo.redo()).toBe(true);
     expect(text.toString()).toBe("1h2e3llo");
 
-    const remote = new LoroDoc();
-    remote.setPeerId(2);
+    const remote = makeDoc(2);
     remote.import(doc.export({ mode: "snapshot" }));
     remote.getText("text").insert(0, "R");
     remote.commit();
-    doc.import(remote.export({ mode: "update" }));
+    exchangeUpdates(remote, doc);
 
     expect(undo.undo()).toBe(true);
     expect(text.toString()).toBe("R123");
   });
 
   test("undo follows the local peer after detached checkout", () => {
-    const doc = new LoroDoc();
-    const undo = new UndoManager(doc, { mergeInterval: 0 });
-    doc.setPeerId(1);
-    const text = doc.getText("text");
+    const { doc, text, undo } = undoDoc();
     text.insert(0, "Hello");
     doc.commit();
     text.insert(5, " world!");
@@ -764,10 +722,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("pause preserves undo stacks across checkout", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const undo = new UndoManager(doc, { mergeInterval: 0 });
-    const text = doc.getText("text");
+    const { doc, text, undo } = undoDoc();
 
     text.insert(0, "Hello");
     doc.commit();
@@ -797,10 +752,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("paused local edits are not folded into next undo", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const undo = new UndoManager(doc, { mergeInterval: 0 });
-    const text = doc.getText("text");
+    const { doc, text, undo } = undoDoc();
 
     text.insert(0, "A");
     doc.commit();
@@ -824,22 +776,18 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("import during pause transforms undo stack correctly", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const undo = new UndoManager(doc, { mergeInterval: 0 });
-    const text = doc.getText("text");
+    const { doc, text, undo } = undoDoc();
 
     text.insert(0, "Hello");
     doc.commit();
 
     undo.pause();
 
-    const remote = new LoroDoc();
-    remote.setPeerId(2);
+    const remote = makeDoc(2);
     remote.import(doc.export({ mode: "snapshot" }));
     remote.getText("text").insert(0, "XY");
     remote.commit();
-    doc.import(remote.export({ mode: "update", from: doc.version() }));
+    exchangeUpdates(remote, doc);
     expect(text.toString()).toBe("XYHello");
 
     undo.resume();
@@ -851,8 +799,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("round-trips compressed and uncompressed JSON updates", () => {
-    const source = new LoroDoc();
-    source.setPeerId(19);
+    const source = makeDoc(19);
     source.getText("text").insert(0, "Hello🙂");
     const map = source.getMap("map");
     const child = map.setContainer("child", new LoroMap());
@@ -893,10 +840,7 @@ describe("loro-wasm-compatible runtime", () => {
 
   test("reads and writes movable-list element IDs in the Rust JSON format", () => {
     // Rust writes `L{lamport}@{peer}`; this fixture contains moves and sets.
-    const rustJson = readFileSync(
-      new URL("./fixtures/rust/updates.json", import.meta.url),
-      "utf8",
-    );
+    const rustJson = new TextDecoder().decode(fixture("updates.json"));
     // The JSON schema stores binary values as number arrays, in Rust as well.
     const withoutBinary = (doc: LoroDoc): unknown =>
       JSON.parse(
@@ -926,11 +870,8 @@ describe("loro-wasm-compatible runtime", () => {
 
   test("writes counter, binary, and mergeable-marker JSON values like Rust", () => {
     // Exported by loro-crdt from the same edits (tests/fixtures/rust/json-values.json).
-    const rust = JSON.parse(
-      readFileSync(new URL("./fixtures/rust/json-values.json", import.meta.url), "utf8"),
-    );
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const rust = fixtures.json("./fixtures/rust/json-values.json") as string;
+    const doc = makeDoc(1);
     doc.getCounter("c").increment(2.5);
     doc.getMap("m").set("b", Uint8Array.of(0, 255));
     doc.getMap("m").ensureMergeableText("s").insert(0, "hello");
@@ -1037,8 +978,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("redacts JSON update content while preserving child-container structure", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     source.getText("text").insert(0, "secret");
     source.getMap("map").set("token", "private");
     source.getMap("map").set("bytes", Uint8Array.of(1, 2, 3));
@@ -1061,8 +1001,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("exports pending operations as JSON without committing", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(7);
+    const doc = makeDoc(7);
     doc.getText("text").insert(0, "pending");
 
     const pending = doc.getUncommittedOpsAsJson();
@@ -1076,8 +1015,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("decodes update, snapshot, and shallow-snapshot blob metadata", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(5);
+    const doc = makeDoc(5);
     doc.setChangeMergeInterval(9);
     doc.getText("text").insert(0, "abc");
     doc.commit({ timestamp: 10 });
@@ -1113,8 +1051,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("merges continuous changes using the wasm change interval", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     const updates: Uint8Array[] = [];
     source.subscribeLocalUpdates((update) => updates.push(update));
 
@@ -1143,8 +1080,7 @@ describe("loro-wasm-compatible runtime", () => {
       },
     });
 
-    const unmerged = new LoroDoc();
-    unmerged.setPeerId(1);
+    const unmerged = makeDoc(1);
     unmerged.setChangeMergeInterval(9);
     unmerged.getText("text").insert(0, "a");
     unmerged.commit({ timestamp: 110 });
@@ -1154,8 +1090,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("appends many merged commits without changing their public history", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     const updates: Uint8Array[] = [];
     source.subscribeLocalUpdates((update) => updates.push(update));
     const text = source.getText("text");
@@ -1177,8 +1112,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("coalesces consecutive list inserts in one pending change", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     const list = source.getList("list");
     for (let index = 0; index < 128; index += 1) list.insert(index, index);
 
@@ -1194,16 +1128,13 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("preserves next commit options across implicit empty commits only", () => {
-    const implicit = new LoroDoc();
-    implicit.setPeerId(1);
+    const [implicit, explicit] = makePeers(1, 2);
     implicit.setNextCommitMessage("kept");
     implicit.export({ mode: "update" });
     implicit.getText("text").insert(0, "a");
     implicit.commit();
     expect(implicit.getAllChanges().get("1")?.[0]?.message).toBe("kept");
 
-    const explicit = new LoroDoc();
-    explicit.setPeerId(2);
     explicit.setNextCommitMessage("discarded");
     explicit.commit();
     explicit.getText("text").insert(0, "b");
@@ -1212,13 +1143,10 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("groups all changes by peer like the wasm Map API", () => {
-    const first = new LoroDoc();
-    first.setPeerId(1);
+    const [first, second] = makePeers(1, 2);
     first.getText("text").insert(0, "a");
     first.commit();
 
-    const second = new LoroDoc();
-    second.setPeerId(2);
     second.getText("text").insert(0, "b");
     second.commit();
 
@@ -1229,15 +1157,12 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("gets the latest peer change at or before a lamport", () => {
-    const first = new LoroDoc();
-    first.setPeerId(1);
-    const second = new LoroDoc();
-    second.setPeerId(2);
+    const [first, second] = makePeers(1, 2);
 
     first.getText("text").insert(0, "01234");
-    second.import(first.export({ mode: "update" }));
+    exchangeUpdates(first, second);
     second.getText("text").insert(0, "56789");
-    first.import(second.export({ mode: "update" }));
+    exchangeUpdates(second, first);
     first.getText("text").insert(0, "01234");
     first.commit();
 
@@ -1286,8 +1211,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("merges first-peer callbacks into the commit and supports ChangeModifier", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(9);
+    const doc = makeDoc(9);
     doc.subscribeFirstCommitFromPeer(({ peer }) => {
       doc.getMap("peers").set(peer, `user-${peer}`);
     });
@@ -1309,8 +1233,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("round trips a TypeScript snapshot", () => {
-    const source = new LoroDoc();
-    source.setPeerId(7);
+    const source = makeDoc(7);
     source.getMap("map").set("nested", { a: [1, true, "x"] });
     source.getText("text").insert(0, "snapshot");
     source.getCounter("counter").increment(3);
@@ -1322,8 +1245,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("keeps snapshot history lazy and owns the deferred bytes", () => {
-    const source = new LoroDoc();
-    source.setPeerId(7);
+    const source = makeDoc(7);
     source.getText("text").insert(0, "snapshot");
     source.getMap("meta").set("ready", true);
     source.commit({ message: "seed" });
@@ -1354,8 +1276,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("edits and re-exports lazy snapshot state without hydrating siblings", () => {
-    const source = new LoroDoc();
-    source.setPeerId(7);
+    const source = makeDoc(7);
     const root = source.getMap("root");
     for (let index = 0; index < 200; index += 1) {
       const child = root.setContainer(`child-${index}`, new LoroMap());
@@ -1394,13 +1315,10 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("materializes a snapshot before local edits without repeating first-peer events", () => {
-    const source = new LoroDoc();
-    source.setPeerId(7);
+    const [source, target] = makePeers(7, 7);
     source.getText("text").insert(0, "a");
     source.commit();
 
-    const target = new LoroDoc();
-    target.setPeerId(7);
     target.import(source.export({ mode: "snapshot" }));
     const firstPeers: string[] = [];
     target.subscribeFirstCommitFromPeer(({ peer }) => firstPeers.push(peer));
@@ -1414,8 +1332,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("materializes a lazy snapshot before importing a later update", () => {
-    const source = new LoroDoc();
-    source.setPeerId(9);
+    const source = makeDoc(9);
     source.getText("text").insert(0, "a");
     source.commit();
     const snapshotVersion = source.version();
@@ -1436,8 +1353,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("creates the root containers of an import that is only pending", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     source.getText("t").insert(0, "a");
     source.commit();
     const version = source.version();
@@ -1458,8 +1374,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("keeps pending changes when a lazy snapshot's history is materialized", () => {
-    const source = new LoroDoc();
-    source.setPeerId(9);
+    const source = makeDoc(9);
     source.getText("text").insert(0, "a");
     source.commit();
     const snapshot = source.export({ mode: "snapshot" });
@@ -1481,25 +1396,10 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("keeps deferred history atomic when snapshot metadata is inconsistent", () => {
-    const source = new LoroDoc();
-    source.setPeerId(11);
+    const source = makeDoc(11);
     source.getText("text").insert(0, "seed");
     source.commit();
-    const snapshot = decodeFastSnapshot(source.export({ mode: "snapshot" }));
-    const oplog = decodeSstable(snapshot.oplog).map((entry) => {
-      if (entry.key.length !== 2 || entry.key[0] !== 0x76 || entry.key[1] !== 0x76) {
-        return entry;
-      }
-      const version = decodePostcardVersionVector(entry.value).map((id) => ({
-        ...id,
-        counter: id.counter + 1,
-      }));
-      return { ...entry, value: encodePostcardVersionVector(version) };
-    });
-    const malformed = encodeFastSnapshot({
-      ...snapshot,
-      oplog: encodeSstable(oplog, { compression: "none" }),
-    });
+    const malformed = corruptSnapshotVv(source.export({ mode: "snapshot" }));
 
     const target = new LoroDoc();
     target.import(malformed);
@@ -1510,8 +1410,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("rejects a corrupt deferred frontier block before changing the document", () => {
-    const source = new LoroDoc();
-    source.setPeerId(12);
+    const source = makeDoc(12);
     source.getText("text").insert(0, "seed");
     source.commit();
     const snapshot = decodeFastSnapshot(source.export({ mode: "snapshot" }));
@@ -1533,15 +1432,11 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("owns shallow root bytes until deferred history is materialized", () => {
-    const source = new LoroDoc();
-    source.setPeerId(13);
+    const source = makeDoc(13);
     const original = new Uint8Array(64);
-    let random = 0x1234_5678;
+    const next = xorshift32(0x1234_5678);
     for (let index = 0; index < original.length; index += 1) {
-      random ^= random << 13;
-      random ^= random >>> 17;
-      random ^= random << 5;
-      original[index] = random & 0xff;
+      original[index] = next() & 0xff;
     }
     source.getMap("map").set("bytes", original);
     source.commit();
@@ -1561,8 +1456,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("does not install shallow metadata before latest state decoding succeeds", () => {
-    const source = new LoroDoc();
-    source.setPeerId(14);
+    const source = makeDoc(14);
     source.getText("text").insert(0, "a");
     source.commit();
     const shallowRoot = source.frontiers();
@@ -1584,8 +1478,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("exports and imports shallow snapshots at a partial change boundary", () => {
-    const source = new LoroDoc();
-    source.setPeerId(3);
+    const source = makeDoc(3);
     source.getText("text").insert(0, "01234");
     source.commit();
     const shallowRoot = source.frontiers();
@@ -1617,8 +1510,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("preserves rich-text attributes in snapshots", () => {
-    const source = new LoroDoc();
-    source.setPeerId(7);
+    const source = makeDoc(7);
     const text = source.getText("text");
     text.insert(0, "hello");
     text.mark({ start: 1, end: 4 }, "bold", true);
@@ -1680,8 +1572,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("tracks stable cursors and replaces deleted anchors", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const text = doc.getText("text");
     text.insert(0, "123");
     const cursor = text.getCursor(0, 0)!;
@@ -1717,8 +1608,7 @@ describe("loro-wasm-compatible runtime", () => {
     nestedList.push(1);
     child.setContainer("items", nestedList);
 
-    const doc = new LoroDoc();
-    doc.setPeerId(3);
+    const doc = makeDoc(3);
     const attachedChild = doc.getMap("root").setContainer("child", child);
 
     expect(doc.toJSON()).toEqual({ root: { child: { ready: true, items: [1] } } });
@@ -1735,20 +1625,14 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("converges concurrent edits in deterministic mergeable children", () => {
-    const left = new LoroDoc();
-    left.setPeerId(1);
-    const right = new LoroDoc();
-    right.setPeerId(2);
+    const [left, right] = makePeers(1, 2);
 
     const leftCounter = left.getMap("state").ensureMergeableCounter("revision");
     const rightCounter = right.getMap("state").ensureMergeableCounter("revision");
     leftCounter.increment(1);
     rightCounter.increment(1);
 
-    const leftUpdate = left.export({ mode: "update" });
-    const rightUpdate = right.export({ mode: "update" });
-    left.import(rightUpdate);
-    right.import(leftUpdate);
+    syncDocs(left, right);
 
     expect(leftCounter.id).toBe(rightCounter.id);
     expect(leftCounter.value).toBe(2);
@@ -1758,8 +1642,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("integrates update batches once in arbitrary blob order", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     const text = source.getText("text");
     text.push("a");
     source.commit();
@@ -1783,8 +1666,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("integrates mixed snapshot and update batches once", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     const text = source.getText("text");
     text.push("a");
     source.commit();
@@ -1863,16 +1745,12 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("lets a delete of an absent map key win against a concurrent set", () => {
-    const a = new LoroDoc();
-    a.setPeerId(1);
-    const b = new LoroDoc();
-    b.setPeerId(2);
+    const [a, b] = makePeers(1, 2);
     a.getMap("map").set("key", 1);
     a.commit();
     b.getMap("map").delete("key");
     b.commit();
-    a.import(b.export({ mode: "update" }));
-    b.import(a.export({ mode: "update" }));
+    syncDocs(a, b);
     // Same lamport; the larger peer's delete wins, as in loro-crdt.
     expect(a.toJSON()).toEqual({ map: {} });
     expect(b.toJSON()).toEqual({ map: {} });
@@ -1970,15 +1848,14 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("iterates text by contiguous operation runs", () => {
-    const left = new LoroDoc();
-    left.setPeerId(1);
+    const left = makeDoc(1);
     left.getText("text").insert(0, "Hello");
     left.commit();
 
     const right = left.fork();
     right.setPeerId(2);
     right.getText("text").insert(3, " ");
-    left.import(right.export({ mode: "update", from: left.oplogVersion() }));
+    exchangeUpdates(right, left);
 
     const chunks: string[] = [];
     left.getText("text").iter((chunk) => {
@@ -2090,8 +1967,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("rebuilds line indexes through checkout and snapshot import", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(8);
+    const doc = makeDoc(8);
     const text = doc.getText("text");
     text.insert(0, "first\nsecond");
     doc.commit();
@@ -2116,18 +1992,16 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("maintains an enabled line index during remote import", () => {
-    const left = new LoroDoc();
-    left.setPeerId(1);
+    const left = makeDoc(1);
     left.getText("text").insert(0, "a\nc");
     left.commit();
-    const from = left.oplogVersion();
     expect(left.getText("text").lineCount).toBe(2);
 
     const right = left.fork();
     right.setPeerId(2);
     right.getText("text").insert(2, "b\n");
     right.commit();
-    left.import(right.export({ mode: "update", from }));
+    exchangeUpdates(right, left);
 
     expect(left.getText("text").toString()).toBe("a\nb\nc");
     expect([0, 1, 2].map((line) => left.getText("text").lineStart(line))).toEqual([
@@ -2136,8 +2010,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("compacts text storage without changing deletion history", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(9);
+    const doc = makeDoc(9);
     const text = doc.getText("text");
     for (const value of "abcdef") text.push(value);
     doc.commit();
@@ -2160,8 +2033,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("guards tree cycles and reports move and fractional-index state", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(7);
+    const doc = makeDoc(7);
     const tree = doc.getTree("tree");
     const root = tree.createNode();
     const child = root.createNode();
@@ -2194,8 +2066,7 @@ describe("loro-wasm-compatible runtime", () => {
   });
 
   test("round-trips frontiers and reports a package version", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(11);
+    const doc = makeDoc(11);
     doc.getText("text").insert(0, "hello");
     doc.commit();
     const frontiers = doc.frontiers();
@@ -2305,12 +2176,9 @@ describe("loro-wasm-compatible runtime", () => {
 
   test("loads the deep value from a current Rust snapshot", () => {
     const doc = LoroDoc.fromSnapshot(fixture("snapshot.blob"));
-    const expected = JSON.parse(
-      readFileSync(
-        new URL("./fixtures/rust/snapshot.deep.json", import.meta.url),
-        "utf8",
-      ),
-    ) as Record<string, unknown>;
+    const expected = fixtures.json<Record<string, unknown>>(
+      "./fixtures/rust/snapshot.deep.json",
+    );
     const actual = doc.toJSON();
     const actualMap = actual.map as Record<string, unknown>;
     const expectedMap = expected.map as Record<string, unknown>;

@@ -346,7 +346,7 @@ impl LoroValue {
                     max_depth = max_depth.max(depth + 1);
                 }
                 LoroValue::Map(map) => {
-                    for (_, v) in map.iter() {
+                    for v in map.values() {
                         value_depth_pairs.push((v, depth + 1));
                     }
 
@@ -374,7 +374,7 @@ impl LoroValue {
                 }
             }
             LoroValue::Map(m) => {
-                for (_k, v) in m.iter() {
+                for v in m.values() {
                     f(v)
                 }
             }
@@ -581,6 +581,13 @@ impl LoroValue {
     /// of this value without risking stack overflow on deeply nested structures.
     pub fn estimated_heap_bytes(&self) -> usize {
         self.estimated_heap_bytes_capped(usize::MAX)
+    }
+
+    /// Like [`Self::estimated_heap_bytes`], excluding the outer `LoroValue` slot.
+    #[inline]
+    pub fn estimated_extra_heap_bytes(&self) -> usize {
+        self.estimated_heap_bytes()
+            .saturating_sub(std::mem::size_of::<Self>())
     }
 
     /// Like [`Self::estimated_heap_bytes`], stopping early once the accumulated estimate

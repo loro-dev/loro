@@ -116,16 +116,11 @@ impl Sink for JsonSink {
     }
 
     fn container(&mut self, id: &ContainerID) -> LoroResult<()> {
-        let kind = match id.container_type() {
-            ContainerType::Map => "Map",
-            ContainerType::List => "List",
-            ContainerType::MovableList => "MovableList",
-            ContainerType::Text => "Text",
-            ContainerType::Tree => "Tree",
-            ContainerType::Counter => "Counter",
-            _ => return Err(err("Unsupported container type")),
-        };
-        self.wrapper(kind, Some(id))
+        let ty = id.container_type();
+        if matches!(ty, ContainerType::Unknown(_)) {
+            return Err(err("Unsupported container type"));
+        }
+        self.wrapper(crate::container_type_to_str(ty), Some(id))
     }
 
     fn value_start(&mut self) -> LoroResult<()> {

@@ -1,7 +1,7 @@
 use std::hash::Hash;
 
-use loro_common::IdLp;
 use loro_common::FxHashMap;
+use loro_common::IdLp;
 use serde::{ser::SerializeStruct, Serialize};
 
 use crate::{
@@ -130,7 +130,7 @@ impl ResolvedMapDelta {
     }
 
     pub(crate) fn transform(&mut self, b: &ResolvedMapDelta, left_prior: bool) {
-        for (k, _) in b.updated.iter() {
+        for k in b.updated.keys() {
             if !left_prior {
                 self.updated.remove(k);
             }
