@@ -5,10 +5,12 @@
 //! unusable. Such imports are now rejected with `Err` and leave the doc untouched and
 //! usable, whichever way they arrive and whatever the importing doc has seen.
 
+mod common;
 mod invalid_ops_support;
 
 use std::sync::Arc;
 
+use common::send;
 use invalid_ops_support::{
     assert_decode_err, assert_rejected_decode_err, assert_remote_sync, decode_base64,
     doc_from_snapshot, doc_with_peer, json_op, single_change, DocSnapshot, Victim,
@@ -176,18 +178,17 @@ fn snapshot_is_rejected_with_and_without_subscriber() {
 #[test]
 fn rejected_when_detached() {
     for shape in SHAPES {
-        let v = tree_victim(false, false);
-        v.doc.detach();
-        let before = DocSnapshot::of_victim(&v);
-        let (update, _) = shape.blobs();
-        let result = v.doc.import(&update);
-        assert_rejected(&v, result, &before);
-
-        let v = tree_victim(false, false);
-        v.doc.detach();
-        let before = DocSnapshot::of_victim(&v);
-        let result = v.doc.import_json_updates(shape.json());
-        assert_rejected(&v, result, &before);
+        for use_json in [false, true] {
+            let v = tree_victim(false, false);
+            v.doc.detach();
+            let before = DocSnapshot::of_victim(&v);
+            let result = if use_json {
+                v.doc.import_json_updates(shape.json())
+            } else {
+                v.doc.import(&shape.blobs().0)
+            };
+            assert_rejected(&v, result, &before);
+        }
     }
 }
 
@@ -350,15 +351,23 @@ fn peers_converge_whatever_the_arrival_order() {
     assert_eq!(vv.get(&4), Some(&1));
 }
 
-/// Syncs `from` into a fresh subscribed doc and an unsubscribed one, by updates, by
-/// snapshot, and by JSON when `json` is set, and checks all of them equal `from`.
-fn assert_accepted_everywhere(from: &LoroDoc, json: bool) {
+fn assert_accepted_on_paths(
+    from: &LoroDoc,
+    subscribers: &[bool],
+    json: bool,
+    extra_unsubscribed: bool,
+) {
     let updates = from
         .export(ExportMode::updates(&VersionVector::default()))
         .unwrap();
     let snapshot = from.export(ExportMode::Snapshot).unwrap();
-    for subscribed in [true, false] {
-        let mut blobs = vec![updates.clone(), snapshot.clone()];
+    let check_tree = |doc: &LoroDoc| {
+        assert_eq!(
+            doc.get_tree("tree").get_value(),
+            from.get_tree("tree").get_value()
+        );
+    };
+    for &subscribed in subscribers {
         if json {
             let schema = from
                 .export_json_updates(&VersionVector::default(), &from.oplog_vv())
@@ -366,25 +375,67 @@ fn assert_accepted_everywhere(from: &LoroDoc, json: bool) {
             let doc = doc_with_peer(77);
             let _sub = subscribed.then(|| doc.subscribe_root(Arc::new(|_| {})));
             doc.import_json_updates(schema).unwrap();
-            assert_eq!(doc.get_deep_value(), from.get_deep_value());
+            if extra_unsubscribed {
+                check_tree(&doc);
+            } else {
+                assert_eq!(doc.get_deep_value(), from.get_deep_value());
+            }
         }
-        for blob in blobs.drain(..) {
+        for blob in [&updates, &snapshot] {
             let doc = doc_with_peer(77);
             let _sub = subscribed.then(|| doc.subscribe_root(Arc::new(|_| {})));
-            doc.import(&blob).unwrap();
-            assert_eq!(doc.get_deep_value(), from.get_deep_value());
+            doc.import(blob).unwrap();
+            if extra_unsubscribed {
+                check_tree(&doc);
+            } else {
+                assert_eq!(doc.get_deep_value(), from.get_deep_value());
+            }
             // And through the non-empty path.
             let doc = doc_with_peer(78);
             let _sub = subscribed.then(|| doc.subscribe_root(Arc::new(|_| {})));
             doc.get_tree("other").create(None).unwrap();
             doc.commit();
-            doc.import(&blob).unwrap();
-            assert_eq!(
-                doc.get_tree("tree").get_value(),
-                from.get_tree("tree").get_value()
-            );
+            doc.import(blob).unwrap();
+            check_tree(&doc);
+            if extra_unsubscribed && !subscribed {
+                let doc = doc_with_peer(79);
+                doc.detach();
+                doc.import(blob).unwrap();
+                doc.try_checkout_to_latest().unwrap();
+                check_tree(&doc);
+            }
         }
     }
+    if extra_unsubscribed {
+        let doc = doc_with_peer(81);
+        doc.import_batch(std::slice::from_ref(&updates)).unwrap();
+        check_tree(&doc);
+        // One op at a time, in reverse: everything waits as pending until the first.
+        let doc = doc_with_peer(82);
+        let mut parts = Vec::new();
+        for (&peer, &end) in from.oplog_vv().iter() {
+            for c in 0..end {
+                parts.push(
+                    from.export(ExportMode::updates_in_range(vec![IdSpan::new(
+                        peer,
+                        c,
+                        c + 1,
+                    )]))
+                    .unwrap(),
+                );
+            }
+        }
+        for part in parts.iter().rev() {
+            doc.import(part).unwrap();
+        }
+        check_tree(&doc);
+    }
+}
+
+/// Syncs `from` into a fresh subscribed doc and an unsubscribed one, by updates, by
+/// snapshot, and by JSON when `json` is set, and checks all of them equal `from`.
+fn assert_accepted_everywhere(from: &LoroDoc, json: bool) {
+    assert_accepted_on_paths(from, &[true, false], json, false);
 }
 
 #[test]
@@ -453,13 +504,10 @@ fn concurrent_delete_of_the_parent_is_accepted() {
     doc3.commit();
 
     for subscribed in [true, false] {
-        let fresh: Vec<LoroDoc> = [&doc2, &doc3]
-            .iter()
-            .map(|d| {
-                let f = LoroDoc::new();
-                f.set_peer_id(50 + f.peer_id() % 7).unwrap();
-                f.import(&doc1.export(ExportMode::Snapshot).unwrap())
-                    .unwrap();
+        let fresh: Vec<LoroDoc> = [(50, &doc2), (51, &doc3)]
+            .into_iter()
+            .map(|(p, d)| {
+                let f = doc_from_snapshot(p, &doc1);
                 f.import(&d.export(ExportMode::updates(&doc1.oplog_vv())).unwrap())
                     .unwrap();
                 f
@@ -474,12 +522,8 @@ fn concurrent_delete_of_the_parent_is_accepted() {
             vec![]
         };
         // Cross-import in both directions.
-        fresh[0]
-            .import(&doc3.export(ExportMode::updates(&doc1.oplog_vv())).unwrap())
-            .unwrap();
-        fresh[1]
-            .import(&doc2.export(ExportMode::updates(&doc1.oplog_vv())).unwrap())
-            .unwrap();
+        send(&doc3, &fresh[0]);
+        send(&doc2, &fresh[1]);
         assert_eq!(fresh[0].get_deep_value(), fresh[1].get_deep_value());
         drop(subs);
     }
@@ -553,8 +597,7 @@ fn parent_before_a_shallow_root_is_accepted_and_an_unknown_one_is_rejected() {
     editor.get_tree("tree").create(kept).unwrap();
     editor.get_tree("tree").create(root).unwrap();
     editor.commit();
-    doc.import(&editor.export(ExportMode::updates(&src.oplog_vv())).unwrap())
-        .unwrap();
+    send(&editor, &doc);
     assert_eq!(
         doc.get_tree("tree").get_value(),
         editor.get_tree("tree").get_value()
@@ -574,9 +617,9 @@ fn parent_before_a_shallow_root_is_accepted_and_an_unknown_one_is_rejected() {
                    "parent": "999999@1", "fractional_index": "80"}),
         )],
     );
-    let before = doc.get_deep_value();
+    let before = DocSnapshot::of(&doc);
     assert_decode_err(doc.import_json_updates(hostile));
-    assert_eq!(doc.get_deep_value(), before);
+    before.assert_unchanged(&doc);
     assert_eq!(doc.oplog_frontiers(), last);
     doc.get_tree("tree").create(root).unwrap();
     doc.commit();
@@ -628,59 +671,7 @@ fn legacy_reused_target_doc() -> LoroDoc {
 /// Imports `from` into fresh docs by updates, snapshot, JSON, a batch, and detached,
 /// without subscribers, and checks they equal `from`.
 fn assert_accepted_unsubscribed(from: &LoroDoc) {
-    let updates = from
-        .export(ExportMode::updates(&VersionVector::default()))
-        .unwrap();
-    let snapshot = from.export(ExportMode::Snapshot).unwrap();
-    let json = from
-        .export_json_updates(&VersionVector::default(), &from.oplog_vv())
-        .unwrap();
-    let check = |doc: &LoroDoc| {
-        assert_eq!(
-            doc.get_tree("tree").get_value(),
-            from.get_tree("tree").get_value()
-        )
-    };
-    for blob in [&updates, &snapshot] {
-        let doc = doc_with_peer(77);
-        doc.import(blob).unwrap();
-        check(&doc);
-        let doc = doc_with_peer(78);
-        doc.get_tree("other").create(None).unwrap();
-        doc.commit();
-        doc.import(blob).unwrap();
-        check(&doc);
-        let doc = doc_with_peer(79);
-        doc.detach();
-        doc.import(blob).unwrap();
-        doc.try_checkout_to_latest().unwrap();
-        check(&doc);
-    }
-    let doc = doc_with_peer(80);
-    doc.import_json_updates(json).unwrap();
-    check(&doc);
-    let doc = doc_with_peer(81);
-    doc.import_batch(std::slice::from_ref(&updates)).unwrap();
-    check(&doc);
-    // One op at a time, in reverse: everything waits as pending until the first.
-    let doc = doc_with_peer(82);
-    let mut parts = Vec::new();
-    for (&peer, &end) in from.oplog_vv().iter() {
-        for c in 0..end {
-            parts.push(
-                from.export(ExportMode::updates_in_range(vec![IdSpan::new(
-                    peer,
-                    c,
-                    c + 1,
-                )]))
-                .unwrap(),
-            );
-        }
-    }
-    for part in parts.iter().rev() {
-        doc.import(part).unwrap();
-    }
-    check(&doc);
+    assert_accepted_on_paths(from, &[false], true, true);
 }
 
 #[test]
@@ -694,8 +685,7 @@ fn parent_known_only_through_an_earlier_op_on_it_is_accepted() {
     tree.mov(TreeID::new(2, 1), n).unwrap();
     editor.commit();
     assert_accepted_unsubscribed(&editor);
-    doc.import(&editor.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
-        .unwrap();
+    send(&editor, &doc);
     assert_eq!(doc.get_deep_value(), editor.get_deep_value());
 }
 
@@ -762,8 +752,7 @@ fn parents_revived_by_undo_redo_and_revert_are_accepted() {
     other.commit();
     assert_accepted_everywhere(&doc, true);
     assert_accepted_everywhere(&other, true);
-    doc.import(&other.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
-        .unwrap();
+    send(&other, &doc);
     assert_eq!(doc.get_deep_value(), other.get_deep_value());
 }
 
@@ -816,8 +805,7 @@ fn deletes_of_known_nodes_are_accepted() {
     let doc = doc_with_peer(5);
     doc.import(&shallow).unwrap();
     let _sub = doc.subscribe_root(Arc::new(|_| {}));
-    doc.import(&editor.export(ExportMode::updates(&src.oplog_vv())).unwrap())
-        .unwrap();
+    send(&editor, &doc);
     assert_eq!(
         doc.get_tree("tree").get_value(),
         editor.get_tree("tree").get_value()

@@ -3,24 +3,88 @@ use std::sync::{
     Arc,
 };
 
+use super::{
+    blob_utils::{
+        assert_doc_unchanged, corrupt_snapshot_sstable_block, corrupt_snapshot_state_bytes,
+        make_json_list_update_with_four_ops, move_last_list_insert_far_out_of_bounds,
+        SnapshotKvSection,
+    },
+    peer,
+};
 use crate::{
     cursor::PosType,
-    encoding::json_schema::json::{JsonOpContent, JsonSchema, ListOp},
+    encoding::json_schema::json::JsonSchema,
     loro::ExportMode,
     state::fail_next_import_state_apply_for_test,
     version::{Frontiers, VersionVector},
-    LoroDoc, LoroError, TreeParentId,
+    LoroDoc, LoroError, LoroValue, TreeParentId,
 };
 
 fn pending_len(doc: &LoroDoc) -> usize {
     doc.oplog().lock().pending_changes_len()
 }
 
+struct DocSnapshot {
+    vv: VersionVector,
+    frontiers: Frontiers,
+    state: LoroValue,
+}
+
+impl DocSnapshot {
+    fn capture(doc: &LoroDoc) -> Self {
+        Self {
+            vv: doc.oplog_vv(),
+            frontiers: doc.oplog_frontiers(),
+            state: doc.get_deep_value(),
+        }
+    }
+
+    fn assert_unchanged(&self, doc: &LoroDoc) {
+        assert_doc_unchanged(doc, &self.vv, &self.frontiers, &self.state);
+    }
+}
+
+fn assert_converged(actual: &LoroDoc, expected: &LoroDoc) {
+    assert_doc_unchanged(
+        actual,
+        &expected.oplog_vv(),
+        &expected.oplog_frontiers(),
+        &expected.get_deep_value(),
+    );
+}
+
+fn subscribe_event_counter(doc: &LoroDoc) -> (Arc<AtomicUsize>, crate::Subscription) {
+    let events = Arc::new(AtomicUsize::new(0));
+    let counter = events.clone();
+    let sub = doc.subscribe_root(Arc::new(move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    (events, sub)
+}
+
+fn bad_json_list_update_str(peer_id: u64) -> String {
+    let (_, mut bad_json) = make_json_list_update_with_four_ops(peer_id);
+    move_last_list_insert_far_out_of_bounds(&mut bad_json);
+    serde_json::to_string(&bad_json).unwrap()
+}
+
+fn seed_and_later_updates() -> (LoroDoc, Vec<u8>, Vec<u8>) {
+    let src = peer(1);
+    let map = src.get_map("map");
+    map.insert("seed", "base").unwrap();
+    let update_base = src
+        .export(ExportMode::updates(&VersionVector::default()))
+        .unwrap();
+    let version_base = src.oplog_vv();
+    map.insert("later", "value").unwrap();
+    let update_later = src.export(ExportMode::updates(&version_base)).unwrap();
+    (src, update_base, update_later)
+}
+
 #[test]
 fn import_batch_snapshot_keeps_untouched_state_lazy() {
     use crate::HandlerTrait;
-    let source = LoroDoc::new_auto_commit();
-    source.set_peer_id(1).unwrap();
+    let source = peer(1);
     for i in 0..64 {
         source
             .get_text(format!("text-{i}"))
@@ -70,11 +134,7 @@ fn import_batch_snapshot_checkout_failure_resets_state_and_history() {
     // Existing handles and subscriptions must remain usable after rollback.
     let text = target.get_text("text");
     let before = target.get_deep_value();
-    let events = Arc::new(AtomicUsize::new(0));
-    let counter = events.clone();
-    let _sub = target.subscribe_root(Arc::new(move |_| {
-        counter.fetch_add(1, Ordering::SeqCst);
-    }));
+    let (events, _sub) = subscribe_event_counter(&target);
     let err = target
         .import_batch(&[snapshot.clone(), malformed_binary_update(91)])
         .unwrap_err();
@@ -96,16 +156,14 @@ fn import_batch_snapshot_checkout_failure_resets_state_and_history() {
 
 #[test]
 fn import_batch_snapshot_preserves_preexisting_pending_changes() {
-    let remote = LoroDoc::new_auto_commit();
-    remote.set_peer_id(72).unwrap();
+    let remote = peer(72);
     remote.get_map("remote").insert("first", 1).unwrap();
     let base = remote.export(ExportMode::all_updates()).unwrap();
     let vv = remote.oplog_vv();
     remote.get_map("remote").insert("later", 2).unwrap();
     let pending = remote.export(ExportMode::updates(&vv)).unwrap();
 
-    let source = LoroDoc::new_auto_commit();
-    source.set_peer_id(73).unwrap();
+    let source = peer(73);
     source.get_map("source").insert("snapshot", 1).unwrap();
     let snapshot = source.export(ExportMode::Snapshot).unwrap();
     let vv = source.oplog_vv();
@@ -175,96 +233,8 @@ fn import_batch_snapshot_into_detached_empty_doc_only_updates_history() {
     assert_eq!(target.get_deep_value(), source.get_deep_value());
 }
 
-fn corrupt_snapshot_state_bytes(snapshot: &mut [u8]) {
-    let body_start = 22;
-    let oplog_len =
-        u32::from_le_bytes(snapshot[body_start..body_start + 4].try_into().unwrap()) as usize;
-    let state_len_pos = body_start + 4 + oplog_len;
-    let state_len = u32::from_le_bytes(
-        snapshot[state_len_pos..state_len_pos + 4]
-            .try_into()
-            .unwrap(),
-    ) as usize;
-    assert!(state_len > 0);
-    let state_start = state_len_pos + 4;
-    snapshot[state_start] ^= 0xff;
-
-    refresh_snapshot_checksum(snapshot);
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SnapshotKvSection {
-    OpLog,
-    State,
-}
-
-fn corrupt_snapshot_sstable_block(snapshot: &mut [u8], section: SnapshotKvSection) {
-    let body_start = 22;
-    let oplog_len =
-        u32::from_le_bytes(snapshot[body_start..body_start + 4].try_into().unwrap()) as usize;
-    let oplog_start = body_start + 4;
-    let state_len_pos = oplog_start + oplog_len;
-    let state_len = u32::from_le_bytes(
-        snapshot[state_len_pos..state_len_pos + 4]
-            .try_into()
-            .unwrap(),
-    ) as usize;
-    let state_start = state_len_pos + 4;
-    let (section_start, section_len) = match section {
-        SnapshotKvSection::OpLog => (oplog_start, oplog_len),
-        SnapshotKvSection::State => (state_start, state_len),
-    };
-
-    // SSTable layout starts with four magic bytes and one schema byte. Corrupt the first block
-    // payload while leaving its embedded checksum stale, then refresh only the outer envelope.
-    assert!(section_len > 9);
-    snapshot[section_start + 5] ^= 0xff;
-    refresh_snapshot_checksum(snapshot);
-}
-
-fn refresh_snapshot_checksum(snapshot: &mut [u8]) {
-    let checksum = xxhash_rust::xxh32::xxh32(&snapshot[20..], u32::from_le_bytes(*b"LORO"));
-    snapshot[16..20].copy_from_slice(&checksum.to_le_bytes());
-}
-
-fn make_json_list_update_with_four_ops(peer: u64) -> (LoroDoc, JsonSchema) {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(peer).unwrap();
-    let map = doc.get_map("map");
-    let list = doc.get_list("list");
-    let text = doc.get_text("text");
-
-    let mut txn = doc.txn().unwrap();
-    map.insert_with_txn(&mut txn, "prefix", "map-value".into())
-        .unwrap();
-    list.insert_with_txn(&mut txn, 0, "seed".into()).unwrap();
-    text.insert_with_txn(&mut txn, 0, "text-value", PosType::Unicode)
-        .unwrap();
-    list.insert_with_txn(&mut txn, 1, "tail".into()).unwrap();
-    txn.commit().unwrap();
-
-    let json = doc
-        .export_json_updates(&Default::default(), &doc.oplog_vv(), false)
-        .unwrap();
-    assert_eq!(json.changes.len(), 1);
-    assert_eq!(json.changes[0].ops.len(), 4);
-    (doc, json)
-}
-
-fn move_last_list_insert_far_out_of_bounds(json: &mut JsonSchema) {
-    let last_change = json.changes.last_mut().unwrap();
-    let last_op = last_change.ops.last_mut().unwrap();
-    match &mut last_op.content {
-        JsonOpContent::List(ListOp::Insert { pos, .. }) => {
-            *pos = 1_000;
-        }
-        other => panic!("expected list insert op, got {other:?}"),
-    }
-}
-
 fn make_multi_peer_frontier_doc() -> LoroDoc {
-    let base = LoroDoc::new_auto_commit();
-    base.set_peer_id(1).unwrap();
+    let base = peer(1);
     base.get_map("map").insert("base", 0).unwrap();
     base.get_text("text").insert_unicode(0, "base").unwrap();
     let tree = base.get_tree("tree");
@@ -296,37 +266,14 @@ fn make_multi_peer_frontier_doc() -> LoroDoc {
     target
 }
 
-fn assert_doc_unchanged(
-    doc: &LoroDoc,
-    vv: &VersionVector,
-    frontiers: &Frontiers,
-    state: &crate::LoroValue,
-) {
-    assert_eq!(&doc.oplog_vv(), vv);
-    assert_eq!(&doc.oplog_frontiers(), frontiers);
-    assert_eq!(&doc.get_deep_value(), state);
-}
-
 #[test]
 fn failed_dependency_import_rolls_back_single_pending_change() {
-    let src = LoroDoc::new_auto_commit();
-    src.set_peer_id(1).unwrap();
-    let map = src.get_map("map");
-    map.insert("seed", "base").unwrap();
-    let update_base = src
-        .export(ExportMode::updates(&VersionVector::default()))
-        .unwrap();
-    let version_base = src.oplog_vv();
-
-    map.insert("later", "value").unwrap();
-    let update_later = src.export(ExportMode::updates(&version_base)).unwrap();
+    let (src, update_base, update_later) = seed_and_later_updates();
 
     let dst = LoroDoc::new();
     dst.import(&update_later).unwrap();
     assert_eq!(pending_len(&dst), 1);
-    let vv_before_import = dst.oplog_vv();
-    let frontiers_before_import = dst.oplog_frontiers();
-    let state_before_import = dst.get_deep_value();
+    let snap_before = DocSnapshot::capture(&dst);
 
     fail_next_import_state_apply_for_test();
     let err = dst.import(&update_base).unwrap_err();
@@ -335,21 +282,16 @@ fn failed_dependency_import_rolls_back_single_pending_change() {
         "unexpected error: {err:?}"
     );
     assert_eq!(pending_len(&dst), 1);
-    assert_eq!(dst.oplog_vv(), vv_before_import);
-    assert_eq!(dst.oplog_frontiers(), frontiers_before_import);
-    assert_eq!(dst.get_deep_value(), state_before_import);
+    snap_before.assert_unchanged(&dst);
 
     dst.import(&update_base).unwrap();
     assert_eq!(pending_len(&dst), 0);
-    assert_eq!(dst.oplog_vv(), src.oplog_vv());
-    assert_eq!(dst.oplog_frontiers(), src.oplog_frontiers());
-    assert_eq!(dst.get_deep_value(), src.get_deep_value());
+    assert_converged(&dst, &src);
 }
 
 #[test]
 fn failed_dependency_import_rolls_back_multiple_pending_changes() {
-    let base = LoroDoc::new_auto_commit();
-    base.set_peer_id(1).unwrap();
+    let base = peer(1);
     let map = base.get_map("map");
     map.insert("seed", "base").unwrap();
     let update_base = base
@@ -357,14 +299,12 @@ fn failed_dependency_import_rolls_back_multiple_pending_changes() {
         .unwrap();
     let version_base = base.oplog_vv();
 
-    let peer2 = LoroDoc::new_auto_commit();
-    peer2.set_peer_id(2).unwrap();
+    let peer2 = peer(2);
     peer2.import(&update_base).unwrap();
     peer2.get_map("map").insert("p2", "B").unwrap();
     let update_peer2 = peer2.export(ExportMode::updates(&version_base)).unwrap();
 
-    let peer3 = LoroDoc::new_auto_commit();
-    peer3.set_peer_id(3).unwrap();
+    let peer3 = peer(3);
     peer3.import(&update_base).unwrap();
     peer3.get_map("map").insert("p3", "C").unwrap();
     let update_peer3 = peer3.export(ExportMode::updates(&version_base)).unwrap();
@@ -379,9 +319,7 @@ fn failed_dependency_import_rolls_back_multiple_pending_changes() {
     dst.import(&update_peer3).unwrap();
     assert_eq!(pending_len(&dst), 2);
 
-    let vv_before_import = dst.oplog_vv();
-    let frontiers_before_import: Frontiers = dst.oplog_frontiers();
-    let state_before_import = dst.get_deep_value();
+    let snap_before = DocSnapshot::capture(&dst);
 
     fail_next_import_state_apply_for_test();
     let err = dst.import(&update_base).unwrap_err();
@@ -390,70 +328,47 @@ fn failed_dependency_import_rolls_back_multiple_pending_changes() {
         "unexpected error: {err:?}"
     );
     assert_eq!(pending_len(&dst), 2);
-    assert_eq!(dst.oplog_vv(), vv_before_import);
-    assert_eq!(dst.oplog_frontiers(), frontiers_before_import);
-    assert_eq!(dst.get_deep_value(), state_before_import);
+    snap_before.assert_unchanged(&dst);
 
     dst.import(&update_base).unwrap();
     assert_eq!(pending_len(&dst), 0);
-    assert_eq!(dst.oplog_vv(), expected.oplog_vv());
-    assert_eq!(dst.oplog_frontiers(), expected.oplog_frontiers());
-    assert_eq!(dst.get_deep_value(), expected.get_deep_value());
+    assert_converged(&dst, &expected);
 }
 
 #[test]
 fn failed_import_keeps_multi_peer_frontiers_intact() {
     let target = make_multi_peer_frontier_doc();
-    let vv_before_import = target.oplog_vv();
-    assert!(vv_before_import.iter().count() >= 3);
-    let frontiers_before_import = target.oplog_frontiers();
-    let state_before_import = target.get_deep_value();
+    let snap_before = DocSnapshot::capture(&target);
+    assert!(snap_before.vv.iter().count() >= 3);
 
-    let (_, mut bad_json) = make_json_list_update_with_four_ops(4);
-    move_last_list_insert_far_out_of_bounds(&mut bad_json);
-    let bad_json = serde_json::to_string(&bad_json).unwrap();
+    let bad_json = bad_json_list_update_str(4);
 
     let err = target.import_json_updates(&bad_json).unwrap_err();
     assert!(
         err.to_string().contains("list diff"),
         "expected state list bounds validation, got {err:?}"
     );
-    assert_eq!(target.oplog_vv(), vv_before_import);
-    assert_eq!(target.oplog_frontiers(), frontiers_before_import);
-    assert_eq!(target.get_deep_value(), state_before_import);
+    snap_before.assert_unchanged(&target);
 }
 
 #[test]
 fn malformed_json_import_returns_error_without_mutating_doc() {
     let doc = make_multi_peer_frontier_doc();
-    let vv_before_import = doc.oplog_vv();
-    let frontiers_before_import = doc.oplog_frontiers();
-    let state_before_import = doc.get_deep_value();
+    let snap_before = DocSnapshot::capture(&doc);
 
     let err = doc
         .import_json_updates("[3,{ \"('  k\" :\n\n42222 }]")
         .unwrap_err();
     assert_eq!(err, LoroError::InvalidJsonSchema);
-    assert_doc_unchanged(
-        &doc,
-        &vv_before_import,
-        &frontiers_before_import,
-        &state_before_import,
-    );
+    snap_before.assert_unchanged(&doc);
 }
 
 #[test]
 fn failed_import_does_not_emit_events() {
     let doc = LoroDoc::new();
-    let hit = Arc::new(AtomicUsize::new(0));
-    let hit_cloned = hit.clone();
-    let _sub = doc.subscribe_root(Arc::new(move |_event| {
-        hit_cloned.fetch_add(1, Ordering::SeqCst);
-    }));
+    let (hit, _sub) = subscribe_event_counter(&doc);
 
-    let (_, mut bad_json) = make_json_list_update_with_four_ops(7);
-    move_last_list_insert_far_out_of_bounds(&mut bad_json);
-    let bad_json = serde_json::to_string(&bad_json).unwrap();
+    let bad_json = bad_json_list_update_str(7);
     let err = doc.import_json_updates(&bad_json).unwrap_err();
     assert!(
         err.to_string().contains("list diff"),
@@ -471,22 +386,18 @@ fn failed_import_does_not_emit_events() {
 /// Build a binary update blob that decodes into the `OpLog` fine but whose ops are
 /// rejected by `DocState` validation (list insert far out of bounds).
 fn malformed_binary_update(peer: u64) -> Vec<u8> {
-    let (_, mut bad_json) = make_json_list_update_with_four_ops(peer);
-    move_last_list_insert_far_out_of_bounds(&mut bad_json);
+    let bad_json = bad_json_list_update_str(peer);
 
     // A detached doc records changes into the OpLog without applying them to state,
     // so the malformed op survives into the exported binary updates.
     let carrier = LoroDoc::new();
     carrier.detach();
-    carrier
-        .import_json_updates(serde_json::to_string(&bad_json).unwrap())
-        .unwrap();
+    carrier.import_json_updates(bad_json).unwrap();
     carrier.export(ExportMode::all_updates()).unwrap()
 }
 
 fn doc_with_snapshot_and_pending_updates() -> (LoroDoc, Vec<Vec<u8>>, LoroDoc) {
-    let base = LoroDoc::new_auto_commit();
-    base.set_peer_id(1).unwrap();
+    let base = peer(1);
     base.get_text("text").insert_unicode(0, "base").unwrap();
     base.get_list("list").push("base").unwrap();
     base.commit_then_renew();
@@ -508,8 +419,7 @@ fn doc_with_snapshot_and_pending_updates() -> (LoroDoc, Vec<Vec<u8>>, LoroDoc) {
     // Latest first: everything but the last blob stays pending while the batch runs.
     chain.reverse();
 
-    let dst = LoroDoc::new_auto_commit();
-    dst.set_peer_id(3).unwrap();
+    let dst = peer(3);
     dst.import(&snapshot).unwrap();
     (dst, chain, peer2)
 }
@@ -522,9 +432,7 @@ fn import_batch_with_unappliable_update_stays_attached_and_rolls_back() {
     let (dst, mut blobs, _) = doc_with_snapshot_and_pending_updates();
     blobs.insert(0, malformed_binary_update(21));
 
-    let vv_before = dst.oplog_vv();
-    let frontiers_before = dst.oplog_frontiers();
-    let state_before = dst.get_deep_value();
+    let snap_before = DocSnapshot::capture(&dst);
 
     let err = dst
         .import_batch(&blobs)
@@ -539,7 +447,7 @@ fn import_batch_with_unappliable_update_stays_attached_and_rolls_back() {
         "import_batch must leave the doc attached"
     );
     assert!(!dst.oplog().lock().batch_importing);
-    assert_doc_unchanged(&dst, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&dst);
     // The chain blobs were parked and then unlocked *within* the batch; its rollback
     // must not resurrect them. A resurrected entry would carry `ContainerIdx`
     // registrations the arena rollback just truncated.
@@ -560,22 +468,12 @@ fn import_batch_with_unappliable_update_stays_attached_and_rolls_back() {
 /// them and diverge once their deps finally arrive.
 #[test]
 fn failed_import_batch_reparks_prebatch_pending_changes() {
-    let src = LoroDoc::new_auto_commit();
-    src.set_peer_id(1).unwrap();
-    src.get_map("map").insert("seed", "base").unwrap();
-    let update_base = src
-        .export(ExportMode::updates(&VersionVector::default()))
-        .unwrap();
-    let version_base = src.oplog_vv();
-    src.get_map("map").insert("later", "value").unwrap();
-    let update_later = src.export(ExportMode::updates(&version_base)).unwrap();
+    let (src, update_base, update_later) = seed_and_later_updates();
 
     let dst = LoroDoc::new();
     dst.import(&update_later).unwrap();
     assert_eq!(pending_len(&dst), 1);
-    let vv_before = dst.oplog_vv();
-    let frontiers_before = dst.oplog_frontiers();
-    let state_before = dst.get_deep_value();
+    let snap_before = DocSnapshot::capture(&dst);
 
     // `update_base` unlocks the pre-batch pending change mid-batch; the malformed
     // blob then makes the closing reattach fail and rolls the whole batch back.
@@ -589,7 +487,7 @@ fn failed_import_batch_reparks_prebatch_pending_changes() {
         1,
         "the pending change the batch unlocked must be re-parked"
     );
-    assert_doc_unchanged(&dst, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&dst);
 
     // Retrying without the bad blob applies base and unlocks the re-parked change.
     dst.import(&update_base).unwrap();
@@ -602,17 +500,15 @@ fn failed_import_batch_reparks_prebatch_pending_changes() {
 /// compares with changes that are gone, or misses ones that came back.
 #[test]
 fn failed_import_batch_restores_which_parked_changes_hold_their_ids() {
-    let dep_doc = LoroDoc::new_auto_commit();
-    dep_doc.set_peer_id(1).unwrap();
+    let dep_doc = peer(1);
     dep_doc.get_text("t").insert_unicode(0, "x").unwrap();
     let dep = dep_doc
         .export(ExportMode::updates(&VersionVector::default()))
         .unwrap();
     let dep_vv = dep_doc.oplog_vv();
     let writer = |text: &str| {
-        let doc = LoroDoc::new_auto_commit();
+        let doc = peer(7);
         doc.import(&dep).unwrap();
-        doc.set_peer_id(7).unwrap();
         doc.get_text("t").insert_unicode(1, text).unwrap();
         doc.export(ExportMode::updates(&dep_vv)).unwrap()
     };
@@ -645,8 +541,7 @@ fn failed_import_batch_restores_which_parked_changes_hold_their_ids() {
 /// keeping both resurrects a change whose arena registrations were just truncated.
 #[test]
 fn failed_import_batch_trims_only_its_own_entry_from_a_shared_pending_slot() {
-    let p1 = LoroDoc::new_auto_commit();
-    p1.set_peer_id(1).unwrap();
+    let p1 = peer(1);
     p1.get_map("map").insert("seed", "v").unwrap();
     p1.commit_then_renew();
     // Never shipped to `dst`, so everything below stays parked on it.
@@ -655,9 +550,8 @@ fn failed_import_batch_trims_only_its_own_entry_from_a_shared_pending_slot() {
         .unwrap();
     let vv_seed = p1.oplog_vv();
 
-    let waiter = |peer: u64, key: &str| {
-        let d = LoroDoc::new_auto_commit();
-        d.set_peer_id(peer).unwrap();
+    let waiter = |p: u64, key: &str| {
+        let d = peer(p);
         d.import(&u_seed).unwrap();
         d.get_map("map").insert(key, "v").unwrap();
         d.commit_then_renew();
@@ -666,13 +560,10 @@ fn failed_import_batch_trims_only_its_own_entry_from_a_shared_pending_slot() {
     let u_p2 = waiter(2, "p2");
     let u_p3 = waiter(3, "p3");
 
-    let dst = LoroDoc::new_auto_commit();
-    dst.set_peer_id(9).unwrap();
+    let dst = peer(9);
     dst.import(&u_p2).unwrap();
     assert_eq!(pending_len(&dst), 1, "p2 waits on the seed change");
-    let vv_before = dst.oplog_vv();
-    let frontiers_before = dst.oplog_frontiers();
-    let state_before = dst.get_deep_value();
+    let snap_before = DocSnapshot::capture(&dst);
 
     // `u_p3` parks in the same slot as `u_p2`; the malformed blob then fails the
     // closing reattach and rolls the whole batch back.
@@ -686,15 +577,14 @@ fn failed_import_batch_trims_only_its_own_entry_from_a_shared_pending_slot() {
         1,
         "rollback must keep the pre-batch change and drop only the batch's own"
     );
-    assert_doc_unchanged(&dst, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&dst);
 
     // The kept change is still the right one, and the doc converges on a retry.
     dst.import(&u_seed).unwrap();
     assert_eq!(pending_len(&dst), 0, "the seed unlocks the kept p2 change");
     dst.import(&u_p3).unwrap();
 
-    let expected = LoroDoc::new_auto_commit();
-    expected.set_peer_id(8).unwrap();
+    let expected = peer(8);
     expected.import(&u_seed).unwrap();
     expected.import(&u_p2).unwrap();
     expected.import(&u_p3).unwrap();
@@ -711,8 +601,7 @@ fn failed_import_batch_trims_only_its_own_entry_from_a_shared_pending_slot() {
 fn failed_import_reparks_only_preexisting_pending_changes() {
     use loro_common::IdSpan;
 
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     a.get_text("text").insert_unicode(0, "A0").unwrap();
     let u_a0 = a
         .export(ExportMode::updates(&VersionVector::default()))
@@ -720,8 +609,7 @@ fn failed_import_reparks_only_preexisting_pending_changes() {
     let vv_a0 = a.oplog_vv();
     let a_counter_after_a0 = *vv_a0.get(&1).unwrap();
 
-    let b = LoroDoc::new_auto_commit();
-    b.set_peer_id(2).unwrap();
+    let b = peer(2);
     b.import(&u_a0).unwrap();
     b.get_text("text").insert_unicode(2, "B0").unwrap();
     let u_b0 = b.export(ExportMode::updates(&vv_a0)).unwrap();
@@ -743,14 +631,11 @@ fn failed_import_reparks_only_preexisting_pending_changes() {
     // Single blob with B0 and B1; B1 depends on A1.
     let u_b0_b1 = b.export(ExportMode::updates(&vv_a0)).unwrap();
 
-    let d = LoroDoc::new_auto_commit();
-    d.set_peer_id(3).unwrap();
+    let d = peer(3);
     d.import(&u_a0).unwrap();
     d.import(&u_a1_only).unwrap();
     assert_eq!(pending_len(&d), 1);
-    let vv_before = d.oplog_vv();
-    let frontiers_before = d.oplog_frontiers();
-    let state_before = d.get_deep_value();
+    let snap_before = DocSnapshot::capture(&d);
 
     fail_next_import_state_apply_for_test();
     let err = d.import(&u_b0_b1).unwrap_err();
@@ -760,7 +645,7 @@ fn failed_import_reparks_only_preexisting_pending_changes() {
         1,
         "only the pre-import pending change may be re-parked"
     );
-    assert_doc_unchanged(&d, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&d);
 
     // Retrying converges.
     d.import(&u_b0_b1).unwrap();
@@ -813,8 +698,7 @@ fn import_batch_keeps_explicitly_detached_doc_detached() {
 
 #[test]
 fn corrupt_snapshot_import_rolls_back_empty_doc() {
-    let src = LoroDoc::new_auto_commit();
-    src.set_peer_id(9).unwrap();
+    let src = peer(9);
     src.get_text("text").insert_unicode(0, "snapshot").unwrap();
     src.get_list("list").push("value").unwrap();
     let snapshot = src.export(ExportMode::Snapshot).unwrap();
@@ -822,9 +706,7 @@ fn corrupt_snapshot_import_rolls_back_empty_doc() {
     corrupt_snapshot_state_bytes(&mut corrupt_snapshot);
 
     let dst = LoroDoc::new();
-    let vv_before_import = dst.oplog_vv();
-    let frontiers_before_import = dst.oplog_frontiers();
-    let state_before_import = dst.get_deep_value();
+    let snap_before = DocSnapshot::capture(&dst);
     let err = dst.import(&corrupt_snapshot).unwrap_err();
     assert!(
         err.to_string().contains("decode_snapshot")
@@ -832,9 +714,7 @@ fn corrupt_snapshot_import_rolls_back_empty_doc() {
             || err.to_string().contains("snapshot"),
         "unexpected error: {err:?}"
     );
-    assert_eq!(dst.oplog_vv(), vv_before_import);
-    assert_eq!(dst.oplog_frontiers(), frontiers_before_import);
-    assert_eq!(dst.get_deep_value(), state_before_import);
+    snap_before.assert_unchanged(&dst);
     assert!(dst.oplog().lock().is_empty());
 
     dst.import(&snapshot).unwrap();
@@ -864,8 +744,7 @@ fn corrupt_snapshot_batch_preserves_empty_handles() {
 
 #[test]
 fn snapshot_import_rejects_corrupt_inner_sstable_with_valid_envelope_checksum() {
-    let src = LoroDoc::new_auto_commit();
-    src.set_peer_id(9).unwrap();
+    let src = peer(9);
     src.get_map("map").insert("key", "value").unwrap();
     let snapshot = src.export(ExportMode::Snapshot).unwrap();
 
@@ -895,8 +774,7 @@ fn snapshot_import_rejects_corrupt_inner_sstable_with_valid_envelope_checksum() 
 /// `loro/tests/shallow_snapshot_concurrency.rs`.
 #[test]
 fn outdated_update_on_shallow_doc_is_dropped_not_pending() {
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     a.get_map("m").insert("a", 1).unwrap();
     a.commit_then_renew();
     let v_vv = a.oplog_vv();
@@ -938,8 +816,7 @@ fn outdated_update_on_shallow_doc_is_dropped_not_pending() {
 /// The public import paths reject it, so the carrier inserts the decoded change
 /// straight into its oplog to obtain the bytes.
 fn binary_update_moving_unknown_movable_list_elem() -> (LoroDoc, Vec<u8>) {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let list = doc.get_movable_list("list");
     list.insert(0, "a").unwrap();
     list.insert(1, "b").unwrap();
@@ -1011,24 +888,22 @@ fn binary_forged_move_behind_same_blob_dependency_is_rejected() {
         ]
     });
     let bad = binary_update_bypassing_validation(&doc, json);
-    let vv_before = doc.oplog_vv();
-    let frontiers_before = doc.oplog_frontiers();
-    let state_before = doc.get_deep_value();
+    let snap_before = DocSnapshot::capture(&doc);
 
     let err = doc.import(&bad).unwrap_err();
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
-    assert_doc_unchanged(&doc, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&doc);
 
     let err = doc.import_batch(std::slice::from_ref(&bad)).unwrap_err();
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
     assert!(!doc.is_detached());
-    assert_doc_unchanged(&doc, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&doc);
 
     doc.detach();
     let err = doc.import(&bad).unwrap_err();
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
     doc.attach();
-    assert_doc_unchanged(&doc, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&doc);
 
     doc.get_movable_list("list").mov(0, 1).unwrap();
     doc.commit_then_renew();
@@ -1038,19 +913,17 @@ fn binary_forged_move_behind_same_blob_dependency_is_rejected() {
 #[test]
 fn binary_move_of_unknown_movable_list_elem_is_rejected_atomically() {
     let (doc, bad) = binary_update_moving_unknown_movable_list_elem();
-    let vv_before = doc.oplog_vv();
-    let frontiers_before = doc.oplog_frontiers();
-    let state_before = doc.get_deep_value();
+    let snap_before = DocSnapshot::capture(&doc);
 
     let err = doc.import(&bad).unwrap_err();
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
-    assert_doc_unchanged(&doc, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&doc);
 
     doc.detach();
     let err = doc.import(&bad).unwrap_err();
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
     doc.attach();
-    assert_doc_unchanged(&doc, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&doc);
 
     doc.get_movable_list("list").mov(0, 1).unwrap();
     doc.commit_then_renew();
@@ -1062,8 +935,7 @@ fn binary_move_of_unknown_movable_list_elem_is_rejected_atomically() {
 #[test]
 fn import_batch_with_move_of_unknown_movable_list_elem_rolls_back() {
     let (doc, bad) = binary_update_moving_unknown_movable_list_elem();
-    let valid = LoroDoc::new_auto_commit();
-    valid.set_peer_id(2).unwrap();
+    let valid = peer(2);
     valid
         .import(&doc.export(ExportMode::all_updates()).unwrap())
         .unwrap();
@@ -1071,15 +943,13 @@ fn import_batch_with_move_of_unknown_movable_list_elem_rolls_back() {
     valid.commit_then_renew();
     let valid_update = valid.export(ExportMode::updates(&doc.oplog_vv())).unwrap();
 
-    let vv_before = doc.oplog_vv();
-    let frontiers_before = doc.oplog_frontiers();
-    let state_before = doc.get_deep_value();
+    let snap_before = DocSnapshot::capture(&doc);
 
     let err = doc.import_batch(&[valid_update, bad]).unwrap_err();
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
     assert!(!doc.is_detached());
     assert!(!doc.oplog().lock().batch_importing);
-    assert_doc_unchanged(&doc, &vv_before, &frontiers_before, &state_before);
+    snap_before.assert_unchanged(&doc);
 
     doc.get_movable_list("list").mov(0, 1).unwrap();
     doc.commit_then_renew();
@@ -1089,8 +959,7 @@ fn import_batch_with_move_of_unknown_movable_list_elem_rolls_back() {
 #[test]
 fn detached_text_import_that_unlocks_invalid_movable_list_ops_rolls_back() {
     let (doc, _) = binary_update_moving_unknown_movable_list_elem();
-    let text_peer = LoroDoc::new_auto_commit();
-    text_peer.set_peer_id(2).unwrap();
+    let text_peer = peer(2);
     text_peer
         .import(&doc.export(ExportMode::all_updates()).unwrap())
         .unwrap();
@@ -1115,9 +984,7 @@ fn detached_text_import_that_unlocks_invalid_movable_list_ops_rolls_back() {
             }]
         }),
     );
-    let vv = doc.oplog_vv();
-    let frontiers = doc.oplog_frontiers();
-    let state = doc.get_deep_value();
+    let snap_before = DocSnapshot::capture(&doc);
     doc.detach();
     doc.import(&bad).unwrap();
     let pending_before = doc.oplog().lock().pending_changes_len();
@@ -1127,12 +994,11 @@ fn detached_text_import_that_unlocks_invalid_movable_list_ops_rolls_back() {
     assert!(doc.is_detached());
     assert_eq!(doc.oplog().lock().pending_changes_len(), pending_before);
     doc.attach();
-    assert_doc_unchanged(&doc, &vv, &frontiers, &state);
+    snap_before.assert_unchanged(&doc);
 }
 
 fn pending_snapshot_fixture(shallow: bool) -> (LoroDoc, Vec<u8>, Vec<u8>, Vec<u8>) {
-    let source = LoroDoc::new_auto_commit();
-    source.set_peer_id(1).unwrap();
+    let source = peer(1);
     source.get_text("text").insert_unicode(0, "base").unwrap();
     source.commit_then_renew();
     let root = source.state_frontiers();
@@ -1192,11 +1058,7 @@ fn pending_snapshot_failure_restores_pending_handles_and_events() {
             target.import(&update).unwrap();
             let before = target.get_deep_value();
             let pending_before = target.export_pending_updates().unwrap();
-            let events = Arc::new(AtomicUsize::new(0));
-            let count = events.clone();
-            let _sub = target.subscribe_root(Arc::new(move |_| {
-                count.fetch_add(1, Ordering::SeqCst);
-            }));
+            let (events, _sub) = subscribe_event_counter(&target);
             // A suffix failure exercises the batch-wide checkpoint, after pending
             // was successfully unlocked by the snapshot. Standalone fails its apply.
             let result = if batch {
@@ -1263,8 +1125,7 @@ fn pending_snapshot_decode_failure_keeps_parked_changes() {
 
 #[test]
 fn pending_snapshot_rejects_pruned_dependency_without_losing_pending() {
-    let source = LoroDoc::new_auto_commit();
-    source.set_peer_id(1).unwrap();
+    let source = peer(1);
     source.get_map("map").insert("seed", 0).unwrap();
     source.commit_then_renew();
     let old = source.fork();
@@ -1309,8 +1170,7 @@ fn pending_snapshot_rejects_conflicting_known_ids_atomically() {
         target.import(&update).unwrap();
         let before = target.get_deep_value();
         // A snapshot supplies the pending ids with different content.
-        let conflict = LoroDoc::new_auto_commit();
-        conflict.set_peer_id(1).unwrap();
+        let conflict = peer(1);
         conflict
             .get_text("text")
             .insert_unicode(0, &"x".repeat(64))
@@ -1338,8 +1198,7 @@ fn pending_snapshot_rejects_conflicting_known_ids_atomically() {
 
 #[test]
 fn pending_snapshot_preserves_first_claimant_of_lossy_duplicates() {
-    let source = LoroDoc::new_auto_commit();
-    source.set_peer_id(1).unwrap();
+    let source = peer(1);
     source.get_map("map").insert("seed", 0).unwrap();
     let snapshot = source.export(ExportMode::Snapshot).unwrap();
     let vv = source.oplog_vv();
@@ -1400,12 +1259,10 @@ fn doc_shape(doc: &LoroDoc) -> DocShape {
 /// A document with history, an update that creates containers on top of it, and
 /// a snapshot of the larger version.
 fn budget_rollback_fixture() -> (LoroDoc, Vec<u8>, Vec<u8>) {
-    let source = LoroDoc::new_auto_commit();
-    source.set_peer_id(1).unwrap();
+    let source = peer(1);
     source.get_text("text").insert_unicode(0, "base").unwrap();
     source.commit_then_renew();
-    let target = LoroDoc::new_auto_commit();
-    target.set_peer_id(2).unwrap();
+    let target = peer(2);
     target
         .import(&source.export(ExportMode::all_updates()).unwrap())
         .unwrap();
@@ -1447,12 +1304,8 @@ fn assert_usable_after_rejection(doc: &LoroDoc, update: &[u8]) {
 fn quota_rejected_update_and_snapshot_imports_restore_state_and_history() {
     for use_snapshot in [false, true] {
         let (doc, update, snapshot) = budget_rollback_fixture();
-        let events = Arc::new(AtomicUsize::new(0));
-        let counter = events.clone();
-        doc.subscribe_root(Arc::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }))
-        .detach();
+        let (events, sub) = subscribe_event_counter(&doc);
+        sub.detach();
         let before = doc_shape(&doc);
         doc.set_memory_budget(crate::MemoryBudget {
             max_doc_bytes: Some(doc.memory_stats().total_bytes + 1024),

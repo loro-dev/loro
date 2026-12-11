@@ -8,33 +8,44 @@ use loro::{
     LoroMap, LoroResult, LoroText, LoroValue, StyleConfigMap, ToJson, UndoManager,
 };
 use loro_internal::{configure::StyleConfig, id::ID, loro::CommitOptions};
-use serde_json::json;
+use serde_json::{json, Value};
 use tracing::{debug_span, info_span};
+
+use crate::common::{deep_json, from_snapshot, peer, send, send_with, sync, undo_mgr};
+
+fn richtext_json(doc: &LoroDoc) -> Value {
+    doc.get_text("text").get_richtext_value().to_json_value()
+}
+
+fn hello_undo_doc() -> LoroResult<(LoroDoc, UndoManager, LoroText)> {
+    let doc = peer(1);
+    let undo = undo_mgr(&doc);
+    let text = doc.get_text("text");
+    text.insert(0, "Hello")?;
+    doc.commit();
+    Ok((doc, undo, text))
+}
 
 mod noop_history_boundaries {
     use super::*;
 
-    fn send(from: &LoroDoc, to: &LoroDoc) -> LoroResult<()> {
-        to.import_with(&from.export(ExportMode::all_updates())?, "import")?;
-        Ok(())
+    fn send_import(from: &LoroDoc, to: &LoroDoc) {
+        send_with(from, to, "import");
     }
 
     fn pair() -> LoroResult<(LoroDoc, LoroDoc)> {
-        let a = LoroDoc::new();
-        a.set_peer_id(1)?;
+        let a = peer(1);
         a.get_movable_list("list").insert(0, 1)?;
         a.get_movable_list("list").insert(1, 2)?;
         a.commit();
-        let b = LoroDoc::new();
-        b.set_peer_id(2)?;
-        send(&a, &b)?;
+        let b = peer(2);
+        send_import(&a, &b);
         Ok((a, b))
     }
 
     fn undo_keeps_earlier_item(parent: bool) -> LoroResult<()> {
         let (a, b) = pair()?;
-        let mut undo = UndoManager::new(&a);
-        undo.set_merge_interval(0);
+        let mut undo = undo_mgr(&a);
         undo.add_exclude_origin_prefix("import");
         if parent {
             let child = a
@@ -47,12 +58,12 @@ mod noop_history_boundaries {
         a.commit();
         a.get_movable_list("list").insert(0, 0)?;
         a.commit();
-        send(&a, &b)?;
+        send_import(&a, &b);
         // Identity-aware undo follows moved insertions. A remote deletion is
         // still a genuine no-op and must consume only this history item.
         b.get_movable_list("list").delete(0, 1)?;
         b.commit();
-        send(&b, &a)?;
+        send_import(&b, &a);
 
         // The inserted element is gone, so its item would change nothing.
         // It stays on the stack until an undo meets it: that call skips it
@@ -72,7 +83,7 @@ mod noop_history_boundaries {
         assert!(!undo.can_undo());
         assert!(undo.redo()?);
         assert_eq!(a.get_deep_value(), before);
-        send(&a, &b)?;
+        send_import(&a, &b);
         assert_eq!(a.get_deep_value(), b.get_deep_value());
         Ok(())
     }
@@ -93,25 +104,22 @@ mod noop_history_boundaries {
     /// creation before it is not undone in the same call (#1183).
     #[test]
     fn undo_noop_keeps_earlier_parent_creation() -> LoroResult<()> {
-        let a = LoroDoc::new();
-        a.set_peer_id(1)?;
+        let a = peer(1);
         a.get_text("text").insert(0, "hello")?;
         a.commit();
-        let b = LoroDoc::new();
-        b.set_peer_id(2)?;
-        send(&a, &b)?;
-        let mut undo = UndoManager::new(&a);
-        undo.set_merge_interval(0);
+        let b = peer(2);
+        send_import(&a, &b);
+        let mut undo = undo_mgr(&a);
         a.get_map("root")
             .insert_container("prior", LoroMap::new())?
             .insert("value", 42)?;
         a.commit();
         a.get_text("text").mark(0..5, "bold", true)?;
         a.commit();
-        send(&a, &b)?;
+        send_import(&a, &b);
         b.get_text("text").delete(0, 5)?;
         b.commit();
-        send(&b, &a)?;
+        send_import(&b, &a);
 
         let before = a.get_deep_value();
         let version = a.oplog_vv();
@@ -136,8 +144,7 @@ mod noop_history_boundaries {
     #[test]
     fn redo_skips_a_dead_item_and_redoes_the_later_parent_creation() -> LoroResult<()> {
         let (a, b) = pair()?;
-        let mut undo = UndoManager::new(&a);
-        undo.set_merge_interval(0);
+        let mut undo = undo_mgr(&a);
         undo.add_exclude_origin_prefix("import");
         a.get_movable_list("list").mov(0, 1)?;
         a.commit();
@@ -148,12 +155,12 @@ mod noop_history_boundaries {
         assert!(undo.undo()?);
         assert_eq!(undo.redo_count(), 2);
 
-        send(&a, &b)?;
+        send_import(&a, &b);
         // The next redo moves the same identity. Deleting it remotely leaves
         // that redo ineffective without touching the later parent creation.
         b.get_movable_list("list").delete(0, 1)?;
         b.commit();
-        send(&b, &a)?;
+        send_import(&b, &a);
         // The element the next redo would move is gone. That redo item
         // stays on the stack; the redo call skips it and redoes the parent
         // creation.
@@ -170,7 +177,7 @@ mod noop_history_boundaries {
         assert!(!undo.can_redo());
         assert!(undo.undo()?);
         assert_eq!(a.get_deep_value(), before);
-        send(&a, &b)?;
+        send_import(&a, &b);
         assert_eq!(a.get_deep_value(), b.get_deep_value());
         Ok(())
     }
@@ -178,34 +185,18 @@ mod noop_history_boundaries {
 
 #[test]
 fn basic_list_undo_insertion() -> Result<(), LoroError> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let mut undo = UndoManager::new(&doc);
     let list = doc.get_list("list");
     list.push("12")?;
     doc.commit();
     list.push("34")?;
     doc.commit();
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": ["12", "34"]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"list": ["12", "34"]}));
     undo.undo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": ["12"]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"list": ["12"]}));
     undo.undo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": []
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"list": []}));
 
     Ok(())
 }
@@ -213,12 +204,11 @@ fn basic_list_undo_insertion() -> Result<(), LoroError> {
 #[test]
 fn undo_records_first_local_commit_after_shallow_snapshot_import() -> LoroResult<()> {
     fn assert_first_post_import_commit_is_undoable(name: &str, bytes: Vec<u8>) -> LoroResult<()> {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(2)?;
+        let doc = peer(2);
         let mut undo = UndoManager::new(&doc);
 
         doc.import(&bytes)?;
-        let before = doc.get_deep_value().to_json_value();
+        let before = deep_json(&doc);
         doc.get_text("t").insert(0, "x")?;
         doc.commit();
 
@@ -227,12 +217,11 @@ fn undo_records_first_local_commit_after_shallow_snapshot_import() -> LoroResult
             "first local commit after {name} import should be undoable"
         );
         assert!(undo.undo()?, "undo should execute after {name} import");
-        assert_eq!(doc.get_deep_value().to_json_value(), before);
+        assert_eq!(deep_json(&doc), before);
         Ok(())
     }
 
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
+    let source = peer(1);
     source.get_text("t").insert(0, "synced text")?;
     source.commit();
 
@@ -249,8 +238,7 @@ fn undo_records_first_local_commit_after_shallow_snapshot_import() -> LoroResult
         source.export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))?,
     )?;
 
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
+    let source = peer(1);
     source.get_text("t").insert(0, "synced text")?;
     source.commit();
     let non_tip_anchor = source.oplog_frontiers();
@@ -266,8 +254,7 @@ fn undo_records_first_local_commit_after_shallow_snapshot_import() -> LoroResult
 
 #[test]
 fn basic_list_undo_deletion() -> Result<(), LoroError> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let list = doc.get_list("list");
     let mut undo = UndoManager::new(&doc);
     list.push("12")?; // op 0
@@ -276,29 +263,14 @@ fn basic_list_undo_deletion() -> Result<(), LoroError> {
     doc.commit();
     list.delete(1, 1)?; // op 2
     doc.commit();
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": ["12"]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"list": ["12"]}));
     undo.undo()?; // op 3
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": ["12", "34"]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"list": ["12", "34"]}));
 
     // Now, to undo "34" correctly we need to include the latest change
     // If we only undo op 1, op 3 will create "34" again.
     undo.undo()?; // op 4
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": ["12"]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"list": ["12"]}));
 
     assert_eq!(doc.oplog_frontiers().as_single().unwrap().counter, 4);
 
@@ -307,8 +279,7 @@ fn basic_list_undo_deletion() -> Result<(), LoroError> {
 
 #[test]
 fn basic_map_undo() -> Result<(), LoroError> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo = UndoManager::new(&doc_a);
     doc_a.get_map("map").insert("a", "a")?;
     doc_a.commit();
@@ -317,79 +288,50 @@ fn basic_map_undo() -> Result<(), LoroError> {
     doc_a.get_map("map").delete("a")?;
     doc_a.commit();
     undo.undo()?; // op 3
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({"map": {"a": "a", "b": "b"}})
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"a": "a", "b": "b"}}));
 
     undo.undo()?; // op 4
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({"map": {"a": "a"}})
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"a": "a"}}));
 
     undo.undo()?; // op 5
-    assert_eq!(doc_a.get_deep_value().to_json_value(), json!({"map": {}}));
+    assert_eq!(deep_json(&doc_a), json!({"map": {}}));
 
     // Redo
     undo.redo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({"map": {
-            "a": "a"
-        }})
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"a": "a"}}));
 
     // Redo
     undo.redo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({"map": {
-            "a": "a",
-            "b": "b"
-        }})
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"a": "a", "b": "b"}}));
 
     // Redo
     undo.redo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({"map": {
-            "b": "b"
-        }})
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"b": "b"}}));
 
     Ok(())
 }
 
 #[test]
 fn map_collaborative_undo() -> Result<(), LoroError> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo = UndoManager::new(&doc_a);
     doc_a.get_map("map").insert("a", "a")?;
     doc_a.commit();
 
     let doc_b = LoroDoc::new();
-    let updates = doc_a.export(ExportMode::all_updates()).unwrap();
-    doc_b.import(&updates)?;
+    send(&doc_a, &doc_b);
     doc_b.get_map("map").insert("b", "b")?;
     doc_b.commit();
 
-    let updates = doc_b.export(ExportMode::all_updates()).unwrap();
-    doc_a.import(&updates)?;
+    send(&doc_b, &doc_a);
     undo.undo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({"map": {"b": "b"}})
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"b": "b"}}));
     Ok(())
 }
 
 #[test]
 fn map_container_undo() -> Result<(), LoroError> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let mut undo = UndoManager::new(&doc);
     let map = doc.get_map("map");
     let text = map.insert_container("text", LoroText::new())?; // op 0
@@ -399,20 +341,14 @@ fn map_container_undo() -> Result<(), LoroError> {
     map.insert("number", 0)?; // op 2
     doc.commit();
     undo.undo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({"map": {"text": "T"}})
-    );
+    assert_eq!(deep_json(&doc), json!({"map": {"text": "T"}}));
     undo.undo()?;
     undo.undo()?;
-    assert_eq!(doc.get_deep_value().to_json_value(), json!({"map": {}}));
+    assert_eq!(deep_json(&doc), json!({"map": {}}));
     undo.redo()?;
     undo.redo()?;
     undo.redo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({"map": {"text": "T", "number": 0}})
-    );
+    assert_eq!(deep_json(&doc), json!({"map": {"text": "T", "number": 0}}));
     Ok(())
 }
 
@@ -441,10 +377,8 @@ fn map_container_undo() -> Result<(), LoroError> {
 /// - Excel
 #[test]
 fn one_register_collaborative_undo() -> Result<(), LoroError> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_a = peer(1);
+    let doc_b = peer(2);
     doc_a.get_map("map").insert("color", "black")?;
     sync(&doc_a, &doc_b);
     let mut undo = UndoManager::new(&doc_a);
@@ -458,32 +392,17 @@ fn one_register_collaborative_undo() -> Result<(), LoroError> {
     // cannot revert changes made by other peers. This used to write "black"
     // back over "green" (context/undo-log.md, "Which ops an undo may revert").
     undo.undo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({"map": {"color": "green"}})
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"color": "green"}}));
     undo.redo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({"map": {"color": "green"}})
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"color": "green"}}));
     Ok(())
-}
-
-fn sync(a: &LoroDoc, b: &LoroDoc) {
-    let updates = b.export(ExportMode::updates(&a.oplog_vv())).unwrap();
-    a.import(&updates).unwrap();
-    let updates = a.export(ExportMode::updates(&b.oplog_vv())).unwrap();
-    b.import(&updates).unwrap();
 }
 
 #[test]
 fn undo_id_span_that_contains_remote_deps_inside() -> Result<(), LoroError> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo_a = UndoManager::new(&doc_a);
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_b = peer(2);
 
     //                                      ┌──────────────┐
     //                                      │              │
@@ -521,34 +440,22 @@ fn undo_id_span_that_contains_remote_deps_inside() -> Result<(), LoroError> {
     //        │   └────────────────┘       └──────────────────┘          └──────────────────┘   │
     //        │                                                                                 │
     //        └─────────────────────────────────────────────────────────────────────────────────┘
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "text": "B rules."
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"text": "B rules."}));
     while undo_a.can_undo() {
         assert!(undo_a.undo_count() > 0);
         undo_a.undo()?;
     }
     assert_eq!(undo_a.undo_count(), 0);
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "text": "B"
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"text": "B"}));
     assert_eq!(doc_a.oplog_frontiers().as_single().unwrap().counter, 14);
     Ok(())
 }
 
 #[test]
 fn undo_id_span_that_contains_remote_deps_inside_many_times() -> Result<(), LoroError> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo = UndoManager::new(&doc_a);
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_b = peer(2);
 
     const TIMES: usize = 10;
     // Replay 10 times
@@ -568,19 +475,13 @@ fn undo_id_span_that_contains_remote_deps_inside_many_times() -> Result<(), Loro
         undo.undo()?;
     }
     assert_eq!(undo.undo_count(), 0);
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "text": "B".repeat(TIMES )
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"text": "B".repeat(TIMES)}));
     Ok(())
 }
 
 #[test]
 fn undo_manager() -> Result<(), LoroError> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let mut undo = UndoManager::new(&doc);
     doc.get_text("text").insert(0, "123")?;
     undo.record_new_checkpoint()?;
@@ -612,8 +513,7 @@ fn undo_manager() -> Result<(), LoroError> {
 
 #[test]
 fn undo_manager_with_sub_container() -> Result<(), LoroError> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let mut undo = UndoManager::new(&doc);
     let map = doc.get_list("list").insert_container(0, LoroMap::new())?;
     undo.record_new_checkpoint()?;
@@ -623,62 +523,19 @@ fn undo_manager_with_sub_container() -> Result<(), LoroError> {
     undo.record_new_checkpoint()?;
     for i in 0..10 {
         info_span!("round", ?i).in_scope(|| {
-            assert_eq!(
-                doc.get_deep_value().to_json_value(),
-                json!({
-                    "list": [{
-                        "text": "123"
-                    }]
-                })
-            );
+            assert_eq!(deep_json(&doc), json!({"list": [{"text": "123"}]}));
             undo.undo()?;
-            assert_eq!(
-                doc.get_deep_value().to_json_value(),
-                json!({
-                    "list": [{
-                        "text": ""
-                    }]
-                })
-            );
+            assert_eq!(deep_json(&doc), json!({"list": [{"text": ""}]}));
             undo.undo()?;
-            assert_eq!(
-                doc.get_deep_value().to_json_value(),
-                json!({
-                    "list": [{}]
-                })
-            );
+            assert_eq!(deep_json(&doc), json!({"list": [{}]}));
             undo.undo()?;
-            assert_eq!(
-                doc.get_deep_value().to_json_value(),
-                json!({
-                    "list": []
-                })
-            );
+            assert_eq!(deep_json(&doc), json!({"list": []}));
             undo.redo()?;
-            assert_eq!(
-                doc.get_deep_value().to_json_value(),
-                json!({
-                    "list": [{}]
-                })
-            );
+            assert_eq!(deep_json(&doc), json!({"list": [{}]}));
             undo.redo()?;
-            assert_eq!(
-                doc.get_deep_value().to_json_value(),
-                json!({
-                    "list": [{
-                        "text": ""
-                    }]
-                })
-            );
+            assert_eq!(deep_json(&doc), json!({"list": [{"text": ""}]}));
             undo.redo()?;
-            assert_eq!(
-                doc.get_deep_value().to_json_value(),
-                json!({
-                    "list": [{
-                        "text": "123"
-                    }]
-                })
-            );
+            assert_eq!(deep_json(&doc), json!({"list": [{"text": "123"}]}));
 
             Ok::<(), loro::LoroError>(())
         })?;
@@ -689,8 +546,7 @@ fn undo_manager_with_sub_container() -> Result<(), LoroError> {
 
 #[test]
 fn test_undo_container_deletion() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let mut undo = UndoManager::new(&doc);
 
     let map = doc.get_map("map");
@@ -698,35 +554,25 @@ fn test_undo_container_deletion() -> LoroResult<()> {
     undo.record_new_checkpoint()?;
     text.insert(0, "T")?;
     undo.record_new_checkpoint()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({"map": {"text": "T"}})
-    );
+    assert_eq!(deep_json(&doc), json!({"map": {"text": "T"}}));
     map.delete("text")?;
-    assert_eq!(doc.get_deep_value().to_json_value(), json!({"map": {}}));
+    assert_eq!(deep_json(&doc), json!({"map": {}}));
     undo.record_new_checkpoint()?;
     undo.undo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({"map": {"text": "T"}})
-    );
+    assert_eq!(deep_json(&doc), json!({"map": {"text": "T"}}));
     undo.redo()?;
-    assert_eq!(doc.get_deep_value().to_json_value(), json!({"map": {}}));
+    assert_eq!(deep_json(&doc), json!({"map": {}}));
     undo.undo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({"map": {"text": "T"}})
-    );
+    assert_eq!(deep_json(&doc), json!({"map": {"text": "T"}}));
     undo.redo()?;
-    assert_eq!(doc.get_deep_value().to_json_value(), json!({"map": {}}));
+    assert_eq!(deep_json(&doc), json!({"map": {}}));
     doc.commit();
     Ok(())
 }
 
 #[test]
 fn test_richtext_checkout() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let text = doc.get_text("text");
     text.insert(0, "Hello")?; // op 0-5
     text.mark(0..5, "bold", true)?; // op 5-7
@@ -743,7 +589,7 @@ fn test_richtext_checkout() -> LoroResult<()> {
     }));
     doc.checkout(&ID::new(1, 6).into())?;
     assert_eq!(
-        text.get_richtext_value().to_json_value(),
+        richtext_json(&doc),
         json!([{"insert": "Hello", "attributes": {"bold": true}}])
     );
     Ok(())
@@ -751,49 +597,30 @@ fn test_richtext_checkout() -> LoroResult<()> {
 
 #[test]
 fn undo_richtext_editing() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let mut undo = UndoManager::new(&doc);
     let text = doc.get_text("text");
     text.insert(0, "Hello")?;
     undo.record_new_checkpoint()?;
     text.mark(0..5, "bold", true)?;
     undo.record_new_checkpoint()?;
-    assert_eq!(
-        text.get_richtext_value().to_json_value(),
-        json!([
-            {"insert": "Hello", "attributes": {"bold": true}}
-        ])
-    );
+    let bold = json!([{"insert": "Hello", "attributes": {"bold": true}}]);
+    let plain = json!([{"insert": "Hello"}]);
+    assert_eq!(richtext_json(&doc), bold);
     for i in 0..10 {
         debug_span!("round", i).in_scope(|| {
             undo.undo()?;
-            assert_eq!(
-                text.get_richtext_value().to_json_value(),
-                json!([
-                    {"insert": "Hello", }
-                ])
-            );
+            assert_eq!(richtext_json(&doc), plain);
             undo.undo()?;
-            assert_eq!(text.get_richtext_value().to_json_value(), json!([]));
+            assert_eq!(richtext_json(&doc), json!([]));
             debug_span!("redo 1").in_scope(|| {
                 undo.redo().unwrap();
             });
-            assert_eq!(
-                text.get_richtext_value().to_json_value(),
-                json!([
-                    {"insert": "Hello", }
-                ])
-            );
+            assert_eq!(richtext_json(&doc), plain);
             debug_span!("redo 2").in_scope(|| {
                 undo.redo().unwrap();
             });
-            assert_eq!(
-                text.get_richtext_value().to_json_value(),
-                json!([
-                    {"insert": "Hello", "attributes": {"bold": true}}
-                ])
-            );
+            assert_eq!(richtext_json(&doc), bold);
 
             Ok::<(), loro::LoroError>(())
         })?;
@@ -803,11 +630,9 @@ fn undo_richtext_editing() -> LoroResult<()> {
 
 #[test]
 fn undo_richtext_editing_collab() -> LoroResult<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo = UndoManager::new(&doc_a);
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_b = peer(2);
     doc_a.get_text("text").insert(0, "A fox jumped")?;
     undo.record_new_checkpoint()?;
     sync(&doc_a, &doc_b);
@@ -816,33 +641,24 @@ fn undo_richtext_editing_collab() -> LoroResult<()> {
     doc_a.get_text("text").mark(0..5, "bold", true)?;
     undo.record_new_checkpoint()?;
     sync(&doc_a, &doc_b);
-    assert_eq!(
-        doc_a.get_text("text").get_richtext_value().to_json_value(),
-        json!([
-            {"insert": "A ", "attributes": {"bold": true}},
-            {"insert": "fox", "attributes": {"bold": true, "italic": true}},
-            {"insert": " jumped", "attributes": {"italic": true}}
-        ])
-    );
+    let both = json!([
+        {"insert": "A ", "attributes": {"bold": true}},
+        {"insert": "fox", "attributes": {"bold": true, "italic": true}},
+        {"insert": " jumped", "attributes": {"italic": true}}
+    ]);
+    assert_eq!(richtext_json(&doc_a), both);
     for _ in 0..10 {
         undo.undo()?;
         assert_eq!(
-            doc_a.get_text("text").get_richtext_value().to_json_value(),
+            richtext_json(&doc_a),
             json!([
-                {"insert": "A " },
+                {"insert": "A "},
                 {"insert": "fox jumped", "attributes": {"italic": true}}
             ])
         );
         // FIXME: right now redo/undo like this is wasteful
         undo.redo()?;
-        assert_eq!(
-            doc_a.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "A ", "attributes": {"bold": true}},
-                {"insert": "fox", "attributes": {"bold": true, "italic": true}},
-                {"insert": " jumped", "attributes": {"italic": true}}
-            ])
-        );
+        assert_eq!(richtext_json(&doc_a), both);
     }
 
     Ok(())
@@ -850,8 +666,7 @@ fn undo_richtext_editing_collab() -> LoroResult<()> {
 
 #[test]
 fn undo_richtext_conflict_set_style() -> LoroResult<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut config = StyleConfigMap::new();
     config.insert(
         "color".into(),
@@ -861,9 +676,8 @@ fn undo_richtext_conflict_set_style() -> LoroResult<()> {
     );
     doc_a.config_text_style(config.clone());
     let mut undo = UndoManager::new(&doc_a);
-    let doc_b = LoroDoc::new();
+    let doc_b = peer(2);
     doc_b.config_text_style(config.clone());
-    doc_b.set_peer_id(2)?;
 
     doc_a.get_text("text").insert(0, "A fox jumped")?;
     undo.record_new_checkpoint()?;
@@ -873,43 +687,24 @@ fn undo_richtext_conflict_set_style() -> LoroResult<()> {
     doc_a.get_text("text").mark(0..5, "color", "green")?;
     undo.record_new_checkpoint()?;
     sync(&doc_a, &doc_b);
-    assert_eq!(
-        doc_a.get_text("text").get_richtext_value().to_json_value(),
-        json!([
-            {"insert": "A fox", "attributes": {"color": "green"}},
-            {"insert": " jumped", "attributes": {"color": "red"}}
-        ])
-    );
+    let green_red = json!([
+        {"insert": "A fox", "attributes": {"color": "green"}},
+        {"insert": " jumped", "attributes": {"color": "red"}}
+    ]);
+    let red_only = json!([
+        {"insert": "A "},
+        {"insert": "fox jumped", "attributes": {"color": "red"}}
+    ]);
+    assert_eq!(richtext_json(&doc_a), green_red);
     for _ in 0..10 {
         undo.undo()?;
-        assert_eq!(
-            doc_a.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "A " },
-                {"insert": "fox jumped", "attributes": {"color": "red"}}
-            ])
-        );
+        assert_eq!(richtext_json(&doc_a), red_only);
         undo.undo()?;
-        assert_eq!(
-            doc_a.get_text("text").get_richtext_value().to_json_value(),
-            json!([])
-        );
+        assert_eq!(richtext_json(&doc_a), json!([]));
         undo.redo()?;
-        assert_eq!(
-            doc_a.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "A " },
-                {"insert": "fox jumped", "attributes": {"color": "red"}}
-            ])
-        );
+        assert_eq!(richtext_json(&doc_a), red_only);
         undo.redo()?;
-        assert_eq!(
-            doc_a.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "A fox", "attributes": {"color": "green"}},
-                {"insert": " jumped", "attributes": {"color": "red"}}
-            ])
-        );
+        assert_eq!(richtext_json(&doc_a), green_red);
     }
 
     Ok(())
@@ -917,11 +712,9 @@ fn undo_richtext_conflict_set_style() -> LoroResult<()> {
 
 #[test]
 fn undo_text_collab_delete() -> LoroResult<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo = UndoManager::new(&doc_a);
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_b = peer(2);
     doc_a.get_text("text").insert(0, "A ")?;
     undo.record_new_checkpoint()?;
     doc_a.get_text("text").insert(2, "fox ")?;
@@ -977,11 +770,9 @@ fn undo_text_collab_delete() -> LoroResult<()> {
 ///     }
 #[test]
 fn collab_undo() -> anyhow::Result<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo_a = UndoManager::new(&doc_a);
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_b = peer(2);
     let mut undo_b = UndoManager::new(&doc_b);
 
     doc_a.get_text("text").insert(0, "Hello ")?;
@@ -994,65 +785,40 @@ fn collab_undo() -> anyhow::Result<()> {
     doc_a.get_text("text").insert(6, "World! ")?;
     sync(&doc_a, &doc_b); // Hello World! A fox jumped.
 
+    let a_all = json!([
+        {"insert": "Hello World! "},
+        {"insert": "A", "attributes": {"bold": true}},
+        {"insert": " fox jumped."}
+    ]);
+    let a_no_world = json!([
+        {"insert": "Hello "},
+        {"insert": "A", "attributes": {"bold": true}},
+        {"insert": " fox jumped."}
+    ]);
+    let a_no_bold = json!([{"insert": "Hello A fox jumped."}]);
     for j in 0..3 {
         debug_span!("round A", j).in_scope(|| {
-            assert!(!undo_a.can_redo(), "{:#?}", &undo_a);
+            assert!(!undo_a.can_redo(), "{:#?}", undo_a);
             assert_eq!(undo_a.redo_count(), 0);
-            assert_eq!(
-                doc_a.get_text("text").get_richtext_value().to_json_value(),
-                json!([
-                    {"insert": "Hello World! "},
-                    {"insert": "A", "attributes": {"bold": true}},
-                    {"insert": " fox jumped."}
-                ])
-            );
+            assert_eq!(richtext_json(&doc_a), a_all);
             undo_a.undo()?;
             assert!(undo_a.can_redo());
             assert_eq!(undo_a.redo_count(), 1);
-            assert_eq!(
-                doc_a.get_text("text").get_richtext_value().to_json_value(),
-                json!([
-                    {"insert": "Hello "},
-                    {"insert": "A", "attributes": {"bold": true}},
-                    {"insert": " fox jumped."}
-                ])
-            );
+            assert_eq!(richtext_json(&doc_a), a_no_world);
             undo_a.undo()?;
-            assert_eq!(
-                doc_a.get_text("text").get_richtext_value().to_json_value(),
-                json!([
-                    {"insert": "Hello A fox jumped."},
-                ])
-            );
+            assert_eq!(richtext_json(&doc_a), a_no_bold);
             undo_a.undo()?;
-            assert_eq!(
-                doc_a.get_text("text").get_richtext_value().to_json_value(),
-                json!([
-                    {"insert": "A fox jumped."},
-                ])
-            );
+            assert_eq!(richtext_json(&doc_a), json!([{"insert": "A fox jumped."}]));
 
             assert!(!undo_a.can_undo());
             assert_eq!(undo_a.undo_count(), 0);
             assert!(undo_a.redo_count() > 0);
             undo_a.redo()?;
-            assert_eq!(
-                doc_a.get_text("text").get_richtext_value().to_json_value(),
-                json!([
-                    {"insert": "Hello A fox jumped."},
-                ])
-            );
+            assert_eq!(richtext_json(&doc_a), a_no_bold);
 
             assert!(undo_a.redo_count() > 0);
             undo_a.redo()?;
-            assert_eq!(
-                doc_a.get_text("text").get_richtext_value().to_json_value(),
-                json!([
-                    {"insert": "Hello "},
-                    {"insert": "A", "attributes": {"bold": true}},
-                    {"insert": " fox jumped."}
-                ])
-            );
+            assert_eq!(richtext_json(&doc_a), a_no_world);
             assert!(undo_a.redo_count() > 0);
             undo_a.redo()?;
             Ok::<(), LoroError>(())
@@ -1060,65 +826,35 @@ fn collab_undo() -> anyhow::Result<()> {
     }
 
     sync(&doc_a, &doc_b);
+    let b_no_jumped = json!([
+        {"insert": "Hello World! "},
+        {"insert": "A", "attributes": {"bold": true}},
+        {"insert": " fox"}
+    ]);
+    let b_no_fox = json!([
+        {"insert": "Hello World! "},
+        {"insert": "A", "attributes": {"bold": true}},
+        {"insert": " "}
+    ]);
     for _ in 0..3 {
         assert!(!undo_b.can_redo());
-        assert_eq!(
-            doc_b.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "Hello World! "},
-                {"insert": "A", "attributes": {"bold": true}},
-                {"insert": " fox jumped."}
-            ])
-        );
+        assert_eq!(richtext_json(&doc_b), a_all);
         undo_b.undo()?;
         assert!(undo_b.can_redo());
-        assert_eq!(
-            doc_b.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "Hello World! "},
-                {"insert": "A", "attributes": {"bold": true}},
-                {"insert": " fox"}
-            ])
-        );
+        assert_eq!(richtext_json(&doc_b), b_no_jumped);
 
         undo_b.undo()?;
-        assert_eq!(
-            doc_b.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "Hello World! "},
-                {"insert": "A", "attributes": {"bold": true}},
-                {"insert": " "},
-            ])
-        );
+        assert_eq!(richtext_json(&doc_b), b_no_fox);
         undo_b.undo()?;
-        assert_eq!(
-            doc_b.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "Hello World! "},
-            ])
-        );
+        assert_eq!(richtext_json(&doc_b), json!([{"insert": "Hello World! "}]));
         assert!(!undo_b.can_undo());
         assert_eq!(undo_b.undo_count(), 0);
         assert!(undo_b.can_redo());
         assert!(undo_b.redo_count() > 0);
         undo_b.redo()?;
-        assert_eq!(
-            doc_b.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "Hello World! "},
-                {"insert": "A", "attributes": {"bold": true}},
-                {"insert": " "},
-            ])
-        );
+        assert_eq!(richtext_json(&doc_b), b_no_fox);
         undo_b.redo()?;
-        assert_eq!(
-            doc_b.get_text("text").get_richtext_value().to_json_value(),
-            json!([
-                {"insert": "Hello World! "},
-                {"insert": "A", "attributes": {"bold": true}},
-                {"insert": " fox"}
-            ])
-        );
+        assert_eq!(richtext_json(&doc_b), b_no_jumped);
         undo_b.redo()?;
     }
 
@@ -1156,11 +892,9 @@ fn collab_undo() -> anyhow::Result<()> {
 ///
 #[test]
 fn undo_sub_sub_container() -> anyhow::Result<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo_a = UndoManager::new(&doc_a);
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_b = peer(2);
     let map_a = doc_a.get_map("map");
     let list_a = map_a.insert_container("list", LoroList::new())?;
     doc_a.commit();
@@ -1176,9 +910,7 @@ fn undo_sub_sub_container() -> anyhow::Result<()> {
     text_b.insert(4, "x")?;
     assert_eq!(
         text_b.get_richtext_value().to_json_value(),
-        json!([
-            {"insert": "FHoexllo World!"},
-        ])
+        json!([{"insert": "FHoexllo World!"}])
     );
     sync(&doc_a, &doc_b);
     text_a.mark(0..3, "bold", true)?;
@@ -1193,9 +925,7 @@ fn undo_sub_sub_container() -> anyhow::Result<()> {
     undo_a.undo()?; // 4 -> 3
     assert_eq!(
         text_a.get_richtext_value().to_json_value(),
-        json!([
-            {"insert": "Fox World!"},
-        ])
+        json!([{"insert": "Fox World!"}])
     );
     undo_a.undo()?; // 3 -> 2
                     // It should be "FHoexllo World!" here ideally
@@ -1204,54 +934,26 @@ fn undo_sub_sub_container() -> anyhow::Result<()> {
     undo_a.undo()?; // 2 -> 1.5
     assert_eq!(
         text_a.get_richtext_value().to_json_value(),
-        json!([
-            {"insert": "Fox"},
-        ])
+        json!([{"insert": "Fox"}])
     );
     undo_a.undo()?; // 1.5 -> 1
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "map": {"list": []}
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"list": []}}));
 
     undo_a.undo()?; // 1 -> 0
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "map": {}
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {}}));
 
     undo_a.redo()?; // 0 -> 1
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "map": {"list": []}
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"list": []}}));
     undo_a.redo()?; // 1 -> 1.5
     assert_eq!(
         text_a.get_richtext_value().to_json_value(),
-        json!([
-            {"insert": "Fox"},
-        ])
+        json!([{"insert": "Fox"}])
     );
     undo_a.redo()?; // 1.5 -> 2
 
     undo_a.redo()?; // 2 -> 3
 
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "map": {
-                "list": [
-                    "Fox World!"
-                ]
-            }
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"map": {"list": ["Fox World!"]}}));
     // there is a new text container, so we need to get it again
     let text_a = doc_a
         .get_by_str_path("map/list/0")
@@ -1277,11 +979,9 @@ fn undo_sub_sub_container() -> anyhow::Result<()> {
 /// calls remove the bold mark and "B", respectively.
 #[test]
 fn test_remote_merge_transform() -> LoroResult<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo_a = UndoManager::new(&doc_a);
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_b = peer(2);
 
     // Initial insert "B" in doc_a
     let text_a = doc_a.get_text("text");
@@ -1305,10 +1005,8 @@ fn test_remote_merge_transform() -> LoroResult<()> {
 
     // Check the state after concurrent operations
     assert_eq!(
-        text_a.get_richtext_value().to_json_value(),
-        json!([
-            {"insert": "B", "attributes": {"bold": true}}
-        ])
+        richtext_json(&doc_a),
+        json!([{"insert": "B", "attributes": {"bold": true}}])
     );
 
     // The item that inserted "Hello " would change nothing: the undo skips
@@ -1316,41 +1014,28 @@ fn test_remote_merge_transform() -> LoroResult<()> {
     assert_eq!(undo_a.undo_count(), 3);
     assert!(undo_a.undo()?);
     assert_eq!(undo_a.undo_count(), 1);
-    assert_eq!(
-        text_a.get_richtext_value().to_json_value(),
-        json!([
-            {"insert": "B"}
-        ])
-    );
+    assert_eq!(richtext_json(&doc_a), json!([{"insert": "B"}]));
 
     undo_a.undo()?;
-    assert_eq!(text_a.get_richtext_value().to_json_value(), json!([]));
+    assert_eq!(richtext_json(&doc_a), json!([]));
 
     Ok(())
 }
 
 #[test]
 fn undo_tree_move() -> LoroResult<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_a = peer(1);
+    let doc_b = peer(2);
     let mut undo = UndoManager::new(&doc_a);
     let mut undo2 = UndoManager::new(&doc_b);
     let tree_a = doc_a.get_tree("tree");
     let tree_b = doc_b.get_tree("tree");
     let root = tree_a.create(None)?;
     let root2 = tree_b.create(None)?;
-    let updates = doc_b.export(ExportMode::all_updates()).unwrap();
-    doc_a.import(&updates)?;
-    let updates = doc_a.export(ExportMode::all_updates()).unwrap();
-    doc_b.import(&updates)?;
+    sync(&doc_a, &doc_b);
     tree_a.mov(root, root2)?;
     tree_b.mov(root2, root)?;
-    let updates = doc_b.export(ExportMode::all_updates()).unwrap();
-    doc_a.import(&updates)?;
-    let updates = doc_a.export(ExportMode::all_updates()).unwrap();
-    doc_b.import(&updates)?;
+    sync(&doc_a, &doc_b);
     let latest_value = tree_a.get_value();
     // a
     undo.undo()?;
@@ -1411,14 +1096,10 @@ fn undo_tree_concurrent_delete() -> LoroResult<()> {
     let doc_b = LoroDoc::new();
     let mut undo_b = UndoManager::new(&doc_b);
     let tree_b = doc_b.get_tree("tree");
-    let updates = doc_a.export(ExportMode::all_updates()).unwrap();
-    doc_b.import(&updates)?;
+    send(&doc_a, &doc_b);
     tree_a.delete(root)?;
     tree_b.delete(child)?;
-    let updates = doc_b.export(ExportMode::all_updates()).unwrap();
-    doc_a.import(&updates)?;
-    let updates = doc_a.export(ExportMode::all_updates()).unwrap();
-    doc_b.import(&updates)?;
+    sync(&doc_a, &doc_b);
     undo_b.undo()?;
     assert!(tree_b.get_value().as_list().unwrap().is_empty());
     Ok(())
@@ -1426,24 +1107,18 @@ fn undo_tree_concurrent_delete() -> LoroResult<()> {
 
 #[test]
 fn undo_tree_concurrent_delete2() -> LoroResult<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let tree_a = doc_a.get_tree("tree");
     let root = tree_a.create(None)?;
     let child = tree_a.create(None)?;
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
+    let doc_b = peer(2);
     let mut undo_b = UndoManager::new(&doc_b);
     let tree_b = doc_b.get_tree("tree");
-    let updates = doc_a.export(ExportMode::all_updates()).unwrap();
-    doc_b.import(&updates)?;
+    send(&doc_a, &doc_b);
     tree_a.mov(child, root)?;
     tree_a.delete(root)?;
     tree_b.delete(child)?;
-    let updates = doc_b.export(ExportMode::all_updates()).unwrap();
-    doc_a.import(&updates)?;
-    let updates = doc_a.export(ExportMode::all_updates()).unwrap();
-    doc_b.import(&updates)?;
+    sync(&doc_a, &doc_b);
     undo_b.undo()?;
     assert_eq!(tree_b.get_value().as_list().unwrap().len(), 1);
     assert_eq!(
@@ -1507,11 +1182,9 @@ fn undo_tree_concurrent_delete2() -> LoroResult<()> {
 /// ```
 #[test]
 fn undo_redo_when_collab() -> anyhow::Result<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1).unwrap();
+    let doc_a = peer(1);
     let mut undo_a = UndoManager::new(&doc_a);
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2).unwrap();
+    let doc_b = peer(2);
 
     let text_a = doc_a.get_text("text");
     text_a.insert(0, "Hello ")?;
@@ -1531,54 +1204,22 @@ fn undo_redo_when_collab() -> anyhow::Result<()> {
     sync(&doc_a, &doc_b);
     text_b.delete(0, 5)?;
     undo_a.undo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "text": "Hi World"
-        })
-    );
-    let updates = doc_b.export(ExportMode::all_updates()).unwrap();
-    doc_a.import(&updates)?;
+    assert_eq!(deep_json(&doc_a), json!({"text": "Hi World"}));
+    send(&doc_b, &doc_a);
     undo_a.undo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "text": "Hi "
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"text": "Hi "}));
     text_b.insert(0, "Bob ")?;
-    let updates = doc_b.export(ExportMode::all_updates()).unwrap();
-    doc_a.import(&updates)?;
+    send(&doc_b, &doc_a);
     undo_a.undo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "text": "Bob Hi"
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"text": "Bob Hi"}));
 
     assert!(undo_a.can_redo());
     undo_a.redo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "text": "Bob Hi "
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"text": "Bob Hi "}));
     undo_a.redo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "text": "Bob Hi World"
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"text": "Bob Hi World"}));
     undo_a.redo()?;
-    assert_eq!(
-        doc_a.get_deep_value().to_json_value(),
-        json!({
-            "text": "AliceBob Hi World"
-        })
-    );
+    assert_eq!(deep_json(&doc_a), json!({"text": "AliceBob Hi World"}));
 
     assert!(!undo_a.can_redo());
 
@@ -1604,35 +1245,15 @@ fn undo_list_move() -> anyhow::Result<()> {
     for _ in 0..3 {
         assert!(!undo.can_redo());
         assert_eq!(undo.redo_count(), 0);
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            json!({
-                "list": ["2", "1", "0"]
-            })
-        );
+        assert_eq!(deep_json(&doc), json!({"list": ["2", "1", "0"]}));
         undo.undo()?;
         assert!(undo.can_redo());
         assert!(undo.redo_count() > 0);
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            json!({
-                "list": ["1", "2", "0"]
-            })
-        );
+        assert_eq!(deep_json(&doc), json!({"list": ["1", "2", "0"]}));
         undo.undo()?;
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            json!({
-                "list": ["0", "1", "2"]
-            })
-        );
+        assert_eq!(deep_json(&doc), json!({"list": ["0", "1", "2"]}));
         undo.undo()?;
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            json!({
-                "list": ["0", "1"]
-            })
-        );
+        assert_eq!(deep_json(&doc), json!({"list": ["0", "1"]}));
 
         undo.undo()?;
         undo.undo()?;
@@ -1647,28 +1268,13 @@ fn undo_list_move() -> anyhow::Result<()> {
 
         assert!(undo.redo_count() > 0);
         undo.redo()?;
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            json!({
-                "list": ["0", "1", "2"]
-            })
-        );
+        assert_eq!(deep_json(&doc), json!({"list": ["0", "1", "2"]}));
         assert!(undo.redo_count() > 0);
         undo.redo()?;
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            json!({
-                "list": ["1", "2", "0"]
-            })
-        );
+        assert_eq!(deep_json(&doc), json!({"list": ["1", "2", "0"]}));
         assert!(undo.redo_count() > 0);
         undo.redo()?;
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            json!({
-                "list": ["2", "1", "0"]
-            })
-        );
+        assert_eq!(deep_json(&doc), json!({"list": ["2", "1", "0"]}));
         assert!(!undo.can_redo());
         assert_eq!(undo.redo_count(), 0);
     }
@@ -1677,18 +1283,15 @@ fn undo_list_move() -> anyhow::Result<()> {
 
 #[test]
 fn undo_collab_list_move() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let list = doc.get_movable_list("list");
     list.insert(0, "0")?;
     list.insert(1, "1")?;
     list.insert(2, "2")?;
     doc.commit();
     let mut undo = UndoManager::new(&doc);
-    let doc_b = LoroDoc::new();
+    let doc_b = from_snapshot(&doc);
     doc_b.set_peer_id(2)?;
-    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-    doc_b.import(&snapshot)?;
     list.mov(0, 2)?;
     assert_eq!(list.get_value().to_json_value(), json!(["1", "2", "0"]));
     doc.commit();
@@ -1716,42 +1319,17 @@ fn exclude_certain_local_ops_from_undo() -> anyhow::Result<()> {
     doc.commit_with(CommitOptions::new().origin("sys:init"));
     doc.get_text("text").insert(6, "abc")?; // x1y2z3abc
     doc.commit();
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "text": "x1y2z3abc"
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"text": "x1y2z3abc"}));
     undo.undo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "text": "x1y2z3"
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"text": "x1y2z3"}));
     undo.undo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "text": "xyz"
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"text": "xyz"}));
     assert!(!undo.can_undo());
     assert_eq!(undo.undo_count(), 0);
     undo.redo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "text": "x1y2z3"
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"text": "x1y2z3"}));
     undo.redo()?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "text": "x1y2z3abc"
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({"text": "x1y2z3abc"}));
     Ok(())
 }
 
@@ -1866,13 +1444,10 @@ fn undo_transform_cursor_position() -> anyhow::Result<()> {
     text.delete(1, 4)?;
     doc.commit();
     {
-        let doc_b = LoroDoc::new();
-        let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-        doc_b.import(&snapshot)?;
+        let doc_b = from_snapshot(&doc);
         doc_b.get_text("text").insert(0, "Hi ")?;
         doc_b.get_text("text").insert(4, "ii")?;
-        let snapshot = doc_b.export(ExportMode::Snapshot).unwrap();
-        doc.import(&snapshot)?;
+        send(&doc_b, &doc);
         assert_eq!(text.to_string(), "Hi Hii world!");
     }
     assert_eq!(popped_cursors.lock().unwrap().len(), 0);
@@ -1924,8 +1499,7 @@ fn undo_with_custom_commit_options() -> anyhow::Result<()> {
 
 #[test]
 fn pause_preserves_undo_stacks_across_checkout() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let mut undo = UndoManager::new(&doc);
     let text = doc.get_text("text");
 
@@ -1965,8 +1539,7 @@ fn pause_preserves_undo_stacks_across_checkout() -> LoroResult<()> {
 
 #[test]
 fn checkout_without_pause_clears_undo_stacks() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let undo = UndoManager::new(&doc);
     let text = doc.get_text("text");
 
@@ -1984,8 +1557,7 @@ fn checkout_without_pause_clears_undo_stacks() -> LoroResult<()> {
 
 #[test]
 fn undo_while_paused_does_not_leak_processing_flag() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let mut undo = UndoManager::new(&doc);
     let text = doc.get_text("text");
 
@@ -2012,8 +1584,7 @@ fn undo_while_paused_does_not_leak_processing_flag() -> LoroResult<()> {
 
 #[test]
 fn paused_local_edits_are_not_folded_into_next_undo() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let mut undo = UndoManager::new(&doc);
     let text = doc.get_text("text");
 
@@ -2042,8 +1613,7 @@ fn paused_local_edits_are_not_folded_into_next_undo() -> LoroResult<()> {
 
 #[test]
 fn import_during_pause_transforms_undo_stack_correctly() -> LoroResult<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let mut undo = UndoManager::new(&doc_a);
     let text_a = doc_a.get_text("text");
 
@@ -2052,15 +1622,11 @@ fn import_during_pause_transforms_undo_stack_correctly() -> LoroResult<()> {
 
     undo.pause();
 
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
-    let updates_a = doc_a.export(ExportMode::all_updates())?;
-    doc_b.import(&updates_a)?;
+    let doc_b = peer(2);
+    send(&doc_a, &doc_b);
     doc_b.get_text("text").insert(0, "XY")?;
     doc_b.commit();
-    let updates_b = doc_b.export(ExportMode::updates(&doc_a.oplog_vv()))?;
-
-    doc_a.import(&updates_b)?;
+    send(&doc_b, &doc_a);
     assert_eq!(text_a.to_string(), "XYHello");
 
     undo.resume();
@@ -2075,14 +1641,7 @@ fn import_during_pause_transforms_undo_stack_correctly() -> LoroResult<()> {
 
 #[test]
 fn checkout_to_latest_recovers_undo_manager_for_group_start_and_local_edits() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    let mut undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
-    let text = doc.get_text("text");
-
-    text.insert(0, "Hello")?;
-    doc.commit();
+    let (doc, mut undo, text) = hello_undo_doc()?;
     assert_eq!(text.to_string(), "Hello");
     assert!(undo.can_undo());
 
@@ -2127,14 +1686,7 @@ fn checkout_to_latest_recovers_undo_manager_for_group_start_and_local_edits() ->
 
 #[test]
 fn checkout_clears_active_undo_group_and_rejects_group_start_while_detached() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    let mut undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
-    let text = doc.get_text("text");
-
-    text.insert(0, "Hello")?;
-    doc.commit();
+    let (doc, mut undo, text) = hello_undo_doc()?;
 
     // Open a group before checkout.
     undo.group_start()?;
@@ -2167,14 +1719,7 @@ fn checkout_clears_active_undo_group_and_rejects_group_start_while_detached() ->
 
 #[test]
 fn checkout_to_latest_when_already_at_latest_frontiers_recovers_undo_manager() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    let mut undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
-    let text = doc.get_text("text");
-
-    text.insert(0, "Hello")?;
-    doc.commit();
+    let (doc, mut undo, text) = hello_undo_doc()?;
     let latest = doc.oplog_frontiers();
 
     // Checkout to empty, then checkout to `latest` (still detached), then attach.
@@ -2210,23 +1755,15 @@ fn checkout_to_latest_when_already_at_latest_frontiers_recovers_undo_manager() -
 
 #[test]
 fn detach_remote_import_attach_recovers_undo_manager() -> LoroResult<()> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
-    let mut undo = UndoManager::new(&doc_a);
-    undo.set_merge_interval(0);
-    let text_a = doc_a.get_text("text");
+    let (doc_a, mut undo, text_a) = hello_undo_doc()?;
 
-    text_a.insert(0, "Hello")?;
-    doc_a.commit();
-
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2)?;
-    doc_b.import(&doc_a.export(ExportMode::all_updates())?)?;
+    let doc_b = peer(2);
+    send(&doc_a, &doc_b);
     doc_b.get_text("text").insert(5, " Remote")?;
     doc_b.commit();
 
     doc_a.detach();
-    doc_a.import(&doc_b.export(ExportMode::updates(&doc_a.oplog_vv()))?)?;
+    send(&doc_b, &doc_a);
     doc_a.attach();
     assert!(!doc_a.is_detached());
     assert_eq!(text_a.to_string(), "Hello Remote");

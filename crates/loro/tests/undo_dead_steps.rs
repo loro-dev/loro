@@ -9,39 +9,21 @@ use std::sync::{
     Arc,
 };
 
-use loro::{ExportMode, LoroDoc, LoroText, ToJson, TreeParentId, UndoManager};
+use loro::{LoroDoc, LoroText, TreeParentId, UndoManager};
 use serde_json::json;
 
-fn peer(id: u64) -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(id).unwrap();
-    doc
-}
-
-fn sync(from: &LoroDoc, to: &LoroDoc) {
-    to.import(&from.export(ExportMode::updates(&to.oplog_vv())).unwrap())
-        .unwrap();
-}
-
-fn manager(doc: &LoroDoc) -> UndoManager {
-    let mut undo = UndoManager::new(doc);
-    undo.set_merge_interval(0);
-    undo
-}
-
-fn value(doc: &LoroDoc) -> serde_json::Value {
-    doc.get_deep_value().to_json_value()
-}
+mod common;
+use common::{deep_json, peer, send, undo_mgr};
 
 /// A (peer 1) with its manager, and B (peer 2), in sync after `setup` ran on
 /// A as one recorded step.
 fn pair(setup: impl FnOnce(&LoroDoc)) -> (LoroDoc, UndoManager, LoroDoc) {
     let a = peer(1);
-    let undo = manager(&a);
+    let undo = undo_mgr(&a);
     setup(&a);
     a.commit();
     let b = peer(2);
-    sync(&a, &b);
+    send(&a, &b);
     (a, undo, b)
 }
 
@@ -53,10 +35,22 @@ fn step(doc: &LoroDoc, f: impl FnOnce(&LoroDoc)) {
 
 /// A change by the collaborator, imported by A.
 fn remote(a: &LoroDoc, b: &LoroDoc, f: impl FnOnce(&LoroDoc)) {
-    sync(a, b);
+    send(a, b);
     f(b);
     b.commit();
-    sync(b, a);
+    send(b, a);
+}
+
+fn hidden_box_text(doc: &LoroDoc) -> LoroText {
+    let text = doc
+        .get_map("m")
+        .ensure_mergeable_map("box")
+        .unwrap()
+        .insert_container("t", LoroText::new())
+        .unwrap();
+    text.insert(0, "P").unwrap();
+    doc.commit();
+    text
 }
 
 #[test]
@@ -111,10 +105,10 @@ fn list_insert_deleted_remotely_is_skipped() {
         a.get_list("l").insert(2, 2).unwrap();
     });
     remote(&a, &b, |b| b.get_list("l").delete(1, 2).unwrap());
-    assert_eq!(value(&a), json!({"l": ["base"]}));
+    assert_eq!(deep_json(&a), json!({"l": ["base"]}));
     assert_eq!(undo.undo_count(), 2);
     assert!(undo.undo().unwrap());
-    assert_eq!(value(&a), json!({"l": []}));
+    assert_eq!(deep_json(&a), json!({"l": []}));
     assert!(!undo.can_undo());
 }
 
@@ -130,7 +124,7 @@ fn a_step_whose_map_keys_another_peer_won_is_skipped() {
     assert_eq!(undo.undo_count(), 2);
 
     assert!(undo.undo().unwrap());
-    assert_eq!(value(&a), json!({"m": {"x": 2}}));
+    assert_eq!(deep_json(&a), json!({"m": {"x": 2}}));
     assert!(!undo.can_undo());
 }
 
@@ -143,7 +137,7 @@ fn a_partially_overwritten_map_step_reverts_its_other_key() {
     });
     remote(&a, &b, |b| b.get_map("m").insert("x", 2).unwrap());
     assert!(undo.undo().unwrap());
-    assert_eq!(value(&a), json!({"m": {"base": 0, "x": 2}}));
+    assert_eq!(deep_json(&a), json!({"m": {"base": 0, "x": 2}}));
     assert_eq!(undo.undo_count(), 1);
 }
 
@@ -151,14 +145,14 @@ fn a_partially_overwritten_map_step_reverts_its_other_key() {
 fn a_tree_move_is_skipped_when_another_peer_moved_or_deleted_the_node() {
     for delete in [false, true] {
         let a = peer(1);
-        let mut undo = manager(&a);
+        let mut undo = undo_mgr(&a);
         let tree = a.get_tree("tree");
         let root = tree.create(None).unwrap();
         let other = tree.create(None).unwrap();
         let node = tree.create(None).unwrap();
         a.commit();
         let b = peer(2);
-        sync(&a, &b);
+        send(&a, &b);
         step(&a, |_| tree.mov(node, root).unwrap());
 
         remote(&a, &b, |b| {
@@ -186,14 +180,14 @@ fn a_tree_move_is_skipped_when_another_peer_moved_or_deleted_the_node() {
 #[test]
 fn a_tree_step_with_one_node_left_is_performed() {
     let a = peer(1);
-    let mut undo = manager(&a);
+    let mut undo = undo_mgr(&a);
     let tree = a.get_tree("tree");
     let root = tree.create(None).unwrap();
     let x = tree.create(None).unwrap();
     let y = tree.create(None).unwrap();
     a.commit();
     let b = peer(2);
-    sync(&a, &b);
+    send(&a, &b);
     step(&a, |_| {
         tree.mov(x, root).unwrap();
         tree.mov(y, root).unwrap();
@@ -208,12 +202,12 @@ fn a_tree_step_with_one_node_left_is_performed() {
 #[test]
 fn tree_metadata_won_by_another_peer_is_skipped() {
     let a = peer(1);
-    let mut undo = manager(&a);
+    let mut undo = undo_mgr(&a);
     let tree = a.get_tree("tree");
     let node = tree.create(None).unwrap();
     a.commit();
     let b = peer(2);
-    sync(&a, &b);
+    send(&a, &b);
     step(&a, |_| {
         tree.get_meta(node)
             .unwrap()
@@ -285,10 +279,10 @@ fn movable_list_steps_are_skipped_when_their_element_is_no_longer_theirs() {
         step(&a, mine);
         remote(&a, &b, theirs);
         assert_eq!(undo.undo_count(), 2, "{name}");
-        let before = value(&a);
+        let before = deep_json(&a);
         // Whatever the call performs has an effect.
         assert!(undo.undo().unwrap(), "{name}");
-        assert_ne!(value(&a), before, "{name}");
+        assert_ne!(deep_json(&a), before, "{name}");
         // A dead step went with the one that was performed.
         assert_eq!(undo.undo_count(), if dead { 0 } else { 1 }, "{name}");
     }
@@ -334,7 +328,7 @@ fn a_counter_step_is_only_skipped_when_its_container_is_gone() {
 #[test]
 fn undo_returns_false_when_only_dead_steps_were_left() {
     let a = peer(1);
-    let mut undo = manager(&a);
+    let mut undo = undo_mgr(&a);
     let child: LoroText = a
         .get_map("m")
         .insert_container("child", LoroText::new())
@@ -342,18 +336,18 @@ fn undo_returns_false_when_only_dead_steps_were_left() {
     child.insert(0, "base").unwrap();
     a.commit();
     let b = peer(2);
-    sync(&a, &b);
+    send(&a, &b);
     step(&a, |_| child.insert(4, "!").unwrap());
 
     // The collaborator replaces the key: the text is not in the document,
     // and the key is theirs.
     remote(&a, &b, |b| b.get_map("m").insert("child", "gone").unwrap());
-    assert_eq!(value(&a), json!({"m": {"child": "gone"}}));
+    assert_eq!(deep_json(&a), json!({"m": {"child": "gone"}}));
     assert_eq!(undo.undo_count(), 2);
     assert!(undo.can_undo());
 
     assert!(!undo.undo().unwrap());
-    assert_eq!(value(&a), json!({"m": {"child": "gone"}}));
+    assert_eq!(deep_json(&a), json!({"m": {"child": "gone"}}));
     assert_eq!(undo.undo_count(), 0);
     assert!(!undo.can_undo());
     assert!(!undo.can_redo());
@@ -373,12 +367,12 @@ fn a_grouped_step_is_skipped_only_when_all_of_it_is_dead() {
         if kill_all {
             remote(&a, &b, |b| b.get_map("m").insert("k", 2).unwrap());
             assert!(undo.undo().unwrap());
-            assert_eq!(value(&a), json!({"t": "", "m": {"k": 2}}));
+            assert_eq!(deep_json(&a), json!({"t": "", "m": {"k": 2}}));
             assert_eq!(undo.undo_count(), 0);
         } else {
             // The map key is still mine.
             assert!(undo.undo().unwrap());
-            assert_eq!(value(&a), json!({"t": "base", "m": {}}));
+            assert_eq!(deep_json(&a), json!({"t": "base", "m": {}}));
             assert_eq!(undo.undo_count(), 1);
         }
     }
@@ -409,7 +403,7 @@ fn redo_steps_are_skipped_too() {
     assert!(undo.can_redo());
     assert!(!undo.redo().unwrap());
     assert!(!undo.can_redo());
-    assert_eq!(value(&a), json!({"m": {"k": 2}}));
+    assert_eq!(deep_json(&a), json!({"m": {"k": 2}}));
     // The step under it wrote the same key: it is dead as well.
     assert!(!undo.undo().unwrap());
     assert!(!undo.can_undo());
@@ -444,29 +438,29 @@ fn a_dead_step_below_the_top_is_skipped_when_a_call_meets_it() {
 #[test]
 fn steps_that_an_undo_leaves_with_no_effect_are_skipped() {
     let a = peer(1);
-    let mut undo = manager(&a);
+    let mut undo = undo_mgr(&a);
     step(&a, |a| a.get_map("m").insert("k", "a1").unwrap());
     let b = peer(2);
-    sync(&a, &b);
+    send(&a, &b);
     // B writes concurrently with A's later writes: it outranks the second
     // and loses to the third.
     b.get_map("m").insert("k", "b").unwrap();
     b.commit();
     step(&a, |a| a.get_map("m").insert("k", "a2").unwrap());
     step(&a, |a| a.get_map("m").insert("k", "a3").unwrap());
-    sync(&b, &a);
-    assert_eq!(value(&a), json!({"m": {"k": "a3"}}));
+    send(&b, &a);
+    assert_eq!(deep_json(&a), json!({"m": {"k": "a3"}}));
 
     assert!(undo.undo().unwrap());
     // Without A's third write, B's decides the key.
-    assert_eq!(value(&a), json!({"m": {"k": "b"}}));
+    assert_eq!(deep_json(&a), json!({"m": {"k": "b"}}));
     // A's earlier writes lost to B's: the next call finds nothing to undo.
     assert_eq!(undo.undo_count(), 2);
     assert!(!undo.undo().unwrap());
-    assert_eq!(value(&a), json!({"m": {"k": "b"}}));
+    assert_eq!(deep_json(&a), json!({"m": {"k": "b"}}));
     assert!(!undo.can_undo());
     assert!(undo.redo().unwrap());
-    assert_eq!(value(&a), json!({"m": {"k": "a3"}}));
+    assert_eq!(deep_json(&a), json!({"m": {"k": "a3"}}));
 }
 
 #[test]
@@ -524,7 +518,7 @@ fn steps_killed_while_paused_and_detached_are_skipped() {
         let (a, mut undo, b) = pair(|a| a.get_text("t").insert(0, "base").unwrap());
         let old = a.oplog_frontiers();
         step(&a, |a| a.get_text("t").insert(0, "X").unwrap());
-        sync(&a, &b);
+        send(&a, &b);
         b.get_text("t").delete(0, 1).unwrap();
         b.commit();
 
@@ -534,7 +528,7 @@ fn steps_killed_while_paused_and_detached_are_skipped() {
         } else {
             a.checkout(&old).unwrap();
         }
-        sync(&b, &a);
+        send(&b, &a);
         a.try_checkout_to_latest().unwrap();
         undo.resume();
         assert_eq!(a.get_text("t").to_string(), "base");
@@ -548,8 +542,8 @@ fn steps_killed_while_paused_and_detached_are_skipped() {
 #[test]
 fn two_managers_skip_each_on_their_own() {
     let a = peer(1);
-    let mut first = manager(&a);
-    let mut second = manager(&a);
+    let mut first = undo_mgr(&a);
+    let mut second = undo_mgr(&a);
     step(&a, |a| a.get_text("t").insert(0, "base").unwrap());
     step(&a, |a| a.get_text("t").insert(4, "X").unwrap());
     let b = peer(2);
@@ -585,10 +579,10 @@ fn steps_that_cannot_be_judged_are_never_skipped() {
     // The mark's step is performed, and writes nothing.
     assert!(!undo.undo().unwrap());
     assert_eq!(undo.undo_count(), 2);
-    assert_eq!(value(&a)["m"], json!({"base": 1}));
+    assert_eq!(deep_json(&a)["m"], json!({"base": 1}));
     // The step under it inserted the deleted text: skipped.
     assert!(undo.undo().unwrap());
-    assert_eq!(value(&a)["m"], json!({}));
+    assert_eq!(deep_json(&a)["m"], json!({}));
     assert!(!undo.can_undo());
 }
 
@@ -624,7 +618,7 @@ fn one_undo_skips_all_the_dead_steps_on_top() {
     remote(&a, &b, |b| b.get_text("t").delete(0, 50).unwrap());
     assert_eq!(undo.undo_count(), 51);
     assert!(undo.undo().unwrap());
-    assert_eq!(value(&a)["m"], json!({}));
+    assert_eq!(deep_json(&a)["m"], json!({}));
     assert!(!undo.can_undo());
     assert_eq!(undo.redo_count(), 1);
 }
@@ -638,37 +632,30 @@ fn one_undo_skips_all_the_dead_steps_on_top() {
 fn a_step_under_a_hidden_mergeable_map_still_works_when_the_map_is_back() {
     for import_at_once in [false, true] {
         let a = peer(1);
-        let text = a
-            .get_map("m")
-            .ensure_mergeable_map("box")
-            .unwrap()
-            .insert_container("t", LoroText::new())
-            .unwrap();
-        text.insert(0, "P").unwrap();
-        a.commit();
+        let text = hidden_box_text(&a);
         let b = peer(2);
-        sync(&a, &b);
-        let mut undo = manager(&a);
+        send(&a, &b);
+        let mut undo = undo_mgr(&a);
         step(&a, |_| text.insert(1, "X").unwrap());
         assert_eq!(undo.undo_count(), 1);
 
-        sync(&a, &b);
+        send(&a, &b);
         b.get_map("m").delete("box").unwrap();
         b.commit();
         if !import_at_once {
-            sync(&b, &a);
-            assert_eq!(value(&a), json!({"m": {}}));
+            send(&b, &a);
+            assert_eq!(deep_json(&a), json!({"m": {}}));
             // Undoing now would write nothing, but the map can come back:
             // such a step is never skipped.
             assert_eq!(undo.undo_count(), 1);
         }
         b.get_map("m").ensure_mergeable_map("box").unwrap();
         b.commit();
-        sync(&b, &a);
-        assert_eq!(value(&a), json!({"m": {"box": {"t": "PX"}}}));
+        send(&b, &a);
+        assert_eq!(deep_json(&a), json!({"m": {"box": {"t": "PX"}}}));
         assert_eq!(undo.undo_count(), 1);
         assert!(undo.undo().unwrap(), "at once: {import_at_once}");
-        assert_eq!(value(&a), json!({"m": {"box": {"t": "P"}}}));
+        assert_eq!(deep_json(&a), json!({"m": {"box": {"t": "P"}}}));
     }
 }
 
@@ -700,12 +687,12 @@ fn a_step_under_a_deleted_node_or_element_is_kept_and_works_after_a_revival() {
         text.insert(0, "P").unwrap();
         a.commit();
         let (b, c) = (peer(2), peer(3));
-        sync(&a, &b);
-        sync(&a, &c);
-        let mut undo = manager(&a);
+        send(&a, &b);
+        send(&a, &c);
+        let mut undo = undo_mgr(&a);
         step(&a, |_| text.insert(1, "X").unwrap());
-        sync(&a, &b);
-        sync(&a, &c);
+        send(&a, &b);
+        send(&a, &c);
 
         // B deletes; C, which has not seen that, moves (with later ops).
         if in_tree {
@@ -724,11 +711,11 @@ fn a_step_under_a_deleted_node_or_element_is_kept_and_works_after_a_revival() {
         }
         c.commit();
 
-        sync(&b, &a);
+        send(&b, &a);
         assert!(text.is_deleted(), "tree: {in_tree}");
         // The text is hidden, not gone: its step stays.
         assert_eq!(undo.undo_count(), 1, "tree: {in_tree}");
-        sync(&c, &a);
+        send(&c, &a);
         assert!(!text.is_deleted(), "tree: {in_tree}");
         assert_eq!(text.to_string(), "PX");
         assert_eq!(undo.undo_count(), 1, "tree: {in_tree}");
@@ -745,17 +732,10 @@ fn a_step_under_a_deleted_node_or_element_is_kept_and_works_after_a_revival() {
 #[test]
 fn a_step_in_a_hidden_container_is_performed_not_skipped() {
     let a = peer(1);
-    let text = a
-        .get_map("m")
-        .ensure_mergeable_map("box")
-        .unwrap()
-        .insert_container("t", LoroText::new())
-        .unwrap();
-    text.insert(0, "P").unwrap();
-    a.commit();
+    let text = hidden_box_text(&a);
     let b = peer(2);
-    sync(&a, &b);
-    let mut undo = manager(&a);
+    send(&a, &b);
+    let mut undo = undo_mgr(&a);
     step(&a, |a| a.get_map("other").insert("base", 1).unwrap());
     step(&a, |_| text.insert(1, "X").unwrap());
     remote(&a, &b, |b| b.get_map("m").delete("box").unwrap());
@@ -763,9 +743,9 @@ fn a_step_in_a_hidden_container_is_performed_not_skipped() {
 
     assert!(!undo.undo().unwrap());
     assert_eq!(undo.undo_count(), 1);
-    assert_eq!(value(&a)["other"], json!({"base": 1}));
+    assert_eq!(deep_json(&a)["other"], json!({"base": 1}));
     assert!(undo.undo().unwrap());
-    assert_eq!(value(&a)["other"], json!({}));
+    assert_eq!(deep_json(&a)["other"], json!({}));
 }
 
 /// Nothing is skipped while the document is detached: its state is behind,
@@ -784,7 +764,7 @@ fn nothing_is_skipped_while_the_document_is_detached() {
     a.checkout(&old).unwrap();
     assert!(a.is_detached());
 
-    let mut undo = manager(&a);
+    let mut undo = undo_mgr(&a);
     step(&a, |a| a.get_map("m").insert("base", 1).unwrap());
     step(&a, |a| a.get_text("t").insert(0, "X").unwrap());
     undo.pause();
@@ -794,6 +774,6 @@ fn nothing_is_skipped_while_the_document_is_detached() {
     // Attached, this call would skip the dead step and undo the map write.
     assert!(!undo.undo().unwrap());
     assert_eq!(undo.undo_count(), 1);
-    assert_eq!(value(&a)["m"], json!({"base": 1}));
+    assert_eq!(deep_json(&a)["m"], json!({"base": 1}));
     assert!(undo.undo().unwrap());
 }

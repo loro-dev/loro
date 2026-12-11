@@ -1,10 +1,15 @@
 //! `apply_diff` on a movable list turns "delete a child, insert the same child"
 //! into a move, and undo/redo replays diffs through the same code path.
 
+mod common;
+
+use common::{
+    deep_json, diff_batch, ld_del, ld_ins, ld_ret, peer, send, sync, td_ins, td_ret, undo_mgr,
+};
 use loro::{
     event::{Diff, DiffBatch, ListDiffItem},
-    ContainerID, ContainerTrait, ContainerType, ExportMode, LoroDoc, LoroMap, LoroMovableList,
-    LoroResult, LoroText, LoroValue, TextDelta, ToJson, UndoManager, ValueOrContainer, ID,
+    ContainerID, ContainerTrait, ContainerType, LoroDoc, LoroMap, LoroMovableList, LoroResult,
+    LoroText, LoroValue, ToJson, ValueOrContainer, ID,
 };
 use pretty_assertions::assert_eq;
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
@@ -19,30 +24,13 @@ fn val(v: impl Into<LoroValue>) -> ValueOrContainer {
 }
 
 fn ins(values: Vec<ValueOrContainer>) -> ListDiffItem {
-    ListDiffItem::Insert {
-        insert: values,
-        is_move: false,
-    }
-}
-
-fn del(n: usize) -> ListDiffItem {
-    ListDiffItem::Delete { delete: n }
-}
-
-fn retain(n: usize) -> ListDiffItem {
-    ListDiffItem::Retain { retain: n }
+    ld_ins(values, false)
 }
 
 fn apply_list_diff(doc: &LoroDoc, target: ContainerID, items: Vec<ListDiffItem>) -> LoroResult<()> {
-    let mut batch = DiffBatch::default();
-    batch.push(target, Diff::List(items)).unwrap();
-    doc.apply_diff(batch)?;
+    doc.apply_diff(diff_batch([(target, Diff::List(items))]))?;
     doc.commit();
     Ok(())
-}
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
 }
 
 fn text_list(doc: &LoroDoc, contents: &[&str]) -> LoroResult<(LoroMovableList, Vec<LoroText>)> {
@@ -66,8 +54,7 @@ fn apply_then_undo_redo(
     expected: Value,
 ) -> LoroResult<()> {
     let before = deep_json(doc);
-    let mut undo = UndoManager::new(doc);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(doc);
     apply_list_diff(doc, target, items)?;
     assert_eq!(deep_json(doc), expected);
     assert!(undo.undo()?);
@@ -79,13 +66,12 @@ fn apply_then_undo_redo(
 
 #[test]
 fn apply_diff_swaps_two_child_containers() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let (list, t) = text_list(&doc, &["A", "B"])?;
     apply_then_undo_redo(
         &doc,
         list.id(),
-        vec![del(2), ins(vec![cid(t[1].id()), cid(t[0].id())])],
+        vec![ld_del(2), ins(vec![cid(t[1].id()), cid(t[0].id())])],
         json!({"l": ["B", "A"]}),
     )?;
     // The children are moved, not recreated.
@@ -97,14 +83,16 @@ fn apply_diff_swaps_two_child_containers() -> LoroResult<()> {
 #[test]
 fn apply_diff_rotates_child_containers() -> LoroResult<()> {
     for order in [[1, 2, 0], [2, 0, 1], [2, 1, 0], [0, 2, 1]] {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(1)?;
+        let doc = peer(1);
         let (list, t) = text_list(&doc, &["A", "B", "C"])?;
         let names = ["A", "B", "C"];
         apply_then_undo_redo(
             &doc,
             list.id(),
-            vec![del(3), ins(order.iter().map(|&i| cid(t[i].id())).collect())],
+            vec![
+                ld_del(3),
+                ins(order.iter().map(|&i| cid(t[i].id())).collect()),
+            ],
             json!({"l": order.iter().map(|&i| names[i]).collect::<Vec<_>>()}),
         )?;
         for (pos, &i) in order.iter().enumerate() {
@@ -120,8 +108,7 @@ fn apply_diff_rotates_child_containers() -> LoroResult<()> {
 #[test]
 fn apply_diff_moves_children_mixed_with_scalars() -> LoroResult<()> {
     let setup = || -> LoroResult<(LoroDoc, LoroMovableList, LoroText, LoroText, LoroText)> {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(1)?;
+        let doc = peer(1);
         let list = doc.get_movable_list("l");
         let a = list.push_container(LoroText::new())?;
         a.insert(0, "A")?;
@@ -136,18 +123,17 @@ fn apply_diff_moves_children_mixed_with_scalars() -> LoroResult<()> {
     };
 
     // [A, x, B, y, C]: move C to the front, drop x, replace y, move A to the end.
-    let (doc, list, a, b, c) = setup()?;
-    let _ = b;
+    let (doc, list, a, _b, c) = setup()?;
     apply_then_undo_redo(
         &doc,
         list.id(),
         vec![
             ins(vec![cid(c.id()), val("n1")]),
-            del(2),
-            retain(1),
-            del(1),
+            ld_del(2),
+            ld_ret(1),
+            ld_del(1),
             ins(vec![val("n2")]),
-            del(1),
+            ld_del(1),
             ins(vec![cid(a.id())]),
         ],
         json!({"l": ["C", "n1", "B", "n2", "A"]}),
@@ -159,11 +145,11 @@ fn apply_diff_moves_children_mixed_with_scalars() -> LoroResult<()> {
         &doc,
         list.id(),
         vec![
-            del(1),
-            retain(1),
-            del(1),
-            retain(1),
-            del(1),
+            ld_del(1),
+            ld_ret(1),
+            ld_del(1),
+            ld_ret(1),
+            ld_del(1),
             ins(vec![cid(c.id()), cid(b.id()), cid(a.id())]),
         ],
         json!({"l": ["x", "y", "C", "B", "A"]}),
@@ -176,63 +162,49 @@ fn apply_diff_moves_children_mixed_with_scalars() -> LoroResult<()> {
         list.id(),
         vec![
             ins(vec![cid(c.id())]),
-            retain(1),
+            ld_ret(1),
             ins(vec![cid(b.id())]),
-            retain(1),
-            del(1),
-            retain(1),
-            del(1),
+            ld_ret(1),
+            ld_del(1),
+            ld_ret(1),
+            ld_del(1),
         ],
         json!({"l": ["C", "A", "B", "x", "y"]}),
     )?;
 
     // Mixed: one child moves left, one right, one stays, scalars are
     // deleted and inserted around them.
-    let (doc, list, a, b, c) = setup()?;
+    let (doc, list, a, _b, c) = setup()?;
     apply_then_undo_redo(
         &doc,
         list.id(),
         vec![
-            del(1),
+            ld_del(1),
             ins(vec![val("n0"), cid(c.id())]),
-            retain(2),
-            del(2),
+            ld_ret(2),
+            ld_del(2),
             ins(vec![val("n1"), cid(a.id()), val("n2")]),
         ],
         json!({"l": ["n0", "C", "x", "B", "n1", "A", "n2"]}),
     )?;
     assert_eq!(list.len(), 7);
-    let _ = b;
     Ok(())
 }
 
 #[test]
 fn apply_diff_keeps_child_content_edited_in_the_same_batch() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let (list, t) = text_list(&doc, &["A", "B"])?;
-    let mut batch = DiffBatch::default();
-    batch
-        .push(
+    let batch = diff_batch([
+        (
             list.id(),
-            Diff::List(vec![del(2), ins(vec![cid(t[1].id()), cid(t[0].id())])]),
-        )
-        .unwrap();
-    batch
-        .push(
+            Diff::List(vec![ld_del(2), ins(vec![cid(t[1].id()), cid(t[0].id())])]),
+        ),
+        (
             t[0].id(),
-            Diff::Text(vec![
-                TextDelta::Retain {
-                    retain: 1,
-                    attributes: None,
-                },
-                TextDelta::Insert {
-                    insert: "!".into(),
-                    attributes: None,
-                },
-            ]),
-        )
-        .unwrap();
+            Diff::Text(vec![td_ret(1, None), td_ins("!", None)]),
+        ),
+    ]);
     doc.apply_diff(batch)?;
     doc.commit();
     assert_eq!(deep_json(&doc), json!({"l": ["B", "A!"]}));
@@ -243,8 +215,7 @@ fn apply_diff_keeps_child_content_edited_in_the_same_batch() -> LoroResult<()> {
 /// delete (loro.js review round 3, B2).
 #[test]
 fn apply_diff_handles_adjacent_delete_items() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let list = doc.get_movable_list("l");
     list.push("X")?;
     list.push("Y")?;
@@ -256,10 +227,10 @@ fn apply_diff_handles_adjacent_delete_items() -> LoroResult<()> {
         &doc,
         list.id(),
         vec![
-            del(1),
-            del(2),
+            ld_del(1),
+            ld_del(2),
             ins(vec![val("new")]),
-            retain(1),
+            ld_ret(1),
             ins(vec![cid(t.id())]),
         ],
         json!({"l": ["new", "tail", "T"]}),
@@ -267,8 +238,7 @@ fn apply_diff_handles_adjacent_delete_items() -> LoroResult<()> {
 
     // The Rust diff of `set(0); move(2, 3); move(1, 4)` starts with
     // `delete 1, delete 2, insert [set0]`.
-    let src = LoroDoc::new();
-    src.set_peer_id(1)?;
+    let src = peer(1);
     let list = src.get_movable_list("l");
     for i in 0..5 {
         list.push(i)?;
@@ -289,8 +259,7 @@ fn apply_diff_handles_adjacent_delete_items() -> LoroResult<()> {
 /// underflow (`OutOfBound` in release builds) in the movable list handler.
 #[test]
 fn undo_after_applying_a_diff_of_cancelling_moves() -> LoroResult<()> {
-    let src = LoroDoc::new();
-    src.set_peer_id(1)?;
+    let src = peer(1);
     let list = src.get_movable_list("l");
     list.insert_container(0, LoroText::new())?.insert(0, "t1")?;
     list.insert_container(0, LoroText::new())?.insert(0, "t2")?;
@@ -304,8 +273,7 @@ fn undo_after_applying_a_diff_of_cancelling_moves() -> LoroResult<()> {
 
     let receiver = src.fork_at(&v0)?;
     receiver.set_peer_id(2)?;
-    let mut undo = UndoManager::new(&receiver);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&receiver);
     receiver.apply_diff(src.diff(&v0, &v1)?)?;
     receiver.commit();
     assert_eq!(deep_json(&receiver), json!({"l": ["t2", "s"]}));
@@ -378,8 +346,7 @@ fn random_history_diff_apply_undo_redo() -> LoroResult<()> {
     for seed in 0..64u64 {
         for nested in [false, true] {
             let mut rng = StdRng::seed_from_u64(seed);
-            let src = LoroDoc::new();
-            src.set_peer_id(1)?;
+            let src = peer(1);
             let list = movable_list(&src, nested);
             let mut n = 0;
             for _ in 0..4 {
@@ -398,8 +365,7 @@ fn random_history_diff_apply_undo_redo() -> LoroResult<()> {
 
                 let receiver = src.fork_at(&a)?;
                 receiver.set_peer_id(2)?;
-                let mut undo = UndoManager::new(&receiver);
-                undo.set_merge_interval(0);
+                let mut undo = undo_mgr(&receiver);
                 receiver.apply_diff(src.diff(&a, &b)?)?;
                 receiver.commit();
                 let ctx = format!("seed={seed} nested={nested} round={round}");
@@ -478,10 +444,7 @@ fn random_list_delta(
         let mut chunk_is_move = false;
         for (entry, is_move) in entries.drain(..) {
             if !chunk.is_empty() && (rng.gen_bool(0.3) || is_move != chunk_is_move) {
-                items.push(ListDiffItem::Insert {
-                    insert: std::mem::take(&mut chunk),
-                    is_move: chunk_is_move,
-                });
+                items.push(ld_ins(std::mem::take(&mut chunk), chunk_is_move));
             }
             chunk_is_move = is_move;
             match entry {
@@ -501,55 +464,34 @@ fn random_list_delta(
             }
         }
         if !chunk.is_empty() {
-            items.push(ListDiffItem::Insert {
-                insert: chunk,
-                is_move: chunk_is_move,
-            });
+            items.push(ld_ins(chunk, chunk_is_move));
         }
         if gap < len {
             if keep[gap] {
                 expected.push(deep[gap].clone());
                 match items.last_mut() {
                     Some(ListDiffItem::Retain { retain }) => *retain += 1,
-                    _ => items.push(retain(1)),
+                    _ => items.push(ld_ret(1)),
                 }
             } else {
                 match items.last_mut() {
                     Some(ListDiffItem::Delete { delete }) if rng.gen_bool(0.5) => *delete += 1,
-                    _ => items.push(del(1)),
+                    _ => items.push(ld_del(1)),
                 }
             }
         }
     }
 
-    let mut batch = DiffBatch::default();
-    batch.push(list.id(), Diff::List(items)).unwrap();
+    let mut batch = diff_batch([(list.id(), Diff::List(items))]);
     for (id, s) in new_texts {
-        batch
-            .push(
-                id,
-                Diff::Text(vec![TextDelta::Insert {
-                    insert: s,
-                    attributes: None,
-                }]),
-            )
-            .unwrap();
+        batch.push(id, Diff::Text(vec![td_ins(&s, None)])).unwrap();
     }
     if let Some(id) = edited_child {
         let text = doc.get_text(id.clone());
         batch
             .push(
                 id,
-                Diff::Text(vec![
-                    TextDelta::Retain {
-                        retain: text.len_unicode(),
-                        attributes: None,
-                    },
-                    TextDelta::Insert {
-                        insert: "!".into(),
-                        attributes: None,
-                    },
-                ]),
+                Diff::Text(vec![td_ret(text.len_unicode(), None), td_ins("!", None)]),
             )
             .unwrap();
     }
@@ -564,8 +506,7 @@ fn random_delta_apply_undo_redo() -> LoroResult<()> {
     for seed in 0..128u64 {
         let mut rng = StdRng::seed_from_u64(seed);
         let nested = seed % 2 == 1;
-        let doc = LoroDoc::new();
-        doc.set_peer_id(1)?;
+        let doc = peer(1);
         let list = movable_list(&doc, nested);
         let mut n = 0;
         for _ in 0..rng.gen_range(2..10) {
@@ -573,8 +514,7 @@ fn random_delta_apply_undo_redo() -> LoroResult<()> {
         }
         doc.commit();
 
-        let mut undo = UndoManager::new(&doc);
-        undo.set_merge_interval(0);
+        let mut undo = undo_mgr(&doc);
         let mut history = vec![deep_json(&doc)];
         let mut fresh = 0;
         for step in 0..6 {
@@ -617,9 +557,7 @@ fn random_delta_apply_undo_redo() -> LoroResult<()> {
 fn random_concurrent_apply_diff_undo_redo_does_not_panic() -> LoroResult<()> {
     for seed in 0..48u64 {
         let mut rng = StdRng::seed_from_u64(seed);
-        let docs = [LoroDoc::new(), LoroDoc::new()];
-        docs[0].set_peer_id(1)?;
-        docs[1].set_peer_id(2)?;
+        let docs = [peer(1), peer(2)];
         let mut n = 0;
         {
             let list = movable_list(&docs[0], false);
@@ -627,11 +565,9 @@ fn random_concurrent_apply_diff_undo_redo_does_not_panic() -> LoroResult<()> {
                 random_list_op(&mut rng, &list, &mut n);
             }
             docs[0].commit();
-            docs[1].import(&docs[0].export(ExportMode::all_updates())?)?;
+            send(&docs[0], &docs[1]);
         }
-        let mut undos = [UndoManager::new(&docs[0]), UndoManager::new(&docs[1])];
-        undos[0].set_merge_interval(0);
-        undos[1].set_merge_interval(0);
+        let mut undos = [undo_mgr(&docs[0]), undo_mgr(&docs[1])];
         let mut versions = [
             vec![docs[0].state_frontiers()],
             vec![docs[1].state_frontiers()],
@@ -659,15 +595,13 @@ fn random_concurrent_apply_diff_undo_redo_does_not_panic() -> LoroResult<()> {
                     undos[p].redo()?;
                 }
                 _ => {
-                    let other = &docs[1 - p];
-                    doc.import(&other.export(ExportMode::updates(&doc.oplog_vv()))?)?;
+                    send(&docs[1 - p], doc);
                 }
             }
             versions[p].push(doc.state_frontiers());
         }
 
-        docs[1].import(&docs[0].export(ExportMode::all_updates())?)?;
-        docs[0].import(&docs[1].export(ExportMode::all_updates())?)?;
+        sync(&docs[0], &docs[1]);
         assert_eq!(deep_json(&docs[0]), deep_json(&docs[1]), "seed={seed}");
     }
     Ok(())

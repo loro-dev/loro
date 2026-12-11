@@ -13,8 +13,8 @@ use crate::sync::Mutex;
 use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 
-use loro_common::{LoroValue, PeerID};
 use loro_common::FxHashMap;
+use loro_common::{LoroValue, PeerID};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::change::{get_sys_timestamp, Timestamp};
@@ -517,15 +517,11 @@ impl EphemeralStore {
     /// store.set("cursor", 42);
     /// ```
     pub fn subscribe_local_updates(&self, callback: LocalEphemeralCallback) -> Subscription {
-        let (sub, activate) = self.inner.local_subs.inner().insert((), callback);
-        activate();
-        sub
+        self.inner.local_subs.subscribe((), callback)
     }
 
     pub fn subscribe(&self, callback: EphemeralSubscriber) -> Subscription {
-        let (sub, activate) = self.inner.subscribers.inner().insert((), callback);
-        activate();
-        sub
+        self.inner.subscribers.subscribe((), callback)
     }
 
     fn _set_local_state(&self, key: &str, value: Option<LoroValue>) {

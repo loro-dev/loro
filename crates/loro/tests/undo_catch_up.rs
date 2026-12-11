@@ -2,27 +2,13 @@
 //! event it composed (context/undo-log.md, "Changes that reached the state
 //! without an event").
 
-use loro::{ExportMode, LoroDoc, UndoManager};
+use loro::{LoroDoc, UndoManager};
 
-fn peer(id: u64) -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(id).unwrap();
-    doc
-}
-
-fn sync(from: &LoroDoc, to: &LoroDoc) {
-    to.import(&from.export(ExportMode::updates(&to.oplog_vv())).unwrap())
-        .unwrap();
-}
+mod common;
+use common::{peer, send, undo_mgr};
 
 fn text(doc: &LoroDoc) -> String {
     doc.get_text("text").to_string()
-}
-
-fn manager(doc: &LoroDoc) -> UndoManager {
-    let mut undo = UndoManager::new(doc);
-    undo.set_merge_interval(0);
-    undo
 }
 
 /// What happens between the reconnect and the undo.
@@ -55,21 +41,21 @@ fn undo_catches_up_when_the_state_returns_to_content_it_had_before() {
         let b = peer(2);
         b.get_text("text").insert(0, "Pab").unwrap();
         b.commit();
-        sync(&b, &a);
+        send(&b, &a);
         let old = a.oplog_frontiers();
 
-        let mut undo = manager(&a);
+        let mut undo = undo_mgr(&a);
         a.get_text("text").insert(0, "X").unwrap();
         a.commit();
         assert_eq!(text(&a), "XPab");
-        sync(&a, &b);
+        send(&a, &b);
 
         undo.pause();
         a.checkout(&old).unwrap();
         assert_eq!(text(&a), "Pab");
         b.get_text("text").delete(0, 1).unwrap();
         b.commit();
-        sync(&b, &a);
+        send(&b, &a);
         a.try_checkout_to_latest().unwrap();
         assert_eq!(text(&a), "Pab", "{then:?}");
 
@@ -79,7 +65,7 @@ fn undo_catches_up_when_the_state_returns_to_content_it_had_before() {
             Then::RemoteEdit => {
                 b.get_text("text").insert(3, "!").unwrap();
                 b.commit();
-                sync(&b, &a);
+                send(&b, &a);
                 undo.resume();
                 expected.push('!');
             }
@@ -102,7 +88,7 @@ fn undo_catches_up_when_the_state_returns_to_content_it_had_before() {
 
         undo.undo().unwrap();
         assert_eq!(text(&a), expected, "{then:?}: X is gone already, P stays");
-        sync(&a, &b);
+        send(&a, &b);
         assert_eq!(text(&b), expected, "{then:?}");
     }
 }
@@ -122,12 +108,12 @@ fn run(script: &str) -> String {
     let other = peer(2);
     other.get_text("text").insert(0, "ab").unwrap();
     other.commit();
-    sync(&other, &doc);
+    send(&other, &doc);
     let mut managers: [Option<UndoManager>; 2] = [None, None];
     let mut out = Vec::new();
     for c in script.chars() {
         match c {
-            '1' | '2' => managers[(c as u8 - b'1') as usize] = Some(manager(&doc)),
+            '1' | '2' => managers[(c as u8 - b'1') as usize] = Some(undo_mgr(&doc)),
             'x' => {
                 doc.get_text("text").insert(0, "X").unwrap();
                 doc.commit();
@@ -138,10 +124,10 @@ fn run(script: &str) -> String {
                 doc.commit();
             }
             'p' => {
-                sync(&doc, &other);
+                send(&doc, &other);
                 other.get_text("text").insert(0, "P").unwrap();
                 other.commit();
-                sync(&other, &doc);
+                send(&other, &doc);
             }
             'P' => managers.iter().flatten().for_each(|m| m.pause()),
             'R' => managers.iter().flatten().for_each(|m| m.resume()),
@@ -162,7 +148,7 @@ fn run(script: &str) -> String {
             _ => panic!("unknown step {c}"),
         }
     }
-    sync(&doc, &other);
+    send(&doc, &other);
     assert_eq!(text(&doc), text(&other), "{script}");
     out.join(" ")
 }

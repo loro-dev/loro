@@ -5,10 +5,10 @@ import {
   LoroDoc,
   PeerID,
 } from "../bundler/index";
+import { makeDoc, trackEvents } from "./helpers";
 
 function update(peer: number, write: (doc: LoroDoc) => void): Uint8Array {
-  const doc = new LoroDoc();
-  doc.setPeerId(peer);
+  const doc = makeDoc(peer);
   write(doc);
   doc.commit();
   return doc.export({ mode: "update" });
@@ -48,8 +48,7 @@ it("reports the blob that conflicts and imports the others", () => {
   ];
   const doc = new LoroDoc();
   doc.import(update(7, (doc) => doc.getText("t").insert(0, "A")));
-  let events = 0;
-  doc.subscribe(() => events++);
+  const events = trackEvents(doc);
 
   const detail: ImportBatchDetail = doc.importBatchDetailed(batch);
   expect(detail.blobs[0]).toEqual(imported("8"));
@@ -68,7 +67,7 @@ it("reports the blob that conflicts and imports the others", () => {
   });
   expect(detail.rollbackError).toBeNull();
   // The events of the batch are delivered before the call returns.
-  expect(events).toBe(1);
+  expect(events.count).toBe(1);
   expect(doc.toJSON()).toEqual({ t: "A", m: { "8": true, "9": true } });
 
   // `importBatch` leaves the same document and only throws.
@@ -92,8 +91,7 @@ it("reports every blob as rolled back when the closing checkout fails", () => {
   doc.commit();
   const before = doc.toJSON();
   const version = doc.oplogVersion().toJSON();
-  let events = 0;
-  doc.subscribe(() => events++);
+  const events = trackEvents(doc);
 
   const detail = doc.importBatchDetailed(batch);
   expect(detail.rollbackError).toEqual(expect.stringContaining("list diff"));
@@ -107,7 +105,7 @@ it("reports every blob as rolled back when the closing checkout fails", () => {
   expect(doc.isDetached()).toBe(false);
   expect(doc.toJSON()).toEqual(before);
   expect(doc.oplogVersion().toJSON()).toEqual(version);
-  expect(events).toBe(0);
+  expect(events.count).toBe(0);
 
   const retry = doc.importBatchDetailed(good);
   expect(retry.blobs).toEqual([imported("8"), imported("9")]);

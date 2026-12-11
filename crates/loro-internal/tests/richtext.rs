@@ -1,24 +1,23 @@
 //! All the tests in this file are based on [richtext.md]
 
+mod common;
+
 use std::ops::Range;
 
+use common::{doc, export_all, sync};
 use loro_common::LoroValue;
-use loro_internal::{cursor::PosType, loro::ExportMode, LoroDoc, ToJson};
-use serde_json::json;
+use loro_internal::{cursor::PosType, LoroDoc, ToJson};
+use serde_json::{json, Value};
 
 fn init(s: &str) -> LoroDoc {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
-    let richtext = doc.get_text("r");
-    richtext.insert(0, s, PosType::Unicode).unwrap();
+    let doc = doc(1);
+    doc.get_text("r").insert(0, s, PosType::Unicode).unwrap();
     doc
 }
 
-fn clone(doc: &LoroDoc, peer_id: u64) -> LoroDoc {
-    let doc2 = LoroDoc::new_auto_commit();
-    doc2.set_peer_id(peer_id).unwrap();
-    doc2.import(&doc.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+fn clone(source: &LoroDoc, peer_id: u64) -> LoroDoc {
+    let doc2 = doc(peer_id);
+    doc2.import(&export_all(source)).unwrap();
     doc2
 }
 
@@ -40,58 +39,31 @@ impl Kind {
 }
 
 fn insert(doc: &LoroDoc, pos: usize, s: &str) {
-    let richtext = doc.get_text("r");
-    richtext.insert(pos, s, PosType::Unicode).unwrap();
+    doc.get_text("r").insert(pos, s, PosType::Unicode).unwrap();
 }
 
 fn delete(doc: &LoroDoc, pos: usize, len: usize) {
-    let richtext = doc.get_text("r");
-    richtext.delete(pos, len, PosType::Unicode).unwrap();
+    doc.get_text("r")
+        .delete(pos, len, PosType::Unicode)
+        .unwrap();
 }
 
 fn mark(doc: &LoroDoc, range: Range<usize>, kind: Kind) {
-    let richtext = doc.get_text("r");
-    richtext
-        .mark(
-            range.start,
-            range.end,
-            kind.key(),
-            true.into(),
-            PosType::Event,
-        )
-        .unwrap();
+    mark_kv(doc, range, kind.key(), true);
 }
 
 fn unmark(doc: &LoroDoc, range: Range<usize>, kind: Kind) {
-    let richtext = doc.get_text("r");
-    richtext
-        .mark(
-            range.start,
-            range.end,
-            kind.key(),
-            false.into(),
-            PosType::Event,
-        )
-        .unwrap();
+    mark_kv(doc, range, kind.key(), false);
 }
 
 fn mark_kv(doc: &LoroDoc, range: Range<usize>, key: &str, value: impl Into<LoroValue>) {
-    let richtext = doc.get_text("r");
-    richtext
+    doc.get_text("r")
         .mark(range.start, range.end, key, value.into(), PosType::Event)
         .unwrap();
 }
 
-fn merge(a: &LoroDoc, b: &LoroDoc) {
-    a.import(&b.export(ExportMode::updates(&a.oplog_vv())).unwrap())
-        .unwrap();
-    b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-        .unwrap();
-}
-
-fn expect_result(doc: &LoroDoc, json: serde_json::Value) {
-    let richtext = doc.get_text("r");
-    let s = richtext.get_richtext_value().to_json_value();
+fn expect_result(doc: &LoroDoc, json: Value) {
+    let s = doc.get_text("r").get_richtext_value().to_json_value();
     assert_eq!(
         &s,
         &json,
@@ -101,19 +73,25 @@ fn expect_result(doc: &LoroDoc, json: serde_json::Value) {
     );
 }
 
+fn sync_and_expect(a: &LoroDoc, b: &LoroDoc, expected: Value) {
+    sync(a, b);
+    expect_result(a, expected.clone());
+    expect_result(b, expected);
+    a.check_state_diff_calc_consistency_slow();
+    b.check_state_diff_calc_consistency_slow();
+}
+
 #[test]
 fn case0() {
     let doc_a = init("Hello World");
     let doc_b = clone(&doc_a, 2);
     mark(&doc_a, 0..11, Kind::Bold);
     insert(&doc_b, 6, "New ");
-    merge(&doc_a, &doc_b);
-    expect_result(
+    sync_and_expect(
         &doc_a,
+        &doc_b,
         json!([{"insert":"Hello New World","attributes":{"bold":true}}]),
     );
-    doc_a.check_state_diff_calc_consistency_slow();
-    doc_b.check_state_diff_calc_consistency_slow();
 }
 
 #[test]
@@ -122,13 +100,11 @@ fn case1() {
     let doc_b = clone(&doc_a, 2);
     mark(&doc_a, 0..5, Kind::Bold);
     mark(&doc_b, 3..11, Kind::Bold);
-    merge(&doc_a, &doc_b);
-    expect_result(
+    sync_and_expect(
         &doc_a,
+        &doc_b,
         json!([{"insert":"Hello World","attributes":{"bold":true}}]),
     );
-    doc_a.check_state_diff_calc_consistency_slow();
-    doc_b.check_state_diff_calc_consistency_slow();
 }
 
 #[test]
@@ -138,13 +114,11 @@ fn case2() {
     let doc_b = clone(&doc_a, 2);
     unmark(&doc_a, 0..6, Kind::Bold);
     insert(&doc_b, 5, " a");
-    merge(&doc_a, &doc_b);
-    expect_result(
+    sync_and_expect(
         &doc_a,
+        &doc_b,
         json!([{"insert":"Hello a ","attributes":{"bold":false}},{"insert":"World","attributes":{"bold":true}}]),
     );
-    doc_a.check_state_diff_calc_consistency_slow();
-    doc_b.check_state_diff_calc_consistency_slow();
 }
 
 /// | Name            | Text                   |
@@ -160,13 +134,11 @@ fn case3() {
     let doc_b = clone(&doc_a, 2);
     mark(&doc_a, 6..11, Kind::Bold);
     insert(&doc_b, 5, " a");
-    merge(&doc_a, &doc_b);
-    expect_result(
+    sync_and_expect(
         &doc_a,
+        &doc_b,
         json!([{"insert":"Hello a "},{"insert":"World","attributes":{"bold":true}}]),
     );
-    doc_a.check_state_diff_calc_consistency_slow();
-    doc_b.check_state_diff_calc_consistency_slow();
 }
 
 /// | Name            | Text                       |
@@ -184,17 +156,11 @@ fn case4() {
     expect_result(&doc_b, json!([{"insert":"He World"}]));
     insert(&doc_b, 2, "y");
     expect_result(&doc_b, json!([{"insert":"Hey World"}]));
-    merge(&doc_a, &doc_b);
-    expect_result(
+    sync_and_expect(
+        &doc_a,
         &doc_b,
         json!([{"insert":"Hey","attributes":{"link":true}},{"insert":" World"}]),
     );
-    expect_result(
-        &doc_a,
-        json!([{"insert":"Hey","attributes":{"link":true}},{"insert":" World"}]),
-    );
-    doc_a.check_state_diff_calc_consistency_slow();
-    doc_b.check_state_diff_calc_consistency_slow();
 }
 
 /// When insert a new character after "Hello", the new char should be bold but not link
@@ -209,7 +175,7 @@ fn case5() {
     mark(&doc, 0..5, Kind::Bold);
     expect_result(
         &doc,
-        serde_json::json!([
+        json!([
             {"insert": "Hello", "attributes": {"bold": true}},
             {"insert": " World"}
         ]),
@@ -217,7 +183,7 @@ fn case5() {
     mark(&doc, 0..5, Kind::Link);
     expect_result(
         &doc,
-        serde_json::json!([
+        json!([
             {"insert": "Hello", "attributes": {"bold": true, "link": true}},
             {"insert": " World"}
         ]),
@@ -225,7 +191,7 @@ fn case5() {
     insert(&doc, 5, "t");
     expect_result(
         &doc,
-        serde_json::json!([
+        json!([
             {"insert": "Hello", "attributes": {"bold": true, "link": true}},
             {"insert": "t", "attributes": {"bold": true}},
             {"insert": " World"}
@@ -248,9 +214,9 @@ fn case6() {
     let doc_b = clone(&doc_a, 2);
     unmark(&doc_a, 0..3, Kind::Bold);
     unmark(&doc_b, 4..7, Kind::Bold);
-    merge(&doc_a, &doc_b);
-    expect_result(
+    sync_and_expect(
         &doc_a,
+        &doc_b,
         json!([
             {"insert":"The", "attributes": {"bold": false}},
             {"insert":" ",},
@@ -258,8 +224,6 @@ fn case6() {
             {"insert":" jumped over the dog."}
         ]),
     );
-    doc_a.check_state_diff_calc_consistency_slow();
-    doc_b.check_state_diff_calc_consistency_slow();
 }
 
 /// | Name            | Text                                         |
@@ -276,10 +240,10 @@ fn case7() {
     unmark(&doc_a, 7..14, Kind::Bold);
     unmark(&doc_b, 3..14, Kind::Bold);
     mark(&doc_b, 24..27, Kind::Bold);
-    merge(&doc_a, &doc_b);
-    expect_result(
+    sync_and_expect(
         &doc_a,
-        serde_json::json!([
+        &doc_b,
+        json!([
             {"insert": "The", "attributes": {"bold": true}},
             {"insert": " fox jumped", "attributes": {"bold": false}},
             {"insert": " over the "},
@@ -287,8 +251,6 @@ fn case7() {
             {"insert": "."}
         ]),
     );
-    doc_a.check_state_diff_calc_consistency_slow();
-    doc_b.check_state_diff_calc_consistency_slow();
 }
 
 /// | Name            | Text                         |
@@ -303,18 +265,16 @@ fn case8() {
     let doc_b = clone(&doc_a, 2);
     mark(&doc_a, 0..7, Kind::Bold);
     mark(&doc_a, 4..14, Kind::Italic);
-    merge(&doc_a, &doc_b);
-    expect_result(
+    sync_and_expect(
         &doc_a,
-        serde_json::json!([
+        &doc_b,
+        json!([
             {"insert": "The ", "attributes": {"bold": true}},
             {"insert": "fox", "attributes": {"bold": true, "italic": true}},
             {"insert": " jumped", "attributes": {"italic": true}},
             {"insert": "."}
         ]),
     );
-    doc_a.check_state_diff_calc_consistency_slow();
-    doc_b.check_state_diff_calc_consistency_slow();
 }
 
 /// ![](https://i.postimg.cc/MTNGq8cH/Clean-Shot-2023-10-09-at-12-16-29-2x.png)
@@ -324,10 +284,10 @@ fn case9() {
     let doc_b = clone(&doc_a, 2);
     mark_kv(&doc_a, 0..7, "comment:alice", "alice comment");
     mark_kv(&doc_a, 4..14, "comment:bob", "bob comment");
-    merge(&doc_a, &doc_b);
+    sync(&doc_a, &doc_b);
     expect_result(
         &doc_a,
-        serde_json::json!([
+        json!([
             {"insert": "The ", "attributes": {"comment:alice": "alice comment"}},
             {"insert": "fox", "attributes": {"comment:alice": "alice comment", "comment:bob": "bob comment"}},
             {"insert": " jumped", "attributes": {"comment:bob": "bob comment"}},
@@ -341,48 +301,32 @@ fn insert_after_link() {
     let doc_a = init("The fox jumped.");
     let doc_b = clone(&doc_a, 2);
     mark(&doc_a, 0..3, Kind::Link);
-    merge(&doc_a, &doc_b);
+    sync(&doc_a, &doc_b);
     insert(&doc_a, 3, "a");
-    merge(&doc_a, &doc_b);
-    expect_result(
+    sync_and_expect(
         &doc_a,
-        serde_json::json!([
-            {"insert": "The", "attributes": {"link": true}},
-            {"insert": "a fox jumped."},
-        ]),
-    );
-    expect_result(
         &doc_b,
-        serde_json::json!([
+        json!([
             {"insert": "The", "attributes": {"link": true}},
             {"insert": "a fox jumped."},
         ]),
     );
-    doc_a.check_state_diff_calc_consistency_slow();
-    doc_b.check_state_diff_calc_consistency_slow();
 }
 
 #[test]
 fn redundant_mark_spanning_style_boundaries_creates_no_ops() {
     let doc = init("Hello World");
     mark(&doc, 0..5, Kind::Bold);
-    // This range spans a style boundary, so it genuinely changes 5..11.
     mark(&doc, 0..11, Kind::Bold);
     doc.commit_then_renew();
     let vv = doc.oplog_vv();
 
-    // The whole text is already bold; re-asserting the mark must not record
-    // new ops, even though the range spans multiple style ranges. Every
-    // redundant mark op leaves a pair of style anchors in the container state
-    // forever, permanently slowing down styled reads.
     mark(&doc, 0..11, Kind::Bold);
     doc.commit_then_renew();
     assert_eq!(doc.oplog_vv(), vv);
     expect_result(
         &doc,
-        serde_json::json!([
-            {"insert": "Hello World", "attributes": {"bold": true}},
-        ]),
+        json!([{"insert": "Hello World", "attributes": {"bold": true}}]),
     );
 }
 
@@ -400,9 +344,7 @@ fn redundant_unmark_spanning_style_boundaries_creates_no_ops() {
     assert_eq!(doc.oplog_vv(), vv);
     expect_result(
         &doc,
-        serde_json::json!([
-            {"insert": "Hello World", "attributes": {"bold": false}},
-        ]),
+        json!([{"insert": "Hello World", "attributes": {"bold": false}}]),
     );
 }
 
@@ -413,14 +355,11 @@ fn mark_that_changes_part_of_the_range_still_applies() {
     doc.commit_then_renew();
     let vv = doc.oplog_vv();
 
-    // 0..5 is already bold but 5..11 is not, so this must not be skipped.
     mark(&doc, 0..11, Kind::Bold);
     doc.commit_then_renew();
     assert_ne!(doc.oplog_vv(), vv);
     expect_result(
         &doc,
-        serde_json::json!([
-            {"insert": "Hello World", "attributes": {"bold": true}},
-        ]),
+        json!([{"insert": "Hello World", "attributes": {"bold": true}}]),
     );
 }

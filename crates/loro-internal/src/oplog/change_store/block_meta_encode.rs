@@ -9,6 +9,14 @@ use crate::{change::Change, encoding::value_register::ValueRegister, version::Fr
 
 use super::block_encode::ChangesBlockHeader;
 
+#[inline(always)]
+pub(super) fn unwrap_col<T, E>(res: Result<T, E>) -> T {
+    match res {
+        Ok(v) => v,
+        Err(_) => crate::encoding::columnar_encode_failed(),
+    }
+}
+
 pub(crate) fn encode_changes(
     block: &[Change],
     peer_register: &mut ValueRegister<PeerID>,
@@ -31,22 +39,14 @@ pub(crate) fn encode_changes(
         let is_last = i == block.len() - 1;
         if !is_last {
             loro_common::write_uleb128(&mut lengths_bytes, c.atom_len() as u64);
-            lamport_encoder
-                .append(c.lamport() as i64)
-                .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+            unwrap_col(lamport_encoder.append(c.lamport() as i64));
         }
-        timestamp_encoder
-            .append(c.timestamp())
-            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+        unwrap_col(timestamp_encoder.append(c.timestamp()));
         if let Some(msg) = c.commit_msg.as_ref() {
-            commit_msg_len_encoder
-                .append(msg.len() as u32)
-                .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+            unwrap_col(commit_msg_len_encoder.append(msg.len() as u32));
             commit_msgs.push_str(msg);
         } else {
-            commit_msg_len_encoder
-                .append(0)
-                .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+            unwrap_col(commit_msg_len_encoder.append(0));
         }
 
         let mut dep_on_self = false;
@@ -55,27 +55,17 @@ pub(crate) fn encode_changes(
                 dep_on_self = true;
             } else {
                 let peer_idx = peer_register.register(&dep.peer);
-                encoded_deps
-                    .peer_idx
-                    .append(peer_idx as u32)
-                    .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
-                encoded_deps
-                    .counter
-                    .append(dep.counter as i64)
-                    .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+                unwrap_col(encoded_deps.peer_idx.append(peer_idx as u32));
+                unwrap_col(encoded_deps.counter.append(dep.counter as i64));
             }
         }
 
-        dep_self_encoder
-            .append(dep_on_self)
-            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
-        dep_len_encoder
-            .append(if dep_on_self {
-                c.deps().len() - 1
-            } else {
-                c.deps().len()
-            })
-            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+        unwrap_col(dep_self_encoder.append(dep_on_self));
+        unwrap_col(dep_len_encoder.append(if dep_on_self {
+            c.deps().len() - 1
+        } else {
+            c.deps().len()
+        }));
     }
 
     // TODO: capacity
@@ -83,40 +73,14 @@ pub(crate) fn encode_changes(
     loro_common::write_uleb128(&mut ans, peer_register.vec().len() as u64);
     ans.extend(peer_register.vec().iter().flat_map(|p| p.to_le_bytes()));
     ans.append(&mut lengths_bytes);
-    ans.append(
-        &mut dep_self_encoder
-            .finish()
-            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
-    );
-    ans.append(
-        &mut dep_len_encoder
-            .finish()
-            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
-    );
-    ans.append(
-        &mut encoded_deps
-            .peer_idx
-            .finish()
-            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
-    );
-    ans.append(
-        &mut encoded_deps
-            .counter
-            .finish()
-            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
-    );
-    ans.append(
-        &mut lamport_encoder
-            .finish()
-            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed()),
-    );
+    ans.append(&mut unwrap_col(dep_self_encoder.finish()));
+    ans.append(&mut unwrap_col(dep_len_encoder.finish()));
+    ans.append(&mut unwrap_col(encoded_deps.peer_idx.finish()));
+    ans.append(&mut unwrap_col(encoded_deps.counter.finish()));
+    ans.append(&mut unwrap_col(lamport_encoder.finish()));
 
-    let mut t = timestamp_encoder
-        .finish()
-        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
-    let mut cml = commit_msg_len_encoder
-        .finish()
-        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+    let mut t = unwrap_col(timestamp_encoder.finish());
+    let mut cml = unwrap_col(commit_msg_len_encoder.finish());
     let mut cms = commit_msgs.into_bytes();
     let mut meta = Vec::with_capacity(t.len() + cml.len() + cms.len());
     meta.append(&mut t);
@@ -155,11 +119,13 @@ impl<'a> HeaderColumnCursor<'a> {
             return Err(block_err("Decode block error: invalid peer table"));
         }
         let (peer_bytes, rest) = bytes.split_at(peers_bytes_len);
-        Ok(Self {
+        let cursor = Self {
             bytes: rest,
             peer_bytes,
             peer_num,
-        })
+        };
+        cursor.check_min_len(n_changes)?;
+        Ok(cursor)
     }
 
     fn block_peer(&self) -> PeerID {
@@ -293,7 +259,6 @@ pub(crate) fn decode_changes_header(
     lamport_len: Lamport,
 ) -> LoroResult<ChangesBlockHeader> {
     let mut cursor = HeaderColumnCursor::open(bytes, n_changes)?;
-    cursor.check_min_len(n_changes)?;
     let peers: Vec<PeerID> = cursor
         .peer_bytes
         .chunks_exact(8)
@@ -474,7 +439,6 @@ pub(super) fn decode_change_index_and_lamport_at(
     if target_id.counter < first_counter || target_id.counter >= end_counter {
         return Ok(None);
     }
-    cursor.check_min_len(n_changes)?;
 
     // Fast zero-allocation validation for single-change blocks with zero foreign deps.
     if n_changes == 1 {

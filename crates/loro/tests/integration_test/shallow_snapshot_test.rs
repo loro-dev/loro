@@ -1,9 +1,7 @@
-use std::{
-    borrow::Cow,
-    sync::{atomic::AtomicBool, Arc},
-};
+use std::sync::{atomic::AtomicBool, Arc};
 
 use super::gen_action;
+use crate::common::{from_shallow, from_snapshot, peer, send};
 use loro::{
     cursor::CannotFindRelativePosition, ContainerID, ContainerType, ExpandType, ExportMode,
     Frontiers, LoroDoc, LoroValue, StyleConfig, StyleConfigMap, ID,
@@ -20,10 +18,15 @@ fn bytes_contain(haystack: &[u8], needle: &str) -> bool {
         .any(|w| w == needle.as_bytes())
 }
 
+fn import_bytes(bytes: &[u8]) -> anyhow::Result<LoroDoc> {
+    let doc = LoroDoc::new();
+    doc.import(bytes)?;
+    Ok(doc)
+}
+
 #[test]
 fn state_only_at_concurrent_frontiers_excludes_later_ops() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0)?;
+    let doc = peer(0);
     doc.set_detached_editing(true);
 
     doc.get_list("list").insert(0, "Counter")?;
@@ -43,166 +46,168 @@ fn state_only_at_concurrent_frontiers_excludes_later_ops() -> anyhow::Result<()>
     let expected = doc.get_deep_value();
 
     doc.get_tree("tree").create(Some(root))?;
-    let latest = doc.get_deep_value();
-    assert_ne!(expected, latest);
+    assert_ne!(expected, doc.get_deep_value());
 
     let bytes = doc.export(ExportMode::state_only(Some(&target_frontiers)))?;
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes)?;
-
+    let new_doc = import_bytes(&bytes)?;
     assert_eq!(new_doc.get_deep_value(), expected);
     Ok(())
 }
 
 #[test]
 fn test_gc() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     gen_action(&doc, 123, 32);
     doc.commit();
     let frontiers = doc.oplog_frontiers();
     gen_action(&doc, 123, 10);
     doc.commit();
-    let shallow_bytes = doc.export(loro::ExportMode::shallow_snapshot(&frontiers));
-
-    let new_doc = LoroDoc::new();
-    new_doc.import(&shallow_bytes.unwrap())?;
+    let new_doc = from_shallow(&doc, &frontiers);
     assert_eq!(doc.get_deep_value(), new_doc.get_deep_value());
     Ok(())
 }
 
 #[test]
 fn test_shallow_1() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    doc.get_text("text").insert(0, "1")?;
-    doc.get_text("text").insert(0, "2")?;
-    doc.get_text("text").insert(0, "3")?;
+    let doc = peer(1);
+    let text = doc.get_text("text");
+    for s in ["1", "2", "3"] {
+        text.insert(0, s)?;
+    }
     doc.commit();
     let frontiers = doc.oplog_frontiers();
-    doc.get_text("text").insert(3, "4")?;
+    text.insert(3, "4")?;
     doc.commit();
-    let shallow_bytes = doc.export(loro::ExportMode::shallow_snapshot(&frontiers));
-
-    let new_doc = LoroDoc::new();
-    new_doc.import(&shallow_bytes.unwrap())?;
+    let new_doc = from_shallow(&doc, &frontiers);
     assert_eq!(doc.get_deep_value(), new_doc.get_deep_value());
+    Ok(())
+}
+
+fn check_checkout_before_gc(
+    setup: impl FnOnce(&LoroDoc) -> anyhow::Result<()>,
+    delete: impl FnOnce(&LoroDoc) -> anyhow::Result<()>,
+    verify: impl FnOnce(&LoroDoc),
+) -> anyhow::Result<()> {
+    let doc = peer(1);
+    setup(&doc)?;
+    doc.commit();
+    let frontiers = doc.oplog_frontiers();
+    delete(&doc)?;
+    let new_doc = from_shallow(&doc, &frontiers);
+    new_doc.checkout(&frontiers)?;
+    verify(&new_doc);
     Ok(())
 }
 
 #[test]
 fn test_checkout_to_text_that_were_created_before_gc() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    doc.get_text("text").insert(0, "0")?;
-    doc.get_text("text").insert(0, "1")?;
-    doc.get_text("text").insert(0, "2")?;
-    doc.get_text("text").insert(1, "3")?;
-    doc.commit();
-    let frontiers = doc.oplog_frontiers();
-    doc.get_text("text").delete(0, 3)?;
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot(&frontiers));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap())?;
-    new_doc.checkout(&frontiers)?;
-    assert_eq!(new_doc.get_text("text").to_string(), *"2310");
-    Ok(())
+    check_checkout_before_gc(
+        |doc| {
+            let t = doc.get_text("text");
+            for (pos, ch) in [(0, "0"), (0, "1"), (0, "2"), (1, "3")] {
+                t.insert(pos, ch)?;
+            }
+            Ok(())
+        },
+        |doc| Ok(doc.get_text("text").delete(0, 3)?),
+        |new_doc| assert_eq!(new_doc.get_text("text").to_string(), "2310"),
+    )
 }
 
 #[test]
 fn test_checkout_to_list_that_were_created_before_gc() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    doc.get_list("list").insert(0, 0)?;
-    doc.get_list("list").insert(1, 1)?;
-    doc.get_list("list").insert(2, 2)?;
-    doc.get_list("list").insert(1, 3)?;
-    doc.commit();
-    let frontiers = doc.oplog_frontiers();
-    doc.get_list("list").delete(0, 3)?;
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot(&frontiers));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap())?;
-    new_doc.checkout(&frontiers)?;
-    assert_eq!(
-        new_doc.get_list("list").to_vec(),
-        vec![0.into(), 3.into(), 1.into(), 2.into()]
-    );
-    Ok(())
+    check_checkout_before_gc(
+        |doc| {
+            let l = doc.get_list("list");
+            for (pos, v) in [(0, 0), (1, 1), (2, 2), (1, 3)] {
+                l.insert(pos, v)?;
+            }
+            Ok(())
+        },
+        |doc| Ok(doc.get_list("list").delete(0, 3)?),
+        |new_doc| {
+            assert_eq!(
+                new_doc.get_list("list").to_vec(),
+                vec![0.into(), 3.into(), 1.into(), 2.into()]
+            );
+        },
+    )
 }
 
 #[test]
 fn test_checkout_to_movable_list_that_were_created_before_gc() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    doc.get_movable_list("list").insert(0, 0)?;
-    doc.get_movable_list("list").insert(1, 1)?;
-    doc.get_movable_list("list").insert(2, 2)?;
-    doc.get_movable_list("list").insert(1, 3)?;
-    doc.commit();
-    let frontiers = doc.oplog_frontiers();
-    doc.get_movable_list("list").delete(0, 3)?;
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot(&frontiers));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap())?;
-    new_doc.checkout(&frontiers)?;
-    assert_eq!(
-        new_doc.get_movable_list("list").to_vec(),
-        vec![0.into(), 3.into(), 1.into(), 2.into()]
-    );
-    Ok(())
+    check_checkout_before_gc(
+        |doc| {
+            let l = doc.get_movable_list("list");
+            for (pos, v) in [(0, 0), (1, 1), (2, 2), (1, 3)] {
+                l.insert(pos, v)?;
+            }
+            Ok(())
+        },
+        |doc| Ok(doc.get_movable_list("list").delete(0, 3)?),
+        |new_doc| {
+            assert_eq!(
+                new_doc.get_movable_list("list").to_vec(),
+                vec![0.into(), 3.into(), 1.into(), 2.into()]
+            );
+        },
+    )
 }
 
 #[test]
 fn shallow_on_the_given_version_when_feasible() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     gen_action(&doc, 123, 64);
     doc.commit();
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(1, 31)));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap())?;
+    let bytes = doc.export(ExportMode::shallow_snapshot_since(ID::new(1, 31)))?;
+    let new_doc = import_bytes(&bytes)?;
     assert_eq!(new_doc.shallow_since_vv().get(&1).copied().unwrap(), 31);
     Ok(())
 }
 
+fn assert_shallow_snapshot_roundtrip(
+    shallow_doc: &LoroDoc,
+    shallow_frontiers: &Frontiers,
+    shallow_value: &LoroValue,
+    latest_value: &LoroValue,
+) -> anyhow::Result<LoroDoc> {
+    let restored = from_snapshot(shallow_doc);
+    assert!(restored.is_shallow());
+    assert_eq!(&restored.shallow_since_frontiers(), shallow_frontiers);
+    assert_eq!(&restored.get_deep_value(), latest_value);
+    restored.checkout(shallow_frontiers)?;
+    assert_eq!(&restored.get_deep_value(), shallow_value);
+    restored.checkout_to_latest();
+    assert_eq!(&restored.get_deep_value(), latest_value);
+    Ok(restored)
+}
+
 #[test]
 fn export_snapshot_on_a_shallow_doc() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     gen_action(&doc, 123, 32);
     doc.commit();
 
-    // Get the current frontiers
     let frontiers = doc.oplog_frontiers();
     let old_value = doc.get_deep_value();
     gen_action(&doc, 123, 32);
     doc.commit();
 
-    // Export using shallowSnapshot mode
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot(&frontiers));
-
-    // Import into a new document
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&bytes.unwrap())?;
+    let shallow_doc = from_shallow(&doc, &frontiers);
     assert_eq!(shallow_doc.shallow_since_vv().get(&1).copied().unwrap(), 31);
-    let new_snapshot = shallow_doc.export(loro::ExportMode::Snapshot);
-
-    let new_doc = LoroDoc::new();
-    new_doc.import(&new_snapshot.unwrap())?;
+    let new_doc = assert_shallow_snapshot_roundtrip(
+        &shallow_doc,
+        &frontiers,
+        &old_value,
+        &doc.get_deep_value(),
+    )?;
     assert_eq!(new_doc.shallow_since_vv().get(&1).copied().unwrap(), 31);
-    assert_eq!(new_doc.get_deep_value(), doc.get_deep_value());
-    new_doc.checkout(&frontiers)?;
-    assert_eq!(new_doc.get_deep_value(), old_value);
-    new_doc.checkout_to_latest();
-    assert_eq!(new_doc.get_deep_value(), doc.get_deep_value());
     Ok(())
 }
 
 #[test]
 fn export_snapshot_on_shallow_doc_with_small_tail_updates() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     gen_action(&doc, 123, 32);
     doc.commit();
 
@@ -210,73 +215,53 @@ fn export_snapshot_on_shallow_doc_with_small_tail_updates() -> anyhow::Result<()
     let shallow_value = doc.get_deep_value();
     gen_action(&doc, 456, 4);
     doc.commit();
-    let latest_value = doc.get_deep_value();
 
-    let shallow_bytes = doc.export(loro::ExportMode::shallow_snapshot(&shallow_frontiers))?;
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&shallow_bytes)?;
-
-    let snapshot_from_shallow = shallow_doc.export(loro::ExportMode::Snapshot)?;
-    let restored = LoroDoc::new();
-    restored.import(&snapshot_from_shallow)?;
-
-    assert!(restored.is_shallow());
-    assert_eq!(restored.shallow_since_frontiers(), shallow_frontiers);
-    assert_eq!(restored.get_deep_value(), latest_value);
-    restored.checkout(&shallow_frontiers)?;
-    assert_eq!(restored.get_deep_value(), shallow_value);
+    let shallow_doc = from_shallow(&doc, &shallow_frontiers);
+    assert_shallow_snapshot_roundtrip(
+        &shallow_doc,
+        &shallow_frontiers,
+        &shallow_value,
+        &doc.get_deep_value(),
+    )?;
     Ok(())
 }
 
 #[test]
 fn export_snapshot_on_shallow_doc_with_large_tail_updates() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    let text = doc.get_text("text");
-    text.insert(0, &"a".repeat(64))?;
+    let doc = peer(1);
+    doc.get_text("text").insert(0, &"a".repeat(64))?;
     doc.commit();
 
     let shallow_frontiers = doc.oplog_frontiers();
     let shallow_value = doc.get_deep_value();
-    let shallow_bytes = doc.export(ExportMode::shallow_snapshot(&shallow_frontiers))?;
-
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&shallow_bytes)?;
+    let shallow_doc = from_shallow(&doc, &shallow_frontiers);
     let text = shallow_doc.get_text("text");
     text.delete(0, text.len_unicode())?;
     text.insert(0, &format!("{}{}", "b".repeat(64), "c".repeat(64)))?;
     shallow_doc.commit();
     assert!(shallow_doc.len_ops() > 16);
-    let latest_value = shallow_doc.get_deep_value();
 
-    let snapshot_from_shallow = shallow_doc.export(ExportMode::Snapshot)?;
-    let restored = LoroDoc::new();
-    restored.import(&snapshot_from_shallow)?;
-
-    assert!(restored.is_shallow());
-    assert_eq!(restored.shallow_since_frontiers(), shallow_frontiers);
-    assert_eq!(restored.get_deep_value(), latest_value);
-    restored.checkout(&shallow_frontiers)?;
-    assert_eq!(restored.get_deep_value(), shallow_value);
-    restored.checkout_to_latest();
-    assert_eq!(restored.get_deep_value(), latest_value);
+    assert_shallow_snapshot_roundtrip(
+        &shallow_doc,
+        &shallow_frontiers,
+        &shallow_value,
+        &shallow_doc.get_deep_value(),
+    )?;
     Ok(())
 }
 
 #[test]
 fn test_richtext_gc() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let text = doc.get_text("text");
-    text.insert(0, "1")?; // 0
-    text.insert(0, "2")?; // 1
-    text.insert(0, "3")?; // 2
+    for s in ["1", "2", "3"] {
+        text.insert(0, s)?; // 0, 1, 2
+    }
     text.mark(0..2, "bold", "value")?; // 3, 4
     doc.commit();
     text.insert(3, "456")?; // 5, 6, 7
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(1, 3)));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap())?;
+    let bytes = doc.export(ExportMode::shallow_snapshot_since(ID::new(1, 3)))?;
+    let new_doc = import_bytes(&bytes)?;
     new_doc.checkout(&Frontiers::from(ID::new(1, 4)))?;
     assert_eq!(new_doc.get_text("text").to_string(), "321");
     new_doc.checkout_to_latest();
@@ -286,8 +271,7 @@ fn test_richtext_gc() -> anyhow::Result<()> {
 
 #[test]
 fn import_updates_depend_on_shallow_history_should_raise_error() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     gen_action(&doc, 123, 4);
     doc.commit();
     let doc2 = doc.fork();
@@ -295,39 +279,21 @@ fn import_updates_depend_on_shallow_history_should_raise_error() -> anyhow::Resu
     doc2.commit();
     gen_action(&doc, 123, 2);
     doc.commit();
-    let shallow_snapshot = doc.export(loro::ExportMode::shallow_snapshot(&doc.oplog_frontiers()));
+    let new_doc = from_shallow(&doc, &doc.oplog_frontiers());
     doc.get_text("hello").insert(0, "world").unwrap();
-    doc2.import(
-        &doc.export(loro::ExportMode::Updates {
-            from: Cow::Borrowed(&doc2.oplog_vv()),
-        })
-        .unwrap(),
-    )
-    .unwrap();
-
-    let new_doc = LoroDoc::new();
-    new_doc.import(&shallow_snapshot.unwrap()).unwrap();
+    send(&doc, &doc2);
 
     let ran = Arc::new(AtomicBool::new(false));
     let ran_clone = ran.clone();
     let _sub = new_doc.subscribe_root(Arc::new(move |e| {
         ran_clone.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(e.events.len() == 1);
-        match e.events[0].diff {
-            loro::event::Diff::Text(_) => {}
-            _ => {
-                unreachable!()
-            }
-        }
+        assert!(matches!(e.events[0].diff, loro::event::Diff::Text(_)));
     }));
-    let result = new_doc.import(
-        &doc2
-            .export(loro::ExportMode::updates_owned(new_doc.oplog_vv()))
-            .unwrap(),
-    );
+    let result = new_doc.import(&doc2.export(ExportMode::updates_owned(new_doc.oplog_vv()))?);
     assert!(result.is_err());
     // But updates from doc should be fine ("hello": "world")
-    assert_eq!(new_doc.get_text("hello").to_string(), *"world");
+    assert_eq!(new_doc.get_text("hello").to_string(), "world");
     assert!(ran.load(std::sync::atomic::Ordering::Relaxed));
     Ok(())
 }
@@ -337,132 +303,86 @@ fn the_vv_on_shallow_doc() -> anyhow::Result<()> {
     let doc = LoroDoc::new();
     gen_action(&doc, 0, 10);
     doc.commit();
-    let snapshot = doc.export(loro::ExportMode::shallow_snapshot(&doc.oplog_frontiers()));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&snapshot.unwrap()).unwrap();
+    let new_doc = from_shallow(&doc, &doc.oplog_frontiers());
     assert!(!new_doc.shallow_since_vv().is_empty());
-    assert_eq!(new_doc.oplog_vv(), new_doc.state_vv());
-    assert_eq!(new_doc.oplog_vv(), doc.state_vv());
-    assert_eq!(new_doc.oplog_frontiers(), doc.oplog_frontiers());
-    assert_eq!(new_doc.oplog_frontiers(), new_doc.state_frontiers());
-    assert_eq!(new_doc.get_deep_value(), doc.get_deep_value());
+    let assert_matches = || {
+        assert_eq!(new_doc.oplog_vv(), new_doc.state_vv());
+        assert_eq!(new_doc.oplog_vv(), doc.state_vv());
+        assert_eq!(new_doc.oplog_frontiers(), doc.oplog_frontiers());
+        assert_eq!(new_doc.oplog_frontiers(), new_doc.state_frontiers());
+        assert_eq!(new_doc.get_deep_value(), doc.get_deep_value());
+    };
+    assert_matches();
 
     gen_action(&doc, 0, 10);
     doc.commit();
     let bytes = doc.export(ExportMode::all_updates());
     new_doc.import(&bytes.unwrap()).unwrap();
-    assert_eq!(new_doc.oplog_vv(), new_doc.state_vv());
-    assert_eq!(new_doc.oplog_vv(), doc.state_vv());
-    assert_eq!(new_doc.oplog_frontiers(), doc.oplog_frontiers());
-    assert_eq!(new_doc.oplog_frontiers(), new_doc.state_frontiers());
-    assert_eq!(new_doc.get_deep_value(), doc.get_deep_value());
-
+    assert_matches();
     Ok(())
 }
 
 #[test]
 fn no_event_when_exporting_shallow_snapshot() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     gen_action(&doc, 0, 10);
     doc.commit();
     let _id = doc.subscribe_root(Arc::new(|_diff| {
         panic!("should not emit event");
     }));
-    let _snapshot = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(1, 3)));
+    let _snapshot = doc.export(ExportMode::shallow_snapshot_since(ID::new(1, 3)))?;
     Ok(())
 }
 
-#[test]
-fn test_cursor_that_cannot_be_found_when_exporting_shallow_snapshot() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+fn setup_cursor_doc(commit_before_cursor: bool) -> anyhow::Result<(LoroDoc, loro::cursor::Cursor)> {
+    let doc = peer(1);
     doc.get_text("text").insert(0, "Hello world")?;
+    if commit_before_cursor {
+        doc.commit();
+    }
     let c = doc
         .get_text("text")
         .get_cursor(3, loro::cursor::Side::Left)
         .unwrap();
     doc.get_text("text").delete(0, 5)?;
     doc.commit();
-    let snapshot = doc.export(loro::ExportMode::shallow_snapshot(&doc.oplog_frontiers()));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&snapshot.unwrap())?;
-    let result = new_doc.get_cursor_pos(&c);
-    match result {
-        Ok(v) => {
-            dbg!(v);
-            unreachable!()
-        }
-        Err(CannotFindRelativePosition::HistoryCleared) => {}
-        Err(x) => {
-            dbg!(x);
-            unreachable!()
-        }
-    }
+    Ok((doc, c))
+}
+
+#[test]
+fn test_cursor_that_cannot_be_found_when_exporting_shallow_snapshot() -> anyhow::Result<()> {
+    let (doc, c) = setup_cursor_doc(false)?;
+    let new_doc = from_shallow(&doc, &doc.oplog_frontiers());
+    assert!(matches!(
+        new_doc.get_cursor_pos(&c),
+        Err(CannotFindRelativePosition::HistoryCleared)
+    ));
     Ok(())
 }
 
 #[test]
 fn test_cursor_that_can_be_found_when_exporting_shallow_snapshot() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    doc.get_text("text").insert(0, "Hello world")?;
-    doc.commit();
-    let c = doc
-        .get_text("text")
-        .get_cursor(3, loro::cursor::Side::Left)
-        .unwrap();
-    doc.get_text("text").delete(0, 5)?;
-    doc.commit();
-    let snapshot = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(1, 10)));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&snapshot.unwrap())?;
-    let result = new_doc.get_cursor_pos(&c);
-    match result {
-        Ok(v) => {
-            assert_eq!(v.current.pos, 0);
-        }
-        Err(x) => {
-            dbg!(x);
-            unreachable!()
-        }
-    }
+    let (doc, c) = setup_cursor_doc(true)?;
+    let bytes = doc.export(ExportMode::shallow_snapshot_since(ID::new(1, 10)))?;
+    let new_doc = import_bytes(&bytes)?;
+    assert_eq!(new_doc.get_cursor_pos(&c).unwrap().current.pos, 0);
     Ok(())
 }
 
 #[test]
 fn test_export_shallow_snapshot_from_shallow_doc() -> anyhow::Result<()> {
-    // Create and populate the original document
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     gen_action(&doc, 123, 32);
     doc.commit();
-
-    // Get the current frontiers and create some more actions
     let frontiers = doc.oplog_frontiers();
     gen_action(&doc, 123, 32);
     doc.commit();
 
-    // Export using shallowSnapshot mode
-    let shallow_bytes = doc.export(loro::ExportMode::shallow_snapshot(&frontiers))?;
-
-    // Import into a new document
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&shallow_bytes)?;
-
-    // Attempt to export a shallow snapshot from the shallow document
-    // using frontiers before its shallow version
-    let result = shallow_doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(1, 16)));
-
-    // The export should fail because the requested frontiers are before the shallow version
-    assert!(result.is_err());
-
-    if let Err(e) = result {
-        assert!(matches!(e, loro::LoroEncodeError::FrontiersNotFound(..)));
-    } else {
-        panic!("Expected an error, but got Ok");
-    }
-
+    let shallow_doc = from_shallow(&doc, &frontiers);
+    let err = shallow_doc
+        .export(ExportMode::shallow_snapshot_since(ID::new(1, 16)))
+        .expect_err("frontiers before shallow version must error");
+    assert!(matches!(err, loro::LoroEncodeError::FrontiersNotFound(..)));
     Ok(())
 }
 
@@ -476,8 +396,7 @@ fn test_export_shallow_snapshot_from_shallow_doc() -> anyhow::Result<()> {
 /// rejects any mixed dependency set that directly touches the shallow root.
 #[test]
 fn shallow_doc_accepts_cross_peer_op_whose_deps_include_boundary() -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(9)?;
+    let source = peer(9);
     source.get_text("t").insert(0, "r")?;
     source.commit();
     source.get_text("t").insert(1, "o")?;
@@ -496,9 +415,7 @@ fn shallow_doc_accepts_cross_peer_op_whose_deps_include_boundary() -> anyhow::Re
         .expect("fixture must have one retained post-root dependency");
     let before_incoming = source.oplog_vv();
 
-    let shallow = source.export(ExportMode::shallow_snapshot(&shallow_root))?;
-    let s = LoroDoc::new();
-    s.import(&shallow)?;
+    let s = from_shallow(&source, &shallow_root);
     assert!(
         !s.shallow_since_vv().is_empty(),
         "test setup must produce a real shallow trim"
@@ -551,6 +468,22 @@ fn shallow_doc_accepts_cross_peer_op_whose_deps_include_boundary() -> anyhow::Re
     Ok(())
 }
 
+fn doc_with_deleted_styled_text(
+    initial: &str,
+    secret: &str,
+) -> anyhow::Result<(LoroDoc, Frontiers)> {
+    let doc = peer(1);
+    let text = doc.get_text("text");
+    text.insert(0, initial)?;
+    let len = initial.chars().count();
+    text.mark(0..len, "comment", LoroValue::String(secret.into()))?;
+    doc.commit();
+    let root_frontiers = doc.oplog_frontiers();
+    text.delete(0, len)?;
+    doc.commit();
+    Ok((doc, root_frontiers))
+}
+
 /// Shallow snapshots are documented as a content-redaction mechanism: exporting at the
 /// current frontiers is supposed to drop the trimmed history, leaving only the live state.
 /// The value of a rich-text style op whose whole range has been deleted must be dropped
@@ -562,29 +495,15 @@ fn shallow_snapshot_drops_deleted_text_and_dead_style_values() -> anyhow::Result
     const SECRET_STYLE_VALUE: &str = "SECRET-STYLE-VALUE-e5f1";
     const SECRET_TEXT: &str = "SECRET-TEXT-a7b2";
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    let text = doc.get_text("text");
-    text.insert(0, SECRET_TEXT)?;
-    let len = SECRET_TEXT.chars().count();
-    text.mark(
-        0..len,
-        "comment",
-        LoroValue::String(SECRET_STYLE_VALUE.into()),
-    )?;
-    doc.commit();
-
-    text.delete(0, len)?;
-    doc.commit();
+    let (doc, _) = doc_with_deleted_styled_text(SECRET_TEXT, SECRET_STYLE_VALUE)?;
 
     // Both secrets are unreachable through every read API.
-    assert_eq!(text.to_string(), "");
+    assert_eq!(doc.get_text("text").to_string(), "");
     let live_state = format!("{:?}", doc.get_deep_value());
     assert!(!live_state.contains(SECRET_TEXT));
     assert!(!live_state.contains(SECRET_STYLE_VALUE));
 
     let shallow = doc.export(ExportMode::shallow_snapshot(&doc.oplog_frontiers()))?;
-
     assert!(
         !bytes_contain(&shallow, SECRET_TEXT),
         "deleted text content must not survive a shallow snapshot"
@@ -596,17 +515,60 @@ fn shallow_snapshot_drops_deleted_text_and_dead_style_values() -> anyhow::Result
 
     // Re-export from the imported shallow doc (the reuse-existing-root-bytes path)
     // must stay clean and importable.
-    let imported = LoroDoc::new();
-    imported.import(&shallow)?;
+    let imported = import_bytes(&shallow)?;
     let reexported = imported.export(ExportMode::shallow_snapshot(&imported.oplog_frontiers()))?;
     assert!(
         !bytes_contain(&reexported, SECRET_STYLE_VALUE),
         "style value must not survive re-export of an imported shallow snapshot"
     );
-    let imported_again = LoroDoc::new();
-    imported_again.import(&reexported)?;
+    let imported_again = import_bytes(&reexported)?;
     assert_eq!(imported_again.get_deep_value(), doc.get_deep_value());
+    Ok(())
+}
 
+fn hl_style_cfg(expand: ExpandType) -> StyleConfigMap {
+    let mut map = StyleConfigMap::new();
+    map.insert("hl".into(), StyleConfig { expand });
+    map
+}
+
+fn assert_collapsed_style_roundtrip(
+    expand: ExpandType,
+    style_val: &str,
+    expect_kept: bool,
+) -> anyhow::Result<()> {
+    let a = peer(1);
+    a.config_text_style(hl_style_cfg(expand));
+    let ta = a.get_text("text");
+    ta.insert(0, "abcd")?;
+    ta.mark(1..3, "hl", LoroValue::String(style_val.into()))?;
+    a.commit();
+    ta.delete(1, 2)?;
+    a.commit();
+
+    let bytes = a.export(ExportMode::shallow_snapshot(&a.oplog_frontiers()))?;
+    if !expect_kept {
+        assert!(
+            !bytes_contain(&bytes, style_val),
+            "expand={expand:?}: dead style value must be redacted"
+        );
+    }
+
+    let b = LoroDoc::new();
+    b.config_text_style(hl_style_cfg(expand));
+    b.import(&bytes)?;
+
+    // Typing into the collapsed range picks up live styles (or stays clean when redacted).
+    ta.insert(1, "x")?;
+    a.commit();
+    send(&a, &b);
+
+    let rendered_a = format!("{:?}", ta.get_richtext_value());
+    let rendered_b = format!("{:?}", b.get_text("text").get_richtext_value());
+    assert_eq!(rendered_a, rendered_b, "expand={expand:?}");
+    if expect_kept {
+        assert!(rendered_b.contains(style_val));
+    }
     Ok(())
 }
 
@@ -615,46 +577,7 @@ fn shallow_snapshot_drops_deleted_text_and_dead_style_values() -> anyhow::Result
 /// kept, and both replicas must agree after typing into the collapsed range.
 #[test]
 fn shallow_snapshot_keeps_live_both_expand_style_value() -> anyhow::Result<()> {
-    fn cfg() -> StyleConfigMap {
-        let mut map = StyleConfigMap::new();
-        map.insert(
-            "hl".into(),
-            StyleConfig {
-                expand: ExpandType::Both,
-            },
-        );
-        map
-    }
-
-    let a = LoroDoc::new();
-    a.set_peer_id(1)?;
-    a.config_text_style(cfg());
-    let ta = a.get_text("text");
-    ta.insert(0, "abcd")?;
-    ta.mark(1..3, "hl", LoroValue::String("BOTH-EXPAND-VALUE".into()))?;
-    a.commit();
-    ta.delete(1, 2)?;
-    a.commit();
-
-    let bytes = a.export(ExportMode::shallow_snapshot(&a.oplog_frontiers()))?;
-
-    // The value's survival is asserted semantically below: after typing into
-    // the collapsed range, the shallow replica must re-apply it.
-    let b = LoroDoc::new();
-    b.config_text_style(cfg());
-    b.import(&bytes)?;
-
-    // Typing into the collapsed range picks the style back up on both replicas.
-    let vv = a.oplog_vv();
-    ta.insert(1, "x")?;
-    a.commit();
-    b.import(&a.export(ExportMode::updates(&vv))?)?;
-
-    let rendered_a = format!("{:?}", ta.get_richtext_value());
-    let rendered_b = format!("{:?}", b.get_text("text").get_richtext_value());
-    assert_eq!(rendered_a, rendered_b);
-    assert!(rendered_b.contains("BOTH-EXPAND-VALUE"));
-    Ok(())
+    assert_collapsed_style_roundtrip(ExpandType::Both, "BOTH-EXPAND-VALUE", true)
 }
 
 /// A style that is alive at the requested shallow root and only dies in the
@@ -662,22 +585,9 @@ fn shallow_snapshot_keeps_live_both_expand_style_value() -> anyhow::Result<()> {
 /// root and must render it. Re-exporting at the tip then drops it.
 #[test]
 fn shallow_snapshot_keeps_style_alive_at_root_and_redacts_on_reexport() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    let text = doc.get_text("text");
-    text.insert(0, "hello")?;
-    text.mark(0..5, "comment", LoroValue::String("KEEP-ME-42".into()))?;
-    doc.commit();
-    let root_frontiers = doc.oplog_frontiers();
-    text.delete(0, 5)?;
-    doc.commit();
+    let (doc, root_frontiers) = doc_with_deleted_styled_text("hello", "KEEP-ME-42")?;
 
-    // The value's retention is asserted semantically below: the imported doc
-    // checks out back to the root and must render the style.
-    let bytes = doc.export(ExportMode::shallow_snapshot(&root_frontiers))?;
-
-    let imported = LoroDoc::new();
-    imported.import(&bytes)?;
+    let imported = from_shallow(&doc, &root_frontiers);
     assert_eq!(imported.get_text("text").to_string(), "");
     imported.checkout(&root_frontiers)?;
     let styled = format!("{:?}", imported.get_text("text").get_richtext_value());
@@ -696,24 +606,13 @@ fn shallow_snapshot_keeps_style_alive_at_root_and_redacts_on_reexport() -> anyho
 /// redacted with the same pair set.
 #[test]
 fn shallow_snapshot_with_latest_state_bytes_redacts_dead_style_values() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    let text = doc.get_text("text");
-    text.insert(0, "secret")?;
-    text.mark(
-        0..6,
-        "comment",
-        LoroValue::String("SECRET-STYLE-9d3c".into()),
-    )?;
-    doc.commit();
-    text.delete(0, 6)?;
-    doc.commit();
+    let (doc, _) = doc_with_deleted_styled_text("secret", "SECRET-STYLE-9d3c")?;
     let start = doc.oplog_frontiers();
 
     // Make the latest text state differ from the root state so its entry
     // survives `remove_same` and must be redacted via the whitelist, and push
     // the retained-op count above the no-latest-state threshold.
-    text.insert(0, "later")?;
+    doc.get_text("text").insert(0, "later")?;
     let list = doc.get_list("filler");
     for i in 0..300 {
         list.push(i)?;
@@ -722,31 +621,17 @@ fn shallow_snapshot_with_latest_state_bytes_redacts_dead_style_values() -> anyho
 
     let bytes = doc.export(ExportMode::shallow_snapshot(&start))?;
     assert!(!bytes_contain(&bytes, "SECRET-STYLE-9d3c"));
-
-    let imported = LoroDoc::new();
-    imported.import(&bytes)?;
-    assert_eq!(imported.get_deep_value(), doc.get_deep_value());
+    assert_eq!(import_bytes(&bytes)?.get_deep_value(), doc.get_deep_value());
     Ok(())
 }
 
 #[test]
 fn state_only_snapshot_redacts_dead_style_values() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
-    let text = doc.get_text("text");
-    text.insert(0, "abc")?;
-    text.mark(0..3, "comment", LoroValue::String("SECRET-SO-77".into()))?;
-    doc.commit();
-    text.delete(0, 3)?;
-    doc.commit();
-
+    let (doc, _) = doc_with_deleted_styled_text("abc", "SECRET-SO-77")?;
     let f = doc.oplog_frontiers();
     let bytes = doc.export(ExportMode::state_only(Some(&f)))?;
     assert!(!bytes_contain(&bytes, "SECRET-SO-77"));
-
-    let imported = LoroDoc::new();
-    imported.import(&bytes)?;
-    assert_eq!(imported.get_text("text").to_string(), "");
+    assert_eq!(import_bytes(&bytes)?.get_text("text").to_string(), "");
     Ok(())
 }
 
@@ -756,43 +641,20 @@ fn state_only_snapshot_redacts_dead_style_values() -> anyhow::Result<()> {
 #[test]
 fn shallow_snapshot_redacts_dead_styles_for_all_non_both_expands() -> anyhow::Result<()> {
     for expand in [ExpandType::After, ExpandType::Before, ExpandType::None] {
-        let cfg = || {
-            let mut map = StyleConfigMap::new();
-            map.insert("hl".into(), StyleConfig { expand });
-            map
-        };
-
-        let a = LoroDoc::new();
-        a.set_peer_id(1)?;
-        a.config_text_style(cfg());
-        let ta = a.get_text("text");
-        ta.insert(0, "abcd")?;
-        ta.mark(1..3, "hl", LoroValue::String("SECRET-EXP-11".into()))?;
-        a.commit();
-        ta.delete(1, 2)?;
-        a.commit();
-
-        let bytes = a.export(ExportMode::shallow_snapshot(&a.oplog_frontiers()))?;
-        assert!(
-            !bytes_contain(&bytes, "SECRET-EXP-11"),
-            "expand={expand:?}: dead style value must be redacted"
-        );
-
-        let b = LoroDoc::new();
-        b.config_text_style(cfg());
-        b.import(&bytes)?;
-
-        let vv = a.oplog_vv();
-        ta.insert(1, "x")?;
-        a.commit();
-        b.import(&a.export(ExportMode::updates(&vv))?)?;
-        assert_eq!(
-            format!("{:?}", ta.get_richtext_value()),
-            format!("{:?}", b.get_text("text").get_richtext_value()),
-            "expand={expand:?}"
-        );
+        assert_collapsed_style_roundtrip(expand, "SECRET-EXP-11", false)?;
     }
     Ok(())
+}
+
+fn export_fast_and_checkout_shallow(
+    doc: &LoroDoc,
+    f: &Frontiers,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let fast = doc.export(ExportMode::shallow_snapshot(f))?;
+    doc.checkout(&Frontiers::default())?;
+    let old = doc.export(ExportMode::shallow_snapshot(f))?;
+    doc.checkout_to_latest();
+    Ok((fast, old))
 }
 
 /// The forward-replay fast path (attached doc at latest) and the checkout
@@ -801,8 +663,7 @@ fn shallow_snapshot_redacts_dead_styles_for_all_non_both_expands() -> anyhow::Re
 /// They are not required to be byte-identical.
 #[test]
 fn shallow_export_forward_replay_matches_checkout_path() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
 
     // Phase 1 (before the shallow root F): content on every container type,
     // plus an accessed-but-op-less root container and a text whose content is
@@ -836,13 +697,7 @@ fn shallow_export_forward_replay_matches_checkout_path() -> anyhow::Result<()> {
     movable.mov(0, 1)?;
     doc.commit();
 
-    // Fast path: attached, state at latest -> forward replay.
-    let fast = doc.export(ExportMode::shallow_snapshot(&f))?;
-    // Checkout path: detach at an older version so state_frontiers differs
-    // from the latest frontiers.
-    doc.checkout(&Frontiers::default())?;
-    let old = doc.export(ExportMode::shallow_snapshot(&f))?;
-    doc.checkout_to_latest();
+    let (fast, old) = export_fast_and_checkout_shallow(&doc, &f)?;
 
     // Full metadata and retained history must match, not just the state.
     let fast_meta = LoroDoc::decode_import_blob_meta(&fast, false)?;
@@ -860,10 +715,8 @@ fn shallow_export_forward_replay_matches_checkout_path() -> anyhow::Result<()> {
         format!("{:?}", old_meta.partial_end_vv)
     );
 
-    let fast_doc = LoroDoc::new();
-    fast_doc.import(&fast)?;
-    let old_doc = LoroDoc::new();
-    old_doc.import(&old)?;
+    let fast_doc = import_bytes(&fast)?;
+    let old_doc = import_bytes(&old)?;
 
     assert_eq!(fast_doc.get_deep_value(), doc.get_deep_value(), "forward");
     assert_eq!(old_doc.get_deep_value(), doc.get_deep_value(), "checkout");
@@ -913,8 +766,7 @@ fn shallow_export_deleted_root_containers_match_checkout_path() -> anyhow::Resul
     for with_overlay in [false, true] {
         // `doomed_before` is deleted before F; `doomed_after` is deleted after
         // F but has content at F that must survive in the root state.
-        let doc = LoroDoc::new();
-        doc.set_peer_id(1)?;
+        let doc = peer(1);
         doc.get_text("doomed_before").insert(0, "secret")?;
         doc.get_text("doomed_after").insert(0, "at-f-content")?;
         doc.get_map("kept").insert("before", 1)?;
@@ -941,10 +793,7 @@ fn shallow_export_deleted_root_containers_match_checkout_path() -> anyhow::Resul
         doc.delete_root_container(ContainerID::new_root("doomed_after", ContainerType::Text));
         doc.commit();
 
-        let fast = doc.export(ExportMode::shallow_snapshot(&f))?;
-        doc.checkout(&Frontiers::default())?;
-        let slow = doc.export(ExportMode::shallow_snapshot(&f))?;
-        doc.checkout_to_latest();
+        let (fast, slow) = export_fast_and_checkout_shallow(&doc, &f)?;
 
         let fast_doc = LoroDoc::from_snapshot(&fast)?;
         let slow_doc = LoroDoc::from_snapshot(&slow)?;

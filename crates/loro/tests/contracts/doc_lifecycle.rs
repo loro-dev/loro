@@ -1,21 +1,37 @@
-use crate::common::deep_json;
+use crate::common::{deep_json, peer};
 use std::sync::{Arc, Mutex};
 
 use loro::{
     CommitOptions, ContainerTrait, ContainerType, EncodedBlobMode, EventTriggerKind, ExportMode,
-    Frontiers, IdSpan, Index, LoroDoc, LoroList, LoroMovableList, LoroResult, LoroText,
+    Frontiers, IdSpan, Index, JsonSchema, LoroDoc, LoroList, LoroMovableList, LoroResult, LoroText,
     TreeParentId, VersionVector, ID,
 };
 use pretty_assertions::assert_eq;
+use serde_json::Value;
+
+fn import_new(bytes: &[u8]) -> anyhow::Result<LoroDoc> {
+    let doc = LoroDoc::new();
+    doc.import(bytes)?;
+    Ok(doc)
+}
+
+fn assert_json_updates_eq(
+    input: impl TryInto<JsonSchema, Error = impl std::fmt::Debug>,
+    expected: &Value,
+) -> anyhow::Result<()> {
+    let doc = LoroDoc::new();
+    doc.import_json_updates(input)?;
+    assert_eq!(deep_json(&doc), *expected);
+    Ok(())
+}
 
 fn make_lifecycle_doc(peer_id: u64) -> LoroResult<(LoroDoc, Frontiers)> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(peer_id)?;
+    let doc = peer(peer_id);
 
     let root = doc.get_map("root");
     root.insert("title", "alpha")?;
-    let body = root.insert_container("body", LoroText::new())?;
-    body.insert(0, "hello")?;
+    root.insert_container("body", LoroText::new())?
+        .insert(0, "hello")?;
 
     let items = root.insert_container("items", LoroList::new())?;
     items.push("one")?;
@@ -156,8 +172,7 @@ fn checkout_detach_attach_fork_paths_and_frontiers_follow_contract() -> anyhow::
         Some(&Index::Key("body".into()))
     );
 
-    let foreign = LoroDoc::new();
-    foreign.set_peer_id(32)?;
+    let foreign = peer(32);
     foreign.get_text("foreign").insert(0, "x")?;
     foreign.commit();
     assert!(doc.frontiers_to_vv(&foreign.state_frontiers()).is_none());
@@ -186,8 +201,7 @@ fn checkout_detach_attach_fork_paths_and_frontiers_follow_contract() -> anyhow::
     doc.try_attach().unwrap();
     assert!(!doc.is_detached());
 
-    let body_text =
-        LoroText::try_from_container(body_container.clone()).expect("body should be text");
+    let body_text = LoroText::try_from_container(body_container).expect("body should be text");
     body_text.insert(5, "!")?;
     doc.commit();
     let v2 = doc.state_frontiers();
@@ -216,8 +230,7 @@ fn checkout_detach_attach_fork_paths_and_frontiers_follow_contract() -> anyhow::
 
 #[test]
 fn storage_blobs_json_updates_and_batch_import_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(41)?;
+    let doc = peer(41);
     doc.set_change_merge_interval(0);
 
     let root = doc.get_map("root");
@@ -239,8 +252,7 @@ fn storage_blobs_json_updates_and_batch_import_follow_contract() -> anyhow::Resu
     doc.commit_with(CommitOptions::default().timestamp(22));
     let v2 = doc.state_frontiers();
     assert_eq!(doc.frontiers_to_vv(&v2).unwrap(), doc.oplog_vv());
-    let expected_v1_doc = doc.fork_at(&v1)?;
-    let expected_v1_json = deep_json(&expected_v1_doc);
+    let expected_v1_json = deep_json(&doc.fork_at(&v1)?);
 
     let snapshot = doc.export(ExportMode::Snapshot)?;
     let snapshot_meta = LoroDoc::decode_import_blob_meta(&snapshot, true)?;
@@ -268,10 +280,10 @@ fn storage_blobs_json_updates_and_batch_import_follow_contract() -> anyhow::Resu
     assert_eq!(updates_meta.mode, EncodedBlobMode::Updates);
     assert_eq!(updates_meta.partial_end_vv, doc.oplog_vv());
 
-    let peer = doc.peer_id();
-    let end_counter = *doc.oplog_vv().get(&peer).expect("peer should exist");
+    let peer_id = doc.peer_id();
+    let end_counter = *doc.oplog_vv().get(&peer_id).expect("peer should exist");
     let updates_range = doc.export(ExportMode::updates_in_range(vec![IdSpan::new(
-        peer,
+        peer_id,
         0,
         end_counter,
     )]))?;
@@ -279,29 +291,20 @@ fn storage_blobs_json_updates_and_batch_import_follow_contract() -> anyhow::Resu
     assert_eq!(updates_range_meta.mode, EncodedBlobMode::Updates);
     assert_eq!(updates_range_meta.partial_end_vv, doc.oplog_vv());
 
-    let snapshot_doc = LoroDoc::from_snapshot(&snapshot)?;
-    assert_eq!(deep_json(&snapshot_doc), deep_json(&doc));
+    let expected_latest = deep_json(&doc);
+    assert_eq!(
+        deep_json(&LoroDoc::from_snapshot(&snapshot)?),
+        expected_latest
+    );
 
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&shallow)?;
+    let shallow_doc = import_new(&shallow)?;
     assert!(shallow_doc.is_shallow());
     assert_eq!(shallow_doc.shallow_since_frontiers(), v1);
 
-    let state_only_doc = LoroDoc::new();
-    state_only_doc.import(&state_only)?;
-    assert_eq!(deep_json(&state_only_doc), expected_v1_json);
-
-    let snapshot_at_doc = LoroDoc::new();
-    snapshot_at_doc.import(&snapshot_at)?;
-    assert_eq!(deep_json(&snapshot_at_doc), expected_v1_json);
-
-    let updates_doc = LoroDoc::new();
-    updates_doc.import(&updates)?;
-    assert_eq!(deep_json(&updates_doc), deep_json(&doc));
-
-    let updates_range_doc = LoroDoc::new();
-    updates_range_doc.import(&updates_range)?;
-    assert_eq!(deep_json(&updates_range_doc), deep_json(&doc));
+    assert_eq!(deep_json(&import_new(&state_only)?), expected_v1_json);
+    assert_eq!(deep_json(&import_new(&snapshot_at)?), expected_v1_json);
+    assert_eq!(deep_json(&import_new(&updates)?), expected_latest);
+    assert_eq!(deep_json(&import_new(&updates_range)?), expected_latest);
 
     let start = VersionVector::default();
     let end = doc.oplog_vv();
@@ -313,34 +316,21 @@ fn storage_blobs_json_updates_and_batch_import_follow_contract() -> anyhow::Resu
     assert!(uncompressed.peers.is_none());
 
     let compressed_json = serde_json::to_string(&compressed)?;
-    let parsed_from_str: loro::JsonSchema = compressed_json.as_str().try_into()?;
+    let parsed_from_str: JsonSchema = compressed_json.as_str().try_into()?;
     assert_eq!(parsed_from_str.changes.len(), compressed.changes.len());
 
-    let compressed_doc = LoroDoc::new();
-    compressed_doc.import_json_updates(compressed.clone())?;
-    assert_eq!(deep_json(&compressed_doc), deep_json(&doc));
-
-    let compressed_doc_from_string = LoroDoc::new();
-    compressed_doc_from_string.import_json_updates(compressed_json.clone())?;
-    assert_eq!(deep_json(&compressed_doc_from_string), deep_json(&doc));
-
     let uncompressed_json = serde_json::to_string(&uncompressed)?;
-    let uncompressed_doc = LoroDoc::new();
-    uncompressed_doc.import_json_updates(uncompressed.clone())?;
-    assert_eq!(deep_json(&uncompressed_doc), deep_json(&doc));
+    assert_json_updates_eq(compressed, &expected_latest)?;
+    assert_json_updates_eq(compressed_json, &expected_latest)?;
+    assert_json_updates_eq(uncompressed, &expected_latest)?;
+    assert_json_updates_eq(uncompressed_json, &expected_latest)?;
 
-    let uncompressed_doc_from_string = LoroDoc::new();
-    uncompressed_doc_from_string.import_json_updates(uncompressed_json.clone())?;
-    assert_eq!(deep_json(&uncompressed_doc_from_string), deep_json(&doc));
-
-    let doc_1 = LoroDoc::new();
-    doc_1.set_peer_id(1)?;
+    let doc_1 = peer(1);
     doc_1.set_change_merge_interval(0);
     doc_1.get_text("text").insert(0, "Hello world!")?;
     doc_1.commit();
 
-    let doc_2 = LoroDoc::new();
-    doc_2.set_peer_id(2)?;
+    let doc_2 = peer(2);
     doc_2.set_change_merge_interval(0);
     doc_2.get_text("text").insert(0, "Hello world!")?;
     doc_2.commit();
@@ -354,19 +344,14 @@ fn storage_blobs_json_updates_and_batch_import_follow_contract() -> anyhow::Resu
     let blob23 = doc_2.export(ExportMode::updates_in_range(vec![IdSpan::new(2, 6, 12)]))?;
 
     let batch_doc = LoroDoc::new();
-    let status = batch_doc.import_batch(&[
-        blob11.clone(),
-        blob13.clone(),
-        blob21.clone(),
-        blob23.clone(),
-    ])?;
+    let status = batch_doc.import_batch(&[blob11, blob13, blob21, blob23])?;
     assert_eq!(status.success.get(&1), Some(&(0, 5)));
     assert_eq!(status.success.get(&2), Some(&(0, 5)));
     let pending = status.pending.expect("expected pending ranges");
     assert_eq!(pending.get(&1), Some(&(6, 12)));
     assert_eq!(pending.get(&2), Some(&(6, 12)));
 
-    let status = batch_doc.import_batch(&[blob12.clone(), blob22.clone()])?;
+    let status = batch_doc.import_batch(&[blob12, blob22])?;
     assert!(status.pending.is_none());
     assert_eq!(
         batch_doc.get_text("text").to_string(),

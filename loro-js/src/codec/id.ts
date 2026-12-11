@@ -1,11 +1,15 @@
 import { ByteReader, ByteWriter } from "./bytes";
-import { LoroDecodeError, LoroEncodeError } from "./errors";
+import { LoroDecodeError } from "./errors";
+import {
+  I32_MAX,
+  I32_MIN,
+  assertEncodeInt,
+  assertEncodeU64,
+  decodePostcard,
+  encodePostcard,
+} from "./internal";
 import { PostcardReader, PostcardWriter } from "./postcard";
 import type { Id } from "./types";
-
-const I32_MIN = -0x8000_0000;
-const I32_MAX = 0x7fff_ffff;
-const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 export function decodeChangeBlockKey(bytes: Uint8Array): Id {
   if (bytes.length !== 12) {
@@ -40,23 +44,14 @@ export function writePostcardId(writer: PostcardWriter, id: Id): void {
 }
 
 export function decodePostcardId(bytes: Uint8Array): Id {
-  const reader = new PostcardReader(bytes);
-  const id = readPostcardId(reader);
-  reader.assertEnd();
-  return id;
+  return decodePostcard(bytes, readPostcardId);
 }
 
 export function encodePostcardId(id: Id): Uint8Array {
-  const writer = new PostcardWriter();
-  writePostcardId(writer, id);
-  return writer.toUint8Array();
+  return encodePostcard(id, writePostcardId);
 }
 
 export function assertId(id: Id): void {
-  if (id.peer < 0n || id.peer > U64_MAX) {
-    throw new LoroEncodeError(`peer ID is out of range: ${id.peer}`);
-  }
-  if (!Number.isSafeInteger(id.counter) || id.counter < I32_MIN || id.counter > I32_MAX) {
-    throw new LoroEncodeError(`ID counter is out of range: ${id.counter}`);
-  }
+  assertEncodeU64(id.peer, "peer ID");
+  assertEncodeInt(id.counter, I32_MIN, I32_MAX, "ID counter");
 }

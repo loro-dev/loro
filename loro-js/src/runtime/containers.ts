@@ -6,6 +6,14 @@ import {
 import { PostcardReader, PostcardWriter } from "../codec/postcard";
 import type { ContainerId as CodecContainerId, Id as CodecId } from "../codec/types";
 import { formatContainerId, formatTreeId, parseContainerId } from "./ids";
+import {
+  compareBytes,
+  compareIds,
+  compareWriters,
+  deepValuesEqual,
+  diffUnicodeScalars,
+  sameOptionalId,
+} from "./internal";
 import type { LoroDoc } from "./document";
 import { fractionalIndexBetween, fractionalIndexesBetween } from "./fractional-index";
 import { MovableListState, type MovableElement } from "./movable-list";
@@ -514,18 +522,7 @@ export class LoroList<T = unknown> extends LoroContainer {
     ids: readonly CodecId[],
     lamports: readonly number[],
   ): void {
-    const elements = values.map((value, index) => {
-      const id = ids[index]!;
-      const lamport = lamports[index]!;
-      return {
-        value,
-        id,
-        lamport,
-        deleted: false,
-        originLeft: undefined,
-        originRight: undefined,
-      };
-    });
+    const elements = buildSequenceElements(values, ids, lamports);
     this._sequence.insertAtVisible(position, elements);
     this._bindChildren(elements);
   }
@@ -537,29 +534,12 @@ export class LoroList<T = unknown> extends LoroContainer {
     lamports: readonly number[],
     causalVersion: CausalVersion,
   ): void {
-    const elements: SequenceElement[] = values.map((value, index) => {
-      const id = ids[index]!;
-      const elementLamport = lamports[index]!;
-      return {
-        value,
-        id,
-        lamport: elementLamport,
-        deleted: false,
-        originLeft: undefined,
-        originRight: undefined,
-      };
-    });
+    const elements = buildSequenceElements(values, ids, lamports);
     insertFugueElements(this._sequence, position, elements, causalVersion);
     this._bindChildren(elements);
   }
 
   _deleteIdSpan(startId: CodecId, length: number, deletedBy?: CodecId): void {
-    if (Math.abs(length) === 1) {
-      const element = this._sequence.findById(startId);
-      if (element === undefined) return;
-      this._sequence.deleteElement(element, deletedBy);
-      return;
-    }
     this._sequence.deleteIdSpan(startId, length, deletedBy);
   }
 
@@ -718,9 +698,6 @@ class TextSequenceSpan extends SequenceSpan<TextElement> {
   #deletedBits = 0;
   #retained: Map<number, PackedTextElement> | undefined;
   #deletedBy: Map<number, CodecId[]> | undefined;
-  #attributes: Map<number, Map<string, RuntimeValue>> | undefined;
-  #attributeMeta: Map<number, Map<string, TextStyleMeta>> | undefined;
-  #attributeHistory: Map<number, Map<string, TextStyleMeta[]>> | undefined;
 
   static fromText(
     text: string,
@@ -765,17 +742,6 @@ class TextSequenceSpan extends SequenceSpan<TextElement> {
       );
       if (element.deleted) span.#deletedBits |= 2 ** offset;
       span.#deletedBy = setOffsetMap(span.#deletedBy, offset, element.deletedBy);
-      span.#attributes = setOffsetMap(span.#attributes, offset, element.attributes);
-      span.#attributeMeta = setOffsetMap(
-        span.#attributeMeta,
-        offset,
-        element.attributeMeta,
-      );
-      span.#attributeHistory = setOffsetMap(
-        span.#attributeHistory,
-        offset,
-        element.attributeHistory,
-      );
       span.retain(offset, element);
     }
     span.#deletedBits >>>= 0;
@@ -889,9 +855,6 @@ class TextSequenceSpan extends SequenceSpan<TextElement> {
     const mask = length === 32 ? 0xffff_ffff : 2 ** length - 1;
     output.#deletedBits = (this.#deletedBits >>> start) & mask;
     output.#deletedBy = copyOffsetMap(this.#deletedBy, start, end);
-    output.#attributes = copyOffsetMap(this.#attributes, start, end);
-    output.#attributeMeta = copyOffsetMap(this.#attributeMeta, start, end);
-    output.#attributeHistory = copyOffsetMap(this.#attributeHistory, start, end);
     return output;
   }
 
@@ -931,17 +894,6 @@ class TextSequenceSpan extends SequenceSpan<TextElement> {
     this.#deletedBits = (this.#deletedBits | (other.#deletedBits * 2 ** oldLength)) >>> 0;
     this.#length += other.length;
     this.#deletedBy = appendOffsetMap(this.#deletedBy, other.#deletedBy, oldLength);
-    this.#attributes = appendOffsetMap(this.#attributes, other.#attributes, oldLength);
-    this.#attributeMeta = appendOffsetMap(
-      this.#attributeMeta,
-      other.#attributeMeta,
-      oldLength,
-    );
-    this.#attributeHistory = appendOffsetMap(
-      this.#attributeHistory,
-      other.#attributeHistory,
-      oldLength,
-    );
     return true;
   }
 
@@ -1025,36 +977,6 @@ class TextSequenceSpan extends SequenceSpan<TextElement> {
 
   setDeletedByAt(offset: number, ids: CodecId[] | undefined): void {
     this.#deletedBy = setOffsetMap(this.#deletedBy, offset, ids);
-  }
-
-  attributesAt(offset: number): Map<string, RuntimeValue> | undefined {
-    return this.#attributes?.get(offset);
-  }
-
-  setAttributesAt(offset: number, value: Map<string, RuntimeValue> | undefined): void {
-    this.#attributes = setOffsetMap(this.#attributes, offset, value);
-  }
-
-  attributeMetaAt(offset: number): Map<string, TextStyleMeta> | undefined {
-    return this.#attributeMeta?.get(offset);
-  }
-
-  setAttributeMetaAt(
-    offset: number,
-    value: Map<string, TextStyleMeta> | undefined,
-  ): void {
-    this.#attributeMeta = setOffsetMap(this.#attributeMeta, offset, value);
-  }
-
-  attributeHistoryAt(offset: number): Map<string, TextStyleMeta[]> | undefined {
-    return this.#attributeHistory?.get(offset);
-  }
-
-  setAttributeHistoryAt(
-    offset: number,
-    value: Map<string, TextStyleMeta[]> | undefined,
-  ): void {
-    this.#attributeHistory = setOffsetMap(this.#attributeHistory, offset, value);
   }
 
   #number(offset: number, column: number): number {
@@ -1256,30 +1178,6 @@ class PackedTextElement implements TextElement, CodecId {
 
   set deletedBy(value: CodecId[] | undefined) {
     this.#span.setDeletedByAt(this.#offset, value);
-  }
-
-  get attributes(): Map<string, RuntimeValue> | undefined {
-    return this.#span.attributesAt(this.#offset);
-  }
-
-  set attributes(value: Map<string, RuntimeValue> | undefined) {
-    this.#span.setAttributesAt(this.#offset, value);
-  }
-
-  get attributeMeta(): Map<string, TextStyleMeta> | undefined {
-    return this.#span.attributeMetaAt(this.#offset);
-  }
-
-  set attributeMeta(value: Map<string, TextStyleMeta> | undefined) {
-    this.#span.setAttributeMetaAt(this.#offset, value);
-  }
-
-  get attributeHistory(): Map<string, TextStyleMeta[]> | undefined {
-    return this.#span.attributeHistoryAt(this.#offset);
-  }
-
-  set attributeHistory(value: Map<string, TextStyleMeta[]> | undefined) {
-    this.#span.setAttributeHistoryAt(this.#offset, value);
   }
 
   _retarget(span: TextSequenceSpan, offset: number): void {
@@ -1853,15 +1751,7 @@ export class LoroText extends LoroContainer {
   ): void {
     this.#insertAnchor(
       position,
-      {
-        value: "",
-        id: { peer: style.startId.peer, counter: style.startId.counter },
-        lamport,
-        deleted: false,
-        originLeft: undefined,
-        originRight: undefined,
-        anchor: { style, isEnd: false },
-      },
+      createAnchorElement(style.startId, lamport, style, false),
       causalVersion,
     );
   }
@@ -1879,15 +1769,7 @@ export class LoroText extends LoroContainer {
     const anchor = start?.anchor;
     if (start === undefined || anchor === undefined || anchor.isEnd) return undefined;
     const style = anchor.style;
-    const end: TextElement = {
-      value: "",
-      id: { peer: id.peer, counter: id.counter },
-      lamport,
-      deleted: false,
-      originLeft: undefined,
-      originRight: undefined,
-      anchor: { style, isEnd: true },
-    };
+    const end = createAnchorElement(id, lamport, style, true);
     this.#insertAnchor(style.end + 1, end, causalVersion);
     this.#applyStyleRange(start, end, style);
     if (this._styleVersion !== undefined) {
@@ -1956,12 +1838,6 @@ export class LoroText extends LoroContainer {
   }
 
   _deleteIdSpan(startId: CodecId, length: number, deletedBy?: CodecId): void {
-    if (Math.abs(length) === 1) {
-      const element = this._sequence.findById(startId);
-      if (element === undefined) return;
-      this._sequence.deleteElement(element, deletedBy);
-      return;
-    }
     this._sequence.deleteIdSpan(startId, length, deletedBy);
   }
 
@@ -2256,24 +2132,13 @@ export class LoroText extends LoroContainer {
       key,
       end,
     };
-    const startAnchor: TextElement = {
-      value: "",
-      id: { peer: 0n, counter },
-      lamport: counter,
-      deleted: false,
-      originLeft: undefined,
-      originRight: undefined,
-      anchor: { style, isEnd: false },
-    };
-    const endAnchor: TextElement = {
-      value: "",
-      id: { peer: 0n, counter: counter + 1 },
-      lamport: counter + 1,
-      deleted: false,
-      originLeft: undefined,
-      originRight: undefined,
-      anchor: { style, isEnd: true },
-    };
+    const startAnchor = createAnchorElement(style.startId, counter, style, false);
+    const endAnchor = createAnchorElement(
+      { peer: 0n, counter: counter + 1 },
+      counter + 1,
+      style,
+      true,
+    );
     this._sequence.insertAtVisible(end, [endAnchor]);
     this._sequence.insertAtVisible(start, [startAnchor]);
     this.#registerAnchor(startAnchor);
@@ -2450,6 +2315,38 @@ export class LoroText extends LoroContainer {
   }
 }
 
+function buildSequenceElements(
+  values: readonly RuntimeValue[],
+  ids: readonly CodecId[],
+  lamports: readonly number[],
+): SequenceElement[] {
+  return values.map((value, index) => ({
+    value,
+    id: ids[index]!,
+    lamport: lamports[index]!,
+    deleted: false,
+    originLeft: undefined,
+    originRight: undefined,
+  }));
+}
+
+function createAnchorElement(
+  id: CodecId,
+  lamport: number,
+  style: TextStyle,
+  isEnd: boolean,
+): TextElement {
+  return {
+    value: "",
+    id: { peer: id.peer, counter: id.counter },
+    lamport,
+    deleted: false,
+    originLeft: undefined,
+    originRight: undefined,
+    anchor: { style, isEnd },
+  };
+}
+
 function createTextSequence(): SequenceIndex<TextElement> {
   return new SequenceIndex<TextElement>(
     (element) => ({
@@ -2487,45 +2384,11 @@ function intersectHistories<Meta>(
   return shared;
 }
 
+const STYLE_VALUE_EQUAL_OPTIONS = { isContainer, undefinedAsNull: true };
+
 /** Deep equality of style values; `undefined` equals `null`. */
 function styleValuesEqual(left: unknown, right: unknown): boolean {
-  if (left === undefined) left = null;
-  if (right === undefined) right = null;
-  if (left === right) return true;
-  if (left instanceof Uint8Array && right instanceof Uint8Array) {
-    return (
-      left.length === right.length && left.every((byte, index) => byte === right[index])
-    );
-  }
-  if (Array.isArray(left) && Array.isArray(right)) {
-    return (
-      left.length === right.length &&
-      left.every((item, index) => styleValuesEqual(item, right[index]))
-    );
-  }
-  if (
-    typeof left === "object" &&
-    typeof right === "object" &&
-    left !== null &&
-    right !== null &&
-    !Array.isArray(left) &&
-    !Array.isArray(right) &&
-    !(left instanceof Uint8Array) &&
-    !(right instanceof Uint8Array) &&
-    !isContainer(left) &&
-    !isContainer(right)
-  ) {
-    const leftEntries = Object.entries(left);
-    const rightRecord = right as Record<string, unknown>;
-    return (
-      leftEntries.length === Object.keys(rightRecord).length &&
-      leftEntries.every(
-        ([key, value]) =>
-          Object.hasOwn(rightRecord, key) && styleValuesEqual(value, rightRecord[key]),
-      )
-    );
-  }
-  return false;
+  return deepValuesEqual(left, right, STYLE_VALUE_EQUAL_OPTIONS);
 }
 
 export class LoroMovableList<T = unknown> extends LoroList<T> {
@@ -3113,56 +2976,21 @@ export class LoroTree<
     record: TreeNodeRecord,
     index = this._indexOf(record),
   ): TreeJsonValue<Record<string, unknown>> {
-    return {
-      id: formatTreeId(record.id),
-      parent: record.parent === undefined ? null : formatTreeId(record.parent),
-      index,
-      fractional_index: bytesToHex(record.position).toUpperCase(),
-      meta: record.data.toJSON(),
-      children: this._childrenOf(record.id).map((child, childIndex) =>
-        this._recordToValue(child, childIndex),
-      ),
-    };
+    return serializeTreeNode(this, record, index, TREE_JSON_OPTIONS);
   }
 
   _recordToNodeValue(
     record: TreeNodeRecord,
     index = this._indexOf(record),
   ): TreeNodeJSON<Record<string, unknown>> {
-    return {
-      id: formatTreeId(record.id),
-      parent: record.deleted
-        ? "2147483647@18446744073709551615"
-        : record.parent === undefined
-          ? undefined
-          : formatTreeId(record.parent),
-      index: record.deleted ? 0 : index,
-      fractionalIndex: bytesToHex(record.position).toUpperCase() || "80",
-      meta: record.data.toJSON(),
-      children: this._childrenOf(record.id).map((child, childIndex) =>
-        this._recordToNodeValue(child, childIndex),
-      ),
-    };
+    return serializeTreeNode(this, record, index, TREE_NODE_OPTIONS);
   }
 
   _recordToShallowValue(
     record: TreeNodeRecord,
     index = this._indexOf(record),
   ): TreeNodeShallowValue {
-    return {
-      id: formatTreeId(record.id),
-      parent: record.deleted
-        ? "2147483647@18446744073709551615"
-        : record.parent === undefined
-          ? null
-          : formatTreeId(record.parent),
-      index: record.deleted ? 0 : index,
-      fractional_index: bytesToHex(record.position).toUpperCase(),
-      meta: record.data.id,
-      children: this._childrenOf(record.id).map((child, childIndex) =>
-        this._recordToShallowValue(child, childIndex),
-      ),
-    };
+    return serializeTreeNode(this, record, index, TREE_SHALLOW_OPTIONS);
   }
 
   _reset(): void {
@@ -3422,28 +3250,68 @@ export function getType(value: unknown): ContainerType | "Json" {
   return isContainer(value) ? value.kind() : "Json";
 }
 
+interface TreeSerializeOptions {
+  readonly camelCase?: boolean;
+  readonly undefinedRootParent?: boolean;
+  readonly deletedSentinel?: boolean;
+  readonly meta: (data: LoroMap) => unknown;
+}
+
+const TREE_JSON_OPTIONS: TreeSerializeOptions = {
+  meta: (data) => data.toJSON(),
+};
+
+const TREE_NODE_OPTIONS: TreeSerializeOptions = {
+  camelCase: true,
+  undefinedRootParent: true,
+  deletedSentinel: true,
+  meta: (data) => data.toJSON(),
+};
+
+const TREE_SHALLOW_OPTIONS: TreeSerializeOptions = {
+  deletedSentinel: true,
+  meta: (data) => data.id,
+};
+
+const TREE_DEEP_ID_OPTIONS: TreeSerializeOptions = {
+  meta: containerDeepValueWithId,
+};
+
+function serializeTreeNode<T extends Record<string, unknown>, R>(
+  tree: LoroTree<T>,
+  record: TreeNodeRecord,
+  index: number,
+  options: TreeSerializeOptions,
+): R {
+  const deleted = options.deletedSentinel === true && record.deleted;
+  const parent = deleted
+    ? "2147483647@18446744073709551615"
+    : record.parent === undefined
+      ? options.undefinedRootParent
+        ? undefined
+        : null
+      : formatTreeId(record.parent);
+  const fractionalIndex = bytesToHex(record.position).toUpperCase();
+  return {
+    id: formatTreeId(record.id),
+    parent,
+    index: deleted ? 0 : index,
+    ...(options.camelCase
+      ? { fractionalIndex: fractionalIndex || "80" }
+      : { fractional_index: fractionalIndex }),
+    meta: options.meta(record.data),
+    children: tree
+      ._childrenOf(record.id)
+      .map((child, childIndex) => serializeTreeNode(tree, child, childIndex, options)),
+  } as R;
+}
+
 export function runtimeValueToJson(value: RuntimeValue): unknown {
-  if (isContainer(value)) return value.toJSON();
-  if (value instanceof Uint8Array) return value.slice();
-  if (Array.isArray(value)) return value.map(runtimeValueToJson);
-  if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, runtimeValueToJson(item)]),
-    );
-  }
-  return value;
+  return mapRuntimeValue(value, (container) => container.toJSON());
 }
 
 export function runtimeValueToShallow(value: RuntimeValue): unknown {
-  if (isContainer(value)) return value.id;
-  if (value instanceof Uint8Array) return value.slice();
-  if (Array.isArray(value)) return value.map(runtimeValueToShallow);
-  if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, runtimeValueToShallow(item)]),
-    );
-  }
-  return value;
+  return mapRuntimeValue(value, (container) => container.id);
 }
 
 export function containerDeepValueWithId(container: Container): unknown {
@@ -3461,17 +3329,11 @@ function containerValueWithId(container: Container): unknown {
   if (container instanceof LoroText) return container.toString();
   if (container instanceof LoroCounter) return container.value;
   if (container instanceof LoroTree) {
-    const visit = (record: TreeNodeRecord): unknown => {
-      return {
-        id: formatTreeId(record.id),
-        parent: record.parent === undefined ? null : formatTreeId(record.parent),
-        index: container._indexOf(record),
-        fractional_index: bytesToHex(record.position).toUpperCase(),
-        meta: containerDeepValueWithId(record.data),
-        children: container._childrenOf(record.id).map(visit),
-      };
-    };
-    return container._childrenOf(undefined).map(visit);
+    return container
+      ._childrenOf(undefined)
+      .map((record, index) =>
+        serializeTreeNode(container, record, index, TREE_DEEP_ID_OPTIONS),
+      );
   }
   if (container instanceof LoroMovableList) {
     return container._rawValues().map((value) => runtimeValueDeepWithId(value));
@@ -3482,25 +3344,29 @@ function containerValueWithId(container: Container): unknown {
 }
 
 function runtimeValueDeepWithId(value: RuntimeValue): unknown {
-  if (isContainer(value)) return containerDeepValueWithId(value);
-  if (value instanceof Uint8Array) return value.slice();
-  if (Array.isArray(value)) return value.map(runtimeValueDeepWithId);
-  if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, runtimeValueDeepWithId(item)]),
-    );
-  }
-  return value;
+  return mapRuntimeValue(value, containerDeepValueWithId);
 }
 
 export function cloneRuntimeValue(value: RuntimeValue | undefined): unknown {
+  return mapRuntimeValue(value, (container) => container);
+}
+
+function mapRuntimeValue(
+  value: RuntimeValue | undefined,
+  onContainer: (container: Container) => unknown,
+): unknown {
   if (value === undefined) return undefined;
-  if (isContainer(value)) return value;
+  if (isContainer(value)) return onContainer(value);
   if (value instanceof Uint8Array) return value.slice();
-  if (Array.isArray(value)) return value.map((item) => cloneRuntimeValue(item));
+  if (Array.isArray(value)) {
+    return value.map((item) => mapRuntimeValue(item, onContainer));
+  }
   if (typeof value === "object" && value !== null) {
     return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, cloneRuntimeValue(item)]),
+      Object.entries(value).map(([key, item]) => [
+        key,
+        mapRuntimeValue(item, onContainer),
+      ]),
     );
   }
   return value;
@@ -3693,23 +3559,16 @@ function scannedFugueInsertion<T extends SequenceElement>(
 
     visited.add(sequenceIdKey(other.id));
     if (sameOptionalId(other.originLeft, originLeft)) {
-      if (sameOptionalId(other.originRight, originRight)) {
-        if (other.id.peer > insertedId.peer) break;
-        scanning = false;
-      } else {
-        const otherParentRightIndex = directRightParentIndex(
-          sequence,
-          originLeft,
-          other.originRight,
-        );
-        const ordering = compareOptionalPositions(
-          otherParentRightIndex,
-          parentRightIndex,
-        );
-        if (ordering < 0) scanning = true;
-        else if (ordering === 0 && other.id.peer > insertedId.peer) break;
-        else scanning = false;
-      }
+      const step = compareFugueSibling(
+        sequence,
+        originLeft,
+        originRight,
+        parentRightIndex,
+        other,
+        insertedId,
+      );
+      if (step === "break") break;
+      scanning = step === "scan";
     }
 
     if (!scanning) insertIndex = index + 1;
@@ -3746,20 +3605,16 @@ function indexedFugueInsertion<T extends SequenceElement>(
   let afterLastChild = false;
   for (let childIndex = 0; childIndex < candidates.length; childIndex += 1) {
     const { entry: other } = candidates[childIndex]!;
-    if (sameOptionalId(other.originRight, originRight)) {
-      if (other.id.peer > insertedId.peer) break;
-      scanning = false;
-    } else {
-      const otherParentRightIndex = directRightParentIndex(
-        sequence,
-        originLeft,
-        other.originRight,
-      );
-      const ordering = compareOptionalPositions(otherParentRightIndex, parentRightIndex);
-      if (ordering < 0) scanning = true;
-      else if (ordering === 0 && other.id.peer > insertedId.peer) break;
-      else scanning = false;
-    }
+    const step = compareFugueSibling(
+      sequence,
+      originLeft,
+      originRight,
+      parentRightIndex,
+      other,
+      insertedId,
+    );
+    if (step === "break") break;
+    scanning = step === "scan";
 
     if (!scanning) {
       const next = candidates[childIndex + 1];
@@ -3803,6 +3658,28 @@ function indexedFugueInsertion<T extends SequenceElement>(
     originRight,
     indexUpdate: originIndex,
   };
+}
+
+function compareFugueSibling<T extends SequenceElement>(
+  sequence: SequenceIndex<T>,
+  originLeft: CodecId | undefined,
+  originRight: CodecId | undefined,
+  parentRightIndex: number | undefined,
+  other: { readonly id: CodecId; readonly originRight: CodecId | undefined },
+  insertedId: CodecId,
+): "break" | "scan" | "advance" {
+  if (sameOptionalId(other.originRight, originRight)) {
+    return other.id.peer > insertedId.peer ? "break" : "advance";
+  }
+  const otherParentRightIndex = directRightParentIndex(
+    sequence,
+    originLeft,
+    other.originRight,
+  );
+  const ordering = compareOptionalPositions(otherParentRightIndex, parentRightIndex);
+  if (ordering < 0) return "scan";
+  if (ordering === 0 && other.id.peer > insertedId.peer) return "break";
+  return "advance";
 }
 
 /**
@@ -3993,13 +3870,6 @@ function optionalSequenceIdKey(id: CodecId | undefined): string {
   return id === undefined ? "root" : `id:${sequenceIdKey(id)}`;
 }
 
-function compareWriters(left: LastWriter, right: LastWriter): number {
-  return (
-    left.lamport - right.lamport ||
-    (left.peer < right.peer ? -1 : left.peer > right.peer ? 1 : 0)
-  );
-}
-
 function validateRange(position: number, length: number, total: number): void {
   if (
     !Number.isSafeInteger(position) ||
@@ -4020,34 +3890,12 @@ function validateIndex(index: number, length: number): void {
   }
 }
 
-function sameOptionalId(left: CodecId | undefined, right: CodecId | undefined): boolean {
-  return left === undefined || right === undefined
-    ? left === right
-    : left.peer === right.peer && left.counter === right.counter;
-}
-
-function comparePositions(left: Uint8Array, right: Uint8Array): number {
-  const length = Math.min(left.length, right.length);
-  for (let index = 0; index < length; index += 1) {
-    if (left[index] !== right[index]) return left[index]! - right[index]!;
-  }
-  return left.length - right.length;
-}
-
 function compareTreeRecords(left: TreeNodeRecord, right: TreeNodeRecord): number {
   return (
-    comparePositions(left.position, right.position) ||
+    compareBytes(left.position, right.position) ||
     compareWriters(left.writer, right.writer) ||
-    codecIdsCompare(left.id, right.id)
+    compareIds(left.id, right.id)
   );
-}
-
-function codecIdsCompare(left: CodecId, right: CodecId): number {
-  return left.peer < right.peer
-    ? -1
-    : left.peer > right.peer
-      ? 1
-      : left.counter - right.counter;
 }
 
 function treeParentKey(parent: CodecId | undefined): string {
@@ -4125,24 +3973,7 @@ function countLineBreaks(value: string): number {
 }
 
 function updateText(container: LoroText, target: string): void {
-  const current = Array.from(container.toString());
-  const next = Array.from(target);
-  let prefix = 0;
-  while (
-    prefix < current.length &&
-    prefix < next.length &&
-    current[prefix] === next[prefix]
-  )
-    prefix += 1;
-  let suffix = 0;
-  while (
-    suffix < current.length - prefix &&
-    suffix < next.length - prefix &&
-    current[current.length - 1 - suffix] === next[next.length - 1 - suffix]
-  )
-    suffix += 1;
-  const prefixLength = current.slice(0, prefix).join("").length;
-  const removedLength = current.slice(prefix, current.length - suffix).join("").length;
-  container.delete(prefixLength, removedLength);
-  container.insert(prefixLength, next.slice(prefix, next.length - suffix).join(""));
+  const { start, removed, inserted } = diffUnicodeScalars(container.toString(), target);
+  container.delete(start, removed);
+  container.insert(start, inserted);
 }

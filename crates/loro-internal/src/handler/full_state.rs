@@ -19,8 +19,8 @@ use crate::{
 };
 use fractional_index::FractionalIndex;
 use loro_common::{ContainerID, InternalString, LoroValue, TreeID};
-use loro_delta::{array_vec::ArrayVec, DeltaItem, DeltaRope};
 use loro_common::{FxHashMap, FxHashSet};
+use loro_delta::{array_vec::ArrayVec, DeltaItem, DeltaRope};
 
 /// Given `target`, a full-state diff for `handler`, and `current`, the handler's current state
 /// as a full-state diff, returns the edit that turns `current` into `target`, or `None` if
@@ -150,16 +150,12 @@ fn slice_runs<'a>(
 
 /// Lengths of the longest common prefix and of the longest common suffix of the rest.
 fn common_ends<T: PartialEq>(a: &[T], b: &[T]) -> (usize, usize) {
-    common_ends_by(a, b, |x, y| x == y)
-}
-
-fn common_ends_by<T>(a: &[T], b: &[T], eq: impl Fn(&T, &T) -> bool) -> (usize, usize) {
-    let prefix = a.iter().zip(b).take_while(|(x, y)| eq(x, y)).count();
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let suffix = a[prefix..]
         .iter()
         .rev()
         .zip(b[prefix..].iter().rev())
-        .take_while(|(x, y)| eq(x, y))
+        .take_while(|(x, y)| x == y)
         .count();
     (prefix, suffix)
 }

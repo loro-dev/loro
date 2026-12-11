@@ -1123,61 +1123,7 @@ pub struct VacantEntry<'a, K: 'a, V: 'a> {
     was_empty: bool,
 }
 
-impl<'a, K: Eq + Hash, V> Entry<'a, K, V> {
-    #[inline]
-    pub fn or_insert(self, default: V) -> &'a mut V {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(default),
-        }
-    }
-
-    #[inline]
-    pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(default()),
-        }
-    }
-
-    #[inline]
-    pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, default: F) -> &'a mut V {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let value = default(entry.key());
-                entry.insert(value)
-            }
-        }
-    }
-
-    #[inline]
-    pub fn or_default(self) -> &'a mut V
-    where
-        V: Default,
-    {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Default::default()),
-        }
-    }
-
-    #[inline]
-    pub fn and_modify<F: FnOnce(&mut V)>(mut self, f: F) -> Self {
-        if let Entry::Occupied(ref mut entry) = self {
-            f(entry.get_mut());
-        }
-        self
-    }
-
-    #[inline]
-    pub fn key(&self) -> &K {
-        match self {
-            Entry::Occupied(entry) => entry.key(),
-            Entry::Vacant(entry) => entry.key(),
-        }
-    }
-}
+impl_entry_methods!(Eq + Hash);
 
 impl<'a, K, V> OccupiedEntry<'a, K, V> {
     #[inline]
@@ -1438,132 +1384,11 @@ impl<K, V> Drop for Drain<'_, K, V> {
     }
 }
 
-pub struct Keys<'a, K: 'a, V: 'a> {
-    inner: Iter<'a, K, V>,
-}
-
-impl<K, V> Clone for Keys<'_, K, V> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<'a, K, V> Iterator for Keys<'a, K, V> {
-    type Item = &'a K;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, _)| k)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<K, V> ExactSizeIterator for Keys<'_, K, V> {}
-impl<K, V> FusedIterator for Keys<'_, K, V> {}
-
-pub struct Values<'a, K: 'a, V: 'a> {
-    inner: Iter<'a, K, V>,
-}
-
-impl<K, V> Clone for Values<'_, K, V> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<'a, K, V> Iterator for Values<'a, K, V> {
-    type Item = &'a V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<K, V> ExactSizeIterator for Values<'_, K, V> {}
-impl<K, V> FusedIterator for Values<'_, K, V> {}
-
-pub struct ValuesMut<'a, K: 'a, V: 'a> {
-    inner: IterMut<'a, K, V>,
-}
-
-impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
-    type Item = &'a mut V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {}
-impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
-
-pub struct IntoKeys<K, V> {
-    inner: IntoIter<K, V>,
-}
-
-impl<K, V> Iterator for IntoKeys<K, V> {
-    type Item = K;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, v)| {
-            drop(v);
-            k
-        })
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<K, V> ExactSizeIterator for IntoKeys<K, V> {}
-impl<K, V> FusedIterator for IntoKeys<K, V> {}
-
-pub struct IntoValues<K, V> {
-    inner: IntoIter<K, V>,
-}
-
-impl<K, V> Iterator for IntoValues<K, V> {
-    type Item = V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, v)| {
-            drop(k);
-            v
-        })
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<K, V> ExactSizeIterator for IntoValues<K, V> {}
-impl<K, V> FusedIterator for IntoValues<K, V> {}
+define_iter_adapter!(@borrowed_map Keys, Iter, &'a K, |(k, _)| k, clone: true, double_ended: false);
+define_iter_adapter!(@borrowed_map Values, Iter, &'a V, |(_, v)| v, clone: true, double_ended: false);
+define_iter_adapter!(@borrowed_map ValuesMut, IterMut, &'a mut V, |(_, v)| v, clone: false, double_ended: false);
+define_iter_adapter!(@owned_map IntoKeys, IntoIter, K, |(k, v)| { drop(v); k }, double_ended: false);
+define_iter_adapter!(@owned_map IntoValues, IntoIter, V, |(k, v)| { drop(k); v }, double_ended: false);
 
 impl<K, V> IntoIterator for CompactHashMap<K, V> {
     type Item = (K, V);
@@ -1598,55 +1423,9 @@ impl<'a, K, V> IntoIterator for &'a mut CompactHashMap<K, V> {
     }
 }
 
-impl<K: Eq + Hash + Serialize, V: Serialize> Serialize for CompactHashMap<K, V> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.len()))?;
-        for (k, v) in self.iter() {
-            map.serialize_entry(k, v)?;
-        }
-        map.end()
-    }
-}
-
-impl<'de, K, V> Deserialize<'de> for CompactHashMap<K, V>
-where
-    K: Eq + Hash + Deserialize<'de>,
-    V: Deserialize<'de>,
-{
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MapVisitor<K, V>(PhantomData<(K, V)>);
-        impl<'de, K, V> Visitor<'de> for MapVisitor<K, V>
-        where
-            K: Eq + Hash + Deserialize<'de>,
-            V: Deserialize<'de>,
-        {
-            type Value = CompactHashMap<K, V>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut map =
-                    CompactHashMap::with_capacity(access.size_hint().unwrap_or(0).min(4096));
-                while let Some((k, v)) = access.next_entry()? {
-                    map.insert(k, v);
-                }
-                Ok(map)
-            }
-        }
-        deserializer.deserialize_map(MapVisitor(PhantomData))
-    }
-}
-
-impl<'a, K, V> Arbitrary<'a> for CompactHashMap<K, V>
-where
-    K: Eq + Hash + Arbitrary<'a>,
-    V: Arbitrary<'a>,
-{
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let pairs: Vec<(K, V)> = Arbitrary::arbitrary(u)?;
-        Ok(pairs.into_iter().collect())
-    }
-}
+impl_compact_serde_arbitrary!(@map CompactHashMap, [Eq + Hash], |hint: Option<usize>| {
+    CompactHashMap::with_capacity(hint.unwrap_or(0).min(4096))
+});
 
 /// Compact open-addressing hash set backed by [`CompactHashMap<T, ()>`].
 pub struct CompactHashSet<T>(CompactHashMap<T, ()>);
@@ -1883,76 +1662,9 @@ impl<T: Eq + Hash, const N: usize> From<[T; N]> for CompactHashSet<T> {
     }
 }
 
-pub struct SetIter<'a, T: 'a> {
-    inner: Keys<'a, T, ()>,
-}
-
-impl<T> Clone for SetIter<'_, T> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<'a, T> Iterator for SetIter<'a, T> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<T> ExactSizeIterator for SetIter<'_, T> {}
-impl<T> FusedIterator for SetIter<'_, T> {}
-
-pub struct SetIntoIter<T> {
-    inner: IntoKeys<T, ()>,
-}
-
-impl<T> Iterator for SetIntoIter<T> {
-    type Item = T;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<T> ExactSizeIterator for SetIntoIter<T> {}
-impl<T> FusedIterator for SetIntoIter<T> {}
-
-pub struct SetDrain<'a, T: 'a> {
-    inner: Drain<'a, T, ()>,
-}
-
-impl<T> Iterator for SetDrain<'_, T> {
-    type Item = T;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, _)| k)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<T> ExactSizeIterator for SetDrain<'_, T> {}
-impl<T> FusedIterator for SetDrain<'_, T> {}
+define_iter_adapter!(@borrowed_set SetIter, Keys<'a, T, ()>, &'a T, |k| k, clone: true, double_ended: false, exact: true);
+define_iter_adapter!(@owned_set SetIntoIter, IntoKeys<T, ()>, double_ended: false);
+define_iter_adapter!(@borrowed_set SetDrain, Drain<'a, T, ()>, T, |(k, _)| k, clone: false, double_ended: false, exact: true);
 
 impl<T> IntoIterator for CompactHashSet<T> {
     type Item = T;
@@ -1974,50 +1686,18 @@ impl<'a, T> IntoIterator for &'a CompactHashSet<T> {
     }
 }
 
-impl<T: Eq + Hash + Serialize> Serialize for CompactHashSet<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.len()))?;
-        for v in self.iter() {
-            seq.serialize_element(v)?;
-        }
-        seq.end()
-    }
-}
-
-impl<'de, T: Eq + Hash + Deserialize<'de>> Deserialize<'de> for CompactHashSet<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SetVisitor<T>(PhantomData<T>);
-        impl<'de, T: Eq + Hash + Deserialize<'de>> Visitor<'de> for SetVisitor<T> {
-            type Value = CompactHashSet<T>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a set")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut set =
-                    CompactHashSet::with_capacity(access.size_hint().unwrap_or(0).min(4096));
-                while let Some(v) = access.next_element()? {
-                    set.insert(v);
-                }
-                Ok(set)
-            }
-        }
-        deserializer.deserialize_seq(SetVisitor(PhantomData))
-    }
-}
-
-impl<'a, T: Eq + Hash + Arbitrary<'a>> Arbitrary<'a> for CompactHashSet<T> {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let elems: Vec<T> = Arbitrary::arbitrary(u)?;
-        Ok(elems.into_iter().collect())
-    }
-}
+impl_compact_serde_arbitrary!(@set CompactHashSet, [Eq + Hash], |hint: Option<usize>| {
+    CompactHashSet::with_capacity(hint.unwrap_or(0).min(4096))
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact_test_support::{
+        assert_panics, assert_send, assert_sync, Align128Val, Align64Zst, BorrowedDrop,
+        DropTracker, PanicArm, PanicCountdown, PanicDropKey, PanicFlag,
+    };
     use std::collections::{HashMap, HashSet};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
     impl<K, V> CompactHashMap<K, V> {
         fn verify_invariants(&self) {
@@ -2163,26 +1843,19 @@ mod tests {
 
     #[test]
     fn drop_accounting_and_zst_and_borrowed() {
-        struct DropCounter(Arc<AtomicUsize>, u32);
-        impl Drop for DropCounter {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let drops = Arc::new(AtomicUsize::new(0));
+        let drops = DropTracker::new();
         {
             let mut m = CompactHashMap::new();
             for i in 0..50u32 {
-                m.insert(format!("key_{i}"), DropCounter(drops.clone(), i));
+                m.insert(format!("key_{i}"), drops.counter(i));
             }
-            assert_eq!(m.get("key_12").unwrap().1, 12);
-            m.insert("key_12".to_string(), DropCounter(drops.clone(), 999));
-            assert_eq!(drops.load(Ordering::Relaxed), 1);
-            assert_eq!(m.remove("key_0").unwrap().1, 0);
-            assert_eq!(drops.load(Ordering::Relaxed), 2);
+            assert_eq!(m.get("key_12").unwrap().value, 12);
+            m.insert("key_12".to_string(), drops.counter(999));
+            assert_eq!(drops.count(), 1);
+            assert_eq!(m.remove("key_0").unwrap().value, 0);
+            assert_eq!(drops.count(), 2);
             m.retain(|k, _| !k.ends_with('5'));
-            assert_eq!(drops.load(Ordering::Relaxed), 7); // 5, 15, 25, 35, 45
+            assert_eq!(drops.count(), 7); // 5, 15, 25, 35, 45
             m.verify_invariants();
             let mut it = m.into_iter();
             let _kept = it.next().unwrap();
@@ -2191,7 +1864,7 @@ mod tests {
             drop(_kept2);
             drop(it);
         }
-        assert_eq!(drops.load(Ordering::Relaxed), 51);
+        assert_eq!(drops.count(), 51);
 
         let mut zst_map = CompactHashMap::new();
         assert_eq!(zst_map.insert((), ()), None);
@@ -2201,32 +1874,15 @@ mod tests {
         assert_eq!(zst_map.remove(&()), Some(()));
         assert!(zst_map.is_empty());
 
-        struct KeyDrop(Arc<AtomicUsize>, u32);
-        impl Eq for KeyDrop {}
-        impl PartialEq for KeyDrop {
-            fn eq(&self, other: &Self) -> bool {
-                self.1 == other.1
-            }
-        }
-        impl Hash for KeyDrop {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.1.hash(state);
-            }
-        }
-        impl Drop for KeyDrop {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let key_drops = Arc::new(AtomicUsize::new(0));
+        let key_drops = DropTracker::new();
         {
             let mut set_map = CompactHashMap::new();
-            assert_eq!(set_map.insert(KeyDrop(key_drops.clone(), 7), ()), None);
-            assert_eq!(set_map.insert(KeyDrop(key_drops.clone(), 7), ()), Some(()));
-            assert_eq!(key_drops.load(Ordering::Relaxed), 1);
+            assert_eq!(set_map.insert(key_drops.counter(7u32), ()), None);
+            assert_eq!(set_map.insert(key_drops.counter(7u32), ()), Some(()));
+            assert_eq!(key_drops.count(), 1);
             assert_eq!(set_map.len(), 1);
         }
-        assert_eq!(key_drops.load(Ordering::Relaxed), 2);
+        assert_eq!(key_drops.count(), 2);
 
         let mut set: CompactHashSet<i32> = [1, 2, 3].into_iter().collect();
         let other: HashSet<i32> = [2, 3, 4].into_iter().collect();
@@ -2248,16 +1904,11 @@ mod tests {
 
     #[test]
     fn with_capacity_and_reserve_overflow_panic_fast() {
-        let res =
-            std::panic::catch_unwind(|| CompactHashMap::<u64, u64>::with_capacity(usize::MAX));
-        assert!(res.is_err());
+        assert_panics(|| CompactHashMap::<u64, u64>::with_capacity(usize::MAX));
 
         let mut set = CompactHashSet::<u8>::new();
         set.insert(1);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            set.reserve(usize::MAX - 1);
-        }));
-        assert!(res.is_err());
+        assert_panics(|| set.reserve(usize::MAX - 1));
         assert!(set.contains(&1));
     }
 
@@ -2279,10 +1930,7 @@ mod tests {
         for i in 0..8usize {
             map.insert(i, Bomb { id: i, panic_on: 3 });
         }
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            map.clear();
-        }));
-        assert!(res.is_err());
+        assert_panics(|| map.clear());
         map.verify_invariants();
         assert_eq!(map.len(), map.iter().count());
         let remaining: Vec<usize> = map.keys().copied().collect();
@@ -2362,7 +2010,7 @@ mod tests {
             Box::new(100),
         );
         arm.set(true);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_panics(|| {
             map.insert(
                 PanicEqKey {
                     id: 2,
@@ -2371,8 +2019,7 @@ mod tests {
                 },
                 Box::new(200),
             );
-        }));
-        assert!(res.is_err());
+        });
         arm.set(false);
         map.verify_invariants();
         assert_eq!(map.len(), 1);
@@ -2380,52 +2027,11 @@ mod tests {
 
     #[test]
     fn miri_insert_overwrite_key_drop_panic_no_leak() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        struct PanicDropKey {
-            id: u32,
-            arm_panic: Rc<Cell<bool>>,
-        }
-        impl PartialEq for PanicDropKey {
-            fn eq(&self, other: &Self) -> bool {
-                self.id == other.id
-            }
-        }
-        impl Eq for PanicDropKey {}
-        impl Hash for PanicDropKey {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.id.hash(state);
-            }
-        }
-        impl Drop for PanicDropKey {
-            fn drop(&mut self) {
-                if self.arm_panic.replace(false) {
-                    panic!("panic dropping duplicate key");
-                }
-            }
-        }
-
-        let arm = Rc::new(Cell::new(false));
+        let arm = PanicFlag::new();
         let mut map = CompactHashMap::new();
-        map.insert(
-            PanicDropKey {
-                id: 1,
-                arm_panic: arm.clone(),
-            },
-            Box::new(10i32),
-        );
-        arm.set(true);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            map.insert(
-                PanicDropKey {
-                    id: 1,
-                    arm_panic: arm.clone(),
-                },
-                Box::new(20i32),
-            )
-        }));
-        assert!(res.is_err());
+        map.insert(arm.key(1), Box::new(10i32));
+        arm.arm();
+        assert_panics(|| map.insert(arm.key(1), Box::new(20i32)));
         map.verify_invariants();
         assert_eq!(map.len(), 1);
     }
@@ -2470,7 +2076,7 @@ mod tests {
             );
         }
         countdown.set(3);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_panics(|| {
             map.insert(
                 PanicHashKey {
                     id: 99,
@@ -2478,8 +2084,7 @@ mod tests {
                 },
                 Box::new(99),
             );
-        }));
-        assert!(res.is_err());
+        });
         countdown.set(0);
         map.verify_invariants();
         assert_eq!(map.len(), 3);
@@ -2494,57 +2099,23 @@ mod tests {
 
     #[test]
     fn miri_drop_panic_no_leak() {
-        struct OnceBomb {
-            armed: Arc<std::sync::atomic::AtomicBool>,
-            _payload: Box<[u8; 32]>,
-        }
-        impl Drop for OnceBomb {
-            fn drop(&mut self) {
-                if self
-                    .armed
-                    .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    panic!("panic inside OnceBomb::drop");
-                }
-            }
-        }
-
-        let armed1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed1 = PanicArm::new();
         let mut map = CompactHashMap::new();
         for i in 0..6usize {
-            map.insert(
-                i,
-                OnceBomb {
-                    armed: armed1.clone(),
-                    _payload: Box::new([i as u8; 32]),
-                },
-            );
+            map.insert(i, armed1.drop_box::<32>(i as u8));
         }
-        armed1.store(true, Ordering::SeqCst);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            drop(map);
-        }));
-        assert!(res.is_err());
+        armed1.arm();
+        assert_panics(move || drop(map));
 
-        let armed2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed2 = PanicArm::new();
         let mut map2 = CompactHashMap::new();
         for i in 0..6usize {
-            map2.insert(
-                i,
-                OnceBomb {
-                    armed: armed2.clone(),
-                    _payload: Box::new([i as u8; 32]),
-                },
-            );
+            map2.insert(i, armed2.drop_box::<32>(i as u8));
         }
         let mut it = map2.into_iter();
         drop(it.next());
-        armed2.store(true, Ordering::SeqCst);
-        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            drop(it);
-        }));
-        assert!(res2.is_err());
+        armed2.arm();
+        assert_panics(move || drop(it));
     }
 
     #[test]
@@ -2599,13 +2170,6 @@ mod tests {
     fn miri_iter_mut_simultaneous_borrows_and_dropck() {
         use std::cell::Cell;
 
-        struct BorrowedDrop<'a>(&'a Cell<usize>);
-        impl Drop for BorrowedDrop<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
-
         let drop_count = Cell::new(0usize);
         {
             let mut map = CompactHashMap::new();
@@ -2646,7 +2210,10 @@ mod tests {
                 Entry::Occupied(_) => unreachable!(),
             }
         }
-        *map.get_mut("item_3").unwrap() = Box::new(333);
+        #[allow(clippy::replace_box)]
+        {
+            *map.get_mut("item_3").unwrap() = Box::new(333);
+        }
         match map.entry("item_3".to_string()) {
             Entry::Occupied(mut o) => {
                 assert_eq!(**o.get(), 333);
@@ -2688,43 +2255,20 @@ mod tests {
 
     #[test]
     fn miri_zst_and_overaligned() {
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-        #[repr(align(64))]
-        struct Align64Zst;
-
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-        #[repr(align(128))]
-        struct Align128Val(u64, Box<u64>);
-
-        struct DropZst(Arc<AtomicUsize>);
-        impl PartialEq for DropZst {
-            fn eq(&self, _other: &Self) -> bool {
-                true
-            }
-        }
-        impl Eq for DropZst {}
-        impl Hash for DropZst {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                0u8.hash(state);
-            }
-        }
-        impl Drop for DropZst {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let zst_drops = Arc::new(AtomicUsize::new(0));
+        let zst_drops = DropTracker::new();
         {
             let mut m1 = CompactHashMap::new();
             m1.insert((), Box::new(42u32));
             assert_eq!(m1.get(&()).map(|b| **b), Some(42));
-            *m1.get_mut(&()).unwrap() = Box::new(43);
+            #[allow(clippy::replace_box)]
+            {
+                *m1.get_mut(&()).unwrap() = Box::new(43);
+            }
 
             let mut m2 = CompactHashMap::new();
-            m2.insert(DropZst(zst_drops.clone()), ());
-            assert_eq!(m2.insert(DropZst(zst_drops.clone()), ()), Some(()));
-            assert_eq!(zst_drops.load(Ordering::Relaxed), 1);
+            m2.insert(zst_drops.counter(()), ());
+            assert_eq!(m2.insert(zst_drops.counter(()), ()), Some(()));
+            assert_eq!(zst_drops.count(), 1);
 
             let mut m3 = CompactHashMap::new();
             for i in 0..10u64 {
@@ -2732,119 +2276,50 @@ mod tests {
             }
             for (k, v) in m3.iter_mut() {
                 assert_eq!((k as *const Align64Zst as usize) % 64, 0);
-                assert_eq!((v as *const Align128Val as usize) % 128, 0);
+                assert_eq!((v as *const Align128Val<u64> as usize) % 128, 0);
                 *v.1 += 1;
             }
             let cloned = m3.clone();
             assert_eq!(cloned.len(), 1);
             drop(m3.drain());
         }
-        assert_eq!(zst_drops.load(Ordering::Relaxed), 2);
+        assert_eq!(zst_drops.count(), 2);
     }
 
     #[test]
     fn miri_return_slot_drop_panic_no_leak() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        struct PanicDropKey {
-            id: u32,
-            arm: Rc<Cell<bool>>,
-        }
-        impl PartialEq for PanicDropKey {
-            fn eq(&self, other: &Self) -> bool {
-                self.id == other.id
-            }
-        }
-        impl Eq for PanicDropKey {}
-        impl Hash for PanicDropKey {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.id.hash(state);
-            }
-        }
-        impl Drop for PanicDropKey {
-            fn drop(&mut self) {
-                if self.arm.replace(false) {
-                    panic!("panic in PanicDropKey::drop");
-                }
-            }
-        }
-
-        struct PanicDropVal(Rc<Cell<bool>>);
-        impl Drop for PanicDropVal {
-            fn drop(&mut self) {
-                if self.0.replace(false) {
-                    panic!("panic in PanicDropVal::drop");
-                }
-            }
-        }
-
-        let arm = Rc::new(Cell::new(false));
+        let arm = PanicFlag::new();
         let mut map = CompactHashMap::new();
-        map.insert(
-            PanicDropKey {
-                id: 1,
-                arm: arm.clone(),
-            },
-            Box::new(123i32),
-        );
-        arm.set(true);
-        let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            map.remove(&PanicDropKey {
-                id: 1,
-                arm: Rc::new(Cell::new(false)),
-            })
-        }));
-        assert!(r1.is_err());
+        map.insert(arm.key(1), Box::new(123i32));
+        arm.arm();
+        assert_panics(|| map.remove(&PanicDropKey::inert(1)));
         map.verify_invariants();
 
-        map.insert(
-            PanicDropKey {
-                id: 2,
-                arm: arm.clone(),
-            },
-            Box::new(456i32),
-        );
-        let entry = match map.entry(PanicDropKey {
-            id: 2,
-            arm: Rc::new(Cell::new(false)),
-        }) {
+        map.insert(arm.key(2), Box::new(456i32));
+        let entry = match map.entry(PanicDropKey::inert(2)) {
             Entry::Occupied(o) => o,
             Entry::Vacant(_) => unreachable!(),
         };
-        arm.set(true);
-        let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || entry.remove()));
-        assert!(r2.is_err());
+        arm.arm();
+        assert_panics(move || entry.remove());
         map.verify_invariants();
 
         let mut map3 = CompactHashMap::new();
-        map3.insert(
-            PanicDropKey {
-                id: 3,
-                arm: arm.clone(),
-            },
-            Box::new(789i32),
-        );
+        map3.insert(arm.key(3), Box::new(789i32));
         let mut iv = map3.into_values();
-        arm.set(true);
-        let r3 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iv.next()));
-        assert!(r3.is_err());
+        arm.arm();
+        assert_panics(|| iv.next());
 
         let mut map4 = CompactHashMap::new();
-        map4.insert(Box::new(999i32), PanicDropVal(arm.clone()));
+        map4.insert(Box::new(999i32), arm.val());
         let mut ik = map4.into_keys();
-        arm.set(true);
-        let r4 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ik.next()));
-        assert!(r4.is_err());
+        arm.arm();
+        assert_panics(|| ik.next());
     }
 
     #[test]
     fn miri_half_zst_overaligned_one_past_end_dyn_key_and_cell() {
         use std::cell::Cell;
-
-        #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-        #[repr(align(64))]
-        struct Align64Zst;
 
         // `EntryPair<u8, Align64Zst>` has size == 64, align == 64, and val_offset == 64 == slot_size.
         assert_eq!(size_of::<EntryPair<u8, Align64Zst>>(), 64);
@@ -2949,9 +2424,6 @@ mod tests {
 
     #[test]
     fn tombstone_rehash_threshold_overflow_free_32bit_and_capacity() {
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
-
         assert_send::<Iter<'static, u32, u32>>();
         assert_sync::<Iter<'static, u32, u32>>();
         assert_send::<IterMut<'static, u32, std::cell::Cell<u32>>>();
@@ -3010,9 +2482,6 @@ mod tests {
 
     #[test]
     fn miri_tombstone_reserve_matches_insert_and_clone_preserves_order() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
         // 1. When tombstones exhaust `growth_left` at len >= 5/8 * cap (cap=8, len=5, growth_left=0),
         // `reserve(1)` and `insert` must both double to `cap = 16` with identical key order.
         let mut by_insert = CompactHashMap::with_capacity(7);
@@ -3067,57 +2536,15 @@ mod tests {
 
         // 3. Panic in `K::clone` or `V::clone` mid-`clone` must drop cloned entries without leaking or
         // touching uninitialized tombstone/unvisited slots.
-        struct PanicCloneKey {
-            id: usize,
-            panic_after: Rc<Cell<usize>>,
-        }
-        impl PartialEq for PanicCloneKey {
-            fn eq(&self, other: &Self) -> bool {
-                self.id == other.id
-            }
-        }
-        impl Eq for PanicCloneKey {}
-        impl Hash for PanicCloneKey {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                self.id.hash(state);
-            }
-        }
-        impl Clone for PanicCloneKey {
-            fn clone(&self) -> Self {
-                let left = self.panic_after.get();
-                if left == 0 {
-                    panic!("panic in K::clone");
-                }
-                self.panic_after.set(left - 1);
-                Self {
-                    id: self.id,
-                    panic_after: self.panic_after.clone(),
-                }
-            }
-        }
-
-        let countdown = Rc::new(Cell::new(usize::MAX));
+        let countdown = PanicCountdown::new(usize::MAX);
         let mut trap_map = CompactHashMap::new();
         for i in 0..8usize {
-            trap_map.insert(
-                PanicCloneKey {
-                    id: i,
-                    panic_after: countdown.clone(),
-                },
-                Box::new(i * 10),
-            );
+            trap_map.insert(countdown.key(i), Box::new(i * 10));
         }
-        trap_map.remove(&PanicCloneKey {
-            id: 2,
-            panic_after: countdown.clone(),
-        });
-        trap_map.remove(&PanicCloneKey {
-            id: 5,
-            panic_after: countdown.clone(),
-        });
+        trap_map.remove(&countdown.key(2));
+        trap_map.remove(&countdown.key(5));
         countdown.set(3);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trap_map.clone()));
-        assert!(res.is_err());
+        assert_panics(|| trap_map.clone());
         trap_map.verify_invariants();
     }
 }

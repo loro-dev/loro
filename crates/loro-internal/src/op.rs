@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, sync::Arc};
 
 mod content;
-pub use content::*;
 #[doc(hidden)]
 pub use crate::container::{list::list_op::ListOp, tree::tree_op::TreeOp};
+pub use content::*;
 
 /// Operation is a unit of change.
 ///

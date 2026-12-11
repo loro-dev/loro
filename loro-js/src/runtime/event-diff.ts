@@ -98,88 +98,67 @@ export class SequenceEventDiff {
 
   toDiff(): TextDiff | ListDiff {
     return this.#kind === "text"
-      ? { type: "text", diff: this.#textDelta() }
-      : { type: "list", diff: this.#listDelta() };
+      ? { type: "text", diff: this.#delta<string>("text") }
+      : { type: "list", diff: this.#delta<unknown[]>("list") };
   }
 
-  #textDelta(): Delta<string>[] {
-    const output: Delta<string>[] = [];
+  #delta<T extends string | unknown[]>(kind: "text" | "list"): Delta<T>[] {
+    const output: Delta<T>[] = [];
     let originalCursor = 0;
-    let inserted: TextPiece[] = [];
+    let inserted: (TextPiece | ListPiece)[] = [];
     const flushInserted = (): void => {
-      let values: string[] = [];
-      let attributes: Attributes | undefined;
-      const flushGroup = (): void => {
-        if (values.length === 0) return;
-        appendTextDelta(output, {
-          insert: values.join(""),
-          ...(attributes === undefined ? {} : { attributes }),
-        });
-        values = [];
-      };
-      for (const piece of inserted) {
-        if (values.length > 0 && !attributesEqual(attributes, piece.attributes)) {
-          flushGroup();
+      if (inserted.length === 0) return;
+      if (kind === "list") {
+        const items: unknown[] = [];
+        for (const piece of inserted) {
+          for (const item of (piece as ListPiece).value) items.push(item);
         }
-        attributes = piece.attributes;
-        values.push(piece.value);
+        appendDelta(output, { insert: items as T });
+      } else {
+        let values: string[] = [];
+        let attributes: Attributes | undefined;
+        const flushGroup = (): void => {
+          if (values.length === 0) return;
+          appendDelta(output, {
+            insert: values.join("") as T,
+            ...(attributes === undefined ? {} : { attributes }),
+          });
+          values = [];
+        };
+        for (const piece of inserted as TextPiece[]) {
+          if (values.length > 0 && !attributesEqual(attributes, piece.attributes)) {
+            flushGroup();
+          }
+          attributes = piece.attributes;
+          values.push(piece.value);
+        }
+        flushGroup();
       }
-      flushGroup();
       inserted = [];
     };
     for (const piece of pieces(this.#root)) {
-      if (piece.kind === "text") {
+      if (piece.kind !== "original") {
+        if (piece.kind !== kind) {
+          throw new Error(`${kind} diff contains a ${piece.kind} piece`);
+        }
         inserted.push(piece);
         continue;
       }
-      if (piece.kind === "list") throw new Error("text diff contains a list piece");
       if (piece.start < originalCursor) {
-        throw new Error("text diff original pieces are out of order");
+        throw new Error(`${kind} diff original pieces are out of order`);
       }
       if (piece.start > originalCursor) {
-        appendTextDelta(output, { delete: piece.start - originalCursor });
+        appendDelta(output, { delete: piece.start - originalCursor });
       }
       flushInserted();
-      appendTextDelta(output, {
+      appendDelta(output, {
         retain: piece.length,
         ...(piece.attributes === undefined ? {} : { attributes: piece.attributes }),
       });
       originalCursor = piece.start + piece.length;
     }
     if (originalCursor < this.#originalLength) {
-      appendTextDelta(output, { delete: this.#originalLength - originalCursor });
-    }
-    flushInserted();
-    trimPlainTrailingRetains(output);
-    return output;
-  }
-
-  #listDelta(): Delta<unknown[]>[] {
-    const output: Delta<unknown[]>[] = [];
-    let originalCursor = 0;
-    let inserted: unknown[] = [];
-    const flushInserted = (): void => {
-      if (inserted.length > 0) appendListDelta(output, { insert: inserted });
-      inserted = [];
-    };
-    for (const piece of pieces(this.#root)) {
-      if (piece.kind === "list") {
-        inserted.push(...piece.value);
-        continue;
-      }
-      if (piece.kind === "text") throw new Error("list diff contains a text piece");
-      if (piece.start < originalCursor) {
-        throw new Error("list diff original pieces are out of order");
-      }
-      if (piece.start > originalCursor) {
-        appendListDelta(output, { delete: piece.start - originalCursor });
-      }
-      flushInserted();
-      appendListDelta(output, { retain: piece.length });
-      originalCursor = piece.start + piece.length;
-    }
-    if (originalCursor < this.#originalLength) {
-      appendListDelta(output, { delete: this.#originalLength - originalCursor });
+      appendDelta(output, { delete: this.#originalLength - originalCursor });
     }
     flushInserted();
     trimPlainTrailingRetains(output);
@@ -320,9 +299,12 @@ function pieces(root: PieceNode | undefined): Piece[] {
   return output;
 }
 
-function appendTextDelta(output: Delta<string>[], operation: Delta<string>): void {
+function appendDelta<T extends string | unknown[]>(
+  output: Delta<T>[],
+  operation: Delta<T>,
+): void {
   const previous = output.at(-1);
-  if (previous !== undefined && sameDeltaKind(previous, operation)) {
+  if (previous !== undefined) {
     if ("delete" in previous && "delete" in operation) {
       output[output.length - 1] = { delete: previous.delete + operation.delete };
       return;
@@ -343,35 +325,19 @@ function appendTextDelta(output: Delta<string>[], operation: Delta<string>): voi
       "insert" in operation &&
       attributesEqual(previous.attributes, operation.attributes)
     ) {
+      const insert = (
+        typeof previous.insert === "string"
+          ? previous.insert + (operation.insert as string)
+          : [...(previous.insert as unknown[]), ...(operation.insert as unknown[])]
+      ) as T;
       output[output.length - 1] = {
-        insert: previous.insert + operation.insert,
+        insert,
         ...(previous.attributes === undefined ? {} : { attributes: previous.attributes }),
       };
       return;
     }
   }
   output.push(operation);
-}
-
-function appendListDelta(output: Delta<unknown[]>[], operation: Delta<unknown[]>): void {
-  const previous = output.at(-1);
-  if (previous !== undefined && "delete" in previous && "delete" in operation) {
-    output[output.length - 1] = { delete: previous.delete + operation.delete };
-  } else if (previous !== undefined && "retain" in previous && "retain" in operation) {
-    output[output.length - 1] = { retain: previous.retain + operation.retain };
-  } else if (previous !== undefined && "insert" in previous && "insert" in operation) {
-    output[output.length - 1] = { insert: [...previous.insert, ...operation.insert] };
-  } else {
-    output.push(operation);
-  }
-}
-
-function sameDeltaKind<T>(left: Delta<T>, right: Delta<T>): boolean {
-  return (
-    ("insert" in left && "insert" in right) ||
-    ("delete" in left && "delete" in right) ||
-    ("retain" in left && "retain" in right)
-  );
 }
 
 function attributesEqual(

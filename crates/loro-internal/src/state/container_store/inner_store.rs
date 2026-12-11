@@ -352,8 +352,10 @@ impl InnerStore {
         }
     }
 
-    fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
-        self.pages
+    fn iter_pages(
+        pages: &[Option<Box<StorePage>>],
+    ) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
+        pages
             .iter()
             .enumerate()
             .filter_map(|(page_idx, page)| page.as_ref().map(|p| (page_idx * PAGE_SIZE, p)))
@@ -365,8 +367,10 @@ impl InnerStore {
             })
     }
 
-    fn iter_entries_mut(&mut self) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
-        self.pages
+    fn iter_pages_mut(
+        pages: &mut [Option<Box<StorePage>>],
+    ) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
+        pages
             .iter_mut()
             .enumerate()
             .filter_map(|(page_idx, page)| page.as_mut().map(|p| (page_idx * PAGE_SIZE, p)))
@@ -377,6 +381,14 @@ impl InnerStore {
                     .enumerate()
                     .filter_map(move |(offset, entry)| entry.as_mut().map(|c| (base + offset, c)))
             })
+    }
+
+    fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
+        Self::iter_pages(&self.pages)
+    }
+
+    fn iter_entries_mut(&mut self) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
+        Self::iter_pages_mut(&mut self.pages)
     }
 
     #[inline]
@@ -450,7 +462,10 @@ impl InnerStore {
         }
     }
 
-    pub(crate) fn get_container_mut(&mut self, idx: ContainerIdx) -> Option<&mut State> {
+    fn load_entry_mut(
+        &mut self,
+        idx: ContainerIdx,
+    ) -> Option<(&mut ContainerWrapper, ContainerCreationContext<'_>)> {
         if !self.ensure_entry_loaded(idx) {
             return None;
         }
@@ -458,18 +473,16 @@ impl InnerStore {
         let ctx = Self::make_ctx(&self.config, &self.peer);
         let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
         entry.set_last_access_epoch(epoch);
+        Some((entry, ctx))
+    }
+
+    pub(crate) fn get_container_mut(&mut self, idx: ContainerIdx) -> Option<&mut State> {
+        let (entry, ctx) = self.load_entry_mut(idx)?;
         Some(entry.get_state_mut(idx, ctx))
     }
 
-    #[allow(unused)]
     pub(crate) fn get_container(&mut self, idx: ContainerIdx) -> Option<&State> {
-        if !self.ensure_entry_loaded(idx) {
-            return None;
-        }
-        let epoch = self.access_epoch;
-        let ctx = Self::make_ctx(&self.config, &self.peer);
-        let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
-        entry.set_last_access_epoch(epoch);
+        let (entry, ctx) = self.load_entry_mut(idx)?;
         Some(entry.get_state(idx, ctx))
     }
 
@@ -990,23 +1003,10 @@ impl InnerStore {
     pub(crate) fn iter_and_decode_all(&mut self) -> impl Iterator<Item = &mut State> {
         self.load_all();
         let ctx = Self::make_ctx(&self.config, &self.peer);
-        self.pages
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(page_idx, page)| page.as_mut().map(|p| (page_idx * PAGE_SIZE, p)))
-            .flat_map(move |(base, page)| {
-                page.cached_state_bytes.set(None);
-                page.slots
-                    .iter_mut()
-                    .enumerate()
-                    .filter_map(move |(offset, entry)| {
-                        entry.as_mut().map(|c| {
-                            let idx =
-                                ContainerIdx::from_index_and_type((base + offset) as u32, c.kind());
-                            c.get_state_mut(idx, ctx)
-                        })
-                    })
-            })
+        Self::iter_pages_mut(&mut self.pages).map(move |(slot, c)| {
+            let idx = ContainerIdx::from_index_and_type(slot as u32, c.kind());
+            c.get_state_mut(idx, ctx)
+        })
     }
 
     pub(crate) fn iter_all_containers_mut(
@@ -1025,24 +1025,10 @@ impl InnerStore {
         // PERF: we don't need to load all the containers here
         self.load_all();
         let arena = &self.arena;
-        self.pages
-            .iter()
-            .enumerate()
-            .filter_map(|(page_idx, page)| page.as_ref().map(|p| (page_idx * PAGE_SIZE, p)))
-            .flat_map(move |(base, page)| {
-                page.slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(offset, entry)| {
-                        entry.as_ref().map(|container| {
-                            let idx = ContainerIdx::from_index_and_type(
-                                (base + offset) as u32,
-                                container.kind(),
-                            );
-                            arena.get_container_id(idx).unwrap()
-                        })
-                    })
-            })
+        Self::iter_pages(&self.pages).map(move |(slot, container)| {
+            let idx = ContainerIdx::from_index_and_type(slot as u32, container.kind());
+            arena.get_container_id(idx).unwrap()
+        })
     }
 
     pub(crate) fn encode(&mut self) -> Bytes {

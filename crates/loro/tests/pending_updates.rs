@@ -1,8 +1,7 @@
+mod common;
+
+use common::{deep_json, from_snapshot, from_updates, peer, EventCounter};
 use loro::{ExportMode, IdSpan, LoroDoc, LoroError, VersionVector};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
 
 fn assert_no_pending(doc: &LoroDoc) -> anyhow::Result<()> {
     assert!(doc.export_pending_updates()?.is_none());
@@ -13,31 +12,15 @@ fn restore_with_pending(doc: &LoroDoc) -> anyhow::Result<LoroDoc> {
     let pending = doc
         .export_pending_updates()?
         .expect("remote pending updates");
-    let restored = LoroDoc::new();
-    restored.import(&doc.export(ExportMode::Snapshot)?)?;
+    let restored = from_snapshot(doc);
     let status = restored.import(&pending)?;
     assert!(status.success.is_empty());
     assert!(status.pending.is_some());
     Ok(restored)
 }
 
-#[test]
-fn no_pending_updates_with_empty_or_applied_history() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    assert_no_pending(&doc)?;
-    doc.get_text("text").insert(0, "committed")?;
-    doc.commit();
-    assert_no_pending(&doc)?;
-
-    let restored = LoroDoc::new();
-    restored.import(&doc.export(ExportMode::all_updates())?)?;
-    assert_no_pending(&restored)?;
-    Ok(())
-}
-
-fn out_of_order_roundtrip(base: &str) -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
+fn text_ab_updates(base: &str) -> anyhow::Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let source = peer(1);
     source.get_text("text").insert(0, base)?;
     source.commit();
     let base_snapshot = source.export(ExportMode::Snapshot)?;
@@ -50,6 +33,24 @@ fn out_of_order_roundtrip(base: &str) -> anyhow::Result<()> {
     source.get_text("text").insert(base.len() + 1, "B")?;
     source.commit();
     let b = source.export(ExportMode::updates(&after_a))?;
+    Ok((base_snapshot, a, b))
+}
+
+#[test]
+fn no_pending_updates_with_empty_or_applied_history() -> anyhow::Result<()> {
+    let doc = LoroDoc::new();
+    assert_no_pending(&doc)?;
+    doc.get_text("text").insert(0, "committed")?;
+    doc.commit();
+    assert_no_pending(&doc)?;
+
+    let restored = from_updates(&doc);
+    assert_no_pending(&restored)?;
+    Ok(())
+}
+
+fn out_of_order_roundtrip(base: &str) -> anyhow::Result<()> {
+    let (base_snapshot, a, b) = text_ab_updates(base)?;
 
     let doc = LoroDoc::new();
     doc.import(&base_snapshot)?;
@@ -61,34 +62,20 @@ fn out_of_order_roundtrip(base: &str) -> anyhow::Result<()> {
     let vv = doc.oplog_vv();
     let frontiers = doc.oplog_frontiers();
     let state_frontiers = doc.state_frontiers();
-    let events = Arc::new(AtomicUsize::new(0));
-    let event_count = events.clone();
-    let _subscription = doc.subscribe_root(Arc::new(move |_| {
-        event_count.fetch_add(1, Ordering::SeqCst);
-    }));
+    let events = EventCounter::subscribe(&doc);
     let sidecar = doc.export_pending_updates()?.unwrap();
     assert_eq!(doc.oplog_vv(), vv);
     assert_eq!(doc.oplog_frontiers(), frontiers);
     assert_eq!(doc.state_frontiers(), state_frontiers);
     assert_eq!(doc.get_text("text").to_string(), base);
-    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert_eq!(events.get(), 0);
     assert!(doc.export_pending_updates()?.is_some());
 
     // The ordinary exports keep their existing applied-history behavior.
-    let without_sidecar = LoroDoc::new();
-    without_sidecar.import(&doc.export(ExportMode::Snapshot)?)?;
-    without_sidecar.import(&a)?;
-    assert_eq!(
-        without_sidecar.get_text("text").to_string(),
-        format!("{base}A")
-    );
-    let updates_only = LoroDoc::new();
-    updates_only.import(&doc.export(ExportMode::all_updates())?)?;
-    updates_only.import(&a)?;
-    assert_eq!(
-        updates_only.get_text("text").to_string(),
-        format!("{base}A")
-    );
+    for replica in [from_snapshot(&doc), from_updates(&doc)] {
+        replica.import(&a)?;
+        assert_eq!(replica.get_text("text").to_string(), format!("{base}A"));
+    }
 
     let restored = restore_with_pending(&doc)?;
     assert_eq!(restored.get_text("text").to_string(), base);
@@ -126,8 +113,7 @@ fn out_of_order_pending_roundtrip_with_nonempty_base() -> anyhow::Result<()> {
 
 #[test]
 fn overlapping_multiple_peer_pending_changes_resolve_in_stages() -> anyhow::Result<()> {
-    let a = LoroDoc::new();
-    a.set_peer_id(10)?;
+    let a = peer(10);
     for i in 0..3 {
         a.get_map("root").insert(&format!("a{i}"), i)?;
         a.commit();
@@ -137,8 +123,7 @@ fn overlapping_multiple_peer_pending_changes_resolve_in_stages() -> anyhow::Resu
     let a2 = a.export(ExportMode::updates_in_range(vec![IdSpan::new(10, 2, 3)]))?;
     let a12 = a.export(ExportMode::updates_in_range(vec![IdSpan::new(10, 1, 3)]))?;
 
-    let b = LoroDoc::new();
-    b.set_peer_id(20)?;
+    let b = peer(20);
     b.import(&a0)?;
     b.get_map("root").insert("b0", 0)?;
     b.commit();
@@ -148,8 +133,7 @@ fn overlapping_multiple_peer_pending_changes_resolve_in_stages() -> anyhow::Resu
     b.commit();
     let b1 = b.export(ExportMode::updates_in_range(vec![IdSpan::new(20, 1, 2)]))?;
 
-    let c = LoroDoc::new();
-    c.set_peer_id(30)?;
+    let c = peer(30);
     c.import(&b.export(ExportMode::all_updates())?)?;
     c.get_map("root").insert("c0", 0)?;
     c.commit();
@@ -193,8 +177,7 @@ fn overlapping_multiple_peer_pending_changes_resolve_in_stages() -> anyhow::Resu
         let expected = serde_json::json!({"root": {
             "a0": 0, "a1": 1, "a2": 2, "b0": 0, "b1": 1, "c0": 0
         }});
-        use loro::ToJson;
-        assert_eq!(target.get_deep_value().to_json_value(), expected);
+        assert_eq!(deep_json(target), expected);
         target.import(&initial_sidecar)?;
         assert_no_pending(target)?;
     }
@@ -203,8 +186,7 @@ fn overlapping_multiple_peer_pending_changes_resolve_in_stages() -> anyhow::Resu
 
 #[test]
 fn disjoint_pending_ranges_do_not_export_the_missing_gap() -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
+    let source = peer(1);
     for (i, letter) in ["A", "B", "C", "D"].into_iter().enumerate() {
         source.get_text("text").insert(i, letter)?;
         source.commit();
@@ -256,18 +238,9 @@ fn local_uncommitted_operations_are_not_remote_pending() -> anyhow::Result<()> {
 
 #[test]
 fn export_remote_pending_does_not_commit_a_local_transaction() -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
-    source.get_text("text").insert(0, "A")?;
-    source.commit();
-    let a = source.export(ExportMode::all_updates())?;
-    let vv_a = source.oplog_vv();
-    source.get_text("text").insert(1, "B")?;
-    source.commit();
-    let b = source.export(ExportMode::updates(&vv_a))?;
+    let (_, a, b) = text_ab_updates("")?;
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2)?;
+    let doc = peer(2);
     doc.import(&b)?;
     doc.get_map("local").insert("draft", "uncommitted")?;
     let txn_len = doc.get_pending_txn_len();
@@ -296,19 +269,7 @@ fn export_remote_pending_does_not_commit_a_local_transaction() -> anyhow::Result
 
 #[test]
 fn exporting_pending_preserves_detached_state() -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
-    source.get_text("text").insert(0, "base|")?;
-    source.commit();
-    let base = source.export(ExportMode::Snapshot)?;
-    let base_vv = source.oplog_vv();
-    source.get_text("text").insert(5, "A")?;
-    source.commit();
-    let a = source.export(ExportMode::updates(&base_vv))?;
-    let a_vv = source.oplog_vv();
-    source.get_text("text").insert(6, "B")?;
-    source.commit();
-    let b = source.export(ExportMode::updates(&a_vv))?;
+    let (base, a, b) = text_ab_updates("base|")?;
 
     let doc = LoroDoc::new();
     doc.import(&base)?;
@@ -339,8 +300,7 @@ fn exporting_pending_preserves_detached_state() -> anyhow::Result<()> {
 
 #[test]
 fn shallow_snapshot_and_pending_sidecar_restore_post_root_updates() -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
+    let source = peer(1);
     source.get_text("text").insert(0, "old|")?;
     source.commit();
     source.get_text("text").insert(4, "root|")?;
@@ -383,8 +343,7 @@ fn shallow_snapshot_and_pending_sidecar_restore_post_root_updates() -> anyhow::R
 
 #[test]
 fn pending_sidecar_preserves_rejection_of_dependencies_before_shallow_root() -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
+    let source = peer(1);
     source.get_map("map").insert("before", 1)?;
     source.commit();
     let before = source.export(ExportMode::Snapshot)?;

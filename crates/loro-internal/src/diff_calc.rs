@@ -19,8 +19,8 @@ use enum_dispatch::enum_dispatch;
 use loro_common::{
     CompactIdLp, ContainerID, Counter, HasCounterSpan, IdFull, IdLp, IdSpan, LoroValue, PeerID, ID,
 };
-use loro_delta::DeltaRope;
 use loro_common::{FxHashMap, FxHashSet};
+use loro_delta::DeltaRope;
 use smallvec::SmallVec;
 use tracing::{info_span, instrument};
 
@@ -183,7 +183,7 @@ impl DiffCalculator {
         self.calculators.keys().copied()
     }
 
-    #[allow(unused)]
+    #[cfg(test)]
     pub(crate) fn get_calc(&self, container: ContainerIdx) -> Option<&ContainerDiffCalculator> {
         self.calculators.get(&container).map(|entry| &entry.inner.1)
     }
@@ -464,7 +464,7 @@ impl DiffCalculator {
                         entry
                             .inner
                             .1
-                            .calculate_diff(container_idx, oplog, info, |c| {
+                            .calculate_diff(container_idx, oplog, info, &mut |c| {
                                 new_containers.insert(c.clone());
                                 container_id_to_depth
                                     .insert(c.clone(), depth.and_then(|d| d.checked_add(1)));
@@ -587,7 +587,7 @@ pub(crate) trait DiffCalculatorTrait {
         idx: ContainerIdx,
         oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        on_new_container: impl FnMut(&ContainerID),
+        on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode);
     /// This round of diff calc is finished, we can clear the cache
     fn finish_this_round(&mut self);
@@ -846,10 +846,7 @@ impl DiffCalculatorMemory for MapDiffCalculator {
                 .changed
                 .values()
                 .filter_map(|v| v.as_ref().and_then(|mv| mv.value.as_ref()))
-                .map(|v| {
-                    v.estimated_heap_bytes()
-                        .saturating_sub(std::mem::size_of::<LoroValue>())
-                })
+                .map(LoroValue::estimated_extra_heap_bytes)
                 .sum::<usize>()
     }
 
@@ -914,7 +911,7 @@ impl DiffCalculatorTrait for MapDiffCalculator {
             to_frontiers,
             ..
         }: DiffCalcVersionInfo,
-        mut on_new_container: impl FnMut(&ContainerID),
+        on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         match self.current_mode {
             DiffMode::Checkout | DiffMode::Import => oplog.with_history_cache(|h| {
@@ -1126,12 +1123,7 @@ impl DiffCalculatorMemory for MovableListDiffCalculator {
             + inner
                 .changed_elements
                 .values()
-                .map(|delta| {
-                    delta
-                        .value
-                        .estimated_heap_bytes()
-                        .saturating_sub(std::mem::size_of::<LoroValue>())
-                })
+                .map(|delta| delta.value.estimated_extra_heap_bytes())
                 .sum::<usize>();
         let move_map_bytes = inner.move_id_to_elem_id.capacity()
             * (std::mem::size_of::<ID>() + std::mem::size_of::<IdLp>() + 8);
@@ -1214,7 +1206,7 @@ impl DiffCalculatorTrait for ListDiffCalculator {
         idx: ContainerIdx,
         oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        mut on_new_container: impl FnMut(&ContainerID),
+        mut on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         if let Some(rope) = self.tracker.linear.take() {
             for item in rope.iter() {
@@ -1406,11 +1398,8 @@ impl StyleTable {
                 .entries
                 .iter()
                 .map(|(op, _)| {
-                    std::mem::size_of::<StyleOp>().saturating_add(
-                        op.value
-                            .estimated_heap_bytes()
-                            .saturating_sub(std::mem::size_of::<LoroValue>()),
-                    )
+                    std::mem::size_of::<StyleOp>()
+                        .saturating_add(op.value.estimated_extra_heap_bytes())
                 })
                 .sum::<usize>()
     }
@@ -1529,14 +1518,7 @@ impl RichtextDiffCalculator {
             };
 
             Some((
-                StyleOp {
-                    lamport: start_op.lamport(),
-                    peer: style_start_id.peer,
-                    cnt: style_start_id.counter,
-                    key: style.key.clone(),
-                    value: style.value.clone(),
-                    info: style.info,
-                },
+                StyleOp::from_style_start(start_op.lamport(), style_start_id, style),
                 style.end as usize,
             ))
         } else {
@@ -1711,14 +1693,7 @@ impl RichtextDiffCalculator {
                     let style_id = match existing_style_id {
                         Some(style_id) => style_id,
                         None => styles.push(
-                            Arc::new(StyleOp {
-                                lamport: op.lamport(),
-                                peer: id.peer,
-                                cnt: id.counter,
-                                key: style.key.clone(),
-                                value: style.value.clone(),
-                                info: style.info,
-                            }),
+                            Arc::new(StyleOp::from_style_start(op.lamport(), id, style)),
                             style.end as usize,
                         ),
                     };
@@ -2023,14 +1998,11 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                             style.start,
                             style.end
                         );
-                        let style_op = Arc::new(StyleOp {
-                            lamport: op.lamport(),
-                            peer: op.peer,
-                            cnt: op.id_start().counter,
-                            key: style.key.clone(),
-                            value: style.value.clone(),
-                            info: style.info,
-                        });
+                        let style_op = Arc::new(StyleOp::from_style_start(
+                            op.lamport(),
+                            op.id_start(),
+                            style,
+                        ));
 
                         *last_style_start = Some((style_op.clone(), style.end));
                         diff.insert_value(
@@ -2101,7 +2073,7 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
         idx: ContainerIdx,
         oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        _: impl FnMut(&ContainerID),
+        _: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         match &mut *self.mode {
             RichtextCalcMode::Uninitialized => {
@@ -2389,7 +2361,7 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
         idx: ContainerIdx,
         oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        mut on_new_container: impl FnMut(&ContainerID),
+        on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         // As for lists: the element phase reads positions and values from the
         // checkout index, and every replayed move is in `move_id_to_elem_id`.
@@ -2410,7 +2382,7 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
         }
 
         let (InternalDiff::ListRaw(list_diff), diff_mode) =
-            self.list.calculate_diff(idx, oplog, info, |_| {})
+            self.list.calculate_diff(idx, oplog, info, &mut |_| {})
         else {
             unreachable!()
         };

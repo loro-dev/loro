@@ -4,9 +4,9 @@ use generic_btree::{
     rle::{HasLength as _, Sliceable},
     LeafIndex,
 };
+use loro_common::FxHashSet;
 use loro_common::{Counter, HasId, HasIdSpan, IdFull, IdSpan, Lamport, PeerID, ID};
 use rle::HasLength as _;
-use loro_common::FxHashSet;
 use tracing::instrument;
 
 use crate::{cursor::AbsolutePosition, VersionVector};
@@ -14,7 +14,7 @@ use crate::{cursor::AbsolutePosition, VersionVector};
 use self::{crdt_rope::CrdtRope, id_to_cursor::IdToCursor};
 
 use super::{
-    fugue_span::{FugueSpan, OptionalStatus, Status, UNKNOWN_REAL_ID_UNSET},
+    fugue_span::{FugueSpan, UNKNOWN_REAL_ID_UNSET},
     RichtextChunk,
 };
 
@@ -47,22 +47,11 @@ impl Default for Tracker {
 pub(super) const UNKNOWN_PEER_ID: PeerID = u64::MAX;
 impl Tracker {
     pub fn new_with_unknown() -> Self {
-        let mut this = Self {
-            rope: CrdtRope::new(),
-            id_to_cursor: IdToCursor::default(),
-            applied_vv: Default::default(),
-            current_vv: Default::default(),
-            deleted_unknown: false,
-        };
-
-        let result = this.rope.tree.push(FugueSpan {
-            content: RichtextChunk::new_unknown(UNKNOWN_SPAN_LEN),
-            id: IdFull::new(UNKNOWN_PEER_ID, 0, UNKNOWN_REAL_ID_UNSET),
-            status: Status::default(),
-            diff_status: OptionalStatus::NONE,
-            origin_left: None,
-            origin_right: None,
-        });
+        let mut this = Self::new_empty();
+        let result = this.rope.tree.push(FugueSpan::new(
+            IdFull::new(UNKNOWN_PEER_ID, 0, UNKNOWN_REAL_ID_UNSET),
+            RichtextChunk::new_unknown(UNKNOWN_SPAN_LEN),
+        ));
         this.id_to_cursor.insert_without_split(
             ID::new(UNKNOWN_PEER_ID, 0),
             id_to_cursor::Cursor::new_insert(result.leaf, UNKNOWN_SPAN_LEN as usize),
@@ -70,7 +59,7 @@ impl Tracker {
         this
     }
 
-    #[allow(unused)]
+    #[cfg(test)]
     fn new() -> Self {
         Self::new_empty()
     }
@@ -152,26 +141,16 @@ impl Tracker {
         &mut self,
         pos: usize,
         content: RichtextChunk,
-        mut op_id: IdFull,
+        op_id: IdFull,
         update_vv: bool,
     ) {
-        if op_id.peer == UNKNOWN_PEER_ID {
-            op_id.lamport = UNKNOWN_REAL_ID_UNSET;
-        }
-        let result = self.rope.insert(
-            pos,
-            FugueSpan {
-                content,
-                id: op_id,
-                status: Status::default(),
-                diff_status: OptionalStatus::NONE,
-                origin_left: None,
-                origin_right: None,
-            },
-            |id| self.id_to_cursor.get_insert(id).unwrap(),
-        );
+        let span = FugueSpan::new(op_id, content);
+        let id = span.id;
+        let result = self
+            .rope
+            .insert(pos, span, |id| self.id_to_cursor.get_insert(id).unwrap());
         self.id_to_cursor.insert(
-            op_id.id(),
+            id.id(),
             id_to_cursor::Cursor::new_insert(result.leaf, content.len()),
         );
 
@@ -348,22 +327,11 @@ impl Tracker {
 
         let result = self.rope.insert(
             to_pos,
-            FugueSpan {
-                // we need to use the special move content to avoid
-                // its merging with other [FugueSpan], which will make
-                // id_to_cursor need to track its split.
-                // It would be much harder to implement correctly
-                content: RichtextChunk::new_move(),
-                id: if op_id.peer == UNKNOWN_PEER_ID {
-                    IdFull::new(UNKNOWN_PEER_ID, op_id.counter, UNKNOWN_REAL_ID_UNSET)
-                } else {
-                    op_id
-                },
-                status: Status::default(),
-                diff_status: OptionalStatus::NONE,
-                origin_left: None,
-                origin_right: None,
-            },
+            // we need to use the special move content to avoid
+            // its merging with other [FugueSpan], which will make
+            // id_to_cursor need to track its split.
+            // It would be much harder to implement correctly
+            FugueSpan::new(op_id, RichtextChunk::new_move()),
             |id| self.id_to_cursor.get_insert(id).unwrap(),
         );
         self.update_insert_by_split(&result.splitted.arr);

@@ -90,21 +90,11 @@ impl<T: std::hash::Hash + Clone + Eq> ValueRegister<T> {
         self.vec().len()
     }
 
-    #[allow(unused)]
-    pub fn is_empty(&self) -> bool {
-        self.vec().is_empty()
-    }
-
     pub fn unwrap_vec(self) -> Vec<T> {
         match self.0 {
             RegisterStorage::Inline(values) => values.into_vec(),
             RegisterStorage::Indexed { values, .. } => values,
         }
-    }
-
-    #[allow(unused)]
-    pub fn get_value(&self, index: usize) -> Option<&T> {
-        self.vec().get(index)
     }
 
     pub fn vec(&self) -> &[T] {

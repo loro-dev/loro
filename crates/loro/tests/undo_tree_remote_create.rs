@@ -1,18 +1,19 @@
-use loro::{ExportMode, LoroDoc, LoroText, TreeParentId, UndoManager};
+use loro::{LoroDoc, LoroText, TreeParentId};
+
+mod common;
+use common::{from_snapshot, map_child_text, peer, send, undo_mgr};
 
 /// loro-dev/loro#1310: undoing text typed into a tree node's data must not
 /// panic after a remote peer created a sibling node.
 #[test]
 fn undo_text_in_tree_node_after_remote_sibling_create() {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let root = a.get_tree("tree").create(TreeParentId::Root).unwrap();
     a.commit();
 
-    let b = LoroDoc::from_snapshot(&a.export(ExportMode::Snapshot).unwrap()).unwrap();
+    let b = from_snapshot(&a);
     b.set_peer_id(2).unwrap();
-    let mut undo = UndoManager::new(&b);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&b);
     let tree = b.get_tree("tree");
     let node = tree.create(root).unwrap();
     let text = tree
@@ -26,8 +27,7 @@ fn undo_text_in_tree_node_after_remote_sibling_create() {
 
     a.get_tree("tree").create(root).unwrap();
     a.commit();
-    b.import(&a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    send(&a, &b);
 
     assert!(undo.undo().unwrap());
     assert_eq!(text.to_string(), "");
@@ -51,19 +51,15 @@ fn paragraph_with_text(doc: &LoroDoc, s: &str) -> LoroText {
 /// importing an independent doc.
 #[test]
 fn undo_text_in_tree_node_after_independent_import() {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let text = paragraph_with_text(&a, "Hello");
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&a);
     text.insert(5, " world").unwrap();
     a.commit();
 
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
+    let b = peer(2);
     paragraph_with_text(&b, "From B");
-    a.import(&b.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    send(&b, &a);
 
     assert!(undo.undo().unwrap());
     assert_eq!(text.to_string(), "Hello");
@@ -73,35 +69,20 @@ fn undo_text_in_tree_node_after_independent_import() {
 /// edit to the same text along with the re-created node.
 #[test]
 fn undo_text_in_tree_node_after_remote_edit_and_independent_node() {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let text = paragraph_with_text(&a, "Hello");
-    let base_vv = a.oplog_vv();
-    let base = a.export(ExportMode::all_updates()).unwrap();
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let c = from_snapshot(&a);
+    c.set_peer_id(2).unwrap();
+    let mut undo = undo_mgr(&a);
     text.insert(5, " world").unwrap();
     a.commit();
 
-    let c = LoroDoc::new();
-    c.set_peer_id(2).unwrap();
-    c.import(&base).unwrap();
     let node = a.get_tree("tree").roots()[0];
-    let c_text = c
-        .get_tree("tree")
-        .get_meta(node)
-        .unwrap()
-        .get("content")
-        .unwrap()
-        .into_container()
-        .unwrap()
-        .into_text()
-        .unwrap();
+    let c_text = map_child_text(&c.get_tree("tree").get_meta(node).unwrap(), "content");
     c_text.insert(0, "Hi ").unwrap();
     c.commit();
 
-    let d = LoroDoc::new();
-    d.set_peer_id(3).unwrap();
+    let d = peer(3);
     let d_tree = d.get_tree("tree");
     d_tree.enable_fractional_index(0);
     let d_node = d_tree.create_at(TreeParentId::Root, 0).unwrap();
@@ -111,11 +92,9 @@ fn undo_text_in_tree_node_after_remote_edit_and_independent_node() {
         .insert("kind", "from-d")
         .unwrap();
     d.commit();
-    c.import(&d.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    send(&d, &c);
 
-    a.import(&c.export(ExportMode::updates(&base_vv)).unwrap())
-        .unwrap();
+    send(&c, &a);
     assert_eq!(text.to_string(), "Hi Hello world");
 
     assert!(undo.undo().unwrap());

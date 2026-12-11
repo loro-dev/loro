@@ -1,26 +1,21 @@
 //! Public undo identity contract from loro-dev/loro#1187.
 
-use loro::{ContainerTrait, ExportMode, LoroDoc, LoroMap, ToJson, UndoManager};
+use loro::{ContainerTrait, LoroDoc, LoroMap, ToJson, UndoManager};
 use serde_json::json;
 
+mod common;
+use common::{deep_json, map_child_map, peer, send_with, undo_mgr};
+
 fn send(from: &LoroDoc, to: &LoroDoc) {
-    to.import_with(&from.export(ExportMode::all_updates()).unwrap(), "import")
-        .unwrap();
+    send_with(from, to, "import");
 }
 
 fn child(doc: &LoroDoc) -> LoroMap {
-    doc.get_map("root")
-        .get("child")
-        .unwrap()
-        .into_container()
-        .unwrap()
-        .into_map()
-        .unwrap()
+    map_child_map(&doc.get_map("root"), "child")
 }
 
 fn assert_delete_undo_identity(mergeable: bool, import_before_undo: bool) {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let root = a.get_map("root");
     let original = if mergeable {
         root.ensure_mergeable_map("child").unwrap()
@@ -31,14 +26,12 @@ fn assert_delete_undo_identity(mergeable: bool, import_before_undo: bool) {
     a.commit();
     let original_id = original.id();
 
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
+    let b = peer(2);
     send(&a, &b);
     let remote = child(&b);
     assert_eq!(remote.id(), original_id);
 
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&a);
     undo.add_exclude_origin_prefix("import");
     root.delete("child").unwrap();
     a.commit();
@@ -74,10 +67,7 @@ fn assert_delete_undo_identity(mergeable: bool, import_before_undo: bool) {
 
     for doc in [&a, &b] {
         assert_eq!(child(doc).id(), restored_id);
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            json!({"root": {"child": expected_child}})
-        );
+        assert_eq!(deep_json(doc), json!({"root": {"child": expected_child}}));
         // No remote operation is discarded or redirected: it still targets its cid.
         assert_eq!(
             doc.get_map(original_id.clone())
@@ -112,8 +102,7 @@ fn mergeable_child_undo_reactivates_after_remote_import() {
 #[test]
 fn undo_visibility_flag_keeps_regular_child_identity_and_concurrent_edits() {
     for import_before_undo in [true, false] {
-        let a = LoroDoc::new();
-        a.set_peer_id(1).unwrap();
+        let a = peer(1);
         let original = a
             .get_map("root")
             .insert_container("child", LoroMap::new())
@@ -121,8 +110,7 @@ fn undo_visibility_flag_keeps_regular_child_identity_and_concurrent_edits() {
         original.insert("base", 1).unwrap();
         original.insert("deleted", false).unwrap();
         a.commit();
-        let b = LoroDoc::new();
-        b.set_peer_id(2).unwrap();
+        let b = peer(2);
         send(&a, &b);
 
         let mut undo = UndoManager::new(&a);
@@ -140,7 +128,7 @@ fn undo_visibility_flag_keeps_regular_child_identity_and_concurrent_edits() {
         for doc in [&a, &b] {
             assert_eq!(child(doc).id(), original.id());
             assert_eq!(
-                doc.get_deep_value().to_json_value(),
+                deep_json(doc),
                 json!({"root": {"child": {"base": 1, "deleted": false, "remote": 2}}})
             );
         }
@@ -150,15 +138,13 @@ fn undo_visibility_flag_keeps_regular_child_identity_and_concurrent_edits() {
 #[test]
 fn undo_regular_parent_deletion_also_reconstructs_mergeable_descendant() {
     for import_before_undo in [true, false] {
-        let a = LoroDoc::new();
-        a.set_peer_id(1).unwrap();
+        let a = peer(1);
         let root = a.get_map("root");
         let parent = root.insert_container("child", LoroMap::new()).unwrap();
         let original = parent.ensure_mergeable_map("attrs").unwrap();
         original.insert("base", 1).unwrap();
         a.commit();
-        let b = LoroDoc::new();
-        b.set_peer_id(2).unwrap();
+        let b = peer(2);
         send(&a, &b);
 
         let mut undo = UndoManager::new(&a);
@@ -176,17 +162,11 @@ fn undo_regular_parent_deletion_also_reconstructs_mergeable_descendant() {
         for doc in [&a, &b] {
             let restored_parent = child(doc);
             assert_ne!(restored_parent.id(), parent.id());
-            let restored = restored_parent
-                .get("attrs")
-                .unwrap()
-                .into_container()
-                .unwrap()
-                .into_map()
-                .unwrap();
+            let restored = map_child_map(&restored_parent, "attrs");
             assert_ne!(restored.id(), original.id());
             assert!(restored.id().is_mergeable());
             assert_eq!(
-                doc.get_deep_value().to_json_value(),
+                deep_json(doc),
                 json!({"root": {"child": {"attrs": {"base": 1}}}})
             );
             assert_eq!(

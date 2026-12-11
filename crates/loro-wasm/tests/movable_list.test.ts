@@ -1,16 +1,21 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import {
-  Delta,
   ListDiff,
   LoroDoc,
   LoroList,
   LoroMap,
   LoroMovableList,
   LoroText,
-  TextDiff,
   UndoManager,
 } from "../bundler/index";
-import { expectDefined } from "./helpers";
+import {
+  applyUpdate,
+  expectCursorPos,
+  makeDoc,
+  makePeerDocs,
+  nextTick,
+  syncDocs,
+} from "./helpers";
 
 describe("movable list", () => {
   it("should work like list", () => {
@@ -75,14 +80,14 @@ describe("movable list", () => {
     list.push("c");
     expect(list.toArray()).toEqual(["a", "b", "c"]);
     const cursor = list.getCursor(1)!;
-    const ans = expectDefined(doc.getCursorPos(cursor), "cursor pos missing");
+    const ans = expectCursorPos(doc, cursor);
     expect(ans.offset).toBe(1);
     expect(ans.update).toBeFalsy();
 
     // cursor position should not be affected by set and move
     list.set(1, "d");
     list.move(1, 2);
-    const ans2 = expectDefined(doc.getCursorPos(cursor), "cursor pos missing");
+    const ans2 = expectCursorPos(doc, cursor);
     expect(ans2.offset).toBe(1);
     expect(ans2.update).toBeTruthy();
     const pos = ans2.update?.pos();
@@ -130,29 +135,25 @@ describe("movable list", () => {
     list.push("c");
     const docB = new LoroDoc();
     const listB = docB.getMovableList("list");
-    docB.import(docA.export({ mode: "update" }));
+    applyUpdate(docA, docB, null);
     listB.move(0, 1);
     list.move(0, 1);
-    docB.import(docA.export({ mode: "update" }));
+    applyUpdate(docA, docB, null);
     expect(listB.toJSON()).toEqual(["b", "a", "c"]);
     expect(listB.length).toBe(3);
   });
 
   it("concurrent set the one with larger peer id win", () => {
-    const docA = new LoroDoc();
-    docA.setPeerId(0);
+    const [docA, docB] = makePeerDocs(2, 0);
     const listA = docA.getMovableList("list");
     listA.push("a");
     listA.push("b");
     listA.push("c");
-    const docB = new LoroDoc();
-    docB.setPeerId(1);
     const listB = docB.getMovableList("list");
-    docB.import(docA.export({ mode: "update" }));
+    applyUpdate(docA, docB, null);
     listA.set(1, "fromA");
     listB.set(1, "fromB");
-    docB.import(docA.export({ mode: "update" }));
-    docA.import(docB.export({ mode: "update" }));
+    syncDocs(docA, docB);
     expect(listA.toJSON()).toEqual(["a", "fromB", "c"]);
     expect(listA.length).toBe(3);
     expect(listB.toJSON()).toEqual(["a", "fromB", "c"]);
@@ -184,16 +185,16 @@ describe("movable list", () => {
       called = true;
       calledTimes += 1;
     });
-    await new Promise((r) => setTimeout(r, 1));
+    await nextTick(1);
     expect(called).toBeFalsy();
     doc.commit();
-    await new Promise((r) => setTimeout(r, 1));
+    await nextTick(1);
     expect(called).toBeTruthy();
     expect(calledTimes).toBe(1);
     unsub();
     list.push("d");
     doc.commit();
-    await new Promise((r) => setTimeout(r, 1));
+    await nextTick(1);
     expect(calledTimes).toBe(1);
   });
 
@@ -218,8 +219,7 @@ describe("movable list", () => {
   });
 
   it("applyDiff moves several child containers at once", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const list = doc.getMovableList("l");
     const a = list.insertContainer(0, new LoroText());
     a.insert(0, "A");
@@ -248,8 +248,7 @@ describe("movable list", () => {
   });
 
   it("applyDiff treats adjacent delete items like one delete", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const list = doc.getMovableList("l");
     list.push("X");
     list.push("Y");

@@ -2,53 +2,91 @@
 //!
 //! `cargo test --release -p loro --test perf_unknown_container_apply_diff -- --ignored --nocapture`
 
+mod common;
+
+use common::{diff_batch, ld_ins, peer};
 use loro::{
-    event::{Diff, DiffBatch, ListDiffItem},
-    ContainerID, ContainerType, LoroDoc, LoroText, LoroValue, UndoManager, ValueOrContainer,
+    event::Diff, ContainerID, ContainerType, JsonListOp, JsonMapOp, JsonMovableListOp,
+    JsonOpContent, LoroDoc, LoroText, LoroValue, UndoManager, ValueOrContainer, ID,
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const N: usize = 100_000;
 
-fn median(mut v: Vec<Duration>) -> f64 {
-    v.sort();
-    v[v.len() / 2].as_secs_f64() * 1000.0
-}
-
 fn bench<S>(name: &str, setup: impl Fn() -> S, run: impl Fn(S)) {
-    let times = (0..7)
+    let mut times: Vec<f64> = (0..7)
         .map(|_| {
             let s = setup();
             let start = Instant::now();
             run(s);
-            start.elapsed()
+            start.elapsed().as_secs_f64() * 1000.0
         })
         .collect();
-    println!("PERF {name}: median {:.2} ms", median(times));
+    times.sort_by(f64::total_cmp);
+    println!("PERF {name}: median {:.2} ms", times[3]);
+}
+
+fn bench_fresh_diff(name: &str, src: &LoroDoc) {
+    bench(
+        name,
+        || {
+            (
+                LoroDoc::new(),
+                src.diff(&Default::default(), &src.state_frontiers())
+                    .unwrap(),
+            )
+        },
+        |(doc, diff)| doc.apply_diff(diff).unwrap(),
+    );
+}
+
+/// Replays `src` with the ids of its Text containers (which must have no ops)
+/// turned into `Unknown(9)`, editing the typed JSON so mergeable markers stay.
+fn forge_texts(src: &LoroDoc) -> LoroDoc {
+    let mut json = src
+        .export_json_updates_without_peer_compression(&Default::default(), &src.oplog_vv())
+        .unwrap();
+    let forge = |v: &mut LoroValue| {
+        if let LoroValue::Container(ContainerID::Normal {
+            peer,
+            counter,
+            container_type: ContainerType::Text,
+        }) = v
+        {
+            *v = LoroValue::Container(ContainerID::new_normal(
+                ID::new(*peer, *counter),
+                ContainerType::Unknown(9),
+            ));
+        }
+    };
+    for change in json.changes.iter_mut() {
+        for op in change.ops.iter_mut() {
+            match &mut op.content {
+                JsonOpContent::List(JsonListOp::Insert { value, .. })
+                | JsonOpContent::MovableList(JsonMovableListOp::Insert { value, .. }) => {
+                    value.iter_mut().for_each(forge)
+                }
+                JsonOpContent::Map(JsonMapOp::Insert { value, .. }) => forge(value),
+                _ => {}
+            }
+        }
+    }
+    let doc = peer(2);
+    doc.import_json_updates(json).unwrap();
+    doc
 }
 
 /// A movable list of `N` numbers with an unknown container in the middle.
 /// Forged from a Text without ops so that older builds can import it too.
 fn doc_with_unknown_element() -> LoroDoc {
-    let src = LoroDoc::new();
-    src.set_peer_id(1).unwrap();
+    let src = peer(1);
     let list = src.get_movable_list("ml");
     for i in 0..N {
         list.push(i as i64).unwrap();
     }
-    let text = list.insert_container(N / 2, LoroText::new()).unwrap();
+    list.insert_container(N / 2, LoroText::new()).unwrap();
     src.commit();
-    let cid = loro::ContainerTrait::id(&text).to_string();
-    let json = serde_json::to_string(
-        &src.export_json_updates_without_peer_compression(&Default::default(), &src.oplog_vv())
-            .unwrap(),
-    )
-    .unwrap()
-    .replace(&cid, &cid.replace(":Text", ":Unknown(9)"));
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2).unwrap();
-    doc.import_json_updates(json.as_str()).unwrap();
-    doc
+    forge_texts(&src)
 }
 
 #[test]
@@ -97,18 +135,7 @@ fn perf_plain_diffs() {
         doc.commit();
         doc
     };
-    bench(
-        "apply_diff list 100k ints -> fresh doc",
-        || {
-            (
-                LoroDoc::new(),
-                list_doc
-                    .diff(&Default::default(), &list_doc.state_frontiers())
-                    .unwrap(),
-            )
-        },
-        |(doc, diff)| doc.apply_diff(diff).unwrap(),
-    );
+    bench_fresh_diff("apply_diff list 100k ints -> fresh doc", &list_doc);
 
     let map_doc = {
         let doc = LoroDoc::new();
@@ -119,18 +146,7 @@ fn perf_plain_diffs() {
         doc.commit();
         doc
     };
-    bench(
-        "apply_diff map 100k keys -> fresh doc",
-        || {
-            (
-                LoroDoc::new(),
-                map_doc
-                    .diff(&Default::default(), &map_doc.state_frontiers())
-                    .unwrap(),
-            )
-        },
-        |(doc, diff)| doc.apply_diff(diff).unwrap(),
-    );
+    bench_fresh_diff("apply_diff map 100k keys -> fresh doc", &map_doc);
 
     let children_doc = {
         let doc = LoroDoc::new();
@@ -144,17 +160,9 @@ fn perf_plain_diffs() {
         doc.commit();
         doc
     };
-    bench(
+    bench_fresh_diff(
         "apply_diff list 10k child containers -> fresh doc",
-        || {
-            (
-                LoroDoc::new(),
-                children_doc
-                    .diff(&Default::default(), &children_doc.state_frontiers())
-                    .unwrap(),
-            )
-        },
-        |(doc, diff)| doc.apply_diff(diff).unwrap(),
+        &children_doc,
     );
 
     bench(
@@ -183,18 +191,10 @@ fn perf_plain_diffs() {
     bench(
         "apply_diff 100k plain values into a movable list",
         || {
-            let mut batch = DiffBatch::default();
-            batch
-                .push(
-                    ml.clone(),
-                    Diff::List(vec![ListDiffItem::Insert {
-                        insert: (0..N)
-                            .map(|i| ValueOrContainer::Value(LoroValue::from(i as i64)))
-                            .collect(),
-                        is_move: false,
-                    }]),
-                )
-                .unwrap();
+            let values: Vec<_> = (0..N)
+                .map(|i| ValueOrContainer::Value(LoroValue::from(i as i64)))
+                .collect();
+            let batch = diff_batch([(ml.clone(), Diff::List(vec![ld_ins(values, false)]))]);
             (LoroDoc::new(), batch)
         },
         |(doc, batch)| doc.apply_diff(batch).unwrap(),
@@ -205,8 +205,7 @@ fn perf_plain_diffs() {
 /// middle if `unknown`, forged from a Text without ops in the typed JSON (a
 /// string round trip would lose the mergeable marker).
 fn doc_with_mergeable_list(unknown: bool) -> LoroDoc {
-    let src = LoroDoc::new();
-    src.set_peer_id(1).unwrap();
+    let src = peer(1);
     let list = src.get_map("m").ensure_mergeable_list("s").unwrap();
     for i in 0..N {
         list.push(i as i64).unwrap();
@@ -215,29 +214,7 @@ fn doc_with_mergeable_list(unknown: bool) -> LoroDoc {
         list.insert_container(N / 2, LoroText::new()).unwrap();
     }
     src.commit();
-    let mut json = src
-        .export_json_updates_without_peer_compression(&Default::default(), &src.oplog_vv())
-        .unwrap();
-    for change in json.changes.iter_mut() {
-        for op in change.ops.iter_mut() {
-            if let loro::JsonOpContent::List(loro::JsonListOp::Insert { value, .. }) =
-                &mut op.content
-            {
-                for v in value.iter_mut() {
-                    if let LoroValue::Container(ContainerID::Normal { peer, counter, .. }) = v {
-                        *v = LoroValue::Container(ContainerID::new_normal(
-                            loro::ID::new(*peer, *counter),
-                            ContainerType::Unknown(9),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2).unwrap();
-    doc.import_json_updates(json).unwrap();
-    doc
+    forge_texts(&src)
 }
 
 #[test]
@@ -260,42 +237,6 @@ fn perf_full_state_revival() {
     }
 }
 
-/// Replays `src` with the ids of its Text containers (which must have no ops)
-/// turned into `Unknown(9)`, editing the typed JSON so mergeable markers stay.
-fn forge_texts(src: &LoroDoc) -> LoroDoc {
-    let mut json = src
-        .export_json_updates_without_peer_compression(&Default::default(), &src.oplog_vv())
-        .unwrap();
-    let forge = |v: &mut LoroValue| {
-        if let LoroValue::Container(ContainerID::Normal {
-            peer,
-            counter,
-            container_type: ContainerType::Text,
-        }) = v
-        {
-            *v = LoroValue::Container(ContainerID::new_normal(
-                loro::ID::new(*peer, *counter),
-                ContainerType::Unknown(9),
-            ));
-        }
-    };
-    for change in json.changes.iter_mut() {
-        for op in change.ops.iter_mut() {
-            match &mut op.content {
-                loro::JsonOpContent::List(loro::JsonListOp::Insert { value, .. }) => {
-                    value.iter_mut().for_each(forge)
-                }
-                loro::JsonOpContent::Map(loro::JsonMapOp::Insert { value, .. }) => forge(value),
-                _ => {}
-            }
-        }
-    }
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2).unwrap();
-    doc.import_json_updates(json).unwrap();
-    doc
-}
-
 /// Many small full-state targets (from the second review of #1142): 2000
 /// mergeable maps with 50 keys each, and one mergeable map with 100k keys,
 /// optionally holding one unknown container each.
@@ -303,8 +244,7 @@ fn forge_texts(src: &LoroDoc) -> LoroDoc {
 #[ignore]
 fn perf_many_full_state_targets() {
     for unknown in [false, true] {
-        let src = LoroDoc::new();
-        src.set_peer_id(1).unwrap();
+        let src = peer(1);
         let m = src.get_map("m");
         for i in 0..2000 {
             let s = m.ensure_mergeable_map(&format!("s{i}")).unwrap();
@@ -347,8 +287,7 @@ fn perf_many_full_state_targets() {
         );
     }
     for unknown in [false, true] {
-        let src = LoroDoc::new();
-        src.set_peer_id(1).unwrap();
+        let src = peer(1);
         let s = src.get_map("m").ensure_mergeable_map("s").unwrap();
         for k in 0..100_000 {
             s.insert(&format!("k{k}"), k as i64).unwrap();

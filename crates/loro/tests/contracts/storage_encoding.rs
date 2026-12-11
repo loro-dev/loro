@@ -1,4 +1,4 @@
-use crate::common::deep_json;
+use crate::common::{deep_json, expect_list, expect_movable_list, expect_text, peer};
 use std::{
     collections::{BTreeMap, HashSet},
     convert::TryInto,
@@ -6,9 +6,9 @@ use std::{
 };
 
 use loro::{
-    kv_store::mem_store::MemKvConfig, CommitOptions, ContainerTrait, EncodedBlobMode, ExportMode,
-    Frontiers, IdSpan, JsonOpContent, JsonSchema, KvStore, LoroDoc, LoroList, LoroMap,
-    LoroMovableList, LoroResult, LoroText, LoroTree, MemKvStore, TreeParentId, VersionVector,
+    kv_store::mem_store::MemKvConfig, CommitOptions, EncodedBlobMode, ExportMode, Frontiers,
+    IdSpan, JsonOpContent, JsonSchema, KvStore, LoroDoc, LoroList, LoroMovableList, LoroResult,
+    LoroText, LoroTree, MemKvStore, TreeParentId, VersionVector,
 };
 use pretty_assertions::assert_eq;
 
@@ -39,31 +39,20 @@ fn collect_scan_rev(
     bytes_pairs(KvStore::scan(store, start, end).rev())
 }
 
-fn nested_text(map: &LoroMap, key: &str) -> LoroText {
-    let container = map
-        .get(key)
-        .unwrap_or_else(|| panic!("missing nested container {key}"))
-        .into_container()
-        .unwrap_or_else(|_| panic!("{key} is not a container"));
-    LoroText::try_from_container(container).expect("nested text container")
+fn import_new(bytes: &[u8]) -> anyhow::Result<LoroDoc> {
+    let doc = LoroDoc::new();
+    doc.import(bytes)?;
+    Ok(doc)
 }
 
-fn nested_list(map: &LoroMap, key: &str) -> LoroList {
-    let container = map
-        .get(key)
-        .unwrap_or_else(|| panic!("missing nested container {key}"))
-        .into_container()
-        .unwrap_or_else(|_| panic!("{key} is not a container"));
-    LoroList::try_from_container(container).expect("nested list container")
-}
-
-fn nested_movable_list(map: &LoroMap, key: &str) -> LoroMovableList {
-    let container = map
-        .get(key)
-        .unwrap_or_else(|| panic!("missing nested container {key}"))
-        .into_container()
-        .unwrap_or_else(|_| panic!("{key} is not a container"));
-    LoroMovableList::try_from_container(container).expect("nested movable list container")
+fn assert_json_updates_eq(
+    input: impl TryInto<JsonSchema, Error = impl std::fmt::Debug>,
+    expected: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let doc = LoroDoc::new();
+    doc.import_json_updates(input)?;
+    assert_eq!(deep_json(&doc), *expected);
+    Ok(())
 }
 
 fn build_snapshot_doc() -> LoroResult<(
@@ -75,8 +64,7 @@ fn build_snapshot_doc() -> LoroResult<(
     Frontiers,
     Frontiers,
 )> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(11)?;
+    let doc = peer(11);
 
     let root = doc.get_map("root");
     root.insert("title", "alpha")?;
@@ -160,7 +148,7 @@ fn kv_store_trait_and_mem_store_roundtrip_sorted_keys_and_tombstones() -> anyhow
 
     let exported = KvStore::export_all(&mut btree);
     let mut imported = BTreeMap::new();
-    KvStore::import_all(&mut imported, exported.clone()).map_err(anyhow::Error::msg)?;
+    KvStore::import_all(&mut imported, exported).map_err(anyhow::Error::msg)?;
     assert_eq!(
         collect_scan(&imported, Unbounded, Unbounded),
         collect_scan(&btree, Unbounded, Unbounded)
@@ -225,21 +213,20 @@ fn kv_store_trait_and_mem_store_roundtrip_sorted_keys_and_tombstones() -> anyhow
 #[test]
 fn storage_blobs_and_json_schema_roundtrip_state_and_metadata() -> anyhow::Result<()> {
     let (doc, _text, _list, _movable, _tree, v1, _v2) = build_snapshot_doc()?;
-    let peer = doc.peer_id();
-    let end_counter = *doc.oplog_vv().get(&peer).unwrap();
+    let peer_id = doc.peer_id();
+    let end_counter = *doc.oplog_vv().get(&peer_id).unwrap();
 
     let shallow = doc.export(ExportMode::shallow_snapshot(&v1))?;
     let state_only = doc.export(ExportMode::state_only(Some(&v1)))?;
     let snapshot_at = doc.export(ExportMode::snapshot_at(&v1))?;
     let updates = doc.export(ExportMode::updates(&VersionVector::default()))?;
     let updates_range = doc.export(ExportMode::updates_in_range(vec![IdSpan::new(
-        peer,
+        peer_id,
         0,
         end_counter,
     )]))?;
 
-    let expected_at_v1 = doc.fork_at(&v1)?;
-    let at_v1_json = deep_json(&expected_at_v1);
+    let at_v1_json = deep_json(&doc.fork_at(&v1)?);
 
     let shallow_meta = LoroDoc::decode_import_blob_meta(&shallow, true)?;
     assert_eq!(shallow_meta.mode, EncodedBlobMode::ShallowSnapshot);
@@ -261,13 +248,13 @@ fn storage_blobs_and_json_schema_roundtrip_state_and_metadata() -> anyhow::Resul
     assert_eq!(updates_range_meta.mode, EncodedBlobMode::Updates);
     assert_eq!(updates_range_meta.partial_end_vv, doc.oplog_vv());
 
-    let snapshot_source = LoroDoc::new();
-    snapshot_source.set_peer_id(41)?;
+    let snapshot_source = peer(41);
     let snapshot_root = snapshot_source.get_map("snapshot");
     snapshot_root.insert("title", "snapshot")?;
     snapshot_root.insert("flag", true)?;
-    let snapshot_text = snapshot_root.insert_container("body", LoroText::new())?;
-    snapshot_text.insert(0, "Hello snapshot")?;
+    snapshot_root
+        .insert_container("body", LoroText::new())?
+        .insert(0, "Hello snapshot")?;
     snapshot_source.commit_with(CommitOptions::default().timestamp(77));
 
     let snapshot = snapshot_source.export(ExportMode::Snapshot)?;
@@ -275,64 +262,52 @@ fn storage_blobs_and_json_schema_roundtrip_state_and_metadata() -> anyhow::Resul
     assert_eq!(snapshot_meta.mode, EncodedBlobMode::Snapshot);
     assert!(snapshot_meta.start_frontiers.is_empty());
 
-    let snapshot_doc = LoroDoc::from_snapshot(&snapshot)?;
-    assert_eq!(deep_json(&snapshot_doc), deep_json(&snapshot_source));
-    let shallow_from_snapshot = LoroDoc::from_snapshot(&shallow)?;
-    assert!(shallow_from_snapshot.is_shallow());
-    assert_eq!(shallow_from_snapshot.shallow_since_frontiers(), v1);
-    let state_only_from_snapshot = LoroDoc::from_snapshot(&state_only)?;
-    assert!(state_only_from_snapshot.is_shallow());
-    assert_eq!(state_only_from_snapshot.shallow_since_frontiers(), v1);
+    assert_eq!(
+        deep_json(&LoroDoc::from_snapshot(&snapshot)?),
+        deep_json(&snapshot_source)
+    );
+    for bytes in [&shallow, &state_only] {
+        let from_snap = LoroDoc::from_snapshot(bytes)?;
+        assert!(from_snap.is_shallow());
+        assert_eq!(from_snap.shallow_since_frontiers(), v1);
+    }
     assert!(LoroDoc::from_snapshot(&updates).is_err());
     let mut corrupted_snapshot = snapshot.clone();
     corrupted_snapshot.truncate(corrupted_snapshot.len().saturating_sub(1));
     assert!(LoroDoc::decode_import_blob_meta(&corrupted_snapshot, true).is_err());
     assert!(LoroDoc::from_snapshot(&corrupted_snapshot).is_err());
 
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&shallow)?;
+    let shallow_doc = import_new(&shallow)?;
     assert!(shallow_doc.is_shallow());
     assert_eq!(shallow_doc.shallow_since_frontiers(), v1);
 
-    let state_only_doc = LoroDoc::new();
-    state_only_doc.import(&state_only)?;
-    assert_eq!(deep_json(&state_only_doc), at_v1_json);
+    let expected_doc_json = deep_json(&doc);
+    assert_eq!(deep_json(&import_new(&state_only)?), at_v1_json);
+    assert_eq!(deep_json(&import_new(&snapshot_at)?), at_v1_json);
+    assert_eq!(deep_json(&import_new(&updates)?), expected_doc_json);
+    assert_eq!(deep_json(&import_new(&updates_range)?), expected_doc_json);
 
-    let snapshot_at_doc = LoroDoc::new();
-    snapshot_at_doc.import(&snapshot_at)?;
-    assert_eq!(deep_json(&snapshot_at_doc), at_v1_json);
-
-    let updates_doc = LoroDoc::new();
-    updates_doc.import(&updates)?;
-    assert_eq!(deep_json(&updates_doc), deep_json(&doc));
-
-    let updates_range_doc = LoroDoc::new();
-    updates_range_doc.import(&updates_range)?;
-    assert_eq!(deep_json(&updates_range_doc), deep_json(&doc));
-
-    let source = LoroDoc::new();
-    source.set_peer_id(31)?;
+    let source = peer(31);
     let root = source.get_map("root");
     root.insert("title", "seed")?;
-    let body = root.insert_container("body", LoroText::new())?;
-    body.insert(0, "Hello")?;
-    let items = root.insert_container("items", LoroList::new())?;
-    items.insert(0, 1)?;
-    let order = root.insert_container("order", LoroMovableList::new())?;
-    order.push("a")?;
+    root.insert_container("body", LoroText::new())?
+        .insert(0, "Hello")?;
+    root.insert_container("items", LoroList::new())?
+        .insert(0, 1)?;
+    root.insert_container("order", LoroMovableList::new())?
+        .push("a")?;
     let tree = source.get_tree("tree");
     tree.enable_fractional_index(0);
     let tree_root = tree.create(TreeParentId::Root)?;
     tree.get_meta(tree_root)?.insert("kind", "root")?;
     source.commit_with(CommitOptions::default().timestamp(100));
 
-    let remote = LoroDoc::new();
-    remote.set_peer_id(32)?;
+    let remote = peer(32);
     remote.import(&source.export(ExportMode::Snapshot)?)?;
     let remote_root = remote.get_map("root");
-    nested_text(&remote_root, "body").insert(0, "remote ")?;
-    nested_list(&remote_root, "items").push(2)?;
-    nested_movable_list(&remote_root, "order").push("remote")?;
+    expect_text(remote_root.get("body").unwrap()).insert(0, "remote ")?;
+    expect_list(remote_root.get("items").unwrap()).push(2)?;
+    expect_movable_list(remote_root.get("order").unwrap()).push("remote")?;
     remote
         .get_tree("tree")
         .get_meta(tree_root)?
@@ -354,33 +329,19 @@ fn storage_blobs_and_json_schema_roundtrip_state_and_metadata() -> anyhow::Resul
     let mut op_kinds = HashSet::new();
     for change in &compressed.changes {
         for op in &change.ops {
-            match &op.content {
-                JsonOpContent::List(_) => {
-                    op_kinds.insert("list");
-                }
-                JsonOpContent::MovableList(_) => {
-                    op_kinds.insert("movable_list");
-                }
-                JsonOpContent::Map(_) => {
-                    op_kinds.insert("map");
-                }
-                JsonOpContent::Text(_) => {
-                    op_kinds.insert("text");
-                }
-                JsonOpContent::Tree(_) => {
-                    op_kinds.insert("tree");
-                }
-                JsonOpContent::Future(_) => {
-                    op_kinds.insert("future");
-                }
-            }
+            op_kinds.insert(match &op.content {
+                JsonOpContent::List(_) => "list",
+                JsonOpContent::MovableList(_) => "movable_list",
+                JsonOpContent::Map(_) => "map",
+                JsonOpContent::Text(_) => "text",
+                JsonOpContent::Tree(_) => "tree",
+                JsonOpContent::Future(_) => "future",
+            });
         }
     }
-    assert!(op_kinds.contains("map"));
-    assert!(op_kinds.contains("text"));
-    assert!(op_kinds.contains("list"));
-    assert!(op_kinds.contains("movable_list"));
-    assert!(op_kinds.contains("tree"));
+    for kind in ["map", "text", "list", "movable_list", "tree"] {
+        assert!(op_kinds.contains(kind));
+    }
 
     let compressed_json = serde_json::to_string(&compressed)?;
     let parsed_from_str: JsonSchema = compressed_json.as_str().try_into()?;
@@ -388,22 +349,12 @@ fn storage_blobs_and_json_schema_roundtrip_state_and_metadata() -> anyhow::Resul
     assert_eq!(parsed_from_str.changes.len(), compressed.changes.len());
     assert_eq!(parsed_from_string.changes.len(), compressed.changes.len());
 
-    let compressed_doc = LoroDoc::new();
-    compressed_doc.import_json_updates(compressed.clone())?;
-    assert_eq!(deep_json(&compressed_doc), deep_json(&source));
-
-    let compressed_doc_from_string = LoroDoc::new();
-    compressed_doc_from_string.import_json_updates(compressed_json.clone())?;
-    assert_eq!(deep_json(&compressed_doc_from_string), deep_json(&source));
-
-    let uncompressed_doc = LoroDoc::new();
-    uncompressed_doc.import_json_updates(uncompressed.clone())?;
-    assert_eq!(deep_json(&uncompressed_doc), deep_json(&source));
-
+    let expected_source = deep_json(&source);
     let uncompressed_json = serde_json::to_string(&uncompressed)?;
-    let uncompressed_doc_from_string = LoroDoc::new();
-    uncompressed_doc_from_string.import_json_updates(uncompressed_json.clone())?;
-    assert_eq!(deep_json(&uncompressed_doc_from_string), deep_json(&source));
+    assert_json_updates_eq(compressed, &expected_source)?;
+    assert_json_updates_eq(compressed_json, &expected_source)?;
+    assert_json_updates_eq(uncompressed, &expected_source)?;
+    assert_json_updates_eq(uncompressed_json, &expected_source)?;
 
     let changes = source.export_json_in_id_span(IdSpan::new(
         source.peer_id(),

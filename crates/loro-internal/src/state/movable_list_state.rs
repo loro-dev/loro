@@ -539,11 +539,10 @@ mod inner {
                     // TODO: may be better to find a way clean up these invalid elements?
                     return None;
                 }
-                if let Some(leaf) = self.id_to_list_leaf.get(&elem.pos) {
+                {
+                    let leaf = self.id_to_list_leaf.get(&elem.pos)?;
                     let list_item = self.list.get_elem(*leaf)?;
                     assert_eq!(list_item.pointed_by, Some(elem_id));
-                } else {
-                    return None;
                 }
                 this.get_list_item_index(elem.pos, index_type)
             });
@@ -676,10 +675,8 @@ mod inner {
                     item: new_pos,
                     old: s.list.get_elem(leaf).unwrap().pointed_by,
                 });
-            }
-            if let Some(leaf) = self.id_to_list_leaf.get(&new_pos) {
-                ans.new_list_item_leaf = Some(*leaf);
-                self.list.update_leaf(*leaf, |list_item| {
+                ans.new_list_item_leaf = Some(leaf);
+                self.list.update_leaf(leaf, |list_item| {
                     debug_assert!(
                         list_item.pointed_by.is_none(),
                         "list_item was pointed by {:?} but need to be changed to {:?}",

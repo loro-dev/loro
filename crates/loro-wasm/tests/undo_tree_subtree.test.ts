@@ -8,6 +8,7 @@ import {
   TreeID,
   UndoManager,
 } from "../bundler/index";
+import { applyUpdate, makeDoc, roundTripSnapshot } from "./helpers";
 
 // Undo and redo of a tree deletion bring the whole subtree back as it is:
 // every node, metadata map and child container keeps its id and content
@@ -54,14 +55,9 @@ function read(doc: LoroDoc, node: TreeID) {
   });
 }
 
-function sync(from: LoroDoc, to: LoroDoc) {
-  to.import(from.export({ mode: "update", from: to.oplogVersion() }));
-}
-
 describe("undo of a tree deletion", () => {
   it("keeps the containers in the metadata of the nodes below it", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1n);
+    const doc = makeDoc(1n);
     const tree = doc.getTree("t");
     const parent = tree.createNode();
     const child = parent.createNode();
@@ -71,9 +67,8 @@ describe("undo of a tree deletion", () => {
     doc.commit();
     const before = [read(doc, child.id), read(doc, grandchild.id)];
     const value = doc.toJSON();
-    const peer = new LoroDoc();
-    peer.setPeerId(2n);
-    sync(doc, peer);
+    const peer = makeDoc(2n);
+    applyUpdate(doc, peer);
 
     const undo = new UndoManager(doc, { mergeInterval: 0 });
     tree.delete(parent.id);
@@ -88,7 +83,7 @@ describe("undo of a tree deletion", () => {
         before,
       );
       expect(doc.toJSON()).toStrictEqual(value);
-      sync(doc, peer);
+      applyUpdate(doc, peer);
       expect(peer.toJSON()).toStrictEqual(value);
       expect([read(peer, child.id), read(peer, grandchild.id)]).toStrictEqual(
         before,
@@ -98,21 +93,18 @@ describe("undo of a tree deletion", () => {
       expect(undo.redo()).toBe(true);
       expect(doc.opCount() - ops).toBe(1);
       expect(doc.toJSON()).toStrictEqual(deleted);
-      sync(doc, peer);
+      applyUpdate(doc, peer);
       expect(peer.toJSON()).toStrictEqual(deleted);
     }
   });
 
   it("keeps the metadata of a leaf opened from a snapshot", () => {
-    const src = new LoroDoc();
-    src.setPeerId(1n);
+    const src = makeDoc(1n);
     const root = src.getTree("t").createNode();
     const leaf = root.createNode();
     leaf.data.set("name", "leaf");
     src.commit();
-    const doc = new LoroDoc();
-    doc.import(src.export({ mode: "snapshot" }));
-    doc.setPeerId(2n);
+    const doc = roundTripSnapshot(src, 2n);
     const undo = new UndoManager(doc, { mergeInterval: 0 });
     const tree = doc.getTree("t");
     tree.delete(leaf.id);
@@ -131,8 +123,7 @@ describe("undo of a tree deletion", () => {
   });
 
   it("does not build history caches on a document opened from a snapshot", () => {
-    const src = new LoroDoc();
-    src.setPeerId(1n);
+    const src = makeDoc(1n);
     const tree = src.getTree("t");
     const all = [tree.createNode()];
     for (let i = 1; i < 200; i++) {
@@ -142,9 +133,7 @@ describe("undo of a tree deletion", () => {
       for (const [i, node] of all.entries()) node.data.set("name", `n${c}.${i}`);
       src.commit();
     }
-    const doc = new LoroDoc();
-    doc.import(src.export({ mode: "snapshot" }));
-    doc.setPeerId(2n);
+    const doc = roundTripSnapshot(src, 2n);
     const undo = new UndoManager(doc, { mergeInterval: 0 });
     const value = doc.toJSON();
     // A node with children, whose metadata this session never read.

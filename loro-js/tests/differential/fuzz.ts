@@ -3,25 +3,38 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import type { ContainerLike, DocLike, EngineModule, FrontiersLike } from "./engine";
+import type {
+  Container,
+  ContainerID,
+  Frontiers,
+  LoroDoc,
+  LoroMap,
+  LoroMovableList,
+  LoroText,
+} from "../../src/index";
 import {
   ENGINES,
+  compareStrings,
+  createDetachedContainer,
+  errorMessage,
+  plain,
+  seedRange,
+  type EngineName,
+  type EnginePair,
+} from "../support/differential-common";
+import type { RustReference } from "../support/rust-reference";
+import { shrinkArray } from "../support/test-utils";
+import {
   Divergence,
   Rng,
   Twin,
   assertTwinAgrees,
   canonicalDiff,
-  describeError,
   eventShapeDifferences,
-  mapContainer,
-  movableList,
-  plain,
   reachableContainers,
   sortedFrontiers,
   stringify,
-  textContainer,
   vvToMap,
-  type EngineName,
 } from "./harness";
 
 export type ChildKind = "Map" | "Text" | "MovableList";
@@ -112,6 +125,27 @@ export type Action =
   | { readonly kind: "undo"; readonly peer: number }
   | { readonly kind: "redo"; readonly peer: number };
 
+type EditAction = Extract<Action, { target: string }>;
+
+const EDIT_HANDLERS: {
+  [K in EditAction["kind"]]: (
+    container: Container,
+    action: Extract<EditAction, { kind: K }>,
+    runtime: RustReference,
+  ) => void;
+} = {
+  insert: (c, a) => (c as LoroMovableList).insert(a.pos, a.value),
+  insertContainer: (c, a, r) =>
+    (c as LoroMovableList).insertContainer(a.pos, createDetachedContainer(r, a.child)),
+  delete: (c, a) => (c as LoroMovableList).delete(a.pos, a.len),
+  move: (c, a) => (c as LoroMovableList).move(a.from, a.to),
+  set: (c, a) => (c as LoroMovableList).set(a.pos, a.value),
+  setContainer: (c, a, r) =>
+    (c as LoroMovableList).setContainer(a.pos, createDetachedContainer(r, a.child)),
+  mapSet: (c, a) => (c as LoroMap).set(a.key, a.value),
+  textInsert: (c, a) => (c as LoroText).insert(a.pos, a.text),
+};
+
 export interface FuzzProfile {
   readonly name: string;
   readonly peers: number;
@@ -128,7 +162,10 @@ export interface FuzzProfile {
   readonly events: boolean;
 }
 
-export const ROOT_LISTS = ["cid:root-list:MovableList", "cid:root-list2:MovableList"];
+export const ROOT_LISTS: readonly ContainerID[] = [
+  "cid:root-list:MovableList",
+  "cid:root-list2:MovableList",
+];
 
 export class FuzzRun {
   readonly rng: Rng;
@@ -147,7 +184,7 @@ export class FuzzRun {
   readonly #valueAtUndo = new Map<number, string>();
 
   constructor(
-    readonly engines: Record<EngineName, EngineModule>,
+    readonly engines: EnginePair<RustReference>,
     readonly profile: FuzzProfile,
     readonly seed: number,
   ) {
@@ -163,31 +200,25 @@ export class FuzzRun {
 
   run(steps: number): void {
     for (let step = 0; step < steps; step += 1) {
-      const action = this.generate();
-      this.log.push(action);
-      try {
-        this.apply(action);
-        this.compareAll(`after step ${step} (${action.kind})`);
-      } catch (error) {
-        throw new Divergence(
-          `seed ${this.seed} profile ${this.profile.name} step ${step}: ${describeError(error)}\n` +
-            `actions:\n${this.log.map((item) => `  ${stringify(item)}`).join("\n")}`,
-        );
-      }
+      this.#runStep(this.generate(), `after step ${step}`, `step ${step}`);
     }
     for (const action of this.finalSync()) {
-      this.log.push(action);
-      try {
-        this.apply(action);
-        this.compareAll(`after final ${action.kind}`);
-      } catch (error) {
-        throw new Divergence(
-          `seed ${this.seed} profile ${this.profile.name} final sync: ${describeError(error)}\n` +
-            `actions:\n${this.log.map((item) => `  ${stringify(item)}`).join("\n")}`,
-        );
-      }
+      this.#runStep(action, "after final", "final sync");
     }
     this.assertConverged();
+  }
+
+  #runStep(action: Action, comparePrefix: string, errorLabel: string): void {
+    this.log.push(action);
+    try {
+      this.apply(action);
+      this.compareAll(`${comparePrefix} (${action.kind})`);
+    } catch (error) {
+      throw new Divergence(
+        `seed ${this.seed} profile ${this.profile.name} ${errorLabel}: ${errorMessage(error)}\n` +
+          `actions:\n${this.log.map((item) => `  ${stringify(item)}`).join("\n")}`,
+      );
+    }
   }
 
   replay(actions: readonly Action[]): void {
@@ -198,13 +229,20 @@ export class FuzzRun {
     }
   }
 
+  #assertAgrees(twin: Twin, context: string): void {
+    assertTwinAgrees(twin, context, {
+      metadata: this.profile.metadata,
+      events: this.profile.events,
+    });
+  }
+
+  #commitAndCheck(twin: Twin, phase: string): void {
+    twin.both(`commit before ${phase}`, (doc) => doc.commit());
+    this.#assertAgrees(twin, `after commit before ${phase}`);
+  }
+
   compareAll(context: string): void {
-    for (const twin of this.twins.values()) {
-      assertTwinAgrees(twin, context, {
-        metadata: this.profile.metadata,
-        events: this.profile.events,
-      });
-    }
+    for (const twin of this.twins.values()) this.#assertAgrees(twin, context);
   }
 
   /** Full-history peers that exchanged everything must hold the same state. */
@@ -327,7 +365,7 @@ export class FuzzRun {
     const containers = reachableContainers(doc).filter(
       ({ id }) => !ROOT_LISTS.includes(id),
     );
-    const lists = [
+    const lists: ContainerID[] = [
       ...ROOT_LISTS,
       ...containers.filter((c) => c.kind === "MovableList").map((c) => c.id),
     ];
@@ -349,7 +387,7 @@ export class FuzzRun {
     }
     if (targetKind === "text") {
       const target = rng.pick(texts);
-      const length = textContainer(doc, target).length;
+      const length = (doc.getContainerById(target) as LoroText).length;
       return {
         kind: "textInsert",
         peer,
@@ -359,7 +397,7 @@ export class FuzzRun {
       };
     }
     const target = rng.pick(lists);
-    const length = movableList(doc, target).length;
+    const length = (doc.getContainerById(target) as LoroMovableList).length;
     const profile = this.profile;
     const kind = rng.weighted<Action["kind"]>({
       insert: 4,
@@ -404,16 +442,6 @@ export class FuzzRun {
 
   apply(action: Action): void {
     switch (action.kind) {
-      case "insert":
-      case "insertContainer":
-      case "delete":
-      case "move":
-      case "set":
-      case "setContainer":
-      case "mapSet":
-      case "textInsert":
-        this.applyEdit(action);
-        return;
       case "commit":
         this.twin(action.peer).both("commit", (doc) => doc.commit());
         this.twin(action.peer).record();
@@ -434,11 +462,7 @@ export class FuzzRun {
         this.#lastKind.set(action.peer, action.kind);
         // loro.js picks the undo item before committing the pending transaction,
         // Rust commits first. That is unrelated to MovableList; commit up front.
-        twin.both("commit before undo", (doc) => doc.commit());
-        assertTwinAgrees(twin, "after commit before undo", {
-          metadata: this.profile.metadata,
-          events: this.profile.events,
-        });
+        this.#commitAndCheck(twin, "undo");
         const results = twin.both(action.kind, (_doc, engine) =>
           managers[engine][action.kind](),
         );
@@ -462,11 +486,7 @@ export class FuzzRun {
         const frontiers = this.historyAt(twin, action.at);
         // loro.js stays detached after checking out the latest frontiers while
         // Rust reattaches; that is unrelated to MovableList, so skip it.
-        twin.both("commit before checkout", (doc) => doc.commit());
-        assertTwinAgrees(twin, "after commit before checkout", {
-          metadata: this.profile.metadata,
-          events: this.profile.events,
-        });
+        this.#commitAndCheck(twin, "checkout");
         if (
           isDeepStrictEqual(
             sortedFrontiers(frontiers),
@@ -476,10 +496,7 @@ export class FuzzRun {
           return;
         }
         twin.both("checkout", (doc) => doc.checkout(frontiers));
-        assertTwinAgrees(twin, `at checkout ${stringify(frontiers)}`, {
-          metadata: this.profile.metadata,
-          events: this.profile.events,
-        });
+        this.#assertAgrees(twin, `at checkout ${stringify(frontiers)}`);
         twin.both("checkoutToLatest", (doc) => doc.checkoutToLatest());
         return;
       }
@@ -514,7 +531,7 @@ export class FuzzRun {
             // can also list a sequence whose delta is empty (two concurrent
             // moves of one element); loro.js omits it.
             .filter(([, diff]) => !onlyDeletedMapKeys(diff) && !emptyDelta(diff))
-            .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
+            .sort(([left], [right]) => compareStrings(left, right)),
         );
         if (results !== undefined && !isDeepStrictEqual(results.rust, results.js)) {
           throw new Divergence(
@@ -524,6 +541,9 @@ export class FuzzRun {
         }
         return;
       }
+      default:
+        this.applyEdit(action);
+        return;
     }
   }
 
@@ -538,7 +558,7 @@ export class FuzzRun {
    * must share one history, so such a revert is checked by value and then
    * replicated.
    */
-  #revertIsUnspecified(twin: Twin, frontiers: FrontiersLike): boolean {
+  #revertIsUnspecified(twin: Twin, frontiers: Frontiers): boolean {
     let rustDiff: [string, unknown][];
     let jsDiff: [string, unknown][];
     try {
@@ -551,7 +571,7 @@ export class FuzzRun {
     // Depths at the target: a container the revert brings back has no path now.
     // Rust cannot fork a shallow document; without the target, such a
     // container's depth is unknown and the order counts as unspecified.
-    let atTarget: DocLike | undefined;
+    let atTarget: LoroDoc | undefined;
     try {
       atTarget = twin.docs.rust.forkAt(frontiers);
     } catch {
@@ -559,7 +579,7 @@ export class FuzzRun {
     }
     const depths = new Map<number, number>();
     for (const [id] of rustDiff) {
-      const path = (atTarget ?? twin.docs.rust).getPathToContainer(id);
+      const path = (atTarget ?? twin.docs.rust).getPathToContainer(id as ContainerID);
       if (path === undefined && atTarget === undefined) return true;
       const depth = path?.length ?? 0;
       depths.set(depth, (depths.get(depth) ?? 0) + 1);
@@ -577,12 +597,8 @@ export class FuzzRun {
     return false;
   }
 
-  #revertThroughRust(twin: Twin, frontiers: FrontiersLike): void {
-    twin.both("commit before revert", (doc) => doc.commit());
-    assertTwinAgrees(twin, "after commit before revert", {
-      metadata: this.profile.metadata,
-      events: this.profile.events,
-    });
+  #revertThroughRust(twin: Twin, frontiers: Frontiers): void {
+    this.#commitAndCheck(twin, "revert");
     const fork = twin.docs.js.fork();
     fork.revertTo(frontiers);
     fork.commit();
@@ -619,46 +635,15 @@ export class FuzzRun {
     return this.twins.get(peer)!;
   }
 
-  historyAt(twin: Twin, index: number): FrontiersLike {
+  historyAt(twin: Twin, index: number): Frontiers {
     return index < 0 ? [] : (twin.history[index] ?? []);
   }
 
-  applyEdit(action: Extract<Action, { target: string }>): void {
+  applyEdit(action: EditAction): void {
     const twin = this.twin(action.peer);
     const applied = twin.both(action.kind, (doc, engine) => {
-      const engineModule = this.engines[engine];
-      switch (action.kind) {
-        case "insert":
-          movableList(doc, action.target).insert(action.pos, action.value);
-          return;
-        case "insertContainer":
-          movableList(doc, action.target).insertContainer(
-            action.pos,
-            newChild(engineModule, action.child),
-          );
-          return;
-        case "delete":
-          movableList(doc, action.target).delete(action.pos, action.len);
-          return;
-        case "move":
-          movableList(doc, action.target).move(action.from, action.to);
-          return;
-        case "set":
-          movableList(doc, action.target).set(action.pos, action.value);
-          return;
-        case "setContainer":
-          movableList(doc, action.target).setContainer(
-            action.pos,
-            newChild(engineModule, action.child),
-          );
-          return;
-        case "mapSet":
-          mapContainer(doc, action.target).set(action.key, action.value);
-          return;
-        case "textInsert":
-          textContainer(doc, action.target).insert(action.pos, action.text);
-          return;
-      }
+      const container = doc.getContainerById(action.target as ContainerID)!;
+      EDIT_HANDLERS[action.kind](container, action as never, this.engines[engine]);
     });
     // Only a real edit breaks an undo chain (see `generateAction`).
     if (applied !== undefined && (action.kind !== "move" || action.from !== action.to)) {
@@ -673,12 +658,7 @@ export class FuzzRun {
     // Rust's oplog version counts a pending transaction and loro.js's does not;
     // commit first so both halves export the same span.
     for (const twin of [source, target, via]) {
-      if (twin === undefined) continue;
-      twin.both("commit before sync", (doc) => doc.commit());
-      assertTwinAgrees(twin, "after commit before sync", {
-        metadata: this.profile.metadata,
-        events: this.profile.events,
-      });
+      if (twin !== undefined) this.#commitAndCheck(twin, "sync");
     }
     const exported = (engine: EngineName): Uint8Array[] => {
       const sourceEngine: EngineName = action.cross ? other(engine) : engine;
@@ -696,7 +676,7 @@ export class FuzzRun {
       }
       return blobs;
     };
-    const blobs: Record<EngineName, Uint8Array[]> = {
+    const blobs: EnginePair<Uint8Array[]> = {
       rust: exported("rust"),
       js: exported("js"),
     };
@@ -718,8 +698,8 @@ export class FuzzRun {
   }
 
   exportFor(
-    doc: DocLike,
-    receiver: DocLike,
+    doc: LoroDoc,
+    receiver: LoroDoc,
     sourceEngine: EngineName,
     mode: SyncMode,
   ): Uint8Array {
@@ -750,16 +730,12 @@ export class FuzzRun {
   applyJoin(action: Extract<Action, { kind: "join" }>): void {
     this.#nextPeer = Math.max(this.#nextPeer, action.peer + 1);
     const source = this.twin(action.from);
-    source.both("commit before join", (doc) => doc.commit());
-    assertTwinAgrees(source, "after commit before join", {
-      metadata: this.profile.metadata,
-      events: this.profile.events,
-    });
+    this.#commitAndCheck(source, "join");
     const frontiers =
       action.at < 0
         ? source.docs.rust.oplogFrontiers()
         : this.historyAt(source, action.at);
-    const bytes: Record<EngineName, Uint8Array> = {
+    const bytes: EnginePair<Uint8Array> = {
       rust: new Uint8Array(),
       js: new Uint8Array(),
     };
@@ -801,7 +777,7 @@ export class FuzzRun {
 }
 
 /** Container IDs reachable at `frontiers`, or undefined when that cannot be forked. */
-function reachableAt(doc: DocLike, frontiers: FrontiersLike): Set<string> | undefined {
+function reachableAt(doc: LoroDoc, frontiers: Frontiers): Set<string> | undefined {
   try {
     return new Set(reachableContainers(doc.forkAt(frontiers)).map(({ id }) => id));
   } catch {
@@ -811,17 +787,6 @@ function reachableAt(doc: DocLike, frontiers: FrontiersLike): Set<string> | unde
 
 function other(engine: EngineName): EngineName {
   return engine === "rust" ? "js" : "rust";
-}
-
-function newChild(engine: EngineModule, kind: ChildKind): ContainerLike {
-  switch (kind) {
-    case "Map":
-      return new engine.LoroMap();
-    case "Text":
-      return new engine.LoroText();
-    case "MovableList":
-      return new engine.LoroMovableList();
-  }
 }
 
 /**
@@ -868,7 +833,7 @@ export interface SavedTrace {
 
 /** Replays `trace`, returning the divergence message or undefined when both engines agree. */
 export function replayTrace(
-  engines: Record<EngineName, EngineModule>,
+  engines: EnginePair<RustReference>,
   trace: SavedTrace,
 ): string | undefined {
   try {
@@ -876,30 +841,23 @@ export function replayTrace(
     return undefined;
   } catch (error) {
     return error instanceof Divergence
-      ? describeError(error)
-      : `crash: ${describeError(error)}`;
+      ? errorMessage(error)
+      : `crash: ${errorMessage(error)}`;
   }
 }
 
 /** Greedily drops actions while the trace still diverges (not merely crashes). */
 export function minimizeTrace(
-  engines: Record<EngineName, EngineModule>,
+  engines: EnginePair<RustReference>,
   trace: SavedTrace,
 ): SavedTrace {
-  let actions = [...trace.actions];
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (let index = actions.length - 1; index >= 0; index -= 1) {
-      const candidate = actions.filter((_, i) => i !== index);
-      const message = replayTrace(engines, { ...trace, actions: candidate });
-      if (message !== undefined && !message.startsWith("crash")) {
-        actions = candidate;
-        changed = true;
-      }
-    }
-  }
-  return { ...trace, actions };
+  return {
+    ...trace,
+    actions: shrinkArray(trace.actions, (actions) => {
+      const message = replayTrace(engines, { ...trace, actions });
+      return message !== undefined && !message.startsWith("crash");
+    }),
+  };
 }
 
 /**
@@ -921,7 +879,7 @@ export interface FuzzSummary {
 }
 
 export function fuzz(
-  engines: Record<EngineName, EngineModule>,
+  engines: EnginePair<RustReference>,
   profile: FuzzProfile,
   seeds: Iterable<number>,
   steps: number,
@@ -945,9 +903,7 @@ export function fuzz(
   return { seeds: count, failures };
 }
 
-export function seedRange(start: number, count: number): number[] {
-  return Array.from({ length: count }, (_, index) => start + index);
-}
+export { seedRange };
 
 /** Environment overrides for longer local runs. */
 export function fuzzScale(

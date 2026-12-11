@@ -1,7 +1,13 @@
 import { PostcardReader, PostcardWriter } from "../codec/postcard";
 import type { EncodedLoroValue } from "../codec/types";
 import { readPostcardValue, writePostcardValue } from "../codec/value";
-import { formatContainerId, isContainerId, parseContainerId, parsePeerId } from "./ids";
+import {
+  formatContainerId,
+  isContainerId,
+  parseContainerId,
+  parsePeerId,
+  peerIdToString,
+} from "./ids";
 import type { PeerID, PeerIdInput, Value } from "./types";
 
 export type AwarenessListener = (
@@ -84,7 +90,7 @@ export class AwarenessWasm<T extends Value = Value> {
         counter: state.counter,
         timestamp: now,
       });
-      (current === undefined ? added : updated).push(peerString(state.peer));
+      (current === undefined ? added : updated).push(peerIdToString(state.peer));
     }
     return { updated, added };
   }
@@ -99,13 +105,13 @@ export class AwarenessWasm<T extends Value = Value> {
   }
 
   peer(): PeerID {
-    return peerString(this.#peer);
+    return peerIdToString(this.#peer);
   }
 
   getAllStates(): Record<PeerID, T> {
     return Object.fromEntries(
       [...this.#states].map(([peer, state]) => [
-        peerString(peer),
+        peerIdToString(peer),
         encodedToValue(state.value) as T,
       ]),
     ) as Record<PeerID, T>;
@@ -127,7 +133,7 @@ export class AwarenessWasm<T extends Value = Value> {
       const state = this.#states.get(peer)!;
       if (now - state.timestamp <= this.#timeout) continue;
       this.#states.delete(peer);
-      removed.push(peerString(peer));
+      removed.push(peerIdToString(peer));
     }
     return removed;
   }
@@ -141,7 +147,7 @@ export class AwarenessWasm<T extends Value = Value> {
   }
 
   peers(): PeerID[] {
-    return this.orderedPeers().map(peerString);
+    return this.orderedPeers().map(peerIdToString);
   }
 
   private orderedPeers(): bigint[] {
@@ -251,16 +257,45 @@ interface EncodedEphemeralState extends EphemeralState {
   readonly key: string;
 }
 
+class ListenerQueue<T> {
+  readonly #listeners = new Set<(value: T) => void>();
+  readonly #pending: T[] = [];
+  #emitting = false;
+
+  subscribe(listener: (value: T) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  emit(value: T): void {
+    if (this.#emitting) {
+      this.#pending.push(value);
+      return;
+    }
+
+    this.#emitting = true;
+    const pending = [value];
+    try {
+      while (pending.length > 0) {
+        const current = pending.pop()!;
+        for (const listener of [...this.#listeners]) {
+          if (this.#listeners.has(listener)) listener(current);
+        }
+        pending.push(...this.#pending.splice(0));
+      }
+    } finally {
+      this.#emitting = false;
+      this.#pending.length = 0;
+    }
+  }
+}
+
 /** The low-level ephemeral key-value store exported by `loro-crdt`. */
 export class EphemeralStoreWasm<T extends Value = Value> {
   readonly #timeout: number;
   readonly #states = new Map<string, EphemeralState>();
-  readonly #listeners = new Set<EphemeralListener>();
-  readonly #localListeners = new Set<EphemeralLocalListener>();
-  readonly #pendingEvents: EphemeralStoreEvent[] = [];
-  readonly #pendingLocalUpdates: Uint8Array[] = [];
-  #emittingEvents = false;
-  #emittingLocalUpdates = false;
+  readonly #events = new ListenerQueue<EphemeralStoreEvent>();
+  readonly #localUpdates = new ListenerQueue<Uint8Array>();
 
   constructor(timeout: number) {
     this.#timeout = assertTimeout(timeout);
@@ -293,13 +328,11 @@ export class EphemeralStoreWasm<T extends Value = Value> {
   }
 
   subscribeLocalUpdates(listener: EphemeralLocalListener): () => void {
-    this.#localListeners.add(listener);
-    return () => this.#localListeners.delete(listener);
+    return this.#localUpdates.subscribe(listener);
   }
 
   subscribe(listener: EphemeralListener): () => void {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
+    return this.#events.subscribe(listener);
   }
 
   encode(key: string): Uint8Array {
@@ -339,7 +372,7 @@ export class EphemeralStoreWasm<T extends Value = Value> {
       else if (old === undefined && state.value !== undefined) added.push(state.key);
       else if (old !== undefined && state.value === undefined) removed.push(state.key);
     }
-    this.emit({ by: "import", added, updated, removed });
+    this.#events.emit({ by: "import", added, updated, removed });
   }
 
   removeOutdated(): void {
@@ -350,7 +383,7 @@ export class EphemeralStoreWasm<T extends Value = Value> {
       this.#states.delete(key);
       if (state.value !== undefined) removed.push(key);
     }
-    this.emit({ by: "timeout", added: [], updated: [], removed });
+    this.#events.emit({ by: "timeout", added: [], updated: [], removed });
   }
 
   isEmpty(): boolean {
@@ -367,59 +400,15 @@ export class EphemeralStoreWasm<T extends Value = Value> {
     const old = this.#states.get(key);
     this.#states.set(key, { value, timestamp: Date.now() });
     const bytes = this.encode(key);
-    this.emitLocalUpdate(bytes);
+    this.#localUpdates.emit(bytes);
 
     const isDelete = value === undefined;
-    this.emit({
+    this.#events.emit({
       by: "local",
       added: old === undefined && !isDelete ? [key] : [],
       updated: old !== undefined && !isDelete ? [key] : [],
       removed: old !== undefined && isDelete ? [key] : [],
     });
-  }
-
-  private emit(event: EphemeralStoreEvent): void {
-    if (this.#emittingEvents) {
-      this.#pendingEvents.push(event);
-      return;
-    }
-
-    this.#emittingEvents = true;
-    const pending = [event];
-    try {
-      while (pending.length > 0) {
-        const current = pending.pop()!;
-        for (const listener of [...this.#listeners]) {
-          if (this.#listeners.has(listener)) listener(current);
-        }
-        pending.push(...this.#pendingEvents.splice(0));
-      }
-    } finally {
-      this.#emittingEvents = false;
-      this.#pendingEvents.length = 0;
-    }
-  }
-
-  private emitLocalUpdate(bytes: Uint8Array): void {
-    if (this.#emittingLocalUpdates) {
-      this.#pendingLocalUpdates.push(bytes);
-      return;
-    }
-
-    this.#emittingLocalUpdates = true;
-    const pending = [bytes];
-    try {
-      while (pending.length > 0) {
-        const current = pending.pop()!;
-        for (const listener of [...this.#localListeners]) {
-          if (this.#localListeners.has(listener)) listener(current);
-        }
-        pending.push(...this.#pendingLocalUpdates.splice(0));
-      }
-    } finally {
-      this.#emittingLocalUpdates = false;
-      this.#pendingLocalUpdates.length = 0;
-    }
   }
 }
 
@@ -600,10 +589,6 @@ function encodedToValue(value: EncodedLoroValue): Value {
 function assertTimeout(timeout: number): number {
   if (!Number.isFinite(timeout)) throw new TypeError("timeout must be finite");
   return timeout;
-}
-
-function peerString(peer: bigint): PeerID {
-  return peer.toString() as PeerID;
 }
 
 function errorMessage(error: unknown): string {

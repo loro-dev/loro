@@ -1,11 +1,8 @@
+use crate::common::{deep_json, doc};
 use loro_common::{LoroResult, PeerID};
-use loro_internal::{handler::TreeHandler, LoroDoc, ToJson, TreeID, TreeParentId};
+use loro_internal::{handler::TreeHandler, TreeID, TreeParentId};
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
+use serde_json::json;
 
 #[test]
 fn detached_tree_handler_queries_and_clear_follow_contracts() -> LoroResult<()> {
@@ -25,9 +22,9 @@ fn detached_tree_handler_queries_and_clear_follow_contracts() -> LoroResult<()> 
 
     assert_eq!(tree.__internal__next_tree_id(), TreeID::new(PeerID::MAX, 4));
     assert_eq!(tree.get_child_at(&TreeParentId::Root, 0), Some(root));
-    assert_eq!(tree.get_child_at(&root.into(), 0), Some(first));
-    assert_eq!(tree.get_child_at(&root.into(), 1), Some(second));
-    assert_eq!(tree.get_child_at(&root.into(), 2), Some(third));
+    for (i, node) in [first, second, third].into_iter().enumerate() {
+        assert_eq!(tree.get_child_at(&root.into(), i), Some(node));
+    }
     assert_eq!(tree.get_child_at(&root.into(), 3), None);
     assert_eq!(tree.get_index_by_tree_id(&second), Some(1));
     assert!(tree.get_position_by_tree_id(&second).is_some());
@@ -66,17 +63,16 @@ fn detached_tree_handler_queries_and_clear_follow_contracts() -> LoroResult<()> 
 
 #[test]
 fn attached_tree_hierarchy_positions_and_diff_apply_follow_contracts() -> LoroResult<()> {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(77)?;
+    let doc = doc(77);
     let tree = doc.get_tree("outline");
     tree.enable_fractional_index(2);
 
     let root = tree.create(TreeParentId::Root)?;
     let first = tree.create_at(root.into(), 0)?;
     let second = tree.create_at(root.into(), 1)?;
-    tree.get_meta(root)?.insert("name", "root")?;
-    tree.get_meta(first)?.insert("name", "first")?;
-    tree.get_meta(second)?.insert("name", "second")?;
+    for (node, name) in [(root, "root"), (first, "first"), (second, "second")] {
+        tree.get_meta(node)?.insert("name", name)?;
+    }
 
     assert!(format!("{tree:?}").contains("TreeHandler"));
     assert_eq!(tree.get_child_at(&TreeParentId::Root, 0), Some(root));

@@ -237,16 +237,16 @@ fn encode_block_inner(
     //      │          │          │       │                                │
     //      └──────────┴──────────┴───────┴────────────────────────────────┘
 
-    let ops_bytes = serde_columnar::to_vec(&EncodedOps { ops: encoded_ops })
-        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+    use super::block_meta_encode::unwrap_col;
+
+    let ops_bytes = unwrap_col(serde_columnar::to_vec(&EncodedOps { ops: encoded_ops }));
 
     let delete_id_starts_bytes = if del_starts.is_empty() {
         Vec::new()
     } else {
-        serde_columnar::to_vec(&EncodedDeleteStartIds {
+        unwrap_col(serde_columnar::to_vec(&EncodedDeleteStartIds {
             delete_start_ids: del_starts.into_vec(),
-        })
-        .unwrap_or_else(|_| crate::encoding::columnar_encode_failed())
+        }))
     };
     //      ┌────────────────┬─────────────────────────────────────────────┐
     //      │Value Bytes Size│                Value Bytes                  │
@@ -431,21 +431,8 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
 }
 
 #[inline]
-fn push_uleb128_small<A: smallvec::Array<Item = u8>>(
-    out: &mut smallvec::SmallVec<A>,
-    mut val: u64,
-) {
-    loop {
-        let mut byte = (val & 0x7f) as u8;
-        val >>= 7;
-        if val != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if val == 0 {
-            break;
-        }
-    }
+fn push_uleb128_small<A: smallvec::Array<Item = u8>>(out: &mut smallvec::SmallVec<A>, val: u64) {
+    loro_common::write_uleb128_io(out, val);
 }
 
 fn bool_column(value: bool) -> &'static [u8] {

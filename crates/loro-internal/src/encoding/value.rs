@@ -1,9 +1,9 @@
 use enum_as_inner::EnumAsInner;
+use loro_common::FxHashMap;
 use loro_common::{
     ContainerID, ContainerType, Counter, InternalString, LoroError, LoroResult, LoroValue, PeerID,
     ID,
 };
-use loro_common::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -288,9 +288,9 @@ mod json_schema_serde {
             }
 
             fn visit_str<E: Error>(self, v: &str) -> Result<Self::Value, E> {
-                let b64 = v.strip_prefix(loro_common::LORO_BINARY_PREFIX).ok_or_else(|| {
-                    E::custom("expected byte sequence or 🦜:binary:... string")
-                })?;
+                let b64 = v
+                    .strip_prefix(loro_common::LORO_BINARY_PREFIX)
+                    .ok_or_else(|| E::custom("expected byte sequence or 🦜:binary:... string"))?;
                 let bytes = loro_common::decode_loro_binary_base64(b64).map_err(E::custom)?;
                 Ok(Arc::new(bytes))
             }
@@ -305,53 +305,27 @@ mod json_schema_serde {
         data: Arc<Vec<u8>>,
     }
 
-    #[derive(Clone, Copy)]
-    enum OwnedValueTag {
-        Null,
-        True,
-        False,
-        I64,
-        F64,
-        Str,
-        Binary,
-        ContainerIdx,
-        DeleteOnce,
-        DeleteSeq,
-        DeltaInt,
-        LoroValue,
-        MarkStart,
-        TreeMove,
-        RawTreeMove,
-        ListMove,
-        ListSet,
-        FutureUnknown,
+    macro_rules! define_owned_value_tags {
+        ($( $variant:ident => $tag:literal ),+ $(,)?) => {
+            #[derive(Clone, Copy)]
+            enum OwnedValueTag {
+                $($variant,)+
+            }
+
+            const OWNED_VALUE_TAG_NAMES: &[&str] = &[$($tag),+];
+
+            impl OwnedValueTag {
+                fn from_str_inner(s: &str) -> Option<Self> {
+                    match s {
+                        $($tag => Some(Self::$variant),)+
+                        _ => None,
+                    }
+                }
+            }
+        };
     }
 
     impl OwnedValueTag {
-        fn from_tag(s: &str) -> Option<Self> {
-            Some(match s {
-                "null" => Self::Null,
-                "true" => Self::True,
-                "false" => Self::False,
-                "i64" => Self::I64,
-                "f64" => Self::F64,
-                "str" => Self::Str,
-                "binary" => Self::Binary,
-                "container_idx" => Self::ContainerIdx,
-                "delete_once" => Self::DeleteOnce,
-                "delete_seq" => Self::DeleteSeq,
-                "delta_int" => Self::DeltaInt,
-                "loro_value" => Self::LoroValue,
-                "mark_start" => Self::MarkStart,
-                "tree_move" => Self::TreeMove,
-                "raw_tree_move" => Self::RawTreeMove,
-                "list_move" => Self::ListMove,
-                "list_set" => Self::ListSet,
-                "Unknown" => Self::FutureUnknown,
-                _ => return None,
-            })
-        }
-
         fn unit_value(self) -> Option<OwnedValue> {
             Some(match self {
                 Self::Null => OwnedValue::Null,
@@ -364,6 +338,27 @@ mod json_schema_serde {
         }
     }
 
+    define_owned_value_tags!(
+        Null => "null",
+        True => "true",
+        False => "false",
+        I64 => "i64",
+        F64 => "f64",
+        Str => "str",
+        Binary => "binary",
+        ContainerIdx => "container_idx",
+        DeleteOnce => "delete_once",
+        DeleteSeq => "delete_seq",
+        DeltaInt => "delta_int",
+        LoroValue => "loro_value",
+        MarkStart => "mark_start",
+        TreeMove => "tree_move",
+        RawTreeMove => "raw_tree_move",
+        ListMove => "list_move",
+        ListSet => "list_set",
+        FutureUnknown => "Unknown",
+    );
+
     impl<'de> Deserialize<'de> for OwnedValueTag {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
             struct TagVisitor;
@@ -373,31 +368,8 @@ mod json_schema_serde {
                     f.write_str("an OwnedValue value_type tag")
                 }
                 fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<OwnedValueTag, E> {
-                    OwnedValueTag::from_tag(v).ok_or_else(|| {
-                        E::unknown_variant(
-                            v,
-                            &[
-                                "null",
-                                "true",
-                                "false",
-                                "i64",
-                                "f64",
-                                "str",
-                                "binary",
-                                "container_idx",
-                                "delete_once",
-                                "delete_seq",
-                                "delta_int",
-                                "loro_value",
-                                "mark_start",
-                                "tree_move",
-                                "raw_tree_move",
-                                "list_move",
-                                "list_set",
-                                "Unknown",
-                            ],
-                        )
-                    })
+                    OwnedValueTag::from_str_inner(v)
+                        .ok_or_else(|| E::unknown_variant(v, OWNED_VALUE_TAG_NAMES))
                 }
             }
             d.deserialize_str(TagVisitor)
@@ -461,82 +433,52 @@ mod json_schema_serde {
             &self,
             map: &mut M,
         ) -> Result<(), M::Error> {
+            macro_rules! pair {
+                ($tag:literal, $val:expr) => {{
+                    map.serialize_entry("value_type", $tag)?;
+                    map.serialize_entry("value", $val)
+                }};
+            }
             match self {
                 OwnedValue::Null => map.serialize_entry("value_type", "null"),
                 OwnedValue::True => map.serialize_entry("value_type", "true"),
                 OwnedValue::False => map.serialize_entry("value_type", "false"),
                 OwnedValue::DeleteOnce => map.serialize_entry("value_type", "delete_once"),
                 OwnedValue::DeleteSeq => map.serialize_entry("value_type", "delete_seq"),
-                OwnedValue::I64(v) => {
-                    map.serialize_entry("value_type", "i64")?;
-                    map.serialize_entry("value", v)
-                }
-                OwnedValue::F64(v) => {
-                    map.serialize_entry("value_type", "f64")?;
-                    map.serialize_entry("value", v)
-                }
-                OwnedValue::Str(v) => {
-                    map.serialize_entry("value_type", "str")?;
-                    map.serialize_entry("value", v)
-                }
-                OwnedValue::Binary(v) => {
-                    map.serialize_entry("value_type", "binary")?;
-                    map.serialize_entry("value", v)
-                }
-                OwnedValue::ContainerIdx(v) => {
-                    map.serialize_entry("value_type", "container_idx")?;
-                    map.serialize_entry("value", v)
-                }
-                OwnedValue::DeltaInt(v) => {
-                    map.serialize_entry("value_type", "delta_int")?;
-                    map.serialize_entry("value", v)
-                }
-                OwnedValue::LoroValue(v) => {
-                    map.serialize_entry("value_type", "loro_value")?;
-                    map.serialize_entry("value", &JsonSchemaLoroValueRef(v))
-                }
-                OwnedValue::MarkStart(v) => {
-                    map.serialize_entry("value_type", "mark_start")?;
-                    map.serialize_entry("value", v)
-                }
-                OwnedValue::TreeMove(v) => {
-                    map.serialize_entry("value_type", "tree_move")?;
-                    map.serialize_entry("value", v)
-                }
-                OwnedValue::RawTreeMove(v) => {
-                    map.serialize_entry("value_type", "raw_tree_move")?;
-                    map.serialize_entry("value", v)
-                }
+                OwnedValue::I64(v) => pair!("i64", v),
+                OwnedValue::F64(v) => pair!("f64", v),
+                OwnedValue::Str(v) => pair!("str", v),
+                OwnedValue::Binary(v) => pair!("binary", v),
+                OwnedValue::ContainerIdx(v) => pair!("container_idx", v),
+                OwnedValue::DeltaInt(v) => pair!("delta_int", v),
+                OwnedValue::LoroValue(v) => pair!("loro_value", &JsonSchemaLoroValueRef(v)),
+                OwnedValue::MarkStart(v) => pair!("mark_start", v),
+                OwnedValue::TreeMove(v) => pair!("tree_move", v),
+                OwnedValue::RawTreeMove(v) => pair!("raw_tree_move", v),
                 OwnedValue::ListMove {
                     from,
                     from_idx,
                     lamport,
-                } => {
-                    map.serialize_entry("value_type", "list_move")?;
-                    map.serialize_entry(
-                        "value",
-                        &OwnedListMoveRef {
-                            from: *from,
-                            from_idx: *from_idx,
-                            lamport: *lamport,
-                        },
-                    )
-                }
+                } => pair!(
+                    "list_move",
+                    &OwnedListMoveRef {
+                        from: *from,
+                        from_idx: *from_idx,
+                        lamport: *lamport,
+                    }
+                ),
                 OwnedValue::ListSet {
                     peer_idx,
                     lamport,
                     value,
-                } => {
-                    map.serialize_entry("value_type", "list_set")?;
-                    map.serialize_entry(
-                        "value",
-                        &OwnedListSetRef {
-                            peer_idx: *peer_idx,
-                            lamport: *lamport,
-                            value: JsonSchemaLoroValueRef(value),
-                        },
-                    )
-                }
+                } => pair!(
+                    "list_set",
+                    &OwnedListSetRef {
+                        peer_idx: *peer_idx,
+                        lamport: *lamport,
+                        value: JsonSchemaLoroValueRef(value),
+                    }
+                ),
                 OwnedValue::Future(f) => f.serialize_fields(map),
             }
         }
@@ -857,16 +799,16 @@ impl<'a> Value<'a> {
     fn encode_without_registers(
         value: FutureValue,
         value_writer: &mut ValueWriter,
-    ) -> (FutureValueKind, usize) {
+    ) -> FutureValueKind {
         // Note: we should encode FutureValue as binary data.
         // [binary data length, binary data]
         // when decoding, we will use reader.read_binary() to read the binary data.
         // So such as FutureValue::Counter, we should write 0 as the length of binary data first.
         match value {
-            FutureValue::Unknown { kind, data } => (
-                FutureValueKind::Unknown(kind),
-                value_writer.write_binary(data),
-            ),
+            FutureValue::Unknown { kind, data } => {
+                value_writer.write_binary(data);
+                FutureValueKind::Unknown(kind)
+            }
         }
     }
 
@@ -874,50 +816,76 @@ impl<'a> Value<'a> {
         self,
         value_writer: &mut ValueWriter,
         registers: &mut dyn ValueEncodeRegister,
-    ) -> (ValueKind, usize) {
+    ) -> ValueKind {
         match self {
-            Value::Null => (ValueKind::Null, 0),
-            Value::True => (ValueKind::True, 0),
-            Value::False => (ValueKind::False, 0),
-            Value::I64(x) => (ValueKind::I64, value_writer.write_i64(x)),
-            Value::F64(x) => (ValueKind::F64, value_writer.write_f64(x)),
-            Value::Str(x) => (ValueKind::Str, value_writer.write_str(x)),
-            Value::Binary(x) => (ValueKind::Binary, value_writer.write_binary(x)),
-            Value::ContainerIdx(x) => (ValueKind::ContainerType, value_writer.write_usize(x)),
-            Value::DeleteOnce => (ValueKind::DeleteOnce, 0),
-            Value::DeleteSeq => (ValueKind::DeleteSeq, 0),
-            Value::DeltaInt(x) => (ValueKind::DeltaInt, value_writer.write_i32(x)),
-            Value::LoroValue(x) => (
-                ValueKind::LoroValue,
-                value_writer.write_value_type_and_content(&x, registers),
-            ),
-            Value::MarkStart(x) => (ValueKind::MarkStart, value_writer.write_mark(x, registers)),
-            Value::TreeMove(tree) => (ValueKind::TreeMove, value_writer.write_tree_move(&tree)),
+            Value::Null => ValueKind::Null,
+            Value::True => ValueKind::True,
+            Value::False => ValueKind::False,
+            Value::I64(x) => {
+                value_writer.write_i64(x);
+                ValueKind::I64
+            }
+            Value::F64(x) => {
+                value_writer.write_f64(x);
+                ValueKind::F64
+            }
+            Value::Str(x) => {
+                value_writer.write_str(x);
+                ValueKind::Str
+            }
+            Value::Binary(x) => {
+                value_writer.write_binary(x);
+                ValueKind::Binary
+            }
+            Value::ContainerIdx(x) => {
+                value_writer.write_usize(x);
+                ValueKind::ContainerType
+            }
+            Value::DeleteOnce => ValueKind::DeleteOnce,
+            Value::DeleteSeq => ValueKind::DeleteSeq,
+            Value::DeltaInt(x) => {
+                value_writer.write_i32(x);
+                ValueKind::DeltaInt
+            }
+            Value::LoroValue(x) => {
+                value_writer.write_value_type_and_content(&x, registers);
+                ValueKind::LoroValue
+            }
+            Value::MarkStart(x) => {
+                value_writer.write_mark(x, registers);
+                ValueKind::MarkStart
+            }
+            Value::TreeMove(tree) => {
+                value_writer.write_tree_move(&tree);
+                ValueKind::TreeMove
+            }
             Value::ListMove {
                 from,
                 from_idx,
                 lamport,
-            } => (
-                ValueKind::ListMove,
-                value_writer.write_usize(from)
-                    + value_writer.write_usize(from_idx)
-                    + value_writer.write_usize(lamport),
-            ),
+            } => {
+                value_writer.write_usize(from);
+                value_writer.write_usize(from_idx);
+                value_writer.write_usize(lamport);
+                ValueKind::ListMove
+            }
             Value::ListSet {
                 peer_idx,
                 lamport,
                 value,
-            } => (
-                ValueKind::ListSet,
-                value_writer.write_usize(peer_idx)
-                    + value_writer.write_usize(lamport as usize)
-                    + value_writer.write_value_type_and_content(&value, registers),
-            ),
-            Value::Future(value) => {
-                let (k, i) = Self::encode_without_registers(value, value_writer);
-                (ValueKind::Future(k), i)
+            } => {
+                value_writer.write_usize(peer_idx);
+                value_writer.write_usize(lamport as usize);
+                value_writer.write_value_type_and_content(&value, registers);
+                ValueKind::ListSet
             }
-            Value::RawTreeMove(x) => (ValueKind::RawTreeMove, value_writer.write_raw_tree_move(x)),
+            Value::Future(value) => {
+                ValueKind::Future(Self::encode_without_registers(value, value_writer))
+            }
+            Value::RawTreeMove(x) => {
+                value_writer.write_raw_tree_move(x);
+                ValueKind::RawTreeMove
+            }
         }
     }
 }
@@ -1171,15 +1139,7 @@ impl<'a> ValueReader<'a> {
     }
 
     pub fn read_str(&mut self) -> LoroResult<&'a str> {
-        let len = self.read_usize()?;
-        if self.raw.len() < len {
-            return Err(LoroError::DecodeDataCorruptionError);
-        }
-
-        let ans = std::str::from_utf8(&self.raw[..len])
-            .map_err(|_| LoroError::DecodeDataCorruptionError)?;
-        self.raw = &self.raw[len..];
-        Ok(ans)
+        std::str::from_utf8(self.read_binary()?).map_err(|_| LoroError::DecodeDataCorruptionError)
     }
 
     fn read_u8(&mut self) -> LoroResult<u8> {
@@ -1273,22 +1233,20 @@ impl ValueWriter {
         &mut self,
         value: &LoroValue,
         registers: &mut dyn ValueEncodeRegister,
-    ) -> usize {
-        let len = self.write_u8(get_loro_value_kind(value).to_u8());
-        let (_, l) = self.write_value_content(value, registers);
-        len + l
+    ) {
+        self.write_u8(get_loro_value_kind(value).to_u8());
+        self.write_value_content(value, registers);
     }
 
     pub fn write_value_content(
         &mut self,
         value: &LoroValue,
         registers: &mut dyn ValueEncodeRegister,
-    ) -> (LoroValueKind, usize) {
+    ) -> LoroValueKind {
         enum Task<'a> {
             Value(&'a LoroValue, bool),
             Key(&'a str),
         }
-        let start = self.buffer.len();
         let mut pending: smallvec::SmallVec<[Task<'_>; 8]> =
             smallvec::smallvec![Task::Value(value, false)];
         while let Some(task) = pending.pop() {
@@ -1335,73 +1293,54 @@ impl ValueWriter {
                 }
             }
         }
-        (get_loro_value_kind(value), self.buffer.len() - start)
+        get_loro_value_kind(value)
     }
 
-    pub fn write_i64(&mut self, value: i64) -> usize {
-        let len = self.buffer.len();
+    pub fn write_i64(&mut self, value: i64) {
         loro_common::write_sleb128_io(&mut self.buffer, value);
-        self.buffer.len() - len
     }
 
-    fn write_i32(&mut self, value: i32) -> usize {
-        let len = self.buffer.len();
+    fn write_i32(&mut self, value: i32) {
         loro_common::write_sleb128_io(&mut self.buffer, value as i64);
-        self.buffer.len() - len
     }
 
-    fn write_usize(&mut self, value: usize) -> usize {
-        let len = self.buffer.len();
+    fn write_usize(&mut self, value: usize) {
         loro_common::write_uleb128_io(&mut self.buffer, value as u64);
-        self.buffer.len() - len
     }
 
-    fn write_f64(&mut self, value: f64) -> usize {
-        let len = self.buffer.len();
+    fn write_f64(&mut self, value: f64) {
         self.buffer.extend_from_slice(&value.to_be_bytes());
-        self.buffer.len() - len
     }
 
-    fn write_str(&mut self, value: &str) -> usize {
-        let len = self.buffer.len();
+    fn write_str(&mut self, value: &str) {
         self.write_usize(value.len());
         self.buffer.extend_from_slice(value.as_bytes());
-        self.buffer.len() - len
     }
 
-    fn write_u8(&mut self, value: u8) -> usize {
-        let len = self.buffer.len();
+    fn write_u8(&mut self, value: u8) {
         self.buffer.push(value);
-        self.buffer.len() - len
     }
 
-    fn write_binary(&mut self, value: &[u8]) -> usize {
-        let len = self.buffer.len();
+    fn write_binary(&mut self, value: &[u8]) {
         self.write_usize(value.len());
         self.buffer.extend_from_slice(value);
-        self.buffer.len() - len
     }
 
-    fn write_mark(&mut self, mark: MarkStart, registers: &mut dyn ValueEncodeRegister) -> usize {
+    fn write_mark(&mut self, mark: MarkStart, registers: &mut dyn ValueEncodeRegister) {
         let key_idx = registers.key_mut().register(&mark.key);
-        let len = self.buffer.len();
         self.write_u8(mark.info);
         self.write_usize(mark.len as usize);
         self.write_usize(key_idx);
         self.write_value_type_and_content(&mark.value, registers);
-        self.buffer.len() - len
     }
 
-    fn write_tree_move(&mut self, op: &EncodedTreeMove) -> usize {
-        let len = self.buffer.len();
+    fn write_tree_move(&mut self, op: &EncodedTreeMove) {
         self.write_usize(op.target_idx);
         self.write_u8(op.is_parent_null as u8);
         self.write_usize(op.position);
-        if op.is_parent_null {
-            return self.buffer.len() - len;
+        if !op.is_parent_null {
+            self.write_usize(op.parent_idx);
         }
-        self.write_usize(op.parent_idx);
-        self.buffer.len() - len
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -1412,18 +1351,15 @@ impl ValueWriter {
         self.buffer.into_vec()
     }
 
-    fn write_raw_tree_move(&mut self, op: RawTreeMove) -> usize {
-        let len = self.buffer.len();
+    fn write_raw_tree_move(&mut self, op: RawTreeMove) {
         self.write_usize(op.subject_peer_idx);
         self.write_usize(op.subject_cnt as usize);
         self.write_usize(op.position_idx);
         self.write_u8(op.is_parent_null as u8);
-        if op.is_parent_null {
-            return self.buffer.len() - len;
+        if !op.is_parent_null {
+            self.write_usize(op.parent_peer_idx);
+            self.write_usize(op.parent_cnt as usize);
         }
-        self.write_usize(op.parent_peer_idx);
-        self.write_usize(op.parent_cnt as usize);
-        self.buffer.len() - len
     }
 }
 
@@ -1443,14 +1379,14 @@ fn get_loro_value_kind(value: &LoroValue) -> LoroValueKind {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::encoding) mod tests {
     use super::*;
     use crate::{container::tree::tree_op::TreeOp, fx_map};
 
     #[derive(Default)]
-    struct TestRegisters {
-        key: ValueRegister<InternalString>,
-        peer: ValueRegister<PeerID>,
+    pub(in crate::encoding) struct TestRegisters {
+        pub(in crate::encoding) key: ValueRegister<InternalString>,
+        pub(in crate::encoding) peer: ValueRegister<PeerID>,
     }
 
     impl ValueEncodeRegister for TestRegisters {
@@ -1478,6 +1414,7 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct TestArenas {
         keys: Vec<InternalString>,
         peers: Vec<PeerID>,
@@ -1496,7 +1433,7 @@ mod tests {
     fn encode_then_decode_owned(value: Value<'_>) -> OwnedValue {
         let mut writer = ValueWriter::new();
         let mut registers = TestRegisters::default();
-        let (kind, _) = value.encode(&mut writer, &mut registers);
+        let kind = value.encode(&mut writer, &mut registers);
         let bytes = writer.finish();
         let arenas = TestArenas {
             keys: registers.key.unwrap_vec(),
@@ -1506,6 +1443,83 @@ mod tests {
         Value::decode(kind, &mut reader, &arenas, ID::new(9, 1))
             .unwrap()
             .into_owned()
+    }
+
+    fn decode_delta_int(bytes: &[u8]) -> LoroResult<OwnedValue> {
+        let arenas = TestArenas::default();
+        let mut reader = ValueReader::new(bytes);
+        Ok(Value::decode(ValueKind::DeltaInt, &mut reader, &arenas, ID::new(9, 1))?.into_owned())
+    }
+
+    fn all_owned_value_variants() -> Vec<OwnedValue> {
+        vec![
+            OwnedValue::Null,
+            OwnedValue::True,
+            OwnedValue::False,
+            OwnedValue::I64(-123),
+            OwnedValue::F64(1.25),
+            OwnedValue::Str(Arc::new("hello".to_string())),
+            OwnedValue::Binary(Arc::new(vec![1, 2, 3])),
+            OwnedValue::ContainerIdx(42),
+            OwnedValue::DeleteOnce,
+            OwnedValue::DeleteSeq,
+            OwnedValue::DeltaInt(-9),
+            OwnedValue::LoroValue(
+                fx_map!(
+                    "k".to_string() =>
+                        LoroValue::from(vec![LoroValue::from(1_i64), LoroValue::from("v")])
+                )
+                .into(),
+            ),
+            OwnedValue::MarkStart(MarkStart {
+                len: 3,
+                key: "bold".into(),
+                value: true.into(),
+                info: 7,
+            }),
+            OwnedValue::TreeMove(EncodedTreeMove {
+                target_idx: 2,
+                is_parent_null: false,
+                parent_idx: 1,
+                position: 4,
+            }),
+            OwnedValue::TreeMove(EncodedTreeMove {
+                target_idx: 5,
+                is_parent_null: true,
+                parent_idx: 0,
+                position: 7,
+            }),
+            OwnedValue::RawTreeMove(RawTreeMove {
+                subject_peer_idx: 3,
+                subject_cnt: 9,
+                is_parent_null: false,
+                parent_peer_idx: 4,
+                parent_cnt: 8,
+                position_idx: 6,
+            }),
+            OwnedValue::RawTreeMove(RawTreeMove {
+                subject_peer_idx: 1,
+                subject_cnt: 2,
+                is_parent_null: true,
+                parent_peer_idx: 0,
+                parent_cnt: 0,
+                position_idx: 3,
+            }),
+            OwnedValue::ListMove {
+                from: 1,
+                from_idx: 2,
+                lamport: 3,
+            },
+            OwnedValue::ListSet {
+                peer_idx: 4,
+                lamport: 5,
+                value: "set".into(),
+            },
+            OwnedValue::Future(OwnedFutureValue::Unknown {
+                kind: 99,
+                data: Arc::new(vec![4, 5, 6]),
+            }),
+        ]
     }
 
     #[test]
@@ -1566,188 +1580,20 @@ mod tests {
 
     #[test]
     fn owned_value_conversion_is_lossless_for_all_current_variants() {
-        let mark = MarkStart {
-            len: 3,
-            key: "bold".into(),
-            value: true.into(),
-            info: 7,
-        };
-        let tree_move = EncodedTreeMove {
-            target_idx: 2,
-            is_parent_null: false,
-            parent_idx: 1,
-            position: 4,
-        };
-        let raw_tree_move = RawTreeMove {
-            subject_peer_idx: 3,
-            subject_cnt: 9,
-            is_parent_null: false,
-            parent_peer_idx: 4,
-            parent_cnt: 8,
-            position_idx: 6,
-        };
-        let values = vec![
-            OwnedValue::Null,
-            OwnedValue::True,
-            OwnedValue::False,
-            OwnedValue::I64(-123),
-            OwnedValue::F64(1.25),
-            OwnedValue::Str(Arc::new("hello".to_string())),
-            OwnedValue::Binary(Arc::new(vec![1, 2, 3])),
-            OwnedValue::ContainerIdx(42),
-            OwnedValue::DeleteOnce,
-            OwnedValue::DeleteSeq,
-            OwnedValue::DeltaInt(-9),
-            OwnedValue::LoroValue(
-                fx_map!(
-                    "k".to_string() =>
-                        LoroValue::from(vec![LoroValue::from(1_i64), LoroValue::from("v")])
-                )
-                .into(),
-            ),
-            OwnedValue::MarkStart(mark),
-            OwnedValue::TreeMove(tree_move),
-            OwnedValue::RawTreeMove(raw_tree_move),
-            OwnedValue::ListMove {
-                from: 1,
-                from_idx: 2,
-                lamport: 3,
-            },
-            OwnedValue::ListSet {
-                peer_idx: 4,
-                lamport: 5,
-                value: "set".into(),
-            },
-            OwnedValue::Future(OwnedFutureValue::Unknown {
-                kind: 99,
-                data: Arc::new(vec![4, 5, 6]),
-            }),
-        ];
-
-        for owned in values {
+        for owned in all_owned_value_variants() {
             assert_eq!(Value::from_owned(&owned).into_owned(), owned);
         }
     }
 
     #[test]
     fn value_encode_decode_roundtrips_non_loro_value_variants() {
-        let cases = vec![
-            (Value::Null, OwnedValue::Null),
-            (Value::True, OwnedValue::True),
-            (Value::False, OwnedValue::False),
-            (Value::I64(-42), OwnedValue::I64(-42)),
-            (Value::F64(3.5), OwnedValue::F64(3.5)),
-            (
-                Value::Str("encoded"),
-                OwnedValue::Str(Arc::new("encoded".to_string())),
-            ),
-            (
-                Value::Binary(&[9, 8, 7]),
-                OwnedValue::Binary(Arc::new(vec![9, 8, 7])),
-            ),
-            (Value::ContainerIdx(17), OwnedValue::ContainerIdx(17)),
-            (Value::DeleteOnce, OwnedValue::DeleteOnce),
-            (Value::DeleteSeq, OwnedValue::DeleteSeq),
-            (Value::DeltaInt(-17), OwnedValue::DeltaInt(-17)),
-            (
-                Value::LoroValue(fx_map!("nested".to_string() => LoroValue::from(1_i64)).into()),
-                OwnedValue::LoroValue(
-                    fx_map!("nested".to_string() => LoroValue::from(1_i64)).into(),
-                ),
-            ),
-            (
-                Value::MarkStart(MarkStart {
-                    len: 2,
-                    key: "italic".into(),
-                    value: "yes".into(),
-                    info: 3,
-                }),
-                OwnedValue::MarkStart(MarkStart {
-                    len: 2,
-                    key: "italic".into(),
-                    value: "yes".into(),
-                    info: 3,
-                }),
-            ),
-            (
-                Value::TreeMove(EncodedTreeMove {
-                    target_idx: 5,
-                    is_parent_null: true,
-                    parent_idx: 0,
-                    position: 7,
-                }),
-                OwnedValue::TreeMove(EncodedTreeMove {
-                    target_idx: 5,
-                    is_parent_null: true,
-                    parent_idx: 0,
-                    position: 7,
-                }),
-            ),
-            (
-                Value::RawTreeMove(RawTreeMove {
-                    subject_peer_idx: 1,
-                    subject_cnt: 2,
-                    is_parent_null: true,
-                    parent_peer_idx: 0,
-                    parent_cnt: 0,
-                    position_idx: 3,
-                }),
-                OwnedValue::RawTreeMove(RawTreeMove {
-                    subject_peer_idx: 1,
-                    subject_cnt: 2,
-                    is_parent_null: true,
-                    parent_peer_idx: 0,
-                    parent_cnt: 0,
-                    position_idx: 3,
-                }),
-            ),
-            (
-                Value::ListMove {
-                    from: 3,
-                    from_idx: 4,
-                    lamport: 5,
-                },
-                OwnedValue::ListMove {
-                    from: 3,
-                    from_idx: 4,
-                    lamport: 5,
-                },
-            ),
-            (
-                Value::ListSet {
-                    peer_idx: 1,
-                    lamport: 2,
-                    value: vec![LoroValue::from(1_i64), LoroValue::from(2_i64)].into(),
-                },
-                OwnedValue::ListSet {
-                    peer_idx: 1,
-                    lamport: 2,
-                    value: vec![LoroValue::from(1_i64), LoroValue::from(2_i64)].into(),
-                },
-            ),
-            (
-                Value::Future(FutureValue::Unknown {
-                    kind: 100,
-                    data: &[1, 3, 5],
-                }),
-                OwnedValue::Future(OwnedFutureValue::Unknown {
-                    kind: 100,
-                    data: Arc::new(vec![1, 3, 5]),
-                }),
-            ),
-        ];
-
-        for (value, expected) in cases {
-            assert_eq!(encode_then_decode_owned(value), expected);
+        for owned in all_owned_value_variants() {
+            assert_eq!(encode_then_decode_owned(Value::from_owned(&owned)), owned);
         }
     }
 
     #[test]
     fn delta_int_decoding_rejects_out_of_range_signed_values() {
-        let arenas = TestArenas {
-            keys: Vec::new(),
-            peers: Vec::new(),
-        };
         let cases: &[&[u8]] = &[
             &[0x80, 0x80, 0x80, 0x80, 0x08], // i32::MAX + 1
             &[0xff, 0xff, 0xff, 0xff, 0x77], // i32::MIN - 1
@@ -1756,9 +1602,8 @@ mod tests {
         ];
 
         for bytes in cases {
-            let mut reader = ValueReader::new(bytes);
             assert!(matches!(
-                Value::decode(ValueKind::DeltaInt, &mut reader, &arenas, ID::new(9, 1)),
+                decode_delta_int(bytes),
                 Err(LoroError::DecodeDataCorruptionError)
             ));
         }
@@ -1766,10 +1611,6 @@ mod tests {
 
     #[test]
     fn delta_int_decoding_preserves_i32_bounds_and_nonminimal_values() {
-        let arenas = TestArenas {
-            keys: Vec::new(),
-            peers: Vec::new(),
-        };
         let cases: &[(&[u8], i32)] = &[
             (&[0x80, 0x80, 0x80, 0x80, 0x78], i32::MIN),
             (&[0xff, 0xff, 0xff, 0xff, 0x07], i32::MAX),
@@ -1778,11 +1619,10 @@ mod tests {
         ];
 
         for &(bytes, expected) in cases {
-            let mut reader = ValueReader::new(bytes);
-            let value = Value::decode(ValueKind::DeltaInt, &mut reader, &arenas, ID::new(9, 1))
-                .unwrap()
-                .into_owned();
-            assert_eq!(value, OwnedValue::DeltaInt(expected));
+            assert_eq!(
+                decode_delta_int(bytes).unwrap(),
+                OwnedValue::DeltaInt(expected)
+            );
         }
     }
 
@@ -1902,10 +1742,9 @@ mod tests {
 
     #[test]
     fn owned_unknown_deserializes_byte_array_and_binary_string() {
-        let from_seq: OwnedValue = serde_json::from_str(
-            r#"{"value_type":"Unknown","value":{"kind":99,"data":[1,2,3]}}"#,
-        )
-        .unwrap();
+        let from_seq: OwnedValue =
+            serde_json::from_str(r#"{"value_type":"Unknown","value":{"kind":99,"data":[1,2,3]}}"#)
+                .unwrap();
         let from_b64: OwnedValue = serde_json::from_str(
             r#"{"value_type":"Unknown","value":{"kind":99,"data":"🦜:binary:AQID"}}"#,
         )

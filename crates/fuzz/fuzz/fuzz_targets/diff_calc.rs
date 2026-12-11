@@ -1,41 +1,11 @@
 #![no_main]
 
 use fuzz::{
-    actions::ActionWrapper, test_multi_sites,
+    actions::ActionWrapper, lca_biased_actions, test_multi_sites,
     test_multi_sites_on_one_doc_with_peer_seed_and_targets, Action, FuzzTarget,
 };
 use libfuzzer_sys::fuzz_target;
 use loro::ContainerType;
-
-fn lca_biased_actions(actions: Vec<Action>) -> Vec<Action> {
-    let mut biased = Vec::with_capacity(actions.len().saturating_mul(2).min(128));
-    for (i, action) in actions.into_iter().take(48).enumerate() {
-        biased.push(action);
-
-        let site = ((i * 37) % 251) as u8;
-        let other = site.wrapping_add(1);
-        let version = (i as u32).wrapping_mul(97);
-        let injected = match i % 8 {
-            0 => Action::Sync {
-                from: site,
-                to: other,
-            },
-            1 => Action::DiffApply {
-                from: site,
-                to: other,
-            },
-            2 => Action::Checkout { site, to: version },
-            3 => Action::ForkAt { site, to: version },
-            4 => Action::ImportShallow { site, from: other },
-            5 => Action::ExportShallow { site },
-            6 => Action::StateOnlyRoundTrip { site },
-            _ => Action::Commit { site },
-        };
-        biased.push(injected);
-    }
-
-    biased
-}
 
 fn run_text_diff_calc(actions: Vec<Action>) {
     let mut actions = lca_biased_actions(actions);
@@ -83,7 +53,9 @@ fn peer_seed_from_actions(actions: &[Action]) -> u64 {
                 }
                 seed
             }
-            Action::Checkout { site, to } => mix_seed(mix_seed(seed, 1), ((*site as u64) << 32) | *to as u64),
+            Action::Checkout { site, to } => {
+                mix_seed(mix_seed(seed, 1), ((*site as u64) << 32) | *to as u64)
+            }
             Action::Undo { site, op_len } => {
                 mix_seed(mix_seed(seed, 2), ((*site as u64) << 32) | *op_len as u64)
             }
