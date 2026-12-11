@@ -13,7 +13,7 @@ keywords = ["rope"]
 [dependencies]
 arrayvec = "0.7.4"
 generic-btree = { version = "^0.10.9" }
-heapless = "0.8.0"
+heapless = "0.9.1"
 enum-as-inner = "0.5.1"
 
 [dev-dependencies]
