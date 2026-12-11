@@ -1,6 +1,6 @@
 # Unknown Container Types
 
-Verified against code 2026-11-12 (including mergeable creation undo, #1255).
+Verified against code 2026-12-06 (including mergeable creation undo, #1255).
 
 A container whose type this version doesn't know (`ContainerType::Unknown(k)`,
 written by a newer Loro) can be imported, exported, checked out, moved in a
@@ -47,7 +47,8 @@ from the whole batch:
   descendants unreachable for the later entries, which the loop then skips.
 
 Before prediction, `LoroDoc::order_mergeable_removals` moves edits of initially
-reachable mergeable subtrees before the map entry that hides them. The loop
+reachable mergeable subtrees, and of containers the batch creates below them,
+before the map entry that hides them. The loop
 uses that same order, so descendant edits (including ordinary descendants)
 are checked rather than predicted as skipped. This also keeps those writes
 valid under the transaction's deleted-container check; see
