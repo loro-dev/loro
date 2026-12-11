@@ -361,6 +361,42 @@ fn test_cursor_that_cannot_be_found_when_exporting_shallow_snapshot() -> anyhow:
 }
 
 #[test]
+fn test_cursor_deleted_by_shallow_root_op_reports_history_cleared() -> anyhow::Result<()> {
+    // https://github.com/loro-dev/loro/issues/1384
+    // The character under the cursor is deleted by the op at the shallow root,
+    // so the deps of that delete op are no longer in the history.
+    for (deletes, cursor_pos) in [
+        (&[(2, 1)][..], 2),
+        (&[(2, 2)][..], 3),
+        (&[(4, 1), (2, 1)][..], 2),
+    ] {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(1)?;
+        let text = doc.get_text("text");
+        text.insert(0, "abcdef")?;
+        doc.commit();
+        let c = text
+            .get_cursor(cursor_pos, loro::cursor::Side::Left)
+            .unwrap();
+        for &(pos, len) in deletes {
+            text.delete(pos, len)?;
+            doc.commit();
+        }
+        let snapshot = doc.export(ExportMode::shallow_snapshot(&doc.oplog_frontiers()))?;
+        let new_doc = LoroDoc::new();
+        new_doc.import(&snapshot)?;
+        assert!(
+            matches!(
+                new_doc.get_cursor_pos(&c),
+                Err(CannotFindRelativePosition::HistoryCleared)
+            ),
+            "deletes={deletes:?} cursor_pos={cursor_pos}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn test_cursor_that_can_be_found_when_exporting_shallow_snapshot() -> anyhow::Result<()> {
     let (doc, c) = setup_cursor_doc(true)?;
     let bytes = doc.export(ExportMode::shallow_snapshot_since(ID::new(1, 10)))?;
