@@ -989,7 +989,7 @@ name = "generic-btree"
 version = "0.10.9"
 dependencies = [
  "arbitrary",
- "heapless 0.9.1",
+ "heapless 0.9.4",
  "itertools 0.11.0",
  "loro-thunderdome",
  "rand 0.8.5",
@@ -1133,9 +1133,9 @@ dependencies = [
 
 [[package]]
 name = "heapless"
-version = "0.9.1"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1edcd5a338e64688fbdcb7531a846cfd3476a54784dcb918a0844682bc7ada5"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
 dependencies = [
  "hash32 0.3.1",
  "stable_deref_trait",
@@ -1721,7 +1721,7 @@ dependencies = [
  "ctor 0.2.9",
  "enum-as-inner 0.5.1",
  "generic-btree",
- "heapless 0.8.0",
+ "heapless 0.9.4",
  "rand 0.8.5",
  "tracing",
  "tracing-subscriber",
