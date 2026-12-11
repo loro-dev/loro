@@ -259,7 +259,7 @@ export class UndoManager {
       peer: span.peer,
       range,
       lamport: this.#doc._lamportOf(span.peer, range.start),
-      meta: this.#onPush?.(true, range, event) ?? EMPTY_META,
+      meta: this.#onPush?.(true, { ...range }, event) ?? EMPTY_META,
       timestamp: now,
       targets,
     };
@@ -310,7 +310,7 @@ export class UndoManager {
         value: item.meta.value,
         cursors: this.#doc._transformUndoCursors(item.meta.cursors),
       };
-      this.#onPop?.(isUndo, poppedMeta, item.range);
+      this.#onPop?.(isUndo, poppedMeta, { ...item.range });
       if (span === undefined || span.length === 0) return undefined;
       const range = { start: span.counter, end: span.counter + span.length };
       this.#peer = span.peer;
@@ -319,7 +319,7 @@ export class UndoManager {
         peer: span.peer,
         range,
         lamport: this.#doc._lamportOf(span.peer, range.start),
-        meta: this.#onPush?.(!isUndo, range) ?? EMPTY_META,
+        meta: this.#onPush?.(!isUndo, { ...range }) ?? EMPTY_META,
         timestamp: Date.now(),
         targets: new Set(item.targets),
       };

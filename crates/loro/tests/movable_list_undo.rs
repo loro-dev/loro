@@ -6,9 +6,18 @@ use serde_json::{json, Value};
 
 mod common;
 use common::{
-    deep_json, from_snapshot, from_updates, map_child_list, map_child_map, ml_map, peer, send,
-    sync, undo_mgr,
+    deep_json, from_snapshot, from_updates, map_child_list, map_child_map, ml_map, peer, undo_mgr,
 };
+
+fn send(a: &LoroDoc, b: &LoroDoc) {
+    b.import_with(&a.export(ExportMode::all_updates()).unwrap(), "import")
+        .unwrap();
+}
+
+fn sync(a: &LoroDoc, b: &LoroDoc) {
+    send(a, b);
+    send(b, a);
+}
 
 fn pair(values: &[i32]) -> (LoroDoc, LoroDoc) {
     let a = peer(1);
@@ -1944,20 +1953,24 @@ fn undo_after_an_import_with_no_visible_change_reads_no_history() {
         a.get_movable_list("list").push(i).unwrap();
     }
     a.commit();
-    let b = from_snapshot(&a);
-    b.set_peer_id(1).unwrap();
-    let mut u = undo_mgr(&a);
+    let b = peer(1);
+    b.import(&a.export(ExportMode::Snapshot).unwrap()).unwrap();
+    let mut u = UndoManager::new(&a);
+    u.set_merge_interval(0);
 
     for round in 0..3 {
-        send(&a, &b);
+        b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+            .unwrap();
         // A (peer 2) wins the tie over B (peer 1).
         a.get_movable_list("list").mov(0, 5).unwrap();
         a.commit();
         let before = list(&a);
+        let from_b = b.oplog_vv();
         b.get_movable_list("list").mov(0, 2).unwrap();
         b.commit();
         let version = a.state_frontiers();
-        send(&b, &a);
+        a.import(&b.export(ExportMode::updates(&from_b)).unwrap())
+            .unwrap();
         assert_eq!(list(&a), before, "round {round}: the import is invisible");
         assert_ne!(a.state_frontiers(), version);
 
@@ -1972,6 +1985,7 @@ fn undo_after_an_import_with_no_visible_change_reads_no_history() {
             );
         }
     }
-    send(&a, &b);
+    b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
+        .unwrap();
     assert_eq!(deep_json(&a), deep_json(&b));
 }

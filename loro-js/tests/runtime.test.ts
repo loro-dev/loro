@@ -2199,4 +2199,91 @@ describe("loro-wasm-compatible runtime", () => {
     expect(doc.version().toJSON()).toEqual(version);
     expect(doc.toJSON()).toEqual(actual);
   });
+
+  test("roundtrips binary-imported NaN and infinite floats through snapshot exports", () => {
+    const mapContainer = {
+      kind: "root" as const,
+      name: "m",
+      containerType: ContainerType.Map,
+    };
+    const block = encodeChangeBlock({
+      peers: [1n],
+      keys: ["m", "nan", "inf", "ninf", "nested"],
+      containers: [mapContainer],
+      positions: [],
+      changes: [
+        {
+          id: { peer: 1n, counter: 0 },
+          timestamp: 0n,
+          dependencies: [],
+          lamport: 0,
+          message: undefined,
+          operations: [
+            {
+              container: mapContainer,
+              counter: 0,
+              length: 1,
+              content: {
+                type: "map-insert",
+                key: "nan",
+                value: { type: "double", value: Number.NaN },
+              },
+            },
+            {
+              container: mapContainer,
+              counter: 1,
+              length: 1,
+              content: {
+                type: "map-insert",
+                key: "inf",
+                value: { type: "double", value: Number.POSITIVE_INFINITY },
+              },
+            },
+            {
+              container: mapContainer,
+              counter: 2,
+              length: 1,
+              content: {
+                type: "map-insert",
+                key: "ninf",
+                value: { type: "double", value: Number.NEGATIVE_INFINITY },
+              },
+            },
+            {
+              container: mapContainer,
+              counter: 3,
+              length: 1,
+              content: {
+                type: "map-insert",
+                key: "nested",
+                value: {
+                  type: "list",
+                  value: [
+                    { type: "double", value: Number.NaN },
+                    { type: "double", value: Number.POSITIVE_INFINITY },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const doc = new LoroDoc();
+    doc.import(encodeDocument(EncodeMode.FastUpdates, encodeFastUpdatesBody([block])));
+
+    for (const bytes of [
+      doc.export({ mode: "snapshot" }),
+      doc.export({ mode: "shallow-snapshot", frontiers: doc.frontiers() }),
+    ]) {
+      const reloaded = LoroDoc.fromSnapshot(bytes);
+      const map = reloaded.getMap("m");
+      expect(Number.isNaN(map.get("nan"))).toBe(true);
+      expect(map.get("inf")).toBe(Number.POSITIVE_INFINITY);
+      expect(map.get("ninf")).toBe(Number.NEGATIVE_INFINITY);
+      const nested = map.get("nested") as unknown[];
+      expect(Number.isNaN(nested[0])).toBe(true);
+      expect(nested[1]).toBe(Number.POSITIVE_INFINITY);
+    }
+  });
 });

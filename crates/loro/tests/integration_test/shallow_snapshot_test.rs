@@ -316,7 +316,8 @@ fn the_vv_on_shallow_doc() -> anyhow::Result<()> {
 
     gen_action(&doc, 0, 10);
     doc.commit();
-    send(&doc, &new_doc);
+    let bytes = doc.export(ExportMode::all_updates());
+    new_doc.import(&bytes.unwrap()).unwrap();
     assert_matches();
     Ok(())
 }

@@ -65,6 +65,7 @@ function setupConcurrentListBranches(
   leftEdit(left.getMovableList("list"));
   left.commit();
   const leftFrontiers = left.frontiers();
+  const leftValue = left.getMovableList("list").toJSON();
 
   const right = seed.fork();
   right.setPeerId(3);
@@ -75,7 +76,16 @@ function setupConcurrentListBranches(
 
   exchangeUpdates(right, left);
   const mergedFrontiers = left.frontiers();
-  return { left, leftFrontiers, rightFrontiers, rightValue, mergedFrontiers };
+  const mergedValue = left.getMovableList("list").toJSON();
+  return {
+    left,
+    leftFrontiers,
+    leftValue,
+    rightFrontiers,
+    rightValue,
+    mergedFrontiers,
+    mergedValue,
+  };
 }
 
 describe("indexed version transitions", () => {
@@ -362,6 +372,7 @@ describe("indexed version transitions", () => {
     {
       name: "emits replayable range-based rich-text mark transitions",
       initText: "a".repeat(16_384),
+      afterText: "a".repeat(16_384),
       edit: (text: ReturnType<LoroDoc["getText"]>) =>
         text.mark({ start: 1_024, end: 15_360 }, "bold", true),
       testRetreat: true,
@@ -371,6 +382,7 @@ describe("indexed version transitions", () => {
     {
       name: "keeps a subscribed full-range delete and mark transition compact",
       initText: "x".repeat(16_384),
+      afterText: "",
       edit: (text: ReturnType<LoroDoc["getText"]>) => {
         text.mark({ start: 0, end: text.length }, "bold", true);
         text.delete(0, text.length);
@@ -382,12 +394,13 @@ describe("indexed version transitions", () => {
     {
       name: "switches a large contiguous text deletion without rebuilding the text",
       initText: "x".repeat(16_384),
+      afterText: "",
       edit: (text: ReturnType<LoroDoc["getText"]>) => text.delete(0, text.length),
       testRetreat: false,
       toLatest: true,
       checkEvents: true,
     },
-  ])("$name", ({ initText, edit, testRetreat, toLatest, checkEvents }) => {
+  ])("$name", ({ initText, afterText, edit, testRetreat, toLatest, checkEvents }) => {
     const doc = makeDoc(1);
     const text = doc.getText("text");
     text.insert(0, initText);
@@ -405,6 +418,7 @@ describe("indexed version transitions", () => {
     expect(text.toString()).toBe(initText);
 
     const forward = checkoutWithBatch(doc, toLatest ? "latest" : after, beforeMirror);
+    expect(text.toString()).toBe(afterText);
     const payload = checkEvents ? forward.events : forward.events[0]!.diff;
     expect(JSON.stringify(payload).length).toBeLessThan(256);
     expect(beforeMirror.getText("text").toDelta()).toEqual(text.toDelta());
@@ -524,17 +538,33 @@ describe("indexed version transitions", () => {
   });
 
   test("switches concurrent movable-list moves by replaying branch positions", () => {
-    const { left, leftFrontiers, rightFrontiers, rightValue, mergedFrontiers } =
-      setupConcurrentListBranches(
-        (list) => list.move(0, 2),
-        (list) => list.move(0, 1),
-      );
+    const {
+      left,
+      leftFrontiers,
+      leftValue,
+      rightFrontiers,
+      rightValue,
+      mergedFrontiers,
+      mergedValue,
+    } = setupConcurrentListBranches(
+      (list) => list.move(0, 2),
+      (list) => list.move(0, 1),
+    );
     const reset = assertListCheckouts(left, [
       leftFrontiers,
       rightFrontiers,
       leftFrontiers,
       mergedFrontiers,
     ]);
+    for (const [frontiers, expectedValue] of [
+      [leftFrontiers, leftValue],
+      [rightFrontiers, rightValue],
+      [leftFrontiers, leftValue],
+      [mergedFrontiers, mergedValue],
+    ] as const) {
+      left.checkout(frontiers);
+      expect(left.getMovableList("list").toJSON()).toEqual(expectedValue);
+    }
     const diffResetCalls = reset.mock.calls.length;
     const diff = left.diff(leftFrontiers, rightFrontiers, false);
     const mirror = left.forkAt(leftFrontiers);

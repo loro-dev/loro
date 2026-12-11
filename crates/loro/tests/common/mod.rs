@@ -13,7 +13,7 @@ use std::{
 use loro::{
     event::{Diff, DiffBatch, DiffEvent, ListDiffItem, MapDelta},
     ContainerID, ExportMode, Frontiers, LoroDoc, LoroList, LoroMap, LoroText, LoroValue,
-    Subscription, TextDelta, ToJson, UndoManager, ValueOrContainer, VersionVector,
+    Subscription, TextDelta, ToJson, UndoManager, ValueOrContainer,
 };
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -303,28 +303,6 @@ impl EventRecorder {
             mirror.apply_diff(batch).unwrap();
         }
         mirror.commit();
-    }
-}
-
-pub struct DocStateSnapshot {
-    pub value: LoroValue,
-    pub vv: VersionVector,
-    pub state_vv: VersionVector,
-}
-
-impl DocStateSnapshot {
-    pub fn of(doc: &LoroDoc) -> Self {
-        Self {
-            value: doc.get_deep_value(),
-            vv: doc.oplog_vv(),
-            state_vv: doc.state_vv(),
-        }
-    }
-
-    pub fn assert_unchanged(&self, doc: &LoroDoc) {
-        assert_eq!(doc.get_deep_value(), self.value);
-        assert_eq!(doc.oplog_vv(), self.vv);
-        assert_eq!(doc.state_vv(), self.state_vv);
     }
 }
 

@@ -666,6 +666,18 @@ fn redact_export_states(
     }
 }
 
+/// Nulls the values of rich-text style pairs that are dead in this state (no
+/// text between the anchors). In a document whose history is trimmed at this
+/// state such a pair can never style anything again, but its value would
+/// otherwise ship in the export even though no read API can reach it. See
+/// `context/shallow-snapshot-style-redaction.md`.
+///
+/// Containers are keyed by `ContainerID` bytes whose first byte is the
+/// container type, so the scan stays within the two Text key ranges and blocks
+/// holding other containers are passed through in their compressed form.
+///
+/// Returns the ids of the redacted `StyleStart` ops, or `None` when the KV was
+/// left untouched.
 fn redact_dead_text_styles(
     kv: &KvWrapper,
     only_pairs: Option<&FxHashSet<ID>>,

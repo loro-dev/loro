@@ -215,7 +215,8 @@ fn fork_doc() -> anyhow::Result<()> {
     assert_eq!(&text.to_string(), "123");
     assert_eq!(&text1.to_string(), "123456");
     assert!(!trigger_cloned.load(std::sync::atomic::Ordering::Acquire),);
-    send(&doc1, &doc0);
+    let updates = doc1.export(ExportMode::all_updates()).unwrap();
+    doc0.import(&updates)?;
     assert!(trigger_cloned.load(std::sync::atomic::Ordering::Acquire),);
     assert_eq!(text.to_string(), text1.to_string());
     assert_ne!(doc0.peer_id(), doc1.peer_id());
@@ -300,9 +301,11 @@ fn cmp_frontiers() {
     let doc1 = peer(1);
     doc1.get_text("text").insert(0, "012345").unwrap();
     let doc2 = peer(2);
-    send(&doc1, &doc2);
+    let snapshot = doc1.export(ExportMode::Snapshot).unwrap();
+    doc2.import(&snapshot).unwrap();
     doc2.get_text("text").insert(0, "6789").unwrap();
-    send(&doc2, &doc1);
+    let snapshot = doc2.export(ExportMode::Snapshot).unwrap();
+    doc1.import(&snapshot).unwrap();
     doc1.get_text("text").insert(0, "0123").unwrap();
     doc1.commit();
 
@@ -338,9 +341,11 @@ fn get_change_at_lamport() {
     let doc1 = peer(1);
     doc1.get_text("text").insert(0, "012345").unwrap();
     let doc2 = peer(2);
-    send(&doc1, &doc2);
+    let snapshot = doc1.export(ExportMode::Snapshot).unwrap();
+    doc2.import(&snapshot).unwrap();
     doc2.get_text("text").insert(0, "6789").unwrap();
-    send(&doc2, &doc1);
+    let snapshot = doc2.export(ExportMode::Snapshot).unwrap();
+    doc1.import(&snapshot).unwrap();
     doc1.get_text("text").insert(0, "0123").unwrap();
     doc1.commit();
     doc1.with_oplog(|oplog| {
@@ -640,7 +645,8 @@ fn decode_import_blob_meta() -> LoroResult<()> {
     }
 
     let doc_2 = peer(2);
-    send(&doc_1, &doc_2);
+    let snapshot = doc_1.export(ExportMode::Snapshot).unwrap();
+    doc_2.import(&snapshot).unwrap();
     doc_2.get_text("text").insert(0, "123")?;
     doc_2.get_text("text").insert(0, "123")?;
     {
@@ -688,7 +694,8 @@ fn decode_import_blob_meta_1() -> LoroResult<()> {
 
     let doc1 = peer(1);
     doc1.get_text("text").insert(0, "123")?;
-    send(&doc0, &doc1);
+    let updates = doc0.export(ExportMode::all_updates()).unwrap();
+    doc1.import(&updates).unwrap();
     let bytes = doc1.export(ExportMode::updates(&doc0.oplog_vv())).unwrap();
     let meta = LoroDoc::decode_import_blob_meta(&bytes, false).unwrap();
     assert_eq!(meta.partial_start_vv, vv!());
@@ -804,7 +811,8 @@ fn get_cursor() {
     assert!(pos_info.update.is_none());
     assert_eq!(pos_info.current.pos, 0);
     // text2: 0123456789ab
-    send(&doc1, &doc2);
+    let snapshot = doc1.export(ExportMode::Snapshot).unwrap();
+    doc2.import(&snapshot).unwrap();
     let pos_info = doc2.get_cursor_pos(&pos_a).unwrap();
     assert!(pos_info.update.is_none());
     assert_eq!(pos_info.current.pos, 10);
@@ -1105,8 +1113,14 @@ fn apply_random_ops(doc: &LoroDoc, seed: u64, mut op_len: usize) {
 fn test_shallow_sync() {
     let doc = peer(1);
     apply_random_ops(&doc, 123, 11);
-    let new_doc = doc_shallow_since(&doc, ID::new(doc.peer_id(), 10));
+    let bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(
+        doc.peer_id(),
+        10,
+    )));
+
+    let new_doc = LoroDoc::new();
     new_doc.set_peer_id(2).unwrap();
+    new_doc.import(&bytes.unwrap()).unwrap();
     assert_eq!(doc.get_deep_value(), new_doc.get_deep_value());
     let trim_end = new_doc
         .shallow_since_vv()
@@ -1132,7 +1146,8 @@ fn test_shallow_empty() {
     let new_doc = from_shallow(&doc, &Frontiers::default());
     assert_eq!(doc.get_deep_value(), new_doc.get_deep_value());
     apply_random_ops(&new_doc, 0, 10);
-    send(&new_doc, &doc);
+    let updates = new_doc.export(ExportMode::all_updates()).unwrap();
+    doc.import(&updates).unwrap();
     assert_eq!(doc.get_deep_value(), new_doc.get_deep_value());
 
     let doc_c = from_snapshot(&new_doc);
@@ -1639,7 +1654,9 @@ fn test_fork_at_target_frontiers() {
     new_doc.import(&snapshot.unwrap()).unwrap();
     assert_eq!(new_doc.state_frontiers(), f);
     assert_eq!(deep_json(&new_doc), json!({ "list": [""] }));
-    send(&doc, &new_doc);
+    new_doc
+        .import(&doc.export(loro::ExportMode::all_updates()).unwrap())
+        .unwrap();
     assert_eq!(deep_json(&new_doc), json!({ "list": [1] }));
 }
 
@@ -1690,13 +1707,17 @@ fn test_travel_change_ancestors() {
     doc2.set_peer_id(2).unwrap();
     doc2.get_text("text").insert(5, " World").unwrap();
     doc.get_text("text").insert(5, " Alice").unwrap();
-    sync_docs(&doc, &doc2);
+    doc.import(&doc2.export(loro::ExportMode::all_updates()).unwrap())
+        .unwrap();
+    doc2.import(&doc.export(loro::ExportMode::all_updates()).unwrap())
+        .unwrap();
 
     doc.get_text("text").insert(0, "Y").unwrap();
     doc2.get_text("text").insert(0, "N").unwrap();
     doc.commit();
     doc2.commit();
-    send(&doc2, &doc);
+    doc.import(&doc2.export(loro::ExportMode::all_updates()).unwrap())
+        .unwrap();
     doc.get_text("text").insert(0, "X").unwrap();
     doc.commit();
     let f = doc.state_frontiers();
@@ -1923,7 +1944,8 @@ fn test_fork_when_detached() {
     //                    │  ┌───────────────┐
     //                    └──│     Alice!    │
     //                       └───────────────┘
-    send(&new_doc, &doc);
+    doc.import(&new_doc.export(loro::ExportMode::all_updates()).unwrap())
+        .unwrap();
     doc.checkout_to_latest();
     assert_eq!(doc.get_text("text").to_string(), "Hello, world! Alice!");
 }
@@ -2442,7 +2464,8 @@ fn test_export_json_in_id_span() -> LoroResult<()> {
     let doc2 = peer(2);
     doc2.get_list("list").insert(0, 3)?;
     doc2.commit();
-    send(&doc2, &doc);
+    let snapshot = doc2.export(ExportMode::Snapshot).unwrap();
+    doc.import(&snapshot)?;
 
     let changes = doc.export_json_in_id_span(IdSpan::new(2, 0, 1));
     assert_eq!(changes.len(), 1);
@@ -2464,7 +2487,10 @@ fn test_export_json_in_id_span() -> LoroResult<()> {
     doc2.commit();
 
     // Sync the documents
-    sync_docs(&doc1, &doc2);
+    let snapshot = doc2.export(ExportMode::Snapshot).unwrap();
+    doc1.import(&snapshot)?;
+    let snapshot = doc1.export(ExportMode::Snapshot).unwrap();
+    doc2.import(&snapshot)?;
 
     // Export changes from both peers
     let changes1 = doc1.export_json_in_id_span(IdSpan::new(1, 0, 1));
@@ -2593,7 +2619,8 @@ fn test_find_spans_between() -> LoroResult<()> {
     let doc2 = peer(2);
     doc2.get_text("text").insert(0, "Hi")?;
     doc2.commit();
-    send(&doc2, &doc);
+    let snapshot = doc2.export(ExportMode::Snapshot).unwrap();
+    doc.import(&snapshot)?;
     let f3 = doc.state_frontiers();
 
     // Test finding spans between f2 and f3

@@ -7,8 +7,8 @@ use std::sync::{
 
 use base64::Engine;
 use loro::{
-    ExportMode, IdSpan, ImportStatus, LoroDoc, LoroError, LoroValue, Subscription, ToJson,
-    VersionVector,
+    ExportMode, Frontiers, IdSpan, ImportStatus, LoroDoc, LoroError, LoroValue, Subscription,
+    ToJson, VersionVector,
 };
 use serde_json::{json, Value};
 
@@ -100,6 +100,8 @@ pub struct DocSnapshot {
     value: LoroValue,
     vv: VersionVector,
     state_vv: VersionVector,
+    oplog_frontiers: Frontiers,
+    state_frontiers: Frontiers,
     text_key: Option<&'static str>,
     richtext: Option<LoroValue>,
     events: Option<(Arc<AtomicUsize>, usize)>,
@@ -111,6 +113,8 @@ impl DocSnapshot {
             value: doc.get_deep_value(),
             vv: doc.oplog_vv(),
             state_vv: doc.state_vv(),
+            oplog_frontiers: doc.oplog_frontiers(),
+            state_frontiers: doc.state_frontiers(),
             text_key: None,
             richtext: None,
             events: None,
@@ -134,6 +138,8 @@ impl DocSnapshot {
         assert_eq!(doc.get_deep_value(), self.value);
         assert_eq!(doc.oplog_vv(), self.vv);
         assert_eq!(doc.state_vv(), self.state_vv);
+        assert_eq!(doc.oplog_frontiers(), self.oplog_frontiers);
+        assert_eq!(doc.state_frontiers(), self.state_frontiers);
         if let (Some(key), Some(richtext)) = (self.text_key, &self.richtext) {
             assert_eq!(&doc.get_text(key).get_richtext_value(), richtext);
         }

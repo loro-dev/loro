@@ -96,6 +96,7 @@ import {
 } from "./ids";
 import { compileJsonPathEventMatcher, evaluateJsonPath } from "./jsonpath";
 import {
+  appendAll,
   compareIds,
   compareWriters,
   deepValuesEqual,
@@ -815,7 +816,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     let deferredStatus: ImportStatus | undefined;
     if (parsed.mode === EncodeMode.FastUpdates) {
       for (const blockBytes of decodeFastUpdatesBody(parsed.body)) {
-        imported.push(...decodeHistoryRecordBlock(blockBytes));
+        appendAll(imported, decodeHistoryRecordBlock(blockBytes));
       }
       this.#assertImportsNotOutdated(imported);
       integration = this.#integrateHistory(imported);
@@ -951,7 +952,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         );
       } else {
         for (const entry of oplogEntries) {
-          if (entry.key.length === 12) imported.push(...readValidatedChangeBlock(entry));
+          if (entry.key.length === 12)
+            appendAll(imported, readValidatedChangeBlock(entry));
         }
         this.#installShallowRoot(shallowRoot, rootEntries);
         if (!initializeFromSnapshot) this.#assertImportsNotOutdated(imported);
@@ -2079,7 +2081,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     if (diff.type === "list" && container instanceof LoroList) {
       const wanted: unknown[] = [];
-      for (const item of diff.diff) if ("insert" in item) wanted.push(...item.insert);
+      for (const item of diff.diff) if ("insert" in item) appendAll(wanted, item.insert);
       const current = container.toArray();
       const { prefix, suffix } = diffCommonPrefixSuffix(
         current,
@@ -5694,7 +5696,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             ) {
               const targetRuns =
                 direction === -1 ? bulkSequenceRemovals : bulkSequenceRestorations;
-              getOrCreate(targetRuns, sequenceContainer, () => []).push(...insertedRuns);
+              appendAll(
+                getOrCreate(targetRuns, sequenceContainer, () => []),
+                insertedRuns,
+              );
               causalVersion.set(
                 change.id.peer,
                 Math.max(
@@ -5732,7 +5737,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             ) {
               const targetRuns =
                 direction === 1 ? bulkSequenceRemovals : bulkSequenceRestorations;
-              getOrCreate(targetRuns, sequenceContainer, () => []).push(...deletedRuns);
+              appendAll(
+                getOrCreate(targetRuns, sequenceContainer, () => []),
+                deletedRuns,
+              );
               causalVersion.set(
                 change.id.peer,
                 Math.max(
@@ -6892,7 +6900,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       const decoded =
         deferred.validatedBlocks.get(entry) ?? decodeHistoryRecordBlock(entry.value);
       assertChangeBlockKey(decoded, decodeChangeBlockKey(entry.key));
-      records.push(...decoded.map(cloneHistoryRecord));
+      for (const record of decoded) {
+        records.push(cloneHistoryRecord(record));
+      }
     }
 
     // Validate and build every history index on an isolated document. A malformed
@@ -7915,7 +7925,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         throw new Error("detached child in attached state");
       return { type: "container", value: value._codecId };
     }
-    const primitive = encodePrimitiveValue(value, "Loro numbers must be finite");
+    const primitive = encodePrimitiveValue(value, undefined, true);
     if (primitive !== undefined) return primitive;
     if (Array.isArray(value)) {
       return {
@@ -9766,11 +9776,13 @@ function decodeChangeLoroValue<T>(
 
 function encodeNumberValue(
   value: number,
-  nonFiniteMessage: string,
+  nonFiniteMessage?: string,
 ):
   | { readonly type: "i64"; readonly value: bigint }
   | { readonly type: "double"; readonly value: number } {
-  if (!Number.isFinite(value)) throw new TypeError(nonFiniteMessage);
+  if (nonFiniteMessage !== undefined && !Number.isFinite(value)) {
+    throw new TypeError(nonFiniteMessage);
+  }
   return Number.isSafeInteger(value)
     ? { type: "i64", value: BigInt(value) }
     : { type: "double", value };
@@ -9778,7 +9790,8 @@ function encodeNumberValue(
 
 function encodePrimitiveValue(
   value: unknown,
-  nonFiniteMessage: string,
+  nonFiniteMessage?: string,
+  strictNull = false,
 ):
   | { readonly type: "null" }
   | { readonly type: "bool"; readonly value: boolean }
@@ -9787,7 +9800,7 @@ function encodePrimitiveValue(
   | { readonly type: "string"; readonly value: string }
   | { readonly type: "binary"; readonly value: Uint8Array }
   | undefined {
-  if (value == null) return { type: "null" };
+  if (strictNull ? value === null : value == null) return { type: "null" };
   if (typeof value === "boolean") return { type: "bool", value };
   if (typeof value === "number") return encodeNumberValue(value, nonFiniteMessage);
   if (typeof value === "string") return { type: "string", value };

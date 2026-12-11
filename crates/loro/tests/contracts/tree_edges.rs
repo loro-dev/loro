@@ -231,7 +231,8 @@ fn attached_tree_delete_checkout_and_restore_keep_tree_history_contracts() -> Lo
         tree.get_value_with_meta().to_json_value(),
         before_delete_snapshot
     );
-    assert_eq!(tree.children(TreeParentId::Root), Some(roots));
+    assert_eq!(tree.children(TreeParentId::Root), Some(roots.clone()));
+    assert!(tree.contains(roots[0]));
     assert_eq!(tree.get_nodes(false).len(), 18);
     assert_eq!(tree.get_nodes(true).len(), 18);
     assert!(!tree.is_empty());

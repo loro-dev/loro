@@ -33,12 +33,12 @@ describe("xxHash32", () => {
 describe("LEB128", () => {
   test.each([
     ...[0n, 1n, 127n, 128n, 0xffff_ffffn, 0xffff_ffff_ffff_ffffn].map(
-      (value) => ["unsigned", writeUleb128, readUleb128, value] as const,
+      (value) => ["unsigned", value, writeUleb128, readUleb128] as const,
     ),
     ...[-0x8000_0000_0000_0000n, -65n, -1n, 0n, 63n, 64n, 0x7fff_ffff_ffff_ffffn].map(
-      (value) => ["signed", writeSleb128, readSleb128, value] as const,
+      (value) => ["signed", value, writeSleb128, readSleb128] as const,
     ),
-  ])("round trips %s %s", (_kind, write, read, value) => {
+  ])("round trips %s %s", (_kind, value, write, read) => {
     const writer = new ByteWriter();
     write(writer, value);
     const reader = new ByteReader(writer.toUint8Array());

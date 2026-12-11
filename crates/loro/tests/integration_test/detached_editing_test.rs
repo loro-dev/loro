@@ -144,8 +144,9 @@ fn allow_editing_on_detached_mode_when_detached_editing_is_enabled_2() {
 
 #[test]
 fn undo_still_works_after_detached_editing() {
-    let doc = peer(1);
+    let doc = LoroDoc::new();
     let mut undo = UndoManager::new(&doc);
+    doc.set_peer_id(1).unwrap();
     doc.get_text("text").insert(0, "Hello").unwrap();
     doc.commit();
     doc.get_text("text").insert(5, " world!").unwrap();
