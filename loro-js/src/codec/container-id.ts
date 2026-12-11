@@ -40,7 +40,11 @@ function containerTypeToTableByte(
   if (typeof type !== "string") {
     return assertEncodeInt(type.value, 0, 0xff, "unknown container type");
   }
-  return table.indexOf(type);
+  const index = table.indexOf(type);
+  if (index === -1) {
+    throw new LoroEncodeError(`unknown container type ${type}`);
+  }
+  return index;
 }
 
 function containerTypeFromTableByte(
