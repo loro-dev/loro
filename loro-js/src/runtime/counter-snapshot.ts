@@ -3,7 +3,7 @@
 // optional "cs" entry covers both the shallow root and the live overlay.
 import { bytesEqual, bytesToHex, hexToBytes } from "../codec/bytes";
 import type { DecodedChange } from "../codec/change-block-codec";
-import { encodeContainerId } from "../codec/container-id";
+import { decodeContainerId, encodeContainerId } from "../codec/container-id";
 import { PostcardReader, PostcardWriter } from "../codec/postcard";
 import type { SstableEntry } from "../codec/sstable";
 import type { ContainerStateSnapshot, StateSnapshotStore } from "../codec/state-snapshot";
@@ -27,6 +27,7 @@ function keyOf(id: ContainerId): string {
  * existing validation pass, without decoding other containers again. */
 export class SnapshotCounters {
   readonly sums = new Map<string, CounterSum>();
+  readonly correctedValues: ContainerId[] = [];
 
   constructor(store?: StateSnapshotStore) {
     if (store?.kind !== "sstable") return;
@@ -117,6 +118,7 @@ export class SnapshotCounters {
     if (this.sums.size === 0) return;
     // A legacy full snapshot has all the increments. An old shallow
     // checkpoint has only its rounded value and the retained suffix.
+    const original = new Map(this.sums);
     for (const key of this.sums.keys())
       this.sums.set(key, root.sums.get(key) ?? new CounterSum());
     for (const change of changes()) {
@@ -132,6 +134,13 @@ export class SnapshotCounters {
         const delta = counterDelta(content);
         const sum = this.sums.get(key);
         if (sum !== undefined && delta !== undefined) this.sums.set(key, sum.add(delta));
+      }
+    }
+    // Replaying old increments can change even the visible eight bytes.
+    // A lazy export otherwise forwards those stale bytes with fresh metadata.
+    for (const [key, sum] of this.sums) {
+      if (sum.bits !== original.get(key)!.bits) {
+        this.correctedValues.push(decodeContainerId(hexToBytes(key)));
       }
     }
   }

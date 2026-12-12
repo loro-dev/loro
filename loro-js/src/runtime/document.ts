@@ -7304,6 +7304,19 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     for (const id of this.#deletedSnapshotContainers.values()) {
       replacements.push({ id, wrapper: undefined });
     }
+    for (const id of deferred.counters.correctedValues) {
+      const key = this.#containerKey(id);
+      if (
+        this.#deletedSnapshotContainers.has(key) ||
+        this.#dirtySnapshotContainers.has(key)
+      )
+        continue;
+      const { wrapper } = getLazyStateSnapshotContainer(deferred.store, id)!;
+      replacements.push({
+        id,
+        wrapper: { ...wrapper, state: deferred.counters.get(id)! },
+      });
+    }
     for (const key of this.#dirtySnapshotContainers) {
       if (this.#deletedSnapshotContainers.has(key)) continue;
       const container = this.#containers.get(key);

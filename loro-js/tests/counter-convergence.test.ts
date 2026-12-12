@@ -1,10 +1,13 @@
 import { describe, expect, test } from "vitest";
 import { LoroCounter, LoroDoc, UndoManager } from "../src/index";
 import {
+  ContainerType,
   decodeFastSnapshot,
   decodeSstable,
+  decodeStateSnapshotStore,
   encodeFastSnapshot,
   encodeSstable,
+  encodeStateSnapshotStore,
 } from "../src/codec";
 import { makeDoc, makePeers, exchangeUpdates } from "./support/test-utils";
 import { loadRustReference } from "./support/rust-reference";
@@ -149,6 +152,45 @@ describe("counter convergence", () => {
       else copy.import(legacy);
       checkLowBit(copy);
     }
+  });
+
+  test("re-export rewrites legacy rounded values before a lazy counter is read", () => {
+    const source = makeDoc(1);
+    add(source, big);
+    add(source, 1);
+    add(source, -big);
+    const snapshot = decodeFastSnapshot(source.export({ mode: "snapshot" }));
+    const store = decodeStateSnapshotStore(snapshot.state);
+    if (store.kind !== "sstable") throw new Error("missing counter state");
+    // The old running sum rounded big + 1 to big, then cancelled it to zero.
+    const legacy = encodeFastSnapshot({
+      ...snapshot,
+      oplog: encodeSstable(
+        decodeSstable(snapshot.oplog).filter(
+          ({ key }) => !(key.length === 2 && key[0] === 0x63 && key[1] === 0x73),
+        ),
+      ),
+      state: encodeStateSnapshotStore({
+        ...store,
+        containers: store.containers.map(({ id, wrapper }) => ({
+          id,
+          wrapper: { ...wrapper, state: { kind: ContainerType.Counter, bits: 0n } },
+        })),
+      }),
+    });
+    const relay = makeDoc(2);
+    relay.import(legacy);
+    const forwarded = relay.export({ mode: "snapshot" });
+    expect(relay.getCounter("n").value).toBe(1);
+    const copy = makeDoc(3);
+    copy.import(forwarded);
+    expect(copy.getCounter("n").value).toBe(1);
+
+    // A subsequent edit takes precedence over the recovered checkpoint.
+    add(relay, 2);
+    const edited = makeDoc(4);
+    edited.import(relay.export({ mode: "snapshot" }));
+    expect(edited.getCounter("n").value).toBe(3);
   });
 
   test("deferred re-export keeps the low bit without reading the counter", () => {
