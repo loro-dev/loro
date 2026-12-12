@@ -28,7 +28,12 @@ use loro_common::{
 };
 use loro_common::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, fmt::Debug, ops::Deref, sync::Arc};
+use std::{
+    borrow::Cow,
+    fmt::Debug,
+    ops::{Deref, Range},
+    sync::Arc,
+};
 use tracing::{error, instrument};
 
 macro_rules! impl_handler_trait_common {
@@ -801,6 +806,12 @@ impl BasicHandler {
 #[derive(Clone)]
 pub struct TextHandler {
     inner: MaybeDetached<RichtextState>,
+}
+
+/// The operation and its event must describe the same aligned selection.
+struct MarkRange {
+    entity: Range<usize>,
+    event: Range<usize>,
 }
 
 impl HandlerTrait for TextHandler {
@@ -1843,48 +1854,6 @@ impl TextHandler {
         })
     }
 
-    fn align_mark_range(&self, start: usize, end: usize, pos_type: PosType) -> (usize, usize) {
-        let needs_alignment = matches!(
-            pos_type,
-            PosType::Bytes | PosType::Utf16
-        ) || (pos_type == PosType::Event && cfg!(feature = "wasm"));
-        if !needs_alignment || start >= end {
-            return (start, end);
-        }
-
-        let len = self.len(pos_type);
-        if end > len || self.all_text_positions_are_boundaries(pos_type, len) {
-            return (start, end);
-        }
-
-        let aligned_start = self
-            .convert_pos(start, pos_type, PosType::Unicode)
-            .and_then(|u| self.convert_pos(u, PosType::Unicode, pos_type))
-            .unwrap_or(start);
-
-        let aligned_end = match self.convert_pos(end, pos_type, PosType::Unicode) {
-            Some(u) => match self.convert_pos(u, PosType::Unicode, pos_type) {
-                Some(pos) if pos == end => end,
-                Some(_) => self
-                    .convert_pos(u + 1, PosType::Unicode, pos_type)
-                    .unwrap_or(end),
-                None => end,
-            },
-            None => end,
-        };
-
-        (aligned_start, aligned_end)
-    }
-
-    fn all_text_positions_are_boundaries(&self, pos_type: PosType, len: usize) -> bool {
-        match pos_type {
-            PosType::Bytes => len == self.len_unicode(),
-            PosType::Utf16 => len == self.len_unicode(),
-            PosType::Event if cfg!(feature = "wasm") => len == self.len_unicode(),
-            _ => false,
-        }
-    }
-
     pub fn diagnose(&self) {
         with_richtext_state!(self, |s| s.diagnose());
     }
@@ -2357,7 +2326,6 @@ impl TextHandler {
         value: LoroValue,
         pos_type: PosType,
     ) -> LoroResult<()> {
-        let (start, end) = self.align_mark_range(start, end, pos_type);
         self.inner.edit_with_txn_arg(
             (key, value),
             |rt, (key, value)| self.mark_for_detached(rt, key, &value, start, end, pos_type),
@@ -2373,11 +2341,12 @@ impl TextHandler {
         end: usize,
         pos_type: PosType,
         is_delete: bool,
-    ) -> LoroResult<Option<std::ops::Range<usize>>> {
+    ) -> LoroResult<Option<MarkRange>> {
         let len = state.len(pos_type);
         if end > len {
             return Err(out_of_bound(end, len));
         }
+        let Range { start, end } = state.align_mark_range(start..end, pos_type);
         let (entity_range, styles) =
             state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
         // `styles` is None when the range spans multiple style ranges; fall
@@ -2393,7 +2362,11 @@ impl TextHandler {
         {
             return Ok(None);
         }
-        Ok(Some(entity_range))
+        Ok(Some(MarkRange {
+            entity: entity_range,
+            event: state.index_to_event_index(start, pos_type)
+                ..state.index_to_event_index(end, pos_type),
+        }))
     }
 
     fn validate_mark_args(start: usize, end: usize, value: &LoroValue) -> LoroResult<bool> {
@@ -2417,7 +2390,7 @@ impl TextHandler {
     ) -> Result<(), LoroError> {
         let key: InternalString = key.into();
         let is_delete = Self::validate_mark_args(start, end, value)?;
-        let Some(entity_range) =
+        let Some(range) =
             Self::prepare_mark_params(state, &key, value, start, end, pos_type, is_delete)?
         else {
             return Ok(());
@@ -2436,7 +2409,7 @@ impl TextHandler {
                 TextStyleInfoFlag::BOLD
             },
         });
-        state.mark_with_entity_index(entity_range, style_op);
+        state.mark_with_entity_index(range.entity, style_op);
         Ok(())
     }
 
@@ -2466,25 +2439,14 @@ impl TextHandler {
         let key: InternalString = key.into();
 
         let mut doc_state = inner.doc.state.lock();
-        let Some((entity_range, event_start, event_end)) =
-            doc_state.with_state_mut(inner.container_idx, |state| {
-                let state = state.as_richtext_state_mut().unwrap().inner_mut();
-                let Some(entity_range) = Self::prepare_mark_params(
-                    state, &key, &value, start, end, pos_type, is_delete,
-                )?
-                else {
-                    return LoroResult::Ok(None);
-                };
-                let event_start = state.index_to_event_index(start, pos_type);
-                let event_end = state.index_to_event_index(end, pos_type);
-                Ok(Some((entity_range, event_start, event_end)))
-            })?
+        let Some(range) = doc_state.with_state_mut(inner.container_idx, |state| {
+            let state = state.as_richtext_state_mut().unwrap().inner_mut();
+            Self::prepare_mark_params(state, &key, &value, start, end, pos_type, is_delete)
+        })?
         else {
             return Ok(());
         };
 
-        let entity_start = entity_range.start;
-        let entity_end = entity_range.end;
         let style_config = doc_state.config.text_style_config.read();
         let flag = if is_delete {
             style_config
@@ -2501,15 +2463,15 @@ impl TextHandler {
         txn.apply_local_op(
             inner.container_idx,
             crate::op::RawOpContent::List(ListOp::StyleStart {
-                start: entity_start as u32,
-                end: entity_end as u32,
+                start: range.entity.start as u32,
+                end: range.entity.end as u32,
                 key: key.clone(),
                 value: value.clone(),
                 info: flag,
             }),
             EventHint::Mark {
-                start: event_start as u32,
-                end: event_end as u32,
+                start: range.event.start as u32,
+                end: range.event.end as u32,
                 style: crate::container::richtext::Style { key, data: value },
             },
             &inner.doc,
@@ -4542,6 +4504,32 @@ mod test {
                 serde_json::json!([
                     {"insert": "hello new", "attributes": {"bold": true}},
                     {"insert": " world"}
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn transaction_marks_align_partial_code_points_before_sync() {
+        for (kind, start, end) in [(PosType::Utf16, 2, 3), (PosType::Bytes, 2, 4)] {
+            let doc = LoroDoc::new();
+            let text = doc.get_text("t");
+            let mut txn = doc.txn().unwrap();
+            text.insert_with_txn(&mut txn, 0, "a😀b", PosType::Unicode)
+                .unwrap();
+            text.mark_with_txn(&mut txn, start, end, "bold", true.into(), kind)
+                .unwrap();
+            txn.commit().unwrap();
+
+            let peer = LoroDoc::new();
+            peer.import(&doc.export(ExportMode::all_updates()).unwrap())
+                .unwrap();
+            assert_eq!(
+                peer.get_text("t").get_richtext_value().to_json_value(),
+                serde_json::json!([
+                    {"insert": "a"},
+                    {"insert": "😀", "attributes": {"bold": true}},
+                    {"insert": "b"}
                 ])
             );
         }

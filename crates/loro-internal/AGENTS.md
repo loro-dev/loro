@@ -131,7 +131,9 @@ over graceful degradation.
   [../../context/undo-tree-revive.md](../../context/undo-tree-revive.md).
 - `src/container/richtext/`: text state with style anchors. Where local inserts
   go next to anchors, the insert cursor cache, delete `start_id`s, and offset
-  lookup within a large `TextChunk`:
+  lookup within a large `TextChunk`. Align partial-character style selections
+  in `prepare_mark_params` for both direct and batched marks. The operation
+  and event must use the same selection. See
   [../../context/richtext-insert-positions.md](../../context/richtext-insert-positions.md).
   `StyleRangeMap` Level A + Level B winning-only leaves and active-range index:
   [../../context/style-range-map.md](../../context/style-range-map.md).
