@@ -1,3 +1,4 @@
+import { CounterSum } from "./counter";
 import { bytesEqual, bytesToHex } from "../codec/bytes";
 import {
   containerTypeFromHistoricalByte,
@@ -2626,7 +2627,7 @@ export class LoroMovableList<T = unknown> extends LoroList<T> {
 }
 
 export class LoroCounter extends LoroContainer {
-  _value = 0;
+  _sum = new CounterSum();
 
   kind(): "Counter" {
     return "Counter";
@@ -2636,7 +2637,7 @@ export class LoroCounter extends LoroContainer {
     this._ensureHydrated();
     if (!Number.isFinite(value)) throw new TypeError("counter increment must be finite");
     if (this._doc === undefined) {
-      this._value += value;
+      this._sum = this._sum.add(value);
       return;
     }
     this._doc._counterIncrement(this, value);
@@ -2648,25 +2649,23 @@ export class LoroCounter extends LoroContainer {
 
   get value(): number {
     this._ensureHydrated();
-    return this._value;
+    return this._sum.value;
   }
 
   getValue(): number {
-    this._ensureHydrated();
-    return this._value;
+    return this.value;
   }
 
   toJSON(): number {
-    this._ensureHydrated();
-    return this._value;
+    return this.value;
   }
 
   override getShallowValue(): number {
-    return this._value;
+    return this.value;
   }
 
   _reset(): void {
-    this._value = 0;
+    this._sum = new CounterSum();
   }
 }
 

@@ -1675,7 +1675,9 @@ impl Handler {
             #[cfg(feature = "counter")]
             Self::Counter(x) => {
                 let delta = expect_diff!(Counter, "counter");
-                x.increment(delta)?;
+                for part in delta.into_increments()? {
+                    x.increment(part)?;
+                }
             }
             Self::Unknown(_) => {
                 // do nothing
@@ -4151,6 +4153,7 @@ pub mod counter {
     use loro_common::LoroResult;
 
     use crate::{
+        counter_sum::CounterSum,
         txn::{EventHint, Transaction},
         HandlerTrait,
     };
@@ -4159,20 +4162,20 @@ pub mod counter {
 
     #[derive(Clone)]
     pub struct CounterHandler {
-        pub(super) inner: MaybeDetached<f64>,
+        pub(super) inner: MaybeDetached<CounterSum>,
     }
 
     impl CounterHandler {
         pub fn new_detached() -> Self {
             Self {
-                inner: MaybeDetached::new_detached(0.),
+                inner: MaybeDetached::new_detached(CounterSum::default()),
             }
         }
 
         pub fn increment(&self, n: f64) -> LoroResult<()> {
             self.inner.edit_with_txn(
                 |v| {
-                    *v += n;
+                    v.add(n, false);
                     Ok(())
                 },
                 |txn| self.increment_with_txn(txn, n),
@@ -4198,7 +4201,23 @@ pub mod counter {
         }
 
         pub fn clear(&self) -> LoroResult<()> {
-            self.decrement(self.get_value().into_double().unwrap())
+            self.inner.edit_with_txn(
+                |v| {
+                    *v = CounterSum::default();
+                    Ok(())
+                },
+                |txn| {
+                    let parts = self
+                        .inner
+                        .try_attached_state()?
+                        .with_state(|s| s.as_counter_state().unwrap().value().clone())
+                        .into_increments()?;
+                    for part in parts {
+                        self.increment_with_txn(txn, -part)?;
+                    }
+                    Ok(())
+                },
+            )
         }
     }
 
@@ -4211,7 +4230,7 @@ pub mod counter {
             match &self.inner {
                 MaybeDetached::Detached(t) => {
                     let t = t.lock();
-                    t.value.into()
+                    t.value.value().into()
                 }
                 MaybeDetached::Attached(a) => a.get_value(),
             }
@@ -4233,7 +4252,9 @@ pub mod counter {
                     let inner = create_handler(parent, self_id);
                     let c = inner.into_counter().unwrap();
 
-                    c.increment_with_txn(txn, v.value)?;
+                    for part in v.value.clone().into_increments()? {
+                        c.increment_with_txn(txn, part)?;
+                    }
 
                     v.attached = c.attached_handler().cloned();
                     Ok(c)
@@ -4241,8 +4262,12 @@ pub mod counter {
                 MaybeDetached::Attached(a) => {
                     let new_inner = create_handler(a, self_id);
                     let ans = new_inner.into_counter().unwrap();
-                    let delta = *self.get_value().as_double().unwrap();
-                    ans.increment_with_txn(txn, delta)?;
+                    let parts = a
+                        .with_state(|s| s.as_counter_state().unwrap().value().clone())
+                        .into_increments()?;
+                    for part in parts {
+                        ans.increment_with_txn(txn, part)?;
+                    }
                     Ok(ans)
                 }
             }
