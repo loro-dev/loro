@@ -2928,12 +2928,10 @@ impl LoroDoc {
             .then(|| Handler::new_attached(id.clone(), self.clone()))
     }
 
-    /// Apply edits to a visible mergeable subtree before a map diff hides it.
-    /// Its deterministic id can be re-ensured later, so skipping those edits
-    /// would retain content that undo was meant to remove (#1255). Ordering
-    /// also keeps ordinary descendants writable without bypassing the
-    /// transaction's deleted-container check. Already hidden subtrees retain
-    /// the usual skip behavior.
+    /// Finish edits in a mergeable subtree before a map hides it (#1255).
+    /// A later ensure exposes the state left there. Use the arena's parent
+    /// links even for hidden descendants: this batch can recreate them before
+    /// hiding the subtree. Check reachability when applying each edit.
     fn order_mergeable_removals(
         &self,
         diff: &mut DiffBatch,
@@ -2981,36 +2979,34 @@ impl LoroDoc {
             return;
         }
 
-        // Stable topological order: each reachable descendant must precede
-        // the map entry removing its mergeable ancestor. All dependencies
-        // follow the arena ancestry, so they cannot form a cycle.
-        let mut dependents = vec![Vec::new(); diff.order.len()];
-        let mut pending = vec![0usize; diff.order.len()];
+        // Schedule from the end, taking the last ready entry first. This pulls
+        // outgoing edits ahead of the map without delaying it past the children
+        // it restores: [map, incoming, outgoing] -> [outgoing, map, incoming].
+        // A forward pass could pick the still-hidden incoming child first (#1361).
+        let mut descendants = vec![Vec::new(); diff.order.len()];
+        let mut pending_removals = vec![0usize; diff.order.len()];
         for (i, id) in diff.order.iter().enumerate() {
             let (target, _) = resolve_container_remap(id.clone(), container_remap);
-            if !self.state.lock().get_reachable(&target) {
-                continue;
-            }
             for ancestor in self.arena_ancestors_and_self(&target) {
                 if let Some(&parent) = removals.get(&ancestor) {
-                    dependents[i].push(parent);
-                    pending[parent] += 1;
+                    descendants[parent].push(i);
+                    pending_removals[i] += 1;
                 }
             }
         }
-        let mut ready: std::collections::BinaryHeap<_> = pending
+        let mut ready: std::collections::BinaryHeap<_> = pending_removals
             .iter()
             .enumerate()
             .filter(|(_, count)| **count == 0)
-            .map(|(i, _)| std::cmp::Reverse(i))
+            .map(|(i, _)| i)
             .collect();
         let mut order = Vec::with_capacity(diff.order.len());
-        while let Some(std::cmp::Reverse(i)) = ready.pop() {
+        while let Some(i) = ready.pop() {
             order.push(diff.order[i].clone());
-            for &parent in &dependents[i] {
-                pending[parent] -= 1;
-                if pending[parent] == 0 {
-                    ready.push(std::cmp::Reverse(parent));
+            for &child in &descendants[i] {
+                pending_removals[child] -= 1;
+                if pending_removals[child] == 0 {
+                    ready.push(child);
                 }
             }
         }
@@ -3019,6 +3015,7 @@ impl LoroDoc {
             diff.order.len(),
             "cyclic mergeable removal order"
         );
+        order.reverse();
         diff.order = order;
     }
 
