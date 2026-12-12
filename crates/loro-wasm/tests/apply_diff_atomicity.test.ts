@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { ContainerID, LoroDoc, UndoManager } from "../bundler/index";
+import {
+  applyUpdate,
+  captureDocState,
+  makeDoc,
+} from "./helpers";
 
 // `applyDiff` is all or nothing: a batch with an invalid entry throws and
 // leaves the doc, its history and its subscribers as they were
@@ -13,34 +18,23 @@ function failingBatch(): [ContainerID, unknown][] {
   ];
 }
 
-function snapshot(doc: LoroDoc) {
-  return {
-    value: doc.toJSON(),
-    version: doc.version().toJSON(),
-    frontiers: doc.frontiers(),
-    changes: doc.changeCount(),
-    ops: doc.opCount(),
-  };
-}
-
 describe("applyDiff atomicity", () => {
   it("throws and leaves the doc unchanged when an entry is out of bounds", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     doc.getList("list").push(1);
     doc.commit();
-    const before = snapshot(doc);
+    const before = captureDocState(doc);
 
     expect(() => doc.applyDiff(failingBatch() as never)).toThrow();
     doc.commit();
-    expect(snapshot(doc)).toStrictEqual(before);
+    expect(captureDocState(doc)).toStrictEqual(before);
 
     // Still usable; the next ops reuse the rolled back batch's op ids.
     doc.getText("text").insert(0, "ok");
     doc.commit();
     expect(doc.toJSON()).toStrictEqual({ list: [1], text: "ok" });
     const replay = new LoroDoc();
-    replay.import(doc.export({ mode: "update" }));
+    applyUpdate(doc, replay, null);
     expect(replay.toJSON()).toStrictEqual(doc.toJSON());
   });
 
@@ -80,8 +74,7 @@ describe("applyDiff atomicity", () => {
   });
 
   it("rolls back a stale diff made for another version", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     const text = source.getText("text");
     text.insert(0, "hello world");
     source.commit();
@@ -98,9 +91,9 @@ describe("applyDiff atomicity", () => {
     target.getText("text").insert(0, "hi");
     target.getList("list").push(1);
     target.commit();
-    const before = snapshot(target);
+    const before = captureDocState(target);
     expect(() => target.applyDiff(diff)).toThrow();
     target.commit();
-    expect(snapshot(target)).toStrictEqual(before);
+    expect(captureDocState(target)).toStrictEqual(before);
   });
 });

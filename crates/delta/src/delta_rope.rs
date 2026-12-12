@@ -506,10 +506,9 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
         let to = self.tree.query::<LengthFinder>(&range.end).unwrap();
         self.tree.update(from.cursor..to.cursor, &mut |item| {
             match item {
-                DeltaItem::Retain { attr: a, .. } => {
+                DeltaItem::Retain { attr: a, .. } | DeltaItem::Replace { attr: a, .. } => {
                     a.compose(attr);
                 }
-                DeltaItem::Replace { attr: a, .. } => a.compose(attr),
             }
 
             None

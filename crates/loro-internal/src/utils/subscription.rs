@@ -455,7 +455,10 @@ where
             return Ok(());
         }
         let mut subscribers = {
-            #[cfg_attr(all(target_arch = "wasm32", not(target_feature = "atomics")), allow(clippy::never_loop))]
+            #[cfg_attr(
+                all(target_arch = "wasm32", not(target_feature = "atomics")),
+                allow(clippy::never_loop)
+            )]
             let inner = loop {
                 let mut subscriber_set_state = self.0.state.lock();
                 let Some(set) = subscriber_set_state.subscribers.get_mut(emitter) else {
@@ -504,17 +507,18 @@ where
 
         let mut lock = self.0.state.lock();
 
-        let extend_sorted = |dst: &mut Vec<(usize, Subscriber<Callback>)>,
-                             mut extra: Vec<(usize, Subscriber<Callback>)>| {
-            let needs_sort = dst
-                .last()
-                .zip(extra.first())
-                .is_some_and(|((a, _), (b, _))| a >= b);
-            dst.append(&mut extra);
-            if needs_sort {
-                loro_common::compact_sort::sort_unstable_by_key(dst, |(id, _)| *id);
-            }
-        };
+        let extend_sorted =
+            |dst: &mut Vec<(usize, Subscriber<Callback>)>,
+             mut extra: Vec<(usize, Subscriber<Callback>)>| {
+                let needs_sort = dst
+                    .last()
+                    .zip(extra.first())
+                    .is_some_and(|((a, _), (b, _))| a >= b);
+                dst.append(&mut extra);
+                if needs_sort {
+                    loro_common::compact_sort::sort_unstable_by_key(dst, |(id, _)| *id);
+                }
+            };
 
         // Add any new subscribers that were added while invoking the callback.
         if let Some(Either::Left(new_subscribers)) = lock.subscribers.remove(emitter) {
@@ -806,6 +810,12 @@ where
 
     pub fn inner(&self) -> &SubscriberSet<EmitterKey, Callback> {
         &self.subscriber_set
+    }
+
+    pub fn subscribe(&self, key: EmitterKey, callback: Callback) -> Subscription {
+        let (sub, activate) = self.subscriber_set.insert(key, callback);
+        activate();
+        sub
     }
 
     pub fn emit(&self, key: &EmitterKey, payload: Payload) {

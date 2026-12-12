@@ -1,17 +1,31 @@
 import { isDeepStrictEqual } from "node:util";
 
 import type {
-  ContainerLike,
-  DocLike,
-  EngineModule,
-  EventBatchLike,
-  FrontiersLike,
-  MapLike,
-  MovableListLike,
-  TextLike,
-  UndoManagerLike,
-  VersionVectorLike,
-} from "./engine";
+  ContainerID,
+  ContainerType,
+  Delta,
+  Frontiers,
+  LoroDoc,
+  LoroEventBatch,
+  LoroMovableList,
+  Path,
+  PeerID,
+  UndoManager,
+  VersionVector,
+} from "../../src/index";
+import {
+  ENGINES,
+  compareStrings,
+  containerTypeOf,
+  deltaLengthError,
+  errorMessage,
+  plain,
+  runOnPair,
+  type EngineName,
+  type EnginePair,
+} from "../support/differential-common";
+import type { RustReference } from "../support/rust-reference";
+import { applyListDelta, applyTextDelta } from "../support/test-utils";
 
 /**
  * Differential driver for loro.js against the Rust implementation.
@@ -22,9 +36,6 @@ import type {
  * engine also decodes the other's encoding. After each step both halves must
  * agree on the value, version, per-element metadata, and emitted events.
  */
-
-export type EngineName = "rust" | "js";
-export const ENGINES: readonly EngineName[] = ["rust", "js"];
 
 export class Rng {
   #state: number;
@@ -68,26 +79,36 @@ export class Rng {
 
 export class Divergence extends Error {}
 
-type Side<T> = Record<EngineName, T>;
+export interface CanonicalEvent {
+  readonly target: ContainerID;
+  readonly path: Path;
+  readonly diff: unknown;
+}
+
+export interface CanonicalBatch {
+  readonly by: string;
+  readonly origin: string;
+  readonly events: readonly CanonicalEvent[];
+}
 
 export interface TwinOptions {
   readonly undo?: boolean;
 }
 
 export class Twin {
-  readonly docs: Side<DocLike>;
-  readonly events: Side<EventBatchLike[]> = { rust: [], js: [] };
-  readonly undo: Side<UndoManagerLike> | undefined;
+  readonly docs: EnginePair<LoroDoc>;
+  readonly events: EnginePair<CanonicalBatch[]> = { rust: [], js: [] };
+  readonly undo: EnginePair<UndoManager> | undefined;
   /** Frontiers reached by this peer, shared by both halves once they agree. */
-  readonly history: FrontiersLike[] = [];
+  readonly history: Frontiers[] = [];
   /** List and Text values at the last comparison, to replay event deltas. */
   readonly lists = new Map<string, unknown[] | string>();
 
   constructor(
-    readonly engines: Side<EngineModule>,
+    readonly engines: EnginePair<RustReference>,
     readonly name: string,
     readonly peer: number,
-    docs?: Side<DocLike>,
+    docs?: EnginePair<LoroDoc>,
     options: TwinOptions = {},
   ) {
     this.docs = docs ?? {
@@ -113,26 +134,16 @@ export class Twin {
   /** Runs `action` on both halves and requires them to both succeed or both throw. */
   both<T>(
     label: string,
-    action: (doc: DocLike, engine: EngineName) => T,
-  ): Side<T> | undefined {
-    const results: Partial<Side<T>> = {};
-    const errors: Partial<Side<unknown>> = {};
-    for (const engine of ENGINES) {
-      try {
-        results[engine] = action(this.docs[engine], engine);
-      } catch (error) {
-        errors[engine] = error;
-      }
-    }
-    if ((errors.rust === undefined) !== (errors.js === undefined)) {
+    action: (doc: LoroDoc, engine: EngineName) => T,
+  ): EnginePair<T> | undefined {
+    return runOnPair(this.docs, action, (failed, _succeeded, error) => {
       throw new Divergence(
         `${this.name}: ${label} ` +
-          (errors.rust === undefined
-            ? `succeeded in Rust but threw in loro.js: ${describeError(errors.js)}`
-            : `threw in Rust but succeeded in loro.js: ${describeError(errors.rust)}`),
+          (failed === "js"
+            ? `succeeded in Rust but threw in loro.js: ${errorMessage(error)}`
+            : `threw in Rust but succeeded in loro.js: ${errorMessage(error)}`),
       );
-    }
-    return errors.rust === undefined ? (results as Side<T>) : undefined;
+    });
   }
 
   record(): void {
@@ -140,56 +151,28 @@ export class Twin {
   }
 }
 
-export function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-export function vvToMap(vv: VersionVectorLike): Map<string, number> {
+export function vvToMap(vv: VersionVector): Map<PeerID, number> {
   return new Map([...vv.toJSON()].sort(([left], [right]) => compareStrings(left, right)));
 }
 
-export function sortedFrontiers(frontiers: FrontiersLike): string[] {
+export function sortedFrontiers(frontiers: Frontiers): string[] {
   return frontiers.map(({ peer, counter }) => `${counter}@${peer}`).sort(compareStrings);
-}
-
-function compareStrings(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-
-export function isContainer(value: unknown): value is ContainerLike {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as { kind?: unknown }).kind === "function" &&
-    typeof (value as { id?: unknown }).id === "string"
-  );
-}
-
-/** Replaces container handles with their IDs so values compare structurally. */
-export function plain(value: unknown): unknown {
-  if (isContainer(value)) return `container:${value.id}`;
-  if (value instanceof Uint8Array) return { bytes: [...value] };
-  if (Array.isArray(value)) return value.map(plain);
-  if (value instanceof Map) {
-    return Object.fromEntries(
-      [...value].map(([key, item]) => [String(key), plain(item)]),
-    );
-  }
-  if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([, item]) => item !== undefined)
-        .sort(([left], [right]) => compareStrings(left, right))
-        .map(([key, item]) => [key, plain(item)]),
-    );
-  }
-  return value;
 }
 
 type DeltaItem =
   | { readonly insert: unknown; readonly attributes?: unknown }
   | { readonly delete: number }
   | { readonly retain: number; readonly attributes?: unknown };
+
+function cleanAttributes(attributes: unknown): unknown {
+  return attributes === undefined || Object.keys(attributes as object).length === 0
+    ? undefined
+    : plain(attributes);
+}
+
+function withAttributes<T extends object>(base: T, attributes: unknown): T {
+  return attributes === undefined ? base : { ...base, attributes };
+}
 
 /**
  * Canonicalizes a list or text delta. Deletes and inserts at the same position
@@ -212,16 +195,9 @@ export function canonicalDelta(delta: readonly DeltaItem[], text: boolean): Delt
         const merged = text
           ? (last.insert as string) + (insert.value as string)
           : [...(last.insert as unknown[]), ...(insert.value as unknown[])];
-        output[output.length - 1] =
-          insert.attributes === undefined
-            ? { insert: merged }
-            : { insert: merged, attributes: insert.attributes };
+        output[output.length - 1] = withAttributes({ insert: merged }, insert.attributes);
       } else {
-        output.push(
-          insert.attributes === undefined
-            ? { insert: insert.value }
-            : { insert: insert.value, attributes: insert.attributes },
-        );
+        output.push(withAttributes({ insert: insert.value }, insert.attributes));
       }
     }
     deleted = 0;
@@ -229,37 +205,27 @@ export function canonicalDelta(delta: readonly DeltaItem[], text: boolean): Delt
   };
   for (const item of delta) {
     if ("insert" in item) {
-      const attributes =
-        item.attributes === undefined ||
-        Object.keys(item.attributes as object).length === 0
-          ? undefined
-          : plain(item.attributes);
-      inserts.push({ value: text ? item.insert : plain(item.insert), attributes });
+      inserts.push({
+        value: text ? item.insert : plain(item.insert),
+        attributes: cleanAttributes(item.attributes),
+      });
     } else if ("delete" in item) {
       deleted += item.delete;
     } else {
       flush();
-      const attributes =
-        item.attributes === undefined ||
-        Object.keys(item.attributes as object).length === 0
-          ? undefined
-          : plain(item.attributes);
+      const attributes = cleanAttributes(item.attributes);
       const last = output.at(-1);
       if (
         last !== undefined &&
         "retain" in last &&
         isDeepStrictEqual(last.attributes, attributes)
       ) {
-        output[output.length - 1] =
-          attributes === undefined
-            ? { retain: last.retain + item.retain }
-            : { retain: last.retain + item.retain, attributes };
-      } else {
-        output.push(
-          attributes === undefined
-            ? { retain: item.retain }
-            : { retain: item.retain, attributes },
+        output[output.length - 1] = withAttributes(
+          { retain: last.retain + item.retain },
+          attributes,
         );
+      } else {
+        output.push(withAttributes({ retain: item.retain }, attributes));
       }
     }
   }
@@ -272,11 +238,11 @@ export function canonicalDelta(delta: readonly DeltaItem[], text: boolean): Delt
 
 export function canonicalDiff(diff: unknown): unknown {
   const typed = diff as { type: string; diff?: DeltaItem[]; updated?: unknown };
-  if (typed.type === "list") {
-    return { type: "list", diff: canonicalDelta(typed.diff ?? [], false) };
-  }
-  if (typed.type === "text") {
-    return { type: "text", diff: canonicalDelta(typed.diff ?? [], true) };
+  if (typed.type === "list" || typed.type === "text") {
+    return {
+      type: typed.type,
+      diff: canonicalDelta(typed.diff ?? [], typed.type === "text"),
+    };
   }
   return plain(diff);
 }
@@ -290,7 +256,7 @@ export function canonicalDiff(diff: unknown): unknown {
  * - Rust commits both undo and redo with origin `"undo"`; loro.js uses
  *   `"redo"` for redo.
  */
-export function canonicalBatch(batch: EventBatchLike): EventBatchLike {
+export function canonicalBatch(batch: LoroEventBatch): CanonicalBatch {
   const origin = batch.by === "checkout" ? "" : (batch.origin ?? "");
   return {
     by: batch.by,
@@ -314,17 +280,17 @@ function isEmptyDiff(diff: unknown): boolean {
 }
 
 export interface ContainerInfo {
-  readonly id: string;
-  readonly kind: string;
+  readonly id: ContainerID;
+  readonly kind: ContainerType;
   readonly path: readonly (string | number)[];
 }
 
 /** Lists the reachable containers of `doc`, parents before children. */
-export function reachableContainers(doc: DocLike): ContainerInfo[] {
+export function reachableContainers(doc: LoroDoc): ContainerInfo[] {
   const output: ContainerInfo[] = [];
   const queue: ContainerInfo[] = Object.entries(doc.getShallowValue())
     .sort(([left], [right]) => compareStrings(left, right))
-    .map(([name, id]) => ({ id, kind: kindOf(id), path: [name] }));
+    .map(([name, id]) => ({ id, kind: containerTypeOf(id), path: [name] }));
   while (queue.length > 0) {
     const info = queue.shift()!;
     output.push(info);
@@ -338,15 +304,15 @@ export function reachableContainers(doc: DocLike): ContainerInfo[] {
         : [];
     for (const [key, value] of children) {
       if (typeof value === "string" && value.startsWith("cid:")) {
-        queue.push({ id: value, kind: kindOf(value), path: [...info.path, key] });
+        queue.push({
+          id: value as ContainerID,
+          kind: containerTypeOf(value),
+          path: [...info.path, key],
+        });
       }
     }
   }
   return output;
-}
-
-function kindOf(id: string): string {
-  return id.slice(id.lastIndexOf(":") + 1);
 }
 
 export interface MovableListMetadata {
@@ -355,7 +321,7 @@ export interface MovableListMetadata {
   readonly mover: (string | undefined)[];
 }
 
-export function movableListMetadata(list: MovableListLike): MovableListMetadata {
+export function movableListMetadata(list: LoroMovableList): MovableListMetadata {
   const creator: (string | undefined)[] = [];
   const editor: (string | undefined)[] = [];
   const mover: (string | undefined)[] = [];
@@ -425,9 +391,9 @@ export function assertTwinAgrees(
     for (const info of rustContainers) {
       if (info.kind !== "MovableList") continue;
       const rustMeta = movableListMetadata(
-        rust.getContainerById(info.id) as MovableListLike,
+        rust.getContainerById(info.id) as LoroMovableList,
       );
-      const jsMeta = movableListMetadata(js.getContainerById(info.id) as MovableListLike);
+      const jsMeta = movableListMetadata(js.getContainerById(info.id) as LoroMovableList);
       if (shallow) {
         rustMeta.editor.length = 0;
         jsMeta.editor.length = 0;
@@ -475,8 +441,8 @@ export const eventShapeDifferences = { count: 0 };
 /** Returns why the batches are not equivalent, or undefined when they are. */
 function equivalentEvents(
   lists: ReadonlyMap<string, unknown[] | string>,
-  rustBatches: readonly EventBatchLike[],
-  jsBatches: readonly EventBatchLike[],
+  rustBatches: readonly CanonicalBatch[],
+  jsBatches: readonly CanonicalBatch[],
 ): string | undefined {
   const rust = withoutNoOpSequenceEvents(lists, rustBatches);
   const js = withoutNoOpSequenceEvents(lists, jsBatches);
@@ -531,12 +497,12 @@ function equivalentEvents(
 /** Drops list and text events that leave their target unchanged, then empty batches. */
 function withoutNoOpSequenceEvents(
   lists: ReadonlyMap<string, unknown[] | string>,
-  batches: readonly EventBatchLike[],
-): EventBatchLike[] | undefined {
+  batches: readonly CanonicalBatch[],
+): CanonicalBatch[] | undefined {
   const current = new Map(lists);
-  const output: EventBatchLike[] = [];
+  const output: CanonicalBatch[] = [];
   for (const batch of batches) {
-    const events: EventBatchLike["events"][number][] = [];
+    const events: CanonicalEvent[] = [];
     for (const event of batch.events) {
       const diff = event.diff as { type: string; diff?: DeltaItem[] };
       if ((diff.type !== "list" && diff.type !== "text") || hasAttributes(diff.diff!)) {
@@ -560,54 +526,34 @@ function hasAttributes(...deltas: (readonly DeltaItem[])[]): boolean {
   );
 }
 
+function unwrapContainerId(value: unknown): unknown {
+  // Shallow values name child containers by ID; events carry handles.
+  return typeof value === "string" && value.startsWith("container:")
+    ? value.slice("container:".length)
+    : value;
+}
+
 function applySequenceDelta(
   value: readonly unknown[] | string,
   delta: readonly DeltaItem[],
 ): unknown[] | string | undefined {
-  if (typeof value !== "string") return applyListDelta(value, delta);
-  // Text event indices count UTF-16 code units.
-  const units = applyListDelta(
-    value.split(""),
-    delta.map((item) =>
-      "insert" in item ? { insert: (item.insert as string).split("") } : item,
-    ),
-  );
-  return units === undefined ? undefined : units.join("");
-}
-
-function applyListDelta(
-  value: readonly unknown[],
-  delta: readonly DeltaItem[],
-): unknown[] | undefined {
-  const output: unknown[] = [];
-  let index = 0;
-  for (const item of delta) {
-    if ("retain" in item) {
-      if (index + item.retain > value.length) return undefined;
-      output.push(...value.slice(index, index + item.retain));
-      index += item.retain;
-    } else if ("delete" in item) {
-      if (index + item.delete > value.length) return undefined;
-      index += item.delete;
-    } else {
-      // Shallow values name child containers by ID; events carry handles.
-      output.push(
-        ...(item.insert as unknown[]).map((inserted) =>
-          typeof inserted === "string" && inserted.startsWith("container:")
-            ? inserted.slice("container:".length)
-            : inserted,
-        ),
-      );
-    }
+  if (deltaLengthError(value.length, delta as readonly Delta<unknown>[]) !== undefined) {
+    return undefined;
   }
-  output.push(...value.slice(index));
-  return output;
+  if (typeof value === "string") {
+    return applyTextDelta(value, delta as readonly Delta<string>[]);
+  }
+  return applyListDelta(
+    value,
+    delta as readonly Delta<readonly unknown[]>[],
+    unwrapContainerId,
+  );
 }
 
 function onlyReachable(
-  batches: readonly EventBatchLike[],
+  batches: readonly CanonicalBatch[],
   reachable: ReadonlySet<string>,
-): EventBatchLike[] {
+): CanonicalBatch[] {
   return batches
     .map((batch) => ({
       ...batch,
@@ -620,16 +566,4 @@ export function stringify(value: unknown): string {
   return JSON.stringify(value, (_key, item: unknown) =>
     item instanceof Map ? Object.fromEntries(item) : item,
   );
-}
-
-export function movableList(doc: DocLike, id: string): MovableListLike {
-  return doc.getContainerById(id) as MovableListLike;
-}
-
-export function mapContainer(doc: DocLike, id: string): MapLike {
-  return doc.getContainerById(id) as MapLike;
-}
-
-export function textContainer(doc: DocLike, id: string): TextLike {
-  return doc.getContainerById(id) as TextLike;
 }

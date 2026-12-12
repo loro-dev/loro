@@ -5,7 +5,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use loro_common::{LoroError, LoroResult};
+use loro_common::LoroResult;
 use once_cell::sync::OnceCell;
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
     sstable::{get_common_prefix_len_and_strip, SIZE_OF_U32, XXH_SEED},
 };
 
-use super::sstable::{SIZE_OF_U16, SIZE_OF_U8};
+use super::sstable::{invalid_bytes, SIZE_OF_U16, SIZE_OF_U8};
 
 const MAX_NORMAL_BLOCK_DATA_LEN: usize = u16::MAX as usize;
 const MAX_NORMAL_BLOCK_ENTRIES: usize = u16::MAX as usize;
@@ -77,7 +77,7 @@ impl LargeValueBlock {
         compression_type: CompressionType,
     ) -> LoroResult<Self> {
         let Some(compressed_len) = raw_block_and_check.len().checked_sub(SIZE_OF_U32) else {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         };
         let mut value_bytes = vec![];
         decompress_slice(
@@ -141,7 +141,7 @@ impl NormalBlock {
         compression_type: CompressionType,
     ) -> LoroResult<NormalBlock> {
         let Some(compressed_len) = raw_block_and_check.len().checked_sub(SIZE_OF_U32) else {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         };
 
         let mut data = vec![];
@@ -151,24 +151,24 @@ impl NormalBlock {
             compression_type,
         )?;
         if data.len() < SIZE_OF_U16 {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
 
         let offsets_len = (&data[data.len() - SIZE_OF_U16..]).get_u16_le() as usize;
         if offsets_len == 0 {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
 
         let offsets_bytes_len = SIZE_OF_U16
             .checked_mul(offsets_len + 1)
-            .ok_or_else(|| LoroError::DecodeError("Invalid bytes".into()))?;
+            .ok_or_else(invalid_bytes)?;
         if data.len() < offsets_bytes_len {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
 
         let data_end = data.len() - offsets_bytes_len;
         if data_end > u16::MAX as usize {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
 
         let offsets = &data[data_end..data.len() - SIZE_OF_U16];
@@ -188,7 +188,7 @@ impl NormalBlock {
 
     fn validate_decoded_data(data: &[u8], offsets: &[u16], first_key: &[u8]) -> LoroResult<()> {
         if offsets.first().copied() != Some(0) {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
 
         let mut prev_key: Vec<u8> = Vec::with_capacity(first_key.len());
@@ -199,7 +199,7 @@ impl NormalBlock {
                 .get(idx + 1)
                 .map_or(data.len(), |next| *next as usize);
             if offset < prev_offset || offset > offset_end || offset_end > data.len() {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
+                return Err(invalid_bytes());
             }
 
             curr_key.clear();
@@ -208,14 +208,14 @@ impl NormalBlock {
             } else {
                 let header_end = offset
                     .checked_add(SIZE_OF_U8 + SIZE_OF_U16)
-                    .ok_or_else(|| LoroError::DecodeError("Invalid bytes".into()))?;
+                    .ok_or_else(invalid_bytes)?;
                 if header_end > offset_end {
-                    return Err(LoroError::DecodeError("Invalid bytes".into()));
+                    return Err(invalid_bytes());
                 }
 
                 let common_prefix_len = data[offset] as usize;
                 if common_prefix_len > first_key.len() {
-                    return Err(LoroError::DecodeError("Invalid bytes".into()));
+                    return Err(invalid_bytes());
                 }
 
                 let key_suffix_len =
@@ -223,9 +223,9 @@ impl NormalBlock {
                         as usize;
                 let key_end = header_end
                     .checked_add(key_suffix_len)
-                    .ok_or_else(|| LoroError::DecodeError("Invalid bytes".into()))?;
+                    .ok_or_else(invalid_bytes)?;
                 if key_end > offset_end {
-                    return Err(LoroError::DecodeError("Invalid bytes".into()));
+                    return Err(invalid_bytes());
                 }
 
                 curr_key.reserve(common_prefix_len + key_suffix_len);
@@ -234,7 +234,7 @@ impl NormalBlock {
             }
 
             if curr_key.is_empty() || (idx > 0 && prev_key.as_slice() >= curr_key.as_slice()) {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
+                return Err(invalid_bytes());
             }
 
             prev_offset = offset;
@@ -343,7 +343,7 @@ impl Block {
         compression_type: CompressionType,
     ) -> LoroResult<Self> {
         if key.is_empty() {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
 
         if is_large {

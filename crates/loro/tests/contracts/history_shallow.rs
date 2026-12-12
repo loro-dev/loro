@@ -1,4 +1,4 @@
-use crate::common::deep_json;
+use crate::common::{deep_json, peer};
 use loro::{
     cursor::{CannotFindRelativePosition, Side},
     EncodedBlobMode, ExportMode, IdSpan, LoroDoc, LoroError,
@@ -6,10 +6,15 @@ use loro::{
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
+fn import_new(bytes: &[u8]) -> anyhow::Result<LoroDoc> {
+    let doc = LoroDoc::new();
+    doc.import(bytes)?;
+    Ok(doc)
+}
+
 #[test]
 fn fork_and_detached_editing_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
 
     let text = doc.get_text("text");
     text.insert(0, "hello")?;
@@ -37,8 +42,7 @@ fn fork_and_detached_editing_follow_contract() -> anyhow::Result<()> {
 
 #[test]
 fn checkout_and_history_cache_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2)?;
+    let doc = peer(2);
 
     let map = doc.get_map("meta");
     map.insert("a", 1)?;
@@ -75,8 +79,7 @@ fn checkout_and_history_cache_follow_contract() -> anyhow::Result<()> {
 
 #[test]
 fn shallow_snapshot_cursor_and_meta_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(3)?;
+    let doc = peer(3);
 
     let text = doc.get_text("text");
     text.insert(0, "01234")?;
@@ -105,8 +108,7 @@ fn shallow_snapshot_cursor_and_meta_follow_contract() -> anyhow::Result<()> {
     assert_eq!(meta.start_frontiers, first_frontiers);
     assert_eq!(meta.partial_end_vv, doc.oplog_vv());
 
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&shallow)?;
+    let shallow_doc = import_new(&shallow)?;
     assert!(shallow_doc.is_shallow());
     assert_eq!(shallow_doc.shallow_since_frontiers(), first_frontiers);
     assert_eq!(shallow_doc.shallow_since_vv().get(&3).copied(), Some(4));
@@ -118,8 +120,7 @@ fn shallow_snapshot_cursor_and_meta_follow_contract() -> anyhow::Result<()> {
     let state_only_meta = LoroDoc::decode_import_blob_meta(&state_only, false)?;
     assert_eq!(state_only_meta.mode, EncodedBlobMode::ShallowSnapshot);
     assert_eq!(state_only_meta.start_frontiers, first_frontiers);
-    let state_only_doc = LoroDoc::new();
-    state_only_doc.import(&state_only)?;
+    let state_only_doc = import_new(&state_only)?;
     assert_eq!(deep_json(&state_only_doc), json!({"text": "01234"}));
 
     let snapshot_at = doc.export(ExportMode::snapshot_at(&first_frontiers))?;
@@ -127,16 +128,14 @@ fn shallow_snapshot_cursor_and_meta_follow_contract() -> anyhow::Result<()> {
     assert_eq!(snapshot_at_meta.mode, EncodedBlobMode::Snapshot);
     assert!(snapshot_at_meta.start_frontiers.is_empty());
     assert_eq!(snapshot_at_meta.change_num, 1);
-    let snapshot_at_doc = LoroDoc::new();
-    snapshot_at_doc.import(&snapshot_at)?;
+    let snapshot_at_doc = import_new(&snapshot_at)?;
     assert_eq!(deep_json(&snapshot_at_doc), json!({"text": "01234"}));
     snapshot_at_doc.import(&doc.export(ExportMode::all_updates())?)?;
     assert_eq!(snapshot_at_doc.get_text("text").to_string(), "");
 
     assert_eq!(shallow_doc.get_cursor_pos(&cursor)?.current.pos, 0);
 
-    let cleared = LoroDoc::new();
-    cleared.set_peer_id(33)?;
+    let cleared = peer(33);
     let cleared_text = cleared.get_text("text");
     cleared_text.insert(0, "Hello world")?;
     let cleared_cursor = cleared_text
@@ -146,8 +145,7 @@ fn shallow_snapshot_cursor_and_meta_follow_contract() -> anyhow::Result<()> {
     cleared.commit();
     let cleared_shallow =
         cleared.export(ExportMode::shallow_snapshot(&cleared.oplog_frontiers()))?;
-    let cleared_doc = LoroDoc::new();
-    cleared_doc.import(&cleared_shallow)?;
+    let cleared_doc = import_new(&cleared_shallow)?;
     let err = cleared_doc.get_cursor_pos(&cleared_cursor).unwrap_err();
     assert!(matches!(err, CannotFindRelativePosition::HistoryCleared));
 
@@ -156,20 +154,18 @@ fn shallow_snapshot_cursor_and_meta_follow_contract() -> anyhow::Result<()> {
 
 #[test]
 fn updates_range_import_batch_and_compaction_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(4)?;
+    let doc = peer(4);
     doc.set_change_merge_interval(0);
 
     let text = doc.get_text("text");
-    doc.set_next_commit_message("insert A");
-    text.insert(0, "A")?;
-    doc.commit();
-    doc.set_next_commit_message("insert B");
-    text.insert(1, "B")?;
-    doc.commit();
-    doc.set_next_commit_message("insert C");
-    text.insert(2, "C")?;
-    doc.commit();
+    for (idx, (msg, ch)) in [("insert A", "A"), ("insert B", "B"), ("insert C", "C")]
+        .into_iter()
+        .enumerate()
+    {
+        doc.set_next_commit_message(msg);
+        text.insert(idx, ch)?;
+        doc.commit();
+    }
 
     assert_eq!(doc.len_ops(), 3);
     assert_eq!(doc.len_changes(), 3);

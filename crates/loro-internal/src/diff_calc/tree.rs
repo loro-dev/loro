@@ -101,7 +101,7 @@ impl DiffCalculatorTrait for TreeDiffCalculator {
         _idx: ContainerIdx,
         oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        mut on_new_container: impl FnMut(&ContainerID),
+        on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         match &mut self.mode {
             TreeDiffCalculatorMode::Crdt => {
@@ -225,7 +225,7 @@ impl TreeDiffCalculator {
                     old_parent,
                     TreeParentId::Unexist,
                     "old_parent = {:?} instead",
-                    &old_parent
+                    old_parent
                 );
             }
             tree_cache.push_diff_item(

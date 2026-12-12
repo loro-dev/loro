@@ -12,8 +12,8 @@
 //! what was restored from what ([`Provenance`]). `undo::ownership` applies
 //! the rule to a step.
 
-use loro_common::{HasIdSpan, IdLp, IdSpan, Lamport, PeerID, ID};
 use loro_common::FxHashMap;
+use loro_common::{HasIdSpan, IdLp, IdSpan, Lamport, PeerID, ID};
 
 use crate::OpLog;
 

@@ -1,6 +1,6 @@
 #![allow(deprecated)]
 
-use crate::common::deep_json;
+use crate::common::{deep_json, peer, td_ins, td_ret};
 use std::collections::BTreeSet;
 
 use loro::{
@@ -36,8 +36,7 @@ fn value_or_container_name(value: &ValueOrContainer) -> String {
 
 #[test]
 fn map_contracts_cover_iteration_lookup_and_root_hiding() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
 
     let map = doc.get_map("meta");
     map.insert("title", "draft")?;
@@ -85,60 +84,57 @@ fn map_contracts_cover_iteration_lookup_and_root_hiding() -> LoroResult<()> {
         .map(|value| value_or_container_name(&value))
         .collect::<BTreeSet<_>>();
     assert_eq!(values.len(), 7);
-    assert!(values.iter().any(|entry| entry.starts_with("value:")));
     assert_eq!(map.get("none").unwrap().get_deep_value(), LoroValue::Null);
-    assert!(values
-        .iter()
-        .any(|entry| entry.starts_with("container:text:")));
-    assert!(values
-        .iter()
-        .any(|entry| entry.starts_with("container:list:")));
-    assert!(values
-        .iter()
-        .any(|entry| entry.starts_with("container:movable_list:")));
-    assert!(values
-        .iter()
-        .any(|entry| entry.starts_with("container:map:")));
+    for prefix in [
+        "value:",
+        "container:text:",
+        "container:list:",
+        "container:movable_list:",
+        "container:map:",
+    ] {
+        assert!(values.iter().any(|entry| entry.starts_with(prefix)));
+    }
 
     let mut seen = BTreeSet::new();
     map.for_each(|key, value| {
         seen.insert(format!("{key}={}", value_or_container_name(&value)));
     });
-    assert!(seen.iter().any(|entry| entry.starts_with("title=value:")));
-    assert!(seen.iter().any(|entry| entry.starts_with("count=value:")));
-    assert!(seen.iter().any(|entry| entry.starts_with("none=value:")));
-    assert!(seen
-        .iter()
-        .any(|entry| entry.starts_with("body=container:text:")));
-    assert!(seen
-        .iter()
-        .any(|entry| entry.starts_with("items=container:list:")));
+    for prefix in [
+        "title=value:",
+        "count=value:",
+        "none=value:",
+        "body=container:text:",
+        "items=container:list:",
+    ] {
+        assert!(seen.iter().any(|entry| entry.starts_with(prefix)));
+    }
 
-    assert_eq!(map.get_last_editor("title"), Some(1));
-    assert_eq!(map.get_last_editor("count"), Some(2));
-    assert_eq!(map.get_last_editor("body"), Some(1));
-    assert_eq!(map.get_last_editor("details"), Some(1));
-    assert_eq!(map.get_last_editor("moves"), Some(1));
+    for (key, editor) in [
+        ("title", 1),
+        ("count", 2),
+        ("body", 1),
+        ("details", 1),
+        ("moves", 1),
+    ] {
+        assert_eq!(map.get_last_editor(key), Some(editor));
+    }
 
     let body_container = doc.get_container(body.id()).expect("body should exist");
     assert_eq!(body_container.get_type(), ContainerType::Text);
     assert!(<LoroText as ContainerTrait>::try_from_container(body_container.clone()).is_some());
-    assert!(<LoroMap as ContainerTrait>::try_from_container(body_container.clone()).is_none());
+    assert!(<LoroMap as ContainerTrait>::try_from_container(body_container).is_none());
 
     let items_container = doc.get_container(items.id()).expect("items should exist");
     assert_eq!(items_container.get_type(), ContainerType::List);
     assert!(<LoroList as ContainerTrait>::try_from_container(items_container.clone()).is_some());
-    assert!(<LoroText as ContainerTrait>::try_from_container(items_container.clone()).is_none());
+    assert!(<LoroText as ContainerTrait>::try_from_container(items_container).is_none());
 
     let details_container = doc
         .get_container(nested_map.id())
         .expect("details should exist");
     assert_eq!(details_container.get_type(), ContainerType::Map);
     assert!(<LoroMap as ContainerTrait>::try_from_container(details_container.clone()).is_some());
-    assert!(
-        <LoroMovableList as ContainerTrait>::try_from_container(details_container.clone())
-            .is_none()
-    );
+    assert!(<LoroMovableList as ContainerTrait>::try_from_container(details_container).is_none());
 
     let moves_container = doc
         .get_container(nested_movable.id())
@@ -147,13 +143,17 @@ fn map_contracts_cover_iteration_lookup_and_root_hiding() -> LoroResult<()> {
     assert!(
         <LoroMovableList as ContainerTrait>::try_from_container(moves_container.clone()).is_some()
     );
-    assert!(<LoroText as ContainerTrait>::try_from_container(moves_container.clone()).is_none());
+    assert!(<LoroText as ContainerTrait>::try_from_container(moves_container).is_none());
 
-    assert!(doc.has_container(&map.id()));
-    assert!(doc.has_container(&body.id()));
-    assert!(doc.has_container(&items.id()));
-    assert!(doc.has_container(&nested_map.id()));
-    assert!(doc.has_container(&nested_movable.id()));
+    for id in [
+        map.id(),
+        body.id(),
+        items.id(),
+        nested_map.id(),
+        nested_movable.id(),
+    ] {
+        assert!(doc.has_container(&id));
+    }
 
     doc.set_hide_empty_root_containers(true);
     map.clear()?;
@@ -211,9 +211,7 @@ fn imported_lazy_maps_iterate_in_key_order() -> LoroResult<()> {
     insert_entries(&doc.get_map("large"), &["z", "a", "m", "b", "q"])?;
     doc.commit();
 
-    let snapshot = doc.export(ExportMode::Snapshot)?;
-    let restored = LoroDoc::from_snapshot(&snapshot)?;
-
+    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     assert_map_order(&restored.get_map("small"), &["a", "b", "m", "z"]);
     assert_map_order(&restored.get_map("large"), &["a", "b", "m", "q", "z"]);
 
@@ -222,18 +220,16 @@ fn imported_lazy_maps_iterate_in_key_order() -> LoroResult<()> {
 
 #[test]
 fn list_contracts_cover_insert_delete_pop_clear_cursor_and_nested_containers() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(10)?;
+    let doc = peer(10);
 
     let list = doc.get_list("items");
     list.push("a")?;
     list.insert(1, "b")?;
     list.insert(1, "c")?;
     list.insert(3, "d")?;
-    let nested_map = list.insert_container(1, LoroMap::new())?;
-    nested_map.insert("kind", "nested")?;
-    let nested_text = list.push_container(LoroText::new())?;
-    nested_text.insert(0, "tail")?;
+    list.insert_container(1, LoroMap::new())?
+        .insert("kind", "nested")?;
+    list.push_container(LoroText::new())?.insert(0, "tail")?;
     doc.commit();
 
     assert_eq!(list.len(), 6);
@@ -243,30 +239,12 @@ fn list_contracts_cover_insert_delete_pop_clear_cursor_and_nested_containers() -
     let cursor = list
         .get_cursor(2, Side::Middle)
         .expect("cursor should resolve");
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should map")
-            .current
-            .pos,
-        2
-    );
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 2);
 
     list.insert(0, "z")?;
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should map")
-            .current
-            .pos,
-        3
-    );
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 3);
     list.delete(0, 1)?;
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should map")
-            .current
-            .pos,
-        2
-    );
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 2);
 
     let vec = list.to_vec();
     assert_eq!(vec.len(), list.len());
@@ -285,9 +263,8 @@ fn list_contracts_cover_insert_delete_pop_clear_cursor_and_nested_containers() -
         .iter()
         .any(|entry| entry.starts_with("container:text:")));
 
-    let deep = list.get_deep_value().to_json_value();
     assert_eq!(
-        deep,
+        list.get_deep_value().to_json_value(),
         json!(["a", {"kind": "nested"}, "c", "b", "d", "tail"])
     );
 
@@ -303,27 +280,19 @@ fn list_contracts_cover_insert_delete_pop_clear_cursor_and_nested_containers() -
 
 #[test]
 fn movable_list_contracts_cover_reorder_metadata_and_nested_containers() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(11)?;
+    let doc = peer(11);
 
     let list = doc.get_movable_list("ml");
     list.insert(0, "a")?;
     list.insert(1, "b")?;
     list.insert(2, "c")?;
-    let nested_text = list.push_container(LoroText::new())?;
-    nested_text.insert(0, "tail")?;
+    list.push_container(LoroText::new())?.insert(0, "tail")?;
     doc.commit();
 
     let cursor = list
         .get_cursor(1, Side::Middle)
         .expect("cursor should resolve");
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should map")
-            .current
-            .pos,
-        1
-    );
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 1);
     assert_eq!(list.get_creator_at(0), Some(11));
     assert_eq!(list.get_last_mover_at(0), Some(11));
     assert_eq!(list.get_last_editor_at(0), Some(11));
@@ -331,13 +300,7 @@ fn movable_list_contracts_cover_reorder_metadata_and_nested_containers() -> Loro
 
     doc.set_peer_id(12)?;
     list.mov(0, 2)?;
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should map")
-            .current
-            .pos,
-        0
-    );
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 0);
     assert_eq!(list.get_creator_at(2), Some(11));
     assert_eq!(list.get_last_mover_at(2), Some(12));
 
@@ -345,13 +308,15 @@ fn movable_list_contracts_cover_reorder_metadata_and_nested_containers() -> Loro
     list.set(1, "B")?;
     assert_eq!(list.get_last_editor_at(1), Some(13));
 
-    let nested_map = list.set_container(3, LoroMap::new())?;
-    nested_map.insert("kind", "nested")?;
+    list.set_container(3, LoroMap::new())?
+        .insert("kind", "nested")?;
     assert_eq!(list.get_creator_at(3), Some(11));
     assert_eq!(list.get_last_editor_at(3), Some(13));
 
-    let deep = list.get_deep_value().to_json_value();
-    assert_eq!(deep, json!(["b", "B", "a", {"kind": "nested"}]));
+    assert_eq!(
+        list.get_deep_value().to_json_value(),
+        json!(["b", "B", "a", {"kind": "nested"}])
+    );
 
     let mut iterated = Vec::new();
     list.for_each(|value| iterated.push(value_or_container_name(&value)));
@@ -377,8 +342,7 @@ fn movable_list_contracts_cover_reorder_metadata_and_nested_containers() -> Loro
 
 #[test]
 fn text_contracts_cover_unicode_positions_richtext_and_editor_info() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(21)?;
+    let doc = peer(21);
 
     let mut styles = StyleConfigMap::default_rich_text_config();
     styles.insert("bold".into(), StyleConfig::new().expand(ExpandType::None));
@@ -391,13 +355,7 @@ fn text_contracts_cover_unicode_positions_richtext_and_editor_info() -> LoroResu
     let cursor = text
         .get_cursor(1, Side::Middle)
         .expect("text cursor should resolve");
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should map")
-            .current
-            .pos,
-        1
-    );
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 1);
     assert_eq!(text.get_editor_at_unicode_pos(0), Some(21));
 
     let mut chunks = Vec::new();
@@ -408,19 +366,14 @@ fn text_contracts_cover_unicode_positions_richtext_and_editor_info() -> LoroResu
     assert_eq!(chunks.concat(), text.to_string());
     assert_eq!(text.char_at(1)?, '😀');
     assert_eq!(text.slice(1, 3)?, "😀B");
-    assert_eq!(
-        text.convert_pos(1, PosType::Unicode, PosType::Bytes),
-        Some(1)
-    );
-    assert_eq!(
-        text.convert_pos(1, PosType::Unicode, PosType::Utf16),
-        Some(1)
-    );
-    assert_eq!(
-        text.convert_pos(5, PosType::Bytes, PosType::Unicode),
-        Some(2)
-    );
-    assert_eq!(text.convert_pos(3, PosType::Utf16, PosType::Bytes), Some(5));
+    for (pos, from, to, expected) in [
+        (1, PosType::Unicode, PosType::Bytes, Some(1)),
+        (1, PosType::Unicode, PosType::Utf16, Some(1)),
+        (5, PosType::Bytes, PosType::Unicode, Some(2)),
+        (3, PosType::Utf16, PosType::Bytes, Some(5)),
+    ] {
+        assert_eq!(text.convert_pos(pos, from, to), expected);
+    }
 
     text.mark(0..2, "bold", true)?;
     let delta = text.slice_delta(0, text.len_unicode(), PosType::Unicode)?;
@@ -433,8 +386,7 @@ fn text_contracts_cover_unicode_positions_richtext_and_editor_info() -> LoroResu
         _ => false,
     }));
 
-    let removed = text.splice(1, 1, "Z")?;
-    assert_eq!(removed, "😀");
+    assert_eq!(text.splice(1, 1, "Z")?, "😀");
     assert_eq!(text.to_string(), "AZBC");
 
     text.update("AZBC!", Default::default())
@@ -442,20 +394,7 @@ fn text_contracts_cover_unicode_positions_richtext_and_editor_info() -> LoroResu
     assert_eq!(text.to_string(), "AZBC!");
 
     doc.set_peer_id(22)?;
-    text.apply_delta(&[
-        TextDelta::Retain {
-            retain: 1,
-            attributes: None,
-        },
-        TextDelta::Insert {
-            insert: "-".into(),
-            attributes: None,
-        },
-        TextDelta::Retain {
-            retain: 4,
-            attributes: None,
-        },
-    ])?;
+    text.apply_delta(&[td_ret(1, &[]), td_ins("-", &[]), td_ret(4, &[])])?;
     assert_eq!(text.to_string(), "A-ZBC!");
     assert_eq!(text.get_editor_at_unicode_pos(1), Some(22));
     assert!(text.get_richtext_value().to_json_value().is_array());

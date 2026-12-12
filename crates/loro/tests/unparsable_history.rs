@@ -2,20 +2,45 @@
 //! reads that used to unwrap it: version, JSON export, cursors, `apply_diff`
 //! rollback, the next shallow import, and `fork_at`.
 
-use loro::event::{Diff, DiffBatch};
+mod common;
+
+use common::{diff_batch, peer, send, td_ins};
+use loro::event::Diff;
 use loro::{
-    ContainerID, ContainerType, ExportMode, Frontiers, LoroDoc, LoroError, TextDelta,
+    ContainerID, ContainerType, ExportMode, Frontiers, LoroDoc, LoroError, LoroValue,
     VersionVector, ID,
 };
 
 const FIXTURE: &[u8] =
     include_bytes!("../../loro-wasm/tests/fixtures/unparsable-history.snapshot.bin");
 
+fn import_doc(bytes: &[u8]) -> LoroDoc {
+    let doc = LoroDoc::new();
+    doc.import(bytes).unwrap();
+    doc
+}
+
 fn assert_decode(err: &LoroError) {
     assert!(
         matches!(err, LoroError::DecodeError(_)),
         "expected DecodeError, got {err:?}"
     );
+}
+
+fn assert_unchanged(doc: &LoroDoc, frontiers: &Frontiers, value: &LoroValue, ctx: &str) {
+    assert_eq!(&doc.state_frontiers(), frontiers, "{ctx}");
+    assert_eq!(&doc.oplog_frontiers(), frontiers, "{ctx}");
+    assert_eq!(&doc.get_deep_value(), value, "{ctx}");
+}
+
+fn append_pad_commits(doc: &LoroDoc, steps: usize) {
+    for i in 0..steps {
+        doc.get_text("text")
+            .insert(0, &format!("line-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxx"))
+            .unwrap();
+        doc.get_map("map").insert("key", i as i64).unwrap();
+        doc.commit();
+    }
 }
 
 fn snapshot_with_truncated_peer1_block(snapshot: &[u8]) -> (Vec<u8>, ID) {
@@ -56,75 +81,59 @@ fn snapshot_with_truncated_peer1_block(snapshot: &[u8]) -> (Vec<u8>, ID) {
 
 #[test]
 fn state_vv_of_the_fixture_uses_the_cached_oplog_vv() {
-    let doc = LoroDoc::new();
-    doc.import(FIXTURE).unwrap();
+    let doc = import_doc(FIXTURE);
     assert_eq!(doc.state_frontiers(), doc.oplog_frontiers());
-    let vv = doc.state_vv();
-    assert_eq!(vv, doc.oplog_vv());
+    assert_eq!(doc.state_vv(), doc.oplog_vv());
     assert_eq!(doc.try_state_vv().unwrap(), doc.oplog_vv());
 
     // The tip fast path does not walk this non-frontier id. The block that
     // contains `1@1` is truncated, so the walk must fail closed.
-    let err = doc
-        .try_frontiers_to_vv(&Frontiers::from(ID::new(1, 1)))
-        .unwrap_err();
-    assert_decode(&err);
-    let err = doc.checkout(&Frontiers::from(ID::new(1, 1))).unwrap_err();
-    assert_decode(&err);
+    let target = Frontiers::from(ID::new(1, 1));
+    assert_decode(&doc.try_frontiers_to_vv(&target).unwrap_err());
+    assert_decode(&doc.checkout(&target).unwrap_err());
     assert_eq!(doc.state_frontiers(), doc.oplog_frontiers());
 }
 
 #[test]
 fn json_export_of_a_truncated_peer_returns_decode_error() {
-    let doc = LoroDoc::new();
-    doc.import(FIXTURE).unwrap();
+    let doc = import_doc(FIXTURE);
     let mut start = VersionVector::default();
     start.set_end(ID::new(1, 2));
     start.set_end(ID::new(2, 1));
-    let err = doc
-        .try_export_json_updates(&start, &doc.oplog_vv())
-        .unwrap_err();
-    assert_decode(&err);
-    let err = doc
-        .export_json_updates(&start, &doc.oplog_vv())
-        .unwrap_err();
-    assert_decode(&err);
+    assert_decode(
+        &doc.try_export_json_updates(&start, &doc.oplog_vv())
+            .unwrap_err(),
+    );
+    assert_decode(
+        &doc.export_json_updates(&start, &doc.oplog_vv())
+            .unwrap_err(),
+    );
 }
 
 #[test]
 fn apply_diff_does_not_panic_or_advance_the_doc_when_history_is_unreadable() {
-    let doc = LoroDoc::new();
-    doc.import(FIXTURE).unwrap();
+    let doc = import_doc(FIXTURE);
     let frontiers = doc.state_frontiers();
     let value = doc.get_deep_value();
-    let mut batch = DiffBatch::default();
-    batch
-        .push(
+    let batch = diff_batch([
+        (
             ContainerID::new_root("text", ContainerType::Text),
-            Diff::Text(vec![TextDelta::Insert {
-                insert: "x".into(),
-                attributes: None,
-            }]),
-        )
-        .unwrap();
-    batch
-        .push(
+            Diff::Text(vec![td_ins("x", None)]),
+        ),
+        (
             ContainerID::new_normal(ID::new(99, 0), ContainerType::Text),
             Diff::Text(vec![]),
-        )
-        .unwrap();
+        ),
+    ]);
     let err = doc.apply_diff(batch).unwrap_err();
     assert!(err.to_string().contains("Decode error"), "{err:?}");
-    assert_eq!(doc.state_frontiers(), frontiers);
-    assert_eq!(doc.oplog_frontiers(), frontiers);
-    assert_eq!(doc.get_deep_value(), value);
+    assert_unchanged(&doc, &frontiers, &value, "apply_diff");
     doc.get_text("text").insert(0, "still works").unwrap();
 }
 
 #[test]
 fn deleted_cursor_reports_unreadable_history() {
-    let source = LoroDoc::new();
-    source.set_peer_id(1).unwrap();
+    let source = peer(1);
     source.set_change_merge_interval(-1);
     let text = source.get_text("text");
     text.insert(0, "cursor target").unwrap();
@@ -132,46 +141,28 @@ fn deleted_cursor_reports_unreadable_history() {
     let cursor = text.get_cursor(0, Default::default()).unwrap();
     text.delete(0, text.len_unicode()).unwrap();
     source.commit();
-    for i in 0..600 {
-        text.insert(0, &format!("line-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxx"))
-            .unwrap();
-        source.get_map("map").insert("key", i).unwrap();
-        source.commit();
-    }
+    append_pad_commits(&source, 600);
     let snapshot = source.export(ExportMode::Snapshot).unwrap();
     let (forged, _) = snapshot_with_truncated_peer1_block(&snapshot);
-    let doc = LoroDoc::new();
-    doc.import(&forged).unwrap();
+    let doc = import_doc(&forged);
     let err = doc.get_cursor_pos(&cursor).unwrap_err();
     assert!(
         matches!(err, loro::CannotFindRelativePosition::HistoryUnreadable),
         "{err:?}"
     );
-    let err = doc.try_get_cursor_pos(&cursor).unwrap_err();
-    assert_decode(&err);
+    assert_decode(&doc.try_get_cursor_pos(&cursor).unwrap_err());
 }
 
 #[test]
 fn shallow_import_of_a_later_update_returns_decode_error_without_advancing() {
-    let root = LoroDoc::new();
-    root.set_peer_id(2).unwrap();
+    let root = peer(2);
     root.get_map("root").insert("key", 0).unwrap();
     root.commit();
     let shallow_root = root.oplog_frontiers();
-    let source = LoroDoc::new();
-    source.set_peer_id(1).unwrap();
+    let source = peer(1);
     source.set_change_merge_interval(-1);
-    source
-        .import(&root.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
-    for i in 0..600 {
-        source
-            .get_text("text")
-            .insert(0, &format!("line-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxx"))
-            .unwrap();
-        source.get_map("map").insert("key", i).unwrap();
-        source.commit();
-    }
+    send(&root, &source);
+    append_pad_commits(&source, 600);
     let shallow = source
         .export(ExportMode::shallow_snapshot(&shallow_root))
         .unwrap();
@@ -183,25 +174,19 @@ fn shallow_import_of_a_later_update_returns_decode_error_without_advancing() {
         .export(ExportMode::updates(&source.oplog_vv()))
         .unwrap();
 
-    let doc = LoroDoc::new();
-    doc.import(&forged).unwrap();
+    let doc = import_doc(&forged);
     assert!(doc.is_shallow());
     let frontiers = doc.state_frontiers();
     let value = doc.get_deep_value();
     assert_eq!(doc.oplog_frontiers(), frontiers);
-    let err = doc.import(&update).unwrap_err();
-    assert_decode(&err);
-    assert_eq!(doc.state_frontiers(), frontiers);
-    assert_eq!(doc.oplog_frontiers(), frontiers);
-    assert_eq!(doc.get_deep_value(), value);
+    assert_decode(&doc.import(&update).unwrap_err());
+    assert_unchanged(&doc, &frontiers, &value, "shallow import");
 }
 
 #[test]
 fn fork_at_returns_decode_error_not_unknown() {
-    let doc = LoroDoc::new();
-    doc.import(FIXTURE).unwrap();
-    let err = doc.fork_at(&Frontiers::from(ID::new(1, 1))).unwrap_err();
-    assert_decode(&err);
+    let doc = import_doc(FIXTURE);
+    assert_decode(&doc.fork_at(&Frontiers::from(ID::new(1, 1))).unwrap_err());
     assert_eq!(doc.oplog_frontiers(), doc.state_frontiers());
 }
 
@@ -213,42 +198,34 @@ fn many_concurrent_peers_register_only_import_detects_corrupt_cold_history() {
     // Both same-container and unrelated-container concurrent Map imports must
     // fail closed with DecodeError and roll back cleanly.
     let hub = LoroDoc::new();
-    for peer in 1..=10u64 {
-        let p = LoroDoc::new();
-        p.set_peer_id(peer).unwrap();
+    for peer_id in 1..=10u64 {
+        let p = peer(peer_id);
         p.set_change_merge_interval(-1);
-        let steps = if peer == 1 { 600 } else { 2 };
+        let steps = if peer_id == 1 { 600 } else { 2 };
         for i in 0..steps {
-            if peer == 1 {
+            if peer_id == 1 {
                 p.get_text("pad")
                     .insert(0, &format!("line-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxx"))
                     .unwrap();
             }
             p.get_map("shared")
-                .insert("winner", format!("peer-{peer}-step-{i}"))
+                .insert("winner", format!("peer-{peer_id}-step-{i}"))
                 .unwrap();
             p.commit();
         }
-        hub.import(&p.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        send(&p, &hub);
     }
     let snapshot = hub.export(ExportMode::Snapshot).unwrap();
     let (forged, _) = snapshot_with_truncated_peer1_block(&snapshot);
 
-    let same_container_update = {
-        let r = LoroDoc::new();
-        r.set_peer_id(99).unwrap();
-        r.get_map("shared").insert("winner", "loser").unwrap();
+    let make_update = |peer_id: u64, map: &str, key: &str, val: &str| {
+        let r = peer(peer_id);
+        r.get_map(map).insert(key, val).unwrap();
         r.commit();
         r.export(ExportMode::all_updates()).unwrap()
     };
-    let unrelated_container_update = {
-        let r = LoroDoc::new();
-        r.set_peer_id(100).unwrap();
-        r.get_map("unrelated").insert("k", "v").unwrap();
-        r.commit();
-        r.export(ExportMode::all_updates()).unwrap()
-    };
+    let same_container_update = make_update(99, "shared", "winner", "loser");
+    let unrelated_container_update = make_update(100, "unrelated", "k", "v");
 
     for (label, update) in [
         ("same-container", &same_container_update),
@@ -256,8 +233,7 @@ fn many_concurrent_peers_register_only_import_detects_corrupt_cold_history() {
     ] {
         for via_batch in [false, true] {
             let mode = if via_batch { "import_batch" } else { "import" };
-            let doc = LoroDoc::new();
-            doc.import(&forged).unwrap();
+            let doc = import_doc(&forged);
             let before_frontiers = doc.state_frontiers();
             let before_value = doc.get_deep_value();
             let err = if via_batch {
@@ -266,9 +242,12 @@ fn many_concurrent_peers_register_only_import_detects_corrupt_cold_history() {
                 doc.import(update).unwrap_err()
             };
             assert_decode(&err);
-            assert_eq!(doc.state_frontiers(), before_frontiers, "{label} {mode}");
-            assert_eq!(doc.oplog_frontiers(), before_frontiers, "{label} {mode}");
-            assert_eq!(doc.get_deep_value(), before_value, "{label} {mode}");
+            assert_unchanged(
+                &doc,
+                &before_frontiers,
+                &before_value,
+                &format!("{label} {mode}"),
+            );
         }
     }
 }

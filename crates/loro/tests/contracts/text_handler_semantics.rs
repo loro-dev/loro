@@ -1,23 +1,44 @@
 #![allow(deprecated)]
 
-use crate::common::byte_pos;
+use crate::common::{byte_pos, peer, td_del, td_ins, td_ret};
 use loro::{
     cursor::{Cursor, PosType, Side},
-    Container, ContainerTrait, ExportMode, LoroDoc, LoroList, LoroMap, LoroResult, LoroText,
-    StyleConfig, StyleConfigMap, TextDelta, ToJson, ValueOrContainer,
+    Container, ContainerTrait, ExpandType, ExportMode, LoroDoc, LoroList, LoroMap, LoroResult,
+    LoroText, StyleConfig, StyleConfigMap, TextDelta, ToJson, ValueOrContainer,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
+fn assert_basic_text_coords(text: &LoroText, content: &str) -> LoroResult<()> {
+    text.insert(0, content)?;
+    text.mark(1..3, "bold", true)?;
+    assert_eq!(text.len_unicode(), 5);
+    assert_eq!(text.len_utf16(), 6);
+    assert_eq!(text.len_utf8(), content.len());
+    assert_eq!(text.char_at(1)?, '😀');
+    assert_eq!(text.slice(1, 4)?, "😀BC");
+    assert_eq!(text.slice_utf16(1, 3)?, "😀");
+    assert!(text.slice(3, 2).is_err());
+    assert!(text.char_at(99).is_err());
+    Ok(())
+}
+
+fn assert_first_iter_chunk(text: &LoroText) {
+    let mut seen = Vec::new();
+    text.iter(|chunk| {
+        seen.push(chunk.to_string());
+        false
+    });
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].is_empty());
+    assert!(text.to_string().starts_with(&seen[0]));
+}
+
 #[test]
 fn utf8_edits_around_multibyte_text_preserve_delta_and_json_contracts() -> LoroResult<()> {
     let doc = LoroDoc::new();
-
     let mut styles = StyleConfigMap::default_rich_text_config();
-    styles.insert(
-        "mark".into(),
-        StyleConfig::new().expand(loro::ExpandType::None),
-    );
+    styles.insert("mark".into(), StyleConfig::new().expand(ExpandType::None));
     doc.config_text_style(styles);
 
     let text = doc.get_text("text");
@@ -31,24 +52,13 @@ fn utf8_edits_around_multibyte_text_preserve_delta_and_json_contracts() -> LoroR
 
     text.delete_utf8(byte_pos(original, 1), "😀".len())?;
     text.insert_utf8(1, "Ω")?;
-
     assert_eq!(text.to_string(), "aΩ文b");
 
     let expected = vec![
-        TextDelta::Insert {
-            insert: "aΩ".to_string(),
-            attributes: None,
-        },
-        TextDelta::Insert {
-            insert: "文".to_string(),
-            attributes: Some([("mark".to_string(), true.into())].into_iter().collect()),
-        },
-        TextDelta::Insert {
-            insert: "b".to_string(),
-            attributes: None,
-        },
+        td_ins("aΩ", &[]),
+        td_ins("文", &[("mark", true.into())]),
+        td_ins("b", &[]),
     ];
-
     assert_eq!(text.to_delta(), expected);
     assert_eq!(
         text.get_richtext_value().to_json_value(),
@@ -69,12 +79,8 @@ fn utf8_edits_around_multibyte_text_preserve_delta_and_json_contracts() -> LoroR
 #[test]
 fn styled_text_markers_do_not_shift_text_coordinates() -> LoroResult<()> {
     let doc = LoroDoc::new();
-
     let mut styles = StyleConfigMap::default_rich_text_config();
-    styles.insert(
-        "link".into(),
-        StyleConfig::new().expand(loro::ExpandType::None),
-    );
+    styles.insert("link".into(), StyleConfig::new().expand(ExpandType::None));
     doc.config_text_style(styles);
 
     let text = doc.get_text("text");
@@ -84,33 +90,19 @@ fn styled_text_markers_do_not_shift_text_coordinates() -> LoroResult<()> {
 
     assert_eq!(text.len_unicode(), 2);
     assert_eq!(text.len_utf16(), 3);
-    assert_eq!(
-        text.convert_pos(3, PosType::Utf16, PosType::Unicode),
-        Some(2)
-    );
-    assert_eq!(
-        text.convert_pos("a😀".len(), PosType::Bytes, PosType::Unicode),
-        Some(2)
-    );
-    assert_eq!(
-        text.convert_pos(2, PosType::Unicode, PosType::Utf16),
-        Some(3)
-    );
+    for (pos, from, to, expected) in [
+        (3, PosType::Utf16, PosType::Unicode, Some(2)),
+        ("a😀".len(), PosType::Bytes, PosType::Unicode, Some(2)),
+        (2, PosType::Unicode, PosType::Utf16, Some(3)),
+    ] {
+        assert_eq!(text.convert_pos(pos, from, to), expected);
+    }
 
     text.insert_utf16(3, "b")?;
     assert_eq!(text.to_string(), "a😀b");
     assert_eq!(
         text.to_delta(),
-        vec![
-            TextDelta::Insert {
-                insert: "a😀".to_string(),
-                attributes: Some([("link".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "b".to_string(),
-                attributes: None,
-            },
-        ]
+        vec![td_ins("a😀", &[("link", true.into())]), td_ins("b", &[])]
     );
 
     Ok(())
@@ -118,9 +110,7 @@ fn styled_text_markers_do_not_shift_text_coordinates() -> LoroResult<()> {
 
 #[test]
 fn detached_children_attach_through_get_or_create_and_keep_identity() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(41)?;
-
+    let doc = peer(41);
     let root = doc.get_map("root");
     let detached_text = LoroText::new();
     let detached_list = LoroList::new();
@@ -131,12 +121,9 @@ fn detached_children_attach_through_get_or_create_and_keep_identity() -> LoroRes
     detached_list.push("beta")?;
     detached_map.insert("kind", "draft")?;
 
-    assert!(!detached_text.is_attached());
-    assert!(!detached_list.is_attached());
-    assert!(!detached_map.is_attached());
-    assert!(detached_text.doc().is_none());
-    assert!(detached_list.doc().is_none());
-    assert!(detached_map.doc().is_none());
+    assert!(!detached_text.is_attached() && detached_text.doc().is_none());
+    assert!(!detached_list.is_attached() && detached_list.doc().is_none());
+    assert!(!detached_map.is_attached() && detached_map.doc().is_none());
 
     let bundle = root.get_or_create_container("bundle", LoroMap::new())?;
     let body = bundle.get_or_create_container("body", detached_text.clone())?;
@@ -153,10 +140,9 @@ fn detached_children_attach_through_get_or_create_and_keep_identity() -> LoroRes
     let items_again = bundle_again.get_or_create_container("items", LoroList::new())?;
     let meta_again = bundle_again.get_or_create_container("meta", LoroMap::new())?;
 
-    assert!(bundle.is_attached());
-    assert!(body.is_attached());
-    assert!(items.is_attached());
-    assert!(meta.is_attached());
+    assert!(
+        bundle.is_attached() && body.is_attached() && items.is_attached() && meta.is_attached()
+    );
     assert_eq!(bundle.id(), bundle_again.id());
     assert_eq!(body.id(), body_again.id());
     assert_eq!(items.id(), items_again.id());
@@ -172,9 +158,9 @@ fn detached_children_attach_through_get_or_create_and_keep_identity() -> LoroRes
         .get_attached()
         .expect("detached map should resolve to its attached clone");
 
-    assert!(attached_body.is_attached());
-    assert!(attached_items.is_attached());
-    assert!(attached_meta.is_attached());
+    assert!(
+        attached_body.is_attached() && attached_items.is_attached() && attached_meta.is_attached()
+    );
     assert_eq!(attached_body.id(), body.id());
     assert_eq!(attached_items.id(), items.id());
     assert_eq!(attached_meta.id(), meta.id());
@@ -207,27 +193,15 @@ fn detached_children_attach_through_get_or_create_and_keep_identity() -> LoroRes
         restored.get_deep_value().to_json_value(),
         doc.get_deep_value().to_json_value()
     );
-    assert_eq!(
-        restored
-            .get_container(body.id())
-            .expect("body should roundtrip")
-            .id(),
-        body.id()
-    );
-    assert_eq!(
-        restored
-            .get_container(items.id())
-            .expect("items should roundtrip")
-            .id(),
-        items.id()
-    );
-    assert_eq!(
-        restored
-            .get_container(meta.id())
-            .expect("meta should roundtrip")
-            .id(),
-        meta.id()
-    );
+    for id in [body.id(), items.id(), meta.id()] {
+        assert_eq!(
+            restored
+                .get_container(id.clone())
+                .expect("container should roundtrip")
+                .id(),
+            id
+        );
+    }
 
     Ok(())
 }
@@ -239,30 +213,12 @@ fn detached_and_attached_text_coordinate_apis_follow_the_same_contract() -> Loro
     assert!(detached.apply_delta(&[]).is_err());
 
     let content = "A😀BC文";
-    detached.insert(0, content)?;
-    detached.mark(1..3, "bold", true)?;
-    assert_eq!(detached.len_unicode(), 5);
-    assert_eq!(detached.len_utf16(), 6);
-    assert_eq!(detached.len_utf8(), content.len());
-    assert_eq!(detached.char_at(1)?, '😀');
-    assert_eq!(detached.slice(1, 4)?, "😀BC");
-    assert_eq!(detached.slice_utf16(1, 3)?, "😀");
-    assert!(detached.slice(3, 2).is_err());
-    assert!(detached.char_at(99).is_err());
+    assert_basic_text_coords(&detached, content)?;
 
     let middle_delta = detached.slice_delta(1, 4, PosType::Unicode)?;
     assert_eq!(
         middle_delta,
-        vec![
-            TextDelta::Insert {
-                insert: "😀B".to_string(),
-                attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "C".to_string(),
-                attributes: None,
-            },
-        ]
+        vec![td_ins("😀B", &[("bold", true.into())]), td_ins("C", &[])]
     );
 
     assert_eq!(detached.splice(2, 2, "xy")?, "BC");
@@ -271,19 +227,9 @@ fn detached_and_attached_text_coordinate_apis_follow_the_same_contract() -> Loro
     detached.delete_utf8(byte_pos(&detached.to_string(), 4), "文".len())?;
     assert_eq!(detached.to_string(), "A🙂xy");
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(42)?;
+    let doc = peer(42);
     let attached = doc.get_text("text");
-    attached.insert(0, content)?;
-    attached.mark(1..3, "bold", true)?;
-    assert_eq!(attached.len_unicode(), 5);
-    assert_eq!(attached.len_utf16(), 6);
-    assert_eq!(attached.len_utf8(), content.len());
-    assert_eq!(attached.char_at(1)?, '😀');
-    assert_eq!(attached.slice(1, 4)?, "😀BC");
-    assert_eq!(attached.slice_utf16(1, 3)?, "😀");
-    assert!(attached.slice(3, 2).is_err());
-    assert!(attached.char_at(99).is_err());
+    assert_basic_text_coords(&attached, content)?;
 
     let mut visited = String::new();
     attached.iter(|chunk| {
@@ -295,23 +241,14 @@ fn detached_and_attached_text_coordinate_apis_follow_the_same_contract() -> Loro
     attached.delete(0, attached.len_unicode())?;
     attached.insert(0, "ABC文")?;
     attached.apply_delta(&[
-        TextDelta::Retain {
-            retain: 1,
-            attributes: None,
-        },
-        TextDelta::Delete { delete: 1 },
-        TextDelta::Insert {
-            insert: "xy".to_string(),
-            attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-        },
+        td_ret(1, &[]),
+        td_del(1),
+        td_ins("xy", &[("bold", true.into())]),
     ])?;
     assert_eq!(attached.to_string(), "AxyC文");
     assert_eq!(
         attached.slice_delta(1, 3, PosType::Unicode)?,
-        vec![TextDelta::Insert {
-            insert: "xy".to_string(),
-            attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-        }]
+        vec![td_ins("xy", &[("bold", true.into())])]
     );
 
     Ok(())
@@ -320,12 +257,8 @@ fn detached_and_attached_text_coordinate_apis_follow_the_same_contract() -> Loro
 #[test]
 fn text_coordinate_error_and_event_position_contracts_are_consistent() -> LoroResult<()> {
     let doc = LoroDoc::new();
-
     let mut styles = StyleConfigMap::default_rich_text_config();
-    styles.insert(
-        "mark".into(),
-        StyleConfig::new().expand(loro::ExpandType::Both),
-    );
+    styles.insert("mark".into(), StyleConfig::new().expand(ExpandType::Both));
     doc.config_text_style(styles);
 
     let text = doc.get_text("text");
@@ -363,13 +296,7 @@ fn text_coordinate_error_and_event_position_contracts_are_consistent() -> LoroRe
         Vec::<TextDelta>::new()
     );
     text.unmark_utf16(1..4, "mark")?;
-    assert_eq!(
-        text.to_delta(),
-        vec![TextDelta::Insert {
-            insert: "A😀BC文".to_string(),
-            attributes: None,
-        }]
-    );
+    assert_eq!(text.to_delta(), vec![td_ins("A😀BC文", &[])]);
 
     let detached = LoroText::new();
     detached.push_str("xy")?;
@@ -388,25 +315,11 @@ fn text_iter_stops_after_first_callback_and_works_after_snapshot() -> LoroResult
     text.mark(0..5, "bold", true)?;
     text.mark(6..10, "link", "https://example.com")?;
 
-    let mut seen = Vec::new();
-    text.iter(|chunk| {
-        seen.push(chunk.to_string());
-        false
-    });
-    assert_eq!(seen.len(), 1);
-    assert!(!seen[0].is_empty());
-    assert!(text.to_string().starts_with(&seen[0]));
+    assert_first_iter_chunk(&text);
 
     let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     let restored_text = restored.get_text("text");
-    let mut restored_seen = Vec::new();
-    restored_text.iter(|chunk| {
-        restored_seen.push(chunk.to_string());
-        false
-    });
-    assert_eq!(restored_seen.len(), 1);
-    assert!(!restored_seen[0].is_empty());
-    assert!(restored_text.to_string().starts_with(&restored_seen[0]));
+    assert_first_iter_chunk(&restored_text);
     assert_eq!(restored_text.to_string(), text.to_string());
 
     Ok(())
@@ -438,17 +351,14 @@ fn empty_container_cursors_roundtrip_and_resolve_to_zero() -> LoroResult<()> {
     let list = doc.get_list("list");
     let movable = doc.get_movable_list("movable");
 
-    let text_cursor = text.get_cursor(0, Side::Middle).unwrap();
-    let list_cursor = list.get_cursor(0, Side::Middle).unwrap();
-    let movable_cursor = movable.get_cursor(0, Side::Middle).unwrap();
-
-    assert_eq!(text_cursor.side, Side::Left);
-    assert_eq!(list_cursor.side, Side::Left);
-    assert_eq!(movable_cursor.side, Side::Left);
-
-    for cursor in [&text_cursor, &list_cursor, &movable_cursor] {
+    for cursor in [
+        text.get_cursor(0, Side::Middle).unwrap(),
+        list.get_cursor(0, Side::Middle).unwrap(),
+        movable.get_cursor(0, Side::Middle).unwrap(),
+    ] {
+        assert_eq!(cursor.side, Side::Left);
         let decoded = Cursor::decode(&cursor.encode()).unwrap();
-        assert_eq!(decoded, *cursor);
+        assert_eq!(decoded, cursor);
         let pos = doc
             .get_cursor_pos(&decoded)
             .expect("empty cursor should resolve");
@@ -456,33 +366,20 @@ fn empty_container_cursors_roundtrip_and_resolve_to_zero() -> LoroResult<()> {
         assert!(pos.update.is_none());
     }
 
-    let text_right = text.get_cursor(0, Side::Right).unwrap();
-    let list_right = list.get_cursor(0, Side::Right).unwrap();
-    let movable_right = movable.get_cursor(0, Side::Right).unwrap();
-    assert_eq!(text_right.side, Side::Right);
-    assert_eq!(list_right.side, Side::Right);
-    assert_eq!(movable_right.side, Side::Right);
-    assert_eq!(
-        doc.get_cursor_pos(&text_right)
-            .expect("text cursor should resolve")
-            .current
-            .pos,
-        0
-    );
-    assert_eq!(
-        doc.get_cursor_pos(&list_right)
-            .expect("list cursor should resolve")
-            .current
-            .pos,
-        0
-    );
-    assert_eq!(
-        doc.get_cursor_pos(&movable_right)
-            .expect("movable cursor should resolve")
-            .current
-            .pos,
-        0
-    );
+    for cursor in [
+        text.get_cursor(0, Side::Right).unwrap(),
+        list.get_cursor(0, Side::Right).unwrap(),
+        movable.get_cursor(0, Side::Right).unwrap(),
+    ] {
+        assert_eq!(cursor.side, Side::Right);
+        assert_eq!(
+            doc.get_cursor_pos(&cursor)
+                .expect("right cursor should resolve")
+                .current
+                .pos,
+            0
+        );
+    }
 
     Ok(())
 }

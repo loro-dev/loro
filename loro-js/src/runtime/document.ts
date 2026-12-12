@@ -96,6 +96,19 @@ import {
 } from "./ids";
 import { compileJsonPathEventMatcher, evaluateJsonPath } from "./jsonpath";
 import {
+  appendAll,
+  compareIds,
+  compareWriters,
+  deepValuesEqual,
+  diffCommonPrefixSuffix,
+  diffUnicodeScalars,
+  getOrCreate,
+  internIndex,
+  lowerBound,
+  sameOptionalId,
+  unicodeScalarLength,
+} from "./internal";
+import {
   isMergeableContainerId,
   mergeableMarker,
   newMergeableContainerId,
@@ -147,6 +160,7 @@ const VERSION_KEY = Uint8Array.of(0x76, 0x76);
 const FRONTIERS_KEY = Uint8Array.of(0x66, 0x72);
 const START_VERSION_KEY = Uint8Array.of(0x73, 0x76);
 const START_FRONTIERS_KEY = Uint8Array.of(0x73, 0x66);
+const COUNTER_F64_VIEW = new DataView(new ArrayBuffer(8));
 let fallbackPeer = 1n;
 
 interface HistoryRecord {
@@ -527,17 +541,18 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
 
       const latestTimestamp = this.#greatestTimestampAt(pending.dependencies);
-      const initialTimestamp = maxBigInt(
-        latestTimestamp,
-        numberToI64(
-          mergedOptions.timestamp ?? (this.#recordTimestamp ? Date.now() / 1000 : 0),
-        ),
-      );
+      const resolveTimestamp = (): bigint =>
+        maxBigInt(
+          latestTimestamp,
+          numberToI64(
+            mergedOptions.timestamp ?? (this.#recordTimestamp ? Date.now() / 1000 : 0),
+          ),
+        );
       const provisional: DecodedChange = {
         id: pending.id,
         dependencies: pending.dependencies,
         lamport: pending.lamport,
-        timestamp: initialTimestamp,
+        timestamp: resolveTimestamp(),
         message: mergedOptions.message,
         operations: pending.operations,
       };
@@ -556,17 +571,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
 
       const atomLength = pending.operationLength;
-      const timestamp = maxBigInt(
-        latestTimestamp,
-        numberToI64(
-          mergedOptions.timestamp ?? (this.#recordTimestamp ? Date.now() / 1000 : 0),
-        ),
-      );
       const change: DecodedChange = {
         id: pending.id,
         dependencies: pending.dependencies,
         lamport: pending.lamport,
-        timestamp,
+        timestamp: resolveTimestamp(),
         message: mergedOptions.message,
         operations: pending.operations,
       };
@@ -575,7 +584,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       const previous = this.#mergeablePreviousRecord(change, this.#changeMergeInterval);
       let updateRecord = committedRecord;
       if (previous === undefined) {
-        this.#setHistoryRecord(changeKey(change.id), committedRecord, committedRecord);
+        this.#setHistoryRecord(idKey(change.id), committedRecord, committedRecord);
       } else {
         const previousLength = changeLength(previous.change);
         updateRecord = appendHistoryRecord(previous, committedRecord, previousLength);
@@ -807,7 +816,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     let deferredStatus: ImportStatus | undefined;
     if (parsed.mode === EncodeMode.FastUpdates) {
       for (const blockBytes of decodeFastUpdatesBody(parsed.body)) {
-        imported.push(...this.#readChangeBlock(blockBytes));
+        appendAll(imported, decodeHistoryRecordBlock(blockBytes));
       }
       this.#assertImportsNotOutdated(imported);
       integration = this.#integrateHistory(imported);
@@ -817,79 +826,42 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         this.#materializePendingRoots(imported, integration.pending);
       }
       if (added.length > 0 && !this.#detached) {
-        this.#prepareSnapshotImport(added, beforeVersion);
-        const recording = this.#hasEventSubscribers()
-          ? { beforeValues: new Map(), eventStates: new Map() }
-          : undefined;
-        this.#applyRecords(added, recording);
-        if (recording !== undefined) {
-          beforeValues = recording.beforeValues;
-          preparedDiffs = this.#recordedEventDiffs(recording);
-        }
+        ({ beforeValues, preparedDiffs } = this.#applySnapshotImportRecords(
+          added,
+          beforeVersion,
+        ));
       }
     } else {
       const snapshot = decodeFastSnapshotBody(parsed.body);
       const oplogEntries = decodeSstable(snapshot.oplog.slice());
-      let encodedStartVersion: VersionVector | undefined;
-      let encodedStartFrontiers: CodecId[] | undefined;
-      let encodedEndVersion: VersionVector | undefined;
-      let encodedEndFrontiers: CodecId[] | undefined;
-      for (const entry of oplogEntries) {
-        if (bytesEqual(entry.key, START_VERSION_KEY)) {
-          encodedStartVersion = versionVectorFromCodec(
-            decodePostcardVersionVector(entry.value),
-          );
-        } else if (bytesEqual(entry.key, START_FRONTIERS_KEY)) {
-          encodedStartFrontiers = decodePostcardFrontiers(entry.value);
-        } else if (bytesEqual(entry.key, VERSION_KEY)) {
-          encodedEndVersion = versionVectorFromCodec(
-            decodePostcardVersionVector(entry.value),
-          );
-        } else if (bytesEqual(entry.key, FRONTIERS_KEY)) {
-          encodedEndFrontiers = decodePostcardFrontiers(entry.value);
-        }
-      }
+      const {
+        startVersion: encodedStartVersion,
+        startFrontiers: encodedStartFrontiers,
+        endVersion: encodedEndVersion,
+        endFrontiers: encodedEndFrontiers,
+      } = parseOplogSstable(oplogEntries, { decodeEndFrontiers: true });
 
       const initializeFromSnapshot =
         this.#history.size === 0 &&
         this.#pendingHistory.size === 0 &&
         this.#shallowRootStore === undefined;
       const isShallowSnapshot = snapshot.shallowRootState.length > 0;
-      let rootStore: StateSnapshotStore | undefined;
-      let stagedShallowStartVersion: VersionVector | undefined;
-      let stagedShallowRootVersion: VersionVector | undefined;
-      let stagedShallowRootFrontiers: CodecId[] | undefined;
-      let canonicalStartMetadata =
-        !isShallowSnapshot &&
-        encodedStartVersion === undefined &&
-        encodedStartFrontiers === undefined;
-      if (initializeFromSnapshot && isShallowSnapshot) {
-        rootStore = decodeStateSnapshotStore(snapshot.shallowRootState.slice());
-        if (rootStore.kind !== "sstable") {
-          throw new Error("shallow snapshot root state must be an SSTable");
-        }
-        if (
-          rootStore.frontiers !== undefined &&
-          encodedStartFrontiers !== undefined &&
-          !frontierSetsEqual(
-            rootStore.frontiers.map(formatOpId),
-            encodedStartFrontiers.map(formatOpId),
-          )
-        ) {
-          throw new Error("shallow snapshot start frontiers do not match root state");
-        }
-        const startFrontiers = encodedStartFrontiers ?? rootStore.frontiers ?? [];
-        const startVersion = encodedStartVersion ?? new VersionVector();
-        const rootVersion = startVersion.clone();
-        for (const frontier of startFrontiers) {
-          rootVersion.set(frontier.peer, frontier.counter + 1);
-        }
-        stagedShallowStartVersion = startVersion;
-        stagedShallowRootVersion = rootVersion;
-        stagedShallowRootFrontiers = startFrontiers.map((id) => ({ ...id }));
-        canonicalStartMetadata =
-          encodedStartVersion !== undefined && encodedStartFrontiers !== undefined;
-      }
+      const shallowRoot =
+        initializeFromSnapshot && isShallowSnapshot
+          ? decodeShallowRootMetadata(
+              snapshot.shallowRootState.slice(),
+              encodedStartVersion,
+              encodedStartFrontiers,
+              true,
+            )
+          : undefined;
+      const rootStore = shallowRoot?.rootStore;
+      const canonicalStartMetadata =
+        shallowRoot !== undefined
+          ? encodedStartVersion !== undefined && encodedStartFrontiers !== undefined
+          : !isShallowSnapshot &&
+            encodedStartVersion === undefined &&
+            encodedStartFrontiers === undefined;
 
       const canUseLazyState =
         initializeFromSnapshot &&
@@ -917,27 +889,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             ? stateStore
             : mergeStateSnapshotStores(rootStore, stateStore, rootEntries);
       if (
-        stagedShallowRootVersion !== undefined &&
+        shallowRoot !== undefined &&
         encodedEndVersion !== undefined &&
-        !versionIncludes(encodedEndVersion, stagedShallowRootVersion)
+        !versionIncludes(encodedEndVersion, shallowRoot.rootVersion)
       ) {
         throw new Error("shallow snapshot root version exceeds its end version");
       }
-      const installStagedShallowRoot = (): void => {
-        if (
-          rootStore === undefined ||
-          stagedShallowStartVersion === undefined ||
-          stagedShallowRootVersion === undefined ||
-          stagedShallowRootFrontiers === undefined
-        ) {
-          return;
-        }
-        this.#shallowStartVersion = stagedShallowStartVersion;
-        this.#shallowRootVersion = stagedShallowRootVersion;
-        this.#shallowRootFrontiers = stagedShallowRootFrontiers;
-        this.#shallowRootStore = rootStore;
-        this.#shallowRootEntries = rootEntries;
-      };
       const canDeferHistory =
         initializeFromSnapshot &&
         !this.#detached &&
@@ -955,7 +912,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           endVersion,
           endFrontiers,
         );
-        installStagedShallowRoot();
+        this.#installShallowRoot(shallowRoot, rootEntries);
         if (lazyStateStore?.kind === "sstable") {
           this.#deferredSnapshotState = { store: lazyStateStore, version: endVersion };
           deferredChanged = new Set(lazyStateStore.roots.map(formatContainerId));
@@ -978,7 +935,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           endVersion,
           frontiers: endFrontiers.map((id) => ({ ...id })),
           operationCount: versionDistance(
-            stagedShallowStartVersion ?? this.#shallowStartVersion,
+            shallowRoot?.startVersion ?? this.#shallowStartVersion,
             endVersion,
           ),
         };
@@ -990,20 +947,15 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         }
         deferredStatus = importStatusBetweenVersions(
           beforeVersion,
-          stagedShallowStartVersion ?? this.#shallowStartVersion,
+          shallowRoot?.startVersion ?? this.#shallowStartVersion,
           endVersion,
         );
       } else {
         for (const entry of oplogEntries) {
-          if (entry.key.length !== 12) continue;
-          const expected = decodeChangeBlockKey(entry.key);
-          const records = this.#readChangeBlock(entry.value);
-          if (records[0] !== undefined && !idsEqual(records[0].change.id, expected)) {
-            throw new Error("snapshot change key does not match its block");
-          }
-          imported.push(...records);
+          if (entry.key.length === 12)
+            appendAll(imported, readValidatedChangeBlock(entry));
         }
-        installStagedShallowRoot();
+        this.#installShallowRoot(shallowRoot, rootEntries);
         if (!initializeFromSnapshot) this.#assertImportsNotOutdated(imported);
         integration = this.#integrateHistory(imported);
         // Like Rust, a snapshot that initializes an empty document is not
@@ -1029,15 +981,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         } else if (!this.#detached && integration.added.length === 0) {
           this.#materializePendingRoots(imported, integration.pending);
         } else if (!this.#detached && integration.added.length > 0) {
-          this.#prepareSnapshotImport(integration.added, beforeVersion);
-          const recording = this.#hasEventSubscribers()
-            ? { beforeValues: new Map(), eventStates: new Map() }
-            : undefined;
-          this.#applyRecords(integration.added, recording);
-          if (recording !== undefined) {
-            beforeValues = recording.beforeValues;
-            preparedDiffs = this.#recordedEventDiffs(recording);
-          }
+          ({ beforeValues, preparedDiffs } = this.#applySnapshotImportRecords(
+            integration.added,
+            beforeVersion,
+          ));
         }
       }
     }
@@ -1095,37 +1042,28 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const snapshotSeed = initializeFromSnapshot
       ? ordered.find(({ snapshot }) => snapshot !== undefined)
       : undefined;
-    let rootStore: StateSnapshotStore | undefined;
-    if (
+    const shallowRoot =
       snapshotSeed?.snapshot !== undefined &&
       snapshotSeed.snapshot.shallowRootState.length > 0
-    ) {
-      rootStore = decodeStateSnapshotStore(snapshotSeed.snapshot.shallowRootState);
-      if (rootStore.kind !== "sstable") {
-        throw new Error("shallow snapshot root state must be an SSTable");
-      }
-      const startFrontiers = snapshotSeed.startFrontiers ?? rootStore.frontiers ?? [];
-      const startVersion = snapshotSeed.startVersion ?? new VersionVector();
-      const rootVersion = startVersion.clone();
-      for (const frontier of startFrontiers) {
-        rootVersion.set(frontier.peer, frontier.counter + 1);
-      }
-      this.#shallowStartVersion = startVersion;
-      this.#shallowRootVersion = rootVersion;
-      this.#shallowRootFrontiers = startFrontiers.map((id) => ({ ...id }));
-      this.#shallowRootStore = rootStore;
-      this.#shallowRootEntries = undefined;
-    }
+        ? decodeShallowRootMetadata(
+            snapshotSeed.snapshot.shallowRootState,
+            snapshotSeed.startVersion,
+            snapshotSeed.startFrontiers,
+            false,
+          )
+        : undefined;
+    const rootStore = shallowRoot?.rootStore;
+    this.#installShallowRoot(shallowRoot, undefined);
 
     for (const decoded of ordered) {
       if (decoded !== snapshotSeed) this.#assertImportsNotOutdated(decoded.records);
     }
     const integration = this.#integrateHistory(ordered.flatMap(({ records }) => records));
     const seedChanges = new Set(
-      snapshotSeed?.records.map(({ change }) => changeKey(change.id)) ?? [],
+      snapshotSeed?.records.map(({ change }) => idKey(change.id)) ?? [],
     );
     this.#validateMovableListRefs(
-      integration.added.filter(({ change }) => !seedChanges.has(changeKey(change.id))),
+      integration.added.filter(({ change }) => !seedChanges.has(idKey(change.id))),
     );
     let beforeValues = new Map<string, unknown>();
     let preparedDiffs = new Map<string, Diff>();
@@ -1159,15 +1097,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           this.#applyRecords(forwardRecords);
         }
       } else {
-        this.#prepareSnapshotImport(integration.added, beforeVersion);
-        const recording = this.#hasEventSubscribers()
-          ? { beforeValues: new Map(), eventStates: new Map() }
-          : undefined;
-        this.#applyRecords(integration.added, recording);
-        if (recording !== undefined) {
-          beforeValues = recording.beforeValues;
-          preparedDiffs = this.#recordedEventDiffs(recording);
-        }
+        ({ beforeValues, preparedDiffs } = this.#applySnapshotImportRecords(
+          integration.added,
+          beforeVersion,
+        ));
       }
     }
     this.#nextCounter = this.oplogVersion().get(this.#peer) ?? 0;
@@ -1287,16 +1220,26 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       ],
       restoreVersion,
     );
-    const currentToFromForward = this.#withoutContainers(
+    const currentToFromForward = this.#filterContainerRecords(
       allCurrentToFromForward,
       rebuilds,
+      false,
     );
-    const currentToFromRetreat = this.#withoutContainers(
+    const currentToFromRetreat = this.#filterContainerRecords(
       allCurrentToFromRetreat,
       rebuilds,
+      false,
     );
-    const forwardRecords = this.#withoutContainers(allForwardRecords, rebuilds);
-    const retreatRecords = this.#withoutContainers(allRetreatRecords, rebuilds);
+    const forwardRecords = this.#filterContainerRecords(
+      allForwardRecords,
+      rebuilds,
+      false,
+    );
+    const retreatRecords = this.#filterContainerRecords(
+      allRetreatRecords,
+      rebuilds,
+      false,
+    );
     const useIncrementalTransition =
       this.#canTransitionRecords([...currentToFromRetreat, ...currentToFromForward]) &&
       this.#canTransitionRecords([...retreatRecords, ...forwardRecords]);
@@ -1332,7 +1275,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       let calculated = new Map<string, Diff>();
       let mapKeysAtFrom = new Map<string, Set<string>>();
       let mapKeysAtTo = new Map<string, Set<string>>();
-      let revived: LoroContainer[] = [];
       if (useIncrementalTransition || retreatRecords.length === 0) {
         const recording: EventRecording = {
           beforeValues: new Map(),
@@ -1373,15 +1315,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         mapKeysAtFrom = this.#captureMapKeys(changed);
         this.#rebuildFromHistory(toVersion);
         mapKeysAtTo = this.#captureMapKeys(changed);
-        for (const id of changed) {
-          const container = this.#containers.get(id);
-          if (!(container instanceof LoroMovableList)) continue;
-          const previous = new Set(before.get(id) as unknown[] | undefined);
-          for (const value of container._rawValues()) {
-            if (value instanceof LoroContainer && !previous.has(value))
-              revived.push(value);
-          }
-        }
       }
       materializedVersion = toVersion;
       const hiddenNodes = new Map<LoroTree, Map<string, boolean>>();
@@ -1510,13 +1443,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     if (deletedRanges.length === 0) return false;
 
     const inDeletedRange = (position: number): boolean => {
-      let low = 0;
-      let high = deletedRanges.length;
-      while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (deletedRanges[middle]!.start <= position) low = middle + 1;
-        else high = middle;
-      }
+      const low = lowerBound(
+        deletedRanges.length,
+        (i) => deletedRanges[i]!.start <= position,
+      );
       const range = deletedRanges[low - 1];
       return range !== undefined && position < range.start + range.length;
     };
@@ -1622,19 +1552,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         item.placed = item.movedElement;
         continue;
       }
-      const sourceChildId = diffContainerId(item.value);
-      if (sourceChildId === undefined) {
-        list.insert(target, item.value);
-      } else {
-        const parsed = parseContainerId(sourceChildId);
-        if (parsed.kind === "root") {
-          throw new TypeError("a root container cannot be inserted as a child");
-        }
-        const child = createContainer(
-          codecTypeToPublic(parsed.containerType),
-        ) as Container;
-        containerRemap.set(sourceChildId, list.insertContainer(target, child));
-      }
+      insertListDiffValue(list, target, item.value, containerRemap);
       item.placed = list._state.elementAt(target);
     }
     return true;
@@ -1856,22 +1774,15 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       counts: Fenwick;
     }
     const parents = new Map<string, ParentOrder>();
-    const parentEntry = (parent: CodecId | undefined): ParentOrder => {
-      const key = parentKey(parent);
-      let entry = parents.get(key);
-      if (entry === undefined) {
-        entry = {
-          parent,
-          slots: [],
-          current: [],
-          old: new Map(),
-          new: new Map(),
-          counts: new Fenwick(0),
-        };
-        parents.set(key, entry);
-      }
-      return entry;
-    };
+    const parentEntry = (parent: CodecId | undefined): ParentOrder =>
+      getOrCreate(parents, parentKey(parent), () => ({
+        parent,
+        slots: [],
+        current: [],
+        old: new Map(),
+        new: new Map(),
+        counts: new Fenwick(0),
+      }));
     for (const record of moves) {
       const old = oldParentOf(record.id);
       if (old !== undefined) parentEntry(old.parent);
@@ -1926,13 +1837,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     // Unchanged children of `entry` that sort before `key`.
     const unchangedBefore = (entry: ParentOrder, key: TreeSiblingKey): number => {
-      let low = 0;
-      let high = entry.current.length;
-      while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (compareSiblingKeys(entry.current[middle]!, key) < 0) low = middle + 1;
-        else high = middle;
-      }
+      const low = lowerBound(
+        entry.current.length,
+        (i) => compareSiblingKeys(entry.current[i]!, key) < 0,
+      );
       return tree._childRank(entry.parent, key) - low;
     };
     const indexOf = (entry: ParentOrder, slot: number): number =>
@@ -2008,15 +1916,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     container: LoroContainer,
     hiddenNodes: Map<LoroTree, Map<string, boolean>> = new Map(),
   ): boolean {
-    const hiddenCacheFor = (tree: LoroTree): Map<string, boolean> => {
-      let cache = hiddenNodes.get(tree);
-      if (cache === undefined) hiddenNodes.set(tree, (cache = new Map()));
-      return cache;
-    };
     for (let current: LoroContainer | undefined = container; current !== undefined; ) {
       const id = current._codecId;
-      if (id?.kind === "root" && !isMergeableContainerId(id))
+      if (id?.kind === "root" && !isMergeableContainerId(id)) {
         return this.#roots.has(id.name);
+      }
       if (this._isContainerDeleted(current)) return false;
       const parent = current.parent();
       const binding =
@@ -2025,7 +1929,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       if (
         binding?.kind === "tree" &&
         parent instanceof LoroTree &&
-        this.#isTreeRecordHidden(parent, binding.record, hiddenCacheFor(parent))
+        this.#isTreeRecordHidden(
+          parent,
+          binding.record,
+          getOrCreate(hiddenNodes, parent, () => new Map()),
+        )
       ) {
         return false;
       }
@@ -2173,29 +2081,19 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     if (diff.type === "list" && container instanceof LoroList) {
       const wanted: unknown[] = [];
-      for (const item of diff.diff) if ("insert" in item) wanted.push(...item.insert);
+      for (const item of diff.diff) if ("insert" in item) appendAll(wanted, item.insert);
       const current = container.toArray();
-      const same = (index: number, wantedIndex: number): boolean => {
-        const value = wanted[wantedIndex];
-        const sourceId = diffContainerId(value);
-        const existing = container.get(index);
-        return sourceId === undefined
-          ? !isContainer(existing) && sameDiffValue(existing, value)
-          : isContainer(existing) &&
-              existing.id === (remap.get(sourceId)?.id ?? sourceId);
-      };
-      let prefix = 0;
-      while (prefix < current.length && prefix < wanted.length && same(prefix, prefix)) {
-        prefix += 1;
-      }
-      let suffix = 0;
-      while (
-        suffix < current.length - prefix &&
-        suffix < wanted.length - prefix &&
-        same(current.length - 1 - suffix, wanted.length - 1 - suffix)
-      ) {
-        suffix += 1;
-      }
+      const { prefix, suffix } = diffCommonPrefixSuffix(
+        current,
+        wanted,
+        (existing, value) => {
+          const sourceId = diffContainerId(value);
+          return sourceId === undefined
+            ? !isContainer(existing) && sameDiffValue(existing, value)
+            : isContainer(existing) &&
+                existing.id === (remap.get(sourceId)?.id ?? sourceId);
+        },
+      );
       const middle = wanted.slice(prefix, wanted.length - suffix);
       const delta: Delta<unknown[]>[] = [];
       if (prefix > 0) delta.push({ retain: prefix });
@@ -2317,10 +2215,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       const created = new Set<ContainerID>();
       const byDepth = new Map<number, LoroContainer[]>();
       const schedule = (container: LoroContainer): void => {
-        const depth = containerDepth(container);
-        const bucket = byDepth.get(depth);
-        if (bucket === undefined) byDepth.set(depth, [container]);
-        else bucket.push(container);
+        getOrCreate(byDepth, containerDepth(container), () => []).push(container);
       };
       for (const [id] of entries) schedule(this.#containers.get(id)!);
       for (let depth = 0; byDepth.size > 0; depth += 1) {
@@ -2641,20 +2536,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         container.delete(position, operation.delete);
       } else {
         for (const value of operation.insert) {
-          const sourceChildId = diffContainerId(value);
-          if (sourceChildId === undefined) {
-            container.insert(position, value);
-          } else {
-            const parsed = parseContainerId(sourceChildId);
-            if (parsed.kind === "root") {
-              throw new TypeError("a root container cannot be inserted as a child");
-            }
-            const child = createContainer(
-              codecTypeToPublic(parsed.containerType),
-            ) as Container;
-            const attached = container.insertContainer(position, child);
-            containerRemap.set(sourceChildId, attached);
-          }
+          insertListDiffValue(container, position, value, containerRemap);
           position += 1;
         }
       }
@@ -2674,7 +2556,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const parsed = parseContainerId(sourceId);
     const type = codecTypeToPublic(parsed.containerType);
     if (isMergeableContainerId(parsed)) {
-      const child = ensureMergeableChild(parent, key, type);
+      const child = this._mapEnsureMergeable(parent, key, type);
       remap.set(sourceId, child);
       // In a full-state batch, align the child's state with its hidden state.
       this.#fullStateTargets?.add(child as LoroContainer);
@@ -2805,11 +2687,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   }
 
   frontiersToVV(frontiers: Frontiers): VersionVector {
-    const version = new VersionVector();
-    for (const [peer, counter] of this.#causalVersionAt(frontiers.map(parseOpId))) {
-      version.set(peer, counter);
-    }
-    return version;
+    return this.#causalVersionForKnownFrontiers(frontiers.map(parseOpId));
   }
 
   #versionForExistingFrontiers(frontiers: Frontiers): VersionVector {
@@ -2882,17 +2760,18 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
 
   getChangeAtLamport(peer: PeerIdInput, lamport: number): Change | undefined {
     this.#materializeDeferredHistory();
-    const parsedPeer = parsePeerId(peer);
-    const records = this.#historyByPeer.get(parsedPeer) ?? [];
-    let low = 0;
-    let high = records.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (records[middle]!.change.lamport <= lamport) low = middle + 1;
-      else high = middle;
-    }
-    const record = records[low - 1];
+    const record = this.#recordAtLamport(parsePeerId(peer), lamport);
     return record === undefined ? undefined : publicChange(record.change);
+  }
+
+  #recordAtLamport(peer: bigint, lamport: number): HistoryRecord | undefined {
+    const records = this.#historyByPeer.get(peer);
+    if (records === undefined) return undefined;
+    const index = lowerBound(
+      records.length,
+      (i) => records[i]!.change.lamport <= lamport,
+    );
+    return records[index - 1];
   }
 
   getOpsInChange(id: OpId): JsonOp[] {
@@ -2938,7 +2817,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         if (id.counter < (this.#shallowStartVersion.get(id.peer) ?? 0)) return;
         throw new RangeError(`change ${id.counter}@${id.peer} is unknown`);
       }
-      const key = changeKey(record.change.id);
+      const key = idKey(record.change.id);
       if (visited.has(key)) return;
       for (const dependency of record.change.dependencies) visit(dependency);
       if (stopped || visited.has(key)) return;
@@ -3046,7 +2925,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       counter: change.id.counter - 1,
     });
     return previous !== undefined &&
-      this.#history.get(changeKey(previous.change.id)) === previous &&
+      this.#history.get(idKey(previous.change.id)) === previous &&
       canMergeChanges(previous.change, change, interval)
       ? previous
       : undefined;
@@ -3104,8 +2983,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     // version changes nothing, and it re-attaches when that version is the
     // latest one.
     const currentFrontiers = this.frontiers();
-    if (sameFrontierSet(currentFrontiers, frontiers)) {
-      if (sameFrontierSet(frontiers, this.oplogFrontiers())) {
+    if (frontierSetsEqual(currentFrontiers, frontiers)) {
+      if (frontierSetsEqual(frontiers, this.oplogFrontiers())) {
         this.#checkoutVersion = undefined;
         this.#detached = false;
       }
@@ -3115,34 +2994,14 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const currentVersion = this.version();
     const targetVersion = this.frontiersToVV(frontiers);
     this.#assertVersionNotBeforeShallowRoot(targetVersion);
-    if (sameFrontierSet(currentFrontiers, this.vvToFrontiers(targetVersion))) {
+    if (frontierSetsEqual(currentFrontiers, this.vvToFrontiers(targetVersion))) {
       if (this.#detachedEditing) this.#renewPeerId();
       return;
     }
-    const forwardRecords = this.#recordsInVersionRange(currentVersion, targetVersion);
-    const retreatRecords = this.#recordsInVersionRange(targetVersion, currentVersion);
-    const changed = changedContainerIds([...forwardRecords, ...retreatRecords]);
-    const { beforeValues, preparedDiffs } = this.#transitionTo(
-      currentVersion,
-      targetVersion,
-      retreatRecords,
-      forwardRecords,
-      changed,
-      () => {
-        this.#checkoutVersion = targetVersion;
-        this.#detached = true;
-      },
-    );
-    this.#emit(
-      "checkout",
-      undefined,
-      before,
-      this.#frontiersCodec(),
-      changed,
-      beforeValues,
-      preparedDiffs,
-    );
-    if (this.#detachedEditing) this.#renewPeerId();
+    this.#checkoutVersionTransition(before, currentVersion, targetVersion, () => {
+      this.#checkoutVersion = targetVersion;
+      this.#detached = true;
+    });
   }
 
   detach(): void {
@@ -3157,28 +3016,37 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
 
   checkoutToLatest(): void {
     this.#commit({}, true);
-    const before = this.#frontiersCodec();
-    const wasDetached = this.#detached;
-    const currentVersion = this.version();
-    const latestVersion = this.#historyVersion();
-    const forwardRecords = this.#recordsInVersionRange(currentVersion, latestVersion);
-    const retreatRecords = this.#recordsInVersionRange(latestVersion, currentVersion);
-    const changed = changedContainerIds([...forwardRecords, ...retreatRecords]);
-    const attach = (): void => {
+    if (!this.#detached) {
       this.#checkoutVersion = undefined;
-      this.#detached = false;
-    };
-    if (!wasDetached) {
-      attach();
       return;
     }
+    this.#checkoutVersionTransition(
+      this.#frontiersCodec(),
+      this.version(),
+      this.#historyVersion(),
+      () => {
+        this.#checkoutVersion = undefined;
+        this.#detached = false;
+      },
+    );
+  }
+
+  #checkoutVersionTransition(
+    before: readonly CodecId[],
+    currentVersion: VersionVector,
+    targetVersion: VersionVector,
+    setVersion: () => void,
+  ): void {
+    const forwardRecords = this.#recordsInVersionRange(currentVersion, targetVersion);
+    const retreatRecords = this.#recordsInVersionRange(targetVersion, currentVersion);
+    const changed = changedContainerIds([...forwardRecords, ...retreatRecords]);
     const { beforeValues, preparedDiffs } = this.#transitionTo(
       currentVersion,
-      latestVersion,
+      targetVersion,
       retreatRecords,
       forwardRecords,
       changed,
-      attach,
+      setVersion,
     );
     this.#emit(
       "checkout",
@@ -3221,8 +3089,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         [...forwardRecords, ...retreatRecords],
         current,
       );
-      const retreat = this.#withoutContainers(retreatRecords, rebuilds);
-      const forward = this.#withoutContainers(forwardRecords, rebuilds);
+      const retreat = this.#filterContainerRecords(retreatRecords, rebuilds, false);
+      const forward = this.#filterContainerRecords(forwardRecords, rebuilds, false);
       const plan = this.#planSnapshotStates(
         retreatRecords,
         forwardRecords,
@@ -3352,7 +3220,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       } else if (value instanceof LoroList) {
         value = value.get(parsePathIndex(part));
       } else if (value instanceof LoroTree) {
-        value = treeNodeAtPath(value, undefined, part);
+        value = treeNodeAtPath(value, part);
       } else if (value instanceof LoroTreeNode) {
         const index = parseOptionalPathIndex(part);
         value = index === undefined ? value.data.get(part) : value._childAt(index);
@@ -3408,27 +3276,16 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const target = container._sequence.findById(id);
     if (target === undefined) return undefined;
     const publicOffset = (element: SequenceElement): number =>
-      container instanceof LoroText
-        ? (container._sequence.visibleMetricOffsetOf(element as TextElement, "utf16") ??
-          0)
-        : (container._sequence.visibleIndexOf(element) ?? 0);
+      container._sequence.visibleIndexOf(element) ?? 0;
     if (!target.deleted) {
       const offset = publicOffset(target);
       return {
-        offset:
-          offset +
-          (cursor.side() === 1
-            ? container instanceof LoroText
-              ? (target.value as string).length
-              : 1
-            : 0),
+        offset: offset + (cursor.side() === 1 ? 1 : 0),
         side: cursor.side(),
       };
     }
 
-    const next = container._sequence.nextVisible(target as never) as
-      | SequenceElement
-      | undefined;
+    const next = container._sequence.nextVisible(target);
     if (next !== undefined) {
       const offset = publicOffset(next);
       return {
@@ -3437,7 +3294,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         update: new Cursor(container.id, next.id, -1, offset),
       };
     }
-    const previous = container._sequence.previousVisible(target as never);
+    const previous = container._sequence.previousVisible(target);
     if (previous !== undefined) {
       return {
         offset: publicLength,
@@ -3486,16 +3343,16 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     container: LoroContainer,
     listener: (event: LoroEventBatch) => void,
   ): Subscription {
-    let listeners = this.#containerSubscribers.get(container.id);
-    if (listeners === undefined) {
-      listeners = new Set();
-      this.#containerSubscribers.set(container.id, listeners);
-    }
+    const listeners = getOrCreate(
+      this.#containerSubscribers,
+      container.id,
+      () => new Set(),
+    );
     listeners.add(listener);
     return () => {
-      listeners!.delete(listener);
+      listeners.delete(listener);
       if (
-        listeners!.size === 0 &&
+        listeners.size === 0 &&
         this.#containerSubscribers.get(container.id) === listeners
       ) {
         this.#containerSubscribers.delete(container.id);
@@ -3813,20 +3670,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         }
         return;
       case "future":
-        if (
-          container instanceof LoroCounter &&
-          (content.value.type === "double" || content.value.type === "i64")
-        ) {
-          container.increment(
-            -(content.value.type === "double"
-              ? content.value.value
-              : Number(content.value.value)),
-          );
-        } else if (
-          container instanceof LoroCounter &&
-          content.value.type === "delta-int"
-        ) {
-          container.increment(-content.value.value);
+        if (container instanceof LoroCounter) {
+          const delta = counterDelta(content);
+          if (delta !== undefined) container.increment(-delta);
         }
         return;
       case "text-mark": {
@@ -3967,7 +3813,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     if (content.type !== "map-insert" && content.type !== "map-delete") return;
     const writer = operationWriter(record.change, operation);
     const current = map._entries.get(content.key);
-    if (current === undefined || compareWriter(current.writer, writer) !== 0) return;
+    if (current === undefined || compareWriters(current.writer, writer) !== 0) return;
 
     const previous = this.#previousMapOperation(operation.container, content.key, writer);
     if (previous === undefined || previous.operation.content.type === "map-delete") {
@@ -4120,7 +3966,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     if (operations === undefined) return undefined;
     const previous = operations.byWriter.at(
       operations.byWriter._lowerBoundBy((operation) =>
-        compareWriter(operation.writer, before),
+        compareWriters(operation.writer, before),
       ) - 1,
     );
     return previous === undefined
@@ -4143,7 +3989,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     const writer = operationWriter(record.change, operation);
     const node = tree._nodes.get(formatTreeId(content.subject));
-    if (node === undefined || compareWriter(node.writer, writer) !== 0) return;
+    if (node === undefined || compareWriters(node.writer, writer) !== 0) return;
     const previous = this.#ensureTreeMoves(tree, this.version()).beforeMove({
       peer: record.change.id.peer,
       counter: operation.counter,
@@ -4198,6 +4044,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     type: ContainerType,
     overwrite = false,
   ): Container {
+    container._ensureHydrated();
     const parentId = container._codecId;
     if (parentId === undefined || container._doc !== this) {
       throw new Error("cannot ensure a mergeable child on a detached map");
@@ -4279,7 +4126,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       this.#deleteMovableElements(container, position, length);
       return;
     }
-    this.#deleteSequenceRuns(container, position, length, "list-delete");
+    this.#deleteSequenceRuns(container, position, length);
   }
 
   /**
@@ -4454,7 +4301,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
     // Rust's mov_with_txn: moving a node to where it already is records nothing.
     const record = tree._nodes.get(target)!;
-    if (!record.deleted && sameOptionalCodecId(record.parent, parentId)) {
+    if (!record.deleted && sameOptionalId(record.parent, parentId)) {
       const current = tree._indexOf(record);
       const siblings = tree._childCount(parentId);
       if (current === (index ?? siblings - 1)) return;
@@ -4661,7 +4508,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       pending,
       container,
       operation,
-      pending.keys,
       pending.id,
       causalVersion,
     );
@@ -4687,7 +4533,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     recording: EventRecording,
     container: LoroContainer,
     operation: DecodedOperation,
-    keys: readonly string[],
     changeId: CodecId,
     causalVersion: CausalVersion,
     force = false,
@@ -4707,13 +4552,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           if (first === undefined || first.deleted) return;
           const position = container._sequence.visibleMetricOffsetOf(first, "utf16");
           if (position === undefined) return;
-          const attributes = Object.fromEntries(
-            [...container._attributesAt(first)].map(([key, value]) => [
-              key,
-              runtimeValueToJson(value) as Value,
-            ]),
+          state.diff.insertText(
+            position,
+            content.value,
+            textElementAttributes(container, first),
           );
-          state.diff.insertText(position, content.value, attributes);
         };
       }
       if (content.type === "text-delete") {
@@ -4774,18 +4617,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
     } else if (container instanceof LoroMap) {
       if (content.type === "map-insert" || content.type === "map-delete") {
-        const state = this.#mapEventState(recording, container);
-        if (!state.originals.has(content.key)) {
-          const record = container._entries.get(content.key);
-          state.originals.set(content.key, {
-            present: record !== undefined,
-            visible: record !== undefined && !record.deleted,
-            value:
-              record === undefined || record.deleted
-                ? undefined
-                : cloneRuntimeValue(record.value),
-          });
-        }
+        this.#recordMapEventOriginal(recording, container, content.key);
         return undefined;
       }
     } else if (container instanceof LoroTree) {
@@ -4794,26 +4626,15 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         content.type === "tree-move" ||
         content.type === "tree-delete"
       ) {
-        const state = this.#treeEventState(recording, container);
-        const id = formatTreeId(content.subject);
-        if (!state.originals.has(id)) {
-          const record = container._nodes.get(id);
-          state.originals.set(
-            id,
-            record === undefined || record.deleted
-              ? undefined
-              : this.#treeEventNode(container, record),
-          );
-        }
+        this.#recordTreeEventOriginal(
+          this.#treeEventOriginals(recording, container),
+          container,
+          formatTreeId(content.subject),
+        );
         return undefined;
       }
     } else if (container instanceof LoroCounter) {
-      if (!recording.eventStates.has(container.id)) {
-        recording.eventStates.set(container.id, {
-          kind: "counter",
-          before: container.value,
-        });
-      }
+      this.#recordCounterEventOriginal(recording, container);
       return undefined;
     }
 
@@ -4823,22 +4644,31 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     return undefined;
   }
 
+  #eventState<K extends PendingEventState["kind"]>(
+    recording: EventRecording,
+    container: LoroContainer,
+    kind: K,
+    create: () => Extract<PendingEventState, { kind: K }>,
+  ): Extract<PendingEventState, { kind: K }> {
+    const existing = recording.eventStates.get(container.id);
+    if (existing !== undefined) {
+      if (existing.kind !== kind) throw new Error("event state kind changed");
+      return existing as Extract<PendingEventState, { kind: K }>;
+    }
+    const state = create();
+    recording.eventStates.set(container.id, state);
+    return state;
+  }
+
   #sequenceEventState(
     recording: EventRecording,
     container: LoroText | LoroList,
     kind: "text" | "list",
   ): Extract<PendingEventState, { kind: "sequence" }> {
-    const existing = recording.eventStates.get(container.id);
-    if (existing !== undefined) {
-      if (existing.kind !== "sequence") throw new Error("event state kind changed");
-      return existing;
-    }
-    const state = {
-      kind: "sequence" as const,
+    return this.#eventState(recording, container, "sequence", () => ({
+      kind: "sequence",
       diff: new SequenceEventDiff(kind, container.length),
-    };
-    recording.eventStates.set(container.id, state);
-    return state;
+    }));
   }
 
   #movableEvents(recording: EventRecording, list: LoroMovableList): MovableListEvents {
@@ -4849,41 +4679,53 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     };
   }
 
-  #mapEventState(
-    recording: EventRecording,
-    container: LoroMap,
-  ): Extract<PendingEventState, { kind: "map" }> {
-    const existing = recording.eventStates.get(container.id);
-    if (existing !== undefined) {
-      if (existing.kind !== "map") throw new Error("event state kind changed");
-      return existing;
-    }
-    const state = {
-      kind: "map" as const,
-      originals: new Map<
-        string,
-        { present: boolean; visible: boolean; value: unknown }
-      >(),
-    };
-    recording.eventStates.set(container.id, state);
-    return state;
+  #recordMapEventOriginal(recording: EventRecording, map: LoroMap, key: string): void {
+    const state = this.#eventState(recording, map, "map", () => ({
+      kind: "map",
+      originals: new Map(),
+    }));
+    if (state.originals.has(key)) return;
+    const record = map._entries.get(key);
+    state.originals.set(key, {
+      present: record !== undefined,
+      visible: record !== undefined && !record.deleted,
+      value:
+        record === undefined || record.deleted
+          ? undefined
+          : cloneRuntimeValue(record.value),
+    });
   }
 
-  #treeEventState(
+  #treeEventOriginals(
     recording: EventRecording,
-    container: LoroTree,
-  ): Extract<PendingEventState, { kind: "tree" }> {
-    const existing = recording.eventStates.get(container.id);
-    if (existing !== undefined) {
-      if (existing.kind !== "tree") throw new Error("event state kind changed");
-      return existing;
-    }
-    const state = {
-      kind: "tree" as const,
-      originals: new Map<TreeID, TreeEventNode | undefined>(),
-    };
-    recording.eventStates.set(container.id, state);
-    return state;
+    tree: LoroTree,
+  ): Map<TreeID, TreeEventNode | undefined> {
+    return this.#eventState(recording, tree, "tree", () => ({
+      kind: "tree",
+      originals: new Map(),
+    })).originals;
+  }
+
+  #recordTreeEventOriginal(
+    originals: Map<TreeID, TreeEventNode | undefined>,
+    tree: LoroTree,
+    id: TreeID,
+  ): void {
+    if (originals.has(id)) return;
+    const record = tree._nodes.get(id);
+    originals.set(
+      id,
+      record === undefined || record.deleted
+        ? undefined
+        : this.#treeEventNode(tree, record),
+    );
+  }
+
+  #recordCounterEventOriginal(recording: EventRecording, counter: LoroCounter): void {
+    this.#eventState(recording, counter, "counter", () => ({
+      kind: "counter",
+      before: counter.value,
+    }));
   }
 
   #treeEventNode(tree: LoroTree, record: TreeNodeRecord): TreeEventNode {
@@ -4992,16 +4834,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     };
   }
 
-  #deleteSequenceRuns(
-    container: LoroList,
-    position: number,
-    length: number,
-    type: "list-delete" | "movable-list-delete",
-  ): void {
+  #deleteSequenceRuns(container: LoroList, position: number, length: number): void {
     for (const run of container._sequence.visibleIdRuns(position, position + length)) {
       this.#appendAndApply(
         container,
-        { type, position, length: BigInt(run.length), startId: run.start },
+        { type: "list-delete", position, length: BigInt(run.length), startId: run.start },
         run.length,
       );
     }
@@ -5086,16 +4923,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   }
 
   #encodeRuntimeValue(value: unknown, pending: PendingChange): ChangeLoroValue {
-    if (value == null) return { type: "null" };
-    if (typeof value === "boolean") return { type: "bool", value };
-    if (typeof value === "number") {
-      if (!Number.isFinite(value)) throw new TypeError("Loro numbers must be finite");
-      return Number.isSafeInteger(value)
-        ? { type: "i64", value: BigInt(value) }
-        : { type: "double", value };
-    }
-    if (typeof value === "string") return { type: "string", value };
-    if (value instanceof Uint8Array) return { type: "binary", value: value.slice() };
+    const primitive = encodePrimitiveValue(value, "Loro numbers must be finite");
+    if (primitive !== undefined) return primitive;
     if (Array.isArray(value)) {
       return {
         type: "list",
@@ -5110,8 +4939,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
       return {
         type: "map",
-        value: Object.entries(value).map(([key, item]) => [
-          BigInt(registerKey(pending, key)),
+        value: Object.entries(value!).map(([key, item]) => [
+          BigInt(internIndex(pending.keys, pending.keyIndices, key)),
           this.#encodeRuntimeValue(item, pending),
         ]),
       };
@@ -5125,43 +4954,14 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     operationId: CodecId,
     parent: LoroContainer,
   ): RuntimeValue {
-    switch (value.type) {
-      case "null":
-        return null;
-      case "bool":
-        return value.value;
-      case "i64":
-        return Number(value.value);
-      case "double":
-        return value.value;
-      case "string":
-        return value.value;
-      case "binary":
-        return value.value.slice();
-      case "list":
-        return value.value.map((item, index) =>
-          this.#decodeRuntimeValue(
-            item,
-            keys,
-            { peer: operationId.peer, counter: operationId.counter + index },
-            parent,
-          ),
-        );
-      case "map":
-        return Object.fromEntries(
-          value.value.map(([keyIndex, item]) => {
-            const key = keys[Number(keyIndex)];
-            if (key === undefined)
-              throw new Error("change value map key index is out of range");
-            return [key, this.#decodeRuntimeValue(item, keys, operationId, parent)];
-          }),
-        );
-      case "container-type": {
-        const containerType = containerTypeFromRawByte(value.value);
-        const id: CodecContainerId = { kind: "normal", ...operationId, containerType };
-        return this.#getOrCreateContainer(id, parent);
-      }
-    }
+    return decodeChangeLoroValue<RuntimeValue>(
+      value,
+      keys,
+      operationId,
+      (bytes) => bytes.slice(),
+      (id) => this.#getOrCreateContainer(id, parent),
+      () => new Error("change value map key index is out of range"),
+    );
   }
 
   #applyOperation(
@@ -5209,7 +5009,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       case "map-delete":
         (container as LoroMap)._applyDelete(content.key, writer);
         return;
-      case "movable-list-insert": {
+      case "movable-list-insert":
+      case "list-insert": {
         const values = content.values.map((value, index) =>
           this.#decodeRuntimeValue(
             value,
@@ -5218,14 +5019,27 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             container,
           ),
         );
-        (container as LoroMovableList)._state.applyInsert(
-          content.position,
-          values,
-          operationId,
-          lamport,
-          causalVersion,
-          movableEvents,
-        );
+        if (content.type === "movable-list-insert") {
+          (container as LoroMovableList)._state.applyInsert(
+            content.position,
+            values,
+            operationId,
+            lamport,
+            causalVersion,
+            movableEvents,
+          );
+        } else {
+          (container as LoroList)._insertFugue(
+            content.position,
+            values,
+            values.map((_, index) => ({
+              peer: operationId.peer,
+              counter: operationId.counter + index,
+            })),
+            values.map((_, index) => lamport + index),
+            causalVersion,
+          );
+        }
         return;
       }
       case "movable-list-delete":
@@ -5236,27 +5050,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           movableEvents,
         );
         return;
-      case "list-insert": {
-        const values = content.values.map((value, index) =>
-          this.#decodeRuntimeValue(
-            value,
-            keys,
-            { peer: operationId.peer, counter: operationId.counter + index },
-            container,
-          ),
-        );
-        (container as LoroList)._insertFugue(
-          content.position,
-          values,
-          values.map((_, index) => ({
-            peer: operationId.peer,
-            counter: operationId.counter + index,
-          })),
-          values.map((_, index) => lamport + index),
-          causalVersion,
-        );
-        return;
-      }
       case "list-delete":
         (container as LoroList)._deleteIdSpan(
           content.startId,
@@ -5343,14 +5136,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
       case "future":
         if (container instanceof LoroCounter) {
-          if (content.value.type === "double" || content.value.type === "i64") {
-            container._value +=
-              content.value.type === "double"
-                ? content.value.value
-                : Number(content.value.value);
-          } else if (content.value.type === "delta-int") {
-            container._value += content.value.value;
-          }
+          const delta = counterDelta(content);
+          if (delta !== undefined) container._value += delta;
         }
     }
   }
@@ -5454,42 +5241,47 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
   }
 
-  #readChangeBlock(bytes: Uint8Array): HistoryRecord[] {
-    const block = decodeChangeBlock(bytes);
-    return block.changes.map((change) => ({ change, keys: block.keys }));
+  #applySnapshotImportRecords(
+    records: readonly HistoryRecord[],
+    version: VersionVector,
+  ): { beforeValues: Map<string, unknown>; preparedDiffs: Map<string, Diff> } {
+    this.#prepareSnapshotImport(records, version);
+    const recording = this.#hasEventSubscribers()
+      ? { beforeValues: new Map(), eventStates: new Map() }
+      : undefined;
+    this.#applyRecords(records, recording);
+    return {
+      beforeValues: recording?.beforeValues ?? new Map(),
+      preparedDiffs:
+        recording === undefined ? new Map() : this.#recordedEventDiffs(recording),
+    };
+  }
+
+  #installShallowRoot(
+    shallowRoot: ShallowRootMetadata | undefined,
+    rootEntries: Map<string, StateSnapshotContainerEntry> | undefined,
+  ): void {
+    if (shallowRoot === undefined) return;
+    this.#shallowStartVersion = shallowRoot.startVersion;
+    this.#shallowRootVersion = shallowRoot.rootVersion;
+    this.#shallowRootFrontiers = shallowRoot.rootFrontiers;
+    this.#shallowRootStore = shallowRoot.rootStore;
+    this.#shallowRootEntries = rootEntries;
   }
 
   #decodeImportData(parsed: ParsedDocument): DecodedImportData {
     if (parsed.mode === EncodeMode.FastUpdates) {
       return {
         mode: parsed.mode,
-        records: decodeFastUpdatesBody(parsed.body).flatMap((block) =>
-          this.#readChangeBlock(block),
-        ),
+        records: decodeFastUpdatesBody(parsed.body).flatMap(decodeHistoryRecordBlock),
       };
     }
 
     const snapshot = decodeFastSnapshotBody(parsed.body);
-    const records: HistoryRecord[] = [];
-    let startVersion: VersionVector | undefined;
-    let startFrontiers: CodecId[] | undefined;
-    let endVersion: VersionVector | undefined;
-    for (const entry of decodeSstable(snapshot.oplog)) {
-      if (bytesEqual(entry.key, VERSION_KEY)) {
-        endVersion = versionVectorFromCodec(decodePostcardVersionVector(entry.value));
-      } else if (bytesEqual(entry.key, START_VERSION_KEY)) {
-        startVersion = versionVectorFromCodec(decodePostcardVersionVector(entry.value));
-      } else if (bytesEqual(entry.key, START_FRONTIERS_KEY)) {
-        startFrontiers = decodePostcardFrontiers(entry.value);
-      } else if (entry.key.length === 12) {
-        const expected = decodeChangeBlockKey(entry.key);
-        const block = this.#readChangeBlock(entry.value);
-        if (block[0] !== undefined && !idsEqual(block[0].change.id, expected)) {
-          throw new Error("snapshot change key does not match its block");
-        }
-        records.push(...block);
-      }
-    }
+    const { startVersion, startFrontiers, endVersion, records } = parseOplogSstable(
+      decodeSstable(snapshot.oplog),
+      { decodeRecords: true, validateKeys: true },
+    );
     return {
       mode: parsed.mode,
       records,
@@ -5507,7 +5299,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const added: HistoryRecord[] = [];
     const addedRecordIndices = new Map<HistoryRecord, number>();
     for (const record of records) {
-      const key = changeKey(record.change.id);
+      const key = idKey(record.change.id);
       const knownEnd = Math.max(
         this.#shallowStartVersion.get(record.change.id.peer) ?? 0,
         this.#deferredSnapshotHistory?.endVersion.get(record.change.id.peer) ?? 0,
@@ -5533,7 +5325,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       )) {
         let record = pendingRecord;
         let change = record.change;
-        let key = changeKey(change.id);
+        let key = idKey(change.id);
         const knownEnd = version.get(change.id.peer) ?? 0;
         const changeEnd = change.id.counter + changeLength(change);
         if (change.id.counter < knownEnd) {
@@ -5551,7 +5343,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             ),
           };
           change = record.change;
-          key = changeKey(change.id);
+          key = idKey(change.id);
           this.#pendingHistory.set(key, record);
           promoted = true;
         }
@@ -5611,9 +5403,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     imported: readonly HistoryRecord[],
     pending: readonly HistoryRecord[],
   ): void {
-    const pendingChanges = new Set(pending.map(({ change }) => changeKey(change.id)));
+    const pendingChanges = new Set(pending.map(({ change }) => idKey(change.id)));
     for (const { change } of imported) {
-      if (!pendingChanges.has(changeKey(change.id))) continue;
+      if (!pendingChanges.has(idKey(change.id))) continue;
       for (const operation of change.operations) {
         const id = operation.container;
         if (id.kind === "root" && !isMergeableContainerId(id))
@@ -5698,7 +5490,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
                 recording,
                 container,
                 operation,
-                keys,
                 change.id,
                 causalVersion,
                 true,
@@ -5741,9 +5532,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       start: CodecId,
       length: number,
     ): void => {
-      const runs = requiredRuns.get(container);
-      if (runs === undefined) requiredRuns.set(container, [{ start, length }]);
-      else runs.push({ start, length });
+      getOrCreate(requiredRuns, container, () => []).push({ start, length });
     };
     for (const { change } of records) {
       const causalVersion = this.#causalVersionAt(change.dependencies);
@@ -5757,12 +5546,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           content.type === "movable-list-set"
         ) {
           if (!(container instanceof LoroMovableList)) return false;
-          let ops = movableOps.get(container);
-          if (ops === undefined) {
-            ops = [];
-            movableOps.set(container, ops);
-          }
-          ops.push(movableTransitionOp(change, operation));
+          getOrCreate(movableOps, container, () => []).push(
+            movableTransitionOp(change, operation),
+          );
         } else if (content.type === "text-mark" || content.type === "text-mark-end") {
           // Transitions toggle the style anchors like inserted text; the style
           // covered its range when its end anchor was applied.
@@ -5850,44 +5636,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const mapKeys = new Map<LoroMap, Set<string>>();
     const treeSubjects = new Map<LoroTree, Map<string, CodecId>>();
     const counters = new Map<LoroCounter, number>();
-    const sequenceElements = (container: LoroList | LoroText): SequenceElementSet => {
-      let elements = sequences.get(container);
-      if (elements === undefined) {
-        elements = new SequenceElementSet();
-        sequences.set(container, elements);
-      }
-      return elements;
-    };
-    const addTextAttributeRuns = (
-      container: LoroText,
-      key: string,
-      runs: readonly SequenceIdRun[],
-    ): void => {
-      let keys = textAttributeRuns.get(container);
-      if (keys === undefined) {
-        keys = new Map();
-        textAttributeRuns.set(container, keys);
-      }
-      const existing = keys.get(key);
-      if (existing === undefined) keys.set(key, [...runs]);
-      else existing.push(...runs);
-    };
-    const addBulkSequenceRemovals = (
-      container: LoroList | LoroText,
-      runs: readonly SequenceIdRun[],
-    ): void => {
-      const existing = bulkSequenceRemovals.get(container);
-      if (existing === undefined) bulkSequenceRemovals.set(container, [...runs]);
-      else existing.push(...runs);
-    };
-    const addBulkSequenceRestorations = (
-      container: LoroList | LoroText,
-      runs: readonly SequenceIdRun[],
-    ): void => {
-      const existing = bulkSequenceRestorations.get(container);
-      if (existing === undefined) bulkSequenceRestorations.set(container, [...runs]);
-      else existing.push(...runs);
-    };
     const collect = (records: readonly HistoryRecord[], direction: -1 | 1): void => {
       for (const { change } of records) {
         const causalVersion = this.#causalVersionAt(change.dependencies);
@@ -5911,17 +5659,17 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
                 counter: operation.counter - 1,
               });
               if (style !== undefined) {
-                addTextAttributeRuns(text, style.key, text._styleMemberRuns(style));
+                const keys = getOrCreate(textAttributeRuns, text, () => new Map());
+                getOrCreate(keys, style.key, () => []).push(
+                  ...text._styleMemberRuns(style),
+                );
               }
             }
           }
           if (container instanceof LoroMovableList) {
-            let ops = movableOps.get(container);
-            if (ops === undefined) {
-              ops = [];
-              movableOps.set(container, ops);
-            }
-            ops.push(movableTransitionOp(change, operation));
+            getOrCreate(movableOps, container, () => []).push(
+              movableTransitionOp(change, operation),
+            );
           } else if (
             content.type === "text-insert" ||
             content.type === "text-mark" ||
@@ -5946,11 +5694,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               ((recording === undefined || anchor) &&
                 sequence.canShowIdRunsAt(insertedRuns, target))
             ) {
-              if (direction === -1) {
-                addBulkSequenceRemovals(sequenceContainer, insertedRuns);
-              } else {
-                addBulkSequenceRestorations(sequenceContainer, insertedRuns);
-              }
+              const targetRuns =
+                direction === -1 ? bulkSequenceRemovals : bulkSequenceRestorations;
+              appendAll(
+                getOrCreate(targetRuns, sequenceContainer, () => []),
+                insertedRuns,
+              );
               causalVersion.set(
                 change.id.peer,
                 Math.max(
@@ -5960,7 +5709,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               );
               continue;
             }
-            const elements = sequenceElements(sequenceContainer);
+            const elements = getOrCreate(
+              sequences,
+              sequenceContainer,
+              () => new SequenceElementSet(),
+            );
             for (let offset = 0; offset < operation.length; offset += 1) {
               // A container rebuilt from its snapshot state lacks the elements
               // that the snapshot had already deleted.
@@ -5982,11 +5735,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               (recording === undefined &&
                 sequenceContainer._sequence.canShowIdRunsAt(deletedRuns, target))
             ) {
-              if (direction === 1) {
-                addBulkSequenceRemovals(sequenceContainer, deletedRuns);
-              } else {
-                addBulkSequenceRestorations(sequenceContainer, deletedRuns);
-              }
+              const targetRuns =
+                direction === 1 ? bulkSequenceRemovals : bulkSequenceRestorations;
+              appendAll(
+                getOrCreate(targetRuns, sequenceContainer, () => []),
+                deletedRuns,
+              );
               causalVersion.set(
                 change.id.peer,
                 Math.max(
@@ -5996,7 +5750,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               );
               continue;
             }
-            const elements = sequenceElements(sequenceContainer);
+            const elements = getOrCreate(
+              sequences,
+              sequenceContainer,
+              () => new SequenceElementSet(),
+            );
             for (const element of sequenceContainer._sequence.elementsDeletedBy(
               change.id.peer,
               operation.counter,
@@ -6005,25 +5763,16 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               elements.add(element);
             }
           } else if (content.type === "map-insert" || content.type === "map-delete") {
-            const map = container as LoroMap;
-            let keys = mapKeys.get(map);
-            if (keys === undefined) {
-              keys = new Set();
-              mapKeys.set(map, keys);
-            }
-            keys.add(content.key);
+            getOrCreate(mapKeys, container as LoroMap, () => new Set()).add(content.key);
           } else if (
             content.type === "tree-create" ||
             content.type === "tree-move" ||
             content.type === "tree-delete"
           ) {
-            const tree = container as LoroTree;
-            let subjects = treeSubjects.get(tree);
-            if (subjects === undefined) {
-              subjects = new Map();
-              treeSubjects.set(tree, subjects);
-            }
-            subjects.set(idKey(content.subject), content.subject);
+            getOrCreate(treeSubjects, container as LoroTree, () => new Map()).set(
+              idKey(content.subject),
+              content.subject,
+            );
           } else if (content.type === "future") {
             const counter = container as LoroCounter;
             counters.set(
@@ -6047,7 +5796,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     if (recording !== undefined) {
       for (const [container, runs] of [...bulkSequenceRemovals]) {
         if (!sequences.has(container)) continue;
-        const elements = sequenceElements(container);
+        const elements = getOrCreate(
+          sequences,
+          container,
+          () => new SequenceElementSet(),
+        );
         for (const run of runs) {
           for (let offset = 0; offset < run.length; offset += 1) {
             const element = container._sequence.findById({
@@ -6068,13 +5821,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     ): boolean =>
       !includes(element.id) || container._sequence.someDeletion(element, includes);
     const styleVersion =
-      target.compare(this.#historyVersion()) === 0
-        ? undefined
-        : new Map(
-            target
-              ._codecEntriesUnsorted()
-              .map(({ peer, counter }) => [peer, counter] as const),
-          );
+      target.compare(this.#historyVersion()) === 0 ? undefined : versionMap(target);
     for (const [text, keys] of textAttributeRuns) {
       const state = this.#sequenceEventState(recording!, text, "text");
       const removedRuns = [
@@ -6170,13 +5917,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             textElement,
             "utf16",
           )!;
-          const attributes = Object.fromEntries(
-            [...container._attributesAt(textElement)].map(([key, value]) => [
-              key,
-              runtimeValueToJson(value) as Value,
-            ]),
+          state.diff.insertText(
+            position,
+            textElement.value,
+            textElementAttributes(container, textElement),
           );
-          state.diff.insertText(position, textElement.value, attributes);
         } else {
           const position = container._sequence.visibleIndexOf(element)!;
           state.diff.insertList(position, [cloneRuntimeValue(element.value)]);
@@ -6211,20 +5956,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     for (const [map, keys] of mapKeys) {
       const history = this.#mapOperationHistory.get(map.id);
       for (const key of keys) {
-        if (recording !== undefined) {
-          const state = this.#mapEventState(recording, map);
-          if (!state.originals.has(key)) {
-            const record = map._entries.get(key);
-            state.originals.set(key, {
-              present: record !== undefined,
-              visible: record !== undefined && !record.deleted,
-              value:
-                record === undefined || record.deleted
-                  ? undefined
-                  : cloneRuntimeValue(record.value),
-            });
-          }
-        }
+        if (recording !== undefined) this.#recordMapEventOriginal(recording, map, key);
         const indexed = latestIncludedOperation(history?.get(key), target);
         if (indexed === undefined) {
           // The winner at `target` may be a root-time op trimmed from a shallow
@@ -6270,12 +6002,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
 
     for (const [counter, adjustment] of counters) {
-      if (recording !== undefined && !recording.eventStates.has(counter.id)) {
-        recording.eventStates.set(counter.id, {
-          kind: "counter",
-          before: counter.value,
-        });
-      }
+      if (recording !== undefined) this.#recordCounterEventOriginal(recording, counter);
       counter._value += adjustment;
     }
   }
@@ -6403,19 +6130,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     recording?: EventRecording,
   ): void {
     const originals =
-      recording === undefined
-        ? undefined
-        : this.#treeEventState(recording, tree).originals;
+      recording === undefined ? undefined : this.#treeEventOriginals(recording, tree);
     // Capture every old sibling index before writing any new placements.
     for (const key of changed) {
-      const record = tree._nodes.get(key);
-      if (originals !== undefined && !originals.has(key as TreeID)) {
-        originals.set(
-          key as TreeID,
-          record === undefined || record.deleted
-            ? undefined
-            : this.#treeEventNode(tree, record),
-        );
+      if (originals !== undefined) {
+        this.#recordTreeEventOriginal(originals, tree, key as TreeID);
       }
     }
     for (const key of changed) {
@@ -6539,11 +6258,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     for (const { change } of records) {
       for (const operation of change.operations) {
         const key = this.#containerKey(operation.container);
-        let container = touched.get(key);
-        if (container === undefined) {
-          container = { id: operation.container, firstCounters: new Map() };
-          touched.set(key, container);
-        }
+        const container = getOrCreate(touched, key, () => ({
+          id: operation.container,
+          firstCounters: new Map(),
+        }));
         const first = container.firstCounters.get(change.id.peer);
         if (first === undefined || operation.counter < first) {
           container.firstCounters.set(change.id.peer, operation.counter);
@@ -6615,23 +6333,14 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         this.#hydrateContainerState(container, root.wrapper.state, true);
       }
       for (const record of this.#containerHistoryRecords(key)) {
-        const { change } = record;
-        const length = changeLength(change);
-        const start = Math.max(
-          0,
-          (this.#shallowRootVersion.get(change.id.peer) ?? 0) - change.id.counter,
+        const sliced = sliceRecordToVersionRange(
+          record,
+          this.#shallowRootVersion,
+          version,
         );
-        const end = Math.min(
-          length,
-          (version.get(change.id.peer) ?? 0) - change.id.counter,
-        );
-        if (start >= end) continue;
-        this.#applyChange(
-          start === 0 && end === length ? change : sliceChange(change, start, end),
-          record.keys,
-          undefined,
-          { key, container },
-        );
+        if (sliced !== undefined) {
+          this.#applyChange(sliced.change, sliced.keys, undefined, { key, container });
+        }
       }
       same =
         snapshotMovable === undefined
@@ -6718,23 +6427,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
     }
     for (const record of records) {
-      const { change } = record;
-      const length = changeLength(change);
-      const start = Math.max(
-        0,
-        (entry.version.get(change.id.peer) ?? 0) - change.id.counter,
-      );
-      const end = Math.min(
-        length,
-        (version.get(change.id.peer) ?? 0) - change.id.counter,
-      );
-      if (start >= end) continue;
-      this.#applyChange(
-        start === 0 && end === length ? change : sliceChange(change, start, end),
-        record.keys,
-        undefined,
-        { key, container },
-      );
+      const sliced = sliceRecordToVersionRange(record, entry.version, version);
+      if (sliced !== undefined) {
+        this.#applyChange(sliced.change, sliced.keys, undefined, { key, container });
+      }
     }
     if (container instanceof LoroText) {
       container._setStyleVersion(
@@ -6822,8 +6518,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     ] as const) {
       if (group.size === 0) continue;
       this.#applyVersionTransition(
-        this.#onlyContainers(retreat, group),
-        this.#onlyContainers(forward, group),
+        this.#filterContainerRecords(retreat, group, true),
+        this.#filterContainerRecords(forward, group, true),
         target,
         groupRecording,
       );
@@ -6855,31 +6551,17 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     return values;
   }
 
-  /** `records` with only the operations on `containers`. */
-  #onlyContainers(
+  /** `records` filtered to operations inside (or outside) `containers`. */
+  #filterContainerRecords(
     records: readonly HistoryRecord[],
     containers: ReadonlySet<string>,
+    include: boolean,
   ): HistoryRecord[] {
-    return records.flatMap((record) => {
-      const operations = record.change.operations.filter((operation) =>
-        containers.has(this.#containerKey(operation.container)),
-      );
-      if (operations.length === record.change.operations.length) return [record];
-      return operations.length === 0
-        ? []
-        : [{ ...record, change: { ...record.change, operations } }];
-    });
-  }
-
-  /** `records` without the operations on `containers`. */
-  #withoutContainers(
-    records: readonly HistoryRecord[],
-    containers: ReadonlySet<string>,
-  ): HistoryRecord[] {
-    if (containers.size === 0) return records as HistoryRecord[];
+    if (containers.size === 0) return include ? [] : (records as HistoryRecord[]);
     return records.flatMap((record) => {
       const operations = record.change.operations.filter(
-        (operation) => !containers.has(this.#containerKey(operation.container)),
+        (operation) =>
+          containers.has(this.#containerKey(operation.container)) === include,
       );
       if (operations.length === record.change.operations.length) return [record];
       return operations.length === 0
@@ -6899,12 +6581,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       const byContainer = new Map<string, HistoryRecord[]>();
       for (const record of records) {
         for (const operation of record.change.operations) {
-          const containerKey = this.#containerKey(operation.container);
-          let containerRecords = byContainer.get(containerKey);
-          if (containerRecords === undefined) {
-            containerRecords = [];
-            byContainer.set(containerKey, containerRecords);
-          }
+          const containerRecords = getOrCreate(
+            byContainer,
+            this.#containerKey(operation.container),
+            () => [],
+          );
           if (containerRecords.at(-1) !== record) containerRecords.push(record);
         }
       }
@@ -6973,21 +6654,14 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       );
     }
 
-    if (previous !== undefined) {
-      const previousLast = {
-        peer: previous.change.id.peer,
-        counter: previous.change.id.counter + changeLength(previous.change) - 1,
-      };
-      this.#historyFrontiers.delete(idKey(previousLast));
-    }
-    for (const dependency of appended.change.dependencies) {
-      this.#historyFrontiers.delete(idKey(dependency));
-    }
-    const lastId = {
-      peer: record.change.id.peer,
-      counter: record.change.id.counter + changeLength(record.change) - 1,
-    };
-    this.#historyFrontiers.set(idKey(lastId), lastId);
+    this.#updateHistoryFrontiers(
+      appended,
+      record.change.id.peer,
+      record.change.id.counter + changeLength(record.change),
+      previous === undefined
+        ? undefined
+        : previous.change.id.counter + changeLength(previous.change),
+    );
     this.#dependencyVersion(record.change);
     this.#indexHistoryOperations(appended);
   }
@@ -7024,26 +6698,29 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const appendedLength = changeLength(appended.change);
     this.#historyOperationCount += appendedLength;
     this.#historyRevision += 1;
-    this.#journalHistoryEnd(record.change.id.peer);
-    this.#historyEndByPeer.set(
-      record.change.id.peer,
-      record.change.id.counter + previousLength + appendedLength,
-    );
+    const peer = record.change.id.peer;
+    const previousEnd = record.change.id.counter + previousLength;
+    const end = previousEnd + appendedLength;
+    this.#journalHistoryEnd(peer);
+    this.#historyEndByPeer.set(peer, end);
+    this.#updateHistoryFrontiers(appended, peer, end, previousEnd);
+    this.#indexHistoryOperations(appended);
+  }
 
-    const previousLast = {
-      peer: record.change.id.peer,
-      counter: record.change.id.counter + previousLength - 1,
-    };
-    this.#historyFrontiers.delete(idKey(previousLast));
+  #updateHistoryFrontiers(
+    appended: HistoryRecord,
+    peer: bigint,
+    end: number,
+    previousEnd?: number,
+  ): void {
+    if (previousEnd !== undefined) {
+      this.#historyFrontiers.delete(idKey({ peer, counter: previousEnd - 1 }));
+    }
     for (const dependency of appended.change.dependencies) {
       this.#historyFrontiers.delete(idKey(dependency));
     }
-    const lastId = {
-      peer: record.change.id.peer,
-      counter: record.change.id.counter + previousLength + appendedLength - 1,
-    };
+    const lastId = { peer, counter: end - 1 };
     this.#historyFrontiers.set(idKey(lastId), lastId);
-    this.#indexHistoryOperations(appended);
   }
 
   #journalHistoryEnd(peer: bigint): void {
@@ -7089,7 +6766,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       if (history === undefined) {
         history = {
           byWriter: new OrderedIndex((left, right) =>
-            compareWriter(left.writer, right.writer),
+            compareWriters(left.writer, right.writer),
           ),
           byPeer: new Map(),
         };
@@ -7108,7 +6785,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         subjectHistory.byPeer.set(peer, peerOperations);
         undo?.push(() => subjectHistory.byPeer.delete(peer));
       }
-      const peerIndex = lowerBoundIndexedOperation(peerOperations, operation.counter);
+      const peerIndex = lowerBound(
+        peerOperations.length,
+        (i) => peerOperations[i]!.operation.counter < operation.counter,
+      );
       peerOperations.splice(peerIndex, 0, indexed);
       const operations = peerOperations;
       undo?.push(() => operations.splice(peerIndex, 1));
@@ -7127,12 +6807,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     for (const entry of entries) {
       if (entry.key.length !== 12) continue;
       const start = decodeChangeBlockKey(entry.key);
-      const peerEntries = changeEntriesByPeer.get(start.peer);
-      if (peerEntries === undefined) {
-        changeEntriesByPeer.set(start.peer, [{ entry, start }]);
-      } else {
-        peerEntries.push({ entry, start });
-      }
+      getOrCreate(changeEntriesByPeer, start.peer, () => []).push({ entry, start });
     }
     for (const peerEntries of changeEntriesByPeer.values()) {
       peerEntries.sort((left, right) => left.start.counter - right.start.counter);
@@ -7150,23 +6825,17 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       seenPeers.add(frontier.peer);
 
       const peerEntries = changeEntriesByPeer.get(frontier.peer) ?? [];
-      let low = 0;
-      let high = peerEntries.length;
-      while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (peerEntries[middle]!.start.counter <= frontier.counter) low = middle + 1;
-        else high = middle;
-      }
+      const low = lowerBound(
+        peerEntries.length,
+        (i) => peerEntries[i]!.start.counter <= frontier.counter,
+      );
       const candidate = peerEntries[low - 1];
       if (candidate === undefined) {
         throw new Error("snapshot frontier change block is missing");
       }
       let block = validated.get(candidate.entry);
       if (block === undefined) {
-        block = this.#readChangeBlock(candidate.entry.value);
-        if (block[0] === undefined || !idsEqual(block[0].change.id, candidate.start)) {
-          throw new Error("snapshot change key does not match its block");
-        }
+        block = readValidatedChangeBlock(candidate.entry, candidate.start, true);
         validated.set(candidate.entry, block);
       }
       if (
@@ -7209,11 +6878,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     if (candidate === undefined) return undefined;
     let records = deferred.validatedBlocks.get(candidate);
     if (records === undefined) {
-      records = this.#readChangeBlock(candidate.value);
-      const expected = decodeChangeBlockKey(candidate.key);
-      if (records[0] !== undefined && !idsEqual(records[0].change.id, expected)) {
-        throw new Error("snapshot change key does not match its block");
-      }
+      records = readValidatedChangeBlock(candidate);
       deferred.validatedBlocks.set(candidate, records);
     }
     return records.find(
@@ -7232,13 +6897,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const records: HistoryRecord[] = [];
     for (const entry of deferred.entries) {
       if (entry.key.length !== 12) continue;
-      const expected = decodeChangeBlockKey(entry.key);
       const decoded =
-        deferred.validatedBlocks.get(entry) ?? this.#readChangeBlock(entry.value);
-      if (decoded[0] !== undefined && !idsEqual(decoded[0].change.id, expected)) {
-        throw new Error("snapshot change key does not match its block");
+        deferred.validatedBlocks.get(entry) ?? decodeHistoryRecordBlock(entry.value);
+      assertChangeBlockKey(decoded, decodeChangeBlockKey(entry.key));
+      for (const record of decoded) {
+        records.push(cloneHistoryRecord(record));
       }
-      records.push(...decoded.map(cloneHistoryRecord));
     }
 
     // Validate and build every history index on an isolated document. A malformed
@@ -7252,11 +6916,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     if (staged.#historyVersion().compare(deferred.endVersion) !== 0) {
       throw new Error("snapshot version does not match its history");
     }
-    const actualFrontiers = [...staged.#historyFrontiers.values()]
-      .sort(compareIds)
-      .map(formatOpId);
-    const expectedFrontiers = [...deferred.frontiers].sort(compareIds).map(formatOpId);
-    if (!frontierSetsEqual(actualFrontiers, expectedFrontiers)) {
+    if (
+      !codecFrontierSetsEqual([...staged.#historyFrontiers.values()], deferred.frontiers)
+    ) {
       throw new Error("snapshot frontiers do not match its history");
     }
     if (staged.#historyOperationCount !== deferred.operationCount) {
@@ -7303,22 +6965,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     for (const { peer, counter: toCounter } of to._codecEntriesUnsorted()) {
       const fromCounter = from.get(peer) ?? 0;
       if (fromCounter >= toCounter) continue;
-      const records = this.#historyByPeer.get(peer) ?? [];
-      let index = Math.max(0, lowerBoundHistory(records, fromCounter + 1) - 1);
-      for (; index < records.length; index += 1) {
-        const record = records[index]!;
-        const recordStart = record.change.id.counter;
-        if (recordStart >= toCounter) break;
-        const length = changeLength(record.change);
-        const start = Math.max(0, fromCounter - recordStart);
-        const end = Math.min(length, toCounter - recordStart);
-        if (start >= end) continue;
-        selected.push(
-          start === 0 && end === length
-            ? record
-            : { ...record, change: sliceChange(record.change, start, end) },
-        );
-      }
+      pushPeerRecordsInRange(
+        selected,
+        this.#historyByPeer.get(peer) ?? [],
+        fromCounter,
+        toCounter,
+      );
     }
     return selected.sort(compareHistoryRecords);
   }
@@ -7334,12 +6986,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
       const parsed = parseOpId(id);
       if (len === 0) continue;
-      let peerSpans = spansByPeer.get(parsed.peer);
-      if (peerSpans === undefined) {
-        peerSpans = [];
-        spansByPeer.set(parsed.peer, peerSpans);
-      }
-      peerSpans.push({ start: parsed.counter, end: parsed.counter + len });
+      getOrCreate(spansByPeer, parsed.peer, () => []).push({
+        start: parsed.counter,
+        end: parsed.counter + len,
+      });
     }
 
     const selected: HistoryRecord[] = [];
@@ -7356,44 +7006,13 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       }
       const records = this.#historyByPeer.get(peer) ?? [];
       for (const range of merged) {
-        let index = Math.max(0, lowerBoundHistory(records, range.start + 1) - 1);
-        for (; index < records.length; index += 1) {
-          const record = records[index]!;
-          const changeStart = record.change.id.counter;
-          if (changeStart >= range.end) break;
-          const length = changeLength(record.change);
-          const start = Math.max(0, range.start - changeStart);
-          const end = Math.min(length, range.end - changeStart);
-          if (start >= end) continue;
-          selected.push(
-            start === 0 && end === length
-              ? record
-              : { ...record, change: sliceChange(record.change, start, end) },
-          );
-        }
+        pushPeerRecordsInRange(selected, records, range.start, range.end);
       }
 
       const preCommit = this.#preCommitRecord;
       if (preCommit?.change.id.peer === peer) {
-        const changeStart = preCommit.change.id.counter;
-        const length = changeLength(preCommit.change);
-        const changeEnd = changeStart + length;
         for (const range of merged) {
-          const start = Math.max(changeStart, range.start);
-          const end = Math.min(changeEnd, range.end);
-          if (start >= end) continue;
-          selected.push(
-            start === changeStart && end === changeEnd
-              ? preCommit
-              : {
-                  ...preCommit,
-                  change: sliceChange(
-                    preCommit.change,
-                    start - changeStart,
-                    end - changeStart,
-                  ),
-                },
-          );
+          pushSlicedRecord(selected, preCommit, range.start, range.end);
         }
       }
     }
@@ -7406,76 +7025,56 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
   }
 
-  #causalVersionAt(frontiers: readonly CodecId[]): Map<bigint, number> {
-    if (
+  #isDeferredBaseFrontiers(frontiers: readonly CodecId[]): boolean {
+    return (
       this.#deferredSnapshotHistory !== undefined &&
-      frontierSetsEqual(
-        frontiers.map(formatOpId),
-        [...this.#historyFrontiers.values()].map(formatOpId),
-      )
-    ) {
-      return new Map(
-        this.#historyVersion()
-          ._codecEntriesUnsorted()
-          .map(({ peer, counter }) => [peer, counter] as const),
-      );
-    }
-    const version = new Map(
-      (this.#deferredSnapshotHistory !== undefined &&
-      frontierSetsEqual(
-        frontiers.map(formatOpId),
-        this.#deferredSnapshotHistory.frontiers.map(formatOpId),
-      )
-        ? this.#deferredSnapshotHistory.endVersion
-        : this.#shallowStartVersion
-      )
-        ._codecEntriesUnsorted()
-        .map(({ peer, counter }) => [peer, counter] as const),
+      codecFrontierSetsEqual(frontiers, this.#deferredSnapshotHistory.frontiers)
     );
-    for (const id of frontiers) {
+  }
+
+  #mergeCausalFrontiers(
+    version: Map<bigint, number>,
+    ids: readonly CodecId[],
+    excludeChange?: DecodedChange,
+  ): void {
+    for (const id of ids) {
       const record = this.#recordContaining(id);
-      if (record !== undefined) {
+      if (record !== undefined && record.change !== excludeChange) {
         for (const [peer, counter] of this.#dependencyVersion(record.change)) {
           version.set(peer, Math.max(version.get(peer) ?? 0, counter));
         }
       }
       version.set(id.peer, Math.max(version.get(id.peer) ?? 0, id.counter + 1));
     }
+  }
+
+  #causalVersionAt(frontiers: readonly CodecId[]): Map<bigint, number> {
+    if (
+      this.#deferredSnapshotHistory !== undefined &&
+      codecFrontierSetsEqual(frontiers, [...this.#historyFrontiers.values()])
+    ) {
+      return versionMap(this.#historyVersion());
+    }
+    const version = versionMap(
+      this.#isDeferredBaseFrontiers(frontiers)
+        ? this.#deferredSnapshotHistory!.endVersion
+        : this.#shallowStartVersion,
+    );
+    this.#mergeCausalFrontiers(version, frontiers);
     return version;
   }
 
   #dependencyVersion(change: DecodedChange): ReadonlyMap<bigint, number> {
     const cached = this.#dependencyVersionCache.get(change);
     if (cached !== undefined) return cached;
-    const deferredBase =
-      this.#deferredSnapshotHistory !== undefined &&
-      frontierSetsEqual(
-        change.dependencies.map(formatOpId),
-        this.#deferredSnapshotHistory.frontiers.map(formatOpId),
-      );
-    const version = new Map(
-      (deferredBase
+    const deferredBase = this.#isDeferredBaseFrontiers(change.dependencies);
+    const version = versionMap(
+      deferredBase
         ? this.#deferredSnapshotHistory!.endVersion
-        : this.#shallowStartVersion
-      )
-        ._codecEntriesUnsorted()
-        .map(({ peer, counter }) => [peer, counter] as const),
+        : this.#shallowStartVersion,
     );
-    if (deferredBase) {
-      this.#dependencyVersionCache.set(change, version);
-      return version;
-    }
-    for (const dependency of change.dependencies) {
-      const dependencyRecord = this.#recordContaining(dependency);
-      if (dependencyRecord !== undefined && dependencyRecord.change !== change) {
-        for (const [peer, counter] of this.#dependencyVersion(dependencyRecord.change)) {
-          version.set(peer, Math.max(version.get(peer) ?? 0, counter));
-        }
-      }
-      version.set(
-        dependency.peer,
-        Math.max(version.get(dependency.peer) ?? 0, dependency.counter + 1),
-      );
+    if (!deferredBase) {
+      this.#mergeCausalFrontiers(version, change.dependencies, change);
     }
     this.#dependencyVersionCache.set(change, version);
     return version;
@@ -7541,16 +7140,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   }
 
   #encodeUpdates(records: readonly HistoryRecord[]): Uint8Array {
-    const blocks = records.map((record) =>
-      encodeChangeBlock({
-        peers: [record.change.id.peer],
-        keys: record.keys,
-        containers: [],
-        positions: [],
-        changes: [record.change],
-      }),
+    return encodeDocument(
+      EncodeMode.FastUpdates,
+      encodeFastUpdatesBody(records.map(encodeRecordBlock)),
     );
-    return encodeDocument(EncodeMode.FastUpdates, encodeFastUpdatesBody(blocks));
   }
 
   #encodeDeferredUpdates(): Uint8Array {
@@ -7560,15 +7153,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       .filter((entry) => entry.key.length === 12)
       .map((entry) => entry.value);
     for (const record of this.#historyOrder.values()) {
-      blocks.push(
-        encodeChangeBlock({
-          peers: [record.change.id.peer],
-          keys: record.keys,
-          containers: [],
-          positions: [],
-          changes: [record.change],
-        }),
-      );
+      blocks.push(encodeRecordBlock(record));
     }
     return encodeDocument(EncodeMode.FastUpdates, encodeFastUpdatesBody(blocks));
   }
@@ -7582,77 +7167,27 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     // updates imported while detached.
     const latestVersion = this.#historyVersion();
     const detachedState = this.version().compare(latestVersion) !== 0;
-    if (
+    const historyEntries: SstableEntry[] =
       !detachedState &&
       this.#deferredSnapshotHistory !== undefined &&
       this.#deferredSnapshotState !== undefined
-    ) {
-      const historyEntries = this.#deferredSnapshotHistory.entries
-        .filter(
-          (entry) =>
-            !bytesEqual(entry.key, VERSION_KEY) && !bytesEqual(entry.key, FRONTIERS_KEY),
-        )
-        .map(({ key, value }) => ({ key, value }));
-      for (const record of this.#historyOrder.values()) {
-        historyEntries.push({
-          key: encodeChangeBlockKey(record.change.id),
-          value: encodeChangeBlock({
-            peers: [record.change.id.peer],
-            keys: record.keys,
-            containers: [],
-            positions: [],
-            changes: [record.change],
-          }),
-        });
-      }
-      historyEntries.push(
-        {
-          key: VERSION_KEY,
-          value: encodePostcardVersionVector(latestVersion.codecEntries()),
-        },
-        {
-          key: FRONTIERS_KEY,
-          value: encodePostcardFrontiers(
-            [...this.#historyFrontiers.values()].sort(compareIds),
-          ),
-        },
-      );
-      const body = encodeFastSnapshotBody({
-        oplog: encodeSstable(historyEntries, { compression: "auto" }),
-        state: this.#encodeDeferredSnapshotState(),
-        shallowRootState: new Uint8Array(),
-      });
-      return encodeDocument(EncodeMode.FastSnapshot, body);
-    }
-    const historyEntries = this.#sortedHistory().map((record) => ({
-      key: encodeChangeBlockKey(record.change.id),
-      value: encodeChangeBlock({
-        peers: [record.change.id.peer],
-        keys: record.keys,
-        containers: [],
-        positions: [],
-        changes: [record.change],
-      }),
-    }));
-    historyEntries.push({
-      key: VERSION_KEY,
-      value: encodePostcardVersionVector(latestVersion.codecEntries()),
-    });
-    historyEntries.push({
-      key: FRONTIERS_KEY,
-      value: encodePostcardFrontiers(
-        [...this.#historyFrontiers.values()].sort(compareIds),
-      ),
-    });
-    const body = encodeFastSnapshotBody({
-      oplog: encodeSstable(historyEntries, { compression: "auto" }),
-      // Containers that were never read still live only in the lazy store.
-      state: detachedState
-        ? this.#encodeLatestState()
-        : this.#encodeDeferredSnapshotState(),
-      shallowRootState: new Uint8Array(),
-    });
-    return encodeDocument(EncodeMode.FastSnapshot, body);
+        ? [
+            ...this.#deferredSnapshotHistory.entries
+              .filter(
+                (entry) =>
+                  !bytesEqual(entry.key, VERSION_KEY) &&
+                  !bytesEqual(entry.key, FRONTIERS_KEY),
+              )
+              .map(({ key, value }) => ({ key, value })),
+            ...this.#historyOrder.values().map(encodeRecordEntry),
+          ]
+        : this.#sortedHistory().map(encodeRecordEntry);
+    return encodeFastSnapshotDocument(
+      historyEntries,
+      latestVersion,
+      [...this.#historyFrontiers.values()].sort(compareIds),
+      detachedState ? this.#encodeLatestState() : this.#encodeDeferredSnapshotState(),
+    );
   }
 
   /**
@@ -7671,8 +7206,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       [...allRetreat, ...allForward],
       current,
     );
-    const forward = this.#withoutContainers(allForward, rebuilds);
-    const retreat = this.#withoutContainers(allRetreat, rebuilds);
+    const forward = this.#filterContainerRecords(allForward, rebuilds, false);
+    const retreat = this.#filterContainerRecords(allRetreat, rebuilds, false);
     if (!this.#canTransitionRecords([...retreat, ...forward])) {
       return encodeStateSnapshotStore(
         this.forkAt(this.oplogFrontiers()).#buildStateStore(),
@@ -7779,26 +7314,9 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
 
     const historyEntries = this.#recordsInVersionRange(startVersion, latestVersion).map(
-      (record) => ({
-        key: encodeChangeBlockKey(record.change.id),
-        value: encodeChangeBlock({
-          peers: [record.change.id.peer],
-          keys: record.keys,
-          containers: [],
-          positions: [],
-          changes: [record.change],
-        }),
-      }),
+      encodeRecordEntry,
     );
     historyEntries.push(
-      {
-        key: VERSION_KEY,
-        value: encodePostcardVersionVector(latestVersion.codecEntries()),
-      },
-      {
-        key: FRONTIERS_KEY,
-        value: encodePostcardFrontiers(latestFrontiers),
-      },
       {
         key: START_VERSION_KEY,
         value: encodePostcardVersionVector(
@@ -7810,16 +7328,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         value: encodePostcardFrontiers(startFrontiers),
       },
     );
-
-    return encodeDocument(
-      EncodeMode.FastSnapshot,
-      encodeFastSnapshotBody({
-        oplog: encodeSstable(historyEntries, { compression: "auto" }),
-        state: encodeStateSnapshotStore(latestStore, { compression: "auto" }),
-        shallowRootState: encodeStateSnapshotStore(rootStore, {
-          compression: "auto",
-        }),
-      }),
+    return encodeFastSnapshotDocument(
+      historyEntries,
+      latestVersion,
+      latestFrontiers,
+      encodeStateSnapshotStore(latestStore, { compression: "auto" }),
+      encodeStateSnapshotStore(rootStore, { compression: "auto" }),
     );
   }
 
@@ -8075,16 +7589,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
    * lacks it. Deferred snapshot history is not indexed.
    */
   #idAtLamport(peer: bigint, lamport: number): CodecId | undefined {
-    const records = this.#historyByPeer.get(peer);
-    if (records === undefined) return undefined;
-    let low = 0;
-    let high = records.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (records[middle]!.change.lamport <= lamport) low = middle + 1;
-      else high = middle;
-    }
-    const record = records[low - 1];
+    const record = this.#recordAtLamport(peer, lamport);
     if (record === undefined) return undefined;
     const offset = lamport - record.change.lamport;
     return offset < changeLength(record.change)
@@ -8144,14 +7649,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   #operationAt(id: CodecId): DecodedOperation | undefined {
     const record = this.#recordContaining(id);
     if (record === undefined) return undefined;
-    let low = 0;
-    let high = record.change.operations.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (record.change.operations[middle]!.counter <= id.counter) low = middle + 1;
-      else high = middle;
-    }
-    const operation = record.change.operations[low - 1];
+    const index = lowerBoundOperation(record.change.operations, id.counter + 1) - 1;
+    const operation = record.change.operations[index];
     return operation !== undefined && id.counter < operation.counter + operation.length
       ? operation
       : undefined;
@@ -8236,17 +7735,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     redaction?: StyleRedaction,
   ): ContainerStateSnapshot {
     if (container instanceof LoroMap) {
-      const peers: bigint[] = [];
-      const peerIndices = new Map<bigint, number>();
-      const peerIndex = (peer: bigint): bigint => {
-        let index = peerIndices.get(peer);
-        if (index === undefined) {
-          index = peers.length;
-          peers.push(peer);
-          peerIndices.set(peer, index);
-        }
-        return BigInt(index);
-      };
+      const { values: peers, index: peerIndex } = createBigIntTable();
       const values: [string, EncodedLoroValue][] = [];
       const deletedKeys: string[] = [];
       const metadata: MapStateMetadata[] = [];
@@ -8263,29 +7752,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       return { kind: CodecContainerType.Map, values, deletedKeys, peers, metadata };
     }
     if (container instanceof LoroText) {
-      const peers: bigint[] = [];
-      const peerIndices = new Map<bigint, number>();
-      const peerIndex = (peer: bigint): bigint => {
-        let index = peerIndices.get(peer);
-        if (index === undefined) {
-          index = peers.length;
-          peers.push(peer);
-          peerIndices.set(peer, index);
-        }
-        return BigInt(index);
-      };
+      const { values: peers, index: peerIndex } = createBigIntTable();
       const visible = container._visibleElements();
       const keys: string[] = [];
       const keyIndices = new Map<string, number>();
-      const keyIndex = (key: string): number => {
-        let index = keyIndices.get(key);
-        if (index === undefined) {
-          index = keys.length;
-          keys.push(key);
-          keyIndices.set(key, index);
-        }
-        return index;
-      };
       const spans: {
         peerIndex: bigint;
         counter: number;
@@ -8314,7 +7784,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           });
           if (!anchor.isEnd) {
             marks.push({
-              keyIndex: keyIndex(style.key),
+              keyIndex: internIndex(keys, keyIndices, style.key),
               value: this.#encodeSnapshotValue(style.value),
               info: style.info,
             });
@@ -8378,22 +7848,12 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       pushSubtrees(
         [...container._nodes.values()]
           .filter((record) => record.deleted)
-          .sort((left, right) => compareWriter(left.writer, right.writer)),
+          .sort((left, right) => compareWriters(left.writer, right.writer)),
       );
       if (records.length !== container._nodes.size) {
         throw new Error("tree snapshot found nodes unreachable from the root");
       }
-      const peers: bigint[] = [];
-      const peerIndices = new Map<bigint, number>();
-      const peerIndex = (peer: bigint): bigint => {
-        let index = peerIndices.get(peer);
-        if (index === undefined) {
-          index = peers.length;
-          peers.push(peer);
-          peerIndices.set(peer, index);
-        }
-        return BigInt(index);
-      };
+      const { values: peers, index: peerIndex } = createBigIntTable();
       // Rust registers every node ID peer before any last-move peer, and stores
       // the fractional-index table sorted.
       for (const record of records) peerIndex(record.id.peer);
@@ -8433,12 +7893,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       };
     }
     if (container instanceof LoroCounter) {
-      const bytes = new Uint8Array(8);
-      new DataView(bytes.buffer).setFloat64(0, container.value, true);
-      let bits = 0n;
-      for (let index = 7; index >= 0; index -= 1)
-        bits = (bits << 8n) | BigInt(bytes[index]!);
-      return { kind: CodecContainerType.Counter, bits };
+      COUNTER_F64_VIEW.setFloat64(0, container.value, true);
+      return {
+        kind: CodecContainerType.Counter,
+        bits: COUNTER_F64_VIEW.getBigUint64(0, true),
+      };
     }
     if (container instanceof LoroMovableList) {
       return container._state.encodeSnapshot((value) => this.#encodeSnapshotValue(value));
@@ -8447,17 +7906,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       throw new TypeError(`unsupported container kind ${container.kind()}`);
     }
     const visible = container._visibleElements();
-    const peers: bigint[] = [];
-    const peerIndices = new Map<bigint, number>();
-    const peerIndex = (peer: bigint): bigint => {
-      let index = peerIndices.get(peer);
-      if (index === undefined) {
-        index = peers.length;
-        peers.push(peer);
-        peerIndices.set(peer, index);
-      }
-      return BigInt(index);
-    };
+    const { values: peers, index: peerIndex } = createBigIntTable();
     return {
       kind: CodecContainerType.List,
       values: visible.map((element) => this.#encodeSnapshotValue(element.value)),
@@ -8476,26 +7925,19 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         throw new Error("detached child in attached state");
       return { type: "container", value: value._codecId };
     }
-    if (value === null) return { type: "null" };
-    if (typeof value === "boolean") return { type: "bool", value };
-    if (typeof value === "number") {
-      return Number.isSafeInteger(value)
-        ? { type: "i64", value: BigInt(value) }
-        : { type: "double", value };
-    }
-    if (typeof value === "string") return { type: "string", value };
-    if (value instanceof Uint8Array) return { type: "binary", value: value.slice() };
-    if (Array.isArray(value))
+    const primitive = encodePrimitiveValue(value, undefined, true);
+    if (primitive !== undefined) return primitive;
+    if (Array.isArray(value)) {
       return {
         type: "list",
         value: value.map((item) => this.#encodeSnapshotValue(item)),
       };
+    }
     return {
       type: "map",
-      value: Object.entries(value).map(([key, item]) => [
-        key,
-        this.#encodeSnapshotValue(item),
-      ]),
+      value: Object.entries(value as Readonly<Record<string, RuntimeValue>>).map(
+        ([key, item]) => [key, this.#encodeSnapshotValue(item)],
+      ),
     };
   }
 
@@ -8670,13 +8112,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       container instanceof LoroCounter &&
       state.kind === CodecContainerType.Counter
     ) {
-      const bytes = new Uint8Array(8);
-      let bits = state.bits;
-      for (let index = 0; index < 8; index += 1) {
-        bytes[index] = Number(bits & 0xffn);
-        bits >>= 8n;
-      }
-      container._value = new DataView(bytes.buffer).getFloat64(0, true);
+      COUNTER_F64_VIEW.setBigUint64(0, state.bits, true);
+      container._value = COUNTER_F64_VIEW.getFloat64(0, true);
     } else if (
       container instanceof LoroMovableList &&
       state.kind === CodecContainerType.MovableList
@@ -8702,15 +8139,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   #decodeSnapshotValue(value: EncodedLoroValue, parent?: LoroContainer): RuntimeValue {
     switch (value.type) {
       case "null":
-        return null;
       case "bool":
-        return value.value;
       case "double":
-        return value.value;
       case "i64":
-        return Number(value.value);
       case "string":
-        return value.value;
+        return decodePrimitiveLoroValue(value)!;
       case "binary":
         return value.value.slice();
       case "list":
@@ -8831,9 +8264,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       while (current !== undefined) {
         const target = current.id;
         if (this.#containerSubscribers.has(target)) {
-          const relevant = relevantByTarget.get(target);
-          if (relevant === undefined) relevantByTarget.set(target, [event]);
-          else relevant.push(event);
+          getOrCreate(relevantByTarget, target, () => []).push(event);
         }
         current = current.parent();
       }
@@ -8935,24 +8366,16 @@ export function decodeImportBlobMeta(
   }
 
   const snapshot = decodeFastSnapshotBody(parsed.body);
-  const records: HistoryRecord[] = [];
-  let startVersion = new VersionVector();
-  let endVersion = new VersionVector();
-  let startFrontiers: CodecId[] = [];
-  let endFrontiers: CodecId[] = [];
-  for (const entry of decodeSstable(snapshot.oplog)) {
-    if (bytesEqual(entry.key, VERSION_KEY)) {
-      endVersion = versionVectorFromCodec(decodePostcardVersionVector(entry.value));
-    } else if (bytesEqual(entry.key, FRONTIERS_KEY)) {
-      endFrontiers = decodePostcardFrontiers(entry.value);
-    } else if (bytesEqual(entry.key, START_VERSION_KEY)) {
-      startVersion = versionVectorFromCodec(decodePostcardVersionVector(entry.value));
-    } else if (bytesEqual(entry.key, START_FRONTIERS_KEY)) {
-      startFrontiers = decodePostcardFrontiers(entry.value);
-    } else if (entry.key.length === 12) {
-      records.push(...decodeHistoryRecordBlock(entry.value));
-    }
-  }
+  const {
+    startVersion = new VersionVector(),
+    endVersion = new VersionVector(),
+    startFrontiers = [],
+    endFrontiers = [],
+    records,
+  } = parseOplogSstable(decodeSstable(snapshot.oplog), {
+    decodeRecords: true,
+    decodeEndFrontiers: true,
+  });
   if (endVersion.length() === 0) {
     for (const { change } of records) {
       const end = change.id.counter + changeLength(change);
@@ -8996,6 +8419,190 @@ function decodeHistoryRecordBlock(bytes: Uint8Array): HistoryRecord[] {
   return block.changes.map((change) => ({ change, keys: block.keys }));
 }
 
+function assertChangeBlockKey(
+  records: readonly HistoryRecord[],
+  expected: CodecId,
+  requireNonEmpty = false,
+): void {
+  if (
+    records[0] === undefined ? requireNonEmpty : !idsEqual(records[0].change.id, expected)
+  ) {
+    throw new Error("snapshot change key does not match its block");
+  }
+}
+
+function readValidatedChangeBlock(
+  entry: SstableEntry,
+  expected = decodeChangeBlockKey(entry.key),
+  requireNonEmpty = false,
+): HistoryRecord[] {
+  const records = decodeHistoryRecordBlock(entry.value);
+  assertChangeBlockKey(records, expected, requireNonEmpty);
+  return records;
+}
+
+function parseOplogSstable(
+  entries: readonly SstableEntry[],
+  options: {
+    readonly decodeRecords?: boolean;
+    readonly validateKeys?: boolean;
+    readonly decodeEndFrontiers?: boolean;
+  } = {},
+): {
+  readonly startVersion: VersionVector | undefined;
+  readonly startFrontiers: CodecId[] | undefined;
+  readonly endVersion: VersionVector | undefined;
+  readonly endFrontiers: CodecId[] | undefined;
+  readonly records: HistoryRecord[];
+} {
+  let startVersion: VersionVector | undefined;
+  let startFrontiers: CodecId[] | undefined;
+  let endVersion: VersionVector | undefined;
+  let endFrontiers: CodecId[] | undefined;
+  const records: HistoryRecord[] = [];
+  for (const entry of entries) {
+    if (bytesEqual(entry.key, VERSION_KEY)) {
+      endVersion = versionVectorFromCodec(decodePostcardVersionVector(entry.value));
+    } else if (options.decodeEndFrontiers && bytesEqual(entry.key, FRONTIERS_KEY)) {
+      endFrontiers = decodePostcardFrontiers(entry.value);
+    } else if (bytesEqual(entry.key, START_VERSION_KEY)) {
+      startVersion = versionVectorFromCodec(decodePostcardVersionVector(entry.value));
+    } else if (bytesEqual(entry.key, START_FRONTIERS_KEY)) {
+      startFrontiers = decodePostcardFrontiers(entry.value);
+    } else if (options.decodeRecords && entry.key.length === 12) {
+      records.push(
+        ...(options.validateKeys
+          ? readValidatedChangeBlock(entry)
+          : decodeHistoryRecordBlock(entry.value)),
+      );
+    }
+  }
+  return { startVersion, startFrontiers, endVersion, endFrontiers, records };
+}
+
+interface ShallowRootMetadata {
+  readonly rootStore: StateSnapshotStore;
+  readonly startVersion: VersionVector;
+  readonly rootVersion: VersionVector;
+  readonly rootFrontiers: CodecId[];
+}
+
+function decodeShallowRootMetadata(
+  shallowRootState: Uint8Array,
+  encodedStartVersion: VersionVector | undefined,
+  encodedStartFrontiers: readonly CodecId[] | undefined,
+  validateFrontiers: boolean,
+): ShallowRootMetadata {
+  const rootStore = decodeStateSnapshotStore(shallowRootState);
+  if (rootStore.kind !== "sstable") {
+    throw new Error("shallow snapshot root state must be an SSTable");
+  }
+  if (
+    validateFrontiers &&
+    rootStore.frontiers !== undefined &&
+    encodedStartFrontiers !== undefined &&
+    !codecFrontierSetsEqual(rootStore.frontiers, encodedStartFrontiers)
+  ) {
+    throw new Error("shallow snapshot start frontiers do not match root state");
+  }
+  const startFrontiers = encodedStartFrontiers ?? rootStore.frontiers ?? [];
+  const startVersion = encodedStartVersion ?? new VersionVector();
+  const rootVersion = startVersion.clone();
+  for (const frontier of startFrontiers) {
+    rootVersion.set(frontier.peer, frontier.counter + 1);
+  }
+  return {
+    rootStore,
+    startVersion,
+    rootVersion,
+    rootFrontiers: startFrontiers.map((id) => ({ ...id })),
+  };
+}
+
+function encodeRecordBlock(record: HistoryRecord): Uint8Array {
+  return encodeChangeBlock({
+    peers: [record.change.id.peer],
+    keys: record.keys,
+    containers: [],
+    positions: [],
+    changes: [record.change],
+  });
+}
+
+function encodeRecordEntry(record: HistoryRecord): SstableEntry {
+  return {
+    key: encodeChangeBlockKey(record.change.id),
+    value: encodeRecordBlock(record),
+  };
+}
+
+function encodeFastSnapshotDocument(
+  historyEntries: SstableEntry[],
+  latestVersion: VersionVector,
+  latestFrontiers: readonly CodecId[],
+  state: Uint8Array,
+  shallowRootState: Uint8Array = new Uint8Array(),
+): Uint8Array {
+  historyEntries.push(
+    {
+      key: VERSION_KEY,
+      value: encodePostcardVersionVector(latestVersion.codecEntries()),
+    },
+    {
+      key: FRONTIERS_KEY,
+      value: encodePostcardFrontiers(latestFrontiers),
+    },
+  );
+  return encodeDocument(
+    EncodeMode.FastSnapshot,
+    encodeFastSnapshotBody({
+      oplog: encodeSstable(historyEntries, { compression: "auto" }),
+      state,
+      shallowRootState,
+    }),
+  );
+}
+
+function insertListDiffValue(
+  list: LoroList,
+  position: number,
+  value: unknown,
+  containerRemap: Map<ContainerID, Container>,
+): void {
+  const sourceChildId = diffContainerId(value);
+  if (sourceChildId === undefined) {
+    list.insert(position, value);
+    return;
+  }
+  const parsed = parseContainerId(sourceChildId);
+  if (parsed.kind === "root") {
+    throw new TypeError("a root container cannot be inserted as a child");
+  }
+  const child = createContainer(codecTypeToPublic(parsed.containerType)) as Container;
+  containerRemap.set(sourceChildId, list.insertContainer(position, child));
+}
+
+function textElementAttributes(
+  text: LoroText,
+  element: TextElement,
+): Record<string, Value> {
+  return Object.fromEntries(
+    [...text._attributesAt(element)].map(([key, value]) => [
+      key,
+      runtimeValueToJson(value) as Value,
+    ]),
+  );
+}
+
+function createBigIntTable(): {
+  readonly values: bigint[];
+  readonly index: (value: bigint) => bigint;
+} {
+  const values: bigint[] = [];
+  const indices = new Map<bigint, number>();
+  return { values, index: (value) => BigInt(internIndex(values, indices, value)) };
+}
+
 function versionVectorFromCodec(ids: readonly CodecId[]): VersionVector {
   return new VersionVector(
     new Map(ids.map((id) => [peerIdToString(id.peer), id.counter])),
@@ -9007,27 +8614,6 @@ function diffContainerId(value: unknown): ContainerID | undefined {
   if (typeof value !== "string" || !value.startsWith("🦜:")) return undefined;
   const id = value.slice("🦜:".length);
   return isContainerId(id) ? (id as ContainerID) : undefined;
-}
-
-function ensureMergeableChild(
-  parent: LoroMap,
-  key: string,
-  type: ContainerType,
-): Container {
-  switch (type) {
-    case "Map":
-      return parent.ensureMergeableMap(key);
-    case "List":
-      return parent.ensureMergeableList(key);
-    case "MovableList":
-      return parent.ensureMergeableMovableList(key);
-    case "Text":
-      return parent.ensureMergeableText(key);
-    case "Tree":
-      return parent.ensureMergeableTree(key);
-    case "Counter":
-      return parent.ensureMergeableCounter(key);
-  }
 }
 
 function diffKindMismatch(container: Container, diffType: Diff["type"]): TypeError {
@@ -9053,18 +8639,6 @@ function createContainer(type: ContainerType): LoroContainer {
   }
 }
 
-function registerKey(pending: PendingChange, key: string): number {
-  const existing = pending.keyIndices.get(key);
-  if (existing !== undefined) return existing;
-  const index = pending.keys.length;
-  pending.keys.push(key);
-  pending.keyIndices.set(key, index);
-  return index;
-}
-
-function changeKey(id: CodecId): string {
-  return `${id.peer}:${id.counter}`;
-}
 function idKey(id: CodecId): string {
   return `${id.peer}:${id.counter}`;
 }
@@ -9072,6 +8646,14 @@ function frontierSetsEqual(left: Frontiers, right: Frontiers): boolean {
   if (left.length !== right.length) return false;
   const rightIds = new Set(right.map((id) => idKey(parseOpId(id))));
   return left.every((id) => rightIds.has(idKey(parseOpId(id))));
+}
+function codecFrontierSetsEqual(
+  left: readonly CodecId[],
+  right: readonly CodecId[],
+): boolean {
+  if (left.length !== right.length) return false;
+  const rightIds = new Set(right.map(idKey));
+  return left.every((id) => rightIds.has(idKey(id)));
 }
 const changeLengthCache = new WeakMap<DecodedChange, number>();
 function changeLength(change: DecodedChange): number {
@@ -9202,14 +8784,7 @@ function appendHistoryRecord(
   } else {
     keys = left.keys as string[];
   }
-  const remappedKeyIndices = right.keys.map((key) => {
-    const existing = keyIndices.get(key);
-    if (existing !== undefined) return existing;
-    const index = keys.length;
-    keys.push(key);
-    keyIndices.set(key, index);
-    return index;
-  });
+  const remappedKeyIndices = right.keys.map((key) => internIndex(keys, keyIndices, key));
 
   const appendedOperations = right.change.operations.map((operation) =>
     remapOperationKeys(operation, remappedKeyIndices),
@@ -9244,27 +8819,11 @@ function appendToTrailingListInsert(
   operation: DecodedOperation,
 ): boolean {
   const content = operation.content;
-  if (content.type === "text-insert") {
-    // Rust merges a text insert that continues the previous one in the change.
-    const previousIndex = operations.length - 1;
-    const previous = operations[previousIndex];
-    if (
-      previous === undefined ||
-      previous.content.type !== "text-insert" ||
-      !containerIdsEqual(previous.container, operation.container) ||
-      previous.counter + previous.length !== operation.counter ||
-      previous.content.position + previous.length !== content.position
-    ) {
-      return false;
-    }
-    operations[previousIndex] = {
-      ...previous,
-      length: previous.length + operation.length,
-      content: { ...previous.content, value: previous.content.value + content.value },
-    };
-    return true;
-  }
-  if (content.type !== "list-insert" && content.type !== "movable-list-insert") {
+  if (
+    content.type !== "text-insert" &&
+    content.type !== "list-insert" &&
+    content.type !== "movable-list-insert"
+  ) {
     return false;
   }
   const previousIndex = operations.length - 1;
@@ -9278,13 +8837,28 @@ function appendToTrailingListInsert(
   ) {
     return false;
   }
-
-  const values = previous.content.values as ChangeLoroValue[];
-  for (const value of content.values) values.push(value);
+  let mergedContent: DecodedOperationContent;
+  if (previous.content.type === "text-insert" && content.type === "text-insert") {
+    // Rust merges a text insert that continues the previous one in the change.
+    mergedContent = {
+      ...previous.content,
+      value: previous.content.value + content.value,
+    };
+  } else if (
+    (previous.content.type === "list-insert" ||
+      previous.content.type === "movable-list-insert") &&
+    content.type !== "text-insert"
+  ) {
+    const values = previous.content.values as ChangeLoroValue[];
+    for (const value of content.values) values.push(value);
+    mergedContent = { ...previous.content, values };
+  } else {
+    return false;
+  }
   operations[previousIndex] = {
     ...previous,
     length: previous.length + operation.length,
-    content: { ...previous.content, values },
+    content: mergedContent,
   };
   return true;
 }
@@ -9314,14 +8888,7 @@ function compactPendingRecordKeys(record: HistoryRecord): HistoryRecord {
   const keyIndices = new Map<string, number>();
   const remap = (index: number): number | undefined => {
     const key = record.keys[index];
-    if (key === undefined) return undefined;
-    let mapped = keyIndices.get(key);
-    if (mapped === undefined) {
-      mapped = keys.length;
-      keyIndices.set(key, mapped);
-      keys.push(key);
-    }
-    return mapped;
+    return key === undefined ? undefined : internIndex(keys, keyIndices, key);
   };
   const operations = record.change.operations.map((operation) =>
     remapOperationKeys(operation, remap),
@@ -9426,6 +8993,54 @@ function numberToI64(value: number): bigint {
 
 function maxBigInt(left: bigint, right: bigint): bigint {
   return left >= right ? left : right;
+}
+
+function pushSlicedRecord(
+  out: HistoryRecord[],
+  record: HistoryRecord,
+  rangeStart: number,
+  rangeEnd: number,
+): boolean {
+  const changeStart = record.change.id.counter;
+  if (changeStart >= rangeEnd) return false;
+  const length = changeLength(record.change);
+  const start = Math.max(0, rangeStart - changeStart);
+  const end = Math.min(length, rangeEnd - changeStart);
+  if (start < end) {
+    out.push(
+      start === 0 && end === length
+        ? record
+        : { ...record, change: sliceChange(record.change, start, end) },
+    );
+  }
+  return true;
+}
+
+function pushPeerRecordsInRange(
+  out: HistoryRecord[],
+  records: readonly HistoryRecord[],
+  rangeStart: number,
+  rangeEnd: number,
+): void {
+  let index = Math.max(0, lowerBoundHistory(records, rangeStart + 1) - 1);
+  for (; index < records.length; index += 1) {
+    if (!pushSlicedRecord(out, records[index]!, rangeStart, rangeEnd)) break;
+  }
+}
+
+function sliceRecordToVersionRange(
+  record: HistoryRecord,
+  fromVersion: VersionVector,
+  toVersion: VersionVector,
+): HistoryRecord | undefined {
+  const { change } = record;
+  const length = changeLength(change);
+  const start = Math.max(0, (fromVersion.get(change.id.peer) ?? 0) - change.id.counter);
+  const end = Math.min(length, (toVersion.get(change.id.peer) ?? 0) - change.id.counter);
+  if (start >= end) return undefined;
+  return start === 0 && end === length
+    ? record
+    : { ...record, change: sliceChange(change, start, end) };
 }
 
 function sliceChange(change: DecodedChange, from: number, to: number): DecodedChange {
@@ -9629,21 +9244,7 @@ function coalescedTextInsert(
 
 /** Visible element ids of a sequence, as maximal runs. */
 function sequenceIdRuns(container: LoroList | LoroText): SequenceIdRun[] {
-  const sequence = container._sequence;
-  const runs: SequenceIdRun[] = [];
-  for (const run of sequence.visibleIdRuns(0, sequence.visibleLength)) {
-    const last = runs.at(-1);
-    if (
-      last !== undefined &&
-      last.start.peer === run.start.peer &&
-      last.start.counter + last.length === run.start.counter
-    ) {
-      runs[runs.length - 1] = { start: last.start, length: last.length + run.length };
-    } else {
-      runs.push(run);
-    }
-  }
-  return runs;
+  return container._sequence.visibleIdRuns(0, container._sequence.visibleLength);
 }
 
 function sameIdRuns(
@@ -9729,14 +9330,6 @@ function mergeStateSnapshotStores(
   };
 }
 
-function compareIds(left: CodecId, right: CodecId): number {
-  return left.peer < right.peer
-    ? -1
-    : left.peer > right.peer
-      ? 1
-      : left.counter - right.counter;
-}
-
 function compareHistoryRecords(left: HistoryRecord, right: HistoryRecord): number {
   return (
     left.change.lamport - right.change.lamport ||
@@ -9745,42 +9338,14 @@ function compareHistoryRecords(left: HistoryRecord, right: HistoryRecord): numbe
 }
 
 function lowerBoundHistory(records: readonly HistoryRecord[], counter: number): number {
-  let low = 0;
-  let high = records.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (records[middle]!.change.id.counter < counter) low = middle + 1;
-    else high = middle;
-  }
-  return low;
+  return lowerBound(records.length, (i) => records[i]!.change.id.counter < counter);
 }
 
 function lowerBoundOperation(
   operations: readonly DecodedOperation[],
   counter: number,
 ): number {
-  let low = 0;
-  let high = operations.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (operations[middle]!.counter < counter) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-}
-
-function lowerBoundIndexedOperation(
-  operations: readonly IndexedHistoryOperation[],
-  counter: number,
-): number {
-  let low = 0;
-  let high = operations.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (operations[middle]!.operation.counter < counter) low = middle + 1;
-    else high = middle;
-  }
-  return low;
+  return lowerBound(operations.length, (i) => operations[i]!.counter < counter);
 }
 
 interface ShallowRootIndex {
@@ -9801,11 +9366,13 @@ function latestIncludedOperation(
   if (history === undefined) return undefined;
   let latest: IndexedHistoryOperation | undefined;
   for (const [peer, operations] of history.byPeer) {
-    const index = lowerBoundIndexedOperation(operations, version.get(peer) ?? 0) - 1;
+    const limit = version.get(peer) ?? 0;
+    const index =
+      lowerBound(operations.length, (i) => operations[i]!.operation.counter < limit) - 1;
     const operation = operations[index];
     if (
       operation !== undefined &&
-      (latest === undefined || compareWriter(latest.writer, operation.writer) < 0)
+      (latest === undefined || compareWriters(latest.writer, operation.writer) < 0)
     ) {
       latest = operation;
     }
@@ -10135,12 +9702,9 @@ function decodeJsonBinaryBase64(b64: string): Uint8Array {
   return out;
 }
 
-function changeLoroValueToJson(
-  value: ChangeLoroValue,
-  keys: readonly string[],
-  operationId: CodecId,
-  peerMap: JsonPeerMap | undefined,
-): JsonValue {
+function decodePrimitiveLoroValue(
+  value: ChangeLoroValue | EncodedLoroValue,
+): string | number | boolean | null | undefined {
   switch (value.type) {
     case "null":
       return null;
@@ -10150,34 +9714,114 @@ function changeLoroValueToJson(
       return value.value;
     case "i64":
       return Number(value.value);
+    default:
+      return undefined;
+  }
+}
+
+function decodeChangeLoroValue<T>(
+  value: ChangeLoroValue,
+  keys: readonly string[],
+  operationId: CodecId,
+  onBinary: (bytes: Uint8Array) => T,
+  onContainer: (id: CodecContainerId) => T,
+  missingKeyError: () => Error,
+): T {
+  switch (value.type) {
+    case "null":
+    case "bool":
+    case "double":
+    case "string":
+    case "i64":
+      return decodePrimitiveLoroValue(value)! as T;
     case "binary":
-      return encodeJsonBinaryString(value.value);
+      return onBinary(value.value);
     case "list":
       return value.value.map((item, index) =>
-        changeLoroValueToJson(
+        decodeChangeLoroValue(
           item,
           keys,
           { peer: operationId.peer, counter: operationId.counter + index },
-          peerMap,
+          onBinary,
+          onContainer,
+          missingKeyError,
         ),
-      );
+      ) as T;
     case "map":
       return Object.fromEntries(
         value.value.map(([keyIndex, item]) => {
           const key = keys[Number(keyIndex)];
-          if (key === undefined) throw new RangeError("JSON value key is out of range");
-          return [key, changeLoroValueToJson(item, keys, operationId, peerMap)];
+          if (key === undefined) throw missingKeyError();
+          return [
+            key,
+            decodeChangeLoroValue(
+              item,
+              keys,
+              operationId,
+              onBinary,
+              onContainer,
+              missingKeyError,
+            ),
+          ];
         }),
-      );
-    case "container-type": {
-      const child: CodecContainerId = {
+      ) as T;
+    case "container-type":
+      return onContainer({
         kind: "normal",
         ...operationId,
         containerType: containerTypeFromRawByte(value.value),
-      };
-      return `🦜:${formatJsonContainerId(child, peerMap)}` as JsonContainerID;
-    }
+      });
   }
+}
+
+function encodeNumberValue(
+  value: number,
+  nonFiniteMessage?: string,
+):
+  | { readonly type: "i64"; readonly value: bigint }
+  | { readonly type: "double"; readonly value: number } {
+  if (nonFiniteMessage !== undefined && !Number.isFinite(value)) {
+    throw new TypeError(nonFiniteMessage);
+  }
+  return Number.isSafeInteger(value)
+    ? { type: "i64", value: BigInt(value) }
+    : { type: "double", value };
+}
+
+function encodePrimitiveValue(
+  value: unknown,
+  nonFiniteMessage?: string,
+  strictNull = false,
+):
+  | { readonly type: "null" }
+  | { readonly type: "bool"; readonly value: boolean }
+  | { readonly type: "i64"; readonly value: bigint }
+  | { readonly type: "double"; readonly value: number }
+  | { readonly type: "string"; readonly value: string }
+  | { readonly type: "binary"; readonly value: Uint8Array }
+  | undefined {
+  if (strictNull ? value === null : value == null) return { type: "null" };
+  if (typeof value === "boolean") return { type: "bool", value };
+  if (typeof value === "number") return encodeNumberValue(value, nonFiniteMessage);
+  if (typeof value === "string") return { type: "string", value };
+  if (value instanceof Uint8Array) return { type: "binary", value: value.slice() };
+  return undefined;
+}
+
+function changeLoroValueToJson(
+  value: ChangeLoroValue,
+  keys: readonly string[],
+  operationId: CodecId,
+  peerMap: JsonPeerMap | undefined,
+): JsonValue {
+  return decodeChangeLoroValue<JsonValue>(
+    value,
+    keys,
+    operationId,
+    encodeJsonBinaryString,
+    (child) => `🦜:${formatJsonContainerId(child, peerMap)}` as JsonContainerID,
+    () => new RangeError("JSON value key is out of range"),
+  );
 }
 
 function changeValueToJsonUnknown(value: unknown): unknown {
@@ -10237,14 +9881,7 @@ function jsonSchemaToHistoryRecords(schema: JsonSchema): HistoryRecord[] {
     const id = parseJsonId(change.id);
     const keys: string[] = [];
     const keyIndices = new Map<string, number>();
-    const registerJsonKey = (key: string): number => {
-      const existing = keyIndices.get(key);
-      if (existing !== undefined) return existing;
-      const index = keys.length;
-      keys.push(key);
-      keyIndices.set(key, index);
-      return index;
-    };
+    const registerJsonKey = (key: string): number => internIndex(keys, keyIndices, key);
     const operations = change.ops.map((operation) =>
       jsonOperationToDecoded(
         operation,
@@ -10302,83 +9939,66 @@ function jsonOperationToDecoded(
   const encodeValue = (value: unknown, id = operationId): ChangeLoroValue =>
     jsonValueToChangeLoroValue(value, id, resolvePeer, registerKey);
 
+  const op = (content: DecodedOperationContent, length = 1): DecodedOperation => ({
+    container,
+    counter: operation.counter,
+    length,
+    content,
+  });
+
   if (containerType === "Map") {
     if (content.type === "delete") {
       if (typeof content.key !== "string")
         throw new TypeError("map delete key is missing");
-      return {
-        container,
-        counter: operation.counter,
-        length: 1,
-        content: { type: "map-delete", key: content.key },
-      };
+      return op({ type: "map-delete", key: content.key });
     }
     if (content.type !== "insert" || typeof content.key !== "string") {
       throw new TypeError("invalid map JSON operation");
     }
-    return {
-      container,
-      counter: operation.counter,
-      length: 1,
-      content: {
-        type: "map-insert",
-        key: content.key,
-        value: encodeValue(content.value),
-      },
-    };
+    return op({
+      type: "map-insert",
+      key: content.key,
+      value: encodeValue(content.value),
+    });
   }
 
   if (containerType === "Text") {
     if (content.type === "insert" && typeof content.text === "string") {
-      return {
-        container,
-        counter: operation.counter,
-        length: Array.from(content.text).length,
-        content: {
+      return op(
+        {
           type: "text-insert",
           position: requireJsonInteger(content.pos, "text insert position"),
           value: content.text,
         },
-      };
+        Array.from(content.text).length,
+      );
     }
     if (content.type === "delete") {
       const length = requireJsonInteger(content.len, "text delete length");
-      return {
-        container,
-        counter: operation.counter,
-        length: Math.abs(length),
-        content: {
+      return op(
+        {
           type: "text-delete",
           position: requireJsonInteger(content.pos, "text delete position"),
           length: BigInt(length),
           startId: parseId(content.start_id),
         },
-      };
+        Math.abs(length),
+      );
     }
     if (content.type === "mark") {
       if (typeof content.style_key !== "string")
         throw new TypeError("text mark key is missing");
-      return {
-        container,
-        counter: operation.counter,
-        length: 1,
-        content: {
-          type: "text-mark",
-          start: requireJsonInteger(content.start, "text mark start"),
-          end: requireJsonInteger(content.end, "text mark end"),
-          key: content.style_key,
-          value: encodeValue(content.style_value),
-          info: requireJsonInteger(content.info, "text mark info"),
-        },
-      };
+      return op({
+        type: "text-mark",
+        start: requireJsonInteger(content.start, "text mark start"),
+        end: requireJsonInteger(content.end, "text mark end"),
+        key: content.style_key,
+        value: encodeValue(content.style_value),
+        info: requireJsonInteger(content.info, "text mark info"),
+      });
     }
     if (content.type === "mark_end") {
-      return {
-        container,
-        counter: operation.counter,
-        length: 1,
-        content: { type: "text-mark-end" },
-      };
+      return op({ type: "text-mark-end" });
     }
     throw new TypeError("invalid text JSON operation");
   }
@@ -10391,69 +10011,50 @@ function jsonOperationToDecoded(
       const values = content.value.map((value, index) =>
         encodeValue(value, { peer: changePeer, counter: operation.counter + index }),
       );
-      return {
-        container,
-        counter: operation.counter,
-        length: values.length,
-        content: {
+      return op(
+        {
           type: movable ? "movable-list-insert" : "list-insert",
           position: requireJsonInteger(content.pos, "list insert position"),
           values,
         },
-      };
+        values.length,
+      );
     }
     if (content.type === "delete") {
       const length = requireJsonInteger(content.len, "list delete length");
-      return {
-        container,
-        counter: operation.counter,
-        length: Math.abs(length),
-        content: {
+      return op(
+        {
           type: movable ? "movable-list-delete" : "list-delete",
           position: requireJsonInteger(content.pos, "list delete position"),
           length: BigInt(length),
           startId: parseId(content.start_id),
         },
-      };
+        Math.abs(length),
+      );
     }
     if (movable && content.type === "move") {
       const elementId = parseIdLp(content.elem_id);
-      return {
-        container,
-        counter: operation.counter,
-        length: 1,
-        content: {
-          type: "movable-list-move",
-          from: requireJsonInteger(content.from, "movable-list source"),
-          to: requireJsonInteger(content.to, "movable-list destination"),
-          elementId: { peer: elementId.peer, lamport: elementId.counter },
-        },
-      };
+      return op({
+        type: "movable-list-move",
+        from: requireJsonInteger(content.from, "movable-list source"),
+        to: requireJsonInteger(content.to, "movable-list destination"),
+        elementId: { peer: elementId.peer, lamport: elementId.counter },
+      });
     }
     if (movable && content.type === "set") {
       const elementId = parseIdLp(content.elem_id);
-      return {
-        container,
-        counter: operation.counter,
-        length: 1,
-        content: {
-          type: "movable-list-set",
-          elementId: { peer: elementId.peer, lamport: elementId.counter },
-          value: encodeValue(content.value),
-        },
-      };
+      return op({
+        type: "movable-list-set",
+        elementId: { peer: elementId.peer, lamport: elementId.counter },
+        value: encodeValue(content.value),
+      });
     }
     throw new TypeError("invalid list JSON operation");
   }
 
   if (containerType === "Tree") {
     if (content.type === "delete") {
-      return {
-        container,
-        counter: operation.counter,
-        length: 1,
-        content: { type: "tree-delete", subject: parseId(content.target) },
-      };
+      return op({ type: "tree-delete", subject: parseId(content.target) });
     }
     if (content.type !== "create" && content.type !== "move") {
       throw new TypeError("invalid tree JSON operation");
@@ -10462,17 +10063,12 @@ function jsonOperationToDecoded(
       typeof content.fractional_index === "string"
         ? hexToBytes(content.fractional_index)
         : Uint8Array.of(0x80);
-    return {
-      container,
-      counter: operation.counter,
-      length: 1,
-      content: {
-        type: content.type === "create" ? "tree-create" : "tree-move",
-        subject: parseId(content.target),
-        parent: parseParent(content.parent),
-        position,
-      },
-    };
+    return op({
+      type: content.type === "create" ? "tree-create" : "tree-move",
+      subject: parseId(content.target),
+      parent: parseParent(content.parent),
+      position,
+    });
   }
 
   if (containerType === "Counter") {
@@ -10483,20 +10079,15 @@ function jsonOperationToDecoded(
           ? content.value
           : Number.NaN;
     if (!Number.isFinite(value)) throw new TypeError("counter JSON value must be finite");
-    return {
-      container,
-      counter: operation.counter,
-      length: 1,
-      content: {
-        type: "future",
-        property:
-          typeof content === "object" && content !== null && "prop" in content
-            ? requireJsonInteger(content.prop, "counter property")
-            : 0,
-        // Rust reads both "f64" and "i64" counter values as an f64 (`c as f64`).
-        value: { type: "double", value },
-      },
-    };
+    return op({
+      type: "future",
+      property:
+        typeof content === "object" && content !== null && "prop" in content
+          ? requireJsonInteger(content.prop, "counter property")
+          : 0,
+      // Rust reads both "f64" and "i64" counter values as an f64 (`c as f64`).
+      value: { type: "double", value },
+    });
   }
 
   throw new TypeError("JSON updates do not support this container type");
@@ -10513,10 +10104,7 @@ function jsonNumberToChangeLoroValue(value: number): ChangeLoroValue {
   if (Number.isInteger(value) && value >= 0 && value < 256) {
     return SMALL_JSON_INTEGERS[value]!;
   }
-  if (!Number.isFinite(value)) throw new TypeError("JSON update numbers must be finite");
-  return Number.isSafeInteger(value)
-    ? { type: "i64", value: BigInt(value) }
-    : { type: "double", value };
+  return encodeNumberValue(value, "JSON update numbers must be finite");
 }
 
 function jsonValueToChangeLoroValue(
@@ -10525,10 +10113,6 @@ function jsonValueToChangeLoroValue(
   resolvePeer: (peer: bigint) => bigint,
   registerKey: (key: string) => number,
 ): ChangeLoroValue {
-  if (value === undefined || value === null) return { type: "null" };
-  if (typeof value === "boolean") return { type: "bool", value };
-  if (typeof value === "number") return jsonNumberToChangeLoroValue(value);
-  if (typeof value === "bigint") return { type: "i64", value };
   if (typeof value === "string") {
     if (value.startsWith(LORO_JSON_BINARY_PREFIX)) {
       return {
@@ -10556,7 +10140,10 @@ function jsonValueToChangeLoroValue(
     }
     return { type: "string", value };
   }
-  if (value instanceof Uint8Array) return { type: "binary", value: value.slice() };
+  if (typeof value === "number") return jsonNumberToChangeLoroValue(value);
+  if (typeof value === "bigint") return { type: "i64", value };
+  const primitive = encodePrimitiveValue(value, "JSON update numbers must be finite");
+  if (primitive !== undefined) return primitive;
   if (Array.isArray(value)) {
     return {
       type: "list",
@@ -10575,7 +10162,7 @@ function jsonValueToChangeLoroValue(
   if (typeof value === "object") {
     return {
       type: "map",
-      value: Object.entries(value).map(([key, item]) => [
+      value: Object.entries(value!).map(([key, item]) => [
         BigInt(registerKey(key)),
         jsonValueToChangeLoroValue(item, operationId, resolvePeer, registerKey),
       ]),
@@ -10589,21 +10176,8 @@ function requireJsonInteger(value: unknown, label: string): number {
   return value as number;
 }
 
-function unicodeScalarLength(value: string): number {
-  let length = 0;
-  for (const _scalar of value) length += 1;
-  return length;
-}
-
 /** Rust's `FractionalIndex::default()`, encoded for nodes under the deleted root. */
 const DEFAULT_TREE_POSITION = new Uint8Array([0x80]);
-
-function compareWriter(left: LastWriter, right: LastWriter): number {
-  return (
-    left.lamport - right.lamport ||
-    (left.peer < right.peer ? -1 : left.peer > right.peer ? 1 : 0)
-  );
-}
 
 function operationWriter(change: DecodedChange, operation: DecodedOperation): LastWriter {
   return {
@@ -10697,19 +10271,7 @@ function importStatus(
   records: readonly HistoryRecord[],
   pendingRecords: readonly HistoryRecord[],
 ): ImportStatus {
-  const success = new Map<PeerID, { start: number; end: number }>();
-  for (const { change } of records) {
-    const peer = peerIdToString(change.id.peer);
-    const start = change.id.counter;
-    const end = start + changeLength(change);
-    const current = success.get(peer);
-    success.set(
-      peer,
-      current === undefined
-        ? { start, end }
-        : { start: Math.min(start, current.start), end: Math.max(end, current.end) },
-    );
-  }
+  const success = historySpans(records);
   const pending = historySpans(pendingRecords);
   return { success, pending: pending.size === 0 ? null : pending };
 }
@@ -10903,35 +10465,10 @@ function jsonDiffValue(value: unknown): Value {
 }
 
 function stringDelta(before: string, after: string): Delta<string>[] {
-  const beforeCharacters = Array.from(before);
-  const afterCharacters = Array.from(after);
-  let prefix = 0;
-  while (
-    prefix < beforeCharacters.length &&
-    prefix < afterCharacters.length &&
-    beforeCharacters[prefix] === afterCharacters[prefix]
-  ) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < beforeCharacters.length - prefix &&
-    suffix < afterCharacters.length - prefix &&
-    beforeCharacters[beforeCharacters.length - suffix - 1] ===
-      afterCharacters[afterCharacters.length - suffix - 1]
-  ) {
-    suffix += 1;
-  }
+  const { start, removed, inserted } = diffUnicodeScalars(before, after);
   const diff: Delta<string>[] = [];
-  const retained = beforeCharacters.slice(0, prefix).join("").length;
-  if (retained > 0) diff.push({ retain: retained });
-  const deleted = beforeCharacters
-    .slice(prefix, beforeCharacters.length - suffix)
-    .join("").length;
-  if (deleted > 0) diff.push({ delete: deleted });
-  const inserted = afterCharacters
-    .slice(prefix, afterCharacters.length - suffix)
-    .join("");
+  if (start > 0) diff.push({ retain: start });
+  if (removed > 0) diff.push({ delete: removed });
   if (inserted.length > 0) diff.push({ insert: inserted });
   return diff;
 }
@@ -10940,22 +10477,7 @@ function listDelta(
   before: readonly unknown[],
   after: readonly unknown[],
 ): Delta<unknown[]>[] {
-  let prefix = 0;
-  while (
-    prefix < before.length &&
-    prefix < after.length &&
-    eventValuesEqual(before[prefix], after[prefix])
-  ) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < before.length - prefix &&
-    suffix < after.length - prefix &&
-    eventValuesEqual(before[before.length - suffix - 1], after[after.length - suffix - 1])
-  ) {
-    suffix += 1;
-  }
+  const { prefix, suffix } = diffCommonPrefixSuffix(before, after, eventValuesEqual);
   const diff: Delta<unknown[]>[] = [];
   if (prefix > 0) diff.push({ retain: prefix });
   const deleted = before.length - prefix - suffix;
@@ -11011,44 +10533,15 @@ function treeDelta(
   return diff;
 }
 
+const EVENT_VALUE_EQUAL_OPTIONS = {
+  isContainer,
+  containerEqual: (left: unknown, right: unknown) =>
+    (left as LoroContainer).id === (right as LoroContainer).id,
+  compareMaps: true,
+} as const;
+
 function eventValuesEqual(left: unknown, right: unknown): boolean {
-  if (left === right) return true;
-  if (left instanceof Uint8Array && right instanceof Uint8Array) {
-    return bytesEqual(left, right);
-  }
-  if (isContainer(left) && isContainer(right)) return left.id === right.id;
-  // A container never equals a plain value; its fields are not its value.
-  if (isContainer(left) || isContainer(right)) return false;
-  if (Array.isArray(left) && Array.isArray(right)) {
-    return (
-      left.length === right.length &&
-      left.every((value, index) => eventValuesEqual(value, right[index]))
-    );
-  }
-  if (left instanceof Map && right instanceof Map) {
-    return (
-      left.size === right.size &&
-      [...left].every(
-        ([key, value]) => right.has(key) && eventValuesEqual(value, right.get(key)),
-      )
-    );
-  }
-  if (
-    typeof left === "object" &&
-    left !== null &&
-    typeof right === "object" &&
-    right !== null
-  ) {
-    const leftEntries = Object.entries(left);
-    const rightRecord = right as Record<string, unknown>;
-    return (
-      leftEntries.length === Object.keys(rightRecord).length &&
-      leftEntries.every(
-        ([key, value]) => key in rightRecord && eventValuesEqual(value, rightRecord[key]),
-      )
-    );
-  }
-  return false;
+  return deepValuesEqual(left, right, EVENT_VALUE_EQUAL_OPTIONS);
 }
 
 function subtractSequenceIdRuns(
@@ -11058,12 +10551,7 @@ function subtractSequenceIdRuns(
   if (removedRuns.length === 0) return [...runs];
   const removalsByPeer = new Map<bigint, { start: number; end: number }[]>();
   for (const run of removedRuns) {
-    let removals = removalsByPeer.get(run.start.peer);
-    if (removals === undefined) {
-      removals = [];
-      removalsByPeer.set(run.start.peer, removals);
-    }
-    removals.push({
+    getOrCreate(removalsByPeer, run.start.peer, () => []).push({
       start: run.start.counter,
       end: run.start.counter + run.length,
     });
@@ -11090,13 +10578,7 @@ function subtractSequenceIdRuns(
       continue;
     }
     const end = run.start.counter + run.length;
-    let low = 0;
-    let high = removals.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (removals[middle]!.end <= run.start.counter) low = middle + 1;
-      else high = middle;
-    }
+    const low = lowerBound(removals.length, (i) => removals[i]!.end <= run.start.counter);
     let cursor = run.start.counter;
     for (let index = low; index < removals.length; index += 1) {
       const removal = removals[index]!;
@@ -11213,9 +10695,8 @@ function siblingKey(
 function compareSiblingKeys(left: TreeSiblingKey, right: TreeSiblingKey): number {
   return (
     compareBytes(left.position, right.position) ||
-    compareWriter(left.writer, right.writer) ||
-    (left.id.peer < right.id.peer ? -1 : left.id.peer > right.id.peer ? 1 : 0) ||
-    left.id.counter - right.id.counter
+    compareWriters(left.writer, right.writer) ||
+    compareIds(left.id, right.id)
   );
 }
 
@@ -11419,31 +10900,7 @@ function alignText(text: LoroText, delta: readonly Delta<string>[]): void {
   const wanted = delta
     .flatMap((item) => ("insert" in item ? [item.insert] : []))
     .join("");
-  const current = text.toString();
-  const wantedChars = Array.from(wanted);
-  const currentChars = Array.from(current);
-  let prefix = 0;
-  while (
-    prefix < wantedChars.length &&
-    prefix < currentChars.length &&
-    wantedChars[prefix] === currentChars[prefix]
-  ) {
-    prefix += 1;
-  }
-  let suffix = 0;
-  while (
-    suffix < wantedChars.length - prefix &&
-    suffix < currentChars.length - prefix &&
-    wantedChars[wantedChars.length - 1 - suffix] ===
-      currentChars[currentChars.length - 1 - suffix]
-  ) {
-    suffix += 1;
-  }
-  const units = (chars: readonly string[], start: number, end: number): number =>
-    chars.slice(start, end).join("").length;
-  const start = units(currentChars, 0, prefix);
-  const removed = units(currentChars, prefix, currentChars.length - suffix);
-  const inserted = wantedChars.slice(prefix, wantedChars.length - suffix).join("");
+  const { start, removed, inserted } = diffUnicodeScalars(text.toString(), wanted);
   if (removed > 0) text.delete(start, removed);
   if (inserted.length > 0) text.insert(start, inserted);
 
@@ -11594,29 +11051,10 @@ function parsePathIndex(value: string): number {
   return parseOptionalPathIndex(value) ?? -1;
 }
 
-function treeNodeAtPath(
-  tree: LoroTree,
-  _parent: LoroTreeNode | undefined,
-  part: string,
-): LoroTreeNode | undefined {
+function treeNodeAtPath(tree: LoroTree, part: string): LoroTreeNode | undefined {
   if (part.includes("@")) return tree.getNodeByID(part as TreeID);
   const index = parseOptionalPathIndex(part);
   return index === undefined ? undefined : tree._nodeAt(undefined, index);
-}
-
-function sameOptionalCodecId(
-  left: CodecId | undefined,
-  right: CodecId | undefined,
-): boolean {
-  return left === undefined || right === undefined
-    ? left === right
-    : idsEqual(left, right);
-}
-
-function sameFrontierSet(left: readonly OpId[], right: readonly OpId[]): boolean {
-  if (left.length !== right.length) return false;
-  const keys = new Set(left.map((id) => `${id.counter}@${id.peer}`));
-  return right.every((id) => keys.has(`${id.counter}@${id.peer}`));
 }
 
 interface StyleRedaction {

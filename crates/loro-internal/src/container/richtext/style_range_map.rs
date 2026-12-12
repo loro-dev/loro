@@ -359,15 +359,18 @@ impl Default for StyleRangeMap {
 type YieldStyle<'a> = Option<&'a mut dyn FnMut(&Styles, usize)>;
 
 impl StyleRangeMap {
-    pub fn new() -> Self {
+    fn empty_tree() -> BTree<RangeNumMapTrait> {
         let mut tree = BTree::new();
         tree.push(Elem {
             styles: Default::default(),
             len: INITIAL_TREE_LEN,
         });
+        tree
+    }
 
+    pub fn new() -> Self {
         Self {
-            tree,
+            tree: Self::empty_tree(),
             active_by_key: FxHashMap::default(),
             active_count: 0,
             unclosed_starts: FxHashMap::default(),
@@ -376,12 +379,7 @@ impl StyleRangeMap {
     }
 
     fn reset_to_empty(&mut self) {
-        let mut tree = BTree::new();
-        tree.push(Elem {
-            styles: Default::default(),
-            len: INITIAL_TREE_LEN,
-        });
-        self.tree = tree;
+        self.tree = Self::empty_tree();
         self.active_by_key.clear();
         self.active_count = 0;
         self.detached.clear();
@@ -692,60 +690,65 @@ impl StyleRangeMap {
                 out.insert(key.clone(), StyleValue::new(w_l.clone()));
                 continue;
             }
-            if w_l.as_ref() > w_r.as_ref() {
+            let (smaller, covers) = if w_l.as_ref() > w_r.as_ref() {
                 // w_l does not cover `pos`. Check whether w_r covers `pos - 1`.
-                let covers_left = match self
+                let covers = self
                     .active_by_key
                     .get(key)
                     .and_then(|m| m.get(&StylePriority::from(w_r.as_ref())))
-                {
-                    Some(active) => match active.start {
+                    .is_some_and(|active| match active.start {
                         StartAnchor::Leaf(start_leaf) => {
-                            let r_leaf =
-                                *right_leaf_cache.get_or_insert_with(|| tree.leaf_at_entity(pos));
-                            r_leaf != Some(start_leaf)
+                            *right_leaf_cache.get_or_insert_with(|| tree.leaf_at_entity(pos))
+                                != Some(start_leaf)
                         }
                         StartAnchor::Detached(gid) => self.detached.pos(gid) < pos,
-                    },
-                    None => false,
-                };
-                if covers_left {
-                    out.insert(key.clone(), StyleValue::new(w_r.clone()));
-                } else if let Some(buried) = self.find_highest_covering_below(
-                    key,
-                    StylePriority::from(w_r.as_ref()),
-                    pos,
-                    tree,
-                ) {
-                    out.insert(key.clone(), StyleValue::new(buried));
-                }
+                    });
+                (w_r, covers)
             } else {
                 // w_r > w_l: w_r does not cover `pos - 1`. Check whether w_l covers `pos`.
-                let covers_right = match self
+                let covers = self
                     .active_by_key
                     .get(key)
                     .and_then(|m| m.get(&StylePriority::from(w_l.as_ref())))
-                {
-                    Some(active) => {
-                        let l_leaf =
-                            *left_leaf_cache.get_or_insert_with(|| tree.leaf_at_entity(pos - 1));
-                        l_leaf != Some(active.end_leaf)
-                    }
-                    None => false,
-                };
-                if covers_right {
-                    out.insert(key.clone(), StyleValue::new(w_l.clone()));
-                } else if let Some(buried) = self.find_highest_covering_below(
+                    .is_some_and(|active| {
+                        *left_leaf_cache.get_or_insert_with(|| tree.leaf_at_entity(pos - 1))
+                            != Some(active.end_leaf)
+                    });
+                (w_l, covers)
+            };
+            let winner = if covers {
+                Some(smaller.clone())
+            } else {
+                self.find_highest_covering_below(
                     key,
-                    StylePriority::from(w_l.as_ref()),
+                    StylePriority::from(smaller.as_ref()),
                     pos,
                     tree,
-                ) {
-                    out.insert(key.clone(), StyleValue::new(buried));
-                }
+                )
+            };
+            if let Some(style_op) = winner {
+                out.insert(key.clone(), StyleValue::new(style_op));
             }
         }
         Styles { styles: out }
+    }
+
+    fn grow_leaf_len(&mut self, leaf: LeafIndex, len: usize) -> &Styles {
+        self.tree.update_leaf(leaf, |x| {
+            x.len += len;
+            (true, None, None)
+        });
+        &self.tree.get_elem(leaf).unwrap().styles
+    }
+
+    fn remove_active(&mut self, key: &StyleKey, prio: StylePriority) -> Option<ActiveStyle> {
+        let map = self.active_by_key.get_mut(key)?;
+        let active = map.remove(&prio)?;
+        self.active_count -= 1;
+        if map.is_empty() {
+            self.active_by_key.remove(key);
+        }
+        Some(active)
     }
 
     /// Insert entities at `pos` with length `len`, computing the intersection
@@ -781,11 +784,7 @@ impl StyleRangeMap {
         let right = self.tree.shift_path_by_one_offset(left).unwrap();
         if left.leaf == right.leaf {
             self.detached.shift_for_insert(pos, len);
-            self.tree.update_leaf(left.leaf, |x| {
-                x.len += len;
-                (true, None, None)
-            });
-            return &self.tree.get_elem(left.leaf).unwrap().styles;
+            return self.grow_leaf_len(left.leaf, len);
         }
 
         let styles = {
@@ -796,18 +795,10 @@ impl StyleRangeMap {
         self.detached.shift_for_insert(pos, len);
 
         if styles == self.tree.get_elem(left.leaf).unwrap().styles {
-            self.tree.update_leaf(left.leaf, |x| {
-                x.len += len;
-                (true, None, None)
-            });
-            return &self.tree.get_elem(left.leaf).unwrap().styles;
+            return self.grow_leaf_len(left.leaf, len);
         }
         if styles == self.tree.get_elem(right.leaf).unwrap().styles {
-            self.tree.update_leaf(right.leaf, |x| {
-                x.len += len;
-                (true, None, None)
-            });
-            return &self.tree.get_elem(right.leaf).unwrap().styles;
+            return self.grow_leaf_len(right.leaf, len);
         }
 
         let (target, _) = self.tree.insert_by_path(right, Elem { len, styles });
@@ -1107,21 +1098,12 @@ impl StyleRangeMap {
         let mut newly_detached_gid: Option<DetachedGroupId> = None;
         for op in drained_starts {
             let id = op.id();
-            if both_drained.contains(&id) {
-                let key = op.get_style_key();
-                let prio = StylePriority::from(op.as_ref());
-                if let Some(map) = self.active_by_key.get_mut(&key) {
-                    if map.remove(&prio).is_some() {
-                        self.active_count -= 1;
-                        if map.is_empty() {
-                            self.active_by_key.remove(&key);
-                        }
-                    }
-                }
-                continue;
-            }
             let key = op.get_style_key();
             let prio = StylePriority::from(op.as_ref());
+            if both_drained.contains(&id) {
+                self.remove_active(&key, prio);
+                continue;
+            }
             if let Some(active) = self
                 .active_by_key
                 .get_mut(&key)
@@ -1148,18 +1130,10 @@ impl StyleRangeMap {
             let id = op.id();
             let key = op.get_style_key();
             let prio = StylePriority::from(op.as_ref());
-            let Some(active) = self
-                .active_by_key
-                .get_mut(&key)
-                .and_then(|m| m.remove(&prio))
-            else {
+            let Some(active) = self.remove_active(&key, prio) else {
                 // Already removed via `both_drained`.
                 continue;
             };
-            self.active_count -= 1;
-            if self.active_by_key.get(&key).is_some_and(|m| m.is_empty()) {
-                self.active_by_key.remove(&key);
-            }
 
             let start_pos = match active.start {
                 StartAnchor::Leaf(start_leaf) => {

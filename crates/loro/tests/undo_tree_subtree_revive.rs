@@ -2,12 +2,14 @@
 //! is: every node, metadata map and child container keeps its id and its
 //! content (loro-dev/loro#1361). See context/undo-tree-revive.md.
 
-use loro::ToJson;
 use loro::{
-    ContainerID, ContainerTrait, ExportMode, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroText,
-    LoroValue, TreeID, TreeParentId, UndoManager,
+    ContainerID, ContainerTrait, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroText, LoroValue,
+    ToJson, TreeID, TreeParentId,
 };
 use serde_json::json;
+
+mod common;
+use common::{from_snapshot, map_child_list, peer, send, sync, undo_mgr, Lcg};
 
 const KEYS: [&str; 8] = [
     "list",
@@ -20,21 +22,22 @@ const KEYS: [&str; 8] = [
     "mergeableMap",
 ];
 
-fn peer(id: u64) -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(id).unwrap();
-    doc
-}
-
-fn undo_manager(doc: &LoroDoc) -> UndoManager {
-    let mut undo = UndoManager::new(doc);
-    undo.set_merge_interval(0);
-    undo
-}
-
-fn sync(from: &LoroDoc, to: &LoroDoc) {
-    to.import(&from.export(ExportMode::updates(&to.oplog_vv())).unwrap())
+fn set_name(doc: &LoroDoc, node: TreeID, name: &str) {
+    doc.get_tree("t")
+        .get_meta(node)
+        .unwrap()
+        .insert("name", name)
         .unwrap();
+}
+
+fn filled_child_doc() -> (LoroDoc, TreeID, TreeID) {
+    let doc = peer(1);
+    let tree = doc.get_tree("t");
+    let parent = tree.create(TreeParentId::Root).unwrap();
+    let child = tree.create(parent).unwrap();
+    fill(&doc, child);
+    doc.commit();
+    (doc, parent, child)
 }
 
 /// One container of each kind, regular and mergeable, in `node`'s metadata.
@@ -90,20 +93,17 @@ fn meta_json(doc: &LoroDoc, node: TreeID) -> serde_json::Value {
 /// lists doubled and regular containers came back under new ids.
 #[test]
 fn undo_of_a_subtree_deletion_keeps_the_descendants_containers() {
-    let doc = peer(1);
+    let (doc, parent, child) = filled_child_doc();
     let tree = doc.get_tree("t");
-    let parent = tree.create(TreeParentId::Root).unwrap();
-    let child = tree.create(parent).unwrap();
     let grandchild = tree.create(child).unwrap();
-    fill(&doc, child);
     fill(&doc, grandchild);
     doc.commit();
     let before = (read(&doc, child), read(&doc, grandchild));
     let value = doc.get_deep_value();
     let other = peer(2);
-    sync(&doc, &other);
+    send(&doc, &other);
 
-    let mut undo = undo_manager(&doc);
+    let mut undo = undo_mgr(&doc);
     tree.delete(parent).unwrap();
     doc.commit();
     let deleted = doc.get_deep_value();
@@ -117,7 +117,7 @@ fn undo_of_a_subtree_deletion_keeps_the_descendants_containers() {
         );
         assert_eq!((read(&doc, child), read(&doc, grandchild)), before);
         assert_eq!(doc.get_deep_value(), value);
-        sync(&doc, &other);
+        send(&doc, &other);
         assert_eq!(other.get_deep_value(), value, "round {round}: on the peer");
         assert_eq!((read(&other, child), read(&other, grandchild)), before);
 
@@ -125,7 +125,7 @@ fn undo_of_a_subtree_deletion_keeps_the_descendants_containers() {
         assert!(undo.redo().unwrap());
         assert_eq!(doc.len_ops() - ops, 1, "round {round}: one delete");
         assert_eq!(doc.get_deep_value(), deleted);
-        sync(&doc, &other);
+        send(&doc, &other);
         assert_eq!(other.get_deep_value(), deleted);
     }
 }
@@ -134,23 +134,19 @@ fn undo_of_a_subtree_deletion_keeps_the_descendants_containers() {
 /// ops are split by another peer's change.
 #[test]
 fn undo_by_checkout_of_a_subtree_deletion_keeps_the_descendants_containers() {
-    let doc = peer(1);
+    let (doc, parent, child) = filled_child_doc();
     let tree = doc.get_tree("t");
-    let parent = tree.create(TreeParentId::Root).unwrap();
-    let child = tree.create(parent).unwrap();
-    fill(&doc, child);
-    doc.commit();
     let before = read(&doc, child);
     let other = peer(2);
-    sync(&doc, &other);
+    send(&doc, &other);
 
-    let mut undo = undo_manager(&doc);
+    let mut undo = undo_mgr(&doc);
     undo.group_start().unwrap();
     tree.delete(parent).unwrap();
     doc.commit();
     other.get_map("elsewhere").insert("k", 1).unwrap();
     other.commit();
-    sync(&other, &doc);
+    send(&other, &doc);
     doc.get_map("mine").insert("k", 1).unwrap();
     doc.commit();
     undo.group_end();
@@ -159,7 +155,7 @@ fn undo_by_checkout_of_a_subtree_deletion_keeps_the_descendants_containers() {
     for round in 0..2 {
         assert!(undo.undo().unwrap());
         assert_eq!(read(&doc, child), before, "round {round}");
-        sync(&doc, &other);
+        send(&doc, &other);
         assert_eq!(read(&other, child), before, "round {round}: on the peer");
         assert_eq!(other.get_deep_value(), doc.get_deep_value());
         assert!(undo.redo().unwrap());
@@ -170,16 +166,11 @@ fn undo_by_checkout_of_a_subtree_deletion_keeps_the_descendants_containers() {
 /// `revert_to` applies a checkout's diff too.
 #[test]
 fn revert_to_before_a_subtree_deletion_keeps_the_descendants_containers() {
-    let doc = peer(1);
-    let tree = doc.get_tree("t");
-    let parent = tree.create(TreeParentId::Root).unwrap();
-    let child = tree.create(parent).unwrap();
-    fill(&doc, child);
-    doc.commit();
+    let (doc, parent, child) = filled_child_doc();
     let before = read(&doc, child);
     let value = doc.get_deep_value();
     let version = doc.state_frontiers();
-    tree.delete(parent).unwrap();
+    doc.get_tree("t").delete(parent).unwrap();
     doc.commit();
 
     doc.revert_to(&version).unwrap();
@@ -196,12 +187,11 @@ fn undo_of_a_leaf_deletion_keeps_metadata_that_was_never_loaded() {
     let tree = src.get_tree("t");
     let root = tree.create(TreeParentId::Root).unwrap();
     let leaf = tree.create(root).unwrap();
-    tree.get_meta(leaf).unwrap().insert("name", "leaf").unwrap();
+    set_name(&src, leaf, "leaf");
     src.commit();
-    let doc = peer(2);
-    doc.import(&src.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    let mut undo = undo_manager(&doc);
+    let doc = from_snapshot(&src);
+    doc.set_peer_id(2).unwrap();
+    let mut undo = undo_mgr(&doc);
     let tree = doc.get_tree("t");
     tree.delete(leaf).unwrap();
     doc.commit();
@@ -220,16 +210,12 @@ fn undo_of_a_leaf_deletion_keeps_metadata_that_was_never_loaded() {
 /// back with it: the undo reverts this peer's deletion, nothing else.
 #[test]
 fn undo_of_a_subtree_deletion_keeps_what_a_peer_wrote_inside_it() {
-    let a = peer(1);
+    let (a, parent, child) = filled_child_doc();
     let tree = a.get_tree("t");
-    let parent = tree.create(TreeParentId::Root).unwrap();
-    let child = tree.create(parent).unwrap();
-    fill(&a, child);
-    a.commit();
     let b = peer(2);
-    sync(&a, &b);
+    send(&a, &b);
 
-    let mut undo = undo_manager(&a);
+    let mut undo = undo_mgr(&a);
     tree.delete(parent).unwrap();
     a.commit();
     // B has not seen the deletion yet.
@@ -242,13 +228,8 @@ fn undo_of_a_subtree_deletion_keeps_what_a_peer_wrote_inside_it() {
         .push("c")
         .unwrap();
     let b_node = b.get_tree("t").create(child).unwrap();
-    b.get_tree("t")
-        .get_meta(b_node)
-        .unwrap()
-        .insert("name", "b's node")
-        .unwrap();
+    set_name(&b, b_node, "b's node");
     b.commit();
-    sync(&b, &a);
     sync(&a, &b);
     assert!(tree.is_node_deleted(&child).unwrap());
 
@@ -261,7 +242,7 @@ fn undo_of_a_subtree_deletion_keeps_what_a_peer_wrote_inside_it() {
     assert_eq!(meta["mergeableList"], json!(["a", "b", "c"]));
     assert_eq!(meta_json(&a, b_node), json!({"name": "b's node"}));
     assert!(!tree.is_node_deleted(&b_node).unwrap());
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(a.get_deep_value(), b.get_deep_value());
 }
 
@@ -285,9 +266,9 @@ fn undo_of_a_subtree_deletion_keeps_a_peers_writes_on_both_paths() {
             .unwrap();
         a.commit();
         let b = peer(2);
-        sync(&a, &b);
+        send(&a, &b);
 
-        let mut undo = undo_manager(&a);
+        let mut undo = undo_mgr(&a);
         if grouped {
             undo.group_start().unwrap();
         }
@@ -297,17 +278,9 @@ fn undo_of_a_subtree_deletion_keeps_a_peers_writes_on_both_paths() {
         let b_meta = b.get_tree("t").get_meta(child).unwrap();
         b_meta.insert("name", "remote").unwrap();
         b_meta.insert("added", true).unwrap();
-        b_meta
-            .get("list")
-            .unwrap()
-            .into_container()
-            .unwrap()
-            .into_list()
-            .unwrap()
-            .push("b")
-            .unwrap();
+        map_child_list(&b_meta, "list").push("b").unwrap();
         b.commit();
-        sync(&b, &a);
+        send(&b, &a);
         if grouped {
             a.get_map("other").insert("k", 1).unwrap();
             a.commit();
@@ -332,7 +305,7 @@ fn undo_of_a_subtree_deletion_keeps_a_peers_writes_on_both_paths() {
                 );
                 b.get_map("other");
             }
-            sync(&a, &b);
+            send(&a, &b);
             assert_eq!(
                 meta_json(&b, child),
                 expected,
@@ -358,28 +331,23 @@ fn redo_of_a_deletion_leaves_a_node_a_peer_moved_since() {
         let parent = tree.create(TreeParentId::Root).unwrap();
         let child = tree.create(parent).unwrap();
         let elsewhere = tree.create(TreeParentId::Root).unwrap();
-        tree.get_meta(child).unwrap().insert("name", "c").unwrap();
+        set_name(&a, child, "c");
         a.commit();
         let b = peer(2);
-        sync(&a, &b);
+        send(&a, &b);
 
-        let mut undo = undo_manager(&a);
+        let mut undo = undo_mgr(&a);
         if by_checkout {
-            tree.get_meta(elsewhere)
-                .unwrap()
-                .ensure_mergeable_list("log")
-                .unwrap()
-                .push(1)
-                .unwrap();
+            force_checkout(&a, elsewhere);
         }
         tree.delete(parent).unwrap();
         a.commit();
         assert!(undo.undo().unwrap());
         assert!(!tree.is_node_deleted(&parent).unwrap());
-        sync(&a, &b);
+        send(&a, &b);
         b.get_tree("t").mov(parent, elsewhere).unwrap();
         b.commit();
-        sync(&b, &a);
+        send(&b, &a);
 
         undo.redo().unwrap();
         assert!(
@@ -389,7 +357,7 @@ fn redo_of_a_deletion_leaves_a_node_a_peer_moved_since() {
         assert!(!tree.is_node_deleted(&child).unwrap());
         assert_eq!(tree.parent(parent), Some(TreeParentId::Node(elsewhere)));
         assert_eq!(meta_json(&a, child), json!({"name": "c"}));
-        sync(&a, &b);
+        send(&a, &b);
         assert_eq!(a.get_deep_value(), b.get_deep_value());
         assert!(!b.get_tree("t").is_node_deleted(&parent).unwrap());
     }
@@ -406,25 +374,21 @@ fn redo_of_a_deletion_still_deletes_when_no_peer_moved_the_node() {
     let elsewhere = tree.create(TreeParentId::Root).unwrap();
     a.commit();
     let b = peer(2);
-    sync(&a, &b);
-    let mut undo = undo_manager(&a);
+    send(&a, &b);
+    let mut undo = undo_mgr(&a);
     tree.delete(parent).unwrap();
     a.commit();
     assert!(undo.undo().unwrap());
-    sync(&a, &b);
+    send(&a, &b);
     // B moves another node and renames the child; neither is the node's move.
     b.get_tree("t").mov(elsewhere, parent).unwrap();
-    b.get_tree("t")
-        .get_meta(child)
-        .unwrap()
-        .insert("name", "b")
-        .unwrap();
+    set_name(&b, child, "b");
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
 
     assert!(undo.redo().unwrap());
     assert!(tree.is_node_deleted(&parent).unwrap());
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(a.get_deep_value(), b.get_deep_value());
 }
 
@@ -432,17 +396,13 @@ fn redo_of_a_deletion_still_deletes_when_no_peer_moved_the_node() {
 /// subtree back and reverts the edit, and the redo is one deletion again.
 #[test]
 fn undo_of_an_edit_followed_by_the_deletion_of_its_subtree() {
-    let doc = peer(1);
+    let (doc, parent, child) = filled_child_doc();
     let tree = doc.get_tree("t");
-    let parent = tree.create(TreeParentId::Root).unwrap();
-    let child = tree.create(parent).unwrap();
-    fill(&doc, child);
-    doc.commit();
     let value = doc.get_deep_value();
     let before = read(&doc, child);
 
-    let mut undo = undo_manager(&doc);
-    tree.get_meta(child).unwrap().insert("name", "z").unwrap();
+    let mut undo = undo_mgr(&doc);
+    set_name(&doc, child, "z");
     tree.get_meta(child).unwrap().insert("added", true).unwrap();
     tree.delete(parent).unwrap();
     doc.commit();
@@ -462,10 +422,7 @@ fn undo_and_redo_of_an_ungroup() {
     let doc = peer(1);
     let tree = doc.get_tree("t");
     let group = tree.create(TreeParentId::Root).unwrap();
-    tree.get_meta(group)
-        .unwrap()
-        .insert("name", "group")
-        .unwrap();
+    set_name(&doc, group, "group");
     let outside = tree.create(TreeParentId::Root).unwrap();
     let children: Vec<TreeID> = (0..4).map(|_| tree.create(group).unwrap()).collect();
     for (i, c) in children.iter().enumerate() {
@@ -474,7 +431,7 @@ fn undo_and_redo_of_an_ungroup() {
     doc.commit();
     let value = doc.get_deep_value();
 
-    let mut undo = undo_manager(&doc);
+    let mut undo = undo_mgr(&doc);
     for c in &children {
         tree.mov(*c, outside).unwrap();
     }
@@ -496,19 +453,19 @@ fn undo_of_a_group_that_creates_and_deletes_a_node() {
     let tree = doc.get_tree("t");
     let a = tree.create(TreeParentId::Root).unwrap();
     let b = tree.create(TreeParentId::Root).unwrap();
-    tree.get_meta(b).unwrap().insert("name", "b").unwrap();
+    set_name(&doc, b, "b");
     doc.commit();
     let value = doc.get_deep_value();
 
-    let mut undo = undo_manager(&doc);
+    let mut undo = undo_mgr(&doc);
     undo.group_start().unwrap();
     let copy = tree.create(a).unwrap();
-    tree.get_meta(copy).unwrap().insert("name", "copy").unwrap();
+    set_name(&doc, copy, "copy");
     doc.commit();
     tree.mov(copy, b).unwrap();
     doc.commit();
     tree.delete(copy).unwrap();
-    tree.get_meta(b).unwrap().insert("name", "moved").unwrap();
+    set_name(&doc, b, "moved");
     doc.commit();
     undo.group_end();
     let edited = doc.get_deep_value();
@@ -528,9 +485,9 @@ fn undo_of_repeated_deletions() {
     let tree = doc.get_tree("t");
     let root = tree.create(TreeParentId::Root).unwrap();
     doc.commit();
-    let mut undo = undo_manager(&doc);
+    let mut undo = undo_mgr(&doc);
     let node = tree.create(root).unwrap();
-    tree.get_meta(node).unwrap().insert("name", "new").unwrap();
+    set_name(&doc, node, "new");
     doc.commit();
     let value = doc.get_deep_value();
     for round in 0..3 {
@@ -558,59 +515,47 @@ fn undo_of_a_move_of_a_node_a_peer_deleted_leaves_it_deleted() {
     fill(&a, node);
     a.commit();
     let b = peer(2);
-    sync(&a, &b);
+    send(&a, &b);
 
-    let mut undo = undo_manager(&a);
+    let mut undo = undo_mgr(&a);
     tree.mov(node, target).unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     b.get_tree("t").delete(node).unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
     assert!(tree.is_node_deleted(&node).unwrap());
 
     let ops = a.len_ops();
     assert!(!undo.undo().unwrap());
     assert!(tree.is_node_deleted(&node).unwrap());
     assert_eq!(a.len_ops(), ops, "the undo wrote nothing");
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(a.get_deep_value(), b.get_deep_value());
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self, n: usize) -> usize {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((self.0 >> 33) as usize) % n
-    }
 }
 
 /// One random tree edit on `doc`: create, move, delete, or an edit of a node's
 /// metadata (a value, a text, a list; with `mergeable`, a mergeable list too).
-fn random_edit(doc: &LoroDoc, rng: &mut Rng, mergeable: bool) {
+fn random_edit(doc: &LoroDoc, rng: &mut Lcg, mergeable: bool) {
     let tree = doc.get_tree("t");
     let alive: Vec<TreeID> = tree.get_nodes(false).into_iter().map(|n| n.id).collect();
-    let pick = |rng: &mut Rng| alive[rng.next(alive.len())];
+    let pick = |rng: &mut Lcg| alive[rng.below(alive.len())];
     if alive.len() < 3 {
-        let parent = if alive.is_empty() || rng.next(2) == 0 {
+        let parent = if alive.is_empty() || rng.below(2) == 0 {
             TreeParentId::Root
         } else {
             TreeParentId::Node(pick(rng))
         };
         let node = tree.create(parent).unwrap();
-        tree.get_meta(node).unwrap().insert("name", "new").unwrap();
+        set_name(doc, node, "new");
         return;
     }
-    match rng.next(10) {
+    match rng.below(10) {
         0 | 1 => {
             let node = tree.create(pick(rng)).unwrap();
             let meta = tree.get_meta(node).unwrap();
-            meta.insert("name", rng.next(100) as i64).unwrap();
-            if rng.next(2) == 0 {
+            meta.insert("name", rng.below(100) as i64).unwrap();
+            if rng.below(2) == 0 {
                 meta.insert_container("text", LoroText::new())
                     .unwrap()
                     .insert(0, "abc")
@@ -625,10 +570,10 @@ fn random_edit(doc: &LoroDoc, rng: &mut Rng, mergeable: bool) {
         4 | 5 => tree.delete(pick(rng)).unwrap(),
         6 => {
             let meta = tree.get_meta(pick(rng)).unwrap();
-            if rng.next(4) == 0 {
+            if rng.below(4) == 0 {
                 meta.delete("name").unwrap();
             } else {
-                meta.insert("name", rng.next(100) as i64).unwrap();
+                meta.insert("name", rng.below(100) as i64).unwrap();
             }
         }
         7 => {
@@ -638,10 +583,10 @@ fn random_edit(doc: &LoroDoc, rng: &mut Rng, mergeable: bool) {
                 None => meta.insert_container("text", LoroText::new()).unwrap(),
             };
             let len = text.len_unicode();
-            if len > 2 && rng.next(2) == 0 {
-                text.delete(rng.next(len - 1), 1).unwrap();
+            if len > 2 && rng.below(2) == 0 {
+                text.delete(rng.below(len - 1), 1).unwrap();
             } else {
-                text.insert(rng.next(len + 1), "xy").unwrap();
+                text.insert(rng.below(len + 1), "xy").unwrap();
             }
         }
         8 => {
@@ -650,10 +595,10 @@ fn random_edit(doc: &LoroDoc, rng: &mut Rng, mergeable: bool) {
                 Some(list) => list.into_container().unwrap().into_list().unwrap(),
                 None => meta.insert_container("list", LoroList::new()).unwrap(),
             };
-            if list.len() > 1 && rng.next(2) == 0 {
-                list.delete(rng.next(list.len()), 1).unwrap();
+            if list.len() > 1 && rng.below(2) == 0 {
+                list.delete(rng.below(list.len()), 1).unwrap();
             } else {
-                list.push(rng.next(100) as i64).unwrap();
+                list.push(rng.below(100) as i64).unwrap();
             }
         }
         _ => {
@@ -661,10 +606,10 @@ fn random_edit(doc: &LoroDoc, rng: &mut Rng, mergeable: bool) {
             if mergeable {
                 meta.ensure_mergeable_list("log")
                     .unwrap()
-                    .push(rng.next(100) as i64)
+                    .push(rng.below(100) as i64)
                     .unwrap();
             } else {
-                meta.insert("flag", rng.next(2) == 0).unwrap();
+                meta.insert("flag", rng.below(2) == 0).unwrap();
             }
         }
     }
@@ -684,7 +629,7 @@ fn seeds() -> std::ops::Range<u64> {
 #[test]
 fn random_tree_steps_undo_and_redo_to_the_recorded_states() {
     for seed in seeds() {
-        let mut rng = Rng(seed);
+        let mut rng = Lcg(seed);
         let mergeable = seed % 3 == 0;
         let src = peer(1);
         for _ in 0..12 {
@@ -692,22 +637,24 @@ fn random_tree_steps_undo_and_redo_to_the_recorded_states() {
         }
         src.commit();
         // Opened from a snapshot on odd seeds: containers are loaded lazily.
-        let doc = peer(2);
-        if seed % 2 == 1 {
-            doc.import(&src.export(ExportMode::Snapshot).unwrap())
-                .unwrap();
+        let doc = if seed % 2 == 1 {
+            let d = from_snapshot(&src);
+            d.set_peer_id(2).unwrap();
+            d
         } else {
-            sync(&src, &doc);
-        }
-        let mut undo = undo_manager(&doc);
+            let d = peer(2);
+            send(&src, &d);
+            d
+        };
+        let mut undo = undo_mgr(&doc);
         let mut states = vec![doc.get_deep_value()];
         for _ in 0..8 {
-            let grouped = rng.next(4) == 0;
+            let grouped = rng.below(4) == 0;
             if grouped {
                 undo.group_start().unwrap();
             }
-            for _ in 0..1 + rng.next(3) {
-                for _ in 0..1 + rng.next(3) {
+            for _ in 0..1 + rng.below(3) {
+                for _ in 0..1 + rng.below(3) {
                     random_edit(&doc, &mut rng, mergeable);
                 }
                 doc.commit();
@@ -777,7 +724,7 @@ fn step(seed: u64, result: loro::LoroResult<bool>) -> bool {
 #[test]
 fn random_tree_undo_with_a_concurrent_peer_converges() {
     for seed in seeds() {
-        let mut rng = Rng(seed ^ 0x9e3779b97f4a7c15);
+        let mut rng = Lcg(seed ^ 0x9e3779b97f4a7c15);
         let mergeable = seed % 3 == 0;
         let a = peer(1);
         for _ in 0..10 {
@@ -785,18 +732,18 @@ fn random_tree_undo_with_a_concurrent_peer_converges() {
         }
         a.commit();
         let b = peer(2);
-        sync(&a, &b);
-        let mut undo = undo_manager(&a);
+        send(&a, &b);
+        let mut undo = undo_mgr(&a);
         for _ in 0..12 {
-            match rng.next(6) {
+            match rng.below(6) {
                 0 | 1 => {
-                    for _ in 0..1 + rng.next(3) {
+                    for _ in 0..1 + rng.below(3) {
                         random_edit(&a, &mut rng, mergeable);
                     }
                     a.commit();
                 }
                 2 => {
-                    for _ in 0..1 + rng.next(3) {
+                    for _ in 0..1 + rng.below(3) {
                         random_edit(&b, &mut rng, mergeable);
                     }
                     b.commit();
@@ -809,7 +756,6 @@ fn random_tree_undo_with_a_concurrent_peer_converges() {
                 }
                 _ => {
                     sync(&a, &b);
-                    sync(&b, &a);
                 }
             }
         }
@@ -819,7 +765,6 @@ fn random_tree_undo_with_a_concurrent_peer_converges() {
             }
         }
         sync(&a, &b);
-        sync(&b, &a);
         assert_eq!(a.get_deep_value(), b.get_deep_value(), "seed {seed}");
         a.check_state_correctness_slow();
         b.check_state_correctness_slow();
@@ -852,18 +797,18 @@ fn undo_leaves_a_position_an_earlier_undo_restored_for_a_peer() {
         let other = tree.create(TreeParentId::Root).unwrap();
         a.commit();
         let b = peer(2);
-        sync(&a, &b);
+        send(&a, &b);
 
-        let mut undo = undo_manager(&a);
+        let mut undo = undo_mgr(&a);
         if by_checkout {
             force_checkout(&a, other);
         }
         let node = tree.create(TreeParentId::Root).unwrap();
         a.commit();
-        sync(&a, &b);
+        send(&a, &b);
         b.get_tree("t").mov(node, p).unwrap();
         b.commit();
-        sync(&b, &a);
+        send(&b, &a);
         if by_checkout {
             force_checkout(&a, other);
         }
@@ -879,7 +824,6 @@ fn undo_leaves_a_position_an_earlier_undo_restored_for_a_peer() {
         );
         assert_eq!(tree.parent(node), Some(TreeParentId::Node(p)));
         sync(&a, &b);
-        sync(&b, &a);
         assert_eq!(a.get_deep_value(), b.get_deep_value());
         assert_eq!(b.get_tree("t").parent(node), Some(TreeParentId::Node(p)));
     }
@@ -898,18 +842,18 @@ fn undo_of_a_move_leaves_a_position_an_earlier_undo_restored_for_a_peer() {
         let node = tree.create(TreeParentId::Root).unwrap();
         a.commit();
         let b = peer(2);
-        sync(&a, &b);
+        send(&a, &b);
 
-        let mut undo = undo_manager(&a);
+        let mut undo = undo_mgr(&a);
         if by_checkout {
             force_checkout(&a, r);
         }
         tree.mov(node, r).unwrap();
         a.commit();
-        sync(&a, &b);
+        send(&a, &b);
         b.get_tree("t").mov(node, p).unwrap();
         b.commit();
-        sync(&b, &a);
+        send(&b, &a);
         if by_checkout {
             force_checkout(&a, r);
         }
@@ -930,12 +874,11 @@ fn undo_of_a_move_leaves_a_position_an_earlier_undo_restored_for_a_peer() {
         }
         assert_eq!(tree.parent(node), Some(TreeParentId::Node(q)));
         sync(&a, &b);
-        sync(&b, &a);
         assert_eq!(a.get_deep_value(), b.get_deep_value());
     }
 }
 
-/// A deletes a node; B, who has not seen that, moves it elsewhere with a later
+/// A deletes a subtree; B, who has not seen that, moves it elsewhere with a later
 /// op, which wins and brings it back. Undoing the deletion would move it to
 /// its old place: B's move is in effect, so the undo leaves the node where B
 /// put it.
@@ -949,9 +892,9 @@ fn undo_of_a_deletion_leaves_a_node_a_peer_moved_since() {
         let node = tree.create(home).unwrap();
         a.commit();
         let b = peer(2);
-        sync(&a, &b);
+        send(&a, &b);
 
-        let mut undo = undo_manager(&a);
+        let mut undo = undo_mgr(&a);
         if by_checkout {
             force_checkout(&a, p);
         }
@@ -964,7 +907,7 @@ fn undo_of_a_deletion_leaves_a_node_a_peer_moved_since() {
         }
         b.get_tree("t").mov(node, p).unwrap();
         b.commit();
-        sync(&b, &a);
+        send(&b, &a);
         assert_eq!(tree.parent(node), Some(TreeParentId::Node(p)));
 
         undo.undo().unwrap();
@@ -973,7 +916,7 @@ fn undo_of_a_deletion_leaves_a_node_a_peer_moved_since() {
             Some(TreeParentId::Node(p)),
             "by_checkout {by_checkout}"
         );
-        sync(&a, &b);
+        send(&a, &b);
         assert_eq!(a.get_deep_value(), b.get_deep_value());
     }
 }
@@ -990,23 +933,19 @@ fn undo_of_a_move_leaves_a_node_a_peer_moved_since() {
         let node = tree.create(TreeParentId::Root).unwrap();
         a.commit();
         let b = peer(2);
-        sync(&a, &b);
+        send(&a, &b);
 
-        let mut undo = undo_manager(&a);
+        let mut undo = undo_mgr(&a);
         tree.mov(node, q).unwrap();
         a.commit();
-        sync(&a, &b);
+        send(&a, &b);
         if peer_moves {
             b.get_tree("t").mov(node, p).unwrap();
         } else {
-            b.get_tree("t")
-                .get_meta(node)
-                .unwrap()
-                .insert("name", "b")
-                .unwrap();
+            set_name(&b, node, "b");
         }
         b.commit();
-        sync(&b, &a);
+        send(&b, &a);
 
         undo.undo().unwrap();
         let expected = if peer_moves {
@@ -1015,7 +954,7 @@ fn undo_of_a_move_leaves_a_node_a_peer_moved_since() {
             TreeParentId::Root
         };
         assert_eq!(tree.parent(node), Some(expected), "peer_moves {peer_moves}");
-        sync(&a, &b);
+        send(&a, &b);
         assert_eq!(a.get_deep_value(), b.get_deep_value());
     }
 }

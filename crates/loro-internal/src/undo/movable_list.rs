@@ -77,10 +77,11 @@ impl ElementRemap {
     /// Ends a step: keeps the element ids it added, or with `ok == false`
     /// takes them back. (Provenance is only written after a step succeeded.)
     pub(crate) fn end_step(&mut self, ok: bool) {
+        if ok {
+            self.journal.clear();
+            return;
+        }
         for (list_cid, old_id, replaced) in std::mem::take(&mut self.journal).into_iter().rev() {
-            if ok {
-                continue;
-            }
             let Some(table) = self.ids.get_mut(&list_cid) else {
                 continue;
             };
@@ -736,12 +737,7 @@ impl RecordedInverse {
                 .flat_map(|s| s.candidates.iter()),
         );
         let element_bytes: usize = elements
-            .map(|e| {
-                std::mem::size_of::<Element>()
-                    + e.value
-                        .estimated_heap_bytes()
-                        .saturating_sub(std::mem::size_of::<LoroValue>())
-            })
+            .map(|e| std::mem::size_of::<Element>() + e.value.estimated_extra_heap_bytes())
             .sum();
         std::mem::size_of::<Self>()
             + crate::event::container_id_estimated_bytes(&self.cid)
@@ -794,6 +790,7 @@ pub(crate) fn scopes_from_records(records: &[RecordedInverse]) -> Scopes {
 
 /// Whether `records` cover exactly the lists and elements the span's ops name
 /// (`scopes`); checked in the undo log's verification mode.
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn records_match_scopes(records: &[RecordedInverse], scopes: &Scopes) -> bool {
     records.len() == scopes.len()
         && records.iter().all(|r| {
@@ -811,6 +808,7 @@ pub(crate) fn records_match_scopes(records: &[RecordedInverse], scopes: &Scopes)
 /// it with another op's id, while the recorded snapshot reads the live state.
 /// The recorded one is the state's; with the checkout's, undo issued a set that
 /// changed nothing but the value id.
+#[cfg(any(test, debug_assertions))]
 pub(crate) fn assert_same_inverses(from_checkout: &[Inverse], recorded: &[Inverse], shallow: bool) {
     let canonical = |inverses: &[Inverse]| -> Vec<String> {
         let mut out: Vec<String> = inverses

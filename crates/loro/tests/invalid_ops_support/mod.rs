@@ -6,7 +6,10 @@ use std::sync::{
 };
 
 use base64::Engine;
-use loro::{ExportMode, ImportStatus, LoroDoc, LoroError, LoroValue, Subscription, VersionVector};
+use loro::{
+    ExportMode, Frontiers, IdSpan, ImportStatus, LoroDoc, LoroError, LoroValue, Subscription,
+    ToJson, VersionVector,
+};
 use serde_json::{json, Value};
 
 pub fn doc_with_peer(peer: u64) -> LoroDoc {
@@ -97,6 +100,8 @@ pub struct DocSnapshot {
     value: LoroValue,
     vv: VersionVector,
     state_vv: VersionVector,
+    oplog_frontiers: Frontiers,
+    state_frontiers: Frontiers,
     text_key: Option<&'static str>,
     richtext: Option<LoroValue>,
     events: Option<(Arc<AtomicUsize>, usize)>,
@@ -108,6 +113,8 @@ impl DocSnapshot {
             value: doc.get_deep_value(),
             vv: doc.oplog_vv(),
             state_vv: doc.state_vv(),
+            oplog_frontiers: doc.oplog_frontiers(),
+            state_frontiers: doc.state_frontiers(),
             text_key: None,
             richtext: None,
             events: None,
@@ -131,6 +138,8 @@ impl DocSnapshot {
         assert_eq!(doc.get_deep_value(), self.value);
         assert_eq!(doc.oplog_vv(), self.vv);
         assert_eq!(doc.state_vv(), self.state_vv);
+        assert_eq!(doc.oplog_frontiers(), self.oplog_frontiers);
+        assert_eq!(doc.state_frontiers(), self.state_frontiers);
         if let (Some(key), Some(richtext)) = (self.text_key, &self.richtext) {
             assert_eq!(&doc.get_text(key).get_richtext_value(), richtext);
         }
@@ -192,4 +201,53 @@ pub fn assert_rejected_any_err(
         doc.try_attach().unwrap();
     }
     check_usable(doc);
+}
+
+/// Imports `json` on a detached clone of `base` and exports the forged binary range update.
+pub fn forged_json_to_binary_update(base: &LoroDoc, json: String) -> Vec<u8> {
+    let carrier = LoroDoc::new();
+    carrier
+        .import(&base.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    carrier.detach();
+    carrier.import_json_updates(json).unwrap();
+    carrier
+        .export(ExportMode::updates(&base.oplog_vv()))
+        .unwrap()
+}
+
+pub fn assert_same_result_on_every_import_path(
+    base: impl Fn() -> LoroDoc,
+    span: IdSpan,
+    json: String,
+    expected: Value,
+    assert_usable: impl Fn(&LoroDoc),
+) {
+    let carrier = base();
+    carrier.detach();
+    carrier.import_json_updates(json.clone()).unwrap();
+    let update = carrier
+        .export(ExportMode::updates_in_range(vec![span]))
+        .unwrap();
+    let all = carrier.export(ExportMode::all_updates()).unwrap();
+
+    let replayed = LoroDoc::new();
+    replayed.import(&all).unwrap();
+    assert_eq!(replayed.get_deep_value().to_json_value(), expected);
+
+    let from_snapshot = doc_from_snapshot(1, &base());
+    let detached = base();
+    detached.detach();
+    let docs = [base(), base(), base(), from_snapshot, detached];
+    docs[0].import_json_updates(json.clone()).unwrap();
+    docs[1].import(&update).unwrap();
+    docs[2].import_batch(std::slice::from_ref(&update)).unwrap();
+    docs[3].import_json_updates(json).unwrap();
+    docs[4].import(&update).unwrap();
+    docs[4].try_attach().unwrap();
+    for doc in docs {
+        assert_eq!(doc.get_deep_value(), replayed.get_deep_value());
+        assert_eq!(doc.oplog_vv(), replayed.oplog_vv());
+        assert_usable(&doc);
+    }
 }

@@ -8,7 +8,8 @@ import {
   writePostcardOptionalContainerId,
 } from "./container-id";
 import { decodeAssert, encodeAssert } from "./errors";
-import { U64_MAX, readUleb128, readUlebNumber, writeUleb128 } from "./leb128";
+import { U64_MAX, unicodeScalarLength } from "./internal";
+import { readUleb128, readUlebNumber, writeUleb128 } from "./leb128";
 import { PostcardReader, PostcardWriter } from "./postcard";
 import { decodePositionArena, encodePositionArena } from "./position-arena";
 import {
@@ -205,12 +206,12 @@ export function decodeMapStateSnapshot(bytes: Uint8Array): MapStateSnapshot {
   const values = readPostcardValueMap(reader);
   const deletedKeys = readStringVector(reader, "map deleted keys");
   const peers = readPeerTable(reader.input);
-  const keys = collectSortedMapKeysForDecode(values, deletedKeys);
+  const keys = collectSortedMapKeys(decodeAssert, values, deletedKeys);
   const metadata: MapStateMetadata[] = [];
   for (const key of keys) {
     const peerIndex = readUleb128(reader.input, U64_MAX);
     const lamport = readUleb128(reader.input, U64_MAX);
-    assertDecodedPeerIndex(peerIndex, peers.length, "map metadata");
+    assertPeerIndex(decodeAssert, peerIndex, peers.length, "map metadata");
     metadata.push({ key, peerIndex, lamport });
   }
   reader.assertEnd();
@@ -223,7 +224,7 @@ export function encodeMapStateSnapshot(state: MapStateSnapshot): Uint8Array {
   const values = state.values.map(([key, value]) => [key, value] as const);
   values.sort(([left], [right]) => compareStrings(left, right));
   const deletedKeys = [...state.deletedKeys].sort(compareStrings);
-  const keys = collectSortedMapKeysForEncode(values, deletedKeys);
+  const keys = collectSortedMapKeys(encodeAssert, values, deletedKeys);
   const metadataByKey = new Map<string, MapStateMetadata>();
   for (const metadata of state.metadata) {
     encodeAssert(
@@ -242,7 +243,7 @@ export function encodeMapStateSnapshot(state: MapStateSnapshot): Uint8Array {
   for (const key of keys) {
     const metadata = metadataByKey.get(key);
     encodeAssert(metadata !== undefined, `missing map metadata for key ${key}`);
-    assertEncodedPeerIndex(metadata.peerIndex, state.peers.length, "map metadata");
+    assertPeerIndex(encodeAssert, metadata.peerIndex, state.peers.length, "map metadata");
     writeUleb128(output, metadata.peerIndex);
     writeUleb128(output, metadata.lamport);
   }
@@ -265,7 +266,7 @@ export function decodeListStateSnapshot(bytes: Uint8Array): ListStateSnapshot {
     "list state ID length mismatch",
   );
   const ids = peerIndices.map((peerIndex, index) => {
-    assertDecodedPeerIndex(peerIndex, peers.length, "list state ID");
+    assertPeerIndex(decodeAssert, peerIndex, peers.length, "list state ID");
     return {
       peerIndex,
       counter: counters[index]!,
@@ -278,7 +279,7 @@ export function decodeListStateSnapshot(bytes: Uint8Array): ListStateSnapshot {
 export function encodeListStateSnapshot(state: ListStateSnapshot): Uint8Array {
   encodeAssert(state.ids.length === state.values.length, "list state ID length mismatch");
   for (const id of state.ids) {
-    assertEncodedPeerIndex(id.peerIndex, state.peers.length, "list state ID");
+    assertPeerIndex(encodeAssert, id.peerIndex, state.peers.length, "list state ID");
   }
   const output = new ByteWriter();
   const postcard = new PostcardWriter(output);
@@ -313,7 +314,7 @@ export function decodeTextStateSnapshot(bytes: Uint8Array): TextStateSnapshot {
   );
   const spans = lengths.map((length, index) => {
     const peerIndex = peerIndices[index]!;
-    assertDecodedPeerIndex(peerIndex, peers.length, "text state span");
+    assertPeerIndex(decodeAssert, peerIndex, peers.length, "text state span");
     return {
       peerIndex,
       counter: counters[index]!,
@@ -334,12 +335,21 @@ export function decodeTextStateSnapshot(bytes: Uint8Array): TextStateSnapshot {
     marks.push({ keyIndex, value, info });
   }
   reader.assertEnd();
-  validateDecodedText(text, spans, marks);
+  validateTextState(decodeAssert, text, spans, marks.length);
   return { kind: ContainerType.Text, text, peers, spans, keys, marks };
 }
 
 export function encodeTextStateSnapshot(state: TextStateSnapshot): Uint8Array {
-  validateEncodedText(state);
+  for (const span of state.spans) {
+    assertPeerIndex(encodeAssert, span.peerIndex, state.peers.length, "text state span");
+  }
+  validateTextState(encodeAssert, state.text, state.spans, state.marks.length);
+  for (const mark of state.marks) {
+    encodeAssert(
+      mark.keyIndex >= 0 && mark.keyIndex < state.keys.length,
+      "text mark key index out of range",
+    );
+  }
   const output = new ByteWriter();
   const postcard = new PostcardWriter(output);
   postcard.writeString(state.text);
@@ -401,8 +411,8 @@ export function decodeTreeStateSnapshot(bytes: Uint8Array): TreeStateSnapshot {
     const lastSetPeerIndex = lastSetPeerIndices[index]!;
     const parentIndexPlusTwo = parentIndices[index]!;
     const fractionalIndexIndex = fractionalIndexIndices[index]!;
-    assertDecodedPeerIndex(peerIndex, peers.length, "tree node ID");
-    assertDecodedPeerIndex(lastSetPeerIndex, peers.length, "tree last-set ID");
+    assertPeerIndex(decodeAssert, peerIndex, peers.length, "tree node ID");
+    assertPeerIndex(decodeAssert, lastSetPeerIndex, peers.length, "tree last-set ID");
     decodeAssert(
       parentIndexPlusTwo <= BigInt(length + 1),
       "tree parent index out of range",
@@ -482,22 +492,13 @@ export function decodeMovableListStateSnapshot(
     "movable-list list ID column length mismatch",
   );
 
-  const elementIdColumns = readColumnarVecFrom(reader.input);
-  decodeAssert(elementIdColumns.length === 2, "movable-list element ID column count");
-  const elementPeerIndices = decodeDeltaRleUsize(elementIdColumns[0]!);
-  const elementLamports = decodeDeltaRleU32(elementIdColumns[1]!);
-  decodeAssert(
-    elementPeerIndices.length === elementLamports.length,
-    "movable-list element ID column length mismatch",
+  const elementIds = decodeLamportIdColumns(
+    readColumnarVecFrom(reader.input),
+    "element ID",
   );
-
-  const lastSetIdColumns = readColumnarVecFrom(reader.input);
-  decodeAssert(lastSetIdColumns.length === 2, "movable-list last-set ID column count");
-  const lastSetPeerIndices = decodeDeltaRleUsize(lastSetIdColumns[0]!);
-  const lastSetLamports = decodeDeltaRleU32(lastSetIdColumns[1]!);
-  decodeAssert(
-    lastSetPeerIndices.length === lastSetLamports.length,
-    "movable-list last-set ID column length mismatch",
+  const lastSetIds = decodeLamportIdColumns(
+    readColumnarVecFrom(reader.input),
+    "last-set ID",
   );
   reader.assertEnd();
 
@@ -511,15 +512,8 @@ export function decodeMovableListStateSnapshot(
     counter: listCounters[index]!,
     lamportSub: listLamportSubs[index]!,
   }));
-  const elementIds = elementPeerIndices.map((peerIndex, index) => ({
-    peerIndex,
-    lamport: elementLamports[index]!,
-  }));
-  const lastSetIds = lastSetPeerIndices.map((peerIndex, index) => ({
-    peerIndex,
-    lamport: lastSetLamports[index]!,
-  }));
-  validateDecodedMovableList(
+  validateMovableListColumns(
+    decodeAssert,
     values.length,
     peers.length,
     items,
@@ -541,7 +535,15 @@ export function decodeMovableListStateSnapshot(
 export function encodeMovableListStateSnapshot(
   state: MovableListStateSnapshot,
 ): Uint8Array {
-  validateEncodedMovableList(state);
+  validateMovableListColumns(
+    encodeAssert,
+    state.values.length,
+    state.peers.length,
+    state.items,
+    state.listItemIds,
+    state.elementIds,
+    state.lastSetIds,
+  );
   const output = new ByteWriter();
   const postcard = new PostcardWriter(output);
   writePostcardValues(postcard, state.values);
@@ -561,19 +563,33 @@ export function encodeMovableListStateSnapshot(
       encodeDeltaRleI32(state.listItemIds.map((id) => id.lamportSub)),
     ]),
   );
-  output.writeBytes(
-    encodeColumnarVec([
-      encodeDeltaRleUsize(state.elementIds.map((id) => id.peerIndex)),
-      encodeDeltaRleU32(state.elementIds.map((id) => id.lamport)),
-    ]),
-  );
-  output.writeBytes(
-    encodeColumnarVec([
-      encodeDeltaRleUsize(state.lastSetIds.map((id) => id.peerIndex)),
-      encodeDeltaRleU32(state.lastSetIds.map((id) => id.lamport)),
-    ]),
-  );
+  output.writeBytes(encodeLamportIdColumns(state.elementIds));
+  output.writeBytes(encodeLamportIdColumns(state.lastSetIds));
   return output.toUint8Array();
+}
+
+function decodeLamportIdColumns(
+  columns: readonly Uint8Array[],
+  label: string,
+): MovableListStateLamportId[] {
+  decodeAssert(columns.length === 2, `movable-list ${label} column count`);
+  const peerIndices = decodeDeltaRleUsize(columns[0]!);
+  const lamports = decodeDeltaRleU32(columns[1]!);
+  decodeAssert(
+    peerIndices.length === lamports.length,
+    `movable-list ${label} column length mismatch`,
+  );
+  return peerIndices.map((peerIndex, index) => ({
+    peerIndex,
+    lamport: lamports[index]!,
+  }));
+}
+
+function encodeLamportIdColumns(ids: readonly MovableListStateLamportId[]): Uint8Array {
+  return encodeColumnarVec([
+    encodeDeltaRleUsize(ids.map((id) => id.peerIndex)),
+    encodeDeltaRleU32(ids.map((id) => id.lamport)),
+  ]);
 }
 
 export function decodeCounterStateSnapshot(bytes: Uint8Array): CounterStateSnapshot {
@@ -657,28 +673,12 @@ export function decodeStateSnapshotStore(
   bytes: Uint8Array,
   options?: DecodeSstableOptions,
 ): StateSnapshotStore {
-  if (bytes.length === 0) {
-    return { kind: "absent" };
-  }
-  if (bytesEqual(bytes, EMPTY_STATE_SENTINEL)) {
-    return { kind: "empty" };
-  }
+  if (bytes.length === 0) return { kind: "absent" };
+  if (bytesEqual(bytes, EMPTY_STATE_SENTINEL)) return { kind: "empty" };
   const containers: StateSnapshotContainerEntry[] = [];
-  let frontiers: Frontiers | undefined;
-  for (const entry of decodeSstable(bytes, options)) {
-    if (bytesEqual(entry.key, FRONTIERS_KEY)) {
-      decodeAssert(frontiers === undefined, "duplicate state frontiers entry");
-      frontiers = decodePostcardFrontiers(entry.value);
-      continue;
-    }
-    const id = decodeContainerId(entry.key);
-    const wrapper = decodeContainerStateWrapper(entry.value);
-    decodeAssert(
-      sameContainerType(id.containerType, wrapper.containerType),
-      "state container key and wrapper types differ",
-    );
-    containers.push({ id, wrapper });
-  }
+  const frontiers = scanSnapshotStoreEntries(decodeSstable(bytes, options), (entry) => {
+    containers.push(entry);
+  });
   return { kind: "sstable", frontiers, containers };
 }
 
@@ -695,8 +695,19 @@ export function decodeLazyStateSnapshotStore(
 
   const table = new SstableReader(bytes, options);
   const roots: ContainerId[] = [];
+  const frontiers = scanSnapshotStoreEntries(table.entries(), ({ id, wrapper }) => {
+    if (id.kind === "root" && wrapper.parent === undefined) roots.push(id);
+  });
+  table.validate();
+  return { kind: "sstable", frontiers, roots, table };
+}
+
+function scanSnapshotStoreEntries(
+  entries: Iterable<{ readonly key: Uint8Array; readonly value: Uint8Array }>,
+  onContainer: (entry: StateSnapshotContainerEntry) => void,
+): Frontiers | undefined {
   let frontiers: Frontiers | undefined;
-  for (const entry of table.entries()) {
+  for (const entry of entries) {
     if (bytesEqual(entry.key, FRONTIERS_KEY)) {
       decodeAssert(frontiers === undefined, "duplicate state frontiers entry");
       frontiers = decodePostcardFrontiers(entry.value);
@@ -708,10 +719,9 @@ export function decodeLazyStateSnapshotStore(
       sameContainerType(id.containerType, wrapper.containerType),
       "state container key and wrapper types differ",
     );
-    if (id.kind === "root" && wrapper.parent === undefined) roots.push(id);
+    onContainer({ id, wrapper });
   }
-  table.validate();
-  return { kind: "sstable", frontiers, roots, table };
+  return frontiers;
 }
 
 export function getLazyStateSnapshotContainer(
@@ -841,24 +851,14 @@ function encodePostcardUsizeVector(values: readonly number[]): Uint8Array {
   return writer.toUint8Array();
 }
 
-function collectSortedMapKeysForDecode(
+function collectSortedMapKeys(
+  check: (condition: unknown, message: string) => void,
   values: readonly (readonly [string, EncodedLoroValue])[],
   deletedKeys: readonly string[],
 ): string[] {
   const keys = [...values.map(([key]) => key), ...deletedKeys].sort(compareStrings);
   for (let index = 1; index < keys.length; index += 1) {
-    decodeAssert(keys[index] !== keys[index - 1], "duplicate map state key");
-  }
-  return keys;
-}
-
-function collectSortedMapKeysForEncode(
-  values: readonly (readonly [string, EncodedLoroValue])[],
-  deletedKeys: readonly string[],
-): string[] {
-  const keys = [...values.map(([key]) => key), ...deletedKeys].sort(compareStrings);
-  for (let index = 1; index < keys.length; index += 1) {
-    encodeAssert(keys[index] !== keys[index - 1], "duplicate map state key");
+    check(keys[index] !== keys[index - 1], "duplicate map state key");
   }
   return keys;
 }
@@ -867,84 +867,40 @@ function compareStrings(left: string, right: string): number {
   return compareBytes(textEncoder.encode(left), textEncoder.encode(right));
 }
 
-function assertDecodedPeerIndex(index: bigint, peerCount: number, label: string): void {
-  decodeAssert(index < BigInt(peerCount), `${label} peer index out of range`);
+function assertPeerIndex(
+  check: (condition: unknown, message: string) => void,
+  index: bigint,
+  peerCount: number,
+  label: string,
+): void {
+  check(index >= 0n && index < BigInt(peerCount), `${label} peer index out of range`);
 }
 
-function assertEncodedPeerIndex(index: bigint, peerCount: number, label: string): void {
-  encodeAssert(
-    index >= 0n && index < BigInt(peerCount),
-    `${label} peer index out of range`,
-  );
-}
-
-function validateDecodedText(
+function validateTextState(
+  check: (condition: unknown, message: string) => void,
   text: string,
   spans: readonly TextStateSpan[],
-  marks: readonly TextStateMark[],
+  marksLength: number,
 ): void {
   let markCount = 0;
   let textLength = 0;
   for (const span of spans) {
-    if (span.length === 0) {
-      markCount += 1;
-    } else if (span.length > 0) {
-      textLength += span.length;
-    }
+    if (span.length === 0) markCount += 1;
+    else if (span.length > 0) textLength += span.length;
   }
-  decodeAssert(markCount === marks.length, "text state mark count mismatch");
-  decodeAssert(
-    unicodeScalarLength(text) === textLength,
-    "text state Unicode length mismatch",
-  );
-}
-
-function validateEncodedText(state: TextStateSnapshot): void {
-  let markCount = 0;
-  let textLength = 0;
-  for (const span of state.spans) {
-    assertEncodedPeerIndex(span.peerIndex, state.peers.length, "text state span");
-    if (span.length === 0) {
-      markCount += 1;
-    } else if (span.length > 0) {
-      textLength += span.length;
-    }
-  }
-  encodeAssert(markCount === state.marks.length, "text state mark count mismatch");
-  encodeAssert(
-    unicodeScalarLength(state.text) === textLength,
-    "text state Unicode length mismatch",
-  );
-  for (const mark of state.marks) {
-    encodeAssert(
-      mark.keyIndex >= 0 && mark.keyIndex < state.keys.length,
-      "text mark key index out of range",
-    );
-  }
-}
-
-function unicodeScalarLength(value: string): number {
-  let length = 0;
-  for (let index = 0; index < value.length; index += 1) {
-    const codeUnit = value.charCodeAt(index);
-    if (
-      codeUnit >= 0xd800 &&
-      codeUnit <= 0xdbff &&
-      index + 1 < value.length &&
-      value.charCodeAt(index + 1) >= 0xdc00 &&
-      value.charCodeAt(index + 1) <= 0xdfff
-    ) {
-      index += 1;
-    }
-    length += 1;
-  }
-  return length;
+  check(markCount === marksLength, "text state mark count mismatch");
+  check(unicodeScalarLength(text) === textLength, "text state Unicode length mismatch");
 }
 
 function validateEncodedTree(state: TreeStateSnapshot): void {
   for (const node of state.nodes) {
-    assertEncodedPeerIndex(node.peerIndex, state.peers.length, "tree node ID");
-    assertEncodedPeerIndex(node.lastSetPeerIndex, state.peers.length, "tree last-set ID");
+    assertPeerIndex(encodeAssert, node.peerIndex, state.peers.length, "tree node ID");
+    assertPeerIndex(
+      encodeAssert,
+      node.lastSetPeerIndex,
+      state.peers.length,
+      "tree last-set ID",
+    );
     encodeAssert(
       node.parentIndexPlusTwo >= 0n &&
         node.parentIndexPlusTwo <= BigInt(state.nodes.length + 1),
@@ -959,7 +915,8 @@ function validateEncodedTree(state: TreeStateSnapshot): void {
   }
 }
 
-function validateDecodedMovableList(
+function validateMovableListColumns(
+  check: (condition: unknown, message: string) => void,
   valueCount: number,
   peerCount: number,
   items: readonly MovableListStateItem[],
@@ -968,76 +925,32 @@ function validateDecodedMovableList(
   lastSetIds: readonly MovableListStateLamportId[],
 ): void {
   const visibleCount = items.length === 0 ? 0 : items.length - 1;
-  decodeAssert(valueCount === visibleCount, "movable-list visible value count mismatch");
+  check(valueCount === visibleCount, "movable-list visible value count mismatch");
   let expectedListIds = BigInt(visibleCount);
   for (const item of items) {
+    check(item.invisibleListItems >= 0n, "movable-list invisible count is negative");
     expectedListIds += item.invisibleListItems;
   }
-  decodeAssert(
+  check(
     BigInt(listItemIds.length) === expectedListIds,
     "movable-list list ID count mismatch",
   );
   let expectedElementIds = 0;
   let expectedLastSetIds = 0;
   for (let index = 1; index < items.length; index += 1) {
-    if (!items[index]!.positionIdEqualsElementId) {
-      expectedElementIds += 1;
-    }
-    if (!items[index]!.elementIdEqualsLastSetId) {
-      expectedLastSetIds += 1;
-    }
+    if (!items[index]!.positionIdEqualsElementId) expectedElementIds += 1;
+    if (!items[index]!.elementIdEqualsLastSetId) expectedLastSetIds += 1;
   }
-  decodeAssert(
+  check(
     elementIds.length === expectedElementIds,
     "movable-list element ID count mismatch",
   );
-  decodeAssert(
+  check(
     lastSetIds.length === expectedLastSetIds,
     "movable-list last-set ID count mismatch",
   );
   for (const id of [...listItemIds, ...elementIds, ...lastSetIds]) {
-    assertDecodedPeerIndex(id.peerIndex, peerCount, "movable-list ID");
-  }
-}
-
-function validateEncodedMovableList(state: MovableListStateSnapshot): void {
-  const visibleCount = state.items.length === 0 ? 0 : state.items.length - 1;
-  encodeAssert(
-    state.values.length === visibleCount,
-    "movable-list visible value count mismatch",
-  );
-  let expectedListIds = BigInt(visibleCount);
-  for (const item of state.items) {
-    encodeAssert(
-      item.invisibleListItems >= 0n,
-      "movable-list invisible count is negative",
-    );
-    expectedListIds += item.invisibleListItems;
-  }
-  encodeAssert(
-    BigInt(state.listItemIds.length) === expectedListIds,
-    "movable-list list ID count mismatch",
-  );
-  let expectedElementIds = 0;
-  let expectedLastSetIds = 0;
-  for (let index = 1; index < state.items.length; index += 1) {
-    if (!state.items[index]!.positionIdEqualsElementId) {
-      expectedElementIds += 1;
-    }
-    if (!state.items[index]!.elementIdEqualsLastSetId) {
-      expectedLastSetIds += 1;
-    }
-  }
-  encodeAssert(
-    state.elementIds.length === expectedElementIds,
-    "movable-list element ID count mismatch",
-  );
-  encodeAssert(
-    state.lastSetIds.length === expectedLastSetIds,
-    "movable-list last-set ID count mismatch",
-  );
-  for (const id of [...state.listItemIds, ...state.elementIds, ...state.lastSetIds]) {
-    assertEncodedPeerIndex(id.peerIndex, state.peers.length, "movable-list ID");
+    assertPeerIndex(check, id.peerIndex, peerCount, "movable-list ID");
   }
 }
 

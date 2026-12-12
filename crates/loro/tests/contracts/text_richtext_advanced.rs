@@ -1,9 +1,55 @@
-use crate::common::{byte_pos, utf16_pos};
+use crate::common::{byte_pos, peer, send, td_del, td_ins, td_ret, utf16_pos};
 use loro::{
     cursor::{PosType, Side},
-    ExpandType, ExportMode, LoroDoc, LoroResult, StyleConfig, StyleConfigMap, TextDelta, ToJson,
+    ExpandType, ExportMode, LoroDoc, LoroResult, LoroText, StyleConfig, StyleConfigMap, TextDelta,
+    ToJson,
 };
 use pretty_assertions::assert_eq;
+use serde_json::json;
+
+fn doc_with_styles(default_config: bool, specs: &[(&str, ExpandType)]) -> LoroDoc {
+    let doc = LoroDoc::new();
+    let mut styles = if default_config {
+        StyleConfigMap::default_rich_text_config()
+    } else {
+        StyleConfigMap::new()
+    };
+    for &(key, expand) in specs {
+        styles.insert(key.into(), StyleConfig::new().expand(expand));
+    }
+    doc.config_text_style(styles);
+    doc
+}
+
+fn assert_delta_runs(delta: &[TextDelta], expected: &[(&str, &[&str], &[&str])]) {
+    assert_eq!(delta.len(), expected.len());
+    for (item, &(text, present, absent)) in delta.iter().zip(expected) {
+        let TextDelta::Insert { insert, attributes } = item else {
+            unreachable!("expected insert delta, got {item:?}");
+        };
+        assert_eq!(insert, text);
+        if present.is_empty() && absent.is_empty() {
+            assert!(attributes.is_none());
+        } else {
+            let attrs = attributes.as_ref().expect("run should carry attributes");
+            for key in present {
+                assert!(attrs.contains_key(*key), "missing key {key} on {text:?}");
+            }
+            for key in absent {
+                assert!(
+                    !attrs.contains_key(*key),
+                    "unexpected key {key} on {text:?}"
+                );
+            }
+        }
+    }
+}
+
+fn assert_editors(text: &LoroText, expected: &[u64]) {
+    for (i, &peer_id) in expected.iter().enumerate() {
+        assert_eq!(text.get_editor_at_unicode_pos(i), Some(peer_id));
+    }
+}
 
 #[test]
 fn apply_delta_mixes_retain_insert_delete_and_ignores_empty_inserts() -> LoroResult<()> {
@@ -12,57 +58,22 @@ fn apply_delta_mixes_retain_insert_delete_and_ignores_empty_inserts() -> LoroRes
     text.insert(0, "ABCDE")?;
 
     text.apply_delta(&[
-        TextDelta::Retain {
-            retain: 1,
-            attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-        },
-        TextDelta::Insert {
-            insert: String::new(),
-            attributes: Some([("ghost".to_string(), true.into())].into_iter().collect()),
-        },
-        TextDelta::Insert {
-            insert: "😀".to_string(),
-            attributes: Some([("italic".to_string(), true.into())].into_iter().collect()),
-        },
-        TextDelta::Retain {
-            retain: 2,
-            attributes: Some([("code".to_string(), true.into())].into_iter().collect()),
-        },
-        TextDelta::Delete { delete: 1 },
-        TextDelta::Retain {
-            retain: 1,
-            attributes: Some(
-                [("underline".to_string(), true.into())]
-                    .into_iter()
-                    .collect(),
-            ),
-        },
+        td_ret(1, &[("bold", true.into())]),
+        td_ins("", &[("ghost", true.into())]),
+        td_ins("😀", &[("italic", true.into())]),
+        td_ret(2, &[("code", true.into())]),
+        td_del(1),
+        td_ret(1, &[("underline", true.into())]),
     ])?;
 
     assert_eq!(text.to_string(), "A😀BCE");
     assert_eq!(
         text.to_delta(),
         vec![
-            TextDelta::Insert {
-                insert: "A".to_string(),
-                attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "😀".to_string(),
-                attributes: Some([("italic".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "BC".to_string(),
-                attributes: Some([("code".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "E".to_string(),
-                attributes: Some(
-                    [("underline".to_string(), true.into())]
-                        .into_iter()
-                        .collect(),
-                ),
-            },
+            td_ins("A", &[("bold", true.into())]),
+            td_ins("😀", &[("italic", true.into())]),
+            td_ins("BC", &[("code", true.into())]),
+            td_ins("E", &[("underline", true.into())]),
         ]
     );
 
@@ -71,15 +82,14 @@ fn apply_delta_mixes_retain_insert_delete_and_ignores_empty_inserts() -> LoroRes
 
 #[test]
 fn richtext_mark_slice_unmark_and_encoding_conversions_follow_contract() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    let mut styles = StyleConfigMap::default_rich_text_config();
-    styles.insert("after".into(), StyleConfig::new().expand(ExpandType::After));
-    styles.insert(
-        "underline".into(),
-        StyleConfig::new().expand(ExpandType::After),
+    let doc = doc_with_styles(
+        true,
+        &[
+            ("after", ExpandType::After),
+            ("underline", ExpandType::After),
+            ("none", ExpandType::None),
+        ],
     );
-    styles.insert("none".into(), StyleConfig::new().expand(ExpandType::None));
-    doc.config_text_style(styles);
 
     let text = doc.get_text("text");
     let content = "a😀文b";
@@ -92,79 +102,36 @@ fn richtext_mark_slice_unmark_and_encoding_conversions_follow_contract() -> Loro
     assert_eq!(text.slice(1, 3)?, "😀文");
     assert_eq!(text.slice_utf16(1, 4)?, "😀文");
     let byte_delta = text.slice_delta(1, byte_pos(content, 3), PosType::Bytes)?;
-    assert_eq!(byte_delta.len(), 2);
-    if let TextDelta::Insert { insert, attributes } = &byte_delta[0] {
-        assert_eq!(insert, "😀");
-        let attrs = attributes.as_ref().expect("emoji should keep attributes");
-        assert!(attrs.contains_key("after"));
-        assert!(attrs.contains_key("underline"));
-    } else {
-        unreachable!();
-    }
-    if let TextDelta::Insert { insert, attributes } = &byte_delta[1] {
-        assert_eq!(insert, "文");
-        let attrs = attributes.as_ref().expect("文 should keep attributes");
-        assert!(attrs.contains_key("none"));
-        assert!(!attrs.contains_key("after"));
-        assert!(!attrs.contains_key("underline"));
-    } else {
-        unreachable!();
-    }
+    assert_delta_runs(
+        &byte_delta,
+        &[
+            ("😀", &["after", "underline"], &[]),
+            ("文", &["none"], &["after", "underline"]),
+        ],
+    );
 
     let unicode_delta = text.slice_delta(0, text.len_unicode(), PosType::Unicode)?;
-    assert_eq!(unicode_delta.len(), 4);
-    if let TextDelta::Insert { insert, attributes } = &unicode_delta[0] {
-        assert_eq!(insert, "a");
-        let attrs = attributes.as_ref().expect("a should carry underline");
-        assert!(attrs.contains_key("underline"));
-    } else {
-        unreachable!();
-    }
-    if let TextDelta::Insert { insert, attributes } = &unicode_delta[1] {
-        assert_eq!(insert, "😀");
-        let attrs = attributes.as_ref().expect("emoji should carry attributes");
-        assert!(attrs.contains_key("after"));
-        assert!(attrs.contains_key("underline"));
-    } else {
-        unreachable!();
-    }
-    if let TextDelta::Insert { insert, attributes } = &unicode_delta[2] {
-        assert_eq!(insert, "文");
-        let attrs = attributes.as_ref().expect("文 should carry none");
-        assert!(attrs.contains_key("none"));
-        assert!(!attrs.contains_key("after"));
-    } else {
-        unreachable!();
-    }
-    if let TextDelta::Insert { insert, attributes } = &unicode_delta[3] {
-        assert_eq!(insert, "b");
-        assert!(attributes.is_none());
-    } else {
-        unreachable!();
-    }
-    assert_eq!(
-        text.convert_pos(1, PosType::Unicode, PosType::Utf16),
-        Some(1)
+    assert_delta_runs(
+        &unicode_delta,
+        &[
+            ("a", &["underline"], &[]),
+            ("😀", &["after", "underline"], &[]),
+            ("文", &["none"], &["after"]),
+            ("b", &[], &[]),
+        ],
     );
-    assert_eq!(
-        text.convert_pos(2, PosType::Unicode, PosType::Utf16),
-        Some(3)
-    );
-    assert_eq!(
-        text.convert_pos(3, PosType::Utf16, PosType::Unicode),
-        Some(2)
-    );
-    assert_eq!(
-        text.convert_pos(5, PosType::Bytes, PosType::Unicode),
-        Some(2)
-    );
-    assert_eq!(text.convert_pos(9, PosType::Bytes, PosType::Utf16), Some(5));
-    assert_eq!(text.convert_pos(99, PosType::Unicode, PosType::Bytes), None);
+    for (pos, from, to, expected) in [
+        (1, PosType::Unicode, PosType::Utf16, Some(1)),
+        (2, PosType::Unicode, PosType::Utf16, Some(3)),
+        (3, PosType::Utf16, PosType::Unicode, Some(2)),
+        (5, PosType::Bytes, PosType::Unicode, Some(2)),
+        (9, PosType::Bytes, PosType::Utf16, Some(5)),
+        (99, PosType::Unicode, PosType::Bytes, None),
+    ] {
+        assert_eq!(text.convert_pos(pos, from, to), expected);
+    }
 
-    let after_doc = LoroDoc::new();
-    let mut after_styles = StyleConfigMap::default_rich_text_config();
-    after_styles.insert("after".into(), StyleConfig::new().expand(ExpandType::After));
-    after_doc.config_text_style(after_styles);
+    let after_doc = doc_with_styles(true, &[("after", ExpandType::After)]);
     let after_text = after_doc.get_text("text");
     after_text.insert(0, content)?;
     after_text.mark(1..2, "after", true)?;
@@ -172,25 +139,13 @@ fn richtext_mark_slice_unmark_and_encoding_conversions_follow_contract() -> Loro
     assert_eq!(
         after_text.slice_delta(0, after_text.len_unicode(), PosType::Unicode)?,
         vec![
-            TextDelta::Insert {
-                insert: "a".to_string(),
-                attributes: None,
-            },
-            TextDelta::Insert {
-                insert: "😀X".to_string(),
-                attributes: Some([("after".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "文b".to_string(),
-                attributes: None,
-            },
+            td_ins("a", &[]),
+            td_ins("😀X", &[("after", true.into())]),
+            td_ins("文b", &[]),
         ]
     );
 
-    let none_doc = LoroDoc::new();
-    let mut none_styles = StyleConfigMap::default_rich_text_config();
-    none_styles.insert("none".into(), StyleConfig::new().expand(ExpandType::None));
-    none_doc.config_text_style(none_styles);
+    let none_doc = doc_with_styles(true, &[("none", ExpandType::None)]);
     let none_text = none_doc.get_text("text");
     none_text.insert(0, content)?;
     none_text.mark_utf8(byte_pos(content, 2)..byte_pos(content, 3), "none", true)?;
@@ -198,38 +153,22 @@ fn richtext_mark_slice_unmark_and_encoding_conversions_follow_contract() -> Loro
     assert_eq!(
         none_text.slice_delta(0, none_text.len_unicode(), PosType::Unicode)?,
         vec![
-            TextDelta::Insert {
-                insert: "a😀".to_string(),
-                attributes: None,
-            },
-            TextDelta::Insert {
-                insert: "文".to_string(),
-                attributes: Some([("none".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "Yb".to_string(),
-                attributes: None,
-            },
+            td_ins("a😀", &[]),
+            td_ins("文", &[("none", true.into())]),
+            td_ins("Yb", &[]),
         ]
     );
 
     let unmark_doc = LoroDoc::new();
     let unmark_text = unmark_doc.get_text("text");
-    let unmark_content = "Hello world!";
-    unmark_text.insert(0, unmark_content)?;
+    unmark_text.insert(0, "Hello world!")?;
     unmark_text.mark(0..5, "bold", true)?;
     unmark_text.unmark(3..5, "bold")?;
     assert_eq!(
         unmark_text.to_delta(),
         vec![
-            TextDelta::Insert {
-                insert: "Hel".to_string(),
-                attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "lo world!".to_string(),
-                attributes: None,
-            },
+            td_ins("Hel", &[("bold", true.into())]),
+            td_ins("lo world!", &[]),
         ]
     );
 
@@ -238,77 +177,43 @@ fn richtext_mark_slice_unmark_and_encoding_conversions_follow_contract() -> Loro
 
 #[test]
 fn cursor_editor_and_checkout_survive_remote_imports() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let text = doc.get_text("text");
     text.insert(0, "abcd")?;
     doc.commit();
 
     let checkpoint = doc.state_frontiers();
     let cursor = text.get_cursor(2, Side::Middle).unwrap();
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should resolve")
-            .current
-            .pos,
-        2
-    );
-    assert_eq!(text.get_editor_at_unicode_pos(0), Some(1));
-    assert_eq!(text.get_editor_at_unicode_pos(1), Some(1));
-    assert_eq!(text.get_editor_at_unicode_pos(2), Some(1));
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 2);
+    assert_editors(&text, &[1, 1, 1]);
 
     let remote = doc.fork();
     remote.set_peer_id(2)?;
-    let remote_text = remote.get_text("text");
-    remote_text.insert(0, "zz")?;
+    remote.get_text("text").insert(0, "zz")?;
     remote.commit();
 
-    let remote_updates = remote.export(ExportMode::updates(&doc.oplog_vv()))?;
-    doc.import(&remote_updates)?;
+    send(&remote, &doc);
     assert_eq!(text.to_string(), "zzabcd");
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should resolve")
-            .current
-            .pos,
-        4
-    );
-    assert_eq!(text.get_editor_at_unicode_pos(0), Some(2));
-    assert_eq!(text.get_editor_at_unicode_pos(1), Some(2));
-    assert_eq!(text.get_editor_at_unicode_pos(2), Some(1));
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 4);
+    assert_editors(&text, &[2, 2, 1]);
 
     doc.checkout(&checkpoint)?;
     assert_eq!(text.to_string(), "abcd");
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should resolve")
-            .current
-            .pos,
-        2
-    );
-    assert_eq!(text.get_editor_at_unicode_pos(0), Some(1));
-    assert_eq!(text.get_editor_at_unicode_pos(1), Some(1));
-    assert_eq!(text.get_editor_at_unicode_pos(2), Some(1));
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 2);
+    assert_editors(&text, &[1, 1, 1]);
 
     doc.try_checkout_to_latest().unwrap();
-    assert_eq!(
-        doc.get_cursor_pos(&cursor)
-            .expect("cursor should resolve")
-            .current
-            .pos,
-        4
-    );
+    assert_eq!(doc.get_cursor_pos(&cursor).unwrap().current.pos, 4);
 
     Ok(())
 }
 
 #[test]
 fn richtext_expand_modes_apply_at_documented_boundaries() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    let mut styles = StyleConfigMap::new();
-    styles.insert("after".into(), StyleConfig::new().expand(ExpandType::After));
-    styles.insert("none".into(), StyleConfig::new().expand(ExpandType::None));
-    doc.config_text_style(styles);
+    let doc = doc_with_styles(
+        false,
+        &[("after", ExpandType::After), ("none", ExpandType::None)],
+    );
 
     let after = doc.get_text("after");
     after.insert(0, "ab")?;
@@ -317,10 +222,7 @@ fn richtext_expand_modes_apply_at_documented_boundaries() -> LoroResult<()> {
     after.insert(2, "R")?;
     assert_eq!(
         after.to_delta(),
-        vec![TextDelta::Insert {
-            insert: "abR".to_string(),
-            attributes: Some([("after".to_string(), true.into())].into_iter().collect()),
-        }]
+        vec![td_ins("abR", &[("after", true.into())])]
     );
 
     let none = doc.get_text("none");
@@ -332,18 +234,9 @@ fn richtext_expand_modes_apply_at_documented_boundaries() -> LoroResult<()> {
     assert_eq!(
         none.to_delta(),
         vec![
-            TextDelta::Insert {
-                insert: "L".to_string(),
-                attributes: None,
-            },
-            TextDelta::Insert {
-                insert: "ab".to_string(),
-                attributes: Some([("none".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "R".to_string(),
-                attributes: None,
-            },
+            td_ins("L", &[]),
+            td_ins("ab", &[("none", true.into())]),
+            td_ins("R", &[]),
         ]
     );
 
@@ -352,14 +245,8 @@ fn richtext_expand_modes_apply_at_documented_boundaries() -> LoroResult<()> {
 
 #[test]
 fn richtext_before_and_both_expand_types_follow_documented_boundaries() -> LoroResult<()> {
-    let before_doc = LoroDoc::new();
-    let mut styles = StyleConfigMap::default_rich_text_config();
-    styles.insert(
-        "before".into(),
-        StyleConfig::new().expand(ExpandType::Before),
-    );
-    styles.insert("both".into(), StyleConfig::new().expand(ExpandType::Both));
-    before_doc.config_text_style(styles.clone());
+    let styles = [("before", ExpandType::Before), ("both", ExpandType::Both)];
+    let before_doc = doc_with_styles(true, &styles);
 
     let before = before_doc.get_text("before");
     before.insert(0, "ab")?;
@@ -369,20 +256,10 @@ fn richtext_before_and_both_expand_types_follow_documented_boundaries() -> LoroR
     before.insert(before.len_unicode(), "R")?;
     assert_eq!(
         before.to_delta(),
-        vec![
-            TextDelta::Insert {
-                insert: "Lab".to_string(),
-                attributes: Some([("before".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "R".to_string(),
-                attributes: None,
-            },
-        ]
+        vec![td_ins("Lab", &[("before", true.into())]), td_ins("R", &[])]
     );
 
-    let both_doc = LoroDoc::new();
-    both_doc.config_text_style(styles);
+    let both_doc = doc_with_styles(true, &styles);
     let both = both_doc.get_text("both");
     both.insert(0, "ab")?;
     both.mark(0..2, "both", true)?;
@@ -391,20 +268,14 @@ fn richtext_before_and_both_expand_types_follow_documented_boundaries() -> LoroR
     both.insert(both.len_unicode(), "R")?;
     assert_eq!(
         both.to_delta(),
-        vec![TextDelta::Insert {
-            insert: "LabR".to_string(),
-            attributes: Some([("both".to_string(), true.into())].into_iter().collect()),
-        }]
+        vec![td_ins("LabR", &[("both", true.into())])]
     );
     assert_eq!(
         both.get_richtext_value().to_json_value(),
-        serde_json::json!([
-            { "insert": "LabR", "attributes": { "both": true } }
-        ])
+        json!([{ "insert": "LabR", "attributes": { "both": true } }])
     );
 
-    let snapshot = both_doc.export(ExportMode::Snapshot)?;
-    let restored = LoroDoc::from_snapshot(&snapshot)?;
+    let restored = LoroDoc::from_snapshot(&both_doc.export(ExportMode::Snapshot)?)?;
     assert_eq!(restored.get_text("both").to_delta(), both.to_delta());
 
     Ok(())
@@ -424,14 +295,7 @@ fn richtext_default_style_config_applies_to_unconfigured_marks() -> LoroResult<(
     text.insert(text.len_unicode(), "R")?;
     assert_eq!(
         text.to_delta(),
-        vec![TextDelta::Insert {
-            insert: "LabR".to_string(),
-            attributes: Some(
-                [("custom_mark".to_string(), true.into())]
-                    .into_iter()
-                    .collect(),
-            ),
-        }]
+        vec![td_ins("LabR", &[("custom_mark", true.into())])]
     );
 
     let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
@@ -442,10 +306,7 @@ fn richtext_default_style_config_applies_to_unconfigured_marks() -> LoroResult<(
 
 #[test]
 fn richtext_partial_unmark_unicode_and_snapshot_roundtrip_preserve_spans() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    let mut styles = StyleConfigMap::new();
-    styles.insert("note".into(), StyleConfig::new().expand(ExpandType::After));
-    doc.config_text_style(styles);
+    let doc = doc_with_styles(false, &[("note", ExpandType::After)]);
 
     let text = doc.get_text("text");
     text.insert(0, "a😀b文c")?;
@@ -454,33 +315,18 @@ fn richtext_partial_unmark_unicode_and_snapshot_roundtrip_preserve_spans() -> Lo
     assert_eq!(
         text.to_delta(),
         vec![
-            TextDelta::Insert {
-                insert: "a".to_string(),
-                attributes: Some([("note".to_string(), "whole".into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "😀b文".to_string(),
-                attributes: None,
-            },
-            TextDelta::Insert {
-                insert: "c".to_string(),
-                attributes: Some([("note".to_string(), "whole".into())].into_iter().collect()),
-            },
+            td_ins("a", &[("note", "whole".into())]),
+            td_ins("😀b文", &[]),
+            td_ins("c", &[("note", "whole".into())]),
         ]
     );
 
-    let snapshot = doc.export(ExportMode::Snapshot)?;
-    let restored = LoroDoc::from_snapshot(&snapshot)?;
+    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
+    let restored_text = restored.get_text("text");
+    assert_eq!(restored_text.to_delta(), text.to_delta());
     assert_eq!(
-        restored.get_text("text").to_delta(),
-        doc.get_text("text").to_delta()
-    );
-    assert_eq!(
-        restored
-            .get_text("text")
-            .get_richtext_value()
-            .to_json_value(),
-        doc.get_text("text").get_richtext_value().to_json_value()
+        restored_text.get_richtext_value().to_json_value(),
+        text.get_richtext_value().to_json_value()
     );
 
     Ok(())
@@ -499,40 +345,23 @@ fn richtext_delete_across_overlapping_style_boundaries_keeps_public_delta_clean(
 
     text.delete(2, 4)?;
     let expected = vec![
-        TextDelta::Insert {
-            insert: "a".to_string(),
-            attributes: None,
-        },
-        TextDelta::Insert {
-            insert: "b".to_string(),
-            attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-        },
-        TextDelta::Insert {
-            insert: "g".to_string(),
-            attributes: Some(
-                [
-                    ("bold".to_string(), true.into()),
-                    ("link".to_string(), "https://example.com".into()),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-        },
-        TextDelta::Insert {
-            insert: "hi".to_string(),
-            attributes: Some(
-                [("link".to_string(), "https://example.com".into())]
-                    .into_iter()
-                    .collect(),
-            ),
-        },
+        td_ins("a", &[]),
+        td_ins("b", &[("bold", true.into())]),
+        td_ins(
+            "g",
+            &[
+                ("bold", true.into()),
+                ("link", "https://example.com".into()),
+            ],
+        ),
+        td_ins("hi", &[("link", "https://example.com".into())]),
     ];
 
     assert_eq!(text.to_string(), "abghi");
     assert_eq!(text.to_delta(), expected);
     assert_eq!(
         text.get_richtext_value().to_json_value(),
-        serde_json::json!([
+        json!([
             { "insert": "a" },
             { "insert": "b", "attributes": { "bold": true } },
             { "insert": "g", "attributes": { "bold": true, "link": "https://example.com" } },
@@ -547,8 +376,7 @@ fn richtext_delete_across_overlapping_style_boundaries_keeps_public_delta_clean(
 fn richtext_overlapping_styles_keep_neighbor_intersections_after_insert_and_snapshot(
 ) -> LoroResult<()> {
     let doc = LoroDoc::new();
-    let styles = StyleConfigMap::default_rich_text_config();
-    doc.config_text_style(styles);
+    doc.config_text_style(StyleConfigMap::default_rich_text_config());
 
     let text = doc.get_text("text");
     text.insert(0, "abcd")?;
@@ -558,38 +386,21 @@ fn richtext_overlapping_styles_keep_neighbor_intersections_after_insert_and_snap
     assert_eq!(
         text.to_delta(),
         vec![
-            TextDelta::Insert {
-                insert: "a".to_string(),
-                attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "b".to_string(),
-                attributes: Some(
-                    [
-                        ("bold".to_string(), true.into()),
-                        ("link".to_string(), "https://example.com".into()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-            },
-            TextDelta::Insert {
-                insert: "c".to_string(),
-                attributes: Some(
-                    [("link".to_string(), "https://example.com".into())]
-                        .into_iter()
-                        .collect()
-                ),
-            },
-            TextDelta::Insert {
-                insert: "d".to_string(),
-                attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-            },
+            td_ins("a", &[("bold", true.into())]),
+            td_ins(
+                "b",
+                &[
+                    ("bold", true.into()),
+                    ("link", "https://example.com".into())
+                ],
+            ),
+            td_ins("c", &[("link", "https://example.com".into())]),
+            td_ins("d", &[("bold", true.into())]),
         ]
     );
     assert_eq!(
         text.get_richtext_value().to_json_value(),
-        serde_json::json!([
+        json!([
             { "insert": "a", "attributes": { "bold": true } },
             { "insert": "b", "attributes": { "bold": true, "link": "https://example.com" } },
             { "insert": "c", "attributes": { "link": "https://example.com" } },
@@ -597,8 +408,7 @@ fn richtext_overlapping_styles_keep_neighbor_intersections_after_insert_and_snap
         ])
     );
 
-    let snapshot = doc.export(ExportMode::Snapshot)?;
-    let restored = LoroDoc::from_snapshot(&snapshot)?;
+    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     let restored_text = restored.get_text("text");
     assert_eq!(restored_text.to_string(), text.to_string());
     assert_eq!(restored_text.to_delta(), text.to_delta());
@@ -612,32 +422,12 @@ fn richtext_overlapping_styles_keep_neighbor_intersections_after_insert_and_snap
 
 #[test]
 fn insert_position_near_style_anchors_does_not_depend_on_cursor_cache() -> LoroResult<()> {
-    let expected = vec![
-        TextDelta::Insert {
-            insert: "b".to_string(),
-            attributes: Some([("em".to_string(), "y".into())].into_iter().collect()),
-        },
-        TextDelta::Insert {
-            insert: "a".to_string(),
-            attributes: None,
-        },
-    ];
+    let expected = vec![td_ins("b", &[("em", "y".into())]), td_ins("a", &[])];
     for skipped_unmark in [false, true] {
-        let doc = LoroDoc::new();
-        let mut styles = StyleConfigMap::new();
-        styles.insert(
-            "em".into(),
-            StyleConfig {
-                expand: ExpandType::Before,
-            },
+        let doc = doc_with_styles(
+            false,
+            &[("em", ExpandType::Before), ("bold", ExpandType::After)],
         );
-        styles.insert(
-            "bold".into(),
-            StyleConfig {
-                expand: ExpandType::After,
-            },
-        );
-        doc.config_text_style(styles);
         let text = doc.get_text("text");
         text.insert(0, "b")?;
         text.mark(0..1, "em", "y")?;

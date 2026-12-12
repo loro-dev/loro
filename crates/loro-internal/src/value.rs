@@ -146,9 +146,9 @@ mod to_json_impl {
     }
 }
 
-pub use to_json_impl::ToJson;
 #[cfg(test)]
 use to_json_impl::diff_item_to_json_value;
+pub use to_json_impl::ToJson;
 
 #[derive(Debug, PartialEq, Eq)]
 enum TypeHint {
@@ -334,9 +334,9 @@ pub(crate) fn unresolved_to_collection(v: &ValueOrHandler) -> LoroValue {
 
 #[cfg(test)]
 mod tests {
+    use loro_common::FxHashMap;
     use loro_common::IdLp;
     use loro_delta::{array_vec::ArrayVec, DeltaItem as EventDeltaItem};
-    use loro_common::FxHashMap;
 
     use crate::{
         event::{ListDeltaMeta, ListDiff, ListDiffInsertItem},

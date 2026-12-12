@@ -22,9 +22,6 @@ use super::value::{Value, ValueDecodedArenasTrait};
 
 pub(crate) use crate::encoding::value_register::ValueRegister;
 
-#[allow(unused_imports)]
-use super::value::FutureValue;
-
 /// If any collection in the document is longer than this, we will not decode it.
 /// It will return an data corruption error instead.
 pub(super) const MAX_COLLECTION_SIZE: usize = 1 << 28;
@@ -209,8 +206,7 @@ mod encode {
                 FutureInnerContent::Unknown { value, .. } => Value::from_owned(value),
             },
         };
-        let (k, _) = value.encode(value_writer, registers);
-        k
+        value.encode(value_writer, registers)
     }
 }
 
@@ -527,36 +523,14 @@ pub(crate) struct EncodedDeleteStartId {
 
 #[cfg(test)]
 mod test {
-
-    use loro_common::{InternalString, LoroValue, PeerID};
+    use loro_common::LoroValue;
 
     use crate::{
-        container::tree::tree_op::TreeOp,
-        encoding::{
-            value::{ValueEncodeRegister, ValueReader, ValueWriter},
-            value_register::ValueRegister,
-        },
+        encoding::value::{tests::TestRegisters, ValueReader, ValueWriter},
         fx_map,
     };
 
     use super::*;
-
-    struct TestRegisters {
-        key: ValueRegister<InternalString>,
-        peer: ValueRegister<PeerID>,
-    }
-
-    impl ValueEncodeRegister for TestRegisters {
-        fn key_mut(&mut self) -> &mut ValueRegister<InternalString> {
-            &mut self.key
-        }
-        fn peer_mut(&mut self) -> &mut ValueRegister<PeerID> {
-            &mut self.peer
-        }
-        fn encode_tree_op(&mut self, _: &TreeOp) -> Value<'static> {
-            unreachable!()
-        }
-    }
 
     fn test_loro_value_read_write(v: impl Into<LoroValue>, container_id: Option<ContainerID>) {
         let v = v.into();
@@ -566,13 +540,9 @@ mod test {
             None => ID::new(u64::MAX, 0),
         };
 
-        let mut registers = TestRegisters {
-            key: ValueRegister::new(),
-            peer: ValueRegister::new(),
-        };
-
+        let mut registers = TestRegisters::default();
         let mut writer = ValueWriter::new();
-        let (kind, _) = writer.write_value_content(&v, &mut registers);
+        let kind = writer.write_value_content(&v, &mut registers);
 
         let binding = writer.finish();
         let mut reader = ValueReader::new(binding.as_slice());
@@ -580,47 +550,48 @@ mod test {
         let ans = reader
             .read_value_content(kind, &registers.key.unwrap_vec(), id)
             .unwrap();
-        assert_eq!(v, ans)
+        assert_eq!(v, ans);
     }
 
     #[test]
     fn test_value_read_write() {
-        test_loro_value_read_write(true, None);
-        test_loro_value_read_write(false, None);
-        test_loro_value_read_write(123, None);
-        test_loro_value_read_write(1.23, None);
-        test_loro_value_read_write(LoroValue::Null, None);
-        test_loro_value_read_write(
-            LoroValue::Binary((vec![123, 223, 255, 0, 1, 2, 3]).into()),
-            None,
-        );
-        test_loro_value_read_write("sldk;ajfas;dlkfas测试", None);
-        // we won't encode root container by `value content`
-        // test_loro_value_read_write(
-        //     LoroValue::Container(ContainerID::new_root("name", ContainerType::Text)),
-        //     Some(ContainerID::new_root("name", ContainerType::Text)),
-        // );
-        test_loro_value_read_write(
-            LoroValue::Container(ContainerID::new_normal(
-                ID::new(u64::MAX, 123),
-                ContainerType::Tree,
-            )),
-            Some(ContainerID::new_normal(
-                ID::new(u64::MAX, 123),
-                ContainerType::Tree,
-            )),
-        );
-        test_loro_value_read_write(vec![1i32, 2, 3], None);
-        test_loro_value_read_write(
-            LoroValue::Map(
-                (fx_map![
-                    "1".into() => 123.into(),
-                    "2".into() => "123".into(),
-                    "3".into() => vec![true].into()
-                ])
-                .into(),
+        let normal_tree_cid = ContainerID::new_normal(ID::new(u64::MAX, 123), ContainerType::Tree);
+        let cases: Vec<(LoroValue, Option<ContainerID>)> = vec![
+            (true.into(), None),
+            (false.into(), None),
+            (123.into(), None),
+            (1.23.into(), None),
+            (LoroValue::Null, None),
+            (
+                LoroValue::Binary(vec![123, 223, 255, 0, 1, 2, 3].into()),
+                None,
             ),
-            None,
-        );
+            ("sldk;ajfas;dlkfas测试".into(), None),
+            // we won't encode root container by `value content`
+            // (
+            //     LoroValue::Container(ContainerID::new_root("name", ContainerType::Text)),
+            //     Some(ContainerID::new_root("name", ContainerType::Text)),
+            // ),
+            (
+                LoroValue::Container(normal_tree_cid.clone()),
+                Some(normal_tree_cid),
+            ),
+            (vec![1i32, 2, 3].into(), None),
+            (
+                LoroValue::Map(
+                    (fx_map![
+                        "1".into() => 123.into(),
+                        "2".into() => "123".into(),
+                        "3".into() => vec![true].into()
+                    ])
+                    .into(),
+                ),
+                None,
+            ),
+        ];
+
+        for (v, container_id) in cases {
+            test_loro_value_read_write(v, container_id);
+        }
     }
 }

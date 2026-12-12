@@ -1,80 +1,16 @@
 #![allow(unused)]
 use arbitrary::Arbitrary;
 use imbl::HashSet;
-use loro_common::HasCounter;
-use std::{cmp::Ordering, sync::Arc};
+use std::cmp::Ordering;
 
 use super::*;
 use crate::{
     array_mut_ref,
     change::Lamport,
+    dag::mock_dag::TestNode,
     id::{Counter, PeerID, ID},
     span::HasIdSpan,
 };
-
-#[derive(Debug, PartialEq, Eq, Clone)]
-struct TestNode {
-    id: ID,
-    lamport: Lamport,
-    len: usize,
-    deps: Arc<Frontiers>,
-}
-
-impl TestNode {
-    fn new(id: ID, lamport: Lamport, deps: Frontiers, len: usize) -> Self {
-        Self {
-            id,
-            lamport,
-            deps: Arc::new(deps),
-            len,
-        }
-    }
-}
-
-impl DagNode for TestNode {
-    fn deps(&self) -> &Frontiers {
-        &self.deps
-    }
-}
-
-impl Sliceable for TestNode {
-    fn slice(&self, from: usize, to: usize) -> Self {
-        Self {
-            id: self.id.inc(from as Counter),
-            lamport: self.lamport + from as Lamport,
-            len: to - from,
-            deps: if from > 0 {
-                Arc::new(self.id.inc(from as Counter - 1).into())
-            } else {
-                self.deps.clone()
-            },
-        }
-    }
-}
-
-impl HasLamport for TestNode {
-    fn lamport(&self) -> Lamport {
-        self.lamport
-    }
-}
-
-impl HasId for TestNode {
-    fn id_start(&self) -> ID {
-        self.id
-    }
-}
-
-impl HasCounter for TestNode {
-    fn ctr_start(&self) -> Counter {
-        self.id.counter
-    }
-}
-
-impl HasLength for TestNode {
-    fn content_len(&self) -> usize {
-        self.len
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 struct TestDag {
@@ -151,7 +87,7 @@ impl TestDag {
 
     fn merge(&mut self, other: &TestDag) {
         let mut pending = Vec::new();
-        for (_, nodes) in other.nodes.iter() {
+        for nodes in other.nodes.values() {
             for (i, node) in nodes.iter().enumerate() {
                 if self._try_push_node(node, &mut pending, i) {
                     break;
@@ -420,10 +356,7 @@ mod bfs {
 
     use crate::{
         allocation::calc_critical_version,
-        dag::{
-            test::{TestDag, TestNode},
-            Dag, Interaction,
-        },
+        dag::{mock_dag::TestNode, test::TestDag, Dag, Interaction},
     };
 
     #[test]

@@ -76,13 +76,14 @@ fn random_edit(doc: &LoroDoc, rng: &mut StdRng) {
         },
         10 => {
             let map = doc.get_map("map");
+            let key = format!("k{}", value % 3);
             if rng.gen_bool(0.3) {
-                map.delete(&format!("k{}", value % 3))
+                map.delete(&key)
             } else if rng.gen_bool(0.3) {
-                map.insert_container(&format!("k{}", value % 3), LoroMap::new())
+                map.insert_container(&key, LoroMap::new())
                     .and_then(|m| m.insert("v", value))
             } else {
-                map.insert(&format!("k{}", value % 3), value)
+                map.insert(&key, value)
             }
         }
         11 => {

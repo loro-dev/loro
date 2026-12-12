@@ -9,13 +9,38 @@ import {
   unknownContainerType,
 } from "../src/codec";
 import { LoroDoc } from "../src/index";
-import { loadRustReference } from "./support/rust-reference";
+import { getRuntimeCases, makeDoc } from "./support/test-utils";
 
-const rust = loadRustReference();
+const runtimes = getRuntimeCases();
+const rust = runtimes.find(([name]) => name === "loro-crdt")?.[1];
+
+type ChangeBlockOp = Parameters<
+  typeof encodeChangeBlock
+>[0]["changes"][number]["operations"][number];
+
+function singleOpUpdate(op: ChangeBlockOp, keys: string[]): Uint8Array {
+  return encodeFastUpdates([
+    encodeChangeBlock({
+      peers: [1n],
+      keys,
+      containers: [],
+      positions: [],
+      changes: [
+        {
+          id: { peer: 1n, counter: 1 },
+          timestamp: 0n,
+          lamport: 1,
+          dependencies: [{ peer: 1n, counter: 0 }],
+          message: undefined,
+          operations: [op],
+        },
+      ],
+    }),
+  ]);
+}
 
 function sequentialUpdates(base = "") {
-  const source = new LoroDoc();
-  source.setPeerId(1);
+  const source = makeDoc(1);
   if (base !== "") source.getText("text").push(base);
   const snapshot = source.export({ mode: "snapshot" });
   const beforeA = source.oplogVersion();
@@ -33,8 +58,7 @@ function pendingChanges(bytes: Uint8Array) {
 
 describe("exportPendingUpdates", () => {
   test("returns undefined without remote pending and does not commit local edits", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(9);
+    const doc = makeDoc(9);
     expect(doc.exportPendingUpdates()).toBeUndefined();
     doc.getText("text").push("local");
     const uncommitted = doc.getUncommittedOpsAsJson();
@@ -99,8 +123,7 @@ describe("exportPendingUpdates", () => {
 
   test("exports remote pending independently of an uncommitted local transaction", () => {
     const { a, b } = sequentialUpdates();
-    const doc = new LoroDoc();
-    doc.setPeerId(9);
+    const doc = makeDoc(9);
     doc.import(b);
     doc.getMap("map").set("local", true);
     const uncommitted = doc.getUncommittedOpsAsJson();
@@ -121,8 +144,7 @@ describe("exportPendingUpdates", () => {
 
   test("excludes operations already applied from a partially successful import", () => {
     const { a, b } = sequentialUpdates();
-    const independent = new LoroDoc();
-    independent.setPeerId(2);
+    const independent = makeDoc(2);
     independent.getMap("map").set("applied", true);
     const mixed = encodeFastUpdates([
       ...decodeFastUpdates(independent.export({ mode: "update" })),
@@ -150,8 +172,7 @@ describe("exportPendingUpdates", () => {
     dependent.getMap("map").set("cross-peer", true);
     const c = dependent.export({ mode: "update", from: source.oplogVersion() });
 
-    const independent = new LoroDoc();
-    independent.setPeerId(3);
+    const independent = makeDoc(3);
     independent.getMap("map").set("first", true);
     const first = independent.export({ mode: "update" });
     const beforeLast = independent.oplogVersion();
@@ -184,8 +205,7 @@ describe("exportPendingUpdates", () => {
   });
 
   test("exports only pending tails and deduplicates overlapping input ranges", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     source.getText("text").push("ABCDE");
     source.commit();
     const range = (counter: number, len: number) =>
@@ -221,8 +241,7 @@ describe("exportPendingUpdates", () => {
   });
 
   test("restores post-root pending updates beside a shallow snapshot", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     source.getText("text").push("old|");
     source.commit();
     source.getText("text").push("root|");
@@ -260,8 +279,7 @@ describe("exportPendingUpdates", () => {
   });
 
   test("rejects a sidecar whose dependencies precede the shallow root", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     source.getMap("map").set("before", 1);
     const before = source.export({ mode: "snapshot" });
     const beforeVersion = source.oplogVersion();
@@ -325,8 +343,8 @@ describe("exportPendingUpdates", () => {
       expect(doc.exportPendingUpdates()).toEqual(sidecar);
       expect(doc.getUncommittedOpsAsJson()).toEqual(local);
       expect(doc.oplogVersion().toJSON()).toEqual(new Map());
-      for (const Target of [LoroDoc, rust!.LoroDoc]) {
-        const restored = new Target();
+      for (const [, runtime] of runtimes) {
+        const restored = new runtime.LoroDoc();
         restored.import(snapshot);
         expect(restored.import(sidecar).pending?.size).toBe(1);
         restored.import(missing);
@@ -346,48 +364,32 @@ describe("exportPendingUpdates", () => {
       source.getMap("root").set("missing", true);
       const missing = source.export({ mode: "update" });
       const keys = ["unused", "future", "property", "style", "nested"];
-      const input = encodeFastUpdates([
-        encodeChangeBlock({
-          peers: [1n],
-          keys,
-          containers: [],
-          positions: [],
-          changes: [
-            {
-              id: { peer: 1n, counter: 1 },
-              timestamp: 0n,
-              lamport: 1,
-              dependencies: [{ peer: 1n, counter: 0 }],
-              message: undefined,
-              operations: [
-                {
-                  container: {
-                    kind: "root",
-                    name: "future",
-                    containerType: unknownContainerType(42),
-                  },
-                  counter: 1,
-                  length: 1,
-                  content: {
-                    type: "future",
-                    property: 2,
-                    value: {
-                      type: "mark-start",
-                      info: 0,
-                      length: 1n,
-                      keyIndex: 3n,
-                      value: {
-                        type: "map",
-                        value: [[4n, { type: "string", value: "preserved" }]],
-                      },
-                    },
-                  },
-                },
-              ],
+      const input = singleOpUpdate(
+        {
+          container: {
+            kind: "root",
+            name: "future",
+            containerType: unknownContainerType(42),
+          },
+          counter: 1,
+          length: 1,
+          content: {
+            type: "future",
+            property: 2,
+            value: {
+              type: "mark-start",
+              info: 0,
+              length: 1n,
+              keyIndex: 3n,
+              value: {
+                type: "map",
+                value: [[4n, { type: "string", value: "preserved" }]],
+              },
             },
-          ],
-        }),
-      ]);
+          },
+        },
+        keys,
+      );
       const doc = new LoroDoc();
       doc.detach();
       doc.import(input);
@@ -445,39 +447,23 @@ describe("exportPendingUpdates", () => {
       source.getMap("root").set("missing", true);
       const missing = source.export({ mode: "update" });
       const keys = ["unused", "counter", "future-key"];
-      const input = encodeFastUpdates([
-        encodeChangeBlock({
-          peers: [1n],
-          keys,
-          containers: [],
-          positions: [],
-          changes: [
-            {
-              id: { peer: 1n, counter: 1 },
-              timestamp: 0n,
-              lamport: 1,
-              dependencies: [{ peer: 1n, counter: 0 }],
-              message: undefined,
-              operations: [
-                {
-                  container: {
-                    kind: "root",
-                    name: "counter",
-                    containerType: ContainerType.Counter,
-                  },
-                  counter: 1,
-                  length: 1,
-                  content: {
-                    type: "future",
-                    property: 7,
-                    value: { type: "double", value: 0.5 },
-                  },
-                },
-              ],
-            },
-          ],
-        }),
-      ]);
+      const input = singleOpUpdate(
+        {
+          container: {
+            kind: "root",
+            name: "counter",
+            containerType: ContainerType.Counter,
+          },
+          counter: 1,
+          length: 1,
+          content: {
+            type: "future",
+            property: 7,
+            value: { type: "double", value: 0.5 },
+          },
+        },
+        keys,
+      );
       const doc = new LoroDoc();
       doc.import(input);
       const sidecar = doc.exportPendingUpdates()!;
@@ -489,8 +475,8 @@ describe("exportPendingUpdates", () => {
         value: { type: "double", value: 0.5 },
       });
       expect(doc.exportPendingUpdates()).toEqual(sidecar);
-      for (const Target of [LoroDoc, rust!.LoroDoc]) {
-        const restored = new Target();
+      for (const [, runtime] of runtimes) {
+        const restored = new runtime.LoroDoc();
         expect(restored.import(sidecar).pending?.size).toBe(1);
         restored.import(missing);
         expect(restored.toJSON()).toEqual({ root: { missing: true }, counter: 0.5 });

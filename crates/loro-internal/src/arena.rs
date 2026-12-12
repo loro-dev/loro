@@ -13,8 +13,8 @@ use crate::{
     op::{InnerContent, ListSlice, Op, RawOp, RawOpContent, ValueSlice},
 };
 use append_only_bytes::BytesSlice;
-use loro_common::{PeerID, ID};
 use loro_common::FxHashMap;
+use loro_common::{PeerID, ID};
 use std::fmt;
 use std::{num::NonZeroU32, ops::RangeBounds, sync::Arc};
 

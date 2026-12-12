@@ -17,8 +17,8 @@ The historical tables below are not measurements of this repaired branch.
 This is a measurement report for a process that keeps many `LoroDoc`s open for a
 long time: a local sync hub holding tens to thousands of documents, with single
 documents up to 28 MB. The numbers below describe `ea1d383e` unless a section says
-otherwise. Items 2, 1a, 7 and 9 have landed, see [What landed](#what-landed). Prototypes
-live in [`benchmarks/memory-2026-11/prototype.patch`](benchmarks/memory-2026-11/prototype.patch).
+otherwise. Items 2, 1a, 7 and 9 have landed, see [What landed](#what-landed). Historical prototype patches
+lived under `benchmarks/memory-2026-11/prototype.patch` (removed from the workspace).
 
 ## Summary
 
@@ -54,8 +54,8 @@ live in [`benchmarks/memory-2026-11/prototype.patch`](benchmarks/memory-2026-11/
 | RSS | `RssAnon`, `RssFile`, `VmHWM` from `/proc/self/status` |
 | Repeats | Each number is one run unless stated. Treat latency as indicative |
 
-MiB and MB are both 2^20 bytes in the tables. **Measured** means a run in
-[`logs/`](benchmarks/memory-2026-11/logs). **Inferred** means derived from measured
+MiB and MB are both 2^20 bytes in the tables. **Measured** means a run historically recorded in
+`benchmarks/memory-2026-11/logs`. **Inferred** means derived from measured
 parts or from reading code, and it is always labelled.
 
 | Document | Shape | Snapshot | State only | Ops | Changes |
@@ -423,8 +423,8 @@ Two guards came from review:
 
 ## Prototype validation
 
-`cargo test -p loro --tests --no-fail-fast` on the prototype, debug build. Full results
-are in [`logs/tests.md`](benchmarks/memory-2026-11/logs/tests.md).
+`cargo test -p loro --tests --no-fail-fast` on the prototype, debug build. Full historical results
+were recorded in `benchmarks/memory-2026-11/logs/tests.md`.
 
 | Configuration | Result |
 | --- | --- |
@@ -523,8 +523,8 @@ than the DAG requires. How much that costs was not measured.
 
 ## Reproducing
 
-[`benchmarks/memory-2026-11/`](benchmarks/memory-2026-11/) holds the harness, the logs
-and the patch. Paths in the scripts are from the original machine. Wrap builds and
+`benchmarks/memory-2026-11/` (since removed from the workspace) held the historical harness, the logs
+and the patch. Paths in the scripts were from the original machine. Wrap builds and
 runs in the machine's shared lock. Check binary timestamps before reading a log: a
 failed build leaves the previous binary in place, and one run in this work measured a
 stale binary until `build_all.sh` was changed to fail hard.

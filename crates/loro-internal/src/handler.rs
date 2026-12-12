@@ -591,6 +591,132 @@ impl<T> MaybeDetached<T> {
     }
 }
 
+impl MaybeDetached<Vec<ValueOrHandler>> {
+    fn list_get_value(&self) -> LoroValue {
+        match self {
+            MaybeDetached::Detached(a) => LoroValue::List(
+                a.lock()
+                    .value
+                    .iter()
+                    .map(ValueOrHandler::to_value)
+                    .collect(),
+            ),
+            MaybeDetached::Attached(a) => a.get_value(),
+        }
+    }
+
+    fn list_get_deep_value(&self) -> LoroValue {
+        match self {
+            MaybeDetached::Detached(a) => LoroValue::List(
+                a.lock()
+                    .value
+                    .iter()
+                    .map(ValueOrHandler::to_deep_value)
+                    .collect(),
+            ),
+            MaybeDetached::Attached(a) => a.get_deep_value(),
+        }
+    }
+
+    fn list_len(&self) -> usize {
+        match self {
+            MaybeDetached::Detached(l) => l.lock().value.len(),
+            MaybeDetached::Attached(a) => a.with_doc_state(|s| s.get_list_len(a.container_idx)),
+        }
+    }
+
+    fn list_get(&self, index: usize) -> Option<LoroValue> {
+        match self {
+            MaybeDetached::Detached(l) => l.lock().value.get(index).map(ValueOrHandler::to_value),
+            MaybeDetached::Attached(a) => {
+                a.with_doc_state(|s| s.get_list_value_at(a.container_idx, index))
+            }
+        }
+    }
+
+    fn list_get_(&self, index: usize) -> Option<ValueOrHandler> {
+        match self {
+            MaybeDetached::Detached(l) => l.lock().value.get(index).cloned(),
+            MaybeDetached::Attached(inner) => inner
+                .with_doc_state(|s| s.get_list_value_at(inner.container_idx, index))
+                .map(|value| value_to_value_or_handler(inner, value)),
+        }
+    }
+
+    fn list_get_child_handler(&self, index: usize) -> LoroResult<Handler> {
+        match self.list_get_(index) {
+            None => Err(out_of_bound(index, self.list_len())),
+            Some(ValueOrHandler::Handler(handler)) => Ok(handler),
+            Some(ValueOrHandler::Value(value)) => Err(LoroError::ArgErr(
+                format!(
+                    "Expected container at index {}, but found {:?}",
+                    index, value
+                )
+                .into_boxed_str(),
+            )),
+        }
+    }
+
+    fn list_get_slice_deep_value(
+        &self,
+        start: usize,
+        end: usize,
+        with_id: bool,
+    ) -> LoroResult<LoroValue> {
+        let inner = self.try_attached_state()?;
+        Ok(inner.with_doc_state(|s| {
+            s.get_list_range_deep_value(inner.container_idx, start, end, with_id)
+        }))
+    }
+
+    fn list_for_each(&self, f: &mut dyn FnMut(ValueOrHandler)) {
+        match self {
+            MaybeDetached::Detached(l) => {
+                for v in l.lock().value.iter() {
+                    f(v.clone());
+                }
+            }
+            MaybeDetached::Attached(inner) => {
+                let mut shared = None;
+                let temp = inner.with_doc_state(|state| {
+                    let mut out = Vec::new();
+                    state.for_each_list_value(inner.container_idx, |value| {
+                        out.push(value_to_shared_handler(inner, &mut shared, value.clone()));
+                    });
+                    out
+                });
+                for v in temp {
+                    f(v);
+                }
+            }
+        }
+    }
+
+    fn list_detached_insert(
+        list: &mut Vec<ValueOrHandler>,
+        pos: usize,
+        value: LoroValue,
+    ) -> LoroResult<()> {
+        let len = list.len();
+        if pos > len {
+            return Err(out_of_bound(pos, len));
+        }
+        ensure_no_regular_container_value(&value)?;
+        list.insert(pos, ValueOrHandler::Value(value));
+        Ok(())
+    }
+
+    fn list_detached_delete(
+        list: &mut Vec<ValueOrHandler>,
+        pos: usize,
+        len: usize,
+    ) -> LoroResult<()> {
+        let end = checked_range_end(pos, len, list.len())?;
+        list.drain(pos..end);
+        Ok(())
+    }
+}
+
 impl<T> From<BasicHandler> for MaybeDetached<T> {
     fn from(a: BasicHandler) -> Self {
         MaybeDetached::Attached(a)
@@ -736,7 +862,7 @@ impl std::fmt::Debug for TextHandler {
                 write!(f, "TextHandler(Unattached)")
             }
             MaybeDetached::Attached(a) => {
-                write!(f, "TextHandler({:?})", &a.id)
+                write!(f, "TextHandler({:?})", a.id)
             }
         }
     }
@@ -1044,23 +1170,11 @@ macro_rules! impl_list_handler_trait {
             impl_handler_trait_common!($variant);
 
             fn get_value(&self) -> LoroValue {
-                match &self.inner {
-                    MaybeDetached::Detached(a) => {
-                        let a = a.lock();
-                        LoroValue::List(a.value.iter().map(|v| v.to_value()).collect())
-                    }
-                    MaybeDetached::Attached(a) => a.get_value(),
-                }
+                self.inner.list_get_value()
             }
 
             fn get_deep_value(&self) -> LoroValue {
-                match &self.inner {
-                    MaybeDetached::Detached(a) => {
-                        let a = a.lock();
-                        LoroValue::List(a.value.iter().map(|v| v.to_deep_value()).collect())
-                    }
-                    MaybeDetached::Attached(a) => a.get_deep_value(),
-                }
+                self.inner.list_get_deep_value()
             }
 
             fn attach(
@@ -2049,7 +2163,7 @@ impl TextHandler {
                         "pos={} cursor={:?} state={:#?}",
                         pos,
                         cursor,
-                        &rt
+                        rt
                     );
                     pos
                 } else {
@@ -2208,6 +2322,47 @@ impl TextHandler {
         )
     }
 
+    fn prepare_mark_params(
+        state: &mut RichtextState,
+        key: &InternalString,
+        value: &LoroValue,
+        start: usize,
+        end: usize,
+        pos_type: PosType,
+        is_delete: bool,
+    ) -> LoroResult<Option<std::ops::Range<usize>>> {
+        let len = state.len(pos_type);
+        if end > len {
+            return Err(out_of_bound(end, len));
+        }
+        let (entity_range, styles) =
+            state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
+        // `styles` is None when the range spans multiple style ranges; fall
+        // back to scanning them so redundant marks are still skipped instead
+        // of accumulating style anchors.
+        let already_applied = match styles.map(|styles| styles.has_key_value(key, value)) {
+            Some(applied) => applied,
+            None => state.range_has_style_key_value(entity_range.clone(), key, value),
+        };
+        if already_applied
+            || (is_delete
+                && !state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone())))
+        {
+            return Ok(None);
+        }
+        Ok(Some(entity_range))
+    }
+
+    fn validate_mark_args(start: usize, end: usize, value: &LoroValue) -> LoroResult<bool> {
+        if start >= end {
+            return Err(loro_common::LoroError::ArgErr(
+                "Start must be less than end".to_string().into_boxed_str(),
+            ));
+        }
+        ensure_no_regular_container_value(value)?;
+        Ok(matches!(value, &LoroValue::Null))
+    }
+
     fn mark_for_detached(
         &self,
         state: &mut RichtextState,
@@ -2218,38 +2373,12 @@ impl TextHandler {
         pos_type: PosType,
     ) -> Result<(), LoroError> {
         let key: InternalString = key.into();
-        let is_delete = matches!(value, &LoroValue::Null);
-        if start >= end {
-            return Err(loro_common::LoroError::ArgErr(
-                "Start must be less than end".to_string().into_boxed_str(),
-            ));
-        }
-        ensure_no_regular_container_value(value)?;
-
-        let len = state.len(pos_type);
-        if end > len {
-            return Err(out_of_bound(end, len));
-        }
-        let (entity_range, styles) =
-            state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
-        // `styles` is None when the range spans multiple style ranges; fall
-        // back to scanning them so redundant marks are still skipped instead
-        // of accumulating style anchors.
-        let already_applied = styles.map(|styles| styles.has_key_value(&key, value));
-        let already_applied = match already_applied {
-            Some(applied) => applied,
-            None => state.range_has_style_key_value(entity_range.clone(), &key, value),
+        let is_delete = Self::validate_mark_args(start, end, value)?;
+        let Some(entity_range) =
+            Self::prepare_mark_params(state, &key, value, start, end, pos_type, is_delete)?
+        else {
+            return Ok(());
         };
-        if already_applied {
-            return Ok(());
-        }
-
-        let missing_style_key = is_delete
-            && !state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone()));
-
-        if missing_style_key {
-            return Ok(());
-        }
 
         let style_op = Arc::new(StyleOp {
             lamport: 0,
@@ -2289,54 +2418,27 @@ impl TextHandler {
         value: LoroValue,
         pos_type: PosType,
     ) -> LoroResult<()> {
-        if start >= end {
-            return Err(loro_common::LoroError::ArgErr(
-                "Start must be less than end".to_string().into_boxed_str(),
-            ));
-        }
-        ensure_no_regular_container_value(&value)?;
-
+        let is_delete = Self::validate_mark_args(start, end, &value)?;
         let inner = self.inner.try_attached_state()?;
         let key: InternalString = key.into();
-        let is_delete = matches!(&value, &LoroValue::Null);
 
         let mut doc_state = inner.doc.state.lock();
-        let (entity_range, skip, missing_style_key, event_start, event_end) = doc_state
-            .with_state_mut(inner.container_idx, |state| {
+        let Some((entity_range, event_start, event_end)) =
+            doc_state.with_state_mut(inner.container_idx, |state| {
                 let state = state.as_richtext_state_mut().unwrap().inner_mut();
-                let len = state.len(pos_type);
-                if end > len {
-                    return Err(out_of_bound(end, len));
-                }
-
+                let Some(entity_range) = Self::prepare_mark_params(
+                    state, &key, &value, start, end, pos_type, is_delete,
+                )?
+                else {
+                    return LoroResult::Ok(None);
+                };
                 let event_start = state.index_to_event_index(start, pos_type);
                 let event_end = state.index_to_event_index(end, pos_type);
-                let (entity_range, styles) =
-                    state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
-
-                // `styles` is None when the range spans multiple style
-                // ranges; fall back to scanning them so redundant marks are
-                // still skipped instead of accumulating style anchors.
-                let skip = match styles.map(|styles| styles.has_key_value(&key, &value)) {
-                    Some(skip) => skip,
-                    None => state.range_has_style_key_value(entity_range.clone(), &key, &value),
-                };
-                let missing_style_key = is_delete
-                    && !state
-                        .range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone()));
-
-                Ok((
-                    entity_range,
-                    skip,
-                    missing_style_key,
-                    event_start,
-                    event_end,
-                ))
-            })?;
-
-        if skip || missing_style_key {
+                Ok(Some((entity_range, event_start, event_end)))
+            })?
+        else {
             return Ok(());
-        }
+        };
 
         let entity_start = entity_range.start;
         let entity_end = entity_range.end;
@@ -2819,15 +2921,7 @@ macro_rules! impl_list_handler_common {
         pub fn insert(&self, pos: usize, v: impl Into<LoroValue>) -> LoroResult<()> {
             self.inner.edit_with_txn_arg(
                 v.into(),
-                |list, value| {
-                    let len = list.len();
-                    if pos > len {
-                        return Err(out_of_bound(pos, len));
-                    }
-                    ensure_no_regular_container_value(&value)?;
-                    list.insert(pos, ValueOrHandler::Value(value));
-                    Ok(())
-                },
+                |list, value| MaybeDetached::list_detached_insert(list, pos, value),
                 |txn, value| self.insert_with_txn(txn, pos, value),
             )
         }
@@ -2875,35 +2969,17 @@ macro_rules! impl_list_handler_common {
 
         pub fn delete(&self, pos: usize, len: usize) -> LoroResult<()> {
             self.inner.edit_with_txn(
-                |list| {
-                    let end = checked_range_end(pos, len, list.len())?;
-                    list.drain(pos..end);
-                    Ok(())
-                },
+                |list| MaybeDetached::list_detached_delete(list, pos, len),
                 |txn| self.delete_with_txn(txn, pos, len),
             )
         }
 
         pub fn get_child_handler(&self, index: usize) -> LoroResult<Handler> {
-            let Some(value) = self.get_(index) else {
-                return Err(out_of_bound(index, self.len()));
-            };
-            match value {
-                ValueOrHandler::Handler(handler) => Ok(handler),
-                ValueOrHandler::Value(_value) => Err(LoroError::ArgErr(
-                    format!("Expected container at index {}, but found {:?}", index, _value)
-                        .into_boxed_str(),
-                )),
-            }
+            self.inner.list_get_child_handler(index)
         }
 
         pub fn len(&self) -> usize {
-            match &self.inner {
-                MaybeDetached::Detached(l) => l.lock().value.len(),
-                MaybeDetached::Attached(a) => {
-                    a.with_doc_state(|state| state.get_list_len(a.container_idx))
-                }
-            }
+            self.inner.list_len()
         }
 
         pub fn is_empty(&self) -> bool {
@@ -2924,10 +3000,7 @@ macro_rules! impl_list_handler_common {
             start: usize,
             end: usize,
         ) -> LoroResult<LoroValue> {
-            let inner = self.inner.try_attached_state()?;
-            Ok(inner.with_doc_state(|state| {
-                state.get_list_range_deep_value(inner.container_idx, start, end, true)
-            }))
+            self.inner.list_get_slice_deep_value(start, end, true)
         }
 
         /// Get the deep value of the elements in the range `[start, end)`.
@@ -2936,59 +3009,23 @@ macro_rules! impl_list_handler_common {
         /// Out-of-range bounds are clamped to the list length; an empty or inverted
         /// range returns an empty list.
         pub fn get_slice_deep_value(&self, start: usize, end: usize) -> LoroResult<LoroValue> {
-            let inner = self.inner.try_attached_state()?;
-            Ok(inner.with_doc_state(|state| {
-                state.get_list_range_deep_value(inner.container_idx, start, end, false)
-            }))
+            self.inner.list_get_slice_deep_value(start, end, false)
         }
 
         pub fn get(&self, index: usize) -> Option<LoroValue> {
-            match &self.inner {
-                MaybeDetached::Detached(l) => l.lock().value.get(index).map(|x| x.to_value()),
-                MaybeDetached::Attached(a) => {
-                    a.with_doc_state(|state| state.get_list_value_at(a.container_idx, index))
-                }
-            }
+            self.inner.list_get(index)
         }
 
         /// Get value at given index, if it's a container, return a handler to the container
         pub fn get_(&self, index: usize) -> Option<ValueOrHandler> {
-            match &self.inner {
-                MaybeDetached::Detached(l) => l.lock().value.get(index).cloned(),
-                MaybeDetached::Attached(inner) => {
-                    let value = inner.with_doc_state(|state| {
-                        state.get_list_value_at(inner.container_idx, index)
-                    });
-                    value.map(|value| value_to_value_or_handler(inner, value))
-                }
-            }
+            self.inner.list_get_(index)
         }
 
         pub fn for_each<I>(&self, mut f: I)
         where
             I: FnMut(ValueOrHandler),
         {
-            match &self.inner {
-                MaybeDetached::Detached(l) => {
-                    let l = l.lock();
-                    for v in l.value.iter() {
-                        f(v.clone())
-                    }
-                }
-                MaybeDetached::Attached(inner) => {
-                    let mut shared = None;
-                    let temp = inner.with_doc_state(|state| {
-                        let mut out = Vec::new();
-                        state.for_each_list_value(inner.container_idx, |value| {
-                            out.push(value_to_shared_handler(inner, &mut shared, value.clone()));
-                        });
-                        out
-                    });
-                    for v in temp.into_iter() {
-                        f(v);
-                    }
-                }
-            }
+            self.inner.list_for_each(&mut f);
         }
 
         pub fn get_cursor(&self, pos: usize, side: Side) -> Option<Cursor> {
@@ -3522,7 +3559,7 @@ impl MovableListHandler {
         match &self.inner {
             MaybeDetached::Detached(d) => {
                 let d = d.lock();
-                format!("{:#?}", &d.value)
+                format!("{:#?}", d.value)
             }
             MaybeDetached::Attached(a) => a.with_state(|state| {
                 let a = state.as_movable_list_state().unwrap();
@@ -3816,30 +3853,17 @@ impl MapHandler {
     }
 
     pub fn get_child_handler(&self, key: &str) -> LoroResult<Handler> {
-        match &self.inner {
-            MaybeDetached::Detached(m) => {
-                let m = m.lock();
-                let value = m.value.get(key).unwrap();
-                match value {
-                    ValueOrHandler::Value(_v) => Err(LoroError::ArgErr(
-                        format!("Expected Handler but found {:?}", _v).into_boxed_str(),
-                    )),
-                    ValueOrHandler::Handler(h) => Ok(h.clone()),
-                }
-            }
-            MaybeDetached::Attached(_) => {
-                let Some(value) = self.get_(key) else {
-                    return Err(LoroError::ArgErr(
-                        format!("Key {key} does not exist").into_boxed_str(),
-                    ));
-                };
-                match value {
-                    ValueOrHandler::Handler(handler) => Ok(handler),
-                    ValueOrHandler::Value(_value) => Err(LoroError::ArgErr(
-                        format!("Expected Handler but found {:?}", _value).into_boxed_str(),
-                    )),
-                }
-            }
+        let value = match &self.inner {
+            MaybeDetached::Detached(m) => m.lock().value.get(key).unwrap().clone(),
+            MaybeDetached::Attached(_) => self.get_(key).ok_or_else(|| {
+                LoroError::ArgErr(format!("Key {key} does not exist").into_boxed_str())
+            })?,
+        };
+        match value {
+            ValueOrHandler::Handler(handler) => Ok(handler),
+            ValueOrHandler::Value(value) => Err(LoroError::ArgErr(
+                format!("Expected Handler but found {:?}", value).into_boxed_str(),
+            )),
         }
     }
 
@@ -3975,84 +3999,41 @@ impl MapHandler {
 
         Ok(create_handler(parent, cid))
     }
+}
 
-    fn ensure_mergeable_container<C: HandlerTrait>(&self, key: &str, child: C) -> LoroResult<C> {
-        let expected_kind = child.kind();
-        let h = self.ensure_mergeable_handler(key, expected_kind)?;
-        let actual_kind = h.kind();
-        C::from_handler(h).ok_or_else(|| {
-            LoroError::ArgErr(
-                format!("Expected value type {} but found {}", expected_kind, actual_kind)
-                    .into_boxed_str(),
-            )
-        })
-    }
+macro_rules! impl_ensure_mergeable {
+    ($(
+        $(#[$attr:meta])*
+        $fn_name:ident, $label:literal, $variant:ident -> $ret:ty $(, $extra_doc:literal)*
+    );+ $(;)?) => {
+        impl MapHandler {
+            $(
+                $(#[$attr])*
+                #[doc = concat!("Ensure a mergeable ", $label, " child exists under `key` and return its handler.\n\nReturns [`LoroError::MisuseDetachedContainer`] when called on a detached map.\nReturns [`LoroError::ArgErr`] if the parent slot already holds a non-mergeable value.\nRepeated same-kind calls are idempotent; different mergeable kinds deliberately rewrite\nthe active marker while preserving each mergeable child's deterministic state.")]
+                $(#[doc = $extra_doc])*
+                pub fn $fn_name(&self, key: &str) -> LoroResult<$ret> {
+                    match self.ensure_mergeable_handler(key, ContainerType::$variant)? {
+                        Handler::$variant(h) => Ok(h),
+                        _ => unreachable!(),
+                    }
+                }
+            )+
+        }
+    };
+}
 
+impl_ensure_mergeable! {
     #[cfg(feature = "counter")]
-    /// Ensure a mergeable Counter child exists under `key` and return its handler.
-    ///
-    /// Returns [`LoroError::MisuseDetachedContainer`] when called on a detached map.
-    /// Returns [`LoroError::ArgErr`] if the parent slot already holds a non-mergeable value.
-    /// Repeated same-kind calls are idempotent; different mergeable kinds deliberately rewrite
-    /// the active marker while preserving each mergeable child's deterministic state.
-    pub fn ensure_mergeable_counter(&self, key: &str) -> LoroResult<counter::CounterHandler> {
-        self.ensure_mergeable_container(key, counter::CounterHandler::new_detached())
-    }
+    ensure_mergeable_counter, "Counter", Counter -> counter::CounterHandler;
+    ensure_mergeable_map, "Map", Map -> MapHandler,
+        "\nPrefer to avoid very deep mergeable-map chains: mergeable cids encode their flattened\nlogical path, so cid size still grows with depth and rides through every op/snapshot\nreference to it. See [`MERGEABLE_NAMESPACE_PREFIX`](loro_common::MERGEABLE_NAMESPACE_PREFIX).";
+    ensure_mergeable_list, "List", List -> ListHandler;
+    ensure_mergeable_movable_list, "MovableList", MovableList -> MovableListHandler;
+    ensure_mergeable_text, "Text", Text -> TextHandler;
+    ensure_mergeable_tree, "Tree", Tree -> TreeHandler;
+}
 
-    /// Ensure a mergeable Map child exists under `key` and return its handler.
-    ///
-    /// Returns [`LoroError::MisuseDetachedContainer`] when called on a detached map.
-    /// Returns [`LoroError::ArgErr`] if the parent slot already holds a non-mergeable value.
-    /// Repeated same-kind calls are idempotent; different mergeable kinds deliberately rewrite
-    /// the active marker while preserving each mergeable child's deterministic state.
-    ///
-    /// Prefer to avoid very deep mergeable-map chains: mergeable cids encode their flattened
-    /// logical path, so cid size still grows with depth and rides through every op/snapshot
-    /// reference to it. See [`MERGEABLE_NAMESPACE_PREFIX`](loro_common::MERGEABLE_NAMESPACE_PREFIX).
-    pub fn ensure_mergeable_map(&self, key: &str) -> LoroResult<MapHandler> {
-        self.ensure_mergeable_container(key, MapHandler::new_detached())
-    }
-
-    /// Ensure a mergeable List child exists under `key` and return its handler.
-    ///
-    /// Returns [`LoroError::MisuseDetachedContainer`] when called on a detached map.
-    /// Returns [`LoroError::ArgErr`] if the parent slot already holds a non-mergeable value.
-    /// Repeated same-kind calls are idempotent; different mergeable kinds deliberately rewrite
-    /// the active marker while preserving each mergeable child's deterministic state.
-    pub fn ensure_mergeable_list(&self, key: &str) -> LoroResult<ListHandler> {
-        self.ensure_mergeable_container(key, ListHandler::new_detached())
-    }
-
-    /// Ensure a mergeable MovableList child exists under `key` and return its handler.
-    ///
-    /// Returns [`LoroError::MisuseDetachedContainer`] when called on a detached map.
-    /// Returns [`LoroError::ArgErr`] if the parent slot already holds a non-mergeable value.
-    /// Repeated same-kind calls are idempotent; different mergeable kinds deliberately rewrite
-    /// the active marker while preserving each mergeable child's deterministic state.
-    pub fn ensure_mergeable_movable_list(&self, key: &str) -> LoroResult<MovableListHandler> {
-        self.ensure_mergeable_container(key, MovableListHandler::new_detached())
-    }
-
-    /// Ensure a mergeable Text child exists under `key` and return its handler.
-    ///
-    /// Returns [`LoroError::MisuseDetachedContainer`] when called on a detached map.
-    /// Returns [`LoroError::ArgErr`] if the parent slot already holds a non-mergeable value.
-    /// Repeated same-kind calls are idempotent; different mergeable kinds deliberately rewrite
-    /// the active marker while preserving each mergeable child's deterministic state.
-    pub fn ensure_mergeable_text(&self, key: &str) -> LoroResult<TextHandler> {
-        self.ensure_mergeable_container(key, TextHandler::new_detached())
-    }
-
-    /// Ensure a mergeable Tree child exists under `key` and return its handler.
-    ///
-    /// Returns [`LoroError::MisuseDetachedContainer`] when called on a detached map.
-    /// Returns [`LoroError::ArgErr`] if the parent slot already holds a non-mergeable value.
-    /// Repeated same-kind calls are idempotent; different mergeable kinds deliberately rewrite
-    /// the active marker while preserving each mergeable child's deterministic state.
-    pub fn ensure_mergeable_tree(&self, key: &str) -> LoroResult<TreeHandler> {
-        self.ensure_mergeable_container(key, TreeHandler::new_detached())
-    }
-
+impl MapHandler {
     pub fn contains_key(&self, key: &str) -> bool {
         self.get(key).is_some()
     }
@@ -4277,12 +4258,29 @@ mod test {
     use crate::loro::ExportMode;
     use crate::op::ListSlice;
     use crate::state::TreeParentId;
+    use crate::tests::{
+        blob_utils::{recheck_fast_blob, replace_fast_snapshot_state_bytes},
+        exchange, manual_peer, peer,
+    };
     use crate::txn::EventHint;
     use crate::version::Frontiers;
     use crate::LoroDoc;
     use crate::{fx_map, ToJson};
     use loro_common::{ContainerID, ContainerType, LoroError, LoroValue, ID};
     use serde_json::json;
+
+    fn doc_from_snapshot(doc: &LoroDoc) -> LoroDoc {
+        let out = LoroDoc::new();
+        out.import(&doc.export(ExportMode::snapshot()).unwrap())
+            .unwrap();
+        out
+    }
+
+    fn kv_map_snapshot() -> Vec<u8> {
+        let loro = LoroDoc::new_auto_commit();
+        loro.get_map("map").insert("key", "value").unwrap();
+        loro.export(ExportMode::snapshot()).unwrap()
+    }
 
     #[test]
     fn scalar_iteration_does_not_add_document_owners() {
@@ -4310,26 +4308,6 @@ mod test {
         assert_eq!(visited, 16);
     }
 
-    fn recheck_fast_blob(mut bytes: Vec<u8>) -> Vec<u8> {
-        let checksum = xxhash_rust::xxh32::xxh32(&bytes[20..], u32::from_le_bytes(*b"LORO"));
-        bytes[16..20].copy_from_slice(&checksum.to_le_bytes());
-        bytes
-    }
-
-    fn replace_fast_snapshot_state_bytes(mut snapshot: Vec<u8>, state_bytes: &[u8]) -> Vec<u8> {
-        let mut body = &snapshot[22..];
-        let oplog_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
-        body = &body[4 + oplog_len..];
-        let old_state_len = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
-        let state_len_pos = 22 + 4 + oplog_len;
-        let state_start = state_len_pos + 4;
-        let state_end = state_start + old_state_len;
-        snapshot[state_len_pos..state_start]
-            .copy_from_slice(&(state_bytes.len() as u32).to_le_bytes());
-        snapshot.splice(state_start..state_end, state_bytes.iter().copied());
-        recheck_fast_blob(snapshot)
-    }
-
     fn insert_many_with_single_list_op(
         txn: &mut crate::txn::Transaction,
         list: &crate::handler::ListHandler,
@@ -4355,19 +4333,16 @@ mod test {
 
     #[test]
     fn richtext_handler() {
-        let loro = LoroDoc::new();
-        loro.set_peer_id(1).unwrap();
-        let loro2 = LoroDoc::new();
-        loro2.set_peer_id(2).unwrap();
+        let loro = manual_peer(1);
+        let loro2 = manual_peer(2);
 
         let mut txn = loro.txn().unwrap();
         let text = txn.get_text("hello");
         text.insert_with_txn(&mut txn, 0, "hello", PosType::Unicode)
             .unwrap();
         txn.commit().unwrap();
-        let exported = loro.export(ExportMode::all_updates()).unwrap();
 
-        loro2.import(&exported).unwrap();
+        exchange(&loro, &loro2);
         let mut txn = loro2.txn().unwrap();
         let text = txn.get_text("hello");
         assert_eq!(&**text.get_value().as_string().unwrap(), "hello");
@@ -4376,8 +4351,7 @@ mod test {
         assert_eq!(&**text.get_value().as_string().unwrap(), "hello world");
         txn.commit().unwrap();
 
-        loro.import(&loro2.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        exchange(&loro, &loro2);
         let txn = loro.txn().unwrap();
         let text = txn.get_text("hello");
         assert_eq!(&**text.get_value().as_string().unwrap(), "hello world");
@@ -4408,12 +4382,7 @@ mod test {
                 .insert_with_txn(&mut txn, i % 5, &i.to_string(), PosType::Unicode)
                 .unwrap();
             txn.commit().unwrap();
-            loro.import(
-                &new_loro
-                    .export(ExportMode::updates(&loro.oplog_vv()))
-                    .unwrap(),
-            )
-            .unwrap();
+            exchange(&loro, &new_loro);
         }
     }
 
@@ -4425,10 +4394,8 @@ mod test {
         // target doc's state/oplog with the wrong peer+counter. Regression test
         // for the always-on (release included) context check in
         // `Transaction::apply_local_op`.
-        let doc_a = LoroDoc::new();
-        doc_a.set_peer_id(1).unwrap();
-        let doc_b = LoroDoc::new();
-        doc_b.set_peer_id(2).unwrap();
+        let doc_a = manual_peer(1);
+        let doc_b = manual_peer(2);
 
         // Seed doc_b so it has real state we can prove stays untouched.
         {
@@ -4461,8 +4428,7 @@ mod test {
 
     #[test]
     fn list_import_batch_stays_consistent_after_repeated_tail_splits() {
-        let doc_a = LoroDoc::new();
-        doc_a.set_peer_id(1).unwrap();
+        let doc_a = manual_peer(1);
         let mut txn = doc_a.txn().unwrap();
         let list_a = txn.get_list("list");
         insert_many_with_single_list_op(
@@ -4473,8 +4439,7 @@ mod test {
         );
         txn.commit().unwrap();
 
-        let doc_b = LoroDoc::new();
-        doc_b.set_peer_id(2).unwrap();
+        let doc_b = peer(2);
         doc_b
             .import(&doc_a.export(ExportMode::all_updates()).unwrap())
             .unwrap();
@@ -4552,10 +4517,7 @@ mod test {
             .unwrap();
         txn.commit().unwrap();
 
-        let loro2 = LoroDoc::new();
-        loro2
-            .import(&loro.export(ExportMode::snapshot()).unwrap())
-            .unwrap();
+        let loro2 = doc_from_snapshot(&loro);
         let handler2 = loro2.get_text("richtext");
         assert_eq!(
             handler2.get_richtext_value().to_json_value(),
@@ -4574,10 +4536,7 @@ mod test {
         text.mark(1, 3, "bold", true.into(), PosType::Unicode)
             .unwrap();
 
-        let restored = LoroDoc::new();
-        restored
-            .import(&loro.export(ExportMode::snapshot()).unwrap())
-            .unwrap();
+        let restored = doc_from_snapshot(&loro);
         let text = restored.get_text("text");
         assert!(!text.attached_handler().unwrap().has_decoded_state());
 
@@ -4622,16 +4581,10 @@ mod test {
         text.mark(2, 3, "link", "x".into(), PosType::Unicode)
             .unwrap();
 
-        let lazy_doc = LoroDoc::new();
-        lazy_doc
-            .import(&loro.export(ExportMode::snapshot()).unwrap())
-            .unwrap();
+        let lazy_doc = doc_from_snapshot(&loro);
         let lazy_text = lazy_doc.get_text("text");
 
-        let decoded_doc = LoroDoc::new();
-        decoded_doc
-            .import(&loro.export(ExportMode::snapshot()).unwrap())
-            .unwrap();
+        let decoded_doc = doc_from_snapshot(&loro);
         let decoded_text = decoded_doc.get_text("text");
         decoded_text.get_delta();
 
@@ -4684,10 +4637,7 @@ mod test {
         let list = loro.get_list("list");
         list.push("item").unwrap();
 
-        let restored = LoroDoc::new();
-        restored
-            .import(&loro.export(ExportMode::snapshot()).unwrap())
-            .unwrap();
+        let restored = doc_from_snapshot(&loro);
         let text = restored.get_text("text");
         let map = restored.get_map("map");
         let list = restored.get_list("list");
@@ -4715,10 +4665,7 @@ mod test {
         let child_list = list.push_container(ListHandler::new_detached()).unwrap();
         child_list.push("nested-old").unwrap();
 
-        let restored = LoroDoc::new();
-        restored
-            .import(&loro.export(ExportMode::snapshot()).unwrap())
-            .unwrap();
+        let restored = doc_from_snapshot(&loro);
         let map = restored.get_map("map");
         let list = restored.get_list("list");
 
@@ -4741,10 +4688,7 @@ mod test {
         child_list.insert(0, "nested-new").unwrap();
         restored.commit_then_renew();
 
-        let roundtrip = LoroDoc::new();
-        roundtrip
-            .import(&restored.export(ExportMode::snapshot()).unwrap())
-            .unwrap();
+        let roundtrip = doc_from_snapshot(&restored);
         assert_eq!(
             roundtrip.get_deep_value().to_json_value(),
             serde_json::json!({
@@ -4756,10 +4700,7 @@ mod test {
 
     #[test]
     fn fast_snapshot_with_trailing_bytes_is_rejected_on_import() {
-        let loro = LoroDoc::new_auto_commit();
-        let map = loro.get_map("map");
-        map.insert("key", "value").unwrap();
-        let mut snapshot = loro.export(ExportMode::snapshot()).unwrap();
+        let mut snapshot = kv_map_snapshot();
         snapshot.push(0xff);
         let corrupted = recheck_fast_blob(snapshot);
 
@@ -4769,10 +4710,7 @@ mod test {
 
     #[test]
     fn fast_snapshot_with_trailing_bytes_is_rejected_by_meta_decoder() {
-        let loro = LoroDoc::new_auto_commit();
-        let map = loro.get_map("map");
-        map.insert("key", "value").unwrap();
-        let mut snapshot = loro.export(ExportMode::snapshot()).unwrap();
+        let mut snapshot = kv_map_snapshot();
         snapshot.push(0xff);
         let corrupted = recheck_fast_blob(snapshot);
 
@@ -4781,10 +4719,7 @@ mod test {
 
     #[test]
     fn fast_snapshot_empty_sstable_meta_is_rejected_on_import() {
-        let loro = LoroDoc::new_auto_commit();
-        let map = loro.get_map("map");
-        map.insert("key", "value").unwrap();
-        let snapshot = loro.export(ExportMode::snapshot()).unwrap();
+        let snapshot = kv_map_snapshot();
 
         let mut malformed_state = Vec::new();
         malformed_state.extend_from_slice(b"LORO");
@@ -4801,8 +4736,7 @@ mod test {
 
     #[test]
     fn tree_meta() {
-        let loro = LoroDoc::new_auto_commit();
-        loro.set_peer_id(1).unwrap();
+        let loro = peer(1);
         let tree = loro.get_tree("root");
         let id = tree.create(TreeParentId::Root).unwrap();
         let meta = tree.get_meta(id).unwrap();

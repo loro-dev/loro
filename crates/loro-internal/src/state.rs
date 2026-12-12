@@ -371,19 +371,7 @@ pub(crate) fn for_each_shallow_child_container(
         }
         ContainerShallowValue::SharedMap(map) => {
             for (key, value) in map.iter() {
-                if let LoroValue::Container(cid) = value {
-                    f(cid.clone());
-                } else if let Some(parent_id) = parent_id {
-                    if let Some(child_kind) =
-                        loro_common::parse_mergeable_marker(parent_id, key.as_str(), value)
-                    {
-                        f(ContainerID::new_mergeable(
-                            parent_id,
-                            key.as_str(),
-                            child_kind,
-                        ));
-                    }
-                }
+                visit_shallow_map_child(key.as_str(), value, parent_id, &mut f);
             }
             Ok(())
         }
@@ -391,15 +379,7 @@ pub(crate) fn for_each_shallow_child_container(
             match value {
                 LoroValue::Map(map) => {
                     for (key, value) in map.iter() {
-                        if let LoroValue::Container(cid) = value {
-                            f(cid.clone());
-                        } else if let Some(parent_id) = parent_id {
-                            if let Some(child_kind) =
-                                loro_common::parse_mergeable_marker(parent_id, key, value)
-                            {
-                                f(ContainerID::new_mergeable(parent_id, key, child_kind));
-                            }
-                        }
+                        visit_shallow_map_child(key.as_str(), value, parent_id, &mut f);
                     }
                 }
                 LoroValue::List(list) if kind == ContainerType::Tree => {
@@ -798,26 +778,6 @@ macro_rules! dispatch_state {
 }
 
 impl State {
-    pub fn new_list(idx: ContainerIdx) -> Self {
-        Self::ListState(Box::new(ListState::new(idx)))
-    }
-
-    pub fn new_map(idx: ContainerIdx) -> Self {
-        Self::MapState(Box::new(MapState::new(idx)))
-    }
-
-    pub fn new_richtext(idx: ContainerIdx) -> Self {
-        Self::RichtextState(Box::new(RichtextState::new(idx)))
-    }
-
-    pub fn new_tree(idx: ContainerIdx, peer: PeerID) -> Self {
-        Self::TreeState(Box::new(TreeState::new(idx, peer)))
-    }
-
-    pub fn new_unknown(idx: ContainerIdx) -> Self {
-        Self::UnknownState(UnknownState::new(idx))
-    }
-
     pub fn encode_snapshot_fast<W: Write>(&mut self, mut w: W) {
         dispatch_state!(self, |s| s.encode_snapshot_fast(&mut w))
     }
@@ -858,6 +818,35 @@ impl DocState {
         )
     }
 
+    fn from_parts(
+        doc: Weak<LoroDocInner>,
+        arena: SharedArena,
+        config: Configure,
+        peer: Arc<AtomicU64>,
+        store: ContainerStore,
+        frontiers: Frontiers,
+        observer_activity: Option<crate::subscription::ObserverActivity>,
+    ) -> Self {
+        Self {
+            peer,
+            frontiers,
+            store,
+            arena,
+            config,
+            doc,
+            in_txn: false,
+            unreported_moves: Default::default(),
+            changed_idx_in_txn: ChangedIdxSet::default(),
+            event_recorder: Default::default(),
+            observer_activity,
+            dead_containers_cache: Default::default(),
+            alive_containers_cache: None,
+            record_changes_only: false,
+            local_rollback_stack: Vec::new(),
+            import_undo: None,
+        }
+    }
+
     #[inline]
     pub(crate) fn new_arc_with_cache(
         doc: Weak<LoroDocInner>,
@@ -867,34 +856,24 @@ impl DocState {
         block_cache: SharedBlockCache,
         observer_activity: Option<crate::subscription::ObserverActivity>,
     ) -> Arc<LoroMutex<Self>> {
-        let peer = DefaultRandom.next_u64();
+        let peer = Arc::new(AtomicU64::new(DefaultRandom.next_u64()));
         // TODO: maybe we should switch to certain version in oplog?
-
-        let peer = Arc::new(AtomicU64::new(peer));
+        let store = ContainerStore::new_with_cache(
+            arena.clone(),
+            config.clone(),
+            peer.clone(),
+            block_cache,
+        );
         Arc::new(lock_group.new_lock(
-            Self {
-                store: ContainerStore::new_with_cache(
-                    arena.clone(),
-                    config.clone(),
-                    peer.clone(),
-                    block_cache,
-                ),
-                peer,
-                arena,
-                frontiers: Frontiers::default(),
+            Self::from_parts(
                 doc,
+                arena,
                 config,
-                in_txn: false,
-                unreported_moves: Default::default(),
-                changed_idx_in_txn: ChangedIdxSet::default(),
-                event_recorder: Default::default(),
+                peer,
+                store,
+                Frontiers::default(),
                 observer_activity,
-                dead_containers_cache: Default::default(),
-                alive_containers_cache: None,
-                record_changes_only: false,
-                local_rollback_stack: Vec::new(),
-                import_undo: None,
-            },
+            ),
             crate::lock::LockKind::DocState,
         ))
     }
@@ -907,24 +886,15 @@ impl DocState {
     ) -> Arc<Mutex<Self>> {
         let peer = Arc::new(AtomicU64::new(DefaultRandom.next_u64()));
         let store = self.store.fork(arena.clone(), peer.clone(), config.clone());
-        Arc::new(Mutex::new(Self {
-            peer,
-            frontiers: self.frontiers.clone(),
-            store,
+        Arc::new(Mutex::new(Self::from_parts(
+            doc,
             arena,
             config,
-            doc,
-            in_txn: false,
-            unreported_moves: Default::default(),
-            changed_idx_in_txn: ChangedIdxSet::default(),
-            event_recorder: Default::default(),
-            observer_activity: None,
-            dead_containers_cache: Default::default(),
-            alive_containers_cache: None,
-            record_changes_only: false,
-            local_rollback_stack: Vec::new(),
-            import_undo: None,
-        }))
+            peer,
+            store,
+            self.frontiers.clone(),
+            None,
+        )))
     }
 
     pub fn start_recording(&mut self) {
@@ -3017,7 +2987,7 @@ impl DocState {
                     return None;
                 }
                 let Ok(prop) = id.clone().into_root() else {
-                    let id = format!("{}", &id);
+                    let id = format!("{}", id);
                     tracing::info!(?id, "Missing parent - container is deleted");
                     return None;
                 };
@@ -3110,7 +3080,7 @@ impl DocState {
                         "id: {:?}, path: {:?} is missing, value={:?}",
                         id,
                         self.get_path(idx),
-                        &this_value
+                        this_value
                     );
                 }
             };
@@ -3125,7 +3095,7 @@ impl DocState {
         }
 
         if !other_id_to_states.is_empty() {
-            panic!("other has more states {:#?}", &other_id_to_states);
+            panic!("other has more states {:#?}", other_id_to_states);
         }
     }
 
@@ -3246,15 +3216,11 @@ impl DocState {
             State::MapState(m) => {
                 let key = index.as_key()?;
                 let value = m.get(key)?.clone();
-                if let Some(parent_id) = &parent_id {
-                    if let Some(kind) = loro_common::parse_mergeable_marker(parent_id, key, &value)
-                    {
-                        LoroValue::Container(ContainerID::new_mergeable(parent_id, key, kind))
-                    } else {
-                        value
+                match &parent_id {
+                    Some(parent_id) => {
+                        loro_common::translate_mergeable_marker_value(parent_id, key, value)
                     }
-                } else {
-                    value
+                    None => value,
                 }
             }
             State::RichtextState(s) if is_final => {
@@ -3441,7 +3407,7 @@ pub(crate) fn trigger_on_new_container(
             }
         }
         Diff::Map(map) => {
-            for (_, v) in map.updated.iter() {
+            for v in map.updated.values() {
                 if let Some(ValueOrHandler::Handler(h)) = &v.value {
                     let idx = h.container_idx();
                     listener(idx);
@@ -3481,10 +3447,18 @@ pub(crate) struct EventRecorder {
     batch_state_start: Option<Frontiers>,
 }
 
-impl EventRecorder {
-    #[allow(unused)]
-    pub fn new() -> Self {
-        Self::default()
+fn visit_shallow_map_child(
+    key: &str,
+    value: &LoroValue,
+    parent_id: Option<&ContainerID>,
+    f: &mut impl FnMut(ContainerID),
+) {
+    if let LoroValue::Container(cid) = value {
+        f(cid.clone());
+    } else if let Some(parent_id) = parent_id {
+        if let Some(child_kind) = loro_common::parse_mergeable_marker(parent_id, key, value) {
+            f(ContainerID::new_mergeable(parent_id, key, child_kind));
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::common::{byte_pos, utf16_pos};
+use crate::common::{byte_pos, send, td_ins, utf16_pos};
 use loro::{
     cursor::PosType, ExportMode, LoroDoc, LoroResult, StyleConfig, StyleConfigMap, TextDelta,
 };
@@ -12,11 +12,8 @@ fn configure_styles(doc: &LoroDoc, keys: &[&str]) {
     doc.config_text_style(styles);
 }
 
-fn attr_delta(text: &str, key: &str) -> TextDelta {
-    TextDelta::Insert {
-        insert: text.to_string(),
-        attributes: Some([(key.to_string(), true.into())].into_iter().collect()),
-    }
+fn attr_delta(text: &str, key: &'static str) -> TextDelta {
+    td_ins(text, &[(key, true.into())])
 }
 
 #[test]
@@ -36,23 +33,15 @@ fn richtext_mixed_unicode_slices_and_deltas_follow_position_contracts() -> LoroR
     assert_eq!(text.char_at(0)?, 'a');
     assert_eq!(text.char_at(3)?, '𐐷');
 
-    assert_eq!(
-        text.convert_pos(3, PosType::Unicode, PosType::Bytes),
-        Some(8)
-    );
-    assert_eq!(
-        text.convert_pos(4, PosType::Unicode, PosType::Utf16),
-        Some(6)
-    );
-    assert_eq!(
-        text.convert_pos(6, PosType::Utf16, PosType::Unicode),
-        Some(4)
-    );
-    assert_eq!(
-        text.convert_pos(13, PosType::Bytes, PosType::Unicode),
-        Some(5)
-    );
-    assert_eq!(text.convert_pos(14, PosType::Bytes, PosType::Unicode), None);
+    for (pos, from, to, expected) in [
+        (3, PosType::Unicode, PosType::Bytes, Some(8)),
+        (4, PosType::Unicode, PosType::Utf16, Some(6)),
+        (6, PosType::Utf16, PosType::Unicode, Some(4)),
+        (13, PosType::Bytes, PosType::Unicode, Some(5)),
+        (14, PosType::Bytes, PosType::Unicode, None),
+    ] {
+        assert_eq!(text.convert_pos(pos, from, to), expected);
+    }
 
     assert_eq!(
         text.slice_delta(1, 12, PosType::Bytes)?,
@@ -80,67 +69,17 @@ fn slice_delta_on_multibyte_prefix_suffix_and_middle_preserves_attributes() -> L
     text.mark_utf8(byte_pos(content, 0)..byte_pos(content, 2), "warm", true)?;
     text.mark_utf16(utf16_pos(content, 1)..utf16_pos(content, 3), "wide", "yes")?;
 
+    let both = td_ins("😀", &[("warm", true.into()), ("wide", "yes".into())]);
+    let wide = td_ins("文", &[("wide", "yes".into())]);
     assert_eq!(
         text.slice_delta(0, utf16_pos(content, 2), PosType::Utf16)?,
-        vec![
-            attr_delta("α", "warm"),
-            TextDelta::Insert {
-                insert: "😀".to_string(),
-                attributes: Some(
-                    [
-                        ("warm".to_string(), true.into()),
-                        ("wide".to_string(), "yes".into()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-            },
-        ]
+        vec![attr_delta("α", "warm"), both.clone()]
     );
     assert_eq!(
         text.slice_delta(byte_pos(content, 1), content.len(), PosType::Bytes)?,
-        vec![
-            TextDelta::Insert {
-                insert: "😀".to_string(),
-                attributes: Some(
-                    [
-                        ("warm".to_string(), true.into()),
-                        ("wide".to_string(), "yes".into()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-            },
-            TextDelta::Insert {
-                insert: "文".to_string(),
-                attributes: Some([("wide".to_string(), "yes".into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "β".to_string(),
-                attributes: None,
-            },
-        ]
+        vec![both.clone(), wide.clone(), td_ins("β", &[])]
     );
-    assert_eq!(
-        text.slice_delta(1, 3, PosType::Unicode)?,
-        vec![
-            TextDelta::Insert {
-                insert: "😀".to_string(),
-                attributes: Some(
-                    [
-                        ("warm".to_string(), true.into()),
-                        ("wide".to_string(), "yes".into()),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-            },
-            TextDelta::Insert {
-                insert: "文".to_string(),
-                attributes: Some([("wide".to_string(), "yes".into())].into_iter().collect()),
-            },
-        ]
-    );
+    assert_eq!(text.slice_delta(1, 3, PosType::Unicode)?, vec![both, wide]);
 
     Ok(())
 }
@@ -174,16 +113,13 @@ fn richtext_snapshot_queries_then_mutations_keep_unicode_contracts() -> LoroResu
         vec![
             attr_delta("i ", "prefix"),
             attr_delta("😀文", "mark"),
-            TextDelta::Insert {
-                insert: "X!".to_string(),
-                attributes: None,
-            },
+            td_ins("X!", &[]),
         ]
     );
 
     let replica = LoroDoc::new();
     configure_styles(&replica, &["mark", "prefix"]);
-    replica.import(&restored.export(ExportMode::all_updates())?)?;
+    send(&restored, &replica);
     assert_eq!(replica.get_text("text").to_string(), "i 😀文X!");
 
     Ok(())

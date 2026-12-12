@@ -1,17 +1,32 @@
-use crate::common::deep_json;
+use crate::common::{deep_json, peer};
 use loro::{
     ChangeTravelError, EncodedBlobMode, ExportMode, LoroDoc, LoroError, LoroList, LoroMap,
-    LoroResult, ToJson, TreeParentId, ID,
+    LoroResult, LoroTree, ToJson, TreeID, TreeParentId, ID,
 };
 use pretty_assertions::assert_eq;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::ops::ControlFlow;
+
+fn meta_json(tree: &LoroTree, id: TreeID, key: &str) -> LoroResult<Value> {
+    Ok(tree
+        .get_meta(id)?
+        .get(key)
+        .unwrap()
+        .get_deep_value()
+        .to_json_value())
+}
+
+fn child_titles(tree: &LoroTree, children: &[TreeID]) -> Vec<Value> {
+    children
+        .iter()
+        .map(|id| meta_json(tree, *id, "title").unwrap())
+        .collect()
+}
 
 #[test]
 fn tree_shallow_snapshot_roundtrips_and_blocks_checkout_before_the_shallow_root() -> LoroResult<()>
 {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(61)?;
+    let doc = peer(61);
 
     let tree = doc.get_tree("outline");
     tree.enable_fractional_index(0);
@@ -86,15 +101,13 @@ fn tree_shallow_snapshot_roundtrips_and_blocks_checkout_before_the_shallow_root(
 
     assert_ne!(before_shallow_doc, latest_doc);
     assert_ne!(before_shallow_tree, latest_tree);
-    assert_ne!(latest_tree, before_shallow_tree);
 
     Ok(())
 }
 
 #[test]
 fn tree_import_batch_and_checkout_to_latest_preserve_divergent_history() -> LoroResult<()> {
-    let base = LoroDoc::new();
-    base.set_peer_id(62)?;
+    let base = peer(62);
 
     let tree = base.get_tree("roadmap");
     tree.enable_fractional_index(0);
@@ -114,8 +127,7 @@ fn tree_import_batch_and_checkout_to_latest_preserve_divergent_history() -> Loro
     let base_vv = base.oplog_vv();
     let base_updates = base.export(ExportMode::all_updates())?;
 
-    let alice = LoroDoc::new();
-    alice.set_peer_id(63)?;
+    let alice = peer(63);
     alice.import(&base_updates)?;
     let alice_tree = alice.get_tree("roadmap");
     alice_tree.mov_after(alpha, beta)?;
@@ -127,8 +139,7 @@ fn tree_import_batch_and_checkout_to_latest_preserve_divergent_history() -> Loro
     alice.commit();
     let alice_updates = alice.export(ExportMode::updates(&base_vv))?;
 
-    let bob = LoroDoc::new();
-    bob.set_peer_id(64)?;
+    let bob = peer(64);
     bob.import(&base_updates)?;
     let bob_tree = bob.get_tree("roadmap");
     bob_tree.delete(beta)?;
@@ -137,13 +148,8 @@ fn tree_import_batch_and_checkout_to_latest_preserve_divergent_history() -> Loro
     bob.commit();
     let bob_updates = bob.export(ExportMode::updates(&base_vv))?;
 
-    let merged = LoroDoc::new();
-    merged.set_peer_id(65)?;
-    let status = merged.import_batch(&[
-        bob_updates.clone(),
-        alice_updates.clone(),
-        base_updates.clone(),
-    ])?;
+    let merged = peer(65);
+    let status = merged.import_batch(&[bob_updates, alice_updates, base_updates])?;
     assert!(status.pending.is_none());
 
     let merged_tree = merged.get_tree("roadmap");
@@ -151,78 +157,29 @@ fn tree_import_batch_and_checkout_to_latest_preserve_divergent_history() -> Loro
     assert_eq!(merged_tree.parent(beta), Some(TreeParentId::Deleted));
     assert!(merged_tree.is_node_deleted(&beta)?);
     assert_eq!(merged_tree.children(gamma), None);
-    assert_eq!(
-        merged_tree
-            .get_meta(root)?
-            .get("owner")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("bob")
-    );
-    assert_eq!(
-        merged_tree
-            .get_meta(alpha)?
-            .get("owner")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("alice")
-    );
-    assert_eq!(
-        merged_tree
-            .get_meta(alpha)?
-            .get("history")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!(["moved"])
-    );
-    assert_eq!(
-        merged_tree
-            .get_meta(gamma)?
-            .get("state")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("done")
-    );
+    assert_eq!(meta_json(&merged_tree, root, "owner")?, json!("bob"));
+    assert_eq!(meta_json(&merged_tree, alpha, "owner")?, json!("alice"));
+    assert_eq!(meta_json(&merged_tree, alpha, "history")?, json!(["moved"]));
+    assert_eq!(meta_json(&merged_tree, gamma, "state")?, json!("done"));
 
     merged.checkout(&base_frontiers)?;
     assert!(merged.is_detached());
     assert_eq!(merged_tree.children(root), Some(vec![alpha, beta, gamma]));
     assert_eq!(merged_tree.parent(beta), Some(TreeParentId::Node(root)));
-    assert_eq!(
-        merged_tree
-            .get_meta(root)?
-            .get("owner")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("base")
-    );
+    assert_eq!(meta_json(&merged_tree, root, "owner")?, json!("base"));
 
     merged.try_checkout_to_latest().unwrap();
     assert!(!merged.is_detached());
     assert_eq!(merged_tree.children(root), Some(vec![gamma, alpha]));
     assert_eq!(merged_tree.parent(beta), Some(TreeParentId::Deleted));
     assert!(merged_tree.is_node_deleted(&beta)?);
-    assert_eq!(
-        merged_tree
-            .get_meta(root)?
-            .get("owner")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("bob")
-    );
+    assert_eq!(meta_json(&merged_tree, root, "owner")?, json!("bob"));
     Ok(())
 }
 
 #[test]
 fn version_comparison_and_travel_change_ancestors_follow_contract() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(67)?;
+    let doc = peer(67);
 
     let map = doc.get_map("state");
     map.insert("title", "draft")?;
@@ -270,8 +227,7 @@ fn version_comparison_and_travel_change_ancestors_follow_contract() -> LoroResul
 
 #[test]
 fn tree_diff_apply_roundtrips_moves_creates_deletes_and_meta() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(66)?;
+    let doc = peer(66);
 
     let tree = doc.get_tree("outline");
     tree.enable_fractional_index(0);
@@ -308,12 +264,7 @@ fn tree_diff_apply_roundtrips_moves_creates_deletes_and_meta() -> LoroResult<()>
         Some(vec![child_c, inserted, child_a])
     );
     assert_eq!(
-        doc.get_tree("outline")
-            .get_meta(root)?
-            .get("title")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
+        meta_json(&doc.get_tree("outline"), root, "title")?,
         json!("v2-root")
     );
 
@@ -324,36 +275,12 @@ fn tree_diff_apply_roundtrips_moves_creates_deletes_and_meta() -> LoroResult<()>
     let patched_children = patched_tree.children(root).unwrap();
     assert_eq!(patched_children.len(), 3);
     assert_eq!(
-        patched_children
-            .iter()
-            .map(|id| {
-                patched_tree
-                    .get_meta(*id)
-                    .unwrap()
-                    .get("title")
-                    .unwrap()
-                    .get_deep_value()
-                    .to_json_value()
-            })
-            .collect::<Vec<_>>(),
+        child_titles(&patched_tree, &patched_children),
         vec![json!("v1-c"), json!("v2-inserted"), json!("v1-a")]
     );
+    assert_eq!(meta_json(&patched_tree, root, "title")?, json!("v2-root"));
     assert_eq!(
-        patched_tree
-            .get_meta(root)?
-            .get("title")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("v2-root")
-    );
-    assert_eq!(
-        patched_tree
-            .get_meta(root)?
-            .get("details")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
+        meta_json(&patched_tree, root, "details")?,
         json!({"owner": "alice", "status": "ready"})
     );
 
@@ -364,36 +291,12 @@ fn tree_diff_apply_roundtrips_moves_creates_deletes_and_meta() -> LoroResult<()>
     let restored_children = restored_tree.children(root).unwrap();
     assert_eq!(restored_children.len(), 3);
     assert_eq!(
-        restored_children
-            .iter()
-            .map(|id| {
-                restored_tree
-                    .get_meta(*id)
-                    .unwrap()
-                    .get("title")
-                    .unwrap()
-                    .get_deep_value()
-                    .to_json_value()
-            })
-            .collect::<Vec<_>>(),
+        child_titles(&restored_tree, &restored_children),
         vec![json!("v1-a"), json!("v1-b"), json!("v1-c")]
     );
+    assert_eq!(meta_json(&restored_tree, root, "title")?, json!("v1-root"));
     assert_eq!(
-        restored_tree
-            .get_meta(root)?
-            .get("title")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("v1-root")
-    );
-    assert_eq!(
-        restored_tree
-            .get_meta(root)?
-            .get("details")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
+        meta_json(&restored_tree, root, "details")?,
         json!({"owner": "alice"})
     );
 
@@ -403,8 +306,7 @@ fn tree_diff_apply_roundtrips_moves_creates_deletes_and_meta() -> LoroResult<()>
 #[test]
 fn tree_diff_applies_move_into_deleted_parent_and_preserves_deleted_subtree_meta() -> LoroResult<()>
 {
-    let base = LoroDoc::new();
-    base.set_peer_id(68)?;
+    let base = peer(68);
 
     let tree = base.get_tree("outline");
     tree.enable_fractional_index(0);
@@ -425,16 +327,13 @@ fn tree_diff_applies_move_into_deleted_parent_and_preserves_deleted_subtree_meta
     let base_snapshot = base.export(ExportMode::Snapshot)?;
     let base_updates = base.export(ExportMode::all_updates())?;
 
-    let alice = LoroDoc::new();
-    alice.set_peer_id(69)?;
+    let alice = peer(69);
     alice.import(&base_updates)?;
-    let alice_tree = alice.get_tree("outline");
-    alice_tree.delete(deleted_parent)?;
+    alice.get_tree("outline").delete(deleted_parent)?;
     alice.commit();
     let alice_updates = alice.export(ExportMode::updates(&base_vv))?;
 
-    let bob = LoroDoc::new();
-    bob.set_peer_id(70)?;
+    let bob = peer(70);
     bob.import(&base_updates)?;
     let bob_tree = bob.get_tree("outline");
     bob_tree.mov_to(moved, deleted_parent, 0)?;
@@ -462,32 +361,16 @@ fn tree_diff_applies_move_into_deleted_parent_and_preserves_deleted_subtree_meta
     assert_eq!(merged_tree.children(root), Some(vec![live]));
     assert_eq!(merged_tree.children(deleted_parent), Some(vec![moved]));
     assert_eq!(
-        merged_tree
-            .get_meta(deleted_parent)?
-            .get("title")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
+        meta_json(&merged_tree, deleted_parent, "title")?,
         json!("parent")
     );
-    assert_eq!(
-        merged_tree
-            .get_meta(moved)?
-            .get("branch")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("bob")
-    );
+    assert_eq!(meta_json(&merged_tree, moved, "branch")?, json!("bob"));
     assert!(merged_tree
         .get_nodes(true)
         .iter()
         .any(|n| n.id == deleted_parent));
     assert!(merged_tree.get_nodes(true).iter().any(|n| n.id == moved));
-    assert_eq!(
-        merged_tree.get_nodes(false).iter().all(|n| n.id != moved),
-        true
-    );
+    assert!(merged_tree.get_nodes(false).iter().all(|n| n.id != moved));
 
     let merged_frontiers = merged.state_frontiers();
     let forward = merged.diff(&base_frontiers, &merged_frontiers)?;

@@ -2,6 +2,7 @@ import * as path from "https://deno.land/std@0.105.0/path/mod.ts";
 import { gzip } from "https://deno.land/x/compress@v0.4.5/mod.ts";
 import brotliPromise from "npm:brotli-wasm";
 import { getOctokit } from "npm:@actions/github";
+import { extractExportNames } from "./post-rollup.ts";
 
 // Polyfill for missing performance.markResourceTiming function in Deno
 if (
@@ -367,32 +368,6 @@ function renderBrowserPatch(template: string, wasmBg: string): string {
       "/* __LORO_BROWSER_PATCH_EXPORTS__ */",
       `export {\n${exportNames}\n};`,
     );
-}
-
-function extractExportNames(source: string): string[] {
-  const names = new Set<string>();
-  const declaration =
-    /^export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)/gm;
-  let match: RegExpExecArray | null;
-
-  while ((match = declaration.exec(source)) != null) {
-    names.add(match[1]);
-  }
-
-  const exportList = /^export\s*\{\s*([^}]+)\s*\}/gm;
-  while ((match = exportList.exec(source)) != null) {
-    for (const part of match[1].split(",")) {
-      const name = part
-        .trim()
-        .split(/\s+as\s+/)
-        .pop();
-      if (name != null && /^[A-Za-z_$][\w$]*$/.test(name)) {
-        names.add(name);
-      }
-    }
-  }
-
-  return [...names].sort();
 }
 
 async function stripReferenceTypesFeatureHint() {

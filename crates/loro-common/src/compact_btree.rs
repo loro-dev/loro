@@ -1228,61 +1228,7 @@ pub struct VacantEntry<'a, K: 'a, V: 'a> {
     is_left: bool,
 }
 
-impl<'a, K: Ord, V> Entry<'a, K, V> {
-    #[inline]
-    pub fn or_insert(self, default: V) -> &'a mut V {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(default),
-        }
-    }
-
-    #[inline]
-    pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &'a mut V {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(default()),
-        }
-    }
-
-    #[inline]
-    pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, default: F) -> &'a mut V {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let value = default(entry.key());
-                entry.insert(value)
-            }
-        }
-    }
-
-    #[inline]
-    pub fn or_default(self) -> &'a mut V
-    where
-        V: Default,
-    {
-        match self {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Default::default()),
-        }
-    }
-
-    #[inline]
-    pub fn and_modify<F: FnOnce(&mut V)>(mut self, f: F) -> Self {
-        if let Entry::Occupied(ref mut entry) = self {
-            f(entry.get_mut());
-        }
-        self
-    }
-
-    #[inline]
-    pub fn key(&self) -> &K {
-        match self {
-            Entry::Occupied(entry) => entry.key(),
-            Entry::Vacant(entry) => entry.key(),
-        }
-    }
-}
+impl_entry_methods!(Ord);
 
 impl<'a, K, V> OccupiedEntry<'a, K, V> {
     #[inline]
@@ -1599,173 +1545,11 @@ impl<K, V> DoubleEndedIterator for IntoIter<K, V> {
 impl<K, V> ExactSizeIterator for IntoIter<K, V> {}
 impl<K, V> FusedIterator for IntoIter<K, V> {}
 
-pub struct Keys<'a, K: 'a, V: 'a> {
-    inner: Iter<'a, K, V>,
-}
-
-impl<K, V> Clone for Keys<'_, K, V> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<'a, K, V> Iterator for Keys<'a, K, V> {
-    type Item = &'a K;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, _)| k)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<'a, K, V> DoubleEndedIterator for Keys<'a, K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(k, _)| k)
-    }
-}
-
-impl<K, V> ExactSizeIterator for Keys<'_, K, V> {}
-impl<K, V> FusedIterator for Keys<'_, K, V> {}
-
-pub struct Values<'a, K: 'a, V: 'a> {
-    inner: Iter<'a, K, V>,
-}
-
-impl<K, V> Clone for Values<'_, K, V> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<'a, K, V> Iterator for Values<'a, K, V> {
-    type Item = &'a V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<'a, K, V> DoubleEndedIterator for Values<'a, K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(_, v)| v)
-    }
-}
-
-impl<K, V> ExactSizeIterator for Values<'_, K, V> {}
-impl<K, V> FusedIterator for Values<'_, K, V> {}
-
-pub struct ValuesMut<'a, K: 'a, V: 'a> {
-    inner: IterMut<'a, K, V>,
-}
-
-impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
-    type Item = &'a mut V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<'a, K, V> DoubleEndedIterator for ValuesMut<'a, K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(_, v)| v)
-    }
-}
-
-impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {}
-impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
-
-pub struct IntoKeys<K, V> {
-    inner: IntoIter<K, V>,
-}
-
-impl<K, V> Iterator for IntoKeys<K, V> {
-    type Item = K;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, v)| {
-            drop(v);
-            k
-        })
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<K, V> DoubleEndedIterator for IntoKeys<K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(k, v)| {
-            drop(v);
-            k
-        })
-    }
-}
-
-impl<K, V> ExactSizeIterator for IntoKeys<K, V> {}
-impl<K, V> FusedIterator for IntoKeys<K, V> {}
-
-pub struct IntoValues<K, V> {
-    inner: IntoIter<K, V>,
-}
-
-impl<K, V> Iterator for IntoValues<K, V> {
-    type Item = V;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, v)| {
-            drop(k);
-            v
-        })
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<K, V> DoubleEndedIterator for IntoValues<K, V> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(k, v)| {
-            drop(k);
-            v
-        })
-    }
-}
-
-impl<K, V> ExactSizeIterator for IntoValues<K, V> {}
-impl<K, V> FusedIterator for IntoValues<K, V> {}
+define_iter_adapter!(@borrowed_map Keys, Iter, &'a K, |(k, _)| k, clone: true, double_ended: true);
+define_iter_adapter!(@borrowed_map Values, Iter, &'a V, |(_, v)| v, clone: true, double_ended: true);
+define_iter_adapter!(@borrowed_map ValuesMut, IterMut, &'a mut V, |(_, v)| v, clone: false, double_ended: true);
+define_iter_adapter!(@owned_map IntoKeys, IntoIter, K, |(k, v)| { drop(v); k }, double_ended: true);
+define_iter_adapter!(@owned_map IntoValues, IntoIter, V, |(k, v)| { drop(k); v }, double_ended: true);
 
 impl<K, V> IntoIterator for CompactBTreeMap<K, V> {
     type Item = (K, V);
@@ -1794,44 +1578,7 @@ impl<'a, K, V> IntoIterator for &'a mut CompactBTreeMap<K, V> {
     }
 }
 
-impl<K: Ord + Serialize, V: Serialize> Serialize for CompactBTreeMap<K, V> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(self.len()))?;
-        for (k, v) in self.iter() {
-            map.serialize_entry(k, v)?;
-        }
-        map.end()
-    }
-}
-
-impl<'de, K: Ord + Deserialize<'de>, V: Deserialize<'de>> Deserialize<'de>
-    for CompactBTreeMap<K, V>
-{
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MapVisitor<K, V>(PhantomData<(K, V)>);
-        impl<'de, K: Ord + Deserialize<'de>, V: Deserialize<'de>> Visitor<'de> for MapVisitor<K, V> {
-            type Value = CompactBTreeMap<K, V>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a map")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut map = CompactBTreeMap::new();
-                while let Some((k, v)) = access.next_entry()? {
-                    map.insert(k, v);
-                }
-                Ok(map)
-            }
-        }
-        deserializer.deserialize_map(MapVisitor(PhantomData))
-    }
-}
-
-impl<'a, K: Ord + Arbitrary<'a>, V: Arbitrary<'a>> Arbitrary<'a> for CompactBTreeMap<K, V> {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let pairs: Vec<(K, V)> = Arbitrary::arbitrary(u)?;
-        Ok(pairs.into_iter().collect())
-    }
-}
+impl_compact_serde_arbitrary!(@map CompactBTreeMap, [Ord], |_| CompactBTreeMap::new());
 
 /// Compact Red-Black tree ordered set backed by [`CompactBTreeMap<T, ()>`].
 pub struct CompactBTreeSet<T>(CompactBTreeMap<T, ()>);
@@ -2039,99 +1786,9 @@ impl<T: Ord, const N: usize> From<[T; N]> for CompactBTreeSet<T> {
     }
 }
 
-pub struct SetIter<'a, T: 'a> {
-    inner: Keys<'a, T, ()>,
-}
-
-impl<T> Clone for SetIter<'_, T> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<'a, T> Iterator for SetIter<'a, T> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<'a, T> DoubleEndedIterator for SetIter<'a, T> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back()
-    }
-}
-
-impl<T> ExactSizeIterator for SetIter<'_, T> {}
-impl<T> FusedIterator for SetIter<'_, T> {}
-
-pub struct SetRange<'a, T: 'a> {
-    inner: Range<'a, T, ()>,
-}
-
-impl<T> Clone for SetRange<'_, T> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<'a, T> Iterator for SetRange<'a, T> {
-    type Item = &'a T;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(k, _)| k)
-    }
-}
-
-impl<'a, T> DoubleEndedIterator for SetRange<'a, T> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back().map(|(k, _)| k)
-    }
-}
-
-impl<T> FusedIterator for SetRange<'_, T> {}
-
-pub struct SetIntoIter<T> {
-    inner: IntoKeys<T, ()>,
-}
-
-impl<T> Iterator for SetIntoIter<T> {
-    type Item = T;
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl<T> DoubleEndedIterator for SetIntoIter<T> {
-    #[inline]
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.inner.next_back()
-    }
-}
-
-impl<T> ExactSizeIterator for SetIntoIter<T> {}
-impl<T> FusedIterator for SetIntoIter<T> {}
+define_iter_adapter!(@borrowed_set SetIter, Keys<'a, T, ()>, &'a T, |k| k, clone: true, double_ended: true, exact: true);
+define_iter_adapter!(@borrowed_set SetRange, Range<'a, T, ()>, &'a T, |(k, _)| k, clone: true, double_ended: true, exact: false);
+define_iter_adapter!(@owned_set SetIntoIter, IntoKeys<T, ()>, double_ended: true);
 
 impl<T> IntoIterator for CompactBTreeSet<T> {
     type Item = T;
@@ -2153,49 +1810,16 @@ impl<'a, T> IntoIterator for &'a CompactBTreeSet<T> {
     }
 }
 
-impl<T: Ord + Serialize> Serialize for CompactBTreeSet<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.len()))?;
-        for v in self.iter() {
-            seq.serialize_element(v)?;
-        }
-        seq.end()
-    }
-}
-
-impl<'de, T: Ord + Deserialize<'de>> Deserialize<'de> for CompactBTreeSet<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SetVisitor<T>(PhantomData<T>);
-        impl<'de, T: Ord + Deserialize<'de>> Visitor<'de> for SetVisitor<T> {
-            type Value = CompactBTreeSet<T>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a set")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-                let mut set = CompactBTreeSet::new();
-                while let Some(v) = access.next_element()? {
-                    set.insert(v);
-                }
-                Ok(set)
-            }
-        }
-        deserializer.deserialize_seq(SetVisitor(PhantomData))
-    }
-}
-
-impl<'a, T: Ord + Arbitrary<'a>> Arbitrary<'a> for CompactBTreeSet<T> {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
-        let elems: Vec<T> = Arbitrary::arbitrary(u)?;
-        Ok(elems.into_iter().collect())
-    }
-}
+impl_compact_serde_arbitrary!(@set CompactBTreeSet, [Ord], |_| CompactBTreeSet::new());
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact_test_support::{
+        assert_panics, assert_send, assert_sync, Align128Val, Align64Zst, BorrowedDrop,
+        DropTracker, PanicArm, PanicCountdown, PanicDropKey, PanicFlag,
+    };
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::Arc;
 
     impl<K: Ord, V> CompactBTreeMap<K, V> {
         fn verify_rb_invariants(&self) {
@@ -2361,18 +1985,11 @@ mod tests {
 
     #[test]
     fn drop_accounting_and_range_edges() {
-        struct DropCounter(Arc<AtomicUsize>, #[allow(dead_code)] i32);
-        impl Drop for DropCounter {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-        }
-
-        let drops = Arc::new(AtomicUsize::new(0));
+        let drops = DropTracker::new();
         {
             let mut m = CompactBTreeMap::new();
             for i in 0..100 {
-                m.insert(i, DropCounter(drops.clone(), i));
+                m.insert(i, drops.counter(i));
             }
             // Empty range edge cases matching std
             assert_eq!(m.range(50..50).count(), 0);
@@ -2386,10 +2003,10 @@ mod tests {
             let mut it = m.into_iter();
             drop(it.next().unwrap());
             drop(it.next_back().unwrap());
-            assert_eq!(drops.load(AtomicOrdering::Relaxed), 2);
+            assert_eq!(drops.count(), 2);
             drop(it);
         }
-        assert_eq!(drops.load(AtomicOrdering::Relaxed), 100);
+        assert_eq!(drops.count(), 100);
     }
 
     #[test]
@@ -2403,64 +2020,24 @@ mod tests {
 
     #[test]
     fn miri_clear_and_drop_panic_no_leak() {
-        struct PanicOnDropBox {
-            armed: Arc<std::sync::atomic::AtomicBool>,
-            _payload: Box<[u8; 24]>,
-        }
-        impl Drop for PanicOnDropBox {
-            fn drop(&mut self) {
-                if self
-                    .armed
-                    .compare_exchange(true, false, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
-                    .is_ok()
-                {
-                    panic!("panic inside btree node drop");
-                }
-            }
-        }
-
-        let armed1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed1 = PanicArm::new();
         let mut m1 = CompactBTreeMap::new();
         for i in 0..16i32 {
-            m1.insert(
-                i,
-                PanicOnDropBox {
-                    armed: armed1.clone(),
-                    _payload: Box::new([i as u8; 24]),
-                },
-            );
+            m1.insert(i, armed1.drop_box::<24>(i as u8));
         }
-        armed1.store(true, AtomicOrdering::SeqCst);
-        let res1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            m1.clear();
-        }));
-        assert!(res1.is_err());
+        armed1.arm();
+        assert_panics(|| m1.clear());
         m1.verify_rb_invariants();
-        m1.insert(
-            999,
-            PanicOnDropBox {
-                armed: armed1,
-                _payload: Box::new([1; 24]),
-            },
-        );
+        m1.insert(999, armed1.drop_box(1));
         m1.verify_rb_invariants();
 
-        let armed2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed2 = PanicArm::new();
         let mut m2 = CompactBTreeMap::new();
         for i in 0..16i32 {
-            m2.insert(
-                i,
-                PanicOnDropBox {
-                    armed: armed2.clone(),
-                    _payload: Box::new([i as u8; 24]),
-                },
-            );
+            m2.insert(i, armed2.drop_box::<24>(i as u8));
         }
-        armed2.store(true, AtomicOrdering::SeqCst);
-        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            drop(m2);
-        }));
-        assert!(res2.is_err());
+        armed2.arm();
+        assert_panics(move || drop(m2));
     }
 
     #[test]
@@ -2474,11 +2051,8 @@ mod tests {
         let mut held: Vec<(&i32, &mut Box<i32>)> = Vec::new();
         {
             let mut it = map.iter_mut();
-            loop {
-                match it.next() {
-                    Some(x) => held.push(x),
-                    None => break,
-                }
+            while let Some(x) = it.next() {
+                held.push(x);
                 if let Some(y) = it.next_back() {
                     held.push(y);
                 }
@@ -2620,7 +2194,10 @@ mod tests {
         for i in 0..20i32 {
             assert!(a.insert(i, Box::new(i * 2)).is_none());
         }
-        *a.get_mut(&10).unwrap() = Box::new(1000);
+        #[allow(clippy::replace_box)]
+        {
+            *a.get_mut(&10).unwrap() = Box::new(1000);
+        }
         if let Some(mut first) = a.first_entry() {
             let old = first.insert(Box::new(-1));
             assert_eq!(*old, 0);
@@ -2662,21 +2239,6 @@ mod tests {
     fn miri_zst_overaligned_and_dropck() {
         use std::cell::Cell;
 
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-        #[repr(align(64))]
-        struct Align64Zst;
-
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        #[repr(align(128))]
-        struct Align128Val(u64, Box<u64>);
-
-        struct BorrowedDrop<'a>(&'a Cell<usize>);
-        impl Drop for BorrowedDrop<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
-
         let drops = Cell::new(0usize);
         {
             let mut m = CompactBTreeMap::new();
@@ -2684,10 +2246,10 @@ mod tests {
             m.verify_rb_invariants();
 
             let mut aligned = CompactBTreeMap::new();
-            aligned.insert(Align64Zst, Align128Val(7, Box::new(14)));
+            aligned.insert(Align64Zst, Align128Val(7u64, Box::new(14)));
             for (k, v) in aligned.iter_mut() {
                 assert_eq!((k as *const Align64Zst as usize) % 64, 0);
-                assert_eq!((v as *const Align128Val as usize) % 128, 0);
+                assert_eq!((v as *const Align128Val<u64> as usize) % 128, 0);
                 *v.1 += 1;
             }
             aligned.verify_rb_invariants();
@@ -2697,57 +2259,11 @@ mod tests {
 
     #[test]
     fn miri_btree_insert_overwrite_key_drop_panic_no_leak() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        struct PanicDropKey {
-            id: i32,
-            arm_panic: Rc<Cell<bool>>,
-        }
-        impl PartialEq for PanicDropKey {
-            fn eq(&self, other: &Self) -> bool {
-                self.id == other.id
-            }
-        }
-        impl Eq for PanicDropKey {}
-        impl PartialOrd for PanicDropKey {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for PanicDropKey {
-            fn cmp(&self, other: &Self) -> Ordering {
-                self.id.cmp(&other.id)
-            }
-        }
-        impl Drop for PanicDropKey {
-            fn drop(&mut self) {
-                if self.arm_panic.replace(false) {
-                    panic!("panic dropping duplicate btree key");
-                }
-            }
-        }
-
-        let arm = Rc::new(Cell::new(false));
+        let arm = PanicFlag::new();
         let mut map = CompactBTreeMap::new();
-        map.insert(
-            PanicDropKey {
-                id: 1,
-                arm_panic: arm.clone(),
-            },
-            Box::new(10i32),
-        );
-        arm.set(true);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            map.insert(
-                PanicDropKey {
-                    id: 1,
-                    arm_panic: arm.clone(),
-                },
-                Box::new(20i32),
-            )
-        }));
-        assert!(res.is_err());
+        map.insert(arm.key(1), Box::new(10i32));
+        arm.arm();
+        assert_panics(|| map.insert(arm.key(1), Box::new(20i32)));
         map.verify_rb_invariants();
         assert_eq!(map.len(), 1);
     }
@@ -2755,10 +2271,6 @@ mod tests {
     #[test]
     fn miri_btree_return_slot_drop_panic_no_leak() {
         use std::cell::Cell;
-        use std::rc::Rc;
-
-        fn assert_send<T: Send>() {}
-        fn assert_sync<T: Sync>() {}
 
         assert_send::<IterMut<'static, i32, Cell<i32>>>();
         assert_sync::<IterMut<'static, i32, i32>>();
@@ -2767,117 +2279,43 @@ mod tests {
         assert_send::<ValuesMut<'static, i32, Cell<i32>>>();
         assert_sync::<ValuesMut<'static, i32, i32>>();
 
-        struct PanicDropKey {
-            id: i32,
-            arm: Rc<Cell<bool>>,
-        }
-        impl PartialEq for PanicDropKey {
-            fn eq(&self, other: &Self) -> bool {
-                self.id == other.id
-            }
-        }
-        impl Eq for PanicDropKey {}
-        impl PartialOrd for PanicDropKey {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for PanicDropKey {
-            fn cmp(&self, other: &Self) -> Ordering {
-                self.id.cmp(&other.id)
-            }
-        }
-        impl Drop for PanicDropKey {
-            fn drop(&mut self) {
-                if self.arm.replace(false) {
-                    panic!("panic in PanicDropKey::drop");
-                }
-            }
-        }
-
-        struct PanicDropVal(Rc<Cell<bool>>);
-        impl Drop for PanicDropVal {
-            fn drop(&mut self) {
-                if self.0.replace(false) {
-                    panic!("panic in PanicDropVal::drop");
-                }
-            }
-        }
-
-        let arm = Rc::new(Cell::new(false));
+        let arm = PanicFlag::new();
         let mut map = CompactBTreeMap::new();
-        map.insert(
-            PanicDropKey {
-                id: 1,
-                arm: arm.clone(),
-            },
-            Box::new(111i32),
-        );
-        arm.set(true);
-        let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            map.remove(&PanicDropKey {
-                id: 1,
-                arm: Rc::new(Cell::new(false)),
-            })
-        }));
-        assert!(r1.is_err());
+        map.insert(arm.key(1), Box::new(111i32));
+        arm.arm();
+        assert_panics(|| map.remove(&PanicDropKey::inert(1)));
         map.verify_rb_invariants();
 
-        map.insert(
-            PanicDropKey {
-                id: 2,
-                arm: arm.clone(),
-            },
-            Box::new(222i32),
-        );
-        let entry = match map.entry(PanicDropKey {
-            id: 2,
-            arm: Rc::new(Cell::new(false)),
-        }) {
+        map.insert(arm.key(2), Box::new(222i32));
+        let entry = match map.entry(PanicDropKey::inert(2)) {
             Entry::Occupied(o) => o,
             Entry::Vacant(_) => unreachable!(),
         };
-        arm.set(true);
-        let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || entry.remove()));
-        assert!(r2.is_err());
+        arm.arm();
+        assert_panics(move || entry.remove());
         map.verify_rb_invariants();
 
         let mut map_v = CompactBTreeMap::new();
-        map_v.insert(
-            PanicDropKey {
-                id: 3,
-                arm: arm.clone(),
-            },
-            Box::new(333i32),
-        );
-        map_v.insert(
-            PanicDropKey {
-                id: 4,
-                arm: arm.clone(),
-            },
-            Box::new(444i32),
-        );
+        map_v.insert(arm.key(3), Box::new(333i32));
+        map_v.insert(arm.key(4), Box::new(444i32));
         let mut iv = map_v.into_values();
-        arm.set(true);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iv.next()));
-        arm.set(true);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| iv.next_back()));
+        arm.arm();
+        assert_panics(|| iv.next());
+        arm.arm();
+        assert_panics(|| iv.next_back());
 
         let mut map_k = CompactBTreeMap::new();
-        map_k.insert(Box::new(555i32), PanicDropVal(arm.clone()));
-        map_k.insert(Box::new(666i32), PanicDropVal(arm.clone()));
+        map_k.insert(Box::new(555i32), arm.val());
+        map_k.insert(Box::new(666i32), arm.val());
         let mut ik = map_k.into_keys();
-        arm.set(true);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ik.next()));
-        arm.set(true);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ik.next_back()));
+        arm.arm();
+        assert_panics(|| ik.next());
+        arm.arm();
+        assert_panics(|| ik.next_back());
     }
 
     #[test]
     fn miri_btree_clone_compacts_sparse_arena() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-
         let mut map = CompactBTreeMap::new();
         for i in 0..128i32 {
             map.insert(i, Box::new(i * 3));
@@ -2897,61 +2335,17 @@ mod tests {
         assert_eq!(items, vec![(124, 372), (125, 375), (126, 378), (127, 381)]);
 
         // Unwind safety when `K::clone` panics mid-`clone_compacted`.
-        struct PanicKey {
-            id: i32,
-            countdown: Rc<Cell<usize>>,
-        }
-        impl PartialEq for PanicKey {
-            fn eq(&self, other: &Self) -> bool {
-                self.id == other.id
-            }
-        }
-        impl Eq for PanicKey {}
-        impl PartialOrd for PanicKey {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for PanicKey {
-            fn cmp(&self, other: &Self) -> Ordering {
-                self.id.cmp(&other.id)
-            }
-        }
-        impl Clone for PanicKey {
-            fn clone(&self) -> Self {
-                let rem = self.countdown.get();
-                if rem == 0 {
-                    panic!("panic in PanicKey::clone");
-                }
-                self.countdown.set(rem - 1);
-                Self {
-                    id: self.id,
-                    countdown: self.countdown.clone(),
-                }
-            }
-        }
-
-        let countdown = Rc::new(Cell::new(usize::MAX));
+        let countdown = PanicCountdown::new(usize::MAX);
         let mut trap = CompactBTreeMap::new();
-        for i in 0..20i32 {
-            trap.insert(
-                PanicKey {
-                    id: i,
-                    countdown: countdown.clone(),
-                },
-                Box::new(i * 10),
-            );
+        for i in 0..20usize {
+            trap.insert(countdown.key(i), Box::new(i * 10));
         }
-        for i in 0..15i32 {
-            trap.remove(&PanicKey {
-                id: i,
-                countdown: countdown.clone(),
-            });
+        for i in 0..15usize {
+            trap.remove(&countdown.key(i));
         }
         assert!(trap.entries.len() > trap.len() * 2);
         countdown.set(2);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| trap.clone()));
-        assert!(res.is_err());
+        assert_panics(|| trap.clone());
         trap.verify_rb_invariants();
     }
 }

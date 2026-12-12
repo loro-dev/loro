@@ -10,8 +10,8 @@
 use loro_common::{
     Counter, HasCounterSpan, HasIdSpan, LoroError, LoroResult, LoroValue, PeerID, ID,
 };
-use rle::{HasLength, Sliceable};
 use loro_common::{FxHashMap, FxHashSet};
+use rle::{HasLength, Sliceable};
 
 use super::pending_changes::ClaimedSpans;
 use crate::{
@@ -901,10 +901,7 @@ impl CausalSummary {
 
 #[inline]
 fn extend_im_vv_last_id(vv: &mut ImVersionVector, id: ID) {
-    let end = id.counter.saturating_add(1).max(0);
-    if end > 0 && vv.get(&id.peer).is_none_or(|&cur| cur < end) {
-        vv.insert(id.peer, end);
-    }
+    vv.extend_to_include_last_id(id);
 }
 
 fn merge_im_vv(dst: &mut ImVersionVector, src: &ImVersionVector) {

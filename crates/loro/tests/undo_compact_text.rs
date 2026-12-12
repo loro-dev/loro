@@ -1,11 +1,13 @@
-use loro::{ExpandType, ExportMode, LoroDoc, StyleConfig, StyleConfigMap, UndoManager};
+use loro::{ExpandType, LoroDoc, StyleConfig, StyleConfigMap, UndoManager};
 use rand::{rngs::StdRng, Rng, SeedableRng};
+
+mod common;
+use common::{peer, send, undo_mgr};
 
 #[test]
 fn compact_insertions_restore_styled_unicode_across_batches_and_groups() {
     for seed in 0..96 {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(seed + 1).unwrap();
+        let doc = peer(seed + 1);
         let mut styles = StyleConfigMap::new();
         styles.insert(
             "style".into(),
@@ -22,8 +24,7 @@ fn compact_insertions_restore_styled_unicode_across_batches_and_groups() {
         text.mark(1..4, "style", true).unwrap();
         doc.commit();
         let before = text.to_delta();
-        let mut undo = UndoManager::new(&doc);
-        undo.set_merge_interval(0);
+        let mut undo = undo_mgr(&doc);
         let mut random = StdRng::seed_from_u64(seed);
         for round in 0..4 {
             undo.group_start().unwrap();
@@ -63,15 +64,13 @@ fn compact_insertions_restore_styled_unicode_across_batches_and_groups() {
 #[test]
 fn compact_insertions_keep_concurrent_remote_text_when_undone() {
     for seed in 0..64 {
-        let local = LoroDoc::new();
-        local.set_peer_id(1).unwrap();
+        let local = peer(1);
         let text = local.get_text("text");
         text.insert(0, "base").unwrap();
         local.commit();
         let remote = local.fork();
         remote.set_peer_id(2).unwrap();
-        let mut undo = UndoManager::new(&local);
-        undo.set_merge_interval(0);
+        let mut undo = undo_mgr(&local);
         let mut random = StdRng::seed_from_u64(seed);
         for _ in 0..32 {
             text.insert(random.gen_range(0..=text.len_unicode()), "汉😀")
@@ -81,17 +80,13 @@ fn compact_insertions_keep_concurrent_remote_text_when_undone() {
         let remote_text = remote.get_text("text");
         remote_text.insert(2, "REMOTE").unwrap();
         remote.commit();
-        local
-            .import(&remote.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        send(&remote, &local);
         let merged = text.to_delta();
         assert!(undo.undo().unwrap(), "seed={seed}");
         assert_eq!(text.to_delta(), remote_text.to_delta(), "seed={seed}");
         assert!(undo.redo().unwrap());
         assert_eq!(text.to_delta(), merged, "seed={seed}");
-        remote
-            .import(&local.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        send(&local, &remote);
         assert_eq!(remote_text.to_delta(), text.to_delta(), "seed={seed}");
     }
 }
@@ -99,8 +94,7 @@ fn compact_insertions_keep_concurrent_remote_text_when_undone() {
 #[test]
 fn grouped_compact_insertions_preserve_remote_edits() {
     for remote_position in 0..=4 {
-        let local = LoroDoc::new();
-        local.set_peer_id(1).unwrap();
+        let local = peer(1);
         let text = local.get_text("text");
         text.insert(0, "base").unwrap();
         local.commit();
@@ -116,9 +110,7 @@ fn grouped_compact_insertions_preserve_remote_edits() {
         let remote_text = remote.get_text("text");
         remote_text.insert(remote_position, "😀").unwrap();
         remote.commit();
-        local
-            .import(&remote.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        send(&remote, &local);
         let merged = text.to_delta();
         assert!(undo.undo().unwrap());
         assert_eq!(text.to_delta(), remote_text.to_delta());
@@ -133,8 +125,7 @@ fn inverse_registration_survives_replacing_an_undo_manager() {
     let text = doc.get_text("text");
     text.insert(0, "before").unwrap();
     doc.commit();
-    let mut first = UndoManager::new(&doc);
-    first.set_merge_interval(0);
+    let mut first = undo_mgr(&doc);
     text.insert(6, "first").unwrap();
     doc.commit();
     assert!(first.undo().unwrap());
@@ -154,8 +145,7 @@ fn inverse_registration_survives_replacing_an_undo_manager() {
 fn grouped_general_inverses_preserve_remote_edits_across_undo_redo() {
     for scenario in ["map_tail", "two_texts", "list", "list_mixed"] {
         for remote_position in 0..=4 {
-            let local = LoroDoc::new();
-            local.set_peer_id(1).unwrap();
+            let local = peer(1);
             let text = local.get_text("text");
             let other = local.get_text("other");
             let list = local.get_list("list");
@@ -204,9 +194,7 @@ fn grouped_general_inverses_preserve_remote_edits_across_undo_redo() {
                 .unwrap();
             remote.get_list("list").insert(remote_position, -1).unwrap();
             remote.commit();
-            local
-                .import(&remote.export(ExportMode::all_updates()).unwrap())
-                .unwrap();
+            send(&remote, &local);
             let merged = local.get_deep_value();
             for _ in 0..2 {
                 assert!(undo.undo().unwrap(), "{scenario} at {remote_position}");

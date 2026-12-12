@@ -2,8 +2,6 @@
 #![allow(unexpected_cfgs)]
 use std::sync::Arc;
 
-use loro::{ToJson as _, ID};
-
 ///
 /// This macro creates a series of random operations on various container types
 /// within a LoroDoc. It's useful for testing and fuzzing purposes.
@@ -135,109 +133,128 @@ fn init() {
 
 mod compatibility_with_10_alpha_4 {
     use super::*;
-    use loro_alpha_4::{self, ToJson};
+
+    trait CompatDoc: Sized {
+        fn new_doc() -> Self;
+        fn set_peer(&self, peer: u64);
+        fn gen_ops(&self, seed: u64, len: usize);
+        fn export_shallow_since(&self, peer: u64, counter: i32) -> Vec<u8>;
+        fn export_mode_snapshot(&self) -> Vec<u8>;
+        fn export_all_updates(&self) -> Vec<u8>;
+        fn import_slice(&self, bytes: &[u8]);
+        fn deep_json(&self) -> serde_json::Value;
+        fn shallow_since_encoded(&self) -> Vec<u8>;
+        fn frontiers_encoded(peer: u64, counter: i32) -> Vec<u8>;
+        fn export_json_all(&self) -> serde_json::Value;
+    }
+
+    macro_rules! impl_compat_doc {
+        ($krate:ident $(, $unwrap_json:ident)?) => {
+            impl CompatDoc for $krate::LoroDoc {
+                fn new_doc() -> Self {
+                    Self::new()
+                }
+                fn set_peer(&self, peer: u64) {
+                    self.set_peer_id(peer).unwrap();
+                }
+                fn gen_ops(&self, seed: u64, len: usize) {
+                    gen_random_ops!(self, seed, len);
+                }
+                fn export_shallow_since(&self, peer: u64, counter: i32) -> Vec<u8> {
+                    self.export($krate::ExportMode::shallow_snapshot_since($krate::ID::new(
+                        peer, counter,
+                    )))
+                    .unwrap()
+                }
+                fn export_mode_snapshot(&self) -> Vec<u8> {
+                    self.export($krate::ExportMode::Snapshot).unwrap()
+                }
+                fn export_all_updates(&self) -> Vec<u8> {
+                    self.export($krate::ExportMode::all_updates()).unwrap()
+                }
+                fn import_slice(&self, bytes: &[u8]) {
+                    self.import(bytes).unwrap();
+                }
+                fn deep_json(&self) -> serde_json::Value {
+                    use $krate::ToJson as _;
+                    self.get_deep_value().to_json_value()
+                }
+                fn shallow_since_encoded(&self) -> Vec<u8> {
+                    self.shallow_since_frontiers().encode()
+                }
+                fn frontiers_encoded(peer: u64, counter: i32) -> Vec<u8> {
+                    $krate::Frontiers::from_id($krate::ID::new(peer, counter)).encode()
+                }
+                fn export_json_all(&self) -> serde_json::Value {
+                    serde_json::to_value(
+                        self.export_json_updates(&Default::default(), &self.oplog_vv())
+                            $(.$unwrap_json())?,
+                    )
+                    .unwrap()
+                }
+            }
+        };
+    }
+
+    impl_compat_doc!(loro, unwrap);
+    impl_compat_doc!(loro_alpha_4);
+
+    fn assert_deep_eq<A: CompatDoc, B: CompatDoc>(a: &A, b: &B) {
+        assert_eq!(a.deep_json(), b.deep_json());
+    }
+
+    fn run_shallow_snapshot_pair<A: CompatDoc, B: CompatDoc>(seed: u64) {
+        let doc1 = A::new_doc();
+        doc1.set_peer(1);
+        doc1.gen_ops(seed, 100);
+        let snapshot = doc1.export_shallow_since(1, 50);
+
+        let doc2 = B::new_doc();
+        doc2.import_slice(&snapshot);
+        assert_deep_eq(&doc1, &doc2);
+        assert_eq!(doc2.shallow_since_encoded(), A::frontiers_encoded(1, 50));
+
+        doc2.gen_ops(seed, 100);
+        let updates = doc2.export_all_updates();
+        doc1.import_slice(&updates);
+        assert_deep_eq(&doc1, &doc2);
+    }
 
     #[test]
     fn test_shallow_snapshot() {
-        let doc1 = loro::LoroDoc::new();
-        doc1.set_peer_id(1).unwrap();
-        gen_random_ops!(doc1, 12345, 100);
-        let snapshot = doc1
-            .export(loro::ExportMode::shallow_snapshot_since(ID::new(1, 50)))
-            .unwrap();
-
-        let doc2 = loro_alpha_4::LoroDoc::new();
-        doc2.import(&snapshot).unwrap();
-        assert_eq!(
-            doc1.get_deep_value().to_json_value(),
-            doc2.get_deep_value().to_json_value()
-        );
-        assert_eq!(
-            doc2.shallow_since_frontiers().encode(),
-            loro::Frontiers::from_id(ID::new(1, 50)).encode()
-        );
-
-        gen_random_ops!(doc2, 12345, 100);
-        let snapshot = doc2
-            .export(loro_alpha_4::ExportMode::all_updates())
-            .unwrap();
-        doc1.import(&snapshot).unwrap();
-        assert_eq!(
-            doc1.get_deep_value().to_json_value(),
-            doc2.get_deep_value().to_json_value()
-        );
+        run_shallow_snapshot_pair::<loro::LoroDoc, loro_alpha_4::LoroDoc>(12345);
     }
 
     #[test]
     fn test_shallow_snapshot_mirrored() {
-        let doc1 = loro_alpha_4::LoroDoc::new();
-        doc1.set_peer_id(1).unwrap();
-        gen_random_ops!(doc1, 1234, 100);
-        let snapshot = doc1
-            .export(loro_alpha_4::ExportMode::shallow_snapshot_since(
-                loro_alpha_4::ID::new(1, 50),
-            ))
-            .unwrap();
-
-        let doc2 = loro::LoroDoc::new();
-        doc2.import(&snapshot).unwrap();
-        assert_eq!(
-            doc1.get_deep_value().to_json_value(),
-            doc2.get_deep_value().to_json_value()
-        );
-        assert_eq!(
-            doc2.shallow_since_frontiers().encode(),
-            loro_alpha_4::Frontiers::from_id(loro_alpha_4::ID::new(1, 50)).encode()
-        );
-
-        gen_random_ops!(doc2, 1234, 100);
-        let snapshot = doc2.export(loro::ExportMode::all_updates()).unwrap();
-        doc1.import(&snapshot).unwrap();
-        assert_eq!(
-            doc1.get_deep_value().to_json_value(),
-            doc2.get_deep_value().to_json_value()
-        );
+        run_shallow_snapshot_pair::<loro_alpha_4::LoroDoc, loro::LoroDoc>(1234);
     }
 
     #[test]
     fn test_snapshot() {
-        let doc1 = loro_alpha_4::LoroDoc::new();
-        doc1.set_peer_id(1).unwrap();
-        gen_random_ops!(doc1, 1234, 100);
-        let snapshot = doc1.export(loro_alpha_4::ExportMode::Snapshot).unwrap();
+        let doc1 = loro_alpha_4::LoroDoc::new_doc();
+        doc1.set_peer(1);
+        doc1.gen_ops(1234, 100);
+        let snapshot = doc1.export_mode_snapshot();
 
-        let doc2 = loro::LoroDoc::new();
-        doc2.import(&snapshot).unwrap();
-        assert_eq!(
-            doc1.get_deep_value().to_json_value(),
-            doc2.get_deep_value().to_json_value()
-        );
+        let doc2 = loro::LoroDoc::new_doc();
+        doc2.import_slice(&snapshot);
+        assert_deep_eq(&doc1, &doc2);
 
-        gen_random_ops!(doc2, 5678, 100);
-        let snapshot = doc2.export(loro::ExportMode::Snapshot).unwrap();
-        doc1.import(&snapshot).unwrap();
-        assert_eq!(
-            doc1.get_deep_value().to_json_value(),
-            doc2.get_deep_value().to_json_value()
-        );
+        doc2.gen_ops(5678, 100);
+        let snapshot = doc2.export_mode_snapshot();
+        doc1.import_slice(&snapshot);
+        assert_deep_eq(&doc1, &doc2);
 
-        let updates =
-            serde_json::to_value(doc1.export_json_updates(&Default::default(), &doc1.oplog_vv()))
-                .unwrap();
-        let updates_b = serde_json::to_value(
-            doc2.export_json_updates(&Default::default(), &doc2.oplog_vv())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(updates, updates_b);
+        assert_eq!(doc1.export_json_all(), doc2.export_json_all());
     }
 
     #[test]
     fn test_updates() {
-        let doc1 = loro_alpha_4::LoroDoc::new();
-        let doc2 = Arc::new(loro::LoroDoc::new());
+        let doc1 = loro_alpha_4::LoroDoc::new_doc();
+        let doc2 = Arc::new(loro::LoroDoc::new_doc());
         let doc2_clone = doc2.clone();
-        doc1.set_peer_id(1).unwrap();
+        doc1.set_peer(1);
         doc1.subscribe_local_update(Box::new(move |updates| {
             doc2_clone.import(updates).unwrap();
             true
@@ -245,45 +262,37 @@ mod compatibility_with_10_alpha_4 {
         .detach();
 
         for i in 0..5 {
-            gen_random_ops!(doc1, i, 10);
-            assert_eq!(
-                doc1.get_deep_value().to_json_value(),
-                doc2.get_deep_value().to_json_value()
-            );
+            doc1.gen_ops(i, 10);
+            assert_deep_eq(&doc1, doc2.as_ref());
         }
     }
 
     #[test]
     fn test_update_in_range() {
-        let doc1 = loro_alpha_4::LoroDoc::new();
-        let doc2 = loro::LoroDoc::new();
+        let doc1 = loro_alpha_4::LoroDoc::new_doc();
+        let doc2 = loro::LoroDoc::new_doc();
 
         // Generate some initial content
-        gen_random_ops!(doc1, 1234, 50);
+        doc1.gen_ops(1234, 50);
         let version = doc1.oplog_vv();
-        let doc1_value = doc1.get_deep_value().to_json_value();
-        gen_random_ops!(doc1, 1234, 50);
+        let doc1_value = doc1.deep_json();
+        doc1.gen_ops(1234, 50);
         let updates = doc1
             .export(loro_alpha_4::ExportMode::updates_till(&version))
             .unwrap();
 
-        doc2.import(&updates).unwrap();
-        assert_eq!(doc1_value, doc2.get_deep_value().to_json_value());
+        doc2.import_slice(&updates);
+        assert_eq!(doc1_value, doc2.deep_json());
     }
 
     #[test]
     fn test_json_updates() {
-        let doc1 = loro_alpha_4::LoroDoc::new();
-        let doc2 = loro::LoroDoc::new();
+        let doc1 = loro_alpha_4::LoroDoc::new_doc();
+        let doc2 = loro::LoroDoc::new_doc();
 
-        gen_random_ops!(doc1, 0, 1000);
-        let updates =
-            serde_json::to_string(&doc1.export_json_updates(&Default::default(), &doc1.oplog_vv()))
-                .unwrap();
+        doc1.gen_ops(0, 1000);
+        let updates = serde_json::to_string(&doc1.export_json_all()).unwrap();
         doc2.import_json_updates(updates).unwrap();
-        assert_eq!(
-            doc1.get_deep_value().to_json_value(),
-            doc2.get_deep_value().to_json_value()
-        );
+        assert_deep_eq(&doc1, &doc2);
     }
 }

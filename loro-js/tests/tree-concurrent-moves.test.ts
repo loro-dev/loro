@@ -1,9 +1,10 @@
 import { describe, expect, test } from "vitest";
 
-import { LoroDoc, UndoManager } from "../src/index";
-import { loadRustReference } from "./support/rust-reference";
+import { LoroDoc } from "../src/index";
+import { getRuntimeCases, makeDoc } from "./support/test-utils";
 
-const rust = loadRustReference();
+const runtimes = getRuntimeCases();
+const rust = runtimes.find(([name]) => name === "loro-crdt")?.[1];
 type DocClass = typeof LoroDoc;
 
 function crossingMoves(Doc: DocClass) {
@@ -42,154 +43,129 @@ const roots = [
   { id: "0@1", children: [] },
 ];
 
-for (const [name, Doc] of [
-  ["loro.js", LoroDoc],
-  ["loro-crdt", rust?.LoroDoc],
-] as const) {
-  describe.skipIf(Doc === undefined)(
-    `${name}: crossing concurrent tree moves (#1182)`,
-    () => {
-      test("skips the cycle-closing move and never revives it after a later move", () => {
-        const { left, right, a } = crossingMoves(Doc!);
-        left.import(right.export({ mode: "update" }));
-        expect(shape(left)).toEqual(nested);
-        expect(left.getTree("tr").getNodeByID("1@1")!.getLastMoveId()).toEqual({
-          peer: "1",
-          counter: 1,
-        });
-        left.getTree("tr").move(a, undefined);
-        left.commit();
-        expect(shape(left)).toEqual(roots);
-      });
-    },
-  );
-}
+describe.each(runtimes)(
+  "%s: crossing concurrent tree moves (#1182)",
+  (_name, runtime) => {
+    const Doc = runtime.LoroDoc;
 
-// A later writer can arrive first. Rejecting only the incoming move would
-// keep that writer instead of Rust's earlier move on the other node.
-for (const [name, Doc] of [
-  ["loro.js", LoroDoc],
-  ["loro-crdt", rust?.LoroDoc],
-] as const) {
-  describe.skipIf(Doc === undefined)(
-    `${name}: replay and checkout of crossing moves`,
-    () => {
-      test("converges in both import orders and keeps effective move IDs", () => {
-        const { left, right } = crossingMoves(Doc!);
-        const leftBytes = left.export({ mode: "update" });
-        const rightBytes = right.export({ mode: "update" });
-        left.import(rightBytes);
-        right.import(leftBytes);
-        expect(right.getTree("tr").toJSON()).toEqual(left.getTree("tr").toJSON());
-        expect(shape(right)).toEqual(nested);
-        expect(right.getTree("tr").getNodeByID("1@1")!.getLastMoveId()).toEqual({
-          peer: "1",
-          counter: 1,
-        });
-      });
-
-      test("replays updates and snapshots before and after the later root move", () => {
-        const { left, right, a } = crossingMoves(Doc!);
-        left.import(right.export({ mode: "update" }));
-        for (const expected of [nested, roots]) {
-          for (const mode of ["update", "snapshot"] as const) {
-            const replay = new Doc!();
-            replay.import(left.export({ mode }));
-            expect(shape(replay)).toEqual(expected);
-            expect(replay.getTree("tr").getNodeByID("1@1")!.getLastMoveId()).toEqual({
-              peer: "1",
-              counter: 1,
-            });
-            replay.getTree("tr").move(a, undefined);
-            replay.commit();
-            expect(shape(replay)).toEqual(roots);
-          }
-          left.getTree("tr").move(a, undefined);
-          left.commit();
-        }
-      });
-
-      test("checkout and diff re-evaluate skipped moves for each version", () => {
-        const { left, right, a } = crossingMoves(Doc!);
-        const beforeMerge = left.frontiers();
-        const otherBranch = right.frontiers();
-        left.import(right.export({ mode: "update" }));
-        const merged = left.frontiers();
-        left.getTree("tr").move(a, undefined);
-        left.commit();
-        const latest = left.frontiers();
-        for (let repeat = 0; repeat < 2; repeat += 1) {
-          left.checkout(otherBranch);
-          expect(shape(left)).toEqual([
-            { id: "0@1", children: [{ id: "1@1", children: [] }] },
-          ]);
-          left.checkout(merged);
-          expect(shape(left)).toEqual(nested);
-          left.checkout(beforeMerge);
-          expect(shape(left)).toEqual(nested);
-          left.checkout(latest);
-          expect(shape(left)).toEqual(roots);
-        }
-        left.attach();
-        for (const [from, to] of [
-          [latest, merged],
-          [otherBranch, latest],
-          [merged, otherBranch],
-        ]) {
-          const diff = left.diff(from!, to!, false);
-          const copy = new Doc!();
-          copy.import(left.export({ mode: "snapshot" }));
-          copy.checkout(from!);
-          const expected = new Doc!();
-          expected.import(left.export({ mode: "snapshot" }));
-          expected.checkout(to!);
-          copy.attach();
-          copy.revertTo(from!);
-          copy.applyDiff(diff);
-          copy.commit();
-          expect(shape(copy)).toEqual(shape(expected));
-          expect(shape(left)).toEqual(roots);
-        }
-      });
-    },
-  );
-}
-
-describe.skipIf(rust === undefined)(
-  "Rust binary interoperability for crossing moves",
-  () => {
-    test("imports Rust updates, JSON, snapshots and shallow snapshots", () => {
-      const { left, right, a } = crossingMoves(rust!.LoroDoc);
+    test("skips the cycle-closing move and never revives it after a later move", () => {
+      const { left, right, a } = crossingMoves(Doc);
       left.import(right.export({ mode: "update" }));
-      const merged = left.frontiers();
+      expect(shape(left)).toEqual(nested);
+      expect(left.getTree("tr").getNodeByID("1@1")!.getLastMoveId()).toEqual({
+        peer: "1",
+        counter: 1,
+      });
+      left.getTree("tr").move(a, undefined);
+      left.commit();
+      expect(shape(left)).toEqual(roots);
+    });
+
+    // A later writer can arrive first. Rejecting only the incoming move would
+    // keep that writer instead of Rust's earlier move on the other node.
+    test("converges in both import orders and keeps effective move IDs", () => {
+      const { left, right } = crossingMoves(Doc);
+      const leftBytes = left.export({ mode: "update" });
+      const rightBytes = right.export({ mode: "update" });
+      left.import(rightBytes);
+      right.import(leftBytes);
+      expect(right.getTree("tr").toJSON()).toEqual(left.getTree("tr").toJSON());
+      expect(shape(right)).toEqual(nested);
+      expect(right.getTree("tr").getNodeByID("1@1")!.getLastMoveId()).toEqual({
+        peer: "1",
+        counter: 1,
+      });
+    });
+
+    test("replays updates and snapshots before and after the later root move", () => {
+      const { left, right, a } = crossingMoves(Doc);
+      left.import(right.export({ mode: "update" }));
       for (const expected of [nested, roots]) {
-        for (const mode of ["update", "snapshot", "shallow-snapshot"] as const) {
-          const replay = new LoroDoc();
-          replay.import(
-            left.export(
-              mode === "shallow-snapshot" ? { mode, frontiers: merged } : { mode },
-            ),
-          );
+        for (const mode of ["update", "snapshot"] as const) {
+          const replay = new Doc();
+          replay.import(left.export({ mode }));
           expect(shape(replay)).toEqual(expected);
+          expect(replay.getTree("tr").getNodeByID("1@1")!.getLastMoveId()).toEqual({
+            peer: "1",
+            counter: 1,
+          });
           replay.getTree("tr").move(a, undefined);
           replay.commit();
           expect(shape(replay)).toEqual(roots);
         }
-        const json = new LoroDoc();
-        json.importJsonUpdates(left.exportJsonUpdates());
-        expect(shape(json)).toEqual(expected);
         left.getTree("tr").move(a, undefined);
         left.commit();
       }
     });
 
-    test("Rust reads loro.js exports and later moves identically", () => {
-      const { left, right, a } = crossingMoves(LoroDoc);
+    test("checkout and diff re-evaluate skipped moves for each version", () => {
+      const { left, right, a } = crossingMoves(Doc);
+      const beforeMerge = left.frontiers();
+      const otherBranch = right.frontiers();
+      left.import(right.export({ mode: "update" }));
+      const merged = left.frontiers();
+      left.getTree("tr").move(a, undefined);
+      left.commit();
+      const latest = left.frontiers();
+      for (let repeat = 0; repeat < 2; repeat += 1) {
+        left.checkout(otherBranch);
+        expect(shape(left)).toEqual([
+          { id: "0@1", children: [{ id: "1@1", children: [] }] },
+        ]);
+        left.checkout(merged);
+        expect(shape(left)).toEqual(nested);
+        left.checkout(beforeMerge);
+        expect(shape(left)).toEqual(nested);
+        left.checkout(latest);
+        expect(shape(left)).toEqual(roots);
+      }
+      left.attach();
+      for (const [from, to] of [
+        [latest, merged],
+        [otherBranch, latest],
+        [merged, otherBranch],
+      ]) {
+        const diff = left.diff(from!, to!, false);
+        const copy = new Doc();
+        copy.import(left.export({ mode: "snapshot" }));
+        copy.checkout(from!);
+        const expected = new Doc();
+        expected.import(left.export({ mode: "snapshot" }));
+        expected.checkout(to!);
+        copy.attach();
+        copy.revertTo(from!);
+        copy.applyDiff(diff);
+        copy.commit();
+        expect(shape(copy)).toEqual(shape(expected));
+        expect(shape(left)).toEqual(roots);
+      }
+    });
+  },
+);
+
+describe.skipIf(rust === undefined)(
+  "Rust binary interoperability for crossing moves",
+  () => {
+    test.each([
+      {
+        title: "imports Rust updates, JSON, snapshots and shallow snapshots",
+        rustSource: true,
+        checkJson: true,
+      },
+      {
+        title: "Rust reads loro.js exports and later moves identically",
+        rustSource: false,
+        checkJson: false,
+      },
+    ])("$title", ({ rustSource, checkJson }) => {
+      const Source = rustSource ? rust!.LoroDoc : LoroDoc;
+      const Target = rustSource ? LoroDoc : rust!.LoroDoc;
+      const { left, right, a } = crossingMoves(Source);
       left.import(right.export({ mode: "update" }));
       const merged = left.frontiers();
       for (const expected of [nested, roots]) {
         for (const mode of ["update", "snapshot", "shallow-snapshot"] as const) {
-          const replay = new rust!.LoroDoc();
+          const replay = new Target();
           replay.import(
             left.export(
               mode === "shallow-snapshot" ? { mode, frontiers: merged } : { mode },
@@ -200,6 +176,14 @@ describe.skipIf(rust === undefined)(
           replay.commit();
           expect(shape(replay)).toEqual(roots);
         }
+        const jsonShape = checkJson
+          ? (() => {
+              const json = new Target();
+              json.importJsonUpdates(left.exportJsonUpdates());
+              return shape(json);
+            })()
+          : expected;
+        expect(jsonShape).toEqual(expected);
         left.getTree("tr").move(a, undefined);
         left.commit();
       }
@@ -227,28 +211,22 @@ describe.skipIf(rust === undefined)(
 );
 
 describe("effective move history", () => {
-  test.skipIf(rust === undefined)(
-    "undo restores the last effective move, not the skipped move",
-    () => {
-      for (const [Doc, Undo] of [
-        [LoroDoc, UndoManager],
-        [rust!.LoroDoc, rust!.UndoManager],
-      ] as const) {
-        const { left, right, a, b } = crossingMoves(Doc);
-        left.import(right.export({ mode: "update" }));
-        left.getTree("tr").move(a, undefined);
-        left.commit();
-        const undo = new Undo(left, { mergeInterval: 0 });
-        left.getTree("tr").move(b, a);
-        left.commit();
-        undo.undo();
-        expect(shape(left)).toEqual(roots);
-        undo.redo();
-        expect(shape(left)).toEqual([{ id: a, children: [{ id: b, children: [] }] }]);
-        undo.clear();
-      }
-    },
-  );
+  test("undo restores the last effective move, not the skipped move", () => {
+    for (const [, runtime] of runtimes) {
+      const { left, right, a, b } = crossingMoves(runtime.LoroDoc);
+      left.import(right.export({ mode: "update" }));
+      left.getTree("tr").move(a, undefined);
+      left.commit();
+      const undo = new runtime.UndoManager(left, { mergeInterval: 0 });
+      left.getTree("tr").move(b, a);
+      left.commit();
+      undo.undo();
+      expect(shape(left)).toEqual(roots);
+      undo.redo();
+      expect(shape(left)).toEqual([{ id: a, children: [{ id: b, children: [] }] }]);
+      undo.clear();
+    }
+  });
 
   test("import events include the previously applied move that becomes skipped", () => {
     const { left, right, a } = crossingMoves(LoroDoc);
@@ -298,13 +276,11 @@ describe("effective move history", () => {
   test.skipIf(rust === undefined)(
     "three-peer cycles converge in all six delivery orders",
     () => {
-      const base = new LoroDoc();
-      base.setPeerId(1);
+      const base = makeDoc(1);
       const ids = Array.from({ length: 3 }, () => base.getTree("tr").createNode().id);
       base.commit();
       const peers = ids.map((id, index) => {
-        const doc = new LoroDoc();
-        doc.setPeerId(index + 1);
+        const doc = makeDoc(index + 1);
         doc.import(base.export({ mode: "update" }));
         doc.getTree("tr").move(id, ids[(index + 1) % ids.length]);
         doc.commit();
@@ -339,25 +315,22 @@ describe("effective move history", () => {
   );
 });
 
-test.skipIf(rust === undefined)(
-  "orders interleaved operations within concurrent changes",
-  () => {
-    for (const Doc of [LoroDoc, rust!.LoroDoc]) {
-      const { left, right, a } = crossingMoves(Doc);
-      // The root move has not seen the concurrent B→A move. Its lamport is
-      // later, so B→A must be checked (and skipped) before this root move.
-      left.getTree("tr").move(a, undefined);
-      left.commit();
-      const updates = [left.export({ mode: "update" }), right.export({ mode: "update" })];
-      for (const bytes of [updates, [...updates].reverse()]) {
-        const replay = new LoroDoc();
-        for (const update of bytes) replay.import(update);
-        expect(shape(replay)).toEqual(roots);
-        expect(replay.getTree("tr").getNodeByID("1@1")!.getLastMoveId()).toEqual({
-          peer: "1",
-          counter: 1,
-        });
-      }
+test("orders interleaved operations within concurrent changes", () => {
+  for (const [, runtime] of runtimes) {
+    const { left, right, a } = crossingMoves(runtime.LoroDoc);
+    // The root move has not seen the concurrent B→A move. Its lamport is
+    // later, so B→A must be checked (and skipped) before this root move.
+    left.getTree("tr").move(a, undefined);
+    left.commit();
+    const updates = [left.export({ mode: "update" }), right.export({ mode: "update" })];
+    for (const bytes of [updates, [...updates].reverse()]) {
+      const replay = new LoroDoc();
+      for (const update of bytes) replay.import(update);
+      expect(shape(replay)).toEqual(roots);
+      expect(replay.getTree("tr").getNodeByID("1@1")!.getLastMoveId()).toEqual({
+        peer: "1",
+        counter: 1,
+      });
     }
-  },
-);
+  }
+});

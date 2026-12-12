@@ -1,7 +1,7 @@
 use super::DocState;
 use crate::container::idx::ContainerIdx;
-use loro_common::{ContainerID, ContainerType};
 use loro_common::FxHashSet;
+use loro_common::{ContainerID, ContainerType};
 use smallvec::SmallVec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

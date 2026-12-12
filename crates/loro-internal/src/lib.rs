@@ -32,12 +32,12 @@ pub use handler::{
     TreeHandler, UnknownHandler,
 };
 pub use loro_common;
+pub use loro_common::{FxHashMap, FxHashSet};
 pub use oplog::OpLog;
 use pre_commit::{
     FirstCommitFromPeerCallback, FirstCommitFromPeerPayload, PreCommitCallback,
     PreCommitCallbackPayload,
 };
-pub use loro_common::{FxHashMap, FxHashSet};
 pub use state::{
     fx_map_at_exact_capacity, ColdCollectionKind, ColdMapEntryOffsets, ColdPostcard,
     ColdPostcardCursor, ContainerShallowValue, DocState, PostcardValueHeader,

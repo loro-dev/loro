@@ -477,8 +477,8 @@ The state undo log and recorded UndoManager inverses are documented above and in
 - The small-oplog shallow-snapshot threshold intentionally retains its input;
   `pruned_root` retention has not been measured independently.
 - Full interleaved A/B coverage against main for JSON, checkout and unbudgeted
-  workloads remains separate from functional release validation. Raw repair
-  measurements are retained in `benchmarks/memory-budget-repair-20261116/`.
+  workloads remains separate from functional release validation (the 2026-11-16
+  raw repair measurements were pruned from the tree and remain in git history).
 - Boxed payload accounting is conservative; the suspected overestimate on large
   text documents has not been established by an allocator comparison.
 

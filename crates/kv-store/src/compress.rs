@@ -127,11 +127,15 @@ pub(crate) fn decompress_slice(
             out.extend_from_slice(data);
             Ok(())
         }
-        CompressionType::LZ4 => match try_decompress_independent_lz4_frame(out, data) {
-            FastLz4Result::Decoded => Ok(()),
-            FastLz4Result::Corrupt(msg) => Err(LoroError::DecodeError(msg.into())),
-            FastLz4Result::Fallback => decompress_lz4_frame_fallback(out, data),
-        },
+        CompressionType::LZ4 => {
+            match try_decompress_independent_lz4_frame_with_limit(out, data, isize::MAX as u64) {
+                FastLz4Result::Decoded => Ok(()),
+                FastLz4Result::Corrupt(msg) => Err(LoroError::DecodeError(msg.into())),
+                FastLz4Result::Fallback => {
+                    decompress_lz4_frame_fallback_with_limit(out, data, isize::MAX as u64)
+                }
+            }
+        }
     }
 }
 
@@ -307,13 +311,9 @@ fn visit_independent_lz4_frame_with_limit<'a>(
     let mut pos = header.data_offset;
     let mut total = 0u64;
     loop {
-        let raw_size = u32::from_le_bytes(
-            data.get(pos..pos + 4)
-                .and_then(|s| s.try_into().ok())
-                .ok_or(FastLz4Result::Corrupt("LZ4 unexpected end of frame"))?,
-        );
-        pos += 4;
-        if raw_size == 0 {
+        let Some((uncompressed, block)) = read_lz4_block(data, &mut pos, header.max_block_size)
+            .map_err(FastLz4Result::Corrupt)?
+        else {
             if let Some(expected) = header.content_size {
                 if expected != total {
                     return Err(FastLz4Result::Corrupt("LZ4 content size mismatch"));
@@ -331,19 +331,8 @@ fn visit_independent_lz4_frame_with_limit<'a>(
                 return Err(FastLz4Result::Corrupt("LZ4 trailing garbage after frame"));
             }
             return Ok(total);
-        }
-        let uncompressed = raw_size & BLOCK_UNCOMPRESSED_SIZE_BIT != 0;
-        let block_len = (raw_size & !BLOCK_UNCOMPRESSED_SIZE_BIT) as usize;
-        // LZ4 Frame spec: 0x0000_0000 is EndMark, while 0x8000_0000 is a valid 0-byte uncompressed block.
-        if (!uncompressed && block_len == 0) || block_len > header.max_block_size {
-            return Err(FastLz4Result::Corrupt("LZ4 invalid block size"));
-        }
-        let block_end = pos
-            .checked_add(block_len)
-            .filter(|&end| end <= data.len())
-            .ok_or(FastLz4Result::Corrupt("LZ4 truncated block"))?;
-        let block = &data[pos..block_end];
-        pos = block_end;
+        };
+        let block_len = block.len();
         let out_len = if uncompressed {
             block_len
         } else {
@@ -439,14 +428,6 @@ fn try_decompress_independent_lz4_frame_with_limit(
     FastLz4Result::Decoded
 }
 
-fn try_decompress_independent_lz4_frame(out: &mut Vec<u8>, data: &[u8]) -> FastLz4Result {
-    try_decompress_independent_lz4_frame_with_limit(out, data, isize::MAX as u64)
-}
-
-fn decompress_lz4_frame_fallback(out: &mut Vec<u8>, data: &[u8]) -> Result<(), LoroError> {
-    decompress_lz4_frame_fallback_with_limit(out, data, isize::MAX as u64)
-}
-
 fn decompress_lz4_frame_fallback_with_limit(
     out: &mut Vec<u8>,
     data: &[u8],
@@ -464,6 +445,30 @@ fn read_le_u32(data: &[u8], pos: &mut usize) -> Option<u32> {
     let bytes = data.get(*pos..*pos + 4)?;
     *pos += 4;
     Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+fn read_lz4_block<'a>(
+    data: &'a [u8],
+    pos: &mut usize,
+    max_block_size: usize,
+) -> Result<Option<(bool, &'a [u8])>, &'static str> {
+    let raw_size = read_le_u32(data, pos).ok_or("LZ4 unexpected end of frame")?;
+    if raw_size == 0 {
+        return Ok(None);
+    }
+    let uncompressed = raw_size & BLOCK_UNCOMPRESSED_SIZE_BIT != 0;
+    let block_len = (raw_size & !BLOCK_UNCOMPRESSED_SIZE_BIT) as usize;
+    // LZ4 Frame spec: 0x0000_0000 is EndMark, while 0x8000_0000 is a valid 0-byte uncompressed block.
+    if (!uncompressed && block_len == 0) || block_len > max_block_size {
+        return Err("LZ4 invalid block size");
+    }
+    let block_end = pos
+        .checked_add(block_len)
+        .filter(|&end| end <= data.len())
+        .ok_or("LZ4 truncated block")?;
+    let block = &data[*pos..block_end];
+    *pos = block_end;
+    Ok(Some((uncompressed, block)))
 }
 
 fn decompress_lz4_frames_inner(
@@ -503,24 +508,9 @@ fn decompress_lz4_frames_inner(
         let frame_out_start = out.len();
         let mut frame_written = 0u64;
 
-        loop {
-            let raw_size =
-                read_le_u32(data, &mut pos).ok_or_else(|| err("LZ4 unexpected end of frame"))?;
-            if raw_size == 0 {
-                break;
-            }
-            let uncompressed = raw_size & BLOCK_UNCOMPRESSED_SIZE_BIT != 0;
-            let block_len = (raw_size & !BLOCK_UNCOMPRESSED_SIZE_BIT) as usize;
-            if (!uncompressed && block_len == 0) || block_len > hdr.max_block_size {
-                return Err(err("LZ4 invalid block size"));
-            }
-            let block_end = pos
-                .checked_add(block_len)
-                .filter(|&end| end <= data.len())
-                .ok_or_else(|| err("LZ4 truncated block"))?;
-            let block = &data[pos..block_end];
-            pos = block_end;
-
+        while let Some((uncompressed, block)) =
+            read_lz4_block(data, &mut pos, hdr.max_block_size).map_err(err)?
+        {
             if hdr.block_checksums {
                 let expected_bc =
                     read_le_u32(data, &mut pos).ok_or_else(|| err("LZ4 missing block checksum"))?;
@@ -529,57 +519,45 @@ fn decompress_lz4_frames_inner(
                 }
             }
 
-            if uncompressed {
-                if block_len > 0 {
-                    frame_written = frame_written
-                        .checked_add(block_len as u64)
-                        .ok_or_else(|| err("LZ4 block size overflow"))?;
-                    if let Some(expected_len) = hdr.content_size {
-                        if frame_written > expected_len {
-                            return Err(err("LZ4 content size mismatch"));
-                        }
-                    }
-                    total_written = total_written
-                        .checked_add(block_len as u64)
-                        .filter(|&n| n <= max_total)
-                        .ok_or_else(|| err("LZ4 block size overflow"))?;
-                    let new_len = out
-                        .len()
-                        .checked_add(block_len)
-                        .filter(|&n| n <= isize::MAX as usize)
-                        .ok_or_else(|| err("LZ4 block size overflow"))?;
-                    out.try_reserve(block_len)
-                        .map_err(|_| err("LZ4 output allocation failed"))?;
-                    debug_assert!(new_len <= isize::MAX as usize);
-                    out.extend_from_slice(block);
-                }
+            let dict_len = if uncompressed || hdr.independent_blocks {
+                0
             } else {
-                let block_dst = out.len();
-                let dict_len = if hdr.independent_blocks {
-                    0
-                } else {
-                    (block_dst - frame_out_start).min(MAX_DICT_SIZE)
-                };
-                let block_out_len = lz4_block_uncompressed_len(block, hdr.max_block_size, dict_len)
-                    .ok_or_else(|| err("LZ4 corrupt block"))?;
-                frame_written = frame_written
-                    .checked_add(block_out_len as u64)
-                    .ok_or_else(|| err("LZ4 block size overflow"))?;
-                if let Some(expected_len) = hdr.content_size {
-                    if frame_written > expected_len {
-                        return Err(err("LZ4 content size mismatch"));
-                    }
+                (out.len() - frame_out_start).min(MAX_DICT_SIZE)
+            };
+            let block_out_len = if uncompressed {
+                if block.is_empty() {
+                    continue;
                 }
-                total_written = total_written
-                    .checked_add(block_out_len as u64)
-                    .filter(|&n| n <= max_total)
-                    .ok_or_else(|| err("LZ4 block size overflow"))?;
-                let new_len = block_dst
-                    .checked_add(block_out_len)
-                    .filter(|&n| n <= isize::MAX as usize)
-                    .ok_or_else(|| err("LZ4 block size overflow"))?;
-                out.try_reserve(block_out_len)
-                    .map_err(|_| err("LZ4 output allocation failed"))?;
+                block.len()
+            } else {
+                lz4_block_uncompressed_len(block, hdr.max_block_size, dict_len)
+                    .ok_or_else(|| err("LZ4 corrupt block"))?
+            };
+
+            frame_written = frame_written
+                .checked_add(block_out_len as u64)
+                .ok_or_else(|| err("LZ4 block size overflow"))?;
+            if let Some(expected_len) = hdr.content_size {
+                if frame_written > expected_len {
+                    return Err(err("LZ4 content size mismatch"));
+                }
+            }
+            total_written = total_written
+                .checked_add(block_out_len as u64)
+                .filter(|&n| n <= max_total)
+                .ok_or_else(|| err("LZ4 block size overflow"))?;
+            let block_dst = out.len();
+            let new_len = block_dst
+                .checked_add(block_out_len)
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(|| err("LZ4 block size overflow"))?;
+            out.try_reserve(block_out_len)
+                .map_err(|_| err("LZ4 output allocation failed"))?;
+
+            if uncompressed {
+                debug_assert!(new_len <= isize::MAX as usize);
+                out.extend_from_slice(block);
+            } else {
                 out.resize(new_len, 0);
                 let (prev, target) = out.split_at_mut(block_dst);
                 let dict = if dict_len == 0 {
@@ -616,31 +594,53 @@ fn decompress_lz4_frames_inner(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::io::Read;
+
+    use lz4_flex::frame::{BlockMode, BlockSize, FrameDecoder, FrameInfo};
 
     use super::*;
+    use crate::test_support::{encode_lz4_frame, raw_lz4_frame};
+
+    fn compress_lz4(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        compress(&mut out, data, CompressionType::LZ4);
+        out
+    }
+
+    fn decompress_lz4(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        decompress_slice(&mut out, data, CompressionType::LZ4).unwrap();
+        out
+    }
+
+    fn decode_ref(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        FrameDecoder::new(data).read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn corrupt_second_block(frame: &[u8], hdr_len: usize) -> (Vec<u8>, usize) {
+        let b1_raw = u32::from_le_bytes(frame[hdr_len..hdr_len + 4].try_into().unwrap());
+        let b1_len = (b1_raw & !BLOCK_UNCOMPRESSED_SIZE_BIT) as usize;
+        let b2_off = hdr_len + 4 + b1_len;
+        let mut corrupt = frame.to_vec();
+        corrupt[b2_off..b2_off + 4].copy_from_slice(&0x0000_FFFFu32.to_le_bytes());
+        (corrupt, b2_off)
+    }
 
     #[test]
     fn decompress_slice_matches_frame_decoder_for_empty_small_and_multi_block() {
         // Empty payload
-        let mut empty_compressed = Vec::new();
-        compress(&mut empty_compressed, b"", CompressionType::LZ4);
+        let empty_compressed = compress_lz4(b"");
         assert_eq!(lz4_frame_is_non_empty_fast(&empty_compressed), Some(false));
-        let mut out = Vec::new();
-        decompress_slice(&mut out, &empty_compressed, CompressionType::LZ4).unwrap();
-        assert!(out.is_empty());
-        let mut dec = lz4_flex::frame::FrameDecoder::new(empty_compressed.as_slice());
-        let mut ref_out = Vec::new();
-        std::io::Read::read_to_end(&mut dec, &mut ref_out).unwrap();
-        assert!(ref_out.is_empty());
+        assert!(decompress_lz4(&empty_compressed).is_empty());
+        assert!(decode_ref(&empty_compressed).is_empty());
 
         // Small compressible payload
         let small = b"hello world ".repeat(100);
-        let mut small_compressed = Vec::new();
-        compress(&mut small_compressed, &small, CompressionType::LZ4);
+        let small_compressed = compress_lz4(&small);
         assert_eq!(lz4_frame_is_non_empty_fast(&small_compressed), Some(true));
-        let mut out = Vec::new();
-        decompress_slice(&mut out, &small_compressed, CompressionType::LZ4).unwrap();
+        let out = decompress_lz4(&small_compressed);
         assert_eq!(out, small);
         assert_eq!(out.capacity(), small.len());
 
@@ -652,15 +652,9 @@ mod tests {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
             mixed.push((s >> 56) as u8);
         }
-        let mut mixed_compressed = Vec::new();
-        compress(&mut mixed_compressed, &mixed, CompressionType::LZ4);
-        let mut dec = lz4_flex::frame::FrameDecoder::new(mixed_compressed.as_slice());
-        let mut ref_mixed = Vec::new();
-        std::io::Read::read_to_end(&mut dec, &mut ref_mixed).unwrap();
-        assert_eq!(ref_mixed, mixed);
-        let mut dec2 = Vec::new();
-        decompress_slice(&mut dec2, &mixed_compressed, CompressionType::LZ4).unwrap();
-        assert_eq!(dec2, mixed);
+        let mixed_compressed = compress_lz4(&mixed);
+        assert_eq!(decode_ref(&mixed_compressed), mixed);
+        assert_eq!(decompress_lz4(&mixed_compressed), mixed);
 
         // Multi-block payload (Max64KB) mixing compressible runs and incompressible PRNG chunks
         let mut multi = Vec::with_capacity(150 * 1024 + 123);
@@ -670,19 +664,16 @@ mod tests {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             multi.push((state >> 56) as u8);
         }
-        let mut multi_compressed = Vec::new();
-        {
-            let info =
-                lz4_flex::frame::FrameInfo::new().block_size(lz4_flex::frame::BlockSize::Max64KB);
-            let mut enc =
-                lz4_flex::frame::FrameEncoder::with_frame_info(info, &mut multi_compressed);
-            enc.write_all(&multi).unwrap();
-            enc.finish().unwrap();
-        }
+        let multi_compressed =
+            encode_lz4_frame(FrameInfo::new().block_size(BlockSize::Max64KB), &multi);
         assert_eq!(lz4_frame_is_non_empty_fast(&multi_compressed), Some(true));
         let mut out = Vec::new();
         assert!(matches!(
-            try_decompress_independent_lz4_frame(&mut out, &multi_compressed),
+            try_decompress_independent_lz4_frame_with_limit(
+                &mut out,
+                &multi_compressed,
+                isize::MAX as u64,
+            ),
             FastLz4Result::Decoded
         ));
         assert_eq!(out, multi);
@@ -693,22 +684,17 @@ mod tests {
     fn decompress_slice_handles_linked_and_corrupt_frames_via_fallback() {
         let mut payload = b"linked-mode-payload-".repeat(4000);
         payload.extend(b"second-64k-window-backref-".repeat(2000));
-        let mut linked = Vec::new();
-        {
-            let info = lz4_flex::frame::FrameInfo::new()
-                .block_size(lz4_flex::frame::BlockSize::Max64KB)
-                .block_mode(lz4_flex::frame::BlockMode::Linked)
+        let linked = encode_lz4_frame(
+            FrameInfo::new()
+                .block_size(BlockSize::Max64KB)
+                .block_mode(BlockMode::Linked)
                 .block_checksums(true)
                 .content_size(Some(payload.len() as u64))
-                .content_checksum(true);
-            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info, &mut linked);
-            enc.write_all(&payload).unwrap();
-            enc.finish().unwrap();
-        }
+                .content_checksum(true),
+            &payload,
+        );
         assert_eq!(lz4_frame_is_non_empty_fast(&linked), None);
-        let mut out = Vec::new();
-        decompress_slice(&mut out, &linked, CompressionType::LZ4).unwrap();
-        assert_eq!(out, payload);
+        assert_eq!(decompress_lz4(&linked), payload);
 
         // Concatenated frames (including skippable frame)
         let mut concat = Vec::new();
@@ -717,9 +703,7 @@ mod tests {
         concat.extend_from_slice(b"abc");
         compress(&mut concat, b"frame1-", CompressionType::LZ4);
         compress(&mut concat, b"frame2", CompressionType::LZ4);
-        let mut concat_out = Vec::new();
-        decompress_slice(&mut concat_out, &concat, CompressionType::LZ4).unwrap();
-        assert_eq!(concat_out, b"frame1-frame2");
+        assert_eq!(decompress_lz4(&concat), b"frame1-frame2");
 
         // Corrupt frame must still error cleanly
         let mut bad = Vec::new();
@@ -728,23 +712,15 @@ mod tests {
         // Multi-block frame where block 1 is valid non-empty but block 2 is corrupt
         // (or declared content_size mismatches): fast check must return None so
         // callers fall back to full decoding and report corruption.
-        let mut two_block = Vec::new();
-        {
-            let info = lz4_flex::frame::FrameInfo::new()
-                .block_size(lz4_flex::frame::BlockSize::Max64KB)
-                .content_size(Some(128 * 1024));
-            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info, &mut two_block);
-            enc.write_all(&vec![b'a'; 128 * 1024]).unwrap();
-            enc.finish().unwrap();
-        }
+        let two_block = encode_lz4_frame(
+            FrameInfo::new()
+                .block_size(BlockSize::Max64KB)
+                .content_size(Some(128 * 1024)),
+            &vec![b'a'; 128 * 1024],
+        );
         assert_eq!(lz4_frame_is_non_empty_fast(&two_block), Some(true));
-        // Locate block 2 header (header is 4 magic + 1 flg + 1 bd + 8 csize + 1 hc = 15 bytes)
-        let b1_raw = u32::from_le_bytes(two_block[15..19].try_into().unwrap());
-        let b1_len = (b1_raw & !BLOCK_UNCOMPRESSED_SIZE_BIT) as usize;
-        let b2_off = 19 + b1_len;
-        let mut corrupt_b2 = two_block.clone();
-        // Corrupt block 2 length to extend past EOF
-        corrupt_b2[b2_off..b2_off + 4].copy_from_slice(&0x0000_FFFFu32.to_le_bytes());
+        // Header is 4 magic + 1 flg + 1 bd + 8 csize + 1 hc = 15 bytes; corrupt block 2 length past EOF
+        let (corrupt_b2, b2_off) = corrupt_second_block(&two_block, 15);
         assert_eq!(lz4_frame_is_non_empty_fast(&corrupt_b2), None);
         let mut bad_out = b"prefix".to_vec();
         assert!(decompress_slice(&mut bad_out, &corrupt_b2, CompressionType::LZ4).is_err());
@@ -768,17 +744,7 @@ mod tests {
     #[test]
     fn rejects_oversized_content_size_header_without_oom() {
         for claimed_size in [u64::MAX, 1u64 << 30] {
-            let mut malformed = Vec::new();
-            let flg = FLG_SUPPORTED_VERSION_BITS | FLG_INDEPENDENT_BLOCKS | FLG_CONTENT_SIZE;
-            let bd = 4u8 << 4;
-            malformed.extend_from_slice(&LZ4F_MAGIC_NUMBER.to_le_bytes());
-            malformed.push(flg);
-            malformed.push(bd);
-            malformed.extend_from_slice(&claimed_size.to_le_bytes());
-            let hc = (xxhash_rust::xxh32::xxh32(&malformed[4..], 0) >> 8) as u8;
-            malformed.push(hc);
-            // 4-byte EndMark = 0 (total 19 bytes)
-            malformed.extend_from_slice(&0u32.to_le_bytes());
+            let malformed = raw_lz4_frame(Some(claimed_size), false, &[]);
             assert_eq!(malformed.len(), 19);
 
             let mut out = b"keep".to_vec();
@@ -789,21 +755,12 @@ mod tests {
         }
 
         // Subsequent valid round-trip must recover cleanly.
-        let mut compressed = Vec::new();
-        compress(
-            &mut compressed,
-            b"hello after malformed",
-            CompressionType::LZ4,
-        );
-        let mut ok_out = Vec::new();
-        decompress_slice(&mut ok_out, &compressed, CompressionType::LZ4).unwrap();
-        assert_eq!(ok_out, b"hello after malformed");
+        let compressed = compress_lz4(b"hello after malformed");
+        assert_eq!(decompress_lz4(&compressed), b"hello after malformed");
     }
 
     #[test]
     fn compresses_large_cross_64k_repetitive_payload_with_adaptive_block_tiers() {
-        use std::io::Read;
-
         // 48 KiB incompressible pattern repeated across block-size tiers:
         // 64 KiB independent blocks only compress 16 KiB of each 64 KiB slice before
         // resetting, whereas 1 MiB (960 KiB payload) and 4 MiB (> 1 MiB payload)
@@ -827,8 +784,7 @@ mod tests {
                 .flat_map(|s| s.iter().copied())
                 .collect();
 
-            let mut compressed = Vec::new();
-            compress(&mut compressed, &raw, CompressionType::LZ4);
+            let compressed = compress_lz4(&raw);
             assert_eq!(compressed[5], expected_bd);
             if repeats >= 20 {
                 assert!(
@@ -839,15 +795,8 @@ mod tests {
                 );
             }
 
-            let mut fast_out = Vec::new();
-            decompress_slice(&mut fast_out, &compressed, CompressionType::LZ4).unwrap();
-            assert_eq!(fast_out, raw);
-
-            let mut ref_out = Vec::new();
-            lz4_flex::frame::FrameDecoder::new(compressed.as_slice())
-                .read_to_end(&mut ref_out)
-                .unwrap();
-            assert_eq!(ref_out, raw);
+            assert_eq!(decompress_lz4(&compressed), raw);
+            assert_eq!(decode_ref(&compressed), raw);
         }
     }
 
@@ -855,61 +804,19 @@ mod tests {
     fn decompress_slice_handles_empty_uncompressed_block_and_enforces_limits_without_oom() {
         // 1. LZ4-spec-valid `0x8000_0000` (0-byte uncompressed block), both fast path and checksummed fallback.
         for block_checksums in [false, true] {
-            let flg = FLG_SUPPORTED_VERSION_BITS
-                | FLG_INDEPENDENT_BLOCKS
-                | if block_checksums {
-                    FLG_BLOCK_CHECKSUMS
-                } else {
-                    0
-                };
-            let bd = 4u8 << 4;
-            let mut frame = Vec::new();
-            frame.extend_from_slice(&LZ4F_MAGIC_NUMBER.to_le_bytes());
-            frame.push(flg);
-            frame.push(bd);
-            frame.push((xxhash_rust::xxh32::xxh32(&[flg, bd], 0) >> 8) as u8);
-            frame.extend_from_slice(&BLOCK_UNCOMPRESSED_SIZE_BIT.to_le_bytes());
-            if block_checksums {
-                frame.extend_from_slice(&xxhash_rust::xxh32::xxh32(&[], 0).to_le_bytes());
-            }
-            frame.extend_from_slice(&0u32.to_le_bytes());
+            let frame = raw_lz4_frame(None, block_checksums, &[(BLOCK_UNCOMPRESSED_SIZE_BIT, &[])]);
             if !block_checksums {
                 assert_eq!(lz4_frame_is_non_empty_fast(&frame), Some(false));
             }
-            let mut out = Vec::new();
-            decompress_slice(&mut out, &frame, CompressionType::LZ4).unwrap();
-            assert!(out.is_empty());
+            assert!(decompress_lz4(&frame).is_empty());
         }
 
         // 2. Small declared `content_size = Some(4)` followed by 256 KiB of data must fail before allocating > 4 bytes.
         for block_checksums in [false, true] {
             let payload_block = vec![b'z'; 64 * 1024];
             let compressed_block = lz4_flex::block::compress(&payload_block);
-            let flg = FLG_SUPPORTED_VERSION_BITS
-                | FLG_INDEPENDENT_BLOCKS
-                | FLG_CONTENT_SIZE
-                | if block_checksums {
-                    FLG_BLOCK_CHECKSUMS
-                } else {
-                    0
-                };
-            let bd = 4u8 << 4;
-            let mut malformed = Vec::new();
-            malformed.extend_from_slice(&LZ4F_MAGIC_NUMBER.to_le_bytes());
-            malformed.push(flg);
-            malformed.push(bd);
-            malformed.extend_from_slice(&4u64.to_le_bytes());
-            malformed.push((xxhash_rust::xxh32::xxh32(&malformed[4..], 0) >> 8) as u8);
-            for _ in 0..4 {
-                malformed.extend_from_slice(&(compressed_block.len() as u32).to_le_bytes());
-                malformed.extend_from_slice(&compressed_block);
-                if block_checksums {
-                    malformed.extend_from_slice(
-                        &xxhash_rust::xxh32::xxh32(&compressed_block, 0).to_le_bytes(),
-                    );
-                }
-            }
-            malformed.extend_from_slice(&0u32.to_le_bytes());
+            let block = (compressed_block.len() as u32, compressed_block.as_slice());
+            let malformed = raw_lz4_frame(Some(4), block_checksums, &[block, block, block, block]);
 
             let mut out = Vec::new();
             let err = decompress_slice(&mut out, &malformed, CompressionType::LZ4).unwrap_err();
@@ -919,14 +826,10 @@ mod tests {
 
         // 3. Independent frame corrupt in block 2 returns Corrupt directly from fast path without fallback allocation,
         // and both fast path & fallback cleanly enforce `max_total` without OOM/panic.
-        let mut two_block = Vec::new();
-        {
-            let info =
-                lz4_flex::frame::FrameInfo::new().block_size(lz4_flex::frame::BlockSize::Max64KB);
-            let mut enc = lz4_flex::frame::FrameEncoder::with_frame_info(info, &mut two_block);
-            enc.write_all(&vec![b'x'; 128 * 1024]).unwrap();
-            enc.finish().unwrap();
-        }
+        let two_block = encode_lz4_frame(
+            FrameInfo::new().block_size(BlockSize::Max64KB),
+            &vec![b'x'; 128 * 1024],
+        );
         let mut out_fast = Vec::new();
         assert!(matches!(
             try_decompress_independent_lz4_frame_with_limit(&mut out_fast, &two_block, 100 * 1024),
@@ -941,14 +844,14 @@ mod tests {
         assert!(matches!(err, LoroError::DecodeError(_)));
         assert!(out_fallback.is_empty());
 
-        let b1_len = (u32::from_le_bytes(two_block[7..11].try_into().unwrap())
-            & !BLOCK_UNCOMPRESSED_SIZE_BIT) as usize;
-        let b2_off = 11 + b1_len;
-        let mut corrupt_b2 = two_block;
-        corrupt_b2[b2_off..b2_off + 4].copy_from_slice(&0x0000_FFFFu32.to_le_bytes());
+        let (corrupt_b2, _) = corrupt_second_block(&two_block, 7);
         let mut out_corrupt = Vec::new();
         assert!(matches!(
-            try_decompress_independent_lz4_frame(&mut out_corrupt, &corrupt_b2),
+            try_decompress_independent_lz4_frame_with_limit(
+                &mut out_corrupt,
+                &corrupt_b2,
+                isize::MAX as u64,
+            ),
             FastLz4Result::Corrupt(_)
         ));
         assert_eq!(out_corrupt.capacity(), 0);

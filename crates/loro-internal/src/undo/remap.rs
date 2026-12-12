@@ -27,13 +27,13 @@
 //! read from history and added to the stacks before the next step
 //! (`UndoManager::catch_up`), so it is included too.
 
-use loro_common::{ContainerID, HasIdSpan, IdSpan};
 use loro_common::FxHashMap;
+use loro_common::{ContainerID, HasIdSpan, IdSpan};
 
 use super::DiffBatch;
 use crate::{
     delta::TreeExternalDiff, event::Diff, handler::ValueOrHandler, state::DocState, LoroDoc,
-    LoroValue, TreeParentId,
+    TreeParentId,
 };
 
 /// Whether `cid` is deleted. Asked without the dead-container cache: a step
@@ -218,10 +218,10 @@ impl<'a> ContainerView<'a> {
         }
         let mut state = doc.state.lock();
         let state = &mut *state;
-        let value = |this: &mut Self, state: &mut DocState, v: &ValueOrHandler| match v {
-            ValueOrHandler::Value(LoroValue::Container(c)) => this.cover(state, c),
-            ValueOrHandler::Handler(h) => this.cover(state, &h.id()),
-            ValueOrHandler::Value(_) => {}
+        let value = |this: &mut Self, state: &mut DocState, v: &ValueOrHandler| {
+            if let Some(cid) = v.container_id() {
+                this.cover(state, &cid);
+            }
         };
         for (cid, d) in diff.cid_to_events.iter() {
             self.cover(state, cid);
