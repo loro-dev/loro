@@ -196,3 +196,91 @@ macro_rules! undo_edit_in_recreated_child {
 
 undo_edit_in_recreated_child!(undo_edit_in_recreated_list_child, LoroList);
 undo_edit_in_recreated_child!(undo_edit_in_recreated_movable_list_child, LoroMovableList);
+
+#[test]
+fn undo_on_copy_ignores_hidden_prefix_deletion() {
+    undo_on_copy(2, true, false);
+}
+
+#[test]
+fn undo_on_copy_ignores_hidden_prefix_insertion() {
+    undo_on_copy(2, false, false);
+}
+
+#[test]
+fn undo_at_end_of_copy_ignores_hidden_prefix_insertion() {
+    undo_on_copy(3, false, false);
+}
+
+#[test]
+fn undo_on_copy_after_detached_import() {
+    undo_on_copy(3, false, true);
+}
+
+fn undo_on_copy(at: usize, delete: bool, detached: bool) {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).unwrap();
+    let list = doc.get_movable_list("list");
+    let original = list
+        .insert_container(0, LoroMap::new())
+        .unwrap()
+        .insert_container("text", LoroText::new())
+        .unwrap();
+    original.insert(0, "abc").unwrap();
+    doc.commit();
+    let remote = doc.fork();
+    remote.set_peer_id(2).unwrap();
+
+    let mut undo = UndoManager::new(&doc);
+    undo.set_merge_interval(0);
+    original.insert(at, "X").unwrap();
+    doc.commit();
+    list.delete(0, 1).unwrap();
+    doc.commit();
+
+    let remote_text = remote.get_text(original.id());
+    if delete {
+        remote_text.delete(0, 1).unwrap();
+    } else {
+        remote_text.insert(0, "Z").unwrap();
+    }
+    remote.commit();
+    if detached {
+        undo.pause();
+        doc.detach();
+    }
+    doc.import(&remote.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
+        .unwrap();
+    if detached {
+        doc.try_checkout_to_latest().unwrap();
+        undo.resume();
+    }
+
+    assert!(undo.undo().unwrap());
+    let copy = list
+        .get(0)
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_map()
+        .unwrap()
+        .get("text")
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    assert_ne!(copy.id(), original.id());
+    let before = if at == 3 { "abcX" } else { "abXc" };
+    assert_eq!(copy.to_string(), before);
+    assert!(undo.undo().unwrap());
+    assert_eq!(copy.to_string(), "abc");
+    assert!(undo.redo().unwrap());
+    assert_eq!(copy.to_string(), before);
+    let hidden = if delete {
+        before[1..].to_owned()
+    } else {
+        format!("Z{before}")
+    };
+    assert_eq!(original.to_string(), hidden);
+}

@@ -89,7 +89,7 @@ impl DocState {
         &mut self,
         mut idx: ContainerIdx,
         mut visited: Option<&mut SmallVec<[ContainerIdx; 4]>>,
-        mut stop_on_broken: impl FnMut(&ContainerID) -> bool,
+        mut stop_on_broken: impl FnMut(&ContainerID, ContainerType) -> bool,
     ) -> ParentChainWalk {
         let mut passes_mergeable = false;
         loop {
@@ -111,7 +111,7 @@ impl DocState {
                     passes_mergeable,
                 };
             };
-            if stop_on_broken(&id) && !self.contains_logical_child(parent, &id) {
+            if stop_on_broken(&id, parent.get_type()) && !self.contains_logical_child(parent, &id) {
                 return ParentChainWalk {
                     outcome: ParentChainOutcome::BrokenAt(parent),
                     passes_mergeable,
@@ -125,7 +125,7 @@ impl DocState {
     /// back with its own id. The same walk as [`Self::is_deleted`], reading
     /// and writing no cache.
     pub(crate) fn presence(&mut self, idx: ContainerIdx) -> Presence {
-        let walk = self.walk_parent_chain(idx, None, |_| true);
+        let walk = self.walk_parent_chain(idx, None, |_, _| true);
         match walk.outcome {
             ParentChainOutcome::TopLevelRoot => Presence::Alive,
             ParentChainOutcome::Detached => Presence::Hidden,
@@ -152,7 +152,7 @@ impl DocState {
         // Parent chains are shallow (depth 1 for a root container), so inline
         // storage avoids a heap allocation on this per-op check.
         let mut visited: SmallVec<[ContainerIdx; 4]> = SmallVec::new();
-        let walk = self.walk_parent_chain(idx, Some(&mut visited), |_| true);
+        let walk = self.walk_parent_chain(idx, Some(&mut visited), |_, _| true);
         let is_deleted = walk.outcome != ParentChainOutcome::TopLevelRoot;
 
         // Every container on the walked chain shares the answer: below the

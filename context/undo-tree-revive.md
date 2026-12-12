@@ -1,6 +1,6 @@
 # Undo of Tree Deletions: Bringing a Subtree Back As It Is
 
-Verified against code 2026-12-11. Issues: loro-dev/loro#1361, #1383.
+Verified against code 2026-12-12. Issues: loro-dev/loro#1361, #1383.
 
 A deleted tree node is only moved under the deleted root. The state keeps its
 id, its metadata map, the containers in it and its children. So undoing a
@@ -82,9 +82,15 @@ for that text, so the subscriber diff still omits it. Undo needs the actual
 change to shift the inverse of typing `X` after `abc`: the node comes back
 with the text it has now, not the text it had when the step was recorded.
 
-`DocState::diffs_to_event` keeps changes to hidden, revivable containers
-separately from the public diff. The undo manager includes them in its
-local checkpoint's affected containers and in the later changes it rebases
+`DocState::diffs_to_event` keeps hidden changes separately from the public
+diff when undo retains the state. `undo_retains_hidden_state` checks the
+whole parent chain: every missing edge must be a tree node or mergeable
+marker. A removed movable-list element can be revived by a peer, but undo
+of its removal creates a fresh copy from the deletion step. A later edit
+to the hidden original must not shift positions in that copy.
+
+For retained state, the undo manager includes hidden changes in its local
+checkpoint's affected containers and in the later changes it rebases
 against, including when catching up from a missed event. It does not add
 them to the batch being applied. A permanently removed ordinary map/list
 child is still not considered a hidden container.

@@ -2846,7 +2846,7 @@ impl DocState {
                         .then(Vec::new)
                     });
                     if path.is_some()
-                        || (track_hidden && self.presence(container_diff.idx) == Presence::Hidden)
+                        || (track_hidden && self.undo_retains_hidden_state(container_diff.idx))
                     {
                         containers.insert(
                             container_diff.idx,
@@ -2972,8 +2972,20 @@ impl DocState {
     /// A missing mergeable marker can return at the same id. A broken normal
     /// edge instead requires recreation, whose full state supplies its edits.
     fn is_hidden_only_by_mergeable_edges(&mut self, idx: ContainerIdx) -> bool {
-        self.walk_parent_chain(idx, None, |id| !id.is_mergeable())
+        self.walk_parent_chain(idx, None, |id, _| !id.is_mergeable())
             .outcome
+            == ParentChainOutcome::TopLevelRoot
+    }
+
+    /// Tree moves and mergeable markers bring back the same state. A
+    /// removed movable-list child can also be revived by a peer, but undo
+    /// creates a copy from the deletion step. Edits to the hidden original
+    /// must not shift positions on that copy. Check every ancestor.
+    fn undo_retains_hidden_state(&mut self, idx: ContainerIdx) -> bool {
+        self.walk_parent_chain(idx, None, |id, parent| {
+            !id.is_mergeable() && parent != ContainerType::Tree
+        })
+        .outcome
             == ParentChainOutcome::TopLevelRoot
     }
 
