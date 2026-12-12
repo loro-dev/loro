@@ -21,8 +21,8 @@
 //!
 //! A step that follows a copy is rebased over the changes its undo stack
 //! recorded for the container it writes: the edits included in the copy,
-//! then the copy's ([`copy_recorded_changes`],
-//! [`ContainerView::later_as_the_step_meets_it`]). What reached the document
+//! then the copy's (`Stack::copy_recorded_changes`,
+//! [`ContainerView::rebase`]). What reached the document
 //! state without an event (an import while the document was detached) is
 //! read from history and added to the stacks before the next step
 //! (`UndoManager::catch_up`), so it is included too.
@@ -30,7 +30,7 @@
 use loro_common::FxHashMap;
 use loro_common::{ContainerID, HasIdSpan, IdSpan};
 
-use super::DiffBatch;
+use super::{DiffBatch, StepMode};
 use crate::{
     delta::TreeExternalDiff, event::Diff, handler::ValueOrHandler, state::DocState, LoroDoc,
     TreeParentId,
@@ -74,25 +74,6 @@ pub(crate) fn resolve<'a>(
     id
 }
 
-/// A step made `copies` (`original -> copy`): in `recorded`, the changes an
-/// undo stack row recorded, the copy inherits the original's changes up
-/// to removal. Later edits to a hidden movable-list original are excluded;
-/// what is recorded for the copy later composes onto it. The original keeps
-/// its entry, for a step that means the original once it is alive again.
-pub(crate) fn copy_recorded_changes(
-    copies: &[(ContainerID, ContainerID)],
-    recorded: &mut DiffBatch,
-) {
-    for (original, copy) in copies {
-        if recorded.cid_to_events.contains_key(copy) {
-            continue;
-        }
-        if let Some(diff) = recorded.changes_for_copy(original) {
-            recorded.upsert(copy.clone(), diff.clone());
-        }
-    }
-}
-
 /// One step's container remap: the stored entries it follows, then the ones
 /// it adds itself.
 ///
@@ -121,10 +102,6 @@ impl<'a> ContainerView<'a> {
     /// No earlier step recreated anything: every lookup is the id itself.
     pub(crate) fn follows_nothing(&self) -> bool {
         self.stored.is_empty()
-    }
-
-    pub(crate) fn needs_resolution(&self, later: Option<&DiffBatch>) -> bool {
-        !self.follows_nothing() || later.is_some_and(|d| d.before_hidden.is_some())
     }
 
     /// Follow `id`'s stored chain as far as the step does.
@@ -260,70 +237,34 @@ impl<'a> ContainerView<'a> {
         }
     }
 
-    /// The containers of `inverse` that the step follows to a copy, with the
-    /// copy.
-    pub(crate) fn followed(&self, inverse: &DiffBatch) -> Vec<(ContainerID, ContainerID)> {
-        if self.map.is_empty() {
-            return Vec::new();
-        }
-        inverse
-            .cid_to_events
-            .keys()
-            .filter_map(|cid| {
-                let copy = resolve(&self.map, cid);
-                (copy != cid).then(|| (cid.clone(), copy.clone()))
-            })
-            .collect()
-    }
-
-    /// `later`, the changes the stack recorded after the step, as the step's
-    /// inverse meets them. The inverse names originals, and both diffs are keyed by
-    /// container. For a container the step follows to a copy (`followed`),
-    /// what counts is `later`'s entry for the copy: it holds what happened to
-    /// the original up to removal ([`copy_recorded_changes`]) and to the
-    /// copy since. Changes to a revived original belong to that original
-    /// alone. An inverse that builds a new child must use that same
-    /// prefix too, or a write to the hidden original can drop a key
-    /// from the full map being copied.
-    pub(crate) fn later_as_the_step_meets_it(
-        &self,
+    /// Resolve once, on the latest state, before any writes. Each inverse
+    /// reads the history of its actual target. Save that same choice for
+    /// rebasing the stack over this step (see [`Self::onto_copies`]).
+    pub(crate) fn rebase(
+        &mut self,
         doc: &LoroDoc,
-        inverse: &DiffBatch,
-        later: &DiffBatch,
-    ) -> Option<DiffBatch> {
-        let mut result = None;
-        // Only inspect targets of this step. A remote move may already have
-        // revived an original since the stack row containing its edits closed.
-        for id in &inverse.order {
+        inverse: &mut DiffBatch,
+        later: Option<&DiffBatch>,
+        mode: StepMode,
+    ) -> Vec<(ContainerID, ContainerID)> {
+        self.cover_diff(doc, inverse);
+        let mut followed = Vec::new();
+        inverse.transform_inverse(|id, diff| {
             let target = resolve(&self.map, id);
-            let copying = later
-                .before_hidden
-                .as_ref()
-                .is_some_and(|map| map.contains_key(target))
-                && doc.arena.id_to_idx(target).is_some_and(|idx| {
-                    doc.state.lock().recovery(idx) == crate::state::Recovery::Movable
-                });
-            let changes = if copying {
-                later.changes_for_copy(target)
-            } else if target != id {
-                later.cid_to_events.get(target)
-            } else {
-                continue;
-            };
-            let batch = result.get_or_insert_with(|| later.clone());
-            match changes {
-                Some(diff) => batch.upsert(id.clone(), diff.clone()),
-                None => {
-                    batch.cid_to_events.remove(id);
-                }
+            if target != id {
+                followed.push((id.clone(), target.clone()));
             }
-        }
-        if let Some(batch) = &mut result {
-            batch
-                .order
-                .retain(|id| batch.cid_to_events.contains_key(id));
-        }
-        result
+            // A dry run must check ownership of every original map key.
+            // A later write on the original may not reach its copy.
+            if mode == StepMode::DryRun && matches!(diff, Diff::Map(_)) {
+                return None;
+            }
+            let later = later?;
+            // A peer's move may have revived the original after this row
+            // closed. Only a new copy excludes edits made while hidden.
+            later.changes_for_target(target, || doc.state.lock().needs_movable_copy(target))
+        });
+        followed
     }
 
     /// `inverse` keyed by the containers the step wrote: for rebasing the

@@ -563,3 +563,62 @@ fn undo_removal_keeps_map_keys_edited_on_the_hidden_original() {
     assert_eq!(list.get_deep_value().to_json_value(), json!([{"v": 1}]));
     assert_eq!(original.get_deep_value().to_json_value(), json!({"v": 3}));
 }
+
+#[test]
+fn undo_an_older_removal_after_the_revived_item_was_copied() {
+    for (detached, separate) in [(false, false), (true, false), (false, true), (true, true)] {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(1).unwrap();
+        let list = doc.get_movable_list("list");
+        list.insert(0, 1).unwrap();
+        let text = list.insert_container(1, LoroText::new()).unwrap();
+        text.insert(0, "abc").unwrap();
+        doc.commit();
+        let mut undo = UndoManager::new(&doc);
+        undo.set_merge_interval(0);
+        text.insert(2, "X").unwrap();
+        doc.commit();
+        let remote = doc.fork();
+        remote.set_peer_id(2).unwrap();
+        list.delete(1, 1).unwrap();
+        doc.commit();
+
+        remote.get_text(text.id()).delete(0, 1).unwrap();
+        remote.commit();
+        send(&remote, &doc);
+        if separate {
+            doc.get_map("m").insert("v", 1).unwrap();
+            doc.commit();
+        }
+        remote.get_movable_list("list").mov(1, 0).unwrap();
+        remote.commit();
+        if detached {
+            undo.pause();
+            doc.detach();
+        }
+        send(&remote, &doc);
+        if detached {
+            doc.try_checkout_to_latest().unwrap();
+            undo.resume();
+        }
+        assert_eq!(list.get_deep_value().to_json_value(), json!(["bXc", 1]));
+
+        list.delete(0, 1).unwrap();
+        doc.commit();
+        assert!(undo.undo().unwrap());
+        assert_eq!(list.get_deep_value().to_json_value(), json!(["bXc", 1]));
+        if separate {
+            assert!(undo.undo().unwrap());
+        }
+        // The earlier removal lost to the peer's move. Its target is now
+        // the live copy. Its full state must never be appended to the copy.
+        assert!(!undo.undo().unwrap());
+        assert_eq!(list.get_deep_value().to_json_value(), json!(["bXc", 1]));
+        assert!(undo.undo().unwrap());
+        assert_eq!(
+            list.get_deep_value().to_json_value(),
+            json!(["bc", 1]),
+            "detached={detached}, separate={separate}"
+        );
+    }
+}

@@ -416,7 +416,7 @@ fn keep_owned_map_keys(
         };
         // A recreated map needs every key. A retained map still has
         // winners, even when a deleted tree node hides it.
-        if state.recovery(idx) != crate::state::Recovery::Retained {
+        if !state.recovery(idx).keeps_state() {
             continue;
         }
         state.with_state(idx, |s| {
@@ -539,7 +539,7 @@ fn keep_owned_tree_positions(
         let Some(idx) = doc.arena.id_to_idx(resolve(container_remap, cid)) else {
             continue;
         };
-        let comes_back_whole = state.recovery(idx) != crate::state::Recovery::Retained;
+        let comes_back_whole = !state.recovery(idx).keeps_state();
         let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
             continue;
         };

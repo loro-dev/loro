@@ -49,7 +49,7 @@ pub(crate) struct ElementRemap {
     journal: Vec<(ContainerID, CompactIdLp, Option<CompactIdLp>)>,
     /// The containers the last successful step recreated (`original, copy`),
     /// until the undo manager has handed the copies their originals' remote
-    /// changes (`remap::copy_recorded_changes`).
+    /// changes (`Stack::copy_recorded_changes`).
     new_copies: Vec<(ContainerID, ContainerID)>,
 }
 
@@ -255,41 +255,6 @@ pub(crate) struct Scope {
 }
 
 pub(crate) type Scopes = FxHashMap<ContainerID, Scope>;
-
-/// Only inspect the elements named by this step, before undo temporarily
-/// checks out its history. A remote move may already have rescued a child.
-pub(crate) fn live_children(doc: &LoroDoc, scopes: &Scopes) -> FxHashSet<ContainerID> {
-    let mut live = FxHashSet::default();
-    if scopes.is_empty() {
-        return live;
-    }
-    let mut state = doc.state.lock();
-    for (cid, scope) in scopes {
-        let Some(idx) = doc.arena.id_to_idx(cid) else {
-            continue;
-        };
-        if state.is_deleted_uncached(idx) {
-            continue;
-        }
-        state.with_state(idx, |s| {
-            let list = s.as_movable_list_state().unwrap();
-            let visit = |id: &CompactIdLp| {
-                if let Some(LoroValue::Container(child)) = list.elements().get(id).map(|e| &e.value)
-                {
-                    if live_index_of_elem(list, *id).is_some() {
-                        live.insert(child.clone());
-                    }
-                }
-            };
-            if scope.full {
-                list.elements().keys().for_each(visit);
-            } else {
-                scope.ids.iter().for_each(visit);
-            }
-        });
-    }
-    live
-}
 
 /// Insert/move/set name elements directly. A deletion names list positions;
 /// resolve each position's insertion or move to its element, without walking
@@ -1249,11 +1214,12 @@ pub(crate) type Revivals = FxHashMap<ContainerID, (usize, Snapshot)>;
 /// delta keeps the values but cannot supply these ids after cloning its parent.
 pub(crate) fn capture_revivals(
     doc: &LoroDoc,
-    diff: &DiffBatch,
+    events: &[crate::DocDiff],
     span_index: usize,
     revivals: &mut Revivals,
 ) {
-    for (cid, diff) in diff.iter() {
+    for item in events.iter().flat_map(|event| &event.diff) {
+        let (cid, diff) = (&item.id, &item.diff);
         if cid.container_type() != loro_common::ContainerType::MovableList {
             continue;
         }

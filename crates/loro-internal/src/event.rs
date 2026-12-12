@@ -125,19 +125,9 @@ pub struct DiffEvent<'a> {
     pub event_meta: &'a DocDiff,
 }
 
-impl<'a> DiffEvent<'a> {
-    pub(crate) fn changes_for_undo(&self) -> Cow<'a, [&'a ContainerDiff]> {
-        if self.event_meta.hidden_changes.is_empty() {
-            Cow::Borrowed(self.events)
-        } else {
-            Cow::Owned(
-                self.events
-                    .iter()
-                    .copied()
-                    .chain(&self.event_meta.hidden_changes)
-                    .collect(),
-            )
-        }
+impl DocDiff {
+    pub(crate) fn changes_for_undo(&self) -> impl Iterator<Item = &ContainerDiff> {
+        self.diff.iter().chain(&self.hidden_changes)
     }
 }
 

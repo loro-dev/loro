@@ -39,6 +39,14 @@ over graceful degradation.
   `decide` runs once per step for every kind of target; `provenance.rs` holds a step's ops and the restore chains, and
   `txn.rs` `RestoreRecorder` logs what each undo op restores when it is written:
   [../../context/undo-log.md](../../context/undo-log.md), "Which ops an undo may revert".
+- Undo recovery invariant in `src/loro.rs` and `src/undo/remap.rs`: collect
+  identities at historical versions, then restore the current version before
+  selecting a target. A live original or copy receives only actual changes.
+  A new copy starts at removal. Record revivals even with no text edit.
+  Write visible marks before list removals and deferred marks after parent
+  recovery, before text positions change. See
+  [Which state comes back](../../context/undo-log.md#the-transform-still-picks-the-value)
+  and `crates/loro/tests/undo_deleted_containers.rs`.
 - `src/undo/remap.rs`: containers and list elements an earlier undo recreated
   are followed lazily (only while the original is dead, and only by older
   steps); nothing prunes them on import:

@@ -1,6 +1,6 @@
 # Undo/Redo of Text Styles Next to Collaborators' Edits
 
-Verified against code 2026-12-12.
+Verified against code 2026-12-13.
 
 ## Rule
 
@@ -20,10 +20,8 @@ on the character (`StyleValue::winner`: highest lamport, then peer):
 2. `step.contains(winner)`: the step's op is removed and the remaining ops
    decide: the key is set to the latest covering op outside the step, or to no
    style. This write is not left to the diff: it is a separate mark per range
-   and restored op (`StyleMark`, applied in the step's transaction by
-   `apply_style_marks` before native movable-list edits and the positional
-   diff, while the text is still reachable), and the diff's write of the key is
-   dropped. Each mark is applied with its restored op announced to the
+   and restored op (`StyleMark`). The step writes it in the same transaction
+   while the text is reachable and drops the diff's write of that key. Each mark is applied with its restored op announced to the
    transaction (`Transaction::with_restores`), so the `StyleStart` it writes is
    logged as restoring that op.
 3. Otherwise (another op of this peer is in effect): the diff's write stands.
@@ -33,13 +31,14 @@ on the character (`StyleValue::winner`: highest lamport, then peer):
    caught this).
 
 The text must be reachable when its marks are written. For live text,
-`apply_style_marks` runs before a native movable-list removal can hide it.
+`StyleWrites::apply_visible` consumes the plan before a native movable-list
+removal can hide the text. Only `DeferredStyles` can enter the next phase.
 For text under a deleted tree node or mergeable marker,
 `DocState::recovery` tells `restyle_text_diffs` that the text keeps its
 state. It checks the winning op while the text is hidden and defers writes
 until the parent returns. `apply_diff_with_movable_undo` checks reachability
-again and applies the marks just before the text's positional edits, in
-the same transaction. A fresh copy gets its own full content instead.
+again. `DeferredStyles::apply_before_edit` takes the marks once per text
+before its positions change, using the same transaction. A fresh copy gets its own full content instead.
 See [undo-log.md](undo-log.md), "Which state comes back".
 
 Why rule 2 writes separate marks: the delta rope joins adjacent retains with
@@ -101,7 +100,7 @@ exist on that text. Debug builds compare the windowed answer with the full walk
 converted to event positions (one tree query per boundary). The caller drops
 the kept keys from the diff's retains (`without_kept_keys`, over the sparse
 ranges) and applies the marks in the step's transaction
-(`apply_style_marks`). A mark that writes an op makes its `StyleStart` the new
+(`apply_marks`). A mark that writes an op makes its `StyleStart` the new
 winner on its range. That is the first op the mark emits, so it takes the
 restore the caller announced (`txn::RestoreRecorder`); a mark that writes
 nothing records nothing, and the log reaches `Provenance` only when the step
@@ -115,7 +114,7 @@ style ops: marks are never recorded (`txn.rs` `local_op_inverse_diff` returns
 ## Why not the positional transform
 
 The step's inverse is transformed against the composed remote diff
-(`undo::undo`, step 3) with `left_prior = true`, which keeps the inverse's
+(`DiffBatch::transform_inverse`) with `left_prior = true`, which keeps the inverse's
 attributes. Even with priority flipped, a positional delta cannot answer either
 question:
 

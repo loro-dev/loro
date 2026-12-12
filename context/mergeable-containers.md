@@ -223,7 +223,7 @@ There are two boundaries in the Rust implementation:
 
 - `DocState::diffs_to_event` keeps hidden changes for internal `Recording::changes_only`
   batches (undo/revert), provided every broken edge in the arena chain is
-  mergeable (`is_hidden_only_by_mergeable_edges`). Their paths are unused;
+  mergeable (`DocState::event_target` and `Recovery::Mergeable`). Their paths are unused;
   these batches are ordered by arena depth. A broken ordinary edge still
   omits the entry: its replacement receives full state under a fresh id.
   Public subscription events still omit unreachable containers.
