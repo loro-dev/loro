@@ -4109,8 +4109,12 @@ impl MapHandler {
     }
 
     pub fn get_last_editor(&self, key: &str) -> Option<PeerID> {
+        self.get_last_edit_id(key).map(|id| id.peer)
+    }
+
+    pub fn get_last_edit_id(&self, key: &str) -> Option<IdLp> {
         self.inner.with_attached_state(None, |state| {
-            state.as_map_state().unwrap().get_last_edit_peer(key)
+            state.as_map_state().unwrap().get_last_edit_id(key)
         })
     }
 }

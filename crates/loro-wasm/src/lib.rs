@@ -568,6 +568,7 @@ wasm_ts_types! {
     /// value is passed back into `getIndexOfElemId`.
     pub type JsIdLp = "ElemId";
     pub type JsIdLps = "ElemId[]";
+    pub type JsMapEditId = "{ peer: PeerID, lamport: number }";
     pub type JsRange = "{ start: number, end: number }";
     pub type JsTreeID = "TreeID";
     pub type JsParentTreeID = "TreeID | undefined";
@@ -2902,6 +2903,11 @@ delegate_wasm!(LoroMap {
     /// Get the peer id of the last editor on the given entry
     fn getLastEditor(&self, key: &str) -> Option<JsStrPeerID> =>
         self.handler.get_last_editor(key).map(peer_id_to_js);
+
+    /// Get the winning write, including a retained deletion. Its peer and
+    /// Lamport timestamp can be passed to `doc.getChangeAtLamport`.
+    fn getLastEditId(&self, key: &str) -> JsResult<Option<JsMapEditId>> =>
+        self.handler.get_last_edit_id(key).map(|id| idlp_to_js(&id).map(JsMapEditId::from)).transpose();
 });
 
 impl LoroMap {

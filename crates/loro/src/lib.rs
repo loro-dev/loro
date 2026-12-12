@@ -2183,6 +2183,11 @@ impl LoroMap {
         pub fn values(&self) -> impl Iterator<Item = ValueOrContainer> + '_ => self.handler.values().map(ValueOrContainer::from);
         /// Get the peer id of the last editor on the given entry
         pub fn get_last_editor(&self, key: &str) -> Option<PeerID>;
+
+        /// Returns the peer and Lamport timestamp of the winning write.
+        /// Retained deletions count as writes. A detached map or a key with
+        /// no retained write returns `None`.
+        pub fn get_last_edit_id(&self, key: &str) -> Option<IdLp>;
     }
 
     impl_ensure_mergeable! {

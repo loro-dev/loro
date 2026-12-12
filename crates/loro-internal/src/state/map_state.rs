@@ -1,6 +1,6 @@
 use std::sync::{Arc, Weak};
 
-use loro_common::{ContainerID, FxHashMap, IdLp, LoroResult, OrderedMap, OrderedMapIter, PeerID};
+use loro_common::{ContainerID, FxHashMap, IdLp, LoroResult, OrderedMap, OrderedMapIter};
 use smallvec::SmallVec;
 
 use crate::{
@@ -558,8 +558,8 @@ impl MapState {
     }
 
     #[inline]
-    pub fn get_last_edit_peer(&self, key: &str) -> Option<PeerID> {
-        self.map.get_str(key).map(|v| v.peer)
+    pub fn get_last_edit_id(&self, key: &str) -> Option<IdLp> {
+        self.map.get_str(key).map(|v| IdLp::new(v.peer, v.lamp))
     }
 }
 
