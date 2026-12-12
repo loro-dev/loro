@@ -56,6 +56,10 @@ pub struct DiffBatch {
     /// back: the node keeps its metadata. Never set together with `full_state`. See
     /// [`DiffBatchMode`].
     pub(crate) changes_only: bool,
+    /// Only on stack rows with edits to hidden movable-list children.
+    /// The original sees all edits. A copy starts with the edits up to
+    /// removal, which may be none. Keep that prefix until the row folds.
+    pub(crate) before_hidden: Option<Box<FxHashMap<ContainerID, Option<Diff>>>>,
 }
 
 /// How `LoroDoc::apply_diff` reads a batch's entries for containers that keep an id which
@@ -85,6 +89,7 @@ impl DiffBatch {
             order,
             full_state,
             changes_only: false,
+            before_hidden: None,
         }
     }
 
@@ -118,11 +123,18 @@ impl DiffBatch {
     ) -> Self {
         let mut map: FxHashMap<ContainerID, Diff> = Default::default();
         let mut order: Vec<ContainerID> = Vec::with_capacity(diff.len());
+        let mut before_hidden = None;
         for d in diff {
             for item in d.diff {
+                let original_only = item.original_only;
                 let Some((id, change)) = extract(item) else {
                     continue;
                 };
+                if original_only {
+                    before_hidden
+                        .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                        .insert(id.clone(), None);
+                }
                 let old = map.insert(id.clone(), change);
                 assert!(old.is_none(), "Duplicate container ID in diff events");
                 order.push(id);
@@ -133,6 +145,7 @@ impl DiffBatch {
             order,
             full_state: false,
             changes_only,
+            before_hidden,
         }
     }
 
@@ -161,6 +174,24 @@ impl DiffBatch {
             event.diff.append(&mut event.hidden_changes);
         }
         Self::from_changes(diff)
+    }
+
+    fn changes_for_copy(&self, id: &ContainerID) -> Option<&Diff> {
+        match self.before_hidden.as_ref().and_then(|map| map.get(id)) {
+            Some(prefix) => prefix.as_ref(),
+            None => self.cid_to_events.get(id),
+        }
+    }
+
+    fn record_visibility(&mut self, id: &ContainerID, original_only: bool) {
+        if original_only {
+            self.before_hidden
+                .get_or_insert_with(Default::default)
+                .entry(id.clone())
+                .or_insert_with(|| self.cid_to_events.get(id).cloned());
+        } else if let Some(prefixes) = &mut self.before_hidden {
+            prefixes.remove(id);
+        }
     }
 
     fn prepare_compose(&mut self, other: &Self) -> bool {
@@ -211,6 +242,25 @@ impl DiffBatch {
     ///
     /// If both batches are non-empty and exactly one of them is full-state.
     pub fn compose(&mut self, other: &Self) {
+        if self.before_hidden.is_some() || other.before_hidden.is_some() {
+            for id in &other.order {
+                match other.before_hidden.as_ref().and_then(|p| p.get(id)) {
+                    None => self.record_visibility(id, false),
+                    Some(None) => self.record_visibility(id, true),
+                    Some(Some(prefix)) => {
+                        let mut combined = self.cid_to_events.get(id).cloned();
+                        if let Some(diff) = &mut combined {
+                            diff.compose_ref(prefix);
+                        } else {
+                            combined = Some(prefix.clone());
+                        }
+                        self.before_hidden
+                            .get_or_insert_with(Default::default)
+                            .insert(id.clone(), combined);
+                    }
+                }
+            }
+        }
         self.compose_ref_with(other, Diff::compose_ref);
     }
 
@@ -299,6 +349,7 @@ impl DiffBatch {
         self.order.clear();
         self.full_state = false;
         self.changes_only = false;
+        self.before_hidden = None;
     }
 
     pub(crate) fn has_mixed_text_edits(&self) -> bool {
@@ -344,7 +395,18 @@ impl DiffBatch {
                 container_id_estimated_bytes(cid).saturating_add(diff.estimated_bytes())
             })
             .sum();
+        let prefixes = self.before_hidden.as_ref().map_or(0, |map| {
+            map.capacity() * (std::mem::size_of::<(ContainerID, Option<Diff>)>() + 8)
+                + map
+                    .iter()
+                    .map(|(cid, d)| {
+                        container_id_estimated_bytes(cid)
+                            + d.as_ref().map_or(0, Diff::estimated_bytes)
+                    })
+                    .sum::<usize>()
+        });
         order_bytes
+            .saturating_add(prefixes)
             .saturating_add(map_table_bytes)
             .saturating_add(entry_bytes)
     }
@@ -1791,6 +1853,7 @@ impl Stack {
         for e in diff {
             // Transform against what actually changed. A re-activated mergeable child's event
             // is its full state, but its content (and the undo items' positions in it) stayed.
+            remote_diff.record_visibility(&e.id, e.original_only);
             let Some(change) = e.change() else {
                 continue;
             };
@@ -2354,7 +2417,8 @@ impl UndoManager {
         let now = self.doc.state_frontiers();
         let read = |from: &Frontiers, to: &Frontiers| {
             Ok::<_, LoroError>(DiffBatch::from_changes_including_hidden(
-                self.doc.diff_events(from, to, true)?,
+                self.doc
+                    .diff_events(from, to, crate::state::Recording::History)?,
             ))
         };
         let seen = self.lock_inner().borrow().in_sync_with.clone();

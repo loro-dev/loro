@@ -149,10 +149,10 @@ Where it is decided:
 - Cursors of a popped item: `remap::resolve_live`, with the item's span.
 - The rebase of a step's inverse over the later changes its stack recorded uses, for a
   container the step follows, the copy's recorded changes, which start with
-  the original's from when the copy was made ([undo-log.md](undo-log.md),
+  the edits included in the copy ([undo-log.md](undo-log.md),
   "Rebased over what happened to the container the step writes").
   This excludes edits to the hidden original after removal: the new child
-  starts with the content at removal. See `DocState::undo_retains_hidden_state`
+  starts with the content at removal. See `DocState::recovery`
   and the `undo_on_copy` cases in `undo_deleted_containers.rs`.
 
 A checkout to an old version with detached editing is the same rule at work:

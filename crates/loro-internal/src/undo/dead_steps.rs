@@ -195,24 +195,20 @@ pub(crate) fn prepare_recorded_step<'a>(
                     last_event_a = Some(inverse.clone());
                 }
             }
-            if view.follows_nothing() {
+            if !view.needs_resolution(later) {
                 return None;
             }
             view.cover_diff(doc, inverse);
             followed = view.followed(inverse);
-            ContainerView::later_as_the_step_meets_it(&followed, later?)
+            view.later_as_the_step_meets_it(doc, inverse, later?)
         },
     );
     if mode == RecordedStepMode::DryRun {
         // Map keys are judged by rule 1 alone, on the inverse as it was before
-        // the rebase. The rebase drops every key the later changes wrote, and
-        // "wrote" includes the event of a container that came back (a remote move
-        // revived its list element or tree node): that event is the container's
-        // whole content, with this peer's own values in it. Undoing right then
-        // writes nothing, but once the container is deleted again the step means
-        // its copy and has an effect. So a key only counts as dead when another
-        // peer's op decides it now. Rule 1 on more keys than the step would
-        // write cannot keep fewer of them.
+        // the rebase. A later write may suppress the inverse on the original,
+        // while an undo on its copy would still have an effect. A key only
+        // counts as dead when another peer's op decides it now. Rule 1 on
+        // more keys than the step would write cannot keep fewer of them.
         for (cid, d) in maps {
             diff.upsert(cid, d);
         }

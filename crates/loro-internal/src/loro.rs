@@ -11,6 +11,7 @@ use crate::memory::{
     DEFAULT_GLOBAL_BLOCK_CACHE_BYTES,
 };
 use crate::pre_commit::{FirstCommitFromPeerCallback, FirstCommitFromPeerPayload};
+use crate::state::Recording;
 pub use crate::state::analyzer::{ContainerAnalysisInfo, DocAnalysis};
 use crate::sync::{AtomicBool, AtomicUsize};
 pub(crate) use crate::LoroDocInner;
@@ -1917,6 +1918,7 @@ impl LoroDoc {
             )
         } else {
             let (span_scopes, all_scopes) = crate::undo::movable_list::scopes(self, &spans)?;
+            let live = Arc::new(crate::undo::movable_list::live_children(self, &all_scopes));
             let inverse_lists = std::cell::RefCell::new(Vec::new());
             let revived_lists = std::cell::RefCell::new(Default::default());
             let placed_at_deps = std::cell::RefCell::new(FxHashMap::default());
@@ -1941,6 +1943,7 @@ impl LoroDoc {
                         inverse_index,
                         &span_scopes,
                         &all_scopes,
+                        &live,
                         &mut inverse_lists.borrow_mut(),
                         &mut revived_lists.borrow_mut(),
                         &mut placed_at_deps.borrow_mut(),
@@ -1949,7 +1952,7 @@ impl LoroDoc {
                 },
                 &mut |inverse, later| {
                     last_event_a = Some(inverse.clone());
-                    if view.follows_nothing() {
+                    if !view.needs_resolution(later) {
                         return None;
                     }
                     // Which copies the step follows is read from the latest
@@ -1962,10 +1965,7 @@ impl LoroDoc {
                     }
                     view.cover_diff(self, inverse);
                     followed_copies = view.followed(inverse);
-                    crate::undo::remap::ContainerView::later_as_the_step_meets_it(
-                        &followed_copies,
-                        later?,
-                    )
+                    view.later_as_the_step_meets_it(self, inverse, later?)
                 },
             );
             if checked_out.get() {
@@ -2052,8 +2052,12 @@ impl LoroDoc {
             let mut changes = DiffBatch::default();
             let replay_res: LoroResult<()> = (|| {
                 for (span, deps) in spans.iter() {
-                    let events =
-                        self.checkout_diff_events(deps, &span.id_last().into(), false, true)?;
+                    let events = self.checkout_diff_events(
+                        deps,
+                        &span.id_last().into(),
+                        false,
+                        Recording::History,
+                    )?;
                     changes.compose(&DiffBatch::from_changes(events));
                 }
                 Ok(())
@@ -2134,6 +2138,7 @@ impl LoroDoc {
                     true,
                     &mut movable_plans,
                     element_remap,
+                    decided.styles,
                 )
             } else {
                 Ok(())
@@ -2199,7 +2204,7 @@ impl LoroDoc {
         // TODO: test when the doc is readonly
         // TODO: test when the doc is detached but enabled editing
         let f = self.state_frontiers();
-        let diff = self.diff_events(&f, target, true)?;
+        let diff = self.diff_events(&f, target, Recording::Revert)?;
         // This doc kept the state of the mergeable children and of the tree nodes the
         // target re-activates, so apply their actual changes rather than the full states
         // `diff` reports.
@@ -2215,10 +2220,11 @@ impl LoroDoc {
     /// NOTE: This method will make the doc enter the **detached mode**.
     // FIXME: This method needs testing (no event should be emitted during processing this)
     pub fn diff(&self, a: &Frontiers, b: &Frontiers) -> LoroResult<DiffBatch> {
-        self.diff_events(a, b, false).map(|e| DiffBatch {
-            full_state: true,
-            ..DiffBatch::new(e)
-        })
+        self.diff_events(a, b, Recording::Events)
+            .map(|e| DiffBatch {
+                full_state: true,
+                ..DiffBatch::new(e)
+            })
     }
 
     /// Check out `from` -> `to`, recording changes-only events, and when
@@ -2232,6 +2238,7 @@ impl LoroDoc {
         inverse_index: Option<usize>,
         span_scopes: &[crate::undo::movable_list::Scopes],
         all_scopes: &crate::undo::movable_list::Scopes,
+        live: &Arc<FxHashSet<ContainerID>>,
         inverse_lists: &mut Vec<crate::undo::movable_list::Inverse>,
         revived_lists: &mut crate::undo::movable_list::Revivals,
         placed_at_deps: &mut FxHashMap<
@@ -2258,7 +2265,11 @@ impl LoroDoc {
                 })
                 .collect()
         });
-        self.begin_recording_diffs(true);
+        self.begin_recording_diffs(if inverse_index.is_some() {
+            Recording::Undo(live.clone())
+        } else {
+            Recording::History
+        });
         self._checkout_without_emitting(to, false, false).unwrap();
         for (cid, after) in after_lists {
             let i = inverse_index.unwrap();
@@ -2318,15 +2329,15 @@ impl LoroDoc {
         diff
     }
 
-    fn begin_recording_diffs(&self, changes_only: bool) {
+    fn begin_recording_diffs(&self, recording: Recording) {
         let mut state = self.state.lock();
         state.start_recording();
-        state.set_record_changes_only(changes_only);
+        state.set_recording(recording);
     }
 
     fn finish_recorded_diffs(state: &mut DocState) -> Vec<DocDiff> {
         let events = state.take_events();
-        state.set_record_changes_only(false);
+        state.set_recording(Recording::Events);
         state.stop_and_clear_recording();
         events
     }
@@ -2354,12 +2365,14 @@ impl LoroDoc {
         let mut ignored_revivals = FxHashMap::default();
         let mut placed_at_deps = FxHashMap::default();
         let mut checkout_form = None;
+        let live = Arc::new(crate::undo::movable_list::live_children(self, &all_scopes));
         let from_checkout = self.checkout_undo_span(
             &from,
             deps,
             Some(0),
             &span_scopes,
             &all_scopes,
+            &live,
             &mut checkout_lists,
             &mut ignored_revivals,
             &mut placed_at_deps,
@@ -2417,27 +2430,27 @@ impl LoroDoc {
         from: &Frontiers,
         to: &Frontiers,
         to_shrink_frontiers: bool,
-        changes_only: bool,
+        recording: Recording,
     ) -> LoroResult<Vec<DocDiff>> {
         self._checkout_without_emitting(from, to_shrink_frontiers, false)?;
-        self.begin_recording_diffs(changes_only);
+        self.begin_recording_diffs(recording);
         let checkout = self._checkout_without_emitting(to, to_shrink_frontiers, false);
         let mut state = self.state.lock();
         if let Err(err) = checkout {
-            state.set_record_changes_only(false);
+            state.set_recording(Recording::Events);
             state.stop_and_clear_recording();
             return Err(err);
         }
         Ok(Self::finish_recorded_diffs(&mut state))
     }
 
-    /// With `changes_only`, only [`DiffBatch::from_changes`] of the result is meaningful.
+    /// For internal recordings use [`DiffBatch::from_changes`] to read the actual edits.
     // Both callers return a `Result`, so a history that cannot be parsed is rejected here.
     pub(crate) fn diff_events(
         &self,
         a: &Frontiers,
         b: &Frontiers,
-        changes_only: bool,
+        recording: Recording,
     ) -> LoroResult<Vec<DocDiff>> {
         // Check whether a and b are valid before checkout so this returns a normal error
         // instead of panicking on shallow docs.
@@ -2452,7 +2465,7 @@ impl LoroDoc {
         let was_detached = self.is_detached();
         let old_frontiers = self.state_frontiers();
         let recording_guard = self.suspend_recording();
-        let result = self.checkout_diff_events(a, b, true, changes_only);
+        let result = self.checkout_diff_events(a, b, true, recording);
 
         // Always restore state regardless of whether diff calculation succeeded
         self._checkout_without_emitting(&old_frontiers, false, false)
@@ -2873,6 +2886,7 @@ impl LoroDoc {
             skip_unreachable,
             &mut Default::default(),
             &mut Default::default(),
+            Default::default(),
         )
     }
 
@@ -2883,6 +2897,7 @@ impl LoroDoc {
         skip_unreachable: bool,
         movable_plans: &mut FxHashMap<ContainerID, crate::undo::movable_list::Plan>,
         element_remap: &mut crate::undo::movable_list::ElementRemap,
+        mut styles: crate::undo::text_styles::StyleWrites,
     ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
@@ -2973,6 +2988,15 @@ impl LoroDoc {
                     containers: Box::new(vec![id]),
                 });
             };
+            // Hidden texts can now be reachable. Apply their marks in the
+            // same transaction, before positional edits change their ranges.
+            if let Some(marks) = styles.deferred.remove(&id) {
+                let mut guard = self.txn.lock();
+                let txn = guard.as_mut().ok_or_else(|| {
+                    LoroError::TransactionError("undo transaction is missing".into())
+                })?;
+                crate::undo::text_styles::apply_marks(self, txn, &id, &marks)?;
+            }
             let planned = plan.aligned.remove(&batch_id);
             let diff = if is_full_state {
                 match planned {

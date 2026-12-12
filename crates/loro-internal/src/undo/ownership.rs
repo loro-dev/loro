@@ -397,8 +397,8 @@ struct MapWrite {
 /// Rule 1 for map keys: drop each key whose winner the step does not own.
 /// Reads one state entry per key, on the container the write lands on: an
 /// earlier step may have recreated the diff's container as a copy, and
-/// another peer may have written the copy since. Containers that are deleted
-/// now are restored whole and skipped.
+/// another peer may have written the copy since. Only maps recreated from their
+/// full contents skip this check.
 fn keep_owned_map_keys(
     doc: &LoroDoc,
     diff: &mut DiffBatch,
@@ -414,10 +414,9 @@ fn keep_owned_map_keys(
         let Some(idx) = doc.arena.id_to_idx(resolve(container_remap, cid)) else {
             continue;
         };
-        // A deleted container (a removed child map, a deleted tree node's
-        // metadata) comes back whole: the step reverts the deletion it wrote,
-        // and the contents return with it, whoever wrote them.
-        if state.is_deleted_uncached(idx) {
+        // A recreated map needs every key. A retained map still has
+        // winners, even when a deleted tree node hides it.
+        if state.recovery(idx) != crate::state::Recovery::Retained {
             continue;
         }
         state.with_state(idx, |s| {
@@ -508,7 +507,7 @@ fn append_copies(doc: &LoroDoc, diff: &mut DiffBatch, copies: Vec<ContainerID>) 
 /// (context/undo-tree-revive.md). This peer's own later moves do not protect
 /// a node, and neither do a peer's edits of its metadata.
 ///
-/// A tree that is deleted now comes back whole, like a deleted map: the step
+/// A tree that is recreated comes back whole, like a recreated map: the step
 /// reverts the deletion it wrote and recreates every node, whoever placed it.
 ///
 /// Returns, per node the step puts back, the op whose placement that
@@ -540,7 +539,7 @@ fn keep_owned_tree_positions(
         let Some(idx) = doc.arena.id_to_idx(resolve(container_remap, cid)) else {
             continue;
         };
-        let comes_back_whole = state.is_deleted_uncached(idx);
+        let comes_back_whole = state.recovery(idx) != crate::state::Recovery::Retained;
         let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
             continue;
         };

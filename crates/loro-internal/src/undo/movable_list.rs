@@ -256,6 +256,41 @@ pub(crate) struct Scope {
 
 pub(crate) type Scopes = FxHashMap<ContainerID, Scope>;
 
+/// Only inspect the elements named by this step, before undo temporarily
+/// checks out its history. A remote move may already have rescued a child.
+pub(crate) fn live_children(doc: &LoroDoc, scopes: &Scopes) -> FxHashSet<ContainerID> {
+    let mut live = FxHashSet::default();
+    if scopes.is_empty() {
+        return live;
+    }
+    let mut state = doc.state.lock();
+    for (cid, scope) in scopes {
+        let Some(idx) = doc.arena.id_to_idx(cid) else {
+            continue;
+        };
+        if state.is_deleted_uncached(idx) {
+            continue;
+        }
+        state.with_state(idx, |s| {
+            let list = s.as_movable_list_state().unwrap();
+            let visit = |id: &CompactIdLp| {
+                if let Some(LoroValue::Container(child)) = list.elements().get(id).map(|e| &e.value)
+                {
+                    if live_index_of_elem(list, *id).is_some() {
+                        live.insert(child.clone());
+                    }
+                }
+            };
+            if scope.full {
+                list.elements().keys().for_each(visit);
+            } else {
+                scope.ids.iter().for_each(visit);
+            }
+        });
+    }
+    live
+}
+
 /// Insert/move/set name elements directly. A deletion names list positions;
 /// resolve each position's insertion or move to its element, without walking
 /// the live list. Trimmed positions retain the old full-state fallback.

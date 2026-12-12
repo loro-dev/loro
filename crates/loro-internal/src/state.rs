@@ -467,6 +467,65 @@ impl ChangedIdxSet {
     }
 }
 
+/// How a missing edge can bring a child back. A move by a peer can
+/// restore a movable-list original even after a local undo made a copy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Recovery {
+    Retained,
+    Movable,
+    Recreated,
+}
+
+impl Recovery {
+    fn child(parent: ContainerType, mergeable: bool) -> Self {
+        match parent {
+            ContainerType::Tree => Self::Retained,
+            ContainerType::MovableList => Self::Movable,
+            _ if mergeable => Self::Retained,
+            _ => Self::Recreated,
+        }
+    }
+}
+
+/// A change observed in history can revive a movable-list original.
+/// Applying an inverse only keeps the originals still present at the
+/// start of the step. Other children need their full content for a copy.
+#[derive(Default)]
+pub(crate) enum Recording {
+    #[default]
+    Events,
+    Revert,
+    History,
+    Undo(Arc<FxHashSet<ContainerID>>),
+}
+
+impl Recording {
+    fn changes_only(&self) -> bool {
+        !matches!(self, Self::Events)
+    }
+
+    fn retains(
+        &self,
+        recovery: Recovery,
+        by_import: bool,
+        arena: &SharedArena,
+        child: ContainerIdx,
+    ) -> bool {
+        match recovery {
+            Recovery::Retained => true,
+            Recovery::Recreated => false,
+            Recovery::Movable => match self {
+                Self::Events => by_import,
+                Self::History => true,
+                Self::Undo(live) => {
+                    !live.is_empty() && arena.idx_to_id(child).is_some_and(|id| live.contains(&id))
+                }
+                Self::Revert => false,
+            },
+        }
+    }
+}
+
 pub struct DocState {
     pub(super) peer: Arc<AtomicU64>,
 
@@ -498,10 +557,8 @@ pub struct DocState {
 
     dead_containers_cache: DeadContainersCache,
     alive_containers_cache: Option<AliveContainersCache>,
-    /// Set while recording for a caller that only uses actual changes
-    /// ([`crate::undo::DiffBatch::from_changes`]: revert, undo). Containers that keep their
-    /// state are then not revived at all, which skips building full states nobody reads.
-    record_changes_only: bool,
+    /// Which children keep their state in the batch we are recording.
+    recording: Recording,
     /// Stack of active local rollback scopes (`budget_base_scope` and nested
     /// `apply_diff` / `revert_to` scopes). See [`Self::begin_local_rollback`].
     local_rollback_stack: Vec<LocalRollbackJournal>,
@@ -841,7 +898,7 @@ impl DocState {
             observer_activity,
             dead_containers_cache: Default::default(),
             alive_containers_cache: None,
-            record_changes_only: false,
+            recording: Recording::Events,
             local_rollback_stack: Vec::new(),
             import_undo: None,
         }
@@ -1150,9 +1207,8 @@ impl DocState {
         });
         let mut to_revive_in_next_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
         let mut to_revive_in_this_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
-        // Revived containers that kept their id and state: a mergeable child re-activated by
-        // a container that is not itself revived, and what such a container holds. Their event
-        // still carries the full state; `KeptChange` records their actual change.
+        // A revived child that kept its identity reports full content to
+        // subscribers. KeptChange records the actual edit for undo.
         let mut kept: FxHashSet<ContainerIdx> = FxHashSet::default();
         let mut last_depth = 0;
         let len = diffs.len();
@@ -1248,38 +1304,27 @@ impl DocState {
                                     state.apply_diff_and_convert(internal_diff, ctx)
                                 };
                                 let arena = &self.arena;
-                                let changes_only = self.record_changes_only;
-                                // A tree `Create` names a node's metadata map, whose id
-                                // is the node's and whose state outlives the node being
-                                // deleted, or deleted and re-created by an import's diff
-                                // (loro-dev/loro#1310). A node that is new has no state
-                                // yet, or its own diff, which is then the change.
-                                // The same holds for a checkout whose diff is applied to
-                                // this doc as new ops (`record_changes_only`: undo,
-                                // `revert_to`): the node is moved back with the state it
-                                // has, so only what changed between the two versions is
-                                // applied to it. Its full state would overwrite what other
-                                // peers wrote while the node was deleted, which neither
-                                // version contains (loro-dev/loro#1361).
-                                let creates_tree_meta = (by_import || changes_only)
-                                    && matches!(external_diff, Diff::Tree(_));
+                                let changes_only = self.recording.changes_only();
+                                // Public events carry full contents. Undo also needs the
+                                // actual edits for children that keep their identities.
+                                let recording = &self.recording;
                                 trigger_on_new_container(
                                     &external_diff,
                                     |cid| {
-                                        if changes_only && !is_revived && is_mergeable(arena, cid) {
+                                        let mergeable = is_mergeable(arena, cid);
+                                        if changes_only && !is_revived && mergeable {
                                             // It keeps its state; its own diff (if any) is
                                             // its change.
                                             return;
                                         }
                                         to_revive_in_next_layer.insert(cid);
+                                        let recovery = Recovery::child(idx.get_type(), mergeable);
+                                        let retains =
+                                            || recording.retains(recovery, by_import, arena, cid);
                                         let keeps_state = if is_revived {
-                                            is_kept
-                                                && (!inserted.contains(&cid)
-                                                    || is_mergeable(arena, cid))
+                                            is_kept && (!inserted.contains(&cid) || retains())
                                         } else {
-                                            // A container that keeps its id re-activates a
-                                            // mergeable child at its deterministic cid.
-                                            creates_tree_meta || is_mergeable(arena, cid)
+                                            mergeable || ((by_import || changes_only) && retains())
                                         };
                                         if keeps_state {
                                             kept.insert(cid);
@@ -2034,8 +2079,8 @@ impl DocState {
         }
     }
 
-    pub(crate) fn set_record_changes_only(&mut self, on: bool) {
-        self.record_changes_only = on;
+    pub(crate) fn set_recording(&mut self, mode: Recording) {
+        self.recording = mode;
     }
 
     /// The container's current state as a full-state diff, the shape revival events use.
@@ -2775,6 +2820,7 @@ impl DocState {
                         diff: container_diff.diff.into_external().unwrap(),
                         is_unknown,
                         path,
+                        original_only: false,
                         kept: container_diff.kept,
                     }],
                     hidden_changes: Vec::new(),
@@ -2785,7 +2831,7 @@ impl DocState {
 
         let triggered_by = diffs[0].by;
         debug_assert!(diffs.iter().all(|x| x.by == triggered_by));
-        let track_hidden = self.record_changes_only
+        let track_hidden = self.recording.changes_only()
             || (triggered_by != EventTriggerKind::Checkout
                 && self
                     .doc
@@ -2804,23 +2850,30 @@ impl DocState {
         for diff in diffs {
             #[allow(clippy::unnecessary_to_owned)]
             for container_diff in diff.diff.into_owned() {
-                let Some((last_container_diff, last_kept, _)) =
+                let Some((last_container_diff, last_kept, _, _)) =
                     containers.get_mut(&container_diff.idx)
                 else {
                     // Undo/revert need actual changes even when the target
                     // version hides this container. These internal batches use
                     // container ids, not paths; public events still omit it.
                     let path = self.get_path(container_diff.idx).or_else(|| {
-                        (self.record_changes_only
+                        (self.recording.changes_only()
                             && self.is_hidden_only_by_mergeable_edges(container_diff.idx))
                         .then(Vec::new)
                     });
+                    let hidden =
+                        (path.is_none() && track_hidden).then(|| self.recovery(container_diff.idx));
                     if path.is_some()
-                        || (track_hidden && self.undo_retains_hidden_state(container_diff.idx))
+                        || matches!(hidden, Some(Recovery::Retained | Recovery::Movable))
                     {
                         containers.insert(
                             container_diff.idx,
-                            (container_diff.diff, container_diff.kept, path),
+                            (
+                                container_diff.diff,
+                                container_diff.kept,
+                                path,
+                                hidden == Some(Recovery::Movable),
+                            ),
                         );
                     } else {
                         // if we cannot find the path to the container, the container must be overwritten afterwards.
@@ -2868,7 +2921,7 @@ impl DocState {
         let mut hidden_changes = Vec::new();
         let mut diff: Vec<_> = containers
             .into_iter()
-            .filter_map(|(container, (diff, kept, path))| {
+            .filter_map(|(container, (diff, kept, path, original_only))| {
                 let idx = container;
                 let id = self.arena.get_container_id(idx).unwrap();
                 let is_unknown = id.is_unknown();
@@ -2879,6 +2932,7 @@ impl DocState {
                     idx,
                     diff: diff.into_external().unwrap(),
                     is_unknown,
+                    original_only,
                     path: path.unwrap_or_default(),
                     kept,
                 };
@@ -2896,7 +2950,7 @@ impl DocState {
 
         loro_common::compact_sort::sort_by_key(&mut diff, |x| {
             (
-                if self.record_changes_only {
+                if self.recording.changes_only() {
                     self.arena.get_depth(x.idx).map_or(0, |d| d.get() as usize)
                 } else {
                     x.path.len()
@@ -2947,16 +3001,25 @@ impl DocState {
             == ParentChainOutcome::TopLevelRoot
     }
 
-    /// Tree moves and mergeable markers bring back the same state. A
-    /// removed movable-list child can also be revived by a peer, but undo
-    /// creates a copy from the deletion step. Edits to the hidden original
-    /// must not shift positions on that copy. Check every ancestor.
-    fn undo_retains_hidden_state(&mut self, idx: ContainerIdx) -> bool {
-        self.walk_parent_chain(idx, None, |id, parent| {
-            !id.is_mergeable() && parent != ContainerType::Tree
-        })
-        .outcome
-            == ParentChainOutcome::TopLevelRoot
+    /// A copy of any ancestor means a copy of everything below it.
+    /// Live edges impose no restriction, even inside a movable list.
+    pub(crate) fn recovery(&mut self, idx: ContainerIdx) -> Recovery {
+        let mut result = Recovery::Retained;
+        let walk = self.walk_parent_chain(idx, None, |id, parent| {
+            match Recovery::child(parent, id.is_mergeable()) {
+                Recovery::Retained => false,
+                Recovery::Movable => {
+                    result = Recovery::Movable;
+                    false
+                }
+                Recovery::Recreated => true,
+            }
+        });
+        if walk.outcome == ParentChainOutcome::TopLevelRoot {
+            result
+        } else {
+            Recovery::Recreated
+        }
     }
 
     // The container may be overwritten, so it may return None.

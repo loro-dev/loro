@@ -63,9 +63,8 @@ undoes an item that also holds a later edit (two spans, so undo checks out).
 The name went back and the key was deleted, on every peer.
 
 `DocState::apply_diff` now treats the metadata map of each tree `Create` as
-kept (`creates_tree_meta`, `KeptChange`) for checkouts with
-`record_changes_only` too, which is what undo's `checkout_calc_diff` and
-`revert_to` use, as it already did for imports. `DiffBatch::from_changes` then
+kept (`Recovery::Retained`, `KeptChange`) for internal checkouts
+(`Recording::changes_only`) as well as imports. `DiffBatch::from_changes` then
 carries what changed in that map and in the containers below it between the
 two versions, and nothing when nothing did. Applied to the current state, that
 reverts the step's own edits and leaves everyone else's.
@@ -83,9 +82,8 @@ change to shift the inverse of typing `X` after `abc`: the node comes back
 with the text it has now, not the text it had when the step was recorded.
 
 `DocState::diffs_to_event` keeps hidden changes separately from the public
-diff when undo retains the state. `undo_retains_hidden_state` checks the
-whole parent chain: every missing edge must be a tree node or mergeable
-marker. A removed movable-list element can be revived by a peer, but undo
+diff. `DocState::recovery` checks the whole parent chain. A tree node
+or mergeable marker keeps its state if all ancestors keep theirs. A removed movable-list element can be revived by a peer, but undo
 of its removal creates a fresh copy from the deletion step. A later edit
 to the hidden original must not shift positions in that copy.
 

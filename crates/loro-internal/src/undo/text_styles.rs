@@ -50,12 +50,14 @@ pub(crate) struct StyleWrites {
     /// Per text (the container actually written, after `container_remap`),
     /// the marks that write values back.
     texts: Vec<(ContainerID, Vec<StyleMark>)>,
+    /// These texts retain their state, but their parent must return first.
+    pub(crate) deferred: FxHashMap<ContainerID, Vec<StyleMark>>,
 }
 
 impl StyleWrites {
     /// No mark to write.
     pub(crate) fn is_empty(&self) -> bool {
-        self.texts.is_empty()
+        self.texts.is_empty() && self.deferred.is_empty()
     }
 }
 
@@ -125,10 +127,11 @@ pub(crate) fn restyle_text_diffs(
         let Some(idx) = doc.arena.id_to_idx(target) else {
             continue;
         };
+        let hidden;
         let overrides = {
             let mut state = doc.state.lock();
-            // A deleted text keeps its state, but the step does not touch it.
-            if state.is_deleted_uncached(idx) {
+            hidden = state.is_deleted_uncached(idx);
+            if hidden && state.recovery(idx) != crate::state::Recovery::Retained {
                 continue;
             }
             state.with_state_mut(idx, |state| {
@@ -147,7 +150,16 @@ pub(crate) fn restyle_text_diffs(
         };
         kept.push((cid.clone(), overrides.keep));
         if !overrides.marks.is_empty() {
-            writes.texts.push((target.clone(), overrides.marks));
+            if hidden {
+                // The step may restore a style even when its positional diff
+                // is empty. Visit the text after the parent in either case.
+                if !diff.cid_to_events.contains_key(&cid) {
+                    diff.upsert(cid.clone(), Diff::Text(Default::default()));
+                }
+                writes.deferred.insert(target.clone(), overrides.marks);
+            } else {
+                writes.texts.push((target.clone(), overrides.marks));
+            }
         }
     }
     for (cid, keep) in kept {
@@ -169,24 +181,36 @@ pub(crate) fn apply_style_marks(
     writes: &StyleWrites,
 ) -> LoroResult<()> {
     for (cid, marks) in &writes.texts {
-        let Some(text) = doc
-            .get_handler(cid.clone())
-            .and_then(|h| h.into_text().ok())
-        else {
-            continue;
-        };
-        for m in marks {
-            txn.with_restores(Restores::value(m.restored), |txn| {
-                text.mark_with_txn(
-                    txn,
-                    m.start,
-                    m.end,
-                    m.key.clone(),
-                    m.value.clone(),
-                    PosType::Event,
-                )
-            })?;
-        }
+        apply_marks(doc, txn, cid, marks)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_marks(
+    doc: &LoroDoc,
+    txn: &mut Transaction,
+    cid: &ContainerID,
+    marks: &[StyleMark],
+) -> LoroResult<()> {
+    let Some(text) = doc
+        .get_handler(cid.clone())
+        .and_then(|h| h.into_text().ok())
+    else {
+        return Err(loro_common::LoroError::NotFoundError(
+            "undo text is missing".into(),
+        ));
+    };
+    for m in marks {
+        txn.with_restores(Restores::value(m.restored), |txn| {
+            text.mark_with_txn(
+                txn,
+                m.start,
+                m.end,
+                m.key.clone(),
+                m.value.clone(),
+                PosType::Event,
+            )
+        })?;
     }
     Ok(())
 }

@@ -147,7 +147,7 @@ full-state diff. So the mode is explicit:
   - Tree: by `TreeID` (create/move/delete).
   - Kept children become further full-state targets. A target with no entry is cleared.
 - **Revert and undo** apply `DiffBatch::from_changes` without alignment, recorded with
-  `record_changes_only` (an optimization that skips unused full states). Only the real
+  `Recording::changes_only` (an optimization that skips unused full states). Only the real
   difference is written, keeping char/element/`TreeID` identity.
 - **UndoManager** composes remote events with `ContainerDiff::change()`, so a peer can still
   undo its edit after a remote undo re-activates the child.
@@ -221,7 +221,7 @@ deterministic id, so a later ensure would bring the undone content back.
 
 There are two boundaries in the Rust implementation:
 
-- `DocState::diffs_to_event` keeps hidden changes for internal `record_changes_only`
+- `DocState::diffs_to_event` keeps hidden changes for internal `Recording::changes_only`
   batches (undo/revert), provided every broken edge in the arena chain is
   mergeable (`is_hidden_only_by_mergeable_edges`). Their paths are unused;
   these batches are ordered by arena depth. A broken ordinary edge still

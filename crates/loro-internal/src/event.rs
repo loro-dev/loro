@@ -28,6 +28,9 @@ pub struct ContainerDiff {
     pub(crate) idx: ContainerIdx,
     pub is_unknown: bool,
     pub diff: Diff,
+    /// Hidden by a movable-list removal. A move may revive this original,
+    /// but the fresh child created by undo starts at the removal.
+    pub(crate) original_only: bool,
     /// Set when `diff` is a full-state revival of a container that kept its id and state.
     pub(crate) kept: Option<KeptChange>,
 }

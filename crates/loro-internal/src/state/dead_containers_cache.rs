@@ -111,7 +111,7 @@ impl DocState {
                     passes_mergeable,
                 };
             };
-            if stop_on_broken(&id, parent.get_type()) && !self.contains_logical_child(parent, &id) {
+            if !self.contains_logical_child(parent, &id) && stop_on_broken(&id, parent.get_type()) {
                 return ParentChainWalk {
                     outcome: ParentChainOutcome::BrokenAt(parent),
                     passes_mergeable,

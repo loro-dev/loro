@@ -1,6 +1,6 @@
 # Undo/Redo of Text Styles Next to Collaborators' Edits
 
-Verified against code 2026-12-11.
+Verified against code 2026-12-12.
 
 ## Rule
 
@@ -31,6 +31,16 @@ on the character (`StyleValue::winner`: highest lamport, then peer):
    target such copies, which the original style ops do not cover, and only the
    positional diff knows them (`crates/loro/tests/large_text_time_travel.rs`
    caught this).
+
+The text must be reachable when its marks are written. For live text,
+`apply_style_marks` runs before a native movable-list removal can hide it.
+For text under a deleted tree node or mergeable marker,
+`DocState::recovery` tells `restyle_text_diffs` that the text keeps its
+state. It checks the winning op while the text is hidden and defers writes
+until the parent returns. `apply_diff_with_movable_undo` checks reachability
+again and applies the marks just before the text's positional edits, in
+the same transaction. A fresh copy gets its own full content instead.
+See [undo-log.md](undo-log.md), "Which state comes back".
 
 Why rule 2 writes separate marks: the delta rope joins adjacent retains with
 equal attributes, so one diff write over two ranges restoring the same value

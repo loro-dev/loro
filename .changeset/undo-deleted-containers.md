@@ -7,3 +7,5 @@ Fix UndoManager errors when undoing or redoing the removal of a movable-list chi
 Keep concurrent text deletions when undoing typing in a deleted tree node (#1383).
 
 Keep older edits in nested children undoable after repeated undo/redo of a parent deletion (#1396).
+
+Keep the original and its undo-created copy distinct when a remote move brings a movable-list child back. Preserve collaborators' text styles when undo restores a tree node or mergeable child.

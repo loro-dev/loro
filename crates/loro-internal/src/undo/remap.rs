@@ -20,7 +20,7 @@
 //! ([`ContainerView`]; for list elements, `movable_list::ElementRemap::resolve`).
 //!
 //! A step that follows a copy is rebased over the changes its undo stack
-//! recorded for the container it writes: the original's until it was copied,
+//! recorded for the container it writes: the edits included in the copy,
 //! then the copy's ([`copy_recorded_changes`],
 //! [`ContainerView::later_as_the_step_meets_it`]). What reached the document
 //! state without an event (an import while the document was detached) is
@@ -75,9 +75,8 @@ pub(crate) fn resolve<'a>(
 }
 
 /// A step made `copies` (`original -> copy`): in `recorded`, the changes an
-/// undo stack row recorded, the copy starts with the original's. The copy
-/// holds the original's content, so what happened to the original since the
-/// row's items is what a step that follows the copy must be rebased over;
+/// undo stack row recorded, the copy inherits the original's changes up
+/// to removal. Later edits to a hidden movable-list original are excluded;
 /// what is recorded for the copy later composes onto it. The original keeps
 /// its entry, for a step that means the original once it is alive again.
 pub(crate) fn copy_recorded_changes(
@@ -88,8 +87,8 @@ pub(crate) fn copy_recorded_changes(
         if recorded.cid_to_events.contains_key(copy) {
             continue;
         }
-        if let Some(diff) = recorded.cid_to_events.get(original).cloned() {
-            recorded.upsert(copy.clone(), diff);
+        if let Some(diff) = recorded.changes_for_copy(original) {
+            recorded.upsert(copy.clone(), diff.clone());
         }
     }
 }
@@ -122,6 +121,10 @@ impl<'a> ContainerView<'a> {
     /// No earlier step recreated anything: every lookup is the id itself.
     pub(crate) fn follows_nothing(&self) -> bool {
         self.stored.is_empty()
+    }
+
+    pub(crate) fn needs_resolution(&self, later: Option<&DiffBatch>) -> bool {
+        !self.follows_nothing() || later.is_some_and(|d| d.before_hidden.is_some())
     }
 
     /// Follow `id`'s stored chain as far as the step does.
@@ -277,26 +280,50 @@ impl<'a> ContainerView<'a> {
     /// inverse meets them. The inverse names originals, and both diffs are keyed by
     /// container. For a container the step follows to a copy (`followed`),
     /// what counts is `later`'s entry for the copy: it holds what happened to
-    /// the original until it was copied ([`copy_recorded_changes`]) and to the
-    /// copy since. The original's own entry is about another container once
-    /// a copy exists: a remote revival reports the original's whole content
-    /// there, which made the rebase drop every map key of the inverse and
-    /// shift its text positions. `None` when nothing is followed.
+    /// the original up to removal ([`copy_recorded_changes`]) and to the
+    /// copy since. Changes to a revived original belong to that original
+    /// alone. An inverse that builds a new child must use that same
+    /// prefix too, or a write to the hidden original can drop a key
+    /// from the full map being copied.
     pub(crate) fn later_as_the_step_meets_it(
-        followed: &[(ContainerID, ContainerID)],
+        &self,
+        doc: &LoroDoc,
+        inverse: &DiffBatch,
         later: &DiffBatch,
     ) -> Option<DiffBatch> {
-        if followed.is_empty() {
-            return None;
-        }
-        let mut ans = later.clone();
-        for (original, copy) in followed {
-            match later.cid_to_events.get(copy) {
-                Some(diff) => ans.upsert(original.clone(), diff.clone()),
-                None => ans.remove_containers(std::slice::from_ref(original)),
+        let mut result = None;
+        // Only inspect targets of this step. A remote move may already have
+        // revived an original since the stack row containing its edits closed.
+        for id in &inverse.order {
+            let target = resolve(&self.map, id);
+            let copying = later
+                .before_hidden
+                .as_ref()
+                .is_some_and(|map| map.contains_key(target))
+                && doc.arena.id_to_idx(target).is_some_and(|idx| {
+                    doc.state.lock().recovery(idx) == crate::state::Recovery::Movable
+                });
+            let changes = if copying {
+                later.changes_for_copy(target)
+            } else if target != id {
+                later.cid_to_events.get(target)
+            } else {
+                continue;
+            };
+            let batch = result.get_or_insert_with(|| later.clone());
+            match changes {
+                Some(diff) => batch.upsert(id.clone(), diff.clone()),
+                None => {
+                    batch.cid_to_events.remove(id);
+                }
             }
         }
-        Some(ans)
+        if let Some(batch) = &mut result {
+            batch
+                .order
+                .retain(|id| batch.cid_to_events.contains_key(id));
+        }
+        result
     }
 
     /// `inverse` keyed by the containers the step wrote: for rebasing the
