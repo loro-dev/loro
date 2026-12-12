@@ -2,9 +2,17 @@
 //! the checkout it replaces, and what it keeps must count against
 //! `max_undo_bytes` and the open transaction's bytes.
 
-use loro::{LoroDoc, UndoManager};
+use loro::{LoroDoc, LoroMovableList, UndoManager};
 
 const MIB: usize = 1024 * 1024;
+
+fn mib_list_doc() -> (LoroDoc, LoroMovableList) {
+    let doc = LoroDoc::new();
+    let list = doc.get_movable_list("list");
+    list.insert(0, "x".repeat(MIB)).unwrap();
+    doc.commit();
+    (doc, list)
+}
 
 /// A checkout sums a run's counter increments in op order, starting at 0;
 /// float addition is not associative, so the inverse must too.
@@ -50,10 +58,7 @@ fn counter_undo_sums_increments_in_op_order() {
 /// count toward `max_undo_bytes`, so the item is evicted.
 #[test]
 fn recorded_movable_list_delete_counts_its_values() {
-    let doc = LoroDoc::new();
-    let list = doc.get_movable_list("list");
-    list.insert(0, "x".repeat(MIB)).unwrap();
-    doc.commit();
+    let (doc, list) = mib_list_doc();
     let mut undo = UndoManager::new(&doc);
     undo.set_max_undo_bytes(16 * 1024);
     list.delete(0, 1).unwrap();
@@ -62,10 +67,7 @@ fn recorded_movable_list_delete_counts_its_values() {
     assert!(doc.memory_stats().undo_bytes <= 16 * 1024);
 
     // Without a cap the item is kept and counted.
-    let doc = LoroDoc::new();
-    let list = doc.get_movable_list("list");
-    list.insert(0, "x".repeat(MIB)).unwrap();
-    doc.commit();
+    let (doc, list) = mib_list_doc();
     let undo = UndoManager::new(&doc);
     list.delete(0, 1).unwrap();
     doc.commit();

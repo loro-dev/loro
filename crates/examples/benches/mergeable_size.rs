@@ -27,7 +27,7 @@ fn measure_cid_size_by_depth() {
     println!("\n=== Cid byte size by mergeable nesting depth ===");
     println!("depth  key_len   cid_bytes");
     for &key_len in &[4usize, 16, 64] {
-        let key: String = std::iter::repeat('k').take(key_len).collect();
+        let key: String = "k".repeat(key_len);
         for &depth in &[0usize, 1, 2, 3, 5, 8] {
             let cid = nested_mergeable_cid(depth, &key);
             let bytes = cid.to_bytes().len();

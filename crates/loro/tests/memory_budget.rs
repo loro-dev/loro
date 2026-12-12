@@ -1,11 +1,9 @@
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
-};
+mod common;
 
+use common::{peer, EventCounter};
 use loro::{
     CommitOptions, DocMemoryStats, ExportMode, ImportBlobOutcome, LoroDoc, LoroError, LoroMap,
-    MemoryBudget, MemoryLimitExceeded, MemoryLimitKind, UndoManager,
+    MemoryBudget, MemoryLimitExceeded, MemoryLimitKind,
 };
 
 fn sum_ram_components(stats: &DocMemoryStats) -> usize {
@@ -36,26 +34,39 @@ fn assert_limit_err(err: &LoroError, expected_kind: MemoryLimitKind) -> MemoryLi
     info
 }
 
-#[test]
-fn memory_stats_breakdown_and_no_double_counting() {
-    let src = LoroDoc::new();
-    src.set_peer_id(1).unwrap();
-    for i in 0..16 {
-        let map = src.get_map(format!("map_{i}"));
-        map.insert("payload", format!("value_{i}_{}", "x".repeat(128)))
+fn fill_maps(
+    doc: &LoroDoc,
+    prefix: &str,
+    count: usize,
+    key: &str,
+    mut val: impl FnMut(usize) -> String,
+) {
+    for i in 0..count {
+        doc.get_map(format!("{prefix}{i}"))
+            .insert(key, val(i))
             .unwrap();
     }
-    let text = src.get_text("body");
-    text.insert(0, &"hello world ".repeat(50)).unwrap();
+}
+
+#[test]
+fn memory_stats_breakdown_and_no_double_counting() {
+    let src = peer(1);
+    fill_maps(&src, "map_", 16, "payload", |i| {
+        format!("value_{i}_{}", "x".repeat(128))
+    });
+    src.get_text("body")
+        .insert(0, &"hello world ".repeat(50))
+        .unwrap();
     let list = src.get_list("items");
     list.push(1i64).unwrap();
     list.push("two").unwrap();
-    let mlist = src.get_movable_list("mv");
-    mlist.push("alpha").unwrap();
+    src.get_movable_list("mv").push("alpha").unwrap();
     let tree = src.get_tree("tree");
     let root = tree.create(None).unwrap();
-    let meta = tree.get_meta(root).unwrap();
-    meta.insert("label", "root").unwrap();
+    tree.get_meta(root)
+        .unwrap()
+        .insert("label", "root")
+        .unwrap();
     src.commit();
 
     let stats_src = src.memory_stats();
@@ -78,8 +89,7 @@ fn memory_stats_breakdown_and_no_double_counting() {
     assert_eq!(before_read.total_bytes, sum_ram_components(&before_read));
     assert!(before_read.kv_bytes > 0);
 
-    let deep = dst.get_deep_value();
-    assert_eq!(deep, src.get_deep_value());
+    assert_eq!(dst.get_deep_value(), src.get_deep_value());
     let after_read = dst.memory_stats();
     assert_eq!(after_read.total_bytes, sum_ram_components(&after_read));
 
@@ -95,13 +105,10 @@ fn memory_stats_breakdown_and_no_double_counting() {
 
 #[test]
 fn stage1_2_watermark_hysteresis_cold_demotion_rehydration_and_empty_deleted_exclusion() {
-    let src = LoroDoc::new();
-    src.set_peer_id(1).unwrap();
-    for i in 0..32 {
-        let m = src.get_map(format!("hot_cold_{i}"));
-        m.insert("data", format!("container_{i}_{}", "a".repeat(256)))
-            .unwrap();
-    }
+    let src = peer(1);
+    fill_maps(&src, "hot_cold_", 32, "data", |i| {
+        format!("container_{i}_{}", "a".repeat(256))
+    });
     // Empty root container: handle acquired but no entries.
     let _empty = src.get_map("empty_root");
     // Deleted child container: created under parent map and then deleted.
@@ -116,29 +123,28 @@ fn stage1_2_watermark_hysteresis_cold_demotion_rehydration_and_empty_deleted_exc
     let expected = src.get_deep_value();
     let snap = src.export(ExportMode::Snapshot).unwrap();
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2).unwrap();
+    let doc = peer(2);
     doc.import(&snap).unwrap();
-
-    let ref_doc = LoroDoc::new();
-    ref_doc.set_peer_id(2).unwrap();
+    let ref_doc = peer(2);
     ref_doc.import(&snap).unwrap();
+
+    let both = |f: fn(&LoroDoc)| {
+        f(&doc);
+        doc.commit();
+        f(&ref_doc);
+        ref_doc.commit();
+    };
 
     // Materialize all 32 cold containers into full state + dirty writes so they
     // start as materialized states in `DocState`.
-    for i in 0..32 {
-        doc.get_map(format!("hot_cold_{i}"))
-            .insert("touched", i as i64)
-            .unwrap();
-        ref_doc
-            .get_map(format!("hot_cold_{i}"))
-            .insert("touched", i as i64)
-            .unwrap();
-    }
-    // Touch empty_root so handle exists.
     let _empty_handle = doc.get_map("empty_root");
-    doc.commit();
-    ref_doc.commit();
+    both(|d| {
+        for i in 0..32 {
+            d.get_map(format!("hot_cold_{i}"))
+                .insert("touched", i as i64)
+                .unwrap();
+        }
+    });
 
     assert_ne!(doc.get_deep_value(), expected);
 
@@ -154,15 +160,11 @@ fn stage1_2_watermark_hysteresis_cold_demotion_rehydration_and_empty_deleted_exc
                 full_stats.total_bytes + 25_000,
             ),
     );
-    doc.get_map("hot_cold_0")
-        .insert("hysteresis_probe", 1i64)
-        .unwrap();
-    doc.commit();
-    ref_doc
-        .get_map("hot_cold_0")
-        .insert("hysteresis_probe", 1i64)
-        .unwrap();
-    ref_doc.commit();
+    both(|d| {
+        d.get_map("hot_cold_0")
+            .insert("hysteresis_probe", 1i64)
+            .unwrap();
+    });
     let before_crossing = doc.memory_stats();
     assert!(
         before_crossing.state_bytes >= full_stats.state_bytes,
@@ -187,10 +189,9 @@ fn stage1_2_watermark_hysteresis_cold_demotion_rehydration_and_empty_deleted_exc
     );
 
     // Commit after crossing high watermark keeps cold state demoted cleanly.
-    doc.get_map("hot_cold_0").insert("bump", 1i64).unwrap();
-    doc.commit();
-    ref_doc.get_map("hot_cold_0").insert("bump", 1i64).unwrap();
-    ref_doc.commit();
+    both(|d| {
+        d.get_map("hot_cold_0").insert("bump", 1i64).unwrap();
+    });
 
     let demoted_stats = doc.memory_stats();
     assert!(
@@ -208,7 +209,6 @@ fn stage1_2_watermark_hysteresis_cold_demotion_rehydration_and_empty_deleted_exc
 
     // Reading both an individual cold container and the full document re-hydrates accurately.
     let m15_val = doc.get_map("hot_cold_15").get_value();
-    assert!(m15_val.as_map().is_some());
     assert_eq!(
         m15_val.as_map().unwrap().get("touched").unwrap(),
         &loro::LoroValue::I64(15)
@@ -218,38 +218,29 @@ fn stage1_2_watermark_hysteresis_cold_demotion_rehydration_and_empty_deleted_exc
     // Empty root and deleted child must not appear with phantom data.
     let deep_map = doc.get_deep_value();
     let root_m = deep_map.as_map().unwrap();
-    assert!(root_m
-        .get("empty_root")
-        .unwrap()
-        .as_map()
-        .unwrap()
-        .is_empty());
-    assert!(root_m
-        .get("parent_with_deleted")
-        .unwrap()
-        .as_map()
-        .unwrap()
-        .is_empty());
+    for key in ["empty_root", "parent_with_deleted"] {
+        assert!(root_m.get(key).unwrap().as_map().unwrap().is_empty());
+    }
 }
 
 #[test]
 fn stage3_import_blob_rejection() {
-    let peer = LoroDoc::new();
-    peer.set_peer_id(1).unwrap();
-    peer.get_text("t").insert(0, "ok").unwrap();
-    peer.commit();
-    let small_blob = peer.export(ExportMode::all_updates()).unwrap();
-    let small_vv = peer.oplog_vv();
+    let remote = peer(1);
+    remote.get_text("t").insert(0, "ok").unwrap();
+    remote.commit();
+    let small_blob = remote.export(ExportMode::all_updates()).unwrap();
+    let small_vv = remote.oplog_vv();
 
-    peer.get_text("t")
+    remote
+        .get_text("t")
         .insert(2, &"big_payload_".repeat(40))
         .unwrap();
-    peer.commit();
-    let big_blob = peer.export(ExportMode::updates(&small_vv)).unwrap();
+    remote.commit();
+    let big_blob = remote.export(ExportMode::updates(&small_vv)).unwrap();
     assert!(big_blob.len() > small_blob.len());
 
-    let json_schema = peer
-        .export_json_updates(&small_vv, &peer.oplog_vv())
+    let json_schema = remote
+        .export_json_updates(&small_vv, &remote.oplog_vv())
         .unwrap();
     let json_str = serde_json::to_string(&json_schema).unwrap();
     assert!(json_str.len() > 64);
@@ -257,15 +248,9 @@ fn stage3_import_blob_rejection() {
     let limit = small_blob.len().max(16);
     assert!(big_blob.len() > limit);
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2).unwrap();
+    let doc = peer(2);
     doc.set_memory_budget(MemoryBudget::new().with_max_import_blob_bytes(limit));
-
-    let events = Arc::new(AtomicUsize::new(0));
-    let events_c = Arc::clone(&events);
-    let _sub = doc.subscribe_root(Arc::new(move |_| {
-        events_c.fetch_add(1, Ordering::SeqCst);
-    }));
+    let events = EventCounter::subscribe(&doc);
 
     // (a) Single import rejects oversized blob before decode.
     let err = doc.import(&big_blob).unwrap_err();
@@ -273,7 +258,7 @@ fn stage3_import_blob_rejection() {
     assert_eq!(info.used_bytes, big_blob.len());
     assert_eq!(info.limit_bytes, limit);
     assert_eq!(doc.get_text("t").to_string(), "");
-    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert_eq!(events.get(), 0);
 
     // (b) Batch import rolls back the entire batch on ImportBlob error.
     let err = doc
@@ -282,7 +267,7 @@ fn stage3_import_blob_rejection() {
     assert_limit_err(&err, MemoryLimitKind::ImportBlob);
     assert_eq!(doc.get_text("t").to_string(), "");
     assert!(doc.oplog_vv().is_empty());
-    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert_eq!(events.get(), 0);
 
     // (c) Detailed batch import isolates per-blob ImportBlob failure and keeps small_blob.
     let detail = doc
@@ -297,56 +282,48 @@ fn stage3_import_blob_rejection() {
         other => panic!("expected Failed(ImportBlob), got {other:?}"),
     }
     assert_eq!(doc.get_text("t").to_string(), "ok");
-    assert!(events.load(Ordering::SeqCst) > 0);
+    assert!(events.get() > 0);
 
     // (d) JSON updates import respects max_import_blob_bytes before parsing/applying ops.
-    let events_before = events.load(Ordering::SeqCst);
+    let events_before = events.get();
     let err = doc.import_json_updates(json_str.as_str()).unwrap_err();
     assert_limit_err(&err, MemoryLimitKind::ImportBlob);
     assert_eq!(doc.get_text("t").to_string(), "ok");
-    assert_eq!(events.load(Ordering::SeqCst), events_before);
+    assert_eq!(events.get(), events_before);
 }
 
 #[test]
 fn stage3_pending_pool_rejection_and_rollback() {
-    let peer = LoroDoc::new();
-    peer.set_peer_id(1).unwrap();
-    peer.get_text("t").insert(0, "base ").unwrap();
-    peer.commit();
-    let v0 = peer.oplog_vv();
-    let u0 = peer.export(ExportMode::all_updates()).unwrap();
+    let remote = peer(1);
+    remote.get_text("t").insert(0, "base ").unwrap();
+    remote.commit();
+    let v0 = remote.oplog_vv();
+    let u0 = remote.export(ExportMode::all_updates()).unwrap();
 
-    peer.get_text("t").insert(5, "small ").unwrap();
-    peer.commit();
-    let v1 = peer.oplog_vv();
-    let u1_small = peer.export(ExportMode::updates(&v0)).unwrap();
+    remote.get_text("t").insert(5, "small ").unwrap();
+    remote.commit();
+    let v1 = remote.oplog_vv();
+    let u1_small = remote.export(ExportMode::updates(&v0)).unwrap();
 
     // Build a multi-change blob whose second change pushes pending_bytes over limit mid-blob.
     for i in 0..8 {
-        peer.get_text("t")
+        remote
+            .get_text("t")
             .insert(11 + i, &"big_chunk_".repeat(16))
             .unwrap();
-        peer.commit();
+        remote.commit();
     }
-    let u2_multi_big = peer.export(ExportMode::updates(&v1)).unwrap();
+    let u2_multi_big = remote.export(ExportMode::updates(&v1)).unwrap();
 
-    // Also build a tiny u2_small from a separate doc starting at v1? Simpler: first sync up to u1,
-    // verify rollback on u2_multi_big preserves u1 cleanly!
-    let receiver = LoroDoc::new();
-    receiver.set_peer_id(2).unwrap();
-    // Configure generous initial budget to measure u1_small pending cost, then tighten before u2_multi_big.
-    let events = Arc::new(AtomicUsize::new(0));
-    let events_c = Arc::clone(&events);
-    let _sub = receiver.subscribe_root(Arc::new(move |_| {
-        events_c.fetch_add(1, Ordering::SeqCst);
-    }));
+    let receiver = peer(2);
+    let events = EventCounter::subscribe(&receiver);
 
     // Import u1 without u0 so u1 is parked as pending.
     let status1 = receiver.import(&u1_small).unwrap();
     assert!(status1.pending.is_some());
     let pending_after_u1 = receiver.memory_stats().pending_bytes;
     assert!(pending_after_u1 > 0);
-    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert_eq!(events.get(), 0);
 
     // Now set max_pending_bytes slightly above pending_after_u1 so u2_multi_big triggers PendingPool.
     let pending_limit = pending_after_u1 + 64;
@@ -357,19 +334,18 @@ fn stage3_pending_pool_rejection_and_rollback() {
 
     // Mid-blob rollback must restore pending pool & vv back to just u1_small!
     assert_eq!(receiver.memory_stats().pending_bytes, pending_after_u1);
-    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert_eq!(events.get(), 0);
 
     // Now missing u0 arrives -> converges to u0 + u1_small (nothing from rolled-back u2_multi_big).
     receiver.import(&u0).unwrap();
     assert_eq!(receiver.get_text("t").to_string(), "base small ");
     assert_eq!(receiver.memory_stats().pending_bytes, 0);
-    assert!(events.load(Ordering::SeqCst) > 0);
+    assert!(events.get() > 0);
 }
 
 #[test]
 fn stage3_doc_budget_import_and_initial_snapshot_atomic_rollback() {
-    let peer_p = LoroDoc::new();
-    peer_p.set_peer_id(10).unwrap();
+    let peer_p = peer(10);
     peer_p.get_text("p").insert(0, "p_base").unwrap();
     peer_p.commit();
     let vp = peer_p.oplog_vv();
@@ -378,13 +354,8 @@ fn stage3_doc_budget_import_and_initial_snapshot_atomic_rollback() {
     let parked_from_p = peer_p.export(ExportMode::updates(&vp)).unwrap();
 
     // Construct source doc with substantial payload for Snapshot & ShallowSnapshot.
-    let src = LoroDoc::new();
-    src.set_peer_id(1).unwrap();
-    for i in 0..20 {
-        src.get_map(format!("s_{i}"))
-            .insert("v", "payload_".repeat(64))
-            .unwrap();
-    }
+    let src = peer(1);
+    fill_maps(&src, "s_", 20, "v", |_| "payload_".repeat(64));
     src.commit();
     let f_mid = src.oplog_frontiers();
     src.get_text("extra")
@@ -398,36 +369,28 @@ fn stage3_doc_budget_import_and_initial_snapshot_atomic_rollback() {
 
     // (a) Non-empty doc `import(&big_update)` rollback under tight `max_doc_bytes`.
     {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(2).unwrap();
+        let doc = peer(2);
         let keep_txt = doc.get_text("keep");
         keep_txt.insert(0, "baseline").unwrap();
         doc.commit();
-        let baseline_stats = doc.memory_stats();
         let baseline_val = doc.get_deep_value();
         let baseline_frontiers = doc.oplog_frontiers();
 
-        let tight = baseline_stats.total_bytes + 512;
+        let tight = doc.memory_stats().total_bytes + 512;
         doc.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(tight));
-
-        let events = Arc::new(AtomicUsize::new(0));
-        let events_c = Arc::clone(&events);
-        let _sub = doc.subscribe_root(Arc::new(move |_| {
-            events_c.fetch_add(1, Ordering::SeqCst);
-        }));
+        let events = EventCounter::subscribe(&doc);
 
         let err = doc.import(&big_update).unwrap_err();
         assert_limit_err(&err, MemoryLimitKind::DocBudget);
         assert_eq!(doc.get_deep_value(), baseline_val);
         assert_eq!(doc.oplog_frontiers(), baseline_frontiers);
         assert_eq!(keep_txt.to_string(), "baseline");
-        assert_eq!(events.load(Ordering::SeqCst), 0);
+        assert_eq!(events.get(), 0);
     }
 
     // (b) Initial Snapshot & ShallowSnapshot preserving pre-existing empty handles and parked pendings.
     for blob in [&full_snap, &shallow_snap] {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(3).unwrap();
+        let doc = peer(3);
         let keep_handle = doc.get_text("keep_empty");
         doc.import(&parked_from_p).unwrap();
         let pending_before = doc.memory_stats().pending_bytes;
@@ -435,18 +398,13 @@ fn stage3_doc_budget_import_and_initial_snapshot_atomic_rollback() {
 
         let tight = doc.memory_stats().total_bytes + 512;
         doc.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(tight));
-
-        let events = Arc::new(AtomicUsize::new(0));
-        let events_c = Arc::clone(&events);
-        let _sub = doc.subscribe_root(Arc::new(move |_| {
-            events_c.fetch_add(1, Ordering::SeqCst);
-        }));
+        let events = EventCounter::subscribe(&doc);
 
         let err = doc.import(blob).unwrap_err();
         assert_limit_err(&err, MemoryLimitKind::DocBudget);
         assert_eq!(doc.memory_stats().pending_bytes, pending_before);
         assert!(doc.oplog_vv().is_empty());
-        assert_eq!(events.load(Ordering::SeqCst), 0);
+        assert_eq!(events.get(), 0);
 
         // Pre-existing handle stays valid and usable!
         doc.set_memory_budget(MemoryBudget::new());
@@ -458,60 +416,40 @@ fn stage3_doc_budget_import_and_initial_snapshot_atomic_rollback() {
 
 #[test]
 fn stage3_doc_budget_import_batch_and_detailed_rollback() {
-    let peer = LoroDoc::new();
-    peer.set_peer_id(1).unwrap();
-    peer.get_text("t").insert(0, "tiny").unwrap();
-    peer.commit();
-    let v1 = peer.oplog_vv();
-    let u1 = peer.export(ExportMode::all_updates()).unwrap();
+    let remote = peer(1);
+    remote.get_text("t").insert(0, "tiny").unwrap();
+    remote.commit();
+    let v1 = remote.oplog_vv();
+    let u1 = remote.export(ExportMode::all_updates()).unwrap();
 
-    for i in 0..16 {
-        peer.get_map(format!("big_{i}"))
-            .insert("k", "large_value_".repeat(80))
-            .unwrap();
-    }
-    peer.commit();
-    let u2 = peer.export(ExportMode::updates(&v1)).unwrap();
+    fill_maps(&remote, "big_", 16, "k", |_| "large_value_".repeat(80));
+    remote.commit();
+    let u2 = remote.export(ExportMode::updates(&v1)).unwrap();
 
-    // import_batch rollback
-    {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(2).unwrap();
+    let setup = |peer_id| {
+        let doc = peer(peer_id);
         doc.get_text("local").insert(0, "init").unwrap();
         doc.commit();
         let before = doc.get_deep_value();
         let tight = doc.memory_stats().total_bytes + u1.len() + 1024;
         doc.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(tight));
+        let events = EventCounter::subscribe(&doc);
+        (doc, before, events)
+    };
 
-        let events = Arc::new(AtomicUsize::new(0));
-        let events_c = Arc::clone(&events);
-        let _sub = doc.subscribe_root(Arc::new(move |_| {
-            events_c.fetch_add(1, Ordering::SeqCst);
-        }));
-
+    // import_batch rollback
+    {
+        let (doc, before, events) = setup(2);
         let err = doc.import_batch(&[u1.clone(), u2.clone()]).unwrap_err();
         assert_limit_err(&err, MemoryLimitKind::DocBudget);
         assert!(!doc.is_detached());
         assert_eq!(doc.get_deep_value(), before);
-        assert_eq!(events.load(Ordering::SeqCst), 0);
+        assert_eq!(events.get(), 0);
     }
 
     // import_batch_detailed rollback
     {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(3).unwrap();
-        doc.get_text("local").insert(0, "init").unwrap();
-        doc.commit();
-        let before = doc.get_deep_value();
-        let tight = doc.memory_stats().total_bytes + u1.len() + 1024;
-        doc.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(tight));
-
-        let events = Arc::new(AtomicUsize::new(0));
-        let events_c = Arc::clone(&events);
-        let _sub = doc.subscribe_root(Arc::new(move |_| {
-            events_c.fetch_add(1, Ordering::SeqCst);
-        }));
-
+        let (doc, before, events) = setup(3);
         let detail = doc.import_batch_detailed(&[u1, u2]).unwrap();
         let rb_err = detail
             .rollback_error
@@ -526,27 +464,20 @@ fn stage3_doc_budget_import_batch_and_detailed_rollback() {
             .all(|b| matches!(b, ImportBlobOutcome::RolledBack)));
         assert!(!doc.is_detached());
         assert_eq!(doc.get_deep_value(), before);
-        assert_eq!(events.load(Ordering::SeqCst), 0);
+        assert_eq!(events.get(), 0);
     }
 }
 
 #[test]
 fn stage3_doc_budget_try_commit_and_manual_txn_rollback() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let t = doc.get_text("t");
     t.insert(0, "start").unwrap();
     doc.try_commit().unwrap();
 
-    let baseline = doc.memory_stats();
-    let tight = baseline.total_bytes + 1024;
+    let tight = doc.memory_stats().total_bytes + 1024;
     doc.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(tight));
-
-    let events = Arc::new(AtomicUsize::new(0));
-    let events_c = Arc::clone(&events);
-    let _sub = doc.subscribe_root(Arc::new(move |_| {
-        events_c.fetch_add(1, Ordering::SeqCst);
-    }));
+    let events = EventCounter::subscribe(&doc);
 
     // Over-budget uncommitted edit rolled back cleanly on try_commit / try_commit_with.
     t.insert(5, &"too_large_".repeat(128)).unwrap();
@@ -556,21 +487,21 @@ fn stage3_doc_budget_try_commit_and_manual_txn_rollback() {
     assert_limit_err(&err, MemoryLimitKind::DocBudget);
     assert_eq!(t.to_string(), "start");
     assert_eq!(doc.memory_stats().uncommitted_txn_bytes, 0);
-    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert_eq!(events.get(), 0);
 
     // Retry with a smaller edit within budget -> succeeds and notifies subscriber.
     t.insert(5, "!").unwrap();
     doc.try_commit().unwrap();
     assert_eq!(t.to_string(), "start!");
-    assert_eq!(events.load(Ordering::SeqCst), 1);
+    assert_eq!(events.get(), 1);
 
     // Manual `loro_internal::LoroDoc::txn()` + `Transaction::commit()` rolls back on DocBudget.
     let idoc = loro_internal::LoroDoc::new();
     idoc.set_peer_id(2).unwrap();
     {
         let mut txn = idoc.txn().unwrap();
-        let text = idoc.get_text("m");
-        text.insert_with_txn(&mut txn, 0, "base", loro_internal::cursor::PosType::Unicode)
+        idoc.get_text("m")
+            .insert_with_txn(&mut txn, 0, "base", loro_internal::cursor::PosType::Unicode)
             .unwrap();
         txn.commit().unwrap();
     }
@@ -579,14 +510,14 @@ fn stage3_doc_budget_try_commit_and_manual_txn_rollback() {
 
     let err = {
         let mut txn = idoc.txn().unwrap();
-        let text = idoc.get_text("m");
-        text.insert_with_txn(
-            &mut txn,
-            4,
-            &"oversized_".repeat(128),
-            loro_internal::cursor::PosType::Unicode,
-        )
-        .unwrap();
+        idoc.get_text("m")
+            .insert_with_txn(
+                &mut txn,
+                4,
+                &"oversized_".repeat(128),
+                loro_internal::cursor::PosType::Unicode,
+            )
+            .unwrap();
         txn.commit().unwrap_err()
     };
     assert_limit_err(&err, MemoryLimitKind::DocBudget);
@@ -595,35 +526,23 @@ fn stage3_doc_budget_try_commit_and_manual_txn_rollback() {
 
 #[test]
 fn stage3_doc_budget_nested_apply_diff_failure_preserves_outer_txn() {
-    let src = LoroDoc::new();
-    src.set_peer_id(10).unwrap();
-    let src_t = src.get_text("t");
-    src_t.insert(0, "a").unwrap();
+    let src = peer(10);
+    src.get_text("t").insert(0, "a").unwrap();
     src.commit();
     let f_start = src.oplog_frontiers();
-    for i in 0..12 {
-        src.get_map(format!("diff_m_{i}"))
-            .insert("big", "diff_payload_".repeat(64))
-            .unwrap();
-    }
+    fill_maps(&src, "diff_m_", 12, "big", |_| "diff_payload_".repeat(64));
     src.commit();
     let f_end = src.oplog_frontiers();
     let big_diff = src.diff(&f_start, &f_end).unwrap();
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let t = doc.get_text("t");
     t.insert(0, "base").unwrap();
     doc.try_commit().unwrap();
 
     let base_bytes = doc.memory_stats().total_bytes;
     doc.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(base_bytes + 2048));
-
-    let events = Arc::new(AtomicUsize::new(0));
-    let events_c = Arc::clone(&events);
-    let _sub = doc.subscribe_root(Arc::new(move |_| {
-        events_c.fetch_add(1, Ordering::SeqCst);
-    }));
+    let events = EventCounter::subscribe(&doc);
 
     // Outer uncommitted edit stays open (`budget_base_scope` active).
     t.insert(4, "+keep").unwrap();
@@ -631,13 +550,13 @@ fn stage3_doc_budget_nested_apply_diff_failure_preserves_outer_txn() {
     // Inner `apply_diff` breaches `max_doc_bytes`: inner scope rolls back while outer `"base+keep"` remains.
     let err = doc.apply_diff(big_diff).unwrap_err();
     assert_limit_err(&err, MemoryLimitKind::DocBudget);
-    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert_eq!(events.get(), 0);
     assert_eq!(t.to_string(), "base+keep");
 
     // Committing outer edit succeeds and fires exactly one event.
     doc.try_commit().unwrap();
     assert_eq!(t.to_string(), "base+keep");
-    assert_eq!(events.load(Ordering::SeqCst), 1);
+    assert_eq!(events.get(), 1);
     assert!(doc
         .get_deep_value()
         .as_map()
@@ -648,21 +567,16 @@ fn stage3_doc_budget_nested_apply_diff_failure_preserves_outer_txn() {
 
 #[test]
 fn undo_manager_remote_skip_and_byte_quota() {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1).unwrap();
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2).unwrap();
+    let doc_a = peer(1);
+    let doc_b = peer(2);
 
     let text_a = doc_a.get_text("target");
     text_a.insert(0, "init").unwrap();
     doc_a.get_map("unrelated").insert("x", 0i64).unwrap();
     doc_a.commit();
-    doc_b
-        .import(&doc_a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    common::send(&doc_a, &doc_b);
 
-    let mut undo_a = UndoManager::new(&doc_a);
-    undo_a.set_merge_interval(0);
+    let mut undo_a = common::undo_mgr(&doc_a);
 
     // Local step 1 on "target".
     text_a.insert(4, " step1").unwrap();
@@ -671,7 +585,6 @@ fn undo_manager_remote_skip_and_byte_quota() {
     assert!(before_remote > 0);
 
     // Peer B performs large edits exclusively on "unrelated" container and syncs to doc_a.
-    let v_before = doc_b.oplog_vv();
     for i in 0..20 {
         doc_b
             .get_map("unrelated")
@@ -679,9 +592,7 @@ fn undo_manager_remote_skip_and_byte_quota() {
             .unwrap();
     }
     doc_b.commit();
-    doc_a
-        .import(&doc_b.export(ExportMode::updates(&v_before)).unwrap())
-        .unwrap();
+    common::send(&doc_b, &doc_a);
 
     // UndoManager skips transforming/storing unrelated remote container diffs.
     assert_eq!(undo_a.used_bytes(), before_remote);
@@ -728,14 +639,8 @@ fn undo_manager_remote_skip_and_byte_quota() {
 
 #[test]
 fn soft_only_budget_reclaims_single_and_batch_imports_without_manual_reclaim() {
-    let source = LoroDoc::new();
-    source.set_peer_id(999).unwrap();
-    for i in 0..100 {
-        source
-            .get_map(format!("soft-{i}"))
-            .insert("payload", "x".repeat(128))
-            .unwrap();
-    }
+    let source = peer(999);
+    fill_maps(&source, "soft-", 100, "payload", |_| "x".repeat(128));
     source.commit();
     let first = source.export(ExportMode::all_updates()).unwrap();
     let vv = source.oplog_vv();
@@ -819,8 +724,7 @@ fn forks_inherit_independent_memory_policies_and_enforce_blob_limits() {
         .with_max_undo_bytes(1024);
     doc.set_memory_budget(budget.clone());
     let update = doc.export(ExportMode::all_updates()).unwrap();
-    let forks = [doc.fork(), doc.fork_at(&earlier).unwrap()];
-    for fork in forks {
+    for fork in [doc.fork(), doc.fork_at(&earlier).unwrap()] {
         assert_eq!(fork.memory_budget(), budget);
         assert_limit_err(
             &fork.import(&update).unwrap_err(),
@@ -860,10 +764,7 @@ fn boxed_op_payloads_count_toward_the_hard_quota() {
         pending.uncommitted_txn_bytes
     );
     let err = doc.try_commit().unwrap_err();
-    assert_eq!(
-        err.memory_limit_info().map(|info| info.kind),
-        Some(MemoryLimitKind::DocBudget)
-    );
+    assert_limit_err(&err, MemoryLimitKind::DocBudget);
     assert_eq!(map.get("k").unwrap().into_value().unwrap(), "base".into());
 
     // The rejected transaction is gone; a small edit still fits.
@@ -888,4 +789,269 @@ fn boxed_op_payloads_in_history_are_counted() {
         after - before >= 8 * 256 * 1024,
         "history payloads: {before} -> {after}"
     );
+}
+
+#[test]
+fn hot_container_anti_thrashing_preserves_data_and_reclaim_memory_still_demotes_all() {
+    let doc = peer(1);
+    // Use non-RLE-collapsing content so materialized `hot` holds substantial `state_bytes`.
+    let pattern: String = (0..4096)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+    let hot = doc.get_text("hot");
+    hot.insert(0, &pattern).unwrap();
+    doc.get_text("cold").insert(0, &pattern).unwrap();
+    doc.commit();
+
+    let shadow = common::from_snapshot(&doc);
+
+    // First drop everything with hard reclaim, then load only `hot` to measure
+    // the warm single-container baseline (excluding transient block cache).
+    let _ = doc.reclaim_memory();
+    assert_eq!(doc.memory_stats().state_bytes, 0);
+
+    hot.insert(0, "w").unwrap();
+    doc.commit();
+    let stats_warm = doc.memory_stats();
+    let base_no_block_cache = stats_warm.total_bytes - stats_warm.block_cache_bytes;
+    assert!(stats_warm.state_bytes > 0);
+
+    // Trigger one soft watermark sweep so `hot` is evicted softly into `recently_demoted`.
+    doc.set_memory_budget(MemoryBudget {
+        max_doc_bytes: Some(8 * 1024 * 1024),
+        high_watermark_bytes: Some(base_no_block_cache.saturating_sub(4 * 1024)),
+        target_watermark_bytes: Some(base_no_block_cache / 2),
+        ..Default::default()
+    });
+    assert_eq!(
+        doc.memory_stats().state_bytes,
+        0,
+        "initial soft sweep with hot idle should demote `hot` into `recently_demoted`"
+    );
+
+    // Reload `hot` within the refault window -> `hot` gains refault protection.
+    hot.insert(0, "r").unwrap();
+    doc.try_commit().unwrap();
+    assert!(
+        doc.memory_stats().state_bytes > 0,
+        "`hot` must gain refault protection and stay warm"
+    );
+
+    for step in 0..8 {
+        hot.insert(0, &format!("{step}")).unwrap();
+        doc.try_commit().unwrap();
+        assert!(
+            doc.memory_stats().state_bytes > 0,
+            "hot container must not ping-pong evict on soft pressure (commit step {step})"
+        );
+
+        let remote = peer(2);
+        let before = remote.oplog_vv();
+        remote.get_text("hot").insert(0, "p").unwrap();
+        remote.commit();
+        let upd = remote.export(ExportMode::updates(&before)).unwrap();
+        doc.import(&upd).unwrap();
+        shadow.import(&upd).unwrap();
+        assert!(
+            doc.memory_stats().state_bytes > 0,
+            "hot container stayed warm after import step {step}"
+        );
+    }
+
+    // Check parity with local + remote edits.
+    shadow
+        .import(&doc.export(ExportMode::Snapshot).unwrap())
+        .unwrap();
+    assert_eq!(doc.get_deep_value(), shadow.get_deep_value());
+
+    // Explicit `reclaim_memory()` forces full demotion regardless of refault cooldown.
+    let _ = doc.reclaim_memory();
+    assert_eq!(doc.memory_stats().state_bytes, 0);
+    assert_eq!(doc.get_deep_value(), shadow.get_deep_value());
+}
+
+#[test]
+fn hard_doc_budget_rescues_past_soft_backoff_on_commit_import_and_batch() {
+    let doc = peer(1);
+    doc.get_map("irred")
+        .insert("k", "x".repeat(48 * 1024))
+        .unwrap();
+    for i in 0..16 {
+        doc.get_text(format!("cold_{i}"))
+            .insert(0, &"a".repeat(8 * 1024))
+            .unwrap();
+    }
+    doc.commit();
+    let _ = doc.reclaim_memory();
+    let reclaimed_base = doc.memory_stats().total_bytes;
+
+    let inflate_cold = || {
+        for i in 0..16 {
+            assert_eq!(doc.get_text(format!("cold_{i}")).len_unicode(), 8 * 1024);
+        }
+    };
+
+    // Inflate RAM by reading cold texts so we pick a reachable `max_doc_bytes` well
+    // below the un-reclaimed state/cache total (`< reclaimed + 256 KiB` margin).
+    inflate_cold();
+    let bloated_before = doc.memory_stats().total_bytes;
+    let max_doc = reclaimed_base + 64 * 1024;
+    assert!(bloated_before > max_doc);
+    let _ = doc.reclaim_memory();
+
+    doc.set_memory_budget(MemoryBudget {
+        max_doc_bytes: Some(max_doc),
+        high_watermark_bytes: Some(1024),
+        target_watermark_bytes: Some(512),
+        ..Default::default()
+    });
+
+    // Arm soft_backoff below `max_doc`.
+    doc.get_map("tiny").insert("step", 1i64).unwrap();
+    doc.try_commit().unwrap();
+
+    // Inflate caches & states above `max_doc`, then verify `try_commit` rescues.
+    inflate_cold();
+    assert!(doc.memory_stats().total_bytes > max_doc);
+    doc.get_map("tiny").insert("step", 2i64).unwrap();
+    doc.try_commit()
+        .expect("try_commit must bypass soft_backoff and rescue cold state");
+    assert!(doc.memory_stats().total_bytes <= max_doc);
+
+    // Inflate again, then verify `import` rescues.
+    inflate_cold();
+    assert!(doc.memory_stats().total_bytes > max_doc);
+    let remote = peer(2);
+    remote.get_map("tiny").insert("remote", 1i64).unwrap();
+    remote.commit();
+    doc.import(&remote.export(ExportMode::all_updates()).unwrap())
+        .expect("import must bypass soft_backoff and rescue cold state");
+    assert!(doc.memory_stats().total_bytes <= max_doc);
+
+    // Inflate again, then verify `import_batch` and `import_batch_detailed` rescue.
+    inflate_cold();
+    assert!(doc.memory_stats().total_bytes > max_doc);
+    let mut batch = Vec::new();
+    for step in 2..5 {
+        let from = remote.oplog_vv();
+        remote
+            .get_map("tiny")
+            .insert("remote", step as i64)
+            .unwrap();
+        remote.commit();
+        batch.push(remote.export(ExportMode::updates(&from)).unwrap());
+    }
+    doc.import_batch(&batch)
+        .expect("import_batch must bypass soft_backoff and rescue cold state");
+    assert!(doc.memory_stats().total_bytes <= max_doc);
+
+    let from = remote.oplog_vv();
+    remote.get_map("tiny").insert("remote", 5i64).unwrap();
+    remote.commit();
+    let u5 = remote.export(ExportMode::updates(&from)).unwrap();
+    inflate_cold();
+    assert!(doc.memory_stats().total_bytes > max_doc);
+    let detail = doc
+        .import_batch_detailed(&[u5])
+        .expect("import_batch_detailed must rescue cold state");
+    assert!(detail.rollback_error.is_none());
+    assert!(matches!(detail.blobs[0], ImportBlobOutcome::Imported(_)));
+}
+
+#[test]
+fn rejected_try_commit_cleans_transient_caches_so_later_commits_fit() {
+    let doc = peer(1);
+    for i in 0..16 {
+        doc.get_text(format!("t_{i}"))
+            .insert(0, &"m".repeat(16 * 1024))
+            .unwrap();
+        doc.commit();
+    }
+    let _ = doc.reclaim_memory();
+    let base = doc.memory_stats().total_bytes;
+
+    let max_doc = base + 32 * 1024;
+    doc.set_memory_budget(MemoryBudget {
+        max_doc_bytes: Some(max_doc),
+        high_watermark_bytes: Some(max_doc * 85 / 100),
+        target_watermark_bytes: Some(max_doc * 70 / 100),
+        ..Default::default()
+    });
+
+    // Touch multiple cold texts to trigger history diffing + oversized commit payload.
+    doc.get_text("t_0").insert(0, "ok").unwrap();
+    doc.get_map("big")
+        .insert("blob", "z".repeat(256 * 1024))
+        .unwrap();
+    let err = doc.try_commit().unwrap_err();
+    assert_limit_err(&err, MemoryLimitKind::DocBudget);
+
+    let after_reject = doc.memory_stats();
+    assert!(
+        after_reject.total_bytes <= max_doc,
+        "post-rollback stats exceeded budget: total={} > max_doc={}: {:?}",
+        after_reject.total_bytes,
+        max_doc,
+        after_reject
+    );
+    assert!(doc.get_map("big").get("blob").is_none());
+
+    // Subsequent valid small commit must succeed without hitting stale cache bloat.
+    doc.get_map("small").insert("k", 1i64).unwrap();
+    doc.try_commit()
+        .expect("small valid commit must succeed after rejected commit cleanup");
+}
+
+#[test]
+fn hot_map_imports_do_not_ping_pong_when_stage1_clears_under_hard_limit() {
+    let src = peer(1);
+    let map = src.get_map("hot_map");
+    let mut rng = common::Lcg(1);
+    for i in 0..1000 {
+        let mut val = String::with_capacity(96);
+        for _ in 0..96 {
+            val.push((b'a' + ((rng.next_u64() >> 32) % 26) as u8) as char);
+        }
+        map.insert(&format!("k_{i:04}"), val).unwrap();
+    }
+    src.commit();
+    let snap = src.export(ExportMode::Snapshot).unwrap();
+
+    let mut updates = Vec::with_capacity(40);
+    for i in 0..40 {
+        let vv = src.oplog_vv();
+        map.insert(&format!("k_{:04}", i % 1000), format!("upd_{i}"))
+            .unwrap();
+        src.commit();
+        updates.push(src.export(ExportMode::updates(&vv)).unwrap());
+    }
+
+    let probe = LoroDoc::new();
+    probe.import(&snap).unwrap();
+    probe.import(&updates[0]).unwrap();
+    let hot_state = probe.memory_stats().state_bytes;
+    probe.reclaim_memory();
+    let reclaimed = probe.memory_stats().total_bytes;
+    // Choose `max_doc_bytes` so materialized state + kv fits below `max_doc` (in the
+    // soft (85%, 100%) band) while transient read/history caches before Stage 1 cross
+    // `max_doc`. Stage 1 clears caches back under `max_doc`, so Stage 2 must stay soft
+    // and keep the refault-protected hot map materialized across all 40 imports.
+    let max_doc = ((reclaimed + hot_state) as f64 / 0.90) as usize;
+
+    let doc = LoroDoc::new();
+    doc.import(&snap).unwrap();
+    doc.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(max_doc));
+
+    let mut evictions = 0usize;
+    for u in &updates {
+        doc.import(u).unwrap();
+        if doc.memory_stats().state_bytes == 0 {
+            evictions += 1;
+        }
+    }
+    assert!(
+        evictions <= 2,
+        "hot map ping-pong evicted {evictions}/40 imports"
+    );
+    assert_eq!(doc.get_deep_value(), src.get_deep_value());
 }

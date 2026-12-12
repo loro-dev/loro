@@ -2,14 +2,16 @@
 //! Re-importing those bytes requires `ImportHistoryMode::JsonLossy`. Default
 //! binary import stays exact and does not replace the receiver's original values.
 
+mod common;
+
+use common::{from_updates, peer};
 use loro::{
-    ContainerID, ContainerType, ExpandType, ExportMode, ImportHistoryMode, JsonFutureOp,
-    JsonOpContent, LoroDoc, LoroError, LoroValue, StyleConfig, ValueOrContainer, ID,
+    ContainerID, ContainerType, ExpandType, ExportMode, ImportHistoryMode, LoroDoc, LoroError,
+    LoroValue, StyleConfig, ValueOrContainer, VersionVector, ID,
 };
 
 fn source() -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.config_default_text_style(Some(StyleConfig {
         expand: ExpandType::After,
     }));
@@ -90,8 +92,7 @@ fn json_copy(doc: &LoroDoc) -> LoroDoc {
 
 fn json_copy_with(doc: &LoroDoc, to_json: impl Fn(&LoroDoc) -> String) -> LoroDoc {
     let json = to_json(doc);
-    let copy = LoroDoc::new();
-    copy.set_peer_id(2).unwrap();
+    let copy = peer(2);
     copy.import_json_updates(json.as_str()).unwrap();
     copy
 }
@@ -109,6 +110,71 @@ fn style_delta(doc: &LoroDoc) -> Option<Vec<loro::TextDelta>> {
         .unwrap()
         .contains_key("text")
         .then(|| doc.get_text("text").to_delta())
+}
+
+fn uncompressed_json(doc: &LoroDoc, vv: &VersionVector) -> String {
+    serde_json::to_string(
+        &doc.export_json_updates_without_peer_compression(&Default::default(), vv)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn assert_import_keeps_prefix(
+    receiver_fn: impl Fn() -> LoroDoc,
+    sender: &LoroDoc,
+    to_json: &impl Fn(&LoroDoc) -> String,
+    extra: i64,
+    test_batch: bool,
+    root_label: &str,
+) {
+    for mode in [
+        Some(ExportMode::all_updates()),
+        Some(ExportMode::Snapshot),
+        None,
+    ] {
+        let blob = mode.map(|mode| sender.export(mode).unwrap());
+        for batch in [false, true] {
+            if batch && (!test_batch || blob.is_none()) {
+                continue;
+            }
+            let receiver = receiver_fn();
+            let expected = receiver.get_deep_value().into_map().unwrap();
+            let expected_style = style_delta(&receiver);
+            let prefix_vv = receiver.oplog_vv();
+            let expected_history = uncompressed_json(&receiver, &prefix_vv);
+            match &blob {
+                Some(blob) if batch => {
+                    receiver
+                        .import_batch_with_history_mode(
+                            std::slice::from_ref(blob),
+                            ImportHistoryMode::JsonLossy,
+                        )
+                        .unwrap();
+                }
+                Some(blob) => {
+                    receiver
+                        .import_with_history_mode(blob, "", ImportHistoryMode::JsonLossy)
+                        .unwrap();
+                }
+                None => {
+                    receiver
+                        .import_json_updates(to_json(sender).as_str())
+                        .unwrap();
+                }
+            }
+
+            let actual = receiver.get_deep_value().into_map().unwrap();
+            for (key, value) in expected.iter() {
+                assert_eq!(actual.get(key), Some(value), "{root_label} {key}");
+            }
+            assert_eq!(actual.len(), expected.len() + 1);
+            assert_eq!(actual["relay"]["extra"], LoroValue::from(extra));
+            assert_eq!(style_delta(&receiver), expected_style);
+            assert_eq!(uncompressed_json(&receiver, &prefix_vv), expected_history);
+            assert_eq!(receiver.oplog_vv(), sender.oplog_vv());
+        }
+    }
 }
 
 fn assert_relay_keeps_prefix(a: &LoroDoc, check_loss: impl Fn(&LoroDoc)) {
@@ -129,121 +195,33 @@ fn assert_relay_keeps_prefix_with_json(
     for tail in 1..=2 {
         b.get_map("relay").insert("extra", tail).unwrap();
         b.commit();
-        for mode in [
-            Some(ExportMode::all_updates()),
-            Some(ExportMode::Snapshot),
-            None,
-        ] {
-            let blob = mode.map(|mode| b.export(mode).unwrap());
-            for batch in [false, true] {
-                if batch && blob.is_none() {
-                    continue;
-                }
-                let c = LoroDoc::new();
-                c.set_peer_id(3).unwrap();
+        assert_import_keeps_prefix(
+            || {
+                let c = peer(3);
                 c.import(&prefix).unwrap();
-                let expected = c.get_deep_value().into_map().unwrap();
-                let expected_style = style_delta(&c);
-                let prefix_vv = c.oplog_vv();
-                let expected_history = serde_json::to_string(
-                    &c.export_json_updates_without_peer_compression(
-                        &Default::default(),
-                        &prefix_vv,
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-                match &blob {
-                    Some(blob) if batch => {
-                        c.import_batch_with_history_mode(
-                            &[blob.clone()],
-                            ImportHistoryMode::JsonLossy,
-                        )
-                        .unwrap();
-                    }
-                    Some(blob) => {
-                        c.import_with_history_mode(blob, "", ImportHistoryMode::JsonLossy)
-                            .unwrap();
-                    }
-                    None => {
-                        c.import_json_updates(to_json(&b).as_str()).unwrap();
-                    }
-                }
-
-                let actual = c.get_deep_value().into_map().unwrap();
-                for (key, value) in expected.iter() {
-                    assert_eq!(actual.get(key), Some(value), "prefix root {key}");
-                }
-                assert_eq!(actual.len(), expected.len() + 1);
-                assert_eq!(actual["relay"]["extra"], LoroValue::from(tail));
-                assert_eq!(style_delta(&c), expected_style);
-                assert_eq!(
-                    serde_json::to_string(
-                        &c.export_json_updates_without_peer_compression(
-                            &Default::default(),
-                            &prefix_vv,
-                        )
-                        .unwrap(),
-                    )
-                    .unwrap(),
-                    expected_history
-                );
-                assert_eq!(c.oplog_vv(), b.oplog_vv());
-            }
-        }
+                c
+            },
+            &b,
+            &to_json,
+            tail,
+            true,
+            "prefix root",
+        );
     }
 
     // Compare the same representations in the opposite direction: the receiver
     // owns the JSON prefix and the binary sender owns the original values.
     let c = json_copy_with(a, &to_json);
-    let expected = c.get_deep_value().into_map().unwrap();
-    let expected_style = style_delta(&c);
-    let prefix_vv = c.oplog_vv();
-    let expected_history = serde_json::to_string(
-        &c.export_json_updates_without_peer_compression(&Default::default(), &prefix_vv)
-            .unwrap(),
-    )
-    .unwrap();
     a.get_map("relay").insert("extra", 3).unwrap();
     a.commit();
-    for mode in [
-        Some(ExportMode::all_updates()),
-        Some(ExportMode::Snapshot),
-        None,
-    ] {
-        let receiver = LoroDoc::new();
-        receiver
-            .import(&c.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
-        if let Some(mode) = mode {
-            receiver
-                .import_with_history_mode(
-                    &a.export(mode).unwrap(),
-                    "",
-                    ImportHistoryMode::JsonLossy,
-                )
-                .unwrap();
-        } else {
-            receiver.import_json_updates(to_json(a).as_str()).unwrap();
-        }
-        let actual = receiver.get_deep_value().into_map().unwrap();
-        for (key, value) in expected.iter() {
-            assert_eq!(actual.get(key), Some(value), "JSON prefix root {key}");
-        }
-        assert_eq!(style_delta(&receiver), expected_style);
-        assert_eq!(
-            serde_json::to_string(
-                &receiver
-                    .export_json_updates_without_peer_compression(&Default::default(), &prefix_vv)
-                    .unwrap(),
-            )
-            .unwrap(),
-            expected_history
-        );
-        assert_eq!(actual.len(), expected.len() + 1);
-        assert_eq!(actual["relay"]["extra"], LoroValue::I64(3));
-        assert_eq!(receiver.oplog_vv(), a.oplog_vv());
-    }
+    assert_import_keeps_prefix(
+        || from_updates(&c),
+        a,
+        &to_json,
+        3,
+        false,
+        "JSON prefix root",
+    );
 }
 
 #[test]
@@ -259,6 +237,7 @@ fn binary_and_mergeable_values_survive_json_then_exact_binary_import() {
         .unwrap()
         .insert(0, "hi")
         .unwrap();
+    #[cfg(feature = "counter")]
     a.get_map("m")
         .ensure_mergeable_counter("mc")
         .unwrap()
@@ -338,6 +317,7 @@ fn mergeable_text_survives_legacy_json_then_binary_relay() {
     });
 }
 
+#[cfg(feature = "counter")]
 #[test]
 fn mergeable_counter_survives_legacy_json_then_binary_relay() {
     let a = source();
@@ -519,6 +499,7 @@ fn container_marker_string_survives_json_and_binary_relays() {
     });
 }
 
+#[cfg(feature = "counter")]
 #[test]
 fn tagged_counter_values_keep_float_semantics_through_json() {
     let a = source();
@@ -531,6 +512,7 @@ fn tagged_counter_values_keep_float_semantics_through_json() {
     });
 }
 
+#[cfg(feature = "counter")]
 #[test]
 fn non_finite_counter_json_remains_invalid_before_history_comparison() {
     for increment in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -547,8 +529,11 @@ fn non_finite_counter_json_remains_invalid_before_history_comparison() {
     }
 }
 
+#[cfg(feature = "counter")]
 #[test]
 fn unknown_op_payload_survives_json_and_binary_relays() {
+    use loro::{JsonFutureOp, JsonOpContent};
+
     let template = source();
     template.get_counter("unknown").increment(1.0).unwrap();
     template.commit();
@@ -573,28 +558,24 @@ fn unknown_op_payload_survives_json_and_binary_relays() {
 
 #[test]
 fn style_values_survive_json_then_binary_relay() {
-    let a = source();
-    let text = a.get_text("text");
-    text.insert(0, "styled").unwrap();
-    text.mark(0..6, "custom", vec![0u8, 255]).unwrap();
-    let expected = text.to_delta();
+    let styled_doc = |mark_value: LoroValue| {
+        let a = source();
+        let text = a.get_text("text");
+        text.insert(0, "styled").unwrap();
+        text.mark(0..6, "custom", mark_value).unwrap();
+        let expected = text.to_delta();
+        (a, expected)
+    };
+
+    let (a, expected) = styled_doc(vec![0u8, 255].into());
     assert_relay_keeps_prefix(&a, |b| assert_eq!(b.get_text("text").to_delta(), expected));
 
-    let a = source();
-    let text = a.get_text("text");
-    text.insert(0, "styled").unwrap();
-    text.mark(0..6, "custom", vec![0u8, 255]).unwrap();
-    let expected = text.to_delta();
+    let (a, expected) = styled_doc(vec![0u8, 255].into());
     assert_relay_keeps_prefix_with_json(&a, legacy_binary_as_array_json, |b| {
         assert_ne!(b.get_text("text").to_delta(), expected)
     });
 
-    let a = source();
-    let text = a.get_text("text");
-    text.insert(0, "styled").unwrap();
-    text.mark(0..6, "custom", LoroValue::Double(f64::NAN))
-        .unwrap();
-    let expected = text.to_delta();
+    let (a, expected) = styled_doc(LoroValue::Double(f64::NAN));
     assert_relay_keeps_prefix(&a, |b| assert_ne!(b.get_text("text").to_delta(), expected));
 }
 
@@ -641,9 +622,7 @@ fn real_text_conflict_is_rejected_after_json_then_binary_relay() {
     b.commit();
 
     for mode in [ExportMode::all_updates(), ExportMode::Snapshot] {
-        let c = LoroDoc::new();
-        c.import(&a.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        let c = from_updates(&a);
         let before = c.get_deep_value();
         let vv = c.oplog_vv();
         let err = c.import(&b.export(mode).unwrap()).unwrap_err();
@@ -724,9 +703,7 @@ fn genuine_value_conflicts_are_rejected_on_json_and_binary_imports() {
             )
             .unwrap();
             for import_kind in ["json", "updates", "snapshot"] {
-                let c = LoroDoc::new();
-                c.import(&a.export(ExportMode::all_updates()).unwrap())
-                    .unwrap();
+                let c = from_updates(&a);
                 let before = c.get_deep_value();
                 let before_style = style_delta(&c);
                 let vv = c.oplog_vv();
@@ -763,8 +740,7 @@ fn detailed_batch_takes_the_history_mode() {
     let b = json_copy(&a);
     b.get_map("relay").insert("extra", 1).unwrap();
     b.commit();
-    let other = LoroDoc::new();
-    other.set_peer_id(9).unwrap();
+    let other = peer(9);
     other.get_map("other").insert("k", 1).unwrap();
     other.commit();
     let batch = [

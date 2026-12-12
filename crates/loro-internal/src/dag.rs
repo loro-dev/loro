@@ -6,18 +6,13 @@
 //! - Each node has its ID (client_id, counter).
 //! - We use ID to refer to node rather than content addressing (hash)
 //!
-use std::{
-    borrow::Cow,
-    collections::{BinaryHeap, HashMap},
-    fmt::Debug,
-};
+use std::{borrow::Cow, collections::BinaryHeap, fmt::Debug};
 
+use loro_common::{FxHashMap, FxHashSet};
 use loro_common::{IdSpanVector, LoroError, LoroResult};
 use rle::{HasLength, Sliceable};
-use rustc_hash::{FxHashMap, FxHashSet};
 mod iter;
 pub(crate) use iter::DagCausalIter;
-mod mermaid;
 #[cfg(feature = "test_utils")]
 mod test;
 #[cfg(feature = "test_utils")]
@@ -31,15 +26,10 @@ use crate::{
     version::{Frontiers, VersionVector, VersionVectorDiff},
 };
 
-use self::{
-    iter::{iter_dag, iter_dag_with_vv, DagIterator, DagIteratorVV},
-    mermaid::dag_to_mermaid,
-};
-
 pub(crate) trait DagNode: HasLamport + HasId + HasLength + Debug + Sliceable {
     fn deps(&self) -> &Frontiers;
 
-    #[allow(unused)]
+    #[cfg(test)]
     #[inline]
     fn get_lamport_from_counter(&self, c: Counter) -> Lamport {
         self.lamport() + c as Lamport - self.id_start().counter as Lamport
@@ -59,6 +49,7 @@ pub(crate) trait Dag: Debug {
     }
     #[allow(unused)]
     fn frontier(&self) -> &Frontiers;
+    #[allow(unused)]
     fn vv(&self) -> &VersionVector;
     fn contains(&self, id: ID) -> bool;
     fn is_pruned(&self, _id: ID) -> bool {
@@ -66,6 +57,11 @@ pub(crate) trait Dag: Debug {
     }
     fn is_before_shallow_root(&self, _frontiers: &Frontiers) -> bool {
         false
+    }
+    /// Whether `target` is `dep` or in its causal past, or `None` when this
+    /// DAG cannot tell cheaply.
+    fn try_does_id_cover(&self, _dep: ID, _target: ID) -> LoroResult<Option<bool>> {
+        Ok(None)
     }
 }
 
@@ -124,30 +120,11 @@ pub(crate) trait DagUtils: Dag {
         a_id: &Frontiers,
         b_id: &Frontiers,
     ) -> LoroResult<Frontiers>;
-    /// Slow, should probably only use on dev
-    #[allow(unused)]
-    fn get_vv(&self, id: ID) -> VersionVector;
-    #[allow(unused)]
+    #[cfg(test)]
     fn find_path(&self, from: &Frontiers, to: &Frontiers) -> VersionVectorDiff {
         self.try_find_path(from, to).unwrap()
     }
     fn try_find_path(&self, from: &Frontiers, to: &Frontiers) -> LoroResult<VersionVectorDiff>;
-    #[cfg(test)]
-    fn iter_causal(&self, from: Frontiers, target: IdSpanVector) -> DagCausalIter<'_, Self>
-    where
-        Self: Sized;
-    #[allow(unused)]
-    fn iter(&self) -> DagIterator<'_, Self::Node>
-    where
-        Self: Sized;
-    #[allow(unused)]
-    fn iter_with_vv(&self) -> DagIteratorVV<'_, Self::Node>
-    where
-        Self: Sized;
-    #[allow(unused)]
-    fn mermaid(&self) -> String
-    where
-        Self: Sized;
 }
 
 impl<T: Dag + ?Sized> DagUtils for T {
@@ -180,12 +157,12 @@ impl<T: Dag + ?Sized> DagUtils for T {
         a_id: &Frontiers,
         b_id: &Frontiers,
     ) -> LoroResult<Frontiers> {
-        latest_single_head_critical_version(&|id| self.try_get(id), a_id, b_id)
-    }
-
-    #[inline]
-    fn get_vv(&self, id: ID) -> VersionVector {
-        get_version_vector(&|id| self.get(id), id)
+        latest_single_head_critical_version(
+            &|id| self.try_get(id),
+            &|dep, target| self.try_does_id_cover(dep, target),
+            a_id,
+            b_id,
+        )
     }
 
     fn try_find_path(&self, from: &Frontiers, to: &Frontiers) -> LoroResult<VersionVectorDiff> {
@@ -210,39 +187,22 @@ impl<T: Dag + ?Sized> DagUtils for T {
                     .try_get(from)?
                     .ok_or(LoroError::FrontiersNotFound(from))?;
                 let to_span = self.try_get(to)?.ok_or(LoroError::FrontiersNotFound(to))?;
-                if from_span.id_start() == to_span.id_start() {
-                    if from.counter < to.counter {
+                match same_peer_single_relation(from, &from_span, to, &to_span) {
+                    Some(SamePeerOrder::LeftBeforeRight) => {
                         ans.forward.insert(
                             from.peer,
                             CounterSpan::new(from.counter + 1, to.counter + 1),
                         );
-                    } else {
+                        return Ok(ans);
+                    }
+                    Some(SamePeerOrder::RightBeforeLeft) => {
                         ans.retreat.insert(
                             from.peer,
                             CounterSpan::new(to.counter + 1, from.counter + 1),
                         );
+                        return Ok(ans);
                     }
-                    return Ok(ans);
-                }
-
-                if from_span.deps().len() == 1
-                    && to_span.contains_id(from_span.deps().as_single().unwrap())
-                {
-                    ans.retreat.insert(
-                        from.peer,
-                        CounterSpan::new(to.counter + 1, from.counter + 1),
-                    );
-                    return Ok(ans);
-                }
-
-                if to_span.deps().len() == 1
-                    && from_span.contains_id(to_span.deps().as_single().unwrap())
-                {
-                    ans.forward.insert(
-                        from.peer,
-                        CounterSpan::new(from.counter + 1, to.counter + 1),
-                    );
-                    return Ok(ans);
+                    None => {}
                 }
             }
         }
@@ -260,83 +220,217 @@ impl<T: Dag + ?Sized> DagUtils for T {
                     ans.subtract_start_right(span);
                 }
             },
-            true,
         )?;
 
         Ok(ans)
     }
-
-    #[inline(always)]
-    fn iter_with_vv(&self) -> DagIteratorVV<'_, Self::Node>
-    where
-        Self: Sized,
-    {
-        iter_dag_with_vv(self)
-    }
-
-    #[inline(always)]
-    #[cfg(test)]
-    fn iter_causal(&self, from: Frontiers, target: IdSpanVector) -> DagCausalIter<'_, Self>
-    where
-        Self: Sized,
-    {
-        DagCausalIter::new(self, from, target)
-    }
-
-    #[inline(always)]
-    fn iter(&self) -> DagIterator<'_, Self::Node>
-    where
-        Self: Sized,
-    {
-        iter_dag(self)
-    }
-
-    /// You can visualize and generate img link at https://mermaid.live/
-    #[inline]
-    fn mermaid(&self) -> String
-    where
-        Self: Sized,
-    {
-        dag_to_mermaid(self)
-    }
 }
 
-#[allow(dead_code)]
-fn get_version_vector<'a, Get, D>(get: &'a Get, id: ID) -> VersionVector
-where
-    Get: Fn(ID) -> Option<D>,
-    D: DagNode + 'a,
-{
-    let mut vv = VersionVector::new();
-    let mut visited: FxHashSet<ID> = FxHashSet::default();
-    vv.insert(id.peer, id.counter + 1);
-    let node = get(id).unwrap();
+/// Tracks uncovered `(peer, counter, lamport)` targets while walking DAG
+/// ancestors in descending `lamport_last` order.
+pub(crate) struct CoverTargets {
+    by_peer: FxHashMap<PeerID, smallvec::SmallVec<[(Counter, Lamport); 1]>>,
+    remaining: usize,
+    pub(crate) min_lamport: Lamport,
+}
 
-    if node.deps().is_empty() {
-        return vv;
-    }
-
-    let mut stack = Vec::with_capacity(node.deps().len());
-    for dep in node.deps().iter() {
-        stack.push(dep);
-    }
-
-    while let Some(node_id) = stack.pop() {
-        let node = get(node_id).unwrap();
-        let node_id_start = node.id_start();
-        vv.try_update_last(node_id);
-        if !visited.contains(&node_id_start) {
-            for dep in node.deps().iter() {
-                if !visited.contains(&dep) {
-                    stack.push(dep);
-                }
-            }
-
-            visited.insert(node_id_start);
+impl CoverTargets {
+    pub(crate) fn new() -> Self {
+        Self {
+            by_peer: FxHashMap::default(),
+            remaining: 0,
+            min_lamport: Lamport::MAX,
         }
     }
 
-    vv
+    pub(crate) fn insert(&mut self, id: ID, lamport: Lamport) {
+        self.by_peer
+            .entry(id.peer)
+            .or_default()
+            .push((id.counter, lamport));
+        self.remaining += 1;
+        self.min_lamport = self.min_lamport.min(lamport);
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn retain_peer(&mut self, peer: PeerID, mut keep: impl FnMut(Counter) -> bool) -> bool {
+        let Some(entries) = self.by_peer.get_mut(&peer) else {
+            return false;
+        };
+        let before = entries.len();
+        let mut dropped_min = false;
+        entries.retain(|&mut (c, lp)| {
+            let k = keep(c);
+            if !k {
+                dropped_min |= lp == self.min_lamport;
+            }
+            k
+        });
+        let removed = before - entries.len();
+        if removed > 0 {
+            self.remaining -= removed;
+            if entries.is_empty() {
+                self.by_peer.remove(&peer);
+            }
+            if dropped_min {
+                self.recompute_min();
+            }
+        }
+        removed > 0
+    }
+
+    pub(crate) fn take(&mut self, id: ID) -> bool {
+        self.retain_peer(id.peer, |c| c != id.counter)
+    }
+
+    pub(crate) fn cover_span(&mut self, peer: PeerID, start_c: Counter, end_c: Counter) {
+        self.retain_peer(peer, |c| c < start_c || c > end_c);
+    }
+
+    pub(crate) fn cover_where(&mut self, mut covered: impl FnMut(ID) -> bool) {
+        let mut dropped_min = false;
+        self.by_peer.retain(|&peer, entries| {
+            let before = entries.len();
+            entries.retain(|&mut (c, lp)| {
+                if covered(ID::new(peer, c)) {
+                    dropped_min |= lp == self.min_lamport;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.remaining -= before - entries.len();
+            !entries.is_empty()
+        });
+        if dropped_min {
+            self.recompute_min();
+        }
+    }
+
+    fn recompute_min(&mut self) {
+        self.min_lamport = self
+            .by_peer
+            .values()
+            .flat_map(|v| v.iter().map(|&(_, lp)| lp))
+            .min()
+            .unwrap_or(Lamport::MAX);
+    }
+}
+
+struct CoverEntry<N> {
+    lamport_last: Lamport,
+    id_start: ID,
+    end_counter: Counter,
+    lamport_start: Lamport,
+    node: N,
+}
+
+impl<N> CoverEntry<N> {
+    fn key(&self) -> (Lamport, PeerID, Counter) {
+        (self.lamport_last, self.id_start.peer, self.end_counter)
+    }
+}
+impl<N> PartialEq for CoverEntry<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+impl<N> Eq for CoverEntry<N> {}
+impl<N> PartialOrd for CoverEntry<N> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl<N> Ord for CoverEntry<N> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+/// Descending-lamport ancestor walker shared by frontier shrinking and causal
+/// coverage queries (`shrink_ancestor_frontiers`, `all_tips_covered_by_ancestors`,
+/// `version::try_shrink_frontiers`, and `AppDag::try_does_id_cover`).
+pub(crate) struct AncestorCoverWalker<N> {
+    heap: BinaryHeap<CoverEntry<N>>,
+    visited: FxHashSet<ID>,
+    pub(crate) targets: CoverTargets,
+}
+
+impl<N> AncestorCoverWalker<N> {
+    pub(crate) fn new(targets: CoverTargets) -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            visited: FxHashSet::default(),
+            targets,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        id_start: ID,
+        end_counter: Counter,
+        lamport_start: Lamport,
+        node: N,
+    ) {
+        let lamport_last = lamport_start + (end_counter - id_start.counter) as Lamport;
+        self.heap.push(CoverEntry {
+            lamport_last,
+            id_start,
+            end_counter,
+            lamport_start,
+            node,
+        });
+    }
+
+    pub(crate) fn walk_down_to(
+        &mut self,
+        stop_below_lamport: Lamport,
+        mut expand: impl FnMut(
+            &N,
+            &mut CoverTargets,
+            &mut dyn FnMut(ID, Counter, Lamport, N),
+        ) -> LoroResult<()>,
+    ) -> LoroResult<()> {
+        while let Some(top) = self.heap.peek() {
+            if self.targets.is_empty()
+                || top.lamport_last < stop_below_lamport.max(self.targets.min_lamport)
+            {
+                break;
+            }
+            let entry = self.heap.pop().unwrap();
+            self.targets.cover_span(
+                entry.id_start.peer,
+                entry.id_start.counter,
+                entry.end_counter,
+            );
+            if self.targets.is_empty() || entry.lamport_start <= self.targets.min_lamport {
+                continue;
+            }
+            if !self.visited.insert(entry.id_start) {
+                continue;
+            }
+            let heap = &mut self.heap;
+            expand(
+                &entry.node,
+                &mut self.targets,
+                &mut |id_start, end_counter, lamport_start, node| {
+                    let lamport_last = lamport_start + (end_counter - id_start.counter) as Lamport;
+                    heap.push(CoverEntry {
+                        lamport_last,
+                        id_start,
+                        end_counter,
+                        lamport_start,
+                        node,
+                    });
+                },
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -421,7 +515,74 @@ impl<'a> OrdIdSpan<'a> {
     }
 }
 
-#[inline(always)]
+enum SamePeerOrder {
+    LeftBeforeRight,
+    RightBeforeLeft,
+}
+
+fn same_peer_single_relation<N: DagNode>(
+    left: ID,
+    left_span: &N,
+    right: ID,
+    right_span: &N,
+) -> Option<SamePeerOrder> {
+    if left_span.id_start() == right_span.id_start() {
+        return Some(if left.counter < right.counter {
+            SamePeerOrder::LeftBeforeRight
+        } else {
+            SamePeerOrder::RightBeforeLeft
+        });
+    }
+    if left_span.deps().len() == 1 && right_span.contains_id(left_span.deps().as_single().unwrap())
+    {
+        return Some(SamePeerOrder::RightBeforeLeft);
+    }
+    if right_span.deps().len() == 1 && left_span.contains_id(right_span.deps().as_single().unwrap())
+    {
+        return Some(SamePeerOrder::LeftBeforeRight);
+    }
+    None
+}
+
+fn split_span_before(
+    node: &mut OrdIdSpan<'_>,
+    other: &OrdIdSpan<'_>,
+    align_contained: bool,
+) -> bool {
+    if align_contained && node.contains_id(other.id_last()) {
+        node.len = (other.id_last().counter - node.id.counter + 1) as usize;
+        return true;
+    }
+    if node.len > 1 {
+        // The `min(..., len - 1)` cap guarantees strict progress when lamports tie.
+        node.len = if other.lamport_last() >= node.lamport {
+            (other.lamport_last() - node.lamport + 1).min(node.len as u32 - 1) as usize
+        } else {
+            1
+        };
+        return true;
+    }
+    false
+}
+
+fn push_meet_side<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>(
+    queue: &mut BinaryHeap<(OrdIdSpan<'a>, NodeType, Vec<ID>)>,
+    side: &Frontiers,
+    node_type: NodeType,
+    get: &'a F,
+) -> LoroResult<()> {
+    for span in ids_to_ord_id_spans(side, get)?.unwrap() {
+        let branch_tips = if side.len() > 1 {
+            vec![span.id_last()]
+        } else {
+            Vec::new()
+        };
+        queue.push((span, node_type, branch_tips));
+    }
+    Ok(())
+}
+
+#[inline]
 fn find_meet_and_mode<'a, F, D>(
     get: &'a F,
     a_id: &Frontiers,
@@ -438,21 +599,18 @@ where
     _find_meet_and_mode(get, a_id, b_id)
 }
 
-/// - deep whether keep searching until the min of non-shared node is found
 fn _walk_to_meet<'a, F, D, G>(
     get: &'a F,
     is_pruned: &impl Fn(ID) -> bool,
     a_ids: &Frontiers,
     b_ids: &Frontiers,
     notify: &mut G,
-    find_path: bool,
-) -> LoroResult<FxHashMap<PeerID, Counter>>
+) -> LoroResult<()>
 where
     D: DagNode + 'a,
     F: Fn(ID) -> LoroResult<Option<D>>,
     G: FnMut(IdSpan, NodeType),
 {
-    let mut ans: FxHashMap<PeerID, Counter> = Default::default();
     let mut queue: BinaryHeap<(OrdIdSpan, NodeType)> = BinaryHeap::new();
     for id in a_ids.iter() {
         let node = OrdIdSpan::from_dag_node(id, get)?.ok_or(LoroError::FrontiersNotFound(id))?;
@@ -462,16 +620,7 @@ where
         let node = OrdIdSpan::from_dag_node(id, get)?.ok_or(LoroError::FrontiersNotFound(id))?;
         queue.push((node, NodeType::B));
     }
-    let mut visited: HashMap<PeerID, (Counter, NodeType), _> = FxHashMap::default();
-    // invariants in this method:
-    //
-    // - visited's (client, counters) are subset of max(version_vector_a, version_vector_b)
-    // - visited's node type reflecting whether we found the shared node of this client
-    // - ans's client id never repeat
-    // - nodes with the same id will only be visited once
-    // - we may visit nodes that are before the meet
-
-    // type count in the queue. if both are zero, we can stop
+    let mut visited: FxHashMap<PeerID, (Counter, NodeType)> = FxHashMap::default();
     let mut a_count = a_ids.len();
     let mut b_count = b_ids.len();
     let mut min = None;
@@ -483,39 +632,23 @@ where
         }
 
         if node_type != NodeType::Shared {
-            if let Some(min) = &mut min {
-                let node_start = node.get_min();
-                if node_start < *min {
-                    *min = node_start;
-                }
-            } else {
-                min = Some(node.get_min())
+            let node_start = node.get_min();
+            if min.as_ref().is_none_or(|m| node_start < *m) {
+                min = Some(node_start);
             }
         }
 
         // pop the same node in the queue
         while let Some((other_node, other_type)) = queue.peek() {
             if node.id_span() == other_node.id_span() {
-                if node_type == *other_type {
-                    match node_type {
-                        NodeType::A => a_count -= 1,
-                        NodeType::B => b_count -= 1,
-                        NodeType::Shared => {}
-                    }
-                } else {
-                    if node_type != NodeType::Shared {
-                        if visited.get(&node.id.peer).map(|(_, t)| *t) != Some(NodeType::Shared) {
-                            ans.insert(node.id.peer, other_node.id_last().counter);
-                        }
-                        node_type = NodeType::Shared;
-                    }
-                    match other_type {
-                        NodeType::A => a_count -= 1,
-                        NodeType::B => b_count -= 1,
-                        NodeType::Shared => {}
-                    }
+                if node_type != *other_type && node_type != NodeType::Shared {
+                    node_type = NodeType::Shared;
                 }
-
+                match other_type {
+                    NodeType::A => a_count -= 1,
+                    NodeType::B => b_count -= 1,
+                    NodeType::Shared => {}
+                }
                 queue.pop();
             } else {
                 break;
@@ -528,10 +661,6 @@ where
             if *visited_type == NodeType::Shared {
                 node_type = NodeType::Shared;
             } else if *visited_type != node_type {
-                // if node_type is shared, ans should already contains it or its descendance
-                if node_type != NodeType::Shared {
-                    ans.insert(node.id.peer, node.id_last().counter);
-                }
                 *visited_type = NodeType::Shared;
                 node_type = NodeType::Shared;
             }
@@ -539,8 +668,6 @@ where
             visited.insert(node.id.peer, (node.id_last().counter, node_type));
         }
 
-        // if this is not shared, the end of the span must be only reachable from A, or only reachable from B.
-        // but the begin of the span may be reachable from both A and B
         notify(node.id_span(), node_type);
 
         match node_type {
@@ -550,60 +677,27 @@ where
         }
 
         if a_count == 0 && b_count == 0 && (min.is_none() || &node <= min.as_ref().unwrap()) {
-            if node_type != NodeType::Shared {
-                ans.clear();
-            }
-
             break;
         }
 
         for dep_id in node.deps.as_ref().iter() {
             match OrdIdSpan::from_dag_node(dep_id, get)? {
                 Some(dep) => queue.push((dep, node_type)),
-                None if is_pruned(dep_id) => {
-                    // Both endpoints include the shallow root. Its pruned past
-                    // is shared, even if the other walk has not reached it yet.
-                    match node_type {
-                        NodeType::A => a_count -= 1,
-                        NodeType::B => b_count -= 1,
-                        NodeType::Shared => {}
-                    }
-                }
+                None if is_pruned(dep_id) => match node_type {
+                    NodeType::A => a_count -= 1,
+                    NodeType::B => b_count -= 1,
+                    NodeType::Shared => {}
+                },
                 None => return Err(LoroError::FrontiersNotFound(dep_id)),
             }
         }
 
-        if node_type != NodeType::Shared {
-            if queue.is_empty() {
-                ans.clear();
-                break;
-            }
-            if node.deps.is_empty() && !find_path {
-                if node.len == 1 {
-                    ans.clear();
-                    break;
-                }
-
-                match node_type {
-                    NodeType::A => a_count += 1,
-                    NodeType::B => b_count += 1,
-                    NodeType::Shared => {}
-                }
-
-                queue.push((
-                    OrdIdSpan {
-                        deps: Cow::Owned(Default::default()),
-                        id: node.id,
-                        len: 1,
-                        lamport: node.lamport,
-                    },
-                    node_type,
-                ));
-            }
+        if node_type != NodeType::Shared && queue.is_empty() {
+            break;
         }
     }
 
-    Ok(ans)
+    Ok(())
 }
 
 /// Resolves each frontier id to the span of its containing node, truncated at
@@ -645,6 +739,34 @@ fn deps_to_ord_id_spans<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>
     Ok(Some(deps))
 }
 
+/// Like [`deps_to_ord_id_spans`], but also drops the implicit same-peer
+/// predecessor when an explicit dep has it in its causal past. Such a
+/// predecessor is a redundant path, not a second branch
+/// (`docs/critical-version-spec.md` §1.4): kept on the heap, it stops the
+/// single-head scan from narrowing whenever another peer wrote between two
+/// changes of this peer.
+fn critical_scan_parents<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>(
+    node: &OrdIdSpan<'a>,
+    get: &'a F,
+    covers: &impl Fn(ID, ID) -> LoroResult<Option<bool>>,
+) -> LoroResult<Option<Vec<OrdIdSpan<'a>>>> {
+    let Some(mut deps) = deps_to_ord_id_spans(node, get)? else {
+        return Ok(None);
+    };
+    // `deps_to_ord_id_spans` appends the predecessor after the explicit deps.
+    if deps.len() > node.deps.len() {
+        let prev = deps.last().unwrap().id_last();
+        for dep in node.deps.iter() {
+            if covers(dep, prev)? == Some(true) {
+                deps.pop();
+                break;
+            }
+        }
+    }
+
+    Ok(Some(deps))
+}
+
 /// The latest single-head critical version (Eg-walker §3.5/§3.6) of the
 /// union graph `ancestry(left) ∪ ancestry(right)`: the newest event `v`
 /// such that every other event in the union is an ancestor of `v` or
@@ -662,20 +784,21 @@ fn deps_to_ord_id_spans<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>
 /// the old behaviour.
 fn latest_single_head_critical_version<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>(
     get: &'a F,
+    covers: &impl Fn(ID, ID) -> LoroResult<Option<bool>>,
     left: &Frontiers,
     right: &Frontiers,
 ) -> LoroResult<Frontiers> {
     let mut queue: BinaryHeap<OrdIdSpan> = BinaryHeap::new();
-    let mut in_heap: rustc_hash::FxHashSet<(ID, usize)> = Default::default();
+    let mut in_heap: loro_common::FxHashSet<(ID, usize)> = Default::default();
     let push_span = |queue: &mut BinaryHeap<OrdIdSpan<'a>>,
-                     in_heap: &mut rustc_hash::FxHashSet<(ID, usize)>,
+                     in_heap: &mut loro_common::FxHashSet<(ID, usize)>,
                      span: OrdIdSpan<'a>| {
         if in_heap.insert((span.id, span.len)) {
             queue.push(span);
         }
     };
     let pop_span = |queue: &mut BinaryHeap<OrdIdSpan<'a>>,
-                    in_heap: &mut rustc_hash::FxHashSet<(ID, usize)>|
+                    in_heap: &mut loro_common::FxHashSet<(ID, usize)>|
      -> Option<OrdIdSpan<'a>> {
         let span = queue.pop()?;
         in_heap.remove(&(span.id, span.len));
@@ -708,24 +831,13 @@ fn latest_single_head_critical_version<'a, D: DagNode + 'a, F: Fn(ID) -> LoroRes
         }
 
         if let Some(other) = queue.peek() {
-            if node.contains_id(other.id_last()) {
-                node.len = (other.id_last().counter - node.id.counter + 1) as usize;
-                push_span(&mut queue, &mut in_heap, node);
-                continue;
-            }
-
-            if node.len > 1 {
-                node.len = if other.lamport_last() >= node.lamport {
-                    (other.lamport_last() - node.lamport + 1).min(node.len as u32 - 1) as usize
-                } else {
-                    1
-                };
+            if split_span_before(&mut node, other, true) {
                 push_span(&mut queue, &mut in_heap, node);
                 continue;
             }
         }
 
-        match deps_to_ord_id_spans(&node, get)? {
+        match critical_scan_parents(&node, get, covers)? {
             Some(deps) if !deps.is_empty() => {
                 for dep in deps {
                     push_span(&mut queue, &mut in_heap, dep);
@@ -801,24 +913,14 @@ where
         if left.peer == right.peer {
             let left_span = get(left)?.unwrap();
             let right_span = get(right)?.unwrap();
-            if left_span.id_start() == right_span.id_start() {
-                if left.counter < right.counter {
+            match same_peer_single_relation(left, &left_span, right, &right_span) {
+                Some(SamePeerOrder::LeftBeforeRight) => {
                     return Ok((MeetAsBase::Valid(left.into()), DiffMode::Linear));
-                } else {
+                }
+                Some(SamePeerOrder::RightBeforeLeft) => {
                     return Ok((MeetAsBase::Valid(right.into()), DiffMode::Checkout));
                 }
-            }
-
-            if left_span.deps().len() == 1
-                && right_span.contains_id(left_span.deps().as_single().unwrap())
-            {
-                return Ok((MeetAsBase::Valid(right.into()), DiffMode::Checkout));
-            }
-
-            if right_span.deps().len() == 1
-                && left_span.contains_id(right_span.deps().as_single().unwrap())
-            {
-                return Ok((MeetAsBase::Valid(left.into()), DiffMode::Linear));
+                None => {}
             }
         }
     }
@@ -844,20 +946,32 @@ where
             return Ok(ids.clone());
         }
 
-        let mut ids = ids_to_ord_id_spans(ids, get)?.expect("meet candidates should be in dag");
-        ids.sort_unstable();
-        let mut frontiers = Vec::with_capacity(ids.len());
-        for id in ids.iter().rev() {
-            let mut should_insert = true;
-            for frontier in frontiers.iter().rev() {
-                if contains_in_ancestors(get, *frontier, id)? {
-                    should_insert = false;
-                    break;
-                }
-            }
+        let mut spans = ids_to_ord_id_spans(ids, get)?.expect("meet candidates should be in dag");
+        loro_common::compact_sort::sort_unstable(&mut spans);
 
-            if should_insert {
-                frontiers.push(id.id_last());
+        // Single shared ancestor walk from the largest-lamport candidates down:
+        // every ancestor node is expanded at most once across all kept heads.
+        let mut targets = CoverTargets::new();
+        for span in &spans {
+            targets.insert(span.id_last(), span.lamport_last());
+        }
+        let mut walker = AncestorCoverWalker::new(targets);
+        let mut frontiers = Vec::with_capacity(spans.len());
+
+        for span in spans.into_iter().rev() {
+            let target_id = span.id_last();
+            let target_lp = span.lamport_last();
+            walker.walk_down_to(target_lp, |node, _, push| {
+                if let Some(deps) = deps_to_ord_id_spans(node, get)? {
+                    for dep in deps {
+                        push(dep.id, dep.id_last().counter, dep.lamport, dep);
+                    }
+                }
+                Ok(())
+            })?;
+            if walker.targets.take(target_id) {
+                frontiers.push(target_id);
+                walker.push(span.id, target_id.counter, span.lamport, span);
             }
         }
 
@@ -959,64 +1073,33 @@ where
         frontiers: &Frontiers,
         tips: &FxHashSet<ID>,
     ) -> LoroResult<bool> {
-        let mut remaining = Vec::with_capacity(tips.len());
+        if tips.is_empty() {
+            return Ok(true);
+        }
+
+        let mut targets = CoverTargets::new();
         for id in tips.iter() {
             let Some(span) = OrdIdSpan::from_dag_node(*id, get)? else {
                 return Ok(false);
             };
-            remaining.push(span);
+            targets.insert(span.id_last(), span.lamport_last());
         }
 
-        if remaining.is_empty() {
-            return Ok(true);
-        }
-
-        let mut min_lamport = remaining
-            .iter()
-            .map(|tip| tip.lamport_last())
-            .min()
-            .unwrap();
-        let mut visited = FxHashSet::default();
-        let mut pending = Vec::new();
+        let mut walker = AncestorCoverWalker::new(targets);
         for frontier in frontiers.iter() {
             if let Some(node) = OrdIdSpan::from_dag_node(frontier, get)? {
-                pending.push(node);
+                walker.push(node.id, node.id_last().counter, node.lamport, node);
             }
         }
-
-        while let Some(node) = pending.pop() {
-            let len_before = remaining.len();
-            remaining.retain(|tip| !node.contains_id(tip.id_last()));
-            if remaining.is_empty() {
-                return Ok(true);
-            }
-
-            if remaining.len() != len_before {
-                min_lamport = remaining
-                    .iter()
-                    .map(|tip| tip.lamport_last())
-                    .min()
-                    .unwrap();
-            }
-
-            // Ancestors of `node` all have lamport strictly below the node's
-            // start, so nothing below `min_lamport` can contain a remaining tip.
-            if node.lamport_last() < min_lamport {
-                continue;
-            }
-
-            if !visited.insert(node.id_start()) {
-                continue;
-            }
-
-            if let Some(deps) = deps_to_ord_id_spans(&node, get)? {
+        walker.walk_down_to(0, |node, _, push| {
+            if let Some(deps) = deps_to_ord_id_spans(node, get)? {
                 for dep in deps {
-                    pending.push(dep);
+                    push(dep.id, dep.id_last().counter, dep.lamport, dep);
                 }
             }
-        }
-
-        Ok(false)
+            Ok(())
+        })?;
+        Ok(walker.targets.is_empty())
     }
 
     /// Verifies the `ImportGreaterUpdates` contract for a multi-head `left`:
@@ -1041,13 +1124,19 @@ where
         right: &Frontiers,
     ) -> LoroResult<bool> {
         let left_ids: FxHashSet<ID> = left.iter().collect();
-        let is_old = |id: ID| -> LoroResult<bool> {
+        let mut old_memo: FxHashMap<ID, bool> = FxHashMap::default();
+        let mut is_old = |id: ID| -> LoroResult<bool> {
             if left_ids.contains(&id) {
                 return Ok(true);
             }
+            if let Some(&cached) = old_memo.get(&id) {
+                return Ok(cached);
+            }
             let mut single = FxHashSet::default();
             single.insert(id);
-            all_tips_covered_by_ancestors(get, left, &single)
+            let res = all_tips_covered_by_ancestors(get, left, &single)?;
+            old_memo.insert(id, res);
+            Ok(res)
         };
 
         let mut visited: FxHashSet<ID> = FxHashSet::default();
@@ -1096,62 +1185,13 @@ where
         Ok(true)
     }
 
-    fn contains_in_ancestors<'a, D: DagNode + 'a, F: Fn(ID) -> LoroResult<Option<D>>>(
-        get: &'a F,
-        frontier: ID,
-        target: &OrdIdSpan<'_>,
-    ) -> LoroResult<bool> {
-        let mut visited = FxHashSet::default();
-        let mut pending = Vec::new();
-        let Some(node) = OrdIdSpan::from_dag_node(frontier, get)? else {
-            return Ok(false);
-        };
-        pending.push(node);
-        while let Some(node) = pending.pop() {
-            if node.contains_id(target.id_last()) {
-                return Ok(true);
-            }
-
-            if node.lamport_last() < target.lamport_last() {
-                continue;
-            }
-
-            if !visited.insert(node.id_start()) {
-                continue;
-            }
-
-            if let Some(deps) = deps_to_ord_id_spans(&node, get)? {
-                for dep in deps {
-                    pending.push(dep);
-                }
-            }
-        }
-
-        Ok(false)
-    }
-
     // The third tuple item carries the dependency tips at which this path first
     // split from its sibling paths. If the path dies without meeting the other
     // side, those tips tell us whether it was a real concurrent branch or merely
     // a redundant route into an ancestor we already found.
     let mut queue: BinaryHeap<(OrdIdSpan, NodeType, Vec<ID>)> = BinaryHeap::new();
-    for span in ids_to_ord_id_spans(left, get)?.unwrap() {
-        let branch_tips = if left.len() > 1 {
-            vec![span.id_last()]
-        } else {
-            Vec::new()
-        };
-        queue.push((span, NodeType::A, branch_tips));
-    }
-
-    for span in ids_to_ord_id_spans(right, get)?.unwrap() {
-        let branch_tips = if right.len() > 1 {
-            vec![span.id_last()]
-        } else {
-            Vec::new()
-        };
-        queue.push((span, NodeType::B, branch_tips));
-    }
+    push_meet_side(&mut queue, left, NodeType::A, get)?;
+    push_meet_side(&mut queue, right, NodeType::B, get)?;
 
     while let Some((mut node, mut node_type, mut branch_tips)) = queue.pop() {
         while let Some((other_node, other_type, _)) = queue.peek() {
@@ -1197,22 +1237,7 @@ where
         }
 
         if let Some(other) = queue.peek() {
-            if node.contains_id(other.0.id_last()) && node_type != other.1 {
-                node.len = (other.0.id_last().counter - node.id.counter + 1) as usize;
-                queue.push((node, node_type, branch_tips));
-                continue;
-            }
-
-            if node.len > 1 {
-                // The `min(..., len - 1)` cap guarantees strict progress when
-                // lamports tie: aligning to the other's lamport alone would
-                // re-push the span unchanged and loop forever. It is also what
-                // makes the termination measure decrease on this branch.
-                node.len = if other.0.lamport_last() >= node.lamport {
-                    (other.0.lamport_last() - node.lamport + 1).min(node.len as u32 - 1) as usize
-                } else {
-                    1
-                };
+            if split_span_before(&mut node, &other.0, node_type != other.1) {
                 queue.push((node, node_type, branch_tips));
                 continue;
             }
@@ -1316,31 +1341,33 @@ where
     Ok((meet, mode))
 }
 
-pub fn remove_included_frontiers(frontiers: &mut VersionVector, new_change_deps: &[ID]) {
-    for dep in new_change_deps.iter() {
-        if let Some(last) = frontiers.get_last(dep.peer) {
-            if last <= dep.counter {
-                frontiers.remove(&dep.peer);
-            }
-        }
-    }
-}
+#[cfg(any(test, feature = "test_utils"))]
+#[allow(dead_code)]
+pub(crate) mod mock_dag {
+    use std::{cell::Cell, collections::BTreeMap, sync::Arc};
 
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use loro_common::{HasId, HasIdSpan};
-    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use loro_common::{HasCounter, HasId, HasIdSpan};
+    use rle::{HasLength, Sliceable};
 
     use super::*;
 
-    #[derive(Clone, Debug)]
-    struct TestNode {
-        id: ID,
-        len: usize,
-        lamport: Lamport,
-        deps: Frontiers,
+    #[derive(Debug, PartialEq, Eq, Clone)]
+    pub struct TestNode {
+        pub id: ID,
+        pub len: usize,
+        pub lamport: Lamport,
+        pub deps: Arc<Frontiers>,
+    }
+
+    impl TestNode {
+        pub fn new(id: ID, lamport: Lamport, deps: Frontiers, len: usize) -> Self {
+            Self {
+                id,
+                lamport,
+                deps: Arc::new(deps),
+                len,
+            }
+        }
     }
 
     impl DagNode for TestNode {
@@ -1352,6 +1379,12 @@ mod tests {
     impl HasId for TestNode {
         fn id_start(&self) -> ID {
             self.id
+        }
+    }
+
+    impl HasCounter for TestNode {
+        fn ctr_start(&self) -> Counter {
+            self.id.counter
         }
     }
 
@@ -1370,27 +1403,28 @@ mod tests {
     impl Sliceable for TestNode {
         fn slice(&self, from: usize, to: usize) -> Self {
             Self {
-                id: self.id.inc(from as i32),
+                id: self.id.inc(from as Counter),
                 len: to - from,
                 lamport: self.lamport + from as Lamport,
                 deps: if from == 0 {
                     self.deps.clone()
                 } else {
-                    self.id.inc(from as i32 - 1).into()
+                    Arc::new(self.id.inc(from as Counter - 1).into())
                 },
             }
         }
     }
 
     #[derive(Debug)]
-    struct TestDag {
-        nodes: BTreeMap<ID, TestNode>,
-        vv: VersionVector,
-        frontier: Frontiers,
+    pub struct TestDag {
+        pub nodes: BTreeMap<ID, TestNode>,
+        pub vv: VersionVector,
+        pub frontier: Frontiers,
+        pub reads: Cell<usize>,
     }
 
     impl TestDag {
-        fn new(nodes: impl IntoIterator<Item = TestNode>, frontier: Frontiers) -> Self {
+        pub fn new(nodes: impl IntoIterator<Item = TestNode>, frontier: Frontiers) -> Self {
             let mut vv = VersionVector::default();
             let nodes = nodes
                 .into_iter()
@@ -1403,7 +1437,12 @@ mod tests {
                 nodes,
                 vv,
                 frontier,
+                reads: Cell::new(0),
             }
+        }
+
+        pub fn reads(&self) -> usize {
+            self.reads.get()
         }
     }
 
@@ -1411,10 +1450,11 @@ mod tests {
         type Node = TestNode;
 
         fn get(&self, id: ID) -> Option<Self::Node> {
+            self.reads.set(self.reads.get() + 1);
             self.nodes
                 .range(..=id)
-                .rev()
-                .find(|(_, node)| node.contains_id(id))
+                .next_back()
+                .filter(|(_, node)| node.contains_id(id))
                 .map(|(_, node)| node.clone())
         }
 
@@ -1427,51 +1467,42 @@ mod tests {
         }
 
         fn contains(&self, id: ID) -> bool {
-            self.get(id).is_some()
+            self.nodes
+                .range(..=id)
+                .next_back()
+                .is_some_and(|(_, node)| node.contains_id(id))
         }
     }
 
-    fn node(
+    pub fn node(peer: PeerID, counter: Counter, lamport: Lamport, deps: Frontiers) -> TestNode {
+        TestNode::new(ID::new(peer, counter), lamport, deps, 1)
+    }
+
+    pub fn span_node(
         peer: PeerID,
         counter: Counter,
         len: usize,
         lamport: Lamport,
         deps: Frontiers,
     ) -> TestNode {
-        TestNode {
-            id: ID::new(peer, counter),
-            len,
-            lamport,
-            deps,
-        }
+        TestNode::new(ID::new(peer, counter), lamport, deps, len)
     }
 
-    fn ancestors_of_frontiers(dag: &TestDag, frontiers: &Frontiers) -> FxHashSet<ID> {
-        let mut ans = FxHashSet::default();
-        for id in frontiers.iter() {
-            collect_ancestors(dag, id, &mut ans);
-        }
-        ans
-    }
-
-    fn collect_ancestors(dag: &TestDag, id: ID, ans: &mut FxHashSet<ID>) {
+    pub fn collect_ancestors(dag: &TestDag, id: ID, ans: &mut FxHashSet<ID>) {
         let mut stack = vec![id];
         let mut visited_targets = FxHashSet::default();
         while let Some(id) = stack.pop() {
             if !visited_targets.insert(id) {
                 continue;
             }
-
             for node in dag.nodes.values() {
                 if node.id_start().peer != id.peer || node.id_start().counter > id.counter {
                     continue;
                 }
-
                 let end = node.id_last().counter.min(id.counter);
                 for counter in node.id_start().counter..=end {
                     ans.insert(ID::new(node.id_start().peer, counter));
                 }
-
                 for dep in node.deps().iter() {
                     stack.push(dep);
                 }
@@ -1479,11 +1510,28 @@ mod tests {
         }
     }
 
-    fn is_ancestor(dag: &TestDag, ancestor: ID, descendant: ID) -> bool {
+    pub fn ancestors_of_frontiers(dag: &TestDag, frontiers: &Frontiers) -> FxHashSet<ID> {
+        let mut ans = FxHashSet::default();
+        for id in frontiers.iter() {
+            collect_ancestors(dag, id, &mut ans);
+        }
+        ans
+    }
+
+    pub fn is_ancestor(dag: &TestDag, ancestor: ID, descendant: ID) -> bool {
         let mut ancestors = FxHashSet::default();
         collect_ancestors(dag, descendant, &mut ancestors);
         ancestors.contains(&ancestor)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use loro_common::{HasId, HasIdSpan};
+    use rand::{rngs::StdRng, Rng, SeedableRng};
+
+    use super::mock_dag::{ancestors_of_frontiers, is_ancestor, span_node as node, TestDag};
+    use super::*;
 
     fn maximal_frontiers(dag: &TestDag, ids: impl IntoIterator<Item = ID>) -> Frontiers {
         let mut ids = Vec::<ID>::from_iter(ids);
@@ -2096,35 +2144,6 @@ mod tests {
     }
 
     #[test]
-    fn get_version_vector_walks_dependencies_once_and_tracks_dep_ids_inside_spans() {
-        let base = node(1, 0, 3, 0, Frontiers::default());
-        let left = node(2, 0, 1, 4, ID::new(1, 1).into());
-        let right = node(3, 0, 1, 5, ID::new(1, 2).into());
-        let merge = node(4, 0, 1, 6, Frontiers::from([left.id, right.id]));
-        let dag = TestDag::new(vec![base, left, right, merge.clone()], merge.id.into());
-
-        let vv = dag.get_vv(merge.id);
-        assert_eq!(vv.get_last(1), Some(2));
-        assert_eq!(vv.get_last(2), Some(0));
-        assert_eq!(vv.get_last(3), Some(0));
-        assert_eq!(vv.get_last(4), Some(0));
-    }
-
-    #[test]
-    fn remove_included_frontiers_drops_only_dependencies_at_or_after_recorded_frontiers() {
-        let mut vv = VersionVector::default();
-        vv.set_last(ID::new(1, 3));
-        vv.set_last(ID::new(2, 4));
-        vv.set_last(ID::new(3, 1));
-
-        remove_included_frontiers(&mut vv, &[ID::new(1, 3), ID::new(2, 2), ID::new(4, 0)]);
-
-        assert_eq!(vv.get_last(1), None);
-        assert_eq!(vv.get_last(2), Some(4));
-        assert_eq!(vv.get_last(3), Some(1));
-    }
-
-    #[test]
     fn ord_id_span_orders_by_last_lamport_peer_and_shorter_overlapping_span() {
         let short = OrdIdSpan {
             id: ID::new(1, 1),
@@ -2188,6 +2207,7 @@ mod tests {
                 lookups.set(lookups.get() + 1);
                 Ok(dag.get(id))
             },
+            &|dep, target| dag.try_does_id_cover(dep, target),
             &side.id.into(),
             &prev_join.into(),
         )

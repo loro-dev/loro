@@ -1,18 +1,35 @@
 import { describe, expect, it } from "vitest";
 import {
+  Cursor,
   Delta,
   LoroDoc,
   TextDiff,
-  Cursor,
   OpId,
   UndoManager,
 } from "../bundler/index";
-import { expectDefined } from "./helpers";
+import {
+  applyUpdate,
+  expectCursorPos,
+  expectDefined,
+  makeDoc,
+  makeStyledDoc,
+  nextTick,
+  roundTripSnapshot,
+} from "./helpers";
+
+const expectCursorOffset = (
+  doc: LoroDoc,
+  cursor: ReturnType<ReturnType<LoroDoc["getText"]>["getCursor"]>,
+  offset: number,
+) => {
+  const ans = expectCursorPos(doc, cursor!);
+  expect(ans.offset).toBe(offset);
+  return ans;
+};
 
 describe("richtext", () => {
   it("mark", () => {
-    const doc = new LoroDoc();
-    doc.configTextStyle({
+    const doc = makeStyledDoc({
       bold: { expand: "after" },
       link: { expand: "before" },
     });
@@ -33,8 +50,7 @@ describe("richtext", () => {
   });
 
   it("unmark noop when style key missing in span", () => {
-    const doc = new LoroDoc();
-    doc.configTextStyle({
+    const doc = makeStyledDoc({
       bold: { expand: "after" },
       italic: { expand: "after" },
     });
@@ -86,7 +102,7 @@ describe("richtext", () => {
     text.insert(0, "Hello World!");
     text.mark({ start: 0, end: 5 }, "bold", true);
     doc.commit();
-    await new Promise((r) => setTimeout(r, 1));
+    await nextTick(1);
     expect(triggered).toBeTruthy();
   });
 
@@ -115,8 +131,8 @@ describe("richtext", () => {
     const textB = docB.getText("text");
     textB.insert(0, "Hello World!");
     textB.mark({ start: 0, end: 5 }, "bold", true);
-    doc.import(docB.export({ mode: "update" }));
-    await new Promise((r) => setTimeout(r, 1));
+    applyUpdate(docB, doc, null);
+    await nextTick(1);
     expect(called).toBeTruthy();
   });
 
@@ -144,17 +160,13 @@ describe("richtext", () => {
   });
 
   it("apply delta", async () => {
-    const doc1 = new LoroDoc();
-    doc1.configTextStyle({
+    const styles = {
       link: { expand: "none" },
       bold: { expand: "after" },
-    });
+    } as const;
+    const doc1 = makeStyledDoc(styles);
     const text1 = doc1.getText("text");
-    const doc2 = new LoroDoc();
-    doc2.configTextStyle({
-      link: { expand: "none" },
-      bold: { expand: "after" },
-    });
+    const doc2 = makeStyledDoc(styles);
     const text2 = doc2.getText("text");
     text1.subscribe((event) => {
       for (const containerDiff of event.events) {
@@ -165,11 +177,11 @@ describe("richtext", () => {
     text1.insert(0, "foo");
     text1.mark({ start: 0, end: 3 }, "link", true);
     doc1.commit();
-    await new Promise((r) => setTimeout(r, 1));
+    await nextTick(1);
     expect(text2.toDelta()).toStrictEqual(text1.toDelta());
     text1.insert(3, "baz");
     doc1.commit();
-    await new Promise((r) => setTimeout(r, 1));
+    await nextTick(1);
     expect(text2.toDelta()).toStrictEqual([
       { insert: "foo", attributes: { link: true } },
       { insert: "baz" },
@@ -177,17 +189,12 @@ describe("richtext", () => {
     expect(text2.toDelta()).toStrictEqual(text1.toDelta());
     text1.mark({ start: 2, end: 5 }, "bold", true);
     doc1.commit();
-    await new Promise((r) => setTimeout(r, 1));
+    await nextTick(1);
     expect(text2.toDelta()).toStrictEqual(text1.toDelta());
   });
 
   it("custom richtext type", async () => {
-    const doc = new LoroDoc();
-    doc.configTextStyle({
-      myStyle: {
-        expand: "none",
-      },
-    });
+    const doc = makeStyledDoc({ myStyle: { expand: "none" } });
     const text = doc.getText("text");
     text.insert(0, "foo");
     text.mark({ start: 0, end: 3 }, "myStyle", 123);
@@ -206,10 +213,7 @@ describe("richtext", () => {
   });
 
   it("allow overlapped styles", () => {
-    const doc = new LoroDoc();
-    doc.configTextStyle({
-      comment: { expand: "none" },
-    });
+    const doc = makeStyledDoc({ comment: { expand: "none" } });
     const text = doc.getText("text");
     text.insert(0, "The fox jumped.");
     text.mark({ start: 0, end: 7 }, "comment:alice", "Hi");
@@ -238,15 +242,9 @@ describe("richtext", () => {
     const text = doc.getText("text");
     text.insert(0, "123");
     const pos0 = text.getCursor(0, 0);
-    {
-      const ans = expectDefined(doc.getCursorPos(pos0!), "cursor pos missing");
-      expect(ans.offset).toBe(0);
-    }
+    expectCursorOffset(doc, pos0, 0);
     text.insert(0, "1");
-    {
-      const ans = expectDefined(doc.getCursorPos(pos0!), "cursor pos missing");
-      expect(ans.offset).toBe(1);
-    }
+    expectCursorOffset(doc, pos0, 1);
   });
 
   it("Get cursor only at valid UTF-16 boundaries", () => {
@@ -287,26 +285,22 @@ describe("richtext", () => {
   });
 
   it("Get cursor for a non-BMP atom across peers and remote edits", () => {
-    const first = new LoroDoc();
-    first.setPeerId("1");
+    const first = makeDoc("1");
     first.getText("text").insert(0, "a");
     first.commit();
 
-    const second = new LoroDoc();
-    second.setPeerId("2");
-    second.import(first.export({ mode: "update" }));
+    const second = makeDoc("2");
+    applyUpdate(first, second, null);
     second.getText("text").insert(1, "😀");
     second.commit();
 
-    const third = new LoroDoc();
-    third.setPeerId("3");
-    third.import(second.export({ mode: "update" }));
+    const third = makeDoc("3");
+    applyUpdate(second, third, null);
     third.getText("text").insert(3, "b");
     third.commit();
 
-    const doc = new LoroDoc();
-    doc.setPeerId("4");
-    doc.import(third.export({ mode: "update" }));
+    const doc = makeDoc("4");
+    applyUpdate(third, doc, null);
     const text = doc.getText("text");
     expect(text.toString()).toBe("a😀b");
 
@@ -319,12 +313,11 @@ describe("richtext", () => {
     });
     expect(text.getCursor(2)).toBeUndefined();
 
-    const remote = new LoroDoc();
-    remote.setPeerId("5");
-    remote.import(doc.export({ mode: "update" }));
+    const remote = makeDoc("5");
+    applyUpdate(doc, remote, null);
     remote.getText("text").insert(1, "x");
     remote.commit();
-    doc.import(remote.export({ mode: "update" }));
+    applyUpdate(remote, doc, null);
 
     expect(text.toString()).toBe("ax😀b");
     for (const [index, cursor] of cursors.entries()) {
@@ -335,9 +328,8 @@ describe("richtext", () => {
   });
 
   it("Get and query cursor", () => {
-    const doc = new LoroDoc();
+    const doc = makeDoc("1");
     const text = doc.getText("text");
-    doc.setPeerId("1");
     text.insert(0, "123");
     const posEnd = text.getCursor(10, 0);
     expect(posEnd!.containerId()).toBe("cid:root-text:Text");
@@ -347,9 +339,8 @@ describe("richtext", () => {
     // pos0 points to the first character, i.e. the id of '1'
     expect(pos0?.pos()).toStrictEqual({ peer: "1", counter: 0 } as OpId);
     {
-      const ans = expectDefined(doc.getCursorPos(pos0!), "cursor pos missing");
+      const ans = expectCursorOffset(doc, pos0, 0);
       expect(ans.side).toBe(0);
-      expect(ans.offset).toBe(0);
       expect(ans.update).toBeUndefined();
     }
     text.insert(0, "abc");
@@ -357,7 +348,7 @@ describe("richtext", () => {
     // Sending pos0 over the network
     const pos0decoded = Cursor.decode(bytes);
     const docA = new LoroDoc();
-    docA.import(doc.export({ mode: "update" }));
+    applyUpdate(doc, docA, null);
     {
       const ans = expectDefined(
         docA.getCursorPos(pos0decoded!),
@@ -372,9 +363,8 @@ describe("richtext", () => {
     text.delete(3, 1); // remove "1", "abc23"
     doc.commit();
     {
-      const ans = expectDefined(doc.getCursorPos(pos0!), "cursor pos missing");
+      const ans = expectCursorOffset(doc, pos0, 3);
       expect(ans.side).toBe(-1);
-      expect(ans.offset).toBe(3);
       expect(ans.update).toBeDefined(); // The update of the stable position should be returned
       // It points to "2" now so the pos should be { peer: "1", counter: 1 }
       expect(ans.update?.pos()).toStrictEqual({
@@ -393,8 +383,7 @@ describe("richtext", () => {
     text.insert(0, "Hello");
     const pos3 = text.getCursor(3);
     text.mark({ start: 0, end: 2 }, "bold", true);
-    const ans = expectDefined(doc.getCursorPos(pos3!), "cursor pos missing");
-    expect(ans.offset).toBe(3);
+    expectCursorOffset(doc, pos3, 3);
   });
 
   it("Insert cursed str", () => {
@@ -489,8 +478,7 @@ describe("richtext", () => {
   });
 
   it("sliceDelta basic", () => {
-    const doc = new LoroDoc();
-    doc.configTextStyle({
+    const doc = makeStyledDoc({
       bold: { expand: "after" },
       italic: { expand: "before" },
     });
@@ -518,17 +506,11 @@ describe("richtext", () => {
     expect(emptyDelta).toStrictEqual([] as Delta<string>[]);
 
     // Out of bounds
-    try {
-      text.sliceDelta(0, 100);
-      expect.fail("Should throw error");
-    } catch (e) {
-      // Expected
-    }
+    expect(() => text.sliceDelta(0, 100)).toThrow();
   });
 
   it("sliceDeltaUtf8 basic", () => {
-    const doc = new LoroDoc();
-    doc.configTextStyle({
+    const doc = makeStyledDoc({
       bold: { expand: "after" },
       italic: { expand: "before" },
     });
@@ -558,19 +540,11 @@ describe("richtext", () => {
     expect(emptyDeltaUtf8).toStrictEqual([] as Delta<string>[]);
 
     // Out of bounds by UTF8
-    try {
-      text.sliceDeltaUtf8(0, 100);
-      expect.fail("Should throw error");
-    } catch (e) {
-      // Expected
-    }
+    expect(() => text.sliceDeltaUtf8(0, 100)).toThrow();
   });
 
   it("sliceDelta with emojis and styles", () => {
-    const doc = new LoroDoc();
-    doc.configTextStyle({
-      emoji: { expand: "none" },
-    });
+    const doc = makeStyledDoc({ emoji: { expand: "none" } });
     const text = doc.getText("text");
     text.insert(0, "🚀Hello✨World🌍");
     // Correct UTF-16 indices:
@@ -624,8 +598,7 @@ describe("richtext", () => {
   });
 
   it("records delete IDs by Unicode length around astral text", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(7);
+    const doc = makeDoc(7);
     const text = doc.getText("text");
     text.insert(0, "a😀b");
     // x's ID follows 😀's Unicode end, not its UTF-16 end.
@@ -716,15 +689,13 @@ describe.each(["none", "after", "before", "both"] as const)(
             : { insert: "The ford is upstream." },
         ];
         expect(text.toDelta()).toEqual(expected);
-        const restored = new LoroDoc();
-        restored.import(doc.export({ mode: "snapshot" }));
+        const restored = roundTripSnapshot(doc);
         expect(restored.getText("text").toDelta()).toEqual(expected);
       },
     );
 
     it("merges a partially unmarked tail with its unstyled neighbor", () => {
-      const doc = new LoroDoc();
-      doc.configTextStyle({ bold: { expand } });
+      const doc = makeStyledDoc({ bold: { expand } });
       const text = doc.getText("text");
       text.insert(0, "abcdef");
       text.mark({ start: 1, end: 4 }, "bold", true);
@@ -737,3 +708,118 @@ describe.each(["none", "after", "before", "both"] as const)(
     });
   },
 );
+
+describe("mark and unmark range property reads", () => {
+  it("reads start and end getters once and short-circuits end on invalid start", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    text.insert(0, "abc");
+
+    const makeCountingRange = () => {
+      const counts = { start: 0, end: 0 };
+      const range = {
+        get start() {
+          counts.start += 1;
+          return counts.start === 1 ? 0 : 1;
+        },
+        get end() {
+          counts.end += 1;
+          return 3;
+        },
+      };
+      return { range, counts };
+    };
+
+    const markRange = makeCountingRange();
+    text.mark(markRange.range, "bold", true);
+    expect(markRange.counts).toEqual({ start: 1, end: 1 });
+    expect(text.toDelta()).toEqual([{ insert: "abc", attributes: { bold: true } }]);
+
+    const unmarkRange = makeCountingRange();
+    text.unmark(unmarkRange.range, "bold");
+    expect(unmarkRange.counts).toEqual({ start: 1, end: 1 });
+    expect(text.toDelta()).toEqual([{ insert: "abc" }]);
+
+    let badStartReads = 0;
+    expect(() =>
+      text.mark(
+        {
+          get start() {
+            badStartReads += 1;
+            return -1;
+          },
+          end: 3,
+        },
+        "bold",
+        true,
+      ),
+    ).toThrow();
+    expect(badStartReads).toBe(1);
+
+    let endGetterCalled = false;
+    const badRange = {
+      start: -1,
+      get end(): number {
+        endGetterCalled = true;
+        throw new Error("end getter");
+      },
+    };
+    expect(() => text.mark(badRange, "bold", true)).toThrow();
+    expect(() => text.unmark(badRange, "bold")).toThrow();
+    expect(endGetterCalled).toBe(false);
+  });
+
+  it("preserves serde diagnostics for missing and explicit-undefined start fields", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    text.insert(0, "abc");
+
+    expect(() => text.mark({ end: 3 } as any, "bold", true)).toThrow(/missing field `start`/);
+    expect(() => text.unmark({ end: 3 } as any, "bold")).toThrow(/missing field `start`/);
+
+    let undefEndCalled = false;
+    expect(() =>
+      text.mark(
+        {
+          start: undefined as any,
+          get end(): number {
+            undefEndCalled = true;
+            return 3;
+          },
+        },
+        "bold",
+        true,
+      ),
+    ).toThrow(/invalid type: unit value/);
+    expect(undefEndCalled).toBe(false);
+  });
+
+  it("supports Proxy get traps without getOwnPropertyDescriptor and BigInt range fields", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("text");
+    text.insert(0, "abc");
+
+    const remappedProxy = new Proxy(
+      { start: 0, end: 3 },
+      {
+        get(target, prop, receiver) {
+          if (prop === "start") return 1;
+          return Reflect.get(target, prop, receiver);
+        },
+        getOwnPropertyDescriptor() {
+          throw new Error("getOwnPropertyDescriptor should not be called");
+        },
+      },
+    );
+    text.mark(remappedProxy, "bold", true);
+    expect(text.toDelta()).toEqual([
+      { insert: "a" },
+      { insert: "bc", attributes: { bold: true } },
+    ]);
+    text.unmark(remappedProxy, "bold");
+    expect(text.toDelta()).toEqual([{ insert: "abc" }]);
+
+    text.mark({ start: BigInt(0) as any, end: BigInt(3) as any }, "bold", true);
+    expect(text.toDelta()).toEqual([{ insert: "abc", attributes: { bold: true } }]);
+  });
+});

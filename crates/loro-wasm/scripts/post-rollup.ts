@@ -1,6 +1,11 @@
 import { walk } from "https://deno.land/std@0.224.0/fs/mod.ts";
 
-const DIRS_TO_SCAN = ["./nodejs", "./bundler", "./browser", "./web"];
+const DIRS_TO_SCAN = [
+  "./nodejs",
+  "./bundler",
+  "./browser",
+  "./web",
+];
 const FILES_TO_PROCESS = ["index.js", "index.d.ts"];
 
 async function replaceInFile(filePath: string) {
@@ -90,7 +95,7 @@ async function readFirstExisting(
   throw new Error(`None of these files exist: ${paths.join(", ")}`);
 }
 
-function extractExportNames(source: string): string[] {
+export function extractExportNames(source: string): string[] {
   const names = new Set<string>();
   const declaration =
     /^export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)/gm;
@@ -123,7 +128,8 @@ async function transform(dir: string) {
       match: [/index\.(js|d\.ts)$/],
     })) {
       if (FILES_TO_PROCESS.includes(entry.name)) {
-        await replaceInFile(entry.path);
+        // The path checks below expect "/" separators; Windows gives "\".
+        await replaceInFile(entry.path.replaceAll("\\", "/"));
       }
     }
   } catch (error) {
@@ -132,61 +138,35 @@ async function transform(dir: string) {
 }
 
 async function rollupBase64() {
-  const command = new Deno.Command("rollup", {
-    args: ["--config", "./rollup.base64.config.mjs"],
-  });
+  // On Windows the package's `rollup` is a .cmd shim, which only a shell runs.
+  const rollupArgs = ["--config", "./rollup.base64.config.mjs"];
+  const command =
+    Deno.build.os === "windows"
+      ? new Deno.Command("cmd", { args: ["/c", "rollup", ...rollupArgs] })
+      : new Deno.Command("rollup", { args: rollupArgs });
 
-  try {
-    const { code, stdout, stderr } = await command.output();
-    if (code === 0) {
-      console.log("✓ Rollup base64 build completed successfully");
-    } else {
-      console.error("Error running rollup base64 build:");
-      console.error(new TextDecoder().decode(stdout));
-      console.error(new TextDecoder().decode(stderr));
-    }
-  } catch (error) {
-    console.error("Failed to execute rollup command:", error);
+  const { code, stdout, stderr } = await command.output();
+  if (code !== 0) {
+    console.error("Error running rollup base64 build:");
+    console.error(new TextDecoder().decode(stdout));
+    console.error(new TextDecoder().decode(stderr));
+    throw new Error(`rollup base64 build failed with code ${code}`);
   }
+  console.log("✓ Rollup base64 build completed successfully");
 
-  const base64IndexPath = "./base64/index.js";
-  const content = await Deno.readTextFile(base64IndexPath);
-  let nextContent = injectBase64WasmBranch(content, base64IndexPath);
-  nextContent = simplifyBase64WasmInitialization(nextContent, base64IndexPath);
-  nextContent = patchBase64NodeRequires(nextContent, base64IndexPath);
-  await Deno.writeTextFile(base64IndexPath, nextContent);
-
-  await Deno.copyFile("./bundler/loro_wasm.d.ts", "./base64/loro_wasm.d.ts");
-}
-
-function injectBase64WasmBranch(content: string, filePath: string): string {
-  const alreadyPatched = content.includes(
-    'typeof wasmModuleOrExports === "function"',
-  );
-  if (alreadyPatched) {
-    return content;
+  for (const [base64Dir, bundlerDts] of [
+    ["./base64", "./bundler/loro_wasm.d.ts"],
+  ] as const) {
+    const base64IndexPath = `${base64Dir}/index.js`;
+    const content = await Deno.readTextFile(base64IndexPath);
+    let nextContent = simplifyBase64WasmInitialization(
+      content,
+      base64IndexPath,
+    );
+    nextContent = patchBase64NodeRequires(nextContent, base64IndexPath);
+    await Deno.writeTextFile(base64IndexPath, nextContent);
+    await Deno.copyFile(bundlerDts, `${base64Dir}/loro_wasm.d.ts`);
   }
-
-  const bunBranchPattern =
-    /}\s*else if\s*\(\s*(['"])Bun\1\s+in\s+globalThis\s*\)\s*\{/;
-  if (!bunBranchPattern.test(content)) {
-    throw new Error(`Could not locate Bun branch while patching ${filePath}`);
-  }
-
-  const base64Branch = `} else if (typeof wasmModuleOrExports === "function") {
-  const moduleOrInstance = wasmModuleOrExports({
-    "./loro_wasm_bg.js": imports,
-  });
-  const instance =
-    moduleOrInstance instanceof WebAssembly.Instance
-      ? moduleOrInstance
-      : new WebAssembly.Instance(moduleOrInstance, {
-        "./loro_wasm_bg.js": imports,
-      });
-  finalize(instance.exports ?? instance);
-} else if ("Bun" in globalThis) {`;
-
-  return content.replace(bunBranchPattern, base64Branch);
 }
 
 function simplifyBase64WasmInitialization(

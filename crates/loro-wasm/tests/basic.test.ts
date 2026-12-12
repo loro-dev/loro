@@ -22,6 +22,45 @@ import {
   redactJsonUpdates,
   UndoManager,
 } from "../bundler/index";
+import {
+  applyUpdate,
+  makeDoc,
+  makePeerDocs,
+  nextTick,
+  roundTripSnapshot,
+} from "./helpers";
+
+function expectedTextInsertChange(text: string) {
+  return [
+    {
+      id: "0@1",
+      timestamp: expect.any(Number),
+      deps: [],
+      lamport: 0,
+      msg: undefined,
+      ops: [
+        {
+          container: "cid:root-text:Text",
+          counter: 0,
+          content: {
+            type: "insert",
+            pos: 0,
+            text,
+          },
+        },
+      ],
+    },
+  ];
+}
+
+function insertDetachedText(setup: (text: LoroText) => void): LoroText {
+  const doc = new LoroDoc();
+  const list = doc.getList("list");
+  const text = new LoroText();
+  setup(text);
+  list.insertContainer(0, text);
+  return list.get(0) as LoroText;
+}
 
 it("basic example", () => {
   const doc = new LoroDoc();
@@ -86,7 +125,7 @@ it("basic sync example", () => {
   listA.insert(1, "B");
   listA.insert(2, "C");
   // B import the ops from A
-  docB.import(docA.export({ mode: "update" }));
+  applyUpdate(docA, docB, null);
   expect(docB.toJSON()).toStrictEqual({
     list: ["A", "B", "C"],
   });
@@ -95,7 +134,7 @@ it("basic sync example", () => {
   // delete 1 element at index 1
   listB.delete(1, 1);
   // A import the ops from B
-  docA.import(docB.export({ mode: "update", from: docA.version() }));
+  applyUpdate(docB, docA, docA.version());
   // list at A is now ["A", "C"], with the same state as B
   expect(docA.toJSON()).toStrictEqual({
     list: ["A", "C"],
@@ -166,8 +205,7 @@ describe("map", () => {
 });
 
 it("top undo/redo values", () => {
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
 
   let lastCommitLabel: string | null = null;
   let lastPoppedLabel: string | null = null;
@@ -207,28 +245,23 @@ it("top undo/redo values", () => {
 
 describe("import", () => {
   it("pending and import status", () => {
-    const a = new LoroDoc();
-    a.setPeerId(0);
+    const [a, b, c] = makePeerDocs(3, 0);
     a.getText("text").insert(0, "a");
-    const b = new LoroDoc();
-    b.setPeerId(1);
-    b.import(a.export({ mode: "update" }));
+    applyUpdate(a, b, null);
     b.getText("text").insert(1, "b");
-    const c = new LoroDoc();
-    c.setPeerId(2);
-    c.import(b.export({ mode: "update" }));
+    applyUpdate(b, c, null);
     c.getText("text").insert(2, "c");
 
     // c export from b's version, which cannot be imported directly to a.
     // This operation is pending.
-    const status = a.import(c.export({ mode: "update", from: b.version() }));
+    const status = applyUpdate(c, a, b.version());
     const pending = new Map();
     pending.set("2", { start: 0, end: 1 });
     expect(status).toStrictEqual({ success: new Map(), pending });
     expect(a.getText("text").toString()).toBe("a");
 
     // a import the missing ops from b. It makes the pending operation from c valid.
-    const status2 = a.import(b.export({ mode: "update", from: a.version() }));
+    const status2 = applyUpdate(b, a, a.version());
     pending.set("1", { start: 0, end: 1 });
     expect(status2).toStrictEqual({ success: pending, pending: null });
     expect(a.getText("text").toString()).toBe("abc");
@@ -238,14 +271,10 @@ describe("import", () => {
     const a = new LoroDoc();
     a.getText("text").insert(0, "a");
     const b = new LoroDoc();
-    b.import(a.export({ mode: "update" }));
+    applyUpdate(a, b, null);
     b.getText("text").insert(1, "b");
     b.getList("list").insert(0, [1, 2]);
-    const updates = b.export({
-      mode: "update",
-      from: b.frontiersToVV(a.frontiers()),
-    });
-    a.import(updates);
+    applyUpdate(b, a, b.frontiersToVV(a.frontiers()));
     expect(a.toJSON()).toStrictEqual(b.toJSON());
   });
 
@@ -355,69 +384,44 @@ it("finds the change that last wrote a map key at the checked-out version", () =
 });
 
 it("get change with given lamport", () => {
-  const doc1 = new LoroDoc();
-  doc1.setPeerId(1);
-  const doc2 = new LoroDoc();
-  doc2.setPeerId(2);
+  const [doc1, doc2] = makePeerDocs(2);
   doc1.getText("text").insert(0, "01234");
-  doc2.import(doc1.export({ mode: "update" }));
+  applyUpdate(doc1, doc2, null);
   doc2.getText("text").insert(0, "56789");
-  doc1.import(doc2.export({ mode: "update" }));
+  applyUpdate(doc2, doc1, null);
   doc1.getText("text").insert(0, "01234");
   doc1.commit();
-  {
-    const change = doc1.getChangeAtLamport("1", 1)!;
-    expect(change.lamport).toBe(0);
+  for (const [lamport, expectedLamport] of [
+    [1, 0],
+    [7, 0],
+    [10, 10],
+    [13, 10],
+    [20, 10],
+  ] as const) {
+    const change = doc1.getChangeAtLamport("1", lamport)!;
+    expect(change.lamport).toBe(expectedLamport);
     expect(change.peer).toBe("1");
     expect(change.length).toBe(5);
   }
-  {
-    const change = doc1.getChangeAtLamport("1", 7)!;
-    expect(change.lamport).toBe(0);
-    expect(change.peer).toBe("1");
-    expect(change.length).toBe(5);
-  }
-  {
-    const change = doc1.getChangeAtLamport("1", 10)!;
-    expect(change.lamport).toBe(10);
-    expect(change.peer).toBe("1");
-    expect(change.length).toBe(5);
-  }
-  {
-    const change = doc1.getChangeAtLamport("1", 13)!;
-    expect(change.lamport).toBe(10);
-    expect(change.peer).toBe("1");
-    expect(change.length).toBe(5);
-  }
-  {
-    const change = doc1.getChangeAtLamport("1", 20)!;
-    expect(change.lamport).toBe(10);
-    expect(change.peer).toBe("1");
-    expect(change.length).toBe(5);
-  }
-  {
-    const change = doc1.getChangeAtLamport("111", 13);
-    expect(change).toBeUndefined();
-  }
+  expect(doc1.getChangeAtLamport("111", 13)).toBeUndefined();
 });
 
 it("isContainer", () => {
-  expect(isContainer("123")).toBeFalsy();
-  expect(isContainer(123)).toBeFalsy();
-  expect(isContainer(123n)).toBeFalsy();
-  expect(isContainer(new Map())).toBeFalsy();
-  expect(isContainer(new Set())).toBeFalsy();
-  expect(isContainer({})).toBeFalsy();
-  expect(isContainer(undefined)).toBeFalsy();
-  expect(isContainer(null)).toBeFalsy();
+  for (const val of ["123", 123, 123n, new Map(), new Set(), {}, undefined, null]) {
+    expect(isContainer(val)).toBeFalsy();
+  }
   const doc = new LoroDoc();
   const t = doc.getText("t");
-  expect(isContainer(t)).toBeTruthy();
-  expect(isContainer(doc.getMap("m"))).toBeTruthy();
-  expect(isContainer(doc.getMovableList("l"))).toBeTruthy();
-  expect(isContainer(doc.getText("text"))).toBeTruthy();
-  expect(isContainer(doc.getTree("tree"))).toBeTruthy();
-  expect(isContainer(doc.getList("list"))).toBeTruthy();
+  for (const container of [
+    t,
+    doc.getMap("m"),
+    doc.getMovableList("l"),
+    doc.getText("text"),
+    doc.getTree("tree"),
+    doc.getList("list"),
+  ]) {
+    expect(isContainer(container)).toBeTruthy();
+  }
   expect(getType(t)).toBe("Text");
   expect(getType(123)).toBe("Json");
 });
@@ -480,26 +484,17 @@ it("commit with specified timestamp", () => {
 });
 
 it("can control the mergeable interval", () => {
-  {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+  for (const [interval, expectedChanges] of [
+    [undefined, 1],
+    [9, 2],
+  ] as const) {
+    const doc = makeDoc(1);
+    if (interval !== undefined) doc.setChangeMergeInterval(interval);
     doc.getText("123").insert(0, "1");
     doc.commit({ timestamp: 110 });
     doc.getText("123").insert(0, "1");
     doc.commit({ timestamp: 120 });
-    expect(doc.getAllChanges().get("1")?.length).toBe(1);
-  }
-
-  {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    doc.setChangeMergeInterval(9);
-    doc.getText("123").insert(0, "1");
-    doc.commit({ timestamp: 110 });
-    doc.getText("123").insert(0, "1");
-    doc.commit({ timestamp: 120 });
-    console.log(doc.getAllChanges());
-    expect(doc.getAllChanges().get("1")?.length).toBe(2);
+    expect(doc.getAllChanges().get("1")?.length).toBe(expectedChanges);
   }
 });
 
@@ -601,9 +596,7 @@ describe("export", () => {
     const doc = new LoroDoc();
     doc.getText("text").insert(0, "123");
     doc.commit();
-    const snapshot = doc.export({ mode: "snapshot" });
-    const doc2 = new LoroDoc();
-    doc2.import(snapshot);
+    const doc2 = roundTripSnapshot(doc);
     expect(doc2.toJSON()).toStrictEqual({ text: "123" });
   });
 
@@ -657,7 +650,7 @@ it("has correct map value #453", async () => {
       diff = e.events[0].diff;
     });
     doc.commit();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await nextTick();
     expect(diff).toStrictEqual(expectedDiff);
   }
   {
@@ -689,7 +682,7 @@ it("has correct map value #453", async () => {
     const map = doc.getMap("map");
     map.set("a", { b: {} });
     doc.commit();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await nextTick();
     expect(diff).toStrictEqual(expectedDiff);
   }
 });
@@ -970,8 +963,7 @@ describe("isDeleted", () => {
     const map = doc.getMap("map");
     const sub = map.setContainer("sub", new LoroMap());
 
-    const docB = new LoroDoc();
-    docB.import(doc.export({ mode: "snapshot" }));
+    const docB = roundTripSnapshot(doc);
     const subB = docB.getByPath("map/sub") as LoroMap;
     expect(sub.isDeleted()).toBe(false);
     expect(subB.isDeleted()).toBe(false);
@@ -985,39 +977,23 @@ describe("isDeleted", () => {
 });
 
 it("test import batch", () => {
-  const doc1 = new LoroDoc();
-  doc1.setPeerId("1");
+  const [doc1, doc2] = makePeerDocs(2);
   doc1.getText("text").insert(0, "Hello world!");
-
-  const doc2 = new LoroDoc();
-  doc2.setPeerId("2");
   doc2.getText("text").insert(0, "Hello world!");
 
-  const blob11 = doc1.export({
-    mode: "updates-in-range",
-    spans: [{ id: { peer: "1", counter: 0 }, len: 5 }],
-  });
-  const blob12 = doc1.export({
-    mode: "updates-in-range",
-    spans: [{ id: { peer: "1", counter: 5 }, len: 2 }],
-  });
-  const blob13 = doc1.export({
-    mode: "updates-in-range",
-    spans: [{ id: { peer: "1", counter: 6 }, len: 6 }],
-  });
+  const span = (doc: LoroDoc, peer: "1" | "2", counter: number, len: number) =>
+    doc.export({ mode: "updates-in-range", spans: [{ id: { peer, counter }, len }] });
 
-  const blob21 = doc2.export({
-    mode: "updates-in-range",
-    spans: [{ id: { peer: "2", counter: 0 }, len: 5 }],
-  });
-  const blob22 = doc2.export({
-    mode: "updates-in-range",
-    spans: [{ id: { peer: "2", counter: 5 }, len: 1 }],
-  });
-  const blob23 = doc2.export({
-    mode: "updates-in-range",
-    spans: [{ id: { peer: "2", counter: 6 }, len: 6 }],
-  });
+  const [blob11, blob12, blob13] = [
+    span(doc1, "1", 0, 5),
+    span(doc1, "1", 5, 2),
+    span(doc1, "1", 6, 6),
+  ];
+  const [blob21, blob22, blob23] = [
+    span(doc2, "2", 0, 5),
+    span(doc2, "2", 5, 1),
+    span(doc2, "2", 6, 6),
+  ];
 
   const newDoc = new LoroDoc();
   const status = newDoc.importBatch([blob11, blob13, blob21, blob23]);
@@ -1232,8 +1208,7 @@ it("detach and attach on empty doc", () => {
 });
 
 it("export json in id span #602", () => {
-  const doc = new LoroDoc();
-  doc.setPeerId("1");
+  const doc = makeDoc("1");
   doc.getText("text").insert(0, "Hello");
   doc.commit();
   {
@@ -1242,26 +1217,7 @@ it("export json in id span #602", () => {
       counter: 0,
       length: 1,
     });
-    expect(changes).toStrictEqual([
-      {
-        id: "0@1",
-        timestamp: expect.any(Number),
-        deps: [],
-        lamport: 0,
-        msg: undefined,
-        ops: [
-          {
-            container: "cid:root-text:Text",
-            counter: 0,
-            content: {
-              type: "insert",
-              pos: 0,
-              text: "H",
-            },
-          },
-        ],
-      },
-    ]);
+    expect(changes).toStrictEqual(expectedTextInsertChange("H"));
   }
   {
     const changes = doc.exportJsonInIdSpan({
@@ -1274,8 +1230,7 @@ it("export json in id span #602", () => {
 });
 
 it("export json in id span implicitly commits pending ops", () => {
-  const doc = new LoroDoc();
-  doc.setPeerId("1");
+  const doc = makeDoc("1");
   doc.getText("text").insert(0, "Hello");
   expect(doc.getPendingTxnLength()).toBe(5);
 
@@ -1284,26 +1239,7 @@ it("export json in id span implicitly commits pending ops", () => {
     counter: 0,
     length: 5,
   });
-  expect(changes).toStrictEqual([
-    {
-      id: "0@1",
-      timestamp: expect.any(Number),
-      deps: [],
-      lamport: 0,
-      msg: undefined,
-      ops: [
-        {
-          container: "cid:root-text:Text",
-          counter: 0,
-          content: {
-            type: "insert",
-            pos: 0,
-            text: "Hello",
-          },
-        },
-      ],
-    },
-  ]);
+  expect(changes).toStrictEqual(expectedTextInsertChange("Hello"));
 
   expect(doc.getPendingTxnLength()).toBe(0);
 });
@@ -1360,42 +1296,30 @@ it("find spans between versions", () => {
     length: 2,
   });
 
+  const spanMap = (spans: { peer: string; counter: number; length: number }[]) =>
+    new Map(spans.map((span) => [span.peer, span]));
+  const span1 = { peer: "1", counter: 5, length: 6 };
+  const span2 = { peer: "2", counter: 0, length: 2 };
+
   // Test spans in both directions between f1 and f3
   diff = doc.findIdSpansBetween(f1, f3);
   expect(diff.retreat).toHaveLength(0); // No changes needed to go from f3 to f1
   expect(diff.forward).toHaveLength(2); // Two changes needed to go from f1 to f3
-  const forwardSpans = new Map(diff.forward.map((span) => [span.peer, span]));
-  expect(forwardSpans.get("1")).toEqual({
-    peer: "1",
-    counter: 5,
-    length: 6,
-  });
-  expect(forwardSpans.get("2")).toEqual({
-    peer: "2",
-    counter: 0,
-    length: 2,
-  });
+  const forwardSpans = spanMap(diff.forward);
+  expect(forwardSpans.get("1")).toEqual(span1);
+  expect(forwardSpans.get("2")).toEqual(span2);
 
   // Test spans in reverse direction (f3 -> f1)
   diff = doc.findIdSpansBetween(f3, f1);
   expect(diff.forward).toHaveLength(0); // No changes needed to go from f3 to f1
   expect(diff.retreat).toHaveLength(2); // Two changes needed to go from f1 to f3
-  const retreatSpans = new Map(diff.retreat.map((span) => [span.peer, span]));
-  expect(retreatSpans.get("1")).toEqual({
-    peer: "1",
-    counter: 5,
-    length: 6,
-  });
-  expect(retreatSpans.get("2")).toEqual({
-    peer: "2",
-    counter: 0,
-    length: 2,
-  });
+  const retreatSpans = spanMap(diff.retreat);
+  expect(retreatSpans.get("1")).toEqual(span1);
+  expect(retreatSpans.get("2")).toEqual(span2);
 });
 
 it("can travel changes from event", async () => {
-  const docA = new LoroDoc();
-  docA.setPeerId("1");
+  const docA = makeDoc("1");
   const docB = new LoroDoc();
 
   docA.getText("text").update("Hello");
@@ -1412,26 +1336,7 @@ it("can travel changes from event", async () => {
       length: 5,
     });
     const changes = docB.exportJsonInIdSpan(spans.forward[0]);
-    expect(changes).toStrictEqual([
-      {
-        id: "0@1",
-        timestamp: expect.any(Number),
-        deps: [],
-        lamport: 0,
-        msg: undefined,
-        ops: [
-          {
-            container: "cid:root-text:Text",
-            counter: 0,
-            content: {
-              type: "insert",
-              pos: 0,
-              text: "Hello",
-            },
-          },
-        ],
-      },
-    ]);
+    expect(changes).toStrictEqual(expectedTextInsertChange("Hello"));
     done = true;
   });
   docB.import(snapshot);
@@ -1596,25 +1501,24 @@ it("the diff will deduplication", () => {
 });
 
 it("merge interval", async () => {
-  const doc = new LoroDoc();
-  doc.setPeerId("1");
+  const doc = makeDoc("1");
   doc.setRecordTimestamp(true);
   doc.setChangeMergeInterval(1);
   doc.getText("text").update("Hello");
   doc.commit();
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await nextTick(100);
   doc.getText("text").update("Hello world!");
   doc.commit();
-  await new Promise((resolve) => setTimeout(resolve, 2000));
+  await nextTick(2000);
   doc.getText("text").update("Hello ABC!");
   doc.commit();
   const updates = doc.exportJsonUpdates();
   expect(updates.changes.length).toBe(2);
 
-  await new Promise((resolve) => setTimeout(resolve, 2000));
+  await nextTick(2000);
   doc.getText("text").update("Hello");
   doc.commit();
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await nextTick(100);
   doc.getText("text").update("Hello world!");
   doc.commit();
   const updates2 = doc.exportJsonUpdates();
@@ -1936,66 +1840,36 @@ it("returns undefined when getting a non-existent cursor", () => {
 });
 
 it("should match when inserting container", () => {
-  const doc = new LoroDoc();
-  const list = doc.getList("list");
-  const text = new LoroText();
-  text.insert(0, "");
-  list.insertContainer(0, text);
-
-  const retrievedText = list.get(0) as LoroText;
+  const retrievedText = insertDetachedText((text) => text.insert(0, ""));
   expect(retrievedText.toString()).toBe("");
 });
 
 it("keeps detached text content when inserted", () => {
-  const doc = new LoroDoc();
-  const list = doc.getList("list");
-  const text = new LoroText();
-  text.insert(0, "detached");
-
-  list.insertContainer(0, text);
-
-  const retrievedText = list.get(0) as LoroText;
+  const retrievedText = insertDetachedText((text) => text.insert(0, "detached"));
   expect(retrievedText.toString()).toBe("detached");
 });
 
 it("keeps detached text styles when inserted", () => {
-  const doc = new LoroDoc();
-  const list = doc.getList("list");
-  const text = new LoroText();
-  text.insert(0, "styled");
-  text.mark({ start: 0, end: 6 }, "bold", true);
-
-  list.insertContainer(0, text);
-
-  const retrievedText = list.get(0) as LoroText;
+  const retrievedText = insertDetachedText((text) => {
+    text.insert(0, "styled");
+    text.mark({ start: 0, end: 6 }, "bold", true);
+  });
   expect(retrievedText.toDelta()).toStrictEqual([
     { insert: "styled", attributes: { bold: true } },
   ]);
 });
 
 it("keeps detached unicode text when inserted", () => {
-  const doc = new LoroDoc();
-  const list = doc.getList("list");
-  const text = new LoroText();
   const content = "👨‍👩‍👦 family";
-  text.insert(0, content);
-
-  list.insertContainer(0, text);
-
-  const retrievedText = list.get(0) as LoroText;
+  const retrievedText = insertDetachedText((text) => text.insert(0, content));
   expect(retrievedText.toString()).toBe(content);
 });
 
 it("keeps detached partial styles when inserted", () => {
-  const doc = new LoroDoc();
-  const list = doc.getList("list");
-  const text = new LoroText();
-  text.insert(0, "abcDEF");
-  text.mark({ start: 0, end: 3 }, "bold", true);
-
-  list.insertContainer(0, text);
-
-  const retrievedText = list.get(0) as LoroText;
+  const retrievedText = insertDetachedText((text) => {
+    text.insert(0, "abcDEF");
+    text.mark({ start: 0, end: 3 }, "bold", true);
+  });
   expect(retrievedText.toDelta()).toStrictEqual([
     { insert: "abc", attributes: { bold: true } },
     { insert: "DEF" },

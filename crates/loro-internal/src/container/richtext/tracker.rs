@@ -4,9 +4,9 @@ use generic_btree::{
     rle::{HasLength as _, Sliceable},
     LeafIndex,
 };
+use loro_common::FxHashSet;
 use loro_common::{Counter, HasId, HasIdSpan, IdFull, IdSpan, Lamport, PeerID, ID};
 use rle::HasLength as _;
-use rustc_hash::FxHashSet;
 use tracing::instrument;
 
 use crate::{cursor::AbsolutePosition, VersionVector};
@@ -14,7 +14,7 @@ use crate::{cursor::AbsolutePosition, VersionVector};
 use self::{crdt_rope::CrdtRope, id_to_cursor::IdToCursor};
 
 use super::{
-    fugue_span::{FugueSpan, OptionalStatus, Status, UNKNOWN_REAL_ID_UNSET},
+    fugue_span::{FugueSpan, UNKNOWN_REAL_ID_UNSET},
     RichtextChunk,
 };
 
@@ -47,22 +47,11 @@ impl Default for Tracker {
 pub(super) const UNKNOWN_PEER_ID: PeerID = u64::MAX;
 impl Tracker {
     pub fn new_with_unknown() -> Self {
-        let mut this = Self {
-            rope: CrdtRope::new(),
-            id_to_cursor: IdToCursor::default(),
-            applied_vv: Default::default(),
-            current_vv: Default::default(),
-            deleted_unknown: false,
-        };
-
-        let result = this.rope.tree.push(FugueSpan {
-            content: RichtextChunk::new_unknown(UNKNOWN_SPAN_LEN),
-            id: IdFull::new(UNKNOWN_PEER_ID, 0, UNKNOWN_REAL_ID_UNSET),
-            status: Status::default(),
-            diff_status: OptionalStatus::NONE,
-            origin_left: None,
-            origin_right: None,
-        });
+        let mut this = Self::new_empty();
+        let result = this.rope.tree.push(FugueSpan::new(
+            IdFull::new(UNKNOWN_PEER_ID, 0, UNKNOWN_REAL_ID_UNSET),
+            RichtextChunk::new_unknown(UNKNOWN_SPAN_LEN),
+        ));
         this.id_to_cursor.insert_without_split(
             ID::new(UNKNOWN_PEER_ID, 0),
             id_to_cursor::Cursor::new_insert(result.leaf, UNKNOWN_SPAN_LEN as usize),
@@ -70,7 +59,7 @@ impl Tracker {
         this
     }
 
-    #[allow(unused)]
+    #[cfg(test)]
     fn new() -> Self {
         Self::new_empty()
     }
@@ -152,26 +141,16 @@ impl Tracker {
         &mut self,
         pos: usize,
         content: RichtextChunk,
-        mut op_id: IdFull,
+        op_id: IdFull,
         update_vv: bool,
     ) {
-        if op_id.peer == UNKNOWN_PEER_ID {
-            op_id.lamport = UNKNOWN_REAL_ID_UNSET;
-        }
-        let result = self.rope.insert(
-            pos,
-            FugueSpan {
-                content,
-                id: op_id,
-                status: Status::default(),
-                diff_status: OptionalStatus::NONE,
-                origin_left: None,
-                origin_right: None,
-            },
-            |id| self.id_to_cursor.get_insert(id).unwrap(),
-        );
+        let span = FugueSpan::new(op_id, content);
+        let id = span.id;
+        let result = self
+            .rope
+            .insert(pos, span, |id| self.id_to_cursor.get_insert(id).unwrap());
         self.id_to_cursor.insert(
-            op_id.id(),
+            id.id(),
             id_to_cursor::Cursor::new_insert(result.leaf, content.len()),
         );
 
@@ -276,9 +255,7 @@ impl Tracker {
         }
 
         debug_assert_eq!(cur_id.counter - op_id.counter, len as Counter);
-        for s in split {
-            self.update_insert_by_split(&s.arr);
-        }
+        self.update_insert_by_split(&split.arr);
 
         let end_id = op_id.inc(len as Counter);
         self.current_vv.extend_to_include_end_id(end_id);
@@ -298,8 +275,9 @@ impl Tracker {
                 // PERF: may be slow
                 let mut updates = Default::default();
                 let cnt_start = self.current_vv.get(&op_id.peer).copied().unwrap_or(0);
-                self.forward(
+                self.collect_span_updates(
                     IdSpan::new(op_id.peer, cnt_start, op_id.counter + len as Counter),
+                    false,
                     &mut updates,
                 );
                 self.batch_update(updates, false);
@@ -345,28 +323,15 @@ impl Tracker {
 
         self.deleted_unknown |= fake_delete_id.is_some_and(|id| id.peer == UNKNOWN_PEER_ID);
 
-        for s in split {
-            self.update_insert_by_split(&s.arr);
-        }
+        self.update_insert_by_split(&split.arr);
 
         let result = self.rope.insert(
             to_pos,
-            FugueSpan {
-                // we need to use the special move content to avoid
-                // its merging with other [FugueSpan], which will make
-                // id_to_cursor need to track its split.
-                // It would be much harder to implement correctly
-                content: RichtextChunk::new_move(),
-                id: if op_id.peer == UNKNOWN_PEER_ID {
-                    IdFull::new(UNKNOWN_PEER_ID, op_id.counter, UNKNOWN_REAL_ID_UNSET)
-                } else {
-                    op_id
-                },
-                status: Status::default(),
-                diff_status: OptionalStatus::NONE,
-                origin_left: None,
-                origin_right: None,
-            },
+            // we need to use the special move content to avoid
+            // its merging with other [FugueSpan], which will make
+            // id_to_cursor need to track its split.
+            // It would be much harder to implement correctly
+            FugueSpan::new(op_id, RichtextChunk::new_move()),
             |id| self.id_to_cursor.get_insert(id).unwrap(),
         );
         self.update_insert_by_split(&result.splitted.arr);
@@ -396,94 +361,10 @@ impl Tracker {
         let (retreat, forward) = current_vv.diff_iter(vv);
         let mut updates = Vec::new();
         for span in retreat {
-            for c in self.id_to_cursor.iter(span) {
-                match c {
-                    id_to_cursor::IterCursor::Insert { leaf, id_span } => {
-                        updates.push(crdt_rope::LeafUpdate {
-                            leaf,
-                            id_span,
-                            set_future: Some(true),
-                            delete_times_diff: 0,
-                        })
-                    }
-                    id_to_cursor::IterCursor::Delete(span) => {
-                        for to_del in self.id_to_cursor.iter(span) {
-                            match to_del {
-                                id_to_cursor::IterCursor::Insert { leaf, id_span } => {
-                                    updates.push(crdt_rope::LeafUpdate {
-                                        leaf,
-                                        id_span,
-                                        set_future: None,
-                                        delete_times_diff: -1,
-                                    })
-                                }
-                                id_to_cursor::IterCursor::Move {
-                                    from_id: _,
-                                    to_leaf,
-                                    new_op_id,
-                                } => updates.push(crdt_rope::LeafUpdate {
-                                    leaf: to_leaf,
-                                    id_span: new_op_id.to_span(1),
-                                    set_future: None,
-                                    delete_times_diff: -1,
-                                }),
-                                _ => unreachable!(),
-                            }
-                        }
-                    }
-                    id_to_cursor::IterCursor::Move {
-                        from_id: from,
-                        to_leaf: to,
-                        new_op_id: op_id,
-                    } => {
-                        let mut visited = false;
-                        for to_del in self.id_to_cursor.iter(IdSpan::new(
-                            from.peer,
-                            from.counter,
-                            from.counter + 1,
-                        )) {
-                            visited = true;
-
-                            match to_del {
-                                id_to_cursor::IterCursor::Move {
-                                    from_id: _,
-                                    to_leaf: to,
-                                    new_op_id: op_id,
-                                } => updates.push(crdt_rope::LeafUpdate {
-                                    leaf: to,
-                                    id_span: op_id.to_span(1),
-                                    set_future: None,
-                                    delete_times_diff: -1,
-                                }),
-                                // Un delete the from
-                                id_to_cursor::IterCursor::Insert { leaf, id_span } => {
-                                    debug_assert_eq!(id_span.atom_len(), 1);
-                                    debug_assert_eq!(id_span.counter.start, from.counter);
-                                    updates.push(crdt_rope::LeafUpdate {
-                                        leaf,
-                                        id_span,
-                                        set_future: None,
-                                        delete_times_diff: -1,
-                                    })
-                                }
-                                _ => unreachable!(),
-                            }
-                        }
-                        assert!(visited);
-                        // insert the new
-                        updates.push(crdt_rope::LeafUpdate {
-                            leaf: to,
-                            id_span: IdSpan::new(op_id.peer, op_id.counter, op_id.counter + 1),
-                            set_future: Some(true),
-                            delete_times_diff: 0,
-                        });
-                    }
-                }
-            }
+            self.collect_span_updates(span, true, &mut updates);
         }
-
         for span in forward {
-            self.forward(span, &mut updates);
+            self.collect_span_updates(span, false, &mut updates);
         }
 
         if !on_diff_status {
@@ -500,40 +381,46 @@ impl Tracker {
         self.update_insert_by_split(&leaf_indexes);
     }
 
-    fn forward(&mut self, span: loro_common::IdSpan, updates: &mut Vec<crdt_rope::LeafUpdate>) {
+    fn collect_span_updates(
+        &self,
+        span: loro_common::IdSpan,
+        is_retreat: bool,
+        updates: &mut Vec<crdt_rope::LeafUpdate>,
+    ) {
+        fn push_delete_target(
+            updates: &mut Vec<crdt_rope::LeafUpdate>,
+            target: id_to_cursor::IterCursor,
+            delete_times_diff: i16,
+        ) {
+            let (leaf, id_span) = match target {
+                id_to_cursor::IterCursor::Insert { leaf, id_span } => (leaf, id_span),
+                id_to_cursor::IterCursor::Move {
+                    to_leaf, new_op_id, ..
+                } => (to_leaf, new_op_id.to_span(1)),
+                id_to_cursor::IterCursor::Delete(_) => unreachable!(),
+            };
+            updates.push(crdt_rope::LeafUpdate {
+                leaf,
+                id_span,
+                set_future: None,
+                delete_times_diff,
+            });
+        }
+
+        let delete_times_diff: i16 = if is_retreat { -1 } else { 1 };
         for c in self.id_to_cursor.iter(span) {
             match c {
                 id_to_cursor::IterCursor::Insert { leaf, id_span } => {
                     updates.push(crdt_rope::LeafUpdate {
                         leaf,
                         id_span,
-                        set_future: Some(false),
+                        set_future: Some(is_retreat),
                         delete_times_diff: 0,
-                    })
+                    });
                 }
                 id_to_cursor::IterCursor::Delete(span) => {
                     for to_del in self.id_to_cursor.iter(span) {
-                        match to_del {
-                            id_to_cursor::IterCursor::Insert { leaf, id_span } => {
-                                updates.push(crdt_rope::LeafUpdate {
-                                    leaf,
-                                    id_span,
-                                    set_future: None,
-                                    delete_times_diff: 1,
-                                })
-                            }
-                            id_to_cursor::IterCursor::Move {
-                                from_id: _,
-                                to_leaf,
-                                new_op_id,
-                            } => updates.push(crdt_rope::LeafUpdate {
-                                leaf: to_leaf,
-                                id_span: new_op_id.to_span(1),
-                                set_future: None,
-                                delete_times_diff: 1,
-                            }),
-                            _ => unreachable!(),
-                        }
+                        push_delete_target(updates, to_del, delete_times_diff);
                     }
                 }
                 id_to_cursor::IterCursor::Move {
@@ -541,38 +428,24 @@ impl Tracker {
                     to_leaf: to,
                     new_op_id: op_id,
                 } => {
-                    for to_del in self.id_to_cursor.iter(IdSpan::new(
-                        from.peer,
-                        from.counter,
-                        from.counter + 1,
-                    )) {
-                        match to_del {
-                            id_to_cursor::IterCursor::Move {
-                                from_id: _,
-                                to_leaf: to,
-                                new_op_id: op_id,
-                            } => updates.push(crdt_rope::LeafUpdate {
-                                leaf: to,
-                                id_span: op_id.to_span(1),
-                                set_future: None,
-                                delete_times_diff: 1,
-                            }),
-                            id_to_cursor::IterCursor::Insert { leaf, id_span } => {
-                                updates.push(crdt_rope::LeafUpdate {
-                                    leaf,
-                                    id_span,
-                                    set_future: None,
-                                    delete_times_diff: 1,
-                                })
+                    let mut visited = false;
+                    for to_del in self.id_to_cursor.iter(from.to_span(1)) {
+                        visited = true;
+                        if is_retreat {
+                            if let id_to_cursor::IterCursor::Insert { id_span, .. } = to_del {
+                                debug_assert_eq!(id_span.atom_len(), 1);
+                                debug_assert_eq!(id_span.counter.start, from.counter);
                             }
-                            _ => unreachable!(),
                         }
+                        push_delete_target(updates, to_del, delete_times_diff);
                     }
-
+                    if is_retreat {
+                        assert!(visited);
+                    }
                     updates.push(crdt_rope::LeafUpdate {
                         leaf: to,
-                        id_span: IdSpan::new(op_id.peer, op_id.counter, op_id.counter + 1),
-                        set_future: Some(false),
+                        id_span: op_id.to_span(1),
+                        set_future: Some(is_retreat),
                         delete_times_diff: 0,
                     });
                 }
@@ -861,7 +734,6 @@ mod test {
             0,
             RichtextChunk::new_text(0..doc_len as u32),
         );
-        t.id_to_cursor.diagnose();
 
         let start = Instant::now();
         let expected_fragment_updates = (fragments as u64) * ((fragments - 1) as u64) / 2;
@@ -904,7 +776,6 @@ mod test {
 
         let mut t = Tracker::new_with_unknown();
         t.checkout(&vv!());
-        t.id_to_cursor.diagnose();
 
         let start = Instant::now();
         for i in 0..(fragments - 1) {

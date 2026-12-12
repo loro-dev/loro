@@ -1,12 +1,14 @@
 //! Run with `CARGO_BUILD_JOBS=4 cargo test --release -p loro
 //! --test dead_container_cache_perf -- --ignored --nocapture`.
 
-use loro::{ContainerTrait, LoroDoc, TreeParentId};
+mod common;
+
+use common::peer;
+use loro::{ContainerTrait, TreeParentId};
 use std::{hint::black_box, time::Instant};
 
 fn measure(n: usize) -> (f64, f64) {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let tree = doc.get_tree("tree");
     let deleted: Vec<_> = (0..n)
         .map(|_| tree.create(TreeParentId::Root).unwrap())
@@ -22,37 +24,32 @@ fn measure(n: usize) -> (f64, f64) {
         .iter()
         .map(|id| tree.get_meta(*id).unwrap())
         .collect();
+    let assert_all_deleted = || metas.iter().for_each(|m| assert!(m.is_deleted()));
 
     // Grow the cache to n entries, warm invalidation, then refill it. A clear
     // that retains the peak allocation scans that table on every later move.
-    for meta in &metas {
-        assert!(meta.is_deleted());
-    }
+    assert_all_deleted();
     for _ in 0..8 {
         assert!(black_box(metas[0].is_deleted()));
         tree.mov(target, p2).unwrap();
         tree.mov(target, p1).unwrap();
     }
-    for meta in &metas {
-        assert!(meta.is_deleted());
-    }
+    assert_all_deleted();
 
-    let start = Instant::now();
-    for i in 0..n {
-        assert!(black_box(metas[0].is_deleted()));
-        tree.mov(target, if i % 2 == 0 { p2 } else { p1 }).unwrap();
-    }
-    let interleaved = start.elapsed().as_secs_f64();
-
+    let time_moves = |with_query: bool| {
+        let start = Instant::now();
+        for i in 0..n {
+            if with_query {
+                assert!(black_box(metas[0].is_deleted()));
+            }
+            tree.mov(target, if i % 2 == 0 { p2 } else { p1 }).unwrap();
+        }
+        start.elapsed().as_secs_f64()
+    };
+    let interleaved = time_moves(true);
     // Same moves without deletion queries, to expose unrelated machine load.
-    let start = Instant::now();
-    for i in 0..n {
-        tree.mov(target, if i % 2 == 0 { p2 } else { p1 }).unwrap();
-    }
-    let control = start.elapsed().as_secs_f64();
-    for meta in &metas {
-        assert!(meta.is_deleted());
-    }
+    let control = time_moves(false);
+    assert_all_deleted();
     assert!(!tree.is_node_deleted(&target).unwrap());
     (interleaved, control)
 }
@@ -65,7 +62,10 @@ fn median(samples: &mut [f64]) -> f64 {
 #[test]
 #[ignore = "release-only scaling measurement; builds 32k and 128k deleted nodes"]
 fn is_deleted_interleaved_with_moves() {
-    assert!(!cfg!(debug_assertions), "run this test with --release");
+    #[allow(clippy::assertions_on_constants)]
+    {
+        assert!(!cfg!(debug_assertions), "run this test with --release");
+    }
     let n = 32_000;
     let mut small = Vec::new();
     let mut large = Vec::new();

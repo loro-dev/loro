@@ -2,7 +2,7 @@
 
 ## Project Snapshot
 
-Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
+Loro is a Rust CRDT workspace with JS/WASM packaging.
 
 - `crates/loro`: public Rust API; avoid breaking downstream users.
 - `crates/loro-internal`: core CRDT logic. Read its
@@ -14,20 +14,39 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - `crates/delta`, `crates/rle`, `crates/kv-store`, `crates/fractional_index`,
   `crates/loro-common`, and `packages/fractional-index`: shared primitives and
   packages.
-- `moon/`: MoonBit Loro binary codec; use [skills/moonbit/SKILL.md](skills/moonbit/SKILL.md).
 
 ## Context Index
 
 - Experimental hot-path allocation changes and their invariants:
   [context/hot-path-prototypes.md](context/hot-path-prototypes.md).
 
-- Undo/redo item boundaries when remote edits make an inverse a no-op:
+- Undo/redo invariant: the result is as if this peer's undone writes never
+  happened — only this peer's writes that are still in effect are reverted, the
+  remaining writes (including other peers' concurrent ones) re-decide each
+  target, nothing another peer's op currently decides is overwritten, deleted
+  or revived, and a value an undo restored keeps its original writer.
+  One exception: a tree node's losing concurrent move is not replayed; the node
+  returns to its place at the step's deps.
+  Each `undo()`/`redo()` call skips steps that would change nothing (judged by
+  the ownership rule; undecidable steps are never skipped) and performs the
+  first step that has an effect; `can_undo()` reports whether any step
+  remains, which may all be dead.
+  Stated with its four rules in `crates/loro-internal/src/undo/ownership.rs`
+  and [context/undo-log.md](context/undo-log.md), "Which ops an undo may revert".
+- Undo/redo item boundaries, and skipping steps that remote edits left with no
+  effect (`undo/dead_steps.rs`: only inside undo/redo, a dry run of the undo
+  pipeline, no `on_pop`, nothing on import):
   [context/undo-history-boundaries.md](context/undo-history-boundaries.md).
 - Rust undo failure rollback and transaction writer serialization:
   [context/undo-atomicity.md](context/undo-atomicity.md).
 - Undo without checkouts: inverses recorded at local commit, the rules they
-  follow to match a checkout, fallbacks and the verification switch:
+  follow to match a checkout, fallbacks, the verification switch, and the
+  rule for which ops an undo may revert, applied in one stage
+  (`undo::ownership`):
   [context/undo-log.md](context/undo-log.md).
+- Undo/redo of text styles next to collaborators' marks and concurrent inserts
+  (styles read from the state's style ops):
+  [context/undo-text-styles.md](context/undo-text-styles.md).
 - Encoding/import/export modes, current vs outdated formats, shallow snapshots:
   [context/internal-encoding.md](context/internal-encoding.md).
 - Mergeable container model, marker/cid rules, tests, and common pitfalls:
@@ -49,17 +68,32 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - Movable-list `Move`/`Set` import validation, and why a move of a deleted element
   is applied rather than rejected:
   [context/movable-list-op-validation.md](context/movable-list-op-validation.md).
+- Tree `Create`/`Move` parent and `Delete` target validation on import (the op's
+  causal history, lookup by id then by target, why a fast-path orphan crashed
+  event conversion):
+  [context/tree-parent-validation.md](context/tree-parent-validation.md).
 - Shallow-snapshot dead-style redaction (null-only, both-expand exclusion,
   root-whitelisted latest state):
   [context/shallow-snapshot-style-redaction.md](context/shallow-snapshot-style-redaction.md).
 - Rich-text insert positions next to style anchors, the insert cursor cache,
-  and delete `start_id`s: [context/richtext-insert-positions.md](context/richtext-insert-positions.md).
+  delete `start_id`s, and offsets inside long pasted text:
+  [context/richtext-insert-positions.md](context/richtext-insert-positions.md).
+- `StyleRangeMap` Level A (winning-only merged leaves) + Level B
+  (`active_by_key` active-range index, batched anchor drains, bulk snapshot
+  load, undo style queries):
+  [context/style-range-map.md](context/style-range-map.md).
+- Why a checkout across one big text op is linear (coalesced leaf updates in the
+  text tracker): [context/large-text-linear-time.md](context/large-text-linear-time.md).
 - Text delta UTF-8 chunks and B-tree batch insertion order:
   [context/text-delta-chunking.md](context/text-delta-chunking.md).
 - Tree diff cache transitions and why their lamport window comes from the two
   versions, not the replay base: [context/tree-checkout-window.md](context/tree-checkout-window.md).
 - Tree event invariants (revived subtrees get `Create`s) and the two event
   paths, diff-calculator vs raw ops: [context/tree-events.md](context/tree-events.md).
+- Undo/redo of tree deletions: the subtree comes back as it is with one move,
+  recorded in O(1); the `Create`/`Move` rules of `apply_diff` for nodes a doc
+  already has; which tree items an undo applies next to a peer's moves:
+  [context/undo-tree-revive.md](context/undo-tree-revive.md).
 - Deep tree traversal, snapshot order, and iterative result disposal:
   [context/tree-depth.md](context/tree-depth.md).
 - Fractional indexes with jitter (random trailing bytes) and the `new_between`
@@ -86,6 +120,11 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   [context/wasm-error-reporting.md](context/wasm-error-reporting.md).
 - WASM container id wrapper identity, lazy caching, and benchmark:
   [context/wasm-container-id-cache.md](context/wasm-container-id-cache.md).
+- WASM binary size optimizations (`[profile.wasm-release]`, `compact-map`,
+  `generic-btree` internal-node de-monomorphization, `wasm-opt` / LLVM flags,
+  Safari `reference-types` strip, Miri hardening, and Lean 4 proofs in
+  [CompactCollections.lean](crates/loro-common/proofs/CompactCollections.lean)):
+  [context/wasm-size-optimization.md](context/wasm-size-optimization.md).
 - Bounded decoded-value cache in `InnerStore` (second-chance FIFO, eviction
   safety contract, loro-dev/loro#1092):
   [context/container-value-cache.md](context/container-value-cache.md).
@@ -100,7 +139,9 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - Which deletions `DocState::is_deleted` caches, and how tree/movable-list
   children are revived: [context/dead-container-cache.md](context/dead-container-cache.md).
 - Movable-list `apply_diff`/undo: delete + re-insert of a child becomes a move,
-  cursor invariant, pitfalls: [context/movable-list-apply-diff.md](context/movable-list-apply-diff.md).
+  cursor invariant, pitfalls; undo's remaps of recreated containers and
+  elements, followed lazily (`undo::remap`):
+  [context/movable-list-apply-diff.md](context/movable-list-apply-diff.md).
 - Unknown container types (newer-version containers): never created locally,
   `apply_diff`/undo pre-check, events, test forging:
   [context/unknown-containers.md](context/unknown-containers.md).
@@ -120,6 +161,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 
 ## Commands
 
+- Release preparation, component versions and tag exclusions:
+  [context/release-preparation.md](context/release-preparation.md).
 - JS deps: `pnpm install --frozen-lockfile`.
 - Rust build/check/format/lint: `cargo build`, `cargo check -p loro-internal`,
   `cargo fmt --all`, `pnpm check`.
@@ -130,8 +173,6 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   `pnpm --dir examples/bundler-smoke-tests run test:browser`.
 - Fractional-index TS: `pnpm test-fractional-index`.
 - Fuzz smoke: `pnpm run-fuzz-corpus`.
-- MoonBit codec, when `moon` is available: from `moon/`, run `moon check`,
-  `moon test`, `moon fmt`.
 
 Use narrow checks first. Ask before broad fuzzing or long browser matrices.
 
@@ -148,8 +189,7 @@ Use narrow checks first. Ask before broad fuzzing or long browser matrices.
   `Err`. Returning wrong state is worse than panicking on an impossible internal
   invariant.
 - Add regression tests near behavior: `crates/loro/tests`,
-  `crates/loro-internal/tests`, module tests, `crates/loro-wasm/tests`, or
-  `moon/loro_codec/*_test.mbt`.
+  `crates/loro-internal/tests`, module tests, or `crates/loro-wasm/tests`.
 - Add a changeset for publishing behavior or package output changes.
 - Do not hand-edit generated WASM package output; regenerate it with package
   scripts.

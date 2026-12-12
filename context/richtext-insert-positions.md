@@ -96,13 +96,67 @@ spanning several insert runs):
 
 ## Static delta reads versus incremental events (#1241)
 
-Verified against code 2026-11-12.
+Verified against code 2026-12-04.
 
 `state::richtext_state::RichtextState::get_delta` and the detached branch of
-`TextHandler::get_delta` filter null style values before comparing neighboring
-runs, using `StyleMeta::to_option_map_without_null_value`. A removed style and an
-absent style represent the same static state. `get_richtext_value` already does
-this through `StyleMeta::to_value`. Keep the null-valued anchors in the document,
-and keep `to_option_map` in incremental diff/event conversion: a retain with
+`TextHandler::get_delta` both delegate to `container::richtext::RichtextState::to_text_delta`,
+which compares neighboring runs via zero-allocation
+`StyleMeta::same_effective_values` (ignoring `LoroValue::Null`, `lamport`, and
+`peer`) and calls `StyleMeta::to_option_map_without_null_value` once per merged
+run. A removed style and an absent style represent the same static state.
+`get_richtext_value` merges runs the same way before emitting
+`StyleMeta::to_value`. Keep the null-valued anchors in the document, and keep
+`to_option_map` in incremental diff/event conversion: a retain with
 `{ bold: null }` tells the consumer to remove bold. Regression coverage lives in
 `tests/richtext_unmark_runs.rs` and WASM `tests/richtext.test.ts`.
+
+## Editing a long pasted chunk
+
+Verified against code 2026-12-04.
+
+A single paste can occupy one `TextChunk` in the rich-text B-tree. A tree
+lookup finds the chunk, then the edit must locate a byte boundary inside it.
+`TextChunk` stores the byte, Unicode scalar and UTF-16 lengths. `byte_offset`
+uses a forward bulk skip or, when the suffix is known to be shorter in bytes,
+counts whole scalars back from the end. In valid UTF-8 each leading byte at or above
+`0xf0` adds one extra UTF-16 unit to the scalar count.
+
+`TextChunk::encoded_range` locates the end relative to the start it just
+found. Splitting or deleting in the middle derives the surviving suffix's
+lengths from the original totals. Its first op ID advances by the original
+number of scalars up to the end of the deletion. A WASM deletion reports the
+removed range in UTF-16 units. At an offset inside a multi-byte character or
+surrogate pair the conversion functions return the containing scalar in
+`Err`. The editing APIs reject these offsets.
+
+Repeated backspaces at the end of a chunk visit just the removed characters
+inside that chunk. A first edit in the middle of a large mixed-width chunk can
+still scan to the boundary. The chunk tests check each boundary against Rust
+strings, including the IDs of both sides after a middle deletion.
+
+On arm64 macOS, five alternating release-build runs compared this change with
+`48c1f8427943d43bede61527951df20d5c1e7ba0`. Each run pasted 65,536 scalars of
+repeated `aé文😀`, committed, then deleted one scalar per commit 256 times.
+The table gives the median time for the paste and all 256 edits together.
+
+| API and starting position | Baseline | With this change | Speedup |
+| --- | ---: | ---: | ---: |
+| Node/WASM, end | 466.51 ms | 2.68 ms | 174× |
+| Rust `delete_utf16`, end | 133.70 ms | 0.79 ms | 169× |
+| Rust `delete`, end (scalar offsets) | 16.24 ms | 0.69 ms | 23× |
+| Node/WASM, middle | 131.89 ms | 4.46 ms | 30× |
+
+The native B4 real-world editing trace, which commits once after replaying the
+whole recording, took 46.98 ms on the baseline and 45.35 ms with this change.
+Both WASM builds also reproduced the recording's reference final text.
+
+Run the benchmarks from the repository root. The backspace benchmarks also
+report the paste and edit times separately and check the entire final text.
+The `char_at` benchmark samples the front, middle and end of one large chunk.
+
+```sh
+cargo test --release -p loro --test perf_large_text perf_backspace_after_paste -- --ignored --nocapture
+node crates/loro-wasm/scripts/bench-text-backspace.cjs # after building the Node package
+cargo test --release -p loro --test text_slice_scaling char_at_within_a_large_paste -- --ignored --nocapture
+cargo run --release -p examples --example b4_bench -- edit 2
+```

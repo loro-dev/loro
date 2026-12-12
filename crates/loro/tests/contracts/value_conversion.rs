@@ -1,26 +1,21 @@
-use std::{borrow::Cow, collections::HashMap, iter::FromIterator};
+use crate::common::{deep_json, ld_ins, peer, td_del, td_ins, td_ret};
+use std::{borrow::Cow, collections::HashMap};
 
 use loro::{
-    event::{Diff, ListDiffItem, MapDelta},
+    event::{Diff, MapDelta},
     ApplyDiff, ContainerTrait, ContainerType, Index, JsonSchema, LoroDoc, LoroList, LoroMap,
-    LoroText, LoroValue, TextDelta, ToJson, ValueOrContainer, VersionVector,
+    LoroText, LoroValue, ToJson, ValueOrContainer, VersionVector,
 };
 use pretty_assertions::assert_eq;
-use rustc_hash::FxHashMap;
-use serde_json::json;
+use serde_json::{json, Value};
 
-fn text_insert(insert: &str) -> TextDelta {
-    TextDelta::Insert {
-        insert: insert.to_string(),
-        attributes: None,
-    }
-}
-
-fn text_retain(retain: usize) -> TextDelta {
-    TextDelta::Retain {
-        retain,
-        attributes: None,
-    }
+fn map_diff(entries: &[(&'static str, Option<ValueOrContainer>)]) -> Diff<'static> {
+    Diff::Map(MapDelta {
+        updated: entries
+            .iter()
+            .map(|(k, v)| (Cow::Borrowed(*k), v.clone()))
+            .collect(),
+    })
 }
 
 fn assert_to_json_roundtrip(value: &LoroValue) {
@@ -30,13 +25,23 @@ fn assert_to_json_roundtrip(value: &LoroValue) {
     assert_eq!(LoroValue::from_json(&compact), value.clone());
     assert_eq!(LoroValue::from_json(&pretty), value.clone());
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
+        serde_json::from_str::<Value>(&compact).unwrap(),
         value.to_json_value()
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
+        serde_json::from_str::<Value>(&pretty).unwrap(),
         value.to_json_value()
     );
+}
+
+fn assert_json_updates_match(
+    input: impl TryInto<JsonSchema, Error = impl std::fmt::Debug>,
+    expected: &Value,
+) -> anyhow::Result<()> {
+    let imported = LoroDoc::new();
+    imported.import_json_updates(input)?;
+    assert_eq!(deep_json(&imported), *expected);
+    Ok(())
 }
 
 #[test]
@@ -73,11 +78,11 @@ fn loro_value_defaults_and_to_json_roundtrip_cover_contracts() -> anyhow::Result
     let binary = LoroValue::from(vec![1_u8, 2, 3, 255]);
     assert_eq!(binary.to_json_value(), json!([1, 2, 3, 255]));
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&binary.to_json())?,
+        serde_json::from_str::<Value>(&binary.to_json())?,
         json!([1, 2, 3, 255])
     );
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&binary.to_json_pretty())?,
+        serde_json::from_str::<Value>(&binary.to_json_pretty())?,
         json!([1, 2, 3, 255])
     );
 
@@ -124,43 +129,35 @@ fn apply_diff_handles_nested_paths_existing_list_indexes_and_missing_tree_nodes(
 
     root.apply(
         &vec![Index::Key("doc".into()), Index::Key("title".into())].into(),
-        &[Diff::Text(vec![text_insert("Hello")]).into()],
+        &[Diff::Text(vec![td_ins("Hello", &[])]).into()],
     );
 
     root.apply(
         &vec![Index::Key("doc".into()), Index::Key("meta".into())].into(),
-        &[Diff::Map(MapDelta {
-            updated: FxHashMap::from_iter([
-                (
-                    Cow::Borrowed("author"),
-                    Some(ValueOrContainer::Value("Ada".into())),
-                ),
-                (
-                    Cow::Borrowed("pages"),
-                    Some(ValueOrContainer::Value(3_i64.into())),
-                ),
-                (
-                    Cow::Borrowed("tags"),
-                    Some(ValueOrContainer::Value(LoroValue::from(vec![
-                        LoroValue::from("rust"),
-                        LoroValue::from("crdt"),
-                    ]))),
-                ),
-            ]),
-        })
+        &[map_diff(&[
+            ("author", Some(ValueOrContainer::Value("Ada".into()))),
+            ("pages", Some(ValueOrContainer::Value(3_i64.into()))),
+            (
+                "tags",
+                Some(ValueOrContainer::Value(LoroValue::from(vec![
+                    LoroValue::from("rust"),
+                    LoroValue::from("crdt"),
+                ]))),
+            ),
+        ])
         .into()],
     );
 
     root.apply(
         &vec![Index::Key("doc".into()), Index::Key("items".into())].into(),
-        &[Diff::List(vec![ListDiffItem::Insert {
-            insert: vec![
+        &[Diff::List(vec![ld_ins(
+            vec![
                 ValueOrContainer::Value("alpha".into()),
                 ValueOrContainer::Value("beta".into()),
                 ValueOrContainer::Value(LoroValue::from(vec![1_i64, 2_i64])),
             ],
-            is_move: false,
-        }])
+            false,
+        )])
         .into()],
     );
 
@@ -171,12 +168,7 @@ fn apply_diff_handles_nested_paths_existing_list_indexes_and_missing_tree_nodes(
             Index::Seq(1),
         ]
         .into(),
-        &[Diff::Text(vec![
-            text_retain(2),
-            TextDelta::Delete { delete: 2 },
-            text_insert("TA"),
-        ])
-        .into()],
+        &[Diff::Text(vec![td_ret(2, &[]), td_del(2), td_ins("TA", &[])]).into()],
     );
 
     assert_eq!(
@@ -208,13 +200,7 @@ fn apply_diff_handles_nested_paths_existing_list_indexes_and_missing_tree_nodes(
     let before = tree_value.clone();
     tree_value.apply(
         &vec![Index::Node(node)].into(),
-        &[Diff::Map(MapDelta {
-            updated: FxHashMap::from_iter([(
-                Cow::Borrowed("ghost"),
-                Some(ValueOrContainer::Value(true.into())),
-            )]),
-        })
-        .into()],
+        &[map_diff(&[("ghost", Some(ValueOrContainer::Value(true.into())))]).into()],
     );
     assert_eq!(tree_value, before);
 
@@ -223,8 +209,7 @@ fn apply_diff_handles_nested_paths_existing_list_indexes_and_missing_tree_nodes(
 
 #[test]
 fn json_schema_roundtrip_keeps_value_types_and_imports_back_state() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(17)?;
+    let doc = peer(17);
 
     let root = doc.get_map("root");
     root.insert("null", LoroValue::Null)?;
@@ -298,54 +283,30 @@ fn json_schema_roundtrip_keeps_value_types_and_imports_back_state() -> anyhow::R
     let uncompressed_from_serde: JsonSchema = serde_json::from_str(&uncompressed_json)?;
     let uncompressed_from_try_into: JsonSchema = uncompressed_json.as_str().try_into()?;
 
+    let compressed_val = serde_json::to_value(&compressed)?;
+    let uncompressed_val = serde_json::to_value(&uncompressed)?;
     assert_eq!(
         serde_json::to_value(&compressed_from_serde)?,
-        serde_json::to_value(&compressed)?
+        compressed_val
     );
     assert_eq!(
         serde_json::to_value(&compressed_from_try_into)?,
-        serde_json::to_value(&compressed)?
+        compressed_val
     );
     assert_eq!(
         serde_json::to_value(&uncompressed_from_serde)?,
-        serde_json::to_value(&uncompressed)?
+        uncompressed_val
     );
     assert_eq!(
         serde_json::to_value(&uncompressed_from_try_into)?,
-        serde_json::to_value(&uncompressed)?
+        uncompressed_val
     );
 
-    let imported_from_compressed = LoroDoc::new();
-    imported_from_compressed.import_json_updates(compressed_from_try_into.clone())?;
-    assert_eq!(
-        imported_from_compressed.get_deep_value().to_json_value(),
-        doc.get_deep_value().to_json_value()
-    );
-
-    let imported_from_compressed_json = LoroDoc::new();
-    imported_from_compressed_json.import_json_updates(compressed_json.clone())?;
-    assert_eq!(
-        imported_from_compressed_json
-            .get_deep_value()
-            .to_json_value(),
-        doc.get_deep_value().to_json_value()
-    );
-
-    let imported_from_uncompressed = LoroDoc::new();
-    imported_from_uncompressed.import_json_updates(uncompressed_from_serde.clone())?;
-    assert_eq!(
-        imported_from_uncompressed.get_deep_value().to_json_value(),
-        doc.get_deep_value().to_json_value()
-    );
-
-    let imported_from_uncompressed_json = LoroDoc::new();
-    imported_from_uncompressed_json.import_json_updates(uncompressed_json.clone())?;
-    assert_eq!(
-        imported_from_uncompressed_json
-            .get_deep_value()
-            .to_json_value(),
-        doc.get_deep_value().to_json_value()
-    );
+    let expected = deep_json(&doc);
+    assert_json_updates_match(compressed_from_try_into, &expected)?;
+    assert_json_updates_match(compressed_json, &expected)?;
+    assert_json_updates_match(uncompressed_from_serde, &expected)?;
+    assert_json_updates_match(uncompressed_json, &expected)?;
 
     Ok(())
 }

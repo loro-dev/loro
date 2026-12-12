@@ -1,85 +1,75 @@
 //! Concurrent first-create convergence and basic merging.
 
-#[path = "common.rs"]
-mod common;
-use common::{doc, sync};
+use super::common::{
+    assert_all_converged, doc, ensure_by_kind, sync, write_sample_op, MERGEABLE_KINDS,
+};
+#[cfg(feature = "counter")]
+use super::common::{assert_container_path, deep_json, sync_all};
 
-use loro_internal::{cursor::PosType, event::Index, handler::ValueOrHandler, HandlerTrait, ToJson};
+use loro_common::{LoroError, LoroResult};
+use loro_internal::{cursor::PosType, handler::MapHandler, HandlerTrait, LoroDoc};
 use serde_json::json;
+
+fn mergeable_pair<H: HandlerTrait>(
+    key: &str,
+    ensure: impl Fn(&MapHandler, &str) -> LoroResult<H>,
+) -> (LoroDoc, LoroDoc, MapHandler, MapHandler, H, H) {
+    let a = doc(1);
+    let b = doc(2);
+    let a_root = a.get_map("state");
+    let b_root = b.get_map("state");
+    let a_child = ensure(&a_root, key).unwrap();
+    let b_child = ensure(&b_root, key).unwrap();
+    assert_eq!(
+        a_child.id(),
+        b_child.id(),
+        "both peers should produce the same deterministic cid"
+    );
+    assert!(
+        a_child.id().is_mergeable(),
+        "cid should be in the mergeable namespace"
+    );
+    (a, b, a_root, b_root, a_child, b_child)
+}
 
 #[test]
 #[cfg(feature = "counter")]
 fn concurrent_counter_increments_show_current_lost_update_bug() {
-    let a = doc(1);
-    let b = doc(2);
+    use loro_internal::handler::ValueOrHandler;
 
-    let a_root = a.get_map("state");
-    let b_root = b.get_map("state");
-
-    let a_counter = a_root.ensure_mergeable_counter("revision").unwrap();
-    let b_counter = b_root.ensure_mergeable_counter("revision").unwrap();
-
-    assert_eq!(
-        a_counter.id(),
-        b_counter.id(),
-        "both peers should produce the same deterministic cid"
-    );
-    assert!(
-        a_counter.id().is_mergeable(),
-        "counter cid should be in the mergeable namespace"
-    );
+    let (a, b, a_root, b_root, a_counter, b_counter) =
+        mergeable_pair("revision", |m, k| m.ensure_mergeable_counter(k));
 
     a_counter.increment(1.0).unwrap();
     b_counter.increment(1.0).unwrap();
-
     sync(&a, &b);
 
+    let merged = assert_all_converged(&[&a, &b]);
     assert_eq!(
-        a.get_deep_value().to_json_value(),
+        merged,
         json!({ "state": { "revision": 2.0 } }),
         "both concurrent increments should survive on the merged counter",
     );
-    assert_eq!(
-        b.get_deep_value().to_json_value(),
-        a.get_deep_value().to_json_value()
-    );
 
-    let a_cid = match a_root.get_("revision") {
-        Some(ValueOrHandler::Handler(handler)) => Some(handler.id()),
-        _ => None,
-    };
-    let b_cid = match b_root.get_("revision") {
+    let resolve_cid = |root: &MapHandler| match root.get_("revision") {
         Some(ValueOrHandler::Handler(handler)) => Some(handler.id()),
         _ => None,
     };
     assert_eq!(
-        a_cid, b_cid,
+        resolve_cid(&a_root),
+        resolve_cid(&b_root),
         "both peers should resolve the same logical counter cid"
     );
 }
 
 #[test]
 fn concurrent_text_updates_show_current_lost_update_bug() {
-    let a = doc(1);
-    let b = doc(2);
-    let a_text = a.get_map("state").ensure_mergeable_text("notes").unwrap();
-    let b_text = b.get_map("state").ensure_mergeable_text("notes").unwrap();
-
-    assert_eq!(
-        a_text.id(),
-        b_text.id(),
-        "both peers should produce the same deterministic cid"
-    );
-    assert!(
-        a_text.id().is_mergeable(),
-        "text cid should be in the mergeable namespace"
-    );
-
+    let (a, b, _, _, a_text, b_text) = mergeable_pair("notes", |m, k| m.ensure_mergeable_text(k));
     a_text.insert(0, "A", PosType::Unicode).unwrap();
     b_text.insert(0, "B", PosType::Unicode).unwrap();
     sync(&a, &b);
 
-    let value = a.get_deep_value().to_json_value();
+    let value = assert_all_converged(&[&a, &b]);
     assert!(
         value == json!({ "state": { "notes": "AB" } })
             || value == json!({ "state": { "notes": "BA" } }),
@@ -89,26 +79,12 @@ fn concurrent_text_updates_show_current_lost_update_bug() {
 
 #[test]
 fn concurrent_list_inserts_show_current_lost_update_bug() {
-    let a = doc(1);
-    let b = doc(2);
-    let a_list = a.get_map("state").ensure_mergeable_list("items").unwrap();
-    let b_list = b.get_map("state").ensure_mergeable_list("items").unwrap();
-
-    assert_eq!(
-        a_list.id(),
-        b_list.id(),
-        "both peers should produce the same deterministic cid"
-    );
-    assert!(
-        a_list.id().is_mergeable(),
-        "list cid should be in the mergeable namespace"
-    );
-
+    let (a, b, _, _, a_list, b_list) = mergeable_pair("items", |m, k| m.ensure_mergeable_list(k));
     a_list.insert(0, "A").unwrap();
     b_list.insert(0, "B").unwrap();
     sync(&a, &b);
 
-    let value = a.get_deep_value().to_json_value();
+    let value = assert_all_converged(&[&a, &b]);
     assert!(
         value == json!({ "state": { "items": ["A", "B"] } })
             || value == json!({ "state": { "items": ["B", "A"] } }),
@@ -116,131 +92,82 @@ fn concurrent_list_inserts_show_current_lost_update_bug() {
     );
 }
 
-/// Two peers each obtain the "profile" Map via `ensure_mergeable_map` and write
-/// to *different* keys. With non-mergeable child Maps, each peer creates a
-/// distinct peer-specific cid, so LWW drops one peer's Map entirely even
-/// though the key sets are disjoint. Once child Maps are mergeable the merged
-/// value should contain both keys.
 #[test]
 fn concurrent_map_writes_show_current_lost_update_bug() {
-    let a = doc(1);
-    let b = doc(2);
-    let a_map = a.get_map("state").ensure_mergeable_map("profile").unwrap();
-    let b_map = b.get_map("state").ensure_mergeable_map("profile").unwrap();
-
-    assert_eq!(
-        a_map.id(),
-        b_map.id(),
-        "both peers should produce the same deterministic cid"
-    );
-    assert!(
-        a_map.id().is_mergeable(),
-        "map cid should be in the mergeable namespace"
-    );
-
+    let (a, b, _, _, a_map, b_map) = mergeable_pair("profile", |m, k| m.ensure_mergeable_map(k));
     a_map.insert("name", "Ada").unwrap();
     b_map.insert("title", "Engineer").unwrap();
     sync(&a, &b);
 
     assert_eq!(
-        a.get_deep_value().to_json_value(),
+        assert_all_converged(&[&a, &b]),
         json!({ "state": { "profile": { "name": "Ada", "title": "Engineer" } } })
     );
 }
 
-/// Three peers each increment the same mergeable counter once. After a full
-/// round-robin sync, every peer must observe `3.0` and the same deterministic
-/// cid. Two-peer tests can't catch ordering or idempotency bugs that fire
-/// only when more than two histories overlap.
+#[test]
+fn concurrent_first_create_converges_for_all_mergeable_kinds() {
+    for &kind in MERGEABLE_KINDS {
+        let (a, b, _, _, a_child, b_child) =
+            mergeable_pair("slot", |m, k| ensure_by_kind(m, k, kind));
+        write_sample_op(&a_child, "from_a").unwrap();
+        write_sample_op(&b_child, "from_b").unwrap();
+        sync(&a, &b);
+        let converged = assert_all_converged(&[&a, &b]);
+        assert!(converged["state"].get("slot").is_some(), "{kind:?}");
+    }
+}
+
 #[test]
 #[cfg(feature = "counter")]
 fn three_peer_mergeable_counter_convergence() {
-    let a = doc(1);
-    let b = doc(2);
-    let c = doc(3);
+    let peers = [doc(1), doc(2), doc(3)];
+    let counters: Vec<_> = peers
+        .iter()
+        .map(|d| {
+            d.get_map("state")
+                .ensure_mergeable_counter("revision")
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(counters[0].id(), counters[1].id());
+    assert_eq!(counters[1].id(), counters[2].id());
 
-    let a_counter = a
-        .get_map("state")
-        .ensure_mergeable_counter("revision")
-        .unwrap();
-    let b_counter = b
-        .get_map("state")
-        .ensure_mergeable_counter("revision")
-        .unwrap();
-    let c_counter = c
-        .get_map("state")
-        .ensure_mergeable_counter("revision")
-        .unwrap();
-    assert_eq!(a_counter.id(), b_counter.id());
-    assert_eq!(b_counter.id(), c_counter.id());
+    for c in &counters {
+        c.increment(1.0).unwrap();
+    }
+    sync_all(&[&peers[0], &peers[1], &peers[2]]);
 
-    a_counter.increment(1.0).unwrap();
-    b_counter.increment(1.0).unwrap();
-    c_counter.increment(1.0).unwrap();
-
-    // Full round-robin: every pair syncs.
-    sync(&a, &b);
-    sync(&b, &c);
-    sync(&a, &c);
-    sync(&a, &b);
-
-    let expected = json!({ "state": { "revision": 3.0 } });
-    assert_eq!(a.get_deep_value().to_json_value(), expected);
-    assert_eq!(b.get_deep_value().to_json_value(), expected);
-    assert_eq!(c.get_deep_value().to_json_value(), expected);
+    assert_eq!(
+        assert_all_converged(&[&peers[0], &peers[1], &peers[2]]),
+        json!({ "state": { "revision": 3.0 } })
+    );
 }
 
-/// After A and B sync once, both peers concurrently mutate the same
-/// mergeable counter again, then sync. Convergence must hold on the second
-/// round — the deterministic cid plus CRDT merge must keep working after
-/// the logical mergeable edge has already been resolved and used.
 #[test]
 #[cfg(feature = "counter")]
 fn post_merge_concurrent_counter_increments_converge() {
-    let a = doc(1);
-    let b = doc(2);
-
-    let a_counter = a
-        .get_map("state")
-        .ensure_mergeable_counter("revision")
-        .unwrap();
-    let b_counter = b
-        .get_map("state")
-        .ensure_mergeable_counter("revision")
-        .unwrap();
+    let (a, b, _, _, a_counter, b_counter) =
+        mergeable_pair("revision", |m, k| m.ensure_mergeable_counter(k));
     a_counter.increment(1.0).unwrap();
     b_counter.increment(1.0).unwrap();
     sync(&a, &b);
-    assert_eq!(
-        a.get_deep_value().to_json_value(),
-        json!({ "state": { "revision": 2.0 } })
-    );
+    assert_eq!(deep_json(&a), json!({ "state": { "revision": 2.0 } }));
 
-    // Round 2: concurrent edits on the already-merged child.
     a_counter.increment(10.0).unwrap();
     b_counter.increment(100.0).unwrap();
     sync(&a, &b);
-
-    let expected = json!({ "state": { "revision": 112.0 } });
-    assert_eq!(a.get_deep_value().to_json_value(), expected);
-    assert_eq!(b.get_deep_value().to_json_value(), expected);
+    assert_eq!(
+        assert_all_converged(&[&a, &b]),
+        json!({ "state": { "revision": 112.0 } })
+    );
 }
 
-/// Two peers independently navigate `state → mergeable map "profile" →
-/// mergeable counter "revision"` and increment. The deterministic cid for
-/// "revision" is the same on both peers (it's a function of the "profile"
-/// cid, which is itself deterministic from "state"'s cid + "profile" + Map).
-/// After sync, both peers see the counter at 2.0 nested correctly.
 #[test]
 #[cfg(feature = "counter")]
 fn nested_mergeable_concurrent_counter_converges() {
-    let a = doc(1);
-    let b = doc(2);
-
-    let a_profile = a.get_map("state").ensure_mergeable_map("profile").unwrap();
-    let b_profile = b.get_map("state").ensure_mergeable_map("profile").unwrap();
-    assert_eq!(a_profile.id(), b_profile.id());
-
+    let (a, b, _, _, a_profile, b_profile) =
+        mergeable_pair("profile", |m, k| m.ensure_mergeable_map(k));
     let a_rev = a_profile.ensure_mergeable_counter("revision").unwrap();
     let b_rev = b_profile.ensure_mergeable_counter("revision").unwrap();
     assert_eq!(a_rev.id(), b_rev.id());
@@ -249,37 +176,40 @@ fn nested_mergeable_concurrent_counter_converges() {
     b_rev.increment(1.0).unwrap();
     sync(&a, &b);
 
-    let expected = json!({ "state": { "profile": { "revision": 2.0 } } });
-    assert_eq!(a.get_deep_value().to_json_value(), expected);
-    assert_eq!(b.get_deep_value().to_json_value(), expected);
-
-    // Path resolution still walks both mergeable hops.
-    let path = a.get_path_to_container(&a_rev.id()).expect("path");
-    let indexes = path.iter().map(|(_, idx)| idx.clone()).collect::<Vec<_>>();
     assert_eq!(
-        indexes,
-        vec![
-            Index::Key("state".into()),
-            Index::Key("profile".into()),
-            Index::Key("revision".into()),
-        ]
+        assert_all_converged(&[&a, &b]),
+        json!({ "state": { "profile": { "revision": 2.0 } } })
+    );
+    assert_container_path(
+        &a,
+        &a_rev.id(),
+        &["state", "profile", "revision"],
+        "nested mergeable path",
     );
 }
 
-/// `ensure_mergeable_*` cannot work on a detached handler: the deterministic cid is computed from
-/// the parent's cid, which a detached parent doesn't have. Falling back to a non-deterministic
-/// regular child would silently break the mergeable guarantee once the handler attaches, so the
-/// detached call must surface that misuse explicitly instead.
+#[test]
+fn detached_map_ensure_mergeable_rejects_misuse_for_all_kinds() {
+    let detached = MapHandler::new_detached();
+    for &kind in MERGEABLE_KINDS {
+        let err = ensure_by_kind(&detached, "revision", kind)
+            .expect_err("detached ensure_mergeable_* must error");
+        assert!(
+            matches!(err, LoroError::MisuseDetachedContainer { .. }),
+            "detached error must be MisuseDetachedContainer for {kind:?}; got {err:?}"
+        );
+    }
+}
+
 #[test]
 #[cfg(feature = "counter")]
 fn detached_map_ensure_mergeable_counter_rejects_misuse() {
-    use loro_internal::MapHandler;
     let detached = MapHandler::new_detached();
     let err = detached
         .ensure_mergeable_counter("revision")
         .expect_err("detached ensure_mergeable_* must error");
     assert!(
-        matches!(err, loro_common::LoroError::MisuseDetachedContainer { .. }),
+        matches!(err, LoroError::MisuseDetachedContainer { .. }),
         "detached error must be MisuseDetachedContainer; got {err:?}"
     );
 }

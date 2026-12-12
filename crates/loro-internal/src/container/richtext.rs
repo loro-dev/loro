@@ -13,10 +13,7 @@
 pub(crate) mod config;
 mod fugue_span;
 pub(crate) mod richtext_state;
-pub(crate) mod str_slice;
 mod style_range_map;
-#[cfg(all(test, miri))]
-mod tinyvec;
 pub(crate) mod tracker;
 
 use crate::{change::Lamport, delta::StyleMeta, utils::string_slice::StringSlice, InternalString};
@@ -70,6 +67,21 @@ impl StyleKey {
 }
 
 impl StyleOp {
+    pub(crate) fn from_style_start(
+        lamport: Lamport,
+        id: loro_common::ID,
+        style: &crate::container::list::list_op::StyleOp,
+    ) -> Self {
+        Self {
+            lamport,
+            peer: id.peer,
+            cnt: id.counter,
+            key: style.key.clone(),
+            value: style.value.clone(),
+            info: style.info,
+        }
+    }
+
     pub fn to_style(&self) -> Style {
         Style {
             key: self.key.clone(),
@@ -165,6 +177,12 @@ const ALIVE_MASK: u8 = 0b1000_0000;
 /// - After: when inserting new text after this style, the new text should inherit this style.
 /// - Both: when inserting new text before or after this style, the new text should inherit this style.
 /// - None: when inserting new text before or after this style, the new text should **not** inherit this style.
+///
+/// The expand setting decides where a peer places its own text next to a style.
+/// Text inserted concurrently with the style at the same boundary is ordered
+/// against the style's anchors like any concurrent list insert (by peer), so it
+/// may land inside the style on merge whatever the setting (loro-dev/loro#1009).
+/// Undoing the mark removes the style from that text too.
 #[derive(Clone, Copy, Eq, PartialEq, Debug, Hash)]
 pub enum ExpandType {
     Before,
@@ -297,4 +315,10 @@ mod test {
 
     #[test]
     fn test() {}
+}
+
+// Test-only, per-thread work counter: no clock thresholds or production overhead.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPLAY_SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

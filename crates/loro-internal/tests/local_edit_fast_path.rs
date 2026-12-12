@@ -3,39 +3,24 @@
 //! `subscribe_root` queue & panic safety, movable-list batch `Move`+`Set`,
 //! richtext cursor cache & ASCII/UTF-16/Unicode parity, and grouped undo without checkouts).
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use common::{doc, export_all, snapshot_of, Rng};
 use loro_internal::configure::{StyleConfig, StyleConfigMap};
 use loro_internal::container::richtext::ExpandType;
 use loro_internal::cursor::PosType;
 use loro_internal::event::Index;
 use loro_internal::handler::TextDelta;
 use loro_internal::loro::ExportMode;
-use loro_internal::{LoroDoc, LoroError, LoroValue, MemoryBudget, MemoryLimitKind, UndoManager};
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn gen_range(&mut self, upper: usize) -> usize {
-        if upper == 0 {
-            0
-        } else {
-            (self.next() as usize) % upper
-        }
-    }
-}
+use loro_internal::{
+    LoroDoc, LoroError, LoroValue, MapHandler, MemoryBudget, MemoryLimitKind, TextHandler,
+    UndoManager,
+};
 
 #[test]
 fn auto_commit_commit_and_budget_invariants() {
@@ -56,6 +41,12 @@ fn auto_commit_commit_and_budget_invariants() {
         origins.lock().unwrap().push(ev.event_meta.origin.clone());
     }));
 
+    let exported_changes = |d: &LoroDoc| {
+        d.export_json_updates(&Default::default(), &d.oplog_vv(), false)
+            .unwrap()
+            .changes
+    };
+
     // Explicit empty commit swallows options (`origin`, `commit_msg`, `timestamp`).
     doc.set_next_commit_origin("swallowed-origin");
     doc.set_next_commit_message("swallowed-msg");
@@ -65,27 +56,23 @@ fn auto_commit_commit_and_budget_invariants() {
     text.insert_unicode(0, "a").unwrap();
     doc.commit_then_renew();
     assert_eq!(seen_origin.lock().unwrap().as_slice(), &["".into()]);
-    let json = doc
-        .export_json_updates(&Default::default(), &doc.oplog_vv(), false)
-        .unwrap();
-    assert_eq!(json.changes.len(), 1);
-    assert_eq!(json.changes[0].msg, None);
+    let changes = exported_changes(&doc);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].msg, None);
 
     // Implicit barrier commit on an empty auto-commit txn preserves options across the barrier.
     doc.set_next_commit_origin("barrier-origin");
     doc.set_next_commit_message("barrier-msg");
-    let _ = doc.export(ExportMode::Snapshot).unwrap();
+    let _ = snapshot_of(&doc);
     text.insert_unicode(1, "bc").unwrap();
     doc.commit_then_renew();
     assert_eq!(
         seen_origin.lock().unwrap().as_slice(),
         &["".into(), "barrier-origin".into()]
     );
-    let json = doc
-        .export_json_updates(&Default::default(), &doc.oplog_vv(), false)
-        .unwrap();
-    assert_eq!(json.changes.len(), 2);
-    assert_eq!(json.changes[1].msg.as_deref(), Some("barrier-msg"));
+    let changes = exported_changes(&doc);
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[1].msg.as_deref(), Some("barrier-msg"));
     assert!(matches!(
         doc.txn().unwrap_err(),
         LoroError::DuplicatedTransactionError
@@ -105,8 +92,7 @@ fn auto_commit_commit_and_budget_invariants() {
 
 #[test]
 fn unchanged_map_write_and_deleted_or_unmatched_errors() {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc(1);
     let map = doc.get_map("m");
     map.insert("k", 1_i64).unwrap();
     doc.commit_then_renew();
@@ -119,7 +105,7 @@ fn unchanged_map_write_and_deleted_or_unmatched_errors() {
 
     // Identical write on a deleted child map must still return `ContainerDeleted`.
     let child = map
-        .insert_container("child", loro_internal::MapHandler::new_detached())
+        .insert_container("child", MapHandler::new_detached())
         .unwrap();
     child.insert("x", 7_i64).unwrap();
     doc.commit_then_renew();
@@ -155,11 +141,10 @@ fn unchanged_map_write_and_deleted_or_unmatched_errors() {
 
 #[test]
 fn root_only_subscriber_queue_and_panic_safety() {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc(1);
     let nested = doc
         .get_map("m")
-        .insert_container("child", loro_internal::TextHandler::new_detached())
+        .insert_container("child", TextHandler::new_detached())
         .unwrap();
     doc.commit_then_renew();
 
@@ -205,13 +190,12 @@ fn root_only_subscriber_queue_and_panic_safety() {
 
 #[test]
 fn movable_list_move_then_set_in_same_import_batch_updates_value() {
-    let p1 = LoroDoc::new_auto_commit();
-    p1.set_peer_id(1).unwrap();
+    let p1 = doc(1);
     let ml1 = p1.get_movable_list("ml");
     ml1.push("zero".into()).unwrap();
     ml1.push("one".into()).unwrap();
     p1.commit_then_renew();
-    let base = p1.export(ExportMode::all_updates()).unwrap();
+    let base = export_all(&p1);
 
     let p2 = LoroDoc::new();
     p2.set_peer_id(2).unwrap();
@@ -234,9 +218,7 @@ fn movable_list_move_then_set_in_same_import_batch_updates_value() {
 
     let oracle = LoroDoc::new();
     oracle.detach();
-    oracle
-        .import(&p1.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    oracle.import(&export_all(&p1)).unwrap();
     oracle.checkout_to_latest();
     assert_eq!(p1.get_deep_value(), oracle.get_deep_value());
 }
@@ -244,8 +226,7 @@ fn movable_list_move_then_set_in_same_import_batch_updates_value() {
 #[test]
 fn randomized_richtext_cursor_cache_and_ascii_unicode_utf16_oracle() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc(1);
     let mut styles = StyleConfigMap::new();
     styles.insert("bold".into(), StyleConfig::new().expand(ExpandType::After));
     doc.config_text_style(styles);
@@ -272,8 +253,7 @@ fn randomized_richtext_cursor_cache_and_ascii_unicode_utf16_oracle() {
                 .nth(u_pos)
                 .map(|(i, _)| i)
                 .unwrap_or(expected.len());
-            let unit_kind = rng.gen_range(3);
-            match unit_kind {
+            match rng.gen_range(3) {
                 0 => text.insert(u_pos, tok, PosType::Unicode).unwrap(),
                 1 => text
                     .insert(
@@ -318,9 +298,7 @@ fn randomized_richtext_cursor_cache_and_ascii_unicode_utf16_oracle() {
     doc.commit_then_renew();
 
     let oracle = LoroDoc::new();
-    oracle
-        .import(&doc.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    oracle.import(&export_all(&doc)).unwrap();
     assert_eq!(text.to_string(), expected);
     assert_eq!(
         text.get_richtext_value(),
@@ -340,8 +318,7 @@ fn randomized_richtext_cursor_cache_and_ascii_unicode_utf16_oracle() {
 #[test]
 fn randomized_grouped_undo_redo_matches_oracle_without_checkout_regression() {
     // Part 1: grouped pure text insertions + map writes on cold snapshot must undo WITHOUT expanding cold history blocks.
-    let seed_doc = LoroDoc::new_auto_commit();
-    seed_doc.set_peer_id(1).unwrap();
+    let seed_doc = doc(1);
     let seed_text = seed_doc.get_text("t");
     for i in 0..40 {
         seed_text.insert_unicode(i, "x").unwrap();
@@ -349,7 +326,7 @@ fn randomized_grouped_undo_redo_matches_oracle_without_checkout_regression() {
     }
     seed_text.insert_unicode(40, "abcd").unwrap();
     seed_doc.commit_then_renew();
-    let snap = seed_doc.export(ExportMode::Snapshot).unwrap();
+    let snap = snapshot_of(&seed_doc);
 
     let cold = LoroDoc::new();
     cold.import(&snap).unwrap();
@@ -361,10 +338,10 @@ fn randomized_grouped_undo_redo_matches_oracle_without_checkout_regression() {
     let before = t.to_string();
     let before_val = cold.get_deep_value();
     undo.group_start().unwrap();
-    t.insert_unicode(41, "X").unwrap();
-    cold.commit_then_renew();
-    t.insert_unicode(42, "Y").unwrap();
-    cold.commit_then_renew();
+    for (pos, ch) in [(41, "X"), (42, "Y")] {
+        t.insert_unicode(pos, ch).unwrap();
+        cold.commit_then_renew();
+    }
     m.insert("k", 1_i64).unwrap();
     cold.commit_then_renew();
     undo.group_end();
@@ -390,8 +367,7 @@ fn randomized_grouped_undo_redo_matches_oracle_without_checkout_regression() {
 
     // Part 2: randomized multi-container undo/redo sequence under LORO_VERIFY_UNDO_LOG=1.
     let mut rng = Rng(0x517c_c1b7_2722_0a95);
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
+    let doc = doc(1);
     let undo = UndoManager::new(&doc);
     undo.set_merge_interval(0);
     let mut snapshots = BTreeMap::new();
@@ -419,19 +395,17 @@ fn randomized_grouped_undo_redo_matches_oracle_without_checkout_regression() {
                 2 => {
                     let n = t.len_unicode();
                     if n > 0 {
-                        let pos = rng.gen_range(n);
-                        t.delete_unicode(pos, 1).unwrap();
+                        t.delete_unicode(rng.gen_range(n), 1).unwrap();
                     }
                 }
                 3 => {
-                    let pos = rng.gen_range(list.len() + 1);
-                    list.insert(pos, step as i64).unwrap();
+                    list.insert(rng.gen_range(list.len() + 1), step as i64)
+                        .unwrap();
                 }
                 4 => {
                     let n = list.len();
                     if n > 0 {
-                        let pos = rng.gen_range(n);
-                        list.delete(pos, 1).unwrap();
+                        list.delete(rng.gen_range(n), 1).unwrap();
                     }
                 }
                 5 => {
@@ -462,19 +436,15 @@ fn randomized_grouped_undo_redo_matches_oracle_without_checkout_regression() {
 
     let max_depth = undo.undo_count();
     let final_snapshot = doc.get_deep_value();
-    let mut rem = max_depth;
     while undo.can_undo() {
         let _ = undo.undo().unwrap();
-        rem -= 1;
-        assert_eq!(doc.get_deep_value(), *snapshots.get(&rem).unwrap());
+        assert_eq!(doc.get_deep_value(), snapshots[&undo.undo_count()]);
     }
-    assert_eq!(rem, 0);
-    let redo_steps = undo.redo_count();
-    assert_eq!(redo_steps, max_depth);
-    for step in 1..=redo_steps {
-        assert!(undo.can_redo());
+    assert_eq!(undo.redo_count(), max_depth);
+    while undo.can_redo() {
         let _ = undo.redo().unwrap();
-        assert_eq!(doc.get_deep_value(), *snapshots.get(&step).unwrap());
+        let step = max_depth - undo.redo_count();
+        assert_eq!(doc.get_deep_value(), snapshots[&step]);
     }
     assert!(!undo.can_redo());
     assert_eq!(doc.get_deep_value(), final_snapshot);

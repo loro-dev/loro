@@ -3,7 +3,6 @@ import {
   ContainerID,
   LoroCounter,
   LoroDoc,
-  LoroEventBatch,
   LoroList,
   LoroMap,
   LoroMovableList,
@@ -14,6 +13,15 @@ import {
   UNKNOWN_MERGEABLE_HOLDERS,
   UNKNOWN_REVIEW_DOCS,
 } from "./fixtures/unknown_mergeable_holders";
+import {
+  applyUpdate,
+  base64ToBytes,
+  forgeDocWithUnknownCounters,
+  makeDoc,
+  rewriteCountersAsUnknown,
+  roundTripSnapshot,
+  trackEvents,
+} from "./helpers";
 
 // `applyDiff` used to trap the wasm instance (`unreachable!()` in
 // `Handler::new_unattached`) when a diff asked it to create a container whose
@@ -45,28 +53,9 @@ function expectRejected(doc: LoroDoc, diff: [ContainerID, unknown][]) {
   expect(doc.getText("after").toString()).toBe("ok");
 }
 
-/**
- * Replays `build`'s history into a new doc with every Counter turned into an
- * `Unknown(9)` container, as if a newer loro-crdt had written it.
- */
-function forge(build: (doc: LoroDoc) => void): LoroDoc {
-  const src = new LoroDoc();
-  src.setPeerId(1);
-  build(src);
-  src.commit();
-  const json = JSON.stringify(src.exportJsonUpdates())
-    .replace(/(cid:\d+@\d+):Counter/g, "$1:Unknown(9)")
-    .split('"type":"counter"')
-    .join('"type":"unknown"');
-  const doc = new LoroDoc();
-  doc.setPeerId(2);
-  doc.importJsonUpdates(JSON.parse(json));
-  return doc;
-}
-
 /** `m.k = List[U, 1]` with an unknown container U. */
 function listHoldingUnknown(): LoroDoc {
-  const doc = forge((src) => {
+  const doc = forgeDocWithUnknownCounters((src) => {
     const list = src.getMap("m").setContainer("k", new LoroList());
     list.insertContainer(0, new LoroCounter()).increment(1);
     list.push(1);
@@ -110,8 +99,7 @@ describe("applyDiff with unknown container types", () => {
     });
 
     it(`rejects setting ${cid} in a tree node's meta`, () => {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
+      const doc = makeDoc(1);
       const node = doc.getTree("tree").createNode();
       node.data.set("a", 1);
       expectRejected(doc, [
@@ -138,8 +126,7 @@ describe("applyDiff with unknown container types", () => {
 
   it("keeps docs that already hold unknown containers working", () => {
     // Forge a container written by a newer Loro by rewriting JSON updates
-    const src = new LoroDoc();
-    src.setPeerId(1);
+    const src = makeDoc(1);
     const list = src.getMovableList("mlist");
     list.push("a");
     list.insertContainer(0, new LoroText());
@@ -151,8 +138,7 @@ describe("applyDiff with unknown container types", () => {
       ),
     );
     expect(JSON.stringify(patched)).toContain("Unknown(9)");
-    const doc = new LoroDoc();
-    doc.setPeerId(2);
+    const doc = makeDoc(2);
     doc.importJsonUpdates(patched);
     const mlist = doc.getMovableList("mlist");
     expect(doc.toJSON()).toStrictEqual({ mlist: [null, "a", "b"] });
@@ -171,8 +157,7 @@ describe("applyDiff with unknown container types", () => {
     doc.commit();
     expect(doc.toJSON()).toStrictEqual({ mlist: ["a", "b", null] });
 
-    const copy = new LoroDoc();
-    copy.import(doc.export({ mode: "snapshot" }));
+    const copy = roundTripSnapshot(doc);
     expect(copy.toJSON()).toStrictEqual(doc.toJSON());
 
     // Recreating a deleted unknown element is rejected without changes
@@ -188,21 +173,17 @@ describe("applyDiff with unknown container types", () => {
   it("imports and checks out an unknown container created and edited together", () => {
     // A newer Loro creates `map.k` with an unknown type and edits it in the
     // same change; forged from a counter's JSON updates.
-    const src = new LoroDoc();
-    src.setPeerId(1);
+    const src = makeDoc(1);
     src.getMap("map").setContainer("k", new LoroCounter()).increment(2);
     src.commit();
-    const json = JSON.stringify(src.exportJsonUpdates())
-      .split("cid:0@0:Counter")
-      .join("cid:0@0:Unknown(9)")
-      .split('"type":"counter"')
-      .join('"type":"unknown"');
+    const patched = rewriteCountersAsUnknown(src);
+    const json = JSON.stringify(patched);
     expect(json).toContain("Unknown(9)");
     expect(json).not.toContain('"type":"counter"');
 
     const forged = new LoroDoc();
     forged.subscribe(() => {});
-    forged.importJsonUpdates(JSON.parse(json));
+    forged.importJsonUpdates(patched);
     for (const mode of ["update", "snapshot"] as const) {
       const doc = new LoroDoc();
       doc.subscribe(() => {});
@@ -257,24 +238,18 @@ describe("applyDiff with unknown container types", () => {
   it("still emits the events of known containers next to unknown ones", async () => {
     // A newer loro-crdt creates `m.u` with an unknown type, edits it, and
     // edits a text in the same change
-    const src = new LoroDoc();
-    src.setPeerId(1);
+    const src = makeDoc(1);
     src.getMap("m").setContainer("u", new LoroCounter()).increment(1);
     src.getText("t").insert(0, "hi");
     src.commit();
-    const json = JSON.stringify(src.exportJsonUpdates())
-      .replace(/(cid:\d+@\d+):Counter/g, "$1:Unknown(9)")
-      .split('"type":"counter"')
-      .join('"type":"unknown"');
 
     const doc = new LoroDoc();
-    const batches: LoroEventBatch[] = [];
-    doc.subscribe((e) => batches.push(e));
-    doc.importJsonUpdates(JSON.parse(json));
+    const events = trackEvents(doc);
+    doc.importJsonUpdates(rewriteCountersAsUnknown(src));
     await Promise.resolve();
     // The whole batch used to be dropped
-    expect(batches.length).toBe(1);
-    const targets = batches[0].events.map((e) => e.target);
+    expect(events.count).toBe(1);
+    const targets = events.batches[0].events.map((e) => e.target);
     expect(targets).toContain("cid:root-t:Text");
     expect(targets.some((t) => t.includes("Unknown"))).toBe(false);
     expect(doc.toJSON()).toStrictEqual({ m: { u: null }, t: "hi" });
@@ -289,12 +264,8 @@ describe("applyDiff with unknown container types", () => {
   /** A doc whose mergeable `m.s` holds an unknown container. JSON updates
    * can't carry the binary mergeable markers, so it is forged in Rust. */
   function forgeHolder(holder: Holder): LoroDoc {
-    const bytes = Uint8Array.from(atob(UNKNOWN_MERGEABLE_HOLDERS[holder]), (c) =>
-      c.charCodeAt(0),
-    );
-    const doc = new LoroDoc();
-    doc.setPeerId(2);
-    doc.import(bytes);
+    const doc = makeDoc(2);
+    doc.import(base64ToBytes(UNKNOWN_MERGEABLE_HOLDERS[holder]));
     expect(Object.keys(doc.toJSON().m)).toStrictEqual(["s"]);
     return doc;
   }
@@ -337,11 +308,8 @@ describe("applyDiff with unknown container types", () => {
 
   // Reproductions from the second review of #1142
   function loadReviewDoc(name: keyof typeof UNKNOWN_REVIEW_DOCS): LoroDoc {
-    const doc = new LoroDoc();
-    doc.setPeerId(2);
-    doc.import(
-      Uint8Array.from(atob(UNKNOWN_REVIEW_DOCS[name]), (c) => c.charCodeAt(0)),
-    );
+    const doc = makeDoc(2);
+    doc.import(base64ToBytes(UNKNOWN_REVIEW_DOCS[name]));
     return doc;
   }
 
@@ -394,7 +362,7 @@ describe("applyDiff with unknown container types", () => {
   });
 
   // Third review of #1142
-  it("rejects an undo into a host the undo manager recreated, without trapping", () => {
+  const recreateHost = () => {
     const doc = loadReviewDoc("recreatedHost");
     const undo = new UndoManager(doc, { mergeInterval: 0 });
     const l = doc.getList("L");
@@ -407,16 +375,31 @@ describe("applyDiff with unknown container types", () => {
     doc.commit();
     // Recreates the map under a new id
     expect(undo.undo()).toBe(true);
+    return { doc, undo };
+  };
+
+  it("rejects an undo into a host the undo manager recreated, without trapping", () => {
+    const { doc, undo } = recreateHost();
+    const before = state(doc);
+    // Used to trap (debug build) or return true half applied
+    expect(() => undo.undo()).toThrowError(/Unknown\(9\)/);
+    expect(state(doc)).toStrictEqual(before);
+  });
+
+  it("leaves a key another peer wrote on the recreated host alone", () => {
+    const { doc, undo } = recreateHost();
     const remote = doc.fork();
     remote.setPeerId(3);
     const k2 = (remote.getList("L").get(0) as LoroMap).ensureMergeableMovableList("k");
     k2.push("y");
     k2.push("z");
     remote.commit();
-    doc.import(remote.export({ mode: "update", from: doc.oplogVersion() }));
+    applyUpdate(remote, doc);
     const before = state(doc);
-    // Used to trap (debug build) or return true half applied
-    expect(() => undo.undo()).toThrowError(/Unknown\(9\)/);
+    // The remote's `k` wins on the new host, so the step leaves it alone: a
+    // no-op that creates nothing (context/undo-log.md, "Which ops an undo may
+    // revert"). It used to trap or return true half applied.
+    expect(undo.undo()).toBe(false);
     expect(state(doc)).toStrictEqual(before);
   });
 });

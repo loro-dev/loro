@@ -1,6 +1,30 @@
 use loro::{cursor::PosType, ExpandType, LoroDoc, StyleConfig, StyleConfigMap, TextDelta};
 use std::{hint::black_box, time::Instant};
 
+// A backward char-by-char scan close to the midpoint can cost more than
+// Rust's forward bulk skip. Measure both ends and the middle of one chunk.
+#[test]
+#[ignore]
+fn char_at_within_a_large_paste() {
+    let doc = LoroDoc::new();
+    let text = doc.get_text("text");
+    let n = 65_536;
+    text.insert(0, &"aé文😀".repeat(n / 4)).unwrap();
+    doc.commit();
+    drop(text.to_delta()); // materialize the rich-text state before timing
+    for base in [0, n / 2, n - 260] {
+        let start = Instant::now();
+        for i in 0..1024 {
+            let pos = base + i * 167 % 256;
+            black_box(text.char_at(pos).unwrap());
+        }
+        println!(
+            "char_at base={base} lookups=1024 elapsed={:?}",
+            start.elapsed()
+        );
+    }
+}
+
 #[test]
 fn slice_end_excludes_adjacent_zero_width_style_anchors() {
     for expand in [ExpandType::After, ExpandType::None] {

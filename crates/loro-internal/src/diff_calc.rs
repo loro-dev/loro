@@ -19,8 +19,8 @@ use enum_dispatch::enum_dispatch;
 use loro_common::{
     CompactIdLp, ContainerID, Counter, HasCounterSpan, IdFull, IdLp, IdSpan, LoroValue, PeerID, ID,
 };
+use loro_common::{FxHashMap, FxHashSet};
 use loro_delta::DeltaRope;
-use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use tracing::{info_span, instrument};
 
@@ -35,11 +35,9 @@ use crate::{
         },
     },
     cursor::AbsolutePosition,
-    delta::{
-        Delta, DeltaItem, DeltaValue, ElementDelta, MapDelta, MapValue, MovableListInnerDelta,
-    },
+    delta::{ElementDelta, MapDelta, MapValue, MovableListDeltaItem, MovableListInnerDelta},
     event::{DiffVariant, InternalDiff},
-    op::{InnerContent, RichOp, SliceWithId},
+    op::{InnerContent, ListRawSlice, RichOp, SliceWithId},
     span::{HasId, HasLamport},
     version::Frontiers,
     InternalString, VersionVector,
@@ -54,16 +52,22 @@ use super::{
     oplog::{OpLog, ReplayBase},
 };
 
+#[derive(Debug)]
+struct CachedContainerCalc {
+    /// `(depth, calculator)` — `None` depth means it needs to be recalculated.
+    inner: (Option<NonZeroU32>, ContainerDiffCalculator),
+    last_used_tick: u64,
+}
+
 /// Calculate the diff between two versions. given [OpLog][super::oplog::OpLog]
 /// and [AppState][super::state::AppState].
 ///
 /// TODO: persist diffCalculator and skip processed version
 #[derive(Debug)]
 pub struct DiffCalculator {
-    /// ContainerIdx -> (depth, calculator)
-    ///
-    /// if depth is None, we need to calculate it again
-    calculators: FxHashMap<ContainerIdx, (Option<NonZeroU32>, ContainerDiffCalculator)>,
+    /// ContainerIdx -> cached container diff calculator with depth and LRU tick
+    calculators: FxHashMap<ContainerIdx, CachedContainerCalc>,
+    access_tick: u64,
     retain_mode: DiffCalculatorRetainMode,
 }
 
@@ -123,6 +127,24 @@ pub(crate) struct DiffCalcVersionInfo<'a> {
     replay_base_is_critical: bool,
 }
 
+impl DiffCalcVersionInfo<'_> {
+    fn has_retreat(&self) -> bool {
+        let (mut retreat, _) = self.from_vv.diff_iter(self.to_vv);
+        retreat.next().is_some()
+    }
+
+    fn base_is_trustworthy(&self, allow_critical: bool, source_not_in_op_context: bool) -> bool {
+        (self.replay_base_is_critical && allow_critical)
+            || (self.replay_base_vv == self.from_vv && !source_not_in_op_context)
+    }
+
+    fn merged_vv(&self) -> VersionVector {
+        let mut merged = self.from_vv.clone();
+        merged.merge(self.to_vv);
+        merged
+    }
+}
+
 fn changed_containers_between(
     oplog: &OpLog,
     before: &VersionVector,
@@ -141,6 +163,7 @@ impl DiffCalculator {
     pub fn new(persist: bool) -> Self {
         Self {
             calculators: Default::default(),
+            access_tick: 0,
             retain_mode: if persist {
                 DiffCalculatorRetainMode::Persist
             } else {
@@ -149,46 +172,57 @@ impl DiffCalculator {
         }
     }
 
+    #[inline]
+    fn next_access_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.saturating_add(1);
+        self.access_tick
+    }
+
     /// The containers touched by the ranges this calculator has computed diffs for.
     pub(crate) fn touched_containers(&self) -> impl Iterator<Item = ContainerIdx> + '_ {
         self.calculators.keys().copied()
     }
 
-    #[allow(unused)]
+    #[cfg(test)]
     pub(crate) fn get_calc(&self, container: ContainerIdx) -> Option<&ContainerDiffCalculator> {
-        self.calculators.get(&container).map(|(_, c)| c)
+        self.calculators.get(&container).map(|entry| &entry.inner.1)
     }
 
     pub(crate) fn estimated_bytes(&self) -> usize {
         let map_table_bytes = self.calculators.capacity()
             * (std::mem::size_of::<ContainerIdx>()
-                + std::mem::size_of::<(Option<NonZeroU32>, ContainerDiffCalculator)>()
+                + std::mem::size_of::<CachedContainerCalc>()
                 + 8);
         let calc_bytes: usize = self
             .calculators
             .values()
-            .map(|(_, c)| c.estimated_bytes())
+            .map(|entry| entry.inner.1.estimated_bytes())
             .sum();
         std::mem::size_of::<Self>()
             .saturating_add(map_table_bytes)
             .saturating_add(calc_bytes)
     }
 
-    /// Evict cached per-container diff calculators down to `keep_hot` entries.
+    /// Evict cold cached per-container diff calculators down to `keep_hot` entries,
+    /// retaining the most recently used entries (LRU, tie-breaking by smaller size).
     pub(crate) fn reclaim_cold_caches(&mut self, keep_hot: usize) -> usize {
         let before = self.estimated_bytes();
         if self.calculators.len() > keep_hot {
             if keep_hot == 0 {
                 self.calculators.clear();
             } else {
-                let mut by_size: Vec<(ContainerIdx, usize)> = self
+                let mut by_recency: Vec<(ContainerIdx, u64, usize)> = self
                     .calculators
                     .iter()
-                    .map(|(&idx, (_, c))| (idx, c.estimated_bytes()))
+                    .map(|(&idx, entry)| {
+                        (idx, entry.last_used_tick, entry.inner.1.estimated_bytes())
+                    })
                     .collect();
-                // Keep the `keep_hot` smallest entries and drop the largest trackers first.
-                by_size.sort_by_key(|(idx, bytes)| (*bytes, *idx));
-                for (idx, _) in by_size.into_iter().skip(keep_hot) {
+                // Keep the `keep_hot` most recently used trackers; break ties by smaller size.
+                loro_common::compact_sort::sort_by_key(&mut by_recency, |(idx, tick, bytes)| {
+                    (std::cmp::Reverse(*tick), *bytes, *idx)
+                });
+                for (idx, _, _) in by_recency.into_iter().skip(keep_hot) {
                     self.calculators.remove(&idx);
                 }
             }
@@ -242,8 +276,6 @@ impl DiffCalculator {
         let s = tracing::span!(tracing::Level::INFO, "DiffCalc", ?before, ?after,);
         let _e = s.enter();
 
-        let mut merged = before.clone();
-        merged.merge(after);
         let (
             ReplayBase {
                 vv: replay_base,
@@ -292,52 +324,31 @@ impl DiffCalculator {
             }
         };
 
-        let affected_set = {
-            loro_common::debug!("replay_base: {:?} mode={:?}", &replay_base, calc_mode);
-            let mut started_set = FxHashSet::default();
-            for item in iter {
-                let (change, (start_counter, end_counter), vv) = item?;
-                let iter_start = change
-                    .ops
-                    .binary_search_by(|op| op.ctr_last().cmp(&start_counter))
-                    .unwrap_or_else(|e| e);
-                let mut visited = FxHashSet::default();
-                for mut op in &change.ops.vec()[iter_start..] {
-                    if op.counter >= end_counter {
-                        break;
-                    }
-
-                    let idx = op.container;
-                    if changed_containers
+        loro_common::debug!("replay_base: {:?} mode={:?}", &replay_base, calc_mode);
+        let mut affected_set = FxHashSet::default();
+        for item in iter {
+            let (change, (start_counter, end_counter), vv) = item?;
+            let mut visited = FxHashSet::default();
+            let change_peer = change.peer();
+            let before_peer_end = before.get(&change_peer).copied().unwrap_or(0);
+            let other_peers_include_before = {
+                let vv_ref = vv.borrow();
+                before.iter().all(|(&p, &end)| {
+                    p == change_peer || end <= 0 || vv_ref.get(&p).copied().unwrap_or(0) >= end
+                })
+            };
+            for_each_sliced_op_in_change(
+                &change,
+                start_counter,
+                end_counter,
+                &vv,
+                |idx| {
+                    changed_containers
                         .as_ref()
-                        .is_some_and(|containers| !containers.contains(&idx))
-                    {
-                        continue;
-                    }
-
-                    if let Some(filter) = container_filter {
-                        if !filter(idx) {
-                            continue;
-                        }
-                    }
-
-                    // slice the op if needed
-                    // PERF: we can skip the slice by using the RichOp::new_slice
-                    let stack_sliced_op;
-                    if op.ctr_last() < start_counter {
-                        continue;
-                    }
-
-                    if op.counter < start_counter || op.ctr_end() > end_counter {
-                        stack_sliced_op = Some(op.slice(
-                            (start_counter as usize).saturating_sub(op.counter as usize),
-                            op.atom_len().min((end_counter - op.counter) as usize),
-                        ));
-                        op = stack_sliced_op.as_ref().unwrap();
-                    }
-
-                    let vv = &mut vv.borrow_mut();
-                    vv.extend_to_include_end_id(ID::new(change.peer(), op.counter));
+                        .is_none_or(|containers| containers.contains(&idx))
+                        && container_filter.is_none_or(|filter| filter(idx))
+                },
+                |vv, op| {
                     let container = op.container;
                     let depth = oplog.arena.get_depth(container);
                     let (old_depth, calculator) = self.get_or_create_calc(container, depth);
@@ -347,8 +358,7 @@ impl DiffCalculator {
                         *old_depth = depth;
                     }
 
-                    if !started_set.contains(&op.container) {
-                        started_set.insert(container);
+                    if affected_set.insert(container) {
                         // A container that also has ops in the concurrent old
                         // history (a register, or the oplog would not have let
                         // us replay from `before`) must resolve its values from
@@ -369,7 +379,10 @@ impl DiffCalculator {
                     // oplog proved which containers that missing history
                     // touches, only those calculators lose their op context;
                     // the others see exactly the state their ops were made in.
-                    if !vv.includes_vv(before)
+                    let vv_includes_before = other_peers_include_before
+                        && (before_peer_end <= 0
+                            || vv.get(&change_peer).copied().unwrap_or(0) >= before_peer_end);
+                    if !vv_includes_before
                         && concurrent_containers
                             .as_ref()
                             .is_none_or(|set| set.contains(&container))
@@ -383,51 +396,40 @@ impl DiffCalculator {
                         !replay_base_is_critical || vv.includes_vv(&replay_base),
                         "op {}@{} is concurrent with a replay base claimed critical",
                         op.counter,
-                        change.peer(),
+                        change_peer,
                     );
 
                     if calculator.ignores_ops_shared_by_both_versions() {
-                        let op_id = ID::new(change.peer(), op.ctr_last());
+                        let op_id = ID::new(change_peer, op.ctr_last());
                         if before.includes_id(op_id) && after.includes_id(op_id) {
-                            continue;
+                            return;
                         }
                     }
 
-                    if visited.contains(&op.container) {
-                        // don't checkout if we have already checked out this container in this round
-                        calculator.apply_change(oplog, RichOp::new_by_change(&change, op), None);
+                    let checkout_vv = if visited.insert(container) {
+                        Some(vv)
                     } else {
-                        calculator.apply_change(
-                            oplog,
-                            RichOp::new_by_change(&change, op),
-                            Some(vv),
-                        );
-                        visited.insert(container);
-                    }
-                }
-            }
-
-            Some(started_set)
-        };
+                        // don't checkout if we have already checked out this container in this round
+                        None
+                    };
+                    calculator.apply_change(oplog, RichOp::new_by_change(&change, op), checkout_vv);
+                },
+            );
+        }
 
         // Because we need to get correct `bring_back` value that indicates container is created during this round of diff calc,
         // we need to iterate from parents to children. i.e. from smaller depth to larger depth.
         let mut new_containers = FxHashSet::default();
         let mut container_id_to_depth = FxHashMap::default();
-        let mut all: Vec<(Option<NonZeroU32>, ContainerIdx)> = if let Some(set) = affected_set {
-            // only visit the affected containers
-            set.into_iter()
-                .map(|x| {
-                    let (depth, _) = self.calculators.get_mut(&x).unwrap();
-                    (*depth, x)
-                })
-                .collect()
-        } else {
-            self.calculators
-                .iter_mut()
-                .map(|(x, (depth, _))| (*depth, *x))
-                .collect()
-        };
+        let round_tick = self.next_access_tick();
+        let mut all: Vec<(Option<NonZeroU32>, ContainerIdx)> = affected_set
+            .into_iter()
+            .map(|x| {
+                let entry = self.calculators.get_mut(&x).unwrap();
+                entry.last_used_tick = round_tick;
+                (entry.inner.0, x)
+            })
+            .collect();
         let mut ans = FxHashMap::default();
         let info = DiffCalcVersionInfo {
             from_vv: before,
@@ -439,39 +441,45 @@ impl DiffCalculator {
         };
         while !all.is_empty() {
             // sort by depth and lamport, ensure we iterate from top to bottom
-            all.sort_by_key(|x| x.0);
+            loro_common::compact_sort::sort_by_key(&mut all, |x| x.0);
             for (_, container_idx) in std::mem::take(&mut all) {
                 if ans.contains_key(&container_idx) {
                     continue;
                 }
-                let (depth, calc) = self.calculators.get_mut(&container_idx).unwrap();
-                if depth.is_none() {
+                let entry = self.calculators.get_mut(&container_idx).unwrap();
+                if entry.inner.0.is_none() {
                     let d = oplog.arena.get_depth(container_idx);
-                    if d != *depth {
-                        *depth = d;
-                        all.push((*depth, container_idx));
+                    if d != entry.inner.0 {
+                        entry.inner.0 = d;
+                        all.push((entry.inner.0, container_idx));
                         continue;
                     }
                 }
+                let depth = entry.inner.0;
                 let id = oplog.arena.idx_to_id(container_idx).unwrap();
                 let bring_back = new_containers.remove(&id);
 
                 info_span!("CalcDiff", ?id).in_scope(|| {
-                    let (diff, diff_mode) = calc.calculate_diff(container_idx, oplog, info, |c| {
-                        new_containers.insert(c.clone());
-                        container_id_to_depth
-                            .insert(c.clone(), depth.and_then(|d| d.checked_add(1)));
-                        oplog.arena.register_container(c);
-                    });
-                    calc.finish_this_round();
+                    let (diff, diff_mode) =
+                        entry
+                            .inner
+                            .1
+                            .calculate_diff(container_idx, oplog, info, &mut |c| {
+                                new_containers.insert(c.clone());
+                                container_id_to_depth
+                                    .insert(c.clone(), depth.and_then(|d| d.checked_add(1)));
+                                oplog.arena.register_container(c);
+                            });
+                    entry.inner.1.finish_this_round();
                     if is_once {
-                        calc.release_transient_memory(container_idx);
+                        entry.inner.1.release_transient_memory(container_idx);
                     }
                     if !diff.is_empty() || bring_back {
+                        entry.last_used_tick = round_tick;
                         ans.insert(
                             container_idx,
                             (
-                                *depth,
+                                depth,
                                 InternalContainerDiff {
                                     idx: container_idx,
                                     bring_back,
@@ -522,39 +530,39 @@ impl DiffCalculator {
         idx: ContainerIdx,
         depth: Option<NonZeroU32>,
     ) -> &mut (Option<NonZeroU32>, ContainerDiffCalculator) {
-        self.calculators
-            .entry(idx)
-            .or_insert_with(|| match idx.get_type() {
-                crate::ContainerType::Text => (
-                    depth,
-                    ContainerDiffCalculator::Richtext(RichtextDiffCalculator::new()),
-                ),
-                crate::ContainerType::Map => (
-                    depth,
-                    ContainerDiffCalculator::Map(MapDiffCalculator::new(idx)),
-                ),
-                crate::ContainerType::List => (
-                    depth,
-                    ContainerDiffCalculator::List(ListDiffCalculator::default()),
-                ),
-                crate::ContainerType::Tree => (
-                    depth,
-                    ContainerDiffCalculator::Tree(TreeDiffCalculator::new(idx)),
-                ),
-                crate::ContainerType::Unknown(_) => (
-                    depth,
-                    ContainerDiffCalculator::Unknown(unknown::UnknownDiffCalculator),
-                ),
-                crate::ContainerType::MovableList => (
-                    depth,
-                    ContainerDiffCalculator::MovableList(MovableListDiffCalculator::new(idx)),
-                ),
+        let tick = self.next_access_tick();
+        let entry = self.calculators.entry(idx).or_insert_with(|| {
+            let calc = match idx.get_type() {
+                crate::ContainerType::Text => {
+                    ContainerDiffCalculator::Richtext(RichtextDiffCalculator::new())
+                }
+                crate::ContainerType::Map => {
+                    ContainerDiffCalculator::Map(MapDiffCalculator::new(idx))
+                }
+                crate::ContainerType::List => {
+                    ContainerDiffCalculator::List(ListDiffCalculator::default())
+                }
+                crate::ContainerType::Tree => {
+                    ContainerDiffCalculator::Tree(TreeDiffCalculator::new(idx))
+                }
+                crate::ContainerType::Unknown(_) => {
+                    ContainerDiffCalculator::Unknown(unknown::UnknownDiffCalculator)
+                }
+                crate::ContainerType::MovableList => {
+                    ContainerDiffCalculator::MovableList(MovableListDiffCalculator::new(idx))
+                }
                 #[cfg(feature = "counter")]
-                crate::ContainerType::Counter => (
-                    depth,
-                    ContainerDiffCalculator::Counter(CounterDiffCalculator::new(idx)),
-                ),
-            })
+                crate::ContainerType::Counter => {
+                    ContainerDiffCalculator::Counter(CounterDiffCalculator::new(idx))
+                }
+            };
+            CachedContainerCalc {
+                inner: (depth, calc),
+                last_used_tick: tick,
+            }
+        });
+        entry.last_used_tick = tick;
+        &mut entry.inner
     }
 }
 
@@ -579,10 +587,17 @@ pub(crate) trait DiffCalculatorTrait {
         idx: ContainerIdx,
         oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        on_new_container: impl FnMut(&ContainerID),
+        on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode);
     /// This round of diff calc is finished, we can clear the cache
     fn finish_this_round(&mut self);
+    fn mark_source_not_in_op_context(&mut self) {}
+}
+
+#[enum_dispatch]
+pub(crate) trait DiffCalculatorMemory {
+    fn estimated_bytes(&self) -> usize;
+    fn release_transient_memory(&mut self, idx: ContainerIdx);
 }
 
 #[cfg(test)]
@@ -595,7 +610,7 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-#[enum_dispatch(DiffCalculatorTrait)]
+#[enum_dispatch(DiffCalculatorTrait, DiffCalculatorMemory)]
 #[derive(Debug)]
 pub(crate) enum ContainerDiffCalculator {
     Map(MapDiffCalculator),
@@ -619,65 +634,150 @@ impl ContainerDiffCalculator {
     fn ignores_ops_shared_by_both_versions(&self) -> bool {
         matches!(self, Self::Map(_))
     }
+}
 
-    fn mark_source_not_in_op_context(&mut self) {
-        match self {
-            Self::Richtext(calc) => calc.mark_source_not_in_op_context(),
-            Self::List(calc) => calc.mark_source_not_in_op_context(),
-            Self::MovableList(calc) => calc.mark_source_not_in_op_context(),
-            _ => {}
-        }
-    }
-
-    pub(crate) fn estimated_bytes(&self) -> usize {
-        match self {
-            Self::Map(calc) => calc.estimated_bytes(),
-            Self::List(calc) => calc.estimated_bytes(),
-            Self::Richtext(calc) => calc.estimated_bytes(),
-            Self::Tree(calc) => calc.estimated_bytes(),
-            Self::MovableList(calc) => calc.estimated_bytes(),
-            #[cfg(feature = "counter")]
-            Self::Counter(calc) => calc.estimated_bytes(),
-            Self::Unknown(_) => std::mem::size_of::<UnknownDiffCalculator>(),
-        }
+#[cfg(feature = "counter")]
+impl DiffCalculatorMemory for CounterDiffCalculator {
+    fn estimated_bytes(&self) -> usize {
+        CounterDiffCalculator::estimated_bytes(self)
     }
 
     fn release_transient_memory(&mut self, idx: ContainerIdx) {
-        match self {
-            Self::Map(_) => *self = Self::Map(MapDiffCalculator::new(idx)),
-            Self::List(calc) => {
-                *calc.tracker = ListTracker {
-                    tracker: RichtextTracker::new_empty(),
-                    values: TrackerValues::default(),
-                    linear: None,
-                };
-                calc.start_vv = VersionVector::new();
-            }
-            Self::Richtext(calc) => {
-                *calc.mode = RichtextCalcMode::Uninitialized;
-            }
-            Self::Tree(_) => *self = Self::Tree(TreeDiffCalculator::new(idx)),
-            Self::MovableList(_) => *self = Self::MovableList(MovableListDiffCalculator::new(idx)),
-            #[cfg(feature = "counter")]
-            Self::Counter(_) => *self = Self::Counter(CounterDiffCalculator::new(idx)),
-            Self::Unknown(_) => {}
-        }
+        *self = Self::new(idx);
     }
 }
 
-trait RebuildOpVisitor {
-    fn visit(&mut self, vv: &VersionVector, op: RichOp<'_>);
+impl DiffCalculatorMemory for UnknownDiffCalculator {
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
+    fn release_transient_memory(&mut self, _idx: ContainerIdx) {}
+}
+
+fn for_each_sliced_op_in_change(
+    change: &crate::change::Change,
+    start_counter: Counter,
+    end_counter: Counter,
+    vv: &std::cell::RefCell<VersionVector>,
+    mut should_include: impl FnMut(ContainerIdx) -> bool,
+    mut on_op: impl FnMut(&VersionVector, &crate::op::Op),
+) {
+    let iter_start = change
+        .ops
+        .binary_search_by(|op| op.ctr_last().cmp(&start_counter))
+        .unwrap_or_else(|e| e);
+    for mut op in &change.ops.vec()[iter_start..] {
+        if op.counter >= end_counter {
+            break;
+        }
+        if !should_include(op.container) || op.ctr_last() < start_counter {
+            continue;
+        }
+        // PERF: we can skip the slice by using RichOp::new_slice
+        let stack_sliced_op;
+        if op.counter < start_counter || op.ctr_end() > end_counter {
+            stack_sliced_op = Some(op.slice(
+                (start_counter as usize).saturating_sub(op.counter as usize),
+                op.atom_len().min((end_counter - op.counter) as usize),
+            ));
+            op = stack_sliced_op.as_ref().unwrap();
+        }
+        let mut vv = vv.borrow_mut();
+        vv.extend_to_include_end_id(ID::new(change.peer(), op.counter));
+        on_op(&vv, op);
+    }
 }
 
 #[cold]
 #[inline(never)]
-fn replay_container_ops_from_empty(
+fn full_rebuild_sequence_tracker(
     idx: ContainerIdx,
     oplog: &OpLog,
     vv: &VersionVector,
-    visitor: &mut dyn RebuildOpVisitor,
+    mut apply: impl FnMut(&VersionVector, RichOp<'_>),
 ) {
-    replay_container_ops(idx, oplog, &VersionVector::default(), vv, visitor);
+    #[cfg(test)]
+    FULL_TRACKER_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
+    replay_container_ops(idx, oplog, &VersionVector::default(), vv, &mut apply);
+}
+
+#[inline]
+fn needs_sequence_tracker_reset(
+    tracker: &RichtextTracker,
+    start_vv: &VersionVector,
+    vv: &VersionVector,
+) -> bool {
+    !vv.includes_vv(start_vv) || !tracker.all_vv().includes_vv(vv)
+}
+
+fn emit_rope_delta<V: loro_delta::delta_trait::DeltaValue>(
+    items: impl IntoIterator<Item = CrdtRopeDelta>,
+    mut on_insert: impl FnMut(&mut DeltaRope<V, ()>, RichtextChunk, ID, Option<Lamport>),
+) -> DeltaRope<V, ()> {
+    let mut delta = DeltaRope::new();
+    for item in items {
+        match item {
+            CrdtRopeDelta::Retain(len) => {
+                delta.push_retain(len, ());
+            }
+            CrdtRopeDelta::Insert { chunk, id, lamport } => {
+                on_insert(&mut delta, chunk, id, lamport);
+            }
+            CrdtRopeDelta::Delete(len) => {
+                delta.push_delete(len);
+            }
+        }
+    }
+    delta
+}
+
+/// Resolves an unknown ID span `[id, id + len)` from the shallow-root history cache
+/// (for counters below `shallow_since_vv`) and then from `oplog.iter_ops`.
+/// `on_shallow` returns the atom count emitted from the shallow-root prefix.
+fn resolve_unknown_id_span<C>(
+    oplog: &OpLog,
+    mut id: ID,
+    len: u32,
+    ctx: &mut C,
+    mut on_shallow: impl FnMut(&mut C, &crate::history_cache::ContainerHistoryCache, IdSpan) -> usize,
+    mut on_op: impl FnMut(&mut C, RichOp<'_>),
+) {
+    // assert not unknown id
+    assert_ne!(id.peer, PeerID::MAX);
+    let mut acc_len = 0;
+    let end = id.counter + len as Counter;
+    let shallow_root = oplog.shallow_since_vv().get(&id.peer).copied().unwrap_or(0);
+    if id.counter < shallow_root {
+        let target_end = shallow_root.min(end);
+        oplog.with_history_cache(|h| {
+            acc_len += on_shallow(ctx, h, IdSpan::new(id.peer, id.counter, target_end));
+        });
+        id.counter = shallow_root;
+    }
+
+    if id.counter < end {
+        for rich_op in oplog.iter_ops(IdSpan::new(id.peer, id.counter, end)) {
+            acc_len += rich_op.content_len();
+            on_op(ctx, rich_op);
+        }
+    }
+
+    debug_assert_eq!(acc_len, len as usize);
+}
+
+fn notify_new_containers(slice: &SliceWithId, mut on_new_container: impl FnMut(&ContainerID)) {
+    match &slice.values {
+        Either::Left(values) => {
+            for v in values.as_slice() {
+                if let LoroValue::Container(c) = v {
+                    on_new_container(c);
+                }
+            }
+        }
+        Either::Right(LoroValue::Container(c)) => on_new_container(c),
+        Either::Right(_) => {}
+    }
 }
 
 /// Replays the ops of one container from `from` up to `to` (`to ⊇ from`) in
@@ -689,7 +789,7 @@ fn replay_container_ops(
     oplog: &OpLog,
     from: &VersionVector,
     to: &VersionVector,
-    visitor: &mut dyn RebuildOpVisitor,
+    visitor: &mut dyn FnMut(&VersionVector, RichOp<'_>),
 ) {
     let from_frontiers = oplog.dag.vv_to_frontiers(from);
     let to_frontiers = oplog.dag.vv_to_frontiers(to);
@@ -702,32 +802,14 @@ fn replay_container_ops(
     );
 
     for (change, (start_counter, end_counter), vv) in iter {
-        let iter_start = change
-            .ops
-            .binary_search_by(|op| op.ctr_last().cmp(&start_counter))
-            .unwrap_or_else(|e| e);
-        for mut op in &change.ops.vec()[iter_start..] {
-            if op.counter >= end_counter {
-                break;
-            }
-
-            if op.container != idx || op.ctr_last() < start_counter {
-                continue;
-            }
-
-            let stack_sliced_op;
-            if op.counter < start_counter || op.ctr_end() > end_counter {
-                stack_sliced_op = Some(op.slice(
-                    (start_counter as usize).saturating_sub(op.counter as usize),
-                    op.atom_len().min((end_counter - op.counter) as usize),
-                ));
-                op = stack_sliced_op.as_ref().unwrap();
-            }
-
-            let vv = &mut vv.borrow_mut();
-            vv.extend_to_include_end_id(ID::new(change.peer(), op.counter));
-            visitor.visit(vv, RichOp::new_by_change(&change, op));
-        }
+        for_each_sliced_op_in_change(
+            &change,
+            start_counter,
+            end_counter,
+            &vv,
+            |container| container == idx,
+            |vv, op| visitor(vv, RichOp::new_by_change(&change, op)),
+        );
     }
 }
 
@@ -754,19 +836,22 @@ impl MapDiffCalculator {
             current_mode: DiffMode::Checkout,
         }
     }
+}
 
-    pub(crate) fn estimated_bytes(&self) -> usize {
+impl DiffCalculatorMemory for MapDiffCalculator {
+    fn estimated_bytes(&self) -> usize {
         self.changed.capacity()
             * (std::mem::size_of::<InternalString>() + std::mem::size_of::<Option<MapValue>>() + 8)
             + self
                 .changed
                 .values()
                 .filter_map(|v| v.as_ref().and_then(|mv| mv.value.as_ref()))
-                .map(|v| {
-                    v.estimated_heap_bytes()
-                        .saturating_sub(std::mem::size_of::<LoroValue>())
-                })
+                .map(LoroValue::estimated_extra_heap_bytes)
                 .sum::<usize>()
+    }
+
+    fn release_transient_memory(&mut self, idx: ContainerIdx) {
+        *self = Self::new(idx);
     }
 }
 
@@ -819,14 +904,28 @@ impl DiffCalculatorTrait for MapDiffCalculator {
         &mut self,
         _idx: ContainerIdx,
         oplog: &super::oplog::OpLog,
-        DiffCalcVersionInfo { from_vv, to_vv, .. }: DiffCalcVersionInfo,
-        mut on_new_container: impl FnMut(&ContainerID),
+        DiffCalcVersionInfo {
+            from_vv,
+            to_vv,
+            from_frontiers,
+            to_frontiers,
+            ..
+        }: DiffCalcVersionInfo,
+        on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         match self.current_mode {
             DiffMode::Checkout | DiffMode::Import => oplog.with_history_cache(|h| {
                 h.ensure_shallow_map_seeded(self.container_idx);
                 let checkout_index = &h.get_checkout_index().map;
                 let keys = std::mem::take(&mut self.changed);
+                let from_bound = crate::history_cache::VersionLamportBound {
+                    vv: from_vv,
+                    max_lamport: max_lamport_for_frontiers(oplog, from_frontiers),
+                };
+                let to_bound = crate::history_cache::VersionLamportBound {
+                    vv: to_vv,
+                    max_lamport: max_lamport_for_frontiers(oplog, to_frontiers),
+                };
                 // Every key whose winning op differs is emitted, even when both
                 // winners carry the same value: the state keeps the winner's
                 // lamport/peer, and a shallow root state encoded from stale
@@ -837,8 +936,8 @@ impl DiffCalculatorTrait for MapDiffCalculator {
                 // is never fetched here.
                 let changed = checkout_index.changed_winners_for_keys(
                     self.container_idx,
-                    from_vv,
-                    to_vv,
+                    from_bound,
+                    to_bound,
                     keys.into_keys(),
                     oplog,
                 );
@@ -889,9 +988,9 @@ pub(crate) struct ListDiffCalculator {
 struct ListTracker {
     tracker: RichtextTracker,
     values: TrackerValues,
-    /// Positional delta while `DiffMode::Linear`. `None` means the CRDT tracker is in use.
+    /// Positional B-tree delta while `DiffMode::Linear`. `None` means the CRDT tracker is in use.
     /// Movable lists never set this: their `start_tracking` does not call through to here.
-    linear: Option<Delta<SliceWithId>>,
+    linear: Option<loro_delta::DeltaRope<ListRawSlice, ()>>,
 }
 
 impl ListTracker {
@@ -957,44 +1056,49 @@ impl ListDiffCalculator {
         self.tracker.get_target_id_latest_index_at_new_version(id)
     }
 
-    fn mark_source_not_in_op_context(&mut self) {
-        self.source_not_in_op_context = true;
+    fn reset_if_needed(&mut self, vv: &VersionVector) -> bool {
+        if needs_sequence_tracker_reset(&self.tracker, &self.start_vv, vv) {
+            self.tracker.reset();
+            self.start_vv = vv.clone();
+            true
+        } else {
+            false
+        }
     }
 
-    pub(crate) fn estimated_bytes(&self) -> usize {
+    /// A certified-critical replay base can be trusted for the same reason as
+    /// in richtext (see the soundness comment in
+    /// `RichtextDiffCalculator::calculate_diff`) — with less machinery, as
+    /// list trackers have no style anchors. The critical arm additionally
+    /// requires a non-shallow doc, which preserves the old behavior exactly:
+    /// list trackers have no shallow-root seeding, and the pre-existing
+    /// `base == from` arm never had a shallow term.
+    fn should_rebuild(&self, info: DiffCalcVersionInfo, oplog: &OpLog) -> bool {
+        let base_is_trustworthy = info.base_is_trustworthy(
+            oplog.shallow_since_vv().is_empty(),
+            self.source_not_in_op_context,
+        );
+        // A retreat never goes below a critical base, so it can only bring back
+        // opaque content that a replayed op deleted.
+        !base_is_trustworthy || (info.has_retreat() && self.tracker.has_deleted_unknown())
+    }
+}
+
+impl DiffCalculatorMemory for ListDiffCalculator {
+    fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<ListTracker>()
             .saturating_add(self.start_vv.len() * 16)
             .saturating_add(self.tracker.tracker.estimated_heap_bytes())
             .saturating_add(self.tracker.values.estimated_bytes())
     }
 
-    /// A retreat never goes below a critical base, so it can only bring back
-    /// opaque content that a replayed op deleted.
-    fn retreat_is_trustworthy(&self) -> bool {
-        !self.tracker.has_deleted_unknown()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn build_full_tracker(idx: ContainerIdx, oplog: &OpLog, vv: &VersionVector) -> ListTracker {
-        struct ListRebuildVisitor<'a> {
-            tracker: &'a mut ListTracker,
-        }
-
-        impl RebuildOpVisitor for ListRebuildVisitor<'_> {
-            fn visit(&mut self, vv: &VersionVector, op: RichOp<'_>) {
-                self.tracker.checkout(vv);
-                self.tracker.apply_op(&op);
-            }
-        }
-
-        let mut tracker = ListTracker::default();
-        let mut visitor = ListRebuildVisitor {
-            tracker: &mut tracker,
+    fn release_transient_memory(&mut self, _idx: ContainerIdx) {
+        *self.tracker = ListTracker {
+            tracker: RichtextTracker::new_empty(),
+            values: TrackerValues::default(),
+            linear: None,
         };
-        replay_container_ops_from_empty(idx, oplog, vv, &mut visitor);
-
-        tracker
+        self.start_vv = VersionVector::new();
     }
 }
 
@@ -1009,24 +1113,17 @@ impl MovableListDiffCalculator {
             .tracker
             .get_target_id_latest_index_at_new_version(id)
     }
+}
 
-    fn mark_source_not_in_op_context(&mut self) {
-        self.list.mark_source_not_in_op_context();
-    }
-
-    pub(crate) fn estimated_bytes(&self) -> usize {
+impl DiffCalculatorMemory for MovableListDiffCalculator {
+    fn estimated_bytes(&self) -> usize {
         let inner = &self.inner;
         let elem_changes_bytes = inner.changed_elements.capacity()
             * (std::mem::size_of::<CompactIdLp>() + std::mem::size_of::<ElementDelta>() + 8)
             + inner
                 .changed_elements
                 .values()
-                .map(|delta| {
-                    delta
-                        .value
-                        .estimated_heap_bytes()
-                        .saturating_sub(std::mem::size_of::<LoroValue>())
-                })
+                .map(|delta| delta.value.estimated_extra_heap_bytes())
                 .sum::<usize>();
         let move_map_bytes = inner.move_id_to_elem_id.capacity()
             * (std::mem::size_of::<ID>() + std::mem::size_of::<IdLp>() + 8);
@@ -1035,6 +1132,10 @@ impl MovableListDiffCalculator {
             .saturating_add(self.list.estimated_bytes())
             .saturating_add(elem_changes_bytes)
             .saturating_add(move_map_bytes)
+    }
+
+    fn release_transient_memory(&mut self, idx: ContainerIdx) {
+        *self = Self::new(idx);
     }
 }
 
@@ -1051,15 +1152,11 @@ impl DiffCalculatorTrait for ListDiffCalculator {
         self.source_not_in_op_context = false;
         if mode == DiffMode::Linear {
             // Stored positions are the document positions. Skip the tracker checkout.
-            self.tracker.linear = Some(Delta::new());
+            self.tracker.linear = Some(loro_delta::DeltaRope::new());
             return;
         }
         self.tracker.linear = None;
-        if !vv.includes_vv(&self.start_vv) || !self.tracker.all_vv().includes_vv(vv) {
-            self.tracker.reset();
-            self.start_vv = vv.clone();
-        }
-
+        self.reset_if_needed(vv);
         self.tracker.checkout(vv);
     }
 
@@ -1070,24 +1167,24 @@ impl DiffCalculatorTrait for ListDiffCalculator {
         vv: Option<&crate::VersionVector>,
     ) {
         if let Some(acc) = self.tracker.linear.as_mut() {
-            let op_delta = match &op.op().content {
+            match &op.op().content {
                 InnerContent::List(InnerListOp::Insert { slice, pos }) => {
-                    Delta::new().retain(*pos as usize).insert(SliceWithId {
-                        values: Either::Left(slice.clone()),
-                        id: op.id_full(),
-                        elem_id: None,
-                    })
+                    acc.insert_value(
+                        *pos as usize,
+                        ListRawSlice(Some(SliceWithId {
+                            values: Either::Left(slice.clone()),
+                            id: op.id_full(),
+                            elem_id: None,
+                        })),
+                        (),
+                    );
                 }
                 InnerContent::List(InnerListOp::Delete(del)) => {
                     let start = usize::try_from(del.start()).unwrap_or(0);
-                    Delta::new()
-                        .retain(start)
-                        .delete(rle::HasLength::atom_len(del))
+                    acc.delete(start, rle::HasLength::atom_len(del));
                 }
                 _ => unreachable!(),
-            };
-            let taken = std::mem::take(acc);
-            *acc = taken.compose(op_delta);
+            }
             return;
         }
 
@@ -1100,195 +1197,127 @@ impl DiffCalculatorTrait for ListDiffCalculator {
 
     fn finish_this_round(&mut self) {}
 
+    fn mark_source_not_in_op_context(&mut self) {
+        self.source_not_in_op_context = true;
+    }
+
     fn calculate_diff(
         &mut self,
         idx: ContainerIdx,
         oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        mut on_new_container: impl FnMut(&ContainerID),
+        mut on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
-        if let Some(delta) = self.tracker.linear.take() {
-            for item in delta.iter() {
-                if let DeltaItem::Insert { insert, .. } = item {
-                    match &insert.values {
-                        Either::Left(values) => {
-                            for value in values.as_slice() {
-                                if let LoroValue::Container(container) = value {
-                                    on_new_container(container);
-                                }
-                            }
-                        }
-                        Either::Right(LoroValue::Container(container)) => {
-                            on_new_container(container);
-                        }
-                        Either::Right(_) => {}
-                    }
+        if let Some(rope) = self.tracker.linear.take() {
+            for item in rope.iter() {
+                if let loro_delta::DeltaItem::Replace {
+                    value: ListRawSlice(Some(insert)),
+                    ..
+                } = item
+                {
+                    notify_new_containers(insert, &mut on_new_container);
                 }
             }
-            return (InternalDiff::ListRaw(delta), DiffMode::Linear);
+            return (InternalDiff::ListRaw(rope), DiffMode::Linear);
         }
 
-        let mut delta = Delta::new();
-        let (mut retreat, _) = info.from_vv.diff_iter(info.to_vv);
-        let has_retreat = retreat.next().is_some();
-        let should_rebuild = matches!(idx.get_type(), crate::ContainerType::List) && {
-            // A certified-critical replay base can be trusted for the same
-            // reason as in richtext (see the soundness comment in
-            // `RichtextDiffCalculator::calculate_diff`) — with less
-            // machinery, as list trackers have no style anchors. The critical
-            // arm additionally requires a non-shallow doc, which preserves
-            // the old behavior exactly: list trackers have no shallow-root
-            // seeding, and the pre-existing `base == from` arm never had a
-            // shallow term.
-            let base_is_trustworthy = (info.replay_base_is_critical
-                && oplog.shallow_since_vv().is_empty())
-                || (info.replay_base_vv == info.from_vv && !self.source_not_in_op_context);
-            !base_is_trustworthy || (has_retreat && !self.retreat_is_trustworthy())
-        };
-        let diff_items = if should_rebuild {
-            #[cfg(test)]
-            FULL_TRACKER_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
-            *self.tracker = ListTracker {
-                tracker: RichtextTracker::new_empty(),
-                values: TrackerValues::default(),
-                linear: None,
-            };
-            let mut merged = info.from_vv.clone();
-            merged.merge(info.to_vv);
-            let mut full_tracker = Self::build_full_tracker(idx, oplog, &merged);
-            let diff_items = full_tracker.diff(info.from_vv, info.to_vv).collect_vec();
-            *self.tracker = full_tracker;
-            diff_items
-        } else {
-            let diff_items = self.tracker.diff(info.from_vv, info.to_vv).collect_vec();
-            debug_assert!(
-                self.tracker.has_deleted_unknown()
-                    || diff_items.iter().all(|item| !matches!(
-                        item,
-                        CrdtRopeDelta::Insert { chunk, .. }
-                            if matches!(chunk.value(), RichtextChunkValue::Unknown(_))
-                    )),
-                "the opaque below-base span leaked into a list diff"
-            );
-            diff_items
-        };
+        let should_rebuild = matches!(idx.get_type(), crate::ContainerType::List)
+            && self.should_rebuild(info, oplog);
+        if should_rebuild {
+            *self.tracker = ListTracker::default();
+            let merged = info.merged_vv();
+            full_rebuild_sequence_tracker(idx, oplog, &merged, |vv, op| {
+                self.tracker.checkout(vv);
+                self.tracker.apply_op(&op);
+            });
+        }
 
-        for item in diff_items {
-            match item {
-                CrdtRopeDelta::Retain(len) => {
-                    delta = delta.retain(len);
-                }
-                CrdtRopeDelta::Insert {
-                    chunk: value,
-                    id,
-                    lamport,
-                } => match value.value() {
+        let ListTracker {
+            tracker, values, ..
+        } = &mut *self.tracker;
+        let has_deleted_unknown = tracker.has_deleted_unknown();
+        let delta = emit_rope_delta(
+            tracker.diff(info.from_vv, info.to_vv),
+            |delta, value, id, lamport| {
+                debug_assert!(
+                    should_rebuild
+                        || has_deleted_unknown
+                        || !matches!(value.value(), RichtextChunkValue::Unknown(_)),
+                    "the opaque below-base span leaked into a list diff"
+                );
+                match value.value() {
                     RichtextChunkValue::Text(range) => {
                         let lamport = lamport.unwrap();
-                        self.tracker.values.for_each_slice(range, |offset, values| {
-                            for v in values.as_slice() {
-                                if let LoroValue::Container(c) = v {
-                                    on_new_container(c);
-                                }
-                            }
-                            delta = std::mem::take(&mut delta).insert(SliceWithId {
-                                values: Either::Left(values),
+                        values.for_each_slice(range, |offset, vals| {
+                            let slice = SliceWithId {
+                                values: Either::Left(vals),
                                 id: IdFull::new(
                                     id.peer,
                                     id.counter + offset as Counter,
                                     lamport + offset as Lamport,
                                 ),
                                 elem_id: None,
-                            });
+                            };
+                            notify_new_containers(&slice, &mut on_new_container);
+                            delta.push_insert(ListRawSlice(Some(slice)), ());
                         });
                     }
                     RichtextChunkValue::StyleAnchor { .. } => unreachable!(),
                     RichtextChunkValue::Unknown(len) => {
-                        delta = handle_unknown(idx, id, oplog, len, &mut on_new_container, delta);
+                        resolve_unknown_list_span(idx, id, oplog, len, &mut on_new_container, delta)
                     }
                     RichtextChunkValue::MoveAnchor => {
-                        delta = handle_unknown(idx, id, oplog, 1, &mut on_new_container, delta);
+                        resolve_unknown_list_span(idx, id, oplog, 1, &mut on_new_container, delta)
                     }
-                },
-                CrdtRopeDelta::Delete(len) => {
-                    delta = delta.delete(len);
                 }
-            }
-        }
+            },
+        );
 
-        /// Handle span with unknown content when calculating diff
-        ///
-        /// We can lookup the content of the span by the id in the oplog
-        fn handle_unknown(
+        fn resolve_unknown_list_span(
             idx: ContainerIdx,
-            mut id: ID,
+            id: ID,
             oplog: &OpLog,
             len: u32,
-            on_new_container: &mut dyn FnMut(&ContainerID),
-            mut delta: Delta<SliceWithId>,
-        ) -> Delta<SliceWithId> {
-            // assert not unknown id
-            assert_ne!(id.peer, PeerID::MAX);
-            let mut acc_len = 0;
-            let end = id.counter + len as Counter;
-            let shallow_root = oplog.shallow_since_vv().get(&id.peer).copied().unwrap_or(0);
-            if id.counter < shallow_root {
-                // need to find the content between id.counter ~ target_end in gc state
-                let target_end = shallow_root.min(end);
-                delta = oplog.with_history_cache(|h| {
-                    let chunks =
-                        h.find_list_chunks_in(idx, IdSpan::new(id.peer, id.counter, target_end));
-                    for c in chunks {
-                        acc_len += c.length();
-                        match &c.values {
-                            Either::Left(_) => unreachable!(),
-                            Either::Right(r) => {
-                                if let LoroValue::Container(c) = r {
-                                    on_new_container(c)
-                                }
-                            }
-                        }
-                        delta = delta.insert(c);
+            on_new_container: &mut impl FnMut(&ContainerID),
+            delta: &mut DeltaRope<ListRawSlice, ()>,
+        ) {
+            resolve_unknown_id_span(
+                oplog,
+                id,
+                len,
+                &mut (delta, on_new_container),
+                |(delta, on_new), h, span| {
+                    let mut n = 0;
+                    for c in h.find_list_chunks_in(idx, span) {
+                        n += c.len();
+                        assert!(c.values.is_right());
+                        notify_new_containers(&c, &mut **on_new);
+                        delta.push_insert(ListRawSlice(Some(c)), ());
                     }
-
-                    delta
-                });
-                id.counter = shallow_root;
-            }
-
-            if id.counter < end {
-                for rich_op in oplog.iter_ops(IdSpan::new(id.peer, id.counter, end)) {
-                    acc_len += rich_op.content_len();
+                    n
+                },
+                |(delta, on_new), rich_op| {
                     let op = rich_op.op();
-                    let lamport = rich_op.lamport();
-
-                    if let InnerListOp::Insert { slice, pos: _ } = op.content.as_list().unwrap() {
-                        for v in slice.as_slice() {
-                            if let LoroValue::Container(c) = v {
-                                (on_new_container)(c);
-                            }
-                        }
-
-                        delta = delta.insert(SliceWithId {
+                    let id_full = IdFull::new(id.peer, op.counter, rich_op.lamport());
+                    let slice = match op.content.as_list().unwrap() {
+                        InnerListOp::Insert { slice, .. } => SliceWithId {
                             values: Either::Left(slice.clone()),
-                            id: IdFull::new(id.peer, op.counter, lamport),
+                            id: id_full,
                             elem_id: None,
-                        });
-                    } else if let InnerListOp::Move { elem_id, .. } = op.content.as_list().unwrap()
-                    {
-                        delta = delta.insert(SliceWithId {
+                        },
+                        InnerListOp::Move { elem_id, .. } => SliceWithId {
                             // We do NOT need an actual value range,
                             // movable list container will only use the id info
                             values: Either::Right(LoroValue::Null),
-                            id: IdFull::new(id.peer, op.counter, lamport),
+                            id: id_full,
                             elem_id: Some(elem_id.compact()),
-                        });
-                    }
-                }
-            }
-
-            debug_assert_eq!(acc_len, len as usize);
-            delta
+                        },
+                        _ => return,
+                    };
+                    notify_new_containers(&slice, &mut **on_new);
+                    delta.push_insert(ListRawSlice(Some(slice)), ());
+                },
+            );
         }
 
         (InternalDiff::ListRaw(delta), DiffMode::Checkout)
@@ -1307,14 +1336,83 @@ struct FullTracker {
     vv: VersionVector,
 }
 
+fn max_lamport_for_frontiers(oplog: &OpLog, frontiers: &Frontiers) -> Lamport {
+    if frontiers.is_empty() {
+        return 0;
+    }
+    if frontiers.len() > 32 {
+        return Lamport::MAX;
+    }
+    frontiers
+        .iter()
+        .map(|id| oplog.get_max_lamport_at(id))
+        .max()
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Default)]
+struct StyleTable {
+    entries: Vec<(Arc<StyleOp>, usize)>,
+    id_to_idx: FxHashMap<ID, usize>,
+}
+
+impl StyleTable {
+    #[inline]
+    fn get_idx(&self, id: ID) -> Option<usize> {
+        self.id_to_idx.get(&id).copied()
+    }
+
+    #[inline]
+    fn push(&mut self, op: Arc<StyleOp>, end_pos: usize) -> usize {
+        let idx = self.entries.len();
+        self.id_to_idx.insert(ID::new(op.peer, op.cnt), idx);
+        self.entries.push((op, end_pos));
+        idx
+    }
+
+    #[inline]
+    fn style(&self, idx: usize) -> &Arc<StyleOp> {
+        &self.entries[idx].0
+    }
+
+    #[inline]
+    fn end_pos(&self, idx: usize) -> usize {
+        self.entries[idx].1
+    }
+
+    #[inline]
+    fn set_end_pos(&mut self, idx: usize, end_pos: usize) {
+        self.entries[idx].1 = end_pos;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.id_to_idx.clear();
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(Arc<StyleOp>, usize)>()
+            + self.id_to_idx.capacity() * (std::mem::size_of::<ID>() + std::mem::size_of::<usize>())
+            + self
+                .entries
+                .iter()
+                .map(|(op, _)| {
+                    std::mem::size_of::<StyleOp>()
+                        .saturating_add(op.value.estimated_extra_heap_bytes())
+                })
+                .sum::<usize>()
+    }
+}
+
 #[derive(Debug)]
 enum RichtextCalcMode {
     /// No tracker yet. `new` stays here so a linear import does not allocate a `RichtextTracker`.
     Uninitialized,
     Crdt {
         tracker: Box<RichtextTracker>,
-        /// (op, end_pos)
-        styles: Vec<(StyleOp, usize)>,
+        /// (op, end_pos) indexed by style id for O(1) lookup.
+        styles: StyleTable,
         /// The text the tracker's text chunks point into.
         texts: TrackerTexts,
         start_vv: VersionVector,
@@ -1332,36 +1430,8 @@ enum RichtextCalcMode {
     },
 }
 
-impl RichtextDiffCalculator {
-    pub fn new() -> Self {
-        Self {
-            mode: Box::new(RichtextCalcMode::Uninitialized),
-        }
-    }
-
-    fn new_crdt_mode() -> RichtextCalcMode {
-        RichtextCalcMode::Crdt {
-            tracker: Box::new(RichtextTracker::new_with_unknown()),
-            styles: Vec::new(),
-            texts: TrackerTexts::default(),
-            start_vv: VersionVector::new(),
-            source_not_in_op_context: false,
-            shallow_root_seeded: false,
-            full: None,
-        }
-    }
-
-    fn mark_source_not_in_op_context(&mut self) {
-        if let RichtextCalcMode::Crdt {
-            source_not_in_op_context,
-            ..
-        } = &mut *self.mode
-        {
-            *source_not_in_op_context = true;
-        }
-    }
-
-    pub(crate) fn estimated_bytes(&self) -> usize {
+impl DiffCalculatorMemory for RichtextDiffCalculator {
+    fn estimated_bytes(&self) -> usize {
         let mode_bytes = match &*self.mode {
             RichtextCalcMode::Uninitialized => 0,
             RichtextCalcMode::Crdt {
@@ -1372,15 +1442,7 @@ impl RichtextDiffCalculator {
                 full,
                 ..
             } => {
-                let styles_bytes = styles.capacity() * std::mem::size_of::<(StyleOp, usize)>()
-                    + styles
-                        .iter()
-                        .map(|(op, _)| {
-                            op.value
-                                .estimated_heap_bytes()
-                                .saturating_sub(std::mem::size_of::<LoroValue>())
-                        })
-                        .sum::<usize>();
+                let styles_bytes = styles.estimated_bytes();
                 let full_bytes = full.as_ref().map_or(0, |f| {
                     std::mem::size_of::<FullTracker>().saturating_add(f.vv.len() * 16)
                 });
@@ -1396,6 +1458,30 @@ impl RichtextDiffCalculator {
             }
         };
         std::mem::size_of::<RichtextCalcMode>().saturating_add(mode_bytes)
+    }
+
+    fn release_transient_memory(&mut self, _idx: ContainerIdx) {
+        *self.mode = RichtextCalcMode::Uninitialized;
+    }
+}
+
+impl RichtextDiffCalculator {
+    pub fn new() -> Self {
+        Self {
+            mode: Box::new(RichtextCalcMode::Uninitialized),
+        }
+    }
+
+    fn new_crdt_mode() -> RichtextCalcMode {
+        RichtextCalcMode::Crdt {
+            tracker: Box::new(RichtextTracker::new_with_unknown()),
+            styles: StyleTable::default(),
+            texts: TrackerTexts::default(),
+            start_vv: VersionVector::new(),
+            source_not_in_op_context: false,
+            shallow_root_seeded: false,
+            full: None,
+        }
     }
 
     /// Test-only: how many chars the text table holds, to pin that
@@ -1414,9 +1500,11 @@ impl RichtextDiffCalculator {
     #[cfg(test)]
     pub(crate) fn tracked_style_ids(&self) -> Vec<ID> {
         match &*self.mode {
-            RichtextCalcMode::Crdt { styles, .. } => {
-                styles.iter().map(|(s, _)| ID::new(s.peer, s.cnt)).collect()
-            }
+            RichtextCalcMode::Crdt { styles, .. } => styles
+                .entries
+                .iter()
+                .map(|(s, _)| ID::new(s.peer, s.cnt))
+                .collect(),
             RichtextCalcMode::Linear { .. } => unreachable!(),
             RichtextCalcMode::Uninitialized => Vec::new(),
         }
@@ -1430,14 +1518,7 @@ impl RichtextDiffCalculator {
             };
 
             Some((
-                StyleOp {
-                    lamport: start_op.lamport(),
-                    peer: style_start_id.peer,
-                    cnt: style_start_id.counter,
-                    key: style.key.clone(),
-                    value: style.value.clone(),
-                    info: style.info,
-                },
+                StyleOp::from_style_start(start_op.lamport(), style_start_id, style),
                 style.end as usize,
             ))
         } else {
@@ -1499,7 +1580,7 @@ impl RichtextDiffCalculator {
     fn apply_crdt_op_to_tracker(
         oplog: &OpLog,
         tracker: &mut RichtextTracker,
-        styles: &mut Vec<(StyleOp, usize)>,
+        styles: &mut StyleTable,
         texts: &mut TrackerTexts,
         op: RichOp,
     ) {
@@ -1538,7 +1619,10 @@ impl RichtextDiffCalculator {
                             return;
                         }
 
-                        segments.sort_unstable_by_key(|(_, pos, _)| *pos);
+                        loro_common::compact_sort::sort_unstable_by_key(
+                            &mut segments,
+                            |(_, pos, _)| *pos,
+                        );
                         if del.is_reversed() {
                             for (target_id, pos, len) in segments.into_iter().rev() {
                                 let target_offset =
@@ -1602,30 +1686,16 @@ impl RichtextDiffCalculator {
                     // applied-vv membership is exact.
                     let id = op.id_start();
                     let existing_style_id = if tracker.all_vv().includes_id(id) {
-                        styles
-                            .iter()
-                            .rev()
-                            .position(|(s, _)| s.peer == id.peer && s.cnt == id.counter)
-                            .map(|pos| styles.len() - pos - 1)
+                        styles.get_idx(id)
                     } else {
                         None
                     };
                     let style_id = match existing_style_id {
                         Some(style_id) => style_id,
-                        None => {
-                            styles.push((
-                                StyleOp {
-                                    lamport: op.lamport(),
-                                    peer: id.peer,
-                                    cnt: id.counter,
-                                    key: style.key.clone(),
-                                    value: style.value.clone(),
-                                    info: style.info,
-                                },
-                                style.end as usize,
-                            ));
-                            styles.len() - 1
-                        }
+                        None => styles.push(
+                            Arc::new(StyleOp::from_style_start(op.lamport(), id, style)),
+                            style.end as usize,
+                        ),
                     };
                     let start =
                         Self::shallow_clamped_tracker_pos(oplog, tracker, style.start as usize);
@@ -1637,32 +1707,19 @@ impl RichtextDiffCalculator {
                 }
                 InnerListOp::StyleEnd => {
                     let id = op.id();
-                    if let Some(pos) = styles
-                        .iter()
-                        .rev()
-                        .position(|(op, _pos)| op.peer == id.peer && op.cnt == id.counter - 1)
-                    {
-                        let style_id = styles.len() - pos - 1;
-                        let (_start_op, end_pos) = &styles[style_id];
-                        tracker.insert(
-                            op.id_full(),
-                            // need to shift 1 because we insert the start style anchor before this pos
-                            (*end_pos + 1).min(tracker.len()),
-                            RichtextChunk::new_style_anchor(style_id as u32, AnchorType::End),
-                        );
-                    } else {
-                        let Some((style, end)) = Self::style_for_end_anchor(oplog, &op) else {
-                            panic!("Unhandled checkout case")
-                        };
-                        styles.push((style, end));
-                        let style_id = styles.len() - 1;
-                        tracker.insert(
-                            op.id_full(),
-                            // need to shift 1 because we insert the start style anchor before this pos
-                            (end + 1).min(tracker.len()),
-                            RichtextChunk::new_style_anchor(style_id as u32, AnchorType::End),
-                        );
-                    }
+                    let start_id = ID::new(id.peer, id.counter - 1);
+                    let style_id = styles.get_idx(start_id).unwrap_or_else(|| {
+                        let (style, end) = Self::style_for_end_anchor(oplog, &op)
+                            .expect("Unhandled checkout case");
+                        styles.push(Arc::new(style), end)
+                    });
+                    let end_pos = styles.end_pos(style_id);
+                    tracker.insert(
+                        op.id_full(),
+                        // need to shift 1 because we insert the start style anchor before this pos
+                        (end_pos + 1).min(tracker.len()),
+                        RichtextChunk::new_style_anchor(style_id as u32, AnchorType::End),
+                    );
                 }
             },
             _ => unreachable!(),
@@ -1675,7 +1732,7 @@ impl RichtextDiffCalculator {
         idx: ContainerIdx,
         oplog: &OpLog,
         tracker: &mut RichtextTracker,
-        styles: &mut Vec<(StyleOp, usize)>,
+        styles: &mut StyleTable,
         vv: &VersionVector,
     ) {
         if oplog.shallow_since_vv().is_empty() {
@@ -1734,7 +1791,6 @@ impl RichtextDiffCalculator {
         let chunks = oplog.with_history_cache(|h| h.find_text_chunks_in_shallow_root_order(idx));
         let mut pos = 0;
         let mut seed_items = Vec::new();
-        let mut style_id_to_index = FxHashMap::default();
         for chunk in chunks {
             match chunk {
                 RichtextStateChunk::Text(text) => {
@@ -1766,17 +1822,12 @@ impl RichtextDiffCalculator {
                         continue;
                     }
 
-                    let style_id = if let Some(id) = style_id_to_index.get(&style.id()) {
-                        *id
-                    } else {
-                        let id = styles.len();
-                        styles.push((style.as_ref().clone(), pos));
-                        style_id_to_index.insert(style.id(), id);
-                        id
-                    };
+                    let style_id = styles
+                        .get_idx(style.id())
+                        .unwrap_or_else(|| styles.push(style.clone(), pos));
 
                     if anchor_type == AnchorType::End {
-                        styles[style_id].1 = pos.saturating_sub(1);
+                        styles.set_end_pos(style_id, pos.saturating_sub(1));
                     }
 
                     seed_items.push(SeedItem {
@@ -1793,7 +1844,9 @@ impl RichtextDiffCalculator {
             }
         }
 
-        seed_items.sort_unstable_by_key(|item| (item.id.peer, item.id.counter));
+        loro_common::compact_sort::sort_unstable_by_key(&mut seed_items, |item| {
+            (item.id.peer, item.id.counter)
+        });
         let mut seen_end_by_peer: FxHashMap<PeerID, Counter> = FxHashMap::default();
         let mut normalized_items = Vec::with_capacity(seed_items.len());
         for mut item in seed_items {
@@ -1827,51 +1880,6 @@ impl RichtextDiffCalculator {
         }
 
         tracker.mark_shallow_root_applied(seed_vv);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn build_full_crdt_tracker(
-        idx: ContainerIdx,
-        oplog: &OpLog,
-        vv: &VersionVector,
-    ) -> (RichtextTracker, Vec<(StyleOp, usize)>, TrackerTexts) {
-        let mut tracker = RichtextTracker::new_with_unknown();
-        let mut styles = Vec::new();
-        let mut texts = TrackerTexts::default();
-        if !oplog.shallow_since_vv().is_empty() {
-            Self::seed_tracker_from_shallow_root(idx, oplog, &mut tracker, &mut styles, vv);
-        }
-
-        let mut visitor = RichtextRebuildVisitor {
-            oplog,
-            tracker: &mut tracker,
-            styles: &mut styles,
-            texts: &mut texts,
-        };
-        replay_container_ops_from_empty(idx, oplog, vv, &mut visitor);
-
-        (tracker, styles, texts)
-    }
-}
-
-struct RichtextRebuildVisitor<'a> {
-    oplog: &'a OpLog,
-    tracker: &'a mut RichtextTracker,
-    styles: &'a mut Vec<(StyleOp, usize)>,
-    texts: &'a mut TrackerTexts,
-}
-
-impl RebuildOpVisitor for RichtextRebuildVisitor<'_> {
-    fn visit(&mut self, vv: &VersionVector, op: RichOp<'_>) {
-        self.tracker.checkout(vv);
-        RichtextDiffCalculator::apply_crdt_op_to_tracker(
-            self.oplog,
-            self.tracker,
-            self.styles,
-            self.texts,
-            op,
-        );
     }
 }
 
@@ -1917,22 +1925,19 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                     if !full.vv.includes_vv(vv) {
                         let mut target = full.vv.clone();
                         target.merge(vv);
-                        let mut visitor = RichtextRebuildVisitor {
-                            oplog,
-                            tracker,
-                            styles,
-                            texts,
-                        };
                         replay_container_ops(
                             full.container,
                             oplog,
                             &full.vv,
                             &target,
-                            &mut visitor,
+                            &mut |vv: &VersionVector, op: RichOp<'_>| {
+                                tracker.checkout(vv);
+                                Self::apply_crdt_op_to_tracker(oplog, tracker, styles, texts, op);
+                            },
                         );
                         full.vv = target;
                     }
-                } else if !vv.includes_vv(start_vv) || !tracker.all_vv().includes_vv(vv) {
+                } else if needs_sequence_tracker_reset(tracker, start_vv, vv) {
                     **tracker = RichtextTracker::new_with_unknown();
                     styles.clear();
                     texts.clear();
@@ -1946,6 +1951,16 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
             RichtextCalcMode::Uninitialized => {
                 unreachable!("start_tracking initializes the richtext calculator")
             }
+        }
+    }
+
+    fn mark_source_not_in_op_context(&mut self) {
+        if let RichtextCalcMode::Crdt {
+            source_not_in_op_context,
+            ..
+        } = &mut *self.mode
+        {
+            *source_not_in_op_context = true;
         }
     }
 
@@ -1983,14 +1998,11 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                             style.start,
                             style.end
                         );
-                        let style_op = Arc::new(StyleOp {
-                            lamport: op.lamport(),
-                            peer: op.peer,
-                            cnt: op.id_start().counter,
-                            key: style.key.clone(),
-                            value: style.value.clone(),
-                            info: style.info,
-                        });
+                        let style_op = Arc::new(StyleOp::from_style_start(
+                            op.lamport(),
+                            op.id_start(),
+                            style,
+                        ));
 
                         *last_style_start = Some((style_op.clone(), style.end));
                         diff.insert_value(
@@ -2061,118 +2073,8 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
         idx: ContainerIdx,
         oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        _: impl FnMut(&ContainerID),
+        _: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
-        #[allow(clippy::too_many_arguments)]
-        fn push_tracker_chunk(
-            delta: &mut DeltaRope<RichtextStateChunk, ()>,
-            idx: ContainerIdx,
-            oplog: &OpLog,
-            styles: &[(StyleOp, usize)],
-            texts: &TrackerTexts,
-            value: RichtextChunk,
-            id: ID,
-            lamport: Option<Lamport>,
-        ) {
-            match value.value() {
-                RichtextChunkValue::Text(text) => {
-                    let lamport = lamport.unwrap();
-                    texts.for_each_slice(text, |offset, bytes| {
-                        delta.push_insert(
-                            RichtextStateChunk::Text(TextChunk::new(
-                                bytes,
-                                IdFull::new(
-                                    id.peer,
-                                    id.counter + offset as Counter,
-                                    lamport + offset as Lamport,
-                                ),
-                            )),
-                            (),
-                        );
-                    });
-                }
-                RichtextChunkValue::StyleAnchor { id, anchor_type } => {
-                    delta.push_insert(
-                        RichtextStateChunk::Style {
-                            style: Arc::new(styles[id as usize].0.clone()),
-                            anchor_type,
-                        },
-                        (),
-                    );
-                }
-                RichtextChunkValue::Unknown(len) => {
-                    // assert not unknown id
-                    assert_ne!(id.peer, PeerID::MAX);
-                    let mut id = id;
-                    let mut acc_len = 0;
-                    let end = id.counter + len as Counter;
-                    let shallow_root = oplog.shallow_since_vv().get(&id.peer).copied().unwrap_or(0);
-                    if id.counter < shallow_root {
-                        // need to find the content between id.counter ~ target_end in gc state
-                        let target_end = shallow_root.min(end);
-                        oplog.with_history_cache(|h| {
-                            let chunks = h.find_text_chunks_in(
-                                idx,
-                                IdSpan::new(id.peer, id.counter, target_end),
-                            );
-                            for c in chunks {
-                                acc_len += c.rle_len();
-                                delta.push_insert(c, ());
-                            }
-                        });
-                        id.counter = shallow_root;
-                    }
-
-                    if id.counter < end {
-                        for rich_op in oplog.iter_ops(IdSpan::new(id.peer, id.counter, end)) {
-                            acc_len += rich_op.content_len();
-                            let op = rich_op.op();
-                            let lamport = rich_op.lamport();
-                            let content = op.content.as_list().unwrap();
-                            match content {
-                                InnerListOp::InsertText { slice, .. } => {
-                                    delta.push_insert(
-                                        RichtextStateChunk::Text(TextChunk::new(
-                                            slice.clone(),
-                                            IdFull::new(id.peer, op.counter, lamport),
-                                        )),
-                                        (),
-                                    );
-                                }
-                                _ => unreachable!("{:?}", content),
-                            }
-                        }
-                    }
-
-                    debug_assert_eq!(acc_len, len as usize);
-                }
-                RichtextChunkValue::MoveAnchor => unreachable!(),
-            }
-        }
-
-        fn push_tracker_delta_item(
-            delta: &mut DeltaRope<RichtextStateChunk, ()>,
-            idx: ContainerIdx,
-            oplog: &OpLog,
-            styles: &[(StyleOp, usize)],
-            texts: &TrackerTexts,
-            item: CrdtRopeDelta,
-        ) {
-            match item {
-                CrdtRopeDelta::Retain(len) => {
-                    delta.push_retain(len, ());
-                }
-                CrdtRopeDelta::Insert {
-                    chunk: value,
-                    id,
-                    lamport,
-                } => push_tracker_chunk(delta, idx, oplog, styles, texts, value, id, lamport),
-                CrdtRopeDelta::Delete(len) => {
-                    delta.push_delete(len);
-                }
-            }
-        }
-
         match &mut *self.mode {
             RichtextCalcMode::Uninitialized => {
                 unreachable!("calculate_diff before start_tracking")
@@ -2189,8 +2091,6 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                 full,
                 ..
             } => {
-                let (mut retreat, _) = info.from_vv.diff_iter(info.to_vv);
-                let has_retreat = retreat.next().is_some();
                 // The tracker models everything below its seed version as one
                 // opaque "unknown" span: it can never be retreated and its
                 // interior has no ids. Trusting it is sound exactly when no
@@ -2209,85 +2109,116 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                 // reports replayed ops whose causal context misses the source
                 // state), so fall back to reconstructing the target state from
                 // CRDT ids.
-                let base_is_trustworthy = info.replay_base_is_critical
-                    || (info.replay_base_vv == info.from_vv && !*source_not_in_op_context);
+                let base_is_trustworthy = info.base_is_trustworthy(true, *source_not_in_op_context);
                 // A full tracker has no opaque span to distrust: it holds
                 // every op up to the replay base, and the replay added the
                 // rest up to both versions.
                 let should_rebuild = !oplog.shallow_since_vv().is_empty()
-                    || (full.is_none() && (has_retreat || !base_is_trustworthy));
+                    || (full.is_none() && (info.has_retreat() || !base_is_trustworthy));
                 if should_rebuild {
-                    // Richtext diffs can start from a tracker that only knows the replay-base
-                    // state as unknown spans. Expressing a rollback or an import from a base
-                    // older than `from` as local
-                    // edits can target the wrong visible text when the source state contains
-                    // concurrent inserts or sliced ops. The same risk exists when an op is replayed
-                    // from a dependency version that does not include the visible source state.
-                    // Preserve correctness by replacing the visible source state with the target
-                    // state reconstructed from CRDT ids. Shallow docs seed this tracker from the
+                    // Preserve correctness by replacing the visible source state with the
+                    // target state reconstructed from CRDT ids. Shallow docs seed from the
                     // shallow-root state and replay only the retained suffix of history.
-                    #[cfg(test)]
-                    FULL_TRACKER_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
-                    **tracker = RichtextTracker::new_empty();
-                    *styles = Vec::new();
+                    **tracker = RichtextTracker::new_with_unknown();
+                    *styles = StyleTable::default();
                     *texts = TrackerTexts::default();
-                    let mut merged = info.from_vv.clone();
-                    merged.merge(info.to_vv);
-                    let (mut full_tracker, full_styles, full_texts) =
-                        Self::build_full_crdt_tracker(idx, oplog, &merged);
-
-                    let mut delta = DeltaRope::new();
-                    for item in full_tracker.diff(info.from_vv, info.to_vv) {
-                        push_tracker_delta_item(
-                            &mut delta,
-                            idx,
-                            oplog,
-                            &full_styles,
-                            &full_texts,
-                            item,
-                        );
+                    let merged = info.merged_vv();
+                    if !oplog.shallow_since_vv().is_empty() {
+                        Self::seed_tracker_from_shallow_root(idx, oplog, tracker, styles, &merged);
                     }
-                    **tracker = full_tracker;
-                    *styles = full_styles;
-                    *texts = full_texts;
-                    // `start_vv` is deliberately left as-is: the rebuild's
-                    // real seed is even lower (the empty version, or the
-                    // shallow root), so the reseed test in `start_tracking`
-                    // only becomes more conservative.
-                    // A tracker seeded from a shallow root keeps that root's
-                    // state as seeded spans, so only one built from empty
-                    // history is kept as full.
+                    full_rebuild_sequence_tracker(idx, oplog, &merged, |vv, op| {
+                        tracker.checkout(vv);
+                        Self::apply_crdt_op_to_tracker(oplog, tracker, styles, texts, op);
+                    });
+                    // `start_vv` is deliberately left as-is: the rebuild's real seed is even
+                    // lower (the empty version, or the shallow root), so the reseed test in
+                    // `start_tracking` only becomes more conservative.
+                    // A tracker seeded from a shallow root keeps that root's state as seeded
+                    // spans, so only one built from empty history is kept as full.
                     *full = oplog.shallow_since_vv().is_empty().then_some(FullTracker {
                         container: idx,
                         vv: merged,
                     });
-
-                    return (InternalDiff::RichtextRaw(delta), DiffMode::Checkout);
-                }
-
-                if let Some(full) = full {
+                } else if let Some(full) = full {
                     full.vv.merge(info.from_vv);
                     full.vv.merge(info.to_vv);
                 }
 
-                let mut delta = DeltaRope::new();
-                for item in tracker.diff(info.from_vv, info.to_vv) {
-                    // `has_retreat` in `should_rebuild` is load-bearing for
-                    // this loop: a retreat is the only way to un-delete
-                    // below-base content, so a forward-only diff can never
-                    // emit the opaque span as an insert (which would abort in
-                    // `push_tracker_chunk`). A full tracker may retreat here:
-                    // its opaque span stands for no content, which no op
-                    // deletes.
-                    #[cfg(debug_assertions)]
-                    if let CrdtRopeDelta::Insert { chunk, .. } = &item {
+                let delta = emit_rope_delta(
+                    tracker.diff(info.from_vv, info.to_vv),
+                    |delta, value, id, lamport| {
+                        // When `!should_rebuild`, `has_retreat` ensures a forward-only diff
+                        // cannot emit the opaque span as an insert (a full tracker may retreat
+                        // here because its opaque span stands for no content).
                         debug_assert!(
-                            !matches!(chunk.value(), RichtextChunkValue::Unknown(_)),
+                            should_rebuild
+                                || !matches!(value.value(), RichtextChunkValue::Unknown(_)),
                             "the opaque below-base span leaked into a richtext diff"
                         );
-                    }
-                    push_tracker_delta_item(&mut delta, idx, oplog, styles, texts, item);
-                }
+                        match value.value() {
+                            RichtextChunkValue::Text(text) => {
+                                let lamport = lamport.unwrap();
+                                texts.for_each_slice(text, |offset, bytes| {
+                                    delta.push_insert(
+                                        RichtextStateChunk::Text(TextChunk::new(
+                                            bytes,
+                                            IdFull::new(
+                                                id.peer,
+                                                id.counter + offset as Counter,
+                                                lamport + offset as Lamport,
+                                            ),
+                                        )),
+                                        (),
+                                    );
+                                });
+                            }
+                            RichtextChunkValue::StyleAnchor { id, anchor_type } => {
+                                delta.push_insert(
+                                    RichtextStateChunk::Style {
+                                        style: styles.style(id as usize).clone(),
+                                        anchor_type,
+                                    },
+                                    (),
+                                );
+                            }
+                            RichtextChunkValue::Unknown(len) => resolve_unknown_id_span(
+                                oplog,
+                                id,
+                                len,
+                                delta,
+                                |delta, h, span| {
+                                    let mut n = 0;
+                                    for c in h.find_text_chunks_in(idx, span) {
+                                        n += c.rle_len();
+                                        delta.push_insert(c, ());
+                                    }
+                                    n
+                                },
+                                |delta, rich_op| {
+                                    let op = rich_op.op();
+                                    let content = op.content.as_list().unwrap();
+                                    match content {
+                                        InnerListOp::InsertText { slice, .. } => {
+                                            delta.push_insert(
+                                                RichtextStateChunk::Text(TextChunk::new(
+                                                    slice.clone(),
+                                                    IdFull::new(
+                                                        id.peer,
+                                                        op.counter,
+                                                        rich_op.lamport(),
+                                                    ),
+                                                )),
+                                                (),
+                                            );
+                                        }
+                                        _ => unreachable!("{:?}", content),
+                                    }
+                                },
+                            ),
+                            RichtextChunkValue::MoveAnchor => unreachable!(),
+                        }
+                    },
+                );
 
                 (InternalDiff::RichtextRaw(delta), DiffMode::Checkout)
             }
@@ -2324,14 +2255,15 @@ struct MovableListInner {
 impl DiffCalculatorTrait for MovableListDiffCalculator {
     fn start_tracking(&mut self, _oplog: &OpLog, vv: &crate::VersionVector, mode: DiffMode) {
         self.list.source_not_in_op_context = false;
-        if !vv.includes_vv(&self.list.start_vv) || !self.list.tracker.all_vv().includes_vv(vv) {
-            self.list.tracker.reset();
+        if self.list.reset_if_needed(vv) {
             self.inner.move_id_to_elem_id.clear();
-            self.list.start_vv = vv.clone();
         }
-
         self.list.tracker.checkout(vv);
         self.inner.current_mode = mode;
+    }
+
+    fn mark_source_not_in_op_context(&mut self) {
+        self.list.mark_source_not_in_op_context();
     }
 
     fn apply_change(
@@ -2357,7 +2289,6 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
                 let op_id = op.id_full().idlp();
                 for (i, value) in slice.as_slice().iter().enumerate() {
                     let id = op_id.inc(i as Counter);
-
                     self.inner.changed_elements.insert(
                         id.compact(),
                         ElementDelta {
@@ -2376,79 +2307,47 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
             InnerListOp::Delete(_) => {}
             InnerListOp::Move { elem_id, .. } => {
                 let idlp = IdLp::new(op.peer, op.lamport());
-                match self.inner.changed_elements.get_mut(&elem_id.compact()) {
-                    Some(change) => {
-                        if change.pos.is_some() && change.pos.as_ref().unwrap() > &idlp {
-                        } else {
-                            change.pos = Some(idlp);
-                        }
-                    }
-                    None => {
-                        self.inner.changed_elements.insert(
-                            elem_id.compact(),
-                            ElementDelta {
-                                pos: Some(idlp),
-                                value: LoroValue::Null,
-                                value_updated: false,
-                                value_id: None,
-                            },
-                        );
-                    }
+                let change = self
+                    .inner
+                    .changed_elements
+                    .entry(elem_id.compact())
+                    .or_insert_with(ElementDelta::placeholder);
+                if change.pos.is_none_or(|p| p <= idlp) {
+                    change.pos = Some(idlp);
                 }
             }
             InnerListOp::Set(set) => {
-                let elem_id = &set.elem_id;
-                let value = &set.value;
                 let idlp = IdLp::new(op.peer, op.lamport());
-                match self.inner.changed_elements.get_mut(&elem_id.compact()) {
-                    Some(change) => {
-                        if change.value_id.is_some() && change.value_id.as_ref().unwrap() > &idlp {
-                        } else {
-                            change.value_id = Some(idlp);
-                            change.value_updated = true;
-                            if !skip_value_clone {
-                                change.value = value.clone();
-                            }
-                        }
-                    }
-                    None => {
-                        self.inner.changed_elements.insert(
-                            elem_id.compact(),
-                            ElementDelta {
-                                pos: None,
-                                value: if skip_value_clone {
-                                    LoroValue::Null
-                                } else {
-                                    value.clone()
-                                },
-                                value_updated: true,
-                                value_id: Some(idlp),
-                            },
-                        );
+                let change = self
+                    .inner
+                    .changed_elements
+                    .entry(set.elem_id.compact())
+                    .or_insert_with(ElementDelta::placeholder);
+                if change.value_id.is_none_or(|v| v <= idlp) {
+                    change.value_id = Some(idlp);
+                    change.value_updated = true;
+                    if !skip_value_clone {
+                        change.value = set.value.clone();
                     }
                 }
             }
-
-            InnerListOp::StyleStart { .. } => unreachable!(),
-            InnerListOp::StyleEnd => unreachable!(),
-            InnerListOp::InsertText { .. } => unreachable!(),
+            InnerListOp::StyleStart { .. }
+            | InnerListOp::StyleEnd
+            | InnerListOp::InsertText { .. } => unreachable!(),
         }
 
         let is_checkout = matches!(self.inner.current_mode, DiffMode::Checkout);
-
-        {
-            // Apply change on the list items
-            if let Some(vv) = vv {
-                self.list.tracker.checkout(vv);
-            }
-            Self::apply_op_to_tracker(
-                &mut self.list.tracker,
-                &mut self.inner.move_id_to_elem_id,
-                oplog,
-                &op,
-                is_checkout,
-            );
-        };
+        // Apply change on the list items
+        if let Some(vv) = vv {
+            self.list.tracker.checkout(vv);
+        }
+        Self::apply_op_to_tracker(
+            &mut self.list.tracker,
+            &mut self.inner.move_id_to_elem_id,
+            oplog,
+            &op,
+            is_checkout,
+        );
     }
 
     fn finish_this_round(&mut self) {
@@ -2462,25 +2361,28 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
         idx: ContainerIdx,
         oplog: &OpLog,
         info: DiffCalcVersionInfo,
-        mut on_new_container: impl FnMut(&ContainerID),
+        on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
-        let (mut retreat, _) = info.from_vv.diff_iter(info.to_vv);
-        let has_retreat = retreat.next().is_some();
         // As for lists: the element phase reads positions and values from the
         // checkout index, and every replayed move is in `move_id_to_elem_id`.
-        let base_is_trustworthy = (info.replay_base_is_critical
-            && oplog.shallow_since_vv().is_empty())
-            || (info.replay_base_vv == info.from_vv && !self.list.source_not_in_op_context);
-        if !base_is_trustworthy || (has_retreat && !self.list.retreat_is_trustworthy()) {
-            #[cfg(test)]
-            FULL_TRACKER_REBUILD_COUNT.with(|c| c.set(c.get() + 1));
-            let mut merged = info.from_vv.clone();
-            merged.merge(info.to_vv);
-            self.rebuild_full_tracker(idx, oplog, &merged);
+        if self.list.should_rebuild(info, oplog) {
+            *self.list.tracker = ListTracker::default();
+            self.inner.move_id_to_elem_id = FxHashMap::default();
+            let merged = info.merged_vv();
+            full_rebuild_sequence_tracker(idx, oplog, &merged, |vv, op| {
+                self.list.tracker.checkout(vv);
+                Self::apply_op_to_tracker(
+                    &mut self.list.tracker,
+                    &mut self.inner.move_id_to_elem_id,
+                    oplog,
+                    &op,
+                    true,
+                );
+            });
         }
 
         let (InternalDiff::ListRaw(list_diff), diff_mode) =
-            self.list.calculate_diff(idx, oplog, info, |_| {})
+            self.list.calculate_diff(idx, oplog, info, &mut |_| {})
         else {
             unreachable!()
         };
@@ -2497,16 +2399,15 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
             }
         }
 
-        let list_diff: Delta<SmallVec<[IdFull; 1]>, ()> = Delta {
-            vec: list_diff
-                .iter()
-                .map(|x| match x {
-                    &DeltaItem::Retain { retain, .. } => DeltaItem::Retain {
-                        retain,
-                        attributes: (),
-                    },
-                    DeltaItem::Insert { insert, .. } => {
-                        let len = insert.length();
+        let mut list_items = Vec::new();
+        for x in list_diff.iter() {
+            match x {
+                loro_delta::DeltaItem::Retain { len, .. } => {
+                    list_items.push(MovableListDeltaItem::Retain(*len));
+                }
+                loro_delta::DeltaItem::Replace { value, delete, .. } => {
+                    if let Some(insert) = &value.0 {
+                        let len = insert.len();
                         let id = insert.id;
                         let mut new_insert = SmallVec::with_capacity(len);
                         for i in 0..len {
@@ -2523,62 +2424,49 @@ impl DiffCalculatorTrait for MovableListDiffCalculator {
                             }
                             new_insert.push(id);
                         }
-
-                        DeltaItem::Insert {
-                            insert: new_insert,
-                            attributes: (),
-                        }
+                        list_items.push(MovableListDeltaItem::Insert(new_insert));
                     }
-                    &DeltaItem::Delete { delete, .. } => DeltaItem::Delete {
-                        delete,
-                        attributes: (),
-                    },
-                })
-                .collect(),
-        };
+                    if *delete > 0 {
+                        list_items.push(MovableListDeltaItem::Delete(*delete));
+                    }
+                }
+            }
+        }
+        let list_diff = list_items;
 
         if is_checkout {
+            let from_max_lamport = max_lamport_for_frontiers(oplog, info.from_frontiers);
+            let to_max_lamport = max_lamport_for_frontiers(oplog, info.to_frontiers);
             oplog.with_history_cache(|history_cache| {
                 let checkout_index = &history_cache.get_checkout_index().movable_list;
                 element_changes.retain(|id, change| {
                     let id = id.to_id();
                     // It can be None if the target does not exist before the `to` version
                     // But we don't need to calc from, because the deletion is handled by the diff from list items
-
-                    // TODO: PERF: Provide the lamport of to version
-                    let Some(pos) = checkout_index.last_pos(id, info.to_vv, Lamport::MAX, oplog)
+                    let Some(pos) = checkout_index.last_pos(id, info.to_vv, to_max_lamport, oplog)
                     else {
                         return false;
                     };
-                    // TODO: PERF: Provide the lamport of to version
                     let value = checkout_index
-                        .last_value(id, info.to_vv, Lamport::MAX, oplog)
+                        .last_value(id, info.to_vv, to_max_lamport, oplog)
                         .unwrap();
-                    // TODO: PERF: Provide the lamport of to version
-                    let old_pos = checkout_index.last_pos(id, info.from_vv, Lamport::MAX, oplog);
-                    // TODO: PERF: Provide the lamport of to version
+                    let old_pos =
+                        checkout_index.last_pos(id, info.from_vv, from_max_lamport, oplog);
                     let old_value =
-                        checkout_index.last_value(id, info.from_vv, Lamport::MAX, oplog);
-                    if old_pos.is_none() && old_value.is_none() {
+                        checkout_index.last_value(id, info.from_vv, from_max_lamport, oplog);
+                    let is_new = old_pos.is_none() && old_value.is_none();
+                    if is_new {
                         if let LoroValue::Container(c) = &value.value {
                             on_new_container(c);
                         }
-                        *change = ElementDelta {
-                            pos: Some(pos.idlp()),
-                            value: value.value.clone(),
-                            value_id: Some(IdLp::new(value.peer, value.lamport)),
-                            value_updated: true,
-                        };
-                    } else {
-                        // TODO: PERF: can be filtered based on the list_diff and whether the pos/value are updated
-                        *change = ElementDelta {
-                            pos: Some(pos.idlp()),
-                            value: value.value.clone(),
-                            value_updated: old_value.unwrap().value != value.value,
-                            value_id: Some(IdLp::new(value.peer, value.lamport)),
-                        };
                     }
-
+                    // TODO: PERF: can be filtered based on the list_diff and whether the pos/value are updated
+                    *change = ElementDelta {
+                        pos: Some(pos.idlp()),
+                        value: value.value.clone(),
+                        value_id: Some(IdLp::new(value.peer, value.lamport)),
+                        value_updated: is_new || old_value.unwrap().value != value.value,
+                    };
                     true
                 });
             });
@@ -2622,7 +2510,7 @@ impl MovableListDiffCalculator {
                         let last_pos = if is_checkout {
                             oplog.with_history_cache(|h| {
                                 let list = &h.get_checkout_index().movable_list;
-                                list.last_pos(*elem_id, tracker.current_vv(), Lamport::MAX, oplog)
+                                list.last_pos(*elem_id, tracker.current_vv(), op.lamport(), oplog)
                                     .expect("moved element should have a visible source position")
                                     .id()
                             })
@@ -2641,41 +2529,6 @@ impl MovableListDiffCalculator {
             },
             _ => unreachable!(),
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn rebuild_full_tracker(&mut self, idx: ContainerIdx, oplog: &OpLog, vv: &VersionVector) {
-        struct MovableListRebuildVisitor<'a> {
-            oplog: &'a OpLog,
-            tracker: &'a mut ListTracker,
-            move_id_to_elem_id: &'a mut FxHashMap<ID, IdLp>,
-        }
-
-        impl RebuildOpVisitor for MovableListRebuildVisitor<'_> {
-            fn visit(&mut self, vv: &VersionVector, op: RichOp<'_>) {
-                self.tracker.checkout(vv);
-                MovableListDiffCalculator::apply_op_to_tracker(
-                    self.tracker,
-                    self.move_id_to_elem_id,
-                    self.oplog,
-                    &op,
-                    true,
-                );
-            }
-        }
-
-        let mut tracker = ListTracker::default();
-        let mut move_id_to_elem_id = FxHashMap::default();
-        let mut visitor = MovableListRebuildVisitor {
-            oplog,
-            tracker: &mut tracker,
-            move_id_to_elem_id: &mut move_id_to_elem_id,
-        };
-        replay_container_ops_from_empty(idx, oplog, vv, &mut visitor);
-
-        *self.list.tracker = tracker;
-        self.inner.move_id_to_elem_id = move_id_to_elem_id;
     }
 }
 
@@ -2975,6 +2828,75 @@ fn persisted_walk_does_not_duplicate_style_entries() {
     };
     let ids = text.tracked_style_ids();
     assert_eq!(ids.len(), marks, "duplicate style entries: {ids:?}");
+}
+
+#[test]
+fn reclaim_cold_caches_keeps_most_recently_used_large_tracker() {
+    use crate::{cursor::PosType, handler::HandlerTrait, LoroDoc};
+
+    let doc = LoroDoc::new_auto_commit();
+    doc.set_peer_id(1).unwrap();
+
+    // Populate 4 tiny cold maps first.
+    let mut cold_idxs = Vec::new();
+    for i in 0..4 {
+        let m = doc.get_map(format!("cold_{i}"));
+        m.insert("k", i as i64).unwrap();
+        cold_idxs.push(m.idx());
+    }
+    doc.commit_then_renew();
+    let v_after_cold = doc.oplog_frontiers();
+
+    // Populate a much larger hot text container later.
+    let hot = doc.get_text("hot_big");
+    let hot_idx = hot.idx();
+    for i in 0..50 {
+        hot.insert(0, &format!("chunk_{i:04}_abcdefghij"), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+    }
+    let v_after_hot = doc.oplog_frontiers();
+
+    let oplog = doc.oplog().lock();
+    let vv = |f: &Frontiers| oplog.dag.frontiers_to_vv(f).unwrap();
+    let empty_f = Frontiers::default();
+    let empty_vv = VersionVector::default();
+
+    let mut calc = DiffCalculator::new(true);
+    // Round 1: diff cold maps.
+    calc.calc_diff_internal(
+        &oplog,
+        &empty_vv,
+        &empty_f,
+        &vv(&v_after_cold),
+        &v_after_cold,
+        None,
+    );
+    // Round 2: diff hot text (more recent and much larger).
+    calc.calc_diff_internal(
+        &oplog,
+        &vv(&v_after_cold),
+        &v_after_cold,
+        &vv(&v_after_hot),
+        &v_after_hot,
+        None,
+    );
+    assert_eq!(calc.calculators.len(), 5);
+    let hot_bytes = calc.get_calc(hot_idx).unwrap().estimated_bytes();
+    let max_cold_bytes = cold_idxs
+        .iter()
+        .map(|idx| calc.get_calc(*idx).unwrap().estimated_bytes())
+        .max()
+        .unwrap();
+    assert!(hot_bytes > max_cold_bytes);
+
+    // Keeping 2 hot trackers must keep the large recently-used text tracker and evict cold maps.
+    let _ = calc.reclaim_cold_caches(2);
+    assert_eq!(calc.calculators.len(), 2);
+    assert!(
+        calc.get_calc(hot_idx).is_some(),
+        "reclaim_cold_caches must keep the most recently used tracker even when it is the largest"
+    );
 }
 
 #[cfg(test)]

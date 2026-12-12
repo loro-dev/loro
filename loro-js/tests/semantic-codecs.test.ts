@@ -2,7 +2,10 @@ import { describe, expect, test } from "vitest";
 
 import {
   ContainerType,
+  LoroEncodeError,
   bytesToHex,
+  containerTypeToHistoricalByte,
+  containerTypeToRawByte,
   decodeChangeBlockKey,
   decodeContainerId,
   decodePostcardContainerId,
@@ -75,6 +78,13 @@ describe("IDs and container IDs", () => {
       containerType: ContainerType.Tree,
     };
     expect(decodePostcardContainerId(encodePostcardContainerId(id))).toEqual(id);
+  });
+
+  test.each([
+    ["raw", containerTypeToRawByte],
+    ["historical", containerTypeToHistoricalByte],
+  ] as const)("rejects invalid %s container type strings", (_kind, encode) => {
+    expect(() => encode("invalid" as never)).toThrow(LoroEncodeError);
   });
 });
 

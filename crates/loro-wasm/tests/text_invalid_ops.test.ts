@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LoroDoc } from "../bundler/index";
+import { makeDoc, makeJsonUpdateSchema, verifyDocStillUsable } from "./helpers";
 
 // A Text op past the end of the text used to panic inside the doc locks, which
 // traps the WASM instance ("RuntimeError: unreachable") (loro-dev/loro#1160). It
@@ -7,33 +8,30 @@ import { LoroDoc } from "../bundler/index";
 
 /** Peer 1 writes "ab" (counters/lamports 0..=1). */
 function base(): LoroDoc {
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
   doc.getText("t").insert(0, "ab");
   doc.commit();
   return doc;
 }
 
 function forged(ops: unknown[]): string {
-  return JSON.stringify({
-    schema_version: 1,
-    start_version: {},
-    peers: ["1"],
-    changes: [
-      {
-        id: "2@0",
-        timestamp: 0,
-        deps: ["1@0"],
-        lamport: 2,
-        msg: null,
-        ops: ops.map((content, i) => ({
-          container: "cid:root-t:Text",
-          content,
-          counter: 2 + i,
-        })),
-      },
-    ],
-  });
+  return JSON.stringify(
+    makeJsonUpdateSchema(
+      [
+        {
+          id: "2@0",
+          deps: ["1@0"],
+          lamport: 2,
+          ops: ops.map((content, i) => ({
+            container: "cid:root-t:Text",
+            content,
+            counter: 2 + i,
+          })),
+        },
+      ],
+      { startVersion: {} },
+    ),
+  );
 }
 
 function expectRejected(doc: LoroDoc, json: string) {
@@ -53,16 +51,14 @@ function expectRejected(doc: LoroDoc, json: string) {
   expect(doc.getText("t").toDelta()).toEqual(delta);
   expect(doc.oplogVersion().toJSON()).toEqual(vv);
 
-  // Still usable.
-  const text = doc.getText("t");
-  text.insert(text.length, "!");
-  doc.commit();
-  const remote = new LoroDoc();
-  remote.import(doc.export({ mode: "snapshot" }));
-  remote.getText("t").insert(0, "r");
-  remote.commit();
-  doc.import(remote.export({ mode: "update", from: doc.oplogVersion() }));
-  expect(doc.toJSON()).toEqual(remote.toJSON());
+  verifyDocStillUsable(
+    doc,
+    (d) => {
+      const text = d.getText("t");
+      text.insert(text.length, "!");
+    },
+    (r) => r.getText("t").insert(0, "r"),
+  );
 }
 
 describe("out-of-bounds text ops", () => {

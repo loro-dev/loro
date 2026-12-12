@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import { describe, expect, test } from "vitest";
 
 import {
@@ -37,9 +35,10 @@ import {
   encodeSstable,
   encodeStateSnapshotStore,
 } from "../src/codec/index";
+import { createFixtureLoader } from "./support/test-utils";
 
-const fixture = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(new URL(`./fixtures/rust/${name}`, import.meta.url)));
+const fixtures = createFixtureLoader(import.meta.url);
+const fixture = (name: string): Uint8Array => fixtures.bytes(`./fixtures/rust/${name}`);
 
 const textEncoder = new TextEncoder();
 const VV_KEY = textEncoder.encode("vv");

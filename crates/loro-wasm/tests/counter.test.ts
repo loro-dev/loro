@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { CounterDiff, LoroDoc } from "../bundler/index";
-
-function oneMs(): Promise<void> {
-  return new Promise((r) => setTimeout(r));
-}
+import { nextTick, roundTripSnapshot } from "./helpers";
 
 describe("counter", () => {
   it("increment", () => {
@@ -23,13 +20,11 @@ describe("counter", () => {
     counter.decrement(4);
 
     const updates = doc.export({ mode: "update" });
-    const snapshot = doc.export({ mode: "snapshot" });
     const json = doc.exportJsonUpdates();
     const doc2 = new LoroDoc();
     doc2.import(updates);
     expect(doc2.toJSON()).toStrictEqual(doc.toJSON());
-    const doc3 = new LoroDoc();
-    doc3.import(snapshot);
+    const doc3 = roundTripSnapshot(doc);
     expect(doc3.toJSON()).toStrictEqual(doc.toJSON());
     const doc4 = new LoroDoc();
     doc4.importJsonUpdates(json);
@@ -53,7 +48,7 @@ describe("counter event", () => {
     counter.increment(2);
     counter.decrement(4);
     doc.commit();
-    await oneMs();
+    await nextTick();
     expect(triggered).toBe(true);
   });
 });

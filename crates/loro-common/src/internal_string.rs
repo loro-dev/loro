@@ -1,4 +1,4 @@
-use rustc_hash::FxHashSet;
+use crate::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::slice;
@@ -131,7 +131,7 @@ impl AsRef<str> for InternalString {
 }
 
 impl From<&str> for InternalString {
-    #[inline(always)]
+    #[inline]
     fn from(s: &str) -> Self {
         if s.len() <= 7 {
             let mut v: u64 = (INLINE_TAG as u64) | ((s.len() as u64) << LEN_OFFSET);
@@ -185,7 +185,7 @@ impl From<String> for InternalString {
 }
 
 impl From<&InternalString> for String {
-    #[inline(always)]
+    #[inline]
     fn from(value: &InternalString) -> Self {
         value.as_str().to_string()
     }

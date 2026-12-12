@@ -2,22 +2,22 @@
 //! transaction's ops are in the version vector but not in the change store, and it took
 //! its next id before the import. See `context/import-peer-id-reuse.md`.
 
+mod common;
+
+use common::{deep_json, doc, export_all, snapshot_of};
 use loro_common::{IdSpan, LoroError, LoroResult, LoroValue};
 use loro_internal::{
     cursor::PosType,
     loro::{CommitOptions, ExportMode},
     txn::Transaction,
-    HandlerTrait, LoroDoc, ToJson,
+    HandlerTrait, LoroDoc,
 };
 
-fn writer(peer: u64) -> LoroDoc {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(peer).unwrap();
-    doc
-}
-
-fn all_updates(doc: &LoroDoc) -> Vec<u8> {
-    doc.export(ExportMode::all_updates()).unwrap()
+fn map_entry_update(peer: u64, container: &str, key: &str, value: i64) -> Vec<u8> {
+    let other = doc(peer);
+    other.get_map(container).insert(key, value).unwrap();
+    other.commit_then_renew();
+    export_all(&other)
 }
 
 /// `1@0`, and `7@0..2` on top of it.
@@ -27,32 +27,33 @@ struct Parked {
 }
 
 fn parked() -> Parked {
-    let source = writer(1);
+    let source = doc(1);
     source
         .get_text("t")
         .insert(0, &"a".repeat(100), PosType::Unicode)
         .unwrap();
     source.commit_then_renew();
-    let dep = all_updates(&source);
-    let doc = writer(7);
-    doc.import(&dep).unwrap();
-    doc.get_text("t").insert(0, "bc", PosType::Unicode).unwrap();
-    doc.commit_then_renew();
-    let update = doc
+    let dep = export_all(&source);
+    let peer7 = doc(7);
+    peer7.import(&dep).unwrap();
+    peer7
+        .get_text("t")
+        .insert(0, "bc", PosType::Unicode)
+        .unwrap();
+    peer7.commit_then_renew();
+    let update = peer7
         .export(ExportMode::updates_in_range(vec![IdSpan::new(7, 0, 2)]))
         .unwrap();
     Parked { dep, update }
 }
 
 fn assert_import_rejected(result: LoroResult<impl std::fmt::Debug>) {
-    match result {
-        Err(LoroError::ImportWhenInTxn) => {}
-        other => panic!("expected ImportWhenInTxn, got {other:?}"),
-    }
+    assert!(
+        matches!(result, Err(LoroError::ImportWhenInTxn)),
+        "expected ImportWhenInTxn, got {result:?}"
+    );
 }
 
-/// The import used to park the update, and the commit took `7@0`. The dep then applied
-/// the rest of the update over it: `lamport is not continuous` under the op log lock.
 #[test]
 fn import_that_would_park_is_rejected_in_a_transaction() {
     let Parked { dep, update } = parked();
@@ -70,19 +71,15 @@ fn import_that_would_park_is_rejected_in_a_transaction() {
         doc.get_text("t").get_value().as_string().unwrap().len(),
         101
     );
-    match doc.import(&update) {
-        Err(LoroError::UsedOpID { .. }) => {}
-        other => panic!("expected UsedOpID, got {other:?}"),
-    }
+    assert!(matches!(
+        doc.import(&update),
+        Err(LoroError::UsedOpID { .. })
+    ));
 }
 
-/// `7@0` is in the version vector and not in the change store, so the comparison
-/// skipped it and the import dropped the other `7@0` with `Ok`.
 #[test]
 fn import_over_uncommitted_ops_is_rejected() {
-    let other = writer(7);
-    other.get_map("m").insert("k", 2).unwrap();
-    other.commit_then_renew();
+    let updates = map_entry_update(7, "m", "k", 2);
 
     let doc = LoroDoc::new();
     doc.set_peer_id(7).unwrap();
@@ -90,23 +87,22 @@ fn import_over_uncommitted_ops_is_rejected() {
     doc.get_map("m")
         .insert_with_txn(&mut txn, "k", LoroValue::from(1))
         .unwrap();
-    assert_import_rejected(doc.import(&all_updates(&other)));
+    assert_import_rejected(doc.import(&updates));
     txn.commit().unwrap();
 
-    match doc.import(&all_updates(&other)) {
-        Err(LoroError::UsedOpID { .. }) => {}
-        other => panic!("expected UsedOpID, got {other:?}"),
-    }
+    assert!(matches!(
+        doc.import(&updates),
+        Err(LoroError::UsedOpID { .. })
+    ));
 }
 
-/// It used to panic in state apply under the op log lock, and abort on drop.
 #[test]
 fn every_import_entry_is_rejected_in_a_transaction() {
-    let other = writer(5);
+    let other = doc(5);
     other.get_map("m").insert("k", 2).unwrap();
     other.commit_then_renew();
-    let updates = all_updates(&other);
-    let snapshot = other.export(ExportMode::Snapshot).unwrap();
+    let updates = export_all(&other);
+    let snapshot = snapshot_of(&other);
     let json = other
         .export_json_updates(&Default::default(), &other.oplog_vv(), false)
         .unwrap();
@@ -118,10 +114,9 @@ fn every_import_entry_is_rejected_in_a_transaction() {
     assert_import_rejected(doc.import(&snapshot));
     assert_import_rejected(doc.import_json_updates(json));
     assert_import_rejected(doc.import_batch(&[updates.clone(), snapshot.clone()]));
-    assert_import_rejected(doc.import_batch(&[updates.clone()]));
-    // The detailed batch is refused as a call: no blob was tried, so there is no detail.
-    assert_import_rejected(doc.import_batch_detailed(&[updates.clone(), snapshot.clone()]));
-    assert_import_rejected(doc.import_batch_detailed(&[updates.clone()]));
+    assert_import_rejected(doc.import_batch(std::slice::from_ref(&updates)));
+    assert_import_rejected(doc.import_batch_detailed(&[updates.clone(), snapshot]));
+    assert_import_rejected(doc.import_batch_detailed(std::slice::from_ref(&updates)));
     assert_import_rejected(doc.import_batch_detailed(&[updates.clone(), vec![1, 2, 3]]));
     doc.get_map("m")
         .insert_with_txn(&mut txn, "local", LoroValue::from(1))
@@ -129,17 +124,9 @@ fn every_import_entry_is_rejected_in_a_transaction() {
     txn.commit().unwrap();
 
     doc.import(&updates).unwrap();
-    assert_eq!(
-        doc.get_deep_value().to_json_value()["m"]
-            .as_object()
-            .map(|m| m.len()),
-        Some(2)
-    );
+    assert_eq!(deep_json(&doc)["m"].as_object().map(|m| m.len()), Some(2));
 }
 
-/// An auto-commit doc with no pending auto-commit transaction, so a manual one can
-/// open: the barrier of each import then renews the auto-commit one. That used to
-/// panic in `auto_commit_txn`, poisoning the transaction lock.
 fn auto_commit_doc_without_its_transaction() -> LoroDoc {
     let doc = LoroDoc::new_auto_commit();
     doc.commit_with(CommitOptions::new().immediate_renew(false));
@@ -148,21 +135,18 @@ fn auto_commit_doc_without_its_transaction() -> LoroDoc {
 
 #[test]
 fn import_in_a_transaction_of_an_auto_commit_doc_is_rejected() {
-    let other = writer(5);
-    other.get_map("m").insert("k", 2).unwrap();
-    other.commit_then_renew();
-    let updates = all_updates(&other);
+    let updates = map_entry_update(5, "m", "k", 2);
 
     let doc = auto_commit_doc_without_its_transaction();
     let txn = doc.txn().unwrap();
     assert_import_rejected(doc.import(&updates));
     assert_import_rejected(doc.import_batch(&[updates.clone(), updates.clone()]));
     assert_import_rejected(doc.import_batch_detailed(&[updates.clone(), updates.clone()]));
-    assert_import_rejected(doc.import_batch_detailed(&[updates.clone()]));
-    match doc.get_map("m").insert("k", 1) {
-        Err(LoroError::DuplicatedTransactionError) => {}
-        other => panic!("expected DuplicatedTransactionError, got {other:?}"),
-    }
+    assert_import_rejected(doc.import_batch_detailed(std::slice::from_ref(&updates)));
+    assert!(matches!(
+        doc.get_map("m").insert("k", 1),
+        Err(LoroError::DuplicatedTransactionError)
+    ));
     txn.commit().unwrap();
 
     doc.import(&updates).unwrap();
@@ -170,15 +154,9 @@ fn import_in_a_transaction_of_an_auto_commit_doc_is_rejected() {
     doc.commit_then_renew();
 }
 
-/// The batch used to detach and open its rollback scope first. Closing it renewed the
-/// peer id for detached editing, which a transaction forbids: a panic with the scope
-/// still open.
 #[test]
 fn batch_in_a_transaction_with_detached_editing_is_rejected() {
-    let other = writer(5);
-    other.get_map("m").insert("k", 2).unwrap();
-    other.commit_then_renew();
-    let updates = all_updates(&other);
+    let updates = map_entry_update(5, "m", "k", 2);
 
     for doc in [LoroDoc::new(), auto_commit_doc_without_its_transaction()] {
         doc.set_detached_editing(true);
@@ -198,7 +176,6 @@ fn batch_in_a_transaction_with_detached_editing_is_rejected() {
     }
 }
 
-/// A transaction cannot start under parked history, as an auto-commit write cannot.
 #[test]
 fn transaction_cannot_start_under_parked_ids() {
     let Parked { dep, update } = parked();
@@ -216,38 +193,24 @@ fn transaction_cannot_start_under_parked_ids() {
     assert!(doc.txn().is_ok());
 }
 
-fn permutations(items: &[usize]) -> Vec<Vec<usize>> {
-    if items.len() <= 1 {
-        return vec![items.to_vec()];
+fn for_each_permutation(items: &mut [usize], start: usize, f: &mut impl FnMut(&[usize])) {
+    if start == items.len() {
+        f(items);
+        return;
     }
-    let mut all = Vec::new();
-    for (i, &first) in items.iter().enumerate() {
-        let mut rest = items.to_vec();
-        rest.remove(i);
-        for mut tail in permutations(&rest) {
-            tail.insert(0, first);
-            all.push(tail);
-        }
+    for i in start..items.len() {
+        items.swap(start, i);
+        for_each_permutation(items, start + 1, f);
+        items.swap(start, i);
     }
-    all
 }
 
-/// A manual transaction, parked changes, a batch with a conflict and the dep, and failed
-/// imports in every order, in a doc with and without auto-commit.
-/// Whatever each step returns, nothing may panic, and the doc must agree with a replay
-/// of its own history. `import_local_change` also asserts in debug builds that no
-/// commit lands under parked history.
 #[test]
 fn manual_transaction_with_imports_in_every_order() {
     let Parked { dep, update } = parked();
-    let conflicting = {
-        let doc = writer(7);
-        doc.get_map("m").insert("k", 1).unwrap();
-        doc.commit_then_renew();
-        all_updates(&doc)
-    };
+    let conflicting = map_entry_update(7, "m", "k", 1);
     let many_deps = {
-        let source = writer(9);
+        let source = doc(9);
         source.import(&dep).unwrap();
         source.import(&conflicting).unwrap();
         source.get_map("m").insert("x", 9).unwrap();
@@ -261,18 +224,18 @@ fn manual_transaction_with_imports_in_every_order() {
         "container":"cid:root-l:List","counter":0,
         "content":{"type":"insert","pos":5,"value":[0]}}]}]}"#;
 
-    // It has to reach the state and roll back, not stop at decoding.
     let error = LoroDoc::new().import_json_updates(failing).unwrap_err();
     assert!(error.to_string().contains("retains"), "{error}");
 
-    let batch = [conflicting.clone(), dep.clone()];
+    let batch = [conflicting, dep.clone()];
     for (auto_commit, parked_update) in [
         (false, &update),
         (false, &many_deps),
         (true, &update),
         (true, &many_deps),
     ] {
-        for order in permutations(&[0, 1, 2, 3, 4, 5, 6]) {
+        let mut steps = [0, 1, 2, 3, 4, 5, 6];
+        for_each_permutation(&mut steps, 0, &mut |order| {
             let doc = if auto_commit {
                 auto_commit_doc_without_its_transaction()
             } else {
@@ -280,7 +243,7 @@ fn manual_transaction_with_imports_in_every_order() {
             };
             doc.set_peer_id(7).unwrap();
             let mut txn: Option<Transaction> = None;
-            for &step in &order {
+            for &step in order {
                 match step {
                     0 => txn = doc.txn().ok(),
                     1 => {
@@ -320,22 +283,21 @@ fn manual_transaction_with_imports_in_every_order() {
             let _ = doc.import(parked_update);
             let _ = doc.import(&dep);
             let replay = LoroDoc::new();
-            replay.import(&all_updates(&doc)).unwrap();
-            for doc in [&replay, &doc] {
-                doc.get_map("m");
-                doc.get_list("l");
-                doc.get_text("t");
+            replay.import(&export_all(&doc)).unwrap();
+            for d in [&replay, &doc] {
+                d.get_map("m");
+                d.get_list("l");
+                d.get_text("t");
             }
             assert_eq!(
-                replay.get_deep_value().to_json_value(),
-                doc.get_deep_value().to_json_value(),
+                deep_json(&replay),
+                deep_json(&doc),
                 "{order:?} auto_commit={auto_commit}"
             );
-        }
+        });
     }
 }
 
-/// What a callback got when it called back into the doc: `txn()` and `import()`.
 type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 fn call_back_into(doc: &LoroDoc, update: &[u8], seen: &Seen) {
@@ -364,34 +326,20 @@ fn call_back_into(doc: &LoroDoc, update: &[u8], seen: &Seen) {
 const REFUSED: &str = "Err(DuplicatedTransactionError) Err(ImportWhenInTxn) Err(ImportWhenInTxn) \
      Err(ImportWhenInTxn) Err(ImportWhenInTxn) Err(ImportWhenInTxn)";
 
-/// The transaction lock is not reentrant, and events run under it: from an import, a
-/// checkout and the closing checkout of a batch. A callback that started a transaction
-/// or an import on the same doc used to wait for itself, or panic on the lock order in
-/// debug builds.
 #[test]
 fn event_callbacks_get_errors_instead_of_waiting_for_themselves() {
-    let source = writer(5);
+    let source = doc(5);
     source.get_map("m").insert("k", 1).unwrap();
     source.commit_then_renew();
-    let first = all_updates(&source);
+    let first = export_all(&source);
     source.get_map("m").insert("k", 2).unwrap();
     source.commit_then_renew();
     let second = source
         .export(ExportMode::updates(&source.oplog_vv()))
         .unwrap();
-    let all = all_updates(&source);
-    let other = {
-        let doc = writer(6);
-        doc.get_map("n").insert("k", 1).unwrap();
-        doc.commit_then_renew();
-        all_updates(&doc)
-    };
-    let third = {
-        let doc = writer(8);
-        doc.get_map("o").insert("k", 1).unwrap();
-        doc.commit_then_renew();
-        all_updates(&doc)
-    };
+    let all = export_all(&source);
+    let other = map_entry_update(6, "n", "k", 1);
+    let third = map_entry_update(8, "o", "k", 1);
 
     for auto_commit in [false, true] {
         let doc = if auto_commit {
@@ -421,8 +369,6 @@ fn event_callbacks_get_errors_instead_of_waiting_for_themselves() {
         doc.import_batch_detailed(&[second.clone(), third.clone()])
             .unwrap();
         counts.push(calls());
-        // Every step ran a callback: import, checkout, checkout to latest, the closing
-        // checkout of a detached batch, an attached batch, and a detailed batch.
         assert_eq!(counts, [1, 2, 3, 4, 5, 6], "auto_commit={auto_commit}");
 
         let seen = seen.lock().unwrap();
@@ -433,15 +379,9 @@ fn event_callbacks_get_errors_instead_of_waiting_for_themselves() {
     }
 }
 
-/// Pre-commit callbacks run under the transaction lock too.
 #[test]
 fn pre_commit_callback_gets_errors_instead_of_waiting_for_itself() {
-    let other = {
-        let doc = writer(6);
-        doc.get_map("n").insert("k", 1).unwrap();
-        doc.commit_then_renew();
-        all_updates(&doc)
-    };
+    let other = map_entry_update(6, "n", "k", 1);
     let doc = LoroDoc::new_auto_commit();
     let seen = Seen::default();
     let (d, s, o) = (doc.clone(), seen.clone(), other.clone());

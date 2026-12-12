@@ -11,13 +11,41 @@ over graceful degradation.
   and compact text/list inverse optimizations:
   [../../context/hot-path-prototypes.md](../../context/hot-path-prototypes.md).
 
-- `src/undo.rs`: one recorded item per undo/redo call, including no-ops:
+- `src/undo.rs`: one performed item per undo/redo call, including no-ops.
+  `src/undo/dead_steps.rs`: each `undo()`/`redo()` call skips steps that would
+  change nothing (judged by the ownership rule; undecidable steps are never
+  skipped) and performs the first step that has an effect; `can_undo()`
+  reports whether any step remains, which may all be dead. Judged only inside
+  undo/redo, by a dry run of the undo pipeline; no `on_pop` for a skipped
+  step; nothing happens on import:
   [../../context/undo-history-boundaries.md](../../context/undo-history-boundaries.md).
 - Undo transaction rollback and writer gate:
   [../../context/undo-atomicity.md](../../context/undo-atomicity.md).
 - Undo steps use the inverse recorded at commit (`txn.rs` `local_op_inverse`,
   `undo::LocalInverse`) instead of checkouts; `LORO_VERIFY_UNDO_LOG` compares
   both: [../../context/undo-log.md](../../context/undo-log.md).
+- `src/undo/ownership.rs`: the one place an undo/redo step is held to the
+  collaboration rule. Undo/redo invariant: the result is as if this peer's undone writes never
+  happened — only this peer's writes that are still in effect are reverted, the
+  remaining writes (including other peers' concurrent ones) re-decide each
+  target, nothing another peer's op currently decides is overwritten, deleted
+  or revived, and a value an undo restored keeps its original writer.
+  One exception: a tree node's losing concurrent move is not replayed; the node
+  returns to its place at the step's deps.
+  Each `undo()`/`redo()` call skips steps that would change nothing (judged by
+  the ownership rule; undecidable steps are never skipped) and performs the
+  first step that has an effect; `can_undo()` reports whether any step
+  remains, which may all be dead.
+  `decide` runs once per step for every kind of target; `provenance.rs` holds a step's ops and the restore chains, and
+  `txn.rs` `RestoreRecorder` logs what each undo op restores when it is written:
+  [../../context/undo-log.md](../../context/undo-log.md), "Which ops an undo may revert".
+- `src/undo/remap.rs`: containers and list elements an earlier undo recreated
+  are followed lazily (only while the original is dead, and only by older
+  steps); nothing prunes them on import:
+  [../../context/movable-list-apply-diff.md](../../context/movable-list-apply-diff.md),
+  "Remaps are followed lazily".
+- `src/undo/text_styles.rs`: text-style undo applies that rule per character
+  and style key: [../../context/undo-text-styles.md](../../context/undo-text-styles.md).
 - `src/loro.rs`: document-level orchestration for commit, import/export,
   checkout, barriers, state/oplog coordination, and event emission.
   `apply_diff`/`revert_to` roll a failed batch back:
@@ -37,7 +65,8 @@ over graceful degradation.
   `ChangeStore` is also read without the op log lock, so keep its lock order:
   [../../context/arena-parent-links.md](../../context/arena-parent-links.md).
 - Retained memory by component, what forces a full history parse, explicit parsed-cache
-  release versus ordinary flushing, and why replay callers must pass a `from`
+  release versus ordinary flushing, which kept KV values are copied out of their
+  decoded blocks (`utils::detach_small_kv_value`), and why replay callers must pass a `from`
   that is exactly the vv of `from_frontiers`:
   [../../context/memory-analysis.md](../../context/memory-analysis.md).
 - `src/fork.rs` owns `fork_at_inner`; both fork paths copy the local memory
@@ -58,8 +87,17 @@ over graceful degradation.
   [../../context/callback-panics.md](../../context/callback-panics.md).
 - `src/state.rs` and `src/state/`: materialized document state, container stores,
   diff application, checkout/replay, deep value, dead-container tracking, and
-  mergeable container visibility. `src/state/direct_import.rs` (`try_apply`)
-  applies quiet attached linear causal appends (plain text, list, map, counter)
+  mergeable container visibility. `Observer` (`src/subscription.rs`) splits
+  `root_subs` and `container_subs` and shares an `ObserverActivity`
+  (`Arc<AtomicBool>`) with `DocState` so adding/dropping subscribers converges
+  recording state immediately without lock nesting inside `emit_inner`.
+  `EventRecorder` tracks `RecordingFlags` (`explicit_recording`,
+  `subscriber_recording`, `suspended`) and exposes RAII `RecordingSuspendGuard`
+  so early `?` returns (e.g. `undo_internal_with`) never leak suspended event
+  recording; dropping all subscribers re-enables zero-diff commits and
+  `src/state/direct_import.rs` (`try_apply`). `direct_import::try_apply`
+  binary-searches merged changes' ops (`try_visit_ops`) and applies quiet
+  attached linear causal appends (plain text, list, map, counter)
   directly from `BlockChangeRef` to `DocState` after `validate_and_simulate`
   pre-validation before any container write, falling back to `DiffCalculator` on
   styled text, trees, movable lists, child containers, binary markers, deleted
@@ -76,9 +114,19 @@ over graceful degradation.
   [../../context/tree-checkout-window.md](../../context/tree-checkout-window.md).
   Which tree diff modes carry raw ops, and how tree events are built for each:
   [../../context/tree-events.md](../../context/tree-events.md).
+- `src/undo/tree_revive.rs`, `txn.rs` `tree_op_inverse`, the tree arm of
+  `Handler::apply_diff`: a deleted tree node comes back as it is; never append a
+  full state to a node that kept its own:
+  [../../context/undo-tree-revive.md](../../context/undo-tree-revive.md).
 - `src/container/richtext/`: text state with style anchors. Where local inserts
-  go next to anchors, the insert cursor cache, and delete `start_id`s:
+  go next to anchors, the insert cursor cache, delete `start_id`s, and offset
+  lookup within a large `TextChunk`:
   [../../context/richtext-insert-positions.md](../../context/richtext-insert-positions.md).
+  `StyleRangeMap` Level A + Level B winning-only leaves and active-range index:
+  [../../context/style-range-map.md](../../context/style-range-map.md).
+  `tracker/`: one big op is one rope leaf but many id-to-cursor fragments; keep
+  checkout linear in its length:
+  [../../context/large-text-linear-time.md](../../context/large-text-linear-time.md).
 - `docs/diff_calc.md`: design notes for diff calculation.
 - `docs/critical-version-spec.md`: specification and proof skeleton for
   replay-base selection (Eg-walker-aligned terminology; defines critical
@@ -93,6 +141,9 @@ over graceful degradation.
 - Movable-list `Move`/`Set` element validation on import, plus change-store
   rollback records and KV block-range decoding:
   [../../context/movable-list-op-validation.md](../../context/movable-list-op-validation.md).
+- Tree `Create`/`Move` parent and `Delete` target validation on import
+  (`validate_tree_parent_refs_in_import_scope`):
+  [../../context/tree-parent-validation.md](../../context/tree-parent-validation.md).
 - Root container visibility after import/checkout (`materialize_touched_roots`):
   [../../context/root-container-visibility.md](../../context/root-container-visibility.md).
 - Imported changes that reuse local op ids are checked against local history
@@ -139,7 +190,9 @@ coverage under `crates/fuzz` and ask before running long fuzz targets.
   modes.
   `OpLog::iter_from_replay_base_causally` may bypass the DAG when the
   concurrency is register-only (`docs/diff_calc.md`, "Register-only
-  concurrency"); keep that check container-granular and history-based.
+  concurrency"); keep that check container-granular, history-based, and
+  fail-closed whenever history may contain unparsed/corrupt block bodies
+  (`may_have_unparsed_bodies` / `corrupt_block_error`).
 - Internal invariant violation should fail fast. Invalid external bytes or JSON
   should return `Err`.
 - Do not silently skip ops, containers, state entries, diffs, or pending changes.

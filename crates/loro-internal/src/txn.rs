@@ -6,10 +6,10 @@ use std::{
 
 use enum_as_inner::EnumAsInner;
 use generic_btree::rle::{HasLength as RleHasLength, Mergeable as GBSliceable};
-use loro_common::{ContainerType, IdLp, IdSpan, LoroResult};
-use loro_delta::{array_vec::ArrayVec, DeltaRopeBuilder};
+use loro_common::FxHashMap;
+use loro_common::{ContainerType, IdLp, IdSpan, LoroResult, TreeID};
+use loro_delta::DeltaRopeBuilder;
 use rle::{HasLength, Mergable, RleVec, Sliceable};
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::utils::subscription::DeferredPanic;
@@ -23,7 +23,7 @@ use crate::{
     },
     delta::{ResolvedMapDelta, ResolvedMapValue, StyleMeta, StyleMetaItem, TreeDiff, TreeDiffItem},
     encoding::export_fast_updates_in_range,
-    event::{Diff, DocDiff, ListDeltaMeta, TextDiff},
+    event::{Diff, DocDiff, TextDiff},
     handler::{Handler, ValueOrHandler},
     id::{Counter, PeerID, ID},
     lock::LoroMutexGuard,
@@ -178,12 +178,7 @@ impl crate::LoroDoc {
     #[inline]
     pub fn renew_txn_if_auto_commit(&self, options: Option<CommitOptions>) {
         if self.auto_commit.load(std::sync::atomic::Ordering::Acquire) && self.can_edit() {
-            let mut self_txn = self.txn.lock();
-            if self_txn.is_some() {
-                return;
-            }
-
-            *self_txn = self.auto_commit_txn(options);
+            self._renew_txn_if_auto_commit_with_guard(options, self.txn.lock());
         }
     }
 
@@ -237,6 +232,64 @@ pub struct Transaction {
     budget_scope_linear_bytes: u64,
     /// The inverse of each op, for undo managers; see [`LocalInverseRecorder`].
     local_inverse: LocalInverseRecorder,
+    /// Set while an undo/redo step writes into this transaction; see
+    /// [`RestoreRecorder`].
+    restores: Option<Box<RestoreRecorder>>,
+}
+
+/// The earlier ops whose value and position the next op of an undo/redo step
+/// writes back (context/undo-log.md, "Provenance on restore"). One op can
+/// restore both: an insert into a movable list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Restores {
+    pub(crate) value: Option<IdLp>,
+    pub(crate) position: Option<IdLp>,
+}
+
+impl Restores {
+    pub(crate) fn value(op: Option<IdLp>) -> Self {
+        Self {
+            value: op,
+            position: None,
+        }
+    }
+
+    pub(crate) fn position(op: Option<IdLp>) -> Self {
+        Self {
+            value: None,
+            position: op,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.value.is_none() && self.position.is_none()
+    }
+}
+
+/// Rule 2 of undo (context/undo-log.md, "Which ops an undo may revert"): a
+/// value an undo/redo restored keeps its original writer.
+///
+/// What is recorded: `(new op, the op whose value or position it restores)`.
+///
+/// When: only while an undo/redo step writes into this transaction
+/// ([`Transaction::record_restores`]), and only when an op is emitted. The
+/// writer announces what its next op restores ([`Transaction::set_restores`]),
+/// and [`Transaction::apply_local_op`] logs it for the op it emits. A write
+/// that emits nothing (the value is already there) records nothing, and a
+/// rolled-back batch takes its records with it. The step moves the log into
+/// `undo::provenance::Provenance` after it succeeded.
+///
+/// Why: the restoring op is this peer's, and would otherwise look like this
+/// peer's own write to every later undo/redo step.
+#[derive(Debug, Default)]
+struct RestoreRecorder {
+    next: Option<Restores>,
+    log: Vec<(IdLp, Restores)>,
+    /// Per tree node the step puts back (as its diff names the node): the op
+    /// whose placement that restores. A tree diff item does not carry it, so
+    /// the step hands it over up front and the tree handler announces it per
+    /// node.
+    tree_placements: FxHashMap<TreeID, IdLp>,
 }
 
 #[derive(Debug)]
@@ -252,6 +305,8 @@ enum RecordedOp {
         diff: Diff,
         /// For a map op, its key and the value it wrote.
         map_written: Option<(InternalString, Option<LoroValue>)>,
+        /// For a tree op: what its inverse item does to the node.
+        tree: crate::undo::tree_revive::Note,
     },
     /// A movable-list op: what its identity undo plan reads. Its positional
     /// inverse is built from it when used.
@@ -266,32 +321,6 @@ enum RecordedOp {
 }
 
 impl RecordedOp {
-    fn try_merge(&mut self, next: &Self) -> bool {
-        let (
-            Self::CompactInsert {
-                container,
-                pos,
-                len,
-            },
-            Self::CompactInsert {
-                container: next_container,
-                pos: next_pos,
-                len: next_len,
-            },
-        ) = (self, next)
-        else {
-            return false;
-        };
-        if container != next_container || *next_pos < *pos || *next_pos > pos.saturating_add(*len) {
-            return false;
-        }
-        let Some(merged_len) = len.checked_add(*next_len) else {
-            return false;
-        };
-        *len = merged_len;
-        true
-    }
-
     /// What the record holds, for the transaction's memory estimate.
     fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -303,10 +332,9 @@ impl RecordedOp {
                     diff.estimated_bytes()
                         + map_written.as_ref().map_or(0, |(key, value)| {
                             key.len()
-                                + value.as_ref().map_or(0, |v| {
-                                    v.estimated_heap_bytes()
-                                        .saturating_sub(std::mem::size_of::<LoroValue>())
-                                })
+                                + value
+                                    .as_ref()
+                                    .map_or(0, LoroValue::estimated_extra_heap_bytes)
                         })
                 }
                 RecordedOp::Movable(record) => record.estimated_bytes(),
@@ -328,15 +356,9 @@ enum LocalInverseRecorder {
     /// No undo manager; or an op whose inverse is not recorded (or a rolled
     /// back batch), so undo checks the document out for this commit.
     Off,
-    /// Undo manager active; waiting for the first recorded op.
-    Empty,
-    /// Fast inline state for a single (or coalesced) compact Text/List insertion
-    /// without allocating a `Vec<RecordedOp>`.
-    SingleCompact {
-        container: ContainerIdx,
-        pos: u32,
-        len: u32,
-    },
+    /// Fast state for zero or more coalescing Text/List insertions without
+    /// allocating a `Vec<RecordedOp>` (single container stays inline).
+    Compact(crate::undo::CompactInserts<ContainerIdx>),
     /// Each op's inverse; see [`RecordedOp`]. `bytes`: their estimated size,
     /// counted in the transaction's uncommitted bytes.
     Recording { ops: Vec<RecordedOp>, bytes: usize },
@@ -345,71 +367,58 @@ enum LocalInverseRecorder {
 impl LocalInverseRecorder {
     #[inline]
     fn is_active(&self) -> bool {
-        matches!(
-            self,
-            Self::Empty | Self::SingleCompact { .. } | Self::Recording { .. }
-        )
+        matches!(self, Self::Compact(_) | Self::Recording { .. })
     }
 
     fn push(&mut self, op: RecordedOp) {
         match self {
-            Self::Empty => {
+            Self::Compact(inserts) => {
                 if let RecordedOp::CompactInsert {
                     container,
                     pos,
                     len,
                 } = op
                 {
-                    *self = Self::SingleCompact {
-                        container,
-                        pos,
-                        len,
-                    };
-                } else {
-                    let bytes = op.estimated_bytes();
-                    *self = Self::Recording {
-                        ops: vec![op],
-                        bytes,
-                    };
+                    if inserts.try_push_coalescing(container, pos, len) {
+                        return;
+                    }
                 }
+                let mut ops: Vec<RecordedOp> = inserts
+                    .as_slice()
+                    .iter()
+                    .map(|e| RecordedOp::CompactInsert {
+                        container: e.cid,
+                        pos: e.pos,
+                        len: e.len,
+                    })
+                    .collect();
+                let bytes = ops.len() * std::mem::size_of::<RecordedOp>() + op.estimated_bytes();
+                ops.push(op);
+                *self = Self::Recording { ops, bytes };
             }
-            Self::SingleCompact {
-                container,
-                pos,
-                len,
-            } => {
+            Self::Recording { ops, bytes } => {
                 if let RecordedOp::CompactInsert {
-                    container: next_container,
-                    pos: next_pos,
-                    len: next_len,
-                } = &op
+                    container,
+                    pos,
+                    len,
+                } = op
                 {
-                    if *container == *next_container
-                        && *next_pos >= *pos
-                        && *next_pos <= pos.saturating_add(*len)
+                    if let Some(RecordedOp::CompactInsert {
+                        container: last_c,
+                        pos: last_pos,
+                        len: last_len,
+                    }) = ops.last_mut()
                     {
-                        if let Some(merged_len) = len.checked_add(*next_len) {
-                            *len = merged_len;
-                            return;
+                        if *last_c == container && last_pos.checked_add(*last_len) == Some(pos) {
+                            if let Some(new_len) = last_len.checked_add(len) {
+                                *last_len = new_len;
+                                return;
+                            }
                         }
                     }
                 }
-                let first = RecordedOp::CompactInsert {
-                    container: *container,
-                    pos: *pos,
-                    len: *len,
-                };
-                let bytes = first.estimated_bytes() + op.estimated_bytes();
-                *self = Self::Recording {
-                    ops: vec![first, op],
-                    bytes,
-                };
-            }
-            Self::Recording { ops, bytes } => {
-                if !ops.last_mut().is_some_and(|last| last.try_merge(&op)) {
-                    *bytes += op.estimated_bytes();
-                    ops.push(op);
-                }
+                *bytes += op.estimated_bytes();
+                ops.push(op);
             }
             Self::Unknown | Self::Off => {}
         }
@@ -524,6 +533,14 @@ pub(super) enum EventHint {
     },
     // use vec because we could bring back some node that has children
     Tree(SmallVec<[TreeDiffItem; 1]>),
+    /// A deleted node moved back by `apply_diff` (undo, redo, `revert_to`): `Create`s for
+    /// the node and its subtree, then the full state of each metadata map and the
+    /// containers it holds, read when the op was made. Remote peers get the same from
+    /// `trigger_on_new_container`; see context/tree-events.md.
+    TreeRevive {
+        items: Vec<TreeDiffItem>,
+        contents: Vec<(ContainerIdx, Diff)>,
+    },
     MarkEnd,
     #[cfg(feature = "counter")]
     Counter(f64),
@@ -541,6 +558,7 @@ impl generic_btree::rle::HasLength for EventHint {
             EventHint::DeleteList(d) => d.len(),
             EventHint::Map { .. } => 1,
             EventHint::Tree(_) => 1,
+            EventHint::TreeRevive { .. } => 1,
             EventHint::MarkEnd => 1,
             EventHint::Move { .. } => 1,
             EventHint::SetList { .. } => 1,
@@ -621,6 +639,20 @@ impl generic_btree::rle::Mergeable for EventHint {
     }
 }
 
+macro_rules! impl_txn_container_getters {
+    ($(($fn_name:ident, $kind:ident, $handler:ident, $into_fn:ident)),* $(,)?) => {
+        $(
+            /// id can be a str, ContainerID, or ContainerIdRaw.
+            /// if it's str it will use Root container, which will not be None
+            pub fn $fn_name<I: IntoContainerId>(&self, id: I) -> $handler {
+                self.get_handler_of(id, ContainerType::$kind)
+                    .$into_fn()
+                    .unwrap()
+            }
+        )*
+    };
+}
+
 impl Transaction {
     #[inline]
     pub fn new(doc: Arc<LoroDocInner>) -> LoroResult<Self> {
@@ -675,7 +707,56 @@ impl Transaction {
             doc_budget_limit: None,
             budget_scope_linear_bytes: crate::memory::wasm_linear_memory_bytes(),
             local_inverse: LocalInverseRecorder::Unknown,
+            restores: None,
         })
+    }
+
+    /// Start recording what this transaction's ops restore, for an undo/redo
+    /// step. `tree_placements`: see [`Self::tree_restores`].
+    pub(crate) fn record_restores(&mut self, tree_placements: FxHashMap<TreeID, IdLp>) {
+        self.restores
+            .get_or_insert_with(Default::default)
+            .tree_placements = tree_placements;
+    }
+
+    /// What a move or creation of `node` restores in the recording step.
+    pub(crate) fn tree_restores(&self, node: TreeID) -> Option<Restores> {
+        let by = self.restores.as_ref()?.tree_placements.get(&node)?;
+        Some(Restores::position(Some(*by)))
+    }
+
+    /// Announce what the next op restores, or with `None` that the write is
+    /// over. Ignored unless an undo/redo step records ([`Self::record_restores`]).
+    pub(crate) fn set_restores(&mut self, restores: Option<Restores>) {
+        if let Some(recorder) = &mut self.restores {
+            recorder.next = restores.filter(|r| !r.is_empty());
+        }
+    }
+
+    /// Run `write`; the first op it emits restores `restores`.
+    pub(crate) fn with_restores<R>(
+        &mut self,
+        restores: Restores,
+        write: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.set_restores(Some(restores));
+        let ans = write(self);
+        self.set_restores(None);
+        ans
+    }
+
+    /// Record that `written`, an op this transaction already holds, restores
+    /// `restores`. For ops written through a diff, whose ids are read back.
+    pub(crate) fn push_restore(&mut self, written: IdLp, restores: Restores) {
+        if let Some(recorder) = &mut self.restores {
+            recorder.log.push((written, restores));
+        }
+    }
+
+    /// End the recording and return `(op, what it restores)` for each
+    /// recorded op.
+    pub(crate) fn take_restore_log(&mut self) -> Vec<(IdLp, Restores)> {
+        self.restores.take().map_or_else(Vec::new, |r| r.log)
     }
 
     pub fn set_origin(&mut self, origin: InternalString) {
@@ -740,6 +821,7 @@ impl Transaction {
                             state.abort_txn();
                             state.clear_local_rollback_stack();
                             drop(state);
+                            doc.cleanup_rollback_transient_caches(&budget_err);
                             doc.refresh_cached_doc_bytes_unlocked();
                             return Err(budget_err);
                         }
@@ -764,12 +846,77 @@ impl Transaction {
         self._commit(panic, take_events_for_caller)
     }
 
+    fn build_change(
+        &mut self,
+        ops: RleVec<[Op; 1]>,
+        deps: Frontiers,
+        default_timestamp: &mut dyn FnMut() -> Timestamp,
+    ) -> Change {
+        Change {
+            lamport: self.start_lamport,
+            ops,
+            deps,
+            id: ID::new(self.peer, self.start_counter),
+            timestamp: self
+                .latest_timestamp
+                .max(self.timestamp.unwrap_or_else(default_timestamp)),
+            commit_msg: take(&mut self.msg),
+        }
+    }
+
+    fn take_events_if(state: &mut DocState, take: bool) -> Vec<DocDiff> {
+        if take {
+            state.take_events()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn translate_mergeable_for_container(
+        arena: &SharedArena,
+        container: ContainerIdx,
+        key: &str,
+        value: LoroValue,
+    ) -> LoroValue {
+        match arena.idx_to_id(container) {
+            Some(id) => loro_common::translate_mergeable_marker_value(&id, key, value),
+            None => value,
+        }
+    }
+
+    fn finish_post_commit(
+        &self,
+        doc: &LoroDoc,
+        emit_here: bool,
+        events: Vec<DocDiff>,
+        local_update: Option<Vec<u8>>,
+    ) -> PostCommit {
+        let post_commit = PostCommit {
+            events,
+            local_update,
+        };
+        if emit_here {
+            if doc.has_post_commit_work(&post_commit.events, self.id_span()) {
+                // Not under this thread's transaction lock. Another thread may hold it: a
+                // manual transaction commits without it.
+                debug_assert!(doc.txn.can_lock_in_this_thread());
+                doc.emit_post_commit(post_commit, self.id_span());
+            }
+            PostCommit::default()
+        } else {
+            post_commit
+        }
+    }
+
     /// A pre-commit callback that panics is user code panicking in the middle
     /// of a commit: the change is already applied to the state and the op log
     /// holds it as uncommitted. The commit is finished as if the callback had
     /// returned, and its panic is put in `panic` to be raised once no doc lock
     /// is held.
-    #[tracing::instrument(level = "debug", skip(self, panic))]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        tracing::instrument(level = "debug", skip(self, panic))
+    )]
     fn _commit(
         &mut self,
         panic: &mut DeferredPanic,
@@ -786,37 +933,15 @@ impl Transaction {
         self.rollback_scopes.clear();
         self.budget_base_scope = None;
         let emit_here = std::mem::replace(&mut self.emit_on_commit, false);
+        let doc_ref = LoroDoc::borrow_from_inner(&doc);
         if self.local_ops.is_empty() {
             let mut state = doc.state.lock();
             state.abort_txn();
             state.clear_local_rollback_stack();
-            let events = if take_events_for_caller || emit_here {
-                state.take_events()
-            } else {
-                Vec::new()
-            };
+            let events = Self::take_events_if(&mut state, take_events_for_caller || emit_here);
             drop(state);
-            if emit_here {
-                let doc_ref = LoroDoc::borrow_from_inner(&doc);
-                if doc_ref.has_post_commit_work(&events, self.id_span()) {
-                    debug_assert!(doc.txn.can_lock_in_this_thread());
-                    doc_ref.emit_post_commit(
-                        PostCommit {
-                            events,
-                            local_update: None,
-                        },
-                        self.id_span(),
-                    );
-                }
-                return Ok((Some(self.take_options()), PostCommit::default()));
-            }
-            return Ok((
-                Some(self.take_options()),
-                PostCommit {
-                    events,
-                    local_update: None,
-                },
-            ));
+            let post_commit = self.finish_post_commit(doc_ref, emit_here, events, None);
+            return Ok((Some(self.take_options()), post_commit));
         }
 
         let ops = std::mem::take(&mut self.local_ops);
@@ -825,17 +950,9 @@ impl Transaction {
         let has_pre_commit = !doc.pre_commit_subs.inner().is_empty_fast();
 
         let (mut oplog, mut state, change) = if has_pre_commit {
-            let change = Change {
-                lamport: self.start_lamport,
-                ops,
-                deps,
-                id: ID::new(self.peer, self.start_counter),
-                timestamp: self.latest_timestamp.max(
-                    self.timestamp
-                        .unwrap_or_else(|| doc.oplog.lock().get_timestamp_for_next_txn()),
-                ),
-                commit_msg: take(&mut self.msg),
-            };
+            let change = self.build_change(ops, deps, &mut || {
+                doc.oplog.lock().get_timestamp_for_next_txn()
+            });
             let change_meta = ChangeMeta::from_change(&change);
             {
                 // add change to uncommit field of oplog
@@ -871,21 +988,11 @@ impl Transaction {
         } else {
             let oplog = doc.oplog.lock();
             let state = doc.state.lock();
-            let timestamp = self.latest_timestamp.max(
-                self.timestamp
-                    .unwrap_or_else(|| oplog.get_timestamp_for_next_txn()),
-            );
-            let change = Change {
-                lamport: self.start_lamport,
-                ops,
-                deps,
-                id: ID::new(self.peer, self.start_counter),
-                timestamp,
-                commit_msg: take(&mut self.msg),
-            };
+            let change = self.build_change(ops, deps, &mut || oplog.get_timestamp_for_next_txn());
             (oplog, state, change)
         };
 
+        state.sync_subscriber_recording();
         let diff = if state.is_recording() {
             Some(change_to_diff(
                 &change,
@@ -897,6 +1004,8 @@ impl Transaction {
         };
 
         let last_id = change.id_last();
+        // The state's version when the transaction began.
+        let txn_start = change.deps.clone();
         let change_deps = self.local_inverse.is_active().then(|| change.deps.clone());
         let encode_update =
             (emit_here || take_events_for_caller) && !doc.local_update_subs.inner().is_empty_fast();
@@ -912,19 +1021,15 @@ impl Transaction {
         };
 
         let local_inverse = match std::mem::take(&mut self.local_inverse) {
-            LocalInverseRecorder::SingleCompact {
-                container,
-                pos,
-                len,
-            } if diff.is_some() => build_compact_local_inverse(
-                container,
-                pos,
-                len,
-                self.id_span(),
-                change_deps.unwrap(),
-                &state.arena,
-            )
-            .map(Arc::new),
+            LocalInverseRecorder::Compact(inserts) if diff.is_some() && !inserts.is_empty() => {
+                build_compact_local_inverse(
+                    inserts.as_slice(),
+                    self.id_span(),
+                    change_deps.unwrap(),
+                    &state.arena,
+                )
+                .map(Arc::new)
+            }
             LocalInverseRecorder::Recording { ops, .. } if diff.is_some() => {
                 build_local_inverse(ops, self.id_span(), change_deps.unwrap(), &mut state)
                     .map(Arc::new)
@@ -932,6 +1037,7 @@ impl Transaction {
             _ => None,
         };
         state.commit_txn(
+            &txn_start,
             Frontiers::from_id(last_id),
             diff.map(|arr| InternalDocDiff {
                 local_inverse,
@@ -951,38 +1057,12 @@ impl Transaction {
                 new_version: Cow::Borrowed(oplog.frontiers()),
             }),
         );
-        let events = if take_events_for_caller || emit_here {
-            state.take_events()
-        } else {
-            Vec::new()
-        };
+        let events = Self::take_events_if(&mut state, take_events_for_caller || emit_here);
         drop(state);
         drop(oplog);
-        let doc_ref = LoroDoc::borrow_from_inner(&doc);
-        if emit_here {
-            if doc_ref.has_post_commit_work(&events, self.id_span()) {
-                // Not under this thread's transaction lock. Another thread may hold it: a
-                // manual transaction commits without it.
-                debug_assert!(doc.txn.can_lock_in_this_thread());
-                doc_ref.emit_post_commit(
-                    PostCommit {
-                        events,
-                        local_update,
-                    },
-                    self.id_span(),
-                );
-            }
-            doc_ref.on_commit_completed();
-            return Ok((None, PostCommit::default()));
-        }
+        let post_commit = self.finish_post_commit(doc_ref, emit_here, events, local_update);
         doc_ref.on_commit_completed();
-        Ok((
-            None,
-            PostCommit {
-                events,
-                local_update,
-            },
-        ))
+        Ok((None, post_commit))
     }
 
     pub(crate) fn estimated_uncommitted_bytes(&self) -> usize {
@@ -996,7 +1076,14 @@ impl Transaction {
                 .map(|v| v.capacity() * std::mem::size_of::<EventHint>())
                 .sum::<usize>();
         let inverse_bytes = match &self.local_inverse {
-            LocalInverseRecorder::SingleCompact { .. } => std::mem::size_of::<RecordedOp>(),
+            LocalInverseRecorder::Compact(inserts) => {
+                let inline_bytes = if inserts.is_empty() {
+                    0
+                } else {
+                    std::mem::size_of::<crate::undo::CompactInsert<ContainerIdx>>()
+                };
+                inline_bytes.saturating_add(inserts.estimated_heap_bytes_with(|_| 0))
+            }
             LocalInverseRecorder::Recording { ops, bytes } => {
                 let spare = ops.capacity().saturating_sub(ops.len());
                 bytes.saturating_add(spare.saturating_mul(std::mem::size_of::<RecordedOp>()))
@@ -1075,6 +1162,10 @@ impl Transaction {
             self.local_inverse = LocalInverseRecorder::Off;
         }
         let scope = self.rollback_scopes.pop().unwrap();
+        if let Some(recorder) = &mut self.restores {
+            recorder.next = None;
+            recorder.log.retain(|(op, _)| op.lamport < scope.lamport);
+        }
         if self.budget_base_scope == Some(id) {
             self.budget_base_scope = None;
         }
@@ -1212,7 +1303,7 @@ impl Transaction {
                 .load(std::sync::atomic::Ordering::Acquire)
                 > 0;
             self.local_inverse = if has_undo {
-                LocalInverseRecorder::Empty
+                LocalInverseRecorder::Compact(Default::default())
             } else {
                 LocalInverseRecorder::Off
             };
@@ -1231,14 +1322,12 @@ impl Transaction {
             } = &event
             {
                 if let Some(current) = state.get_map_value_by_key(container, key.as_ref()) {
-                    let translated = match state.arena.idx_to_id(container) {
-                        Some(id) => loro_common::translate_mergeable_marker_value(
-                            &id,
-                            key.as_ref(),
-                            current,
-                        ),
-                        None => current,
-                    };
+                    let translated = Self::translate_mergeable_for_container(
+                        &state.arena,
+                        container,
+                        key.as_ref(),
+                        current,
+                    );
                     if &translated == new_value {
                         return Ok(());
                     }
@@ -1261,6 +1350,13 @@ impl Transaction {
             .is_active()
             .then(|| local_op_inverse(&mut state, container, &raw_op, &event, &doc.inner));
         state.apply_local_op(&raw_op, &op)?;
+        if let Some(recorder) = &mut self.restores {
+            if let Some(restores) = recorder.next.take() {
+                recorder
+                    .log
+                    .push((IdLp::new(self.peer, self.next_lamport), restores));
+            }
+        }
         if let Some(inverse) = inverse {
             let inverse = match inverse {
                 // An op on a list's elements does not change whether the list
@@ -1311,8 +1407,8 @@ impl Transaction {
             event.rle_len(),
             op.atom_len(),
             "event:{:#?} \nop:{:#?}",
-            &event,
-            &op
+            event,
+            op
         );
 
         let container_hints = self.event_hints.entry(container).or_default();
@@ -1338,41 +1434,17 @@ impl Transaction {
         Ok(())
     }
 
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    pub fn get_text<I: IntoContainerId>(&self, id: I) -> TextHandler {
-        let id = id.into_container_id(&self.arena, ContainerType::Text);
+    fn get_handler_of<I: IntoContainerId>(&self, id: I, kind: ContainerType) -> Handler {
+        let id = id.into_container_id(&self.arena, kind);
         Handler::new_attached(id, LoroDoc::from_inner(self.doc.upgrade().unwrap()))
-            .into_text()
-            .unwrap()
     }
 
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    pub fn get_list<I: IntoContainerId>(&self, id: I) -> ListHandler {
-        let id = id.into_container_id(&self.arena, ContainerType::List);
-        Handler::new_attached(id, LoroDoc::from_inner(self.doc.upgrade().unwrap()))
-            .into_list()
-            .unwrap()
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    pub fn get_map<I: IntoContainerId>(&self, id: I) -> MapHandler {
-        let id = id.into_container_id(&self.arena, ContainerType::Map);
-        Handler::new_attached(id, LoroDoc::from_inner(self.doc.upgrade().unwrap()))
-            .into_map()
-            .unwrap()
-    }
-
-    /// id can be a str, ContainerID, or ContainerIdRaw.
-    /// if it's str it will use Root container, which will not be None
-    pub fn get_tree<I: IntoContainerId>(&self, id: I) -> TreeHandler {
-        let id = id.into_container_id(&self.arena, ContainerType::Tree);
-        Handler::new_attached(id, LoroDoc::from_inner(self.doc.upgrade().unwrap()))
-            .into_tree()
-            .unwrap()
-    }
+    impl_txn_container_getters!(
+        (get_text, Text, TextHandler, into_text),
+        (get_list, List, ListHandler, into_list),
+        (get_map, Map, MapHandler, into_map),
+        (get_tree, Tree, TreeHandler, into_tree),
+    );
     pub fn next_id(&self) -> ID {
         ID {
             peer: self.peer,
@@ -1420,7 +1492,10 @@ impl Transaction {
 }
 
 impl Drop for Transaction {
-    #[tracing::instrument(level = "debug", skip(self))]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        tracing::instrument(level = "debug", skip(self))
+    )]
     fn drop(&mut self) {
         if !self.finished {
             // TODO: should we abort here or commit here?
@@ -1557,11 +1632,10 @@ fn change_to_diff(
                     // know what the events should be
                 } => ans.push(TxnContainerDiff {
                     idx: container_idx,
-                    diff: Diff::Text(
-                        DeltaRopeBuilder::new()
-                            .retain(span.start() as usize, Default::default())
-                            .delete(span.len())
-                            .build(),
+                    diff: crate::undo::compact_insert_to_diff(
+                        ContainerType::Text,
+                        span.start() as usize,
+                        span.len(),
                     ),
                 }),
                 EventHint::InsertList { pos, .. } => {
@@ -1587,26 +1661,24 @@ fn change_to_diff(
                         index += len;
                     }
                 }
-                EventHint::DeleteList(s) => {
-                    ans.push(TxnContainerDiff {
-                        idx: container_idx,
-                        diff: Diff::List(
-                            DeltaRopeBuilder::new()
-                                .retain(s.start() as usize, Default::default())
-                                .delete(s.len())
-                                .build(),
-                        ),
-                    });
-                }
+                EventHint::DeleteList(s) => ans.push(TxnContainerDiff {
+                    idx: container_idx,
+                    diff: crate::undo::compact_insert_to_diff(
+                        ContainerType::List,
+                        s.start() as usize,
+                        s.len(),
+                    ),
+                }),
                 EventHint::Map { key, value } => {
                     // Mirror `MapState::apply_diff_and_convert`: a marker write surfaces to
                     // subscribers as the deterministic Container, not the raw binary value.
-                    let parent_id = doc.arena.idx_to_id(container_idx);
-                    let value = value.map(|v| match parent_id.as_ref() {
-                        Some(pid) => {
-                            loro_common::translate_mergeable_marker_value(pid, key.as_ref(), v)
-                        }
-                        None => v,
+                    let value = value.map(|v| {
+                        Transaction::translate_mergeable_for_container(
+                            &doc.arena,
+                            container_idx,
+                            key.as_ref(),
+                            v,
+                        )
                     });
                     ans.push(TxnContainerDiff {
                         idx: container_idx,
@@ -1627,40 +1699,34 @@ fn change_to_diff(
                         diff: Diff::Tree(diff),
                     });
                 }
-                EventHint::Move { from, to, value } => {
-                    let mut a = DeltaRopeBuilder::new()
-                        .retain(from as usize, Default::default())
-                        .delete(1)
-                        .build();
-                    a.compose(
-                        &DeltaRopeBuilder::new()
-                            .retain(to as usize, Default::default())
-                            .insert(
-                                ArrayVec::from([ValueOrHandler::from_value(value, &doc)]),
-                                ListDeltaMeta { from_move: true },
-                            )
-                            .build(),
+                EventHint::TreeRevive { items, contents } => {
+                    let mut diff = TreeDiff::default();
+                    diff.diff.extend(items);
+                    ans.push(TxnContainerDiff {
+                        idx: container_idx,
+                        diff: Diff::Tree(diff),
+                    });
+                    ans.extend(
+                        contents
+                            .into_iter()
+                            .map(|(idx, diff)| TxnContainerDiff { idx, diff }),
                     );
-                    ans.push(TxnContainerDiff {
-                        idx: container_idx,
-                        diff: Diff::List(a),
-                    });
                 }
-                EventHint::SetList { index, value } => {
-                    ans.push(TxnContainerDiff {
-                        idx: container_idx,
-                        diff: Diff::List(
-                            DeltaRopeBuilder::new()
-                                .retain(index, Default::default())
-                                .delete(1)
-                                .insert(
-                                    ArrayVec::from([ValueOrHandler::from_value(value, &doc)]),
-                                    Default::default(),
-                                )
-                                .build(),
-                        ),
-                    });
-                }
+                EventHint::Move { from, to, value } => ans.push(TxnContainerDiff {
+                    idx: container_idx,
+                    diff: Diff::List(crate::undo::movable_list::list_move_delta(
+                        from as usize,
+                        to as usize,
+                        ValueOrHandler::from_value(value, &doc),
+                    )),
+                }),
+                EventHint::SetList { index, value } => ans.push(TxnContainerDiff {
+                    idx: container_idx,
+                    diff: Diff::List(crate::undo::movable_list::list_set_delta(
+                        index,
+                        ValueOrHandler::from_value(value, &doc),
+                    )),
+                }),
                 EventHint::MarkEnd => {
                     // do nothing
                 }
@@ -1706,7 +1772,9 @@ fn op_matches_hint(op: &Op, hint: &EventHint) -> bool {
                 | (InnerListOp::Set { .. }, EventHint::SetList { .. })
         ),
         InnerContent::Map(_) => matches!(hint, EventHint::Map { .. }),
-        InnerContent::Tree(_) => matches!(hint, EventHint::Tree(_)),
+        InnerContent::Tree(_) => {
+            matches!(hint, EventHint::Tree(_) | EventHint::TreeRevive { .. })
+        }
         #[cfg(feature = "counter")]
         InnerContent::Future(crate::op::FutureInnerContent::Counter(_)) => {
             matches!(hint, EventHint::Counter(_))
@@ -1715,59 +1783,24 @@ fn op_matches_hint(op: &Op, hint: &EventHint) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{cursor::PosType, version::Frontiers};
-
-    #[test]
-    fn txn_creation_rolls_back_in_txn_after_peer_conflict() {
-        let doc = LoroDoc::new();
-        doc.set_detached_editing(true);
-        doc.set_peer_id(7).unwrap();
-
-        let text = doc.get_text("text");
-        let mut txn = doc.txn().unwrap();
-        text.insert_with_txn(&mut txn, 0, "a", PosType::Unicode)
-            .unwrap();
-        txn.commit().unwrap();
-
-        doc.checkout(&Frontiers::default()).unwrap();
-        doc.set_peer_id(7).unwrap();
-
-        let err = doc
-            .txn()
-            .expect_err("stale detached frontiers should reject reusing the same peer");
-        assert!(matches!(
-            err,
-            LoroError::ConcurrentOpsWithSamePeerID { peer: 7, .. }
-        ));
-        assert!(!doc.app_state().lock().is_in_txn());
-    }
-}
-
 fn build_compact_local_inverse(
-    container: ContainerIdx,
-    pos: u32,
-    len: u32,
+    entries: &[crate::undo::CompactInsert<ContainerIdx>],
     span: IdSpan,
     deps: Frontiers,
     arena: &SharedArena,
 ) -> Option<crate::undo::LocalInverse> {
-    let cid = arena.idx_to_id(container)?;
-    if cid.is_mergeable() {
-        return None;
+    let mut compact_inserts = crate::undo::CompactInserts::None;
+    for entry in entries {
+        let cid = arena.idx_to_id(entry.cid)?;
+        if cid.is_mergeable() {
+            return None;
+        }
+        if !crate::undo::created_in(&cid, span) {
+            compact_inserts.push(cid, entry.pos, entry.len);
+        }
     }
-    let compact_insert = (!crate::undo::created_in(&cid, span)).then_some((cid, pos, len));
     Some(crate::undo::LocalInverse::new(
-        crate::undo::CommitInverse {
-            span,
-            diff: crate::undo::DiffBatch::default(),
-            compact_insert,
-            map_values_after: FxHashMap::default(),
-            movable: Vec::new(),
-            counter_ops: Vec::new(),
-        },
+        crate::undo::CommitInverse::compact(span, compact_inserts),
         deps,
     ))
 }
@@ -1781,14 +1814,6 @@ fn build_local_inverse(
     state: &mut DocState,
 ) -> Option<crate::undo::LocalInverse> {
     let arena = state.arena.clone();
-    if let [RecordedOp::CompactInsert {
-        container,
-        pos,
-        len,
-    }] = ops.as_slice()
-    {
-        return build_compact_local_inverse(*container, *pos, *len, span, deps, &arena);
-    }
     let single_op = ops.len() == 1;
     let mut cids: FxHashMap<ContainerIdx, loro_common::ContainerID> = FxHashMap::default();
     let mut cid_of = |idx: ContainerIdx| {
@@ -1809,6 +1834,7 @@ fn build_local_inverse(
     let mut movable: Vec<crate::undo::movable_list::RecordedInverse> = Vec::new();
     #[allow(unused_mut)]
     let mut counter_ops: Vec<(loro_common::ContainerID, f64)> = Vec::new();
+    let mut tree_marks = crate::undo::tree_revive::Marks::default();
     let mut inverses =
         smallvec::SmallVec::<[(loro_common::ContainerID, Diff); 1]>::with_capacity(ops.len());
     for op in ops {
@@ -1819,32 +1845,24 @@ fn build_local_inverse(
                 len,
             } => {
                 let cid = cid_of(container);
-                let op_diff = match cid.container_type() {
-                    ContainerType::Text => Diff::Text(
-                        DeltaRopeBuilder::new()
-                            .retain(pos as usize, Default::default())
-                            .delete(len as usize)
-                            .build(),
-                    ),
-                    ContainerType::List => Diff::List(
-                        DeltaRopeBuilder::new()
-                            .retain(pos as usize, Default::default())
-                            .delete(len as usize)
-                            .build(),
-                    ),
-                    _ => unreachable!("CompactInsert only records Text and List insertions"),
-                };
+                let op_diff = crate::undo::compact_insert_to_diff(
+                    cid.container_type(),
+                    pos as usize,
+                    len as usize,
+                );
                 inverses.push((cid, op_diff));
             }
             RecordedOp::Diff {
                 container,
                 diff,
                 map_written,
+                tree,
             } => {
                 let cid = cid_of(container);
                 if let Some((key, value)) = map_written {
                     map_values_after.insert((cid.clone(), key), value);
                 }
+                tree_marks.push(cid.clone(), tree);
                 inverses.push((cid, diff));
             }
             // One op per movable list, so its snapshots are those of the span's
@@ -1884,17 +1902,19 @@ fn build_local_inverse(
         let idx = arena.id_to_idx(&record.cid)?;
         record.refresh_after(state.container_state_mut(idx).as_movable_list_state()?);
     }
-    let mut commit = crate::undo::CommitInverse {
+    let mut commit = crate::undo::CommitInverse::general(
         span,
-        diff,
-        compact_insert: None,
-        map_values_after,
-        movable,
-        counter_ops,
-    };
+        crate::undo::GeneralCommitInverse {
+            diff,
+            map_values_after,
+            movable,
+            counter_ops,
+            tree: tree_marks,
+        },
+    );
     // One op's delta is built normalized; only composing splits items.
     commit.finish(!single_op);
-    if commit.diff.has_mixed_text_edits() {
+    if commit.has_mixed_text_edits() {
         return None;
     }
     Some(crate::undo::LocalInverse::new(commit, deps))
@@ -1941,7 +1961,7 @@ fn local_op_inverse(
         }
         _ => {}
     }
-    let diff = local_op_inverse_diff(state, container, raw_op, hint, doc)?;
+    let (diff, tree) = local_op_inverse_diff(state, container, raw_op, hint, doc)?;
     let map_written = match hint {
         EventHint::Map { key, value } => Some((key.clone(), value.clone())),
         _ => None,
@@ -1950,6 +1970,7 @@ fn local_op_inverse(
         container,
         diff,
         map_written,
+        tree,
     })
 }
 
@@ -2007,14 +2028,22 @@ fn local_op_inverse_diff(
     raw_op: &RawOp,
     hint: &EventHint,
     doc: &Arc<LoroDocInner>,
+) -> Option<(Diff, crate::undo::tree_revive::Note)> {
+    if container.get_type() == ContainerType::Tree {
+        return tree_op_inverse(state, container, hint);
+    }
+    plain_op_inverse_diff(state, container, raw_op, hint, doc)
+        .map(|diff| (diff, Default::default()))
+}
+
+fn plain_op_inverse_diff(
+    state: &mut DocState,
+    container: ContainerIdx,
+    raw_op: &RawOp,
+    hint: &EventHint,
+    doc: &Arc<LoroDocInner>,
 ) -> Option<Diff> {
     match (container.get_type(), hint) {
-        (ContainerType::Text, EventHint::InsertText { pos, event_len, .. }) => Some(Diff::Text(
-            DeltaRopeBuilder::new()
-                .retain(*pos as usize, Default::default())
-                .delete(*event_len as usize)
-                .build(),
-        )),
         (ContainerType::Text, EventHint::DeleteText { span, .. }) => {
             let RawOpContent::List(crate::container::list::list_op::ListOp::Delete(del)) =
                 &raw_op.content
@@ -2026,6 +2055,7 @@ fn local_op_inverse_diff(
             let text = state
                 .container_state_mut(container)
                 .as_richtext_state_mut()?
+                .inner_mut()
                 .slice_delta(start, end, crate::cursor::PosType::Entity)
                 .ok()?;
             let mut delta: TextDiff = DeltaRopeBuilder::new()
@@ -2036,12 +2066,9 @@ fn local_op_inverse_diff(
             }
             Some(Diff::Text(delta))
         }
-        (ContainerType::List, EventHint::InsertList { len, pos }) => Some(Diff::List(
-            DeltaRopeBuilder::new()
-                .retain(*pos, Default::default())
-                .delete(*len as usize)
-                .build(),
-        )),
+        (ContainerType::List, EventHint::InsertList { len, pos }) => Some(
+            crate::undo::compact_insert_to_diff(ContainerType::List, *pos, *len as usize),
+        ),
         (ContainerType::List, EventHint::DeleteList(span)) => {
             let list = state.container_state_mut(container).as_list_state_mut()?;
             let start = span.start() as usize;
@@ -2086,22 +2113,40 @@ fn local_op_inverse_diff(
                 ResolvedMapDelta::new().with_entry(key.clone(), old),
             ))
         }
-        // A node created new, or moved between live parents. Deleting a node, or
-        // moving it out of a deleted parent, revives (or retires) a subtree and
-        // its metadata; those steps still check out.
-        (ContainerType::Tree, EventHint::Tree(items)) if items.len() == 1 => {
-            use crate::delta::TreeExternalDiff;
+        _ => None,
+    }
+}
+
+/// A tree op's inverse. A node created new becomes a `Delete`; a move between
+/// live parents a `Move` back; a deletion a `Create` at the node's place, which
+/// stands for the whole subtree: the deleted nodes keep their ids, metadata and
+/// children in the state, so nothing of them is copied here and undo moves the
+/// node back as it is (`undo::tree_revive`). The move that brings a deleted
+/// node back (an undo's or redo's own op) becomes a `Delete` again.
+fn tree_op_inverse(
+    state: &mut DocState,
+    container: ContainerIdx,
+    hint: &EventHint,
+) -> Option<(Diff, crate::undo::tree_revive::Note)> {
+    use crate::delta::TreeExternalDiff;
+    use crate::undo::tree_revive::{Note, Role};
+    let tree = state.container_state_mut(container).as_tree_state_mut()?;
+    let (target, action, role) = match hint {
+        EventHint::Tree(items) if items.len() == 1 => {
             let item = &items[0];
-            let tree = state.container_state_mut(container).as_tree_state_mut()?;
-            let action = match &item.action {
+            match &item.action {
                 TreeExternalDiff::Create { parent, index, .. } => {
                     if !tree.is_node_unexist(&item.target) {
                         return None;
                     }
-                    TreeExternalDiff::Delete {
-                        old_parent: *parent,
-                        old_index: *index,
-                    }
+                    (
+                        item.target,
+                        TreeExternalDiff::Delete {
+                            old_parent: *parent,
+                            old_index: *index,
+                        },
+                        None,
+                    )
                 }
                 TreeExternalDiff::Move {
                     parent,
@@ -2110,9 +2155,9 @@ fn local_op_inverse_diff(
                     old_index,
                     ..
                 } => {
-                    // Into a deleted parent the node is deleted too; undo then
-                    // revives it (a new node with its metadata), as a checkout
-                    // reports.
+                    // Into a deleted parent the node is deleted too, and out of
+                    // one it comes back with its subtree; those steps still
+                    // check out.
                     let into_deleted = match parent {
                         crate::TreeParentId::Node(p) => tree.is_node_deleted(p) != Some(false),
                         _ => false,
@@ -2123,50 +2168,100 @@ fn local_op_inverse_diff(
                     {
                         return None;
                     }
-                    TreeExternalDiff::Move {
-                        parent: *old_parent,
-                        index: *old_index,
-                        position: tree.get_position(&item.target)?,
-                        old_parent: *parent,
-                        old_index: *index,
-                    }
+                    (
+                        item.target,
+                        TreeExternalDiff::Move {
+                            parent: *old_parent,
+                            index: *old_index,
+                            position: tree.get_position(&item.target)?,
+                            old_parent: *parent,
+                            old_index: *index,
+                        },
+                        None,
+                    )
                 }
-                // A leaf with empty metadata comes back with one `Create`; a
-                // subtree or metadata would be revived with their full state.
                 TreeExternalDiff::Delete {
                     old_parent,
                     old_index,
                 } => {
                     if tree.parent(&item.target) != Some(*old_parent)
                         || tree.is_node_deleted(&item.target) != Some(false)
-                        || tree
-                            .children_num(&crate::TreeParentId::Node(item.target))
-                            .unwrap_or(0)
-                            > 0
                     {
                         return None;
                     }
-                    let position = tree.get_position(&item.target)?;
-                    let meta = item.target.associated_meta_container();
-                    if let Some(meta_idx) = state.arena.id_to_idx(&meta) {
-                        if !state.is_container_state_empty(meta_idx) {
-                            return None;
-                        }
-                    }
-                    TreeExternalDiff::Create {
-                        parent: *old_parent,
-                        index: *old_index,
-                        position,
-                    }
+                    (
+                        item.target,
+                        TreeExternalDiff::Create {
+                            parent: *old_parent,
+                            index: *old_index,
+                            position: tree.get_position(&item.target)?,
+                        },
+                        Some(Role::Revive(item.target)),
+                    )
                 }
-            };
-            let mut diff = TreeDiff::default();
-            diff.diff.push(TreeDiffItem {
-                target: item.target,
-                action,
-            });
-            Some(Diff::Tree(diff))
+            }
         }
-        _ => None,
+        // `TreeHandler::revive_for_apply_diff`: the first item is the node the
+        // op moved back, the rest its subtree.
+        EventHint::TreeRevive { items, .. } => {
+            let item = items.first()?;
+            let TreeExternalDiff::Create { parent, index, .. } = &item.action else {
+                return None;
+            };
+            if tree.is_node_deleted(&item.target) != Some(true) {
+                return None;
+            }
+            (
+                item.target,
+                TreeExternalDiff::Delete {
+                    old_parent: *parent,
+                    old_index: *index,
+                },
+                Some(Role::Retire(item.target)),
+            )
+        }
+        _ => return None,
+    };
+    // An item that puts the node back restores the placement it has now.
+    let placed_by = Some((
+        target,
+        match &action {
+            TreeExternalDiff::Delete { .. } => None,
+            _ => tree.get_last_move_idlp(&target),
+        },
+    ));
+    let mut diff = TreeDiff::default();
+    diff.diff.push(TreeDiffItem { target, action });
+    Some((Diff::Tree(diff), Note { role, placed_by }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cursor::PosType, version::Frontiers};
+
+    #[test]
+    fn txn_creation_rolls_back_in_txn_after_peer_conflict() {
+        let doc = LoroDoc::new();
+        doc.set_detached_editing(true);
+        doc.set_peer_id(7).unwrap();
+
+        let text = doc.get_text("text");
+        let mut txn = doc.txn().unwrap();
+        text.insert_with_txn(&mut txn, 0, "a", PosType::Unicode)
+            .unwrap();
+        txn.commit().unwrap();
+
+        doc.checkout(&Frontiers::default()).unwrap();
+        doc.set_peer_id(7).unwrap();
+
+        let err = doc
+            .txn()
+            .expect_err("stale detached frontiers should reject reusing the same peer");
+        assert!(matches!(
+            err,
+            LoroError::ConcurrentOpsWithSamePeerID { peer: 7, .. }
+        ));
+        assert!(!doc.app_state().lock().is_in_txn());
     }
 }

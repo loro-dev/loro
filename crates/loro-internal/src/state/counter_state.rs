@@ -1,11 +1,11 @@
 use std::sync::Weak;
 
-use loro_common::{ContainerID, LoroResult, LoroValue};
+use loro_common::{LoroResult, LoroValue};
 
 use crate::{
     configure::Configure,
     container::idx::ContainerIdx,
-    event::{Diff, Index, InternalDiff},
+    event::{Diff, InternalDiff},
     op::{Op, RawOp, RawOpContent},
     LoroDocInner,
 };
@@ -91,21 +91,6 @@ impl ContainerState for CounterState {
         LoroValue::Double(self.value)
     }
 
-    #[doc = " Get the index of the child container"]
-    #[allow(unused)]
-    fn get_child_index(&self, id: &ContainerID) -> Option<Index> {
-        None
-    }
-
-    #[allow(unused)]
-    fn get_child_containers(&self) -> Vec<ContainerID> {
-        vec![]
-    }
-
-    fn contains_child(&self, _id: &ContainerID) -> bool {
-        false
-    }
-
     fn fork(&self, _config: &Configure) -> Self {
         self.clone()
     }
@@ -119,7 +104,7 @@ mod snapshot {
     impl FastStateSnapshot for CounterState {
         fn encode_snapshot_fast<W: std::io::Write>(&mut self, mut w: W) {
             let bytes = self.value.to_le_bytes();
-            w.write_all(&bytes).unwrap();
+            loro_common::write_all_infallible(&mut w, &bytes);
         }
 
         fn decode_value(bytes: &[u8]) -> LoroResult<(LoroValue, &[u8])> {

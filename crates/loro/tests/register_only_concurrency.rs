@@ -180,7 +180,7 @@ fn same_key_register_concurrency_converges_both_ways() {
             Arc::new(move |e| {
                 for d in e.events {
                     if let loro::event::Diff::Map(m) = &d.diff {
-                        for (k, _) in m.updated.iter() {
+                        for k in m.updated.keys() {
                             changed_keys.lock().unwrap().push(k.to_string());
                         }
                     }
@@ -270,6 +270,7 @@ fn straddling_change_with_register_concurrency_converges() {
     p3.import(&snapshot).unwrap();
     for i in 0..6 {
         p3.get_map("notes").insert(&format!("k{i}"), i).unwrap();
+        #[allow(deprecated)]
         child_map(&p3, "b1")
             .get_or_create_container("body", LoroText::new())
             .unwrap();
@@ -385,6 +386,7 @@ fn random_multi_peer_sync_converges() {
                 }
                 2 => {
                     let note = format!("b{}", rng.gen_range(0..4));
+                    #[allow(deprecated)]
                     let text = child_map(doc, &note)
                         .get_or_create_container("body", LoroText::new())
                         .unwrap();

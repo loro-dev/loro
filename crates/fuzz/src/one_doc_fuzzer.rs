@@ -2,7 +2,14 @@ use loro::{ContainerType, Frontiers, LoroDoc, LoroError, TreeID, UndoManager};
 use tabled::TableIteratorExt;
 use tracing::{info, info_span};
 
-use crate::{actions::ActionWrapper, crdt_fuzzer::FuzzValue, Action};
+use crate::{
+    actions::ActionWrapper,
+    crdt_fuzzer::{
+        apply_diff_docs, export_shallow_at_oplog, query_container, set_commit_options,
+        state_only_round_trip, wrap_distinct_pair, FuzzValue,
+    },
+    Action,
+};
 
 #[derive(Default)]
 struct Branch {
@@ -26,6 +33,67 @@ fn default_targets() -> Vec<ContainerType> {
         ContainerType::Tree,
         ContainerType::Counter,
     ]
+}
+
+fn clamp_delete_range(pos: &mut u8, len: &mut u8, length: usize) {
+    if length == 0 {
+        *pos = 0;
+        *len = 0;
+    } else {
+        *pos %= length as u8;
+        let mut end = pos.saturating_add(*len);
+        end = end % (length as u8) + 1;
+        if *pos > end {
+            *pos = end - 1;
+        }
+        *len = end - *pos;
+    }
+}
+
+fn clamp_text_range(
+    text_action: &mut crate::container::TextAction,
+    len: usize,
+    empty_fallback: crate::container::TextActionInner,
+) {
+    if len == 0 {
+        text_action.action = empty_fallback;
+    }
+    text_action.pos %= len.saturating_add(1);
+    let mut end = text_action.pos.wrapping_add(text_action.len);
+    if end > len {
+        end %= len + 1;
+    }
+    if end < text_action.pos {
+        end = len;
+    }
+    text_action.len = end - text_action.pos;
+}
+
+fn pick_tree_node(nodes: &[TreeID], seed: u64) -> (usize, (u64, i32)) {
+    let idx = seed as usize % nodes.len();
+    let id = nodes[idx];
+    (idx, (id.peer, id.counter))
+}
+
+fn pick_other_tree_node(nodes: &[TreeID], exclude_idx: usize, seed: u64) -> (u64, i32) {
+    let mut idx = seed as usize % nodes.len();
+    while idx == exclude_idx {
+        idx = (idx + 1) % nodes.len();
+    }
+    let id = nodes[idx];
+    (id.peer, id.counter)
+}
+
+fn to_tree_id((peer, counter): (u64, i32)) -> TreeID {
+    TreeID::new(peer, counter)
+}
+
+fn to_tree_parent((peer, counter): (u64, i32)) -> Option<TreeID> {
+    if peer == 0 && counter == 0 {
+        None
+    } else {
+        Some(TreeID::new(peer, counter))
+    }
 }
 
 impl OneDocFuzzer {
@@ -74,6 +142,23 @@ impl OneDocFuzzer {
         result
     }
 
+    fn checkout_site(&mut self, site: u8) {
+        let branch_frontiers = self.branches[site as usize].frontiers.clone();
+        self.checkout(&branch_frontiers).unwrap();
+    }
+
+    fn undo_site(&mut self, site: u8, undo_len: u32) {
+        if undo_len != 0 && self.undo_managers[site as usize].can_undo() {
+            self.checkout_site(site);
+            let undo = &mut self.undo_managers[site as usize];
+            for _ in 0..undo_len {
+                undo.undo().unwrap();
+            }
+            self.branches[site as usize].frontiers = self.doc.oplog_frontiers();
+            undo.clear();
+        }
+    }
+
     fn site_num(&self) -> usize {
         self.branches.len()
     }
@@ -81,15 +166,10 @@ impl OneDocFuzzer {
     fn pre_process(&mut self, action: &mut Action) {
         let max_users = self.site_num() as u8;
         match action {
-            Action::Sync { from, to } => {
-                *from %= max_users;
-                *to %= max_users;
-                if to == from {
-                    *to = (*to + 1) % max_users;
-                }
+            Action::Sync { from, to } | Action::DiffApply { from, to } => {
+                wrap_distinct_pair(from, to, max_users);
             }
-            Action::SyncAll => {}
-            Action::Checkout { .. } => {}
+            Action::SyncAll | Action::Checkout { .. } => {}
             Action::Handle {
                 site,
                 target,
@@ -100,12 +180,10 @@ impl OneDocFuzzer {
                     return;
                 }
                 *site %= max_users;
-                let branch = &mut self.branches[*site as usize];
                 *target %= self.valid_targets.len() as u8;
                 let target_ty = self.valid_targets[*target as usize];
                 action.convert_to_inner(&target_ty);
-                let frontiers = branch.frontiers.clone();
-                self.checkout(&frontiers).unwrap();
+                self.checkout_site(*site);
                 if let Some(action) = action.as_action_mut() {
                     match action {
                         crate::actions::ActionInner::Map(..) => {}
@@ -117,18 +195,7 @@ impl OneDocFuzzer {
                             }
                             crate::container::list::ListAction::Delete { pos, len } => {
                                 let length = self.doc.get_list("list").len();
-                                if length == 0 {
-                                    *pos = 0;
-                                    *len = 0;
-                                } else {
-                                    *pos %= length as u8;
-                                    let mut end = pos.saturating_add(*len);
-                                    end = end % (length as u8) + 1;
-                                    if *pos > end {
-                                        *pos = end - 1;
-                                    }
-                                    *len = end - *pos;
-                                }
+                                clamp_delete_range(pos, len, length);
                             }
                             crate::container::list::ListAction::Push { .. } => {}
                             crate::container::list::ListAction::Pop => {
@@ -150,18 +217,7 @@ impl OneDocFuzzer {
                                 }
                                 crate::actions::MovableListAction::Delete { pos, len } => {
                                     let length = self.doc.get_movable_list("movable_list").len();
-                                    if length == 0 {
-                                        *pos = 0;
-                                        *len = 0;
-                                    } else {
-                                        *pos %= length as u8;
-                                        let mut end = pos.saturating_add(*len);
-                                        end = end % (length as u8) + 1;
-                                        if *pos > end {
-                                            *pos = end - 1;
-                                        }
-                                        *len = end - *pos;
-                                    }
+                                    clamp_delete_range(pos, len, length);
                                 }
                                 crate::actions::MovableListAction::Move { from, to } => {
                                     let len = self.doc.get_movable_list("movable_list").len();
@@ -203,67 +259,44 @@ impl OneDocFuzzer {
                             }
                         }
                         crate::actions::ActionInner::Text(text_action) => {
+                            let text = self.doc.get_text("text");
                             match text_action.action {
                                 crate::container::TextActionInner::Insert => {
-                                    let len = self.doc.get_text("text").len_unicode();
+                                    let len = text.len_unicode();
                                     text_action.pos %= len.saturating_add(1);
                                 }
                                 crate::container::TextActionInner::Delete => {
-                                    let len = self.doc.get_text("text").len_unicode();
-                                    if len == 0 {
-                                        text_action.action =
-                                            crate::container::TextActionInner::Insert;
-                                    }
-                                    text_action.pos %= len.saturating_add(1);
-                                    let mut end = text_action.pos.wrapping_add(text_action.len);
-                                    if end > len {
-                                        end %= len + 1;
-                                    }
-                                    if end < text_action.pos {
-                                        end = len;
-                                    }
-                                    text_action.len = end - text_action.pos;
+                                    let len = text.len_unicode();
+                                    clamp_text_range(
+                                        text_action,
+                                        len,
+                                        crate::container::TextActionInner::Insert,
+                                    );
                                 }
-                                crate::container::TextActionInner::Mark(_) => {}
-                                crate::container::TextActionInner::Update => {}
                                 crate::container::TextActionInner::InsertUtf8 => {
-                                    let len = self.doc.get_text("text").len_utf8();
+                                    let len = text.len_utf8();
                                     text_action.pos %= len.saturating_add(1);
                                 }
                                 crate::container::TextActionInner::DeleteUtf8 => {
-                                    let len = self.doc.get_text("text").len_utf8();
-                                    if len == 0 {
-                                        text_action.action =
-                                            crate::container::TextActionInner::InsertUtf8;
-                                    }
-                                    text_action.pos %= len.saturating_add(1);
-                                    let mut end = text_action.pos.wrapping_add(text_action.len);
-                                    if end > len {
-                                        end %= len + 1;
-                                    }
-                                    if end < text_action.pos {
-                                        end = len;
-                                    }
-                                    text_action.len = end - text_action.pos;
+                                    let len = text.len_utf8();
+                                    clamp_text_range(
+                                        text_action,
+                                        len,
+                                        crate::container::TextActionInner::InsertUtf8,
+                                    );
                                 }
-                                crate::container::TextActionInner::MarkUtf8(_) => {}
                                 crate::container::TextActionInner::Splice => {
-                                    let len = self.doc.get_text("text").len_unicode();
-                                    if len == 0 {
-                                        text_action.action =
-                                            crate::container::TextActionInner::Insert;
-                                    }
-                                    text_action.pos %= len.saturating_add(1);
-                                    let mut end = text_action.pos.wrapping_add(text_action.len);
-                                    if end > len {
-                                        end %= len + 1;
-                                    }
-                                    if end < text_action.pos {
-                                        end = len;
-                                    }
-                                    text_action.len = end - text_action.pos;
+                                    let len = text.len_unicode();
+                                    clamp_text_range(
+                                        text_action,
+                                        len,
+                                        crate::container::TextActionInner::Insert,
+                                    );
                                 }
-                                crate::container::TextActionInner::Unmark(_) => {}
+                                crate::container::TextActionInner::Mark(_)
+                                | crate::container::TextActionInner::Update
+                                | crate::container::TextActionInner::MarkUtf8(_)
+                                | crate::container::TextActionInner::Unmark(_) => {}
                             }
                         }
                         crate::actions::ActionInner::Tree(tree_action) => {
@@ -298,24 +331,16 @@ impl OneDocFuzzer {
                                     *index %= len + 1;
                                     *target = (id.peer, id.counter);
                                 }
-                                crate::container::TreeActionInner::Delete => {
-                                    let target_index = target.0 as usize % node_num;
-                                    *target =
-                                        (nodes[target_index].peer, nodes[target_index].counter);
+                                crate::container::TreeActionInner::Delete
+                                | crate::container::TreeActionInner::MetaClear => {
+                                    *target = pick_tree_node(&nodes, target.0).1;
                                 }
                                 crate::container::TreeActionInner::Move { parent, index } => {
-                                    let target_index = target.0 as usize % node_num;
-                                    *target =
-                                        (nodes[target_index].peer, nodes[target_index].counter);
-                                    let mut parent_idx = parent.0 as usize % node_num;
-                                    while target_index == parent_idx {
-                                        parent_idx = (parent_idx + 1) % node_num;
-                                    }
-                                    *parent = (nodes[parent_idx].peer, nodes[parent_idx].counter);
-                                    *index %= tree
-                                        .children_num(TreeID::new(parent.0, parent.1))
-                                        .unwrap_or(0)
-                                        + 1;
+                                    let (target_idx, picked) = pick_tree_node(&nodes, target.0);
+                                    *target = picked;
+                                    *parent = pick_other_tree_node(&nodes, target_idx, parent.0);
+                                    *index %=
+                                        tree.children_num(to_tree_id(*parent)).unwrap_or(0) + 1;
                                 }
                                 crate::container::TreeActionInner::MoveBefore {
                                     target,
@@ -325,64 +350,42 @@ impl OneDocFuzzer {
                                     target,
                                     after: (p, c),
                                 } => {
-                                    let target_index = target.0 as usize % node_num;
-                                    *target =
-                                        (nodes[target_index].peer, nodes[target_index].counter);
-                                    let mut other_idx = *p as usize % node_num;
-                                    while target_index == other_idx {
-                                        other_idx = (other_idx + 1) % node_num;
-                                    }
-                                    *p = nodes[other_idx].peer;
-                                    *c = nodes[other_idx].counter;
+                                    let (target_idx, picked) = pick_tree_node(&nodes, target.0);
+                                    *target = picked;
+                                    (*p, *c) = pick_other_tree_node(&nodes, target_idx, *p);
                                 }
                                 crate::container::TreeActionInner::Meta { meta: (_, v) } => {
-                                    let target_index = target.0 as usize % node_num;
-                                    *target =
-                                        (nodes[target_index].peer, nodes[target_index].counter);
+                                    *target = pick_tree_node(&nodes, target.0).1;
                                     if matches!(v, FuzzValue::Container(_)) {
                                         *v = FuzzValue::I32(0);
                                     }
                                 }
                                 crate::container::TreeActionInner::MetaDelete { key } => {
-                                    let target_index = target.0 as usize % node_num;
-                                    *target =
-                                        (nodes[target_index].peer, nodes[target_index].counter);
+                                    *target = pick_tree_node(&nodes, target.0).1;
                                     if key.is_empty() {
                                         *key = "0".to_string();
                                     }
                                 }
-                                crate::container::TreeActionInner::MetaClear => {
-                                    let target_index = target.0 as usize % node_num;
-                                    *target =
-                                        (nodes[target_index].peer, nodes[target_index].counter);
-                                }
                                 crate::container::TreeActionInner::CreateWithoutIndex {
                                     parent,
                                 } => {
-                                    if node_num == 0 {
-                                        *parent = (0, 0);
+                                    *parent = if node_num == 0 {
+                                        (0, 0)
                                     } else {
-                                        let parent_idx = parent.0 as usize % node_num;
-                                        *parent =
-                                            (nodes[parent_idx].peer, nodes[parent_idx].counter);
-                                    }
+                                        pick_tree_node(&nodes, parent.0).1
+                                    };
                                     let id = tree.__internal__next_tree_id();
                                     *target = (id.peer, id.counter);
                                 }
                                 crate::container::TreeActionInner::Mov { parent } => {
-                                    let target_index = target.0 as usize % node_num;
-                                    *target =
-                                        (nodes[target_index].peer, nodes[target_index].counter);
+                                    let (target_idx, picked) = pick_tree_node(&nodes, target.0);
+                                    *target = picked;
                                     if node_num < 2 {
                                         *action =
                                             crate::container::TreeActionInner::Create { index: 0 };
                                     } else {
-                                        let mut parent_idx = parent.0 as usize % node_num;
-                                        while target_index == parent_idx {
-                                            parent_idx = (parent_idx + 1) % node_num;
-                                        }
                                         *parent =
-                                            (nodes[parent_idx].peer, nodes[parent_idx].counter);
+                                            pick_other_tree_node(&nodes, target_idx, parent.0);
                                     }
                                 }
                             }
@@ -390,44 +393,21 @@ impl OneDocFuzzer {
                     }
                 }
             }
-            Action::Undo { site, op_len: _ } => {
-                *site %= max_users;
-            }
-            Action::SyncAllUndo { site, op_len: _ } => {
-                *site %= max_users;
-            }
-            Action::ForkAt { site, to: _ } => {
-                *site %= max_users;
-            }
-            Action::DiffApply { from, to } => {
-                *from %= max_users;
-                *to %= max_users;
-                if from == to {
-                    *to = (*to + 1) % max_users;
-                }
-            }
             Action::Query { site, target, .. } => {
                 *site %= max_users;
                 // target maps to container type index
                 *target %= self.valid_targets.len() as u8;
             }
-            Action::ExportShallow { site } => {
-                *site %= max_users;
-            }
             Action::ImportShallow { site, from } => {
-                *site %= max_users;
-                *from %= max_users;
-                if site == from {
-                    *from = (*from + 1) % max_users;
-                }
+                wrap_distinct_pair(site, from, max_users);
             }
-            Action::StateOnlyRoundTrip { site } => {
-                *site %= max_users;
-            }
-            Action::Commit { site } => {
-                *site %= max_users;
-            }
-            Action::SetCommitOptions { site, .. } => {
+            Action::Undo { site, .. }
+            | Action::SyncAllUndo { site, .. }
+            | Action::ForkAt { site, .. }
+            | Action::ExportShallow { site }
+            | Action::StateOnlyRoundTrip { site }
+            | Action::Commit { site }
+            | Action::SetCommitOptions { site, .. } => {
                 *site %= max_users;
             }
         }
@@ -436,8 +416,7 @@ impl OneDocFuzzer {
     fn apply_action(&mut self, action: &mut Action) {
         match action {
             Action::Handle { site, action, .. } => {
-                let branch_frontiers = self.branches[*site as usize].frontiers.clone();
-                self.checkout(&branch_frontiers).unwrap();
+                self.checkout_site(*site);
                 let doc = &mut self.doc;
                 match action {
                     ActionWrapper::Action(action_inner) => match action_inner {
@@ -554,10 +533,7 @@ impl OneDocFuzzer {
                         crate::actions::ActionInner::Tree(tree_action) => {
                             let tree = self.doc.get_tree("tree");
                             let crate::container::TreeAction { target, action } = tree_action;
-                            let target = TreeID {
-                                peer: target.0,
-                                counter: target.1,
-                            };
+                            let target = to_tree_id(*target);
                             match action {
                                 crate::container::TreeActionInner::Create { index } => {
                                     tree.create_at(None, *index).unwrap();
@@ -566,12 +542,8 @@ impl OneDocFuzzer {
                                     tree.delete(target).unwrap();
                                 }
                                 crate::container::TreeActionInner::Move { parent, index } => {
-                                    let parent = TreeID {
-                                        peer: parent.0,
-                                        counter: parent.1,
-                                    };
                                     if let Err(LoroError::TreeError(e)) =
-                                        tree.mov_to(target, Some(parent), *index)
+                                        tree.mov_to(target, Some(to_tree_id(*parent)), *index)
                                     {
                                         // cycle move
                                         tracing::warn!("move error {}", e);
@@ -581,31 +553,15 @@ impl OneDocFuzzer {
                                     target,
                                     before,
                                 } => {
-                                    let target = TreeID {
-                                        peer: target.0,
-                                        counter: target.1,
-                                    };
-                                    let before = TreeID {
-                                        peer: before.0,
-                                        counter: before.1,
-                                    };
                                     if let Err(LoroError::TreeError(e)) =
-                                        tree.mov_before(target, before)
+                                        tree.mov_before(to_tree_id(*target), to_tree_id(*before))
                                     {
                                         tracing::warn!("move before error {}", e);
                                     }
                                 }
                                 crate::container::TreeActionInner::MoveAfter { target, after } => {
-                                    let target = TreeID {
-                                        peer: target.0,
-                                        counter: target.1,
-                                    };
-                                    let after = TreeID {
-                                        peer: after.0,
-                                        counter: after.1,
-                                    };
                                     if let Err(LoroError::TreeError(e)) =
-                                        tree.mov_after(target, after)
+                                        tree.mov_after(to_tree_id(*target), to_tree_id(*after))
                                     {
                                         tracing::warn!("move after error {}", e);
                                     }
@@ -625,20 +581,12 @@ impl OneDocFuzzer {
                                 crate::container::TreeActionInner::CreateWithoutIndex {
                                     parent,
                                 } => {
-                                    let parent = if parent.0 == 0 && parent.1 == 0 {
-                                        None
-                                    } else {
-                                        Some(TreeID::new(parent.0, parent.1))
-                                    };
-                                    tree.create(parent).unwrap();
+                                    tree.create(to_tree_parent(*parent)).unwrap();
                                 }
                                 crate::container::TreeActionInner::Mov { parent } => {
-                                    let parent = if parent.0 == 0 && parent.1 == 0 {
-                                        None
-                                    } else {
-                                        Some(TreeID::new(parent.0, parent.1))
-                                    };
-                                    if let Err(LoroError::TreeError(e)) = tree.mov(target, parent) {
+                                    if let Err(LoroError::TreeError(e)) =
+                                        tree.mov(target, to_tree_parent(*parent))
+                                    {
                                         tracing::warn!("mov error {}", e);
                                     }
                                 }
@@ -661,34 +609,14 @@ impl OneDocFuzzer {
                 }
             }
             Action::Undo { site, op_len } => {
-                let undo_len = *op_len % 16;
-                if undo_len != 0 && self.undo_managers[*site as usize].can_undo() {
-                    let branch_frontiers = self.branches[*site as usize].frontiers.clone();
-                    self.checkout(&branch_frontiers).unwrap();
-                    let undo = &mut self.undo_managers[*site as usize];
-                    for _ in 0..undo_len {
-                        undo.undo().unwrap();
-                    }
-                    self.branches[*site as usize].frontiers = self.doc.oplog_frontiers();
-                    undo.clear();
-                }
+                self.undo_site(*site, *op_len % 16);
             }
             Action::SyncAllUndo { site, op_len } => {
                 let f = self.doc.oplog_frontiers();
                 for b in self.branches.iter_mut() {
                     b.frontiers = f.clone();
                 }
-                let undo_len = *op_len % 8;
-                if undo_len != 0 && self.undo_managers[*site as usize].can_undo() {
-                    let branch_frontiers = self.branches[*site as usize].frontiers.clone();
-                    self.checkout(&branch_frontiers).unwrap();
-                    let undo = &mut self.undo_managers[*site as usize];
-                    for _ in 0..undo_len {
-                        undo.undo().unwrap();
-                    }
-                    self.branches[*site as usize].frontiers = self.doc.oplog_frontiers();
-                    undo.clear();
-                }
+                self.undo_site(*site, *op_len % 8);
             }
             Action::ForkAt { site, to: _ } => {
                 let frontiers = self.branches[*site as usize].frontiers.clone();
@@ -697,206 +625,41 @@ impl OneDocFuzzer {
             Action::DiffApply { from, to } => {
                 let from_frontiers = self.branches[*from as usize].frontiers.clone();
                 let to_frontiers = self.branches[*to as usize].frontiers.clone();
-                if let Ok(diff) = self.doc.diff(&from_frontiers, &to_frontiers) {
-                    let before_apply = self.doc.state_frontiers();
-                    let result = self.doc.apply_diff(diff);
-                    if result.is_ok() || self.doc.state_frontiers() != before_apply {
-                        self.doc.commit();
-                    }
-                }
+                apply_diff_docs(&self.doc, &self.doc, &from_frontiers, &to_frontiers);
             }
             Action::Query {
                 site,
                 target,
                 query_type,
             } => {
-                let branch_frontiers = self.branches[*site as usize].frontiers.clone();
-                self.checkout(&branch_frontiers).unwrap();
+                self.checkout_site(*site);
                 let ty = self.valid_targets[*target as usize % self.valid_targets.len()];
-                match ty {
-                    ContainerType::Text => {
-                        let text = self.doc.get_text("text");
-                        match *query_type % 8 {
-                            0 => {
-                                let _ = text.to_delta();
-                            }
-                            1 => {
-                                let _ = text.len_unicode();
-                            }
-                            2 => {
-                                let _ = text.len_utf8();
-                            }
-                            3 => {
-                                let len = text.len_unicode();
-                                if len > 0 {
-                                    let _ = text.get_cursor(len / 2, loro::cursor::Side::Left);
-                                }
-                            }
-                            4 => {
-                                let len = text.len_unicode();
-                                if len > 0 {
-                                    let _ = text.slice(0, len / 2);
-                                }
-                            }
-                            5 => {
-                                let len = text.len_utf8();
-                                if len > 0 {
-                                    let _ = text.slice(0, len / 2);
-                                }
-                            }
-                            _ => {
-                                let _ = text.to_string();
-                            }
-                        }
-                    }
-                    ContainerType::List => {
-                        let list = self.doc.get_list("list");
-                        match *query_type % 4 {
-                            0 => {
-                                let _ = list.len();
-                            }
-                            1 => {
-                                let _ = list.to_vec();
-                            }
-                            2 => {
-                                let len = list.len();
-                                if len > 0 {
-                                    let _ = list.get(len / 2);
-                                }
-                            }
-                            _ => {
-                                let _ = list.is_empty();
-                            }
-                        }
-                    }
-                    ContainerType::Map => {
-                        let map = self.doc.get_map("map");
-                        match *query_type % 4 {
-                            0 => {
-                                let _ = map.keys();
-                            }
-                            1 => {
-                                let _ = map.values();
-                            }
-                            2 => {
-                                let _ = map.len();
-                            }
-                            _ => {
-                                let _ = map.is_empty();
-                            }
-                        }
-                    }
-                    ContainerType::Tree => {
-                        let tree = self.doc.get_tree("tree");
-                        match *query_type % 8 {
-                            0 => {
-                                let _ = tree.nodes();
-                            }
-                            1 => {
-                                let _ = tree.children(None);
-                            }
-                            2 => {
-                                let _ = tree.children_num(None);
-                            }
-                            3 => {
-                                let _ = tree.contains(TreeID::new(0, 0));
-                            }
-                            4 => {
-                                let _ = tree.is_node_deleted(&TreeID::new(0, 0));
-                            }
-                            5 => {
-                                let _ = tree.parent(TreeID::new(0, 0));
-                            }
-                            _ => {
-                                let _ = tree.is_empty();
-                            }
-                        }
-                    }
-                    ContainerType::MovableList => {
-                        let list = self.doc.get_movable_list("movable_list");
-                        match *query_type % 4 {
-                            0 => {
-                                let _ = list.len();
-                            }
-                            1 => {
-                                let _ = list.to_vec();
-                            }
-                            2 => {
-                                let len = list.len();
-                                if len > 0 {
-                                    let _ = list.get(len / 2);
-                                }
-                            }
-                            _ => {
-                                let _ = list.is_empty();
-                            }
-                        }
-                    }
-                    ContainerType::Counter => {
-                        let counter = self.doc.get_counter("counter");
-                        let _ = counter.get();
-                    }
-                    ContainerType::Unknown(_) => {}
-                }
+                query_container(&self.doc, ty, *query_type);
             }
             Action::ExportShallow { site } => {
-                let branch_frontiers = self.branches[*site as usize].frontiers.clone();
-                self.checkout(&branch_frontiers).unwrap();
-                let f = self.doc.oplog_frontiers();
-                if !f.is_empty() {
-                    let _ = self.doc.export(loro::ExportMode::shallow_snapshot(&f));
-                }
+                self.checkout_site(*site);
+                export_shallow_at_oplog(&self.doc);
             }
             Action::ImportShallow { site, from } => {
-                let from_frontiers = self.branches[*from as usize].frontiers.clone();
-                self.checkout(&from_frontiers).unwrap();
+                self.checkout_site(*from);
                 let f = self.doc.oplog_frontiers();
                 if !f.is_empty() {
                     if let Ok(bytes) = self.doc.export(loro::ExportMode::shallow_snapshot(&f)) {
-                        let site_frontiers = self.branches[*site as usize].frontiers.clone();
-                        self.checkout(&site_frontiers).unwrap();
+                        self.checkout_site(*site);
                         let _ = self.doc.import(&bytes);
                     }
                 }
             }
             Action::StateOnlyRoundTrip { site } => {
-                let branch_frontiers = self.branches[*site as usize].frontiers.clone();
-                self.checkout(&branch_frontiers).unwrap();
-                let f = self.doc.state_frontiers();
-                if !f.is_empty() {
-                    if let Ok(bytes) = self.doc.export(loro::ExportMode::state_only(Some(&f))) {
-                        let new_doc = LoroDoc::new();
-                        if new_doc.import(&bytes).is_ok() {
-                            let imported = new_doc.get_deep_value();
-                            let current = self.doc.get_deep_value();
-                            assert_eq!(
-                                imported,
-                                current,
-                                "site={site} state_frontiers={:?} oplog_frontiers={:?} oplog_vv={:?} imported_frontiers={:?} imported_vv={:?} shallow_frontiers={:?} shallow_vv={:?}",
-                                self.doc.state_frontiers(),
-                                self.doc.oplog_frontiers(),
-                                self.doc.oplog_vv(),
-                                new_doc.oplog_frontiers(),
-                                new_doc.oplog_vv(),
-                                new_doc.shallow_since_frontiers(),
-                                new_doc.shallow_since_vv()
-                            );
-                        }
-                    }
-                }
+                self.checkout_site(*site);
+                state_only_round_trip(&self.doc, *site);
             }
             Action::Commit { site: _ } => {
                 self.doc.commit();
             }
             Action::SetCommitOptions { site, origin, msg } => {
-                let branch_frontiers = self.branches[*site as usize].frontiers.clone();
-                self.checkout(&branch_frontiers).unwrap();
-                let origins = ["fuzz", "test", "a", "b", "c", "d", "e", "f"];
-                self.doc
-                    .set_next_commit_origin(origins[*origin as usize % origins.len()]);
-                let msgs = ["msg1", "msg2", "hello", "world"];
-                self.doc
-                    .set_next_commit_message(msgs[*msg as usize % msgs.len()]);
+                self.checkout_site(*site);
+                set_commit_options(&self.doc, *origin, *msg);
             }
         }
     }

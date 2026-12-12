@@ -65,7 +65,6 @@
 //! ```
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -172,16 +171,14 @@ fn encode_block_inner(
 
     if has_tree {
         // Init position register, making it ordered by fractional index
-        let mut position_set = BTreeSet::default();
+        let mut position_list = Vec::new();
         for c in block {
             for op in c.ops().iter() {
                 if let InnerContent::Tree(tree_op) = &op.content {
                     match &**tree_op {
-                        tree_op::TreeOp::Create { position, .. } => {
-                            position_set.insert(position.clone());
-                        }
-                        tree_op::TreeOp::Move { position, .. } => {
-                            position_set.insert(position.clone());
+                        tree_op::TreeOp::Create { position, .. }
+                        | tree_op::TreeOp::Move { position, .. } => {
+                            position_list.push(position.clone());
                         }
                         tree_op::TreeOp::Delete { .. } => {}
                     }
@@ -189,7 +186,9 @@ fn encode_block_inner(
             }
         }
 
-        for position in position_set {
+        loro_common::compact_sort::sort_unstable(&mut position_list);
+        position_list.dedup();
+        for position in position_list {
             registers.position_register.register(&position);
         }
     }
@@ -238,15 +237,16 @@ fn encode_block_inner(
     //      │          │          │       │                                │
     //      └──────────┴──────────┴───────┴────────────────────────────────┘
 
-    let ops_bytes = serde_columnar::to_vec(&EncodedOps { ops: encoded_ops }).unwrap();
+    use super::block_meta_encode::unwrap_col;
+
+    let ops_bytes = unwrap_col(serde_columnar::to_vec(&EncodedOps { ops: encoded_ops }));
 
     let delete_id_starts_bytes = if del_starts.is_empty() {
         Vec::new()
     } else {
-        serde_columnar::to_vec(&EncodedDeleteStartIds {
+        unwrap_col(serde_columnar::to_vec(&EncodedDeleteStartIds {
             delete_start_ids: del_starts.into_vec(),
-        })
-        .unwrap()
+        }))
     };
     //      ┌────────────────┬─────────────────────────────────────────────┐
     //      │Value Bytes Size│                Value Bytes                  │
@@ -336,7 +336,7 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
     );
 
     let mut header = smallvec::SmallVec::<[u8; 64]>::new();
-    postcard::to_io(&registers.peer_register.len(), &mut header).unwrap();
+    push_uleb128_small(&mut header, registers.peer_register.len() as u64);
     for peer in registers.peer_register.vec() {
         header.extend_from_slice(&peer.to_le_bytes());
     }
@@ -346,12 +346,14 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
     header.extend_from_slice(&[1, 0, 0, 0, 0, 0]);
 
     let msg = change.commit_msg.as_deref().unwrap_or("");
+    let ts = change.timestamp();
     let mut meta = smallvec::SmallVec::<[u8; 64]>::new();
-    postcard::to_io(
-        &(Some(change.timestamp()), 0u8, -1isize, msg.len() as u32),
-        &mut meta,
-    )
-    .unwrap();
+    // Wire-equivalent to `postcard::to_io(&(Some(ts), 0u8, -1isize, msg.len() as u32), &mut meta)`.
+    meta.push(1);
+    push_uleb128_small(&mut meta, ((ts >> 63) as u64) ^ ((ts as u64) << 1));
+    meta.push(0);
+    meta.push(1);
+    push_uleb128_small(&mut meta, msg.len() as u64);
     meta.extend_from_slice(msg.as_bytes());
 
     let mut keys = smallvec::SmallVec::<[u8; 64]>::new();
@@ -395,27 +397,30 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
         &[]
     };
 
-    let block = EncodedBlock {
-        counter_start: change.id.counter as u32,
-        counter_len: op.atom_len() as u32,
-        lamport_start: change.lamport(),
-        lamport_len: op.atom_len() as u32,
-        n_changes: 1,
-        header: Cow::Borrowed(&header),
-        change_meta: Cow::Borrowed(&meta),
-        cids: Cow::Borrowed(cid_bytes),
-        keys: Cow::Borrowed(&keys),
-        positions: Cow::Borrowed(&[]),
-        ops: Cow::Borrowed(op_bytes),
-        delete_start_ids: Cow::Borrowed(delete_bytes),
-        values: Cow::Borrowed(values.as_bytes()),
-    };
-    let update = encoding::encode_update_block(&block);
+    let update = encoding::encode_update_slices(
+        [
+            change.id.counter as u32,
+            op.atom_len() as u32,
+            change.lamport(),
+            op.atom_len() as u32,
+            1,
+        ],
+        [
+            &header,
+            &meta,
+            cid_bytes,
+            &keys,
+            &[],
+            op_bytes,
+            delete_bytes,
+            values.as_bytes(),
+        ],
+    );
     #[cfg(debug_assertions)]
     {
         let general = encode_block(std::slice::from_ref(change), arena);
         let mut body = Vec::new();
-        leb128::write::unsigned(&mut body, general.len() as u64).unwrap();
+        loro_common::write_uleb128(&mut body, general.len() as u64);
         body.extend_from_slice(&general);
         assert_eq!(
             encoding::parse_header_and_body(&update, true).unwrap().body,
@@ -423,6 +428,11 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
         );
     }
     Some(update)
+}
+
+#[inline]
+fn push_uleb128_small<A: smallvec::Array<Item = u8>>(out: &mut smallvec::SmallVec<A>, val: u64) {
+    loro_common::write_uleb128_io(out, val);
 }
 
 fn bool_column(value: bool) -> &'static [u8] {
@@ -446,8 +456,8 @@ fn encode_keys(keys: &[loro_common::InternalString]) -> Vec<u8> {
 fn write_keys(keys: &[InternalString], mut output: impl Write) {
     for key in keys {
         let bytes = key.as_bytes();
-        leb128::write::unsigned(&mut output, bytes.len() as u64).unwrap();
-        output.write_all(bytes).unwrap();
+        loro_common::write_uleb128_io(&mut output, bytes.len() as u64);
+        loro_common::write_all_infallible(&mut output, bytes);
     }
 }
 
@@ -498,15 +508,8 @@ impl ValueEncodeRegister for Registers {
                 target,
                 parent,
                 position,
-            } => encoding::value::Value::RawTreeMove(RawTreeMove {
-                subject_peer_idx: self.peer_register.register(&target.peer),
-                subject_cnt: target.counter,
-                is_parent_null: parent.is_none(),
-                parent_peer_idx: parent.map_or(0, |p| self.peer_register.register(&p.peer)),
-                parent_cnt: parent.map_or(0, |p| p.counter),
-                position_idx: self.position_register.register(position),
-            }),
-            tree_op::TreeOp::Move {
+            }
+            | tree_op::TreeOp::Move {
                 target,
                 parent,
                 position,
@@ -551,10 +554,13 @@ pub(crate) struct ChangesBlockHeader {
     pub cids: OnceCell<Vec<ContainerID>>,
 }
 
-pub fn decode_header(m_bytes: &[u8]) -> LoroResult<ChangesBlockHeader> {
-    let doc = postcard::from_bytes(m_bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
+fn decode_encoded_block(bytes: &[u8]) -> LoroResult<EncodedBlock<'_>> {
+    postcard::from_bytes(bytes)
+        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))
+}
 
+pub fn decode_header(m_bytes: &[u8]) -> LoroResult<ChangesBlockHeader> {
+    let doc = decode_encoded_block(m_bytes)?;
     decode_header_from_doc(&doc)
 }
 
@@ -618,15 +624,6 @@ impl ValueDecodedArenasTrait for ValueDecodeArena<'_> {
     fn peers(&self) -> &[PeerID] {
         self.peers
     }
-
-    fn decode_tree_op(
-        &self,
-        _positions: &[Vec<u8>],
-        _op: encoding::value::EncodedTreeMove,
-        _id: ID,
-    ) -> LoroResult<tree_op::TreeOp> {
-        Err(LoroError::DecodeDataCorruptionError)
-    }
 }
 
 /// Read the counter and lamport ranges from the first fields of an encoded block
@@ -639,26 +636,16 @@ impl ValueDecodedArenasTrait for ValueDecodeArena<'_> {
 pub fn decode_block_range(
     mut bytes: &[u8],
 ) -> LoroResult<((Counter, Counter), (Lamport, Lamport))> {
-    let counter_start = leb128::read::unsigned(&mut bytes).map_err(|e| {
-        LoroError::DecodeError(format!("Failed to read counter start: {e}").into_boxed_str())
-    })?;
-    let counter_start =
-        Counter::try_from(counter_start).map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let counter_len = leb128::read::unsigned(&mut bytes).map_err(|e| {
-        LoroError::DecodeError(format!("Failed to read counter length: {e}").into_boxed_str())
-    })?;
-    let counter_len =
-        Counter::try_from(counter_len).map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let lamport_start = leb128::read::unsigned(&mut bytes).map_err(|e| {
-        LoroError::DecodeError(format!("Failed to read lamport start: {e}").into_boxed_str())
-    })?;
-    let lamport_start =
-        Lamport::try_from(lamport_start).map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let lamport_len = leb128::read::unsigned(&mut bytes).map_err(|e| {
-        LoroError::DecodeError(format!("Failed to read lamport length: {e}").into_boxed_str())
-    })?;
-    let lamport_len =
-        Lamport::try_from(lamport_len).map_err(|_| LoroError::DecodeDataCorruptionError)?;
+    fn read_varint<T: TryFrom<u64>>(bytes: &mut &[u8], name: &str) -> LoroResult<T> {
+        let v = leb128::read::unsigned(bytes).map_err(|e| {
+            LoroError::DecodeError(format!("Failed to read {name}: {e}").into_boxed_str())
+        })?;
+        T::try_from(v).map_err(|_| LoroError::DecodeDataCorruptionError)
+    }
+    let counter_start: Counter = read_varint(&mut bytes, "counter start")?;
+    let counter_len: Counter = read_varint(&mut bytes, "counter length")?;
+    let lamport_start: Lamport = read_varint(&mut bytes, "lamport start")?;
+    let lamport_len: Lamport = read_varint(&mut bytes, "lamport length")?;
     Ok((
         (
             counter_start,
@@ -682,8 +669,7 @@ pub(super) fn decode_lamport_and_timestamp_at(
     id: ID,
     header: Option<&ChangesBlockHeader>,
 ) -> LoroResult<Option<(Lamport, Timestamp)>> {
-    let doc: EncodedBlock<'_> = postcard::from_bytes(bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
+    let doc = decode_encoded_block(bytes)?;
     let n_changes = doc.n_changes as usize;
     if n_changes == 0 || n_changes - 1 > doc.header.len() {
         return Err(LoroError::DecodeDataCorruptionError);
@@ -743,21 +729,34 @@ pub(super) fn decode_lamport_and_timestamp_at(
     Ok(Some((lamport, timestamp)))
 }
 
-/// Ensure the cids in header are decoded
-#[allow(unused)]
-pub fn decode_cids(
-    bytes: &[u8],
-    header: Option<ChangesBlockHeader>,
-) -> LoroResult<ChangesBlockHeader> {
-    if let Some(h) = header.as_ref() {
-        if h.cids.get().is_some() {
-            return Ok(header.unwrap());
-        }
+fn decode_cids_for_header<'a>(
+    doc: &EncodedBlock<'_>,
+    header: &'a ChangesBlockHeader,
+) -> LoroResult<&'a [ContainerID]> {
+    if let Some(cids) = header.cids.get() {
+        return Ok(cids.as_slice());
     }
+    let keys = header
+        .keys
+        .get_or_try_init(|| decode_keys(doc.keys.as_ref()))?;
+    let decode_arena = ValueDecodeArena {
+        peers: &header.peers,
+        keys,
+    };
+    let cids = header.cids.get_or_try_init(|| {
+        ContainerArena::decode(doc.cids.as_ref())?
+            .iter()
+            .map(|x| x.as_container_id(&decode_arena))
+            .try_collect()
+    })?;
+    Ok(cids.as_slice())
+}
 
-    let doc: EncodedBlock<'_> = postcard::from_bytes(bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
-    decode_cids_from_doc(&doc, header)
+pub(super) fn decode_block_cids(bytes: &[u8]) -> LoroResult<Vec<ContainerID>> {
+    let doc = decode_encoded_block(bytes)?;
+    let header = decode_header_from_doc(&doc)?;
+    decode_cids_for_header(&doc, &header)?;
+    Ok(header.cids.into_inner().unwrap_or_default())
 }
 
 pub(crate) fn decode_cids_in_header<'a>(
@@ -767,48 +766,8 @@ pub(crate) fn decode_cids_in_header<'a>(
     if let Some(cids) = header.cids.get() {
         return Ok(cids.as_slice());
     }
-    let doc: EncodedBlock<'_> = postcard::from_bytes(bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
-    let keys = header.keys.get_or_try_init(|| decode_keys(&doc.keys))?;
-    let decode_arena = ValueDecodeArena {
-        peers: &header.peers,
-        keys,
-    };
-    let cids = header.cids.get_or_try_init(|| {
-        ContainerArena::decode(&doc.cids)?
-            .iter()
-            .map(|x| x.as_container_id(&decode_arena))
-            .try_collect()
-    })?;
-    Ok(cids.as_slice())
-}
-
-fn decode_cids_from_doc(
-    doc: &EncodedBlock<'_>,
-    header: Option<ChangesBlockHeader>,
-) -> LoroResult<ChangesBlockHeader> {
-    let header = match header {
-        Some(h) => h,
-        None => decode_header_from_doc(doc)?,
-    };
-
-    if header.cids.get().is_some() {
-        return Ok(header);
-    }
-
-    let keys = header.keys.get_or_try_init(|| decode_keys(&doc.keys))?;
-    let decode_arena = ValueDecodeArena {
-        peers: &header.peers,
-        keys,
-    };
-
-    header.cids.get_or_try_init(|| {
-        ContainerArena::decode(&doc.cids)?
-            .iter()
-            .map(|x| x.as_container_id(&decode_arena))
-            .try_collect()
-    })?;
-    Ok(header)
+    let doc = decode_encoded_block(bytes)?;
+    decode_cids_for_header(&doc, header)
 }
 
 /// Visit a Text-insert-only block without building changes or allocating arena
@@ -821,8 +780,8 @@ pub(super) fn visit_text_insert_block(
     use crate::encoding::value::{ValueKind, ValueReader};
     let doc: EncodedBlock<'_> =
         postcard::from_bytes(bytes).map_err(|_| LoroError::DecodeDataCorruptionError)?;
-    let header = decode_cids_from_doc(&doc, None)?;
-    let cids = header.cids.get().unwrap();
+    let header = decode_header_from_doc(&doc)?;
+    let cids = decode_cids_for_header(&doc, &header)?;
     let mut reader = ValueReader::new(&doc.values);
     let ops = serde_columnar::iter_from_bytes::<EncodedOps>(&doc.ops)?.ops;
     let mut counter = header.counter;
@@ -881,8 +840,7 @@ pub fn decode_block(
     shared_arena: &SharedArena,
     header: Option<&ChangesBlockHeader>,
 ) -> LoroResult<Vec<Change>> {
-    let doc = postcard::from_bytes(m_bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
+    let doc = decode_encoded_block(m_bytes)?;
     let header_on_stack;
     let header = if let Some(header) = header {
         header
@@ -899,8 +857,7 @@ pub(super) fn decode_block_bytes_once(
     arena: &SharedArena,
     covered: impl FnOnce(&ChangesBlockHeader) -> bool,
 ) -> LoroResult<Option<Vec<Change>>> {
-    let doc = postcard::from_bytes(bytes)
-        .map_err(|e| LoroError::DecodeError(format!("Decode block error {e}").into_boxed_str()))?;
+    let doc = decode_encoded_block(bytes)?;
     let header = decode_header_from_doc(&doc)?;
     if covered(&header) {
         return Ok(None);
@@ -926,6 +883,7 @@ fn decode_block_from_doc(
         .take_n_finalize(n_changes)
         .map_err(|_| LoroError::DecodeDataCorruptionError)?;
     let mut commit_msg_index = 0u32;
+    let cids = decode_cids_for_header(doc, header)?;
     let keys = header
         .keys
         .get_or_try_init(|| decode_keys(doc.keys.as_ref()))?;
@@ -938,28 +896,25 @@ fn decode_block_from_doc(
     } else {
         PositionArena::decode_v2(doc.positions.as_ref())?.try_parse_to_positions()?
     };
-    let cids: &Vec<ContainerID> = header.cids.get_or_try_init(|| {
-        ContainerArena::decode(doc.cids.as_ref())?
-            .iter()
-            .map(|x| x.as_container_id(&decode_arena))
-            .try_collect()
-    })?;
     // Text values are substrings of `values`, so its length bounds the text.
     let mut buffers = DecodedBlockBuffers::new(doc.values.len());
     let mut value_reader = ValueReader::new(doc.values.as_ref());
     let encoded_ops_iters = serde_columnar::iter_from_bytes::<EncodedOps>(doc.ops.as_ref())?;
     let op_iter = encoded_ops_iters.ops;
-    let encoded_delete_id_starts: EncodedDeleteStartIds = if doc.delete_start_ids.is_empty() {
-        EncodedDeleteStartIds {
-            delete_start_ids: Vec::new(),
-        }
+    // Read delete ids lazily, like the ops: a run-length column can declare far
+    // more entries than its bytes, and only the delete ops consume them.
+    let mut del_iter = if doc.delete_start_ids.is_empty() {
+        None
     } else {
-        serde_columnar::from_bytes(doc.delete_start_ids.as_ref())?
-    };
-    let mut del_iter = encoded_delete_id_starts
-        .delete_start_ids
-        .into_iter()
-        .map(Ok);
+        Some(
+            serde_columnar::iter_from_bytes::<EncodedDeleteStartIds>(
+                doc.delete_start_ids.as_ref(),
+            )?
+            .delete_start_ids,
+        )
+    }
+    .into_iter()
+    .flatten();
     for i in 0..n_changes {
         let commit_msg: Option<Arc<str>> = {
             let len = *commit_msg_lens
@@ -1019,7 +974,8 @@ fn decode_block_from_doc(
     let peer = header.peer;
     // Pending list slices cannot be merged until `take_pending_values` fills
     // them (#1197). Push unmerged, patch, then coalesce.
-    let mut pending_patches: smallvec::SmallVec<[(usize, usize); 8]> = smallvec::SmallVec::new();
+    let mut pending_patches: smallvec::SmallVec<[(usize, usize, u32); 8]> =
+        smallvec::SmallVec::new();
     for op in op_iter {
         let EncodedOp {
             container_index,
@@ -1049,6 +1005,14 @@ fn decode_block_from_doc(
             ID::new(peer, counter),
         )?;
 
+        // The op's counters come from `len`, so its content must be exactly that
+        // long. Otherwise its counters overlap the ops after it, or skip ones
+        // no op holds (loro-dev/loro#1293). A list insert whose values arrive
+        // later is checked when they are patched in.
+        if buffers.pending_insert_count() == pending_before && content.atom_len() != len as usize {
+            return Err(LoroError::DecodeDataCorruptionError);
+        }
+
         let c_idx = *c_idxs
             .get(container_index as usize)
             .ok_or(LoroError::DecodeDataCorruptionError)?;
@@ -1065,7 +1029,7 @@ fn decode_block_from_doc(
         let op_index = decoded_ops.len();
         decoded_ops.push(op);
         if buffers.pending_insert_count() != pending_before {
-            pending_patches.push((change_index, op_index));
+            pending_patches.push((change_index, op_index, len));
         }
         counter = counter
             .checked_add(len as Counter)
@@ -1079,10 +1043,13 @@ fn decode_block_from_doc(
         }
     }
     if let Some((from, to)) = buffers.take_pending_values() {
-        for (change_index, op_index) in pending_patches {
+        for (change_index, op_index, len) in pending_patches {
             match &mut changes[change_index].ops.vec_mut()[op_index].content {
                 InnerContent::List(InnerListOp::Insert { slice, .. }) => {
                     slice.replace_buffer(&from, &to);
+                    if slice.len() != len as usize {
+                        return Err(LoroError::DecodeDataCorruptionError);
+                    }
                 }
                 _ => unreachable!("pending insert was not a list insert"),
             }
@@ -1124,7 +1091,7 @@ mod test {
     use loro_common::ContainerType;
 
     use crate::encoding::value::{EncodedTreeMove, Value};
-    use crate::{cursor::PosType, delta::DeltaValue, loro::ExportMode, IdSpan, LoroDoc};
+    use crate::{cursor::PosType, loro::ExportMode, IdSpan, LoroDoc};
 
     use super::*;
 
@@ -1329,11 +1296,15 @@ mod test {
                 assert_eq!(encoded.header[length_offset], 2);
                 encoded.header.to_mut()[length_offset] = 1;
             } else {
-                // decode_block uses the actual string length for the text op,
-                // while the cold reader requires it to equal the encoded length.
+                // A text op whose encoded length differs from its text is
+                // corrupt for both readers (loro-dev/loro#1293).
                 let mut ops: EncodedOps = serde_columnar::from_bytes(&encoded.ops).unwrap();
                 ops.ops[0].len = 1;
                 encoded.ops = Cow::Owned(serde_columnar::to_vec(&ops).unwrap());
+                let bytes = postcard::to_allocvec(&encoded).unwrap();
+                assert!(visit_text_insert_block(&bytes, |_, _, _, _, _, _| Ok(())).is_err());
+                assert!(decode_block(&bytes, &SharedArena::new(), None).is_err());
+                continue;
             }
             let bytes = postcard::to_allocvec(&encoded).unwrap();
             assert!(visit_text_insert_block(&bytes, |_, _, _, _, _, _| Ok(())).is_err());
@@ -1513,16 +1484,74 @@ mod test {
         assert_eq!(third.get_deep_value(), value);
     }
 
+    #[test]
+    fn single_op_local_update_matches_general_encoder_across_edges() {
+        use crate::handler::HandlerTrait;
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(1).unwrap();
+        let receiver = LoroDoc::new();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let captured_clone = captured.clone();
+        let _sub = doc.subscribe_local_update(Box::new(move |bytes| {
+            captured_clone.lock().unwrap().push(bytes.to_vec());
+            true
+        }));
+
+        let map = doc.get_map("map");
+        let text = doc.get_text("text");
+        for (i, ts) in [0i64, 1, -1, -123456789, i64::MIN, i64::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            doc.set_next_commit_options(
+                crate::loro::CommitOptions::new()
+                    .timestamp(ts)
+                    .commit_msg(&format!("msg-{i}")),
+            );
+            map.insert(&format!("k{i}"), i as i64).unwrap();
+            doc.commit_then_renew();
+        }
+
+        // Trigger self_dep = true and delete ops
+        text.insert_unicode(0, "hello world").unwrap();
+        doc.commit_then_renew();
+        text.delete(1, 3, PosType::Unicode).unwrap();
+        doc.commit_then_renew();
+
+        // Trigger foreign peer inside ContainerID
+        let peer2 = LoroDoc::new_auto_commit();
+        peer2.set_peer_id(2).unwrap();
+        let sub_map = peer2
+            .get_map("root")
+            .insert_container("child", crate::MapHandler::new_detached())
+            .unwrap();
+        sub_map.insert("a", 1).unwrap();
+        let peer2_snap = peer2.export(ExportMode::Snapshot).unwrap();
+        doc.import(&peer2_snap).unwrap();
+        receiver.import(&peer2_snap).unwrap();
+        let imported_child = doc.get_map(sub_map.id());
+        imported_child.insert("b", 2).unwrap();
+        doc.commit_then_renew();
+
+        let updates = captured.lock().unwrap();
+        assert!(!updates.is_empty());
+        for u in updates.iter() {
+            receiver.import(u).unwrap();
+        }
+        assert_eq!(receiver.get_deep_value(), doc.get_deep_value());
+    }
+
     fn diagnose(doc: &LoroDoc) {
         let bytes = doc.export(ExportMode::all_updates()).unwrap();
-        println!("Old Update bytes {:?}", dev_utils::ByteSize(bytes.length()));
+        println!("Old Update bytes {:?}", dev_utils::ByteSize(bytes.len()));
 
         let bytes = doc.export(ExportMode::all_updates()).unwrap();
-        println!("Update bytes {:?}", dev_utils::ByteSize(bytes.length()));
+        println!("Update bytes {:?}", dev_utils::ByteSize(bytes.len()));
         // assert!(bytes.len() < 30);
 
         let bytes = doc.export(ExportMode::Snapshot).unwrap();
-        println!("Snapshot bytes {:?}", dev_utils::ByteSize(bytes.length()));
+        println!("Snapshot bytes {:?}", dev_utils::ByteSize(bytes.len()));
         // assert!(bytes.len() < 30);
 
         let json = doc

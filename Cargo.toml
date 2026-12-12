@@ -38,3 +38,29 @@ bytes = "1"
 once_cell = "1.18.0"
 xxhash-rust = { version = "0.8.12", features = ["xxh32"] }
 ensure-cov = "0.1.0"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.wasm-release.package.loro-common]
+opt-level = 3
+[profile.wasm-release.package.xxhash-rust]
+opt-level = 3
+[profile.wasm-release.package.postcard]
+opt-level = 3
+[profile.wasm-release.package.serde_columnar]
+opt-level = 3
+[profile.wasm-release.package.loro-rle]
+opt-level = 3
+[profile.wasm-release.package.generic-btree]
+opt-level = 3
+[profile.wasm-release.package.loro-delta]
+opt-level = 3
+[profile.wasm-release.package.loro_fractional_index]
+opt-level = 3
+[profile.wasm-release.package.lz4_flex]
+opt-level = 3

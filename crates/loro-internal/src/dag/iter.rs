@@ -1,176 +1,41 @@
 use crate::version::Frontiers;
+use loro_common::OrderedMap;
 use num::Zero;
-use std::{collections::BTreeMap, ops::Range};
+use std::ops::Range;
 
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct IdHeapItem {
-    id: ID,
-    lamport: Lamport,
+/// LIFO stack of unique `ID`s that keeps its membership set synchronized by construction.
+struct UniqueStack {
+    stack: Vec<ID>,
+    in_stack: FxHashSet<ID>,
 }
 
-impl PartialOrd for IdHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+impl UniqueStack {
+    fn from_sorted_unique(stack: Vec<ID>) -> Self {
+        let in_stack: FxHashSet<ID> = stack.iter().copied().collect();
+        debug_assert_eq!(in_stack.len(), stack.len());
+        Self { stack, in_stack }
     }
-}
 
-impl Ord for IdHeapItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.lamport.cmp(&other.lamport).reverse()
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.stack.is_empty()
     }
-}
 
-#[allow(dead_code)]
-pub(crate) fn iter_dag_with_vv<T, D: Dag<Node = T>>(dag: &D) -> DagIteratorVV<'_, T> {
-    DagIteratorVV {
-        dag,
-        vv_map: Default::default(),
-        heap: BinaryHeap::new(),
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn iter_dag<T>(dag: &dyn Dag<Node = T>) -> DagIterator<'_, T> {
-    DagIterator {
-        dag,
-        visited: VersionVector::new(),
-        heap: BinaryHeap::new(),
-    }
-}
-
-pub struct DagIterator<'a, T> {
-    dag: &'a dyn Dag<Node = T>,
-    /// Because all deps' lamports are smaller than current node's lamport.
-    /// We can use the lamport to sort the nodes so that each node's deps are processed before itself.
-    ///
-    /// The ids in this heap are start ids of nodes. It won't be a id pointing to the middle of a node.
-    heap: BinaryHeap<IdHeapItem>,
-    visited: VersionVector,
-}
-
-/// Should only use it on debug, because it's slow and likely to use lots of mem
-impl<T: DagNode> Iterator for DagIterator<'_, T> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.visited.is_empty() {
-            if self.dag.vv().is_empty() {
-                return None;
-            }
-
-            for (&client_id, _) in self.dag.vv().iter() {
-                if let Some(node) = self.dag.get(ID::new(client_id, 0)) {
-                    self.heap.push(IdHeapItem {
-                        id: ID::new(client_id, 0),
-                        lamport: node.lamport(),
-                    });
-                }
-
-                self.visited.insert(client_id, 0);
-            }
+    #[inline]
+    fn push(&mut self, id: ID) {
+        if self.in_stack.insert(id) {
+            self.stack.push(id);
         }
-
-        if !self.heap.is_empty() {
-            let item = self.heap.pop().unwrap();
-            let id = item.id;
-            let node = self.dag.get(id).unwrap();
-            // push next node from the same client to the heap
-            let next_id = id.inc(node.content_len() as i32);
-            if self.dag.contains(next_id) {
-                let next_node = self.dag.get(next_id).unwrap();
-                self.heap.push(IdHeapItem {
-                    id: next_id,
-                    lamport: next_node.lamport(),
-                });
-            }
-
-            return Some(node);
-        }
-
-        None
     }
-}
 
-pub(crate) struct DagIteratorVV<'a, T> {
-    dag: &'a dyn Dag<Node = T>,
-    /// we should keep every nodes starting id inside this map
-    vv_map: FxHashMap<ID, VersionVector>,
-    /// Because all deps' lamports are smaller than current node's lamport.
-    /// We can use the lamport to sort the nodes so that each node's deps are processed before itself.
-    ///
-    /// The ids in this heap are start ids of nodes. It won't be a id pointing to the middle of a node.
-    heap: BinaryHeap<IdHeapItem>,
-}
-
-/// Should only use it on debug, because it's slow and likely to use lots of mem
-impl<T: DagNode> Iterator for DagIteratorVV<'_, T> {
-    type Item = (T, VersionVector);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.vv_map.is_empty() {
-            if self.dag.vv().is_empty() {
-                return None;
-            }
-
-            for (&client_id, _) in self.dag.vv().iter() {
-                let vv = VersionVector::new();
-                if let Some(node) = self.dag.get(ID::new(client_id, 0)) {
-                    if node.lamport() == 0 {
-                        self.vv_map.insert(ID::new(client_id, 0), vv.clone());
-                    }
-
-                    self.heap.push(IdHeapItem {
-                        id: ID::new(client_id, 0),
-                        lamport: node.lamport(),
-                    });
-                }
-            }
-        }
-
-        if !self.heap.is_empty() {
-            let item = self.heap.pop().unwrap();
-            let id = item.id;
-            let node = self.dag.get(id).unwrap();
-            debug_assert_eq!(id, node.id_start());
-            let mut vv = {
-                // calculate vv
-                let mut vv: Option<VersionVector> = None;
-                for dep_id in node.deps().iter() {
-                    let dep = self.dag.get(dep_id).unwrap();
-                    let dep_vv = self.vv_map.get(&dep.id_start()).unwrap();
-                    if let Some(vv) = vv.as_mut() {
-                        vv.merge(dep_vv);
-                    } else {
-                        vv = Some(dep_vv.clone());
-                    }
-
-                    if dep.id_start() != dep_id {
-                        vv.as_mut().unwrap().set_last(dep_id);
-                    }
-                }
-
-                vv.unwrap_or_default()
-            };
-
-            vv.try_update_last(id);
-            self.vv_map.insert(id, vv.clone());
-
-            // push next node from the same client to the heap
-            let next_id = id.inc(node.content_len() as i32);
-            if self.dag.contains(next_id) {
-                let next_node = self.dag.get(next_id).unwrap();
-                self.heap.push(IdHeapItem {
-                    id: next_id,
-                    lamport: next_node.lamport(),
-                });
-            }
-
-            return Some((node, vv));
-        }
-
-        None
+    #[inline]
+    fn pop(&mut self) -> Option<ID> {
+        let id = self.stack.pop()?;
+        let removed = self.in_stack.remove(&id);
+        debug_assert!(removed);
+        Some(id)
     }
 }
 
@@ -179,12 +44,11 @@ impl<T: DagNode> Iterator for DagIteratorVV<'_, T> {
 /// When visiting a span, we will checkout to the version where the span was created
 pub(crate) struct DagCausalIter<'a, Dag> {
     dag: &'a Dag,
-    frontier: Frontiers,
     target: IdSpanVector,
     /// how many dependencies are inside target for each id
     out_degrees: FxHashMap<ID, usize>,
-    succ: BTreeMap<ID, Vec<ID>>,
-    stack: Vec<ID>,
+    succ: OrderedMap<ID, Vec<ID>>,
+    stack: UniqueStack,
 }
 
 #[derive(Debug)]
@@ -202,9 +66,9 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
         Self::try_new(dag, from, target).unwrap()
     }
 
-    pub fn try_new(dag: &'a D, from: Frontiers, target: IdSpanVector) -> LoroResult<Self> {
+    pub fn try_new(dag: &'a D, _from: Frontiers, target: IdSpanVector) -> LoroResult<Self> {
         let mut out_degrees: FxHashMap<ID, usize> = FxHashMap::default();
-        let mut succ: BTreeMap<ID, Vec<ID>> = BTreeMap::default();
+        let mut succ: OrderedMap<ID, Vec<ID>> = OrderedMap::default();
         let mut stack = Vec::new();
         let mut q = vec![];
         for id in target.iter() {
@@ -259,7 +123,7 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
             if counters.len() < 2 {
                 continue;
             }
-            counters.sort_unstable();
+            loro_common::compact_sort::sort_unstable(&mut counters);
             for pair in counters.windows(2) {
                 let prev = ID::new(peer, pair[0]);
                 let curr = ID::new(peer, pair[1]);
@@ -278,13 +142,22 @@ impl<'a, T: DagNode, D: Dag<Node = T> + Debug> DagCausalIter<'a, D> {
             true
         });
 
+        // `out_degrees` is a hash map, so the loop above pushes the starting
+        // nodes in an order that depends on the hash of their ids. That order
+        // decides which concurrent branch is replayed first, and it can change
+        // the cost of a merge by orders of magnitude: when many concurrent
+        // inserts share one position, the branch that is replayed second
+        // scans past the other branch's run once per insert if its peer id is
+        // larger. Sort the starting nodes so the order is deterministic, and so
+        // that `pop` replays the larger peer first.
+        loro_common::compact_sort::sort_unstable(&mut stack);
+
         Ok(Self {
             dag,
-            frontier: from,
             target,
             out_degrees,
             succ,
-            stack,
+            stack: UniqueStack::from_sorted_unique(stack),
         })
     }
 }
@@ -351,13 +224,10 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
             };
 
             if let Some(next_id) = next_same_peer {
-                if !self.out_degrees.contains_key(&next_id) && !self.stack.contains(&next_id) {
+                if !self.out_degrees.contains_key(&next_id) {
                     self.stack.push(next_id);
                 }
             }
-
-            // NOTE: we expect user to update the tracker, to apply node, after visiting the node
-            self.frontier = Frontiers::from_id(node.id_start().inc(slice_end - 1));
 
             let current_peer = node_id.peer;
             let mut keys = Vec::new();
@@ -369,7 +239,9 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
                     self.out_degrees.entry(*succ_id).and_modify(|i| *i -= 1);
                     if let Some(in_degree) = self.out_degrees.get(succ_id) {
                         if in_degree.is_zero() {
-                            heap.push((succ_id.peer != current_peer, *succ_id));
+                            // The heap drains into a LIFO stack: reverse only the ID
+                            // so larger peers pop first, while the same peer stays first.
+                            heap.push((succ_id.peer != current_peer, std::cmp::Reverse(*succ_id)));
                             self.out_degrees.remove(succ_id);
                         }
                     }
@@ -379,8 +251,8 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
             keys.into_iter().for_each(|k| {
                 self.succ.remove(&k);
             });
-            while let Some(id) = heap.pop() {
-                self.stack.push(id.1)
+            while let Some((_, std::cmp::Reverse(id))) = heap.pop() {
+                self.stack.push(id);
             }
 
             return Some(IterReturn {
@@ -393,133 +265,98 @@ impl<T: DagNode, D: Dag<Node = T>> Iterator for DagCausalIter<'_, D> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use loro_common::OrderedMap;
+    use rle::HasLength;
 
     use super::*;
     use crate::{
-        change::Lamport,
-        id::ID,
-        span::{CounterSpan, HasId, HasLamport},
-        version::VersionVector,
+        dag::mock_dag::{span_node, TestDag},
+        span::{CounterSpan, HasId, HasIdSpan},
     };
-    use rle::{HasLength, Sliceable};
 
-    #[derive(Debug, Clone)]
-    struct DummyNode {
-        id: ID,
-        lamport: Lamport,
-        len: usize,
-        deps: Frontiers,
-    }
-
-    impl DagNode for DummyNode {
-        fn deps(&self) -> &Frontiers {
-            &self.deps
-        }
-    }
-
-    impl Sliceable for DummyNode {
-        fn slice(&self, from: usize, to: usize) -> Self {
-            Self {
-                id: self.id.inc(from as i32),
-                lamport: self.lamport + from as Lamport,
-                len: to - from,
-                deps: if from > 0 {
-                    self.id.inc(from as i32 - 1).into()
-                } else {
-                    self.deps.clone()
-                },
+    /// Concurrent roots must be replayed in a deterministic order that does not
+    /// depend on the hash of their ids: the larger peer first. The replay order
+    /// decides the cost of merging concurrent inserts at one position, so a
+    /// hash-dependent order made some pairs of peer ids about 400 times slower
+    /// than others.
+    #[test]
+    fn concurrent_roots_replay_larger_peer_first() {
+        let pairs: [(u64, u64); 4] = [
+            (1, 2),
+            (0x7000_0000_0000_0000, 0x7000_0000_0000_0001),
+            (0xa5a5_a5a5_0000_0001, 0xa5a5_a5a5_0000_0002),
+            (0x0000_0000_0000_1000, 0xffff_0000_0000_0000),
+        ];
+        for (a, b) in pairs {
+            for (first, second) in [(a, b), (b, a)] {
+                let dag = TestDag::new(
+                    [
+                        span_node(a, 0, 3, 0, Frontiers::default()),
+                        span_node(b, 0, 3, 0, Frontiers::default()),
+                    ],
+                    Frontiers::default(),
+                );
+                let mut target = IdSpanVector::default();
+                target.insert(first, CounterSpan::new(0, 3));
+                target.insert(second, CounterSpan::new(0, 3));
+                let peers: Vec<u64> = DagCausalIter::new(&dag, Frontiers::default(), target)
+                    .map(|r| r.data.id.peer)
+                    .collect();
+                assert_eq!(peers, vec![a.max(b), a.min(b)], "pair {a:#x}, {b:#x}");
             }
         }
     }
 
-    impl HasLamport for DummyNode {
-        fn lamport(&self) -> Lamport {
-            self.lamport
+    #[test]
+    fn ready_successors_keep_same_peer_then_larger_peer_first() {
+        // A single root releases three successors, including its own peer.
+        let nodes = [
+            (5, 0, None),
+            (5, 1, Some(ID::new(5, 0))),
+            (2, 0, Some(ID::new(5, 0))),
+            (9, 0, Some(ID::new(5, 0))),
+        ];
+        let mut target = IdSpanVector::default();
+        for (peer, end) in [(5, 2), (2, 1), (9, 1)] {
+            target.insert(peer, CounterSpan::new(0, end));
         }
-    }
-
-    impl HasId for DummyNode {
-        fn id_start(&self) -> ID {
-            self.id
-        }
-    }
-
-    impl HasLength for DummyNode {
-        fn content_len(&self) -> usize {
-            self.len
-        }
-    }
-
-    #[derive(Debug)]
-    struct DummyDag {
-        nodes: BTreeMap<ID, DummyNode>,
-        vv: VersionVector,
-        frontier: Frontiers,
-    }
-
-    impl Dag for DummyDag {
-        type Node = DummyNode;
-
-        fn get(&self, id: ID) -> Option<Self::Node> {
-            self.nodes
-                .range(..=id)
-                .next_back()
-                .filter(|(_, node)| node.contains_id(id))
-                .map(|(_, node)| node.clone())
-        }
-
-        fn frontier(&self) -> &Frontiers {
-            &self.frontier
-        }
-
-        fn vv(&self) -> &VersionVector {
-            &self.vv
-        }
-
-        fn contains(&self, id: ID) -> bool {
-            self.nodes
-                .range(..=id)
-                .next_back()
-                .is_some_and(|(_, node)| node.contains_id(id))
-        }
+        let dag = TestDag::new(
+            nodes.into_iter().map(|(peer, counter, dep)| {
+                span_node(
+                    peer,
+                    counter,
+                    1,
+                    u32::from(dep.is_some()),
+                    dep.map(Frontiers::from_id).unwrap_or_default(),
+                )
+            }),
+            Frontiers::default(),
+        );
+        let ids: Vec<_> = DagCausalIter::new(&dag, Frontiers::default(), target)
+            .map(|r| r.data.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![ID::new(5, 0), ID::new(5, 1), ID::new(9, 0), ID::new(2, 0)]
+        );
     }
 
     #[test]
     fn stale_iterator_state_repairs_missing_same_peer_continuation() {
-        let first = DummyNode {
-            id: ID::new(1, 0),
-            lamport: 0,
-            len: 5,
-            deps: Frontiers::default(),
-        };
-        let second = DummyNode {
-            id: ID::new(1, 5),
-            lamport: 5,
-            len: 5,
-            deps: ID::new(1, 4).into(),
-        };
-        let mut vv = VersionVector::default();
-        vv.set_end(second.id_end());
-        let dag = DummyDag {
-            frontier: second.id_last().into(),
-            nodes: [(first.id_start(), first), (second.id_start(), second)]
-                .into_iter()
-                .collect(),
-            vv,
-        };
+        let first = span_node(1, 0, 5, 0, Frontiers::default());
+        let second = span_node(1, 5, 5, 5, ID::new(1, 4).into());
+        let dag = TestDag::new([first, second.clone()], second.id_last().into());
 
         let mut target = IdSpanVector::default();
         target.insert(1, CounterSpan::new(0, 7));
         let mut iter = DagCausalIter {
             dag: &dag,
-            frontier: Frontiers::default(),
             target,
             out_degrees: Default::default(),
-            succ: BTreeMap::default(),
+            succ: OrderedMap::default(),
             // This models the stale iterator state after `new()` saw one large
             // node and queued only the first peer segment.
-            stack: vec![ID::new(1, 0)],
+            stack: UniqueStack::from_sorted_unique(vec![ID::new(1, 0)]),
         };
 
         let first = iter.next().expect("first segment should be yielded");
@@ -544,45 +381,14 @@ mod tests {
     /// consumed.
     #[test]
     fn two_concurrent_same_peer_nodes_visit_in_counter_order() {
-        let first = DummyNode {
-            id: ID::new(1, 0),
-            lamport: 10,
-            len: 5,
-            deps: Frontiers::default(),
-        };
+        let first = span_node(1, 0, 5, 10, Frontiers::default());
         // `second` is concurrent with `first` from peer 1's perspective:
         // its only dep lives outside the target span (peer 2), so the BFS
         // records zero in-degree and would historically race to the stack
         // alongside `first`.
-        let second = DummyNode {
-            id: ID::new(1, 5),
-            lamport: 20,
-            len: 5,
-            deps: ID::new(2, 0).into(),
-        };
-        let side = DummyNode {
-            id: ID::new(2, 0),
-            lamport: 0,
-            len: 1,
-            deps: Frontiers::default(),
-        };
-
-        let mut vv = VersionVector::default();
-        vv.set_end(first.id_end());
-        vv.set_end(second.id_end());
-        vv.set_end(side.id_end());
-
-        let dag = DummyDag {
-            frontier: second.id_last().into(),
-            nodes: [
-                (first.id_start(), first),
-                (second.id_start(), second),
-                (side.id_start(), side),
-            ]
-            .into_iter()
-            .collect(),
-            vv,
-        };
+        let second = span_node(1, 5, 5, 20, ID::new(2, 0).into());
+        let side = span_node(2, 0, 1, 0, Frontiers::default());
+        let dag = TestDag::new([first, second.clone(), side], second.id_last().into());
 
         // Target only peer 1. `second`'s dep on (peer 2, 0) is thus
         // *outside* the target vector — the exact condition that made both
@@ -605,29 +411,17 @@ mod tests {
 
     #[test]
     fn larger_node_only_advances_consumed_slice() {
-        let node = DummyNode {
-            id: ID::new(1, 0),
-            lamport: 0,
-            len: 10,
-            deps: Frontiers::default(),
-        };
-        let mut vv = VersionVector::default();
-        vv.set_end(node.id_end());
-        let dag = DummyDag {
-            frontier: node.id_last().into(),
-            nodes: [(node.id_start(), node)].into_iter().collect(),
-            vv,
-        };
+        let node = span_node(1, 0, 10, 0, Frontiers::default());
+        let dag = TestDag::new([node.clone()], node.id_last().into());
 
         let mut target = IdSpanVector::default();
         target.insert(1, CounterSpan::new(0, 7));
         let mut iter = DagCausalIter {
             dag: &dag,
-            frontier: Frontiers::default(),
             target,
             out_degrees: Default::default(),
-            succ: BTreeMap::default(),
-            stack: vec![ID::new(1, 0)],
+            succ: OrderedMap::default(),
+            stack: UniqueStack::from_sorted_unique(vec![ID::new(1, 0)]),
         };
 
         let item = iter.next().expect("target slice should be yielded");

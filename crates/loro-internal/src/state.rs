@@ -1,42 +1,213 @@
 pub mod container_tree;
 
-use crate::sync::{AtomicU64, Mutex, RwLock};
+use crate::sync::{AtomicU64, Mutex};
 #[cfg(test)]
 use std::cell::Cell;
 use std::sync::{Arc, Weak};
 use std::{borrow::Cow, io::Write, sync::atomic::Ordering};
 
 use container_store::ContainerStore;
-use dead_containers_cache::DeadContainersCache;
+pub(crate) use container_store::DemoteResult;
+#[cfg(test)]
+pub(crate) use container_store::{
+    cold_state_demotions_for_test, reset_cold_state_demotions_for_test,
+};
+use dead_containers_cache::{DeadContainersCache, ParentChainOutcome};
 use enum_as_inner::EnumAsInner;
 use enum_dispatch::enum_dispatch;
-use loro_common::{ContainerID, Lamport, LoroError, LoroResult, TreeID, ID};
+use loro_common::{ContainerID, LoroError, LoroResult, TreeID, ID};
+use loro_common::{FxHashMap, FxHashSet};
 use loro_delta::DeltaItem;
-use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use tracing::{info_span, instrument, warn};
 
 use crate::{
     configure::{Configure, DefaultRandom, SecureRandomGenerator},
-    container::{idx::ContainerIdx, richtext::config::StyleConfigMap, tree::tree_op::TreeOp},
+    container::{idx::ContainerIdx, tree::tree_op::TreeOp},
     cursor::{Cursor, PosType},
     delta::TreeExternalDiff,
     diff_calc::{DiffCalculator, DiffMode},
     event::{Diff, EventTriggerKind, Index, InternalContainerDiff, InternalDiff, KeptChange},
     handler::ValueOrHandler,
     id::PeerID,
-    kv_store::{KvStore, SharedBlockCache},
+    kv_store::SharedBlockCache,
     lock::{LoroLockGroup, LoroMutex},
     op::{Op, RawOp, RawOpContent},
     version::{Frontiers, VersionVector},
     ContainerDiff, ContainerType, DocDiff, InternalString, LoroDocInner, LoroValue, OpLog,
 };
 
+/// Implements the five unit-length B-tree element traits (`HasLength`, `Sliceable`,
+/// `Mergeable`, `TryInsert`, `CanRemove`) for a leaf element of fixed RLE length 1.
+macro_rules! impl_unit_btree_elem {
+    ($ty:ty) => {
+        impl ::generic_btree::rle::HasLength for $ty {
+            fn rle_len(&self) -> usize {
+                1
+            }
+        }
+
+        impl ::generic_btree::rle::Sliceable for $ty {
+            fn _slice(&self, range: ::std::ops::Range<usize>) -> Self {
+                assert_eq!(range, 0..1);
+                self.clone()
+            }
+
+            fn split(&mut self, _pos: usize) -> Self {
+                unreachable!()
+            }
+        }
+
+        impl ::generic_btree::rle::Mergeable for $ty {
+            fn can_merge(&self, _rhs: &Self) -> bool {
+                false
+            }
+
+            fn merge_right(&mut self, _rhs: &Self) {
+                unreachable!()
+            }
+
+            fn merge_left(&mut self, _left: &Self) {
+                unreachable!()
+            }
+        }
+
+        impl ::generic_btree::rle::TryInsert for $ty {
+            fn try_insert(&mut self, _pos: usize, elem: Self) -> Result<(), Self> {
+                Err(elem)
+            }
+        }
+
+        impl ::generic_btree::rle::CanRemove for $ty {
+            fn can_remove(&self) -> bool {
+                false
+            }
+        }
+    };
+}
+pub(crate) use impl_unit_btree_elem;
+
+/// Implements `Add`, `AddAssign`, `Sub`, and `Sum` component-wise for an additive B-tree cache.
+macro_rules! impl_additive_cache_ops {
+    ($ty:ty { $($field:ident),+ $(,)? }) => {
+        impl ::std::ops::Add for $ty {
+            type Output = Self;
+            #[inline]
+            fn add(self, rhs: Self) -> Self::Output {
+                Self { $($field: self.$field + rhs.$field),+ }
+            }
+        }
+        impl ::std::ops::AddAssign for $ty {
+            #[inline]
+            fn add_assign(&mut self, rhs: Self) {
+                *self = *self + rhs;
+            }
+        }
+        impl ::std::ops::Sub for $ty {
+            type Output = Self;
+            #[inline]
+            fn sub(self, rhs: Self) -> Self::Output {
+                Self { $($field: self.$field - rhs.$field),+ }
+            }
+        }
+        impl ::std::iter::Sum for $ty {
+            fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+                iter.fold(Self::default(), |acc, x| acc + x)
+            }
+        }
+    };
+}
+pub(crate) use impl_additive_cache_ops;
+
+/// Implements `generic_btree::BTreeTrait` for either an additive-diff cache (`USE_DIFF = true`)
+/// or a recomputed non-diff cache (`no_diff`, `USE_DIFF = false`).
+macro_rules! impl_additive_btree_trait {
+    ($trait_ty:ty, elem = $elem:ty, cache = $cache:ty, elem_cache = |$e:ident| $elem_cache:expr) => {
+        impl ::generic_btree::BTreeTrait for $trait_ty {
+            type Elem = $elem;
+            type Cache = $cache;
+            type CacheDiff = $cache;
+            const USE_DIFF: bool = true;
+
+            #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+            #[cfg_attr(target_arch = "wasm32", inline)]
+            fn calc_cache_internal(
+                cache: &mut Self::Cache,
+                caches: &[::generic_btree::Child<Self>],
+            ) -> Self::CacheDiff {
+                let mut new_cache = <$cache as Default>::default();
+                for child in caches {
+                    new_cache += child.cache;
+                }
+                let diff = new_cache - *cache;
+                *cache = new_cache;
+                diff
+            }
+
+            #[inline(always)]
+            fn apply_cache_diff(cache: &mut Self::Cache, diff: &Self::CacheDiff) {
+                *cache += *diff;
+            }
+
+            #[inline(always)]
+            fn merge_cache_diff(diff1: &mut Self::CacheDiff, diff2: &Self::CacheDiff) {
+                *diff1 += *diff2;
+            }
+
+            #[inline(always)]
+            fn get_elem_cache($e: &Self::Elem) -> Self::Cache {
+                $elem_cache
+            }
+
+            #[inline(always)]
+            fn new_cache_to_diff(cache: &Self::Cache) -> Self::CacheDiff {
+                *cache
+            }
+
+            #[inline(always)]
+            fn sub_cache(cache_lhs: &Self::Cache, cache_rhs: &Self::Cache) -> Self::CacheDiff {
+                *cache_lhs - *cache_rhs
+            }
+        }
+    };
+    (no_diff $trait_ty:ty, elem = $elem:ty, cache = $cache:ty, elem_cache = |$e:ident| $elem_cache:expr, calc = |$cache_arg:ident, $caches_arg:ident| $calc:expr) => {
+        impl ::generic_btree::BTreeTrait for $trait_ty {
+            type Elem = $elem;
+            type Cache = $cache;
+            type CacheDiff = ();
+            const USE_DIFF: bool = false;
+
+            fn calc_cache_internal(
+                $cache_arg: &mut Self::Cache,
+                $caches_arg: &[::generic_btree::Child<Self>],
+            ) -> Self::CacheDiff {
+                $calc
+            }
+
+            fn apply_cache_diff(_cache: &mut Self::Cache, _diff: &Self::CacheDiff) {
+                unreachable!()
+            }
+
+            fn merge_cache_diff(_diff1: &mut Self::CacheDiff, _diff2: &Self::CacheDiff) {}
+
+            fn get_elem_cache($e: &Self::Elem) -> Self::Cache {
+                $elem_cache
+            }
+
+            fn new_cache_to_diff(_cache: &Self::Cache) -> Self::CacheDiff {}
+
+            fn sub_cache(_cache_lhs: &Self::Cache, _cache_rhs: &Self::Cache) -> Self::CacheDiff {}
+        }
+    };
+}
+pub(crate) use impl_additive_btree_trait;
+
 pub(crate) mod analyzer;
 pub(crate) mod container_store;
 #[cfg(feature = "counter")]
 mod counter_state;
 mod dead_containers_cache;
+pub(crate) use dead_containers_cache::Presence;
 mod deep_value;
 pub(crate) mod direct_import;
 mod list_state;
@@ -44,6 +215,7 @@ mod map_state;
 mod mergeable;
 mod movable_list_state;
 mod richtext_state;
+pub(crate) mod snapshot_codec;
 mod tree_state;
 pub(crate) mod undo_log;
 mod unknown_state;
@@ -54,10 +226,13 @@ pub(crate) use self::movable_list_state::{
 };
 pub(crate) use container_store::GcStore;
 pub(crate) use list_state::ListState;
+pub use map_state::fx_map_at_exact_capacity;
 pub(crate) use map_state::MapState;
 pub(crate) use richtext_state::{redact_dead_style_values, RichtextState};
 pub(crate) use tree_state::FiIfNotConfigured;
-pub(crate) use tree_state::{FractionalIndexGenResult, NodePosition, TreeState};
+pub(crate) use tree_state::{
+    FractionalIndexGenResult, FractionalIndexSetting, NodePosition, TreeState,
+};
 pub use tree_state::{TreeNode, TreeNodeWithChildren, TreeParentId};
 
 use self::{container_store::ContainerWrapper, unknown_state::UnknownState};
@@ -69,7 +244,7 @@ use super::{arena::SharedArena, event::InternalDocDiff};
 
 #[cfg(test)]
 thread_local! {
-    static FAIL_NEXT_IMPORT_STATE_APPLY: Cell<bool> = Cell::new(false);
+    static FAIL_NEXT_IMPORT_STATE_APPLY: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -101,6 +276,24 @@ pub(crate) fn take_import_apply_failpoint(_origin: &str) -> bool {
     false
 }
 
+pub use value_decode::{
+    ColdCollectionKind, ColdMapEntryOffsets, ColdPostcard, ColdPostcardCursor, PostcardValueHeader,
+};
+
+/// Ephemeral shallow container value for read-only serialization.
+///
+/// Decoded `MapState` containers return [`Self::SharedMap`], sharing their interned
+/// [`InternalString`] keys without copying key strings while preserving the exact
+/// `FxHashMap` bucket order of [`MapState::get_value`]. Cold `Map`/`List`/`MovableList`
+/// containers return [`Self::ColdPostcard`] so callers can stream directly from the
+/// raw snapshot bytes without materializing `BTreeMap`/`FxHashMap`/`Vec<LoroValue>`.
+#[derive(Debug)]
+pub enum ContainerShallowValue {
+    Value(LoroValue),
+    SharedMap(Box<FxHashMap<InternalString, LoroValue>>),
+    ColdPostcard(ColdPostcard),
+}
+
 fn visible_container_value_is_empty(kind: ContainerType, value: &LoroValue) -> bool {
     match kind {
         ContainerType::Text => value.as_string().is_some_and(|value| value.is_empty()),
@@ -111,6 +304,14 @@ fn visible_container_value_is_empty(kind: ContainerType, value: &LoroValue) -> b
         #[cfg(feature = "counter")]
         ContainerType::Counter => false,
         ContainerType::Unknown(_) => false,
+    }
+}
+
+fn visible_container_shallow_is_empty(kind: ContainerType, value: &ContainerShallowValue) -> bool {
+    match value {
+        ContainerShallowValue::Value(v) => visible_container_value_is_empty(kind, v),
+        ContainerShallowValue::SharedMap(map) => map.is_empty(),
+        ContainerShallowValue::ColdPostcard(cold) => cold.is_empty(),
     }
 }
 
@@ -131,7 +332,10 @@ fn small_commits_release_transaction_mark_capacity_after_a_large_batch() {
     assert_eq!(doc.get_map("map-4095").get("value"), Some(4095.into()));
 }
 
-fn deleted_root_container_value_is_cleared(kind: ContainerType, value: &LoroValue) -> bool {
+pub(crate) fn deleted_root_container_value_is_cleared(
+    kind: ContainerType,
+    value: &LoroValue,
+) -> bool {
     match kind {
         #[cfg(feature = "counter")]
         ContainerType::Counter => value.as_double().is_some_and(|value| *value == 0.0),
@@ -139,67 +343,68 @@ fn deleted_root_container_value_is_cleared(kind: ContainerType, value: &LoroValu
     }
 }
 
-fn state_decode_error(message: impl Into<Box<str>>) -> LoroError {
-    LoroError::DecodeError(message.into())
-}
-
-fn decode_peer_table(bytes: &mut &[u8], context: &str) -> LoroResult<Vec<PeerID>> {
-    let peer_num = leb128::read::unsigned(bytes)
-        .map_err(|_| state_decode_error(format!("{context}: invalid peer table length")))?;
-    let peer_num = usize::try_from(peer_num)
-        .map_err(|_| state_decode_error(format!("{context}: peer table length overflow")))?;
-    let peer_bytes_len = peer_num
-        .checked_mul(std::mem::size_of::<PeerID>())
-        .ok_or_else(|| state_decode_error(format!("{context}: peer table byte length overflow")))?;
-    if bytes.len() < peer_bytes_len {
-        return Err(state_decode_error(format!(
-            "{context}: truncated peer table"
-        )));
+fn deleted_root_container_shallow_is_cleared(
+    kind: ContainerType,
+    value: &ContainerShallowValue,
+) -> bool {
+    match value {
+        ContainerShallowValue::Value(v) => deleted_root_container_value_is_cleared(kind, v),
+        ContainerShallowValue::SharedMap(map) => map.is_empty(),
+        ContainerShallowValue::ColdPostcard(cold) => cold.is_empty(),
     }
-
-    let peer_bytes = &bytes[..peer_bytes_len];
-    let peers = peer_bytes
-        .chunks_exact(std::mem::size_of::<PeerID>())
-        .map(|chunk| {
-            let mut buf = [0u8; std::mem::size_of::<PeerID>()];
-            buf.copy_from_slice(chunk);
-            PeerID::from_le_bytes(buf)
-        })
-        .collect();
-    *bytes = &bytes[peer_bytes_len..];
-    Ok(peers)
 }
 
-fn decode_peer_from_table(peers: &[PeerID], peer_idx: usize, context: &str) -> LoroResult<PeerID> {
-    peers
-        .get(peer_idx)
-        .copied()
-        .ok_or_else(|| state_decode_error(format!("{context}: peer index out of range")))
-}
-
-fn read_state_leb_u64(bytes: &mut &[u8], context: &str) -> LoroResult<u64> {
-    leb128::read::unsigned(bytes)
-        .map_err(|_| state_decode_error(format!("{context}: invalid integer")))
-}
-
-fn decode_counter(counter: i32, context: &str) -> LoroResult<i32> {
-    if counter < 0 {
-        return Err(state_decode_error(format!("{context}: negative counter")));
+/// Extract every child container referenced by a shallow container value (warm or cold).
+///
+/// When `parent_id` is `Some`, also resolves compact mergeable child markers in `Map`
+/// containers. For `Tree` containers, extracts every visible node's `"meta"` container
+/// iteratively without cloning tree nodes.
+pub(crate) fn for_each_shallow_child_container(
+    shallow: &ContainerShallowValue,
+    kind: ContainerType,
+    parent_id: Option<&ContainerID>,
+    mut f: impl FnMut(ContainerID),
+) -> LoroResult<()> {
+    match shallow {
+        ContainerShallowValue::ColdPostcard(cold) => {
+            cold.for_each_child_container(parent_id, kind == ContainerType::Tree, f)
+        }
+        ContainerShallowValue::SharedMap(map) => {
+            for (key, value) in map.iter() {
+                visit_shallow_map_child(key.as_str(), value, parent_id, &mut f);
+            }
+            Ok(())
+        }
+        ContainerShallowValue::Value(value) => {
+            match value {
+                LoroValue::Map(map) => {
+                    for (key, value) in map.iter() {
+                        visit_shallow_map_child(key.as_str(), value, parent_id, &mut f);
+                    }
+                }
+                LoroValue::List(list) if kind == ContainerType::Tree => {
+                    let mut stack: Vec<&LoroValue> = list.iter().collect();
+                    while let Some(node) = stack.pop() {
+                        let map = node.as_map().unwrap();
+                        let id = map.get("meta").unwrap().as_container().unwrap();
+                        f(id.clone());
+                        if let Some(children) = map.get("children").and_then(|v| v.as_list()) {
+                            stack.extend(children.iter());
+                        }
+                    }
+                }
+                LoroValue::List(list) => {
+                    for item in list.iter() {
+                        if let LoroValue::Container(cid) = item {
+                            f(cid.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
     }
-
-    Ok(counter)
-}
-
-fn decode_lamport_from_delta(
-    counter: i32,
-    lamport_sub_counter: i32,
-    context: &str,
-) -> LoroResult<Lamport> {
-    decode_counter(counter, context)?;
-    let lamport = counter
-        .checked_add(lamport_sub_counter)
-        .ok_or_else(|| state_decode_error(format!("{context}: lamport overflow")))?;
-    u32::try_from(lamport).map_err(|_| state_decode_error(format!("{context}: negative lamport")))
 }
 
 #[derive(Debug, Default)]
@@ -274,10 +479,22 @@ pub struct DocState {
     doc: Weak<LoroDocInner>,
     // txn related stuff
     in_txn: bool,
+    /// The versions of the last run of moves of `frontiers` that changed
+    /// nothing visible, so no event reported them: the state was at each of
+    /// them, one after the other, with the same content. An import whose
+    /// changes all lose (a concurrent move or map write that does not win) is
+    /// such a move. A consumer that follows the state by its events (the undo
+    /// manager) reads this to tell such a move from changes it missed
+    /// ([`Self::moved_without_visible_change`]). At most
+    /// [`UNREPORTED_MOVES`] versions; the oldest go first.
+    unreported_moves: std::collections::VecDeque<Frontiers>,
     changed_idx_in_txn: ChangedIdxSet,
 
     // diff related stuff
     event_recorder: EventRecorder,
+    /// Lock-free view of whether the owning `LoroDoc`'s `Observer` still has any
+    /// active subscribers. `None` only for standalone unit-test `DocState`s.
+    observer_activity: Option<crate::subscription::ObserverActivity>,
 
     dead_containers_cache: DeadContainersCache,
     alive_containers_cache: Option<AliveContainersCache>,
@@ -359,6 +576,7 @@ impl std::fmt::Debug for DocState {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ContainerCreationContext<'a> {
+    #[allow(dead_code)]
     pub configure: &'a Configure,
     pub peer: PeerID,
 }
@@ -430,15 +648,37 @@ pub(crate) trait ContainerState {
 
     /// Get the index of the child container
     #[allow(unused)]
-    fn get_child_index(&self, id: &ContainerID) -> Option<Index>;
+    fn get_child_index(&self, _id: &ContainerID) -> Option<Index> {
+        None
+    }
 
     #[allow(unused)]
-    fn contains_child(&self, id: &ContainerID) -> bool;
+    fn contains_child(&self, _id: &ContainerID) -> bool {
+        false
+    }
 
     #[allow(unused)]
-    fn get_child_containers(&self) -> Vec<ContainerID>;
+    fn get_child_containers(&self) -> Vec<ContainerID> {
+        Vec::new()
+    }
 
     fn fork(&self, config: &Configure) -> Self;
+}
+
+macro_rules! forward_box_methods {
+    () => {};
+    (fn $name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?; $($rest:tt)*) => {
+        fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+            self.as_ref().$name($($arg),*)
+        }
+        forward_box_methods!($($rest)*);
+    };
+    (fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?; $($rest:tt)*) => {
+        fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? {
+            self.as_mut().$name($($arg),*)
+        }
+        forward_box_methods!($($rest)*);
+    };
 }
 
 impl<T: FastStateSnapshot> FastStateSnapshot for Box<T> {
@@ -458,69 +698,26 @@ impl<T: FastStateSnapshot> FastStateSnapshot for Box<T> {
     where
         Self: Sized,
     {
-        T::decode_snapshot_fast(idx, v, ctx).map(|x| Box::new(x))
+        T::decode_snapshot_fast(idx, v, ctx).map(Box::new)
     }
 }
 
 impl<T: ContainerState> ContainerState for Box<T> {
-    fn container_idx(&self) -> ContainerIdx {
-        self.as_ref().container_idx()
-    }
-
-    fn is_state_empty(&self) -> bool {
-        self.as_ref().is_state_empty()
-    }
-
-    fn apply_diff_and_convert(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> Diff {
-        self.as_mut().apply_diff_and_convert(diff, ctx)
-    }
-
-    fn apply_diff(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> LoroResult<()> {
-        self.as_mut().apply_diff(diff, ctx)
-    }
-
-    fn validate_diff(&self, diff: &InternalDiff) -> LoroResult<()> {
-        self.as_ref().validate_diff(diff)
-    }
-
-    fn apply_local_op(&mut self, raw_op: &RawOp, op: &Op) -> LoroResult<ApplyLocalOpReturn> {
-        self.as_mut().apply_local_op(raw_op, op)
-    }
-
-    fn undo_record(&mut self, diff: &InternalDiff) -> undo_log::StateUndo {
-        self.as_mut().undo_record(diff)
-    }
-
-    fn apply_undo(&mut self, undo: undo_log::StateUndo) {
-        self.as_mut().apply_undo(undo)
-    }
-
-    fn finish_undo_record(&mut self, undo: &mut undo_log::StateUndo) {
-        self.as_mut().finish_undo_record(undo)
-    }
-
-    #[doc = r" Convert a state to a diff, such that an empty state will be transformed into the same as this state when it's applied."]
-    fn to_diff(&mut self, doc: &Weak<LoroDocInner>) -> Diff {
-        self.as_mut().to_diff(doc)
-    }
-
-    fn get_value(&mut self) -> LoroValue {
-        self.as_mut().get_value()
-    }
-
-    #[doc = r" Get the index of the child container"]
-    #[allow(unused)]
-    fn get_child_index(&self, id: &ContainerID) -> Option<Index> {
-        self.as_ref().get_child_index(id)
-    }
-
-    fn contains_child(&self, id: &ContainerID) -> bool {
-        self.as_ref().contains_child(id)
-    }
-
-    #[allow(unused)]
-    fn get_child_containers(&self) -> Vec<ContainerID> {
-        self.as_ref().get_child_containers()
+    forward_box_methods! {
+        fn container_idx(&self) -> ContainerIdx;
+        fn is_state_empty(&self) -> bool;
+        fn apply_diff_and_convert(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> Diff;
+        fn apply_diff(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> LoroResult<()>;
+        fn validate_diff(&self, diff: &InternalDiff) -> LoroResult<()>;
+        fn apply_local_op(&mut self, raw_op: &RawOp, op: &Op) -> LoroResult<ApplyLocalOpReturn>;
+        fn undo_record(&mut self, diff: &InternalDiff) -> undo_log::StateUndo;
+        fn apply_undo(&mut self, undo: undo_log::StateUndo);
+        fn finish_undo_record(&mut self, undo: &mut undo_log::StateUndo);
+        fn to_diff(&mut self, doc: &Weak<LoroDocInner>) -> Diff;
+        fn get_value(&mut self) -> LoroValue;
+        fn get_child_index(&self, id: &ContainerID) -> Option<Index>;
+        fn contains_child(&self, id: &ContainerID) -> bool;
+        fn get_child_containers(&self) -> Vec<ContainerID>;
     }
 
     fn fork(&self, config: &Configure) -> Self {
@@ -542,105 +739,55 @@ pub enum State {
     UnknownState(UnknownState),
 }
 
-impl From<ListState> for State {
-    fn from(s: ListState) -> Self {
-        Self::ListState(Box::new(s))
-    }
+macro_rules! impl_state_from_boxed {
+    ($( $(#[$meta:meta])* $variant:ident ),+ $(,)?) => {
+        $(
+            $(#[$meta])*
+            impl From<$variant> for State {
+                fn from(s: $variant) -> Self {
+                    Self::$variant(Box::new(s))
+                }
+            }
+        )+
+    };
 }
 
-impl From<RichtextState> for State {
-    fn from(s: RichtextState) -> Self {
-        Self::RichtextState(Box::new(s))
-    }
-}
+impl_state_from_boxed!(
+    ListState,
+    RichtextState,
+    MovableListState,
+    MapState,
+    TreeState,
+    #[cfg(feature = "counter")]
+    CounterState,
+);
 
-impl From<MovableListState> for State {
-    fn from(s: MovableListState) -> Self {
-        Self::MovableListState(Box::new(s))
-    }
-}
-
-impl From<MapState> for State {
-    fn from(s: MapState) -> Self {
-        Self::MapState(Box::new(s))
-    }
-}
-
-impl From<TreeState> for State {
-    fn from(s: TreeState) -> Self {
-        Self::TreeState(Box::new(s))
-    }
-}
-
-#[cfg(feature = "counter")]
-impl From<CounterState> for State {
-    fn from(s: CounterState) -> Self {
-        Self::CounterState(Box::new(s))
-    }
+macro_rules! dispatch_state {
+    ($self:expr, |$s:ident| $body:expr) => {
+        match $self {
+            State::ListState($s) => $body,
+            State::MovableListState($s) => $body,
+            State::MapState($s) => $body,
+            State::RichtextState($s) => $body,
+            State::TreeState($s) => $body,
+            #[cfg(feature = "counter")]
+            State::CounterState($s) => $body,
+            State::UnknownState($s) => $body,
+        }
+    };
 }
 
 impl State {
-    pub fn new_list(idx: ContainerIdx) -> Self {
-        Self::ListState(Box::new(ListState::new(idx)))
-    }
-
-    pub fn new_map(idx: ContainerIdx) -> Self {
-        Self::MapState(Box::new(MapState::new(idx)))
-    }
-
-    pub fn new_richtext(idx: ContainerIdx, config: Arc<RwLock<StyleConfigMap>>) -> Self {
-        Self::RichtextState(Box::new(RichtextState::new(idx, config)))
-    }
-
-    pub fn new_tree(idx: ContainerIdx, peer: PeerID) -> Self {
-        Self::TreeState(Box::new(TreeState::new(idx, peer)))
-    }
-
-    pub fn new_unknown(idx: ContainerIdx) -> Self {
-        Self::UnknownState(UnknownState::new(idx))
-    }
-
     pub fn encode_snapshot_fast<W: Write>(&mut self, mut w: W) {
-        match self {
-            State::ListState(s) => s.encode_snapshot_fast(&mut w),
-            State::MovableListState(s) => s.encode_snapshot_fast(&mut w),
-            State::MapState(s) => s.encode_snapshot_fast(&mut w),
-            State::RichtextState(s) => s.encode_snapshot_fast(&mut w),
-            State::TreeState(s) => s.encode_snapshot_fast(&mut w),
-            #[cfg(feature = "counter")]
-            State::CounterState(s) => s.encode_snapshot_fast(&mut w),
-            State::UnknownState(s) => s.encode_snapshot_fast(&mut w),
-        }
+        dispatch_state!(self, |s| s.encode_snapshot_fast(&mut w))
     }
 
     pub fn fork(&self, config: &Configure) -> Self {
-        match self {
-            State::ListState(list_state) => State::ListState(list_state.fork(config)),
-            State::MovableListState(movable_list_state) => {
-                State::MovableListState(movable_list_state.fork(config))
-            }
-            State::MapState(map_state) => State::MapState(map_state.fork(config)),
-            State::RichtextState(richtext_state) => {
-                State::RichtextState(richtext_state.fork(config))
-            }
-            State::TreeState(tree_state) => State::TreeState(tree_state.fork(config)),
-            #[cfg(feature = "counter")]
-            State::CounterState(counter_state) => State::CounterState(counter_state.fork(config)),
-            State::UnknownState(unknown_state) => State::UnknownState(unknown_state.fork(config)),
-        }
+        ContainerState::fork(self, config)
     }
 
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
-        let inner = match self {
-            State::ListState(s) => s.estimated_heap_bytes(),
-            State::MovableListState(s) => s.estimated_heap_bytes(),
-            State::MapState(s) => s.estimated_heap_bytes(),
-            State::RichtextState(s) => s.estimated_heap_bytes(),
-            State::TreeState(s) => s.estimated_heap_bytes(),
-            #[cfg(feature = "counter")]
-            State::CounterState(s) => s.estimated_heap_bytes(),
-            State::UnknownState(s) => s.estimated_heap_bytes(),
-        };
+        let inner = dispatch_state!(self, |s| s.estimated_heap_bytes());
         std::mem::size_of::<Self>().saturating_add(inner)
     }
 
@@ -667,7 +814,37 @@ impl DocState {
             config,
             lock_group,
             SharedBlockCache::default_per_doc(),
+            None,
         )
+    }
+
+    fn from_parts(
+        doc: Weak<LoroDocInner>,
+        arena: SharedArena,
+        config: Configure,
+        peer: Arc<AtomicU64>,
+        store: ContainerStore,
+        frontiers: Frontiers,
+        observer_activity: Option<crate::subscription::ObserverActivity>,
+    ) -> Self {
+        Self {
+            peer,
+            frontiers,
+            store,
+            arena,
+            config,
+            doc,
+            in_txn: false,
+            unreported_moves: Default::default(),
+            changed_idx_in_txn: ChangedIdxSet::default(),
+            event_recorder: Default::default(),
+            observer_activity,
+            dead_containers_cache: Default::default(),
+            alive_containers_cache: None,
+            record_changes_only: false,
+            local_rollback_stack: Vec::new(),
+            import_undo: None,
+        }
     }
 
     #[inline]
@@ -677,33 +854,26 @@ impl DocState {
         config: Configure,
         lock_group: &LoroLockGroup,
         block_cache: SharedBlockCache,
+        observer_activity: Option<crate::subscription::ObserverActivity>,
     ) -> Arc<LoroMutex<Self>> {
-        let peer = DefaultRandom.next_u64();
+        let peer = Arc::new(AtomicU64::new(DefaultRandom.next_u64()));
         // TODO: maybe we should switch to certain version in oplog?
-
-        let peer = Arc::new(AtomicU64::new(peer));
+        let store = ContainerStore::new_with_cache(
+            arena.clone(),
+            config.clone(),
+            peer.clone(),
+            block_cache,
+        );
         Arc::new(lock_group.new_lock(
-            Self {
-                store: ContainerStore::new_with_cache(
-                    arena.clone(),
-                    config.clone(),
-                    peer.clone(),
-                    block_cache,
-                ),
-                peer,
-                arena,
-                frontiers: Frontiers::default(),
+            Self::from_parts(
                 doc,
+                arena,
                 config,
-                in_txn: false,
-                changed_idx_in_txn: ChangedIdxSet::default(),
-                event_recorder: Default::default(),
-                dead_containers_cache: Default::default(),
-                alive_containers_cache: None,
-                record_changes_only: false,
-                local_rollback_stack: Vec::new(),
-                import_undo: None,
-            },
+                peer,
+                store,
+                Frontiers::default(),
+                observer_activity,
+            ),
             crate::lock::LockKind::DocState,
         ))
     }
@@ -716,31 +886,66 @@ impl DocState {
     ) -> Arc<Mutex<Self>> {
         let peer = Arc::new(AtomicU64::new(DefaultRandom.next_u64()));
         let store = self.store.fork(arena.clone(), peer.clone(), config.clone());
-        Arc::new(Mutex::new(Self {
-            peer,
-            frontiers: self.frontiers.clone(),
-            store,
+        Arc::new(Mutex::new(Self::from_parts(
+            doc,
             arena,
             config,
-            doc,
-            in_txn: false,
-            changed_idx_in_txn: ChangedIdxSet::default(),
-            event_recorder: Default::default(),
-            dead_containers_cache: Default::default(),
-            alive_containers_cache: None,
-            record_changes_only: false,
-            local_rollback_stack: Vec::new(),
-            import_undo: None,
-        }))
+            peer,
+            store,
+            self.frontiers.clone(),
+            None,
+        )))
     }
 
     pub fn start_recording(&mut self) {
-        if self.is_recording() {
-            return;
-        }
-
         self.event_recorder.recording_diff = true;
-        self.event_recorder.diff_start_version = Some(self.frontiers.clone());
+        if self.event_recorder.diff_start_version.is_none() {
+            self.event_recorder.diff_start_version = Some(self.frontiers.clone());
+        }
+    }
+
+    pub(crate) fn start_subscriber_recording(&mut self) {
+        self.event_recorder.subscriber_recording = true;
+        if self.event_recorder.diff_start_version.is_none() {
+            self.event_recorder.diff_start_version = Some(self.frontiers.clone());
+        }
+    }
+
+    #[inline(always)]
+    fn observer_has_subscribers(&self) -> bool {
+        self.observer_activity
+            .as_ref()
+            .is_none_or(crate::subscription::ObserverActivity::has_subscribers)
+    }
+
+    /// Reclaim subscriber-only recorder buffers once the document's observer has no
+    /// remaining active subscriptions.
+    #[inline]
+    pub(crate) fn sync_subscriber_recording(&mut self) {
+        if self.event_recorder.subscriber_recording && !self.observer_has_subscribers() {
+            self.event_recorder.subscriber_recording = false;
+            if !self.event_recorder.recording_diff {
+                self.event_recorder = Default::default();
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn recording_flags(&self) -> RecordingFlags {
+        RecordingFlags {
+            explicit: self.event_recorder.recording_diff,
+            subscriber: self.event_recorder.subscriber_recording && self.observer_has_subscribers(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn restore_recording_flags(&mut self, flags: RecordingFlags) {
+        if flags.explicit {
+            self.start_recording();
+        }
+        if flags.subscriber {
+            self.start_subscriber_recording();
+        }
     }
 
     #[inline(always)]
@@ -751,6 +956,7 @@ impl DocState {
     #[inline(always)]
     pub fn is_recording(&self) -> bool {
         self.event_recorder.recording_diff
+            || (self.event_recorder.subscriber_recording && self.observer_has_subscribers())
     }
 
     pub fn refresh_peer_id(&mut self) {
@@ -777,9 +983,14 @@ impl DocState {
     ///
     /// Panic when the diff cannot be merged with the previous diff.
     /// Caller should call [pre_txn] before calling this to avoid panic.
-    fn record_diff(&mut self, diff: InternalDocDiff) {
-        if !self.event_recorder.recording_diff || diff.diff.is_empty() {
+    ///
+    /// `state_before`: the state's version before `diff` was applied.
+    fn record_diff(&mut self, diff: InternalDocDiff, state_before: Frontiers) {
+        if !self.is_recording() || diff.diff.is_empty() {
             return;
+        }
+        if self.event_recorder.diffs.is_empty() {
+            self.event_recorder.batch_state_start = Some(state_before);
         }
 
         let Some(last_diff) = self.event_recorder.diffs.last_mut() else {
@@ -823,7 +1034,11 @@ impl DocState {
         let diffs = std::mem::take(&mut recorder.diffs);
         let start = recorder.diff_start_version.take().unwrap();
         recorder.diff_start_version = Some((*diffs.last().unwrap().new_version).to_owned());
-        let event = self.diffs_to_event(diffs, start);
+        let state_start = recorder
+            .batch_state_start
+            .take()
+            .unwrap_or_else(|| start.clone());
+        let event = self.diffs_to_event(diffs, start, state_start);
         self.event_recorder.events.push(event);
     }
 
@@ -900,6 +1115,7 @@ impl DocState {
             self.dead_containers_cache.clear_revivable();
         }
         self.pre_txn(diff.origin.clone(), diff.by);
+        self.store.advance_access_epoch();
 
         // # Revival
         //
@@ -926,9 +1142,12 @@ impl DocState {
         // Suppose A is revived and B is A's child, and B also needs to be revived; therefore,
         // we should process each level alternately.
 
+        let by_import = diff.by == EventTriggerKind::Import;
         self.register_meta_parents_of_created_tree_nodes(&diffs);
         // We need to ensure diff is processed in order
-        diffs.sort_by_cached_key(|diff| self.arena.get_depth(diff.idx));
+        loro_common::compact_sort::sort_by_cached_key(&mut diffs, |diff| {
+            self.arena.get_depth(diff.idx)
+        });
         let mut to_revive_in_next_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
         let mut to_revive_in_this_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
         // Revived containers that kept their id and state: a mergeable child re-activated by
@@ -966,13 +1185,22 @@ impl DocState {
                     if is_recording {
                         let state = self.store.get_or_create_mut(diff.idx);
                         let extern_diff = state.to_diff(&self.doc);
+                        // Like `revive_without_diff`: a kept container's full state is
+                        // not a change, and neither is what it holds.
+                        let is_kept = kept.contains(&idx);
                         trigger_on_new_container(
                             &extern_diff,
                             |cid| {
                                 to_revive_in_next_layer.insert(cid);
+                                if is_kept {
+                                    kept.insert(cid);
+                                }
                             },
                             &self.arena,
                         );
+                        if is_kept {
+                            diff.kept = Some(KeptChange::Unchanged);
+                        }
                         diff.diff = extern_diff.into();
                     }
                 }
@@ -1021,6 +1249,20 @@ impl DocState {
                                 };
                                 let arena = &self.arena;
                                 let changes_only = self.record_changes_only;
+                                // A tree `Create` names a node's metadata map, whose id
+                                // is the node's and whose state outlives the node being
+                                // deleted, or deleted and re-created by an import's diff
+                                // (loro-dev/loro#1310). A node that is new has no state
+                                // yet, or its own diff, which is then the change.
+                                // The same holds for a checkout whose diff is applied to
+                                // this doc as new ops (`record_changes_only`: undo,
+                                // `revert_to`): the node is moved back with the state it
+                                // has, so only what changed between the two versions is
+                                // applied to it. Its full state would overwrite what other
+                                // peers wrote while the node was deleted, which neither
+                                // version contains (loro-dev/loro#1361).
+                                let creates_tree_meta = (by_import || changes_only)
+                                    && matches!(external_diff, Diff::Tree(_));
                                 trigger_on_new_container(
                                     &external_diff,
                                     |cid| {
@@ -1037,7 +1279,7 @@ impl DocState {
                                         } else {
                                             // A container that keeps its id re-activates a
                                             // mergeable child at its deterministic cid.
-                                            is_mergeable(arena, cid)
+                                            creates_tree_meta || is_mergeable(arena, cid)
                                         };
                                         if keeps_state {
                                             kept.insert(cid);
@@ -1091,12 +1333,45 @@ impl DocState {
         }
 
         diff.diff = diffs.into();
-        self.frontiers = diff.new_version.clone().into_owned();
+        let new_frontiers = diff.new_version.clone().into_owned();
+        let before = std::mem::replace(&mut self.frontiers, new_frontiers);
+        if diff.diff.is_empty() {
+            self.note_unreported_move(&before, &diff.new_version);
+        }
 
         if self.is_recording() {
-            self.record_diff(diff)
+            self.record_diff(diff, before)
         }
         Ok(())
+    }
+
+    /// The state's version goes from `from` to `to`, and nothing visible
+    /// changes: no event will say so. Extends the current run of such moves,
+    /// or starts one.
+    fn note_unreported_move(&mut self, from: &Frontiers, to: &Frontiers) {
+        if from == to {
+            return;
+        }
+        if self.unreported_moves.back() != Some(from) {
+            self.unreported_moves.clear();
+            self.unreported_moves.push_back(from.clone());
+        }
+        self.unreported_moves.push_back(to.clone());
+        if self.unreported_moves.len() > UNREPORTED_MOVES {
+            self.unreported_moves.pop_front();
+        }
+    }
+
+    /// Whether the state went from the version `from` to the version `to`
+    /// without a visible change: both are versions of the last run of moves
+    /// that changed nothing ([`Self::unreported_moves`]), `to` the later one.
+    /// The state had the same content at every version of the run, so there
+    /// is nothing between two of them. A version that merely lies between two
+    /// of them does not count: the state may never have been there (it was
+    /// checked out past it), and its content may differ.
+    pub(crate) fn moved_without_visible_change(&self, from: &Frontiers, to: &Frontiers) -> bool {
+        let at = |v: &Frontiers| self.unreported_moves.iter().position(|x| x == v);
+        matches!((at(from), at(to)), (Some(a), Some(b)) if a < b)
     }
 
     /// Registers the tree as the parent of the meta map of every node a tree diff in this batch
@@ -1136,19 +1411,21 @@ impl DocState {
         match diff {
             InternalDiff::ListRaw(delta) => {
                 for item in delta.iter() {
-                    if let crate::delta::DeltaItem::Insert { insert, .. } = item {
-                        match &insert.values {
-                            either::Either::Left(values) => {
-                                for value in values.as_slice() {
-                                    if let LoroValue::Container(c) = value {
-                                        to_ensure.push(c.clone());
+                    if let loro_delta::DeltaItem::Replace { value, .. } = item {
+                        if let Some(insert) = &value.0 {
+                            match &insert.values {
+                                either::Either::Left(values) => {
+                                    for value in values.as_slice() {
+                                        if let LoroValue::Container(c) = value {
+                                            to_ensure.push(c.clone());
+                                        }
                                     }
                                 }
+                                either::Either::Right(LoroValue::Container(c)) => {
+                                    to_ensure.push(c.clone())
+                                }
+                                either::Either::Right(_) => {}
                             }
-                            either::Either::Right(LoroValue::Container(c)) => {
-                                to_ensure.push(c.clone())
-                            }
-                            either::Either::Right(_) => {}
                         }
                     }
                 }
@@ -1387,6 +1664,7 @@ impl DocState {
 
     pub(crate) fn start_txn(&mut self, origin: InternalString, trigger: EventTriggerKind) {
         self.pre_txn(origin, trigger);
+        self.store.advance_access_epoch();
         self.in_txn = true;
     }
 
@@ -1407,7 +1685,7 @@ impl DocState {
     pub(crate) fn iter_all_containers_mut(
         &mut self,
     ) -> impl Iterator<Item = (ContainerIdx, &mut ContainerWrapper)> {
-        self.store.iter_all_containers()
+        self.store.iter_all_containers_mut()
     }
 
     pub fn does_container_exist(&mut self, id: &ContainerID) -> bool {
@@ -1450,13 +1728,23 @@ impl DocState {
         is_mergeable && self.get_reachable(id)
     }
 
-    pub(crate) fn commit_txn(&mut self, new_frontiers: Frontiers, diff: Option<InternalDocDiff>) {
+    /// `txn_start`: the state's version when the transaction began. The
+    /// transaction's ops have moved `frontiers` since.
+    pub(crate) fn commit_txn(
+        &mut self,
+        txn_start: &Frontiers,
+        new_frontiers: Frontiers,
+        diff: Option<InternalDocDiff>,
+    ) {
         self.in_txn = false;
         self.clear_local_rollback_stack();
+        if diff.as_ref().is_none_or(|d| d.diff.is_empty()) {
+            self.note_unreported_move(txn_start, &new_frontiers);
+        }
         self.frontiers = new_frontiers;
         if let Some(diff) = diff {
             if self.is_recording() {
-                self.record_diff(diff);
+                self.record_diff(diff, txn_start.clone());
             }
         }
     }
@@ -1536,19 +1824,40 @@ impl DocState {
         self.store.map_get(container_idx, key)
     }
 
+    #[cfg(feature = "jsonpath")]
+    pub(crate) fn with_map_value_by_key<R>(
+        &mut self,
+        container_idx: ContainerIdx,
+        key: &str,
+        f: impl FnOnce(&LoroValue) -> R,
+    ) -> Option<R> {
+        self.store
+            .with_map_read(container_idx, |m| m.get(key).map(f))
+            .flatten()
+    }
+
+    pub(crate) fn for_each_map_entry(
+        &mut self,
+        container_idx: ContainerIdx,
+        f: impl FnMut(&str, &LoroValue),
+    ) {
+        let _ = self.store.with_map_read(container_idx, |m| m.for_each(f));
+    }
+
+    pub fn for_each_list_value(&mut self, container_idx: ContainerIdx, f: impl FnMut(&LoroValue)) {
+        let _ = self.store.with_list_read(container_idx, |l| l.for_each(f));
+    }
+
     pub(crate) fn get_map_len(&mut self, container_idx: ContainerIdx) -> usize {
-        self.store.map_len(container_idx)
+        self.store
+            .with_map_read(container_idx, |m| m.len())
+            .unwrap_or(0)
     }
 
     pub(crate) fn get_map_keys(&mut self, container_idx: ContainerIdx) -> Vec<InternalString> {
-        self.store.map_keys(container_idx)
-    }
-
-    pub(crate) fn get_map_entries(
-        &mut self,
-        container_idx: ContainerIdx,
-    ) -> Vec<(InternalString, LoroValue)> {
-        self.store.map_entries(container_idx)
+        self.store
+            .with_map_read(container_idx, |m| m.keys())
+            .unwrap_or_default()
     }
 
     pub(crate) fn get_list_value_at(
@@ -1556,54 +1865,36 @@ impl DocState {
         container_idx: ContainerIdx,
         index: usize,
     ) -> Option<LoroValue> {
-        self.store.list_get(container_idx, index)
+        self.store
+            .with_list_read(container_idx, |l| l.get(index).cloned())
+            .flatten()
     }
 
     pub(crate) fn get_list_len(&mut self, container_idx: ContainerIdx) -> usize {
-        self.store.list_len(container_idx)
+        self.store
+            .with_list_read(container_idx, |l| l.len())
+            .unwrap_or(0)
     }
 
-    pub(crate) fn get_list_values(&mut self, container_idx: ContainerIdx) -> Vec<LoroValue> {
-        self.store.list_values(container_idx)
-    }
-
+    #[cfg(feature = "jsonpath")]
     pub(crate) fn get_text_unicode_len(&mut self, container_idx: ContainerIdx) -> usize {
-        self.store.text_unicode_len(container_idx).unwrap_or(0)
+        self.get_text_len(container_idx, PosType::Unicode)
     }
 
-    pub(crate) fn get_text_utf16_len(&mut self, container_idx: ContainerIdx) -> usize {
-        self.store.text_utf16_len(container_idx).unwrap_or(0)
-    }
-
-    pub(crate) fn get_text_utf8_len(&mut self, container_idx: ContainerIdx) -> usize {
-        self.store.text_utf8_len(container_idx).unwrap_or(0)
-    }
-
-    pub(crate) fn has_decoded_container_state(&mut self, container_idx: ContainerIdx) -> bool {
+    pub fn has_decoded_container_state(&mut self, container_idx: ContainerIdx) -> bool {
         self.store.has_decoded_state(container_idx)
     }
 
     /// Length of a text container in the given `pos_type`, taking a single
-    /// `DocState` lock and a single container-store lookup.
-    ///
-    /// The per-`pos_type` store helpers already branch on decoded-vs-lazy
-    /// internally, and their lazy branch reads the cheap length metadata
-    /// without materializing the full richtext state — preserving the
-    /// lazy-snapshot memory behavior. Callers previously took two separate
-    /// locks (one to check decoded-ness, one to query), which showed up as a
-    /// per-op regression on the text editing hot path. Only `Entity` length has
-    /// no store helper and falls back to the state path.
+    /// `DocState` lock and a single container-store lookup without materializing
+    /// full richtext state for Unicode/Utf16/Event/Bytes reads.
     pub(crate) fn get_text_len(&mut self, container_idx: ContainerIdx, pos_type: PosType) -> usize {
-        match pos_type {
-            PosType::Unicode => self.get_text_unicode_len(container_idx),
-            PosType::Utf16 => self.get_text_utf16_len(container_idx),
-            PosType::Event if cfg!(feature = "wasm") => self.get_text_utf16_len(container_idx),
-            PosType::Event => self.get_text_unicode_len(container_idx),
-            PosType::Bytes => self.get_text_utf8_len(container_idx),
-            PosType::Entity => self.with_state_mut(container_idx, |state| {
-                state.as_richtext_state_mut().unwrap().len(PosType::Entity)
-            }),
-        }
+        self.store
+            .with_container_for_read(container_idx, |c, ctx| {
+                c.text_len(container_idx, ctx, pos_type)
+            })
+            .flatten()
+            .unwrap_or(0)
     }
 
     /// Set the state of the container with the given container idx.
@@ -1621,6 +1912,7 @@ impl DocState {
         origin: InternalString,
     ) -> LoroResult<()> {
         self.pre_txn(Default::default(), EventTriggerKind::Import);
+        self.store.advance_access_epoch();
         if need_to_register_parent {
             for state in self.store.iter_and_decode_all() {
                 let idx = state.container_idx();
@@ -1664,7 +1956,7 @@ impl DocState {
         if self.is_recording() {
             let diff: Vec<_> = self
                 .store
-                .iter_all_containers()
+                .iter_all_containers_mut()
                 .map(|(idx, state)| InternalContainerDiff {
                     idx,
                     bring_back: false,
@@ -1683,20 +1975,25 @@ impl DocState {
                 })
                 .collect();
 
-            self.record_diff(InternalDocDiff {
-                origin,
-                by: EventTriggerKind::Import,
-                diff: diff.into(),
-                new_version: Cow::Borrowed(&frontiers),
-                local_inverse: None,
-            });
+            let before = self.frontiers.clone();
+            self.record_diff(
+                InternalDocDiff {
+                    origin,
+                    by: EventTriggerKind::Import,
+                    diff: diff.into(),
+                    new_version: Cow::Borrowed(&frontiers),
+                    local_inverse: None,
+                },
+                before,
+            );
         }
 
         self.frontiers = frontiers;
         Ok(())
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     #[allow(unused)]
     pub(crate) fn with_state<F, R>(&mut self, idx: ContainerIdx, f: F) -> R
     where
@@ -1707,13 +2004,34 @@ impl DocState {
         f(state)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub(crate) fn with_state_mut<F, R>(&mut self, idx: ContainerIdx, f: F) -> R
     where
         F: FnOnce(&mut State) -> R,
     {
         let state = self.store.get_or_create_mut(idx);
         f(state)
+    }
+
+    /// Fractional-index settings of decoded trees that differ from the default.
+    /// They live in the tree states, so code that replaces those states (snapshot
+    /// import, fork) reapplies them with [`Self::set_tree_fractional_index_settings`].
+    pub(crate) fn tree_fractional_index_settings(
+        &self,
+    ) -> Vec<(ContainerIdx, FractionalIndexSetting)> {
+        self.store.tree_fractional_index_settings()
+    }
+
+    pub(crate) fn set_tree_fractional_index_settings(
+        &mut self,
+        settings: &[(ContainerIdx, FractionalIndexSetting)],
+    ) {
+        for &(idx, setting) in settings {
+            if let State::TreeState(tree) = self.store.get_or_create_mut(idx) {
+                tree.set_fractional_index_setting(setting);
+            }
+        }
     }
 
     pub(crate) fn set_record_changes_only(&mut self, on: bool) {
@@ -1728,6 +2046,37 @@ impl DocState {
 
     pub(crate) fn is_container_state_empty(&mut self, idx: ContainerIdx) -> bool {
         self.store.get_or_create_mut(idx).is_state_empty()
+    }
+
+    /// The full state of each container in `roots`, and of the containers they hold,
+    /// parents first, skipping empty ones. For the local event of a tree node moved
+    /// back from the deleted tree (`TreeHandler::revive_for_apply_diff`).
+    pub(crate) fn full_states_below(
+        &mut self,
+        roots: impl IntoIterator<Item = ContainerID>,
+    ) -> Vec<(ContainerIdx, Diff)> {
+        let mut stack: Vec<ContainerIdx> = roots
+            .into_iter()
+            .map(|id| self.arena.register_container(&id))
+            .collect();
+        stack.reverse();
+        let mut seen = FxHashSet::default();
+        let mut ans = Vec::new();
+        while let Some(idx) = stack.pop() {
+            if !seen.insert(idx) {
+                continue;
+            }
+            let state = self.store.get_or_create_mut(idx);
+            if state.is_state_empty() {
+                continue;
+            }
+            let diff = state.to_diff(&self.doc);
+            let mut children = Vec::new();
+            trigger_on_new_container(&diff, |c| children.push(c), &self.arena);
+            stack.extend(children.into_iter().rev());
+            ans.push((idx, diff));
+        }
+        ans
     }
 
     /// Revives a container that has no diff of its own in this batch: its event is its full
@@ -1774,7 +2123,7 @@ impl DocState {
     }
 
     pub(crate) fn reset_to_empty_for_failed_snapshot_import(&mut self) {
-        let was_recording = self.is_recording();
+        let was_recording = self.recording_flags();
         self.frontiers = Frontiers::default();
         self.store = self.store.new_empty_same_backend(
             self.arena.clone(),
@@ -1785,9 +2134,7 @@ impl DocState {
         self.local_rollback_stack.clear();
         self.changed_idx_in_txn.clear();
         self.event_recorder = Default::default();
-        if was_recording {
-            self.start_recording();
-        }
+        self.restore_recording_flags(was_recording);
         self.dead_containers_cache = Default::default();
         self.alive_containers_cache = None;
     }
@@ -1811,57 +2158,24 @@ impl DocState {
         LoroValue::Map(ans)
     }
 
-    pub fn get_deep_value(&mut self) -> LoroValue {
-        let roots = self.preferred_root_containers();
-        let mut ans = FxHashMap::with_capacity_and_hasher(roots.len(), Default::default());
-        let binding = self.config.deleted_root_containers.clone();
-        let deleted_root_container = binding.lock();
-        let should_hide_empty_root_container = self
-            .config
-            .hide_empty_root_containers
-            .load(Ordering::Relaxed);
-        for root_idx in roots {
-            let id = self.arena.idx_to_id(root_idx).unwrap();
-            match &id {
-                loro_common::ContainerID::Root { name, .. } => {
-                    let is_deleted = deleted_root_container.contains(&id);
-                    if should_hide_empty_root_container || is_deleted {
-                        let kind = root_idx.get_type();
-                        let shallow = self
-                            .store
-                            .get_value_ephemeral(root_idx)
-                            .unwrap_or_else(|| kind.default_value());
-                        if (should_hide_empty_root_container
-                            && visible_container_value_is_empty(kind, &shallow))
-                            || (is_deleted
-                                && deleted_root_container_value_is_cleared(kind, &shallow))
-                        {
-                            continue;
-                        }
-                    }
-
-                    let v = self.get_container_deep_value(root_idx);
-                    ans.insert(name.to_string(), v);
-                }
-                loro_common::ContainerID::Normal { .. } => {
-                    unreachable!()
-                }
-            }
-        }
-
-        LoroValue::Map(ans.into())
-    }
-
-    /// Return `(name, idx, id, shallow_value)` for visible root containers,
-    /// checking visibility and deletion rules using only shallow values first.
-    pub fn visible_root_shallow_values(
+    pub(super) fn for_each_visible_root<T>(
         &mut self,
-    ) -> LoroResult<Vec<(InternalString, ContainerIdx, ContainerID, LoroValue)>> {
-        let roots = self.preferred_root_containers();
-        let mut visible = Vec::with_capacity(roots.len());
+        init: impl FnOnce(usize) -> T,
+        mut include_root: impl FnMut(&str, ContainerIdx) -> LoroResult<bool>,
+        mut f: impl FnMut(
+            &mut Self,
+            &mut T,
+            InternalString,
+            ContainerIdx,
+            ContainerID,
+            Option<ContainerShallowValue>,
+        ),
+    ) -> LoroResult<T> {
+        let roots = self.try_preferred_root_containers()?;
+        let mut acc = init(roots.len());
         let binding = self.config.deleted_root_containers.clone();
         let deleted_root_container = binding.lock();
-        let should_hide_empty_root_container = self
+        let should_hide_empty = self
             .config
             .hide_empty_root_containers
             .load(Ordering::Relaxed);
@@ -1870,42 +2184,83 @@ impl DocState {
                 .arena
                 .idx_to_id(root_idx)
                 .ok_or_else(|| LoroError::DecodeError("Missing container ID".into()))?;
-            match &id {
-                loro_common::ContainerID::Root { name, .. } => {
-                    let kind = root_idx.get_type();
-                    let shallow = self
-                        .store
-                        .try_get_value_ephemeral(root_idx)?
-                        .unwrap_or_else(|| kind.default_value());
-                    if should_hide_empty_root_container
-                        && visible_container_value_is_empty(kind, &shallow)
-                    {
-                        continue;
-                    }
-                    if deleted_root_container.contains(&id)
-                        && deleted_root_container_value_is_cleared(kind, &shallow)
-                    {
-                        continue;
-                    }
-                    visible.push((name.clone(), root_idx, id, shallow));
-                }
-                loro_common::ContainerID::Normal { .. } => {
-                    unreachable!()
-                }
+            let ContainerID::Root { name, .. } = &id else {
+                unreachable!()
+            };
+            if !include_root(name.as_str(), root_idx)? {
+                continue;
             }
+            let name = name.clone();
+            let is_deleted = deleted_root_container.contains(&id);
+            let shallow = if should_hide_empty || is_deleted {
+                let kind = root_idx.get_type();
+                let s = self
+                    .store
+                    .try_get_shallow_value_shared_ephemeral(root_idx)?
+                    .unwrap_or_else(|| ContainerShallowValue::Value(kind.default_value()));
+                if (should_hide_empty && visible_container_shallow_is_empty(kind, &s))
+                    || (is_deleted && deleted_root_container_shallow_is_cleared(kind, &s))
+                {
+                    continue;
+                }
+                Some(s)
+            } else {
+                None
+            };
+            f(self, &mut acc, name, root_idx, id, shallow);
         }
-        Ok(visible)
+        Ok(acc)
     }
 
-    /// Get the shallow value of `idx` without retaining a decoded entry in `value_cache`.
-    pub fn try_get_container_shallow_value_ephemeral(
+    pub fn get_deep_value(&mut self) -> LoroValue {
+        let ans: FxHashMap<String, LoroValue> = self
+            .for_each_visible_root(
+                |len| FxHashMap::with_capacity_and_hasher(len, Default::default()),
+                |_, _| Ok(true),
+                |this, ans, name, root_idx, _id, shallow| {
+                    drop(shallow);
+                    let v = this.get_container_deep_value(root_idx);
+                    ans.insert(name.to_string(), v);
+                },
+            )
+            .unwrap();
+        LoroValue::Map(ans.into())
+    }
+
+    /// Returns visible root containers along with an optional preloaded shallow value
+    /// (loaded only when visibility filtering required inspecting the root's contents).
+    /// Callers that stream one root at a time can avoid holding every cold root payload
+    /// decompressed simultaneously.
+    #[allow(clippy::type_complexity)]
+    pub fn visible_root_containers(
+        &mut self,
+    ) -> LoroResult<
+        Vec<(
+            InternalString,
+            ContainerIdx,
+            ContainerID,
+            Option<ContainerShallowValue>,
+        )>,
+    > {
+        self.for_each_visible_root(
+            Vec::with_capacity,
+            |_, _| Ok(true),
+            |_, visible, name, root_idx, id, shallow| {
+                visible.push((name, root_idx, id, shallow));
+            },
+        )
+    }
+
+    /// Get the shallow value of `idx` without retaining a decoded entry in `value_cache`,
+    /// sharing interned keys for decoded `Map` containers without copying key strings onto the heap.
+    pub fn try_get_container_shallow_value_shared_ephemeral(
         &mut self,
         idx: ContainerIdx,
-    ) -> LoroResult<LoroValue> {
+    ) -> LoroResult<ContainerShallowValue> {
         Ok(self
             .store
-            .try_get_value_ephemeral(idx)?
-            .unwrap_or_else(|| idx.get_type().default_value()))
+            .try_get_shallow_value_shared_ephemeral(idx)?
+            .unwrap_or_else(|| ContainerShallowValue::Value(idx.get_type().default_value())))
     }
 
     pub fn register_container_id(&self, cid: &ContainerID) -> ContainerIdx {
@@ -1938,12 +2293,37 @@ impl DocState {
     }
 
     pub(crate) fn preferred_root_containers(&mut self) -> Vec<ContainerIdx> {
+        self.try_preferred_root_containers().unwrap()
+    }
+
+    /// Keep last-root-wins behavior, except an empty root should not hide a
+    /// non-empty root with the same name.
+    fn pick_preferred_root(
+        &mut self,
+        prev: (ContainerIdx, Option<bool>),
+        candidate: ContainerIdx,
+    ) -> LoroResult<(ContainerIdx, Option<bool>)> {
+        let (prev_idx, prev_empty) = prev;
+        let prev_is_empty = match prev_empty {
+            Some(v) => v,
+            None => self.try_root_container_is_empty(prev_idx)?,
+        };
+        let is_empty = self.try_root_container_is_empty(candidate)?;
+        Ok(if prev_is_empty || !is_empty {
+            (candidate, Some(is_empty))
+        } else {
+            (prev_idx, Some(prev_is_empty))
+        })
+    }
+
+    fn try_preferred_root_containers(&mut self) -> LoroResult<Vec<ContainerIdx>> {
         let flag = self.store.load_root_containers();
         // Mergeable cids live in a private namespace and are logically children of a regular
         // Map — they must not appear here. `top_level_root_containers` already excludes them,
         // so this loop is O(top_level_roots) regardless of the number of mergeable cids.
         let roots = self.arena.top_level_root_containers(flag);
-        let mut selected = FxHashMap::default();
+        let mut selected: FxHashMap<InternalString, (ContainerIdx, Option<bool>)> =
+            FxHashMap::default();
         let mut names = Vec::new();
 
         for idx in roots {
@@ -1953,30 +2333,22 @@ impl DocState {
             if !self.store.contains_id(&id) {
                 continue;
             }
-            let Some(name) = self.root_container_name(idx) else {
+            let ContainerID::Root { name, .. } = id else {
                 continue;
             };
-            let is_empty = self.root_container_is_empty(idx);
-            match selected.entry(name.clone()) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    names.push(name);
-                    entry.insert((idx, is_empty));
-                }
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    let (_, selected_is_empty) = entry.get();
-                    // Keep the previous last-root-wins behavior, except an empty
-                    // root should not hide a non-empty root with the same name.
-                    if *selected_is_empty || !is_empty {
-                        entry.insert((idx, is_empty));
-                    }
-                }
+            if let Some(&prev) = selected.get(&name) {
+                let winner = self.pick_preferred_root(prev, idx)?;
+                selected.insert(name, winner);
+            } else {
+                names.push(name.clone());
+                selected.insert(name, (idx, None));
             }
         }
 
-        names
+        Ok(names
             .into_iter()
             .filter_map(|name| selected.remove(&name).map(|(idx, _)| idx))
-            .collect()
+            .collect())
     }
 
     pub(crate) fn preferred_root_container_idx_by_key(
@@ -1985,8 +2357,10 @@ impl DocState {
     ) -> Option<ContainerIdx> {
         let flag = self.store.load_root_containers();
         // Same reasoning as `preferred_root_containers`: only top-level roots are eligible.
-        let roots = self.arena.top_level_root_containers(flag);
-        let mut selected = None;
+        let roots = self
+            .arena
+            .top_level_root_containers_by_name(root_index, flag);
+        let mut selected: Option<(ContainerIdx, Option<bool>)> = None;
 
         for idx in roots {
             let Some(id) = self.arena.idx_to_id(idx) else {
@@ -1995,45 +2369,34 @@ impl DocState {
             if !self.store.contains_id(&id) {
                 continue;
             }
-            let Some(name) = self.root_container_name(idx) else {
-                continue;
-            };
-            if &name != root_index {
-                continue;
-            }
-
-            let is_empty = self.root_container_is_empty(idx);
-            match selected {
-                None => selected = Some((idx, is_empty)),
-                Some((_, selected_is_empty)) => {
-                    if selected_is_empty || !is_empty {
-                        selected = Some((idx, is_empty));
-                    }
-                }
-            }
+            selected = Some(match selected {
+                None => (idx, None),
+                Some(prev) => self.pick_preferred_root(prev, idx).unwrap(),
+            });
         }
 
         selected.map(|(idx, _)| idx)
     }
 
-    fn root_container_name(&self, idx: ContainerIdx) -> Option<InternalString> {
-        match self.arena.idx_to_id(idx)? {
-            ContainerID::Root { name, .. } => Some(name),
-            ContainerID::Normal { .. } => None,
+    fn try_root_container_is_empty(&mut self, idx: ContainerIdx) -> LoroResult<bool> {
+        // Avoid constructing a whole root map/list just to choose a visible root.
+        if let Some(is_empty) = self.store.resident_map_is_empty(idx) {
+            return Ok(is_empty);
         }
+        Ok(
+            match self.store.try_get_shallow_value_shared_ephemeral(idx)? {
+                Some(shallow) => visible_container_shallow_is_empty(idx.get_type(), &shallow),
+                None => {
+                    let default = idx.get_type().default_value();
+                    visible_container_value_is_empty(idx.get_type(), &default)
+                }
+            },
+        )
     }
 
+    #[cfg(test)]
     fn root_container_is_empty(&mut self, idx: ContainerIdx) -> bool {
-        // Avoid constructing a whole root map just to choose a visible root.
-        // Cold/undecoded containers retain the existing ephemeral read below.
-        if let Some(is_empty) = self.store.resident_map_is_empty(idx) {
-            return is_empty;
-        }
-        let value = self
-            .store
-            .get_value_ephemeral(idx)
-            .unwrap_or_else(|| idx.get_type().default_value());
-        visible_container_value_is_empty(idx.get_type(), &value)
+        self.try_root_container_is_empty(idx).unwrap()
     }
 
     pub fn get_all_container_value_flat(&mut self) -> LoroValue {
@@ -2277,19 +2640,14 @@ impl DocState {
                 .unwrap_or_default());
         }
 
-        let Some((_, value)) = self.store.try_get_parent_and_value_ephemeral(idx)? else {
+        let Some(shallow) = self.store.try_get_shallow_value_shared_ephemeral(idx)? else {
             return Ok(Vec::new());
         };
-        let containers = |values: &mut dyn Iterator<Item = &LoroValue>| {
-            values
-                .filter_map(|v| v.as_container().cloned())
-                .collect::<Vec<_>>()
-        };
-        Ok(match &value {
-            LoroValue::Map(map) => containers(&mut map.values()),
-            LoroValue::List(list) => containers(&mut list.iter()),
-            _ => Vec::new(),
-        })
+        let mut children = Vec::new();
+        for_each_shallow_child_container(&shallow, idx.get_type(), None, |cid| {
+            children.push(cid);
+        })?;
+        Ok(children)
     }
 
     fn validate_alive_parent(
@@ -2369,77 +2727,29 @@ impl DocState {
             return Ok(());
         }
 
-        let Some((encoded_parent, value)) = self.store.try_get_parent_and_value_ephemeral(idx)?
+        let Some((encoded_parent, shallow)) =
+            self.store.try_get_parent_and_shallow_value_ephemeral(idx)?
         else {
             self.validate_alive_parent_with_encoded(idx, expected_parent, None)?;
             return Ok(());
         };
         self.validate_alive_parent_with_encoded(idx, expected_parent, Some(encoded_parent))?;
-
-        match value {
-            LoroValue::Container(_) => unreachable!(),
-            LoroValue::List(list) => {
-                if idx.get_type() == ContainerType::Tree {
-                    // Each tree node has an associated map container to represent
-                    // the metadata of this node. When the user get the deep value,
-                    // we need to add a field named `meta` to the tree node,
-                    // whose value is deep value of map container.
-                    let mut list = list.unwrap();
-                    while let Some(node) = list.pop() {
-                        let map = node.as_map().unwrap();
-                        let meta = map.get("meta").unwrap();
-                        let id = meta.as_container().unwrap();
-                        self.register_alive_child(idx, id, ans);
-                        let children = map.get("children").unwrap();
-                        let children = children.as_list().unwrap();
-                        for child in children.iter() {
-                            list.push(child.clone());
-                        }
-                    }
-                } else {
-                    for item in list.iter() {
-                        if let LoroValue::Container(id) = item {
-                            self.register_alive_child(idx, id, ans);
-                        }
-                    }
-                }
-            }
-            LoroValue::Map(map) => {
-                for (_key, value) in map.iter() {
-                    if let LoroValue::Container(id) = value {
-                        self.register_alive_child(idx, id, ans);
-                    }
-                }
-                // Mergeable children are resolved from compact binary markers stored in this
-                // map's own value table (loro-dev/loro#759): the active child at each key is the
-                // deterministic cid for whichever marker the map's regular LWW resolved to.
-                // Derive them from the value we already fetched lazily above — re-reading the
-                // decoded `MapState` would force a snapshot-backed map to materialize its full
-                // state. Pull them in so alive-container walks (notably shallow snapshot export)
-                // include mergeable cids and don't filter their KV out by `retain_keys`.
-                let mergeable_cids: Vec<ContainerID> = self
-                    .arena
-                    .idx_to_id(idx)
-                    .map(|parent_id| {
-                        self.mergeable_children_from_value(&parent_id, &map)
-                            .into_iter()
-                            .map(|(_key, cid)| cid)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for cid in mergeable_cids {
-                    self.register_alive_child(idx, &cid, ans);
-                }
-            }
-            _ => {}
-        }
-
-        Ok(())
+        let parent_id = self.arena.idx_to_id(idx);
+        let arena = &self.arena;
+        for_each_shallow_child_container(&shallow, idx.get_type(), parent_id.as_ref(), |child_id| {
+            let child_idx = arena.register_container(&child_id);
+            ans.push((child_idx, Some(idx)));
+        })
     }
 
     // Because we need to calculate path based on [DocState], so we cannot extract
     // the event recorder to a separate module.
-    fn diffs_to_event(&mut self, diffs: Vec<InternalDocDiff<'_>>, from: Frontiers) -> DocDiff {
+    fn diffs_to_event(
+        &mut self,
+        diffs: Vec<InternalDocDiff<'_>>,
+        from: Frontiers,
+        state_from: Frontiers,
+    ) -> DocDiff {
         if diffs.is_empty() {
             panic!("diffs is empty");
         }
@@ -2455,6 +2765,7 @@ impl DocState {
                 let container_diff = diff0.diff.into_owned().into_iter().next().unwrap();
                 return DocDiff {
                     from,
+                    state_from,
                     to: diff0.new_version.into_owned(),
                     origin: diff0.origin,
                     by: diff0.by,
@@ -2566,7 +2877,7 @@ impl DocState {
         // Sort by path length, so caller can apply the diff from the root to the leaf.
         // Otherwise, the caller may use a wrong path to apply the diff.
 
-        diff.sort_by_key(|x| {
+        loro_common::compact_sort::sort_by_key(&mut diff, |x| {
             (
                 if self.record_changes_only {
                     self.arena.get_depth(x.idx).map_or(0, |d| d.get() as usize)
@@ -2581,6 +2892,7 @@ impl DocState {
         });
         DocDiff {
             from,
+            state_from,
             to,
             origin,
             by: triggered_by,
@@ -2597,45 +2909,24 @@ impl DocState {
         // If not registered yet, check KV presence for ordinary containers, then register lazily.
         // Mergeable children can be active through a parent marker before they have their
         // own KV state, so their reachability must be resolved by the logical edge walk below.
-        if self.arena.id_to_idx(id).is_none() {
-            if !id.is_mergeable() && !self.does_container_exist(id) {
-                return false;
-            }
-            self.arena.register_container(id);
-        }
-
-        let mut idx = self.arena.id_to_idx(id).unwrap();
-        loop {
-            let id = self.arena.idx_to_id(idx).unwrap();
-            if let Some(parent_idx) = self.arena.get_parent(idx) {
-                if !self.contains_logical_child(parent_idx, &id) {
+        let idx = match self.arena.id_to_idx(id) {
+            Some(idx) => idx,
+            None => {
+                if !id.is_mergeable() && !self.does_container_exist(id) {
                     return false;
                 }
-                idx = parent_idx;
-            } else {
-                if id.is_root() && !id.is_mergeable() {
-                    return true;
-                }
-
-                return false;
+                self.arena.register_container(id)
             }
-        }
+        };
+        self.presence(idx) == Presence::Alive
     }
 
     /// A missing mergeable marker can return at the same id. A broken normal
     /// edge instead requires recreation, whose full state supplies its edits.
-    fn is_hidden_only_by_mergeable_edges(&mut self, mut idx: ContainerIdx) -> bool {
-        loop {
-            let id = self.arena.idx_to_id(idx).unwrap();
-            if let Some(parent) = self.arena.get_parent(idx) {
-                if !self.contains_logical_child(parent, &id) && !id.is_mergeable() {
-                    return false;
-                }
-                idx = parent;
-            } else {
-                return id.is_root() && !id.is_mergeable();
-            }
-        }
+    fn is_hidden_only_by_mergeable_edges(&mut self, idx: ContainerIdx) -> bool {
+        self.walk_parent_chain(idx, None, |id| !id.is_mergeable())
+            .outcome
+            == ParentChainOutcome::TopLevelRoot
     }
 
     // The container may be overwritten, so it may return None.
@@ -2666,7 +2957,7 @@ impl DocState {
                     return None;
                 }
                 let Ok(prop) = id.clone().into_root() else {
-                    let id = format!("{}", &id);
+                    let id = format!("{}", id);
                     tracing::info!(?id, "Missing parent - container is deleted");
                     return None;
                 };
@@ -2759,12 +3050,12 @@ impl DocState {
                         "id: {:?}, path: {:?} is missing, value={:?}",
                         id,
                         self.get_path(idx),
-                        &this_value
+                        this_value
                     );
                 }
             };
 
-            pretty_assertions::assert_eq!(
+            assert_eq!(
                 this_value,
                 other_value,
                 "[self!=other] id: {:?}, path: {:?}",
@@ -2774,7 +3065,7 @@ impl DocState {
         }
 
         if !other_id_to_states.is_empty() {
-            panic!("other has more states {:#?}", &other_id_to_states);
+            panic!("other has more states {:#?}", other_id_to_states);
         }
     }
 
@@ -2821,199 +3112,106 @@ impl DocState {
     }
 
     pub fn get_value_by_path(&mut self, path: &[Index]) -> Option<LoroValue> {
-        if path.is_empty() {
-            return None;
-        }
-
-        enum CurContainer {
-            Container(ContainerIdx),
-            TreeNode {
-                tree: ContainerIdx,
-                node: Option<TreeID>,
-            },
-        }
-
-        let mut state_idx = {
-            let root_index = path[0].as_key()?;
-            CurContainer::Container(self.preferred_root_container_idx_by_key(root_index)?)
-        };
-
+        let root_idx = self.preferred_root_container_idx_by_key(path.first()?.as_key()?)?;
         if path.len() == 1 {
-            if let CurContainer::Container(c) = state_idx {
-                let cid = self.arena.idx_to_id(c)?;
-                return Some(LoroValue::Container(cid));
+            return Some(LoroValue::Container(self.arena.idx_to_id(root_idx)?));
+        }
+
+        let mut cur = path_cursor_for_idx(root_idx);
+        let last = path.len() - 1;
+        for (i, seg) in path.iter().enumerate().skip(1) {
+            match self.step_path_segment(cur, seg, i == last)? {
+                PathStep::Next(next) => cur = next,
+                PathStep::Value(v) => return Some(v),
             }
         }
+        None
+    }
 
-        let mut i = 1;
-        while i < path.len() - 1 {
-            let index = &path[i];
-            match state_idx {
-                CurContainer::Container(idx) => {
-                    let parent_id = self.arena.idx_to_id(idx);
-                    let parent_state = self.store.get_container_mut(idx)?;
-                    match parent_state {
-                        State::ListState(l) => {
-                            let Some(LoroValue::Container(c)) = l.get(*index.as_seq()?) else {
-                                return None;
-                            };
-                            state_idx = CurContainer::Container(self.arena.register_container(c));
-                        }
-                        State::MovableListState(l) => {
-                            let Some(LoroValue::Container(c)) =
-                                l.get(*index.as_seq()?, IndexType::ForUser)
-                            else {
-                                return None;
-                            };
-                            state_idx = CurContainer::Container(self.arena.register_container(c));
-                        }
-                        State::MapState(m) => {
-                            let key = index.as_key()?;
-                            let value = m.get(key)?;
-                            let c = match value {
-                                LoroValue::Container(c) => c.clone(),
-                                value => {
-                                    let parent_id = parent_id?;
-                                    let kind = loro_common::parse_mergeable_marker(
-                                        &parent_id, key, value,
-                                    )?;
-                                    ContainerID::new_mergeable(&parent_id, key, kind)
-                                }
-                            };
-                            state_idx = CurContainer::Container(self.arena.register_container(&c));
-                        }
-                        State::RichtextState(_) => return None,
-                        State::TreeState(_) => {
-                            state_idx = CurContainer::TreeNode {
-                                tree: idx,
-                                node: None,
-                            };
-                            continue;
-                        }
-                        #[cfg(feature = "counter")]
-                        State::CounterState(_) => return None,
-                        // Unknown containers are opaque to this version; the
-                        // path simply has no match below them.
-                        State::UnknownState(_) => return None,
-                    }
-                }
-                CurContainer::TreeNode { tree, node } => match index {
-                    Index::Key(internal_string) => {
-                        let node = node?;
-                        let idx = self
+    fn step_path_segment(
+        &mut self,
+        cur: PathCursor,
+        index: &Index,
+        is_final: bool,
+    ) -> Option<PathStep> {
+        let idx = match cur {
+            PathCursor::Container(idx) => idx,
+            PathCursor::TreeNode { tree, node } => {
+                return match index {
+                    Index::Key(_) => {
+                        let meta_idx = self
                             .arena
-                            .register_container(&node.associated_meta_container());
-                        let map = self.store.get_container(idx)?;
-                        let Some(LoroValue::Container(c)) =
-                            map.as_map_state().unwrap().get(internal_string)
-                        else {
-                            return None;
-                        };
-
-                        state_idx = CurContainer::Container(self.arena.register_container(c));
+                            .register_container(&node?.associated_meta_container());
+                        self.step_path_segment(PathCursor::Container(meta_idx), index, is_final)
                     }
-                    Index::Seq(i) => {
+                    Index::Seq(n) => {
                         let tree_state =
                             self.store.get_container_mut(tree)?.as_tree_state().unwrap();
-                        let parent: TreeParentId = if let Some(node) = node {
-                            node.into()
+                        let parent: TreeParentId =
+                            node.map(Into::into).unwrap_or(TreeParentId::Root);
+                        let child = tree_state.get_children(&parent)?.nth(*n)?;
+                        Some(if is_final {
+                            PathStep::Value(child.associated_meta_container().into())
                         } else {
-                            TreeParentId::Root
-                        };
-                        let child = tree_state.get_children(&parent)?.nth(*i)?;
-                        state_idx = CurContainer::TreeNode {
-                            tree,
-                            node: Some(child),
-                        };
+                            PathStep::Next(PathCursor::TreeNode {
+                                tree,
+                                node: Some(child),
+                            })
+                        })
                     }
                     Index::Node(tree_id) => {
+                        if is_final {
+                            return Some(PathStep::Value(
+                                tree_id.associated_meta_container().into(),
+                            ));
+                        }
                         let tree_state =
                             self.store.get_container_mut(tree)?.as_tree_state().unwrap();
-                        if tree_state.parent(tree_id).is_some() {
-                            state_idx = CurContainer::TreeNode {
+                        tree_state.parent(tree_id).map(|_| {
+                            PathStep::Next(PathCursor::TreeNode {
                                 tree,
                                 node: Some(*tree_id),
-                            }
-                        } else {
-                            return None;
-                        }
+                            })
+                        })
                     }
-                },
-            }
-            i += 1;
-        }
-
-        let parent_idx = match state_idx {
-            CurContainer::Container(container_idx) => container_idx,
-            CurContainer::TreeNode { tree, node } => {
-                if let Some(node) = node {
-                    self.arena
-                        .register_container(&node.associated_meta_container())
-                } else {
-                    tree
-                }
+                };
             }
         };
 
-        let index = path.last().unwrap();
-        let parent_id = self.arena.idx_to_id(parent_idx);
-        let parent_state = self.store.get_or_create_mut(parent_idx);
-        let value: LoroValue = match parent_state {
+        let parent_id = self.arena.idx_to_id(idx);
+        let parent_state = self.store.get_container_mut(idx)?;
+        let value = match parent_state {
             State::ListState(l) => l.get(*index.as_seq()?).cloned()?,
             State::MovableListState(l) => l.get(*index.as_seq()?, IndexType::ForUser).cloned()?,
             State::MapState(m) => {
-                if let Some(key) = index.as_key() {
-                    let value = m.get(key).cloned()?;
-                    if let Some(parent_id) = &parent_id {
-                        if let Some(kind) =
-                            loro_common::parse_mergeable_marker(parent_id, key, &value)
-                        {
-                            let cid = ContainerID::new_mergeable(parent_id, key, kind);
-                            LoroValue::Container(cid)
-                        } else {
-                            value
-                        }
-                    } else {
-                        value
+                let key = index.as_key()?;
+                let value = m.get(key)?.clone();
+                match &parent_id {
+                    Some(parent_id) => {
+                        loro_common::translate_mergeable_marker_value(parent_id, key, value)
                     }
-                } else if let CurContainer::TreeNode { tree, node } = state_idx {
-                    match index {
-                        Index::Seq(index) => {
-                            let tree_state =
-                                self.store.get_container_mut(tree)?.as_tree_state().unwrap();
-                            let parent: TreeParentId = if let Some(node) = node {
-                                node.into()
-                            } else {
-                                TreeParentId::Root
-                            };
-                            let child = tree_state.get_children(&parent)?.nth(*index)?;
-                            child.associated_meta_container().into()
-                        }
-                        Index::Node(id) => id.associated_meta_container().into(),
-                        _ => return None,
-                    }
-                } else {
-                    return None;
+                    None => value,
                 }
             }
-            State::RichtextState(s) => {
-                let s = s.to_string_mut();
-                s.chars()
+            State::RichtextState(s) if is_final => {
+                let text = s.to_string_mut();
+                text.chars()
                     .nth(*index.as_seq()?)
                     .map(|c| c.to_string().into())?
             }
-            State::TreeState(_) => {
-                let id = index.as_node()?;
-                let cid = id.associated_meta_container();
-                cid.into()
-            }
+            State::RichtextState(_) | State::TreeState(_) | State::UnknownState(_) => return None,
             #[cfg(feature = "counter")]
-            // Leaf containers have no addressable children; the path has no match.
             State::CounterState(_) => return None,
-            State::UnknownState(_) => return None,
         };
 
-        Some(value)
+        if is_final {
+            Some(PathStep::Value(value))
+        } else if let LoroValue::Container(c) = value {
+            let next_idx = self.arena.register_container(&c);
+            Some(PathStep::Next(path_cursor_for_idx(next_idx)))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn shallow_root_store(&self) -> Option<&Arc<GcStore>> {
@@ -3063,40 +3261,76 @@ impl DocState {
         self.store.flush_kv();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn prepare_kv_backend(
         &self,
-        kv: Arc<Mutex<dyn KvStore>>,
+        kv: Arc<Mutex<dyn crate::kv_store::KvStore>>,
     ) -> Result<container_store::PreparedKvBackend, String> {
         self.store.prepare_kv_backend(kv)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_kv_backend(&mut self, prepared: container_store::PreparedKvBackend) {
         self.store.install_kv_backend(prepared);
+    }
+
+    #[inline]
+    pub(crate) fn advance_access_epoch(&mut self) {
+        self.store.advance_access_epoch();
+    }
+
+    #[inline]
+    pub(crate) fn take_had_refaults(&mut self) -> bool {
+        self.store.take_had_refaults()
     }
 
     pub(crate) fn demote_cold_states(
         &mut self,
         target_state_bytes: usize,
         extra_pinned: &FxHashSet<ContainerIdx>,
-    ) -> usize {
+        hard_or_force: bool,
+    ) -> DemoteResult {
         if !self.in_txn || self.changed_idx_in_txn.is_empty() {
             return self
                 .store
-                .demote_cold_states(target_state_bytes, extra_pinned);
+                .demote_cold_states(target_state_bytes, extra_pinned, hard_or_force);
         }
         let pinned = self.changed_idx_in_txn.to_pinned_set(extra_pinned);
-        self.store.demote_cold_states(target_state_bytes, &pinned)
+        self.store
+            .demote_cold_states(target_state_bytes, &pinned, hard_or_force)
     }
 }
 
-fn create_state_(idx: ContainerIdx, config: &Configure, peer: u64) -> State {
+enum PathCursor {
+    Container(ContainerIdx),
+    TreeNode {
+        tree: ContainerIdx,
+        node: Option<TreeID>,
+    },
+}
+
+enum PathStep {
+    Next(PathCursor),
+    Value(LoroValue),
+}
+
+#[inline]
+fn path_cursor_for_idx(idx: ContainerIdx) -> PathCursor {
+    if idx.get_type() == ContainerType::Tree {
+        PathCursor::TreeNode {
+            tree: idx,
+            node: None,
+        }
+    } else {
+        PathCursor::Container(idx)
+    }
+}
+
+fn create_state_(idx: ContainerIdx, _config: &Configure, peer: u64) -> State {
     match idx.get_type() {
         ContainerType::Map => State::MapState(Box::new(MapState::new(idx))),
         ContainerType::List => State::ListState(Box::new(ListState::new(idx))),
-        ContainerType::Text => State::RichtextState(Box::new(RichtextState::new(
-            idx,
-            config.text_style_config.clone(),
-        ))),
+        ContainerType::Text => State::RichtextState(Box::new(RichtextState::new(idx))),
         ContainerType::Tree => State::TreeState(Box::new(TreeState::new(idx, peer))),
         ContainerType::MovableList => State::MovableListState(Box::new(MovableListState::new(idx))),
         #[cfg(feature = "counter")]
@@ -3111,7 +3345,11 @@ fn is_mergeable(arena: &SharedArena, idx: ContainerIdx) -> bool {
     arena.idx_to_id(idx).is_some_and(|id| id.is_mergeable())
 }
 
-fn trigger_on_new_container(
+/// How many versions of a run of moves without a visible change are kept
+/// ([`DocState::unreported_moves`]).
+const UNREPORTED_MOVES: usize = 32;
+
+pub(crate) fn trigger_on_new_container(
     state_diff: &Diff,
     mut listener: impl FnMut(ContainerIdx),
     arena: &SharedArena,
@@ -3139,7 +3377,7 @@ fn trigger_on_new_container(
             }
         }
         Diff::Map(map) => {
-            for (_, v) in map.updated.iter() {
+            for v in map.updated.values() {
                 if let Some(ValueOrHandler::Handler(h)) = &v.value {
                     let idx = h.container_idx();
                     listener(idx);
@@ -3159,20 +3397,38 @@ fn trigger_on_new_container(
     };
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RecordingFlags {
+    pub(crate) explicit: bool,
+    pub(crate) subscriber: bool,
+}
+
 #[derive(Default, Clone)]
 pub(crate) struct EventRecorder {
     recording_diff: bool,
+    subscriber_recording: bool,
     // A batch of diffs will be converted to a event when
     // they cannot be merged with the next diff.
     diffs: Vec<InternalDocDiff<'static>>,
     events: Vec<DocDiff>,
     diff_start_version: Option<Frontiers>,
+    /// The state's version before the first diff of the current batch
+    /// ([`DocDiff::state_from`]).
+    batch_state_start: Option<Frontiers>,
 }
 
-impl EventRecorder {
-    #[allow(unused)]
-    pub fn new() -> Self {
-        Self::default()
+fn visit_shallow_map_child(
+    key: &str,
+    value: &LoroValue,
+    parent_id: Option<&ContainerID>,
+    f: &mut impl FnMut(ContainerID),
+) {
+    if let LoroValue::Container(cid) = value {
+        f(cid.clone());
+    } else if let Some(parent_id) = parent_id {
+        if let Some(child_kind) = loro_common::parse_mergeable_marker(parent_id, key, value) {
+            f(ContainerID::new_mergeable(parent_id, key, child_kind));
+        }
     }
 }
 

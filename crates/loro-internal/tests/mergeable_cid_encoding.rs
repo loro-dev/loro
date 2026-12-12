@@ -174,7 +174,7 @@ fn mergeable_cid_roundtrips_for_degenerate_keys() {
     use loro_common::{ContainerID, ContainerType};
     let parent = ContainerID::new_root("state", ContainerType::Map);
 
-    let long_key: String = std::iter::repeat('k').take(2048).collect();
+    let long_key: String = "k".repeat(2048);
     let cases: Vec<&str> = vec![
         "",
         long_key.as_str(),

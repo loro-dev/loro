@@ -1,8 +1,21 @@
 use super::DocState;
 use crate::container::idx::ContainerIdx;
-use loro_common::ContainerType;
-use rustc_hash::FxHashSet;
+use loro_common::FxHashSet;
+use loro_common::{ContainerID, ContainerType};
 use smallvec::SmallVec;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParentChainOutcome {
+    TopLevelRoot,
+    Detached,
+    BrokenAt(ContainerIdx),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ParentChainWalk {
+    pub(super) outcome: ParentChainOutcome,
+    pub(super) passes_mergeable: bool,
+}
 
 /// Containers known to be deleted. See `context/dead-container-cache.md`.
 #[derive(Default, Debug, Clone)]
@@ -11,6 +24,22 @@ pub(super) struct DeadContainersCache {
     final_deletions: FxHashSet<ContainerIdx>,
     /// Cut off at a Tree or MovableList edge: a later move can revive them.
     revivable: FxHashSet<ContainerIdx>,
+}
+
+/// Whether a container is in the document, and if not, whether it can come
+/// back under its own id ([`DocState::presence`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presence {
+    /// Reachable from a root.
+    Alive,
+    /// Not reachable now, but a later change can make it reachable again
+    /// with the same id: it was cut off at a Tree or MovableList edge (a
+    /// move brings a deleted node or element back), its chain passes a
+    /// mergeable container (the parent map's marker can be written again),
+    /// or its parent is not known.
+    Hidden,
+    /// Removed from a Map or List: no later version gives it back.
+    Gone,
 }
 
 impl DeadContainersCache {
@@ -36,6 +65,10 @@ impl DeadContainersCache {
 }
 
 impl DocState {
+    pub(crate) fn clear_dead_container_cache(&mut self) {
+        self.dead_containers_cache.clear();
+    }
+
     /// Called when a failed import is rolled back. The import may have registered parent links
     /// that the arena rollback drops, and a deletion found through one of them while it ran
     /// (e.g. by a query on another thread) is not true of the kept history.
@@ -44,7 +77,71 @@ impl DocState {
         self.dead_containers_cache.clear();
     }
 
+    /// [`Self::is_deleted`] without the cache: reads none and adds nothing.
+    /// The undo code asks this way, because it also tries a step out without
+    /// applying it (`undo::dead_steps`), and such a dry run must leave the
+    /// document as it found it.
+    pub(crate) fn is_deleted_uncached(&mut self, idx: ContainerIdx) -> bool {
+        self.presence(idx) != Presence::Alive
+    }
+
+    pub(super) fn walk_parent_chain(
+        &mut self,
+        mut idx: ContainerIdx,
+        mut visited: Option<&mut SmallVec<[ContainerIdx; 4]>>,
+        mut stop_on_broken: impl FnMut(&ContainerID) -> bool,
+    ) -> ParentChainWalk {
+        let mut passes_mergeable = false;
+        loop {
+            if let Some(visited) = visited.as_deref_mut() {
+                visited.push(idx);
+            }
+            let id = self.arena.idx_to_id(idx).unwrap();
+            passes_mergeable |= id.is_mergeable();
+            let Some(parent) = self.arena.get_parent(idx) else {
+                // A top-level root is always there. Anything else (including a mergeable
+                // Root whose parent edge was never wired) may still be attached by a later op.
+                let outcome = if id.is_root() && !id.is_mergeable() {
+                    ParentChainOutcome::TopLevelRoot
+                } else {
+                    ParentChainOutcome::Detached
+                };
+                return ParentChainWalk {
+                    outcome,
+                    passes_mergeable,
+                };
+            };
+            if stop_on_broken(&id) && !self.contains_logical_child(parent, &id) {
+                return ParentChainWalk {
+                    outcome: ParentChainOutcome::BrokenAt(parent),
+                    passes_mergeable,
+                };
+            }
+            idx = parent;
+        }
+    }
+
+    /// Whether `idx` is in the document, and if not, whether it can come
+    /// back with its own id. The same walk as [`Self::is_deleted`], reading
+    /// and writing no cache.
+    pub(crate) fn presence(&mut self, idx: ContainerIdx) -> Presence {
+        let walk = self.walk_parent_chain(idx, None, |_| true);
+        match walk.outcome {
+            ParentChainOutcome::TopLevelRoot => Presence::Alive,
+            ParentChainOutcome::Detached => Presence::Hidden,
+            ParentChainOutcome::BrokenAt(parent) => match parent.get_type() {
+                ContainerType::Map | ContainerType::List if !walk.passes_mergeable => {
+                    Presence::Gone
+                }
+                _ => Presence::Hidden,
+            },
+        }
+    }
+
     pub(crate) fn is_deleted(&mut self, idx: ContainerIdx) -> bool {
+        if self.arena.is_top_level_root(idx) {
+            return false;
+        }
         #[cfg(not(debug_assertions))]
         {
             if self.dead_containers_cache.contains(&idx) {
@@ -55,29 +152,8 @@ impl DocState {
         // Parent chains are shallow (depth 1 for a root container), so inline
         // storage avoids a heap allocation on this per-op check.
         let mut visited: SmallVec<[ContainerIdx; 4]> = SmallVec::new();
-        visited.push(idx);
-        let mut idx = idx;
-        let mut depends_on_mergeable_edge = false;
-        // The parent that no longer holds the chain, if any.
-        let (is_deleted, cut_at) = loop {
-            let id = self.arena.idx_to_id(idx).unwrap();
-            if id.is_mergeable() {
-                depends_on_mergeable_edge = true;
-            }
-            if let Some(parent_idx) = self.arena.get_parent(idx) {
-                if !self.contains_logical_child(parent_idx, &id) {
-                    break (true, Some(parent_idx));
-                }
-
-                idx = parent_idx;
-                visited.push(idx);
-            } else {
-                // No parent in the arena: top-level Roots are always alive; anything else
-                // (including a mergeable Root whose parent edge was never wired) is treated
-                // as deleted. A later op can still attach it, so this is never cached.
-                break (!id.is_root() || id.is_mergeable(), None);
-            }
-        };
+        let walk = self.walk_parent_chain(idx, Some(&mut visited), |_| true);
+        let is_deleted = walk.outcome != ParentChainOutcome::TopLevelRoot;
 
         // Every container on the walked chain shares the answer: below the
         // missing edge all of them are deleted, otherwise all are alive.
@@ -93,19 +169,28 @@ impl DocState {
         // A mergeable ancestor can be deleted and later reactivated by changing the parent map's
         // marker. Do not cache deletion for any descendant whose liveness depends on that
         // logical edge, including ordinary children nested inside a mergeable map.
-        if is_deleted && !depends_on_mergeable_edge {
-            match cut_at.map(|parent| parent.get_type()) {
-                Some(ContainerType::Map | ContainerType::List) => {
-                    self.dead_containers_cache.final_deletions.extend(visited)
+        if !walk.passes_mergeable {
+            if let ParentChainOutcome::BrokenAt(parent) = walk.outcome {
+                match parent.get_type() {
+                    ContainerType::Map | ContainerType::List => {
+                        self.dead_containers_cache.final_deletions.extend(visited)
+                    }
+                    ContainerType::Tree | ContainerType::MovableList => {
+                        self.dead_containers_cache.revivable.extend(visited)
+                    }
+                    _ => {}
                 }
-                Some(ContainerType::Tree | ContainerType::MovableList) => {
-                    self.dead_containers_cache.revivable.extend(visited)
-                }
-                _ => {}
             }
         }
 
         is_deleted
+    }
+
+    /// How many containers the cache holds.
+    #[cfg(test)]
+    pub(crate) fn dead_cache_len(&self) -> usize {
+        self.dead_containers_cache.final_deletions.len()
+            + self.dead_containers_cache.revivable.len()
     }
 
     #[cfg(test)]
@@ -387,5 +472,52 @@ mod tests {
         doc.checkout_to_latest();
         assert_eq!(doc.state.lock().dead_cache_entry(idx), None);
         assert!(!child.is_deleted());
+    }
+
+    #[test]
+    fn batch_import_drops_deletions_cached_while_state_lags() {
+        use crate::{encoding::ExportMode, MapHandler};
+
+        let source = LoroDoc::new_auto_commit();
+        source.set_peer_id(1).unwrap();
+        let child = source
+            .get_map("m")
+            .insert_container("c", MapHandler::new_detached())
+            .unwrap();
+        source.commit_then_renew();
+        let first = source.export(ExportMode::all_updates()).unwrap();
+        let vv = source.oplog_vv();
+        child.insert("x", 1).unwrap();
+        source.commit_then_renew();
+        let second = source.export(ExportMode::updates(&vv)).unwrap();
+
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(2).unwrap();
+        let blobs = [first, second]
+            .into_iter()
+            .enumerate()
+            .map(|(i, blob)| {
+                let meta = LoroDoc::decode_import_blob_meta(&blob, false).unwrap();
+                let doc = &doc;
+                let child_id = child.id();
+                (meta, move || {
+                    if i == 1 {
+                        // The first blob registered the map parent, but the batch
+                        // has not applied it to state yet. This caches a final deletion.
+                        let child = doc.get_map(child_id);
+                        assert!(child.is_deleted());
+                        let idx = doc.state.lock().arena.id_to_idx(&child.id()).unwrap();
+                        assert_eq!(doc.state.lock().dead_cache_entry(idx), Some(true));
+                    }
+                    Ok(bytes::Bytes::from(blob))
+                })
+            })
+            .collect();
+        doc.import_batch_with_loaders(blobs, false).unwrap();
+        let child = doc.get_map(child.id());
+        let idx = doc.state.lock().arena.id_to_idx(&child.id()).unwrap();
+        assert_eq!(doc.state.lock().dead_cache_entry(idx), None);
+        assert!(!child.is_deleted());
+        child.insert("after", 2).unwrap();
     }
 }

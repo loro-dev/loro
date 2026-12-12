@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { LoroDoc } from "../bundler/index";
+import {
+  applyUpdate,
+  makeDoc,
+  makeJsonUpdateSchema,
+  verifyDocStillUsable,
+} from "./helpers";
 
 // Two docs that shared a peer id wrote different ops under the same ids. Importing
 // one into the other used to trap the WASM instance ("RuntimeError: unreachable")
@@ -7,8 +13,7 @@ import { LoroDoc } from "../bundler/index";
 // See loro-dev/loro#1118 and context/import-peer-id-reuse.md.
 
 function history(): LoroDoc {
-  const doc = new LoroDoc();
-  doc.setPeerId(7);
+  const doc = makeDoc(7);
   doc.getMap("m").set("k", 0);
   doc.getText("t").insert(0, "a");
   doc.commit(); // 7@0, 7@1
@@ -16,8 +21,7 @@ function history(): LoroDoc {
 }
 
 function conflicting(text: string): LoroDoc {
-  const doc = new LoroDoc();
-  doc.setPeerId(7);
+  const doc = makeDoc(7);
   doc.getText("t").insert(0, text);
   doc.commit();
   return doc;
@@ -31,15 +35,12 @@ function expectRejected(doc: LoroDoc, bytes: Uint8Array) {
   expect(doc.version().toJSON()).toEqual(version);
 
   // Still usable: local edits and legitimate remote updates apply.
-  doc.getText("after").insert(0, "local");
-  doc.commit();
-  const remote = new LoroDoc();
-  remote.setPeerId(1000);
-  remote.import(doc.export({ mode: "snapshot" }));
-  remote.getMap("remote").set("k", "v");
-  remote.commit();
-  doc.import(remote.export({ mode: "update", from: doc.version() }));
-  expect(doc.toJSON()).toEqual(remote.toJSON());
+  verifyDocStillUsable(
+    doc,
+    (d) => d.getText("after").insert(0, "local"),
+    (r) => r.getMap("remote").set("k", "v"),
+    1000,
+  );
 }
 
 describe("importing history that reuses local op ids", () => {
@@ -50,8 +51,7 @@ describe("importing history that reuses local op ids", () => {
   });
 
   it("throws instead of scrambling the text", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(7);
+    const doc = makeDoc(7);
     doc.getText("t").insert(0, "hello");
     doc.commit();
     expectRejected(doc, conflicting("hellO world").export({ mode: "update" }));
@@ -59,8 +59,7 @@ describe("importing history that reuses local op ids", () => {
   });
 
   it("throws when the import brings no new op but differs from known ops", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(7);
+    const doc = makeDoc(7);
     doc.getText("t").insert(0, "abc");
     doc.commit();
     const base = doc.frontiers();
@@ -76,8 +75,7 @@ describe("importing history that reuses local op ids", () => {
   });
 
   it("throws when an update conflicts with one waiting for the same dep", () => {
-    const dep = new LoroDoc();
-    dep.setPeerId(1);
+    const dep = makeDoc(1);
     dep.getText("t").insert(0, "x");
     dep.commit();
     const depUpdate = dep.export({ mode: "update" });
@@ -99,8 +97,7 @@ describe("importing history that reuses local op ids", () => {
   });
 
   it("throws on a local write over a parked id and recovers with the dep", () => {
-    const dep = new LoroDoc();
-    dep.setPeerId(1);
+    const dep = makeDoc(1);
     dep.getText("t").insert(0, "x");
     dep.commit();
     const depUpdate = dep.export({ mode: "update" });
@@ -110,8 +107,7 @@ describe("importing history that reuses local op ids", () => {
     writer.commit();
     const update = writer.export({ mode: "update", from: dep.version() });
 
-    const doc = new LoroDoc();
-    doc.setPeerId(7);
+    const doc = makeDoc(7);
     expect(doc.import(update).pending).not.toBeNull();
     expect(() => doc.getMap("m").set("k", 1)).toThrow(
       /Concurrent ops with the same peer id/,
@@ -131,27 +127,23 @@ describe("importing history that reuses local op ids", () => {
     doc.commit();
     doc.detach();
     // A list insert past the end: a detached import does not check it.
-    doc.importJsonUpdates({
-      schema_version: 1,
-      start_version: {},
-      peers: ["3"],
-      changes: [
-        {
-          id: "0@0",
-          timestamp: 0,
-          deps: [],
-          lamport: 0,
-          msg: null,
-          ops: [
-            {
-              container: "cid:root-l:List",
-              counter: 0,
-              content: { type: "insert", pos: 5, value: [0] },
-            },
-          ],
-        },
-      ],
-    } as any);
+    doc.importJsonUpdates(
+      makeJsonUpdateSchema(
+        [
+          {
+            id: "0@0",
+            ops: [
+              {
+                container: "cid:root-l:List",
+                counter: 0,
+                content: { type: "insert", pos: 5, value: [0] },
+              },
+            ],
+          },
+        ],
+        { peers: ["3"], startVersion: {} },
+      ) as any,
+    );
     const before = doc.frontiers();
     expect(() => doc.attach()).toThrow();
     expect(() => doc.checkoutToLatest()).toThrow();
@@ -178,17 +170,16 @@ describe("importing history that reuses local op ids", () => {
   });
 
   it("still accepts overlapping re-imports of the same history", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     const text = source.getText("t");
     text.insert(0, "hello world");
     source.commit();
     const target = new LoroDoc();
-    target.import(source.export({ mode: "update" }));
+    applyUpdate(source, target, null);
     text.delete(0, 6);
     text.insert(0, "hi ");
     source.commit();
-    target.import(source.export({ mode: "update" }));
+    applyUpdate(source, target, null);
     target.import(source.export({ mode: "snapshot" }));
     expect(target.toJSON()).toEqual(source.toJSON());
   });

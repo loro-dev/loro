@@ -6,9 +6,9 @@ use crate::{InternalString, LoroValue};
 // Note: It will be encoded into binary format, so the order of its fields should not be changed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MapSet {
-    pub(crate) key: InternalString,
+    pub key: InternalString,
     // the key is deleted if value is None
-    pub(crate) value: Option<LoroValue>,
+    pub value: Option<LoroValue>,
 }
 
 impl Mergable for MapSet {}

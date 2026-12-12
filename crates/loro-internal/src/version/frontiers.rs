@@ -142,6 +142,19 @@ impl Frontiers {
         }
     }
 
+    fn normalize_map(&mut self) {
+        if let Frontiers::Map(map) = self {
+            match map.len() {
+                0 => *self = Frontiers::None,
+                1 => {
+                    let id = map.iter().next().unwrap();
+                    *self = Frontiers::ID(id);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(&ID) -> bool,
@@ -155,14 +168,7 @@ impl Frontiers {
             }
             Frontiers::Map(map) => {
                 map.retain(|id| f(id));
-                match map.len() {
-                    0 => *self = Frontiers::None,
-                    1 => {
-                        let id = map.iter().next().unwrap();
-                        *self = Frontiers::ID(id);
-                    }
-                    _ => {}
-                }
+                self.normalize_map();
             }
         }
     }
@@ -177,14 +183,7 @@ impl Frontiers {
             }
             Frontiers::Map(map) => {
                 if map.remove(id) {
-                    match map.len() {
-                        0 => *self = Frontiers::None,
-                        1 => {
-                            let id = map.iter().next().unwrap();
-                            *self = Frontiers::ID(id);
-                        }
-                        _ => {}
-                    }
+                    self.normalize_map();
                 }
             }
         }
@@ -222,7 +221,7 @@ impl Frontiers {
     #[inline]
     pub fn encode(&self) -> Vec<u8> {
         let mut vec: Vec<ID> = self.iter().collect();
-        vec.sort();
+        loro_common::compact_sort::sort(&mut vec);
         postcard::to_allocvec(&vec).unwrap()
     }
 
@@ -301,10 +300,7 @@ impl Frontiers {
                 }
                 Frontiers::Map(internal_map) => {
                     let mut map = internal_map.clone();
-                    Arc::make_mut(&mut map.0)
-                        .entry(id.peer)
-                        .and_modify(|c| *c = (*c).max(id.counter))
-                        .or_insert(id.counter);
+                    map.insert(id);
                     *self = Frontiers::Map(map);
                 }
             }
@@ -315,11 +311,8 @@ impl Frontiers {
         let Frontiers::Map(map) = self else {
             unreachable!()
         };
-        let map = Arc::make_mut(&mut map.0);
         for id in other.iter() {
-            map.entry(id.peer)
-                .and_modify(|c| *c = (*c).max(id.counter))
-                .or_insert(id.counter);
+            map.insert(id);
         }
     }
 

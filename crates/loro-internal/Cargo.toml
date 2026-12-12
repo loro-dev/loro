@@ -1,6 +1,6 @@
 [package]
 name = "loro-internal"
-version = "1.18.0"
+version = "1.20.0"
 edition = "2021"
 license = "MIT"
 description = "Loro internal library. Do not use it directly as it's not stable."
@@ -14,15 +14,15 @@ keywords = ["crdt", "local-first"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-generic-btree = { version = "^0.10.8" }
+generic-btree = { version = "^0.10.9" }
 smallvec = { workspace = true, features = ["write"] }
-loro-delta = { path = "../delta", version = "1.18.0", package = "loro-delta" }
+loro-delta = { path = "../delta", version = "1.20.0", package = "loro-delta" }
 rle = { path = "../rle", version = "1.6.0", package = "loro-rle" }
-loro-common = { path = "../loro-common", version = "1.18.0" }
+loro-common = { path = "../loro-common", version = "1.20.0" }
 fractional_index = { path = "../fractional_index", features = [
     "serde",
 ], version = "1.18.0", package = "loro_fractional_index" }
-loro-kv-store = { path = "../kv-store", version = "1.18.0" }
+loro-kv-store = { path = "../kv-store", version = "1.20.0" }
 rustc-hash = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
@@ -52,11 +52,8 @@ arref = "0.1.0"
 tracing = { version = "0.1" }
 nonmax = "0.5.5"
 ensure-cov = { workspace = true }
-pretty_assertions = "1.4.1"
 thread_local = "1.1.8"
 parking_lot = "0.12.5"
-pest = { version = "2.8.3", optional = true }
-pest_derive = { version = "2.8.3", optional = true }
 
 [target.'cfg(loom)'.dependencies]
 loom = { version = "0.7", features = ["checkpoint"] }
@@ -74,6 +71,7 @@ wasm-bindgen = "0.2.100"
 [dev-dependencies]
 arbitrary = { version = "1" }
 miniz_oxide = "0.7.1"
+pretty_assertions = "1.4.1"
 rand = { version = "0.8.5" }
 tabled = "0.10.0"
 ctor = "0.1.23"
@@ -95,7 +93,8 @@ test_utils = ["arbitrary", "tabled"]
 # whether enable the counter container
 counter = ["loro-common/counter"]
 logging = ["loro-common/logging"]
-jsonpath = ["dep:pest", "dep:pest_derive"]
+jsonpath = []
+compact-map = ["loro-common/compact-map", "loro-kv-store/compact-map"]
 
 [[bench]]
 name = "text_r"

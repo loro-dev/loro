@@ -1,6 +1,6 @@
 # Movable List `apply_diff` and Undo
 
-Verified against code 2026-11-12.
+Verified against code 2026-11-30 (remaps: after the lazy-remap refactor).
 
 `MovableListHandler::apply_delta`
 (`crates/loro-internal/src/handler/movable_list_apply_delta.rs`) turns a list
@@ -28,8 +28,24 @@ The private plan reverses spans newest first against the current list. It
 deletes inserted elements by identity wherever they moved, restores removed
 elements with fresh ids, and issues native moves/sets for surviving elements.
 `UndoManager::element_remap` links removed ids to their recreated ids so older
-steps, redo, and saved neighbour references can find them. A move/set whose
-element was remotely deleted does not recreate it. A consumed no-op returns
+steps, redo, and saved neighbour references can find them, and also holds
+`provenance` (values) and `position_provenance` (element and tree-node
+positions). Moves follow the same provenance rule as values
+([undo-log.md](undo-log.md)): a move is undone only when this peer's move op is
+currently in effect (`Ownership::owns_position` on `element.position`); if
+another peer's
+later or concurrent winning move is in effect, undo leaves the element's
+position alone. When removing this peer's winning move exposes a losing
+concurrent move on the same element (found in the step's single `LoserScan`,
+`undo::ownership`, via `want_losing_list_ops` / `take_losing_list_ops`, with
+live anchors resolved
+without checkouts via `MovableListState::get_list_item_index` in
+`resolve_losing_moves`), undo moves the element to that remaining move's
+position, and the transaction records that move as restoring it
+(`txn::RestoreRecorder`); redo may still
+re-apply this peer's own move unless another peer moved the element again after
+the undo. A move/set whose element was remotely deleted does not recreate it. A
+consumed no-op returns
 `false` and leaves other items for later calls, following #1202's
 [history boundary rule](undo-history-boundaries.md). Undoing an insertion
 whose element moved remotely is now a real identity delete, not a no-op.
@@ -63,10 +79,9 @@ use the handlers' `*_with_txn` methods. A waiting writer cannot invalidate an
 element or anchor in the former unlock/relock window. Stale-plan errors are
 returned as `LoroError`, without an `expect` or successful partial-undo log.
 
-A remotely revived original can coexist with its undo-created replacement.
-Several historical ids may therefore resolve to one current alias. Placement
-is classified per original entry; a missing move/set without an insertion
-value is skipped, never unwrapped or revived.
+Placement is still classified per original
+entry; a missing move/set without an insertion value is skipped, never
+unwrapped or revived.
 Lists whose parent changes their lifetime retain the existing child revival
 diff path. The saved full-state source, adjusted for earlier spans of the same
 undo group, supplies aliases for the cloned elements after that replay. This
@@ -74,6 +89,86 @@ keeps older list steps and their anchors usable after a parent is recreated.
 An unaligned recreation retains the previous value-delta path instead of
 treating unmapped elements as remotely deleted. No public delta or persisted
 encoding changes.
+
+## Remaps are followed lazily
+
+`UndoManager` keeps two remaps of what its earlier steps recreated:
+`container_remap` (`original container -> copy`) and
+`UndoManager::element_remap` (`ElementRemap`, per owning list:
+`removed element id -> recreated element id`). A remotely revived original can
+coexist with its undo-created replacement: a concurrent move or set brings a
+removed element back, with its child container and everything below it
+(loro-dev/loro#1234). Following `original -> copy` then would treat a later
+delete-undo of the original as "already present", anchor moves at the copy, and
+undo edits of the original's children on the copy.
+
+Nothing watches for revivals. The entries stay as they are, and each step
+decides which ones it follows (`crates/loro-internal/src/undo/remap.rs`). A step
+follows `original -> copy` only if all of these hold:
+
+1. **The original is dead now**: `DocState::is_deleted` for a container (it
+   walks up, so a child of a revived element or tree node is alive with it); for
+   an element, it is not a live element of its list (a deleted list still holds
+   its elements in the state, so there only rule 2 counts).
+2. **The copy is newer than the step's ops** (`remap::follows`,
+   `StepOps::is_before`): a local container's id is its creating op's, and an
+   element's id is its insert's lamport. A step recorded after the copy was made
+   saw the original alive again, so it means the original, also when that has
+   been deleted since: A deletes `x`, undoes (`x -> x'`), a remote move revives
+   `x`, A deletes `x` again. Undo of that last step must restore `x`, not find
+   `x'` and do nothing (`undo_deleting_revived_original_element_restores_it`).
+
+3. **The copy sits where the original's holder leads** (containers,
+   `ContainerView::follows`): in the same container as the original, or in
+   the copy of it that the step follows. A copied container's children are
+   copies too. When the container itself came back, those belong to its copy:
+   a tree node a peer deletes in a revived tree is dead (rule 1 holds), but
+   its copy is a node of the *other* tree. Following it made an older step's
+   move fail with `TreeNodeNotExist` on every retry, or create a stray node
+   (`undo_of_an_old_tree_move_after_the_original_tree_was_revived`). Holders
+   are decided first, in a loop (containers can nest deeply).
+
+Where it is decided:
+
+- Containers: `ContainerView` (`undo_internal_with` builds one per step). It
+  resolves the ids the step names (`cover_diff`: diff entries, child containers
+  in values, tree nodes; `movable_list::cover_remaps`: the inverses' lists and
+  element values; the step's styled texts) once, against the state the step
+  starts from, into a plain map that the step and `apply_diff` read. So a
+  container the step itself deletes or revives does not change where its
+  entries go halfway, and the batch that recreates a container always reaches
+  its copy. The stored remap is extended only when the step succeeds; a failed
+  step leaves it untouched without a clone.
+- Elements: `ElementRemap::resolve(state, step, list, containers, id)` at each
+  lookup. The ids a step adds are journaled and taken back if it fails
+  (`ElementRemap::end_step`).
+- Cursors of a popped item: `remap::resolve_live`, with the item's span.
+- The rebase of a step's inverse over the later changes its stack recorded uses, for a
+  container the step follows, the copy's recorded changes, which start with
+  the original's from when the copy was made ([undo-log.md](undo-log.md),
+  "Rebased over what happened to the container the step writes").
+
+A checkout to an old version with detached editing is the same rule at work:
+an original that is alive at that version is not followed, so an edit of it
+made there is undone on it
+(`undo_in_detached_editing_means_the_original_that_is_alive_there`; with the
+pruned form the stale entry sent the undo to a copy that does not exist there).
+
+Until 2026-11-30 the entries were pruned instead: on `Import` events for the
+touched lists, by a walk over live parent edges for nested containers, and with
+`needs_reconcile` for imports that arrived while the manager was paused or the
+document was checked out. That missed revivals no import event names, e.g. a
+remote move that revives an element while its list is deleted locally (its tree
+node is), followed by a local undo that brings the node back
+(`remap_of_an_element_revived_while_its_list_was_deleted_is_not_followed`). It
+also cost a per-import scan and a clone of both remaps on every undo step.
+
+One difference to the pruned form: an entry whose original was revived and then
+deleted again *by another peer* is followed again by older steps (they reach the
+copy; the pruned entry made them no-ops).
+
+`EventTriggerKind::Checkout` still clears both remaps with the undo/redo stacks
+when the manager is not paused: no step is left that could name a recreated id.
 
 ## Contract
 

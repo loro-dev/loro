@@ -1,3 +1,4 @@
+use crate::common::peer;
 use std::cmp::Ordering;
 
 use loro::{
@@ -19,11 +20,10 @@ fn span(peer: u64, start: i32, end: i32) -> loro::IdSpan {
 }
 
 fn span_map(pairs: &[(u64, (i32, i32))]) -> IdSpanVector {
-    let mut map = FxHashMap::default();
-    for (peer, (start, end)) in pairs {
-        map.insert(*peer, CounterSpan::new(*start, *end));
-    }
-    map
+    pairs
+        .iter()
+        .map(|&(peer, (start, end))| (peer, CounterSpan::new(start, end)))
+        .collect()
 }
 
 fn sorted_ids(frontiers: &Frontiers) -> Vec<(u64, i32)> {
@@ -45,11 +45,7 @@ where
 }
 
 fn range_map(pairs: &[(u64, (i32, i32))]) -> FxHashMap<u64, (i32, i32)> {
-    let mut map = FxHashMap::default();
-    for (peer, (start, end)) in pairs {
-        map.insert(*peer, (*start, *end));
-    }
-    map
+    pairs.iter().copied().collect()
 }
 
 #[test]
@@ -192,19 +188,9 @@ fn version_vector_contracts_follow_semantics() -> anyhow::Result<()> {
     assert!(!invalid_spans.contains_key(&12));
 
     let mut span_ops = VersionVector::new();
-    span_ops.forward(&{
-        let mut spans = IdSpanVector::default();
-        spans.insert(7, CounterSpan::new(1, 3));
-        spans.insert(8, CounterSpan::new(0, 2));
-        spans
-    });
+    span_ops.forward(&span_map(&[(7, (1, 3)), (8, (0, 2))]));
     assert_eq!(span_ops, vv_pairs(&[(7, 3), (8, 2)]));
-    span_ops.retreat(&{
-        let mut spans = IdSpanVector::default();
-        spans.insert(7, CounterSpan::new(1, 2));
-        spans.insert(9, CounterSpan::new(0, 1));
-        spans
-    });
+    span_ops.retreat(&span_map(&[(7, (1, 2)), (9, (0, 1))]));
     assert_eq!(span_ops, vv_pairs(&[(7, 1), (8, 2)]));
 
     let encoded = greater.encode();
@@ -396,8 +382,7 @@ fn frontiers_contracts_follow_semantics() -> anyhow::Result<()> {
         Some(VersionVector::new())
     );
 
-    let foreign = LoroDoc::new();
-    foreign.set_peer_id(77)?;
+    let foreign = peer(77);
     foreign.get_text("foreign").insert(0, "x")?;
     foreign.commit();
     assert!(doc.frontiers_to_vv(&foreign.state_frontiers()).is_none());
@@ -418,8 +403,7 @@ fn frontiers_contracts_follow_semantics() -> anyhow::Result<()> {
 
 /// A doc with `1@0..=4`, committed as `1@0..=2` and `1@3..=4`.
 fn five_ops_of_peer_1() -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let text = doc.get_text("t");
     text.insert(0, "abc").unwrap();
     doc.commit();

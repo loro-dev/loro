@@ -1,11 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import crypto from "crypto";
 import {
   Delta,
   getType,
   ListDiff,
   LoroDoc,
-  LoroEventBatch,
   LoroList,
   LoroMap,
   LoroText,
@@ -14,84 +13,93 @@ import {
   TextDiff,
   idStrToId,
 } from "../bundler/index";
+import {
+  expectNoInternalEventError,
+  makeDoc,
+  nextTick,
+  trackEvents,
+} from "./helpers";
+
+function subscribePreCommitReentrancy(doc: LoroDoc, run: () => void) {
+  let callbackError: unknown;
+  let peerIdStr: string | undefined;
+  doc.subscribePreCommit(() => {
+    try {
+      peerIdStr = doc.peerIdStr;
+    } catch (error) {
+      callbackError = error;
+    }
+  });
+  run();
+  expect(callbackError).toBeUndefined();
+  return peerIdStr;
+}
 
 describe("event", () => {
   it("target", async () => {
     const loro = new LoroDoc();
-    let lastEvent: undefined | LoroEventBatch;
-    loro.subscribe((event) => {
-      expect(event.by).toBe("local");
-      lastEvent = event;
-    });
+    const events = trackEvents(loro);
     const text = loro.getText("text");
     const id = text.id;
     text.insert(0, "123");
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[0].target).toEqual(id);
+    await nextTick();
+    expect(events.last?.by).toBe("local");
+    expect(events.last?.events[0].target).toEqual(id);
   });
 
   it("path", async () => {
     const loro = new LoroDoc();
-    let lastEvent: undefined | LoroEventBatch;
-    loro.subscribe((event) => {
-      lastEvent = event;
-    });
+    const events = trackEvents(loro);
     const map = loro.getMap("map");
     const subMap = map.setContainer("sub", new LoroMap());
     subMap.set("0", "1");
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[1].path).toStrictEqual(["map", "sub"]);
+    await nextTick();
+    expect(events.last?.events[1].path).toStrictEqual(["map", "sub"]);
     const list = subMap.setContainer("list", new LoroList());
     list.insert(0, "2");
     const text = list.insertContainer(1, new LoroText());
     loro.commit();
-    await oneMs();
+    await nextTick();
     text.insert(0, "3");
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[0].path).toStrictEqual(["map", "sub", "list", 1]);
+    await nextTick();
+    expect(events.last?.events[0].path).toStrictEqual(["map", "sub", "list", 1]);
   });
 
   it("sync path", () => {
     const loro = new LoroDoc();
-    let lastEvent: undefined | LoroEventBatch;
-    loro.subscribe((event) => {
-      lastEvent = event;
-    });
+    const events = trackEvents(loro);
     const map = loro.getMap("map");
     const subMap = map.setContainer("sub", new LoroMap());
     subMap.set("0", "1");
     loro.commit();
-    expect(lastEvent?.events[1].path).toStrictEqual(["map", "sub"]);
+    expect(events.last?.events[1].path).toStrictEqual(["map", "sub"]);
     const list = subMap.setContainer("list", new LoroList());
     list.insert(0, "2");
     const text = list.insertContainer(1, new LoroText());
     loro.commit();
     text.insert(0, "3");
     loro.commit();
-    expect(lastEvent?.events[0].path).toStrictEqual(["map", "sub", "list", 1]);
+    expect(events.last?.events[0].path).toStrictEqual(["map", "sub", "list", 1]);
   });
 
   it("text diff", async () => {
     const loro = new LoroDoc();
-    let lastEvent: undefined | LoroEventBatch;
-    loro.subscribe((event) => {
-      lastEvent = event;
-    });
+    const events = trackEvents(loro);
     const text = loro.getText("t");
     text.insert(0, "3");
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[0].diff).toStrictEqual({
+    await nextTick();
+    expect(events.last?.events[0].diff).toStrictEqual({
       type: "text",
       diff: [{ insert: "3" }],
     } as TextDiff);
     text.insert(1, "12");
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[0].diff).toStrictEqual({
+    await nextTick();
+    expect(events.last?.events[0].diff).toStrictEqual({
       type: "text",
       diff: [{ retain: 1 }, { insert: "12" }],
     } as TextDiff);
@@ -99,22 +107,19 @@ describe("event", () => {
 
   it("sync text diff", () => {
     const loro = new LoroDoc();
-    let lastEvent: undefined | LoroEventBatch;
-    loro.subscribe((event) => {
-      lastEvent = event;
-    });
+    const events = trackEvents(loro);
     const text = loro.getText("t");
     text.insert(0, "3");
     loro.commit();
-    oneMs();
-    expect(lastEvent?.events[0].diff).toStrictEqual({
+    nextTick();
+    expect(events.last?.events[0].diff).toStrictEqual({
       type: "text",
       diff: [{ insert: "3" }],
     } as TextDiff);
     text.insert(1, "12");
     loro.commit();
-    oneMs();
-    expect(lastEvent?.events[0].diff).toStrictEqual({
+    nextTick();
+    expect(events.last?.events[0].diff).toStrictEqual({
       type: "text",
       diff: [{ retain: 1 }, { insert: "12" }],
     } as TextDiff);
@@ -122,22 +127,19 @@ describe("event", () => {
 
   it("list diff", async () => {
     const loro = new LoroDoc();
-    let lastEvent: undefined | LoroEventBatch;
-    loro.subscribe((event) => {
-      lastEvent = event;
-    });
+    const events = trackEvents(loro);
     const text = loro.getList("l");
     text.insert(0, "3");
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[0].diff).toStrictEqual({
+    await nextTick();
+    expect(events.last?.events[0].diff).toStrictEqual({
       type: "list",
       diff: [{ insert: ["3"] }],
     } as ListDiff);
     text.insert(1, "12");
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[0].diff).toStrictEqual({
+    await nextTick();
+    expect(events.last?.events[0].diff).toStrictEqual({
       type: "list",
       diff: [{ retain: 1 }, { insert: ["12"] }],
     } as ListDiff);
@@ -145,16 +147,13 @@ describe("event", () => {
 
   it("map diff", async () => {
     const loro = new LoroDoc();
-    let lastEvent: undefined | LoroEventBatch;
-    loro.subscribe((event) => {
-      lastEvent = event;
-    });
+    const events = trackEvents(loro);
     const map = loro.getMap("m");
     map.set("0", "3");
     map.set("1", "2");
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[0].diff).toStrictEqual({
+    await nextTick();
+    expect(events.last?.events[0].diff).toStrictEqual({
       type: "map",
       updated: {
         "0": "3",
@@ -164,8 +163,8 @@ describe("event", () => {
     map.set("0", "0");
     map.set("1", "1");
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[0].diff).toStrictEqual({
+    await nextTick();
+    expect(events.last?.events[0].diff).toStrictEqual({
       type: "map",
       updated: {
         "0": "0",
@@ -176,16 +175,13 @@ describe("event", () => {
 
   it("tree", async () => {
     const loro = new LoroDoc();
-    let lastEvent: undefined | LoroEventBatch;
-    loro.subscribe((event) => {
-      lastEvent = event;
-    });
+    const events = trackEvents(loro);
     const tree = loro.getTree("tree");
     const id = tree.id;
     tree.createNode();
     loro.commit();
-    await oneMs();
-    expect(lastEvent?.events[0].target).toEqual(id);
+    await nextTick();
+    expect(events.last?.events[0].target).toEqual(id);
   });
 
   describe("subscribe container events", () => {
@@ -207,10 +203,10 @@ describe("event", () => {
 
       text.insert(0, "123");
       loro.commit();
-      await oneMs();
+      await nextTick();
       text.insert(1, "456");
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(ran).toBeTruthy();
       // subscribeOnce test
       expect(text.toString()).toEqual("145623");
@@ -220,7 +216,7 @@ describe("event", () => {
       sub();
       text.insert(0, "789");
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(ran).toBe(oldRan);
     });
 
@@ -234,22 +230,22 @@ describe("event", () => {
 
       const subMap = map.setContainer("sub", new LoroMap());
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(times).toBe(1);
       const text = subMap.setContainer("k", new LoroText());
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(times).toBe(2);
       text.insert(0, "123");
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(times).toBe(3);
 
       // unsubscribe
       sub();
       text.insert(0, "123");
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(times).toBe(3);
     });
 
@@ -263,19 +259,19 @@ describe("event", () => {
 
       const text = list.insertContainer(0, new LoroText());
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(times).toBe(1);
       text.insert(0, "123");
-      await oneMs();
+      await nextTick();
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(times).toBe(2);
 
       // unsubscribe
       sub();
       text.insert(0, "123");
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(times).toBe(2);
     });
   });
@@ -307,25 +303,17 @@ describe("event", () => {
           }
         }
       });
-      text.insert(0, "你好");
-      loro.commit();
-      await oneMs();
-      expect(text.toString()).toBe(string);
-
-      text.insert(1, "世界");
-      loro.commit();
-      await oneMs();
-      expect(text.toString()).toBe(string);
-
-      text.insert(2, "👍");
-      loro.commit();
-      await oneMs();
-      expect(text.toString()).toBe(string);
-
-      text.insert(2, "♪(^∇^*)");
-      loro.commit();
-      await oneMs();
-      expect(text.toString()).toBe(string);
+      for (const [pos, chunk] of [
+        [0, "你好"],
+        [1, "世界"],
+        [2, "👍"],
+        [2, "♪(^∇^*)"],
+      ] as const) {
+        text.insert(pos, chunk);
+        loro.commit();
+        await nextTick();
+        expect(text.toString()).toBe(string);
+      }
     });
   });
 
@@ -344,9 +332,9 @@ describe("event", () => {
       });
       list.insertContainer(0, new LoroText());
       loro.commit();
-      await oneMs();
+      await nextTick();
       expect(loro.toJSON().list[0]).toBe("abc");
-      await new Promise((resolve) => setTimeout(resolve, 4000));
+      await nextTick(4000);
     });
   });
 
@@ -372,7 +360,7 @@ describe("event", () => {
     t.insert(0, "He");
     t.insert(2, "llo");
     doc.commit();
-    await new Promise((resolve) => setTimeout(resolve, 1));
+    await nextTick(1);
     expect(ran).toBeTruthy();
   });
 
@@ -380,26 +368,15 @@ describe("event", () => {
     const doc = new LoroDoc();
     const list = doc.getList("list");
     list.insert(0, 123);
-    {
+    for (const mode of ["update", "snapshot"] as const) {
       const doc2 = new LoroDoc();
       let triggered = false;
       doc2.subscribe((event) => {
         expect(event.by).toBe("import");
         triggered = true;
       });
-      doc2.import(doc.export({ mode: "update" }));
-      await oneMs();
-      expect(triggered).toBeTruthy();
-    }
-    {
-      const doc2 = new LoroDoc();
-      let triggered = false;
-      doc2.subscribe((event) => {
-        expect(event.by).toBe("import");
-        triggered = true;
-      });
-      doc2.import(doc.export({ mode: "snapshot" }));
-      await oneMs();
+      doc2.import(doc.export({ mode }));
+      await nextTick();
       expect(triggered).toBeTruthy();
     }
   });
@@ -416,7 +393,7 @@ describe("event", () => {
     });
 
     doc.checkout([]);
-    await oneMs();
+    await nextTick();
     expect(triggered).toBeTruthy();
   });
 
@@ -539,92 +516,43 @@ describe("event", () => {
   });
 
   it("revertTo flushes pending events", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const doc = new LoroDoc();
-      doc.setPeerId("1");
-
-      let called = 0;
-      doc.subscribe(() => {
-        called += 1;
-      });
-
+    await expectNoInternalEventError(async () => {
+      const doc = makeDoc("1");
+      const events = trackEvents(doc);
       doc.getText("text").update("Hello");
       doc.revertTo([]);
       await Promise.resolve();
-
-      expect(called).toBeGreaterThan(0);
-      expect(
-        errorSpy.mock.calls.some((args) =>
-          args.some((arg) =>
-            String(arg).includes("[LORO_INTERNAL_ERROR] Event not called"),
-          ),
-        ),
-      ).toBe(false);
-    } finally {
-      errorSpy.mockRestore();
-    }
+      expect(events.count).toBeGreaterThan(0);
+    });
   });
 
   it("importBatch flushes pending events", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
+    await expectNoInternalEventError(async () => {
       const source = new LoroDoc();
       source.getText("text").insert(0, "Hello");
       source.commit();
       const snapshot = source.export({ mode: "snapshot" });
 
       const doc = new LoroDoc();
-      let called = 0;
-      doc.subscribe(() => {
-        called += 1;
-      });
-
+      const events = trackEvents(doc);
       doc.importBatch([snapshot]);
       await Promise.resolve();
-
-      expect(called).toBeGreaterThan(0);
-      expect(
-        errorSpy.mock.calls.some((args) =>
-          args.some((arg) =>
-            String(arg).includes("[LORO_INTERNAL_ERROR] Event not called"),
-          ),
-        ),
-      ).toBe(false);
-    } finally {
-      errorSpy.mockRestore();
-    }
+      expect(events.count).toBeGreaterThan(0);
+    });
   });
 
   it("setDetachedEditing flushes pending events", async () => {
-    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      const doc = new LoroDoc();
-      doc.setPeerId("1");
-
-      let called = 0;
-      doc.subscribe(() => {
-        called += 1;
-      });
-
+    await expectNoInternalEventError(async () => {
+      const doc = makeDoc("1");
+      const events = trackEvents(doc);
       doc.detach();
       doc.setDetachedEditing(true);
 
       doc.getText("text").update("Hello");
       doc.setDetachedEditing(true);
       await Promise.resolve();
-
-      expect(called).toBeGreaterThan(0);
-      expect(
-        errorSpy.mock.calls.some((args) =>
-          args.some((arg) =>
-            String(arg).includes("[LORO_INTERNAL_ERROR] Event not called"),
-          ),
-        ),
-      ).toBe(false);
-    } finally {
-      errorSpy.mockRestore();
-    }
+      expect(events.count).toBeGreaterThan(0);
+    });
   });
 });
 
@@ -644,10 +572,10 @@ it.skip("subscription works after timeout", async () => {
     const s = i.toString();
     doc.getText("text").insert(0, s);
     doc.commit();
-    await oneMs();
+    await nextTick();
     expect(times).toBe(1);
     times = 0;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTick(10);
   }
 });
 
@@ -666,16 +594,15 @@ it("subscription for local updates works after timeout", async () => {
     }
     doc.getText("text").insert(0, "h");
     doc.commit();
-    await oneMs();
+    await nextTick();
     expect(times).toBe(1);
     times = 0;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await nextTick(10);
   }
 });
 
 it("subscribe first commit from peer", () => {
-  const doc = new LoroDoc();
-  doc.setPeerId(0);
+  const doc = makeDoc(0);
   let p: PeerID[] = [];
   doc.subscribeFirstCommitFromPeer((e) => {
     p.push(e.peer);
@@ -693,8 +620,7 @@ it("subscribe first commit from peer", () => {
 });
 
 it("subscribe pre commit", () => {
-  const doc = new LoroDoc();
-  doc.setPeerId(0);
+  const doc = makeDoc(0);
   doc.subscribePreCommit((e) => {
     e.modifier.setMessage("test").setTimestamp(Date.now());
   });
@@ -709,74 +635,37 @@ it("importBatch can re-enter doc in pre-commit callback", () => {
   remote.commit();
   const snapshot = remote.export({ mode: "snapshot" });
 
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
   doc.getText("local").insert(0, "local");
 
-  let callbackError: unknown;
-  let peerIdStr: string | undefined;
-  doc.subscribePreCommit(() => {
-    try {
-      peerIdStr = doc.peerIdStr;
-    } catch (error) {
-      callbackError = error;
-    }
+  const peerIdStr = subscribePreCommitReentrancy(doc, () => {
+    doc.importBatch([snapshot]);
   });
-
-  doc.importBatch([snapshot]);
-
-  expect(callbackError).toBeUndefined();
   expect(peerIdStr).toBe("1");
 });
 
 it("checkoutToLatest can re-enter doc in pre-commit callback", () => {
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
   doc.getText("local").insert(0, "local");
 
-  let callbackError: unknown;
-  let peerIdStr: string | undefined;
-  doc.subscribePreCommit(() => {
-    try {
-      peerIdStr = doc.peerIdStr;
-    } catch (error) {
-      callbackError = error;
-    }
+  const peerIdStr = subscribePreCommitReentrancy(doc, () => {
+    doc.checkoutToLatest();
   });
-
-  doc.checkoutToLatest();
-
-  expect(callbackError).toBeUndefined();
   expect(peerIdStr).toBe("1");
 });
 
 it("attach can re-enter doc in pre-commit callback", () => {
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
   doc.detach();
   doc.setDetachedEditing(true);
   doc.getText("local").insert(0, "local");
 
-  let callbackError: unknown;
-  let peerIdStr: string | undefined;
-  doc.subscribePreCommit(() => {
-    try {
-      peerIdStr = doc.peerIdStr;
-    } catch (error) {
-      callbackError = error;
-    }
+  const peerIdStr = subscribePreCommitReentrancy(doc, () => {
+    doc.attach();
   });
-
-  doc.attach();
-
-  expect(callbackError).toBeUndefined();
   expect(typeof peerIdStr).toBe("string");
   expect(peerIdStr).not.toBe("");
 });
-
-function oneMs(): Promise<void> {
-  return new Promise((r) => setTimeout(r));
-}
 
 it("use precommit for storing hash", () => {
   const doc = new LoroDoc();

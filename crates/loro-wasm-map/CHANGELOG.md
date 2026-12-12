@@ -1,5 +1,129 @@
 # loro-crdt-map
 
+## 1.20.0
+
+### Minor Changes
+
+- 5501c64: Eliminate algorithmic and FFI performance cliffs across the Rust CRDT core and WASM bindings:
+
+  - Replace O(N²) pending-update dependency scans, reversed-delete checkout walks, repeated rich-text style-mark overlays (`StyleRangeMap` Level A + Level B), linear list/tree diff calculation, and `direct_import` op scanning with O(log N) / O(N log N) structures.
+  - Speed up undo grouping/remote composition, JSONPath evaluation (single-lock evaluation, query caching, root-query hoisting, zero-interning map lookups), and re-enable direct imports after all subscribers unsubscribe.
+  - Optimize WASM hot paths: bulk `Uint8Array` memcpy, single-pass UTF-8 JSON streaming + `JSON.parse` for `toJSON()`, single-call node construction for `LoroTree.toArray()`, `Rc`/`Arc`-backed observers and JS-gated `callPendingEvents()`, zero-leak `LoroDoc.subscribe` unsubscribe cleanup, and fast paths for single-char `LoroText.insert`, `mark`/`unmark`, and `toJsonWithReplacer`.
+
+- b7485d4: `UndoManager.undo()` / `redo()` now skip steps that would change nothing and perform the first step that has an effect.
+
+  A step changes nothing when, for example, collaborators deleted all the text it inserted, another peer's write won every map key it set, or the tree node or movable-list element it moved was deleted or moved again by another peer. Before, such a step was consumed by a call that returned `false`, and the user had to press undo again. A step that still has some effect is performed and undoes what is left.
+
+  What changes for callers:
+
+  - One `undo()` / `redo()` call can remove more than one step from its stack: the steps it skips and the one it performs.
+  - `onPop` is called only for the step that is performed, not for skipped steps; the metadata `onPush` stored for a skipped step is discarded.
+  - `undo()` / `redo()` return `false` when only such steps were left (the stack is empty afterwards), when the stack was empty, or when the step performed is one Loro cannot check in advance and it wrote nothing.
+
+  What does not change:
+
+  - Nothing happens when changes are imported. `canUndo()` / `canRedo()` report whether any step is on the stack; the steps may all be without effect, in which case the next call returns `false`.
+  - Steps Loro cannot check in advance are never skipped: text style marks, a text with inserted and deleted text in one step, steps that delete a child container, steps in a container that is only hidden and can come back (below a deleted tree node or movable-list element, or a mergeable map whose key was deleted), very large steps, and every step while the document is detached. They are performed one per call, as before.
+
+### Patch Changes
+
+- 0bbab23: Refuse crafted updates whose run-length columns declare far more rows than their bytes, without allocating memory for those rows. The block's delete-start-id column is read lazily, and its tree position arena is decoded row by row (loro-dev/loro#1349). Before, a 195-byte update allocated about 1 GiB and a 207-byte update requested 16 GiB before failing.
+- 0e1f273: Stop small lazily loaded containers and change blocks from keeping a whole decoded 4 KiB KV block in memory. A value of at most 3 KiB that a document keeps (a loaded container, or a parsed change block) is now copied out of its block, so the block is freed when the block cache evicts it. Reading 75 small containers from 75 different blocks kept 394 KB before and 103 KB after; temporary reads and `load_all` stay zero-copy.
+- 88cdfde: Release large snapshot input buffers when only `OpLog` or only `DocState` compacts/rewrites its base SSTable by copying much smaller sibling or shallow-root sections (`>= 8x` size skew with larger section `>= 4 KiB`) out of shared `Bytes` inputs on import, and decode borrowed `&[u8]` snapshot imports per-section without cross-section pinning.
+- c768d2b: Fix SSTable block-cache retention across snapshot exports, compactions, and disk spills (loro-dev/loro#1367). Decoded `Block`s no longer retain zero-copy `Bytes` slices of the parent SSTable buffer, and dropped SSTables evict their own cached block entries from `SharedBlockCache` instead of leaving stale blocks allocated until `reclaimMemory()`.
+- 67a69ab: Fix `UndoManager` text/list undo and cursor transform depending on how remote updates were split across imports by canonicalizing contiguous `Replace` runs (all inserts before deletes) in `DeltaRope::transform` and `DeltaRope::transform_pos`.
+- 0d89686: Fix `UndoManager` getting stuck after `checkout()` / `checkoutToLatest()` (`groupStart()` failing with `UndoManager is not ready` and the first local edit after re-attaching being dropped from the undo stack).
+- 4d26aec: Fix `UndoManager` failing to undo a `MovableList` deletion or anchoring a move/redo to the wrong item after a concurrent remote move revives an element previously restored by undo (#1234).
+- 737772f: Fix `UndoManager` throwing `Cycle move` forever when undoing a tree move whose old parent was concurrently moved under the node. The cyclic move is now skipped, so older history stays reachable.
+- df95d82: Route `workerd` and `worker` export conditions in `loro-crdt` to `./bundler/index.js` before `browser`, preventing Cloudflare Workers / `workerd` startup crashes caused by the browser synchronous `XMLHttpRequest` WASM loader.
+- 62530b9: Speed up backspacing through long pasted text, including text with emoji. Small deletions near the end of a text chunk use its stored lengths to find the affected characters.
+- 64ddee0: Make charAt and slice on text that has not been decoded since import cost what they read instead of scanning the whole string.
+- 27616f6: Fix text diffs and checkout events between versions with concurrent marks. A style that the target version removes could come back in the diff, so applying it or mirroring the events gave the wrong formatting.
+- 3672bc9: On a shallow document, checking out the shallow root now reports the real writer of a movable-list value from getLastEditorAt, instead of the peer that last moved it.
+- 9949054: UndoManager.groupStart now always starts a new undo item. With a merge interval set, the group's first change used to merge into the item before it, so one undo removed both.
+- 5c7494b: `UndoManager` undo/redo now only reverts this peer's own edits that are still in effect. It no longer overwrites a map key (including tree node metadata) or a `LoroMovableList` value that another peer set after the local edit, also after several undos/redos in a row. Before, undoing a local `map.set("k", …)` after importing another peer's later write to `k` deleted or reverted that peer's value.
+
+  Undoing a map write (including tree node metadata) that won over a concurrent write by another peer now shows that peer's value, as if the undone write never happened, instead of the value before the edit. Redo puts the undone value back unless another peer wrote the key again after the undo.
+
+  The same holds for `LoroMovableList` values. When the losing map value is a child container, undo brings back a copy with its contents (a map key can only hold a child its own op created).
+
+- 48c1f84: `UndoManager` now applies its collaboration rule in one place for every container kind: undo/redo only reverts an op of this peer that is still in effect, and a value an undo restored keeps the writer of the op it restores.
+
+  - Tree: undo/redo leaves a node alone when another peer's move or deletion of it is in effect. Before, only a redo that deleted a node was held back; an undo could move a node back from where a collaborator had put it, or revive a node a collaborator had deleted. A place an undo restored for a collaborator stays theirs: undoing an earlier move or the node's creation no longer takes the node away from it.
+  - MovableList: when undo removes your winning `set` and a collaborator's concurrent `set` holds a child container, that container's content comes back (as a new container with the same content, like for Map), instead of the older value.
+  - Undo no longer follows a stale "recreated copy" mapping when the original container or list element came back without an import event naming it (for example a list inside a tree node that was deleted locally while a collaborator moved the element).
+  - Imports no longer scan the undo manager's recreated-id tables, and an undo step no longer copies them.
+  - An older edit inside a container that undo had recreated (after its list element or map key was deleted) is now undone in the right place when collaborators edited the container since, before or after it was recreated. Before, the undo could remove a collaborator's text or list item instead of yours, or do nothing.
+  - Undo after a reconnect: changes imported while the document was detached (`detach()` or a checkout, with the undo manager paused) are taken into account when an earlier step is undone. Before, positions were not adjusted for them, so the undo could delete a collaborator's insertion.
+  - Undo in detached editing mode no longer leaves the document marked as attached.
+
+- 97da5ea: `UndoManager` no longer overwrites a collaborator's concurrent text formatting: undoing or redoing a mark keeps a style key another peer set or removed afterwards (#1229), and undoing a mark also removes it from text a peer inserted concurrently inside the marked range (#1009).
+- fec1e55: Fix undo/redo of a tree deletion damaging the revived nodes' data: lists in a descendant's metadata were appended again on every undo (2 entries became 4, then 8) and regular child containers came back under new container ids; the metadata of a leaf opened from a snapshot was cleared. The ops were synced to other peers. A subtree now comes back with one move op, as it is, with whatever other peers wrote inside it while it was deleted; and redoing a deletion leaves the node alone when another peer has moved it since. Undo and redo of tree deletions also no longer check the document out, so the first undo and redo after opening a long history no longer take time that grows with it (loro-dev/loro#1361).
+
+## 1.19.1
+
+### Patch Changes
+
+- 16fe805: Allow smaller `FugueSpan` layouts on 32-bit targets while retaining the 64-byte memory bound. This fixes native i686 musl builds without changing the wire format or runtime behavior. Publish the Rust fix as `loro-internal` 1.19.1, compatible with `loro` 1.19.0.
+- 4c6daa2: Prevent memory-budget reclamation thrashing and reduce flush write amplification:
+  - Protect active and recently refaulted hot containers during soft watermark demotion, with cooldown refresh under sustained hot traffic and deterministic bypass on `reclaim_memory()` / hard-limit rescue.
+  - Detect rapid Stage 1 cache-rebuild thrashing (such as repeated `block_cache` clear + `get_deep_value()` rebuild cycles) in `SoftBackoff` while preserving periodic probes and hard-limit rescue.
+  - Route global import and WASM linear-allocation preflights through `SoftBackoff` (respecting configured watermarks and bypassing backoff whenever `projected > cap`), and run global batch preflight once per `import_batch` instead of per blob.
+  - Retain the most recently used `DiffCalculator` trackers (LRU) during Stage 1 `reclaim_cold_caches` instead of evicting the largest active trackers first.
+  - Bypass `SoftBackoff` when rescuing over hard memory limits, compact parsed history blocks during `compact_history()`, avoid starving post-rollback history compaction, skip futile Stage 2 demotion on unrescuable `try_commit` rejections, and clean up transient `DiffCalculator` caches after budget-rejected commits.
+  - Flush `MemKvStore` / `FileKvStore` (`loro-kv-store`) incrementally to L0 SSTables with size-tiered suffix compaction and in-memory L0 Bloom filters instead of rewriting the full table on every flush (note for Rust `loro-kv-store` consumers: `flush()` may now retain multiple SSTables until `export_all()` or full compaction).
+
+## 1.19.0
+
+### Minor Changes
+
+- b6d455a: Add per-document memory budgets, memory statistics, explicit reclamation and `tryCommit()`, plus UndoManager byte limits. Bound caches and demote cold state while preserving exact hard-quota checks and atomic rollback of rejected imports. Reduce retained memory with compact internal layouts and page-cached state statistics. Native Rust supports file-backed history and state spilling, shared immutable spill files, checked reads and reportable storage errors; forks inherit independent memory policies.
+- 2c2d0f7: Add process-wide and WASM-instance-wide memory budgets, statistics and cross-document reclamation through `setGlobalMemoryBudget`, `getGlobalMemoryBudget`, `globalMemoryStats`, `reclaimGlobalMemory` and `tryReclaimGlobalToBudget`. Track WASM live heap and linear memory, report retained pages through `wasmLinearMemoryExceeded`, and check admission before large WASM input allocations. Incremental native accounting and reclamation backoff keep routine commits inexpensive.
+- 3e3eb6f: Improve snapshot and export speed, reduce peak import/export memory, and stream WASM `toJSON()` and large batch imports. Add `freeHistoryCache()`, `freeDiffCalculator()`, and `compactChangeStore()` for explicit cache reclamation.
+
+### Patch Changes
+
+- 34d3b60: `checkout` to the version a detached doc is already at keeps it detached, even when that version is the latest.
+- 94c61a0: Replay concurrent text branches with larger peer IDs first, including branches that become ready during replay, to avoid peer-ID-dependent quadratic import work.
+- 7c9a2a0: Keep UndoManager undo/redo history across multi-blob `importBatch`. Its events change `by` from `"checkout"` to `"import"`, while preserving the existing `origin: "checkout"` contract.
+- 5273c7a: Refuse an import whose op lengths disagree with the ops' content, instead of panicking or importing a history the document can't export again (#1293).
+- 4184569: **JSON updates format change for binary values.** `exportJsonUpdates` (and `get_uncommitted_ops_as_json` / `redactJsonUpdates` output) now encodes `Uint8Array` / `Binary` values, including mergeable container markers and binary values nested in lists and maps, as the string `"🦜:binary:<base64>"` (canonical RFC 4648 Base64 with padding) instead of an array of numbers. Binary values now survive an `exportJsonUpdates` → `importJsonUpdates` round trip, so documents synced via JSON updates no longer fail with `UsedOpID` when they later import binary updates that overlap the same operation IDs.
+
+  Compatibility when mixing versions:
+
+  - **New reader, old data:** `importJsonUpdates` still accepts JSON updates written by earlier versions, where binary values are arrays of numbers, and also accepts raw `Uint8Array` instances in JavaScript `JsonSchema` objects.
+  - **Old reader, new data:** `loro-crdt` / `loro` 1.18 and earlier reject JSON updates that contain `"🦜:binary:..."` values with an `Invalid container id` error; the whole import fails and the document is left unchanged. `loro.js` 0.4.1 and earlier import such a value as a plain string. Upgrade every peer that exchanges JSON updates before relying on binary values in them, or keep syncing through the binary `export` / `import` formats, which are unchanged.
+  - **Reserved prefix:** when JSON updates or a `LoroValue` are deserialized from JSON, a string that starts with `"🦜:binary:"` is now read as a binary value, and is rejected if the rest is not valid Base64. As with the existing `"🦜:"` container id prefix, do not store application strings that begin with this prefix if they go through JSON updates.
+
+- 25ff7a4: Speed up local map/text edits, block encode/decode, linear list diffs, and quiet causal update imports: skip unchanged map writes under the transaction state lock, batch block container registration with single-pass update block decoding, defer `RichtextTracker` allocation on linear diffs, and apply quiet linear causal imports directly to `DocState`.
+- 519780f: Reduce repeated transaction bookkeeping allocation costs, share document ownership
+  between related container handlers, and defer materialization of single text
+  insertion inverses until undo needs them.
+
+  Coalesce continuous text insertion runs within transactions and undo groups.
+  Mixed text replacement inverses fall back to checkout to preserve their ordering
+  relative to later remote edits.
+
+  Avoid rescanning already-deleted delta fragments and cloning temporary diff
+  batches during grouped undo/redo, including groups editing multiple containers
+  and lists. Create shared document
+  ownership lazily during traversal so empty and scalar-only lists do not allocate
+  an unnecessary shared owner.
+
+- 65e9751: Keep the requested frontier as the shallow snapshot root when it is a critical version. When another peer wrote both before and after it (for example two peers taking turns), the root used to retreat far below it, often to near the start of the history, so the snapshot kept history it did not need.
+- 519780f: Reduce work per local update and bound event checks during synchronous edits. Speed up short text edits and imports while preserving the existing update and snapshot formats.
+
+  Reduce single-operation encoding allocations and speed up concurrent text and list imports.
+
+  Avoid parsing cold frontier change blocks during snapshot import and transaction creation, and cut peak WASM heap usage during concurrent text/list merges.
+
+- 6d62244: Keep a tree's `enableFractionalIndex(jitter)` / `disableFractionalIndex()` setting when a snapshot is imported into the document and in `fork()` / `forkAt()`. Snapshot import used to reset it to jitter 0, while update import kept it (#1288).
+- 9f2da82: Seed a tree's fractional-index jitter from the peer id. Every peer used to draw the same jitter bytes after `enableFractionalIndex(n)` on a fresh tree, so jitter never separated concurrent inserts at the same position (#1289).
+- d57528f: Reject imported updates with a tree create or move whose parent node, or a tree delete whose target node, is not in the op's causal history. Such a malformed update used to be applied without the parent check; with a subscriber the event computation then panicked and trapped the WASM instance, leaving the document unusable. `import` and `importJsonUpdates` now throw a decode error and leave the document unchanged. Updates that name a parent the importing document merely has not received yet are unaffected: the parent only has to be in the op's own history, so every peer decides the same way. A parent re-created by `applyDiff` or undo in a build before 1.0.0-beta.5, which has no create op with its id, is still accepted.
+- 0c627ec: Undo and redo text, list, map, counter, tree and movable-list edits from inverses recorded at commit, avoiding history-cache construction for supported steps. Preserve remote edits, checkpoint transforms and existing undo/redo behavior, and trim finite undo byte limits in one pass. Count recorded inverses, including the values they keep, toward `max_undo_bytes`, `undo_bytes` and the open transaction's `uncommitted_txn_bytes`.
+- c7d01bf: Undo and redo bring a deleted tree node back with its own id, data and children instead of creating a new node.
+- 33a3b56: Fix `UndoManager.undo()` failing with "Index out of bound" after importing a remote change that re-creates a local tree node in the import's event (#1310). The node's metadata is re-sent in full in that event, and undo treated it as a remote edit.
+
 ## 1.18.0
 
 ### Minor Changes

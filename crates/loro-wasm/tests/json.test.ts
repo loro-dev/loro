@@ -7,11 +7,38 @@ import {
   LoroText,
   TextOp,
   LoroTree,
+  isContainer,
   isContainerId,
+  redactJsonUpdates,
   Value,
   Container,
 } from "../bundler/index";
-import { isContainer } from "..";
+import {
+  makeDoc,
+  makeJsonUpdateSchema,
+  makeStyledDoc,
+  withThrowingGetter,
+} from "./helpers";
+
+function withDefinePropertyHook(
+  onProp: (prop: PropertyKey) => void,
+  run: () => void,
+): void {
+  const origDefineProperty = Object.defineProperty;
+  (Object as any).defineProperty = function (
+    target: any,
+    prop: PropertyKey,
+    descriptor: PropertyDescriptor,
+  ) {
+    onProp(prop);
+    return origDefineProperty.call(Object, target, prop, descriptor);
+  };
+  try {
+    run();
+  } finally {
+    (Object as any).defineProperty = origDefineProperty;
+  }
+}
 
 it("json encoding", () => {
   const doc = new LoroDoc();
@@ -208,17 +235,10 @@ it("roundtrips empty, nested, style, mergeable, and direct Uint8Array JSON updat
 
   // Also accept raw Uint8Array in a hand-constructed JS JsonSchema object.
   const direct = new LoroDoc();
-  direct.importJsonUpdates({
-    schema_version: 1,
-    start_version: new Map(),
-    peers: ["1"],
-    changes: [
+  direct.importJsonUpdates(
+    makeJsonUpdateSchema([
       {
         id: "0@0",
-        timestamp: 0,
-        deps: [],
-        lamport: 0,
-        msg: null,
         ops: [
           {
             container: "cid:root-m:Map",
@@ -231,35 +251,31 @@ it("roundtrips empty, nested, style, mergeable, and direct Uint8Array JSON updat
           },
         ],
       },
-    ],
-  });
+    ]) as any,
+  );
   expect(direct.getMap("m").get("raw")).toStrictEqual(new Uint8Array([42, 99]));
 
   // Reject malformed `🦜:binary:` payloads without poisoning the document.
   for (const bad of ["🦜:binary:abc", "🦜:binary:AB==", "🦜:binary:AQ!="]) {
     expect(() =>
       direct.importJsonUpdates(
-        JSON.stringify({
-          schema_version: 1,
-          start_version: {},
-          peers: ["2"],
-          changes: [
-            {
-              id: "0@0",
-              timestamp: 0,
-              deps: [],
-              lamport: 0,
-              msg: null,
-              ops: [
-                {
-                  container: "cid:root-m:Map",
-                  counter: 0,
-                  content: { type: "insert", key: "bad", value: bad },
-                },
-              ],
-            },
-          ],
-        }),
+        JSON.stringify(
+          makeJsonUpdateSchema(
+            [
+              {
+                id: "0@0",
+                ops: [
+                  {
+                    container: "cid:root-m:Map",
+                    counter: 0,
+                    content: { type: "insert", key: "bad", value: bad },
+                  },
+                ],
+              },
+            ],
+            { peers: ["2"], startVersion: {} },
+          ),
+        ),
       ),
     ).toThrow();
   }
@@ -278,8 +294,7 @@ it("export json update with undefined value should be null", () => {
 });
 
 it("test some type correctness", () => {
-  const doc = new LoroDoc();
-  doc.setPeerId(0);
+  const doc = makeDoc(0);
   doc.getText("text").insert(0, "123");
   doc.commit();
   doc.getText("text").delete(2, 1);
@@ -578,5 +593,748 @@ describe("toJsonWithReplacer", () => {
     ))).toStrictEqual({
       history: [{ output }],
     });
+  });
+
+  it("handles __proto__ consistently as an own data property across fast and fallback toJSON paths", () => {
+    const assertOwnProto = (obj: any, expected: Value, label: string) => {
+      expect(Object.prototype.hasOwnProperty.call(obj, "__proto__"), label).toBe(true);
+      expect(Object.getPrototypeOf(obj), `${label} proto`).toBe(Object.prototype);
+      expect(Object.getOwnPropertyDescriptor(obj, "__proto__")?.value).toStrictEqual(expected);
+    };
+    const cases: Array<{ label: string; value: Value }> = [
+      { label: "scalar", value: 1 },
+      { label: "object", value: { polluted: true, nested: 42 } },
+    ];
+    for (const { label, value } of cases) {
+      const doc = new LoroDoc();
+      const map = doc.getMap("m");
+      map.set("__proto__", value);
+      map.set("normal", "ok");
+      doc.commit();
+
+      assertOwnProto((doc.toJSON() as any).m, value, `${label} fast doc`);
+      assertOwnProto(map.toJSON(), value, `${label} fast map`);
+
+      // Adding an unrelated Binary or non-finite Double forces the fallback builder;
+      // observable __proto__ ownership, descriptor, and prototype must stay identical.
+      for (const fallbackField of [new Uint8Array([1, 2, 3]), Number.NaN, Number.POSITIVE_INFINITY]) {
+        const doc2 = new LoroDoc();
+        const map2 = doc2.getMap("m");
+        map2.set("__proto__", value);
+        map2.set("normal", "ok");
+        map2.set("trigger", fallbackField);
+        doc2.commit();
+
+        assertOwnProto((doc2.toJSON() as any).m, value, `${label} fb doc`);
+        assertOwnProto(map2.toJSON(), value, `${label} fb map`);
+      }
+
+      // Root container literally named "__proto__" must also be an own data property.
+      const rootProtoDoc = new LoroDoc();
+      rootProtoDoc.getMap("__proto__").set("k", 1);
+      rootProtoDoc.getMap("other").set("bin", new Uint8Array([9]));
+      rootProtoDoc.commit();
+      assertOwnProto(rootProtoDoc.toJSON(), { k: 1 }, `${label} root`);
+    }
+  });
+
+  it("preserves identical Map key order across hot, cold, fast, and fallback doc/container toJSON paths", () => {
+    const doc = new LoroDoc();
+    const root = doc.getMap("root");
+    const nested = root.setContainer("nested", new LoroMap());
+    for (const k of ["b", "d", "a", "z", "q", "n", "gone"]) {
+      nested.set(k, k === "a" ? { x: 1, y: 2 } : k);
+    }
+    nested.delete("gone");
+    doc.commit();
+
+    const snapshot = doc.export({ mode: "snapshot" });
+    const coldDoc = new LoroDoc();
+    coldDoc.import(snapshot);
+
+    const fbDoc = new LoroDoc();
+    fbDoc.import(snapshot);
+    fbDoc.getMap("bin").set("bytes", new Uint8Array([1, 2]));
+    fbDoc.commit();
+
+    const expectedKeys = Object.keys((doc.getDeepValueWithID() as any).root.value.nested.value);
+    const hotDocJson = doc.toJSON() as any;
+    const coldDocJson = coldDoc.toJSON() as any;
+    const fbDocJson = fbDoc.toJSON() as any;
+    for (const obj of [hotDocJson.root.nested, nested.toJSON() as any, coldDocJson.root.nested, fbDocJson.root.nested]) {
+      expect(Object.keys(obj)).toStrictEqual(expectedKeys);
+    }
+    expect(Object.keys(hotDocJson.root.nested.a)).toStrictEqual(Object.keys(fbDocJson.root.nested.a));
+    expect(JSON.stringify(hotDocJson.root.nested)).toBe(JSON.stringify(fbDocJson.root.nested));
+  });
+
+  it("matches getDeepValueWithID() key order on independent container toJSON() at exact capacity boundaries (hot, cold, and fallback)", () => {
+    const fillMapWithChild = (m: LoroMap, withBinary: boolean) => {
+      for (const k of ["b", "d", "a", "z", "q", "gone"]) {
+        m.set(k, k);
+      }
+      m.delete("gone");
+      m.set(withBinary ? "bin" : "n", withBinary ? new Uint8Array([1, 2]) : "n");
+      m.setContainer("child", new LoroMap()).set("v", 1);
+    };
+
+    const doc = new LoroDoc();
+    fillMapWithChild(doc.getMap("rootMap"), false);
+    fillMapWithChild(doc.getMap("m7Fallback"), true);
+    const m3 = doc.getMap("m3");
+    m3.set("z", 1);
+    m3.set("a", 2);
+    m3.setContainer("child", new LoroMap()).set("y", 3);
+    fillMapWithChild(doc.getList("list").insertContainer(0, new LoroMap()), false);
+    fillMapWithChild(doc.getMovableList("movableList").insertContainer(0, new LoroMap()), false);
+    fillMapWithChild(doc.getTree("tree").createNode().data, false);
+    doc.commit();
+
+    const cold = new LoroDoc();
+    cold.import(doc.export({ mode: "snapshot" }));
+
+    const deep = doc.getDeepValueWithID() as any;
+    const expectedContainer7 = Object.keys(deep.rootMap.value);
+    const expectedFallback7 = Object.keys(deep.m7Fallback.value);
+    const expectedM3 = Object.keys(deep.m3.value);
+    const expectedDoc7 = Object.keys((doc.toJSON() as any).rootMap);
+    expect(expectedContainer7.length).toBe(7);
+    expect(expectedFallback7.length).toBe(7);
+    expect(expectedM3.length).toBe(3);
+
+    for (const d of [doc, cold]) {
+      const docJson = d.toJSON() as any;
+      expect(Object.keys(docJson.rootMap)).toStrictEqual(expectedDoc7);
+      expect(Object.keys(docJson.list[0])).toStrictEqual(expectedDoc7);
+      expect(Object.keys(docJson.movableList[0])).toStrictEqual(expectedDoc7);
+      expect(Object.keys(docJson.tree[0].meta)).toStrictEqual(expectedDoc7);
+
+      expect(Object.keys(d.getMap("rootMap").toJSON() as any)).toStrictEqual(expectedContainer7);
+      expect(Object.keys((d.getList("list").toJSON() as any)[0])).toStrictEqual(expectedContainer7);
+      expect(Object.keys((d.getMovableList("movableList").toJSON() as any)[0])).toStrictEqual(expectedContainer7);
+      expect(Object.keys((d.getTree("tree").toJSON() as any)[0].meta)).toStrictEqual(expectedContainer7);
+      expect(Object.keys(d.getMap("m7Fallback").toJSON() as any)).toStrictEqual(expectedFallback7);
+      expect(Object.keys(d.getMap("m3").toJSON() as any)).toStrictEqual(expectedM3);
+    }
+  });
+
+  it("defines own properties on fallback even when Object.prototype properties are non-writable", () => {
+    const origToStringDesc = Object.getOwnPropertyDescriptor(
+      Object.prototype,
+      "toString",
+    )!;
+    Object.defineProperty(Object.prototype, "toString", {
+      ...origToStringDesc,
+      writable: false,
+    });
+    try {
+      const docFast = new LoroDoc();
+      const mFast = docFast.getMap("m");
+      mFast.set("toString", "kept");
+      docFast.commit();
+
+      const docFb = new LoroDoc();
+      const mFb = docFb.getMap("m");
+      mFb.set("toString", "kept");
+      mFb.set("bin", new Uint8Array([1, 2, 3]));
+      docFb.commit();
+
+      const fastDocJson = docFast.toJSON() as any;
+      const fastMapJson = mFast.toJSON() as any;
+      const fbDocJson = docFb.toJSON() as any;
+      const fbMapJson = mFb.toJSON() as any;
+
+      expect(Object.prototype.hasOwnProperty.call(fastDocJson.m, "toString")).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fastMapJson, "toString")).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fbDocJson.m, "toString")).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(fbMapJson, "toString")).toBe(true);
+      expect(fbDocJson.m.toString).toBe("kept");
+      expect(fbMapJson.toString).toBe("kept");
+    } finally {
+      Object.defineProperty(Object.prototype, "toString", origToStringDesc);
+    }
+  });
+
+  it("propagates JS exceptions from toJSON fallback instead of trapping WASM", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("__proto__", 1);
+    map.set("bin", new Uint8Array([7]));
+    const list = doc.getList("l");
+    list.push({ ["__proto__"]: 1, bin: new Uint8Array([8]) } as any);
+    const ml = doc.getMovableList("ml");
+    ml.push({ ["__proto__"]: 1, bin: new Uint8Array([9]) } as any);
+    const tree = doc.getTree("t");
+    const node = tree.createNode();
+    node.data.set("__proto__", 1);
+    node.data.set("bin", new Uint8Array([10]));
+    doc.commit();
+
+    withDefinePropertyHook(
+      (prop) => {
+        if (prop === "__proto__") throw new Error("define denied");
+      },
+      () => {
+        expect(() => doc.toJSON()).toThrow("define denied");
+        expect(() => map.toJSON()).toThrow("define denied");
+        expect(() => list.toJSON()).toThrow("define denied");
+        expect(() => ml.toJSON()).toThrow("define denied");
+        expect(() => tree.toJSON()).toThrow("define denied");
+      },
+    );
+
+    // Instance stays usable after catching the JS exception.
+    expect((doc.toJSON() as any).m.bin).toStrictEqual(new Uint8Array([7]));
+    expect((map.toJSON() as any).bin).toStrictEqual(new Uint8Array([7]));
+  });
+
+  it("allows re-entrant doc reads from Object.defineProperty during toJSON fallback without deadlocking DocState", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("ordinary", "hello");
+    map.set("bin", new Uint8Array([1, 2, 3]));
+    doc.commit();
+
+    let reentrantRead: unknown;
+    withDefinePropertyHook(
+      (prop) => {
+        if (prop === "ordinary") {
+          reentrantRead = map.get("ordinary");
+        }
+      },
+      () => {
+        const json = doc.toJSON() as any;
+        expect(json.m.ordinary).toBe("hello");
+        expect(json.m.bin).toStrictEqual(new Uint8Array([1, 2, 3]));
+        expect(reentrantRead).toBe("hello");
+      },
+    );
+  });
+});
+
+describe("JS interop safety & JsonSchema undefined/edge inputs", () => {
+  it("rejects sparse JS arrays without capacity-overflow panics", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("t");
+    text.insert(0, "ok");
+    doc.commit();
+
+    const sparseRoots = new Array(200_000_000) as unknown as string[];
+    expect(() => doc.toContainerTree({ roots: sparseRoots })).toThrow(
+      /roots entries must be strings/,
+    );
+    expect(() => doc.toContainerTreeJson({ roots: sparseRoots })).toThrow(
+      /roots entries must be strings/,
+    );
+
+    const sparseDelta = new Array(100_000_000) as any;
+    expect(() => text.applyDelta(sparseDelta)).toThrow(/Expected an object/);
+
+    expect(() =>
+      doc.importJsonUpdates({
+        schema_version: 1,
+        start_version: new Map(),
+        peers: null as any,
+        changes: new Array(100_000_000) as any,
+      }),
+    ).toThrow(/Invalid change/);
+
+    // Also test oversized JSON array length inside a change op value.
+    expect(() =>
+      doc.importJsonUpdates(
+        makeJsonUpdateSchema(
+          [
+            {
+              id: "0@1",
+              ops: [
+                {
+                  container: "cid:root-list:List",
+                  counter: 0,
+                  content: {
+                    type: "insert",
+                    pos: 0,
+                    value: new Array(200_000_000),
+                  },
+                },
+              ],
+            },
+          ],
+          { peers: undefined },
+        ) as any,
+      ),
+    ).toThrow(/array length exceeds limit/);
+
+    expect(text.toString()).toBe("ok");
+    text.free();
+    doc.free();
+  });
+
+  it("releases WasmRefCell borrows when JS getters or Proxies throw", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("t");
+    text.insert(0, "hi");
+    doc.commit();
+
+    const throwingDelta = withThrowingGetter([] as any, 0, "boom index");
+    expect(() => text.applyDelta(throwingDelta)).toThrow("boom index");
+    expect(text.toDelta()).toStrictEqual([{ insert: "hi" }]);
+
+    const throwingAttrs = withThrowingGetter({}, "bold", "boom attr");
+    expect(() =>
+      text.applyDelta([{ insert: "x", attributes: throwingAttrs } as any]),
+    ).toThrow("boom attr");
+    text.push("!");
+    expect(text.toString()).toBe("hi!");
+
+    const throwingRoots = withThrowingGetter([undefined] as any[], 0, "boom root");
+    expect(() => doc.toContainerTree({ roots: throwingRoots as any })).toThrow(
+      "boom root",
+    );
+    expect(() =>
+      doc.toContainerTreeJson({ roots: throwingRoots as any }),
+    ).toThrow("boom root");
+
+    const badSchema = withThrowingGetter(
+      makeJsonUpdateSchema([], { peers: null as any }),
+      "extra",
+      "boom schema",
+    );
+    expect(() => doc.importJsonUpdates(badSchema as any)).toThrow("boom schema");
+
+    const badMapProxy = new Proxy(new Map(), {
+      get(target, prop, receiver) {
+        if (prop === "entries") {
+          throw new Error("boom map entries");
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    expect(() =>
+      doc.importJsonUpdates(
+        makeJsonUpdateSchema([], { peers: null as any, startVersion: badMapProxy as any }) as any,
+      ),
+    ).toThrow("boom map entries");
+
+    text.free();
+    doc.free();
+  });
+
+  it("accepts JsonSchema JS objects with undefined fields and rejects non-ASCII fractional_index cleanly", () => {
+    const doc = makeStyledDoc({ bold: { expand: "after" } });
+    doc.importJsonUpdates(
+      makeJsonUpdateSchema(
+        [
+          {
+            id: "0@1",
+            msg: undefined,
+            ops: [
+              {
+                container: "cid:root-tree:Tree",
+                counter: 0,
+                content: {
+                  type: "create",
+                  target: "0@1",
+                  parent: undefined,
+                  fractional_index: "80",
+                },
+              },
+              {
+                container: "cid:root-tree:Tree",
+                counter: 1,
+                content: {
+                  type: "move",
+                  target: "0@1",
+                  parent: undefined,
+                  fractional_index: undefined,
+                },
+              },
+              {
+                container: "cid:root-map:Map",
+                counter: 2,
+                content: {
+                  type: "insert",
+                  key: "empty",
+                  value: undefined,
+                },
+              },
+              {
+                container: "cid:root-text:Text",
+                counter: 3,
+                content: {
+                  type: "insert",
+                  pos: 0,
+                  text: "ab",
+                },
+              },
+              {
+                container: "cid:root-text:Text",
+                counter: 5,
+                content: {
+                  type: "mark",
+                  start: 0,
+                  end: 2,
+                  style_key: "bold",
+                  style_value: undefined,
+                  info: 1,
+                },
+              },
+              {
+                container: "cid:root-movable:MovableList",
+                counter: 6,
+                content: {
+                  type: "insert",
+                  pos: 0,
+                  value: [1],
+                },
+              },
+              {
+                container: "cid:root-movable:MovableList",
+                counter: 7,
+                content: {
+                  type: "set",
+                  elem_id: "L6@1",
+                  value: undefined,
+                },
+              },
+            ],
+          },
+        ],
+        { peers: undefined },
+      ) as any,
+    );
+
+    expect(doc.getMap("map").get("empty")).toBeNull();
+    expect(doc.getMovableList("movable").get(0)).toBeNull();
+    expect(doc.getTree("tree").nodes().length).toBe(1);
+    expect(doc.getText("text").toString()).toBe("ab");
+
+    // Non-ASCII even-byte-length string in fractional_index must return Err, not trap WASM.
+    expect(() =>
+      doc.importJsonUpdates(
+        makeJsonUpdateSchema(
+          [
+            {
+              id: "0@2",
+              msg: undefined,
+              ops: [
+                {
+                  container: "cid:root-tree:Tree",
+                  counter: 0,
+                  content: {
+                    type: "create",
+                    target: "0@2",
+                    parent: undefined,
+                    fractional_index: "aéb",
+                  },
+                },
+              ],
+            },
+          ],
+          { peers: undefined },
+        ) as any,
+      ),
+    ).toThrow(/fractional index/);
+
+    expect(doc.getTree("tree").nodes().length).toBe(1);
+    doc.free();
+  });
+
+  it("does not invoke Number.prototype.toString while holding Rust locks", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("x", 1.5);
+    map.set("i", 42);
+    doc.commit();
+
+    const orig = Number.prototype.toString;
+    let called = false;
+    Number.prototype.toString = function (...args: any[]) {
+      called = true;
+      map.set("reenter", 1);
+      return orig.apply(this, args as any);
+    };
+    try {
+      expect(doc.toJSON()).toStrictEqual({ m: { x: 1.5, i: 42 } });
+      expect(JSON.parse(doc.toContainerTreeJson())).toStrictEqual(
+        doc.toContainerTree(),
+      );
+      expect(called).toBe(false);
+    } finally {
+      Number.prototype.toString = orig;
+    }
+
+    map.set("after", 2);
+    doc.commit();
+    expect(doc.toJSON()).toStrictEqual({ m: { x: 1.5, i: 42, after: 2 } });
+    map.free();
+    doc.free();
+  });
+
+  it("preserves non-finite floats in exportJsonUpdates and exportJsonInIdSpan", () => {
+    const doc = makeDoc("1");
+    const m = doc.getMap("m");
+    m.set("inf", Infinity);
+    m.set("ninf", -Infinity);
+    m.set("nan", NaN);
+    m.set("neg0", -0);
+    doc.commit();
+
+    const expectNonFiniteOps = (ops: any[]) => {
+      const vals = Object.fromEntries(
+        ops.map((op: any) => [op.content.key, op.content.value]),
+      );
+      expect(vals.inf).toBe(Infinity);
+      expect(vals.ninf).toBe(-Infinity);
+      expect(Number.isNaN(vals.nan)).toBe(true);
+    };
+
+    const exported = doc.exportJsonUpdates() as any;
+    expect(exported.changes[0].msg).toBeNull();
+    expectNonFiniteOps(exported.changes[0].ops);
+
+    const spanChanges = doc.exportJsonInIdSpan({
+      peer: "1",
+      counter: 0,
+      length: 4,
+    }) as any[];
+    expect(spanChanges).toHaveLength(1);
+    expect(spanChanges[0].msg).toBeUndefined();
+    expectNonFiniteOps(spanChanges[0].ops);
+    doc.free();
+  });
+
+  it("preserves getOpsInChange Future/Unknown shapes and accepts Uint8Array in UnknownOp.data", () => {
+    const schema = makeJsonUpdateSchema([
+      {
+        id: "0@0",
+        ops: [
+          {
+            container: "cid:root-map:Map",
+            counter: 0,
+            content: {
+              type: "insert",
+              key: "secret",
+              value: "redact-me",
+            },
+          },
+          {
+            container: "cid:root-unknown:Unknown(99)",
+            counter: 1,
+            content: {
+              type: "unknown",
+              prop: 7,
+              value_type: "Unknown",
+              value: { kind: 99, data: new Uint8Array([1, 2, 3]) },
+            },
+          },
+          {
+            container: "cid:root-unknown:Unknown(99)",
+            counter: 2,
+            content: {
+              type: "unknown",
+              prop: 8,
+              value_type: "loro_value",
+              value: { bin: new Uint8Array([4, 5]), nil: null },
+            },
+          },
+        ],
+      },
+    ]) as any;
+
+    // Non-overlapping range redacts the map op while preserving UnknownOp Uint8Array data.
+    const redacted = redactJsonUpdates(schema, { "1": [0, 1] }) as any;
+    expect(redacted.changes[0].ops[0].content.value).toBeNull();
+    expect(redacted.changes[0].ops[1].content.value).toStrictEqual({
+      kind: 99,
+      data: [1, 2, 3],
+    });
+    expect(() => redactJsonUpdates(schema, { "1": [1, 2] })).toThrow(
+      /unknown operation type/,
+    );
+
+    const doc = new LoroDoc();
+    doc.importJsonUpdates(schema);
+    const ops = doc.getOpsInChange({ peer: "1", counter: 0 }) as any[];
+    expect(ops).toHaveLength(3);
+
+    const unknownOwned = ops[1].content.Unknown.value;
+    expect(unknownOwned instanceof Map).toBe(false);
+    expect(unknownOwned).toStrictEqual({
+      value_type: "Unknown",
+      value: { kind: 99, data: [1, 2, 3] },
+    });
+
+    const loroValOwned = ops[2].content.Unknown.value;
+    expect(loroValOwned instanceof Map).toBe(false);
+    expect(loroValOwned.value_type).toBe("loro_value");
+    expect(loroValOwned.value instanceof Map).toBe(true);
+    expect(loroValOwned.value.get("bin")).toBe("🦜:binary:BAU=");
+    expect(loroValOwned.value.get("nil")).toBeUndefined();
+    doc.free();
+  });
+
+  it("releases WasmRefCell borrows when applyDiff or redactJsonUpdates throws", () => {
+    const doc = new LoroDoc();
+    const map = doc.getMap("m");
+    map.set("k", "v");
+    doc.commit();
+
+    const throwingMapDiff = withThrowingGetter({}, "bad", "boom diff map");
+    expect(() =>
+      doc.applyDiff([[map.id, { type: "map", updated: throwingMapDiff }]]),
+    ).toThrow("boom diff map");
+
+    const throwingListArr = withThrowingGetter([] as any[], 0, "boom diff list");
+    const list = doc.getList("l");
+    expect(() =>
+      doc.applyDiff([
+        [list.id, { type: "list", diff: [{ insert: throwingListArr }] }],
+      ]),
+    ).toThrow("boom diff list");
+
+    const exported = doc.exportJsonUpdates();
+    const throwingRange = withThrowingGetter({}, "1", "boom version range");
+    expect(() =>
+      redactJsonUpdates(exported, throwingRange as any),
+    ).toThrow("boom version range");
+
+    list.free();
+    map.free();
+    doc.free();
+  });
+
+  it("rejects out-of-safe-range i64 on exportJsonUpdates/exportJsonInIdSpan and accepts safe edges and -0 in JsonSchema", () => {
+    const doc = makeDoc("1");
+    const safeJson = JSON.stringify(
+      makeJsonUpdateSchema(
+        [
+          {
+            id: "0@0",
+            timestamp: 100,
+            ops: [
+              {
+                container: "cid:root-m:Map",
+                counter: 0,
+                content: { type: "insert", key: "max", value: 9007199254740991 },
+              },
+              {
+                container: "cid:root-m:Map",
+                counter: 1,
+                content: { type: "insert", key: "min", value: -9007199254740991 },
+              },
+            ],
+          },
+        ],
+        { startVersion: {} },
+      ),
+    );
+    doc.importJsonUpdates(safeJson);
+    const exportedSafe = doc.exportJsonUpdates();
+    expect((exportedSafe.changes[0].ops[0].content as any).value).toBe(9007199254740991);
+    expect((exportedSafe.changes[0].ops[1].content as any).value).toBe(-9007199254740991);
+    const spanSafe = doc.exportJsonInIdSpan({ peer: "1", counter: 0, length: 2 });
+    expect((spanSafe[0].ops[0].content as any).value).toBe(9007199254740991);
+
+    for (const unsafeVal of ["9007199254740993", "-9007199254740993"]) {
+      const unsafeDoc = new LoroDoc();
+      const rawJson = `{"schema_version":1,"start_version":{},"peers":["1"],"changes":[{"id":"0@0","timestamp":0,"deps":[],"lamport":0,"msg":null,"ops":[{"container":"cid:root-m:Map","counter":0,"content":{"type":"insert","key":"big","value":${unsafeVal}}}]}]}`;
+      unsafeDoc.importJsonUpdates(rawJson);
+      expect(() => unsafeDoc.exportJsonUpdates()).toThrow(
+        /can't be represented as a JavaScript number/,
+      );
+      expect(() =>
+        unsafeDoc.exportJsonInIdSpan({ peer: "1", counter: 0, length: 1 }),
+      ).toThrow(/can't be represented as a JavaScript number/);
+      unsafeDoc.free();
+    }
+
+    const negZeroDoc = new LoroDoc();
+    const negZeroSchema = makeJsonUpdateSchema(
+      [
+        {
+          id: "0@0",
+          timestamp: -0,
+          lamport: -0,
+          ops: [
+            {
+              container: "cid:root-t:Text",
+              counter: -0,
+              content: { type: "insert", pos: -0, text: "hi" },
+            },
+          ],
+        },
+      ],
+      { startVersion: {} },
+    );
+    negZeroDoc.importJsonUpdates(negZeroSchema as any);
+    expect(negZeroDoc.toJSON().t).toBe("hi");
+    const redacted = redactJsonUpdates(negZeroSchema as any, { "1": [0, 2] });
+    expect((redacted.changes[0].ops[0].content as any).text).toBe("\uFFFD\uFFFD");
+    negZeroDoc.free();
+    doc.free();
+  });
+
+  it("keeps BigInt types for usize/isize fields in getOpsInChange", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId("1");
+    const text = doc.getText("text");
+    text.insert(0, "hello");
+    doc.commit();
+    text.delete(1, 2);
+    doc.commit();
+
+    const ops = doc.getOpsInChange({ peer: "1", counter: 0 }) as any[];
+    const insertOp = ops.find((op) => op.content?.List?.Insert);
+    const deleteOp = ops.find((op) => op.content?.List?.Delete);
+    expect(typeof insertOp.content.List.Insert.pos).toBe("bigint");
+    expect(insertOp.content.List.Insert.pos).toBe(0n);
+    expect(typeof insertOp.content.List.Insert.slice.RawStr.unicode_len).toBe("bigint");
+    expect(insertOp.content.List.Insert.slice.RawStr.unicode_len).toBe(5n);
+
+    expect(typeof deleteOp.content.List.Delete.span.pos).toBe("bigint");
+    expect(deleteOp.content.List.Delete.span.pos).toBe(1n);
+    expect(typeof deleteOp.content.List.Delete.span.signed_len).toBe("bigint");
+    expect(deleteOp.content.List.Delete.span.signed_len).toBe(2n);
+
+    text.free();
+    doc.free();
+  });
+
+  it("releases WasmRefCell borrows when applyDiff throws in outer array, text attributes, or tree diff", () => {
+    const doc = new LoroDoc();
+    const text = doc.getText("t");
+    const tree = doc.getTree("tr");
+
+    const throwingOuter = withThrowingGetter([] as any[], 0, "boom outer diff");
+    expect(() => doc.applyDiff(throwingOuter)).toThrow("boom outer diff");
+    doc.commit();
+
+    const throwingAttr = withThrowingGetter({}, "bold", "boom text attr");
+    expect(() =>
+      doc.applyDiff([
+        [text.id, { type: "text", diff: [{ insert: "hi", attributes: throwingAttr }] }],
+      ]),
+    ).toThrow("boom text attr");
+    doc.commit();
+
+    const throwingTreeArr = withThrowingGetter([] as any[], 0, "boom tree diff");
+    expect(() =>
+      doc.applyDiff([[tree.id, { type: "tree", diff: throwingTreeArr }]]),
+    ).toThrow("boom tree diff");
+    doc.commit();
+
+    tree.free();
+    text.free();
+    doc.free();
+  });
+
+  it("rejects objects with own Symbol properties in importJsonUpdates", () => {
+    const doc = new LoroDoc();
+    const sym = Symbol("k");
+    const withSymbol = makeJsonUpdateSchema([], { startVersion: { [sym]: 1 } as any });
+    expect(() => doc.importJsonUpdates(withSymbol as any)).toThrow(
+      /symbol properties are not supported/,
+    );
+    doc.free();
   });
 });

@@ -357,20 +357,15 @@ function readExtendedLength(reader: ByteReader, base: number): number {
   }
 }
 
+const LZ4_BLOCK_SIZES = [64 * 1024, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024] as const;
+
 function decodeBlockMaximum(descriptor: number, offset: number): number {
   decodeAssert((descriptor & 0x8f) === 0, "invalid LZ4 BD byte", offset);
-  switch ((descriptor >>> 4) & 0x07) {
-    case 4:
-      return 64 * 1024;
-    case 5:
-      return 256 * 1024;
-    case 6:
-      return 1024 * 1024;
-    case 7:
-      return 4 * 1024 * 1024;
-    default:
-      throw new LoroDecodeError("unsupported LZ4 block maximum", offset);
+  const maxBlockSize = LZ4_BLOCK_SIZES[((descriptor >>> 4) & 0x07) - 4];
+  if (maxBlockSize === undefined) {
+    throw new LoroDecodeError("unsupported LZ4 block maximum", offset);
   }
+  return maxBlockSize;
 }
 
 function chooseBlockDescriptor(length: number): {
@@ -380,14 +375,11 @@ function chooseBlockDescriptor(length: number): {
   if (!Number.isSafeInteger(length) || length < 0) {
     throw new LoroEncodeError("invalid LZ4 input length");
   }
-  if (length <= 64 * 1024) {
-    return { descriptor: 0x40, maxBlockSize: 64 * 1024 };
+  for (let index = 0; index < LZ4_BLOCK_SIZES.length - 1; index += 1) {
+    const maxBlockSize = LZ4_BLOCK_SIZES[index]!;
+    if (length <= maxBlockSize) {
+      return { descriptor: (index + 4) << 4, maxBlockSize };
+    }
   }
-  if (length <= 256 * 1024) {
-    return { descriptor: 0x50, maxBlockSize: 256 * 1024 };
-  }
-  if (length <= 1024 * 1024) {
-    return { descriptor: 0x60, maxBlockSize: 1024 * 1024 };
-  }
-  return { descriptor: 0x70, maxBlockSize: 4 * 1024 * 1024 };
+  return { descriptor: 0x70, maxBlockSize: LZ4_BLOCK_SIZES[3] };
 }

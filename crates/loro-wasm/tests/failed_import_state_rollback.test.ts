@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LoroDoc, LoroMap, LoroText, TreeID } from "../bundler/index";
+import { applyUpdate, makeDoc, makePeerDocs } from "./helpers";
 
 // A failed import must not leave state behind for containers created later: a new root
 // map used to show the text of a tree node's metadata that the failed import had loaded
@@ -10,13 +11,10 @@ const NODES = 40;
 function snapshotAndBadUpdate(): { snap: Uint8Array; bad: Uint8Array } {
   // Peer 2 creates nodes under `p` and puts a text in their metas; peer 1 deletes `p`
   // concurrently.
-  const a = new LoroDoc();
-  a.setPeerId(1);
+  const [a, b] = makePeerDocs(2);
   const p = a.getTree("tree").createNode();
   a.commit();
-  const b = new LoroDoc();
-  b.setPeerId(2);
-  b.import(a.export({ mode: "update" }));
+  applyUpdate(a, b, null);
   const nodes: TreeID[] = [];
   for (let i = 0; i < NODES; i++) {
     const c = b.getTree("tree").getNodeByID(p.id)!.createNode();
@@ -26,7 +24,7 @@ function snapshotAndBadUpdate(): { snap: Uint8Array; bad: Uint8Array } {
   b.commit();
   a.getTree("tree").delete(p.id);
   a.commit();
-  a.import(b.export({ mode: "update" }));
+  applyUpdate(b, a, null);
   a.getMap("m").set("k", 1);
   a.commit();
   const snap = a.export({ mode: "snapshot" });
@@ -36,8 +34,7 @@ function snapshotAndBadUpdate(): { snap: Uint8Array; bad: Uint8Array } {
   // bounds, which the state rejects. Which diffs the state validates before it rejects
   // the text depends on hash order (it differs between wasm32 and native), so there are
   // many metas.
-  const e = new LoroDoc();
-  e.setPeerId(4);
+  const e = makeDoc(4);
   e.import(snap);
   for (const id of nodes) {
     e.getTree("tree").move(id, undefined);

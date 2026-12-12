@@ -6,8 +6,8 @@ use loro_common::{
     ContainerID, IdFull, IdLp, LoroError, LoroResult, LoroTreeError, LoroValue, PeerID, TreeID,
     DELETED_TREE_ROOT, ID,
 };
+use loro_common::{FxHashMap, FxHashSet};
 use rand::SeedableRng;
-use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fmt::Debug;
@@ -55,6 +55,7 @@ pub(crate) struct TreeStateNode {
     pub parent: TreeParentId,
     pub position: Option<FractionalIndex>,
     pub last_move_op: IdFull,
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,26 +79,13 @@ pub enum TreeParentId {
 
 impl From<Option<TreeID>> for TreeParentId {
     fn from(id: Option<TreeID>) -> Self {
-        match id {
-            Some(id) => {
-                if TreeID::is_deleted_root(&id) {
-                    TreeParentId::Deleted
-                } else {
-                    TreeParentId::Node(id)
-                }
-            }
-            None => TreeParentId::Root,
-        }
+        id.map_or(TreeParentId::Root, Self::from)
     }
 }
 
 impl From<TreeID> for TreeParentId {
     fn from(id: TreeID) -> Self {
-        if TreeID::is_deleted_root(&id) {
-            TreeParentId::Deleted
-        } else {
-            TreeParentId::Node(id)
-        }
+        Self::from(&id)
     }
 }
 
@@ -167,7 +155,12 @@ impl NodeChildren {
         }
     }
 
-    fn generate_fi_at(&self, pos: usize, target: &TreeID) -> FractionalIndexGenResult {
+    fn generate_fi_at(
+        &self,
+        pos: usize,
+        target: &TreeID,
+        jitter: Option<(&mut rand::rngs::StdRng, u8)>,
+    ) -> FractionalIndexGenResult {
         let mut reset_ids = vec![];
         let mut left = None;
         let mut next_right = None;
@@ -175,7 +168,10 @@ impl NodeChildren {
             let mut right = None;
             let children_num = self.len();
             if children_num == 0 {
-                return FractionalIndexGenResult::Ok(FractionalIndex::default());
+                return FractionalIndexGenResult::Ok(match jitter {
+                    Some((rng, jitter)) => FractionalIndex::jitter_default(rng, jitter),
+                    None => FractionalIndex::default(),
+                });
             }
 
             if pos > 0 {
@@ -206,17 +202,30 @@ impl NodeChildren {
             }
 
             if reset_ids.is_empty() {
-                return FractionalIndexGenResult::Ok(
-                    FractionalIndex::new(left.map(|x| &x.position), right.map(|x| &x.0.position))
-                        .unwrap(),
-                );
+                let left_pos = left.map(|x| &x.position);
+                let right_pos = right.map(|x| &x.0.position);
+                let fi = match jitter {
+                    Some((rng, jitter)) => {
+                        FractionalIndex::new_jitter(left_pos, right_pos, rng, jitter)
+                    }
+                    None => FractionalIndex::new(left_pos, right_pos),
+                }
+                .unwrap();
+                return FractionalIndexGenResult::Ok(fi);
             }
         }
-        let positions = FractionalIndex::generate_n_evenly(
-            left.map(|x| &x.position),
-            next_right.as_ref(),
-            reset_ids.len() + 1,
-        )
+        let left_pos = left.map(|x| &x.position);
+        let n = reset_ids.len() + 1;
+        let positions = match jitter {
+            Some((rng, jitter)) => FractionalIndex::generate_n_evenly_jitter(
+                left_pos,
+                next_right.as_ref(),
+                n,
+                rng,
+                jitter,
+            ),
+            None => FractionalIndex::generate_n_evenly(left_pos, next_right.as_ref(), n),
+        }
         .unwrap();
         FractionalIndexGenResult::Rearrange(
             Some(*target)
@@ -331,11 +340,10 @@ mod btree {
     use std::{cmp::Ordering, ops::Range, sync::Arc};
 
     use generic_btree::{
-        rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
         BTree, BTreeTrait, Cursor, FindResult, LeafIndex, LengthFinder, Query, UseLengthFinder,
     };
+    use loro_common::FxHashMap;
     use loro_common::TreeID;
-    use rustc_hash::FxHashMap;
 
     use super::NodePosition;
 
@@ -479,47 +487,7 @@ mod btree {
         pub(super) id: TreeID,
     }
 
-    impl Mergeable for Elem {
-        fn can_merge(&self, _rhs: &Self) -> bool {
-            false
-        }
-
-        fn merge_right(&mut self, _rhs: &Self) {
-            unreachable!()
-        }
-
-        fn merge_left(&mut self, _left: &Self) {
-            unreachable!()
-        }
-    }
-
-    impl HasLength for Elem {
-        fn rle_len(&self) -> usize {
-            1
-        }
-    }
-
-    impl Sliceable for Elem {
-        fn _slice(&self, range: std::ops::Range<usize>) -> Self {
-            assert!(range.len() == 1);
-            self.clone()
-        }
-    }
-
-    impl CanRemove for Elem {
-        fn can_remove(&self) -> bool {
-            false
-        }
-    }
-
-    impl TryInsert for Elem {
-        fn try_insert(&mut self, _pos: usize, elem: Self) -> Result<(), Self>
-        where
-            Self: Sized,
-        {
-            Err(elem)
-        }
-    }
+    crate::state::impl_unit_btree_elem!(Elem);
 
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     struct Cache {
@@ -527,21 +495,19 @@ mod btree {
         len: usize,
     }
 
-    impl BTreeTrait for ChildTreeTrait {
-        type Elem = Elem;
-        type Cache = Cache;
-        type CacheDiff = ();
-        const USE_DIFF: bool = false;
-
-        fn calc_cache_internal(
-            cache: &mut Self::Cache,
-            caches: &[generic_btree::Child<Self>],
-        ) -> Self::CacheDiff {
+    crate::state::impl_additive_btree_trait!(
+        no_diff ChildTreeTrait,
+        elem = Elem,
+        cache = Cache,
+        elem_cache = |elem| Cache {
+            range: Some(elem.pos.clone()..elem.pos.clone()),
+            len: 1,
+        },
+        calc = |cache, caches| {
             if caches.is_empty() {
                 *cache = Default::default();
                 return;
             }
-
             *cache = Cache {
                 range: Some(
                     caches[0].cache.range.as_ref().unwrap().start.clone()
@@ -558,24 +524,7 @@ mod btree {
                 len: caches.iter().map(|x| x.cache.len).sum(),
             };
         }
-
-        fn apply_cache_diff(_cache: &mut Self::Cache, _diff: &Self::CacheDiff) {
-            unreachable!()
-        }
-
-        fn merge_cache_diff(_diff1: &mut Self::CacheDiff, _diff2: &Self::CacheDiff) {}
-
-        fn get_elem_cache(elem: &Self::Elem) -> Self::Cache {
-            Cache {
-                range: Some(elem.pos.clone()..elem.pos.clone()),
-                len: 1,
-            }
-        }
-
-        fn new_cache_to_diff(_cache: &Self::Cache) -> Self::CacheDiff {}
-
-        fn sub_cache(_cache_lhs: &Self::Cache, _cache_rhs: &Self::Cache) -> Self::CacheDiff {}
-    }
+    );
 
     struct KeyQuery;
 
@@ -668,6 +617,15 @@ impl NodePosition {
     }
 }
 
+/// A tree's fractional-index generation setting without its RNG. It is local
+/// configuration, not part of the document, so it is carried over by hand when
+/// a tree state is replaced (see `DocState::tree_fractional_index_settings`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FractionalIndexSetting {
+    Disabled,
+    Jitter(u8),
+}
+
 pub(crate) enum FiIfNotConfigured {
     UseJitterZero,
     #[allow(unused)]
@@ -684,7 +642,9 @@ impl TreeState {
             children: Default::default(),
             fractional_index_config: TreeFractionalIndexConfigInner::GenerateFractionalIndex {
                 jitter: 0,
-                rng: Box::new(rand::rngs::StdRng::seed_from_u64(0)),
+                // Seed from the peer, as `enable_generate_fractional_index` does, so
+                // that enabling jitter later draws different bytes on each peer.
+                rng: Box::new(rand::rngs::StdRng::seed_from_u64(peer_id)),
             },
             peer_id,
         }
@@ -708,6 +668,7 @@ impl TreeState {
                 return Err(LoroTreeError::CyclicMoveError.into());
             }
         }
+        let old_deleted = self.trees.get(&target).map(|x| x.deleted);
         if let Some(old_parent) = self.trees.get(&target).map(|x| x.parent) {
             // remove old position
             self.try_delete_position_cache(&old_parent, &target);
@@ -718,16 +679,51 @@ impl TreeState {
         debug_assert!(!entry.has_child(&node_position));
         entry.insert_child(node_position, target);
 
+        let new_deleted = match parent {
+            TreeParentId::Deleted => true,
+            TreeParentId::Root => false,
+            TreeParentId::Node(p) => self.trees.get(&p).is_some_and(|n| n.deleted),
+            TreeParentId::Unexist => false,
+        };
         self.trees.insert(
             target,
             TreeStateNode {
                 parent,
                 position,
                 last_move_op: id,
+                deleted: new_deleted,
             },
         );
+        if old_deleted.is_some_and(|old| old != new_deleted) {
+            self.propagate_deleted(TreeParentId::Node(target), new_deleted);
+        }
 
         Ok(())
+    }
+
+    fn propagate_deleted(&mut self, root: TreeParentId, deleted: bool) {
+        let mut stack = Vec::new();
+        if let Some(children) = self.children.get(&root) {
+            stack.extend(children.iter().map(|(_, &id)| id));
+        }
+        while let Some(child) = stack.pop() {
+            if let Some(node) = self.trees.get_mut(&child) {
+                if node.deleted == deleted {
+                    continue;
+                }
+                node.deleted = deleted;
+            }
+            if let Some(children) = self.children.get(&TreeParentId::Node(child)) {
+                stack.extend(children.iter().map(|(_, &id)| id));
+            }
+        }
+    }
+
+    fn recompute_deleted_flags(&mut self) {
+        for node in self.trees.values_mut() {
+            node.deleted = false;
+        }
+        self.propagate_deleted(TreeParentId::Deleted, true);
     }
 
     fn _init_push_tree_node_in_order(
@@ -749,6 +745,7 @@ impl TreeState {
                 parent,
                 position,
                 last_move_op,
+                deleted: false,
             },
         );
 
@@ -756,7 +753,7 @@ impl TreeState {
     }
 
     #[inline(never)]
-    fn is_ancestor_of(&self, maybe_ancestor: &TreeID, node_id: &TreeParentId) -> bool {
+    pub(crate) fn is_ancestor_of(&self, maybe_ancestor: &TreeID, node_id: &TreeParentId) -> bool {
         if !self.trees.contains_key(maybe_ancestor) {
             return false;
         }
@@ -786,20 +783,14 @@ impl TreeState {
     }
 
     /// If the node is unexist, return None. If the node is deleted, return true.
+    #[inline]
     pub(crate) fn is_node_deleted(&self, target: &TreeID) -> Option<bool> {
-        let mut node = *target;
-        let mut remaining = self.trees.len();
-        loop {
-            let parent = self.trees.get(&node)?.parent;
-            assert!(remaining > 0, "tree parent cycle");
-            remaining -= 1;
-            match parent {
-                TreeParentId::Deleted => return Some(true),
-                TreeParentId::Root => return Some(false),
-                TreeParentId::Node(parent) => node = parent,
-                TreeParentId::Unexist => unreachable!(),
-            }
-        }
+        self.trees.get(target).map(|node| node.deleted)
+    }
+
+    /// Every node the tree has, deleted ones included.
+    pub(crate) fn node_count(&self) -> usize {
+        self.trees.len()
     }
 
     pub(crate) fn is_node_unexist(&self, target: &TreeID) -> bool {
@@ -955,17 +946,11 @@ impl TreeState {
     ) -> FractionalIndexGenResult {
         match &mut self.fractional_index_config {
             TreeFractionalIndexConfigInner::GenerateFractionalIndex { jitter, rng } => {
-                if *jitter == 0 {
-                    self.children
-                        .entry(*parent)
-                        .or_default()
-                        .generate_fi_at(index, target)
-                } else {
-                    self.children
-                        .entry(*parent)
-                        .or_default()
-                        .generate_fi_at_jitter(index, target, rng.as_mut(), *jitter)
-                }
+                let jitter = (*jitter != 0).then(|| (rng.as_mut(), *jitter));
+                self.children
+                    .entry(*parent)
+                    .or_default()
+                    .generate_fi_at(index, target, jitter)
             }
             TreeFractionalIndexConfigInner::MoveDisabled => match cfg {
                 FiIfNotConfigured::Throw => FractionalIndexGenResult::NotConfigured,
@@ -973,7 +958,7 @@ impl TreeState {
                     .children
                     .entry(*parent)
                     .or_default()
-                    .generate_fi_at(index, target),
+                    .generate_fi_at(index, target, None),
                 FiIfNotConfigured::Zero => FractionalIndexGenResult::Ok(FractionalIndex::default()),
             },
         }
@@ -1002,6 +987,22 @@ impl TreeState {
 
     pub(crate) fn disable_generate_fractional_index(&mut self) {
         self.fractional_index_config = TreeFractionalIndexConfigInner::MoveDisabled;
+    }
+
+    pub(crate) fn fractional_index_setting(&self) -> FractionalIndexSetting {
+        match &self.fractional_index_config {
+            TreeFractionalIndexConfigInner::GenerateFractionalIndex { jitter, .. } => {
+                FractionalIndexSetting::Jitter(*jitter)
+            }
+            TreeFractionalIndexConfigInner::MoveDisabled => FractionalIndexSetting::Disabled,
+        }
+    }
+
+    pub(crate) fn set_fractional_index_setting(&mut self, setting: FractionalIndexSetting) {
+        match setting {
+            FractionalIndexSetting::Disabled => self.disable_generate_fractional_index(),
+            FractionalIndexSetting::Jitter(jitter) => self.enable_generate_fractional_index(jitter),
+        }
     }
 
     pub(crate) fn get_position(&self, target: &TreeID) -> Option<FractionalIndex> {
@@ -1038,30 +1039,6 @@ impl TreeState {
             .flatten()
     }
 
-    /// Check the consistency between `self.trees` and `self.children`
-    ///
-    /// It's used for debug and test
-    #[allow(unused)]
-    pub(crate) fn check_tree_integrity(&self) {
-        let mut parent_children_map: FxHashMap<TreeParentId, FxHashSet<TreeID>> =
-            FxHashMap::default();
-        for (id, node) in self.trees.iter() {
-            let parent = node.parent;
-            parent_children_map.entry(parent).or_default().insert(*id);
-        }
-
-        for (parent, children) in parent_children_map.iter() {
-            let cached_children = self.get_children(parent).expect("parent not found");
-            let cached_children = cached_children.collect::<FxHashSet<_>>();
-            if &cached_children != children {
-                panic!(
-                    "tree integrity broken: children set of node {:?} is not consistent",
-                    parent
-                );
-            }
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
         match self.children.get(&TreeParentId::Root) {
             Some(c) => c.len() == 0,
@@ -1071,6 +1048,11 @@ impl TreeState {
 
     pub fn get_last_move_id(&self, id: &TreeID) -> Option<ID> {
         self.trees.get(id).map(|x| x.last_move_op.id())
+    }
+
+    /// The move that places the node now.
+    pub(crate) fn get_last_move_idlp(&self, id: &TreeID) -> Option<IdLp> {
+        self.trees.get(id).map(|x| x.last_move_op.idlp())
     }
 }
 
@@ -1180,7 +1162,7 @@ impl TreeState {
     /// Pushes a `Create` for every node below `root`: parents before their
     /// children and siblings in order, so each `index` is valid when the
     /// events are applied in sequence.
-    fn push_subtree_creation(&self, root: TreeID, ans: &mut Vec<TreeDiffItem>) {
+    pub(crate) fn push_subtree_creation(&self, root: TreeID, ans: &mut Vec<TreeDiffItem>) {
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             let parent = TreeParentId::Node(node);
@@ -1208,7 +1190,7 @@ impl ContainerState for TreeState {
     }
 
     fn is_state_empty(&self) -> bool {
-        self.nodes().is_empty()
+        self.trees.is_empty()
     }
 
     // How we apply the diff is coupled with the [DiffMode] we used to calculate the diff.
@@ -1218,145 +1200,8 @@ impl ContainerState for TreeState {
         diff: crate::event::InternalDiff,
         ctx: DiffApplyContext,
     ) -> Diff {
-        let need_check = !matches!(ctx.mode, DiffMode::Checkout | DiffMode::Linear);
-        // In `Checkout` mode the items come from `TreeDiffCalculator`, which
-        // has already classified them against its cache and follows every
-        // `Create` with the node's subtree. In `Linear` and
-        // `ImportGreaterUpdates` modes they are the raw ops, so the events are
-        // derived from the state. See `context/tree-events.md`.
-        let raw_ops = !matches!(ctx.mode, DiffMode::Checkout);
-        let mut ans = vec![];
-        if let InternalDiff::Tree(tree) = &diff {
-            // assert never cause cycle move
-            for diff in tree.diff.iter() {
-                let last_move_op = diff.last_effective_move_op_id;
-                let target = diff.target;
-                // create associated metadata container
-                match &diff.action {
-                    TreeInternalDiff::Create { parent, position }
-                    | TreeInternalDiff::Move { parent, position }
-                        if raw_ops =>
-                    {
-                        self.apply_raw_move_and_convert(
-                            target,
-                            *parent,
-                            last_move_op,
-                            position,
-                            need_check,
-                            &mut ans,
-                        );
-                    }
-                    TreeInternalDiff::Create { parent, position } => {
-                        self.mov(target, *parent, last_move_op, Some(position.clone()), false)
-                            .unwrap();
-
-                        if let TreeParentId::Node(p) = parent {
-                            // reuse diff cache, at this time,it's "move in deleted"
-                            if self.is_node_deleted(p).unwrap() {
-                                continue;
-                            }
-                        }
-
-                        let index = self.get_index_by_tree_id(&target).unwrap();
-                        ans.push(TreeDiffItem {
-                            target,
-                            action: TreeExternalDiff::Create {
-                                parent: *parent,
-                                index,
-                                position: position.clone(),
-                            },
-                        });
-                    }
-                    TreeInternalDiff::Move { parent, position } => {
-                        let old_parent = self.trees.get(&target).unwrap().parent;
-                        // If this is some, the node is still alive at the moment
-                        let old_index = self.get_index_by_tree_id(&target);
-                        let was_alive = !self.is_node_deleted(&target).unwrap();
-                        self.mov(target, *parent, last_move_op, Some(position.clone()), false)
-                            .unwrap();
-
-                        if let TreeParentId::Node(p) = parent {
-                            // reuse diff cache, at this time,it's "move in deleted"
-                            if self.is_node_deleted(p).unwrap() {
-                                continue;
-                            }
-                        }
-
-                        let index = self.get_index_by_tree_id(&target).unwrap();
-                        match was_alive {
-                            true => {
-                                ans.push(TreeDiffItem {
-                                    target,
-                                    action: TreeExternalDiff::Move {
-                                        parent: *parent,
-                                        index,
-                                        position: position.clone(),
-                                        old_parent,
-                                        old_index: old_index.unwrap(),
-                                    },
-                                });
-                            }
-                            false => {
-                                ans.push(TreeDiffItem {
-                                    target,
-                                    action: TreeExternalDiff::Create {
-                                        parent: *parent,
-                                        index,
-                                        position: position.clone(),
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    TreeInternalDiff::Delete { parent, position } => {
-                        let mut send_event = true;
-                        if self.is_node_deleted(&target).unwrap() {
-                            send_event = false;
-                        }
-                        if send_event {
-                            ans.push(TreeDiffItem {
-                                target,
-                                action: TreeExternalDiff::Delete {
-                                    old_parent: self.trees.get(&target).unwrap().parent,
-                                    old_index: self.get_index_by_tree_id(&target).unwrap(),
-                                },
-                            });
-                        }
-                        self.mov(target, *parent, last_move_op, position.clone(), false)
-                            .unwrap();
-                    }
-                    TreeInternalDiff::MoveInDelete { parent, position } => {
-                        self.mov(target, *parent, last_move_op, position.clone(), false)
-                            .unwrap();
-                    }
-                    TreeInternalDiff::UnCreate => {
-                        // maybe the node created and moved to the parent deleted
-                        if !self.is_node_deleted(&target).unwrap() {
-                            ans.push(TreeDiffItem {
-                                target,
-                                action: TreeExternalDiff::Delete {
-                                    old_parent: self.trees.get(&target).unwrap().parent,
-                                    old_index: self.get_index_by_tree_id(&target).unwrap(),
-                                },
-                            });
-                        }
-                        // delete it from state
-                        let node = self.trees.remove(&target);
-                        if let Some(node) = node {
-                            if !node.parent.is_deleted() {
-                                self.children
-                                    .get_mut(&node.parent)
-                                    .unwrap()
-                                    .delete_child(&target);
-                            }
-                        }
-                        continue;
-                    }
-                };
-            }
-        }
-
-        // self.check_tree_integrity();
+        let mut ans = Vec::new();
+        self.apply_diff_inner(diff, ctx, Some(&mut ans)).unwrap();
         Diff::Tree(TreeDiff { diff: ans })
     }
 
@@ -1395,52 +1240,11 @@ impl ContainerState for TreeState {
                 }
             }
         }
+        self.recompute_deleted_flags();
     }
 
     fn apply_diff(&mut self, diff: InternalDiff, ctx: DiffApplyContext) -> LoroResult<()> {
-        if let InternalDiff::Tree(tree) = &diff {
-            let need_check = !matches!(ctx.mode, DiffMode::Checkout | DiffMode::Linear);
-            // assert never cause cycle move
-            for diff in tree.diff.iter() {
-                let last_move_op = diff.last_effective_move_op_id;
-                let target = diff.target;
-                // create associated metadata container
-                match &diff.action {
-                    TreeInternalDiff::Create { parent, position }
-                    | TreeInternalDiff::Move {
-                        parent, position, ..
-                    } => {
-                        if need_check {
-                            self.mov(target, *parent, last_move_op, Some(position.clone()), true)
-                                .unwrap_or_default();
-                        } else {
-                            self.mov(target, *parent, last_move_op, Some(position.clone()), false)?;
-                        }
-                    }
-                    TreeInternalDiff::Delete { parent, position } => {
-                        self.mov(target, *parent, last_move_op, position.clone(), false)?;
-                    }
-                    TreeInternalDiff::MoveInDelete { parent, position } => {
-                        self.mov(target, *parent, last_move_op, position.clone(), false)?;
-                    }
-                    TreeInternalDiff::UnCreate => {
-                        // delete it from state
-                        let parent = self.trees.remove(&target);
-                        if let Some(parent) = parent {
-                            if !parent.parent.is_deleted() {
-                                self.children
-                                    .get_mut(&parent.parent)
-                                    .unwrap()
-                                    .delete_child(&target);
-                            }
-                        }
-                        continue;
-                    }
-                };
-            }
-        }
-        // self.check_tree_integrity();
-        Ok(())
+        self.apply_diff_inner(diff, ctx, None)
     }
 
     fn apply_local_op(&mut self, raw_op: &RawOp, _op: &Op) -> LoroResult<ApplyLocalOpReturn> {
@@ -1477,42 +1281,22 @@ impl ContainerState for TreeState {
             },
             _ => unreachable!(),
         }
-        // self.check_tree_integrity();
         Ok(ApplyLocalOpReturn { deleted_containers })
     }
 
     fn to_diff(&mut self, _doc: &Weak<LoroDocInner>) -> Diff {
-        let mut diffs = vec![];
-        let Some(roots) = self.children.get(&TreeParentId::Root) else {
-            return Diff::Tree(TreeDiff { diff: vec![] });
-        };
-
-        let mut q = VecDeque::from_iter(roots.iter());
-        let mut index = 0;
-        let mut parent = TreeParentId::Root;
-        while let Some((position, node)) = q.pop_front() {
-            let node_parent = self.trees.get(node).unwrap().parent;
-            if node_parent != parent {
-                index = 0;
-                parent = node_parent;
-            }
-            let diff = TreeDiffItem {
-                target: *node,
+        let diffs = self
+            .get_all_tree_nodes_under(TreeParentId::Root)
+            .into_iter()
+            .map(|node| TreeDiffItem {
+                target: node.id,
                 action: TreeExternalDiff::Create {
-                    parent: node_parent,
-                    index,
-                    position: position.position.clone(),
+                    parent: node.parent,
+                    index: node.index,
+                    position: node.fractional_index,
                 },
-            };
-            index += 1;
-            diffs.push(diff);
-            if let Some(children) = self.children.get(&TreeParentId::Node(*node)) {
-                // TODO: Refactor: you can include the index and parent in the q
-                // The code will be more robust and easy to understand
-                q.extend(children.iter());
-            }
-        }
-
+            })
+            .collect();
         Diff::Tree(TreeDiff { diff: diffs })
     }
 
@@ -1526,25 +1310,11 @@ impl ContainerState for TreeState {
 
     /// Get the index of the child container
     fn get_child_index(&self, id: &ContainerID) -> Option<Index> {
-        let id = id.as_normal().unwrap();
-        let tree_id = TreeID {
-            peer: *id.0,
-            counter: *id.1,
-        };
-        if !self.trees.contains_key(&tree_id) || self.is_node_deleted(&tree_id).unwrap() {
-            None
-        } else {
-            Some(Index::Node(tree_id))
-        }
+        self.alive_tree_id(id).map(Index::Node)
     }
 
     fn contains_child(&self, id: &ContainerID) -> bool {
-        let id = id.as_normal().unwrap();
-        let tree_id = TreeID {
-            peer: *id.0,
-            counter: *id.1,
-        };
-        self.trees.contains_key(&tree_id) && !self.is_node_deleted(&tree_id).unwrap()
+        self.alive_tree_id(id).is_some()
     }
 
     fn get_child_containers(&self) -> Vec<ContainerID> {
@@ -1556,6 +1326,148 @@ impl ContainerState for TreeState {
 
     fn fork(&self, _config: &Configure) -> Self {
         self.clone()
+    }
+}
+
+impl TreeState {
+    fn alive_tree_id(&self, id: &ContainerID) -> Option<TreeID> {
+        let id = id.as_normal().unwrap();
+        let tree_id = TreeID {
+            peer: *id.0,
+            counter: *id.1,
+        };
+        (self.trees.contains_key(&tree_id) && !self.is_node_deleted(&tree_id).unwrap())
+            .then_some(tree_id)
+    }
+    fn apply_diff_inner(
+        &mut self,
+        diff: InternalDiff,
+        ctx: DiffApplyContext,
+        mut out: Option<&mut Vec<TreeDiffItem>>,
+    ) -> LoroResult<()> {
+        let InternalDiff::Tree(tree) = &diff else {
+            return Ok(());
+        };
+        let need_check = !matches!(ctx.mode, DiffMode::Checkout | DiffMode::Linear);
+        // In `Checkout` mode the items come from `TreeDiffCalculator`, which
+        // has already classified them against its cache and follows every
+        // `Create` with the node's subtree. In `Linear` and
+        // `ImportGreaterUpdates` modes they are the raw ops, so the events are
+        // derived from the state. See `context/tree-events.md`.
+        let raw_ops = !matches!(ctx.mode, DiffMode::Checkout);
+        for diff in tree.diff.iter() {
+            let last_move_op = diff.last_effective_move_op_id;
+            let target = diff.target;
+            match &diff.action {
+                TreeInternalDiff::Create { parent, position }
+                | TreeInternalDiff::Move { parent, position }
+                    if out.is_none() =>
+                {
+                    if need_check {
+                        let _ =
+                            self.mov(target, *parent, last_move_op, Some(position.clone()), true);
+                    } else {
+                        self.mov(target, *parent, last_move_op, Some(position.clone()), false)?;
+                    }
+                }
+                TreeInternalDiff::Create { parent, position }
+                | TreeInternalDiff::Move { parent, position }
+                    if raw_ops =>
+                {
+                    self.apply_raw_move_and_convert(
+                        target,
+                        *parent,
+                        last_move_op,
+                        position,
+                        need_check,
+                        out.as_deref_mut().unwrap(),
+                    );
+                }
+                TreeInternalDiff::Create { parent, position } => {
+                    self.mov(target, *parent, last_move_op, Some(position.clone()), false)?;
+                    if matches!(parent, TreeParentId::Node(p) if self.is_node_deleted(p).unwrap()) {
+                        continue;
+                    }
+                    let index = self.get_index_by_tree_id(&target).unwrap();
+                    out.as_deref_mut().unwrap().push(TreeDiffItem {
+                        target,
+                        action: TreeExternalDiff::Create {
+                            parent: *parent,
+                            index,
+                            position: position.clone(),
+                        },
+                    });
+                }
+                TreeInternalDiff::Move { parent, position } => {
+                    let old_parent = self.trees.get(&target).unwrap().parent;
+                    let old_index = self.get_index_by_tree_id(&target);
+                    let was_alive = !self.is_node_deleted(&target).unwrap();
+                    self.mov(target, *parent, last_move_op, Some(position.clone()), false)?;
+                    if matches!(parent, TreeParentId::Node(p) if self.is_node_deleted(p).unwrap()) {
+                        continue;
+                    }
+                    let index = self.get_index_by_tree_id(&target).unwrap();
+                    let action = if was_alive {
+                        TreeExternalDiff::Move {
+                            parent: *parent,
+                            index,
+                            position: position.clone(),
+                            old_parent,
+                            old_index: old_index.unwrap(),
+                        }
+                    } else {
+                        TreeExternalDiff::Create {
+                            parent: *parent,
+                            index,
+                            position: position.clone(),
+                        }
+                    };
+                    out.as_deref_mut()
+                        .unwrap()
+                        .push(TreeDiffItem { target, action });
+                }
+                TreeInternalDiff::Delete { parent, position } => {
+                    if let Some(ans) = out.as_deref_mut() {
+                        if !self.is_node_deleted(&target).unwrap() {
+                            ans.push(TreeDiffItem {
+                                target,
+                                action: TreeExternalDiff::Delete {
+                                    old_parent: self.trees.get(&target).unwrap().parent,
+                                    old_index: self.get_index_by_tree_id(&target).unwrap(),
+                                },
+                            });
+                        }
+                    }
+                    self.mov(target, *parent, last_move_op, position.clone(), false)?;
+                }
+                TreeInternalDiff::MoveInDelete { parent, position } => {
+                    self.mov(target, *parent, last_move_op, position.clone(), false)?;
+                }
+                TreeInternalDiff::UnCreate => {
+                    if let Some(ans) = out.as_deref_mut() {
+                        // maybe the node created and moved to the parent deleted
+                        if !self.is_node_deleted(&target).unwrap() {
+                            ans.push(TreeDiffItem {
+                                target,
+                                action: TreeExternalDiff::Delete {
+                                    old_parent: self.trees.get(&target).unwrap().parent,
+                                    old_index: self.get_index_by_tree_id(&target).unwrap(),
+                                },
+                            });
+                        }
+                    }
+                    if let Some(node) = self.trees.remove(&target) {
+                        if !node.parent.is_deleted() {
+                            self.children
+                                .get_mut(&node.parent)
+                                .unwrap()
+                                .delete_child(&target);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1699,9 +1611,81 @@ mod traversal_tests {
     }
 
     #[test]
-    #[should_panic(expected = "tree parent cycle")]
-    fn deletion_walk_fails_fast_on_an_internal_cycle() {
-        cyclic_parents().is_node_deleted(&TreeID::new(1, 0));
+    fn cached_deleted_flags_match_parent_walk_across_moves_deletes_and_revives() {
+        let idx = ContainerIdx::from_index_and_type(0, ContainerType::Tree);
+        let mut tree = TreeState::new(idx, 1);
+        let n = |c: i32| TreeID::new(1, c);
+        for (counter, parent) in [
+            (0, TreeParentId::Root),
+            (1, TreeParentId::Node(n(0))),
+            (2, TreeParentId::Node(n(1))),
+            (3, TreeParentId::Root),
+        ] {
+            tree._init_push_tree_node_in_order(
+                n(counter),
+                parent,
+                IdFull::new(1, counter, counter as u32),
+                Some(FractionalIndex::default()),
+            )
+            .unwrap();
+        }
+        let assert_all_match_walk = |tree: &TreeState| {
+            for (&id, node) in &tree.trees {
+                let mut cur = id;
+                let walked = loop {
+                    match tree.trees[&cur].parent {
+                        TreeParentId::Deleted => break true,
+                        TreeParentId::Root => break false,
+                        TreeParentId::Node(p) => cur = p,
+                        TreeParentId::Unexist => unreachable!(),
+                    }
+                };
+                assert_eq!(node.deleted, walked, "mismatch for {id:?}");
+            }
+        };
+        assert_all_match_walk(&tree);
+
+        // Delete root 0 -> entire subtree (0, 1, 2) becomes deleted.
+        tree.mov(
+            n(0),
+            TreeParentId::Deleted,
+            IdFull::new(1, 4, 4),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_all_match_walk(&tree);
+        assert_eq!(tree.is_node_deleted(&n(2)), Some(true));
+
+        // Move node 1 under live node 3 -> 1 and 2 revive while 0 stays deleted.
+        tree.mov(
+            n(1),
+            TreeParentId::Node(n(3)),
+            IdFull::new(1, 5, 5),
+            Some(FractionalIndex::default()),
+            true,
+        )
+        .unwrap();
+        assert_all_match_walk(&tree);
+        assert_eq!(tree.is_node_deleted(&n(0)), Some(true));
+        assert_eq!(tree.is_node_deleted(&n(1)), Some(false));
+        assert_eq!(tree.is_node_deleted(&n(2)), Some(false));
+
+        // Move node 3 under deleted node 0 -> 3, 1, 2 all become deleted again.
+        tree.mov(
+            n(3),
+            TreeParentId::Node(n(0)),
+            IdFull::new(1, 6, 6),
+            Some(FractionalIndex::default()),
+            true,
+        )
+        .unwrap();
+        assert_all_match_walk(&tree);
+        assert_eq!(tree.is_node_deleted(&n(2)), Some(true));
+
+        // Recomputing from scratch matches incremental propagation.
+        tree.recompute_deleted_flags();
+        assert_all_match_walk(&tree);
     }
 
     #[test]
@@ -1798,103 +1782,23 @@ mod traversal_tests {
     }
 }
 
-mod jitter {
-    use super::{FractionalIndexGenResult, NodeChildren};
-    use fractional_index::FractionalIndex;
-    use loro_common::TreeID;
-    use rand::Rng;
-
-    impl NodeChildren {
-        pub(super) fn generate_fi_at_jitter(
-            &self,
-            pos: usize,
-            target: &TreeID,
-            rng: &mut impl Rng,
-            jitter: u8,
-        ) -> FractionalIndexGenResult {
-            let mut reset_ids = vec![];
-            let mut left = None;
-            let mut next_right = None;
-            {
-                let mut right = None;
-                let children_num = self.len();
-                if children_num == 0 {
-                    return FractionalIndexGenResult::Ok(FractionalIndex::jitter_default(
-                        rng, jitter,
-                    ));
-                }
-
-                if pos > 0 {
-                    left = self.get_node_position_at(pos - 1);
-                }
-                if pos < children_num {
-                    right = self.get_elem_at(pos);
-                }
-
-                let left_fi = left.map(|x| &x.position);
-                // if left and right have the same fractional indexes, we need to scan further to
-                // find all the ids that need to be reset
-                if let Some(left_fi) = left_fi {
-                    if Some(left_fi) == right.map(|x| &x.0.position) {
-                        // TODO: the min length between left and right
-                        reset_ids.push(*right.unwrap().1);
-                        for i in (pos + 1)..children_num {
-                            let this_position = &self.get_node_position_at(i).unwrap().position;
-                            if this_position == left_fi {
-                                reset_ids.push(*self.get_elem_at(i).unwrap().1);
-                            } else {
-                                next_right = Some(this_position.clone());
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if reset_ids.is_empty() {
-                    return FractionalIndexGenResult::Ok(
-                        FractionalIndex::new_jitter(
-                            left.map(|x| &x.position),
-                            right.map(|x| &x.0.position),
-                            rng,
-                            jitter,
-                        )
-                        .unwrap(),
-                    );
-                }
-            }
-            let positions = FractionalIndex::generate_n_evenly_jitter(
-                left.map(|x| &x.position),
-                next_right.as_ref(),
-                reset_ids.len() + 1,
-                rng,
-                jitter,
-            )
-            .unwrap();
-            FractionalIndexGenResult::Rearrange(
-                Some(*target)
-                    .into_iter()
-                    .chain(reset_ids)
-                    .zip(positions)
-                    .collect(),
-            )
-        }
-    }
-}
-
 mod snapshot {
-    use std::{borrow::Cow, collections::BTreeSet};
+    use std::borrow::Cow;
 
     use fractional_index::FractionalIndex;
+    use loro_common::{FxHashMap, FxHashSet};
     use loro_common::{IdFull, PeerID, TreeID};
-    use rustc_hash::{FxHashMap, FxHashSet};
 
     use serde_columnar::columnar;
 
     use crate::{
         encoding::{arena::PositionArena, value_register::ValueRegister},
         state::{
-            decode_counter, decode_lamport_from_delta, decode_peer_from_table, decode_peer_table,
-            state_decode_error, FastStateSnapshot,
+            snapshot_codec::{
+                decode_counter, decode_id_full, decode_peer_from_table, decode_peer_table,
+                encode_id_full, state_decode_error, write_peer_table,
+            },
+            FastStateSnapshot,
         },
     };
 
@@ -1942,13 +1846,14 @@ mod snapshot {
         deleted_nodes: Vec<TreeNode>,
     ) -> (ValueRegister<PeerID>, EncodedTree<'_>) {
         let mut peers: ValueRegister<PeerID> = ValueRegister::new();
-        let mut position_set = BTreeSet::default();
-        let mut nodes = Vec::with_capacity(input.len());
-        let mut node_ids = Vec::with_capacity(input.len());
+        let total = input.len() + deleted_nodes.len();
+        let mut position_list = Vec::with_capacity(total);
+        let mut nodes = Vec::with_capacity(total);
+        let mut node_ids = Vec::with_capacity(total);
         let mut position_register = ValueRegister::new();
         let mut id_to_idx = FxHashMap::default();
         for node in input.iter().chain(deleted_nodes.iter()) {
-            position_set.insert(node.fractional_index.clone());
+            position_list.push(node.fractional_index.clone());
             let idx = node_ids.len();
             node_ids.push(EncodedTreeNodeId {
                 peer_idx: peers.register(&node.id.peer),
@@ -1957,13 +1862,16 @@ mod snapshot {
             id_to_idx.insert(node.id, idx);
         }
 
-        for p in position_set {
+        loro_common::compact_sort::sort_unstable(&mut position_list);
+        position_list.dedup();
+        for p in position_list {
             position_register.register(&p);
         }
 
-        for node in input {
+        for node in input.into_iter().chain(deleted_nodes) {
             let n = state.trees.get(&node.id).unwrap();
-            let last_set_id = n.last_move_op;
+            let (last_set_peer_idx, last_set_counter, last_set_lamport_sub_counter) =
+                encode_id_full(n.last_move_op, &mut peers);
             nodes.push(EncodedTreeNode {
                 parent_idx_plus_two: match node.parent {
                     TreeParentId::Deleted => 1,
@@ -1971,26 +1879,9 @@ mod snapshot {
                     TreeParentId::Node(id) => id_to_idx.get(&id).unwrap() + 2,
                     TreeParentId::Unexist => unreachable!(),
                 },
-                last_set_peer_idx: peers.register(&last_set_id.peer),
-                last_set_counter: last_set_id.counter,
-                last_set_lamport_sub_counter: last_set_id.lamport as i32 - last_set_id.counter,
-                fractional_index_idx: position_register.register(&node.fractional_index),
-            })
-        }
-
-        for node in deleted_nodes {
-            let n = state.trees.get(&node.id).unwrap();
-            let last_set_id = n.last_move_op;
-            nodes.push(EncodedTreeNode {
-                parent_idx_plus_two: match node.parent {
-                    TreeParentId::Deleted => 1,
-                    TreeParentId::Root => 0,
-                    TreeParentId::Node(id) => id_to_idx.get(&id).unwrap() + 2,
-                    TreeParentId::Unexist => unreachable!(),
-                },
-                last_set_peer_idx: peers.register(&last_set_id.peer),
-                last_set_counter: last_set_id.counter,
-                last_set_lamport_sub_counter: last_set_id.lamport as i32 - last_set_id.counter,
+                last_set_peer_idx,
+                last_set_counter,
+                last_set_lamport_sub_counter,
                 fractional_index_idx: position_register.register(&node.fractional_index),
             })
         }
@@ -2055,14 +1946,11 @@ mod snapshot {
             let all_alive_nodes = self.bfs_all_alive_nodes_for_fast_snapshot();
             let all_deleted_nodes = self.bfs_all_deleted_nodes_for_fast_snapshot();
             let (peers, encoded) = encode(self, all_alive_nodes, all_deleted_nodes);
-            let peers = peers.unwrap_vec();
-            leb128::write::unsigned(&mut w, peers.len() as u64).unwrap();
-            for peer in peers {
-                w.write_all(&peer.to_le_bytes()).unwrap();
-            }
+            write_peer_table(peers.vec(), &mut w);
 
-            let vec = serde_columnar::to_vec(&encoded).unwrap();
-            w.write_all(&vec).unwrap();
+            let vec = serde_columnar::to_vec(&encoded)
+                .unwrap_or_else(|_| crate::encoding::columnar_encode_failed());
+            loro_common::write_all_infallible(&mut w, &vec);
         }
 
         fn decode_value(_: &[u8]) -> loro_common::LoroResult<(loro_common::LoroValue, &[u8])> {
@@ -2077,26 +1965,25 @@ mod snapshot {
         where
             Self: Sized,
         {
-            let peers = decode_peer_table(&mut bytes, "Decode tree state failed")?;
+            const CTX: &str = "Decode tree state failed";
+            let err = |msg: &str| state_decode_error(format!("{CTX}: {msg}"));
+            let peers = decode_peer_table(&mut bytes, CTX)?;
 
             let mut tree = TreeState::new(idx, ctx.peer);
-            let encoded: EncodedTree = serde_columnar::from_bytes(bytes).map_err(|err| {
-                state_decode_error(format!("Decode tree state failed: invalid metadata: {err}"))
-            })?;
+            let encoded: EncodedTree = serde_columnar::from_bytes(bytes)
+                .map_err(|e| state_decode_error(format!("{CTX}: invalid metadata: {e}")))?;
             let fractional_indexes =
                 PositionArena::decode(&encoded.fractional_indexes)?.try_parse_to_positions()?;
             if encoded.node_ids.len() != encoded.nodes.len() {
-                return Err(state_decode_error(
-                    "Decode tree state failed: node id/node length mismatch",
-                ));
+                return Err(err("node id/node length mismatch"));
             }
             let node_ids = encoded
                 .node_ids
                 .iter()
                 .map(|x| {
                     Ok(TreeID::new(
-                        decode_peer_from_table(&peers, x.peer_idx, "Decode tree state failed")?,
-                        decode_counter(x.counter, "Decode tree state failed")?,
+                        decode_peer_from_table(&peers, x.peer_idx, CTX)?,
+                        decode_counter(x.counter, CTX)?,
                     ))
                 })
                 .collect::<loro_common::LoroResult<Vec<_>>>()?;
@@ -2105,43 +1992,28 @@ mod snapshot {
                 FxHashSet::with_capacity_and_hasher(node_ids.len(), Default::default());
             for (node_id, node) in node_ids.iter().zip(encoded.nodes) {
                 if !seen_ids.insert(*node_id) {
-                    return Err(state_decode_error(
-                        "Decode tree state failed: duplicate node id",
-                    ));
+                    return Err(err("duplicate node id"));
                 }
                 let parent = match node.parent_idx_plus_two {
                     0 => TreeParentId::Root,
                     1 => TreeParentId::Deleted,
-                    n => {
-                        let id = *node_ids.get(n - 2).ok_or_else(|| {
-                            state_decode_error(
-                                "Decode tree state failed: parent index out of range",
-                            )
-                        })?;
-                        TreeParentId::from(Some(id))
-                    }
+                    n => TreeParentId::from(Some(
+                        *node_ids
+                            .get(n - 2)
+                            .ok_or_else(|| err("parent index out of range"))?,
+                    )),
                 };
-                let last_move_op = IdFull::new(
-                    decode_peer_from_table(
-                        &peers,
-                        node.last_set_peer_idx,
-                        "Decode tree state failed",
-                    )?,
+                let last_move_op = decode_id_full(
+                    &peers,
+                    node.last_set_peer_idx,
                     node.last_set_counter,
-                    decode_lamport_from_delta(
-                        node.last_set_counter,
-                        node.last_set_lamport_sub_counter,
-                        "Decode tree state failed",
-                    )?,
-                );
+                    node.last_set_lamport_sub_counter,
+                    CTX,
+                )?;
                 let position = FractionalIndex::from_bytes(
                     fractional_indexes
                         .get(node.fractional_index_idx)
-                        .ok_or_else(|| {
-                            state_decode_error(
-                                "Decode tree state failed: fractional index out of range",
-                            )
-                        })?
+                        .ok_or_else(|| err("fractional index out of range"))?
                         .clone(),
                 );
                 decoded.push(DecodedTreeNode {
@@ -2157,7 +2029,9 @@ mod snapshot {
             // that order, but other encoders (loro.js <= 0.2.0, loro-dev/loro#1088) may
             // not; sort instead of tripping `push_child_in_order` on the first read.
             if !siblings_in_order(&decoded)? {
-                decoded.sort_by(|a, b| a.node_position.cmp(&b.node_position));
+                loro_common::compact_sort::sort_by(&mut decoded, |a, b| {
+                    a.node_position.cmp(&b.node_position)
+                });
                 // Out-of-order duplicates only become adjacent after sorting.
                 let sorted = siblings_in_order(&decoded)?;
                 debug_assert!(sorted);
@@ -2177,10 +2051,9 @@ mod snapshot {
                     last_move_op,
                     Some(node_position.position),
                 )
-                .map_err(|err| {
-                    state_decode_error(format!("Decode tree state failed: invalid node: {err}"))
-                })?;
+                .map_err(|e| state_decode_error(format!("{CTX}: invalid node: {e}")))?;
             }
+            tree.recompute_deleted_flags();
             Ok(tree)
         }
     }

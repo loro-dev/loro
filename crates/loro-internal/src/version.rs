@@ -7,13 +7,18 @@ use crate::{
     span::{CounterSpan, IdSpan},
     LoroError, PeerID,
 };
-use loro_common::{HasCounter, HasCounterSpan, HasIdSpan, HasLamportSpan, IdFull, IdSpanVector};
-use rustc_hash::FxHashMap;
+use loro_common::FxHashMap;
+use loro_common::{HasCounter, HasCounterSpan, IdSpanVector};
+#[cfg(test)]
+use loro_common::{HasIdSpan, HasLamportSpan, IdFull};
+use rle::HasLength;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+#[cfg(test)]
+use std::ops::ControlFlow;
 use std::{
     cmp::Ordering,
-    ops::{ControlFlow, Deref, DerefMut},
+    ops::{Deref, DerefMut},
 };
 
 /// [VersionVector](https://en.wikipedia.org/wiki/Version_vector)
@@ -35,7 +40,7 @@ pub struct VersionRange(pub(crate) FxHashMap<PeerID, (Counter, Counter)>);
 #[macro_export]
 macro_rules! version_range {
     ($($peer:expr => ($start:expr, $end:expr)),* $(,)?) => {{
-        let mut map = ::rustc_hash::FxHashMap::default();
+        let mut map = $crate::FxHashMap::default();
         $(
             map.insert($peer, ($start, $end));
         )*
@@ -84,27 +89,13 @@ impl VersionRange {
     }
 
     pub fn contains_ops_between(&self, vv_a: &VersionVector, vv_b: &VersionVector) -> bool {
-        for span in vv_a.sub_iter(vv_b) {
-            if !self.contains_id_span(IdSpan::new(
+        vv_a.iter_between(vv_b).all(|span| {
+            self.contains_id_span(IdSpan::new(
                 span.peer,
                 span.counter.start.saturating_sub(1),
                 span.counter.end,
-            )) {
-                return false;
-            }
-        }
-
-        for span in vv_b.sub_iter(vv_a) {
-            if !self.contains_id_span(IdSpan::new(
-                span.peer,
-                span.counter.start.saturating_sub(1),
-                span.counter.end,
-            )) {
-                return false;
-            }
-        }
-
-        true
+            ))
+        })
     }
 
     pub fn has_overlap_with(&self, mut span: IdSpan) -> bool {
@@ -160,6 +151,307 @@ impl VersionRange {
 /// can be created from cloning and modifying other similar version vectors.
 const IM_VV_INLINE_CAP: usize = 4;
 
+#[cfg(any(test, all(target_arch = "wasm32", feature = "compact-map")))]
+mod persistent_vv {
+    use super::{Counter, PeerID};
+    use std::iter::FusedIterator;
+    use std::sync::Arc;
+
+    // SplitMix64 bijective mixer: distinct `PeerID`s always produce distinct 64-bit hashes,
+    // so 13 levels of 5-bit branching (`shift = 0..=60`) always separate any two keys.
+    #[inline]
+    const fn vv_hash(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        x
+    }
+
+    #[inline]
+    const fn slot_bit_and_idx(bitmap: u32, hash: u64, shift: u32) -> (u32, usize) {
+        let chunk = ((hash >> shift) & 0x1f) as u32;
+        let bit = 1u32 << chunk;
+        let idx = (bitmap & (bit - 1)).count_ones() as usize;
+        (bit, idx)
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum HamtEntry {
+        Leaf(PeerID, Counter),
+        Branch(Arc<HamtNode>),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct HamtNode {
+        bitmap: u32,
+        entries: Vec<HamtEntry>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct PersistentVvMap {
+        root: Option<Arc<HamtNode>>,
+        len: usize,
+    }
+
+    #[derive(Debug)]
+    pub struct PersistentVvIter<'a> {
+        stack: [(&'a [HamtEntry], usize); 14],
+        depth: usize,
+        remaining: usize,
+    }
+
+    impl<'a> Iterator for PersistentVvIter<'a> {
+        type Item = (&'a PeerID, &'a Counter);
+
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            while self.depth > 0 {
+                let top = &mut self.stack[self.depth - 1];
+                if top.1 >= top.0.len() {
+                    self.depth -= 1;
+                    continue;
+                }
+                let entry = &top.0[top.1];
+                top.1 += 1;
+                match entry {
+                    HamtEntry::Leaf(k, v) => {
+                        self.remaining -= 1;
+                        return Some((k, v));
+                    }
+                    HamtEntry::Branch(child) => {
+                        self.stack[self.depth] = (&child.entries, 0);
+                        self.depth += 1;
+                    }
+                }
+            }
+            None
+        }
+
+        #[inline]
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.remaining, Some(self.remaining))
+        }
+    }
+
+    impl ExactSizeIterator for PersistentVvIter<'_> {}
+    impl FusedIterator for PersistentVvIter<'_> {}
+
+    fn split_leaves(k1: PeerID, v1: Counter, k2: PeerID, v2: Counter, shift: u32) -> HamtNode {
+        debug_assert!(k1 != k2 && shift <= 60);
+        let h1 = vv_hash(k1);
+        let h2 = vv_hash(k2);
+        let c1 = ((h1 >> shift) & 0x1f) as u32;
+        let c2 = ((h2 >> shift) & 0x1f) as u32;
+        if c1 == c2 {
+            let child = split_leaves(k1, v1, k2, v2, shift + 5);
+            HamtNode {
+                bitmap: 1u32 << c1,
+                entries: vec![HamtEntry::Branch(Arc::new(child))],
+            }
+        } else {
+            let bitmap = (1u32 << c1) | (1u32 << c2);
+            let entries = if c1 < c2 {
+                vec![HamtEntry::Leaf(k1, v1), HamtEntry::Leaf(k2, v2)]
+            } else {
+                vec![HamtEntry::Leaf(k2, v2), HamtEntry::Leaf(k1, v1)]
+            };
+            HamtNode { bitmap, entries }
+        }
+    }
+
+    fn get_mut_rec<'a>(
+        node: &'a mut HamtNode,
+        key: &PeerID,
+        hash: u64,
+        shift: u32,
+    ) -> &'a mut Counter {
+        let (_, idx) = slot_bit_and_idx(node.bitmap, hash, shift);
+        match &mut node.entries[idx] {
+            HamtEntry::Leaf(k, v) => {
+                debug_assert_eq!(k, key);
+                v
+            }
+            HamtEntry::Branch(child) => get_mut_rec(Arc::make_mut(child), key, hash, shift + 5),
+        }
+    }
+
+    fn insert_rec(
+        node: &mut HamtNode,
+        key: PeerID,
+        val: Counter,
+        hash: u64,
+        shift: u32,
+    ) -> Option<Counter> {
+        let (bit, idx) = slot_bit_and_idx(node.bitmap, hash, shift);
+        if node.bitmap & bit == 0 {
+            node.bitmap |= bit;
+            node.entries.insert(idx, HamtEntry::Leaf(key, val));
+            return None;
+        }
+        match &mut node.entries[idx] {
+            HamtEntry::Branch(child) => insert_rec(Arc::make_mut(child), key, val, hash, shift + 5),
+            HamtEntry::Leaf(k, v) => {
+                if *k == key {
+                    Some(std::mem::replace(v, val))
+                } else {
+                    let branch = split_leaves(*k, *v, key, val, shift + 5);
+                    node.entries[idx] = HamtEntry::Branch(Arc::new(branch));
+                    None
+                }
+            }
+        }
+    }
+
+    fn remove_rec(
+        node: &mut HamtNode,
+        key: &PeerID,
+        hash: u64,
+        shift: u32,
+    ) -> Option<(PeerID, Counter)> {
+        let (_, idx) = slot_bit_and_idx(node.bitmap, hash, shift);
+        match &mut node.entries[idx] {
+            HamtEntry::Leaf(k, _) => {
+                debug_assert_eq!(k, key);
+                let chunk = ((hash >> shift) & 0x1f) as u32;
+                node.bitmap &= !(1u32 << chunk);
+                node.entries.remove(idx);
+            }
+            HamtEntry::Branch(child) => {
+                if let Some((ck, cv)) = remove_rec(Arc::make_mut(child), key, hash, shift + 5) {
+                    node.entries[idx] = HamtEntry::Leaf(ck, cv);
+                }
+            }
+        }
+        if node.entries.len() == 1 {
+            if let HamtEntry::Leaf(k, v) = node.entries[0] {
+                return Some((k, v));
+            }
+        }
+        None
+    }
+
+    impl PersistentVvMap {
+        #[cfg(test)]
+        #[inline]
+        pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+            match (&self.root, &other.root) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        }
+
+        #[inline]
+        pub(crate) fn contains_key(&self, key: &PeerID) -> bool {
+            self.get(key).is_some()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn shared_top_branches(&self, other: &Self) -> usize {
+            match (&self.root, &other.root) {
+                (Some(a), Some(b)) => a
+                    .entries
+                    .iter()
+                    .zip(b.entries.iter())
+                    .filter(|(ea, eb)| match (ea, eb) {
+                        (HamtEntry::Branch(ca), HamtEntry::Branch(cb)) => Arc::ptr_eq(ca, cb),
+                        _ => false,
+                    })
+                    .count(),
+                _ => 0,
+            }
+        }
+
+        #[inline]
+        pub(crate) fn len(&self) -> usize {
+            self.len
+        }
+
+        #[inline]
+        pub(crate) fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        #[inline]
+        pub(crate) fn get(&self, key: &PeerID) -> Option<&Counter> {
+            let mut node = self.root.as_deref()?;
+            let hash = vv_hash(*key);
+            let mut shift = 0u32;
+            loop {
+                let (bit, idx) = slot_bit_and_idx(node.bitmap, hash, shift);
+                if node.bitmap & bit == 0 {
+                    return None;
+                }
+                match &node.entries[idx] {
+                    HamtEntry::Leaf(k, v) => return (k == key).then_some(v),
+                    HamtEntry::Branch(child) => {
+                        node = child;
+                        shift += 5;
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn get_mut(&mut self, key: &PeerID) -> Option<&mut Counter> {
+            self.get(key)?;
+            let root = Arc::make_mut(self.root.as_mut()?);
+            Some(get_mut_rec(root, key, vv_hash(*key), 0))
+        }
+
+        pub(crate) fn insert(&mut self, key: PeerID, val: Counter) -> Option<Counter> {
+            let hash = vv_hash(key);
+            let Some(root) = self.root.as_mut() else {
+                let bit = 1u32 << ((hash & 0x1f) as u32);
+                self.root = Some(Arc::new(HamtNode {
+                    bitmap: bit,
+                    entries: vec![HamtEntry::Leaf(key, val)],
+                }));
+                self.len = 1;
+                return None;
+            };
+            let prev = insert_rec(Arc::make_mut(root), key, val, hash, 0);
+            if prev.is_none() {
+                self.len += 1;
+            }
+            prev
+        }
+
+        pub(crate) fn remove(&mut self, key: &PeerID) -> Option<Counter> {
+            let prev = *self.get(key)?;
+            self.len -= 1;
+            if self.len == 0 {
+                self.root = None;
+                return Some(prev);
+            }
+            let root = self.root.as_mut().unwrap();
+            remove_rec(Arc::make_mut(root), key, vv_hash(*key), 0);
+            Some(prev)
+        }
+
+        #[inline]
+        pub(crate) fn iter(&self) -> PersistentVvIter<'_> {
+            let mut stack = [(&[][..], 0); 14];
+            let depth = if let Some(root) = self.root.as_deref() {
+                stack[0] = (&root.entries, 0);
+                1
+            } else {
+                0
+            };
+            PersistentVvIter {
+                stack,
+                depth,
+                remaining: self.len,
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+type ImVvHeapMap = persistent_vv::PersistentVvMap;
+
+#[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
 type ImVvHeapMap = imbl::GenericHashMap<
     PeerID,
     Counter,
@@ -184,6 +476,9 @@ pub struct ImVersionVector(ImVersionVectorInner);
 
 pub enum ImVersionVectorIter<'a> {
     Inline(std::slice::Iter<'a, (PeerID, Counter)>),
+    #[cfg(all(target_arch = "wasm32", feature = "compact-map"))]
+    Heap(persistent_vv::PersistentVvIter<'a>),
+    #[cfg(not(all(target_arch = "wasm32", feature = "compact-map")))]
     Heap(imbl::hashmap::Iter<'a, PeerID, Counter, imbl::shared_ptr::DefaultSharedPtr>),
 }
 
@@ -404,77 +699,178 @@ impl ImVersionVector {
         vv.0.iter().map(|(&k, &v)| (k, v)).collect()
     }
 
-    pub fn extend_to_include_vv<'a>(
-        &mut self,
-        vv: impl Iterator<Item = (&'a PeerID, &'a Counter)>,
-    ) {
-        for (&client_id, &counter) in vv {
-            let counter = normalize_vv_counter(counter);
-            if counter == 0 {
-                continue;
-            }
-
-            // `get_mut` would copy the path to the entry even when nothing changes, and every
-            // DAG node keeps one of these maps.
-            if self.get(&client_id).is_none_or(|my| *my < counter) {
-                self.insert(client_id, counter);
-            }
-        }
-    }
-
-    #[inline]
-    pub fn merge(&mut self, other: &Self) {
-        self.extend_to_include_vv(other.iter());
-    }
-
     #[inline]
     pub fn merge_vv(&mut self, other: &VersionVector) {
         self.extend_to_include_vv(other.0.iter());
     }
+}
 
-    #[inline]
-    pub fn set_last(&mut self, id: ID) {
-        let end = last_id_to_vv_end(id);
-        if end == 0 {
-            self.remove(&id.peer);
-        } else {
-            self.insert(id.peer, end);
-        }
-    }
-
-    pub fn extend_to_include_last_id(&mut self, id: ID) {
-        let end = last_id_to_vv_end(id);
-        if end == 0 {
-            return;
-        }
-
-        if let Some(&counter) = self.get(&id.peer) {
-            let normalized = normalize_vv_counter(counter);
-            let target = normalized.max(end);
-            if target != counter {
-                self.insert(id.peer, target);
+macro_rules! impl_vv_shared_methods {
+    ($ty:ty, $includes_vis:vis) => {
+        impl $ty {
+            /// `get` before `insert` avoids copy-on-write path cloning on
+            /// `ImVersionVector` when the counter is already covered.
+            #[inline]
+            fn extend_peer(&mut self, peer: PeerID, end: Counter) -> bool {
+                let end = normalize_vv_counter(end);
+                if end == 0 {
+                    return false;
+                }
+                match self.get(&peer).copied() {
+                    Some(existing) => {
+                        let normalized = normalize_vv_counter(existing);
+                        let target = normalized.max(end);
+                        if target != existing {
+                            self.insert(peer, target);
+                        }
+                        normalized < end
+                    }
+                    None => {
+                        self.insert(peer, end);
+                        true
+                    }
+                }
             }
-        } else {
-            self.insert(id.peer, end);
+
+            /// Set the inclusive ending point; `id` will be included by `self`.
+            #[inline]
+            pub fn set_last(&mut self, id: ID) {
+                let end = last_id_to_vv_end(id);
+                if end == 0 {
+                    self.remove(&id.peer);
+                } else {
+                    self.insert(id.peer, end);
+                }
+            }
+
+            #[inline]
+            pub fn extend_to_include_last_id(&mut self, id: ID) {
+                self.extend_peer(id.peer, last_id_to_vv_end(id));
+            }
+
+            #[inline]
+            pub fn extend_to_include_vv<'a>(
+                &mut self,
+                vv: impl Iterator<Item = (&'a PeerID, &'a Counter)>,
+            ) {
+                for (&peer, &counter) in vv {
+                    self.extend_peer(peer, counter);
+                }
+            }
+
+            #[inline]
+            pub fn merge(&mut self, other: &Self) {
+                self.extend_to_include_vv(other.iter());
+            }
+
+            #[inline]
+            $includes_vis fn includes_id(&self, id: ID) -> bool {
+                if self.is_empty() || id.counter < 0 {
+                    return false;
+                }
+                self.get(&id.peer)
+                    .is_some_and(|&end| normalize_vv_counter(end) > id.counter)
+            }
+        }
+    };
+}
+
+impl_vv_shared_methods!(VersionVector, pub);
+impl_vv_shared_methods!(ImVersionVector, pub(crate));
+
+trait VvRead {
+    type Iter<'a>: Iterator<Item = (&'a PeerID, &'a Counter)>
+    where
+        Self: 'a;
+
+    fn vv_get(&self, peer: &PeerID) -> Option<&Counter>;
+    fn vv_contains(&self, peer: &PeerID) -> bool;
+    fn vv_iter(&self) -> Self::Iter<'_>;
+}
+
+impl VvRead for VersionVector {
+    type Iter<'a> = loro_common::HashMapIter<'a, PeerID, Counter>;
+    #[inline]
+    fn vv_get(&self, peer: &PeerID) -> Option<&Counter> {
+        self.0.get(peer)
+    }
+    #[inline]
+    fn vv_contains(&self, peer: &PeerID) -> bool {
+        self.0.contains_key(peer)
+    }
+    #[inline]
+    fn vv_iter(&self) -> Self::Iter<'_> {
+        self.0.iter()
+    }
+}
+
+impl VvRead for ImVersionVector {
+    type Iter<'a> = ImVersionVectorIter<'a>;
+    #[inline]
+    fn vv_get(&self, peer: &PeerID) -> Option<&Counter> {
+        self.get(peer)
+    }
+    #[inline]
+    fn vv_contains(&self, peer: &PeerID) -> bool {
+        self.contains_key(peer)
+    }
+    #[inline]
+    fn vv_iter(&self) -> Self::Iter<'_> {
+        self.iter()
+    }
+}
+
+fn vv_eq<T: VvRead>(a: &T, b: &T) -> bool {
+    a.vv_iter().all(|(client, counter)| {
+        normalize_vv_counter(*b.vv_get(client).unwrap_or(&0)) == normalize_vv_counter(*counter)
+    }) && b.vv_iter().all(|(client, counter)| {
+        normalize_vv_counter(*a.vv_get(client).unwrap_or(&0)) == normalize_vv_counter(*counter)
+    })
+}
+
+fn vv_partial_cmp<T: VvRead>(a: &T, b: &T) -> Option<Ordering> {
+    let mut self_greater = true;
+    let mut other_greater = true;
+    let mut eq = true;
+    for (client_id, other_end) in b.vv_iter() {
+        let other_end = normalize_vv_counter(*other_end);
+        if let Some(self_end) = a.vv_get(client_id) {
+            let self_end = normalize_vv_counter(*self_end);
+            if self_end < other_end {
+                self_greater = false;
+                eq = false;
+            }
+            if self_end > other_end {
+                other_greater = false;
+                eq = false;
+            }
+        } else if other_end > 0 {
+            self_greater = false;
+            eq = false;
         }
     }
 
-    pub(crate) fn includes_id(&self, x: ID) -> bool {
-        if self.is_empty() || x.counter < 0 {
-            return false;
+    for (client_id, self_end) in a.vv_iter() {
+        if !b.vv_contains(client_id) && normalize_vv_counter(*self_end) > 0 {
+            other_greater = false;
+            eq = false;
         }
+    }
 
-        normalize_vv_counter(self.get(&x.peer).copied().unwrap_or(0)) > x.counter
+    if eq {
+        Some(Ordering::Equal)
+    } else if self_greater {
+        Some(Ordering::Greater)
+    } else if other_greater {
+        Some(Ordering::Less)
+    } else {
+        None
     }
 }
 
 impl PartialEq for VersionVector {
     fn eq(&self, other: &Self) -> bool {
-        self.iter().all(|(client, counter)| {
-            normalize_vv_counter(*other.get(client).unwrap_or(&0)) == normalize_vv_counter(*counter)
-        }) && other.iter().all(|(client, counter)| {
-            normalize_vv_counter(*self.get(client).unwrap_or(&0)) == normalize_vv_counter(*counter)
-        })
+        vv_eq(self, other)
     }
 }
 
@@ -482,11 +878,7 @@ impl Eq for VersionVector {}
 
 impl PartialEq for ImVersionVector {
     fn eq(&self, other: &Self) -> bool {
-        self.iter().all(|(client, counter)| {
-            normalize_vv_counter(*other.get(client).unwrap_or(&0)) == normalize_vv_counter(*counter)
-        }) && other.iter().all(|(client, counter)| {
-            normalize_vv_counter(*self.get(client).unwrap_or(&0)) == normalize_vv_counter(*counter)
-        })
+        vv_eq(self, other)
     }
 }
 
@@ -568,89 +960,13 @@ fn merge(m: &mut FxHashMap<PeerID, CounterSpan>, mut target: IdSpan) {
 
 impl PartialOrd for VersionVector {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        let mut self_greater = true;
-        let mut other_greater = true;
-        let mut eq = true;
-        for (client_id, other_end) in other.iter() {
-            let other_end = normalize_vv_counter(*other_end);
-            if let Some(self_end) = self.get(client_id) {
-                let self_end = normalize_vv_counter(*self_end);
-                if self_end < other_end {
-                    self_greater = false;
-                    eq = false;
-                }
-                if self_end > other_end {
-                    other_greater = false;
-                    eq = false;
-                }
-            } else if other_end > 0 {
-                self_greater = false;
-                eq = false;
-            }
-        }
-
-        for (client_id, self_end) in self.iter() {
-            if other.contains_key(client_id) {
-                continue;
-            } else if normalize_vv_counter(*self_end) > 0 {
-                other_greater = false;
-                eq = false;
-            }
-        }
-
-        if eq {
-            Some(Ordering::Equal)
-        } else if self_greater {
-            Some(Ordering::Greater)
-        } else if other_greater {
-            Some(Ordering::Less)
-        } else {
-            None
-        }
+        vv_partial_cmp(self, other)
     }
 }
 
 impl PartialOrd for ImVersionVector {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        let mut self_greater = true;
-        let mut other_greater = true;
-        let mut eq = true;
-        for (client_id, other_end) in other.iter() {
-            let other_end = normalize_vv_counter(*other_end);
-            if let Some(self_end) = self.get(client_id) {
-                let self_end = normalize_vv_counter(*self_end);
-                if self_end < other_end {
-                    self_greater = false;
-                    eq = false;
-                }
-                if self_end > other_end {
-                    other_greater = false;
-                    eq = false;
-                }
-            } else if other_end > 0 {
-                self_greater = false;
-                eq = false;
-            }
-        }
-
-        for (client_id, self_end) in self.iter() {
-            if other.contains_key(client_id) {
-                continue;
-            } else if normalize_vv_counter(*self_end) > 0 {
-                other_greater = false;
-                eq = false;
-            }
-        }
-
-        if eq {
-            Some(Ordering::Equal)
-        } else if self_greater {
-            Some(Ordering::Greater)
-        } else if other_greater {
-            Some(Ordering::Less)
-        } else {
-            None
-        }
+        vv_partial_cmp(self, other)
     }
 }
 
@@ -662,56 +978,10 @@ impl DerefMut for VersionVector {
 
 impl VersionVector {
     pub fn diff(&self, rhs: &Self) -> VersionVectorDiff {
-        let mut ans: VersionVectorDiff = Default::default();
-        for (client_id, &counter) in self.iter() {
-            let counter = normalize_vv_counter(counter);
-            if let Some(&rhs_counter) = rhs.get(client_id) {
-                let rhs_counter = normalize_vv_counter(rhs_counter);
-                match counter.cmp(&rhs_counter) {
-                    Ordering::Less => {
-                        ans.forward.insert(
-                            *client_id,
-                            CounterSpan {
-                                start: counter,
-                                end: rhs_counter,
-                            },
-                        );
-                    }
-                    Ordering::Greater => {
-                        ans.retreat.insert(
-                            *client_id,
-                            CounterSpan {
-                                start: rhs_counter,
-                                end: counter,
-                            },
-                        );
-                    }
-                    Ordering::Equal => {}
-                }
-            } else if counter > 0 {
-                ans.retreat.insert(
-                    *client_id,
-                    CounterSpan {
-                        start: 0,
-                        end: counter,
-                    },
-                );
-            }
+        VersionVectorDiff {
+            retreat: self.sub_vec(rhs),
+            forward: rhs.sub_vec(self),
         }
-        for (client_id, &rhs_counter) in rhs.iter() {
-            let rhs_counter = normalize_vv_counter(rhs_counter);
-            if rhs_counter > 0 && !self.contains_key(client_id) {
-                ans.forward.insert(
-                    *client_id,
-                    CounterSpan {
-                        start: 0,
-                        end: rhs_counter,
-                    },
-                );
-            }
-        }
-
-        ans
     }
 
     /// Returns two iterators that cover the differences between two version vectors.
@@ -728,35 +998,23 @@ impl VersionVector {
         (self.sub_iter(rhs), rhs.sub_iter(self))
     }
 
-    /// Returns the spans that are in `self` but not in `rhs`
-    pub fn sub_iter<'a>(&'a self, rhs: &'a Self) -> impl Iterator<Item = IdSpan> + 'a {
+    fn sub_iter_by<'a, R: VvRead>(&'a self, rhs: &'a R) -> impl Iterator<Item = IdSpan> + 'a {
         self.iter().filter_map(move |(peer, &counter)| {
             let counter = normalize_vv_counter(counter);
-            if let Some(&rhs_counter) = rhs.get(peer) {
-                let rhs_counter = normalize_vv_counter(rhs_counter);
-                if counter > rhs_counter {
-                    Some(IdSpan {
-                        peer: *peer,
-                        counter: CounterSpan {
-                            start: rhs_counter,
-                            end: counter,
-                        },
-                    })
-                } else {
-                    None
-                }
-            } else if counter > 0 {
-                Some(IdSpan {
-                    peer: *peer,
-                    counter: CounterSpan {
-                        start: 0,
-                        end: counter,
-                    },
-                })
-            } else {
-                None
-            }
+            let rhs_counter = rhs.vv_get(peer).map_or(0, |&c| normalize_vv_counter(c));
+            (counter > rhs_counter).then_some(IdSpan {
+                peer: *peer,
+                counter: CounterSpan {
+                    start: rhs_counter,
+                    end: counter,
+                },
+            })
         })
+    }
+
+    /// Returns the spans that are in `self` but not in `rhs`
+    pub fn sub_iter<'a>(&'a self, rhs: &'a Self) -> impl Iterator<Item = IdSpan> + 'a {
+        self.sub_iter_by(rhs)
     }
 
     /// Returns the spans that are in `self` but not in `rhs`
@@ -764,33 +1022,7 @@ impl VersionVector {
         &'a self,
         rhs: &'a ImVersionVector,
     ) -> impl Iterator<Item = IdSpan> + 'a {
-        self.iter().filter_map(move |(peer, &counter)| {
-            let counter = normalize_vv_counter(counter);
-            if let Some(&rhs_counter) = rhs.get(peer) {
-                let rhs_counter = normalize_vv_counter(rhs_counter);
-                if counter > rhs_counter {
-                    Some(IdSpan {
-                        peer: *peer,
-                        counter: CounterSpan {
-                            start: rhs_counter,
-                            end: counter,
-                        },
-                    })
-                } else {
-                    None
-                }
-            } else if counter > 0 {
-                Some(IdSpan {
-                    peer: *peer,
-                    counter: CounterSpan {
-                        start: 0,
-                        end: counter,
-                    },
-                })
-            } else {
-                None
-            }
-        })
+        self.sub_iter_by(rhs)
     }
 
     /// Iter all span from a -> b and b -> a
@@ -804,24 +1036,7 @@ impl VersionVector {
     }
 
     pub fn distance_between(&self, other: &Self) -> usize {
-        let mut ans = 0usize;
-        for (client_id, &counter) in self.iter() {
-            let counter = counter.max(0) as i64;
-            if let Some(&other_counter) = other.get(client_id) {
-                let other_counter = other_counter.max(0) as i64;
-                ans += counter.abs_diff(other_counter) as usize;
-            } else {
-                ans += counter as usize;
-            }
-        }
-
-        for (client_id, &counter) in other.iter() {
-            if !self.contains_key(client_id) {
-                ans += counter.max(0) as usize;
-            }
-        }
-
-        ans
+        self.iter_between(other).map(|s| s.atom_len()).sum()
     }
 
     pub fn to_spans(&self) -> IdSpanVector {
@@ -860,17 +1075,6 @@ impl VersionVector {
         Self(Default::default())
     }
 
-    /// set the inclusive ending point. target id will be included by self
-    #[inline]
-    pub fn set_last(&mut self, id: ID) {
-        let end = last_id_to_vv_end(id);
-        if end == 0 {
-            self.0.remove(&id.peer);
-        } else {
-            self.0.insert(id.peer, end);
-        }
-    }
-
     #[inline]
     pub fn get_last(&self, client_id: PeerID) -> Option<Counter> {
         self.0.get(&client_id).and_then(|&x| {
@@ -893,92 +1097,34 @@ impl VersionVector {
         }
     }
 
+    fn extend_peer_normalized(&mut self, peer: PeerID, end: Counter) -> bool {
+        if end == 0 {
+            if self.0.get(&peer).is_some_and(|counter| *counter < 0) {
+                self.0.remove(&peer);
+            }
+            return false;
+        }
+        self.extend_peer(peer, end)
+    }
+
     /// Update the end counter of the given client if the end is greater.
     /// Return whether updated
     #[inline]
     pub fn try_update_last(&mut self, id: ID) -> bool {
-        let new_end = last_id_to_vv_end(id);
-        if new_end == 0 {
-            if self.0.get(&id.peer).is_some_and(|counter| *counter < 0) {
-                self.0.remove(&id.peer);
-            }
-            return false;
-        }
-
-        if let Some(end) = self.0.get_mut(&id.peer) {
-            *end = normalize_vv_counter(*end);
-            if *end < new_end {
-                *end = new_end;
-                true
-            } else {
-                false
-            }
-        } else {
-            self.0.insert(id.peer, new_end);
-            true
-        }
+        self.extend_peer_normalized(id.peer, last_id_to_vv_end(id))
     }
 
     pub fn get_missing_span(&self, target: &Self) -> Vec<IdSpan> {
-        let mut ans = vec![];
-        for (client_id, other_end) in target.iter() {
-            let other_end = normalize_vv_counter(*other_end);
-            if other_end == 0 {
-                continue;
-            }
-
-            let my_end = self
-                .get(client_id)
-                .map(|counter| normalize_vv_counter(*counter))
-                .unwrap_or(0);
-            if my_end < other_end {
-                ans.push(IdSpan::new(*client_id, my_end, other_end));
-            }
-        }
-
-        ans
+        target.sub_iter(self).collect()
     }
 
-    pub fn merge(&mut self, other: &Self) {
-        for (&client_id, &other_end) in other.iter() {
-            let other_end = normalize_vv_counter(other_end);
-            if other_end == 0 {
-                continue;
-            }
-
-            if let Some(my_end) = self.get_mut(&client_id) {
-                *my_end = normalize_vv_counter(*my_end);
-                if *my_end < other_end {
-                    *my_end = other_end;
-                }
-            } else {
-                self.0.insert(client_id, other_end);
-            }
-        }
-    }
-
+    #[inline]
     pub fn includes_vv(&self, other: &VersionVector) -> bool {
-        match self.partial_cmp(other) {
-            Some(ord) => match ord {
-                Ordering::Less => false,
-                Ordering::Equal => true,
-                Ordering::Greater => true,
-            },
-            None => false,
-        }
-    }
-
-    pub fn includes_id(&self, id: ID) -> bool {
-        if id.counter < 0 {
-            return false;
-        }
-
-        if let Some(end) = self.get(&id.peer) {
-            if normalize_vv_counter(*end) > id.counter {
-                return true;
-            }
-        }
-        false
+        other.iter().all(|(peer, &other_end)| {
+            let other_end = normalize_vv_counter(other_end);
+            other_end == 0
+                || normalize_vv_counter(self.get(peer).copied().unwrap_or(0)) >= other_end
+        })
     }
 
     pub fn intersect_span(&self, target: IdSpan) -> Option<CounterSpan> {
@@ -997,76 +1143,13 @@ impl VersionVector {
         None
     }
 
-    pub fn extend_to_include_vv<'a>(
-        &mut self,
-        vv: impl Iterator<Item = (&'a PeerID, &'a Counter)>,
-    ) {
-        for (&client_id, &counter) in vv {
-            let counter = normalize_vv_counter(counter);
-            if counter == 0 {
-                continue;
-            }
-
-            if let Some(my_counter) = self.get_mut(&client_id) {
-                *my_counter = normalize_vv_counter(*my_counter);
-                if *my_counter < counter {
-                    *my_counter = counter;
-                }
-            } else {
-                self.0.insert(client_id, counter);
-            }
-        }
-    }
-
-    pub fn extend_to_include_last_id(&mut self, id: ID) {
-        let end = last_id_to_vv_end(id);
-        if end == 0 {
-            return;
-        }
-
-        if let Some(counter) = self.get_mut(&id.peer) {
-            *counter = normalize_vv_counter(*counter);
-            if *counter < end {
-                *counter = end;
-            }
-        } else {
-            self.0.insert(id.peer, end);
-        }
-    }
-
+    #[inline]
     pub fn extend_to_include_end_id(&mut self, id: ID) {
-        let end = normalize_vv_counter(id.counter);
-        if end == 0 {
-            return;
-        }
-
-        if let Some(counter) = self.get_mut(&id.peer) {
-            *counter = normalize_vv_counter(*counter);
-            if *counter < end {
-                *counter = end;
-            }
-        } else {
-            self.0.insert(id.peer, end);
-        }
+        self.extend_peer(id.peer, id.counter);
     }
 
     pub fn extend_to_include(&mut self, span: IdSpan) {
-        let end = normalize_vv_counter(span.counter.norm_end());
-        if end == 0 {
-            if self.0.get(&span.peer).is_some_and(|counter| *counter < 0) {
-                self.0.remove(&span.peer);
-            }
-            return;
-        }
-
-        if let Some(counter) = self.get_mut(&span.peer) {
-            *counter = normalize_vv_counter(*counter);
-            if *counter < end {
-                *counter = end;
-            }
-        } else {
-            self.insert(span.peer, end);
-        }
+        self.extend_peer_normalized(span.peer, normalize_vv_counter(span.counter.norm_end()));
     }
 
     pub fn shrink_to_exclude(&mut self, span: IdSpan) {
@@ -1142,22 +1225,22 @@ impl VersionVector {
         });
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn encode(&self) -> Vec<u8> {
         postcard::to_allocvec(self).unwrap()
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn decode(bytes: &[u8]) -> Result<Self, LoroError> {
         postcard::from_bytes(bytes).map_err(|_| LoroError::DecodeVersionVectorError)
     }
 
     pub fn to_im_vv(&self) -> ImVersionVector {
-        self.0.iter().map(|(&k, &v)| (k, v)).collect()
+        ImVersionVector::from_vv(self)
     }
 
     pub fn from_im_vv(im_vv: &ImVersionVector) -> Self {
-        VersionVector(im_vv.iter().map(|(&k, &v)| (k, v)).collect())
+        im_vv.to_vv()
     }
 }
 
@@ -1174,85 +1257,39 @@ pub(crate) fn try_shrink_frontiers(
     last_ids: &Frontiers,
     dag: &AppDag,
 ) -> loro_common::LoroResult<Frontiers> {
-    // it only keep the ids of ops that are concurrent to each other
+    use crate::dag::{AncestorCoverWalker, CoverTargets, Dag};
+    use loro_common::{HasId, Lamport};
 
+    // Keep only the ids of ops that are concurrent to each other.
     if last_ids.len() <= 1 {
         return Ok(last_ids.clone());
     }
 
-    let mut last_ids = {
-        let ids = filter_duplicated_peer_id(last_ids);
-        if last_ids.len() == 1 {
-            let mut frontiers = Frontiers::default();
-            frontiers.push(last_ids.as_single().unwrap());
-            return Ok(frontiers);
-        }
+    let deduped = filter_duplicated_peer_id(last_ids);
+    let mut candidates = Vec::with_capacity(deduped.len());
+    let mut targets = CoverTargets::new();
+    for id in deduped {
+        let Some(node) = dag.try_get(id)? else {
+            return Err(loro_common::LoroError::FrontiersNotFound(id));
+        };
+        let lamport = node.lamport + (id.counter - node.cnt) as Lamport;
+        targets.insert(id, lamport);
+        candidates.push((id, lamport, node));
+    }
 
-        let mut last_ids = Vec::with_capacity(ids.len());
-        for id in ids {
-            let Some(lamport) = dag.try_get_lamport(&id)? else {
-                return Err(loro_common::LoroError::FrontiersNotFound(id));
-            };
-            last_ids.push(IdFull::new(id.peer, id.counter, lamport))
-        }
-
-        last_ids
-    };
-
-    // Visit each retained head's ancestry once and mark all candidate IDs
-    // encountered, instead of repeating the same walk for every candidate.
-    let mut remaining: FxHashMap<PeerID, Counter> =
-        last_ids.iter().map(|id| (id.peer, id.counter)).collect();
-    let mut frontiers = Vec::new();
-    last_ids.sort_by_key(|id| id.lamport);
-    let mut oldest_remaining = 0;
-    for id in last_ids.iter().rev() {
-        if remaining.remove(&id.peer).is_none() {
-            continue;
-        }
-        frontiers.push(id.id());
-        if remaining.is_empty() {
-            break;
-        }
-        dag.try_travel_ancestors(id.id(), &mut |node| {
-            // Preserve the old early exit when all remaining candidates are
-            // newer than the ancestry we are visiting. The cursor advances
-            // only once per candidate over the whole reduction.
-            while oldest_remaining < last_ids.len()
-                && !remaining.contains_key(&last_ids[oldest_remaining].peer)
-            {
-                oldest_remaining += 1;
-            }
-            if oldest_remaining == last_ids.len()
-                || node.lamport_last() < last_ids[oldest_remaining].lamport
-            {
-                return ControlFlow::Break(());
-            }
-            if let Some(&counter) = remaining.get(&node.peer) {
-                if node.contains_id(ID::new(node.peer, counter)) {
-                    remaining.remove(&node.peer);
-                }
-            }
-            if remaining.is_empty() {
-                return ControlFlow::Break(());
-            }
-            if let Some(vv) = node.vv.get() {
-                // The version at the start of `node`, cached by an earlier
-                // query, answers for all of its ancestors (its own ops are
-                // `node.peer`'s, checked above), so resolve every remaining
-                // candidate against it instead of walking further down.
-                // Without this the walk runs to the oldest candidate's
-                // lamport: O(history) per import on a doc with many peers.
-                remaining.retain(|&peer, &mut counter| !vv.includes_id(ID::new(peer, counter)));
-                if remaining.is_empty() {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(false)
-                }
-            } else {
-                ControlFlow::Continue(true)
-            }
+    // Visit each ancestor node at most once across all kept heads, resolving
+    // cached version vectors early via `AppDag::expand_cover_node`.
+    loro_common::compact_sort::sort_by_key(&mut candidates, |(_, lamport, _)| *lamport);
+    let mut walker = AncestorCoverWalker::new(targets);
+    let mut frontiers = Vec::with_capacity(candidates.len());
+    for (id, lamport, node) in candidates.into_iter().rev() {
+        walker.walk_down_to(lamport, |node, targets, push| {
+            dag.expand_cover_node(node, targets, push)
         })?;
+        if walker.targets.take(id) {
+            frontiers.push(id);
+            walker.push(node.id_start(), id.counter, node.lamport, node);
+        }
     }
 
     Ok(frontiers.into())
@@ -1341,22 +1378,13 @@ impl Default for VersionVector {
 
 impl From<FxHashMap<PeerID, Counter>> for VersionVector {
     fn from(map: FxHashMap<PeerID, Counter>) -> Self {
-        let mut im_map = FxHashMap::default();
-        for (client_id, counter) in map {
-            im_map.insert(client_id, counter);
-        }
-        Self(im_map)
+        Self(map)
     }
 }
 
 impl From<Vec<ID>> for VersionVector {
     fn from(vec: Vec<ID>) -> Self {
-        let mut vv = VersionVector::new();
-        for id in vec {
-            vv.set_last(id);
-        }
-
-        vv
+        vec.into_iter().collect()
     }
 }
 
@@ -1383,31 +1411,25 @@ impl FromIterator<(PeerID, Counter)> for VersionVector {
 
 // Note: It will be encoded into binary format, so the order of its fields should not be changed.
 
-pub fn are_frontiers_eq(a: &[ID], b: &[ID]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let mut a: SmallVec<[ID; 10]> = a.into();
-    let mut b: SmallVec<[ID; 10]> = b.into();
-
-    a.sort();
-    b.sort();
-
-    a == b
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::neg_cmp_op_on_partial_ord)]
     use super::*;
+    use crate::tests::{exchange, peer, Lcg};
+    use crate::{loro::ExportMode, LoroDoc};
+
+    fn snapshot_clone(doc: &LoroDoc) -> LoroDoc {
+        let cold = LoroDoc::new_auto_commit();
+        cold.import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        cold
+    }
+
     /// Spec D6/D7 and L5: remove ancestors, retain every concurrent maximum,
     /// and keep the maintained current frontier equivalent to the history.
     #[test]
     fn frontier_contract_with_tied_heads_and_same_peer_prefixes() {
-        use crate::{loro::ExportMode, LoroDoc};
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
+        let a = peer(1);
         a.get_text("t").insert_unicode(0, "abc").unwrap();
         a.commit_then_renew();
         let historical = a.oplog_vv();
@@ -1417,11 +1439,8 @@ mod tests {
         a.commit_then_renew();
         b.get_text("t").insert_unicode(3, "fg").unwrap();
         b.commit_then_renew();
-        a.import(&b.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
-        let cold = LoroDoc::new_auto_commit();
-        cold.import(&a.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        exchange(&a, &b);
+        let cold = snapshot_clone(&a);
         for doc in [&a, &cold] {
             let oplog = doc.oplog().lock();
             let dag = &oplog.dag;
@@ -1453,14 +1472,7 @@ mod tests {
 
     #[test]
     fn frontier_walk_matches_reference_on_branched_history() {
-        use crate::{loro::ExportMode, LoroDoc};
-        let docs: Vec<_> = (1..=5)
-            .map(|peer| {
-                let doc = LoroDoc::new_auto_commit();
-                doc.set_peer_id(peer).unwrap();
-                doc
-            })
-            .collect();
+        let docs: Vec<_> = (1..=5).map(peer).collect();
         let merged = LoroDoc::new_auto_commit();
         for step in 0..80 {
             let i = step % docs.len();
@@ -1472,26 +1484,23 @@ mod tests {
                 docs[(i + 1) % docs.len()].import(&update).unwrap();
             }
         }
-        let cold = LoroDoc::new_auto_commit();
-        cold.import(&merged.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        let cold = snapshot_clone(&merged);
         let oplog = cold.oplog().lock();
         let dag = &oplog.dag;
-        let mut random = 42u64;
+        let mut rng = Lcg(42);
         let peers: Vec<_> = dag.vv().iter().map(|(&p, &c)| (p, c)).collect();
         for _ in 0..1000 {
             // Warm one node's cached version vector per round, so the walk
             // runs against cold, partially warm and mostly warm caches.
-            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let (peer, count) = peers[(random >> 33) as usize % peers.len()];
-            let id = ID::new(peer, (random % count as u64) as Counter);
+            let (peer, count) = peers[rng.below(peers.len())];
+            let id = ID::new(peer, (rng.next_u64() % count as u64) as Counter);
             let node = crate::dag::Dag::get(dag, id).unwrap();
             dag.ensure_vv_for(&node);
             let mut ids = Frontiers::default();
             for (&peer, &count) in dag.vv().iter() {
-                random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-                if random % 4 != 0 {
-                    ids.push(ID::new(peer, (random % count as u64) as i32));
+                let r = rng.next_u64();
+                if !r.is_multiple_of(4) {
+                    ids.push(ID::new(peer, (r % count as u64) as i32));
                 }
             }
             assert_eq!(
@@ -1507,30 +1516,31 @@ mod tests {
         use super::*;
         #[test]
         fn test() {
-            let a: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            let b: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            assert_eq!(a.partial_cmp(&b), Some(Ordering::Equal));
-            assert!(a == b);
-
-            let a: VersionVector = vec![ID::new(1, 2), ID::new(2, 1)].into();
-            let b: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            assert_eq!(a.partial_cmp(&b), None);
-
-            assert!(!(a > b));
-            assert!(!(b > a));
-            assert!(!(b == a));
-
-            let a: VersionVector = vec![ID::new(1, 2), ID::new(2, 3)].into();
-            let b: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            assert_eq!(a.partial_cmp(&b), Some(Ordering::Greater));
-            assert!(a > b);
-            assert!(a >= b);
-
-            let a: VersionVector = vec![ID::new(1, 0), ID::new(2, 2)].into();
-            let b: VersionVector = vec![ID::new(1, 1), ID::new(2, 2)].into();
-            assert_eq!(a.partial_cmp(&b), Some(Ordering::Less));
-            assert!(a < b);
-            assert!(a <= b);
+            let vv = |pairs: &[(PeerID, Counter)]| -> VersionVector {
+                pairs.iter().map(|&(p, c)| ID::new(p, c)).collect()
+            };
+            for (a_pairs, b_pairs, expected) in [
+                ([(1, 1), (2, 2)], [(1, 1), (2, 2)], Some(Ordering::Equal)),
+                ([(1, 2), (2, 1)], [(1, 1), (2, 2)], None),
+                ([(1, 2), (2, 3)], [(1, 1), (2, 2)], Some(Ordering::Greater)),
+                ([(1, 0), (2, 2)], [(1, 1), (2, 2)], Some(Ordering::Less)),
+            ] {
+                let (a, b) = (vv(&a_pairs), vv(&b_pairs));
+                assert_eq!(a.partial_cmp(&b), expected);
+                assert_eq!(a == b, expected == Some(Ordering::Equal));
+                assert_eq!(b == a, expected == Some(Ordering::Equal));
+                assert_eq!(a > b, expected == Some(Ordering::Greater));
+                assert_eq!(b > a, expected == Some(Ordering::Less));
+                assert_eq!(
+                    a >= b,
+                    matches!(expected, Some(Ordering::Greater | Ordering::Equal))
+                );
+                assert_eq!(a < b, expected == Some(Ordering::Less));
+                assert_eq!(
+                    a <= b,
+                    matches!(expected, Some(Ordering::Less | Ordering::Equal))
+                );
+            }
         }
     }
 
@@ -1641,20 +1651,119 @@ mod im_version_vector_merge_tests {
     #[test]
     fn merging_raises_lower_counters_only() {
         let mut vv = ImVersionVector::new();
-        vv.insert(1, 5);
-        vv.insert(2, 5);
-        vv.insert(3, -1);
+        for (p, c) in [(1, 5), (2, 5), (3, -1)] {
+            vv.insert(p, c);
+        }
         let mut other = ImVersionVector::new();
-        other.insert(1, 3);
-        other.insert(2, 8);
-        other.insert(3, 2);
-        other.insert(4, 1);
-        other.insert(5, 0);
+        for (p, c) in [(1, 3), (2, 8), (3, 2), (4, 1), (5, 0)] {
+            other.insert(p, c);
+        }
 
         vv.extend_to_include_vv(other.iter());
 
         let mut merged: Vec<_> = vv.iter().map(|(&p, &c)| (p, c)).collect();
         merged.sort();
         assert_eq!(merged, vec![(1, 5), (2, 8), (3, 2), (4, 1)]);
+    }
+
+    #[test]
+    fn persistent_vv_map_parity_collisions_and_structural_sharing() {
+        use super::persistent_vv::PersistentVvMap;
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let mut map = PersistentVvMap::default();
+        let mut model: FxHashMap<PeerID, Counter> = FxHashMap::default();
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert!(map.get_mut(&123).is_none());
+        assert!(map.remove(&123).is_none());
+
+        // Populate 1,024 peers so multiple HAMT levels exist and share structure on clone+update.
+        for peer in 0..1024u64 {
+            let val = peer as Counter * 3 + 1;
+            assert_eq!(map.insert(peer, val), model.insert(peer, val));
+        }
+        assert_eq!(map.len(), 1024);
+        assert!(!map.is_empty());
+
+        let base = map.clone();
+        assert!(base.ptr_eq(&map));
+
+        // Misses on a shared clone must not detach root.
+        assert!(map.get_mut(&99_999_999).is_none());
+        assert!(map.remove(&99_999_999).is_none());
+        assert!(base.ptr_eq(&map));
+
+        // Updating one peer clones only one root-to-leaf path (31 of 32 top-level branches stay shared).
+        assert_eq!(map.insert(42, 777), model.insert(42, 777));
+        assert!(!base.ptr_eq(&map));
+        assert_eq!(base.shared_top_branches(&map), 31);
+        assert_eq!(*base.get(&42).unwrap(), 42 * 3 + 1);
+        assert_eq!(*map.get(&42).unwrap(), 777);
+
+        if let Some(v) = map.get_mut(&42) {
+            *v = 888;
+        }
+        model.insert(42, 888);
+        assert_eq!(*map.get(&42).unwrap(), 888);
+
+        // Randomized ops (inserts, overwrites, get_mut, removes) across deep prefix keys and 64-bit ids.
+        let mut rng = StdRng::seed_from_u64(0x5eed_c0de_2026);
+        let pool: Vec<PeerID> = (0..1800)
+            .map(|i| {
+                if i < 200 {
+                    (i as u64) << 59
+                } else {
+                    rng.gen::<u64>()
+                }
+            })
+            .collect();
+
+        for step in 0..5000 {
+            let key = pool[rng.gen_range(0..pool.len())];
+            match rng.gen_range(0..4) {
+                0 => {
+                    let val = rng.gen_range(0..100_000);
+                    assert_eq!(map.insert(key, val), model.insert(key, val));
+                }
+                1 => {
+                    let old_model = model.get(&key).copied();
+                    assert_eq!(map.get(&key).copied(), old_model);
+                    assert_eq!(map.contains_key(&key), model.contains_key(&key));
+                }
+                2 => {
+                    let new_val = step;
+                    let m_mut = map.get_mut(&key);
+                    let ref_mut = model.get_mut(&key);
+                    assert_eq!(m_mut.as_deref().copied(), ref_mut.as_deref().copied());
+                    if let (Some(a), Some(b)) = (m_mut, ref_mut) {
+                        *a = new_val;
+                        *b = new_val;
+                    }
+                }
+                _ => {
+                    assert_eq!(map.remove(&key), model.remove(&key));
+                }
+            }
+            if step % 250 == 0 {
+                let mut got: Vec<(PeerID, Counter)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+                let mut expected: Vec<(PeerID, Counter)> =
+                    model.iter().map(|(&k, &v)| (k, v)).collect();
+                got.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(got, expected);
+                assert_eq!(map.len(), model.len());
+            }
+        }
+
+        // Drain everything via remove and verify empty state and branch collapse.
+        let keys: Vec<PeerID> = model.keys().copied().collect();
+        for k in keys {
+            assert_eq!(map.remove(&k), model.remove(&k));
+        }
+        assert!(map.is_empty());
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.iter().count(), 0);
+        assert!(map.ptr_eq(&PersistentVvMap::default()));
     }
 }

@@ -1,14 +1,56 @@
+use crate::common::{deep_json, peer};
 use std::sync::{Arc, Mutex};
 
 use loro::{
-    CommitOptions, ContainerID, ContainerType, ExportMode, IdSpan, Index, LoroDoc, LoroList,
-    LoroMap, LoroText, Timestamp, ToJson, TreeParentId, VersionVector, ID,
+    CommitOptions, ContainerID, ContainerType, ExportMode, IdSpan, Index, JsonSchema, LoroDoc,
+    LoroList, LoroMap, LoroText, Subscription, Timestamp, TreeParentId, VersionVector, ID,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
+use serde_json::json;
 
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
+fn delete_all_roots_and_verify_empty_snapshot(doc: &LoroDoc) -> anyhow::Result<()> {
+    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
+    for (name, kind) in [
+        ("list", ContainerType::List),
+        ("map", ContainerType::Map),
+        ("movable", ContainerType::MovableList),
+        ("text", ContainerType::Text),
+        ("tree", ContainerType::Tree),
+        #[cfg(feature = "counter")]
+        ("counter", ContainerType::Counter),
+    ] {
+        restored.delete_root_container(ContainerID::new_root(name, kind));
+    }
+    assert_eq!(deep_json(&restored), json!({}));
+
+    let restored_again = LoroDoc::from_snapshot(&restored.export(ExportMode::Snapshot)?)?;
+    assert_eq!(deep_json(&restored_again), json!({}));
+    Ok(())
+}
+
+fn import_new(bytes: &[u8]) -> anyhow::Result<LoroDoc> {
+    let doc = LoroDoc::new();
+    doc.import(bytes)?;
+    Ok(doc)
+}
+
+fn import_json_eq(
+    input: impl TryInto<JsonSchema, Error = impl std::fmt::Debug>,
+    expected: &serde_json::Value,
+) -> anyhow::Result<LoroDoc> {
+    let doc = LoroDoc::new();
+    doc.import_json_updates(input)?;
+    assert_eq!(deep_json(&doc), *expected);
+    Ok(doc)
+}
+
+fn record_origins(doc: &LoroDoc) -> (Subscription, Arc<Mutex<Vec<String>>>) {
+    let origins = Arc::new(Mutex::new(Vec::new()));
+    let origins_clone = Arc::clone(&origins);
+    let sub = doc.subscribe_root(Arc::new(move |event| {
+        origins_clone.lock().unwrap().push(event.origin.to_owned());
+    }));
+    (sub, origins)
 }
 
 #[test]
@@ -16,12 +58,11 @@ fn deep_value_prefers_non_empty_root_when_same_name_has_empty_container() -> any
     let doc = LoroDoc::new();
     doc.get_list("items");
     let items = doc.get_movable_list("items");
-    let first = items.push_container(LoroMap::new())?;
-    first.insert("id", "a")?;
-    first.insert("value", 1)?;
-    let second = items.push_container(LoroMap::new())?;
-    second.insert("id", "b")?;
-    second.insert("value", 2)?;
+    for (id, value) in [("a", 1), ("b", 2)] {
+        let entry = items.push_container(LoroMap::new())?;
+        entry.insert("id", id)?;
+        entry.insert("value", value)?;
+    }
     doc.commit();
 
     let expected = json!({
@@ -48,20 +89,7 @@ fn deleted_imported_root_containers_are_removed_from_snapshots() -> anyhow::Resu
     doc.get_tree("tree");
     #[cfg(feature = "counter")]
     doc.get_counter("counter");
-    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
-    restored.delete_root_container(ContainerID::new_root("list", ContainerType::List));
-    restored.delete_root_container(ContainerID::new_root("map", ContainerType::Map));
-    restored.delete_root_container(ContainerID::new_root("movable", ContainerType::MovableList));
-    restored.delete_root_container(ContainerID::new_root("text", ContainerType::Text));
-    restored.delete_root_container(ContainerID::new_root("tree", ContainerType::Tree));
-    #[cfg(feature = "counter")]
-    restored.delete_root_container(ContainerID::new_root("counter", ContainerType::Counter));
-    assert_eq!(deep_json(&restored), json!({}));
-
-    let restored_again = LoroDoc::from_snapshot(&restored.export(ExportMode::Snapshot)?)?;
-    assert_eq!(deep_json(&restored_again), json!({}));
-
-    Ok(())
+    delete_all_roots_and_verify_empty_snapshot(&doc)
 }
 
 #[test]
@@ -78,26 +106,12 @@ fn deleted_imported_non_empty_root_containers_are_removed_from_snapshots() -> an
     doc.get_counter("counter").increment(1.5)?;
     doc.commit();
 
-    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
-    restored.delete_root_container(ContainerID::new_root("list", ContainerType::List));
-    restored.delete_root_container(ContainerID::new_root("map", ContainerType::Map));
-    restored.delete_root_container(ContainerID::new_root("movable", ContainerType::MovableList));
-    restored.delete_root_container(ContainerID::new_root("text", ContainerType::Text));
-    restored.delete_root_container(ContainerID::new_root("tree", ContainerType::Tree));
-    #[cfg(feature = "counter")]
-    restored.delete_root_container(ContainerID::new_root("counter", ContainerType::Counter));
-    assert_eq!(deep_json(&restored), json!({}));
-
-    let restored_again = LoroDoc::from_snapshot(&restored.export(ExportMode::Snapshot)?)?;
-    assert_eq!(deep_json(&restored_again), json!({}));
-
-    Ok(())
+    delete_all_roots_and_verify_empty_snapshot(&doc)
 }
 
 #[test]
 fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(41)?;
+    let doc = peer(41);
     doc.set_change_merge_interval(0);
 
     let pre_commit_payloads = Arc::new(Mutex::new(Vec::<(String, String, Timestamp)>::new()));
@@ -111,14 +125,7 @@ fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> 
         true
     }));
 
-    let root_origins = Arc::new(Mutex::new(Vec::<String>::new()));
-    let root_origins_clone = Arc::clone(&root_origins);
-    let _root_sub = doc.subscribe_root(Arc::new(move |event| {
-        root_origins_clone
-            .lock()
-            .unwrap()
-            .push(event.origin.to_owned());
-    }));
+    let (_root_sub, root_origins) = record_origins(&doc);
 
     doc.set_next_commit_options(
         CommitOptions::new()
@@ -194,7 +201,7 @@ fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> 
 
     doc.set_record_timestamp(true);
     doc.get_map("root").insert("recorded", true)?;
-    let _ = doc.commit_with(
+    doc.commit_with(
         CommitOptions::new()
             .origin("manual")
             .commit_msg("recorded")
@@ -225,17 +232,16 @@ fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> 
 
     let compressed_json = serde_json::to_string(&compressed)?;
     let uncompressed_json = serde_json::to_string(&uncompressed)?;
-    let compressed_schema: loro::JsonSchema = compressed_json.as_str().try_into()?;
-    let uncompressed_schema: loro::JsonSchema = uncompressed_json.as_str().try_into()?;
+    let compressed_schema: JsonSchema = compressed_json.as_str().try_into()?;
+    let uncompressed_schema: JsonSchema = uncompressed_json.as_str().try_into()?;
     assert_eq!(compressed_schema.changes.len(), compressed.changes.len());
     assert_eq!(
         uncompressed_schema.changes.len(),
         uncompressed.changes.len()
     );
 
-    let compressed_doc = LoroDoc::new();
-    compressed_doc.import_json_updates(compressed.clone())?;
-    assert_eq!(deep_json(&compressed_doc), deep_json(&doc));
+    let expected = deep_json(&doc);
+    let compressed_doc = import_json_eq(compressed, &expected)?;
     assert_eq!(
         compressed_doc.get_change(ID::new(41, 0)).unwrap().message(),
         "insert-a"
@@ -248,9 +254,7 @@ fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> 
         1000
     );
 
-    let compressed_doc_from_str = LoroDoc::new();
-    compressed_doc_from_str.import_json_updates(compressed_json.as_str())?;
-    assert_eq!(deep_json(&compressed_doc_from_str), deep_json(&doc));
+    let compressed_doc_from_str = import_json_eq(compressed_json.as_str(), &expected)?;
     assert_eq!(
         compressed_doc_from_str
             .get_change(ID::new(41, 2))
@@ -259,9 +263,7 @@ fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> 
         "carry"
     );
 
-    let uncompressed_doc = LoroDoc::new();
-    uncompressed_doc.import_json_updates(uncompressed.clone())?;
-    assert_eq!(deep_json(&uncompressed_doc), deep_json(&doc));
+    let uncompressed_doc = import_json_eq(uncompressed, &expected)?;
     assert_eq!(
         uncompressed_doc
             .get_change(ID::new(41, 1))
@@ -270,9 +272,7 @@ fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> 
         ""
     );
 
-    let uncompressed_doc_from_str = LoroDoc::new();
-    uncompressed_doc_from_str.import_json_updates(uncompressed_json.as_str())?;
-    assert_eq!(deep_json(&uncompressed_doc_from_str), deep_json(&doc));
+    let uncompressed_doc_from_str = import_json_eq(uncompressed_json.as_str(), &expected)?;
     assert_eq!(
         uncompressed_doc_from_str
             .get_change(ID::new(41, 0))
@@ -286,8 +286,7 @@ fn commit_metadata_empty_commit_and_json_updates_roundtrip_follow_contract() -> 
 
 #[test]
 fn checkout_diff_apply_diff_and_path_queries_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(52)?;
+    let doc = peer(52);
     doc.set_change_merge_interval(0);
 
     let project = doc.get_map("project");
@@ -295,9 +294,9 @@ fn checkout_diff_apply_diff_and_path_queries_follow_contract() -> anyhow::Result
 
     let body = project.insert_container("body", LoroText::new())?;
     body.insert(0, "Hello")?;
-
-    let tags = project.insert_container("tags", LoroList::new())?;
-    tags.push("alpha")?;
+    project
+        .insert_container("tags", LoroList::new())?
+        .push("alpha")?;
 
     let tree = doc.get_tree("tree");
     tree.enable_fractional_index(0);
@@ -341,19 +340,16 @@ fn checkout_diff_apply_diff_and_path_queries_follow_contract() -> anyhow::Result
     let v2 = doc.state_frontiers();
 
     let diff = doc.diff(&v1, &v2)?;
-    let snapshot_at_v1 = doc.export(ExportMode::snapshot_at(&v1))?;
-    let patched = LoroDoc::new();
-    patched.import(&snapshot_at_v1)?;
-    patched.apply_diff(diff.clone())?;
+    let patched = import_new(&doc.export(ExportMode::snapshot_at(&v1))?)?;
+    patched.apply_diff(diff)?;
     assert_eq!(deep_json(&patched), deep_json(&doc));
 
-    let reverted = LoroDoc::new();
-    reverted.import(&doc.export(ExportMode::Snapshot)?)?;
+    let snapshot = doc.export(ExportMode::Snapshot)?;
+    let reverted = import_new(&snapshot)?;
     reverted.revert_to(&v1)?;
     assert_eq!(deep_json(&reverted), expected_v1);
 
-    let traveler = LoroDoc::new();
-    traveler.import(&doc.export(ExportMode::Snapshot)?)?;
+    let traveler = import_new(&snapshot)?;
     traveler.checkout(&v1)?;
     assert!(traveler.is_detached());
     assert_eq!(deep_json(&traveler), expected_v1);
@@ -365,8 +361,7 @@ fn checkout_diff_apply_diff_and_path_queries_follow_contract() -> anyhow::Result
 
 #[test]
 fn state_only_shallow_since_and_updates_till_cover_export_boundaries() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(77)?;
+    let doc = peer(77);
     doc.set_change_merge_interval(0);
 
     let root = doc.get_map("root");
@@ -396,25 +391,18 @@ fn state_only_shallow_since_and_updates_till_cover_export_boundaries() -> anyhow
     let till_v1 = doc.export(ExportMode::updates_till(&v1_vv))?;
     let till_v1_meta = LoroDoc::decode_import_blob_meta(&till_v1, true)?;
     assert_eq!(till_v1_meta.partial_end_vv, v1_vv);
-    let till_v1_doc = LoroDoc::new();
-    till_v1_doc.import(&till_v1)?;
-    assert_eq!(deep_json(&till_v1_doc), v1_json);
+    assert_eq!(deep_json(&import_new(&till_v1)?), v1_json);
 
-    let latest_state_only = doc.export(ExportMode::state_only(None))?;
-    let latest_state_only_doc = LoroDoc::new();
-    latest_state_only_doc.import(&latest_state_only)?;
+    let latest_state_only_doc = import_new(&doc.export(ExportMode::state_only(None))?)?;
     assert!(latest_state_only_doc.is_shallow());
     assert_eq!(deep_json(&latest_state_only_doc), latest_json);
 
-    let owned_shallow = doc.export(ExportMode::shallow_snapshot_owned(v1.clone()))?;
-    let owned_shallow_doc = LoroDoc::new();
-    owned_shallow_doc.import(&owned_shallow)?;
+    let owned_shallow_doc =
+        import_new(&doc.export(ExportMode::shallow_snapshot_owned(v1.clone()))?)?;
     assert!(owned_shallow_doc.is_shallow());
     assert_eq!(owned_shallow_doc.shallow_since_frontiers(), v1);
 
-    let since_id = doc.export(ExportMode::shallow_snapshot_since(v1_id))?;
-    let since_id_doc = LoroDoc::new();
-    since_id_doc.import(&since_id)?;
+    let since_id_doc = import_new(&doc.export(ExportMode::shallow_snapshot_since(v1_id))?)?;
     assert_eq!(since_id_doc.shallow_since_frontiers(), v1);
     assert_eq!(deep_json(&since_id_doc), latest_json);
 
@@ -422,86 +410,68 @@ fn state_only_shallow_since_and_updates_till_cover_export_boundaries() -> anyhow
     let empty_range_meta = LoroDoc::decode_import_blob_meta(&empty_range, true)?;
     assert!(empty_range_meta.partial_start_vv.is_empty());
     assert!(empty_range_meta.partial_end_vv.is_empty());
-    let empty_doc = LoroDoc::new();
-    empty_doc.import(&empty_range)?;
-    assert_eq!(deep_json(&empty_doc), serde_json::json!({}));
+    assert_eq!(deep_json(&import_new(&empty_range)?), json!({}));
 
     Ok(())
 }
 
 #[test]
 fn updates_in_range_clamps_negative_counter_ranges() -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(92)?;
+    let source = peer(92);
     source.set_change_merge_interval(0);
 
     let text = source.get_text("text");
-    text.insert(0, "a")?;
-    source.commit();
-    text.insert(1, "b")?;
-    source.commit();
-    text.insert(2, "c")?;
-    source.commit();
+    for (idx, ch) in ["a", "b", "c"].into_iter().enumerate() {
+        text.insert(idx, ch)?;
+        source.commit();
+    }
 
-    let peer = source.peer_id();
-    let updates = source.export(ExportMode::updates_in_range(vec![IdSpan::new(
-        peer,
-        i32::MIN,
-        1,
-    )]))?;
-    let restored = LoroDoc::new();
-    restored.import(&updates)?;
-    assert_eq!(restored.get_text("text").to_string(), "a");
-
-    let updates = source.export(ExportMode::updates_in_range(vec![IdSpan::new(
-        peer,
-        i32::MIN,
-        -1,
-    )]))?;
-    let restored = LoroDoc::new();
-    restored.import(&updates)?;
-    assert_eq!(restored.get_text("text").to_string(), "");
-
-    let updates = source.export(ExportMode::updates_in_range(vec![IdSpan::new(
-        peer,
-        1,
-        i32::MIN,
-    )]))?;
-    let restored = LoroDoc::new();
-    restored.import(&updates)?;
-    assert_eq!(restored.get_text("text").to_string(), "ab");
+    let peer_id = source.peer_id();
+    for (start, end, expected) in [(i32::MIN, 1, "a"), (i32::MIN, -1, ""), (1, i32::MIN, "ab")] {
+        let updates = source.export(ExportMode::updates_in_range(vec![IdSpan::new(
+            peer_id, start, end,
+        )]))?;
+        let restored = import_new(&updates)?;
+        assert_eq!(restored.get_text("text").to_string(), expected);
+    }
 
     Ok(())
 }
 
 #[test]
 fn import_batch_reports_pending_until_dependencies_arrive() -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(63)?;
+    let source = peer(63);
     source.set_change_merge_interval(0);
 
     let text = source.get_text("text");
-    text.insert(0, "a")?;
-    source.commit();
-    text.insert(1, "b")?;
-    source.commit();
-    text.insert(2, "c")?;
-    source.commit();
+    for (idx, ch) in ["a", "b", "c"].into_iter().enumerate() {
+        text.insert(idx, ch)?;
+        source.commit();
+    }
 
-    let peer = source.peer_id();
-    let b0 = source.export(ExportMode::updates_in_range(vec![IdSpan::new(peer, 0, 1)]))?;
-    let b1 = source.export(ExportMode::updates_in_range(vec![IdSpan::new(peer, 1, 2)]))?;
-    let b2 = source.export(ExportMode::updates_in_range(vec![IdSpan::new(peer, 2, 3)]))?;
+    let peer_id = source.peer_id();
+    let b0 = source.export(ExportMode::updates_in_range(vec![IdSpan::new(
+        peer_id, 0, 1,
+    )]))?;
+    let b1 = source.export(ExportMode::updates_in_range(vec![IdSpan::new(
+        peer_id, 1, 2,
+    )]))?;
+    let b2 = source.export(ExportMode::updates_in_range(vec![IdSpan::new(
+        peer_id, 2, 3,
+    )]))?;
 
     let replay = LoroDoc::new();
-    let first = replay.import_batch(&[b2.clone()])?;
+    let first = replay.import_batch(std::slice::from_ref(&b2))?;
     assert_eq!(
-        first.pending.as_ref().and_then(|p| p.get(&peer).copied()),
+        first
+            .pending
+            .as_ref()
+            .and_then(|p| p.get(&peer_id).copied()),
         Some((2, 3))
     );
     assert_eq!(replay.get_text("text").to_string(), "");
 
-    let second = replay.import_batch(&[b0.clone(), b1.clone()])?;
+    let second = replay.import_batch(&[b0, b1])?;
     assert!(second.pending.is_none());
     assert_eq!(replay.get_text("text").to_string(), "abc");
 
@@ -510,8 +480,7 @@ fn import_batch_reports_pending_until_dependencies_arrive() -> anyhow::Result<()
 
 #[test]
 fn import_with_origin_duplicate_updates_and_batch_order_follow_contract() -> anyhow::Result<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(91)?;
+    let source = peer(91);
     source.set_change_merge_interval(0);
 
     let root = source.get_map("root");
@@ -526,17 +495,13 @@ fn import_with_origin_duplicate_updates_and_batch_order_follow_contract() -> any
     let second_updates = source.export(ExportMode::updates(&first_vv))?;
 
     let target = LoroDoc::new();
-    let origins = Arc::new(Mutex::new(Vec::<String>::new()));
-    let origins_clone = Arc::clone(&origins);
-    let _sub = target.subscribe_root(Arc::new(move |event| {
-        origins_clone.lock().unwrap().push(event.origin.to_string());
-    }));
+    let (_sub, origins) = record_origins(&target);
 
-    let pending = target.import_batch(&[second_updates.clone(), first_updates.clone()])?;
+    let pending = target.import_batch(&[second_updates, first_updates.clone()])?;
     assert!(pending.pending.is_none());
     assert_eq!(
-        target.get_deep_value().to_json_value(),
-        serde_json::json!({"root": {"title": "published", "done": true}})
+        deep_json(&target),
+        json!({"root": {"title": "published", "done": true}})
     );
     assert_eq!(
         origins.lock().unwrap().as_slice(),
@@ -552,14 +517,7 @@ fn import_with_origin_duplicate_updates_and_batch_order_follow_contract() -> any
     );
 
     let fresh = LoroDoc::new();
-    let fresh_origins = Arc::new(Mutex::new(Vec::<String>::new()));
-    let fresh_origins_clone = Arc::clone(&fresh_origins);
-    let _sub = fresh.subscribe_root(Arc::new(move |event| {
-        fresh_origins_clone
-            .lock()
-            .unwrap()
-            .push(event.origin.to_string());
-    }));
+    let (_sub, fresh_origins) = record_origins(&fresh);
     let status = fresh.import_with(&source.export(ExportMode::all_updates())?, "sync:full")?;
     assert!(status.pending.is_none());
     assert!(!status.success.is_empty());
@@ -574,8 +532,7 @@ fn import_with_origin_duplicate_updates_and_batch_order_follow_contract() -> any
 
 #[test]
 fn state_only_snapshot_at_updates_till_and_shallow_since_roundtrip() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(88)?;
+    let doc = peer(88);
     doc.set_change_merge_interval(0);
 
     let root = doc.get_map("root");
@@ -588,8 +545,7 @@ fn state_only_snapshot_at_updates_till_and_shallow_since_roundtrip() -> anyhow::
     let state_v1 = deep_json(&doc);
 
     text.insert(text.len_unicode(), " two")?;
-    let items = root.insert_container("items", LoroList::new())?;
-    items.push(1)?;
+    root.insert_container("items", LoroList::new())?.push(1)?;
     doc.commit();
     let v2 = doc.state_frontiers();
     let vv2 = doc.oplog_vv();
@@ -599,36 +555,32 @@ fn state_only_snapshot_at_updates_till_and_shallow_since_roundtrip() -> anyhow::
     doc.commit();
     let latest = deep_json(&doc);
 
-    let state_only_latest = LoroDoc::new();
-    state_only_latest.import(&doc.export(ExportMode::state_only(None))?)?;
+    let state_only_latest = import_new(&doc.export(ExportMode::state_only(None))?)?;
     assert!(state_only_latest.is_shallow());
     assert_eq!(deep_json(&state_only_latest), latest);
 
-    let state_only_v2 = LoroDoc::new();
-    state_only_v2.import(&doc.export(ExportMode::state_only(Some(&v2)))?)?;
+    let state_only_v2 = import_new(&doc.export(ExportMode::state_only(Some(&v2)))?)?;
     assert!(state_only_v2.is_shallow());
     assert_eq!(deep_json(&state_only_v2), state_v2);
     assert!(state_only_v2.checkout(&v1).is_err());
 
-    let snapshot_at_v1 = LoroDoc::new();
-    snapshot_at_v1.import(&doc.export(ExportMode::snapshot_at(&v1))?)?;
+    let snapshot_at_v1 = import_new(&doc.export(ExportMode::snapshot_at(&v1))?)?;
     assert!(!snapshot_at_v1.is_shallow());
     assert_eq!(deep_json(&snapshot_at_v1), state_v1);
     assert_eq!(snapshot_at_v1.oplog_vv(), vv1);
 
-    let updates_till_v2 = LoroDoc::new();
-    updates_till_v2.import(&doc.export(ExportMode::updates_till(&vv2))?)?;
+    let updates_till_v2 = import_new(&doc.export(ExportMode::updates_till(&vv2))?)?;
     assert_eq!(deep_json(&updates_till_v2), state_v2);
     assert_eq!(updates_till_v2.oplog_vv(), vv2);
     updates_till_v2.import(&doc.export(ExportMode::updates(&vv2))?)?;
     assert_eq!(deep_json(&updates_till_v2), latest);
 
-    let empty_updates = LoroDoc::new();
-    empty_updates.import(&doc.export(ExportMode::updates_till(&VersionVector::default()))?)?;
-    assert_eq!(deep_json(&empty_updates), serde_json::json!({}));
+    let empty_updates =
+        import_new(&doc.export(ExportMode::updates_till(&VersionVector::default()))?)?;
+    assert_eq!(deep_json(&empty_updates), json!({}));
 
-    let shallow_since_first = LoroDoc::new();
-    shallow_since_first.import(&doc.export(ExportMode::shallow_snapshot_since(ID::new(88, 0)))?)?;
+    let shallow_since_first =
+        import_new(&doc.export(ExportMode::shallow_snapshot_since(ID::new(88, 0)))?)?;
     assert!(shallow_since_first.is_shallow());
     assert_eq!(deep_json(&shallow_since_first), latest);
     assert!(shallow_since_first.shallow_since_vv().get(&88).is_some());

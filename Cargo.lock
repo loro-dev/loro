@@ -236,7 +236,7 @@ dependencies = [
  "arbitrary",
  "enum-as-inner 0.5.1",
  "flate2",
- "loro-common 1.18.0",
+ "loro-common 1.20.0",
  "rand 0.8.5",
  "serde_json",
 ]
@@ -282,15 +282,6 @@ name = "bitmaps"
 version = "3.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1d084b0137aaa901caf9f1e8b21daa6aa24d41cd806e111335541eff9683bd6"
-
-[[package]]
-name = "block-buffer"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
-dependencies = [
- "generic-array",
-]
 
 [[package]]
 name = "bumpalo"
@@ -353,7 +344,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures",
  "rand_core 0.10.1",
 ]
 
@@ -489,15 +480,6 @@ name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
-
-[[package]]
-name = "cpufeatures"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
-dependencies = [
- "libc",
-]
 
 [[package]]
 name = "cpufeatures"
@@ -650,16 +632,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
-name = "crypto-common"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bfb12502f3fc46cca1bb51ac28df9d618d813cdc3d2f25b9fe775a34af26bb3"
-dependencies = [
- "generic-array",
- "typenum",
-]
-
-[[package]]
 name = "ctor"
 version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -764,16 +736,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56254986775e3233ffa9c4d7d3faaf6d36a2c09d30b20687e9f88bc8bafc16c8"
 
 [[package]]
-name = "digest"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
-dependencies = [
- "block-buffer",
- "crypto-common",
-]
-
-[[package]]
 name = "displaydoc"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -873,7 +835,7 @@ dependencies = [
  "dev-utils",
  "ensure-cov",
  "flate2",
- "loro 1.18.0",
+ "loro 1.20.0",
  "rand 0.8.5",
  "serde_json",
  "tabled 0.15.0",
@@ -979,7 +941,7 @@ dependencies = [
  "enum_dispatch",
  "itertools 0.12.1",
  "loro 0.16.12",
- "loro 1.18.0",
+ "loro 1.20.0",
  "loro 1.8.1",
  "num_cpus",
  "pretty_assertions",
@@ -1023,25 +985,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "generic-array"
-version = "0.14.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bb6743198531e02858aeaea5398fcc883e71851fcbcb5a2f773e2fb6cb1edf2"
-dependencies = [
- "typenum",
- "version_check",
-]
-
-[[package]]
 name = "generic-btree"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "arbitrary",
- "arref",
  "heapless 0.9.1",
  "itertools 0.11.0",
  "loro-thunderdome",
- "proc-macro2",
  "rand 0.8.5",
  "rustc-hash",
 ]
@@ -1557,9 +1507,9 @@ dependencies = [
 
 [[package]]
 name = "json-float-consumer"
-version = "1.18.0"
+version = "1.19.0"
 dependencies = [
- "loro 1.18.0",
+ "loro 1.20.0",
  "serde_json",
 ]
 
@@ -1660,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "loro"
-version = "1.18.0"
+version = "1.20.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1668,13 +1618,12 @@ dependencies = [
  "ctor 0.2.9",
  "dev-utils",
  "enum-as-inner 0.6.1",
- "generic-btree",
  "hegeltest",
  "loom",
- "loro-common 1.18.0",
- "loro-delta 1.18.0",
- "loro-internal 1.18.0",
- "loro-kv-store 1.18.0",
+ "loro-common 1.20.0",
+ "loro-delta 1.20.0",
+ "loro-internal 1.20.0",
+ "loro-kv-store 1.20.0",
  "pretty_assertions",
  "rand 0.8.5",
  "rustc-hash",
@@ -1721,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "loro-common"
-version = "1.18.0"
+version = "1.20.0"
 dependencies = [
  "arbitrary",
  "enum-as-inner 0.6.1",
@@ -1764,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "loro-delta"
-version = "1.18.0"
+version = "1.20.0"
 dependencies = [
  "arrayvec",
  "color-backtrace",
@@ -1865,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "loro-internal"
-version = "1.18.0"
+version = "1.20.0"
 dependencies = [
  "append-only-bytes",
  "arbitrary",
@@ -1886,9 +1835,9 @@ dependencies = [
  "js-sys",
  "leb128",
  "loom",
- "loro-common 1.18.0",
- "loro-delta 1.18.0",
- "loro-kv-store 1.18.0",
+ "loro-common 1.20.0",
+ "loro-delta 1.20.0",
+ "loro-kv-store 1.20.0",
  "loro-rle 1.6.0",
  "loro_fractional_index 1.18.0",
  "md5",
@@ -1898,8 +1847,6 @@ dependencies = [
  "num-traits",
  "once_cell",
  "parking_lot",
- "pest",
- "pest_derive",
  "postcard",
  "pretty_assertions",
  "rand 0.8.5",
@@ -1951,13 +1898,13 @@ dependencies = [
 
 [[package]]
 name = "loro-kv-store"
-version = "1.18.0"
+version = "1.20.0"
 dependencies = [
  "bytes",
  "ctor 0.2.9",
  "dev-utils",
  "ensure-cov",
- "loro-common 1.18.0",
+ "loro-common 1.20.0",
  "lz4_flex",
  "once_cell",
  "quick_cache",
@@ -2012,26 +1959,26 @@ checksum = "3f3d053a135388e6b1df14e8af1212af5064746e9b87a06a345a7a779ee9695a"
 
 [[package]]
 name = "loro-wasm"
-version = "1.18.0"
+version = "1.20.0"
 dependencies = [
  "bytes",
  "js-sys",
- "loro-common 1.18.0",
- "loro-delta 1.18.0",
- "loro-internal 1.18.0",
+ "loro-common 1.20.0",
+ "loro-delta 1.20.0",
+ "loro-internal 1.20.0",
  "loro-rle 1.6.0",
  "parking_lot",
+ "ryu",
  "serde",
- "serde-wasm-bindgen",
  "serde_json",
- "tracing-wasm",
+ "tracing",
  "wasm-bindgen",
  "wasm-bindgen-derive",
 ]
 
 [[package]]
 name = "loro-wasm-tools"
-version = "1.18.0"
+version = "1.19.0"
 dependencies = [
  "anyhow",
  "clap 4.5.47",
@@ -2347,49 +2294,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "pest"
-version = "2.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "989e7521a040efde50c3ab6bbadafbe15ab6dc042686926be59ac35d74607df4"
-dependencies = [
- "memchr",
- "ucd-trie",
-]
-
-[[package]]
-name = "pest_derive"
-version = "2.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "187da9a3030dbafabbbfb20cb323b976dc7b7ce91fcd84f2f74d6e31d378e2de"
-dependencies = [
- "pest",
- "pest_generator",
-]
-
-[[package]]
-name = "pest_generator"
-version = "2.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49b401d98f5757ebe97a26085998d6c0eecec4995cad6ab7fc30ffdf4b052843"
-dependencies = [
- "pest",
- "pest_meta",
- "proc-macro2",
- "quote",
- "syn 2.0.106",
-]
-
-[[package]]
-name = "pest_meta"
-version = "2.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72f27a2cfee9f9039c4d86faa5af122a0ac3851441a34865b8a043b46be0065a"
-dependencies = [
- "pest",
- "sha2",
-]
 
 [[package]]
 name = "phf_shared"
@@ -2877,17 +2781,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde-wasm-bindgen"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
-dependencies = [
- "js-sys",
- "serde",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "serde_columnar"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2977,17 +2870,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.106",
-]
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest",
 ]
 
 [[package]]
@@ -3391,17 +3273,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tracing-wasm"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4575c663a174420fa2d78f4108ff68f65bf2fbb7dd89f33749b6e826b3626e07"
-dependencies = [
- "tracing",
- "tracing-subscriber",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "twox-hash"
 version = "1.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3422,12 +3293,6 @@ name = "typenum"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1dccffe3ce07af9386bfd29e80c0ab1a8205a2fc34e4bcd40364df902cfa8f3f"
-
-[[package]]
-name = "ucd-trie"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2896d95c02a80c6d6a5d6e953d479f5ddf2dfdb6a244441010e373ac0fb88971"
 
 [[package]]
 name = "unarray"

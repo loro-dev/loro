@@ -1,41 +1,128 @@
-use std::borrow::Cow;
+mod common;
 
-use loro_internal::{
-    cursor::PosType, handler::UpdateOptions, loro::ExportMode, LoroDoc, UndoManager,
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 
-#[test]
-fn consecutive_noops_consume_one_item_and_notify_once() {
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
+use common::{doc, export_all, snapshot_of};
+use loro_internal::{
+    cursor::{PosType, Side},
+    handler::{TextHandler, UpdateOptions},
+    loro::ExportMode,
+    undo::{UndoItemMeta, UndoOrRedo},
+    CounterSpan, LoroDoc, UndoManager,
+};
 
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
-    let undo = UndoManager::new(&doc);
+fn undo_zero(doc: &LoroDoc) -> UndoManager {
+    let undo = UndoManager::new(doc);
     undo.set_merge_interval(0);
+    undo
+}
+
+fn undo_with_pops(doc: &LoroDoc) -> (UndoManager, Arc<AtomicUsize>) {
+    let undo = undo_zero(doc);
     let pops = Arc::new(AtomicUsize::new(0));
     let popped = pops.clone();
     undo.set_on_pop(Some(Box::new(move |_, _, _| {
         popped.fetch_add(1, Ordering::Relaxed);
     })));
+    (undo, pops)
+}
+
+fn remote_delete_text_prefix(doc: &LoroDoc, peer: u64, len: usize) {
+    let other = LoroDoc::from_snapshot(&snapshot_of(doc)).unwrap();
+    other.set_peer_id(peer).unwrap();
+    other
+        .get_text("text")
+        .delete(0, len, PosType::Unicode)
+        .unwrap();
+    doc.import(&export_all(&other)).unwrap();
+}
+
+fn update_commit(doc: &LoroDoc, text: &TextHandler, content: &str) {
+    text.update(content, UpdateOptions::default()).unwrap();
+    doc.commit_then_renew();
+}
+
+fn insert_chars(doc: &LoroDoc, text: &TextHandler, start_pos: usize, chars: &[&str]) {
+    for (offset, ch) in chars.iter().enumerate() {
+        text.insert(start_pos + offset, ch, PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+    }
+}
+
+fn remote_snapshot_update_in(doc: &LoroDoc, container: &str, value: &str) -> Vec<u8> {
+    let doc2 = LoroDoc::from_snapshot(&snapshot_of(doc)).unwrap();
+    let vv = doc2.state_vv();
+    update_commit(&doc2, &doc2.get_text(container), value);
+    doc2.export(ExportMode::updates(&vv)).unwrap()
+}
+
+fn setup_hello_world_after_undo() -> (LoroDoc, TextHandler, UndoManager) {
+    let doc = LoroDoc::new();
+    let undo_manager = UndoManager::new(&doc);
+    let text = doc.get_text("text");
+    update_commit(&doc, &text, "hello");
+    update_commit(&doc, &text, "hello world");
+
+    undo_manager.undo().unwrap();
+    assert_eq!(text.to_string(), "hello");
+    assert!(undo_manager.can_redo(), "should be able to redo");
+    assert!(undo_manager.can_undo(), "should be able to undo");
+    (doc, text, undo_manager)
+}
+
+/// Items that remote edits left with no effect are skipped by the undo call
+/// that meets them, without a pop callback, and the call performs the first
+/// item that has an effect (context/undo-history-boundaries.md, "Dead steps
+/// are skipped"). Nothing happens to them before that.
+#[test]
+fn dead_items_are_skipped_without_pop_callbacks() {
+    let doc = doc(1);
+    let (undo, pops) = undo_with_pops(&doc);
     doc.get_map("map").insert("prior", 42).unwrap();
     doc.commit_then_renew();
     let text = doc.get_text("text");
-    text.insert(0, "a", PosType::Unicode).unwrap();
-    doc.commit_then_renew();
-    text.insert(1, "b", PosType::Unicode).unwrap();
-    doc.commit_then_renew();
+    insert_chars(&doc, &text, 0, &["a", "b"]);
 
-    let other = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
-    other.set_peer_id(2).unwrap();
-    other
-        .get_text("text")
-        .delete(0, 2, PosType::Unicode)
-        .unwrap();
-    doc.import(&other.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    remote_delete_text_prefix(&doc, 2, 2);
+    let before = doc.get_deep_value();
+    assert_eq!(undo.undo_count(), 3);
+    assert_eq!(pops.load(Ordering::Relaxed), 0);
+
+    // One call skips both text items and undoes the map edit.
+    assert!(undo.undo().unwrap());
+    assert!(doc.get_map("map").get("prior").is_none());
+    assert_eq!(pops.load(Ordering::Relaxed), 1);
+    assert!(!undo.can_undo());
+    assert_eq!(undo.redo_count(), 1);
+    assert!(!undo.undo().unwrap());
+    assert_eq!(pops.load(Ordering::Relaxed), 1);
+    assert!(undo.redo().unwrap());
+    assert_eq!(doc.get_deep_value(), before);
+}
+
+/// Items that cannot be judged without reading history are never skipped:
+/// each undo performs one of them, with one pop callback, also when it
+/// writes nothing (text marks are not recorded).
+#[test]
+fn consecutive_noops_consume_one_item_and_notify_once() {
+    let doc = doc(1);
+    let text = doc.get_text("text");
+    text.insert(0, "ab", PosType::Unicode).unwrap();
+    doc.commit_then_renew();
+    let (undo, pops) = undo_with_pops(&doc);
+    doc.get_map("map").insert("prior", 42).unwrap();
+    doc.commit_then_renew();
+    for pos in 0..2 {
+        text.mark(pos, pos + 1, "bold", true.into(), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+    }
+
+    remote_delete_text_prefix(&doc, 2, 2);
     let before = doc.get_deep_value();
     assert_eq!(undo.undo_count(), 3);
     for remaining in [2, 1] {
@@ -56,14 +143,8 @@ fn consecutive_noops_consume_one_item_and_notify_once() {
 
 #[test]
 fn top_span_identifies_the_pushed_item_at_the_stack_limit() {
-    use std::sync::{Arc, Mutex};
-
-    use loro_internal::{undo::UndoOrRedo, CounterSpan};
-
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
-    let undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
+    let doc = doc(1);
+    let undo = undo_zero(&doc);
     undo.set_max_undo_steps(3);
     let pushed = Arc::new(Mutex::new(Vec::<(UndoOrRedo, CounterSpan)>::new()));
     let record = pushed.clone();
@@ -108,13 +189,10 @@ fn test_basic_undo_group_checkpoint() {
     let undo_manager = UndoManager::new(&doc);
     let text = doc.get_text("text");
 
-    text.update("0", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
+    update_commit(&doc, &text, "0");
     undo_manager.group_start().unwrap();
-    text.update("1", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
-    text.update("12", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
+    update_commit(&doc, &text, "1");
+    update_commit(&doc, &text, "12");
     undo_manager.group_end();
     undo_manager.undo().unwrap();
     assert_eq!(
@@ -135,17 +213,13 @@ fn test_undo_group_survives_peer_id_change() {
     let doc = LoroDoc::new();
     doc.set_peer_id(1).unwrap();
     let text = doc.get_text("text");
-    text.update("x", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
+    update_commit(&doc, &text, "x");
 
-    let undo_manager = UndoManager::new(&doc);
-    undo_manager.set_merge_interval(0);
+    let undo_manager = undo_zero(&doc);
     undo_manager.group_start().unwrap();
     doc.set_peer_id(2).unwrap();
-    text.update("xa", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
-    text.update("xab", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
+    update_commit(&doc, &text, "xa");
+    update_commit(&doc, &text, "xab");
     undo_manager.group_end();
 
     undo_manager.undo().unwrap();
@@ -160,7 +234,6 @@ fn test_undo_group_survives_peer_id_change() {
 #[test]
 fn test_invalid_nested_group() {
     let doc = LoroDoc::new();
-
     let undo_manager = UndoManager::new(&doc);
 
     assert!(
@@ -184,41 +257,15 @@ fn test_simulate_intersecting_remote_undo() {
     let undo_manager = UndoManager::new(&doc);
     let text = doc.get_text("text");
     undo_manager.group_start().unwrap();
-    println!("pushing 1");
-    text.update("1", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
-    println!("pushing 2");
-    text.update("12", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
+    update_commit(&doc, &text, "1");
+    update_commit(&doc, &text, "12");
 
-    // At this point, the doc has state of "12" in the "text" container
-
-    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-    let doc2 = LoroDoc::from_snapshot(&snapshot).unwrap();
-    let text2 = doc2.get_text("text");
-    let vv = doc2.state_vv();
-    text2.update("123", UpdateOptions::default()).unwrap();
-    doc2.commit_then_renew();
-
-    let update = doc2
-        .export(ExportMode::Updates {
-            from: Cow::Borrowed(&vv),
-        })
-        .unwrap();
-
-    println!("importing 3");
+    let update = remote_snapshot_update_in(&doc, "text", "123");
     doc.import(&update).unwrap();
 
-    // At this point, the doc has state of "123" in the "text" container
-
-    text.update("1234", UpdateOptions::default()).unwrap();
-    println!("pushing 4");
-    doc.commit_then_renew();
-    println!("ending group");
+    update_commit(&doc, &text, "1234");
     undo_manager.group_end();
-
     undo_manager.undo().unwrap();
-
     assert_eq!(text.to_string(), "123");
 }
 
@@ -228,33 +275,15 @@ fn test_simulate_non_intersecting_remote_undo() {
     let undo_manager = UndoManager::new(&doc);
     let text = doc.get_text("text");
     undo_manager.group_start().unwrap();
-    text.update("1", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
-    text.update("12", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
-    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-    // At the point the first doc has state of "12" in the "text" container
+    update_commit(&doc, &text, "1");
+    update_commit(&doc, &text, "12");
 
-    // Doc 2 makes changes to a separate container
-    // The doc 2 has state of "123" in the "text2" container
-    let doc2 = LoroDoc::from_snapshot(&snapshot).unwrap();
-    let text2 = doc2.get_text("text2");
-    let vv = doc2.state_vv();
-    text2.update("123", UpdateOptions::default()).unwrap();
-    doc2.commit_then_renew();
-    let update = doc2
-        .export(ExportMode::Updates {
-            from: Cow::Borrowed(&vv),
-        })
-        .unwrap();
+    let update = remote_snapshot_update_in(&doc, "text2", "123");
     doc.import(&update).unwrap();
 
-    text.update("123", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
+    update_commit(&doc, &text, "123");
     undo_manager.group_end();
-
     undo_manager.undo().unwrap();
-
     assert_eq!(text.to_string(), "");
 }
 
@@ -266,91 +295,55 @@ fn test_undo_group_start_with_remote_ops() {
     doc.get_text("text")
         .insert(0, "hi", PosType::Unicode)
         .unwrap();
-    doc2.import(&doc.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    doc2.import(&snapshot_of(&doc)).unwrap();
     doc2.get_text("text")
         .insert(0, "test", PosType::Unicode)
         .unwrap();
-    doc.import(&doc2.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    doc.import(&snapshot_of(&doc2)).unwrap();
     undo_manager.group_start().unwrap();
     doc.get_text("text")
         .insert(0, "t", PosType::Unicode)
         .unwrap();
-    undo_manager.undo().unwrap();
-    assert_eq!(doc.get_text("text").to_string(), "testhi");
-    undo_manager.undo().unwrap();
-    assert_eq!(doc.get_text("text").to_string(), "test");
-    undo_manager.redo().unwrap();
-    assert_eq!(doc.get_text("text").to_string(), "testhi");
-    undo_manager.redo().unwrap();
-    assert_eq!(doc.get_text("text").to_string(), "ttesthi");
-    undo_manager.undo().unwrap();
-    assert_eq!(doc.get_text("text").to_string(), "testhi");
-    undo_manager.undo().unwrap();
-    assert_eq!(doc.get_text("text").to_string(), "test");
+
+    for (is_undo, expected) in [
+        (true, "testhi"),
+        (true, "test"),
+        (false, "testhi"),
+        (false, "ttesthi"),
+        (true, "testhi"),
+        (true, "test"),
+    ] {
+        if is_undo {
+            undo_manager.undo().unwrap();
+        } else {
+            undo_manager.redo().unwrap();
+        }
+        assert_eq!(doc.get_text("text").to_string(), expected);
+    }
 }
 
 #[test]
 fn test_clear_redo() {
-    let doc = LoroDoc::new();
-    let undo_manager = UndoManager::new(&doc);
-    let text = doc.get_text("text");
-
-    // Make some edits
-    text.update("hello", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
-    text.update("hello world", UpdateOptions::default())
-        .unwrap();
-    doc.commit_then_renew();
-
-    // Undo to create redo stack
-    undo_manager.undo().unwrap();
-    assert_eq!(text.to_string(), "hello");
-    assert!(undo_manager.can_redo(), "should be able to redo");
-    assert!(undo_manager.can_undo(), "should be able to undo");
-
-    // Clear only redo stack
+    let (_doc, text, undo_manager) = setup_hello_world_after_undo();
     undo_manager.clear_redo();
     assert!(!undo_manager.can_redo(), "redo stack should be empty");
     assert!(
         undo_manager.can_undo(),
         "undo stack should still have items"
     );
-
-    // Verify undo still works
     undo_manager.undo().unwrap();
     assert_eq!(text.to_string(), "");
 }
 
 #[test]
 fn test_clear_undo() {
-    let doc = LoroDoc::new();
-    let undo_manager = UndoManager::new(&doc);
-    let text = doc.get_text("text");
-
-    // Make some edits
-    text.update("hello", UpdateOptions::default()).unwrap();
-    doc.commit_then_renew();
-    text.update("hello world", UpdateOptions::default())
-        .unwrap();
-    doc.commit_then_renew();
-
-    // Undo to create redo stack
-    undo_manager.undo().unwrap();
-    assert_eq!(text.to_string(), "hello");
-    assert!(undo_manager.can_redo(), "should be able to redo");
-    assert!(undo_manager.can_undo(), "should be able to undo");
-
-    // Clear only undo stack
+    let (_doc, text, undo_manager) = setup_hello_world_after_undo();
     undo_manager.clear_undo();
     assert!(
         undo_manager.can_redo(),
         "redo stack should still have items"
     );
     assert!(!undo_manager.can_undo(), "undo stack should be empty");
-
-    // Verify redo still works
     undo_manager.redo().unwrap();
     assert_eq!(text.to_string(), "hello world");
 }
@@ -359,12 +352,8 @@ fn test_clear_undo() {
 fn redo_respects_reduced_undo_limit() {
     let doc = LoroDoc::new_auto_commit();
     let text = doc.get_text("text");
-    let undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
-    for (i, ch) in ["a", "b"].into_iter().enumerate() {
-        text.insert(i, ch, PosType::Unicode).unwrap();
-        doc.commit_then_renew();
-    }
+    let undo = undo_zero(&doc);
+    insert_chars(&doc, &text, 0, &["a", "b"]);
     assert!(undo.undo().unwrap());
     undo.set_max_undo_steps(1);
     assert!(undo.redo().unwrap());
@@ -376,25 +365,16 @@ fn redo_respects_reduced_undo_limit() {
 
 #[test]
 fn shrinking_undo_limit_preserves_latest_metadata() {
-    use std::sync::{Arc, Mutex};
-
-    use loro_internal::{
-        cursor::Side,
-        undo::{UndoItemMeta, UndoOrRedo},
-    };
-
     let doc = LoroDoc::new_auto_commit();
     let text = doc.get_text("text");
-    let undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
+    let undo = undo_zero(&doc);
     let cursor_text = text.clone();
-    let mut_id = Arc::new(Mutex::new(0i32));
-    let id = mut_id.clone();
+    let id = Arc::new(Mutex::new(0i32));
     undo.set_on_push(Some(Box::new(move |_, _, _| {
-        let mut id = id.lock().unwrap();
-        *id += 1;
+        let mut guard = id.lock().unwrap();
+        *guard += 1;
         let mut meta = UndoItemMeta::new();
-        meta.set_value((*id).into());
+        meta.set_value((*guard).into());
         meta.add_cursor(&cursor_text.get_cursor(0, Side::Left).unwrap());
         meta
     })));
@@ -405,10 +385,7 @@ fn shrinking_undo_limit_preserves_latest_metadata() {
         assert_eq!(meta.cursors[0].pos.pos, 0);
         record.lock().unwrap().push((kind, meta.value));
     })));
-    for i in 0..3 {
-        text.insert(i, "x", PosType::Unicode).unwrap();
-        doc.commit_then_renew();
-    }
+    insert_chars(&doc, &text, 0, &["x", "x", "x"]);
     undo.set_max_undo_steps(1);
     assert_eq!(undo.undo_count(), 1);
     assert!(popped.lock().unwrap().is_empty());
@@ -418,9 +395,11 @@ fn shrinking_undo_limit_preserves_latest_metadata() {
     assert!(undo.undo().unwrap());
     let popped = popped.lock().unwrap();
     assert_eq!(popped.len(), 3);
-    for ((kind, value), (is_undo, id)) in popped.iter().zip([(true, 3), (false, 4), (true, 5)]) {
+    for ((kind, value), (is_undo, expected_id)) in
+        popped.iter().zip([(true, 3), (false, 4), (true, 5)])
+    {
         assert_eq!(matches!(kind, UndoOrRedo::Undo), is_undo);
-        assert_eq!(*value, id.into());
+        assert_eq!(*value, expected_id.into());
     }
 }
 
@@ -428,12 +407,8 @@ fn shrinking_undo_limit_preserves_latest_metadata() {
 fn zero_undo_limit_discards_existing_and_redone_items() {
     let doc = LoroDoc::new_auto_commit();
     let text = doc.get_text("text");
-    let undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
-    for i in 0..3 {
-        text.insert(i, "x", PosType::Unicode).unwrap();
-        doc.commit_then_renew();
-    }
+    let undo = undo_zero(&doc);
+    insert_chars(&doc, &text, 0, &["x", "x", "x"]);
     assert!(undo.undo().unwrap());
     undo.set_max_undo_steps(0);
     assert_eq!(undo.undo_count(), 0);

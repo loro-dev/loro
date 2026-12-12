@@ -267,7 +267,7 @@ fn handle_lack_on_path_to_leaf<B: BTreeTrait>(tree: &mut BTree<B>, leaf: ArenaIn
         lack_count = 0;
         let path = tree.get_path(leaf);
         for i in 1..path.len() - 1 {
-            let Some(node) = tree.in_nodes.get(path[i].arena.unwrap_internal()) else {
+            let Some(node) = tree.internal.in_nodes.get(path[i].arena.unwrap_internal()) else {
                 unreachable!()
             };
             let is_lack = node.is_lack();

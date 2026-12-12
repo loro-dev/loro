@@ -1,8 +1,4 @@
-use std::{
-    collections::{hash_map::Entry, BTreeMap},
-    ops::Deref,
-    sync::Arc,
-};
+use std::{ops::Deref, sync::Arc};
 
 use crate::{
     change::Change,
@@ -12,11 +8,10 @@ use crate::{
     OpLog, VersionVector,
 };
 use loro_common::{
-    Counter, CounterSpan, HasCounterSpan, HasIdSpan, IdSpan, LoroEncodeError, LoroError,
-    LoroResult, MemoryLimitKind, PeerID, ID,
+    Counter, CounterSpan, FxHashMap, HasCounterSpan, HasIdSpan, HashMapEntry, IdSpan,
+    LoroEncodeError, LoroError, LoroResult, MemoryLimitKind, OrderedMap, PeerID, ID,
 };
 use rle::{HasLength, Sliceable};
-use rustc_hash::FxHashMap;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PendingChange {
@@ -24,15 +19,23 @@ pub(crate) struct PendingChange {
     // the DAG. Resolve it when the change can be applied.
     pub(crate) change: Change,
     pub(crate) estimated_bytes: usize,
+    /// True when this change does not directly depend on its own-peer predecessor
+    /// (`counter > 0 && !deps.contains(id.inc(-1))`), so arriving history could
+    /// still resolve its transitive causal graph and require re-checking its
+    /// predecessor inclusion in `check_changes_include_predecessors`.
+    pub(crate) predecessor_needs_recheck: bool,
 }
 
 impl PendingChange {
     #[inline]
     pub(crate) fn new(change: Change) -> Self {
         let estimated_bytes = change_estimated_bytes(&change);
+        let predecessor_needs_recheck =
+            change.id.counter > 0 && !change.deps.iter().any(|dep| dep == change.id.inc(-1));
         Self {
             change,
             estimated_bytes,
+            predecessor_needs_recheck,
         }
     }
 }
@@ -47,7 +50,7 @@ impl Deref for PendingChange {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct PendingChanges {
-    changes: FxHashMap<PeerID, BTreeMap<Counter, Vec<PendingChange>>>,
+    changes: FxHashMap<PeerID, OrderedMap<Counter, Vec<PendingChange>>>,
     /// Which parked change holds each parked op id, because `changes` is keyed by the
     /// dep a change waits for. The first change to park an id holds it: imports that
     /// overlap it were compared with it, so one holder per id is enough. Dropped once
@@ -66,6 +69,7 @@ pub(crate) struct PendingChanges {
     /// lowered, except by rollback.
     awaited: FxHashMap<PeerID, Counter>,
     used_bytes: usize,
+    unresolved_predecessor_count: usize,
 }
 
 fn change_estimated_bytes(change: &Change) -> usize {
@@ -86,7 +90,7 @@ fn change_estimated_bytes(change: &Change) -> usize {
 /// claimed it first.
 #[derive(Debug, Clone)]
 pub(super) struct ClaimedSpans<C> {
-    spans: BTreeMap<Counter, Claim<C>>,
+    spans: OrderedMap<Counter, Claim<C>>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +102,7 @@ struct Claim<C> {
 impl<C> Default for ClaimedSpans<C> {
     fn default() -> Self {
         Self {
-            spans: BTreeMap::new(),
+            spans: OrderedMap::new(),
         }
     }
 }
@@ -156,7 +160,9 @@ impl PendingChanges {
                 changes.push(change.slice(offset, (claim.end - change.id.counter) as usize));
             }
         }
-        changes.sort_by_key(|change| (change.id.peer, change.id.counter));
+        loro_common::compact_sort::sort_by_key(&mut changes, |change| {
+            (change.id.peer, change.id.counter)
+        });
         changes
     }
 
@@ -173,7 +179,7 @@ impl PendingChanges {
             .flatten()
             .map(|change| &**change)
             .collect();
-        pending.sort_by_key(|change| {
+        loro_common::compact_sort::sort_by_key(&mut pending, |change| {
             (
                 change.id.peer,
                 change.id.counter,
@@ -251,6 +257,11 @@ impl PendingChanges {
         self.changes.is_empty()
     }
 
+    #[inline]
+    pub(super) fn unresolved_predecessor_count(&self) -> usize {
+        self.unresolved_predecessor_count
+    }
+
     pub(crate) fn used_bytes(&self) -> usize {
         self.used_bytes
     }
@@ -268,12 +279,68 @@ impl PendingChanges {
             .any(|existing| existing.id == change.id && existing.atom_len() == len)
     }
 
-    fn recompute_used_bytes(&mut self) {
+    fn push_slot(&mut self, missing_dep: ID, change: PendingChange) -> Option<usize> {
+        let delta = change.estimated_bytes;
+        let needs_recheck = change.predecessor_needs_recheck;
+        let tree = self.changes.entry(missing_dep.peer).or_default();
+        let pre_len = tree.get(&missing_dep.counter).map(Vec::len);
+        tree.entry(missing_dep.counter).or_default().push(change);
+        self.used_bytes = self.used_bytes.saturating_add(delta);
+        if needs_recheck {
+            self.unresolved_predecessor_count += 1;
+        }
+        pre_len
+    }
+
+    fn take_slots_below(
+        &mut self,
+        peer: PeerID,
+        upper_excl: Counter,
+        mut rollback: Option<&mut PendingChangesRollback>,
+    ) -> Vec<Vec<PendingChange>> {
+        let Some(tree) = self.changes.get_mut(&peer) else {
+            return Vec::new();
+        };
+        let to_remove: Vec<Counter> = tree.range(0..upper_excl).map(|(&cnt, _)| cnt).collect();
+        if to_remove.is_empty() {
+            return Vec::new();
+        }
+        let mut pending_set = Vec::with_capacity(to_remove.len());
+        for cnt in to_remove {
+            let slot = tree.remove(&cnt).unwrap();
+            let mut removed_bytes = 0usize;
+            let mut removed_unresolved = 0usize;
+            for c in &slot {
+                removed_bytes = removed_bytes.saturating_add(c.estimated_bytes);
+                if c.predecessor_needs_recheck {
+                    removed_unresolved += 1;
+                }
+            }
+            self.used_bytes = self.used_bytes.saturating_sub(removed_bytes);
+            self.unresolved_predecessor_count = self
+                .unresolved_predecessor_count
+                .saturating_sub(removed_unresolved);
+            if let Some(rb) = rollback.as_deref_mut() {
+                rb.record_removed(peer, cnt, &slot);
+            }
+            pending_set.push(slot);
+        }
+        if tree.is_empty() {
+            self.changes.remove(&peer);
+        }
+        pending_set
+    }
+
+    fn recompute_bookkeeping(&mut self) {
         let mut total = 0usize;
+        let mut unresolved = 0usize;
         for tree in self.changes.values() {
             for slot in tree.values() {
                 for pc in slot {
                     total = total.saturating_add(pc.estimated_bytes);
+                    if pc.predecessor_needs_recheck {
+                        unresolved += 1;
+                    }
                 }
             }
         }
@@ -281,6 +348,7 @@ impl PendingChanges {
             total = total.saturating_add(spans.spans.len().saturating_mul(64));
         }
         self.used_bytes = total;
+        self.unresolved_predecessor_count = unresolved;
     }
 
     /// The claimed spans of `peer` overlapping `start..end`, in order, each with the
@@ -388,11 +456,6 @@ impl PendingChanges {
         }
     }
 
-    /// Number of changes parked under `[peer][counter]`, or `None` if nothing is.
-    fn slot_len(&self, peer: PeerID, counter: Counter) -> Option<usize> {
-        Some(self.changes.get(&peer)?.get(&counter)?.len())
-    }
-
     pub(crate) fn version_range(&self) -> VersionRange {
         let mut range = VersionRange::default();
         for tree in self.changes.values() {
@@ -488,10 +551,10 @@ impl PendingChangesRollback {
     /// Record the slot while `[peer][counter]` is removed wholesale.
     fn record_removed(&mut self, peer: PeerID, counter: Counter, removed: &[PendingChange]) {
         match self.slots.entry((peer, counter)) {
-            Entry::Vacant(e) => {
+            HashMapEntry::Vacant(e) => {
                 e.insert(PendingSlot::Restore(removed.to_vec()));
             }
-            Entry::Occupied(mut e) => {
+            HashMapEntry::Occupied(mut e) => {
                 // `Absent` stays absent (nothing here predates the scope) and
                 // `Restore` already holds the pre-scope content. Only `Truncate`
                 // has to materialize, and just the prefix it was pointing at:
@@ -561,31 +624,33 @@ impl PendingChangesRollback {
                 }
             }
         }
-        pending_changes.recompute_used_bytes();
+        pending_changes.recompute_bookkeeping();
     }
 }
 
 impl OpLog {
     fn push_pending_change_unchecked(&mut self, missing_dep: ID, change: PendingChange) {
-        let Self {
-            pending_changes,
-            import_rollback,
-            ..
-        } = self;
-        let delta = change.estimated_bytes;
-        if let Some(rollback) = import_rollback.as_mut() {
-            let pre_len = pending_changes.slot_len(missing_dep.peer, missing_dep.counter);
+        let pre_len = self.pending_changes.push_slot(missing_dep, change);
+        if let Some(rollback) = self.import_rollback.as_mut() {
             rollback.pending.record_added(missing_dep, pre_len);
         }
+    }
 
-        pending_changes
-            .changes
-            .entry(missing_dep.peer)
-            .or_default()
-            .entry(missing_dep.counter)
-            .or_default()
-            .push(change);
-        pending_changes.used_bytes = pending_changes.used_bytes.saturating_add(delta);
+    fn check_pending_pool_quota(&self, change: &PendingChange) -> LoroResult<()> {
+        if let Some(limit) = self.max_pending_bytes {
+            let projected = self
+                .pending_changes
+                .used_bytes
+                .saturating_add(change.estimated_bytes);
+            if projected > limit {
+                return Err(LoroError::memory_limit_exceeded(
+                    MemoryLimitKind::PendingPool,
+                    projected,
+                    limit,
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn push_pending_change(
@@ -598,19 +663,7 @@ impl OpLog {
             return Ok(());
         }
         if enforce_quota {
-            if let Some(limit) = self.max_pending_bytes {
-                let projected = self
-                    .pending_changes
-                    .used_bytes
-                    .saturating_add(change.estimated_bytes);
-                if projected > limit {
-                    return Err(LoroError::memory_limit_exceeded(
-                        MemoryLimitKind::PendingPool,
-                        projected,
-                        limit,
-                    ));
-                }
-            }
+            self.check_pending_pool_quota(&change)?;
         }
         self.push_pending_change_unchecked(missing_dep, change);
         Ok(())
@@ -640,19 +693,7 @@ impl OpLog {
                     let local_change = PendingChange::new(change);
                     let is_dup = self.pending_changes.has_in_slot(miss_dep, &local_change);
                     if !is_dup {
-                        if let Some(limit) = self.max_pending_bytes {
-                            let projected = self
-                                .pending_changes
-                                .used_bytes
-                                .saturating_add(local_change.estimated_bytes);
-                            if projected > limit {
-                                return Err(LoroError::memory_limit_exceeded(
-                                    MemoryLimitKind::PendingPool,
-                                    projected,
-                                    limit,
-                                ));
-                            }
-                        }
+                        self.check_pending_pool_quota(&local_change)?;
                     }
                     let rollback = self.import_rollback.as_mut().map(|r| &mut r.pending);
                     self.pending_changes.claim(&local_change, rollback);
@@ -715,36 +756,23 @@ impl OpLog {
         let mut dropped_trimmed = false;
         while let Some(id) = new_ids.pop() {
             let known_end = self.vv().get(&id.peer).copied().unwrap_or(0);
+            if known_end <= 0 {
+                continue;
+            }
             let rollback = self.import_rollback.as_mut().map(|r| &mut r.pending);
             self.pending_changes
                 .release_claims_below(id.peer, known_end, rollback);
-            let Some(tree) = self.pending_changes.changes.get_mut(&id.peer) else {
+            let upper_excl = known_end.min(id.counter.saturating_add(1));
+            if upper_excl <= 0 {
                 continue;
-            };
-
-            let mut to_remove = Vec::new();
-            for (cnt, _) in tree.range_mut(0..=id.counter) {
-                to_remove.push(*cnt);
             }
-
-            let mut pending_set = Vec::with_capacity(to_remove.len());
-            for cnt in to_remove {
-                let pending_changes = tree.remove(&cnt).unwrap();
-                let removed_bytes: usize = pending_changes.iter().map(|c| c.estimated_bytes).sum();
-                self.pending_changes.used_bytes = self
-                    .pending_changes
-                    .used_bytes
-                    .saturating_sub(removed_bytes);
-                if let Some(rollback) = self.import_rollback.as_mut() {
-                    rollback
-                        .pending
-                        .record_removed(id.peer, cnt, &pending_changes);
-                }
-                pending_set.push(pending_changes);
-            }
-
-            if tree.is_empty() {
-                self.pending_changes.changes.remove(&id.peer);
+            let pending_set = self.pending_changes.take_slots_below(
+                id.peer,
+                upper_excl,
+                self.import_rollback.as_mut().map(|r| &mut r.pending),
+            );
+            if pending_set.is_empty() {
+                continue;
             }
 
             for pending_changes in pending_set {
@@ -847,14 +875,47 @@ fn remote_change_apply_state(
 
 #[cfg(test)]
 mod test {
+    use crate::tests::peer;
     use crate::{cursor::PosType, loro::ExportMode, LoroDoc, ToJson, VersionVector};
+
+    fn clone_via_snapshot(doc: &LoroDoc) -> LoroDoc {
+        let restored = LoroDoc::new_auto_commit();
+        restored
+            .import(&doc.export(ExportMode::Snapshot).unwrap())
+            .unwrap();
+        restored
+    }
+
+    fn setup_two_map_ops_with_tampered_lamport(
+        lamport: u32,
+    ) -> (
+        LoroDoc,
+        Vec<u8>,
+        crate::encoding::json_schema::json::JsonSchema,
+    ) {
+        let source = peer(1);
+        source.get_map("map").insert("a", true).unwrap();
+        let a = source.export(ExportMode::all_updates()).unwrap();
+        let before_b = source.oplog_vv();
+        source.get_map("map").insert("b", true).unwrap();
+        let _ = source.export(ExportMode::all_updates()).unwrap();
+        let mut json = source
+            .export_json_updates(&before_b, &source.oplog_vv(), false)
+            .unwrap();
+        json.changes[0].lamport = lamport;
+        (source, a, json)
+    }
+
+    fn assert_unlocked_matches(doc: &LoroDoc, expected: &LoroDoc) {
+        assert_eq!(doc.get_deep_value(), expected.get_deep_value());
+        assert_eq!(doc.oplog_vv(), expected.oplog_vv());
+    }
 
     #[test]
     fn pending_export_deduplicates_overlapping_slots_in_every_import_order() {
         use loro_common::{HasCounterSpan, IdSpan};
 
-        let source = LoroDoc::new_auto_commit();
-        source.set_peer_id(1).unwrap();
+        let source = peer(1);
         source
             .get_text("text")
             .insert(0, "ABCDEFG", PosType::Unicode)
@@ -929,10 +990,7 @@ mod test {
             }
             assert_eq!(block_count, 3);
 
-            let restored = LoroDoc::new_auto_commit();
-            restored
-                .import(&doc.export(ExportMode::Snapshot).unwrap())
-                .unwrap();
+            let restored = clone_via_snapshot(&doc);
             let status = restored.import(&pending).unwrap();
             assert!(status.success.is_empty());
             assert!(status.pending.is_some());
@@ -952,8 +1010,7 @@ mod test {
     fn pending_export_does_not_bypass_conflicting_history_rejection() {
         use loro_common::{IdSpan, LoroError, ID};
 
-        let source = LoroDoc::new_auto_commit();
-        source.set_peer_id(1).unwrap();
+        let source = peer(1);
         for key in ["a", "b", "c"] {
             source.get_map("map").insert(key, true).unwrap();
         }
@@ -988,24 +1045,11 @@ mod test {
 
     #[test]
     fn pending_export_preserves_unresolved_input_lamport() {
-        let source = LoroDoc::new_auto_commit();
-        source.set_peer_id(1).unwrap();
-        source.get_map("map").insert("a", true).unwrap();
-        let a = source.export(ExportMode::all_updates()).unwrap();
-        let before_b = source.oplog_vv();
-        source.get_map("map").insert("b", true).unwrap();
-        let _ = source.export(ExportMode::all_updates()).unwrap();
-        let mut json = source
-            .export_json_updates(&before_b, &source.oplog_vv(), false)
-            .unwrap();
-        json.changes[0].lamport = 0;
+        let (source, a, json) = setup_two_map_ops_with_tampered_lamport(0);
         let doc = LoroDoc::new_auto_commit();
         assert!(doc.import_json_updates(json).unwrap().pending.is_some());
         let bytes = doc.export_pending_updates().unwrap().unwrap();
-        let restored = LoroDoc::new_auto_commit();
-        restored
-            .import(&doc.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        let restored = clone_via_snapshot(&doc);
         assert!(restored.import(&bytes).unwrap().pending.is_some());
         doc.import(&a).unwrap();
         restored.import(&a).unwrap();
@@ -1019,17 +1063,7 @@ mod test {
     fn pending_export_returns_error_for_unrepresentable_input_lamport() {
         use loro_common::IdSpan;
 
-        let source = LoroDoc::new_auto_commit();
-        source.set_peer_id(1).unwrap();
-        source.get_map("map").insert("a", true).unwrap();
-        let a = source.export(ExportMode::all_updates()).unwrap();
-        let before_b = source.oplog_vv();
-        source.get_map("map").insert("b", true).unwrap();
-        let _ = source.export(ExportMode::all_updates()).unwrap();
-        let mut json = source
-            .export_json_updates(&before_b, &source.oplog_vv(), false)
-            .unwrap();
-        json.changes[0].lamport = u32::MAX;
+        let (source, a, json) = setup_two_map_ops_with_tampered_lamport(u32::MAX);
         let doc = LoroDoc::new_auto_commit();
         assert!(doc.import_json_updates(json).unwrap().pending.is_some());
         let before = doc.oplog_vv();
@@ -1056,10 +1090,8 @@ mod test {
 
     #[test]
     fn import_pending() {
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
-        let b = LoroDoc::new_auto_commit();
-        b.set_peer_id(2).unwrap();
+        let a = peer(1);
+        let b = peer(2);
         let text_a = a.get_text("text");
         text_a.insert(0, "a", PosType::Unicode).unwrap();
         let update1 = a
@@ -1077,20 +1109,16 @@ mod test {
         // let version4 = a.oplog_vv();
         text_a.insert(0, "e", PosType::Unicode).unwrap();
         let update3_5 = a.export(ExportMode::updates(&version2)).unwrap();
-        b.import(&update3_5).unwrap();
-        b.import(&update4).unwrap();
-        b.import(&update2).unwrap();
-        b.import(&update3).unwrap();
-        b.import(&update1).unwrap();
+        for update in [update3_5, update4, update2, update3, update1] {
+            b.import(&update).unwrap();
+        }
         assert_eq!(a.get_deep_value(), b.get_deep_value());
     }
 
     #[test]
     fn pending_import_snapshot() {
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
-        let b = LoroDoc::new_auto_commit();
-        b.set_peer_id(2).unwrap();
+        let a = peer(1);
+        let b = peer(2);
         let text_a = a.get_text("text");
         text_a.insert(0, "a", PosType::Unicode).unwrap();
         let update1 = a.export(ExportMode::Snapshot).unwrap();
@@ -1109,8 +1137,7 @@ mod test {
     /// which the emptiness check used to rely on.
     #[test]
     fn pending_map_change_survives_snapshot_import() {
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
+        let a = peer(1);
         let map = a.get_map("m");
         map.insert("x", 1).unwrap();
         let snapshot = a.export(ExportMode::Snapshot).unwrap();
@@ -1131,14 +1158,10 @@ mod test {
         // a:   a1 <--- a2
         //        \    /
         // b:       b1
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
-        let b = LoroDoc::new_auto_commit();
-        b.set_peer_id(2).unwrap();
-        let c = LoroDoc::new_auto_commit();
-        c.set_peer_id(3).unwrap();
-        let d = LoroDoc::new_auto_commit();
-        d.set_peer_id(4).unwrap();
+        let a = peer(1);
+        let b = peer(2);
+        let c = peer(3);
+        let d = peer(4);
         let text_a = a.get_text("text");
         let text_b = b.get_text("text");
         text_a.insert(0, "a", PosType::Unicode).unwrap();
@@ -1174,12 +1197,9 @@ mod test {
         // 0@a <- 1@a, where 0@a and 1@a will be merged
         // In this case, c apply b's change first, then apply all the changes from a.
         // C is expected to have the same content as a, after a imported b's change
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
-        let b = LoroDoc::new_auto_commit();
-        b.set_peer_id(2).unwrap();
-        let c = LoroDoc::new_auto_commit();
-        c.set_peer_id(3).unwrap();
+        let a = peer(1);
+        let b = peer(2);
+        let c = peer(3);
         let text_a = a.get_text("text");
         let text_b = b.get_text("text");
         text_a.insert(0, "1", PosType::Unicode).unwrap();
@@ -1205,11 +1225,8 @@ mod test {
     ///    - B1 must now apply instead of hitting `unreachable!("can apply directly")`.
     #[test]
     fn pending_change_becomes_applicable_after_try_apply_pending() {
-        let (u_a0, u_a1_only, u_b0_b1, expected) = concurrent_pending_unlock_fixture();
+        let (d, u_a1_only, u_b0_b1, expected) = setup_pending_unlock_doc();
 
-        let d = LoroDoc::new_auto_commit();
-        d.set_peer_id(3).unwrap();
-        d.import(&u_a0).unwrap();
         let status_a1 = d.import(&u_a1_only).unwrap();
         assert!(
             status_a1.pending.is_some(),
@@ -1220,27 +1237,22 @@ mod test {
         // This used to panic with unreachable!("can apply directly").
         let status_b = d.import(&u_b0_b1).unwrap();
         assert!(status_b.pending.is_none(), "{status_b:?}");
-        assert_eq!(d.get_deep_value(), expected.get_deep_value());
-        assert_eq!(d.oplog_vv(), expected.oplog_vv());
+        assert_unlocked_matches(&d, &expected);
     }
 
     /// Same causal pattern via `import_batch` (path that hit WASM `unreachable`
     /// with the lody snapshot+updates fixture).
     #[test]
     fn import_batch_applies_pending_unlocked_within_blob() {
-        let (u_a0, u_a1_only, u_b0_b1, expected) = concurrent_pending_unlock_fixture();
+        let (d, u_a1_only, u_b0_b1, expected) = setup_pending_unlock_doc();
 
-        let d = LoroDoc::new_auto_commit();
-        d.set_peer_id(3).unwrap();
-        d.import(&u_a0).unwrap();
         d.import(&u_a1_only).unwrap();
         d.import_batch(std::slice::from_ref(&u_b0_b1)).unwrap();
         // `import_batch` force-detaches for the duration of the batch and reattaches
         // after the loop; a panic inside used to unwind past the reattach and strand
         // the doc detached, failing every later import and export.
         assert!(!d.is_detached(), "import_batch must leave the doc attached");
-        assert_eq!(d.get_deep_value(), expected.get_deep_value());
-        assert_eq!(d.oplog_vv(), expected.oplog_vv());
+        assert_unlocked_matches(&d, &expected);
     }
 
     /// Multi-blob `import_batch` (like lody drain): a large peer-A blob that
@@ -1248,23 +1260,25 @@ mod test {
     /// on the previously pending range.
     #[test]
     fn import_batch_multi_blob_unlocks_and_applies_chained_pending() {
-        let (u_a0, u_a1_only, u_b0_b1, expected) = concurrent_pending_unlock_fixture();
+        let (d, u_a1_only, u_b0_b1, expected) = setup_pending_unlock_doc();
 
-        let d = LoroDoc::new_auto_commit();
-        d.set_peer_id(3).unwrap();
-        d.import(&u_a0).unwrap();
         // Sorted by change_num inside import_batch; either order must work.
         d.import_batch(&[u_a1_only, u_b0_b1]).unwrap();
         assert!(!d.is_detached(), "import_batch must leave the doc attached");
-        assert_eq!(d.get_deep_value(), expected.get_deep_value());
-        assert_eq!(d.oplog_vv(), expected.oplog_vv());
+        assert_unlocked_matches(&d, &expected);
+    }
+
+    fn setup_pending_unlock_doc() -> (LoroDoc, Vec<u8>, Vec<u8>, LoroDoc) {
+        let (u_a0, u_a1_only, u_b0_b1, expected) = concurrent_pending_unlock_fixture();
+        let d = peer(3);
+        d.import(&u_a0).unwrap();
+        (d, u_a1_only, u_b0_b1, expected)
     }
 
     fn concurrent_pending_unlock_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>, LoroDoc) {
         use loro_common::IdSpan;
 
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
+        let a = peer(1);
         let text_a = a.get_text("text");
         text_a.insert(0, "A0", PosType::Unicode).unwrap();
         let u_a0 = a
@@ -1273,8 +1287,7 @@ mod test {
         let vv_a0 = a.oplog_vv();
         let a_counter_after_a0 = *vv_a0.get(&1).unwrap();
 
-        let b = LoroDoc::new_auto_commit();
-        b.set_peer_id(2).unwrap();
+        let b = peer(2);
         b.import(&u_a0).unwrap();
         b.get_text("text")
             .insert(2, "B0", PosType::Unicode)
@@ -1342,6 +1355,7 @@ mod test {
 #[cfg(test)]
 mod shallow_cut_tests {
     use super::*;
+    use crate::tests::peer;
     use crate::version::Frontiers;
     use crate::{cursor::PosType, loro::ExportMode, LoroDoc};
     use loro_common::LoroError;
@@ -1362,9 +1376,16 @@ mod shallow_cut_tests {
         parked: Vec<u8>,
     }
 
+    fn import_snapshot_keeping_pending(doc: &LoroDoc, snap: &[u8]) {
+        // Current public import refuses snapshot reset when pending history exists.
+        // Reconstruct the legacy parked-before-cut state to test replay defensively.
+        let pending = std::mem::take(&mut doc.oplog().lock().pending_changes);
+        doc.import(snap).unwrap();
+        doc.oplog().lock().pending_changes = pending;
+    }
+
     fn shallow_doc_with_parked_change_below_the_cut() -> ParkedBelowCut {
-        let p1 = LoroDoc::new_auto_commit();
-        p1.set_peer_id(1).unwrap();
+        let p1 = peer(1);
         p1.get_text("t").insert(0, "a", PosType::Unicode).unwrap();
         p1.commit_then_renew();
         p1.get_text("t").insert(1, "b", PosType::Unicode).unwrap();
@@ -1386,11 +1407,7 @@ mod shallow_cut_tests {
         let doc = LoroDoc::new_auto_commit();
         let status = doc.import(&parked).unwrap();
         assert!(status.pending.is_some(), "{status:?}");
-        // Current public import refuses snapshot reset when pending history exists.
-        // Reconstruct the legacy parked-before-cut state to test replay defensively.
-        let pending = std::mem::take(&mut doc.oplog().lock().pending_changes);
-        doc.import(&snap).unwrap();
-        doc.oplog().lock().pending_changes = pending;
+        import_snapshot_keeping_pending(&doc, &snap);
         assert_eq!(doc.shallow_since_frontiers(), root);
         assert!(doc.shallow_since_vv().to_vv().includes_id(ID::new(1, 0)));
         assert_eq!(doc.oplog_vv(), cut_vv);
@@ -1515,8 +1532,7 @@ mod shallow_cut_tests {
     /// comes before the trimmed-dep check.
     #[test]
     fn parked_change_that_the_shallow_snapshot_then_applied_is_not_rejected() {
-        let p1 = LoroDoc::new_auto_commit();
-        p1.set_peer_id(1).unwrap();
+        let p1 = peer(1);
         p1.get_map("a").insert("k", 0).unwrap();
         p1.commit_then_renew();
         p1.get_map("b").insert("k", 1).unwrap();
@@ -1532,11 +1548,7 @@ mod shallow_cut_tests {
 
         let doc = LoroDoc::new_auto_commit();
         assert!(doc.import(&only_1).unwrap().pending.is_some());
-        // Current public import refuses snapshot reset when pending history exists.
-        // Reconstruct the legacy parked-before-cut state to test replay defensively.
-        let pending = std::mem::take(&mut doc.oplog().lock().pending_changes);
-        doc.import(&snap).unwrap();
-        doc.oplog().lock().pending_changes = pending;
+        import_snapshot_keeping_pending(&doc, &snap);
         assert_eq!(doc.shallow_since_frontiers(), root);
         doc.import(&p1.export(ExportMode::updates(&cut_vv)).unwrap())
             .unwrap();
@@ -1545,8 +1557,7 @@ mod shallow_cut_tests {
     }
     #[test]
     fn partially_covered_pending_change_uses_retained_suffix_deps() {
-        let source = LoroDoc::new_auto_commit();
-        source.set_peer_id(1).unwrap();
+        let source = peer(1);
         for key in ["a", "b", "c"] {
             source.get_map("m").insert(key, true).unwrap();
         }
@@ -1580,8 +1591,7 @@ mod shallow_cut_tests {
     fn pending_dedup_used_bytes_and_quota_rollback() {
         use loro_common::{IdSpan, MemoryLimitKind};
 
-        let source = LoroDoc::new_auto_commit();
-        source.set_peer_id(1).unwrap();
+        let source = peer(1);
         for i in 0..5 {
             source
                 .get_text("text")
@@ -1589,15 +1599,14 @@ mod shallow_cut_tests {
                 .unwrap();
             source.commit_then_renew();
         }
-        let u0 = source
-            .export(ExportMode::updates_in_range(vec![IdSpan::new(1, 0, 15)]))
-            .unwrap();
-        let u1 = source
-            .export(ExportMode::updates_in_range(vec![IdSpan::new(1, 15, 30)]))
-            .unwrap();
-        let u2 = source
-            .export(ExportMode::updates_in_range(vec![IdSpan::new(1, 30, 45)]))
-            .unwrap();
+        let range = |start, end| {
+            source
+                .export(ExportMode::updates_in_range(vec![IdSpan::new(
+                    1, start, end,
+                )]))
+                .unwrap()
+        };
+        let (u0, u1, u2) = (range(0, 15), range(15, 30), range(30, 45));
 
         let doc = LoroDoc::new_auto_commit();
         doc.import(&u1).unwrap();

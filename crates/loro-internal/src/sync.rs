@@ -28,16 +28,24 @@ pub use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUs
 /// A number that identifies the current thread among the live threads: the address
 /// of a thread local. Loom runs its threads on one OS thread, so it needs its own.
 pub(crate) fn thread_mark() -> usize {
-    #[cfg(loom)]
-    loom::thread_local!(static MARK: u8 = 0);
-    #[cfg(not(loom))]
-    std::thread_local!(static MARK: u8 = const { 0 });
-    MARK.with(|mark| mark as *const u8 as usize)
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        // Must be non-zero because `LoroMutex::holder` uses `0` for unlocked.
+        1
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    {
+        #[cfg(loom)]
+        loom::thread_local!(static MARK: u8 = 0);
+        #[cfg(not(loom))]
+        std::thread_local!(static MARK: u8 = const { 0 });
+        MARK.with(|mark| mark as *const u8 as usize)
+    }
 }
 
-#[cfg(loom)]
+#[cfg(all(debug_assertions, loom))]
 pub(crate) use my_thread_local::ThreadLocal;
-#[cfg(not(loom))]
+#[cfg(all(debug_assertions, not(loom)))]
 pub(crate) use thread_local::ThreadLocal;
 
 fn expect_not_poisoned<T>(result: raw::LockResult<T>, lock_kind: &str) -> T {
@@ -124,13 +132,13 @@ impl<T: Default> Default for RwLock<T> {
     }
 }
 
-#[cfg(loom)]
+#[cfg(all(debug_assertions, loom))]
 mod my_thread_local {
     use std::sync::Arc;
 
     use super::thread;
     use super::Mutex;
-    use rustc_hash::FxHashMap;
+    use loro_common::FxHashMap;
 
     #[derive(Debug)]
     pub(crate) struct ThreadLocal<T> {

@@ -24,10 +24,8 @@ pub struct FileKvStore {
 
 impl Clone for FileKvStore {
     fn clone(&self) -> Self {
-        let mut inner = self.inner.clone();
-        inner.set_block_cache(SharedBlockCache::new(self.inner.block_cache().max_bytes()));
         Self {
-            inner,
+            inner: self.inner.clone(),
             spill_dir: self.spill_dir.clone(),
             spill_error: None,
         }
@@ -104,6 +102,12 @@ impl FileKvStore {
         self.inner.scan(start, end)
     }
 
+    /// Scans live keys within `[start, end]` in sorted key order without decompressing
+    /// `LargeValueBlock` payloads.
+    pub fn scan_keys(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Vec<Bytes> {
+        self.inner.scan_keys(start, end)
+    }
+
     /// Returns the number of live keys currently stored.
     pub fn len(&self) -> usize {
         self.inner.len()
@@ -129,7 +133,8 @@ impl FileKvStore {
         self.inner.spilled_disk_bytes()
     }
 
-    /// Compacts in-memory entries into a single SSTable and spills it to disk.
+    /// Flushes in-memory entries to a new L0 SSTable, compacts suffixes by size-tiered/count
+    /// thresholds when needed, and spills new tables to disk.
     pub fn flush(&mut self) {
         self.inner.flush();
         self.spill_tables();
@@ -173,36 +178,33 @@ impl FileKvStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::compress::CompressionType;
+    use crate::test_support::{import_store, test_kv_config, tracked_bytes, TempDir};
+    use std::sync::atomic::Ordering;
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "loro-kv-store-{prefix}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn list_sst_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "sst"))
+            .collect();
+        files.sort();
+        files
     }
 
     fn count_sst_files(dir: &Path) -> usize {
-        std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
-            .count()
+        list_sst_files(dir).len()
+    }
+
+    fn deterministic_payload(seed: u32, len: usize) -> Bytes {
+        Bytes::from(
+            (0..len as u32)
+                .map(|j| {
+                    let x = seed.wrapping_mul(2_654_435_761) ^ j.wrapping_mul(374_761_393);
+                    (x ^ (x >> 13) ^ (x >> 21)) as u8
+                })
+                .collect::<Vec<u8>>(),
+        )
     }
 
     /// Blocks read back from a spill file are re-verified: a byte changed on disk
@@ -220,11 +222,7 @@ mod tests {
         let mut store = FileKvStore::new(&temp.0, MemKvConfig::default()).unwrap();
         store.import_all(source.export_all()).unwrap();
         assert!(store.spilled_disk_bytes() > 0);
-        let path = std::fs::read_dir(&temp.0)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.extension().is_some_and(|e| e == "sst"))
-            .unwrap();
+        let path = list_sst_files(&temp.0).into_iter().next().unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[10] ^= 0x01;
         // Rewrite in place: the store keeps its file handle open.
@@ -254,23 +252,11 @@ mod tests {
 
     #[test]
     fn spilling_releases_import_buffer_and_keeps_files_private() {
-        struct OwnedBytes(Vec<u8>, std::sync::Arc<std::sync::atomic::AtomicBool>);
-        impl AsRef<[u8]> for OwnedBytes {
-            fn as_ref(&self) -> &[u8] {
-                &self.0
-            }
-        }
-        impl Drop for OwnedBytes {
-            fn drop(&mut self) {
-                self.1.store(true, Ordering::SeqCst);
-            }
-        }
         let temp = TempDir::new("owned-spill");
         let mut source = MemKvStore::new(MemKvConfig::default());
         source.set(b"large", Bytes::from(vec![7; 128 * 1024]));
         source.set(b"small", Bytes::from_static(b"value"));
-        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let input = Bytes::from_owner(OwnedBytes(source.export_all().to_vec(), dropped.clone()));
+        let (input, dropped) = tracked_bytes(source.export_all().to_vec());
         let mut store = FileKvStore::new(&temp.0, MemKvConfig::default()).unwrap();
         store.import_all(input).unwrap();
         assert!(
@@ -281,9 +267,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            for file in std::fs::read_dir(&temp.0).unwrap() {
+            let files = list_sst_files(&temp.0);
+            assert!(!files.is_empty());
+            for path in files {
                 assert_eq!(
-                    file.unwrap().metadata().unwrap().permissions().mode() & 0o777,
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
                     0o600
                 );
             }
@@ -295,17 +283,10 @@ mod tests {
     #[test]
     fn file_kv_store_spills_reads_clones_and_cleans_up_on_drop() {
         let temp = TempDir::new("spill");
-        let mut store =
-            FileKvStore::new(&temp.0, MemKvConfig::default().should_encode_none(false)).unwrap();
+        let mut store = FileKvStore::new(&temp.0, MemKvConfig::default()).unwrap();
         for i in 0..200_u32 {
             let k = format!("key-{i:04}");
-            let v: Vec<u8> = (0..512_u32)
-                .map(|j| {
-                    let x = i.wrapping_mul(2_654_435_761) ^ j.wrapping_mul(374_761_393);
-                    (x ^ (x >> 13) ^ (x >> 21)) as u8
-                })
-                .collect();
-            store.set(k.as_bytes(), Bytes::from(v));
+            store.set(k.as_bytes(), deterministic_payload(i, 512));
         }
         store.flush();
         assert_eq!(count_sst_files(&temp.0), 1);
@@ -317,16 +298,8 @@ mod tests {
             store.estimated_memory_bytes()
         );
 
-        let expected_42: Vec<u8> = (0..512_u32)
-            .map(|j| {
-                let x = 42_u32.wrapping_mul(2_654_435_761) ^ j.wrapping_mul(374_761_393);
-                (x ^ (x >> 13) ^ (x >> 21)) as u8
-            })
-            .collect();
-        assert_eq!(
-            store.get(b"key-0042"),
-            Some(Bytes::from(expected_42.clone()))
-        );
+        let expected_42 = deterministic_payload(42, 512);
+        assert_eq!(store.get(b"key-0042"), Some(expected_42.clone()));
 
         let mut cloned = store.clone();
         assert_eq!(
@@ -336,11 +309,128 @@ mod tests {
         );
         drop(store);
         assert_eq!(count_sst_files(&temp.0), 1);
-        assert_eq!(cloned.get(b"key-0042"), Some(Bytes::from(expected_42)));
+        assert_eq!(cloned.get(b"key-0042"), Some(expected_42));
 
         let exported = cloned.export_all();
         assert!(!exported.is_empty());
         drop(cloned);
         assert_eq!(count_sst_files(&temp.0), 0);
+    }
+
+    #[test]
+    fn incremental_file_flush_preserves_base_sst_file_across_small_flushes() {
+        let temp = TempDir::new("incremental-spill");
+        let mut store = FileKvStore::new(&temp.0, MemKvConfig::default()).unwrap();
+        for i in 0..400_u32 {
+            let k = format!("base-{i:04}");
+            store.set(k.as_bytes(), deterministic_payload(i, 512));
+        }
+        store.flush();
+        let files_after_base = list_sst_files(&temp.0);
+        assert_eq!(files_after_base.len(), 1);
+        let base_sst_path = files_after_base[0].clone();
+
+        for i in 0..16_u32 {
+            store.set(
+                format!("delta-{i:02}").as_bytes(),
+                Bytes::from(format!("value-{i}")),
+            );
+            store.flush();
+            let current_files = list_sst_files(&temp.0);
+            assert!(
+                current_files.contains(&base_sst_path),
+                "small flush #{i} rewrote base spill file {base_sst_path:?}"
+            );
+            assert!(
+                current_files.len() <= 6,
+                "spill file count grew unbounded: {}",
+                current_files.len()
+            );
+        }
+
+        // Deletions written in later flushes continue to shadow the base file.
+        store.remove(b"base-0005");
+        store.flush();
+        assert_eq!(store.get(b"base-0005"), None);
+        assert!(!store.contains_key(b"base-0005"));
+        assert!(list_sst_files(&temp.0).contains(&base_sst_path));
+
+        let exported = store.export_all();
+        assert_eq!(count_sst_files(&temp.0), 1);
+        let reloaded = import_store(MemKvConfig::default(), exported);
+        assert_eq!(reloaded.get(b"base-0005"), None);
+        assert_eq!(reloaded.len(), 415);
+    }
+
+    #[test]
+    fn spilling_a_warm_table_releases_in_memory_buffer_while_keeping_cached_blocks() {
+        let mut source = MemKvStore::new(MemKvConfig::default());
+        for i in 0..100_u32 {
+            source.set(
+                format!("k-{i:04}").as_bytes(),
+                Bytes::from(format!("v-{i:04}-{}", "p".repeat(128))),
+            );
+        }
+        let raw = source.export_all().to_vec();
+
+        let (owned, dropped) = tracked_bytes(raw);
+        let mut mem = import_store(MemKvConfig::default(), owned);
+
+        // Warm the shared block cache *before* spilling to disk.
+        assert!(mem.get(b"k-0050").is_some());
+        assert!(mem.block_cache().used_bytes() > 0);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        let temp = TempDir::new("warm-spill");
+        mem.spill_tables_to_dir(&temp.0).unwrap();
+
+        // Spilling must release the in-memory SSTable buffer immediately even though
+        // the warm block remains in `SharedBlockCache`.
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "warm block cache pinned the SSTable memory buffer across spill_tables_to_dir"
+        );
+        assert!(mem.block_cache().used_bytes() > 0);
+        assert!(mem.get(b"k-0050").is_some());
+    }
+
+    #[test]
+    fn spilled_incremental_export_reads_each_untouched_block_once() {
+        use crate::sstable::{reset_test_block_reads, test_block_reads};
+
+        let temp = TempDir::new("spill-single-read-export");
+        let config = test_kv_config(256, CompressionType::LZ4);
+        let mut store = FileKvStore::new(&temp.0, config.clone()).unwrap();
+        for i in 0..80_u32 {
+            store.set(
+                format!("k-{i:04}").as_bytes(),
+                Bytes::from(format!("value-{i:04}-{}", "x".repeat(64))),
+            );
+        }
+        // Export once so `store` has a single multi-block spilled base SSTable.
+        let _ = store.export_all();
+        assert_eq!(store.inner.ss_table_count(), 1);
+
+        // Mutate one tail key so `export_all()` takes `export_with_encoded_block`.
+        store.set(b"z-tail", Bytes::from_static(b"delta"));
+        reset_test_block_reads();
+        let exported = store.export_all();
+        let block_reads = test_block_reads();
+        assert!(!exported.is_empty());
+
+        let mut reloaded = import_store(config, exported);
+        // Every untouched block in the base table must be read once from disk
+        // (not once for decode and a second time for raw copy).
+        let total_blocks = crate::sstable::SsTable::import_all(reloaded.export_all(), false)
+            .unwrap()
+            .meta_len();
+        assert!(
+            total_blocks > 10,
+            "expected multi-block SSTable, got {total_blocks}"
+        );
+        assert!(
+            block_reads <= total_blocks,
+            "expected at most 1 block read per block ({total_blocks}), got {block_reads}"
+        );
     }
 }

@@ -1,14 +1,14 @@
 # Hot-path prototypes
 
-Verified against code 2026-11-18.
+Verified against code 2026-12-04.
 
 These are experimental changes on `2370ab89` plus the earlier candidate patch.
 They have not been merged. Benchmark results and validation limits belong to the
 separate Tonbo experiment report.
 
-The reproducible native workload and retained measurements are in
-`crates/loro/examples/perf_hot_paths.rs` and
-`benchmarks/hot-paths-20261118/README.md`.
+The reproducible native workload is in
+`crates/loro/examples/perf_hot_paths.rs` (the 2026-11-18 raw benchmark
+artifacts were pruned from the repository and remain in git history).
 
 ## Default transaction and read overhead
 
@@ -23,8 +23,9 @@ closure (`emit_on_commit: bool` calls `LoroDoc::emit_post_commit` directly, usin
 handle). `SubscriberSet::is_empty_fast` (`utils/subscription.rs`) exposes a
 lock-free `non_empty` atomic flag; when `pre_commit_subs` is empty, `_commit`
 skips allocating `ChangeModifier` and collapses three `OpLog` lock acquisitions
-into one. When only root subscribers exist (`!has_container_subs`), `Observer`
-skips `arena.with_ancestors` per container diff.
+into one. `Observer` splits `root_subs` and `container_subs` (sharing an
+`ObserverActivity` flag with `DocState`); when `container_subs` is empty,
+`Observer` skips `arena.with_ancestors` per container diff.
 
 `Transaction::commit` skips a document upgrade for budget admission only when
 both its captured document quota and its budget rollback scope are absent.
@@ -82,16 +83,19 @@ references (`RegistryRef`) never touch `user_handles`.
 `BasicHandler::with_doc_state` borrows `self.doc.state` for the lock guard's
 lifetime instead of cloning its `Arc` on every read. `&self` keeps the owner
 alive; access-tick updates and the scope of the state lock are unchanged.
-The matched native experiment and remaining scalar lookup costs are recorded
-in `benchmarks/hot-paths-20261118/followup.md`.
+The matched native experiment and remaining scalar lookup costs were recorded in
+the 2026-11-18 follow-up benchmark artifacts (pruned from the tree; see git
+history).
 
 ## Compact text and list inverses, and O(1) undo stack byte accounting
 
 `RecordedOp::CompactInsert` (`txn.rs`) keeps the event-coordinate position and
 length without building a `DeltaRope` B-tree for both `Text` and `List`
-insertions. A one-operation commit stores them with its container ID in
-`CommitInverse::compact_insert` (`undo.rs`). Its full diff is materialized by
-`CommitInverse::materialize_diff` only when `LocalInverse::seal` needs it.
+insertions. A one-operation commit stores them via
+`CommitInverseKind::Compact(CompactInsert)` (mutually exclusive by type with
+`CommitInverseKind::General(Box<...>)` in `undo.rs`). Its full diff is
+materialized by `CommitInverse::materialize_diff` only when `LocalInverse::seal`
+needs it.
 
 Adjacent insertion records for the same text or list container coalesce when the
 next insert falls within the previously inserted run, including either boundary:
@@ -103,7 +107,7 @@ other containers, and insertions outside the run break that coalescing.
 
 `LocalInverse` caches `commits_bytes` incrementally as commits are chained, and
 `undo::Stack` maintains `cached_bytes: Option<usize>` incrementally across push,
-merge (`try_merge_top_from_events` / `push_with_merge_cids`), `pop_front_inner`,
+merge (`try_merge_top_item` / `push_with_merge_cids`), `pop_front_inner`,
 and `clear` (which is a zero-allocation no-op when already empty). Enforcing
 `max_undo_bytes` on every commit is therefore $O(1)$ amortized rather than
 re-walking the retained stack in $O(N^2)$.
@@ -174,9 +178,9 @@ stored slice when commits merge. Rich text caches five position indexes inline
 and keeps an eligible text leaf across replacement edits. See
 [internal encoding](internal-encoding.md#local-updates-and-small-blocks),
 [rich-text insert positions](richtext-insert-positions.md#the-insert-cursor-cache),
-and the [WASM event invariant](../crates/loro-wasm/AGENTS.md#pending-events-invariant).
-The [CRDT benchmark report](../benchmarks/crdt-hotpaths-20261118/README.md)
-records the release WASM A/B measurements.
+and the [WASM event invariant](../crates/loro-wasm/AGENTS.md#pending-events-invariant)
+(release WASM A/B measurements were recorded in the 2026-11-18 CRDT hotpaths
+benchmark report, now pruned to git history).
 
 
 The follow-up's `CrdtRope::first_non_future_at_or_after` counts non-future
@@ -191,7 +195,8 @@ check. Debug builds compare the first search with a linear scan.
 
 To bound peak WASM linear memory during large concurrent text/list merges:
 
-- `FugueSpan` (`fugue_span.rs`) is 64 bytes (compile-time asserted): `diff_status`
+- `FugueSpan` (`fugue_span.rs`) is at most 64 bytes (compile-time asserted;
+  32-bit targets with smaller alignment may use fewer bytes): `diff_status`
   uses a 4-byte `OptionalStatus`, and `UNKNOWN_PEER_ID` spans store their
   revealed `(base_real_id, base_unknown_counter)` out of line in
   `CrdtRope::unknown_real_ids`, indexed by `FugueSpan::id.lamport`

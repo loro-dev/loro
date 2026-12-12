@@ -1,20 +1,104 @@
 import { Cursor, LoroDoc, LoroMap, UndoManager } from "../bundler/index";
 import { describe, expect, test, vi } from "vitest";
-import { expectDefined } from "./helpers";
+import {
+  applyUpdate,
+  expectCursorPos,
+  expectDefined,
+  makeDoc,
+  makePeerDocs,
+  nextTick,
+  roundTripSnapshot,
+} from "./helpers";
+
+function withMockClock(
+  initialNow: number,
+  fn: (setNow: (value: number) => void) => void,
+) {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(initialNow);
+  try {
+    fn((value) => {
+      clock.mockReturnValue(value);
+    });
+  } finally {
+    clock.mockRestore();
+  }
+}
+
+function setupSequencePair() {
+  const doc = makeDoc("1");
+  const list = doc.getMovableList("sequence");
+  list.insert(0, "a");
+  list.insert(1, "b");
+  doc.commit();
+  const remote = roundTripSnapshot(doc, "2");
+  const undo = new UndoManager(doc, { mergeInterval: 0 });
+  return { doc, remote, list, undo };
+}
+
+function runRemoteGroupTest(sameContainer: boolean) {
+  const doc = new LoroDoc();
+  const undoManager = new UndoManager(doc, {});
+  undoManager.groupStart();
+
+  const text = doc.getText("text");
+  text.update("hello", undefined);
+  doc.commit();
+  text.update("hello world", undefined);
+  doc.commit();
+
+  const doc2 = roundTripSnapshot(doc);
+  doc2.getText(sameContainer ? "text" : "text2").update("hello world world", undefined);
+  doc2.commit();
+  doc.import(doc2.export({ mode: "update" }));
+
+  doc.getText("text").update("hello world world world", undefined);
+  doc.commit();
+  undoManager.groupEnd();
+  undoManager.undo();
+  return text.toString();
+}
 
 describe("undo", () => {
   test.each([false, true])(
-    "no-op undo preserves an earlier item (parent=%s)",
+    "importBatch preserves undo and redo (redo=%s)",
+    (redo) => {
+      const doc = makeDoc(1);
+      const undo = new UndoManager(doc, {});
+      doc.getMap("local").set("value", 1);
+      doc.commit();
+      if (redo) expect(undo.undo()).toBe(true);
+      const events: { by: string; origin?: string }[] = [];
+      doc.subscribe((event) => events.push(event));
+      const blobs = [2, 3].map((peer) => {
+        const remote = makeDoc(peer);
+        remote.getMap("remote").set(String(peer), peer);
+        return remote.export({ mode: "update" });
+      });
+      doc.importBatch(blobs);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ by: "import", origin: "checkout" });
+      if (redo) {
+        expect(undo.canRedo()).toBe(true);
+        expect(undo.redo()).toBe(true);
+        expect(doc.getMap("local").get("value")).toBe(1);
+      } else {
+        expect(undo.canUndo()).toBe(true);
+        expect(undo.undo()).toBe(true);
+        expect(doc.getMap("local").get("value")).toBeUndefined();
+      }
+      expect(doc.getMap("remote").toJSON()).toEqual({ "2": 2, "3": 3 });
+    },
+  );
+
+  test.each([false, true])(
+    "undo skips an item a remote delete left with no effect and undoes the earlier one (parent=%s)",
     (parent) => {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
+      const doc = makeDoc(1);
       const list = doc.getMovableList("list");
       list.insert(0, 1);
       list.insert(1, 2);
       doc.commit();
-      const remote = new LoroDoc();
-      remote.setPeerId(2);
-      remote.import(doc.export({ mode: "snapshot" }));
+      const remote = roundTripSnapshot(doc, 2);
       const undo = new UndoManager(doc, { mergeInterval: 0 });
       const root = doc.getMap("root");
       if (parent) {
@@ -25,26 +109,27 @@ describe("undo", () => {
       doc.commit();
       list.insert(0, 0);
       doc.commit();
-      remote.import(doc.export({ mode: "update" }));
+      applyUpdate(doc, remote, null);
       remote.getMovableList("list").delete(0, 1);
       remote.commit();
-      doc.import(remote.export({ mode: "update" }));
+      applyUpdate(remote, doc, null);
 
+      // The inserted element is gone. Its item stays on the stack until an
+      // undo meets it: that call skips it and undoes the item before it.
       const before = doc.toJSON();
-      expect(undo.undo()).toBe(false);
-      expect(doc.toJSON()).toEqual(before);
       expect(undo.canUndo()).toBe(true);
       expect(undo.canRedo()).toBe(false);
       expect(undo.undo()).toBe(true);
       expect(root.get("prior")).toBeUndefined();
+      expect(undo.canUndo()).toBe(false);
       expect(undo.redo()).toBe(true);
       expect(doc.toJSON()).toEqual(before);
+      expect(undo.canRedo()).toBe(false);
     },
   );
 
-  test("no-op redo preserves a later parent creation", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+  test("redo skips an item a remote delete left with no effect and redoes the parent creation", () => {
+    const doc = makeDoc(1);
     const list = doc.getMovableList("list");
     list.insert(0, 1);
     list.insert(1, 2);
@@ -57,27 +142,145 @@ describe("undo", () => {
     doc.commit();
     expect(undo.undo()).toBe(true);
     expect(undo.undo()).toBe(true);
-    const remote = new LoroDoc();
-    remote.setPeerId(2);
-    remote.import(doc.export({ mode: "snapshot" }));
+    const remote = roundTripSnapshot(doc, 2);
     remote.getMovableList("list").delete(0, 1);
     remote.commit();
-    doc.import(remote.export({ mode: "update" }));
+    applyUpdate(remote, doc, null);
 
+    // Redoing the move has nothing to move any more: the call skips that
+    // item and redoes the parent creation.
     const before = doc.toJSON();
-    expect(undo.redo()).toBe(false);
-    expect(doc.toJSON()).toEqual(before);
     expect(undo.canRedo()).toBe(true);
     expect(undo.canUndo()).toBe(false);
     expect(undo.redo()).toBe(true);
     expect(root.get("parent")).toBeDefined();
+    expect(undo.canRedo()).toBe(false);
     expect(undo.undo()).toBe(true);
     expect(doc.toJSON()).toEqual(before);
   });
 
+  describe("steps that would change nothing are skipped by undo/redo", () => {
+    test("canUndo reports what is on the stack; undo returns false when only dead steps were left; no onPop for them", () => {
+      const [a, b] = makePeerDocs(2);
+      let pushed = 0;
+      const popped: unknown[] = [];
+      const undo = new UndoManager(a, {
+        mergeInterval: 0,
+        onPush: () => ({ value: ++pushed, cursors: [] }),
+        onPop: (_isUndo, meta) => {
+          popped.push(meta.value);
+        },
+      });
+      a.getText("text").insert(0, "mine");
+      a.commit();
+      expect(pushed).toBe(1);
+      applyUpdate(a, b);
+      b.getText("text").delete(0, 4);
+      b.commit();
+      applyUpdate(b, a);
+      expect(a.getText("text").toString()).toBe("");
+
+      // The import leaves the stack alone: the step is dead but still there.
+      expect(undo.canUndo()).toBe(true);
+      expect(popped).toEqual([]);
+      expect(undo.undo()).toBe(false);
+      expect(undo.canUndo()).toBe(false);
+      expect(popped).toEqual([]);
+      expect(pushed).toBe(1);
+      expect(undo.canRedo()).toBe(false);
+      undo.free();
+    });
+
+    test("one undo call skips the dead step and performs the step before it", () => {
+      const [a, b] = makePeerDocs(2);
+      const popped: unknown[] = [];
+      let pushed = 0;
+      const undo = new UndoManager(a, {
+        mergeInterval: 0,
+        onPush: () => ({ value: ++pushed, cursors: [] }),
+        onPop: (_isUndo, meta) => {
+          popped.push(meta.value);
+        },
+      });
+      a.getMap("map").set("kept", 1);
+      a.commit();
+      a.getMap("map").set("color", "red");
+      a.commit();
+      applyUpdate(a, b);
+      b.getMap("map").set("color", "blue");
+      b.commit();
+      applyUpdate(b, a);
+
+      // Another peer's write decides `color` now: undoing mine would change
+      // nothing, so the call goes on to the step before it.
+      expect(undo.undo()).toBe(true);
+      expect(a.toJSON()).toStrictEqual({ map: { color: "blue" } });
+      // Only the step that was performed is reported.
+      expect(popped).toEqual([1]);
+      expect(undo.canUndo()).toBe(false);
+      expect(undo.redo()).toBe(true);
+      expect(a.toJSON()).toStrictEqual({ map: { kept: 1, color: "blue" } });
+      undo.free();
+    });
+
+    test("a partly dead step is performed and undoes what is left", () => {
+      const [a, b] = makePeerDocs(2);
+      const undo = new UndoManager(a, { mergeInterval: 0 });
+      a.getMap("map").set("x", 1);
+      a.getMap("map").set("y", 1);
+      a.commit();
+      applyUpdate(a, b);
+      b.getMap("map").set("x", 2);
+      b.commit();
+      applyUpdate(b, a);
+      expect(undo.undo()).toBe(true);
+      expect(a.toJSON()).toStrictEqual({ map: { x: 2 } });
+      undo.free();
+    });
+
+    test("a tree move is skipped when another peer deleted the node", () => {
+      const [a, b] = makePeerDocs(2);
+      const tree = a.getTree("tree");
+      const parent = tree.createNode();
+      const node = tree.createNode();
+      a.commit();
+      const undo = new UndoManager(a, { mergeInterval: 0 });
+      a.getMap("map").set("kept", 1);
+      a.commit();
+      tree.move(node.id, parent.id);
+      a.commit();
+      applyUpdate(a, b);
+      b.getTree("tree").delete(node.id);
+      b.commit();
+      applyUpdate(b, a);
+      expect(undo.undo()).toBe(true);
+      expect(a.getMap("map").get("kept")).toBeUndefined();
+      expect(undo.canUndo()).toBe(false);
+      undo.free();
+    });
+
+    test("a redo step is skipped when another peer overwrote what the undo restored", () => {
+      const [a, b] = makePeerDocs(2);
+      a.getMap("map").set("k", 0);
+      a.commit();
+      const undo = new UndoManager(a, { mergeInterval: 0 });
+      a.getMap("map").set("k", 1);
+      a.commit();
+      expect(undo.undo()).toBe(true);
+      applyUpdate(a, b);
+      b.getMap("map").set("k", 2);
+      b.commit();
+      applyUpdate(b, a);
+      expect(undo.canRedo()).toBe(true);
+      expect(undo.redo()).toBe(false);
+      expect(undo.canRedo()).toBe(false);
+      expect(a.toJSON()).toStrictEqual({ map: { k: 2 } });
+      undo.free();
+    });
+  });
+
   test("basic text undo", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const undo = new UndoManager(doc, { maxUndoSteps: 100, mergeInterval: 0 });
     expect(undo.canRedo()).toBeFalsy();
     expect(undo.canUndo()).toBeFalsy();
@@ -125,15 +328,14 @@ describe("undo", () => {
   ])(
     "merge interval %s with clock delta %s and manual group %s",
     (mergeInterval, delta, grouped, merges) => {
-      const clock = vi.spyOn(Date, "now").mockReturnValue(100000);
-      try {
+      withMockClock(100000, (setNow) => {
         const doc = new LoroDoc();
         const text = doc.getText("text");
         const undo = new UndoManager(doc, { mergeInterval });
         if (grouped) undo.groupStart();
         text.insert(0, "a");
         doc.commit();
-        clock.mockReturnValue(100000 + delta);
+        setNow(100000 + delta);
         text.insert(1, "b");
         doc.commit();
         if (grouped) undo.groupEnd();
@@ -142,19 +344,13 @@ describe("undo", () => {
         expect(text.toString()).toBe(merges ? "" : "a");
         expect(undo.redo()).toBe(true);
         expect(text.toString()).toBe("ab");
-      } finally {
-        clock.mockRestore();
-      }
+      });
     },
   );
 
   test("import starts a new merge window and preserves onPush metadata", () => {
-    const clock = vi.spyOn(Date, "now").mockReturnValue(100000);
-    try {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
-      const remote = new LoroDoc();
-      remote.setPeerId(2);
+    withMockClock(100000, (setNow) => {
+      const [doc, remote] = makePeerDocs(2);
       const text = doc.getText("text");
       text.insert(0, "ab");
       doc.commit();
@@ -172,10 +368,10 @@ describe("undo", () => {
       remote.commit();
       doc.import(remote.export({ mode: "snapshot" }));
 
-      clock.mockReturnValue(100300);
+      setNow(100300);
       text.delete(0, 1);
       doc.commit();
-      clock.mockReturnValue(100600);
+      setNow(100600);
       text.delete(0, 1);
       doc.commit();
       expect(onPush).toHaveBeenCalledTimes(3);
@@ -186,9 +382,7 @@ describe("undo", () => {
       expect(onPop.mock.calls[0][1].value).toBe("b");
       expect(undo.redo()).toBe(true);
       expect(text.toString()).toBe("");
-    } finally {
-      clock.mockRestore();
-    }
+    });
   });
 
   test("merge", async () => {
@@ -198,7 +392,7 @@ describe("undo", () => {
       doc.getText("text").insert(i, i.toString());
       doc.commit();
     }
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await nextTick(100);
     for (let i = 0; i < 10; i++) {
       doc.getText("text").insert(i, i.toString());
       doc.commit();
@@ -265,7 +459,7 @@ describe("undo", () => {
           cursors: meta.cursors.length,
         });
         for (const cursor of meta.cursors) {
-          expect(expectDefined(doc.getCursorPos(cursor)).offset).toBe(0);
+          expect(expectCursorPos(doc, cursor).offset).toBe(0);
         }
       },
     });
@@ -330,21 +524,18 @@ describe("undo", () => {
   });
 
   test("max undo steps after remote update and undo", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const text = doc.getText("text");
     const undo = new UndoManager(doc, { maxUndoSteps: 3, mergeInterval: 0 });
 
     text.insert(0, "A");
     doc.commit();
 
-    const remote = new LoroDoc();
-    remote.setPeerId(2);
-    remote.import(doc.export({ mode: "snapshot" }));
+    const remote = roundTripSnapshot(doc, 2);
     remote.getText("text").insert(0, "R");
     remote.commit();
 
-    doc.import(remote.export({ mode: "update" }));
+    applyUpdate(remote, doc, null);
     expect(undo.undo()).toBeTruthy();
     expect(text.toString()).toBe("R");
 
@@ -422,10 +613,10 @@ describe("undo", () => {
     const undo = new UndoManager(doc, {});
     doc.getText("text").insert(0, "hello");
     doc.commit();
-    await new Promise((r) => setTimeout(r, 10));
+    await nextTick(10);
     undoing = true;
     undo.undo();
-    await new Promise((r) => setTimeout(r, 10));
+    await nextTick(10);
     expect(ran).toBeTruthy();
   });
 
@@ -461,20 +652,12 @@ describe("undo", () => {
     expect(pushTimes).toBe(3);
     expect(popTimes).toBe(0);
 
-    expectedValue = 3;
-    undo.undo();
-    expect(pushTimes).toBe(4);
-    expect(popTimes).toBe(1);
-
-    expectedValue = 2;
-    undo.undo();
-    expect(pushTimes).toBe(5);
-    expect(popTimes).toBe(2);
-
-    expectedValue = 1;
-    undo.undo();
-    expect(pushTimes).toBe(6);
-    expect(popTimes).toBe(3);
+    for (const [idx, expected] of [3, 2, 1].entries()) {
+      expectedValue = expected;
+      undo.undo();
+      expect(pushTimes).toBe(4 + idx);
+      expect(popTimes).toBe(1 + idx);
+    }
   });
 
   test("undo cursor transform", async () => {
@@ -506,21 +689,13 @@ describe("undo", () => {
     expect(doc.toJSON()).toStrictEqual({
       text: "hello world",
     });
-    const cursor0 = expectDefined(
-      doc.getCursorPos(poppedCursors[0]),
-      "cursor pos missing",
-    );
-    const cursor1 = expectDefined(
-      doc.getCursorPos(poppedCursors[1]),
-      "cursor pos missing",
-    );
-    const cursor2 = expectDefined(
-      doc.getCursorPos(poppedCursors[2]),
-      "cursor pos missing",
-    );
-    expect(cursor0.offset).toBe(0);
-    expect(cursor1.offset).toBe(5);
-    expect(cursor2.offset).toBe(11);
+    for (const [idx, expectedOffset] of [
+      [0, 0],
+      [1, 5],
+      [2, 11],
+    ] as const) {
+      expect(expectCursorPos(doc, poppedCursors[idx]).offset).toBe(expectedOffset);
+    }
   });
 
   test("it can retrieve event in onPush event", async () => {
@@ -539,7 +714,7 @@ describe("undo", () => {
 
     doc.getText("text").insert(0, "hello");
     doc.commit({ origin: "test" });
-    await new Promise((r) => setTimeout(r, 1));
+    await nextTick(1);
     expect(ran).toBeTruthy();
   });
 
@@ -583,73 +758,15 @@ describe("undo", () => {
   });
 
   test("should groups should split on conflicting remote changes", async () => {
-    const doc = new LoroDoc();
-    const undoManager = new UndoManager(doc, {});
-
-    undoManager.groupStart();
-
-    let text = doc.getText("text");
-    text.update("hello", undefined);
-    doc.commit();
-    text.update("hello world", undefined);
-    doc.commit();
-
-    let snapshot = doc.export({ mode: "snapshot" });
-
-    const doc2 = new LoroDoc();
-    doc2.import(snapshot);
-    doc2.getText("text").update("hello world world", undefined);
-    doc2.commit();
-    const update = doc2.export({ mode: "update" });
-
-    doc.import(update);
-
-    doc.getText("text").update("hello world world world", undefined);
-
-    doc.commit();
-
-    undoManager.groupEnd();
-
-    undoManager.undo();
-
-    expect(text.toString()).toBe("hello world world");
+    expect(runRemoteGroupTest(true)).toBe("hello world world");
   });
 
   test("should groups should not split on non-conflicting remote changes", () => {
-    const doc = new LoroDoc();
-    const undoManager = new UndoManager(doc, {});
-    undoManager.groupStart();
-
-    let text = doc.getText("text");
-    text.update("hello", undefined);
-    doc.commit();
-    text.update("hello world", undefined);
-    doc.commit();
-
-    let snapshot = doc.export({ mode: "snapshot" });
-
-    const doc2 = new LoroDoc();
-    doc2.import(snapshot);
-    doc2.getText("text2").update("hello world world", undefined);
-    doc2.commit();
-    const update = doc2.export({ mode: "update" });
-
-    doc.import(update);
-
-    doc.getText("text").update("hello world world world", undefined);
-
-    doc.commit();
-
-    undoManager.groupEnd();
-
-    undoManager.undo();
-
-    expect(text.toString()).toBe("");
+    expect(runRemoteGroupTest(false)).toBe("");
   });
 
   test("undo tree move", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const undo = new UndoManager(doc, {
       mergeInterval: 0,
       maxUndoSteps: 100,
@@ -682,5 +799,68 @@ describe("undo", () => {
     });
     doc.getText("text").insert(0, "hello");
     doc.commit();
+  });
+
+  test("undo and redo keep another peer's later map write", () => {
+    const [a, b] = makePeerDocs(2);
+    const undo = new UndoManager(a, { mergeInterval: 0 });
+    a.getMap("m").set("k", "a");
+    a.getMap("m").set("j", "a");
+    a.commit();
+    applyUpdate(a, b, null);
+    b.getMap("m").set("k", "b");
+    b.commit();
+    applyUpdate(b, a);
+
+    undo.undo();
+    expect(a.toJSON()).toStrictEqual({ m: { k: "b" } });
+    undo.redo();
+    expect(a.toJSON()).toStrictEqual({ m: { k: "b", j: "a" } });
+  });
+
+  test("undo deleting a MovableList element revived by a remote move (#1234)", () => {
+    const { doc, remote, list, undo } = setupSequencePair();
+
+    list.delete(0, 1);
+    doc.commit();
+
+    remote.getMovableList("sequence").move(0, 1);
+    remote.commit();
+
+    expect(undo.undo()).toBe(true);
+    expect(list.toArray()).toEqual(["a", "b"]);
+
+    doc.import(remote.export({ mode: "snapshot" }));
+    expect(list.toArray()).toEqual(["a", "b", "a"]);
+
+    list.delete(2, 1);
+    doc.commit();
+    expect(list.toArray()).toEqual(["a", "b"]);
+    expect(undo.canUndo()).toBe(true);
+
+    expect(undo.undo()).toBe(true);
+    expect(list.toArray()).toEqual(["a", "b", "a"]);
+  });
+
+  test("undo then redo MovableList move after remote move revives original anchor (#1234)", () => {
+    const { doc, remote, list, undo } = setupSequencePair();
+
+    list.move(0, 1);
+    doc.commit();
+
+    list.delete(0, 1);
+    doc.commit();
+    expect(undo.undo()).toBe(true);
+
+    remote.getMovableList("sequence").move(1, 0);
+    remote.commit();
+    doc.import(remote.export({ mode: "snapshot" }));
+
+    const before = list.toArray();
+    expect(before).toEqual(["b", "b", "a"]);
+
+    expect(undo.undo()).toBe(true);
+    expect(undo.redo()).toBe(true);
+    expect(list.toArray()).toEqual(before);
   });
 });

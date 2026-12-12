@@ -411,7 +411,7 @@ fn lazily_loaded_source() {
     let lazy = LoroDoc::new();
     lazy.import(&doc.export(ExportMode::Snapshot).unwrap())
         .unwrap();
-    assert_fork_at_matches_history(&lazy, &v1, &[v1.clone()]);
+    assert_fork_at_matches_history(&lazy, &v1, std::slice::from_ref(&v1));
 }
 
 #[test]

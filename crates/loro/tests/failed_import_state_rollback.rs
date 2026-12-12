@@ -2,7 +2,12 @@
 //! indices that its rollback handed out to other containers (loro-dev/loro#1164). See
 //! `context/failed-import-arena-indices.md`.
 
-use loro::{ContainerTrait, ExportMode, LoroDoc, LoroMap, LoroText, ToJson, TreeParentId};
+mod common;
+
+use common::{deep_json, from_snapshot, from_updates, peer, send};
+use loro::{
+    ContainerTrait, ExportMode, LoroDoc, LoroMap, LoroText, TreeID, TreeParentId, VersionVector,
+};
 
 fn import(bytes: &[u8]) -> LoroDoc {
     let doc = LoroDoc::new();
@@ -11,19 +16,34 @@ fn import(bytes: &[u8]) -> LoroDoc {
     doc
 }
 
+fn forge_oob_list_update(snap: &[u8], vv: &VersionVector, e: &LoroDoc) -> Vec<u8> {
+    let mut json = serde_json::to_value(e.export_json_updates(vv, &e.oplog_vv()).unwrap()).unwrap();
+    let last = json["changes"].as_array_mut().unwrap().last_mut().unwrap()["ops"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    last["content"]["pos"] = 1000.into();
+    let carrier = LoroDoc::new();
+    carrier.import(snap).unwrap();
+    carrier.detach();
+    carrier
+        .import_json_updates(serde_json::to_string(&json).unwrap())
+        .unwrap();
+    carrier.export(ExportMode::updates(vv)).unwrap()
+}
+
 /// A snapshot where `c` (created by peer 2 under `p`, which peer 1 deleted concurrently) has a
-/// text in its meta, and an update that revives `c`, edits its meta, and ends with a list insert
-/// forged out of bounds, which the state rejects. Also returns the update before it was forged.
-fn snapshot_bad_and_good_update() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+/// text in its meta, and an update that revives `c`, edits its meta, runs `extra_edits`, and
+/// ends with a list insert forged out of bounds, which the state rejects. Also returns the
+/// update before it was forged and `c`.
+fn build_fixture(extra_edits: impl FnOnce(&LoroDoc)) -> (Vec<u8>, Vec<u8>, Vec<u8>, TreeID) {
     // Peer 2 creates `c` under `p` and puts a text in its meta; peer 1 deletes `p` concurrently.
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let p = a.get_tree("tree").create(TreeParentId::Root).unwrap();
     a.commit();
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
-    b.import(&a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    let b = peer(2);
+    send(&a, &b);
     let c = b.get_tree("tree").create(p).unwrap();
     let meta = b.get_tree("tree").get_meta(c).unwrap();
     meta.insert_container("t", LoroText::new())
@@ -33,8 +53,7 @@ fn snapshot_bad_and_good_update() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     b.commit();
     a.get_tree("tree").delete(p).unwrap();
     a.commit();
-    a.import(&b.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    send(&b, &a);
     a.get_map("m").insert("k", 1).unwrap();
     a.commit();
     let snap = a.export(ExportMode::Snapshot).unwrap();
@@ -42,8 +61,7 @@ fn snapshot_bad_and_good_update() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
     // Peer 4 revives `c` and edits its meta, then a list insert forged out of bounds, which
     // the state rejects.
-    let e = LoroDoc::new();
-    e.set_peer_id(4).unwrap();
+    let e = peer(4);
     e.import(&snap).unwrap();
     e.get_tree("tree").mov(c, TreeParentId::Root).unwrap();
     e.get_tree("tree")
@@ -51,96 +69,24 @@ fn snapshot_bad_and_good_update() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         .unwrap()
         .insert("r", 1)
         .unwrap();
+    extra_edits(&e);
     e.get_list("list").insert(0, 1).unwrap();
     e.get_list("list").insert(1, 2).unwrap();
     e.commit();
-    let mut json =
-        serde_json::to_value(e.export_json_updates(&vv, &e.oplog_vv()).unwrap()).unwrap();
-    let last = json["changes"].as_array_mut().unwrap().last_mut().unwrap()["ops"]
-        .as_array_mut()
-        .unwrap()
-        .last_mut()
-        .unwrap();
-    last["content"]["pos"] = 1000.into();
-    let carrier = LoroDoc::new();
-    carrier.import(&snap).unwrap();
-    carrier.detach();
-    carrier
-        .import_json_updates(serde_json::to_string(&json).unwrap())
-        .unwrap();
-    let bad = carrier.export(ExportMode::updates(&vv)).unwrap();
+
+    let bad = forge_oob_list_update(&snap, &vv, &e);
     let good = e.export(ExportMode::updates(&vv)).unwrap();
-    (snap, bad, good)
+    (snap, bad, good, c)
 }
 
-/// [`snapshot_bad_and_good_update`] without the update before it was forged.
+/// [`build_fixture`] with no extra edits and without the update before it was forged.
 fn snapshot_and_bad_update() -> (Vec<u8>, Vec<u8>) {
-    let (snap, bad, _) = snapshot_bad_and_good_update();
+    let (snap, bad, _, _) = build_fixture(|_| {});
     (snap, bad)
 }
 
-/// The repro from loro-dev/loro#1164, verbatim.
-#[test]
-fn failed_import_leaves_state_at_freed_indices() {
-    // Peer 2 creates `c` under `p` and puts a text in its meta; peer 1 deletes `p` concurrently.
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
-    let p = a.get_tree("tree").create(TreeParentId::Root).unwrap();
-    a.commit();
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
-    b.import(&a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
-    let c = b.get_tree("tree").create(p).unwrap();
-    let meta = b.get_tree("tree").get_meta(c).unwrap();
-    meta.insert_container("t", LoroText::new())
-        .unwrap()
-        .insert(0, "z")
-        .unwrap();
-    b.commit();
-    a.get_tree("tree").delete(p).unwrap();
-    a.commit();
-    a.import(&b.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
-    a.get_map("m").insert("k", 1).unwrap();
-    a.commit();
-    let snap = a.export(ExportMode::Snapshot).unwrap();
-    let vv = a.oplog_vv();
-
-    // Peer 4 revives `c` and edits its meta, then a list insert forged out of bounds, which
-    // the state rejects.
-    let e = LoroDoc::new();
-    e.set_peer_id(4).unwrap();
-    e.import(&snap).unwrap();
-    e.get_tree("tree").mov(c, TreeParentId::Root).unwrap();
-    e.get_tree("tree")
-        .get_meta(c)
-        .unwrap()
-        .insert("r", 1)
-        .unwrap();
-    e.get_list("list").insert(0, 1).unwrap();
-    e.get_list("list").insert(1, 2).unwrap();
-    e.commit();
-    let mut json =
-        serde_json::to_value(e.export_json_updates(&vv, &e.oplog_vv()).unwrap()).unwrap();
-    let last = json["changes"].as_array_mut().unwrap().last_mut().unwrap()["ops"]
-        .as_array_mut()
-        .unwrap()
-        .last_mut()
-        .unwrap();
-    last["content"]["pos"] = 1000.into();
-    let carrier = LoroDoc::new();
-    carrier.import(&snap).unwrap();
-    carrier.detach();
-    carrier
-        .import_json_updates(serde_json::to_string(&json).unwrap())
-        .unwrap();
-    let bad = carrier.export(ExportMode::updates(&vv)).unwrap();
-
-    let doc = import(&snap);
-    let reference = import(&snap);
-    assert!(doc.import(&bad).is_err());
-    for d in [&doc, &reference] {
+fn insert_fresh_c0(docs: [&LoroDoc; 2]) {
+    for d in docs {
         d.get_map("fresh")
             .insert_container("c0", LoroMap::new())
             .unwrap()
@@ -148,11 +94,18 @@ fn failed_import_leaves_state_at_freed_indices() {
             .unwrap();
         d.commit();
     }
+}
+
+/// The repro from loro-dev/loro#1164.
+#[test]
+fn failed_import_leaves_state_at_freed_indices() {
+    let (snap, bad) = snapshot_and_bad_update();
+    let doc = import(&snap);
+    let reference = import(&snap);
+    assert!(doc.import(&bad).is_err());
+    insert_fresh_c0([&doc, &reference]);
     // Fails: `fresh` also shows `"t": "z"` from `c`'s meta.
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        reference.get_deep_value().to_json_value()
-    );
+    assert_eq!(deep_json(&doc), deep_json(&reference));
 }
 
 /// After a failed import, new containers (roots and children) get their own state, the doc
@@ -180,20 +133,10 @@ fn containers_created_after_a_failed_import_match_a_clean_doc() {
             assert!(!root.is_deleted());
         }
     }
-    let expected = reference.get_deep_value().to_json_value();
-    assert_eq!(doc.get_deep_value().to_json_value(), expected);
-    assert_eq!(
-        import(&doc.export(ExportMode::Snapshot).unwrap())
-            .get_deep_value()
-            .to_json_value(),
-        expected
-    );
-    assert_eq!(
-        import(&doc.export(ExportMode::all_updates()).unwrap())
-            .get_deep_value()
-            .to_json_value(),
-        expected
-    );
+    let expected = deep_json(&reference);
+    assert_eq!(deep_json(&doc), expected);
+    assert_eq!(deep_json(&from_snapshot(&doc)), expected);
+    assert_eq!(deep_json(&from_updates(&doc)), expected);
     doc.check_state_correctness_slow();
 }
 
@@ -205,10 +148,7 @@ fn retrying_a_failed_import_is_rejected_again() {
     let reference = import(&snap);
     for i in 0..5 {
         assert!(doc.import(&bad).is_err());
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            reference.get_deep_value().to_json_value()
-        );
+        assert_eq!(deep_json(&doc), deep_json(&reference));
         assert_eq!(doc.oplog_vv(), reference.oplog_vv());
         // Register a new container between the attempts.
         for d in [&doc, &reference] {
@@ -216,12 +156,9 @@ fn retrying_a_failed_import_is_rejected_again() {
         }
     }
     // Also through `import_batch`.
-    assert!(doc.import_batch(&[bad.clone()]).is_err());
+    assert!(doc.import_batch(std::slice::from_ref(&bad)).is_err());
     assert!(doc.import(&bad).is_err());
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        reference.get_deep_value().to_json_value()
-    );
+    assert_eq!(deep_json(&doc), deep_json(&reference));
     doc.check_state_correctness_slow();
 }
 
@@ -229,7 +166,7 @@ fn retrying_a_failed_import_is_rejected_again() {
 /// when the valid version of the update arrives later.
 #[test]
 fn valid_update_after_a_failed_import_matches_a_clean_doc() {
-    let (snap, bad, good) = snapshot_bad_and_good_update();
+    let (snap, bad, good, _) = build_fixture(|_| {});
     let doc = import(&snap);
     let reference = import(&snap);
     assert!(doc.import(&bad).is_err());
@@ -238,20 +175,9 @@ fn valid_update_after_a_failed_import_matches_a_clean_doc() {
     assert!(doc.get_list("list").is_empty());
     doc.import(&good).unwrap();
     reference.import(&good).unwrap();
-    let expected = reference.get_deep_value().to_json_value();
-    assert_eq!(doc.get_deep_value().to_json_value(), expected);
-    for d in [&doc, &reference] {
-        d.get_map("fresh")
-            .insert_container("c0", LoroMap::new())
-            .unwrap()
-            .insert("v", 1)
-            .unwrap();
-        d.commit();
-    }
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        reference.get_deep_value().to_json_value()
-    );
+    assert_eq!(deep_json(&doc), deep_json(&reference));
+    insert_fresh_c0([&doc, &reference]);
+    assert_eq!(deep_json(&doc), deep_json(&reference));
     doc.check_state_correctness_slow();
 }
 
@@ -266,50 +192,17 @@ fn handlers_created_during_a_failed_import_keep_their_containers() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
 
-    let (snap, _) = snapshot_and_bad_update();
-    let base = import(&snap);
-    let c = base
-        .get_tree("tree")
-        .get_nodes(true)
-        .iter()
-        .find(|n| matches!(n.parent, TreeParentId::Node(_)))
-        .map(|n| n.id)
-        .unwrap();
-    let vv = base.oplog_vv();
     // A bad update that registers many containers before the state rejects it.
-    let e = import(&snap);
-    e.set_peer_id(4).unwrap();
-    e.get_tree("tree").mov(c, TreeParentId::Root).unwrap();
-    e.get_tree("tree")
-        .get_meta(c)
-        .unwrap()
-        .insert("r", 1)
-        .unwrap();
-    for i in 0..300 {
-        let child = e
-            .get_map("new")
-            .insert_container(&format!("n{i}"), LoroMap::new())
-            .unwrap();
-        child.insert("v", i).unwrap();
-        e.commit();
-    }
-    e.get_list("list").insert(0, 1).unwrap();
-    e.get_list("list").insert(1, 2).unwrap();
-    e.commit();
-    let mut json =
-        serde_json::to_value(e.export_json_updates(&vv, &e.oplog_vv()).unwrap()).unwrap();
-    let last = json["changes"].as_array_mut().unwrap().last_mut().unwrap()["ops"]
-        .as_array_mut()
-        .unwrap()
-        .last_mut()
-        .unwrap();
-    last["content"]["pos"] = 1000.into();
-    let carrier = import(&snap);
-    carrier.detach();
-    carrier
-        .import_json_updates(serde_json::to_string(&json).unwrap())
-        .unwrap();
-    let bad = carrier.export(ExportMode::updates(&vv)).unwrap();
+    let (snap, bad, _, c) = build_fixture(|e| {
+        for i in 0..300 {
+            let child = e
+                .get_map("new")
+                .insert_container(&format!("n{i}"), LoroMap::new())
+                .unwrap();
+            child.insert("v", i).unwrap();
+            e.commit();
+        }
+    });
 
     let trials: usize = std::env::var("FAILED_IMPORT_THREAD_TRIALS")
         .ok()
@@ -362,11 +255,7 @@ fn handlers_created_during_a_failed_import_keep_their_containers() {
             }
             d.commit();
         }
-        assert_eq!(
-            doc.get_deep_value().to_json_value(),
-            reference.get_deep_value().to_json_value(),
-            "trial {trial}"
-        );
+        assert_eq!(deep_json(&doc), deep_json(&reference), "trial {trial}");
         assert!(doc.get_tree("tree").get_meta(c).unwrap().is_deleted());
         doc.check_state_correctness_slow();
     }

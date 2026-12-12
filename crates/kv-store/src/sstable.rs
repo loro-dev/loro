@@ -1,8 +1,7 @@
-use super::block::BlockIter;
+use super::block::{impl_kv_double_ended_iter, BlockIter};
 use crate::{
     block::{Block, BlockBuilder},
     compress::CompressionType,
-    iter::KvIterator,
 };
 use bytes::{Buf, BufMut, Bytes};
 use ensure_cov::*;
@@ -27,6 +26,60 @@ pub const SIZE_OF_U32: usize = std::mem::size_of::<u32>();
 /// walk can retain its entire store decompressed.
 const BLOCK_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BLOCK_NUM: u32 = 10_000_000;
+
+#[cold]
+#[inline(never)]
+pub(crate) fn invalid_bytes() -> LoroError {
+    LoroError::DecodeError("Invalid bytes".into())
+}
+
+fn read_opt_lock<T: Clone>(lock: &RwLock<Option<T>>) -> Option<T> {
+    lock.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyStatus {
+    Live,
+    Tombstone,
+}
+
+impl KeyStatus {
+    #[inline]
+    pub(crate) fn from_non_empty(non_empty: bool) -> Self {
+        if non_empty {
+            Self::Live
+        } else {
+            Self::Tombstone
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_live(self) -> bool {
+        matches!(self, Self::Live)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_BLOCK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_BLOCK_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_block_reads() {
+    TEST_BLOCK_READS.with(|n| n.set(0));
+    TEST_BLOCK_DECODES.with(|n| n.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_block_reads() -> usize {
+    TEST_BLOCK_READS.with(|n| n.get())
+}
+
+#[cfg(test)]
+pub(crate) fn test_block_decodes() -> usize {
+    TEST_BLOCK_DECODES.with(|n| n.get())
+}
 
 /// ```log
 /// ┌──────────────────────────────────────────────────────────────────────────────────────────┐
@@ -98,33 +151,33 @@ impl BlockMeta {
 
     fn decode_meta(mut data: Bytes) -> LoroResult<Arc<[BlockMeta]>> {
         if data.len() < SIZE_OF_U32 + SIZE_OF_U32 {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
         let num = data.get_u32_le();
         if num > MAX_BLOCK_NUM {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
         let meta_payload_len = data
             .len()
             .checked_sub(SIZE_OF_U32)
-            .ok_or_else(|| LoroError::DecodeError("Invalid bytes".into()))?;
+            .ok_or_else(invalid_bytes)?;
         let min_meta_entry_len = SIZE_OF_U32 + SIZE_OF_U16 + SIZE_OF_U8;
         if (num as usize)
             .checked_mul(min_meta_entry_len)
             .is_none_or(|min_len| min_len > meta_payload_len)
         {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
         let checksum = xxhash_rust::xxh32::xxh32(&data[..data.len() - SIZE_OF_U32], XXH_SEED);
         let mut ans = Vec::with_capacity(num as usize);
         for _ in 0..num {
             if data.len() < SIZE_OF_U32 + SIZE_OF_U16 {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
+                return Err(invalid_bytes());
             }
             let offset = data.get_u32_le() as usize;
             let first_key_len = data.get_u16_le() as usize;
             if data.len() < first_key_len + SIZE_OF_U8 {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
+                return Err(invalid_bytes());
             }
             // Metadata outlives the table during export and spilling. Do not pin
             // the entire input allocation with these tiny keys.
@@ -132,42 +185,92 @@ impl BlockMeta {
             data.advance(first_key_len);
             let is_large_and_compression_type = data.get_u8();
             let is_large = is_large_and_compression_type & 0b1000_0000 != 0;
-            let compression_type = is_large_and_compression_type & 0b0111_1111;
-            if is_large {
-                ans.push(BlockMeta {
-                    offset,
-                    is_large,
-                    compression_type: compression_type.try_into()?,
-                    first_key,
-                    last_key: None,
-                });
-                continue;
-            }
-            if data.len() < SIZE_OF_U16 {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
-            }
-            let last_key_len = data.get_u16_le() as usize;
-            if data.len() < last_key_len {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
-            }
-            let last_key = Bytes::copy_from_slice(&data[..last_key_len]);
-            data.advance(last_key_len);
+            let compression_type = (is_large_and_compression_type & 0b0111_1111).try_into()?;
+            let last_key = if is_large {
+                None
+            } else {
+                if data.len() < SIZE_OF_U16 {
+                    return Err(invalid_bytes());
+                }
+                let last_key_len = data.get_u16_le() as usize;
+                if data.len() < last_key_len {
+                    return Err(invalid_bytes());
+                }
+                let last_key = Bytes::copy_from_slice(&data[..last_key_len]);
+                data.advance(last_key_len);
+                Some(last_key)
+            };
             ans.push(BlockMeta {
                 offset,
                 is_large,
-                compression_type: compression_type.try_into()?,
+                compression_type,
                 first_key,
-                last_key: Some(last_key),
+                last_key,
             });
         }
         if data.len() < SIZE_OF_U32 {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
         let checksum_read = data.get_u32_le();
         if checksum != checksum_read {
             return Err(LoroError::DecodeChecksumMismatchError);
         }
         Ok(Arc::from(ans))
+    }
+}
+
+#[derive(Debug)]
+struct BloomFilter {
+    bits: Box<[u64]>,
+    bit_len: usize,
+}
+
+impl BloomFilter {
+    const BITS_PER_KEY: usize = 10;
+    const NUM_HASHES: usize = 7;
+
+    fn from_hashes(hashes: &[u64]) -> Self {
+        let word_len = hashes
+            .len()
+            .saturating_mul(Self::BITS_PER_KEY)
+            .max(64)
+            .div_ceil(64);
+        let bit_len = word_len * 64;
+        let mut bits = vec![0u64; word_len].into_boxed_slice();
+        for &h in hashes {
+            let h1 = (h as u32) as usize;
+            let h2 = ((h >> 32) as u32 | 1) as usize;
+            for i in 0..Self::NUM_HASHES {
+                let bit = h1.wrapping_add(i.wrapping_mul(h2)) % bit_len;
+                bits[bit / 64] |= 1u64 << (bit % 64);
+            }
+        }
+        Self { bits, bit_len }
+    }
+
+    #[inline]
+    fn hash_key(key: &[u8]) -> u64 {
+        let h1 = xxhash_rust::xxh32::xxh32(key, XXH_SEED) as u64;
+        let h2 = xxhash_rust::xxh32::xxh32(key, XXH_SEED.wrapping_add(0x9E37_79B9)) as u64;
+        h1 | (h2 << 32)
+    }
+
+    #[inline]
+    fn may_contain(&self, key: &[u8]) -> bool {
+        let h = Self::hash_key(key);
+        let h1 = (h as u32) as usize;
+        let h2 = ((h >> 32) as u32 | 1) as usize;
+        for i in 0..Self::NUM_HASHES {
+            let bit = h1.wrapping_add(i.wrapping_mul(h2)) % self.bit_len;
+            if (self.bits[bit / 64] & (1u64 << (bit % 64))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.bits.len() * std::mem::size_of::<u64>()
     }
 }
 
@@ -179,12 +282,23 @@ pub(crate) struct SsTableBuilder {
     meta: Vec<BlockMeta>,
     block_size: usize,
     compression_type: CompressionType,
-    include_none: bool, // TODO: bloom filter
+    include_none: bool,
+    bloom_hashes: Option<Vec<u64>>,
 }
 
 impl SsTableBuilder {
     pub fn new(block_size: usize, compression_type: CompressionType, include_none: bool) -> Self {
         Self::with_capacity(block_size, compression_type, include_none, 0)
+    }
+
+    pub fn new_with_bloom(
+        block_size: usize,
+        compression_type: CompressionType,
+        include_none: bool,
+    ) -> Self {
+        let mut builder = Self::with_capacity(block_size, compression_type, include_none, 0);
+        builder.bloom_hashes = Some(Vec::new());
+        builder
     }
 
     pub fn with_capacity(
@@ -206,6 +320,7 @@ impl SsTableBuilder {
             block_size,
             compression_type,
             include_none,
+            bloom_hashes: None,
         }
     }
 
@@ -216,6 +331,10 @@ impl SsTableBuilder {
 
         if !self.include_none && value.is_empty() {
             return;
+        }
+
+        if let Some(hashes) = self.bloom_hashes.as_mut() {
+            hashes.push(BloomFilter::hash_key(&key));
         }
 
         if self.first_key.is_empty() {
@@ -247,36 +366,48 @@ impl SsTableBuilder {
         self.add_new_block_inner(&block);
     }
 
-    pub(crate) fn add_new_block(&mut self, block: Arc<Block>) {
-        let mut should_push_one_by_one =
-            self.block_builder.estimated_size() + block.data().len() + block.len() * 8
-                < self.block_size;
-        if !should_push_one_by_one && !self.include_none {
-            for (_, v) in BlockIter::new(block.clone()) {
-                if v.is_empty() {
-                    should_push_one_by_one = true;
-                }
-            }
+    pub(crate) fn copy_block_from_table(&mut self, table: &SsTable, block_idx: usize) {
+        let meta = &table.meta[block_idx];
+        let compression_compatible = meta.compression_type == self.compression_type
+            || (self.compression_type == CompressionType::LZ4
+                && meta.compression_type == CompressionType::None);
+        // Large blocks carry a single non-empty entry and cannot be coalesced.
+        if compression_compatible && meta.is_large {
+            table.with_raw_block(block_idx, |raw| self.add_raw_block(meta, raw));
+            return;
         }
+        table.with_raw_block(block_idx, |raw| {
+            let block = table.decode_block_from_raw(block_idx, raw);
+            if !self.should_repack_block(&block) && meta.compression_type == self.compression_type {
+                self.add_raw_block(meta, raw);
+            } else {
+                self.add_new_block(Arc::new(block));
+            }
+        });
+    }
 
-        if should_push_one_by_one {
-            // data is small, push one by one
+    fn should_repack_block(&self, block: &Block) -> bool {
+        self.block_builder.estimated_size() + block.data().len() + block.len() * 8 < self.block_size
+            || (!self.include_none && block.has_empty_value())
+    }
+
+    fn add_new_block(&mut self, block: Arc<Block>) {
+        if self.should_repack_block(&block) {
+            // data is small or has tombstones to strip, push one by one
             for (k, v) in BlockIter::new(block) {
                 self.add(k, v);
             }
         } else {
+            debug_assert!(self.bloom_hashes.is_none());
             self.finish_current_block();
-            if self.first_key.is_empty() {
-                self.first_key = block.first_key();
-            }
-
             self.first_key = block.first_key();
             self.last_key = block.last_key();
             self.add_new_block_inner(&block);
         }
     }
 
-    pub(crate) fn add_raw_block(&mut self, meta: &BlockMeta, raw_block_and_check: &[u8]) {
+    fn add_raw_block(&mut self, meta: &BlockMeta, raw_block_and_check: &[u8]) {
+        debug_assert!(self.bloom_hashes.is_none());
         self.finish_current_block();
         let offset = self.data.len();
         self.data.extend_from_slice(raw_block_and_check);
@@ -294,16 +425,20 @@ impl SsTableBuilder {
         let offset = self.data.len();
         let real_compression_type = block.encode(&mut self.data, self.compression_type);
         let is_large = block.is_large();
+        // Detach boundary keys once per block so metadata never pins external buffers.
+        let first_key = Bytes::copy_from_slice(&std::mem::take(&mut self.first_key));
+        let last_key = if is_large {
+            self.last_key = Bytes::new();
+            None
+        } else {
+            Some(Bytes::copy_from_slice(&std::mem::take(&mut self.last_key)))
+        };
         let meta = BlockMeta {
             offset,
             is_large,
             compression_type: real_compression_type,
-            first_key: std::mem::take(&mut self.first_key),
-            last_key: if is_large {
-                None
-            } else {
-                Some(std::mem::take(&mut self.last_key))
-            },
+            first_key,
+            last_key,
         };
         self.meta.push(meta);
     }
@@ -317,47 +452,29 @@ impl SsTableBuilder {
     /// │ ─ ─ ─ ─ ─ ─ ─ ┘─ ─ ─ ─ ─ ─ ─ ─ ┘─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┘─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┘─ ─ ─ ─ ─ ─ ─ │
     /// └─────────────────────────────────────────────────────────────────────────────────────────────────┘
     /// ```
-    pub fn build(mut self) -> SsTable {
+    #[cfg(test)]
+    pub fn build(self) -> SsTable {
+        self.build_with_cache(SharedBlockCache::default_per_doc())
+    }
+
+    pub fn build_with_cache(mut self, block_cache: SharedBlockCache) -> SsTable {
         self.finish_current_block();
         let mut buf = self.data;
         let meta_offset = buf.len() as u32;
         BlockMeta::encode_meta(&self.meta, &mut buf);
         buf.put_u32_le(meta_offset);
-        let first_key = self
-            .meta
-            .first()
-            .map(|m| m.first_key.clone())
-            .unwrap_or_default();
-        let last_key = self
-            .meta
-            .last()
-            .map(|m| {
-                m.last_key.clone().unwrap_or(
-                    self.meta
-                        .last()
-                        .map(|m| m.first_key.clone())
-                        .unwrap_or_default(),
-                )
-            })
-            .unwrap_or_default();
         let meta: Arc<[BlockMeta]> = Arc::from(self.meta);
-        let meta_bytes = calc_meta_bytes(&meta);
-        SsTable {
-            id: next_table_id(),
-            backing: SsTableBacking::Memory(Bytes::from(buf)),
-            first_key,
-            last_key,
+        let bloom = self
+            .bloom_hashes
+            .filter(|hashes| !hashes.is_empty())
+            .map(|hashes| Arc::new(BloomFilter::from_hashes(&hashes)));
+        SsTable::from_parts(
+            SsTableBacking::Memory(Bytes::from(buf)),
             meta,
-            meta_bytes,
-            meta_offset: meta_offset as usize,
-            block_cache: SharedBlockCache::default_per_doc(),
-        }
-    }
-
-    pub fn build_with_cache(self, block_cache: SharedBlockCache) -> SsTable {
-        let mut ss = self.build();
-        ss.set_block_cache(block_cache);
-        ss
+            meta_offset as usize,
+            block_cache,
+            bloom,
+        )
     }
 }
 
@@ -377,6 +494,124 @@ fn calc_meta_bytes(meta: &[BlockMeta]) -> usize {
         .sum()
 }
 
+#[derive(Debug)]
+enum CachedBlockSet {
+    Inline(AtomicU64),
+    Heap(Box<[AtomicU64]>),
+}
+
+impl CachedBlockSet {
+    fn new(num_blocks: usize) -> Self {
+        if num_blocks <= 64 {
+            Self::Inline(AtomicU64::new(0))
+        } else {
+            let words = num_blocks.div_ceil(64);
+            Self::Heap(
+                (0..words)
+                    .map(|_| AtomicU64::new(0))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            )
+        }
+    }
+
+    #[inline]
+    fn words(&self) -> &[AtomicU64] {
+        match self {
+            Self::Inline(word) => std::slice::from_ref(word),
+            Self::Heap(words) => words,
+        }
+    }
+
+    #[inline]
+    fn mark(&self, block_idx: usize) {
+        self.words()[block_idx >> 6].fetch_or(1u64 << (block_idx & 63), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn has_any(&self) -> bool {
+        self.words().iter().any(|w| w.load(Ordering::Relaxed) != 0)
+    }
+
+    fn clear(&self) {
+        for word in self.words() {
+            word.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn drain_marked(&self, mut f: impl FnMut(usize)) {
+        for (word_idx, word) in self.words().iter().enumerate() {
+            let mut bits = word.swap(0, Ordering::Relaxed);
+            let base = word_idx << 6;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                f(base + tz);
+                bits &= bits - 1;
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline(_) => 0,
+            Self::Heap(words) => words.len() * std::mem::size_of::<AtomicU64>(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TableCacheScope {
+    table_id: u64,
+    num_blocks: usize,
+    block_cache: SharedBlockCache,
+    cached_blocks: CachedBlockSet,
+}
+
+impl TableCacheScope {
+    fn new(num_blocks: usize, block_cache: SharedBlockCache) -> Self {
+        Self {
+            table_id: next_table_id(),
+            num_blocks,
+            block_cache,
+            cached_blocks: CachedBlockSet::new(num_blocks),
+        }
+    }
+
+    fn clone_with_cache(&self, block_cache: SharedBlockCache) -> Self {
+        Self::new(self.num_blocks, block_cache)
+    }
+
+    fn set_cache(&mut self, block_cache: SharedBlockCache) {
+        if Arc::ptr_eq(&self.block_cache.inner, &block_cache.inner) {
+            return;
+        }
+        self.block_cache
+            .evict_table_blocks(self.table_id, &self.cached_blocks);
+        self.block_cache = block_cache;
+    }
+
+    fn read_cached(&self, block_idx: usize, decode: impl FnOnce() -> Arc<Block>) -> Arc<Block> {
+        self.block_cache.get_or_insert_tracked(
+            self.table_id,
+            block_idx,
+            self.num_blocks,
+            decode,
+            || self.cached_blocks.mark(block_idx),
+        )
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.cached_blocks.heap_bytes()
+    }
+}
+
+impl Drop for TableCacheScope {
+    fn drop(&mut self) {
+        self.block_cache
+            .evict_table_blocks(self.table_id, &self.cached_blocks);
+    }
+}
+
 type BlockCache = quick_cache::sync::Cache<(u64, usize), Arc<Block>, BlockDataWeighter>;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -392,7 +627,9 @@ impl quick_cache::Weighter<(u64, usize), Arc<Block>> for BlockDataWeighter {
 #[derive(Debug)]
 struct SharedBlockCacheInner {
     max_bytes: AtomicUsize,
-    cache: RwLock<Option<BlockCache>>,
+    /// Wrapped in `Arc` so readers release the `RwLock` guard before running disk I/O
+    /// (`SpillFile::read_slice`) or LZ4 decompression inside `quick_cache::get_or_insert_with`.
+    cache: RwLock<Option<Arc<BlockCache>>>,
     has_explicit_max: AtomicBool,
     has_parent: AtomicBool,
     parent: RwLock<Option<Arc<SharedBlockCacheInner>>>,
@@ -441,52 +678,63 @@ impl SharedBlockCache {
     }
 
     pub fn used_bytes(&self) -> usize {
-        let guard = self.inner.cache.read().unwrap();
-        guard.as_ref().map_or(0, |c| c.weight() as usize)
+        read_opt_lock(&self.inner.cache).map_or(0, |c| c.weight() as usize)
     }
 
     pub fn clear(&self) {
-        let mut guard = self.inner.cache.write().unwrap();
+        let mut guard = self.inner.cache.write().unwrap_or_else(|e| e.into_inner());
         *guard = None;
     }
 
-    pub fn set_max_bytes(&self, max_bytes: usize) {
-        let old = self.inner.max_bytes.swap(max_bytes, Ordering::Relaxed);
-        if max_bytes == 0 || old != max_bytes {
-            self.clear();
+    fn update_max_bytes(&self, bytes: usize, explicit: Option<bool>) {
+        let same_explicit =
+            explicit.is_none_or(|e| self.inner.has_explicit_max.load(Ordering::Acquire) == e);
+        if same_explicit && self.inner.max_bytes.load(Ordering::Acquire) == bytes {
+            return;
         }
+        let mut guard = self.inner.cache.write().unwrap_or_else(|e| e.into_inner());
+        let old = self.inner.max_bytes.load(Ordering::Relaxed);
+        let explicit_changed =
+            explicit.is_some_and(|e| self.inner.has_explicit_max.load(Ordering::Relaxed) != e);
+        if bytes == 0 || old != bytes || explicit_changed {
+            *guard = None;
+        }
+        self.inner.max_bytes.store(bytes, Ordering::Release);
+        if let Some(e) = explicit {
+            self.inner.has_explicit_max.store(e, Ordering::Release);
+        }
+    }
+
+    pub fn set_max_bytes(&self, max_bytes: usize) {
+        self.update_max_bytes(max_bytes, None);
     }
 
     /// Sets or clears an explicit per-document max cache byte cap.
     ///
     /// When `Some(bytes)`, this cache enforces its own local budget instead of delegating to
-    /// an attached parent cache. When `None`, it reverts to default sizing and delegates to
-    /// the parent cache if one is attached.
+    /// an attached parent cache (any blocks previously cached in a shared parent remain there
+    /// until their owning `SsTable` is dropped or the parent evicts/clears them). When `None`,
+    /// it reverts to default sizing and delegates to the parent cache if one is attached.
     pub fn set_explicit_max_bytes(&self, max_bytes: Option<usize>) {
         match max_bytes {
-            Some(bytes) => {
-                self.inner.has_explicit_max.store(true, Ordering::Release);
-                self.set_max_bytes(bytes);
-            }
-            None => {
-                self.inner.has_explicit_max.store(false, Ordering::Release);
-                self.inner
-                    .max_bytes
-                    .store(BLOCK_CACHE_MAX_BYTES as usize, Ordering::Relaxed);
-                self.clear();
-            }
+            Some(bytes) => self.update_max_bytes(bytes, Some(true)),
+            None => self.update_max_bytes(BLOCK_CACHE_MAX_BYTES as usize, Some(false)),
         }
     }
 
     /// Attaches or detaches a shared parent block cache used whenever no explicit per-document
     /// limit overrides it.
+    ///
+    /// Detaching or replacing a shared multi-tenant parent does not retroactively evict blocks
+    /// already inserted into the old parent; callers tearing down a global pool should call
+    /// [`Self::clear`] on the old parent if immediate reclamation is required.
     pub fn set_parent(&self, parent: Option<&SharedBlockCache>) {
         let parent_arc = parent
             .filter(|p| !Arc::ptr_eq(&self.inner, &p.inner))
             .map(|p| p.inner.clone());
         let has_parent = parent_arc.is_some();
         {
-            let mut guard = self.inner.parent.write().unwrap();
+            let mut guard = self.inner.parent.write().unwrap_or_else(|e| e.into_inner());
             *guard = parent_arc;
         }
         self.inner.has_parent.store(has_parent, Ordering::Release);
@@ -517,19 +765,62 @@ impl SharedBlockCache {
         table_blocks_hint: usize,
         decode: impl FnOnce() -> Arc<Block>,
     ) -> Arc<Block> {
+        self.get_or_insert_tracked(table_id, block_idx, table_blocks_hint, decode, || {})
+    }
+
+    fn get_or_insert_tracked(
+        &self,
+        table_id: u64,
+        block_idx: usize,
+        table_blocks_hint: usize,
+        decode: impl FnOnce() -> Arc<Block>,
+        on_cached: impl FnOnce(),
+    ) -> Arc<Block> {
         if self.is_delegating_to_parent() {
-            let parent_arc = { self.inner.parent.read().unwrap().clone() };
-            if let Some(parent) = parent_arc {
+            if let Some(parent) = read_opt_lock(&self.inner.parent) {
                 return Self::get_or_insert_on_inner(
                     &parent,
                     table_id,
                     block_idx,
                     table_blocks_hint,
                     decode,
+                    on_cached,
                 );
             }
         }
-        Self::get_or_insert_on_inner(&self.inner, table_id, block_idx, table_blocks_hint, decode)
+        Self::get_or_insert_on_inner(
+            &self.inner,
+            table_id,
+            block_idx,
+            table_blocks_hint,
+            decode,
+            on_cached,
+        )
+    }
+
+    fn evict_table_blocks(&self, table_id: u64, cached_blocks: &CachedBlockSet) {
+        if !cached_blocks.has_any() {
+            return;
+        }
+        let local_cache = read_opt_lock(&self.inner.cache);
+        let parent_cache = if self.inner.has_parent.load(Ordering::Acquire) {
+            read_opt_lock(&self.inner.parent).and_then(|p| read_opt_lock(&p.cache))
+        } else {
+            None
+        };
+        if local_cache.is_none() && parent_cache.is_none() {
+            cached_blocks.clear();
+            return;
+        }
+        cached_blocks.drain_marked(|block_idx| {
+            let key = (table_id, block_idx);
+            if let Some(cache) = &local_cache {
+                cache.remove(&key);
+            }
+            if let Some(cache) = &parent_cache {
+                cache.remove(&key);
+            }
+        });
     }
 
     fn get_or_insert_on_inner(
@@ -538,36 +829,42 @@ impl SharedBlockCache {
         block_idx: usize,
         table_blocks_hint: usize,
         decode: impl FnOnce() -> Arc<Block>,
+        on_cached: impl FnOnce(),
     ) -> Arc<Block> {
-        let max_bytes = inner.max_bytes.load(Ordering::Relaxed);
-        if max_bytes == 0 {
+        if inner.max_bytes.load(Ordering::Acquire) == 0 {
             return decode();
         }
-        {
-            let guard = inner.cache.read().unwrap();
-            if let Some(cache) = guard.as_ref() {
-                return cache
-                    .get_or_insert_with(&(table_id, block_idx), || Ok::<_, LoroError>(decode()))
-                    .expect("validated SSTable block cache insert should succeed");
+        let existing = read_opt_lock(&inner.cache);
+        let cache = match existing {
+            Some(cache) => cache,
+            None => {
+                let mut guard = inner.cache.write().unwrap_or_else(|e| e.into_inner());
+                let max_bytes = inner.max_bytes.load(Ordering::Relaxed);
+                if max_bytes == 0 {
+                    *guard = None;
+                    drop(guard);
+                    return decode();
+                }
+                guard
+                    .get_or_insert_with(|| {
+                        let max_blocks = (max_bytes / crate::MemKvStore::DEFAULT_BLOCK_SIZE).max(1);
+                        let estimated_blocks = table_blocks_hint.clamp(1, max_blocks);
+                        Arc::new(BlockCache::with_weighter(
+                            estimated_blocks,
+                            max_bytes as u64,
+                            BlockDataWeighter,
+                        ))
+                    })
+                    .clone()
             }
-        }
-        {
-            let mut guard = inner.cache.write().unwrap();
-            if guard.is_none() {
-                let max_blocks = (max_bytes / crate::MemKvStore::DEFAULT_BLOCK_SIZE).max(1);
-                let estimated_blocks = table_blocks_hint.clamp(1, max_blocks);
-                *guard = Some(BlockCache::with_weighter(
-                    estimated_blocks,
-                    max_bytes as u64,
-                    BlockDataWeighter,
-                ));
-            }
-            guard
-                .as_ref()
-                .unwrap()
-                .get_or_insert_with(&(table_id, block_idx), || Ok::<_, LoroError>(decode()))
-                .expect("validated SSTable block cache insert should succeed")
-        }
+        };
+        cache
+            .get_or_insert_with(&(table_id, block_idx), || {
+                let block = decode();
+                on_cached();
+                Ok::<_, LoroError>(block)
+            })
+            .expect("validated SSTable block cache insert should succeed")
     }
 }
 
@@ -582,8 +879,7 @@ static NEXT_SPILL_FILE_ID: AtomicU64 = AtomicU64::new(1);
 const SPILLED_BLOCK_CORRUPT: &str =
     "spilled SSTable block failed its checksum: the spill file was modified or the disk is corrupt";
 
-#[cfg(not(target_arch = "wasm32"))]
-fn spilled_block_checksum_ok(raw_block_and_check: &[u8]) -> bool {
+fn block_checksum_ok(raw_block_and_check: &[u8]) -> bool {
     let Some(body_len) = raw_block_and_check.len().checked_sub(SIZE_OF_U32) else {
         return false;
     };
@@ -675,32 +971,69 @@ enum SsTableBacking {
 
 #[derive(Debug)]
 pub struct SsTable {
-    id: u64,
     backing: SsTableBacking,
     pub(crate) first_key: Bytes,
     pub(crate) last_key: Bytes,
     pub(crate) meta: Arc<[BlockMeta]>,
     meta_bytes: usize,
     pub(crate) meta_offset: usize,
-    block_cache: SharedBlockCache,
+    cache_scope: TableCacheScope,
+    /// Optional in-memory Bloom filter (not serialized on wire) for fast negative
+    /// point lookups on incremental L0/delta SSTables.
+    bloom: Option<Arc<BloomFilter>>,
 }
 
 impl Clone for SsTable {
     fn clone(&self) -> Self {
+        self.clone_with_cache(SharedBlockCache::new(
+            self.cache_scope.block_cache.max_bytes(),
+        ))
+    }
+}
+
+impl SsTable {
+    fn from_parts(
+        backing: SsTableBacking,
+        meta: Arc<[BlockMeta]>,
+        meta_offset: usize,
+        block_cache: SharedBlockCache,
+        bloom: Option<Arc<BloomFilter>>,
+    ) -> Self {
+        let first_key = meta
+            .first()
+            .map(|m| m.first_key.clone())
+            .unwrap_or_default();
+        let last_key = meta
+            .last()
+            .map(|m| m.last_key.clone().unwrap_or_else(|| m.first_key.clone()))
+            .unwrap_or_default();
+        let meta_bytes = calc_meta_bytes(&meta);
+        let cache_scope = TableCacheScope::new(meta.len(), block_cache);
         Self {
-            id: self.id,
+            backing,
+            first_key,
+            last_key,
+            meta,
+            meta_bytes,
+            meta_offset,
+            cache_scope,
+            bloom,
+        }
+    }
+
+    pub(crate) fn clone_with_cache(&self, block_cache: SharedBlockCache) -> Self {
+        Self {
             backing: self.backing.clone(),
             first_key: self.first_key.clone(),
             last_key: self.last_key.clone(),
             meta: self.meta.clone(),
             meta_bytes: self.meta_bytes,
             meta_offset: self.meta_offset,
-            block_cache: SharedBlockCache::new(self.block_cache.max_bytes()),
+            cache_scope: self.cache_scope.clone_with_cache(block_cache),
+            bloom: self.bloom.clone(),
         }
     }
-}
 
-impl SsTable {
     pub fn export_all(&self) -> Bytes {
         match &self.backing {
             SsTableBacking::Memory(data) => data.clone(),
@@ -718,7 +1051,7 @@ impl SsTable {
     }
 
     pub fn set_block_cache(&mut self, block_cache: SharedBlockCache) {
-        self.block_cache = block_cache;
+        self.cache_scope.set_cache(block_cache);
     }
 
     pub fn estimated_memory_bytes(&self) -> usize {
@@ -727,7 +1060,15 @@ impl SsTable {
             #[cfg(not(target_arch = "wasm32"))]
             SsTableBacking::File(_) => std::mem::size_of::<SpillFile>(),
         };
-        backing_bytes + self.meta_bytes + std::mem::size_of::<Self>()
+        let bloom_bytes = self
+            .bloom
+            .as_ref()
+            .map_or(0, |b| b.heap_bytes() + std::mem::size_of::<BloomFilter>());
+        backing_bytes
+            + self.meta_bytes
+            + self.cache_scope.heap_bytes()
+            + bloom_bytes
+            + std::mem::size_of::<Self>()
     }
 
     pub fn spilled_disk_bytes(&self) -> usize {
@@ -776,15 +1117,6 @@ impl SsTable {
         )
     }
 
-    pub(crate) fn import_all_with_cache(
-        bytes: Bytes,
-        validate_blocks: bool,
-        check_checksum: bool,
-        block_cache: SharedBlockCache,
-    ) -> LoroResult<Self> {
-        Self::import_all_with(bytes, validate_blocks, check_checksum, block_cache)
-    }
-
     /// Import without per-block checksum verification (and without eager block
     /// validation).
     ///
@@ -796,7 +1128,7 @@ impl SsTable {
         Self::import_all_with(bytes, false, false, SharedBlockCache::default_per_doc())
     }
 
-    fn import_all_with(
+    pub(crate) fn import_all_with(
         bytes: Bytes,
         validate_blocks: bool,
         check_checksum: bool,
@@ -825,7 +1157,7 @@ impl SsTable {
         let data_len = bytes.len();
         let meta_offset = (&bytes[data_len - SIZE_OF_U32..]).get_u32_le() as usize;
         if meta_offset >= data_len - SIZE_OF_U32 {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
         let raw_meta = bytes.slice(meta_offset..data_len - SIZE_OF_U32);
         let meta = BlockMeta::decode_meta(raw_meta)?;
@@ -836,35 +1168,18 @@ impl SsTable {
         if check_checksum {
             Self::check_block_checksum(&meta, &bytes, meta_offset)?;
         }
-        let first_key = meta
-            .first()
-            .map(|m| m.first_key.clone())
-            .unwrap_or_default();
-        let last_key = meta
-            .last()
-            .map(|m| {
-                m.last_key
-                    .clone()
-                    .unwrap_or(meta.last().map(|m| m.first_key.clone()).unwrap_or_default())
-            })
-            .unwrap_or_default();
-        let meta_bytes = calc_meta_bytes(&meta);
-        let ans = Self {
-            id: next_table_id(),
-            backing: SsTableBacking::Memory(bytes),
-            first_key,
-            last_key,
+        Ok(Self::from_parts(
+            SsTableBacking::Memory(bytes),
             meta,
-            meta_bytes,
             meta_offset,
             block_cache,
-        };
-        Ok(ans)
+            None,
+        ))
     }
 
     fn validate_block_ranges(meta: &[BlockMeta], meta_offset: usize) -> LoroResult<()> {
         if meta.is_empty() {
-            return Err(LoroError::DecodeError("Invalid bytes".into()));
+            return Err(invalid_bytes());
         }
 
         for i in 0..meta.len() {
@@ -875,7 +1190,7 @@ impl SsTable {
                 || offset >= offset_end
                 || offset_end - offset < SIZE_OF_U32
             {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
+                return Err(invalid_bytes());
             }
         }
 
@@ -887,28 +1202,21 @@ impl SsTable {
         for i in 0..meta.len() {
             let offset = meta[i].offset;
             let offset_end = meta.get(i + 1).map_or(meta_offset, |m| m.offset);
-            let raw_block_and_check = bytes.slice(offset..offset_end);
-            let block = Block::try_decode(
-                raw_block_and_check,
+            let block = Block::try_decode_slice(
+                &bytes[offset..offset_end],
                 meta[i].is_large,
                 meta[i].first_key.clone(),
                 meta[i].compression_type,
             )?;
 
             let block_last_key = block.last_key();
-            if meta[i].last_key.as_ref().unwrap_or(&meta[i].first_key) != &block_last_key {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
-            }
-
-            if meta[i].first_key > block_last_key {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
-            }
-
-            if last_key
-                .as_ref()
-                .is_some_and(|last_key| last_key >= &meta[i].first_key)
+            if meta[i].last_key.as_ref().unwrap_or(&meta[i].first_key) != &block_last_key
+                || meta[i].first_key > block_last_key
+                || last_key
+                    .as_ref()
+                    .is_some_and(|last_key| last_key >= &meta[i].first_key)
             {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
+                return Err(invalid_bytes());
             }
 
             last_key = Some(block_last_key);
@@ -926,18 +1234,9 @@ impl SsTable {
             let offset = meta[i].offset;
             let offset_end = meta.get(i + 1).map_or(meta_offset, |m| m.offset);
             if offset_end > bytes.len() {
-                return Err(LoroError::DecodeError("Invalid bytes".into()));
+                return Err(invalid_bytes());
             }
-            let raw_block_and_check = bytes.slice(offset..offset_end);
-            let checksum = raw_block_and_check
-                .slice(raw_block_and_check.len() - SIZE_OF_U32..)
-                .get_u32_le();
-            if checksum
-                != xxhash_rust::xxh32::xxh32(
-                    &raw_block_and_check[..raw_block_and_check.len() - SIZE_OF_U32],
-                    XXH_SEED,
-                )
-            {
+            if !block_checksum_ok(&bytes[offset..offset_end]) {
                 return Err(LoroError::DecodeChecksumMismatchError);
             }
         }
@@ -956,7 +1255,9 @@ impl SsTable {
             .min(self.meta.len() - 1)
     }
 
-    pub(crate) fn with_raw_block<R>(&self, block_idx: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+    fn with_raw_block<R>(&self, block_idx: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        #[cfg(test)]
+        TEST_BLOCK_READS.with(|n| n.set(n.get() + 1));
         let offset = self.meta[block_idx].offset;
         let offset_end = self
             .meta
@@ -969,60 +1270,178 @@ impl SsTable {
                 let raw = file
                     .read_slice(offset, offset_end - offset)
                     .expect("spilled SSTable block should be readable");
-                assert!(spilled_block_checksum_ok(&raw), "{SPILLED_BLOCK_CORRUPT}");
+                assert!(block_checksum_ok(&raw), "{SPILLED_BLOCK_CORRUPT}");
                 f(&raw)
             }
         }
     }
 
-    pub(crate) fn read_block(&self, block_idx: usize) -> Arc<Block> {
-        let offset = self.meta[block_idx].offset;
-        let offset_end = self
-            .meta
-            .get(block_idx + 1)
-            .map_or(self.meta_offset, |m| m.offset);
-        let raw_block_and_check = match &self.backing {
-            SsTableBacking::Memory(data) => data.slice(offset..offset_end),
-            #[cfg(not(target_arch = "wasm32"))]
-            SsTableBacking::File(file) => {
-                let raw = file
-                    .read_slice(offset, offset_end - offset)
-                    .expect("spilled SSTable block should be readable");
-                assert!(spilled_block_checksum_ok(&raw), "{SPILLED_BLOCK_CORRUPT}");
-                Bytes::from(raw)
-            }
-        };
-        Arc::new(Block::decode(
-            raw_block_and_check,
+    fn decode_block_from_raw(&self, block_idx: usize, raw: &[u8]) -> Block {
+        #[cfg(test)]
+        TEST_BLOCK_DECODES.with(|n| n.set(n.get() + 1));
+        // The caller is responsible for validating SSTable integrity before lazy block reads.
+        Block::try_decode_slice(
+            raw,
             self.meta[block_idx].is_large,
             self.meta[block_idx].first_key.clone(),
             self.meta[block_idx].compression_type,
-        ))
+        )
+        .expect("validated SSTable block should decode")
+    }
+
+    pub(crate) fn read_block(&self, block_idx: usize) -> Arc<Block> {
+        self.with_raw_block(block_idx, |raw| {
+            Arc::new(self.decode_block_from_raw(block_idx, raw))
+        })
     }
 
     pub(crate) fn read_block_cached(&self, block_idx: usize) -> Arc<Block> {
-        self.block_cache
-            .get_or_insert_with(self.id, block_idx, self.meta.len(), || {
-                self.read_block(block_idx)
-            })
+        self.cache_scope
+            .read_cached(block_idx, || self.read_block(block_idx))
     }
 
     pub fn contains_key(&self, key: &[u8]) -> bool {
+        self.key_status(key).is_some()
+    }
+
+    fn large_block_status(&self, block_idx: usize) -> KeyStatus {
+        debug_assert!(self.meta[block_idx].is_large);
+        let compression = self.meta[block_idx].compression_type;
+        let fast = self.with_raw_block(block_idx, |raw| {
+            let payload_len = raw.len().checked_sub(SIZE_OF_U32)?;
+            match compression {
+                CompressionType::None => Some(payload_len > 0),
+                CompressionType::LZ4 => {
+                    crate::compress::lz4_frame_is_non_empty_fast(&raw[..payload_len])
+                }
+            }
+        });
+        let non_empty = match fast {
+            Some(non_empty) => non_empty,
+            None => !self.read_block_cached(block_idx).has_empty_value(),
+        };
+        KeyStatus::from_non_empty(non_empty)
+    }
+
+    fn find_block_for_key(&self, key: &[u8]) -> Option<usize> {
         if self.first_key > key || self.last_key < key {
-            return false;
+            return None;
         }
-        let idx = self.find_block_idx(key);
+        if let Some(bloom) = &self.bloom {
+            if !bloom.may_contain(key) {
+                return None;
+            }
+        }
+        Some(self.find_block_idx(key))
+    }
+
+    /// Returns `None` if `key` is absent from this table, `Some(KeyStatus::Live)` if present with
+    /// a non-empty value, and `Some(KeyStatus::Tombstone)` if present with an empty value.
+    /// Avoids decompressing `LargeValueBlock` payloads while still validating LZ4 frame structure.
+    pub(crate) fn key_status(&self, key: &[u8]) -> Option<KeyStatus> {
+        let idx = self.find_block_for_key(key)?;
+        if self.meta[idx].is_large {
+            return (self.meta[idx].first_key.as_ref() == key)
+                .then(|| self.large_block_status(idx));
+        }
         let block = self.read_block_cached(idx);
         let block_iter = BlockIter::new_seek_to_key(block, key);
-        block_iter.peek_next_curr_key() == Some(Bytes::copy_from_slice(key))
+        block_iter.peek_next_curr_key().and_then(|k| {
+            if k == key {
+                let non_empty = block_iter
+                    .peek_next_curr_value()
+                    .is_some_and(|v| !v.is_empty());
+                Some(KeyStatus::from_non_empty(non_empty))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Scans `(key, status)` pairs in `[start, end]` in sorted key order without
+    /// decompressing `LargeValueBlock` payloads.
+    pub(crate) fn scan_keys_with_status(
+        &self,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Vec<(Bytes, KeyStatus)> {
+        if self.meta.is_empty() {
+            return Vec::new();
+        }
+        match start {
+            Bound::Included(s) if self.last_key.as_ref() < s => return Vec::new(),
+            Bound::Excluded(s) if self.last_key.as_ref() <= s => return Vec::new(),
+            _ => {}
+        }
+        match end {
+            Bound::Included(e) if self.first_key.as_ref() > e => return Vec::new(),
+            Bound::Excluded(e) if self.first_key.as_ref() >= e => return Vec::new(),
+            _ => {}
+        }
+
+        let start_idx = match start {
+            Bound::Included(s) | Bound::Excluded(s) => self.find_block_idx(s),
+            Bound::Unbounded => 0,
+        };
+        let end_idx = match end {
+            Bound::Included(e) | Bound::Excluded(e) => self.find_back_block_idx(e),
+            Bound::Unbounded => self.meta.len() - 1,
+        };
+        if start_idx > end_idx {
+            return Vec::new();
+        }
+
+        let lo_ok = |key: &[u8]| match start {
+            Bound::Included(s) => key >= s,
+            Bound::Excluded(s) => key > s,
+            Bound::Unbounded => true,
+        };
+        let hi_ok = |key: &[u8]| match end {
+            Bound::Included(e) => key <= e,
+            Bound::Excluded(e) => key < e,
+            Bound::Unbounded => true,
+        };
+
+        let mut out = Vec::new();
+        for idx in start_idx..=end_idx {
+            let meta = &self.meta[idx];
+            if !hi_ok(&meta.first_key) {
+                break;
+            }
+            let block_last = meta.last_key.as_ref().unwrap_or(&meta.first_key);
+            if !lo_ok(block_last) {
+                continue;
+            }
+            if meta.is_large {
+                if lo_ok(&meta.first_key) && hi_ok(&meta.first_key) {
+                    out.push((meta.first_key.clone(), self.large_block_status(idx)));
+                }
+            } else {
+                let block = self.read_block_cached(idx);
+                let mut iter = match start {
+                    Bound::Included(s) | Bound::Excluded(s) if idx == start_idx => {
+                        BlockIter::new_seek_to_key(block, s)
+                    }
+                    _ => BlockIter::new(block),
+                };
+                while let Some(k) = iter.peek_next_curr_key() {
+                    if !hi_ok(&k) {
+                        break;
+                    }
+                    if lo_ok(&k) {
+                        let non_empty = iter.peek_next_curr_value().is_some_and(|v| !v.is_empty());
+                        out.push((k, KeyStatus::from_non_empty(non_empty)));
+                    }
+                    iter.next();
+                }
+            }
+        }
+        out
     }
 
     #[allow(unused)]
     pub fn get(&self, key: &[u8]) -> Option<Bytes> {
-        if self.first_key > key || self.last_key < key {
-            return None;
-        }
-        let idx = self.find_block_idx(key);
+        let idx = self.find_block_for_key(key)?;
         let block = self.read_block_cached(idx);
         let block_iter = BlockIter::new_seek_to_key(block, key);
         block_iter.peek_next_curr_key().and_then(|k| {
@@ -1053,6 +1472,7 @@ pub struct SsTableIter<'a> {
     iter: SsTableIterInner,
     next_block_idx: usize,
     back_block_idx: isize,
+    cache_reads: bool,
 }
 
 impl Debug for SsTableIter<'_> {
@@ -1071,61 +1491,62 @@ impl<'a> SsTableIter<'a> {
     }
 
     pub fn new_scan(table: &'a SsTable, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Self {
-        let read_block = |idx| table.read_block_cached(idx);
-        let (table_idx, mut iter, excluded) = match start {
-            Bound::Included(start) => {
-                notify_cov("kv-store::SstableIter::new_scan::start included");
-                let idx = table.find_block_idx(start);
-                let block = read_block(idx);
-                let iter = BlockIter::new_seek_to_key(block, start);
-                (idx, iter, None)
+        Self::new_scan_with_cache(table, start, end, true)
+    }
+
+    pub fn new_scan_uncached(table: &'a SsTable, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Self {
+        Self::new_scan_with_cache(table, start, end, false)
+    }
+
+    fn new_scan_with_cache(
+        table: &'a SsTable,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        cache_reads: bool,
+    ) -> Self {
+        let read_block = |idx| {
+            if cache_reads {
+                table.read_block_cached(idx)
+            } else {
+                table.read_block(idx)
             }
-            Bound::Excluded(start) => {
-                notify_cov("kv-store::SstableIter::new_scan::start excluded");
-                let idx = table.find_block_idx(start);
-                let block = read_block(idx);
-                let iter = BlockIter::new_seek_to_key(block, start);
-                (idx, iter, Some(start))
+        };
+        let (table_idx, mut iter, excluded) = match start {
+            Bound::Included(key) | Bound::Excluded(key) => {
+                let is_excluded = matches!(start, Bound::Excluded(_));
+                notify_cov(if is_excluded {
+                    "kv-store::SstableIter::new_scan::start excluded"
+                } else {
+                    "kv-store::SstableIter::new_scan::start included"
+                });
+                let idx = table.find_block_idx(key);
+                let iter = BlockIter::new_seek_to_key(read_block(idx), key);
+                (idx, iter, is_excluded.then_some(key))
             }
             Bound::Unbounded => {
                 notify_cov("kv-store::SstableIter::new_scan::start unbounded");
-                let block = read_block(0);
-                let iter = BlockIter::new(block);
-                (0, iter, None)
+                (0, BlockIter::new(read_block(0)), None)
             }
         };
         let (end_idx, end_iter, end_excluded) = match end {
-            Bound::Included(end) => {
-                notify_cov("kv-store::SstableIter::new_scan::end included");
-                let end_idx = table.find_back_block_idx(end);
-                if end_idx == table_idx {
-                    iter.back_to_key(end);
-                    // if the next back is invalid, the next should also be invalid
+            Bound::Included(key) | Bound::Excluded(key) => {
+                let is_excluded = matches!(end, Bound::Excluded(_));
+                notify_cov(if is_excluded {
+                    "kv-store::SstableIter::new_scan::end excluded"
+                } else {
+                    "kv-store::SstableIter::new_scan::end included"
+                });
+                let end_idx = table.find_back_block_idx(key);
+                let end_iter = if end_idx == table_idx {
+                    iter.back_to_key(key);
                     if !iter.has_next_back() {
                         iter.next();
                     }
-                    (end_idx, None, None)
+                    None
                 } else {
-                    let block = read_block(end_idx);
-                    let iter = BlockIter::new_back_to_key(block, end);
-                    (end_idx, Some(iter), None)
-                }
-            }
-            Bound::Excluded(end) => {
-                notify_cov("kv-store::SstableIter::new_scan::end excluded");
-                let end_idx = table.find_back_block_idx(end);
-                if end_idx == table_idx {
-                    iter.back_to_key(end);
-                    // if the next back is invalid, the next should also be invalid
-                    if !iter.has_next_back() {
-                        iter.next();
-                    }
-                    (end_idx, None, Some(end))
-                } else {
-                    let block = read_block(end_idx);
-                    let iter = BlockIter::new_back_to_key(block, end);
-                    (end_idx, Some(iter), Some(end))
-                }
+                    Some(BlockIter::new_back_to_key(read_block(end_idx), key))
+                };
+                (end_idx, end_iter, is_excluded.then_some(key))
             }
             Bound::Unbounded => {
                 notify_cov("kv-store::SstableIter::new_scan::end unbounded");
@@ -1134,9 +1555,7 @@ impl<'a> SsTableIter<'a> {
                     notify_cov("kv-store::SstableIter::new_scan::unbounded equal");
                     (end_idx, None, None)
                 } else {
-                    let block = read_block(end_idx);
-                    let iter = BlockIter::new(block);
-                    (end_idx, Some(iter), None)
+                    (end_idx, Some(BlockIter::new(read_block(end_idx))), None)
                 }
             }
         };
@@ -1151,6 +1570,7 @@ impl<'a> SsTableIter<'a> {
                 },
                 next_block_idx: table_idx,
                 back_block_idx: end_idx as isize,
+                cache_reads,
             }
         } else {
             debug_assert!(end_idx == table_idx);
@@ -1159,11 +1579,12 @@ impl<'a> SsTableIter<'a> {
                 iter: SsTableIterInner::Same(iter),
                 next_block_idx: table_idx,
                 back_block_idx: end_idx as isize,
+                cache_reads,
             }
         };
         // the current iter may be empty, but has next iter. we need to skip the empty iter
-        ans.skip_next_empty();
-        ans.skip_next_back_empty();
+        ans.skip_empty_side::<false>();
+        ans.skip_empty_side::<true>();
 
         if let Some(key) = excluded {
             if ans.has_next() && ans.peek_next_key().unwrap() == key {
@@ -1178,182 +1599,120 @@ impl<'a> SsTableIter<'a> {
         ans
     }
 
-    fn skip_next_empty(&mut self) {
-        while self.has_next() && !self.iter.front_iter().has_next() {
-            self.next();
-        }
-    }
-
-    fn skip_next_back_empty(&mut self) {
-        while self.has_next_back() && !self.iter.back_iter().has_next_back() {
-            self.next_back();
-        }
-    }
-
-    fn has_next(&self) -> bool {
-        self.iter.front_iter().has_next() || (self.next_block_idx as isize) < self.back_block_idx
-    }
-
-    pub fn peek_next_key(&self) -> Option<Bytes> {
-        if self.has_next() {
-            self.iter.front_iter().peek_next_curr_key()
-        } else {
-            None
-        }
-    }
-
-    pub fn peek_next_value(&self) -> Option<Bytes> {
-        if self.has_next() {
-            self.iter.front_iter().peek_next_curr_value()
-        } else {
-            None
-        }
-    }
-
-    fn has_next_back(&self) -> bool {
-        self.iter.back_iter().has_next_back()
+    fn has_side<const BACK: bool>(&self) -> bool {
+        self.iter.side::<BACK>().has_side::<BACK>()
             || (self.next_block_idx as isize) < self.back_block_idx
     }
 
-    pub fn peek_next_back_key(&self) -> Option<Bytes> {
-        if !self.has_next_back() {
-            return None;
-        }
-        self.iter.back_iter().peek_back_curr_key()
-    }
-
-    pub fn peek_next_back_value(&self) -> Option<Bytes> {
-        if !self.has_next_back() {
-            return None;
-        }
-        self.iter.back_iter().peek_back_curr_value()
-    }
-
-    pub fn next(&mut self) {
-        self.iter.front_iter_mut().next();
-        if !self.iter.front_iter().has_next() {
-            let this = &mut *self;
-            this.next_block_idx += 1;
-            if this.next_block_idx > this.back_block_idx as usize {
-                return;
-            }
-            if this.next_block_idx == this.back_block_idx as usize && !this.iter.is_same() {
-                this.iter.convert_back_as_same();
-            } else if this.next_block_idx < this.table.meta.len() {
-                let block = this.table.read_block_cached(this.next_block_idx);
-                this.iter.reset_front(BlockIter::new(block));
-                this.skip_next_empty();
-            } else {
-                unreachable!()
-            }
+    fn skip_empty_side<const BACK: bool>(&mut self) {
+        while self.has_side::<BACK>() && !self.iter.side::<BACK>().has_side::<BACK>() {
+            self.step_side::<BACK>();
         }
     }
 
-    pub fn next_block(&mut self) {
-        self.next_block_idx += 1;
-        if self.next_block_idx > self.back_block_idx as usize {
-            match &mut self.iter {
-                SsTableIterInner::Same(block_iter) => block_iter.finish(),
-                SsTableIterInner::Double { .. } => unreachable!(),
+    fn advance_block_side<const BACK: bool>(&mut self, finish_when_past_end: bool) {
+        if BACK {
+            self.back_block_idx -= 1;
+        } else {
+            self.next_block_idx += 1;
+        }
+        if (self.next_block_idx as isize) > self.back_block_idx {
+            if !BACK && finish_when_past_end {
+                match &mut self.iter {
+                    SsTableIterInner::Same(block_iter) => block_iter.finish(),
+                    SsTableIterInner::Double { .. } => unreachable!(),
+                }
             }
             return;
         }
-        if self.next_block_idx == self.back_block_idx as usize && !self.iter.is_same() {
-            self.iter.convert_back_as_same();
-        } else if self.next_block_idx < self.table.meta.len() {
-            let block = self.table.read_block_cached(self.next_block_idx);
-            self.iter.reset_front(BlockIter::new(block));
-            self.skip_next_empty();
+        if (self.next_block_idx as isize) == self.back_block_idx && !self.iter.is_same() {
+            self.iter.collapse_to_other::<BACK>();
         } else {
-            unreachable!()
+            let idx = if BACK {
+                self.back_block_idx as usize
+            } else {
+                self.next_block_idx
+            };
+            debug_assert!(idx < self.table.meta.len());
+            let block = self.read_block(idx);
+            self.iter.reset_side::<BACK>(BlockIter::new(block));
+            self.skip_empty_side::<BACK>();
         }
     }
 
-    pub fn next_back(&mut self) {
-        let iter = self.iter.back_iter_mut();
-        iter.next_back();
-        if !iter.has_next_back() {
-            self.back_block_idx -= 1;
-            if self.next_block_idx > self.back_block_idx as usize {
-                return;
-            }
-            if self.next_block_idx == self.back_block_idx as usize && !self.iter.is_same() {
-                self.iter.convert_front_as_same();
-            } else if self.back_block_idx > 0 {
-                let block = self.table.read_block_cached(self.back_block_idx as usize);
-                self.iter.reset_back(BlockIter::new(block));
-                self.skip_next_back_empty();
-            }
+    fn step_side<const BACK: bool>(&mut self) {
+        let iter = self.iter.side_mut::<BACK>();
+        iter.step::<BACK>();
+        if !iter.has_side::<BACK>() {
+            self.advance_block_side::<BACK>(false);
         }
     }
 
-    pub fn peek_next_block(&self) -> Option<&Arc<Block>> {
-        if self.has_next() {
-            Some(self.iter.front_iter().peek_block())
+    fn read_block(&self, block_idx: usize) -> Arc<Block> {
+        if self.cache_reads {
+            self.table.read_block_cached(block_idx)
         } else {
-            None
+            self.table.read_block(block_idx)
         }
-    }
-}
-
-impl KvIterator for SsTableIter<'_> {
-    fn peek_next_key(&self) -> Option<Bytes> {
-        self.peek_next_key()
-    }
-
-    fn peek_next_value(&self) -> Option<Bytes> {
-        self.peek_next_value()
-    }
-
-    fn next_(&mut self) {
-        self.next()
     }
 
     fn has_next(&self) -> bool {
-        self.has_next()
-    }
-
-    fn peek_next_back_key(&self) -> Option<Bytes> {
-        self.peek_next_back_key()
-    }
-
-    fn peek_next_back_value(&self) -> Option<Bytes> {
-        self.peek_next_back_value()
-    }
-
-    fn next_back_(&mut self) {
-        self.next_back()
+        self.has_side::<false>()
     }
 
     fn has_next_back(&self) -> bool {
+        self.has_side::<true>()
+    }
+
+    pub fn peek_next_key(&self) -> Option<Bytes> {
+        self.has_next()
+            .then(|| self.iter.side::<false>().peek_key_side::<false>())
+            .flatten()
+    }
+
+    pub fn peek_next_value(&self) -> Option<Bytes> {
+        self.has_next()
+            .then(|| self.iter.side::<false>().peek_value_side::<false>())
+            .flatten()
+    }
+
+    pub fn peek_next_back_key(&self) -> Option<Bytes> {
         self.has_next_back()
+            .then(|| self.iter.side::<true>().peek_key_side::<true>())
+            .flatten()
+    }
+
+    pub fn peek_next_back_value(&self) -> Option<Bytes> {
+        self.has_next_back()
+            .then(|| self.iter.side::<true>().peek_value_side::<true>())
+            .flatten()
+    }
+
+    pub fn next(&mut self) {
+        self.step_side::<false>();
+    }
+
+    pub fn next_block(&mut self) {
+        self.advance_block_side::<false>(true);
+    }
+
+    pub fn next_back(&mut self) {
+        self.step_side::<true>();
+    }
+
+    pub fn peek_next_block(&self) -> Option<&Arc<Block>> {
+        self.has_next()
+            .then(|| self.iter.side::<false>().peek_block())
     }
 }
 
-impl Iterator for SsTableIter<'_> {
-    type Item = (Bytes, Bytes);
-    fn next(&mut self) -> Option<Self::Item> {
-        if !self.has_next() {
-            return None;
-        }
-        let key = self.peek_next_key().unwrap();
-        let value = self.peek_next_value().unwrap();
-        self.next();
-        Some((key, value))
-    }
-}
-
-impl DoubleEndedIterator for SsTableIter<'_> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        if !self.has_next_back() {
-            return None;
-        }
-        let key = self.peek_next_back_key().unwrap();
-        let value = self.peek_next_back_value().unwrap();
-        self.next_back();
-        Some((key, value))
-    }
-}
+impl_kv_double_ended_iter!(
+    SsTableIter<'_>,
+    peek_next_key,
+    peek_next_value,
+    peek_next_back_key,
+    peek_next_back_value
+);
 
 pub(crate) fn get_common_prefix_len_and_strip<'a, T: AsRef<[u8]> + ?Sized>(
     this: &'a T,
@@ -1378,103 +1737,75 @@ enum SsTableIterInner {
 }
 
 impl SsTableIterInner {
-    fn front_iter(&self) -> &BlockIter {
+    fn side<const BACK: bool>(&self) -> &BlockIter {
         match self {
-            SsTableIterInner::Same(iter) => iter,
-            SsTableIterInner::Double { front, .. } => front,
+            Self::Same(iter) => iter,
+            Self::Double { front, back } => {
+                if BACK {
+                    back
+                } else {
+                    front
+                }
+            }
         }
     }
 
-    fn front_iter_mut(&mut self) -> &mut BlockIter {
+    fn side_mut<const BACK: bool>(&mut self) -> &mut BlockIter {
         match self {
-            SsTableIterInner::Same(iter) => iter,
-            SsTableIterInner::Double { front, .. } => front,
-        }
-    }
-
-    fn back_iter(&self) -> &BlockIter {
-        match self {
-            SsTableIterInner::Same(iter) => iter,
-            SsTableIterInner::Double { back, .. } => back,
-        }
-    }
-
-    fn back_iter_mut(&mut self) -> &mut BlockIter {
-        match self {
-            SsTableIterInner::Same(iter) => iter,
-            SsTableIterInner::Double { back, .. } => back,
+            Self::Same(iter) => iter,
+            Self::Double { front, back } => {
+                if BACK {
+                    back
+                } else {
+                    front
+                }
+            }
         }
     }
 
     fn is_same(&self) -> bool {
-        matches!(self, SsTableIterInner::Same(_))
+        matches!(self, Self::Same(_))
     }
 
-    fn reset_front(&mut self, iter: BlockIter) {
+    fn reset_side<const BACK: bool>(&mut self, iter: BlockIter) {
         debug_assert!(!self.is_same());
-        let SsTableIterInner::Double { front, back: _ } = self else {
+        let Self::Double { front, back } = self else {
             unreachable!()
         };
-        *front = iter;
+        *(if BACK { back } else { front }) = iter;
     }
 
-    fn reset_back(&mut self, iter: BlockIter) {
+    fn collapse_to_other<const BACK: bool>(&mut self) {
         debug_assert!(!self.is_same());
-        let SsTableIterInner::Double { front: _, back } = self else {
+        let Self::Double { front, back } = self else {
             unreachable!()
         };
-        *back = iter;
-    }
-
-    fn convert_front_as_same(&mut self) {
-        debug_assert!(!self.is_same());
-        let SsTableIterInner::Double { front, back: _ } = self else {
-            unreachable!()
-        };
-        *self = SsTableIterInner::Same(front.clone());
-    }
-
-    fn convert_back_as_same(&mut self) {
-        debug_assert!(!self.is_same());
-        let SsTableIterInner::Double { front: _, back } = self else {
-            unreachable!()
-        };
-        *self = SsTableIterInner::Same(back.clone());
+        let kept = if BACK { front.clone() } else { back.clone() };
+        *self = Self::Same(kept);
     }
 }
 #[cfg(test)]
 mod test {
-
-    use crate::block::BlockBuilder;
-
     use super::*;
-    use std::sync::Arc;
+    use crate::test_support::{
+        assert_bidi_iter, make_block, make_table, make_table_with, tracked_bytes, Dir,
+    };
+
+    const FIRST_BLOCK_OFFSET: usize = SIZE_OF_U32 + SIZE_OF_U8;
 
     #[test]
     fn imported_metadata_does_not_retain_input_buffer() {
-        struct OwnedBytes(Vec<u8>, Arc<std::sync::atomic::AtomicBool>);
-        impl AsRef<[u8]> for OwnedBytes {
-            fn as_ref(&self) -> &[u8] {
-                &self.0
-            }
-        }
-        impl Drop for OwnedBytes {
-            fn drop(&mut self) {
-                self.1.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let mut builder = SsTableBuilder::new(4096, CompressionType::None, false);
-        builder.add(Bytes::from_static(b"a"), Bytes::from_static(b"value"));
-        builder.add(Bytes::from_static(b"z"), Bytes::from_static(b"value"));
-        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let bytes = Bytes::from_owner(OwnedBytes(
-            builder.build().export_all().to_vec(),
-            dropped.clone(),
-        ));
+        let table = make_table_with(
+            &[(b"a", b"value"), (b"z", b"value")],
+            4096,
+            CompressionType::None,
+            false,
+        );
+        let (bytes, dropped) = tracked_bytes(table.export_all().to_vec());
         let table = SsTable::import_all(bytes, false).unwrap();
         let metadata = table.meta.clone();
         drop(table);
-        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(dropped.load(Ordering::SeqCst));
         assert_eq!(metadata[0].first_key.as_ref(), b"a");
         assert_eq!(metadata[0].last_key.as_deref(), Some(b"z".as_slice()));
     }
@@ -1490,24 +1821,20 @@ mod test {
         bytes.into()
     }
 
-    fn normal_block_bytes(key: &[u8], value: &[u8]) -> Vec<u8> {
-        let mut builder = BlockBuilder::new(4096);
-        builder.add(key, value);
-        let block = builder.build();
+    fn normal_block_bytes(pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut bytes = Vec::new();
-        block.encode(&mut bytes, CompressionType::None);
+        make_block(pairs).encode(&mut bytes, CompressionType::None);
         bytes
     }
 
-    fn normal_block_bytes_from_pairs(pairs: &[(&[u8], &[u8])]) -> Vec<u8> {
-        let mut builder = BlockBuilder::new(4096);
-        for (key, value) in pairs {
-            assert!(builder.add(key, value));
+    fn normal_meta(offset: usize, first_key: &'static [u8], last_key: &'static [u8]) -> BlockMeta {
+        BlockMeta {
+            offset,
+            is_large: false,
+            compression_type: CompressionType::None,
+            first_key: Bytes::from_static(first_key),
+            last_key: Some(Bytes::from_static(last_key)),
         }
-        let block = builder.build();
-        let mut bytes = Vec::new();
-        block.encode(&mut bytes, CompressionType::None);
-        bytes
     }
 
     fn large_block_bytes(value: &[u8]) -> Vec<u8> {
@@ -1519,174 +1846,138 @@ mod test {
 
     #[test]
     fn block_double_end_iter() {
-        let mut builder = BlockBuilder::new(4096);
-        builder.add(b"key1", b"value1");
-        builder.add(b"key2", b"value2");
-        builder.add(b"key3", b"value3");
-        let block = builder.build();
-        let mut iter = BlockIter::new(Arc::new(block));
+        let block = make_block(&[
+            (b"key1", b"value1"),
+            (b"key2", b"value2"),
+            (b"key3", b"value3"),
+        ]);
+        let iter = BlockIter::new(block);
         println!("{iter:?}");
-        let (k1, v1) = Iterator::next(&mut iter).unwrap();
-        let (k3, v3) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        let (k2, v2) = Iterator::next(&mut iter).unwrap();
-        assert_eq!(k1, Bytes::from_static(b"key1"));
-        assert_eq!(v1, Bytes::from_static(b"value1"));
-        assert_eq!(k2, Bytes::from_static(b"key2"));
-        assert_eq!(v2, Bytes::from_static(b"value2"));
-        assert_eq!(k3, Bytes::from_static(b"key3"));
-        assert_eq!(v3, Bytes::from_static(b"value3"));
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
+        assert_bidi_iter(
+            iter,
+            &[
+                (Dir::F, b"key1", b"value1"),
+                (Dir::B, b"key3", b"value3"),
+                (Dir::F, b"key2", b"value2"),
+            ],
+        );
     }
 
     #[test]
     fn block_range_iter() {
-        let mut builder = BlockBuilder::new(4096);
-        builder.add(b"key1", b"value1");
-        builder.add(b"key2", b"value2");
-        builder.add(b"key3", b"value3");
-        let block = builder.build();
-        let mut iter = BlockIter::new_scan(
-            Arc::new(block),
-            Bound::Included(b"key0"),
-            Bound::Included(b"key4"),
+        let pairs: &[(&[u8], &[u8])] = &[
+            (b"key1", b"value1"),
+            (b"key2", b"value2"),
+            (b"key3", b"value3"),
+        ];
+        assert_bidi_iter(
+            BlockIter::new_scan(
+                make_block(pairs),
+                Bound::Included(b"key0"),
+                Bound::Included(b"key4"),
+            ),
+            &[
+                (Dir::F, b"key1", b"value1"),
+                (Dir::B, b"key3", b"value3"),
+                (Dir::F, b"key2", b"value2"),
+            ],
         );
-        let (k1, v1) = Iterator::next(&mut iter).unwrap();
-        let (k3, v3) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        let (k2, v2) = Iterator::next(&mut iter).unwrap();
-        assert_eq!(k1, Bytes::from_static(b"key1"));
-        assert_eq!(v1, Bytes::from_static(b"value1"));
-        assert_eq!(k2, Bytes::from_static(b"key2"));
-        assert_eq!(v2, Bytes::from_static(b"value2"));
-        assert_eq!(k3, Bytes::from_static(b"key3"));
-        assert_eq!(v3, Bytes::from_static(b"value3"));
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
 
-        let mut builder = BlockBuilder::new(4096);
-        builder.add(b"key1", b"value1");
-        builder.add(b"key2", b"value2");
-        builder.add(b"key3", b"value3");
-        let block = builder.build();
-        let mut iter = BlockIter::new_scan(
-            Arc::new(block),
-            Bound::Included(b"key1"),
-            Bound::Included(b"key3"),
+        assert_bidi_iter(
+            BlockIter::new_scan(
+                make_block(pairs),
+                Bound::Included(b"key1"),
+                Bound::Included(b"key3"),
+            ),
+            &[
+                (Dir::F, b"key1", b"value1"),
+                (Dir::B, b"key3", b"value3"),
+                (Dir::F, b"key2", b"value2"),
+            ],
         );
-        let (k1, v1) = Iterator::next(&mut iter).unwrap();
-        let (k3, v3) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        let (k2, v2) = Iterator::next(&mut iter).unwrap();
-        assert_eq!(k1, Bytes::from_static(b"key1"));
-        assert_eq!(v1, Bytes::from_static(b"value1"));
-        assert_eq!(k2, Bytes::from_static(b"key2"));
-        assert_eq!(v2, Bytes::from_static(b"value2"));
-        assert_eq!(k3, Bytes::from_static(b"key3"));
-        assert_eq!(v3, Bytes::from_static(b"value3"));
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
 
-        let mut builder = BlockBuilder::new(4096);
-        builder.add(b"key0", b"value0");
-        builder.add(b"key2", b"value2");
-        builder.add(b"key3", b"value3");
-        let block = builder.build();
-        let mut iter = BlockIter::new_scan(
-            Arc::new(block),
-            Bound::Included(b"key1"),
-            Bound::Included(b"key3"),
+        assert_bidi_iter(
+            BlockIter::new_scan(
+                make_block(&[
+                    (b"key0", b"value0"),
+                    (b"key2", b"value2"),
+                    (b"key3", b"value3"),
+                ]),
+                Bound::Included(b"key1"),
+                Bound::Included(b"key3"),
+            ),
+            &[(Dir::F, b"key2", b"value2"), (Dir::B, b"key3", b"value3")],
         );
-        let (k1, v1) = Iterator::next(&mut iter).unwrap();
-        let (k2, v2) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        assert_eq!(k1, Bytes::from_static(b"key2"));
-        assert_eq!(v1, Bytes::from_static(b"value2"));
-        assert_eq!(k2, Bytes::from_static(b"key3"));
-        assert_eq!(v2, Bytes::from_static(b"value3"));
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
     }
 
     #[test]
     fn block_scan() {
-        let mut builder = BlockBuilder::new(4096);
-        builder.add(b"key1", b"value1");
-        builder.add(b"key2", b"value2");
-        builder.add(b"key3", b"value3");
-        let block = builder.build();
-        let mut iter =
-            BlockIter::new_scan(Arc::new(block), Bound::Excluded(b"key1"), Bound::Unbounded);
-        let (k1, v1) = Iterator::next(&mut iter).unwrap();
-        let (k2, v2) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        assert_eq!(k1, Bytes::from_static(b"key2"));
-        assert_eq!(v1, Bytes::from_static(b"value2"));
-        assert_eq!(k2, Bytes::from_static(b"key3"));
-        assert_eq!(v2, Bytes::from_static(b"value3"));
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
+        assert_bidi_iter(
+            BlockIter::new_scan(
+                make_block(&[
+                    (b"key1", b"value1"),
+                    (b"key2", b"value2"),
+                    (b"key3", b"value3"),
+                ]),
+                Bound::Excluded(b"key1"),
+                Bound::Unbounded,
+            ),
+            &[(Dir::F, b"key2", b"value2"), (Dir::B, b"key3", b"value3")],
+        );
     }
 
     #[test]
     fn block_scan2() {
-        let mut builder = BlockBuilder::new(4096);
-        builder.add(b"key1", b"value1");
-        builder.add(b"key2", b"value2");
-        builder.add(b"key3", b"value3");
-        let block = builder.build();
-        let mut iter =
-            BlockIter::new_scan(Arc::new(block), Bound::Unbounded, Bound::Excluded(b"key3"));
-        let (k1, v1) = Iterator::next(&mut iter).unwrap();
-        let (k2, v2) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        assert_eq!(k1, Bytes::from_static(b"key1"));
-        assert_eq!(v1, Bytes::from_static(b"value1"));
-        assert_eq!(k2, Bytes::from_static(b"key2"));
-        assert_eq!(v2, Bytes::from_static(b"value2"));
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
+        assert_bidi_iter(
+            BlockIter::new_scan(
+                make_block(&[
+                    (b"key1", b"value1"),
+                    (b"key2", b"value2"),
+                    (b"key3", b"value3"),
+                ]),
+                Bound::Unbounded,
+                Bound::Excluded(b"key3"),
+            ),
+            &[(Dir::F, b"key1", b"value1"), (Dir::B, b"key2", b"value2")],
+        );
     }
 
     #[test]
     fn block_double_end_iter_with_delete() {
-        let mut builder = BlockBuilder::new(4096);
-        builder.add(b"key1", b"value1");
-        builder.add(b"key2", b"value2");
-        builder.add(b"key4", b"");
-        builder.add(b"key3", b"value3");
-        let block = builder.build();
-        let mut iter = BlockIter::new(Arc::new(block));
-        let (k1, v1) = Iterator::next(&mut iter).unwrap();
-        let (k3, v3) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        let (k2, v2) = Iterator::next(&mut iter).unwrap();
-        let (k4, v4) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        assert_eq!(k1, Bytes::from_static(b"key1"));
-        assert_eq!(v1, Bytes::from_static(b"value1"));
-        assert_eq!(k2, Bytes::from_static(b"key2"));
-        assert_eq!(v2, Bytes::from_static(b"value2"));
-        assert_eq!(k3, Bytes::from_static(b"key3"));
-        assert_eq!(v3, Bytes::from_static(b"value3"));
-        assert_eq!(k4, Bytes::from_static(b"key4"));
-        assert_eq!(v4, Bytes::new());
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
+        assert_bidi_iter(
+            BlockIter::new(make_block(&[
+                (b"key1", b"value1"),
+                (b"key2", b"value2"),
+                (b"key4", b""),
+                (b"key3", b"value3"),
+            ])),
+            &[
+                (Dir::F, b"key1", b"value1"),
+                (Dir::B, b"key3", b"value3"),
+                (Dir::F, b"key2", b"value2"),
+                (Dir::B, b"key4", b""),
+            ],
+        );
     }
 
     #[test]
     fn sstable_iter() {
-        let mut builder = SsTableBuilder::new(10, CompressionType::LZ4, true);
-        builder.add(Bytes::from_static(b"key1"), Bytes::from_static(b"value1"));
-        builder.add(Bytes::from_static(b"key2"), Bytes::from_static(b"value2"));
-        builder.add(Bytes::from_static(b"key3"), Bytes::from_static(b"value3"));
-        let table = builder.build();
-        let mut iter = table.iter();
-        let (k1, v1) = Iterator::next(&mut iter).unwrap();
-        let (k3, v3) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        let (k2, v2) = Iterator::next(&mut iter).unwrap();
-        assert_eq!(k1, Bytes::from_static(b"key1"));
-        assert_eq!(v1, Bytes::from_static(b"value1"));
-        assert_eq!(k3, Bytes::from_static(b"key3"));
-        assert_eq!(v3, Bytes::from_static(b"value3"));
-        assert_eq!(k2, Bytes::from_static(b"key2"));
-        assert_eq!(v2, Bytes::from_static(b"value2"));
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
+        let table = make_table(
+            &[
+                (b"key1", b"value1"),
+                (b"key2", b"value2"),
+                (b"key3", b"value3"),
+            ],
+            CompressionType::LZ4,
+        );
+        assert_bidi_iter(
+            table.iter(),
+            &[
+                (Dir::F, b"key1", b"value1"),
+                (Dir::B, b"key3", b"value3"),
+                (Dir::F, b"key2", b"value2"),
+            ],
+        );
     }
 
     #[test]
@@ -1700,68 +1991,63 @@ mod test {
 
     #[test]
     fn sstable_iter_with_delete() {
-        let mut builder = SsTableBuilder::new(10, CompressionType::LZ4, true);
-        builder.add(Bytes::from_static(b"key1"), Bytes::from_static(b"value1"));
-        builder.add(Bytes::from_static(b"key4"), Bytes::new());
-        builder.add(Bytes::from_static(b"key2"), Bytes::from_static(b"value2"));
-        builder.add(Bytes::from_static(b"key5"), Bytes::new());
-        builder.add(Bytes::from_static(b"key3"), Bytes::from_static(b"value3"));
-        let table = builder.build();
-        let mut iter = table.iter();
-        let (k1, v1) = Iterator::next(&mut iter).unwrap();
-        let (k3, v3) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        let (k4, v4) = Iterator::next(&mut iter).unwrap();
-        let (k5, v5) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        let (k2, v2) = Iterator::next(&mut iter).unwrap();
-        assert_eq!(k1, Bytes::from_static(b"key1"));
-        assert_eq!(v1, Bytes::from_static(b"value1"));
-        assert_eq!(k3, Bytes::from_static(b"key3"));
-        assert_eq!(v3, Bytes::from_static(b"value3"));
-        assert_eq!(k4, Bytes::from_static(b"key4"));
-        assert_eq!(v4, Bytes::new());
-        assert_eq!(k5, Bytes::from_static(b"key5"));
-        assert_eq!(v5, Bytes::new());
-        assert_eq!(k2, Bytes::from_static(b"key2"));
-        assert_eq!(v2, Bytes::from_static(b"value2"));
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
+        let table = make_table(
+            &[
+                (b"key1", b"value1"),
+                (b"key4", b""),
+                (b"key2", b"value2"),
+                (b"key5", b""),
+                (b"key3", b"value3"),
+            ],
+            CompressionType::LZ4,
+        );
+        assert_bidi_iter(
+            table.iter(),
+            &[
+                (Dir::F, b"key1", b"value1"),
+                (Dir::B, b"key3", b"value3"),
+                (Dir::F, b"key4", b""),
+                (Dir::B, b"key5", b""),
+                (Dir::F, b"key2", b"value2"),
+            ],
+        );
     }
 
     #[test]
     fn sstable_scan() {
-        let mut builder = SsTableBuilder::new(10, CompressionType::LZ4, true);
-        builder.add(Bytes::from_static(b"key1"), Bytes::from_static(b"value1"));
-        builder.add(Bytes::from_static(b"key4"), Bytes::new());
-        builder.add(Bytes::from_static(b"key2"), Bytes::from_static(b"value2"));
-        builder.add(Bytes::from_static(b"key5"), Bytes::new());
-        builder.add(Bytes::from_static(b"key3"), Bytes::from_static(b"value3"));
-        let table = builder.build();
+        let table = make_table(
+            &[
+                (b"key1", b"value1"),
+                (b"key4", b""),
+                (b"key2", b"value2"),
+                (b"key5", b""),
+                (b"key3", b"value3"),
+            ],
+            CompressionType::LZ4,
+        );
         assert!(table.contains_key(b"key1"));
-        let mut iter = SsTableIter::new_scan(&table, Bound::Excluded(b"key1"), Bound::Unbounded);
-        let (k3, v3) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        let (k4, v4) = Iterator::next(&mut iter).unwrap();
-        let (k5, v5) = DoubleEndedIterator::next_back(&mut iter).unwrap();
-        let (k2, v2) = Iterator::next(&mut iter).unwrap();
-        assert_eq!(k3, Bytes::from_static(b"key3"));
-        assert_eq!(v3, Bytes::from_static(b"value3"));
-        assert_eq!(k4, Bytes::from_static(b"key4"));
-        assert_eq!(v4, Bytes::new());
-        assert_eq!(k5, Bytes::from_static(b"key5"));
-        assert_eq!(v5, Bytes::new());
-        assert_eq!(k2, Bytes::from_static(b"key2"));
-        assert_eq!(v2, Bytes::from_static(b"value2"));
-        assert!(Iterator::next(&mut iter).is_none());
-        assert!(DoubleEndedIterator::next_back(&mut iter).is_none());
+        assert_bidi_iter(
+            SsTableIter::new_scan(&table, Bound::Excluded(b"key1"), Bound::Unbounded),
+            &[
+                (Dir::B, b"key3", b"value3"),
+                (Dir::F, b"key4", b""),
+                (Dir::B, b"key5", b""),
+                (Dir::F, b"key2", b"value2"),
+            ],
+        );
     }
 
     #[test]
     fn sstable_import_checksum() {
         // Create an SSTable in memory
-        let mut builder = SsTableBuilder::new(10, CompressionType::LZ4, true);
-        builder.add(Bytes::from_static(b"key1"), Bytes::from_static(b"value1"));
-        builder.add(Bytes::from_static(b"key2"), Bytes::from_static(b"value2"));
-        builder.add(Bytes::from_static(b"key3"), Bytes::from_static(b"value3"));
-        let original_table = builder.build();
+        let original_table = make_table(
+            &[
+                (b"key1", b"value1"),
+                (b"key2", b"value2"),
+                (b"key3", b"value3"),
+            ],
+            CompressionType::LZ4,
+        );
         let mut buffer = original_table.export_all().to_vec();
         buffer[11] = 123;
         assert!(SsTable::import_all(buffer.into(), true).is_err());
@@ -1774,53 +2060,26 @@ mod test {
 
     #[test]
     fn sstable_import_rejects_invalid_block_ranges() {
-        let first_key = Bytes::from_static(b"key");
-        let meta = [BlockMeta {
-            offset: SIZE_OF_U32 + SIZE_OF_U8,
-            is_large: false,
-            compression_type: CompressionType::None,
-            first_key: first_key.clone(),
-            last_key: Some(first_key.clone()),
-        }];
+        let meta = [normal_meta(FIRST_BLOCK_OFFSET, b"key", b"key")];
         assert!(SsTable::import_all(malformed_sstable_bytes(&[0, 1, 2], &meta), false).is_err());
 
-        let meta = [BlockMeta {
-            offset: SIZE_OF_U32 + SIZE_OF_U8 + 8,
-            is_large: false,
-            compression_type: CompressionType::None,
-            first_key: first_key.clone(),
-            last_key: Some(first_key),
-        }];
+        let meta = [normal_meta(FIRST_BLOCK_OFFSET + 8, b"key", b"key")];
         assert!(SsTable::import_all(malformed_sstable_bytes(&[0, 1, 2, 3], &meta), false).is_err());
     }
 
     #[test]
     fn sstable_import_rejects_undecodable_block_payload() {
-        let first_key = Bytes::from_static(b"key");
-        let meta = [BlockMeta {
-            offset: SIZE_OF_U32 + SIZE_OF_U8,
-            is_large: false,
-            compression_type: CompressionType::None,
-            first_key: first_key.clone(),
-            last_key: Some(first_key),
-        }];
+        let meta = [normal_meta(FIRST_BLOCK_OFFSET, b"key", b"key")];
         let checksum_only = xxhash_rust::xxh32::xxh32(&[], XXH_SEED).to_le_bytes();
         assert!(SsTable::import_all(malformed_sstable_bytes(&checksum_only, &meta), true).is_err());
     }
 
     #[test]
     fn sstable_import_rejects_meta_last_key_that_mismatches_block() {
-        let first_key = Bytes::from_static(b"key");
-        let meta = [BlockMeta {
-            offset: SIZE_OF_U32 + SIZE_OF_U8,
-            is_large: false,
-            compression_type: CompressionType::None,
-            first_key: first_key.clone(),
-            last_key: Some(Bytes::from_static(b"a")),
-        }];
+        let meta = [normal_meta(FIRST_BLOCK_OFFSET, b"key", b"a")];
 
         assert!(SsTable::import_all(
-            malformed_sstable_bytes(&normal_block_bytes(b"key", b"value"), &meta),
+            malformed_sstable_bytes(&normal_block_bytes(&[(b"key", b"value")]), &meta),
             true
         )
         .is_err());
@@ -1828,24 +2087,12 @@ mod test {
 
     #[test]
     fn sstable_import_rejects_unsorted_block_key_ranges() {
-        let first_block = normal_block_bytes(b"b", b"value");
-        let second_block = normal_block_bytes(b"a", b"value");
-        let second_offset = SIZE_OF_U32 + SIZE_OF_U8 + first_block.len();
+        let first_block = normal_block_bytes(&[(b"b", b"value")]);
+        let second_block = normal_block_bytes(&[(b"a", b"value")]);
+        let second_offset = FIRST_BLOCK_OFFSET + first_block.len();
         let meta = [
-            BlockMeta {
-                offset: SIZE_OF_U32 + SIZE_OF_U8,
-                is_large: false,
-                compression_type: CompressionType::None,
-                first_key: Bytes::from_static(b"b"),
-                last_key: Some(Bytes::from_static(b"b")),
-            },
-            BlockMeta {
-                offset: second_offset,
-                is_large: false,
-                compression_type: CompressionType::None,
-                first_key: Bytes::from_static(b"a"),
-                last_key: Some(Bytes::from_static(b"a")),
-            },
+            normal_meta(FIRST_BLOCK_OFFSET, b"b", b"b"),
+            normal_meta(second_offset, b"a", b"a"),
         ];
         let mut block_bytes = first_block;
         block_bytes.extend_from_slice(&second_block);
@@ -1855,15 +2102,8 @@ mod test {
 
     #[test]
     fn sstable_import_rejects_unsorted_keys_inside_block() {
-        let block_bytes =
-            normal_block_bytes_from_pairs(&[(b"a", b"1"), (b"c", b"2"), (b"b", b"3")]);
-        let meta = [BlockMeta {
-            offset: SIZE_OF_U32 + SIZE_OF_U8,
-            is_large: false,
-            compression_type: CompressionType::None,
-            first_key: Bytes::from_static(b"a"),
-            last_key: Some(Bytes::from_static(b"b")),
-        }];
+        let block_bytes = normal_block_bytes(&[(b"a", b"1"), (b"c", b"2"), (b"b", b"3")]);
+        let meta = [normal_meta(FIRST_BLOCK_OFFSET, b"a", b"b")];
 
         assert!(SsTable::import_all(malformed_sstable_bytes(&block_bytes, &meta), true).is_err());
     }
@@ -1871,7 +2111,7 @@ mod test {
     #[test]
     fn sstable_import_rejects_empty_large_block_key() {
         let meta = [BlockMeta {
-            offset: SIZE_OF_U32 + SIZE_OF_U8,
+            offset: FIRST_BLOCK_OFFSET,
             is_large: true,
             compression_type: CompressionType::None,
             first_key: Bytes::new(),
@@ -1887,16 +2127,9 @@ mod test {
 
     #[test]
     fn sstable_import_fast_path_skips_block_validation() {
-        let first_key = Bytes::from_static(b"key");
-        let meta = [BlockMeta {
-            offset: SIZE_OF_U32 + SIZE_OF_U8,
-            is_large: false,
-            compression_type: CompressionType::None,
-            first_key: first_key.clone(),
-            last_key: Some(Bytes::from_static(b"a")),
-        }];
+        let meta = [normal_meta(FIRST_BLOCK_OFFSET, b"key", b"a")];
 
-        let bytes = malformed_sstable_bytes(&normal_block_bytes(b"key", b"value"), &meta);
+        let bytes = malformed_sstable_bytes(&normal_block_bytes(&[(b"key", b"value")]), &meta);
         assert!(SsTable::import_all(bytes, false).is_ok());
     }
 
@@ -1906,16 +2139,9 @@ mod test {
         // without the heavier `validate_blocks` decode). Only the explicit
         // `import_all_unchecked` fast path skips them, and its caller is then
         // responsible for accepting only trusted or previously validated bytes.
-        let first_key = Bytes::from_static(b"key");
-        let mut block_bytes = normal_block_bytes(b"key", b"value");
+        let mut block_bytes = normal_block_bytes(&[(b"key", b"value")]);
         *block_bytes.last_mut().unwrap() ^= 0xff;
-        let meta = [BlockMeta {
-            offset: SIZE_OF_U32 + SIZE_OF_U8,
-            is_large: false,
-            compression_type: CompressionType::None,
-            first_key: first_key.clone(),
-            last_key: Some(first_key),
-        }];
+        let meta = [normal_meta(FIRST_BLOCK_OFFSET, b"key", b"key")];
 
         let bytes = malformed_sstable_bytes(&block_bytes, &meta);
         // Full validation catches the corrupted checksum.
@@ -1924,5 +2150,67 @@ mod test {
         assert!(SsTable::import_all(bytes.clone(), false).is_err());
         // Only the explicit unchecked fast path skips the check.
         assert!(SsTable::import_all_unchecked(bytes).is_ok());
+    }
+
+    #[test]
+    fn cached_blocks_do_not_retain_sstable_buffer_and_evict_on_drop_or_swap() {
+        // Build >64 blocks (plus a large block) so the Heap `CachedBlockSet` path
+        // and both `Block::Normal` and `Block::Large` decode paths are exercised.
+        let mut builder = SsTableBuilder::new(128, CompressionType::LZ4, false);
+        for i in 0..80_u32 {
+            let key = format!("k-{i:04}");
+            let val = format!("value-{i:04}-{}", "x".repeat(96));
+            builder.add(Bytes::from(key), Bytes::from(val));
+        }
+        builder.add(
+            Bytes::from_static(b"z-large"),
+            Bytes::from(vec![b'L'; 1024]),
+        );
+        let raw_table = builder.build().export_all().to_vec();
+
+        let parent_cache = SharedBlockCache::new(4 * 1024 * 1024);
+        let doc_cache = SharedBlockCache::default_per_doc();
+        doc_cache.set_parent(Some(&parent_cache));
+
+        let (owned, dropped) = tracked_bytes(raw_table);
+        let table = SsTable::import_all_with(owned, false, true, doc_cache.clone()).unwrap();
+        assert!(
+            table.meta_len() > 64,
+            "expected >64 blocks, got {}",
+            table.meta_len()
+        );
+
+        // Read both a normal block and a large block into the shared parent cache,
+        // and also hold onto a decoded `Arc<Block>` past table drop.
+        assert!(table.get(b"k-0070").is_some());
+        assert_eq!(table.get(b"z-large").unwrap().len(), 1024);
+        let held_block = table.read_block_cached(0);
+        let table_cached_bytes = parent_cache.used_bytes();
+        assert!(table_cached_bytes > 0);
+
+        // Cloning assigns an independent table ID; attaching the clone to `doc_cache`,
+        // warming a block, and swapping its cache evicts only the clone's block.
+        let mut cloned = table.clone_with_cache(doc_cache);
+        assert!(cloned.get(b"k-0010").is_some());
+        assert!(parent_cache.used_bytes() > table_cached_bytes);
+        cloned.set_block_cache(SharedBlockCache::new(0));
+        assert_eq!(parent_cache.used_bytes(), table_cached_bytes);
+        drop(cloned);
+        assert_eq!(parent_cache.used_bytes(), table_cached_bytes);
+
+        drop(table);
+
+        // Even while `held_block` stays alive, the SSTable backing buffer must be
+        // freed immediately, and `parent_cache` must have zero zombie entries left.
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "decoded/cached Block retained the SSTable input buffer after table drop"
+        );
+        assert_eq!(
+            parent_cache.used_bytes(),
+            0,
+            "dropping SsTable should evict its blocks from SharedBlockCache"
+        );
+        assert!(!held_block.is_empty());
     }
 }

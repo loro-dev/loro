@@ -1,25 +1,119 @@
 use crate::{
-    arena::SharedArena,
+    arena::{LoadAllFlag, SharedArena},
     configure::Configure,
     container::idx::ContainerIdx,
-    kv_store::{KvStore, SharedBlockCache},
-    state::{container_store::FRONTIERS_KEY, ContainerCreationContext, ContainerState},
-    sync::Mutex,
+    kv_store::SharedBlockCache,
+    state::{
+        container_store::FRONTIERS_KEY, ContainerCreationContext, ContainerState,
+        FractionalIndexSetting, State,
+    },
+    sync::AtomicU64,
     utils::kv_wrapper::KvWrapper,
     version::Frontiers,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{kv_store::KvStore, sync::Mutex};
 use bytes::Bytes;
 use loro_common::{ContainerID, ContainerType, LoroResult, LoroValue};
-use rustc_hash::FxHashSet;
-use std::{collections::VecDeque, sync::Arc};
+use loro_common::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
-use super::ContainerWrapper;
+use super::container_wrapper::{ContainerWrapper, ListReadView, MapReadView};
 
 const PAGE_SIZE: usize = 64;
+const REFAULT_WINDOW_EPOCHS: u64 = 4;
+const REFAULT_COOLDOWN_EPOCHS: u64 = 16;
+const MAX_REFAULT_TRACKED: usize = 512;
+
+/// Bounded FIFO-evicting `ContainerIdx -> u64` epoch table.
+struct BoundedEpochMap<const CAP: usize> {
+    map: FxHashMap<ContainerIdx, u64>,
+    order: VecDeque<(ContainerIdx, u64)>,
+}
+
+impl<const CAP: usize> Default for BoundedEpochMap<CAP> {
+    fn default() -> Self {
+        Self {
+            map: FxHashMap::default(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<const CAP: usize> BoundedEpochMap<CAP> {
+    fn upsert(&mut self, idx: ContainerIdx, epoch: u64, keep_max: bool) {
+        let stored = if let Some(existing) = self.map.get_mut(&idx) {
+            let next = if keep_max {
+                (*existing).max(epoch)
+            } else {
+                epoch
+            };
+            if next == *existing {
+                return;
+            }
+            *existing = next;
+            next
+        } else {
+            while self.map.len() >= CAP {
+                let Some((old_idx, old_epoch)) = self.order.pop_front() else {
+                    break;
+                };
+                if self.map.get(&old_idx).copied() == Some(old_epoch) {
+                    self.map.remove(&old_idx);
+                }
+            }
+            self.map.insert(idx, epoch);
+            epoch
+        };
+        self.order.push_back((idx, stored));
+        if self.order.len() > CAP * 2 {
+            self.order
+                .retain(|(i, e)| self.map.get(i).copied() == Some(*e));
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: &ContainerIdx) -> Option<u64> {
+        self.map.get(idx).copied()
+    }
+
+    #[inline]
+    fn remove(&mut self, idx: &ContainerIdx) -> Option<u64> {
+        self.map.remove(idx)
+    }
+
+    fn retain(&mut self, f: impl FnMut(&ContainerIdx, &mut u64) -> bool) {
+        self.map.retain(f);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DemoteResult {
+    pub reclaimed_bytes: usize,
+    pub blocked_by_protection: bool,
+    pub had_refaults: bool,
+}
 
 #[cfg(test)]
 thread_local! {
     static PAGE_STATS_RECOMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COLD_STATE_DEMOTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn cold_state_demotions_for_test() -> usize {
+    COLD_STATE_DEMOTIONS.with(|n| n.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_cold_state_demotions_for_test() {
+    COLD_STATE_DEMOTIONS.with(|n| n.set(0));
 }
 
 #[derive(Debug)]
@@ -75,12 +169,13 @@ impl StorePage {
 ///
 /// Invariants: it should be agnostic to the users of this struct whether a container is stored in `kv` or `pages`
 pub(crate) struct InnerStore {
-    arena: SharedArena,
+    pub(super) arena: SharedArena,
     pages: Vec<Option<Box<StorePage>>>,
     live_pages: usize,
     kv: KvWrapper,
     load_state: LoadState,
-    config: Configure,
+    pub(super) config: Configure,
+    pub(super) peer: Arc<AtomicU64>,
     /// FIFO (with a second-chance bit on each wrapper) of containers whose
     /// decoded value is currently cached in `store`. Bounded by
     /// `Configure::decoded_value_cache_limit()`. Entries may be stale (the wrapper was
@@ -95,13 +190,23 @@ pub(crate) struct InnerStore {
     /// no longer implies `store` contains every entry in `kv`, so `load_all()`
     /// must re-scan `kv` instead of short-circuiting.
     evicted_since_full_load: bool,
-    /// Clock hand for two-pass cold state demotion (`demote_cold_states`).
+    /// Clock hand for three-pass cold state demotion (`demote_cold_states`).
     demote_clock_hand: usize,
     /// Whether `self.arena` already has a KV parent resolver pointing at `self.kv`.
     parent_resolver_installed: bool,
     /// Stack of active created-container journals so nested rollback scopes
     /// can roll back independently or merge into an enclosing scope on success.
     created_journal_stack: Vec<Vec<ContainerIdx>>,
+    /// Monotonic counter incremented per actual `demote_cold_states` sweep.
+    demote_epoch: u64,
+    /// Monotonic counter bumped across transactions / diff applications / direct imports.
+    access_epoch: u64,
+    /// Bounded recent soft-demotion history (`ContainerIdx -> demote_epoch`).
+    recently_demoted: BoundedEpochMap<MAX_REFAULT_TRACKED>,
+    /// Bounded cooldown set (`ContainerIdx -> protected_until_demote_epoch`) for refaulting containers.
+    refault_protected: BoundedEpochMap<MAX_REFAULT_TRACKED>,
+    /// Whether any container re-materialized within `REFAULT_WINDOW_EPOCHS` since the last sweep.
+    refaults_since_last_sweep: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,11 +257,6 @@ impl InnerStore {
         let entry = page.slots.get_mut(offset)?.as_mut()?;
         debug_assert_eq!(entry.kind(), idx.get_type());
         Some(entry)
-    }
-
-    #[inline]
-    fn get_entry_mut(&mut self, idx: ContainerIdx) -> Option<&mut ContainerWrapper> {
-        Self::get_entry_mut_in(&mut self.pages, idx)
     }
 
     #[inline]
@@ -252,8 +352,10 @@ impl InnerStore {
         }
     }
 
-    fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
-        self.pages
+    fn iter_pages(
+        pages: &[Option<Box<StorePage>>],
+    ) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
+        pages
             .iter()
             .enumerate()
             .filter_map(|(page_idx, page)| page.as_ref().map(|p| (page_idx * PAGE_SIZE, p)))
@@ -265,8 +367,10 @@ impl InnerStore {
             })
     }
 
-    fn iter_entries_mut(&mut self) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
-        self.pages
+    fn iter_pages_mut(
+        pages: &mut [Option<Box<StorePage>>],
+    ) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
+        pages
             .iter_mut()
             .enumerate()
             .filter_map(|(page_idx, page)| page.as_mut().map(|p| (page_idx * PAGE_SIZE, p)))
@@ -279,51 +383,142 @@ impl InnerStore {
             })
     }
 
-    pub(super) fn get_or_insert_with(
-        &mut self,
-        idx: ContainerIdx,
-        f: impl FnOnce() -> ContainerWrapper,
-    ) -> &mut ContainerWrapper {
-        if self.get_entry_mut(idx).is_none() {
-            let id = self.arena.get_container_id(idx).unwrap();
-            let key = id.to_bytes();
-            let container = match self.kv.get(&key) {
-                Some(bytes) => ContainerWrapper::new_from_bytes(bytes),
-                None => {
-                    if let Some(journal) = self.created_journal_stack.last_mut() {
-                        journal.push(idx);
-                    }
-                    f()
-                }
-            };
-            Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, container);
-        }
-
-        self.get_entry_mut(idx).unwrap()
+    fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
+        Self::iter_pages(&self.pages)
     }
 
-    pub(super) fn ensure_container(
+    fn iter_entries_mut(&mut self) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
+        Self::iter_pages_mut(&mut self.pages)
+    }
+
+    #[inline]
+    fn make_ctx<'a>(config: &'a Configure, peer: &AtomicU64) -> ContainerCreationContext<'a> {
+        ContainerCreationContext {
+            configure: config,
+            peer: peer.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn advance_access_epoch(&mut self) {
+        self.access_epoch = self.access_epoch.saturating_add(1).max(1);
+    }
+
+    pub(crate) fn take_had_refaults(&mut self) -> bool {
+        std::mem::take(&mut self.refaults_since_last_sweep)
+    }
+
+    fn note_state_loaded_from_kv(&mut self, idx: ContainerIdx) {
+        if let Some(evicted_epoch) = self.recently_demoted.remove(&idx) {
+            if self.demote_epoch.saturating_sub(evicted_epoch) <= REFAULT_WINDOW_EPOCHS {
+                let until = self.demote_epoch.saturating_add(REFAULT_COOLDOWN_EPOCHS);
+                self.refault_protected.upsert(idx, until, true);
+                self.refaults_since_last_sweep = true;
+            }
+        }
+    }
+
+    fn prune_expired_refault_state(&mut self) {
+        let epoch = self.demote_epoch;
+        self.refault_protected.retain(|_, until| epoch <= *until);
+        self.recently_demoted
+            .retain(|_, evicted| epoch.saturating_sub(*evicted) <= REFAULT_WINDOW_EPOCHS);
+    }
+
+    fn new_empty_wrapper(&self, idx: ContainerIdx) -> ContainerWrapper {
+        let state = super::super::create_state_(
+            idx,
+            &self.config,
+            self.peer.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        ContainerWrapper::new(state, &self.arena)
+    }
+
+    fn ensure_entry_loaded(&mut self, idx: ContainerIdx) -> bool {
+        if !self.contains_idx(idx) {
+            let id = self.arena.get_container_id(idx).unwrap();
+            let Some(v) = self.kv.get(&id.to_bytes()) else {
+                return false;
+            };
+            // Zero-copy: callers (`get_container_mut`, `get_container`, `get_or_create_*`)
+            // decode the state right away, which drops these bytes.
+            Self::insert_entry(
+                &mut self.pages,
+                &mut self.live_pages,
+                idx,
+                ContainerWrapper::new_from_bytes(v),
+            );
+            self.note_state_loaded_from_kv(idx);
+        }
+        true
+    }
+
+    fn ensure_or_insert_empty(&mut self, idx: ContainerIdx) {
+        if !self.ensure_entry_loaded(idx) {
+            if let Some(journal) = self.created_journal_stack.last_mut() {
+                journal.push(idx);
+            }
+            let wrapper = self.new_empty_wrapper(idx);
+            Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, wrapper);
+        }
+    }
+
+    fn load_entry_mut(
         &mut self,
         idx: ContainerIdx,
-        f: impl FnOnce() -> ContainerWrapper,
-    ) {
+    ) -> Option<(&mut ContainerWrapper, ContainerCreationContext<'_>)> {
+        if !self.ensure_entry_loaded(idx) {
+            return None;
+        }
+        let epoch = self.access_epoch;
+        let ctx = Self::make_ctx(&self.config, &self.peer);
+        let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
+        entry.set_last_access_epoch(epoch);
+        Some((entry, ctx))
+    }
+
+    pub(crate) fn get_container_mut(&mut self, idx: ContainerIdx) -> Option<&mut State> {
+        let (entry, ctx) = self.load_entry_mut(idx)?;
+        Some(entry.get_state_mut(idx, ctx))
+    }
+
+    pub(crate) fn get_container(&mut self, idx: ContainerIdx) -> Option<&State> {
+        let (entry, ctx) = self.load_entry_mut(idx)?;
+        Some(entry.get_state(idx, ctx))
+    }
+
+    pub(crate) fn get_or_create_mut(&mut self, idx: ContainerIdx) -> &mut State {
+        self.ensure_or_insert_empty(idx);
+        self.get_container_mut(idx).unwrap()
+    }
+
+    pub(crate) fn get_or_create_imm(&mut self, idx: ContainerIdx) -> &State {
+        self.ensure_or_insert_empty(idx);
+        self.get_container(idx).unwrap()
+    }
+
+    pub(crate) fn ensure_container(&mut self, id: &ContainerID) -> ContainerIdx {
+        let idx = self.arena.register_container(id);
         if self.contains_idx(idx) {
-            return;
+            return idx;
         }
 
-        let id = self.arena.get_container_id(idx).unwrap();
         let key = id.to_bytes();
         if let Some(v) = self.kv.get(&key) {
-            let c = ContainerWrapper::new_from_bytes(v);
+            // This lazy wrapper stays in `pages` (a handler only registers it), so a
+            // small value must not keep its whole decoded KV block alive.
+            let mut c = ContainerWrapper::new_from_bytes(v);
+            c.detach_small_kv_bytes();
             Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, c);
-            return;
+            self.note_state_loaded_from_kv(idx);
+            return idx;
         }
 
         if let Some(journal) = self.created_journal_stack.last_mut() {
             journal.push(idx);
         }
-        let c = f();
+        let c = self.new_empty_wrapper(idx);
         Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, c);
+        idx
     }
 
     /// Start recording the containers that get new state.
@@ -359,6 +554,8 @@ impl InnerStore {
                 .arena
                 .get_container_id(idx)
                 .is_none_or(|id| self.kv.get(&id.to_bytes()).is_none()));
+            self.recently_demoted.remove(&idx);
+            self.refault_protected.remove(&idx);
             if let Some(mut removed) =
                 Self::take_slot_in(&mut self.pages, &mut self.live_pages, Self::slot(idx))
             {
@@ -373,52 +570,125 @@ impl InnerStore {
     }
 
     pub(crate) fn get_mut(&mut self, idx: ContainerIdx) -> Option<&mut ContainerWrapper> {
-        if self.get_entry_mut(idx).is_none() {
-            let id = self.arena.get_container_id(idx).unwrap();
-            let key = id.to_bytes();
-            if let Some(v) = self.kv.get(&key) {
-                let c = ContainerWrapper::new_from_bytes(v);
-                Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, c);
-            }
+        if !self.ensure_entry_loaded(idx) {
+            return None;
         }
+        let epoch = self.access_epoch;
+        let entry = Self::get_entry_mut_in(&mut self.pages, idx)?;
+        entry.set_last_access_epoch(epoch);
+        Some(entry)
+    }
 
-        self.get_entry_mut(idx)
+    #[inline(never)]
+    fn finish_resident_read(
+        &mut self,
+        idx: ContainerIdx,
+        page_idx: usize,
+        offset: usize,
+        was_materialized: bool,
+        was_fully_materialized: bool,
+        epoch: u64,
+    ) {
+        let page = self.pages[page_idx].as_mut().unwrap();
+        let entry = page.slots[offset].as_mut().unwrap();
+        let now_materialized = entry.is_materialized_state();
+        if !was_fully_materialized && now_materialized {
+            page.cached_state_bytes.set(None);
+        }
+        if now_materialized {
+            entry.set_last_access_epoch(epoch);
+        }
+        let track_cache = entry.needs_value_cache_tracking() && !entry.try_mark_value_cache_hit();
+        if track_cache {
+            self.track_value_cache(idx);
+        }
+        if !was_materialized && now_materialized {
+            self.note_state_loaded_from_kv(idx);
+        }
+    }
+
+    #[inline(never)]
+    fn load_kv_container(&self, idx: ContainerIdx) -> Option<ContainerWrapper> {
+        let id = self.arena.get_container_id(idx).unwrap();
+        let key = id.to_bytes();
+        self.kv.get(&key).map(ContainerWrapper::new_from_bytes)
+    }
+
+    #[inline(never)]
+    fn finish_kv_read(&mut self, idx: ContainerIdx, mut container: ContainerWrapper, epoch: u64) {
+        if container.has_cached_value() {
+            // Only a wrapper that stays resident copies its bytes; a read that keeps
+            // nothing drops the slice with the temporary wrapper.
+            container.detach_small_kv_bytes();
+            let now_materialized = container.is_materialized_state();
+            if now_materialized {
+                container.set_last_access_epoch(epoch);
+            }
+            Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, container);
+            if now_materialized {
+                self.note_state_loaded_from_kv(idx);
+            }
+            self.track_value_cache(idx);
+        }
     }
 
     pub(crate) fn with_container_for_read<R>(
         &mut self,
         idx: ContainerIdx,
-        f: impl FnOnce(&mut ContainerWrapper) -> R,
+        f: impl FnOnce(&mut ContainerWrapper, ContainerCreationContext<'_>) -> R,
     ) -> Option<R> {
         let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
+        let epoch = self.access_epoch;
+        let ctx = Self::make_ctx(&self.config, &self.peer);
         if let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut) {
             if let Some(entry) = page.slots.get_mut(offset).and_then(Option::as_mut) {
                 debug_assert_eq!(entry.kind(), idx.get_type());
+                let was_materialized = entry.is_materialized_state();
                 let was_fully_materialized = entry.is_fully_materialized_state();
-                let ans = f(entry);
-                if !was_fully_materialized && entry.is_materialized_state() {
-                    page.cached_state_bytes.set(None);
-                }
-                if entry.needs_value_cache_tracking() && !entry.try_mark_value_cache_hit() {
-                    self.track_value_cache(idx);
-                }
+                let ans = f(entry, ctx);
+                self.finish_resident_read(
+                    idx,
+                    page_idx,
+                    offset,
+                    was_materialized,
+                    was_fully_materialized,
+                    epoch,
+                );
                 return Some(ans);
             }
         }
 
-        let id = self.arena.get_container_id(idx).unwrap();
-        let key = id.to_bytes();
-        if let Some(v) = self.kv.get(&key) {
-            let mut container = ContainerWrapper::new_from_bytes(v);
-            let ans = f(&mut container);
-            if container.has_cached_value() {
-                Self::insert_entry(&mut self.pages, &mut self.live_pages, idx, container);
-                self.track_value_cache(idx);
-            }
+        if let Some(mut container) = self.load_kv_container(idx) {
+            let ans = f(&mut container, ctx);
+            self.finish_kv_read(idx, container, epoch);
             return Some(ans);
         }
 
         None
+    }
+
+    pub fn get_value(&mut self, idx: ContainerIdx) -> Option<LoroValue> {
+        self.with_container_for_read(idx, |c, ctx| c.get_value(idx, ctx))
+    }
+
+    pub(crate) fn with_map_read<R>(
+        &mut self,
+        idx: ContainerIdx,
+        f: impl FnOnce(MapReadView<'_>) -> R,
+    ) -> Option<R> {
+        self.with_container_for_read(idx, |c, ctx| c.with_map_read(idx, ctx, f))?
+    }
+
+    pub(crate) fn with_list_read<R>(
+        &mut self,
+        idx: ContainerIdx,
+        f: impl FnOnce(ListReadView<'_>) -> R,
+    ) -> Option<R> {
+        self.with_container_for_read(idx, |c, ctx| c.with_list_read(idx, ctx, f))?
+    }
+
+    pub(crate) fn map_get(&mut self, idx: ContainerIdx, key: &str) -> Option<LoroValue> {
+        self.with_map_read(idx, |m| m.get(key).cloned())?
     }
 
     /// Track a wrapper whose read may have populated the decoded-value cache,
@@ -540,28 +810,35 @@ impl InnerStore {
     }
 
     /// Read a container without retaining a wrapper loaded only for this read.
-    pub(crate) fn try_with_container_for_ephemeral_read<R>(
+    fn try_read_ephemeral<R>(
         &mut self,
         idx: ContainerIdx,
-        f: impl FnOnce(&mut ContainerWrapper) -> R,
+        on_resident: impl FnOnce(&mut ContainerWrapper, ContainerCreationContext<'_>) -> LoroResult<R>,
+        on_kv_bytes: impl FnOnce(Bytes, ContainerCreationContext<'_>) -> LoroResult<R>,
     ) -> LoroResult<Option<R>> {
-        if let Some(entry) = self.get_entry_mut(idx) {
-            return Ok(Some(f(entry)));
+        let ctx = Self::make_ctx(&self.config, &self.peer);
+        let (page_idx, offset) = Self::page_and_offset(Self::slot(idx));
+        if let Some(page) = self.pages.get_mut(page_idx).and_then(Option::as_mut) {
+            if let Some(entry) = page.slots.get_mut(offset).and_then(Option::as_mut) {
+                debug_assert_eq!(entry.kind(), idx.get_type());
+                let was_fully = entry.is_fully_materialized_state();
+                let res = on_resident(entry, ctx);
+                if !was_fully && entry.is_materialized_state() {
+                    page.cached_state_bytes.set(None);
+                }
+                return res.map(Some);
+            }
         }
-
         let id = self.arena.get_container_id(idx).unwrap();
-        let key = id.to_bytes();
-        if let Some(v) = self.kv.get(&key) {
-            let mut container = ContainerWrapper::try_new_from_bytes(v)?;
-            return Ok(Some(f(&mut container)));
+        match self.kv.get(&id.to_bytes()) {
+            Some(bytes) => on_kv_bytes(bytes, ctx).map(Some),
+            None => Ok(None),
         }
-
-        Ok(None)
     }
 
     /// Unlike a handler read, this does not load KV bytes, enqueue a wrapper,
     /// mark a cache reference, or materialize a LoroValue.
-    pub(super) fn resident_map_is_empty(&self, idx: ContainerIdx) -> Option<bool> {
+    pub(crate) fn resident_map_is_empty(&self, idx: ContainerIdx) -> Option<bool> {
         if idx.get_type() != ContainerType::Map {
             return None;
         }
@@ -569,85 +846,76 @@ impl InnerStore {
         entry.resident_map_is_empty()
     }
 
+    pub(crate) fn get_value_ephemeral(&mut self, idx: ContainerIdx) -> Option<LoroValue> {
+        self.try_get_value_ephemeral(idx)
+            .expect("snapshot-backed container should decode")
+    }
+
     /// Read a container's current value without retaining a wrapper loaded only for this read.
-    ///
-    /// Mirrors [`Self::try_get_parent_and_value_ephemeral`]: routing the kv branch through
-    /// `ContainerWrapper::try_get_value_ephemeral` would clone the bytes into a second temporary
-    /// wrapper, so decode the already-temporary wrapper in place instead.
     pub(crate) fn try_get_value_ephemeral(
         &mut self,
         idx: ContainerIdx,
-        ctx: ContainerCreationContext<'_>,
     ) -> LoroResult<Option<LoroValue>> {
-        if let Some(entry) = self.get_entry_mut(idx) {
-            return entry.try_get_value_ephemeral(idx, ctx).map(Some);
-        }
-
-        let id = self.arena.get_container_id(idx).unwrap();
-        let key = id.to_bytes();
-        if let Some(bytes) = self.kv.get(&key) {
-            let mut container = ContainerWrapper::try_new_from_bytes(bytes)?;
-            return container.try_get_value(idx, ctx).map(Some);
-        }
-
-        Ok(None)
+        self.try_read_ephemeral(
+            idx,
+            |entry, ctx| entry.try_get_value_ephemeral(idx, ctx),
+            |bytes, ctx| ContainerWrapper::try_new_from_bytes(bytes)?.try_get_value(idx, ctx),
+        )
     }
 
-    /// Read a container's encoded parent and current value together without retaining a wrapper
-    /// loaded only for this read.
-    ///
-    /// The alive-container walk needs both fields. Reading them through two independent probes can
-    /// evict the first SSTable block before the value is requested, and it constructs the same lazy
-    /// wrapper twice. Decode an uncached wrapper in place here and drop it after returning the value.
-    pub(crate) fn try_get_parent_and_value_ephemeral(
+    pub(crate) fn try_get_shallow_value_shared_ephemeral(
         &mut self,
         idx: ContainerIdx,
-        ctx: ContainerCreationContext<'_>,
-    ) -> LoroResult<Option<(Option<ContainerID>, LoroValue)>> {
-        if let Some(entry) = self.get_entry_mut(idx) {
-            let parent = entry.parent().cloned();
-            let value = entry.try_get_value_ephemeral(idx, ctx)?;
-            return Ok(Some((parent, value)));
-        }
-
-        let id = self.arena.get_container_id(idx).unwrap();
-        let key = id.to_bytes();
-        if let Some(value) = self.kv.get(&key) {
-            let mut container = ContainerWrapper::try_new_from_bytes(value)?;
-            let parent = container.parent().cloned();
-            // This wrapper is already temporary, so decoding into it does not retain state in
-            // the document and avoids constructing another temporary wrapper internally.
-            let value = container.try_get_value(idx, ctx)?;
-            return Ok(Some((parent, value)));
-        }
-
-        Ok(None)
+    ) -> LoroResult<Option<crate::state::ContainerShallowValue>> {
+        self.try_read_ephemeral(
+            idx,
+            |entry, ctx| entry.try_get_shallow_value_shared_ephemeral(idx, ctx),
+            |bytes, ctx| ContainerWrapper::shallow_value_from_cold_bytes(bytes, idx, ctx),
+        )
     }
 
-    /// Tree counterpart of [`Self::try_get_parent_and_value_ephemeral`]: the encoded parent and
-    /// the meta map ids of every node, deleted nodes included.
+    /// Read a container's encoded parent and shallow value together in one KV probe without
+    /// retaining a wrapper or materializing cold maps/lists.
+    pub(crate) fn try_get_parent_and_shallow_value_ephemeral(
+        &mut self,
+        idx: ContainerIdx,
+    ) -> LoroResult<Option<(Option<ContainerID>, crate::state::ContainerShallowValue)>> {
+        self.try_read_ephemeral(
+            idx,
+            |entry, ctx| {
+                Ok((
+                    entry.parent().cloned(),
+                    entry.try_get_shallow_value_shared_ephemeral(idx, ctx)?,
+                ))
+            },
+            |bytes, ctx| {
+                ContainerWrapper::parent_and_shallow_value_from_cold_bytes(bytes, idx, ctx)
+            },
+        )
+    }
+
+    /// Tree counterpart of [`Self::try_get_parent_and_shallow_value_ephemeral`]: the encoded parent
+    /// and the meta map ids of every node, deleted nodes included.
     pub(crate) fn try_get_parent_and_tree_meta_ids_ephemeral(
         &mut self,
         idx: ContainerIdx,
-        ctx: ContainerCreationContext<'_>,
     ) -> LoroResult<Option<(Option<ContainerID>, Vec<ContainerID>)>> {
-        if let Some(entry) = self.get_entry_mut(idx) {
-            let parent = entry.parent().cloned();
-            let ids = entry.try_get_tree_meta_ids_ephemeral(idx, ctx)?;
-            return Ok(Some((parent, ids)));
-        }
-
-        let id = self.arena.get_container_id(idx).unwrap();
-        let key = id.to_bytes();
-        if let Some(value) = self.kv.get(&key) {
-            let mut container = ContainerWrapper::try_new_from_bytes(value)?;
-            let parent = container.parent().cloned();
-            container.decode_state(idx, ctx)?;
-            let ids = container.try_get_state().unwrap().get_child_containers();
-            return Ok(Some((parent, ids)));
-        }
-
-        Ok(None)
+        self.try_read_ephemeral(
+            idx,
+            |entry, ctx| {
+                Ok((
+                    entry.parent().cloned(),
+                    entry.try_get_tree_meta_ids_ephemeral(idx, ctx)?,
+                ))
+            },
+            |bytes, ctx| {
+                let mut container = ContainerWrapper::try_new_from_bytes(bytes)?;
+                let parent = container.parent().cloned();
+                container.decode_state(idx, ctx)?;
+                let ids = container.try_get_state().unwrap().get_child_containers();
+                Ok((parent, ids))
+            },
+        )
     }
 
     /// Read the parent encoded in a container wrapper without retaining a wrapper loaded only
@@ -659,12 +927,15 @@ impl InnerStore {
         &mut self,
         idx: ContainerIdx,
     ) -> LoroResult<Option<Option<ContainerID>>> {
-        self.try_with_container_for_ephemeral_read(idx, |container| container.parent().cloned())
+        self.try_read_ephemeral(
+            idx,
+            |entry, _| Ok(entry.parent().cloned()),
+            |bytes, _| ContainerWrapper::try_decode_parent(&bytes),
+        )
     }
 
-    pub(crate) fn has_decoded_state(&mut self, idx: ContainerIdx) -> bool {
-        self.get_entry_mut(idx)
-            .is_some_and(|entry| entry.try_get_state().is_some())
+    pub(crate) fn has_decoded_state(&self, idx: ContainerIdx) -> bool {
+        Self::get_entry_in(&self.pages, idx).is_some_and(|entry| entry.try_get_state().is_some())
     }
 
     pub(crate) fn contains_id(&mut self, id: &ContainerID) -> bool {
@@ -686,12 +957,10 @@ impl InnerStore {
         for ty in [ContainerType::Tree, ContainerType::MovableList] {
             for root_bit in [0u8, 0b1000_0000] {
                 let lo = ty.to_u8() | root_bit;
-                keys.extend(
-                    self.kv
-                        .scan_range_entries(&[lo], &[lo + 1])
-                        .into_iter()
-                        .map(|(k, _)| k),
-                );
+                keys.extend(self.kv.scan_keys(
+                    std::ops::Bound::Included(&[lo]),
+                    std::ops::Bound::Excluded(&[lo + 1]),
+                ));
             }
         }
         let mut out: FxHashSet<ContainerIdx> = FxHashSet::default();
@@ -707,6 +976,37 @@ impl InnerStore {
             }
         }
         out.into_iter().collect()
+    }
+
+    /// Fractional-index settings of decoded tree states that differ from the
+    /// default. A setting can only be changed on a decoded state, so lazy
+    /// entries are skipped without decoding them.
+    pub(crate) fn tree_fractional_index_settings(
+        &self,
+    ) -> Vec<(ContainerIdx, FractionalIndexSetting)> {
+        self.iter_entries()
+            .filter_map(|(slot, entry)| {
+                let State::TreeState(tree) = entry.try_get_state()? else {
+                    return None;
+                };
+                let setting = tree.fractional_index_setting();
+                (setting != FractionalIndexSetting::Jitter(0)).then(|| {
+                    (
+                        ContainerIdx::from_index_and_type(slot as u32, ContainerType::Tree),
+                        setting,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn iter_and_decode_all(&mut self) -> impl Iterator<Item = &mut State> {
+        self.load_all();
+        let ctx = Self::make_ctx(&self.config, &self.peer);
+        Self::iter_pages_mut(&mut self.pages).map(move |(slot, c)| {
+            let idx = ContainerIdx::from_index_and_type(slot as u32, c.kind());
+            c.get_state_mut(idx, ctx)
+        })
     }
 
     pub(crate) fn iter_all_containers_mut(
@@ -725,24 +1025,10 @@ impl InnerStore {
         // PERF: we don't need to load all the containers here
         self.load_all();
         let arena = &self.arena;
-        self.pages
-            .iter()
-            .enumerate()
-            .filter_map(|(page_idx, page)| page.as_ref().map(|p| (page_idx * PAGE_SIZE, p)))
-            .flat_map(move |(base, page)| {
-                page.slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(move |(offset, entry)| {
-                        entry.as_ref().map(|container| {
-                            let idx = ContainerIdx::from_index_and_type(
-                                (base + offset) as u32,
-                                container.kind(),
-                            );
-                            arena.get_container_id(idx).unwrap()
-                        })
-                    })
-            })
+        Self::iter_pages(&self.pages).map(move |(slot, container)| {
+            let idx = ContainerIdx::from_index_and_type(slot as u32, container.kind());
+            arena.get_container_id(idx).unwrap()
+        })
     }
 
     pub(crate) fn encode(&mut self) -> Bytes {
@@ -796,6 +1082,27 @@ impl InnerStore {
         self.kv.clone()
     }
 
+    pub(crate) fn kv(&self) -> &KvWrapper {
+        &self.kv
+    }
+
+    fn reset_after_kv_import(&mut self) {
+        self.ensure_parent_resolver_installed();
+
+        self.pages.clear();
+        self.live_pages = 0;
+        self.value_cache_queue.clear();
+        self.value_cache_bytes = 0;
+        self.evicted_since_full_load = false;
+        self.demote_clock_hand = 0;
+        self.demote_epoch = 0;
+        self.access_epoch = 1;
+        self.recently_demoted.clear();
+        self.refault_protected.clear();
+        self.refaults_since_last_sweep = false;
+        self.load_state = LoadState::Lazy;
+    }
+
     pub(crate) fn decode(
         &mut self,
         bytes: bytes::Bytes,
@@ -808,17 +1115,16 @@ impl InnerStore {
         if let Some(f) = self.kv.remove(FRONTIERS_KEY) {
             fr = Some(Frontiers::decode(&f)?);
         }
-
-        self.ensure_parent_resolver_installed();
-
-        self.pages.clear();
-        self.live_pages = 0;
-        self.value_cache_queue.clear();
-        self.value_cache_bytes = 0;
-        self.evicted_since_full_load = false;
-        self.demote_clock_hand = 0;
-        self.load_state = LoadState::Lazy;
+        self.reset_after_kv_import();
         Ok(fr)
+    }
+
+    pub(crate) fn decode_state_by_two_bytes(
+        &mut self,
+        shallow_bytes: Bytes,
+        state_bytes: Bytes,
+    ) -> LoroResult<()> {
+        self.decode_twice(shallow_bytes, state_bytes)
     }
 
     pub(crate) fn decode_twice(
@@ -835,16 +1141,7 @@ impl InnerStore {
             .import(bytes_b)
             .map_err(|e| loro_common::LoroError::DecodeError(e.into_boxed_str()))?;
         self.kv.remove(FRONTIERS_KEY);
-
-        self.ensure_parent_resolver_installed();
-
-        self.pages.clear();
-        self.live_pages = 0;
-        self.value_cache_queue.clear();
-        self.value_cache_bytes = 0;
-        self.evicted_since_full_load = false;
-        self.demote_clock_hand = 0;
-        self.load_state = LoadState::Lazy;
+        self.reset_after_kv_import();
         Ok(())
     }
 
@@ -867,6 +1164,8 @@ impl InnerStore {
                     continue;
                 }
 
+                // Zero-copy on purpose: a full load keeps every entry of every block, so
+                // copying them would free nothing and add one allocation per container.
                 let container = ContainerWrapper::new_from_bytes(v);
                 Self::insert_entry(pages, live_pages, idx, container);
             }
@@ -876,13 +1175,23 @@ impl InnerStore {
         self.load_state = LoadState::AllLoaded;
     }
 
+    pub fn load_root_containers(&mut self) -> LoadAllFlag {
+        self.load_roots();
+        LoadAllFlag
+    }
+
     pub fn load_roots(&mut self) {
         if self.load_state != LoadState::Lazy {
             return;
         }
 
         let arena = &self.arena;
-        let keys = self.kv.scan_all_keys();
+        // Root container keys all carry the high bit (`0b1000_0000`) on byte 0,
+        // while normal container keys and `FRONTIERS_KEY` start below `0x80`.
+        let keys = self.kv.scan_keys(
+            std::ops::Bound::Included(&[0x80]),
+            std::ops::Bound::Unbounded,
+        );
         arena.with_guards(|guards| {
             for k in keys {
                 let cid = ContainerID::from_bytes(&k);
@@ -903,14 +1212,25 @@ impl InnerStore {
     }
 
     #[cfg(test)]
-    pub(super) fn has_cached_value_for_test(&mut self, idx: ContainerIdx) -> bool {
-        self.get_entry_mut(idx)
-            .is_some_and(|entry| entry.has_cached_value_for_test())
+    pub(super) fn has_cached_value_for_test(&self, idx: ContainerIdx) -> bool {
+        Self::get_entry_in(&self.pages, idx).is_some_and(|entry| entry.has_cached_value_for_test())
     }
 
     /// Number of wrappers currently holding an evictable cached decoded value.
     /// Must stay bounded by the configured limit no matter how many
     /// containers have been read (loro-dev/loro#1092).
+    /// Address of the lazy bytes a resident wrapper keeps, to tell a copy from a slice of
+    /// the KV store's block.
+    #[cfg(test)]
+    pub(super) fn lazy_bytes_ptr_for_test(&self, idx: ContainerIdx) -> Option<*const u8> {
+        Self::get_entry_in(&self.pages, idx)?.lazy_bytes_ptr_for_test()
+    }
+
+    #[cfg(test)]
+    pub(super) fn kv_get_for_test(&self, key: &[u8]) -> Option<Bytes> {
+        self.kv.get(key)
+    }
+
     #[cfg(test)]
     pub(super) fn cached_value_count_for_test(&self) -> usize {
         self.iter_entries()
@@ -919,36 +1239,58 @@ impl InnerStore {
     }
 
     #[cfg(test)]
-    pub(super) fn has_materialized_map_value_for_test(&mut self, idx: ContainerIdx) -> bool {
-        self.get_entry_mut(idx)
+    pub(super) fn has_materialized_map_value_for_test(&self, idx: ContainerIdx) -> bool {
+        Self::get_entry_in(&self.pages, idx)
             .is_some_and(|entry| entry.has_materialized_map_value_for_test())
     }
 }
 
 impl InnerStore {
+    #[cfg(test)]
     pub(crate) fn new(arena: SharedArena, config: Configure) -> Self {
-        Self::new_with_cache(arena, config, SharedBlockCache::default_per_doc())
+        Self::new_with_peer_and_cache(
+            arena,
+            config,
+            Arc::new(AtomicU64::new(0)),
+            SharedBlockCache::default_per_doc(),
+        )
     }
 
-    pub(crate) fn new_with_cache(
-        arena: SharedArena,
-        config: Configure,
-        block_cache: SharedBlockCache,
-    ) -> Self {
+    fn from_kv(arena: SharedArena, config: Configure, peer: Arc<AtomicU64>, kv: KvWrapper) -> Self {
         Self {
             arena,
             pages: Vec::new(),
             live_pages: 0,
-            kv: KvWrapper::new_mem_with_cache(block_cache),
+            kv,
             load_state: LoadState::AllLoaded,
             config,
+            peer,
             value_cache_queue: VecDeque::new(),
             value_cache_bytes: 0,
             evicted_since_full_load: false,
             demote_clock_hand: 0,
             parent_resolver_installed: false,
             created_journal_stack: Vec::new(),
+            demote_epoch: 0,
+            access_epoch: 1,
+            recently_demoted: BoundedEpochMap::default(),
+            refault_protected: BoundedEpochMap::default(),
+            refaults_since_last_sweep: false,
         }
+    }
+
+    pub(super) fn new_with_peer_and_cache(
+        arena: SharedArena,
+        config: Configure,
+        peer: Arc<AtomicU64>,
+        block_cache: SharedBlockCache,
+    ) -> Self {
+        Self::from_kv(
+            arena,
+            config,
+            peer,
+            KvWrapper::new_mem_with_cache(block_cache),
+        )
     }
 
     pub(crate) fn value_cache_bytes(&self) -> usize {
@@ -1002,23 +1344,16 @@ impl InnerStore {
         self.kv.flush_compressed();
     }
 
-    pub(crate) fn new_empty_same_backend(&self, arena: SharedArena, config: Configure) -> Self {
-        Self {
-            arena,
-            pages: Vec::new(),
-            live_pages: 0,
-            kv: self.kv.new_empty_same_backend(),
-            load_state: LoadState::AllLoaded,
-            config,
-            value_cache_queue: VecDeque::new(),
-            value_cache_bytes: 0,
-            evicted_since_full_load: false,
-            demote_clock_hand: 0,
-            parent_resolver_installed: false,
-            created_journal_stack: Vec::new(),
-        }
+    pub(crate) fn new_empty_same_backend(
+        &self,
+        arena: SharedArena,
+        config: Configure,
+        peer: Arc<AtomicU64>,
+    ) -> Self {
+        Self::from_kv(arena, config, peer, self.kv.new_empty_same_backend())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn fill_kv_backend(
         &self,
         new_backend: &Arc<Mutex<dyn KvStore>>,
@@ -1026,6 +1361,7 @@ impl InnerStore {
         self.kv.fill_backend(new_backend)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn install_kv_backend(&mut self, new_backend: Arc<Mutex<dyn KvStore>>) {
         self.kv.install_backend(new_backend);
         self.parent_resolver_installed = false;
@@ -1060,18 +1396,39 @@ impl InnerStore {
         freed
     }
 
-    /// Demote cold materialized container states to `self.kv` using a two-pass
-    /// clock sweep until materialized state bytes drop to `target_state_bytes`.
+    /// Demote cold materialized container states to `self.kv` until
+    /// materialized state bytes drop to `target_state_bytes`.
+    ///
+    /// In soft watermark mode (`hard_or_force == false`), this uses three passes:
+    /// - Pass 0: give referenced or current-epoch containers a second chance and
+    ///   skip refault-protected hot containers.
+    /// - Pass 1: demote older-epoch containers first without evicting containers
+    ///   touched in the current operation epoch or refault-protected containers.
+    /// - Pass 2: if still above `target_state_bytes`, demote remaining
+    ///   non-refault-protected containers (while keeping `refault_protected` hot
+    ///   containers pinned until cooldown expires).
+    ///
+    /// In hard/forced mode (`hard_or_force == true`), refault and current-epoch
+    /// protections are bypassed so `reclaim_memory()` and hard limits stay
+    /// deterministic.
     pub(crate) fn demote_cold_states(
         &mut self,
         target_state_bytes: usize,
         pinned: &FxHashSet<ContainerIdx>,
-    ) -> usize {
+        hard_or_force: bool,
+    ) -> DemoteResult {
+        let had_refaults = self.take_had_refaults();
         let mut cur_bytes = self.estimated_state_bytes();
         if cur_bytes <= target_state_bytes || self.live_pages == 0 {
-            return 0;
+            return DemoteResult {
+                reclaimed_bytes: 0,
+                blocked_by_protection: false,
+                had_refaults,
+            };
         }
 
+        self.demote_epoch = self.demote_epoch.saturating_add(1);
+        self.prune_expired_refault_state();
         self.ensure_parent_resolver_installed();
         let journal_set: FxHashSet<ContainerIdx> = self
             .created_journal_stack
@@ -1079,11 +1436,16 @@ impl InnerStore {
             .flat_map(|v| v.iter().copied())
             .collect();
         let total_slots = self.pages.len() * PAGE_SIZE;
+        let current_epoch = self.access_epoch;
+        let max_passes = if hard_or_force { 2 } else { 3 };
         let mut reclaimed = 0usize;
+        let mut blocked_by_protection = false;
         let mut updates: Vec<(Bytes, Bytes)> = Vec::new();
+        let mut demoted_idxs: Vec<ContainerIdx> = Vec::new();
+        let mut refreshed_hot_idxs: Vec<ContainerIdx> = Vec::new();
         let deleted = self.config.deleted_root_containers.lock();
 
-        for pass in 0..2 {
+        for pass in 0..max_passes {
             let start_hand = self.demote_clock_hand % total_slots;
             let mut step = 0usize;
             while step < total_slots {
@@ -1122,7 +1484,32 @@ impl InnerStore {
                 if pinned.contains(&idx) || journal_set.contains(&idx) || c.is_state_empty() {
                     continue;
                 }
-                if pass == 0 && c.take_state_referenced() {
+                if !hard_or_force {
+                    if self
+                        .refault_protected
+                        .get(&idx)
+                        .is_some_and(|until| self.demote_epoch <= until)
+                    {
+                        if pass == 0 && c.last_access_epoch() >= current_epoch {
+                            refreshed_hot_idxs.push(idx);
+                        }
+                        if pass == max_passes - 1 {
+                            blocked_by_protection = true;
+                        }
+                        continue;
+                    }
+                    if pass == 0 {
+                        if c.last_access_epoch() >= current_epoch {
+                            let _ = c.take_state_referenced();
+                            continue;
+                        }
+                        if c.take_state_referenced() {
+                            continue;
+                        }
+                    } else if pass == 1 && c.last_access_epoch() >= current_epoch {
+                        continue;
+                    }
+                } else if pass == 0 && c.take_state_referenced() {
                     continue;
                 }
                 let Some(cid) = self.arena.get_container_id(idx) else {
@@ -1147,6 +1534,9 @@ impl InnerStore {
                         .value_cache_bytes
                         .saturating_sub(old.take_accounted_value_cache_bytes());
                 }
+                demoted_idxs.push(idx);
+                #[cfg(test)]
+                COLD_STATE_DEMOTIONS.with(|n| n.set(n.get() + 1));
                 let page_overhead_after = self.pages[page_idx]
                     .as_deref()
                     .map_or(0, StorePage::overhead_bytes);
@@ -1162,18 +1552,47 @@ impl InnerStore {
             }
         }
         drop(deleted);
+        if !hard_or_force {
+            let epoch = self.demote_epoch;
+            let extended_until = epoch.saturating_add(REFAULT_COOLDOWN_EPOCHS);
+            for idx in refreshed_hot_idxs {
+                self.refault_protected.upsert(idx, extended_until, true);
+            }
+            for idx in demoted_idxs {
+                self.recently_demoted.upsert(idx, epoch, false);
+            }
+        } else {
+            for idx in demoted_idxs {
+                self.recently_demoted.remove(&idx);
+                self.refault_protected.remove(&idx);
+            }
+        }
         self.compact_trailing_empty_pages();
 
         if !updates.is_empty() {
             self.kv.set_all(updates);
         }
-        reclaimed
+        DemoteResult {
+            reclaimed_bytes: reclaimed,
+            blocked_by_protection,
+            had_refaults,
+        }
     }
 
-    pub(crate) fn fork(&mut self, arena: SharedArena, config: &Configure) -> InnerStore {
+    pub(crate) fn fork(
+        &mut self,
+        arena: SharedArena,
+        peer: Arc<AtomicU64>,
+        config: &Configure,
+    ) -> InnerStore {
         // PERF: we can try to reuse
         let bytes = self.encode();
-        let mut new_store = Self::new(arena, config.clone());
+        let mut new_store = Self::new_with_peer_and_cache(
+            arena,
+            config.clone(),
+            peer,
+            SharedBlockCache::default_per_doc(),
+        );
         new_store.decode(bytes).unwrap();
         new_store
     }
@@ -1248,11 +1667,23 @@ mod tests {
         }
         PAGE_STATS_RECOMPUTES.with(|n| assert_eq!(n.get(), 0));
 
-        // `slice` materializes `State::RichtextState`, invalidating the page once;
-        // subsequent reads on the materialized text state do not recompute page stats.
+        // Lazy `slice` (Unicode) reads from `LazyDecodedValue::Text` without
+        // materializing `State`, so page state statistics remain valid.
         assert_eq!(
             loaded_text
                 .slice(0, 5, crate::cursor::PosType::Unicode)
+                .unwrap(),
+            "hello"
+        );
+        let _ = loaded.memory_stats();
+        PAGE_STATS_RECOMPUTES.with(|n| assert_eq!(n.get(), 0));
+
+        // `slice` with `PosType::Entity` materializes `State::RichtextState`,
+        // invalidating the page once; subsequent reads on the materialized text
+        // state do not recompute page stats.
+        assert_eq!(
+            loaded_text
+                .slice(0, 5, crate::cursor::PosType::Entity)
                 .unwrap(),
             "hello"
         );
@@ -1282,7 +1713,7 @@ mod tests {
                     let mut state = doc.app_state().lock();
                     let store = &mut state.store.store;
                     store.demote_clock_hand = hand;
-                    store.demote_cold_states(0, &Default::default());
+                    store.demote_cold_states(0, &Default::default(), true);
                     assert!(
                         store
                             .iter_entries()
@@ -1416,7 +1847,6 @@ mod tests {
 
     #[test]
     fn sparse_high_index_uses_single_page_and_frees_on_remove() {
-        use crate::state::{ListState, State};
         let arena = SharedArena::new();
         for i in 0..500 {
             let cid = ContainerID::new_root(&format!("r{i}"), ContainerType::List);
@@ -1426,15 +1856,9 @@ mod tests {
         let target_idx = arena.register_container(&target_cid);
         assert_eq!(target_idx.to_index(), 500);
 
-        let arena_for_wrap = arena.clone();
         let mut store = InnerStore::new(arena, Configure::default());
         store.begin_created_journal();
-        store.ensure_container(target_idx, || {
-            ContainerWrapper::new(
-                State::ListState(Box::new(ListState::new(target_idx))),
-                &arena_for_wrap,
-            )
-        });
+        store.ensure_container(&target_cid);
         assert_eq!(store.live_pages, 1);
         assert_eq!(store.pages.len(), 500 / PAGE_SIZE + 1);
         assert!(store.pages[0].is_none());

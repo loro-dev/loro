@@ -1,13 +1,14 @@
+use crate::common::peer;
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap},
+    collections::{hash_map::DefaultHasher, BTreeSet, HashMap},
     hash::{Hash, Hasher},
     sync::Arc,
 };
 
 use loro::{
     ContainerID, ContainerTrait, ContainerType, IdSpan, JsonListOp, JsonMapOp, JsonMovableListOp,
-    JsonOpContent, JsonTextOp, JsonTreeOp, LoroDoc, LoroList, LoroMap, LoroMapValue,
-    LoroMovableList, LoroText, LoroTree, LoroValue, ToJson, TreeID, ValueOrContainer,
+    JsonOp, JsonOpContent, JsonSchema, JsonTextOp, JsonTreeOp, LoroDoc, LoroList, LoroMap,
+    LoroMapValue, LoroMovableList, LoroText, LoroTree, LoroValue, ToJson, TreeID, ValueOrContainer,
     VersionVector, ID,
 };
 use pretty_assertions::assert_eq;
@@ -31,10 +32,6 @@ fn nested_value() -> LoroValue {
     ])
 }
 
-fn value_json(value: &LoroValue) -> Value {
-    value.to_json_value()
-}
-
 fn value_hash(value: &LoroValue) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
@@ -42,14 +39,52 @@ fn value_hash(value: &LoroValue) -> u64 {
 }
 
 fn nested_container<T: ContainerTrait>(map: &LoroMap, key: &str) -> T {
-    let value = map
+    let container = match map
         .get(key)
-        .unwrap_or_else(|| panic!("missing nested container {key}"));
-    let container = match value {
+        .unwrap_or_else(|| panic!("missing nested container {key}"))
+    {
         ValueOrContainer::Container(container) => container,
         ValueOrContainer::Value(_) => panic!("expected nested container for key {key}"),
     };
     T::try_from_container(container).expect("nested container type should match")
+}
+
+fn assert_json_roundtrip(value: &LoroValue, expected: Value) -> anyhow::Result<()> {
+    assert_eq!(serde_json::to_value(value)?, expected);
+    assert_eq!(serde_json::from_value::<LoroValue>(expected)?, *value);
+    Ok(())
+}
+
+fn export_uncompressed_json(doc: &LoroDoc) -> JsonSchema {
+    doc.export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
+        .unwrap()
+}
+
+fn assert_rejects_json_updates(json: JsonSchema, expected_substr: &str) {
+    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
+    assert!(
+        err.to_string().contains(expected_substr),
+        "expected {expected_substr:?} validation error, got {err:?}"
+    );
+}
+
+fn reject_mutated_first_op(
+    peer_id: u64,
+    expected_substr: &str,
+    setup: impl FnOnce(&LoroDoc) -> anyhow::Result<()>,
+    mut mutate: impl FnMut(&mut JsonOp) -> bool,
+) -> anyhow::Result<()> {
+    let doc = peer(peer_id);
+    setup(&doc)?;
+    doc.commit();
+    let mut json = export_uncompressed_json(&doc);
+    for op in &mut json.changes[0].ops {
+        if mutate(op) {
+            break;
+        }
+    }
+    assert_rejects_json_updates(json, expected_substr);
+    Ok(())
 }
 
 fn build_value_doc() -> anyhow::Result<(
@@ -60,8 +95,7 @@ fn build_value_doc() -> anyhow::Result<(
     LoroText,
     LoroTree,
 )> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(19)?;
+    let doc = peer(19);
 
     let root = doc.get_map("root");
     root.insert("null", LoroValue::Null)?;
@@ -89,8 +123,9 @@ fn build_value_doc() -> anyhow::Result<(
     let mlist = root.insert_container("mlist", LoroMovableList::new())?;
     mlist.insert(0, "first")?;
     mlist.insert(1, 2_i64)?;
-    let mlist_nested = mlist.insert_container(2, LoroText::new())?;
-    mlist_nested.insert(0, "child")?;
+    mlist
+        .insert_container(2, LoroText::new())?
+        .insert(0, "child")?;
     mlist.set(1, vec![7u8, 8, 9])?;
     mlist.mov(0, 2)?;
 
@@ -111,10 +146,10 @@ fn build_value_doc() -> anyhow::Result<(
 
 #[test]
 fn loro_value_contracts_roundtrip_for_scalars_collections_and_containers() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
-    let map = doc.get_map("root");
-    let text = map.insert_container("child", LoroText::new())?;
+    let doc = peer(7);
+    let text = doc
+        .get_map("root")
+        .insert_container("child", LoroText::new())?;
     text.insert(0, "x")?;
     doc.commit();
 
@@ -126,15 +161,10 @@ fn loro_value_contracts_roundtrip_for_scalars_collections_and_containers() -> an
         container_value
     );
     assert_eq!(
-        value_json(&serde_json::from_value::<LoroValue>(container_json)?),
+        serde_json::from_value::<LoroValue>(container_json)?.to_json_value(),
         Value::String(format!("🦜:{}", text.id()))
     );
 
-    let null = LoroValue::Null;
-    let boolean = LoroValue::from(false);
-    let i64_value = LoroValue::from(i64::MAX - 3);
-    let float_value = LoroValue::from(-12.25_f64);
-    let string_value = LoroValue::from("hello");
     let binary_value = LoroValue::from(vec![1u8, 2, 3, 255]);
     let list_value = LoroValue::from(vec![
         LoroValue::Null,
@@ -154,30 +184,21 @@ fn loro_value_contracts_roundtrip_for_scalars_collections_and_containers() -> an
         ("list".to_string(), list_value.clone()),
     ]));
 
-    assert_eq!(serde_json::to_value(&null)?, Value::Null);
-    assert_eq!(serde_json::from_value::<LoroValue>(json!(null))?, null);
-    assert_eq!(serde_json::to_value(&boolean)?, Value::Bool(false));
-    assert_eq!(serde_json::from_value::<LoroValue>(json!(false))?, boolean);
-    assert_eq!(serde_json::to_value(&i64_value)?, json!(i64::MAX - 3));
-    assert_eq!(
-        serde_json::from_value::<LoroValue>(json!(i64::MAX - 3))?,
-        i64_value
-    );
+    assert_json_roundtrip(&LoroValue::Null, Value::Null)?;
+    assert_json_roundtrip(&LoroValue::from(false), Value::Bool(false))?;
+    assert_json_roundtrip(&LoroValue::from(i64::MAX - 3), json!(i64::MAX - 3))?;
     let large_u64_value = LoroValue::Double(u64::MAX as f64);
     assert_eq!(
         serde_json::from_value::<LoroValue>(json!(u64::MAX))?,
         large_u64_value
     );
     assert_eq!(LoroValue::from(json!(u64::MAX)), large_u64_value);
-    assert_eq!(serde_json::to_value(&float_value)?, json!(-12.25));
-    assert_eq!(
-        serde_json::from_value::<LoroValue>(json!(-12.25))?,
-        float_value
-    );
+    assert_json_roundtrip(&LoroValue::from(-12.25_f64), json!(-12.25))?;
+
     for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let non_finite_value = LoroValue::Double(non_finite);
         assert_eq!(serde_json::to_value(&non_finite_value)?, Value::Null);
-        assert_eq!(value_json(&non_finite_value), Value::Null);
+        assert_eq!(non_finite_value.to_json_value(), Value::Null);
         assert_eq!(Value::from(non_finite_value), Value::Null);
     }
     assert_eq!(LoroValue::Double(f64::NAN), LoroValue::Double(f64::NAN));
@@ -186,6 +207,7 @@ fn loro_value_contracts_roundtrip_for_scalars_collections_and_containers() -> an
         value_hash(&LoroValue::Double(0.0)),
         value_hash(&LoroValue::Double(-0.0))
     );
+
     let mut compact_map = FxHashMap::default();
     compact_map.insert("a".to_string(), 1_i64.into());
     compact_map.insert("b".to_string(), 2_i64.into());
@@ -202,22 +224,13 @@ fn loro_value_contracts_roundtrip_for_scalars_collections_and_containers() -> an
     let sparse_value = LoroValue::Map(LoroMapValue::from(sparse_map));
     assert_eq!(compact_value, sparse_value);
     assert_eq!(value_hash(&compact_value), value_hash(&sparse_value));
-    assert_eq!(serde_json::to_value(&string_value)?, json!("hello"));
-    assert_eq!(
-        serde_json::from_value::<LoroValue>(json!("hello"))?,
-        string_value
-    );
+
+    let string_value = LoroValue::from("hello");
+    assert_json_roundtrip(&string_value, json!("hello"))?;
     assert_eq!(serde_json::to_value(&binary_value)?, json!([1, 2, 3, 255]));
-    assert_eq!(
-        serde_json::to_value(&list_value)?,
-        json!([null, true, 42, 3.5, "text", [4, 5]])
-    );
-    assert_eq!(
-        serde_json::from_value::<LoroValue>(json!([null, true, 42, 3.5, "text", [4, 5]]))?,
-        list_value
-    );
-    assert_eq!(
-        serde_json::to_value(&map_value)?,
+    assert_json_roundtrip(&list_value, json!([null, true, 42, 3.5, "text", [4, 5]]))?;
+    assert_json_roundtrip(
+        &map_value,
         json!({
             "null": null,
             "flag": true,
@@ -226,34 +239,19 @@ fn loro_value_contracts_roundtrip_for_scalars_collections_and_containers() -> an
             "label": "map",
             "nums": [7, 8, 9],
             "list": [null, true, 42, 3.5, "text", [4, 5]],
-        })
-    );
-    assert_eq!(
-        serde_json::from_value::<LoroValue>(json!({
-            "null": null,
-            "flag": true,
-            "count": 9,
-            "ratio": 1.25,
-            "label": "map",
-            "nums": [7, 8, 9],
-            "list": [null, true, 42, 3.5, "text", [4, 5]],
-        }))?,
-        map_value
-    );
+        }),
+    )?;
 
     assert_eq!(bool::try_from(LoroValue::from(false)).unwrap(), false);
     assert_eq!(f64::try_from(LoroValue::from(1.5_f64)).unwrap(), 1.5);
     assert_eq!(i32::try_from(LoroValue::from(123_i64)).unwrap(), 123);
     assert!(i32::try_from(LoroValue::from(i64::from(i32::MAX) + 1)).is_err());
     assert!(i32::try_from(LoroValue::from(i64::from(i32::MIN) - 1)).is_err());
-    assert_eq!(
-        ContainerID::try_from(container_value.clone()).unwrap(),
-        text.id()
-    );
+    assert_eq!(ContainerID::try_from(container_value).unwrap(), text.id());
 
-    let bytes_arc: Arc<Vec<u8>> = binary_value.clone().try_into().unwrap();
+    let bytes_arc: Arc<Vec<u8>> = binary_value.try_into().unwrap();
     assert_eq!(bytes_arc.as_ref(), &vec![1, 2, 3, 255]);
-    let string_arc: Arc<String> = string_value.clone().try_into().unwrap();
+    let string_arc: Arc<String> = string_value.try_into().unwrap();
     assert_eq!(string_arc.as_ref(), "hello");
     let list_arc: Arc<Vec<LoroValue>> = list_value.clone().try_into().unwrap();
     assert_eq!(
@@ -314,9 +312,7 @@ fn json_updates_roundtrip_nested_values_and_peer_compression() -> anyhow::Result
     let end = doc.oplog_vv();
 
     let compressed = doc.export_json_updates(&start, &end).unwrap();
-    let uncompressed = doc
-        .export_json_updates_without_peer_compression(&start, &end)
-        .unwrap();
+    let uncompressed = export_uncompressed_json(&doc);
 
     assert_eq!(compressed.schema_version, 1);
     assert_eq!(uncompressed.schema_version, 1);
@@ -331,7 +327,7 @@ fn json_updates_roundtrip_nested_values_and_peer_compression() -> anyhow::Result
     );
 
     let imported = LoroDoc::new();
-    imported.import_json_updates(compressed.clone())?;
+    imported.import_json_updates(compressed)?;
     let imported_root = imported.get_map("root");
     let imported_list: LoroList = nested_container(&imported_root, "list");
     let imported_mlist: LoroMovableList = nested_container(&imported_root, "mlist");
@@ -365,7 +361,7 @@ fn json_updates_roundtrip_nested_values_and_peer_compression() -> anyhow::Result
     );
 
     let imported_without_peer = LoroDoc::new();
-    imported_without_peer.import_json_updates(uncompressed.clone())?;
+    imported_without_peer.import_json_updates(uncompressed)?;
     assert_eq!(
         imported_without_peer
             .get_map("root")
@@ -386,16 +382,12 @@ fn json_updates_roundtrip_nested_values_and_peer_compression() -> anyhow::Result
 
 #[test]
 fn import_json_updates_accepts_reordered_op_fields() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(76)?;
+    let doc = peer(76);
     let root = doc.get_map("root");
     root.insert("key", "value")?;
     doc.commit();
 
-    let json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
-    let value = serde_json::to_value(json)?;
+    let value = serde_json::to_value(export_uncompressed_json(&doc))?;
     let change = &value["changes"][0];
     let op = &change["ops"][0];
     let raw_json = format!(
@@ -415,7 +407,6 @@ fn import_json_updates_accepts_reordered_op_fields() -> anyhow::Result<()> {
 
     let imported = LoroDoc::new();
     imported.import_json_updates(raw_json)?;
-
     assert_eq!(
         imported.get_map("root").get_deep_value().to_json_value(),
         root.get_deep_value().to_json_value()
@@ -430,65 +421,50 @@ fn import_json_updates_rejects_unsupported_schema_version() -> anyhow::Result<()
     doc.get_map("root").insert("key", "value")?;
     doc.commit();
 
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
+    let mut json = export_uncompressed_json(&doc);
     json.schema_version = 2;
-
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("schema version"),
-        "expected schema version validation error, got {err:?}"
-    );
+    assert_rejects_json_updates(json, "schema version");
 
     Ok(())
 }
 
 #[test]
 fn export_json_in_id_span_clamps_negative_counter_ranges() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(92)?;
+    let doc = peer(92);
     doc.get_text("text").insert(0, "a")?;
     doc.commit();
 
-    let changes = doc.export_json_in_id_span(IdSpan::new(92, i32::MIN, 1));
-    assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0].id.counter, 0);
-
-    let changes = doc.export_json_in_id_span(IdSpan::new(92, i32::MIN, -1));
-    assert!(changes.is_empty());
-
-    let changes = doc.export_json_in_id_span(IdSpan::new(92, 1, i32::MIN));
-    assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0].id.counter, 0);
+    for (start, end, expected_len) in [(i32::MIN, 1, 1), (i32::MIN, -1, 0), (1, i32::MIN, 1)] {
+        let changes = doc.export_json_in_id_span(IdSpan::new(92, start, end));
+        assert_eq!(changes.len(), expected_len);
+        if expected_len == 1 {
+            assert_eq!(changes[0].id.counter, 0);
+        }
+    }
 
     Ok(())
 }
 
 #[test]
 fn export_json_updates_clamps_negative_version_ranges() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(93)?;
+    let doc = peer(93);
     doc.get_text("text").insert(0, "a")?;
     doc.commit();
 
     let mut negative_start = VersionVector::new();
     negative_start.insert(doc.peer_id(), i32::MIN);
-    let json = doc
-        .export_json_updates(&negative_start, &doc.oplog_vv())
-        .unwrap();
-    let restored = LoroDoc::new();
-    restored.import_json_updates(json)?;
-    assert_eq!(restored.get_text("text").to_string(), "a");
-
     let mut negative_end = VersionVector::new();
     negative_end.insert(doc.peer_id(), -1);
-    let json = doc
-        .export_json_updates(&VersionVector::default(), &negative_end)
-        .unwrap();
-    let restored = LoroDoc::new();
-    restored.import_json_updates(json)?;
-    assert_eq!(restored.get_text("text").to_string(), "");
+
+    for (start, end, expected) in [
+        (&negative_start, &doc.oplog_vv(), "a"),
+        (&VersionVector::default(), &negative_end, ""),
+    ] {
+        let json = doc.export_json_updates(start, end).unwrap();
+        let restored = LoroDoc::new();
+        restored.import_json_updates(json)?;
+        assert_eq!(restored.get_text("text").to_string(), expected);
+    }
 
     Ok(())
 }
@@ -499,46 +475,30 @@ fn import_json_updates_rejects_negative_op_counters() -> anyhow::Result<()> {
     doc.get_map("root").insert("key", "value")?;
     doc.commit();
 
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
+    let mut json = export_uncompressed_json(&doc);
     json.changes[0].id.counter = -1;
     json.changes[0].ops[0].counter = -1;
-
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("counter"),
-        "expected counter validation error, got {err:?}"
-    );
+    assert_rejects_json_updates(json, "counter");
 
     Ok(())
 }
 
 #[test]
 fn import_json_updates_rejects_negative_dependency_counters() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(77)?;
+    let doc = peer(77);
     doc.get_map("root").insert("key", "value")?;
     doc.commit();
 
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
+    let mut json = export_uncompressed_json(&doc);
     json.changes[0].deps.push(ID::new(77, -1));
-
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("counter"),
-        "expected counter validation error, got {err:?}"
-    );
+    assert_rejects_json_updates(json, "counter");
 
     Ok(())
 }
 
 #[test]
 fn json_update_schema_covers_list_map_text_tree_and_movable_list_ops() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(31)?;
+    let doc = peer(31);
 
     let root = doc.get_map("schema");
     root.insert("plain", 1_i64)?;
@@ -584,103 +544,83 @@ fn json_update_schema_covers_list_map_text_tree_and_movable_list_ops() -> anyhow
     assert!(!changes.is_empty());
     assert_eq!(
         serde_json::to_value(&changes)?,
-        serde_json::to_value(
-            &doc.export_json_updates_without_peer_compression(&VersionVector::default(), &end)
-                .unwrap()
-                .changes
-        )?
+        serde_json::to_value(&export_uncompressed_json(&doc).changes)?
     );
 
-    let mut saw_list_insert = false;
-    let mut saw_list_delete = false;
-    let mut saw_map_insert = false;
-    let mut saw_map_delete = false;
-    let mut saw_text_insert = false;
-    let mut saw_text_mark = false;
-    let mut saw_text_mark_end = false;
-    let mut saw_text_delete = false;
-    let mut saw_mlist_insert = false;
-    let mut saw_mlist_set = false;
-    let mut saw_mlist_move = false;
-    let mut saw_tree_create = false;
-    let mut saw_tree_move = false;
-    let mut saw_tree_delete = false;
-
+    let mut saw = BTreeSet::new();
     for change in &changes {
         for op in &change.ops {
             match &op.content {
                 JsonOpContent::List(JsonListOp::Insert { value, .. }) => {
-                    saw_list_insert = true;
+                    saw.insert("list_insert");
                     assert!(value.iter().any(|v| v == &LoroValue::from("alpha")));
                 }
                 JsonOpContent::List(JsonListOp::Delete { .. }) => {
-                    saw_list_delete = true;
+                    saw.insert("list_delete");
                 }
-                JsonOpContent::Map(JsonMapOp::Insert { key, value }) => {
-                    if key == "plain" {
-                        saw_map_insert = true;
-                        assert_eq!(*value, LoroValue::from(1_i64));
-                    }
+                JsonOpContent::Map(JsonMapOp::Insert { key, value }) if key == "plain" => {
+                    saw.insert("map_insert");
+                    assert_eq!(*value, LoroValue::from(1_i64));
                 }
-                JsonOpContent::Map(JsonMapOp::Delete { key }) => {
-                    if key == "title" {
-                        saw_map_delete = true;
-                    }
+                JsonOpContent::Map(JsonMapOp::Delete { key }) if key == "title" => {
+                    saw.insert("map_delete");
                 }
                 JsonOpContent::Text(JsonTextOp::Insert { text, .. }) => {
-                    saw_text_insert = true;
+                    saw.insert("text_insert");
                     assert_eq!(text, "hello");
                 }
-                JsonOpContent::Text(JsonTextOp::Mark { style_key, .. }) => {
-                    if style_key == "bold" {
-                        saw_text_mark = true;
-                    }
+                JsonOpContent::Text(JsonTextOp::Mark { style_key, .. }) if style_key == "bold" => {
+                    saw.insert("text_mark");
                 }
                 JsonOpContent::Text(JsonTextOp::MarkEnd) => {
-                    saw_text_mark_end = true;
+                    saw.insert("text_mark_end");
                 }
                 JsonOpContent::Text(JsonTextOp::Delete { .. }) => {
-                    saw_text_delete = true;
+                    saw.insert("text_delete");
                 }
                 JsonOpContent::MovableList(JsonMovableListOp::Insert { value, .. }) => {
-                    saw_mlist_insert = true;
+                    saw.insert("mlist_insert");
                     assert!(value.iter().any(|v| v == &LoroValue::from("a")));
                 }
                 JsonOpContent::MovableList(JsonMovableListOp::Set { value, .. }) => {
-                    saw_mlist_set = true;
+                    saw.insert("mlist_set");
                     assert_eq!(*value, LoroValue::from(vec![4u8, 5]));
                 }
                 JsonOpContent::MovableList(JsonMovableListOp::Move { .. }) => {
-                    saw_mlist_move = true;
+                    saw.insert("mlist_move");
                 }
                 JsonOpContent::Tree(JsonTreeOp::Create { .. }) => {
-                    saw_tree_create = true;
+                    saw.insert("tree_create");
                 }
                 JsonOpContent::Tree(JsonTreeOp::Move { .. }) => {
-                    saw_tree_move = true;
+                    saw.insert("tree_move");
                 }
                 JsonOpContent::Tree(JsonTreeOp::Delete { .. }) => {
-                    saw_tree_delete = true;
+                    saw.insert("tree_delete");
                 }
                 _ => {}
             }
         }
     }
 
-    assert!(saw_list_insert);
-    assert!(saw_list_delete);
-    assert!(saw_map_insert);
-    assert!(saw_map_delete);
-    assert!(saw_text_insert);
-    assert!(saw_text_mark);
-    assert!(saw_text_mark_end);
-    assert!(saw_text_delete);
-    assert!(saw_mlist_insert);
-    assert!(saw_mlist_set);
-    assert!(saw_mlist_move);
-    assert!(saw_tree_create);
-    assert!(saw_tree_move);
-    assert!(saw_tree_delete);
+    for kind in [
+        "list_insert",
+        "list_delete",
+        "map_insert",
+        "map_delete",
+        "text_insert",
+        "text_mark",
+        "text_mark_end",
+        "text_delete",
+        "mlist_insert",
+        "mlist_set",
+        "mlist_move",
+        "tree_create",
+        "tree_move",
+        "tree_delete",
+    ] {
+        assert!(saw.contains(kind), "missing op kind {kind}");
+    }
 
     let compressed = doc
         .export_json_updates(&VersionVector::default(), &end)
@@ -689,7 +629,7 @@ fn json_update_schema_covers_list_map_text_tree_and_movable_list_ops() -> anyhow
     assert_eq!(compressed.changes.len(), changes.len());
 
     let replay = LoroDoc::new();
-    replay.import_json_updates(compressed.clone())?;
+    replay.import_json_updates(compressed)?;
     assert_eq!(
         replay.get_map("schema").get_deep_value().to_json_value(),
         doc.get_map("schema").get_deep_value().to_json_value()
@@ -707,148 +647,104 @@ fn json_update_schema_covers_list_map_text_tree_and_movable_list_ops() -> anyhow
 
 #[test]
 fn import_json_updates_rejects_non_contiguous_op_counters() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(71)?;
+    let doc = peer(71);
     doc.get_map("root").insert("key", "value")?;
     doc.commit();
 
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
+    let mut json = export_uncompressed_json(&doc);
     json.changes[0].ops[0].counter += 1;
-
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("op counter"),
-        "expected op counter validation error, got {err:?}"
-    );
+    assert_rejects_json_updates(json, "op counter");
 
     Ok(())
 }
 
 #[test]
 fn import_json_updates_rejects_mismatched_created_container_id() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(72)?;
-    doc.get_map("root")
-        .insert_container("child", LoroList::new())?;
-    doc.commit();
-
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
-    for op in &mut json.changes[0].ops {
-        if let JsonOpContent::Map(JsonMapOp::Insert {
-            value: LoroValue::Container(id),
-            ..
-        }) = &mut op.content
-        {
-            *id = ContainerID::new_normal(ID::new(72, op.counter + 10), ContainerType::List);
-            break;
-        }
-    }
-
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("container id"),
-        "expected container id validation error, got {err:?}"
-    );
-
-    Ok(())
+    reject_mutated_first_op(
+        72,
+        "container id",
+        |doc| {
+            doc.get_map("root")
+                .insert_container("child", LoroList::new())?;
+            Ok(())
+        },
+        |op| match &mut op.content {
+            JsonOpContent::Map(JsonMapOp::Insert {
+                value: LoroValue::Container(id),
+                ..
+            }) => {
+                *id = ContainerID::new_normal(ID::new(72, op.counter + 10), ContainerType::List);
+                true
+            }
+            _ => false,
+        },
+    )
 }
 
 #[test]
 fn import_json_updates_rejects_mismatched_list_created_container_ids() -> anyhow::Result<()> {
-    let list_doc = LoroDoc::new();
-    list_doc.set_peer_id(74)?;
-    list_doc
-        .get_list("list")
-        .insert_container(0, LoroMap::new())?;
-    list_doc.commit();
-
-    let mut list_json = list_doc
-        .export_json_updates_without_peer_compression(
-            &VersionVector::default(),
-            &list_doc.oplog_vv(),
-        )
-        .unwrap();
-    for op in &mut list_json.changes[0].ops {
-        if let JsonOpContent::List(JsonListOp::Insert { value, .. }) = &mut op.content {
-            if let Some(LoroValue::Container(id)) = value.first_mut() {
-                *id = ContainerID::new_normal(ID::new(74, op.counter + 10), ContainerType::Map);
-                break;
+    reject_mutated_first_op(
+        74,
+        "container id",
+        |doc| {
+            doc.get_list("list").insert_container(0, LoroMap::new())?;
+            Ok(())
+        },
+        |op| match &mut op.content {
+            JsonOpContent::List(JsonListOp::Insert { value, .. }) => {
+                if let Some(LoroValue::Container(id)) = value.first_mut() {
+                    *id = ContainerID::new_normal(ID::new(74, op.counter + 10), ContainerType::Map);
+                    true
+                } else {
+                    false
+                }
             }
-        }
-    }
+            _ => false,
+        },
+    )?;
 
-    let err = LoroDoc::new().import_json_updates(list_json).unwrap_err();
-    assert!(
-        err.to_string().contains("container id"),
-        "expected list container id validation error, got {err:?}"
-    );
-
-    let movable_doc = LoroDoc::new();
-    movable_doc.set_peer_id(75)?;
-    let movable = movable_doc.get_movable_list("movable");
-    movable.insert(0, "seed")?;
-    movable.set_container(0, LoroText::new())?;
-    movable_doc.commit();
-
-    let mut movable_json = movable_doc
-        .export_json_updates_without_peer_compression(
-            &VersionVector::default(),
-            &movable_doc.oplog_vv(),
-        )
-        .unwrap();
-    for op in &mut movable_json.changes[0].ops {
-        if let JsonOpContent::MovableList(JsonMovableListOp::Set {
-            value: LoroValue::Container(id),
-            ..
-        }) = &mut op.content
-        {
-            *id = ContainerID::new_normal(ID::new(75, op.counter + 10), ContainerType::Text);
-            break;
-        }
-    }
-
-    let err = LoroDoc::new()
-        .import_json_updates(movable_json)
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("container id"),
-        "expected movable list container id validation error, got {err:?}"
-    );
-
-    Ok(())
+    reject_mutated_first_op(
+        75,
+        "container id",
+        |doc| {
+            let movable = doc.get_movable_list("movable");
+            movable.insert(0, "seed")?;
+            movable.set_container(0, LoroText::new())?;
+            Ok(())
+        },
+        |op| match &mut op.content {
+            JsonOpContent::MovableList(JsonMovableListOp::Set {
+                value: LoroValue::Container(id),
+                ..
+            }) => {
+                *id = ContainerID::new_normal(ID::new(75, op.counter + 10), ContainerType::Text);
+                true
+            }
+            _ => false,
+        },
+    )
 }
 
 #[test]
 fn import_json_updates_rejects_tree_create_target_not_matching_op_id() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(73)?;
-    doc.get_tree("tree").create(None)?;
-    doc.commit();
-
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
-    for op in &mut json.changes[0].ops {
-        if let JsonOpContent::Tree(JsonTreeOp::Create { target, .. }) = &mut op.content {
-            *target = TreeID {
-                peer: 73,
-                counter: op.counter + 10,
-            };
-            break;
-        }
-    }
-
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("tree target"),
-        "expected tree target validation error, got {err:?}"
-    );
-
-    Ok(())
+    reject_mutated_first_op(
+        73,
+        "tree target",
+        |doc| {
+            doc.get_tree("tree").create(None)?;
+            Ok(())
+        },
+        |op| match &mut op.content {
+            JsonOpContent::Tree(JsonTreeOp::Create { target, .. }) => {
+                *target = TreeID {
+                    peer: 73,
+                    counter: op.counter + 10,
+                };
+                true
+            }
+            _ => false,
+        },
+    )
 }
 
 #[test]
@@ -863,93 +759,71 @@ fn import_json_updates_rejects_nested_container_values() -> anyhow::Result<()> {
         )]))
     }
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(76)?;
-    doc.get_map("root").insert("key", "value")?;
-    doc.commit();
+    reject_mutated_first_op(
+        76,
+        "container",
+        |doc| {
+            doc.get_map("root").insert("key", "value")?;
+            Ok(())
+        },
+        |op| match &mut op.content {
+            JsonOpContent::Map(JsonMapOp::Insert { value, .. }) => {
+                *value = nested_container_value(76, op.counter);
+                true
+            }
+            _ => false,
+        },
+    )?;
 
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
-    for op in &mut json.changes[0].ops {
-        if let JsonOpContent::Map(JsonMapOp::Insert { value, .. }) = &mut op.content {
-            *value = nested_container_value(76, op.counter);
-            break;
-        }
-    }
+    reject_mutated_first_op(
+        77,
+        "container",
+        |doc| {
+            doc.get_list("list").insert(0, "value")?;
+            Ok(())
+        },
+        |op| match &mut op.content {
+            JsonOpContent::List(JsonListOp::Insert { value, .. }) => {
+                value[0] = nested_container_value(77, op.counter);
+                true
+            }
+            _ => false,
+        },
+    )?;
 
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("container"),
-        "expected nested container validation error, got {err:?}"
-    );
+    reject_mutated_first_op(
+        78,
+        "container",
+        |doc| {
+            let text = doc.get_text("text");
+            text.insert(0, "a")?;
+            text.mark(0..1, "bold", true)?;
+            Ok(())
+        },
+        |op| match &mut op.content {
+            JsonOpContent::Text(JsonTextOp::Mark { style_value, .. }) => {
+                *style_value = nested_container_value(78, op.counter);
+                true
+            }
+            _ => false,
+        },
+    )?;
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(77)?;
-    doc.get_list("list").insert(0, "value")?;
-    doc.commit();
-
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
-    for op in &mut json.changes[0].ops {
-        if let JsonOpContent::List(JsonListOp::Insert { value, .. }) = &mut op.content {
-            value[0] = nested_container_value(77, op.counter);
-            break;
-        }
-    }
-
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("container"),
-        "expected nested list container validation error, got {err:?}"
-    );
-
-    let doc = LoroDoc::new();
-    doc.set_peer_id(78)?;
-    let text = doc.get_text("text");
-    text.insert(0, "a")?;
-    text.mark(0..1, "bold", true)?;
-    doc.commit();
-
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
-    for op in &mut json.changes[0].ops {
-        if let JsonOpContent::Text(JsonTextOp::Mark { style_value, .. }) = &mut op.content {
-            *style_value = nested_container_value(78, op.counter);
-            break;
-        }
-    }
-
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("container"),
-        "expected nested text style container validation error, got {err:?}"
-    );
-
-    let doc = LoroDoc::new();
-    doc.set_peer_id(79)?;
-    let movable = doc.get_movable_list("movable");
-    movable.insert(0, "seed")?;
-    movable.set(0, "value")?;
-    doc.commit();
-
-    let mut json = doc
-        .export_json_updates_without_peer_compression(&VersionVector::default(), &doc.oplog_vv())
-        .unwrap();
-    for op in &mut json.changes[0].ops {
-        if let JsonOpContent::MovableList(JsonMovableListOp::Set { value, .. }) = &mut op.content {
-            *value = nested_container_value(79, op.counter);
-            break;
-        }
-    }
-
-    let err = LoroDoc::new().import_json_updates(json).unwrap_err();
-    assert!(
-        err.to_string().contains("container"),
-        "expected nested movable list container validation error, got {err:?}"
-    );
-
-    Ok(())
+    reject_mutated_first_op(
+        79,
+        "container",
+        |doc| {
+            let movable = doc.get_movable_list("movable");
+            movable.insert(0, "seed")?;
+            movable.set(0, "value")?;
+            Ok(())
+        },
+        |op| match &mut op.content {
+            JsonOpContent::MovableList(JsonMovableListOp::Set { value, .. }) => {
+                *value = nested_container_value(79, op.counter);
+                true
+            }
+            _ => false,
+        },
+    )
 }

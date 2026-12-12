@@ -3,16 +3,20 @@
 //! (written by a newer Loro). The pre-check in `_apply_diff` has to predict
 //! what the apply loop does to recreated, revived and removed containers.
 
-use loro::{
-    event::{Diff, DiffBatch, ListDiffItem, MapDelta},
-    ContainerID, ContainerTrait, ContainerType, Frontiers, LoroDoc, LoroList, LoroMap, LoroResult,
-    LoroValue, UndoManager, ValueOrContainer,
-};
-use rustc_hash::FxHashMap;
-use std::borrow::Cow;
-
+mod common;
 mod unknown_container_support;
-use unknown_container_support::*;
+
+use common::{
+    diff_batch, from_updates, ld_del, ld_ins, ld_ret, map_set, send, td_ins, EventCounter,
+};
+use loro::{
+    event::{Diff, DiffBatch, ListDiffItem},
+    ContainerID, ContainerTrait, ContainerType, Frontiers, LoroDoc, LoroList, LoroMap, UndoManager,
+    ValueOrContainer,
+};
+use unknown_container_support::{
+    atomic, counter, edited_counter, forge, is_unknown_err, list_insert_diff, state, unknown_value,
+};
 
 /// `m.k = List[U, 1]`, then `m.k` deleted.
 fn deleted_list_holding_unknown() -> (LoroDoc, Frontiers, Frontiers) {
@@ -72,18 +76,14 @@ fn undo_of_deleting_a_list_holding_unknown_fails_without_changes() {
     // The mixed step would recreate U: rejected as a whole and dropped
     let before = state(&doc);
     let redo_before = undo.redo_count();
-    let events = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let captured = events.clone();
-    let _sub = doc.subscribe_root(std::sync::Arc::new(move |_| {
-        captured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }));
+    let events = EventCounter::subscribe(&doc);
     let err = undo.undo().unwrap_err();
     assert!(is_unknown_err(&err), "{err:?}");
     assert_eq!(state(&doc), before);
     assert_eq!(undo.undo_count(), 1);
     assert_eq!(undo.redo_count(), redo_before);
     assert_eq!(doc.get_pending_txn_len(), 0);
-    assert_eq!(events.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(events.get(), 0);
     // The next undo undoes the step before it, not two steps at once; the
     // text edit of the dropped step stays
     assert!(undo.undo().unwrap());
@@ -94,27 +94,49 @@ fn undo_of_deleting_a_list_holding_unknown_fails_without_changes() {
     assert_eq!(state(&doc).0, serde_json::json!({"m": {}, "t": "ab"}));
 }
 
+/// A deleted tree node keeps its metadata, so bringing it back on the doc that
+/// deleted it recreates nothing: undo and `revert_to` move it back as it is
+/// (context/undo-tree-revive.md), with the unknown container it kept. A batch
+/// of full states (`diff` given to `apply_diff`) would write that container
+/// again and is still rejected.
 #[test]
-fn recreating_a_deleted_tree_node_with_unknown_meta_is_rejected_atomically() {
-    let doc = forge(|doc| {
+fn a_deleted_tree_node_with_unknown_meta_is_never_recreated() {
+    for by_revert in [false, true] {
+        let doc = forge(|doc| {
+            let tree = doc.get_tree("tree");
+            let node = tree.create(None).unwrap();
+            let meta = tree.get_meta(node).unwrap();
+            meta.insert("a", 1).unwrap();
+            edited_counter(meta.insert_container("u", counter()).unwrap());
+        });
+        let mut undo = UndoManager::new(&doc);
+        let v0 = doc.state_frontiers();
+        let before = state(&doc).0["tree"].clone();
         let tree = doc.get_tree("tree");
-        let node = tree.create(None).unwrap();
-        let meta = tree.get_meta(node).unwrap();
-        meta.insert("a", 1).unwrap();
-        edited_counter(meta.insert_container("u", counter()).unwrap());
-    });
-    let mut undo = UndoManager::new(&doc);
-    let v0 = doc.state_frontiers();
-    let tree = doc.get_tree("tree");
-    let node = tree.roots()[0];
-    doc.get_text("t").insert(0, "x").unwrap();
-    tree.delete(node).unwrap();
-    doc.commit();
-    let v1 = doc.state_frontiers();
+        let node = tree.roots()[0];
+        let unknown = tree.get_meta(node).unwrap().get("u").unwrap();
+        let unknown = unknown.as_container().unwrap().id();
+        doc.get_text("t").insert(0, "x").unwrap();
+        tree.delete(node).unwrap();
+        doc.commit();
+        let v1 = doc.state_frontiers();
 
-    assert!(atomic(&doc, |d| d.apply_diff(d.diff(&v1, &v0)?)));
-    assert!(atomic(&doc, |d| d.revert_to(&v0)));
-    assert!(atomic(&doc, |_| undo.undo()));
+        assert!(atomic(&doc, |d| d.apply_diff(d.diff(&v1, &v0)?)));
+        if by_revert {
+            doc.revert_to(&v0).unwrap();
+            doc.commit();
+        } else {
+            assert!(undo.undo().unwrap());
+        }
+        assert_eq!(state(&doc).0["tree"], before, "by_revert {by_revert}");
+        assert_eq!(doc.get_text("t").to_string(), "");
+        let meta = tree.get_meta(node).unwrap();
+        assert_eq!(meta.get("u").unwrap().as_container().unwrap().id(), unknown);
+        if !by_revert {
+            assert!(undo.redo().unwrap());
+            assert!(tree.is_node_deleted(&node).unwrap());
+        }
+    }
 }
 
 #[test]
@@ -156,55 +178,37 @@ fn movable_list_with_unknown() -> (LoroDoc, ContainerID) {
     (doc, u)
 }
 
-fn value(id: &ContainerID) -> ValueOrContainer {
-    ValueOrContainer::Value(LoroValue::Container(id.clone()))
-}
-
-fn batch(items: Vec<(ContainerID, Diff<'static>)>) -> DiffBatch {
-    let mut batch = DiffBatch::default();
-    for (id, diff) in items {
-        batch.push(id, diff).unwrap();
-    }
-    batch
-}
-
 #[test]
 fn duplicated_unknown_in_one_movable_list_delta_is_rejected_atomically() {
     let (doc, u) = movable_list_with_unknown();
     let ml = ContainerID::new_root("ml", ContainerType::MovableList);
     // Deletes U once but re-inserts it twice
-    let diff = batch(vec![
+    let diff = diff_batch([
         (
             ContainerID::new_root("t", ContainerType::Text),
-            Diff::Text(vec![loro::TextDelta::Insert {
-                insert: "x".into(),
-                attributes: None,
-            }]),
+            Diff::Text(vec![td_ins("x", None)]),
         ),
         (
             ml,
             Diff::List(vec![
-                ListDiffItem::Retain { retain: 1 },
-                ListDiffItem::Delete { delete: 1 },
-                ListDiffItem::Insert {
-                    insert: vec![value(&u), value(&u)],
-                    is_move: false,
-                },
+                ld_ret(1),
+                ld_del(1),
+                ld_ins(vec![unknown_value(&u), unknown_value(&u)], false),
             ]),
         ),
     ]);
     assert!(atomic(&doc, |d| d.apply_diff(diff)));
 
     // A plain move of U is still accepted
-    let diff = batch(vec![(
+    let diff = diff_batch([(
         ContainerID::new_root("ml", ContainerType::MovableList),
         Diff::List(vec![
-            ListDiffItem::Delete { delete: 2 },
-            ListDiffItem::Retain { retain: 1 },
-            ListDiffItem::Insert {
-                insert: vec![value(&u), ValueOrContainer::Value("a".into())],
-                is_move: false,
-            },
+            ld_del(2),
+            ld_ret(1),
+            ld_ins(
+                vec![unknown_value(&u), ValueOrContainer::Value("a".into())],
+                false,
+            ),
         ]),
     )]);
     doc.apply_diff(diff).unwrap();
@@ -238,32 +242,18 @@ fn diffs_skipped_by_apply_are_not_rejected() {
         .unwrap()
         .id();
     assert!(u.is_unknown());
-    let diff = batch(vec![
+    let diff = diff_batch([
         (
             ContainerID::new_root("m", ContainerType::Map),
-            Diff::Map(MapDelta {
-                updated: FxHashMap::from_iter([(Cow::Borrowed("k"), None)]),
-            }),
+            map_set("k", None),
         ),
-        (
-            k,
-            Diff::List(vec![ListDiffItem::Insert {
-                insert: vec![value(&u)],
-                is_move: false,
-            }]),
-        ),
+        (k, list_insert_diff(unknown_value(&u))),
     ]);
     doc.apply_diff(diff).unwrap();
     assert_eq!(state(&doc).0, serde_json::json!({"m": {"c": null}}));
 
     // A diff targeting an unknown container is a no-op, whatever it holds
-    let diff = batch(vec![(
-        u.clone(),
-        Diff::List(vec![ListDiffItem::Insert {
-            insert: vec![value(&u)],
-            is_move: false,
-        }]),
-    )]);
+    let diff = diff_batch([(u.clone(), list_insert_diff(unknown_value(&u)))]);
     doc.apply_diff(diff).unwrap();
     assert_eq!(state(&doc).0, serde_json::json!({"m": {"c": null}}));
 }
@@ -409,19 +399,13 @@ fn full_state_revival_without_hidden_unknown_is_rejected_atomically() {
         doc.get_map("m").insert("k", 0).unwrap();
         doc.get_text("t").insert(0, "x").unwrap();
         doc.commit();
-        let mut with_witness = DiffBatch::default();
-        with_witness
-            .push(
+        let mut with_witness = diff_batch(
+            std::iter::once((
                 ContainerID::new_root("t", ContainerType::Text),
-                Diff::Text(vec![loro::TextDelta::Insert {
-                    insert: "partial".into(),
-                    attributes: None,
-                }]),
-            )
-            .unwrap();
-        for (id, diff) in batch.iter() {
-            with_witness.push(id.clone(), diff.clone()).unwrap();
-        }
+                Diff::Text(vec![td_ins("partial", None)]),
+            ))
+            .chain(batch.iter().map(|(id, diff)| (id.clone(), diff.clone()))),
+        );
         with_witness.set_full_state(true);
         assert!(
             atomic(&doc, |d| d.apply_diff(with_witness)),
@@ -488,7 +472,8 @@ fn wasm_fixture() -> String {
     out.push_str("} as const;\n\n");
 
     // Reproductions from the second review of #1142
-    let docs: [(&str, &str, fn(&LoroDoc)); 4] = [
+    type DocCase<'a> = (&'a str, &'a str, fn(&LoroDoc));
+    let docs: [DocCase<'_>; 4] = [
         (
             "recreatedParent",
             "normal map `r.m` holding a mergeable list `k` = [U, 1]",
@@ -561,38 +546,23 @@ fn wasm_fixture_is_up_to_date() {
 
 // Reproductions from the second review of #1142.
 
-/// `f` fails on an unknown container and leaves `doc` unchanged.
-fn assert_rejected_atomically<T: std::fmt::Debug>(
-    doc: &LoroDoc,
-    f: impl FnOnce(&LoroDoc) -> LoroResult<T>,
-) {
-    let before = state(doc);
-    let err = f(doc).unwrap_err();
-    assert!(is_unknown_err(&err), "{err:?}");
-    assert_eq!(state(doc), before);
-}
-
 /// `batch` with the MovableList inserts marked as moves.
 fn as_moves(batch: &DiffBatch) -> DiffBatch {
-    let mut ans = DiffBatch::default();
-    for (id, diff) in batch.iter() {
+    let mut ans = diff_batch(batch.iter().map(|(id, diff)| {
         let diff = match diff {
             Diff::List(items) if id.container_type() == ContainerType::MovableList => Diff::List(
                 items
                     .iter()
                     .map(|item| match item {
-                        ListDiffItem::Insert { insert, .. } => ListDiffItem::Insert {
-                            insert: insert.clone(),
-                            is_move: true,
-                        },
+                        ListDiffItem::Insert { insert, .. } => ld_ins(insert.clone(), true),
                         item => item.clone(),
                     })
                     .collect(),
             ),
             diff => diff.clone(),
         };
-        ans.push(id.clone(), diff).unwrap();
-    }
+        (id.clone(), diff)
+    }));
     ans.set_full_state(batch.is_full_state());
     ans
 }
@@ -600,7 +570,8 @@ fn as_moves(batch: &DiffBatch) -> DiffBatch {
 /// Recreating a container recreates its mergeable children under new ids.
 /// Aligning such a child's full state with the new, empty child can't keep
 /// U, even though the doc kept U in the old child. Used to write the parent
-/// before failing.
+/// before failing. A tree node is not recreated by `revert_to`: it is moved
+/// back with the metadata it kept, U included.
 #[test]
 fn revival_under_a_recreated_parent_is_rejected_atomically() {
     for host in ["map", "list", "tree"] {
@@ -626,6 +597,7 @@ fn revival_under_a_recreated_parent_is_rejected_atomically() {
             edited_counter(k.insert_container(1, counter()).unwrap());
         });
         let v0 = doc.state_frontiers();
+        let at_v0 = state(&doc).0;
         match host {
             "map" => doc.get_map("r").delete("m").unwrap(),
             "list" => doc.get_list("l").delete(0, 1).unwrap(),
@@ -642,10 +614,15 @@ fn revival_under_a_recreated_parent_is_rejected_atomically() {
             batch.set_full_state(full_state);
             // Crafted: the child's entries marked as moves
             let moves = as_moves(&batch);
-            assert_rejected_atomically(&doc, |d| d.apply_diff(batch));
-            assert_rejected_atomically(&doc, |d| d.apply_diff(moves));
+            assert!(atomic(&doc, |d| d.apply_diff(batch)));
+            assert!(atomic(&doc, |d| d.apply_diff(moves)));
         }
-        assert_rejected_atomically(&doc, |d| d.revert_to(&v0));
+        if host == "tree" {
+            doc.revert_to(&v0).unwrap();
+            assert_eq!(state(&doc).0, at_v0);
+        } else {
+            assert!(atomic(&doc, |d| d.revert_to(&v0)));
+        }
     }
 }
 
@@ -686,12 +663,12 @@ fn undo_that_revives_a_mergeable_parent_of_a_deleted_unknown_is_rejected() {
         doc.commit();
         let v1 = doc.state_frontiers();
 
-        assert_rejected_atomically(&doc, |_| undo.undo());
-        assert_rejected_atomically(&doc, |d| d.revert_to(&v0));
+        assert!(atomic(&doc, |_| undo.undo()));
+        assert!(atomic(&doc, |d| d.revert_to(&v0)));
         for full_state in [true, false] {
             let mut batch = doc.diff(&v1, &v0).unwrap();
             batch.set_full_state(full_state);
-            assert_rejected_atomically(&doc, |d| d.apply_diff(batch));
+            assert!(atomic(&doc, |d| d.apply_diff(batch)));
         }
     }
 }
@@ -717,7 +694,7 @@ fn undo_after_a_rejected_step_undoes_the_right_edits() {
         doc.get_map("m").delete("k").unwrap();
         doc.commit();
 
-        assert_rejected_atomically(&doc, |_| undo.undo());
+        assert!(atomic(&doc, |_| undo.undo()));
         assert!(undo.undo().unwrap());
         assert_eq!(t.to_string(), "b");
         assert!(undo.redo().unwrap());
@@ -749,15 +726,10 @@ fn undo_after_a_rejected_step_with_remote_edits() {
     remote.set_peer_id(77).unwrap();
     remote.get_text("t").insert(3, "R").unwrap();
     remote.commit();
-    doc.import(
-        &remote
-            .export(loro::ExportMode::updates(&doc.oplog_vv()))
-            .unwrap(),
-    )
-    .unwrap();
+    send(&remote, &doc);
     assert_eq!(t.to_string(), "23AR");
 
-    assert_rejected_atomically(&doc, |_| undo.undo());
+    assert!(atomic(&doc, |_| undo.undo()));
     assert!(undo.undo().unwrap());
     assert_eq!(t.to_string(), "23R");
 }
@@ -789,12 +761,7 @@ fn redo_move_of_deleted_unknown_does_not_recreate_it() {
     remote.set_peer_id(77).unwrap();
     remote.get_movable_list("ml").delete(0, 1).unwrap();
     remote.commit();
-    doc.import(
-        &remote
-            .export(loro::ExportMode::updates(&doc.oplog_vv()))
-            .unwrap(),
-    )
-    .unwrap();
+    send(&remote, &doc);
 
     assert!(undo.redo().unwrap());
     assert_eq!(t.to_string(), "a");
@@ -823,11 +790,12 @@ enum RemappedHost {
 }
 
 /// One step moves U inside `k` and hides `k`; the next deletes the host. Undo
-/// recreates the host under a new id (the undo manager remaps it), and a
-/// remote peer fills the new host's `k`. Undoing the first step writes `k`'s
+/// recreates a list host under a new id (a tree host comes back with its own) (the undo manager remaps it), and a
+/// remote peer may fill the new host's `k`. Undoing the first step writes `k`'s
 /// marker on the new host, where U is not: it would create U. The check used
 /// to look into the old hidden `k`, accept the move, and undo returned
-/// `Ok(true)` half applied.
+/// `Ok(true)` half applied. When the remote filled `k`, its write wins that key
+/// on the new host and the undo is a no-op instead.
 #[test]
 fn undo_into_a_host_the_undo_manager_recreated_is_rejected() {
     for host in [
@@ -900,14 +868,28 @@ fn undo_into_a_host_the_undo_manager_recreated_is_rejected() {
                 k.push("y").unwrap();
                 k.push("z").unwrap();
                 remote.commit();
-                doc.import(
-                    &remote
-                        .export(loro::ExportMode::updates(&doc.oplog_vv()))
-                        .unwrap(),
-                )
-                .unwrap();
+                send(&remote, &doc);
             }
-            assert_rejected_atomically(&doc, |_| undo.undo());
+            match host {
+                // Undo moves a deleted tree node back with its own id, so the
+                // host is not recreated: `k` keeps its hidden state, U included,
+                // and the step applies (context/tree-events.md).
+                RemappedHost::TreeMeta => {
+                    assert!(undo.undo().unwrap());
+                    doc.commit();
+                    let replay = from_updates(&doc);
+                    assert_eq!(replay.get_deep_value(), doc.get_deep_value());
+                }
+                // The remote peer's `k` now wins on the recreated host, so the
+                // step leaves that key alone (context/undo-log.md, "Which ops
+                // an undo may revert"): a no-op that creates nothing.
+                _ if remote_fill => {
+                    let before = state(&doc);
+                    assert!(!undo.undo().unwrap());
+                    assert_eq!(state(&doc), before);
+                }
+                _ => assert!(atomic(&doc, |_| undo.undo())),
+            }
         }
     }
 }
@@ -932,38 +914,33 @@ fn mergeable_value_under_another_key_is_rejected_atomically() {
         let k = a.ensure_mergeable_movable_list("k").unwrap();
         let u = k.get(0).unwrap().into_container().unwrap();
         let moved_u = if full_state {
-            vec![ListDiffItem::Insert {
-                insert: vec![
+            vec![ld_ins(
+                vec![
                     ValueOrContainer::Container(u),
                     ValueOrContainer::Value("x".into()),
                 ],
-                is_move: true,
-            }]
+                true,
+            )]
         } else {
             vec![
-                ListDiffItem::Retain { retain: 1 },
-                ListDiffItem::Insert {
-                    insert: vec![ValueOrContainer::Container(u)],
-                    is_move: true,
-                },
+                ld_ret(1),
+                ld_ins(vec![ValueOrContainer::Container(u)], true),
             ]
         };
-        let mut diff = batch(vec![
+        let mut diff = diff_batch([
             (
                 a.id(),
-                Diff::Map(MapDelta {
-                    updated: FxHashMap::from_iter([(
-                        Cow::Borrowed("q"),
-                        Some(ValueOrContainer::Container(loro::Container::MovableList(
-                            k.clone(),
-                        ))),
-                    )]),
-                }),
+                map_set(
+                    "q",
+                    Some(ValueOrContainer::Container(loro::Container::MovableList(
+                        k.clone(),
+                    ))),
+                ),
             ),
             (k.id(), Diff::List(moved_u)),
         ]);
         diff.set_full_state(full_state);
-        assert_rejected_atomically(&doc, |d| d.apply_diff(diff));
+        assert!(atomic(&doc, |d| d.apply_diff(diff)));
     }
 }
 
@@ -1000,9 +977,9 @@ fn reordered_full_state_revival_is_rejected_atomically() {
     // `b` before `a`
     let mut reordered = entries.clone();
     reordered.swap(pos(&a_id), pos(&b_id));
-    let mut reordered = batch(reordered);
+    let mut reordered = diff_batch(reordered);
     reordered.set_full_state(true);
-    assert_rejected_atomically(&doc, |d| d.apply_diff(reordered));
+    assert!(atomic(&doc, |d| d.apply_diff(reordered)));
 
     // The natural order keeps U
     doc.apply_diff(natural).unwrap();
@@ -1033,16 +1010,12 @@ fn undo_after_a_rejected_move_matches_a_remote_move() {
             ml.mov(0, 2).unwrap();
             doc.get_list("us").delete(0, 1).unwrap();
             doc.commit();
-            assert_rejected_atomically(&doc, |_| undo.undo());
+            assert!(atomic(&doc, |_| undo.undo()));
         } else {
-            let sync = |a: &LoroDoc, b: &LoroDoc| {
-                b.import(&a.export(loro::ExportMode::updates(&b.oplog_vv())).unwrap())
-                    .unwrap();
-            };
-            sync(&doc, &remote);
+            send(&doc, &remote);
             remote.get_movable_list("ml").mov(0, 2).unwrap();
             remote.commit();
-            sync(&remote, &doc);
+            send(&remote, &doc);
         }
         (0..3)
             .map(|_| {
@@ -1072,7 +1045,7 @@ fn mergeable_removal_checks_descendant_unknown_creation_before_hiding() {
         let parent = root.ensure_mergeable_map("child").unwrap();
         let parent = if nested_normal {
             doc.get_map(match parent.get("normal").unwrap() {
-                loro::ValueOrContainer::Container(c) => c.id(),
+                ValueOrContainer::Container(c) => c.id(),
                 _ => unreachable!(),
             })
         } else {
@@ -1082,13 +1055,8 @@ fn mergeable_removal_checks_descendant_unknown_creation_before_hiding() {
         parent.delete("u").unwrap();
         doc.commit();
         let restore = doc.diff(&doc.state_frontiers(), &before).unwrap();
-        let mut edits = vec![(
-            root.id(),
-            Diff::Map(MapDelta {
-                updated: [(Cow::Borrowed("child"), None)].into_iter().collect(),
-            }),
-        )];
+        let mut edits = vec![(root.id(), map_set("child", None))];
         edits.extend(restore.iter().map(|(id, edit)| (id.clone(), edit.clone())));
-        assert_rejected_atomically(&doc, |d| d.apply_diff(batch(edits)));
+        assert!(atomic(&doc, |d| d.apply_diff(diff_batch(edits))));
     }
 }
