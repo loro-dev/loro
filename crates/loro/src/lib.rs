@@ -2741,6 +2741,15 @@ impl LoroTree {
         pub fn children<T: Into<TreeParentId>>(&self, parent: T) -> Option<Vec<TreeID>> => self.handler.children(&parent.into());
         /// Return the number of children of the target node.
         pub fn children_num<T: Into<TreeParentId>>(&self, parent: T) -> Option<usize> => self.handler.children_num(&parent.into());
+        /// Return the child of the parent node at the given index.
+        ///
+        /// If the parent node does not exist or the index is out of bounds, return `None`.
+        pub fn child_at<T: Into<TreeParentId>>(&self, parent: T, index: usize) -> Option<TreeID> => self.handler.get_child_at(&parent.into(), index);
+        /// Return the index of the target node in its parent's children,
+        /// without copying the children like [`LoroTree::children`] does.
+        ///
+        /// If the target node does not exist or its parent is [`TreeParentId::Deleted`], return `None`.
+        pub fn index(&self, target: TreeID) -> Option<usize> => self.handler.get_index_by_tree_id(&target);
         /// Return the fractional index of the target node with hex format.
         pub fn fractional_index(&self, target: TreeID) -> Option<String> => self.handler.get_position_by_tree_id(&target).map(|x| x.to_string());
         /// Return the hierarchy array of the forest.

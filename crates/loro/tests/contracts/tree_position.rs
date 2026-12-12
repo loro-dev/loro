@@ -241,6 +241,43 @@ fn attached_tree_create_at_rejects_out_of_bounds_index() -> LoroResult<()> {
     Ok(())
 }
 
+fn assert_index_and_child_at_match_children(tree: &LoroTree, parent: TreeParentId) {
+    let children = tree.children(parent).unwrap();
+    for (i, &child) in children.iter().enumerate() {
+        assert_eq!(tree.index(child), Some(i));
+        assert_eq!(tree.child_at(parent, i), Some(child));
+    }
+    assert_eq!(tree.child_at(parent, children.len()), None);
+}
+
+#[test]
+fn tree_index_and_child_at_follow_children_order_after_moves() -> LoroResult<()> {
+    let doc = peer(1);
+    for tree in [doc.get_tree("outline"), LoroTree::new()] {
+        tree.enable_fractional_index(0);
+        let root = tree.create(TreeParentId::Root)?;
+        let other = tree.create(TreeParentId::Root)?;
+        let c = (0..5)
+            .map(|_| tree.create(root))
+            .collect::<LoroResult<Vec<_>>>()?;
+        assert_index_and_child_at_match_children(&tree, TreeParentId::Root);
+        assert_index_and_child_at_match_children(&tree, root.into());
+
+        tree.mov_to(c[4], root, 0)?;
+        tree.mov_after(c[0], c[2])?;
+        tree.mov(c[1], other)?;
+        tree.delete(c[3])?;
+        assert_eq!(tree.children(root), Some(vec![c[4], c[2], c[0]]));
+        assert_index_and_child_at_match_children(&tree, root.into());
+        assert_index_and_child_at_match_children(&tree, other.into());
+        assert_eq!(tree.index(c[1]), Some(0));
+        assert_eq!(tree.index(c[3]), None);
+        assert_eq!(tree.index(TreeID::new(9, 999)), None);
+    }
+
+    Ok(())
+}
+
 #[test]
 fn detached_tree_create_at_inserts_at_the_requested_position() -> LoroResult<()> {
     let tree = LoroTree::new();
