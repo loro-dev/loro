@@ -7,10 +7,10 @@ mod invalid_ops_support;
 
 use invalid_ops_support::{
     assert_rejected_any_err, assert_rejected_decode_err, assert_remote_sync,
-    assert_same_result_on_every_import_path, doc_with_peer, forged_json_to_binary_update,
-    json_change, json_op, json_updates, single_change, DocSnapshot,
+    assert_same_result_on_every_import_path, decode_base64, doc_with_peer,
+    forged_json_to_binary_update, json_change, json_op, json_updates, single_change, DocSnapshot,
 };
-use loro::{ExportMode, IdSpan, LoroDoc, LoroError, LoroValue};
+use loro::{ExportMode, Frontiers, IdSpan, LoroDoc, LoroError, LoroValue, ToJson, ID};
 use serde_json::{json, Value};
 
 const TEXT: &str = "cid:root-t:Text";
@@ -268,10 +268,56 @@ fn map_only_import_that_unlocks_parked_out_of_bounds_text_op_is_rejected() {
 }
 
 #[test]
-fn empty_and_inverted_text_mark_ranges_are_rejected() {
+fn legacy_split_character_mark_preserves_later_edits() {
+    // loro-crdt 1.20.0, peer 1: insert "a😀b", mark_utf16(2..3, "bold", true),
+    // insert "X" before b, delete b at entity index 5, insert "!". The original
+    // writer saw plain text. The two style anchors still count towards index 5.
+    let bytes = decode_base64(
+        "bG9ybwAAAAAAAAAAAAAAAC82cfAABGMACAAIARABAQAAAAAAAAABAQAAAAAABQEAAAEABgEEAQIAAgcEYm9sZAF0ABoBBAIMAAcLAAQDBAYDBwsFDAAFCQUEAQMKAQsBAwIBAAIBBAIBAg8GYfCfmIBihAAAAQFYASE=",
+    );
+    let doc = doc_with_peer(2);
+    doc.import(&bytes).unwrap();
+    let text = doc.get_text("t");
+    let expected = json!([{"insert": "a😀X!"}]);
+    assert_eq!(text.get_richtext_value().to_json_value(), expected);
+    assert_eq!(doc.oplog_frontiers(), Frontiers::from_id(ID::new(1, 7)));
+
+    // Just before, between and after the two anchors.
+    for counter in 2..=4 {
+        doc.checkout(&Frontiers::from_id(ID::new(1, counter)))
+            .unwrap();
+        assert_eq!(
+            text.get_richtext_value().to_json_value(),
+            json!([{"insert": "a😀b"}])
+        );
+    }
+    doc.try_attach().unwrap();
+    assert_eq!(text.get_richtext_value().to_json_value(), expected);
+    doc.import(&bytes).unwrap();
+    let copy = LoroDoc::new();
+    let history = doc
+        .export_json_updates(&Default::default(), &doc.oplog_vv())
+        .unwrap();
+    copy.import_json_updates(history).unwrap();
+    assert_eq!(copy.oplog_vv(), doc.oplog_vv());
+    assert_eq!(copy.get_text("t").to_delta(), text.to_delta());
+    assert!(text.mark(2..2, "bold", true).is_err());
+    assert_usable(&doc);
+}
+
+#[test]
+fn noncanonical_empty_and_inverted_text_mark_ranges_are_rejected() {
     for ops in [mark(0, 0), mark(1, 1), mark(2, 2), mark(1, 0), mark(2, 1)] {
         assert_json_rejected_on_bases(&forged_ops(&ops), true);
     }
+
+    // Even with legacy writer flags, a pair past the last entity must fail
+    // state validation and roll back the entire import.
+    let mut ops = mark(3, 3);
+    ops[0]["info"] = json!(0x84);
+    let update = forged_ops(&ops);
+    assert_json_rejected_on_bases(&update, false);
+    assert_binary_rejected(&forged_json_to_binary_update(&base(), update), false);
 }
 
 #[test]

@@ -133,7 +133,9 @@ over graceful degradation.
   go next to anchors, the insert cursor cache, delete `start_id`s, and offset
   lookup within a large `TextChunk`. Align partial-character style selections
   in `prepare_mark_params` for both direct and batched marks. The operation
-  and event must use the same selection. See
+  and event must use the same selection. On import, preserve both anchors
+  of [legacy empty marks](../../context/internal-encoding.md#legacy-empty-text-marks)
+  at their recorded positions. See
   [../../context/richtext-insert-positions.md](../../context/richtext-insert-positions.md).
   `StyleRangeMap` Level A + Level B winning-only leaves and active-range index:
   [../../context/style-range-map.md](../../context/style-range-map.md).

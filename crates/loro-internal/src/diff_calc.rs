@@ -1666,12 +1666,6 @@ impl RichtextDiffCalculator {
                     );
                 }
                 InnerListOp::StyleStart(style) => {
-                    debug_assert!(
-                        style.start < style.end,
-                        "start: {}, end: {}",
-                        style.start,
-                        style.end
-                    );
                     // A persisted tracker replays ops it has already
                     // applied whenever the replay base sits below the
                     // version the tracker reached on an earlier round. The
@@ -1992,12 +1986,6 @@ impl DiffCalculatorTrait for RichtextDiffCalculator {
                         diff.delete(del.start() as usize, del.atom_len());
                     }
                     InnerListOp::StyleStart(style) => {
-                        debug_assert!(
-                            style.start < style.end,
-                            "start: {}, end: {}",
-                            style.start,
-                            style.end
-                        );
                         let style_op = Arc::new(StyleOp::from_style_start(
                             op.lamport(),
                             op.id_start(),
