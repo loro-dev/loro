@@ -111,7 +111,10 @@ over graceful degradation.
   styled text, trees, movable lists, child containers, binary markers, deleted
   or dangling containers, or subscribers. Read `src/state/AGENTS.md` and
   [../../context/mergeable-containers.md](../../context/mergeable-containers.md)
-  before changing mergeable containers.
+  before changing mergeable containers. In `LoroDoc::order_mergeable_removals`,
+  finish outgoing subtree edits (including recreated descendants) before
+  switching markers, then edit restored children. Preflight and application
+  must agree on that order.
 - `src/handler.rs`: typed container handlers, local operation creation, and
   `MapHandler::ensure_mergeable_*`.
   `src/handler/movable_list_apply_delta.rs` applies movable-list diffs for

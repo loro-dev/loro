@@ -1,6 +1,6 @@
 # Mergeable Container Context
 
-Verified against code 2026-11-12.
+Verified against code 2026-12-13 (mergeable removal order).
 
 Mergeable containers let two peers independently create the same child container
 under a map key and converge to one deterministic container id. The source of
@@ -227,13 +227,15 @@ There are two boundaries in the Rust implementation:
   these batches are ordered by arena depth. A broken ordinary edge still
   omits the entry: its replacement receives full state under a fresh id.
   Public subscription events still omit unreachable containers.
-- `LoroDoc::order_mergeable_removals` orders edits of initially reachable
-  children and descendants before the map entry that removes or replaces
-  their mergeable marker. It runs before unknown-container preflight and
-  application, including undo's early preflight. Other entries keep their
-  order unless a dependency requires moving them. Already hidden containers
-  keep the normal reachability checks. `Transaction::apply_local_op` and
-  handlers still reject writes to deleted containers; no exception is needed.
+- `LoroDoc::order_mergeable_removals` runs before unknown-container preflight
+  and application, including undo's early preflight. A single map edit can
+  hide one child and restore another (#1361). The batch starts in parent-first
+  order. Scheduling from the end pulls edits of the outgoing child ahead of
+  the map while keeping the incoming child after it.
+  Follow arena parents even for hidden descendants. The batch can recreate
+  an item, fill in its content and hide its list. Skipping the item during
+  ordering can leave it empty the next time the list appears. Reachability
+  is checked at application time, so an item that stays hidden is still skipped.
 
 Only actual inverse changes are applied. Pre-existing hidden content and
 concurrent remote edits survive. Ordinary map deletion still hides content;
