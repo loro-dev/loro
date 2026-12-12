@@ -1,6 +1,6 @@
 #![cfg(feature = "jsonpath")]
 
-use crate::common::{results_json as to_json, sorted_strings};
+use crate::common::{assert_jp_sorted, expect_list, peer, results_json as to_json};
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroValue};
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -9,78 +9,42 @@ use std::sync::{
     Arc,
 };
 
-fn insert_book(
-    books: &loro::LoroList,
-    index: usize,
-    title: &str,
-    author: &str,
-    price: Option<i64>,
-    available: bool,
-    isbn: Option<&str>,
-) -> anyhow::Result<LoroMap> {
-    let book = books.insert_container(index, LoroMap::new())?;
-    book.insert("title", title)?;
-    book.insert("author", author)?;
-    book.insert("price", price.map_or(LoroValue::Null, LoroValue::from))?;
-    book.insert("available", available)?;
-    if let Some(isbn) = isbn {
-        book.insert("isbn", isbn)?;
-    }
-
-    Ok(book)
-}
-
 fn build_catalog() -> anyhow::Result<LoroDoc> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(71)?;
+    let doc = peer(71);
     let store = doc.get_map("store");
     let books = store.insert_container("books", LoroList::new())?;
 
-    insert_book(
-        &books,
-        0,
-        "1984",
-        "George Orwell",
-        Some(10),
-        true,
-        Some("isbn-1984"),
-    )?;
-    insert_book(
-        &books,
-        1,
-        "Animal Farm",
-        "George Orwell",
-        Some(6),
-        true,
-        None,
-    )?;
-    insert_book(
-        &books,
-        2,
-        "Brave New World",
-        "Aldous Huxley",
-        Some(12),
-        false,
-        Some("isbn-bnw"),
-    )?;
-    insert_book(
-        &books,
-        3,
-        "Fahrenheit 451",
-        "Ray Bradbury",
-        None,
-        true,
-        Some("isbn-f451"),
-    )?;
-    insert_book(
-        &books,
-        4,
-        "Pride and Prejudice",
-        "Jane Austen",
-        Some(7),
-        true,
-        None,
-    )?;
+    for (index, (title, author, price, available, isbn)) in [
+        ("1984", "George Orwell", Some(10), true, Some("isbn-1984")),
+        ("Animal Farm", "George Orwell", Some(6), true, None),
+        (
+            "Brave New World",
+            "Aldous Huxley",
+            Some(12),
+            false,
+            Some("isbn-bnw"),
+        ),
+        (
+            "Fahrenheit 451",
+            "Ray Bradbury",
+            None,
+            true,
+            Some("isbn-f451"),
+        ),
+        ("Pride and Prejudice", "Jane Austen", Some(7), true, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let book = books.insert_container(index, LoroMap::new())?;
+        book.insert("title", title)?;
+        book.insert("author", author)?;
+        book.insert("price", price.map_or(LoroValue::Null, LoroValue::from))?;
+        book.insert("available", available)?;
+        if let Some(isbn) = isbn {
+            book.insert("isbn", isbn)?;
+        }
+    }
 
     let featured = store.insert_container("featured_authors", LoroList::new())?;
     featured.push("George Orwell")?;
@@ -96,44 +60,44 @@ fn build_catalog() -> anyhow::Result<LoroDoc> {
 fn jsonpath_filters_root_refs_and_roundtrips_state() -> anyhow::Result<()> {
     let doc = build_catalog()?;
 
-    assert_eq!(
-        sorted_strings(
-            doc.jsonpath("$.store.books[?(@.author in $.store.featured_authors)].title")?
+    for (query, expected) in [
+        (
+            "$.store.books[?(@.author in $.store.featured_authors)].title",
+            &["1984", "Animal Farm", "Fahrenheit 451"][..],
         ),
-        vec!["1984", "Animal Farm", "Fahrenheit 451"]
-    );
-    assert_eq!(
-        sorted_strings(
-            doc.jsonpath("$.store.books[?(@.price == null || @.price < $.store.min_price)].title")?
+        (
+            "$.store.books[?(@.price == null || @.price < $.store.min_price)].title",
+            &["Animal Farm", "Fahrenheit 451", "Pride and Prejudice"],
         ),
-        vec!["Animal Farm", "Fahrenheit 451", "Pride and Prejudice"]
-    );
-    assert_eq!(
-        sorted_strings(doc.jsonpath(
-            "$.store.books[?(@.author == $.store.featured_author && @.available == true)].title"
-        )?),
-        vec!["1984", "Animal Farm"]
-    );
+        (
+            "$.store.books[?(@.author == $.store.featured_author && @.available == true)].title",
+            &["1984", "Animal Farm"],
+        ),
+        (
+            "$..[?(!@.isbn)].title",
+            &["Animal Farm", "Pride and Prejudice"],
+        ),
+    ] {
+        assert_jp_sorted(&doc, query, expected);
+    }
     assert_eq!(
         to_json(doc.jsonpath("$.store.books[0,2]['title','author']")?),
         json!(["1984", "George Orwell", "Brave New World", "Aldous Huxley"])
     );
-    assert_eq!(
-        sorted_strings(doc.jsonpath("$..[?(!@.isbn)].title")?),
-        vec!["Animal Farm", "Pride and Prejudice"]
-    );
 
     let snapshot = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
-    assert_eq!(
-        sorted_strings(snapshot.jsonpath("$.store.books[?(@.price >= $.store.min_price)].title")?),
-        vec!["1984", "Brave New World"]
+    assert_jp_sorted(
+        &snapshot,
+        "$.store.books[?(@.price >= $.store.min_price)].title",
+        &["1984", "Brave New World"],
     );
 
     let imported = LoroDoc::new();
     imported.import(&doc.export(ExportMode::all_updates())?)?;
-    assert_eq!(
-        sorted_strings(imported.jsonpath("$..[?(@.author contains 'Orwell')].title")?),
-        vec!["1984", "Animal Farm"]
+    assert_jp_sorted(
+        &imported,
+        "$..[?(@.author contains 'Orwell')].title",
+        &["1984", "Animal Farm"],
     );
 
     Ok(())
@@ -185,14 +149,7 @@ fn jsonpath_subscriptions_have_no_false_negative_notifications() -> anyhow::Resu
         }),
     )?;
 
-    let books = doc
-        .get_map("store")
-        .get("books")
-        .unwrap()
-        .into_container()
-        .unwrap()
-        .into_list()
-        .unwrap();
+    let books = expect_list(doc.get_map("store").get("books").unwrap());
     let new_book = books.insert_container(books.len(), LoroMap::new())?;
     new_book.insert("title", "Dune")?;
     new_book.insert("author", "Frank Herbert")?;

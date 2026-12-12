@@ -1,5 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { LoroDoc, LoroText } from "../bundler/index";
+import { makeDoc } from "./helpers";
+
+function docWithUnknownTextContainer(): LoroDoc {
+  // Craft a document containing an unknown container (as produced by a
+  // future Loro version) via JSON updates: take a real export and rewrite
+  // the child container id to an unknown container type.
+  const doc = makeDoc(1n);
+  doc.getMap("map").setContainer("k", new LoroText());
+  const json = JSON.stringify(doc.exportJsonUpdates());
+  const textCid = "cid:0@0:Text";
+  expect(json).toContain(textCid);
+  const doc2 = new LoroDoc();
+  doc2.importJsonUpdates(JSON.parse(json.split(textCid).join("cid:0@0:Unknown(6)")));
+  return doc2;
+}
 
 // Regression tests: these APIs used to leak Rust panics to JS as an unreadable
 // `RuntimeError: unreachable executed` (with no message and a corrupted wasm
@@ -60,8 +75,7 @@ describe("wasm panic regressions", () => {
   });
 
   it("LoroText.getEditorOf returns undefined for out-of-range positions", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1n);
+    const doc = makeDoc(1n);
     const text = doc.getText("text");
     text.insert(0, "abc");
     expect(text.getEditorOf(0)).toBe("1");
@@ -72,22 +86,7 @@ describe("wasm panic regressions", () => {
   });
 
   it("accessing an unknown container throws a readable error instead of trapping", () => {
-    // Craft a document containing an unknown container (as produced by a
-    // future Loro version) via JSON updates: take a real export and rewrite
-    // the child container id to an unknown container type.
-    const doc = new LoroDoc();
-    doc.setPeerId(1n);
-    const map = doc.getMap("map");
-    map.setContainer("k", new LoroText());
-    const json = doc.exportJsonUpdates();
-    const textCid = "cid:0@0:Text";
-    expect(JSON.stringify(json)).toContain(textCid);
-    const patched = JSON.parse(
-      JSON.stringify(json).split(textCid).join("cid:0@0:Unknown(6)"),
-    );
-
-    const doc2 = new LoroDoc();
-    doc2.importJsonUpdates(patched);
+    const doc2 = docWithUnknownTextContainer();
     const map2 = doc2.getMap("map");
     // Used to hit `unreachable!()` in handler_to_js_value and trap the wasm
     // instance; now it must throw a catchable, readable error.
@@ -98,17 +97,7 @@ describe("wasm panic regressions", () => {
 
   it("getByPath through unknown/leaf containers returns undefined, not a trap", () => {
     // Unknown containers are opaque: descending below them has no match.
-    const doc = new LoroDoc();
-    doc.setPeerId(1n);
-    const map = doc.getMap("map");
-    map.setContainer("k", new LoroText());
-    const json = doc.exportJsonUpdates();
-    const textCid = "cid:0@0:Text";
-    const patched = JSON.parse(
-      JSON.stringify(json).split(textCid).join("cid:0@0:Unknown(6)"),
-    );
-    const doc2 = new LoroDoc();
-    doc2.importJsonUpdates(patched);
+    const doc2 = docWithUnknownTextContainer();
     expect(doc2.getByPath("map/k/foo")).toBeUndefined();
     expect(doc2.getByPath("map/k/foo/1")).toBeUndefined();
     // The unknown container itself is still a readable error.

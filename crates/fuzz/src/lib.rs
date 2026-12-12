@@ -10,6 +10,7 @@ mod macros;
 pub mod one_doc_fuzzer;
 pub mod shorthand;
 mod value;
+pub use actions::lca_biased_actions;
 pub use crdt_fuzzer::{test_multi_sites, test_multi_sites_with_gc, Action, FuzzTarget};
 mod mem_kv_fuzzer;
 pub use local_events::fuzz_local_events;

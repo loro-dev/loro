@@ -20,9 +20,9 @@
 
 use std::ops::Range;
 
+use loro_common::FxHashMap;
 use loro_common::{ContainerID, IdSpan, InternalString, LoroResult};
 use loro_delta::DeltaItem;
-use loro_common::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{ownership::Ownership, remap::resolve as resolve_remap};

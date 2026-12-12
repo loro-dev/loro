@@ -1,5 +1,7 @@
 import { ByteReader, ByteWriter } from "./bytes";
 import { LoroDecodeError, LoroEncodeError } from "./errors";
+import { assertId } from "./id";
+import { assertEncodeInt, decodePostcard, encodePostcard } from "./internal";
 import { readUlebNumber, writeUleb128 } from "./leb128";
 import { PostcardReader, PostcardWriter } from "./postcard";
 import {
@@ -13,87 +15,64 @@ import {
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 const textEncoder = new TextEncoder();
 
+const RAW_CONTAINER_TYPES: readonly KnownContainerType[] = [
+  ContainerType.Map,
+  ContainerType.List,
+  ContainerType.Text,
+  ContainerType.Tree,
+  ContainerType.MovableList,
+  ContainerType.Counter,
+];
+
+const HISTORICAL_CONTAINER_TYPES: readonly KnownContainerType[] = [
+  ContainerType.Text,
+  ContainerType.Map,
+  ContainerType.List,
+  ContainerType.MovableList,
+  ContainerType.Tree,
+  ContainerType.Counter,
+];
+
+function containerTypeToTableByte(
+  table: readonly KnownContainerType[],
+  type: ContainerTypeValue,
+): number {
+  if (typeof type !== "string") {
+    return assertEncodeInt(type.value, 0, 0xff, "unknown container type");
+  }
+  const index = table.indexOf(type);
+  if (index === -1) {
+    throw new LoroEncodeError(`unknown container type ${type}`);
+  }
+  return index;
+}
+
+function containerTypeFromTableByte(
+  table: readonly KnownContainerType[],
+  value: number,
+): ContainerTypeValue {
+  return table[value] ?? { kind: "unknown", value };
+}
+
 export function unknownContainerType(value: number): UnknownContainerType {
-  assertU8(value, "unknown container type");
+  assertEncodeInt(value, 0, 0xff, "unknown container type");
   return { kind: "unknown", value };
 }
 
 export function containerTypeToRawByte(type: ContainerTypeValue): number {
-  switch (type) {
-    case ContainerType.Map:
-      return 0;
-    case ContainerType.List:
-      return 1;
-    case ContainerType.Text:
-      return 2;
-    case ContainerType.Tree:
-      return 3;
-    case ContainerType.MovableList:
-      return 4;
-    case ContainerType.Counter:
-      return 5;
-    default:
-      assertU8(type.value, "unknown container type");
-      return type.value;
-  }
+  return containerTypeToTableByte(RAW_CONTAINER_TYPES, type);
 }
 
 export function containerTypeFromRawByte(value: number): ContainerTypeValue {
-  switch (value) {
-    case 0:
-      return ContainerType.Map;
-    case 1:
-      return ContainerType.List;
-    case 2:
-      return ContainerType.Text;
-    case 3:
-      return ContainerType.Tree;
-    case 4:
-      return ContainerType.MovableList;
-    case 5:
-      return ContainerType.Counter;
-    default:
-      return { kind: "unknown", value };
-  }
+  return containerTypeFromTableByte(RAW_CONTAINER_TYPES, value);
 }
 
 export function containerTypeToHistoricalByte(type: ContainerTypeValue): number {
-  switch (type) {
-    case ContainerType.Text:
-      return 0;
-    case ContainerType.Map:
-      return 1;
-    case ContainerType.List:
-      return 2;
-    case ContainerType.MovableList:
-      return 3;
-    case ContainerType.Tree:
-      return 4;
-    case ContainerType.Counter:
-      return 5;
-    default:
-      assertU8(type.value, "unknown container type");
-      return type.value;
-  }
+  return containerTypeToTableByte(HISTORICAL_CONTAINER_TYPES, type);
 }
 
 export function containerTypeFromHistoricalByte(value: number): ContainerTypeValue {
-  switch (value) {
-    case 0:
-      return ContainerType.Text;
-    case 1:
-      return ContainerType.Map;
-    case 2:
-      return ContainerType.List;
-    case 3:
-      return ContainerType.MovableList;
-    case 4:
-      return ContainerType.Tree;
-    case 5:
-      return ContainerType.Counter;
-    default:
-      return { kind: "unknown", value };
-  }
+  return containerTypeFromTableByte(HISTORICAL_CONTAINER_TYPES, value);
 }
 
 export function decodeContainerId(bytes: Uint8Array): ContainerId {
@@ -140,7 +119,7 @@ export function encodeContainerId(id: ContainerId): Uint8Array {
     writer.writeBytes(name);
     return writer.toUint8Array();
   }
-  assertNormalContainerId(id);
+  assertId(id);
   writer.writeU8(rawType);
   writer.writeU64LE(id.peer);
   writer.writeU32LE(id.counter >>> 0);
@@ -172,7 +151,7 @@ export function writePostcardContainerId(writer: PostcardWriter, id: ContainerId
     writer.writeU32(0);
     writer.writeString(id.name);
   } else {
-    assertNormalContainerId(id);
+    assertId(id);
     writer.writeU32(1);
     writer.writeU64(id.peer);
     writer.writeI32(id.counter);
@@ -181,16 +160,11 @@ export function writePostcardContainerId(writer: PostcardWriter, id: ContainerId
 }
 
 export function decodePostcardContainerId(bytes: Uint8Array): ContainerId {
-  const reader = new PostcardReader(bytes);
-  const id = readPostcardContainerId(reader);
-  reader.assertEnd();
-  return id;
+  return decodePostcard(bytes, readPostcardContainerId);
 }
 
 export function encodePostcardContainerId(id: ContainerId): Uint8Array {
-  const writer = new PostcardWriter();
-  writePostcardContainerId(writer, id);
-  return writer.toUint8Array();
+  return encodePostcard(id, writePostcardContainerId);
 }
 
 export function readPostcardOptionalContainerId(
@@ -224,37 +198,13 @@ export function writePostcardOptionalContainerId(
 export function decodePostcardOptionalContainerId(
   bytes: Uint8Array,
 ): ContainerId | undefined {
-  const reader = new PostcardReader(bytes);
-  const id = readPostcardOptionalContainerId(reader);
-  reader.assertEnd();
-  return id;
+  return decodePostcard(bytes, readPostcardOptionalContainerId);
 }
 
 export function encodePostcardOptionalContainerId(
   id: ContainerId | undefined,
 ): Uint8Array {
-  const writer = new PostcardWriter();
-  writePostcardOptionalContainerId(writer, id);
-  return writer.toUint8Array();
-}
-
-function assertNormalContainerId(id: Extract<ContainerId, { kind: "normal" }>): void {
-  if (id.peer < 0n || id.peer > 0xffff_ffff_ffff_ffffn) {
-    throw new LoroEncodeError(`container peer ID is out of range: ${id.peer}`);
-  }
-  if (
-    !Number.isSafeInteger(id.counter) ||
-    id.counter < -0x8000_0000 ||
-    id.counter > 0x7fff_ffff
-  ) {
-    throw new LoroEncodeError(`container counter is out of range: ${id.counter}`);
-  }
-}
-
-function assertU8(value: number, name: string): void {
-  if (!Number.isSafeInteger(value) || value < 0 || value > 0xff) {
-    throw new LoroEncodeError(`${name} is out of range: ${value}`);
-  }
+  return encodePostcard(id, writePostcardOptionalContainerId);
 }
 
 export function isKnownContainerType(

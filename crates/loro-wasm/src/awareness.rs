@@ -1,11 +1,8 @@
 #![allow(deprecated)]
 use js_sys::{Array, Object, Reflect};
-use loro_internal::{
-    awareness::{
-        Awareness as InternalAwareness, EphemeralEventTrigger,
-        EphemeralStore as InternalEphemeralStore, EphemeralStoreEvent,
-    },
-    id::PeerID,
+use loro_internal::awareness::{
+    Awareness as InternalAwareness, EphemeralEventTrigger,
+    EphemeralStore as InternalEphemeralStore, EphemeralStoreEvent,
 };
 use wasm_bindgen::prelude::*;
 
@@ -30,9 +27,25 @@ wasm_ts_types! {
     pub type JsAwarenessStates = "{[peer in PeerID]: unknown}";
     /// Awareness apply result
     pub type JsAwarenessApplyResult = "{ updated: PeerID[], added: PeerID[] }";
-    /// Awareness updates
-    pub type JsAwarenessUpdates = "{ updated: string[], added: string[], removed: string[] }";
 }
+
+delegate_wasm!(AwarenessWasm {
+    /// Encodes the state of all peers.
+    fn encodeAll(&self) -> Vec<u8> => self.inner.encode_all();
+
+    /// Get the PeerID of the local peer.
+    fn peer(&self) -> JsStrPeerID => crate::peer_id_to_js(self.inner.peer());
+
+    /// Get the number of peers.
+    fn length(&self) -> i32 => self.inner.get_all_states().len() as i32;
+
+    /// If the state is empty.
+    fn isEmpty(&self) -> bool => self.inner.get_all_states().is_empty();
+
+    /// Get all the peers
+    fn peers(&self) -> Vec<JsStrPeerID> =>
+        self.inner.get_all_states().keys().map(|id| crate::peer_id_to_js(*id)).collect();
+});
 
 #[wasm_bindgen]
 impl AwarenessWasm {
@@ -54,11 +67,6 @@ impl AwarenessWasm {
         Ok(self.inner.encode(&peer_vec))
     }
 
-    /// Encodes the state of all peers.
-    pub fn encodeAll(&self) -> Vec<u8> {
-        self.inner.encode_all()
-    }
-
     /// Applies the encoded state of peers.
     pub fn apply(&mut self, encoded_peers_info: Vec<u8>) -> JsResult<JsAwarenessApplyResult> {
         let (updated, added) = self
@@ -66,8 +74,8 @@ impl AwarenessWasm {
             .try_apply(&encoded_peers_info)
             .map_err(|e| JsValue::from_str(&e))?;
         let ans = js_obj! {
-            "updated" => Array::from_iter(updated.into_iter().map(peer_to_str_js)),
-            "added" => Array::from_iter(added.into_iter().map(peer_to_str_js)),
+            "updated" => Array::from_iter(updated.into_iter().map(|id| JsValue::from(crate::peer_id_to_js(id)))),
+            "added" => Array::from_iter(added.into_iter().map(|id| JsValue::from(crate::peer_id_to_js(id)))),
         };
         Ok(JsValue::from(ans).into())
     }
@@ -78,17 +86,16 @@ impl AwarenessWasm {
         self.inner.set_local_state(value);
     }
 
-    /// Get the PeerID of the local peer.
-    pub fn peer(&self) -> JsStrPeerID {
-        peer_to_str_js(self.inner.peer()).into()
-    }
-
     /// Get the state of all peers.
     #[wasm_bindgen(skip_typescript)]
     pub fn getAllStates(&self) -> JsResult<JsAwarenessStates> {
         let obj = Object::new();
         for (peer, state) in self.inner.get_all_states() {
-            Reflect::set(&obj, &peer_to_str_js(*peer), &state.state.clone().into())?;
+            Reflect::set(
+                &obj,
+                &crate::peer_id_to_js(*peer),
+                &state.state.clone().into(),
+            )?;
         }
         Ok(JsValue::from(obj).into())
     }
@@ -120,32 +127,9 @@ impl AwarenessWasm {
         self.inner
             .remove_outdated()
             .into_iter()
-            .map(|id| peer_to_str_js(id).into())
+            .map(crate::peer_id_to_js)
             .collect()
     }
-
-    /// Get the number of peers.
-    pub fn length(&self) -> i32 {
-        self.inner.get_all_states().len() as i32
-    }
-
-    /// If the state is empty.
-    pub fn isEmpty(&self) -> bool {
-        self.inner.get_all_states().is_empty()
-    }
-
-    /// Get all the peers
-    pub fn peers(&self) -> Vec<JsStrPeerID> {
-        self.inner
-            .get_all_states()
-            .keys()
-            .map(|id| peer_to_str_js(*id).into())
-            .collect()
-    }
-}
-
-fn peer_to_str_js(peer: PeerID) -> JsValue {
-    format!("{peer}").into()
 }
 
 fn str_slice_to_js_array(items: &[String]) -> Array {
@@ -157,31 +141,37 @@ pub struct EphemeralStoreWasm {
     inner: InternalEphemeralStore,
 }
 
-#[wasm_bindgen]
-impl EphemeralStoreWasm {
+delegate_wasm!(EphemeralStoreWasm {
     /// Creates a new `EphemeralStore` instance.
     #[wasm_bindgen(constructor)]
-    pub fn new(timeout: f64) -> EphemeralStoreWasm {
-        EphemeralStoreWasm {
-            inner: InternalEphemeralStore::new(timeout as i64),
-        }
-    }
+    fn new(timeout: f64) -> EphemeralStoreWasm => EphemeralStoreWasm {
+        inner: InternalEphemeralStore::new(timeout as i64),
+    };
 
-    pub fn set(&self, key: &str, value: JsValue) {
-        self.inner.set(key, value);
-    }
+    fn set(&self, key: &str, value: JsValue) => self.inner.set(key, value);
 
-    pub fn delete(&self, key: &str) {
-        self.inner.delete(key);
-    }
+    fn delete(&self, key: &str) => self.inner.delete(key);
 
-    pub fn get(&self, key: &str) -> JsValue {
-        self.inner
-            .get(key)
-            .map(Into::into)
-            .unwrap_or(JsValue::UNDEFINED)
-    }
+    fn get(&self, key: &str) -> JsValue =>
+        self.inner.get(key).map(Into::into).unwrap_or(JsValue::UNDEFINED);
 
+    fn encode(&self, key: &str) -> Vec<u8> => self.inner.encode(key);
+
+    fn encodeAll(&self) -> Vec<u8> => self.inner.encode_all();
+
+    fn apply(&self, data: &[u8]) -> Result<(), JsValue> =>
+        self.inner.apply(data).map_err(|e| JsValue::from_str(&e));
+
+    fn removeOutdated(&self) => self.inner.remove_outdated();
+
+    /// If the state is empty.
+    fn isEmpty(&self) -> bool => self.inner.get_all_states().is_empty();
+
+    fn keys(&self) -> Vec<String> => self.inner.keys();
+});
+
+#[wasm_bindgen]
+impl EphemeralStoreWasm {
     pub fn getAllStates(&self) -> JsResult<JsValue> {
         let obj = Object::new();
         for (key, value) in self.inner.get_all_states() {
@@ -226,30 +216,5 @@ impl EphemeralStoreWasm {
             },
         ));
         subscription_to_js_function_callback(sub)
-    }
-
-    pub fn encode(&self, key: &str) -> Vec<u8> {
-        self.inner.encode(key)
-    }
-
-    pub fn encodeAll(&self) -> Vec<u8> {
-        self.inner.encode_all()
-    }
-
-    pub fn apply(&self, data: &[u8]) -> Result<(), JsValue> {
-        self.inner.apply(data).map_err(|e| JsValue::from_str(&e))
-    }
-
-    pub fn removeOutdated(&self) {
-        self.inner.remove_outdated()
-    }
-
-    /// If the state is empty.
-    pub fn isEmpty(&self) -> bool {
-        self.inner.get_all_states().is_empty()
-    }
-
-    pub fn keys(&self) -> Vec<String> {
-        self.inner.keys()
     }
 }

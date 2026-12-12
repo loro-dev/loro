@@ -1,7 +1,21 @@
-use crate::common::{assert_tree_error, deep_json};
-use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroResult, LoroText, ToJson, TreeParentId};
+use crate::common::{assert_tree_error, deep_json, peer};
+use loro::{
+    ExportMode, LoroDoc, LoroList, LoroMap, LoroResult, LoroText, LoroTree, ToJson, TreeID,
+    TreeParentId,
+};
 use pretty_assertions::assert_eq;
-use serde_json::json;
+use serde_json::{json, Value};
+
+const FRAC_DISABLED_ERR: &str = "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`";
+
+fn meta_json(tree: &LoroTree, id: TreeID, key: &str) -> LoroResult<Value> {
+    Ok(tree
+        .get_meta(id)?
+        .get(key)
+        .unwrap()
+        .get_deep_value()
+        .to_json_value())
+}
 
 #[test]
 fn tree_lifecycle_queries_and_deleted_parent_contracts() -> LoroResult<()> {
@@ -26,45 +40,44 @@ fn tree_lifecycle_queries_and_deleted_parent_contracts() -> LoroResult<()> {
     assert_eq!(tree.children(child_a), Some(vec![grandchild]));
     assert_eq!(tree.children_num(root), Some(2));
     assert_eq!(tree.children_num(child_a), Some(1));
-    assert_eq!(tree.contains(root), true);
-    assert_eq!(tree.contains(child_a), true);
-    assert_eq!(tree.contains(child_b), true);
-    assert_eq!(tree.contains(grandchild), true);
+    for id in [root, child_a, child_b, grandchild] {
+        assert!(tree.contains(id));
+    }
     assert_eq!(tree.parent(root), Some(TreeParentId::Root));
     assert_eq!(tree.parent(child_a), Some(TreeParentId::Node(root)));
     assert_eq!(tree.parent(child_b), Some(TreeParentId::Node(root)));
     assert_eq!(tree.parent(grandchild), Some(TreeParentId::Node(child_a)));
-    assert_eq!(tree.is_node_deleted(&root)?, false);
-    assert_eq!(tree.is_node_deleted(&child_a)?, false);
+    assert!(!tree.is_node_deleted(&root)?);
+    assert!(!tree.is_node_deleted(&child_a)?);
     assert!(tree.fractional_index(root).is_some());
     assert!(tree.get_last_move_id(&root).is_some());
 
     let nodes = tree.get_nodes(false);
     assert_eq!(nodes.len(), 4);
-    assert_eq!(nodes[0].id, root);
-    assert_eq!(nodes[0].parent, TreeParentId::Root);
-    assert_eq!(nodes[0].index, 0);
-    assert_eq!(nodes[1].id, child_a);
-    assert_eq!(nodes[1].parent, TreeParentId::Node(root));
-    assert_eq!(nodes[1].index, 0);
-    assert_eq!(nodes[2].id, child_b);
-    assert_eq!(nodes[2].parent, TreeParentId::Node(root));
-    assert_eq!(nodes[2].index, 1);
-    assert_eq!(nodes[3].id, grandchild);
-    assert_eq!(nodes[3].parent, TreeParentId::Node(child_a));
-    assert_eq!(nodes[3].index, 0);
+    for (node, (id, parent, index)) in nodes.iter().zip([
+        (root, TreeParentId::Root, 0),
+        (child_a, TreeParentId::Node(root), 0),
+        (child_b, TreeParentId::Node(root), 1),
+        (grandchild, TreeParentId::Node(child_a), 0),
+    ]) {
+        assert_eq!((node.id, node.parent, node.index), (id, parent, index));
+    }
 
     let meta = tree.get_meta(root)?;
-    let nested = meta.insert_container("nested", LoroMap::new())?;
-    nested.insert("label", "root-meta")?;
+    meta.insert_container("nested", LoroMap::new())?
+        .insert("label", "root-meta")?;
     let children = meta.insert_container("children", LoroList::new())?;
     children.push("one")?;
     children.push("two")?;
 
-    let root_node = nodes.iter().find(|n| n.id == root).unwrap();
-    let child_a_node = nodes.iter().find(|n| n.id == child_a).unwrap();
-    let child_b_node = nodes.iter().find(|n| n.id == child_b).unwrap();
-    let grandchild_node = nodes.iter().find(|n| n.id == grandchild).unwrap();
+    let find_fi = |id| {
+        nodes
+            .iter()
+            .find(|n| n.id == id)
+            .unwrap()
+            .fractional_index
+            .to_string()
+    };
 
     assert_eq!(
         tree.get_value_with_meta().to_json_value(),
@@ -76,21 +89,21 @@ fn tree_lifecycle_queries_and_deleted_parent_contracts() -> LoroResult<()> {
                     "children": ["one", "two"],
                     "nested": {"label": "root-meta"}
                 },
-                "fractional_index": root_node.fractional_index.to_string(),
+                "fractional_index": find_fi(root),
                 "index": 0,
                 "children": [
                     {
                         "id": child_a.to_string(),
                         "parent": root.to_string(),
                         "meta": {},
-                        "fractional_index": child_a_node.fractional_index.to_string(),
+                        "fractional_index": find_fi(child_a),
                         "index": 0,
                         "children": [
                             {
                                 "id": grandchild.to_string(),
                                 "parent": child_a.to_string(),
                                 "meta": {},
-                                "fractional_index": grandchild_node.fractional_index.to_string(),
+                                "fractional_index": find_fi(grandchild),
                                 "index": 0,
                                 "children": []
                             }
@@ -100,7 +113,7 @@ fn tree_lifecycle_queries_and_deleted_parent_contracts() -> LoroResult<()> {
                         "id": child_b.to_string(),
                         "parent": root.to_string(),
                         "meta": {},
-                        "fractional_index": child_b_node.fractional_index.to_string(),
+                        "fractional_index": find_fi(child_b),
                         "index": 1,
                         "children": []
                     }
@@ -119,18 +132,15 @@ fn tree_lifecycle_queries_and_deleted_parent_contracts() -> LoroResult<()> {
     );
 
     tree.delete(child_a)?;
-    assert_eq!(tree.is_node_deleted(&child_a)?, true);
+    assert!(tree.is_node_deleted(&child_a)?);
     assert_eq!(tree.parent(child_a), Some(TreeParentId::Deleted));
     assert_eq!(tree.children(child_a), Some(vec![grandchild]));
     assert_eq!(tree.children_num(child_a), Some(1));
     assert!(tree.contains(child_a));
     assert!(tree.is_node_deleted(&grandchild).is_ok());
     assert_eq!(tree.parent(grandchild), Some(TreeParentId::Node(child_a)));
-    assert_eq!(tree.get_nodes(true).iter().any(|n| n.id == child_a), true);
-    assert_eq!(
-        tree.get_nodes(true).iter().any(|n| n.id == grandchild),
-        true
-    );
+    assert!(tree.get_nodes(true).iter().any(|n| n.id == child_a));
+    assert!(tree.get_nodes(true).iter().any(|n| n.id == grandchild));
     assert_eq!(
         tree.get_nodes(true)
             .iter()
@@ -165,18 +175,13 @@ fn tree_fractional_index_and_move_contracts_follow_docs() -> LoroResult<()> {
 
     tree.disable_fractional_index();
     assert!(!tree.is_fractional_index_enabled());
-    assert_tree_error(
+    for res in [
         tree.mov_to(sibling_b, root, 0),
-        "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
-    );
-    assert_tree_error(
         tree.mov_before(sibling_b, sibling_a),
-        "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
-    );
-    assert_tree_error(
         tree.mov_after(sibling_a, sibling_b),
-        "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
-    );
+    ] {
+        assert_tree_error(res, FRAC_DISABLED_ERR);
+    }
 
     tree.enable_fractional_index(2);
     assert!(tree.is_fractional_index_enabled());
@@ -215,14 +220,8 @@ fn tree_fractional_index_and_move_contracts_follow_docs() -> LoroResult<()> {
 
     tree.disable_fractional_index();
     assert!(!tree.is_fractional_index_enabled());
-    assert_tree_error(
-        tree.create_at(root, 0),
-        "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
-    );
-    assert_tree_error(
-        tree.mov_to(sibling_b, root, 2),
-        "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
-    );
+    assert_tree_error(tree.create_at(root, 0), FRAC_DISABLED_ERR);
+    assert_tree_error(tree.mov_to(sibling_b, root, 2), FRAC_DISABLED_ERR);
 
     tree.enable_fractional_index(2);
     assert!(tree.is_fractional_index_enabled());
@@ -231,28 +230,23 @@ fn tree_fractional_index_and_move_contracts_follow_docs() -> LoroResult<()> {
     assert!(tree.fractional_index(moved).is_some());
 
     tree.delete(moved)?;
-    assert_tree_error(
+    let deleted_err = format!("Movable Tree Error: TreeID {moved:?} is deleted or does not exist");
+    for res in [
         tree.mov(moved, root),
-        &format!("Movable Tree Error: TreeID {moved:?} is deleted or does not exist"),
-    );
-    assert_tree_error(
         tree.mov_before(moved, sibling_a),
-        &format!("Movable Tree Error: TreeID {moved:?} is deleted or does not exist"),
-    );
-    assert_tree_error(
         tree.mov_after(moved, sibling_b),
-        &format!("Movable Tree Error: TreeID {moved:?} is deleted or does not exist"),
-    );
+    ] {
+        assert_tree_error(res, &deleted_err);
+    }
 
-    assert_eq!(tree.is_node_deleted(&moved)?, true);
+    assert!(tree.is_node_deleted(&moved)?);
 
     Ok(())
 }
 
 #[test]
 fn tree_snapshot_import_checkout_revert_and_apply_diff_roundtrip() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(41)?;
+    let doc = peer(41);
     let tree = doc.get_tree("timeline");
     tree.enable_fractional_index(0);
 
@@ -261,17 +255,18 @@ fn tree_snapshot_import_checkout_revert_and_apply_diff_roundtrip() -> LoroResult
     let phase_2 = tree.create_at(root, 1)?;
     let phase_3 = tree.create_at(root, 2)?;
 
-    tree.get_meta(root)?.insert("title", "root")?;
     let root_meta = tree.get_meta(root)?;
-    let info = root_meta.insert_container("info", LoroMap::new())?;
-    info.insert("owner", "ops")?;
+    root_meta.insert("title", "root")?;
+    root_meta
+        .insert_container("info", LoroMap::new())?
+        .insert("owner", "ops")?;
     let tags = root_meta.insert_container("tags", LoroList::new())?;
     tags.push("alpha")?;
     tags.push("beta")?;
 
-    let phase_1_meta = tree.get_meta(phase_1)?;
-    let content = phase_1_meta.insert_container("content", LoroText::new())?;
-    content.insert(0, "draft")?;
+    tree.get_meta(phase_1)?
+        .insert_container("content", LoroText::new())?
+        .insert(0, "draft")?;
 
     doc.commit();
     let v1 = doc.state_frontiers();
@@ -282,14 +277,12 @@ fn tree_snapshot_import_checkout_revert_and_apply_diff_roundtrip() -> LoroResult
     tree.mov_before(phase_3, phase_1)?;
     tree.delete(phase_2)?;
     tree.get_meta(root)?.insert("title", "root-v2")?;
-    let details = tree
-        .get_meta(phase_3)?
-        .insert_container("details", LoroMap::new())?;
-    details.insert("status", "done")?;
-    let notes = tree
-        .get_meta(phase_3)?
-        .insert_container("notes", LoroList::new())?;
-    notes.push("handoff")?;
+    tree.get_meta(phase_3)?
+        .insert_container("details", LoroMap::new())?
+        .insert("status", "done")?;
+    tree.get_meta(phase_3)?
+        .insert_container("notes", LoroList::new())?
+        .push("handoff")?;
     doc.commit();
     let v2 = doc.state_frontiers();
     let snapshot_v2 = doc.export(ExportMode::Snapshot)?;
@@ -297,23 +290,12 @@ fn tree_snapshot_import_checkout_revert_and_apply_diff_roundtrip() -> LoroResult
 
     assert_eq!(tree.children(root), Some(vec![phase_3, phase_1]));
     assert_eq!(tree.parent(phase_2), Some(TreeParentId::Deleted));
-    assert_eq!(tree.is_node_deleted(&phase_2)?, true);
+    assert!(tree.is_node_deleted(&phase_2)?);
     assert_eq!(
-        tree.get_meta(phase_3)?
-            .get("details")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
+        meta_json(&tree, phase_3, "details")?,
         json!({"status": "done"})
     );
-    assert_eq!(
-        tree.get_meta(phase_3)?
-            .get("notes")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!(["handoff"])
-    );
+    assert_eq!(meta_json(&tree, phase_3, "notes")?, json!(["handoff"]));
 
     let restored_v1 = LoroDoc::from_snapshot(&snapshot_v1)?;
     assert_eq!(deep_json(&restored_v1), value_v1);
@@ -321,12 +303,7 @@ fn tree_snapshot_import_checkout_revert_and_apply_diff_roundtrip() -> LoroResult
     let restored_v1_root = restored_v1_tree.roots()[0];
     assert_eq!(restored_v1_tree.children_num(restored_v1_root), Some(3));
     assert_eq!(
-        restored_v1_tree
-            .get_meta(restored_v1_root)?
-            .get("title")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
+        meta_json(&restored_v1_tree, restored_v1_root, "title")?,
         json!("root")
     );
 
@@ -336,12 +313,7 @@ fn tree_snapshot_import_checkout_revert_and_apply_diff_roundtrip() -> LoroResult
     let restored_v2_root = restored_v2_tree.roots()[0];
     assert_eq!(restored_v2_tree.children_num(restored_v2_root), Some(2));
     assert_eq!(
-        restored_v2_tree
-            .get_meta(restored_v2_root)?
-            .get("title")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
+        meta_json(&restored_v2_tree, restored_v2_root, "title")?,
         json!("root-v2")
     );
 
@@ -353,59 +325,33 @@ fn tree_snapshot_import_checkout_revert_and_apply_diff_roundtrip() -> LoroResult
         patched_tree.children(root).map(|children| children.len()),
         Some(3)
     );
-    assert_eq!(
-        patched_tree
-            .get_meta(root)?
-            .get("title")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("root")
-    );
+    assert_eq!(meta_json(&patched_tree, root, "title")?, json!("root"));
     patched.apply_diff(diff)?;
     let patched_tree = patched.get_tree("timeline");
     let patched_children = patched_tree.children(root).unwrap();
     assert_eq!(patched_children.len(), 2);
-    assert_eq!(
-        patched_tree
-            .get_meta(root)?
-            .get("title")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("root-v2")
-    );
+    assert_eq!(meta_json(&patched_tree, root, "title")?, json!("root-v2"));
     let mut found_details = false;
     let mut found_content = false;
     for child in patched_children {
         let meta = patched_tree.get_meta(child)?;
         if meta.get("details").is_some() {
             assert_eq!(
-                meta.get("details")
-                    .unwrap()
-                    .get_deep_value()
-                    .to_json_value(),
+                meta_json(&patched_tree, child, "details")?,
                 json!({"status": "done"})
             );
             assert_eq!(
-                meta.get("notes").unwrap().get_deep_value().to_json_value(),
+                meta_json(&patched_tree, child, "notes")?,
                 json!(["handoff"])
             );
             found_details = true;
         }
         if meta.get("content").is_some() {
-            assert_eq!(
-                meta.get("content")
-                    .unwrap()
-                    .get_deep_value()
-                    .to_json_value(),
-                json!("draft")
-            );
+            assert_eq!(meta_json(&patched_tree, child, "content")?, json!("draft"));
             found_content = true;
         }
     }
-    assert!(found_details);
-    assert!(found_content);
+    assert!(found_details && found_content);
 
     let reverted = LoroDoc::from_snapshot(&snapshot_v2)?;
     reverted.revert_to(&v1)?;
@@ -413,12 +359,7 @@ fn tree_snapshot_import_checkout_revert_and_apply_diff_roundtrip() -> LoroResult
     let reverted_root = reverted_tree.roots()[0];
     assert_eq!(reverted_tree.children_num(reverted_root), Some(3));
     assert_eq!(
-        reverted_tree
-            .get_meta(reverted_root)?
-            .get("title")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
+        meta_json(&reverted_tree, reverted_root, "title")?,
         json!("root")
     );
 
@@ -427,8 +368,7 @@ fn tree_snapshot_import_checkout_revert_and_apply_diff_roundtrip() -> LoroResult
 
 #[test]
 fn concurrent_tree_moves_deletes_and_meta_edits_converge() -> LoroResult<()> {
-    let base = LoroDoc::new();
-    base.set_peer_id(51)?;
+    let base = peer(51);
     let tree = base.get_tree("roadmap");
     tree.enable_fractional_index(0);
     let root = tree.create(TreeParentId::Root)?;
@@ -443,11 +383,9 @@ fn concurrent_tree_moves_deletes_and_meta_edits_converge() -> LoroResult<()> {
     let base_updates = base.export(ExportMode::all_updates())?;
     let base_vv = base.oplog_vv();
 
-    let alice = LoroDoc::new();
-    alice.set_peer_id(52)?;
+    let alice = peer(52);
     alice.import(&base_updates)?;
-    let bob = LoroDoc::new();
-    bob.set_peer_id(53)?;
+    let bob = peer(53);
     bob.import(&base_updates)?;
 
     let alice_tree = alice.get_tree("roadmap");
@@ -472,57 +410,25 @@ fn concurrent_tree_moves_deletes_and_meta_edits_converge() -> LoroResult<()> {
     bob.import(&alice_updates)?;
 
     assert_eq!(deep_json(&alice), deep_json(&bob));
+    let alice_tree = alice.get_tree("roadmap");
+    assert_eq!(alice_tree.children(root), Some(vec![gamma, alpha]));
+    assert_eq!(alice_tree.parent(beta), Some(TreeParentId::Deleted));
+    assert!(alice_tree.is_node_deleted(&beta)?);
+    assert_eq!(meta_json(&alice_tree, root, "owner")?, json!("bob"));
     assert_eq!(
-        alice.get_tree("roadmap").children(root),
-        Some(vec![gamma, alpha])
-    );
-    assert_eq!(
-        alice.get_tree("roadmap").parent(beta),
-        Some(TreeParentId::Deleted)
-    );
-    assert_eq!(alice.get_tree("roadmap").is_node_deleted(&beta)?, true);
-    assert_eq!(
-        alice
-            .get_tree("roadmap")
-            .get_meta(root)?
-            .get("owner")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("bob")
-    );
-    assert_eq!(
-        alice
-            .get_tree("roadmap")
-            .get_meta(alpha)?
-            .get("history")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
+        meta_json(&alice_tree, alpha, "history")?,
         json!(["moved-by-alice"])
     );
-    assert!(alice.get_tree("roadmap").get_last_move_id(&alpha).is_some());
-    assert!(alice.get_tree("roadmap").get_last_move_id(&gamma).is_some());
+    assert!(alice_tree.get_last_move_id(&alpha).is_some());
+    assert!(alice_tree.get_last_move_id(&gamma).is_some());
 
-    let batch = LoroDoc::new();
-    batch.set_peer_id(54)?;
+    let batch = peer(54);
     let status = batch.import_batch(&[bob_updates, alice_updates, base_updates])?;
     assert!(status.pending.is_none());
     assert_eq!(deep_json(&batch), deep_json(&alice));
-    assert_eq!(
-        batch.get_tree("roadmap").children(root),
-        Some(vec![gamma, alpha])
-    );
-    assert_eq!(
-        batch
-            .get_tree("roadmap")
-            .get_meta(gamma)?
-            .get("state")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("ready")
-    );
+    let batch_tree = batch.get_tree("roadmap");
+    assert_eq!(batch_tree.children(root), Some(vec![gamma, alpha]));
+    assert_eq!(meta_json(&batch_tree, gamma, "state")?, json!("ready"));
 
     Ok(())
 }

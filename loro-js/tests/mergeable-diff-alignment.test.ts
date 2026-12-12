@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import { LoroDoc, LoroText, UndoManager } from "../src/index";
+import { exchangeUpdates, makeDoc, makePeers } from "./support/test-utils";
 
 /**
  * Mergeable children in diff/applyDiff, aligned with Rust main
@@ -21,8 +22,7 @@ function ensure(doc: LoroDoc, kind: Kind) {
 
 /** Writes the kind's value, commits, deletes the key, and returns the first version. */
 function deletedChild(kind: Kind) {
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
   const child = ensure(doc, kind);
   if (child instanceof LoroText) child.insert(0, "hello");
   else if ("increment" in child) child.increment(7);
@@ -37,8 +37,7 @@ function deletedChild(kind: Kind) {
 
 /** A receiver whose mergeable child holds different state. */
 function receiver(kind: Kind): LoroDoc {
-  const doc = new LoroDoc();
-  doc.setPeerId(2);
+  const doc = makeDoc(2);
   const child = ensure(doc, kind);
   if (child instanceof LoroText) child.insert(0, "help me");
   else if ("increment" in child) child.increment(3);
@@ -116,8 +115,7 @@ describe("mergeable children in diff and applyDiff", () => {
   }
 
   test("diff has no entry for a hidden mergeable child", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const start = doc.frontiers();
     doc.getMap("m").ensureMergeableText("s").insert(0, "hello");
     doc.commit();
@@ -132,10 +130,7 @@ describe("mergeable children in diff and applyDiff", () => {
   test("a local re-ensure emits only the parent marker; checkout emits full state", () => {
     const { doc } = deletedChild("Text");
     const deleted = doc.frontiers();
-    const batches: unknown[] = [];
-    doc.subscribe((batch) =>
-      batches.push([batch.by, batch.events.map((event) => [event.target, event.diff])]),
-    );
+    const batches = recordBatches(doc);
     doc.getMap("m").ensureMergeableText("s");
     doc.commit();
     doc.checkout(deleted);
@@ -154,17 +149,13 @@ describe("mergeable children in diff and applyDiff", () => {
   });
 
   test("undo of a delete only restores visibility", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const undo = new UndoManager(doc, { mergeInterval: 0 });
     doc.getMap("m").ensureMergeableText("s").insert(0, "hello");
     doc.commit();
     doc.getMap("m").delete("s");
     doc.commit();
-    const batches: unknown[] = [];
-    doc.subscribe((batch) =>
-      batches.push([batch.by, batch.events.map((event) => [event.target, event.diff])]),
-    );
+    const batches = recordBatches(doc);
     undo.undo();
     expect(doc.toJSON()).toEqual({ m: { s: "hello" } });
     expect(plain(batches)).toEqual([
@@ -172,6 +163,14 @@ describe("mergeable children in diff and applyDiff", () => {
     ]);
   });
 });
+
+function recordBatches(doc: LoroDoc): unknown[] {
+  const batches: unknown[] = [];
+  doc.subscribe((batch) =>
+    batches.push([batch.by, batch.events.map((event) => [event.target, event.diff])]),
+  );
+  return batches;
+}
 
 describe("batch validation of a hidden mergeable list (Rust main results)", () => {
   for (const kind of ["List", "MovableList"] as const) {
@@ -181,31 +180,25 @@ describe("batch validation of a hidden mergeable list (Rust main results)", () =
         : doc.getMap("m").ensureMergeableMovableList("s");
 
     test(`revertTo re-activates a ${kind} edited remotely while hidden`, () => {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
+      const [doc, remote] = makePeers(1, 2);
       const list = ensureList(doc);
       list.insert(0, 1);
       list.insert(1, 2);
       doc.commit();
       const alive = doc.frontiers();
-      const remote = new LoroDoc();
-      remote.setPeerId(2);
       remote.import(doc.export({ mode: "snapshot" }));
       doc.getMap("m").delete("s");
       doc.commit();
       ensureList(remote).insert(2, 9);
       remote.commit();
-      doc.import(remote.export({ mode: "update" }));
+      exchangeUpdates(remote, doc);
       doc.revertTo(alive);
       doc.commit();
       expect(doc.toJSON()).toEqual({ m: { s: [1, 2] } });
     });
 
     test(`an event mirror accepts a re-ensured ${kind} edited in the same commit`, () => {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
-      const mirror = new LoroDoc();
-      mirror.setPeerId(9);
+      const [doc, mirror] = makePeers(1, 9);
       doc.subscribe((batch) => {
         mirror.applyDiff(batch.events.map((event) => [event.target, event.diff]));
         mirror.commit();
@@ -222,8 +215,7 @@ describe("batch validation of a hidden mergeable list (Rust main results)", () =
     });
 
     test(`a delta beyond a hidden ${kind}'s length is still rejected`, () => {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
+      const doc = makeDoc(1);
       const list = ensureList(doc);
       list.insert(0, 1);
       list.insert(1, 2);
@@ -259,8 +251,7 @@ describe("default applyDiff on a doc that holds the hidden state (Rust main resu
     );
 
   test("a regular child of a mergeable map is recreated, not appended to", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const map = doc.getMap("m").ensureMergeableMap("s");
     map.setContainer("t", new LoroText()).insert(0, "x");
     map.set("k", 1);
@@ -277,8 +268,7 @@ describe("default applyDiff on a doc that holds the hidden state (Rust main resu
   });
 
   test("the nodes of a mergeable tree are reused by TreeID, not duplicated", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const tree = doc.getMap("m").ensureMergeableTree("s");
     const node = tree.createNode();
     node.data.set("name", "a");
@@ -302,10 +292,7 @@ describe("default applyDiff on a doc that holds the hidden state (Rust main resu
 
 describe("event mirrors (Rust main results)", () => {
   function mirrorRun(fullStateForNonLocal: boolean): unknown[] {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const mirror = new LoroDoc();
-    mirror.setPeerId(9);
+    const [doc, mirror, remote] = makePeers(1, 9, 2);
     doc.subscribe((batch) => {
       mirror.applyDiff(
         batch.events.map((event) => [event.target, event.diff]),
@@ -323,12 +310,10 @@ describe("event mirrors (Rust main results)", () => {
     doc.checkout(alive);
     const afterCheckout = mirror.toJSON();
     doc.checkoutToLatest();
-    const remote = new LoroDoc();
-    remote.setPeerId(2);
     remote.import(doc.export({ mode: "snapshot" }));
     remote.getMap("m").ensureMergeableList("s");
     remote.commit();
-    doc.import(remote.export({ mode: "update", from: doc.oplogVersion() }));
+    exchangeUpdates(remote, doc);
     return [afterCheckout, mirror.toJSON(), doc.toJSON()];
   }
 

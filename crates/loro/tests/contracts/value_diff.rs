@@ -1,38 +1,44 @@
-use crate::common::{deep_json, text_insert};
+use crate::common::{deep_json, ld_del, ld_ins, ld_ret, peer, td_del, td_ins, td_ret};
 #[cfg(feature = "jsonpath")]
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::{borrow::Cow, collections::HashMap, iter::FromIterator};
+use std::{borrow::Cow, collections::HashMap};
 
 use loro::{
-    event::{Diff, ListDiffItem, MapDelta},
+    event::{Diff, MapDelta},
     ApplyDiff, CommitOptions, Container, ContainerTrait, ExportMode, Frontiers, Index, JsonSchema,
-    LoroCounter, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroText, LoroTree, LoroValue,
-    TextDelta, ToJson, TreeID, TreeParentId, ValueOrContainer, VersionVector,
+    LoroCounter, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroText, LoroValue, ToJson, TreeID,
+    TreeParentId, ValueOrContainer, VersionVector,
 };
 use pretty_assertions::assert_eq;
-use rustc_hash::FxHashMap;
-use serde_json::json;
+use serde_json::{json, Value};
 
-fn text_retain(retain: usize, attributes: Option<FxHashMap<String, LoroValue>>) -> TextDelta {
-    TextDelta::Retain { retain, attributes }
+fn map_diff(entries: &[(&'static str, Option<ValueOrContainer>)]) -> Diff<'static> {
+    Diff::Map(MapDelta {
+        updated: entries
+            .iter()
+            .map(|(k, v)| (Cow::Borrowed(*k), v.clone()))
+            .collect(),
+    })
 }
 
-type MixedDocFixture = (
-    LoroDoc,
-    LoroText,
-    LoroList,
-    LoroMovableList,
-    LoroTree,
-    LoroCounter,
-    TreeID,
-    TreeID,
-    Frontiers,
-    Frontiers,
-);
-
-fn mixed_doc() -> anyhow::Result<MixedDocFixture> {
+fn assert_json_updates_roundtrip(
+    input: impl TryInto<JsonSchema, Error = impl std::fmt::Debug>,
+    expected: &Value,
+) -> anyhow::Result<()> {
     let doc = LoroDoc::new();
-    doc.set_peer_id(44)?;
+    doc.import_json_updates(input)?;
+    assert_eq!(deep_json(&doc), *expected);
+    Ok(())
+}
+
+struct MixedFixture {
+    doc: LoroDoc,
+    first_frontiers: Frontiers,
+    second_frontiers: Frontiers,
+}
+
+fn mixed_doc() -> anyhow::Result<MixedFixture> {
+    let doc = peer(44);
     doc.set_change_merge_interval(0);
 
     doc.set_next_commit_options(
@@ -101,37 +107,23 @@ fn mixed_doc() -> anyhow::Result<MixedDocFixture> {
     assert_eq!(second_change.message(), "second");
     assert_eq!(second_change.timestamp(), 22);
 
-    Ok((
+    Ok(MixedFixture {
         doc,
-        body,
-        items,
-        order,
-        tree,
-        counter,
-        root_id,
-        child_id,
         first_frontiers,
         second_frontiers,
-    ))
+    })
 }
 
 #[test]
 fn mixed_state_roundtrips_through_updates_json_and_snapshots() -> anyhow::Result<()> {
-    let (
+    let MixedFixture {
         doc,
-        _body,
-        _items,
-        _order,
-        _tree,
-        _counter,
-        _root_id,
-        _child_id,
         first_frontiers,
         second_frontiers,
-    ) = mixed_doc()?;
+    } = mixed_doc()?;
 
     let tree = doc.get_tree("tree");
-    let root_id = tree.roots()[0];
+    let root_id: TreeID = tree.roots()[0];
     let root_fractional_index = tree.fractional_index(root_id).unwrap().to_string();
 
     let deep = deep_json(&doc);
@@ -192,13 +184,11 @@ fn mixed_state_roundtrips_through_updates_json_and_snapshots() -> anyhow::Result
         Some(&Index::Node(root_id))
     );
 
-    let snapshot = doc.export(ExportMode::Snapshot)?;
-    let snapshot_doc = LoroDoc::from_snapshot(&snapshot)?;
+    let snapshot_doc = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     assert_eq!(deep_json(&snapshot_doc), deep);
 
-    let updates = doc.export(ExportMode::all_updates())?;
     let updates_doc = LoroDoc::new();
-    updates_doc.import(&updates)?;
+    updates_doc.import(&doc.export(ExportMode::all_updates())?)?;
     assert_eq!(deep_json(&updates_doc), deep);
 
     let start = VersionVector::default();
@@ -214,39 +204,27 @@ fn mixed_state_roundtrips_through_updates_json_and_snapshots() -> anyhow::Result
     let parsed_json: JsonSchema = json_string.as_str().try_into()?;
     assert_eq!(parsed_json.changes.len(), json_updates.changes.len());
 
-    let json_import_doc = LoroDoc::new();
-    json_import_doc.import_json_updates(json_updates.clone())?;
-    assert_eq!(deep_json(&json_import_doc), deep);
+    assert_json_updates_roundtrip(json_updates, &deep)?;
+    assert_json_updates_roundtrip(json_string, &deep)?;
+    assert_json_updates_roundtrip(json_updates_no_peers.clone(), &deep)?;
+    assert_json_updates_roundtrip(serde_json::to_string(&json_updates_no_peers)?, &deep)?;
 
-    let json_import_doc_from_string = LoroDoc::new();
-    json_import_doc_from_string.import_json_updates(json_string.clone())?;
-    assert_eq!(deep_json(&json_import_doc_from_string), deep);
-
-    let json_import_doc_no_peers = LoroDoc::new();
-    json_import_doc_no_peers.import_json_updates(json_updates_no_peers.clone())?;
-    assert_eq!(deep_json(&json_import_doc_no_peers), deep);
-
-    let json_import_doc_no_peers_from_string = LoroDoc::new();
-    json_import_doc_no_peers_from_string
-        .import_json_updates(serde_json::to_string(&json_updates_no_peers)?)?;
-    assert_eq!(deep_json(&json_import_doc_no_peers_from_string), deep);
-
-    let peer = doc.peer_id();
-    let first_vv = doc
+    let peer_id = doc.peer_id();
+    let first_end = *doc
         .frontiers_to_vv(&first_frontiers)
-        .expect("first frontiers should convert");
-    let second_vv = doc
+        .expect("first frontiers should convert")
+        .get(&peer_id)
+        .expect("peer should exist in first vv");
+    let second_end = *doc
         .frontiers_to_vv(&second_frontiers)
-        .expect("second frontiers should convert");
-    let first_end = *first_vv.get(&peer).expect("peer should exist in first vv");
-    let second_end = *second_vv
-        .get(&peer)
+        .expect("second frontiers should convert")
+        .get(&peer_id)
         .expect("peer should exist in second vv");
     let first = doc.export(ExportMode::updates_in_range(vec![loro::IdSpan::new(
-        peer, 0, first_end,
+        peer_id, 0, first_end,
     )]))?;
     let second = doc.export(ExportMode::updates_in_range(vec![loro::IdSpan::new(
-        peer, first_end, second_end,
+        peer_id, first_end, second_end,
     )]))?;
     let batch_doc = LoroDoc::new();
     let status = batch_doc.import_batch(&[second.clone(), first.clone()])?;
@@ -273,45 +251,36 @@ fn loro_value_apply_diff_and_apply_path_cover_nested_container_and_tree_contract
     let title_path = vec![Index::Key("doc".into()), Index::Key("title".into())].into();
     value.apply(
         &title_path,
-        &[Diff::Text(vec![text_insert(
-            "Hello",
-            Some(FxHashMap::from_iter([("bold".to_string(), true.into())])),
-        )])
-        .into()],
+        &[Diff::Text(vec![td_ins("Hello", &[("bold", true.into())])]).into()],
     );
 
     let items_path = vec![Index::Key("doc".into()), Index::Key("items".into())].into();
     value.apply(
         &items_path,
-        &[Diff::List(vec![ListDiffItem::Insert {
-            insert: vec![
+        &[Diff::List(vec![ld_ins(
+            vec![
                 ValueOrContainer::Value(1_i64.into()),
                 ValueOrContainer::Container(Container::Map(attached_map.clone())),
                 ValueOrContainer::Container(Container::Text(attached_text.clone())),
             ],
-            is_move: false,
-        }])
+            false,
+        )])
         .into()],
     );
 
     let meta_path = vec![Index::Key("doc".into()), Index::Key("meta".into())].into();
     value.apply(
         &meta_path,
-        &[Diff::Map(MapDelta {
-            updated: FxHashMap::from_iter([
-                (
-                    Cow::Borrowed("keep"),
-                    Some(ValueOrContainer::Value("yes".into())),
-                ),
-                (
-                    Cow::Borrowed("container"),
-                    Some(ValueOrContainer::Container(Container::Text(
-                        attached_text.clone(),
-                    ))),
-                ),
-                (Cow::Borrowed("drop"), None),
-            ]),
-        })
+        &[map_diff(&[
+            ("keep", Some(ValueOrContainer::Value("yes".into()))),
+            (
+                "container",
+                Some(ValueOrContainer::Container(Container::Text(
+                    attached_text.clone(),
+                ))),
+            ),
+            ("drop", None),
+        ])
         .into()],
     );
 
@@ -331,53 +300,40 @@ fn loro_value_apply_diff_and_apply_path_cover_nested_container_and_tree_contract
 
     let mut text_value = LoroValue::from("abcdef");
     text_value.apply_diff_shallow(&[Diff::Text(vec![
-        text_retain(
-            2,
-            Some(FxHashMap::from_iter([("italic".to_string(), true.into())])),
-        ),
-        text_insert(
-            "XY",
-            Some(FxHashMap::from_iter([("bold".to_string(), true.into())])),
-        ),
-        TextDelta::Delete { delete: 2 },
-        text_retain(2, None),
+        td_ret(2, &[("italic", true.into())]),
+        td_ins("XY", &[("bold", true.into())]),
+        td_del(2),
+        td_ret(2, &[]),
     ])
     .into()]);
     assert_eq!(text_value.to_json_value(), json!("abXYef"));
 
     let mut list_value = LoroValue::from(vec![1_i64, 2_i64, 3_i64, 4_i64]);
     list_value.apply_diff(&[Diff::List(vec![
-        ListDiffItem::Retain { retain: 1 },
-        ListDiffItem::Delete { delete: 1 },
-        ListDiffItem::Insert {
-            insert: vec![
+        ld_ret(1),
+        ld_del(1),
+        ld_ins(
+            vec![
                 ValueOrContainer::Value(9_i64.into()),
                 ValueOrContainer::Value(LoroValue::from(vec![7_i64, 8_i64])),
-                ValueOrContainer::Container(Container::Map(attached_map.clone())),
+                ValueOrContainer::Container(Container::Map(attached_map)),
             ],
-            is_move: false,
-        },
-        ListDiffItem::Retain { retain: 1 },
+            false,
+        ),
+        ld_ret(1),
     ])
     .into()]);
     assert_eq!(list_value.to_json_value(), json!([1, 9, [7, 8], {}, 3, 4]));
 
     let mut map_value = LoroValue::from(HashMap::<String, LoroValue>::new());
-    map_value.apply_diff(&[Diff::Map(MapDelta {
-        updated: FxHashMap::from_iter([
-            (
-                Cow::Borrowed("flag"),
-                Some(ValueOrContainer::Value(true.into())),
-            ),
-            (
-                Cow::Borrowed("nested"),
-                Some(ValueOrContainer::Container(Container::Text(
-                    attached_text.clone(),
-                ))),
-            ),
-            (Cow::Borrowed("removed"), None),
-        ]),
-    })
+    map_value.apply_diff(&[map_diff(&[
+        ("flag", Some(ValueOrContainer::Value(true.into()))),
+        (
+            "nested",
+            Some(ValueOrContainer::Container(Container::Text(attached_text))),
+        ),
+        ("removed", None),
+    ])
     .into()]);
     assert_eq!(
         map_value.to_json_value(),
@@ -395,13 +351,7 @@ fn loro_value_apply_diff_and_apply_path_cover_nested_container_and_tree_contract
     let mut tree_value = tree.get_value_with_meta();
     tree_value.apply(
         &vec![Index::Node(root)].into(),
-        &[Diff::Map(MapDelta {
-            updated: FxHashMap::from_iter([(
-                Cow::Borrowed("label"),
-                Some(ValueOrContainer::Value("updated".into())),
-            )]),
-        })
-        .into()],
+        &[map_diff(&[("label", Some(ValueOrContainer::Value("updated".into())))]).into()],
     );
     assert_eq!(
         tree_value.to_json_value(),
@@ -430,13 +380,7 @@ fn loro_value_apply_diff_and_apply_path_cover_nested_container_and_tree_contract
     let deleted_before = tree_value.clone();
     tree_value.apply(
         &vec![Index::Node(child)].into(),
-        &[Diff::Map(MapDelta {
-            updated: FxHashMap::from_iter([(
-                Cow::Borrowed("ghost"),
-                Some(ValueOrContainer::Value(true.into())),
-            )]),
-        })
-        .into()],
+        &[map_diff(&[("ghost", Some(ValueOrContainer::Value(true.into())))]).into()],
     );
     assert_eq!(tree_value, deleted_before);
 
@@ -446,15 +390,17 @@ fn loro_value_apply_diff_and_apply_path_cover_nested_container_and_tree_contract
 #[test]
 #[cfg(feature = "jsonpath")]
 fn jsonpath_value_length_and_invalid_function_errors_match_contract() -> anyhow::Result<()> {
+    use crate::common::results_json;
+
     let doc = LoroDoc::new();
     let root = doc.get_map("root");
     root.insert("title", "Hello")?;
     root.insert("note", "Short")?;
     let list = root.insert_container("items", LoroList::new())?;
-    let first = list.insert_container(0, LoroMap::new())?;
-    first.insert("name", "alpha")?;
-    let second = list.insert_container(1, LoroMap::new())?;
-    second.insert("name", "beta")?;
+    list.insert_container(0, LoroMap::new())?
+        .insert("name", "alpha")?;
+    list.insert_container(1, LoroMap::new())?
+        .insert("name", "beta")?;
     doc.commit();
 
     let title_nodes = doc.jsonpath("$.root.title")?;
@@ -469,31 +415,17 @@ fn jsonpath_value_length_and_invalid_function_errors_match_contract() -> anyhow:
         2
     );
     assert_eq!(
-        doc.jsonpath("$.root.items[?value(@.name) == 'alpha'].name")?
-            .into_iter()
-            .map(|value| value.get_deep_value().to_json_value())
-            .collect::<Vec<_>>(),
-        vec![json!("alpha")]
+        results_json(doc.jsonpath("$.root.items[?value(@.name) == 'alpha'].name")?),
+        json!(["alpha"])
     );
     assert_eq!(
-        doc.jsonpath("$.root.items[?(@.name in ['alpha', 'beta'])].name")?
-            .into_iter()
-            .map(|value| value.get_deep_value().to_json_value())
-            .collect::<Vec<_>>(),
-        vec![json!("alpha"), json!("beta")]
+        results_json(doc.jsonpath("$.root.items[?(@.name in ['alpha', 'beta'])].name")?),
+        json!(["alpha", "beta"])
     );
 
     for invalid in [
         "$.root.items[?foo(@.name)]",
         "$.root.items[?foo(@.name) == true]",
-    ] {
-        assert!(
-            doc.jsonpath(invalid).is_err(),
-            "{invalid} should be rejected"
-        );
-    }
-
-    for invalid in [
         "$.root.items[?match(@.name)]",
         "$.root.items[?match(@.name, 'alpha') == true]",
     ] {

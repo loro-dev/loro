@@ -102,7 +102,7 @@ pub(crate) struct PrunedRootState {
 }
 
 impl ContainerStore {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new(arena: SharedArena, conf: Configure, peer: Arc<AtomicU64>) -> Self {
         Self::new_with_cache(arena, conf, peer, SharedBlockCache::default_per_doc())
     }
@@ -324,7 +324,7 @@ impl ContainerStore {
             if container.encode() != other_container.encode() {
                 panic!(
                     "container mismatch Origin: {:#?}, New: {:#?}",
-                    &container, &other_container
+                    container, other_container
                 );
             }
 
@@ -333,7 +333,7 @@ impl ContainerStore {
             if container.encode() != other_container.encode() {
                 panic!(
                     "container mismatch Origin: {:#?}, New: {:#?}",
-                    &container, &other_container
+                    container, other_container
                 );
             }
         }
@@ -351,10 +351,12 @@ pub(crate) fn join_spill_errors(a: Option<String>, b: Option<String>) -> Option<
 #[cfg(test)]
 mod test {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::tests::TempDir;
     use crate::{
         configure::DEFAULT_DECODED_VALUE_CACHE_LIMIT, container::idx::ContainerIdx,
-        cursor::PosType, handler::HandlerTrait, state::TreeParentId, ContainerType, ListHandler,
-        LoroDoc, MapHandler, MovableListHandler,
+        cursor::PosType, handler::HandlerTrait, state::TreeParentId, tests::peer, ContainerType,
+        ListHandler, LoroDoc, MapHandler, MovableListHandler,
     };
     use loro_common::{ContainerID, LoroValue};
 
@@ -382,8 +384,7 @@ mod test {
     }
 
     fn init_doc() -> LoroDoc {
-        let doc = LoroDoc::new();
-        doc.start_auto_commit();
+        let doc = peer(1);
         let text = doc.get_text("text");
         text.insert(0, "hello", PosType::Unicode).unwrap();
         let map = doc.get_map("map");
@@ -422,24 +423,63 @@ mod test {
         state.store.encode()
     }
 
+    fn decode_doc_store_with_root(
+        doc: &LoroDoc,
+        root: &str,
+        kind: ContainerType,
+    ) -> (ContainerStore, ContainerIdx) {
+        let store = decode_container_store(export_container_store(doc));
+        let idx = store
+            .arena
+            .register_container(&ContainerID::new_root(root, kind));
+        (store, idx)
+    }
+
+    fn assert_store_child_maps_readable(
+        store: &mut ContainerStore,
+        list_idx: ContainerIdx,
+        n: usize,
+    ) -> Vec<ContainerID> {
+        let mut child_ids = Vec::with_capacity(n);
+        for i in 0..n {
+            let value = list_get(store, list_idx, i).unwrap();
+            let child_id = value.as_container().unwrap().clone();
+            let child_idx = store.arena.register_container(&child_id);
+            assert_eq!(store.map_get(child_idx, "key"), Some((i as i64).into()));
+            child_ids.push(child_id);
+        }
+        child_ids
+    }
+
+    fn assert_store_cached_values_bounded(store: &ContainerStore) {
+        assert!(
+            store.store.cached_value_count_for_test() <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
+            "cached decoded values must stay bounded, got {}",
+            store.store.cached_value_count_for_test()
+        );
+    }
+
+    fn import_snapshot(src: &LoroDoc) -> LoroDoc {
+        let dst = LoroDoc::new();
+        dst.import(&src.export(crate::encoding::ExportMode::Snapshot).unwrap())
+            .unwrap();
+        dst
+    }
+
+    fn import_via_updates_and_snapshot(src: &LoroDoc) -> LoroDoc {
+        let updates = src
+            .export(crate::encoding::ExportMode::all_updates())
+            .unwrap();
+        let mid = LoroDoc::new_auto_commit();
+        mid.import(&updates).unwrap();
+        import_snapshot(&mid)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn shallow_root_import_uses_the_preconfigured_spill_backend() {
-        struct TempDir(std::path::PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = TempDir(std::env::temp_dir().join(format!(
-                "loro-shallow-backend-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )));
-        let source = crate::LoroDoc::new_auto_commit();
+        let dir = TempDir::new("shallow-backend");
+        let source = peer(1);
         for i in 0..32 {
             source
                 .get_map("map")
@@ -490,10 +530,7 @@ mod test {
     #[test]
     fn first_lazy_read_caches_value() {
         let doc = init_doc();
-        let bytes = export_container_store(&doc);
-        let mut store = decode_container_store(bytes);
-        let map_id = ContainerID::new_root("map", ContainerType::Map);
-        let map_idx = store.arena.register_container(&map_id);
+        let (mut store, map_idx) = decode_doc_store_with_root(&doc, "map", ContainerType::Map);
 
         assert!(!store.store.has_cached_value_for_test(map_idx));
         assert_eq!(map_len(&mut store, map_idx), 2);
@@ -504,24 +541,11 @@ mod test {
         // container transparently re-decodes it from the KV store.
         let n = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 2;
         let source = doc_with_many_child_maps(n);
-        let bytes = export_container_store(&source);
-        let mut store = decode_container_store(bytes);
-        let list_idx = store
-            .arena
-            .register_container(&ContainerID::new_root("list", ContainerType::List));
-        let mut child_ids = Vec::new();
-        for i in 0..n {
-            let value = list_get(&mut store, list_idx, i).unwrap();
-            child_ids.push(value.as_container().unwrap().clone());
-            let child_idx = store.arena.register_container(child_ids.last().unwrap());
-            assert_eq!(store.map_get(child_idx, "key"), Some((i as i64).into()));
-        }
+        let (mut store, list_idx) =
+            decode_doc_store_with_root(&source, "list", ContainerType::List);
+        let child_ids = assert_store_child_maps_readable(&mut store, list_idx, n);
 
-        assert!(
-            store.store.cached_value_count_for_test() <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
-            "cached decoded values must stay bounded, got {}",
-            store.store.cached_value_count_for_test()
-        );
+        assert_store_cached_values_bounded(&store);
         // The first children were evicted; re-reading must fall back to KV.
         let first_idx = store.arena.register_container(&child_ids[0]);
         assert_eq!(store.map_get(first_idx, "key"), Some(0i64.into()));
@@ -530,10 +554,7 @@ mod test {
     #[test]
     fn ephemeral_lazy_read_does_not_cache_value() {
         let doc = init_doc();
-        let bytes = export_container_store(&doc);
-        let mut store = decode_container_store(bytes);
-        let map_id = ContainerID::new_root("map", ContainerType::Map);
-        let map_idx = store.arena.register_container(&map_id);
+        let (mut store, map_idx) = decode_doc_store_with_root(&doc, "map", ContainerType::Map);
 
         assert!(!store.store.has_cached_value_for_test(map_idx));
         assert_eq!(
@@ -548,10 +569,7 @@ mod test {
     #[test]
     fn combined_ephemeral_parent_and_value_read_does_not_cache_value() {
         let doc = init_doc();
-        let bytes = export_container_store(&doc);
-        let mut store = decode_container_store(bytes);
-        let map_id = ContainerID::new_root("map", ContainerType::Map);
-        let map_idx = store.arena.register_container(&map_id);
+        let (mut store, map_idx) = decode_doc_store_with_root(&doc, "map", ContainerType::Map);
 
         assert!(!store.store.has_cached_value_for_test(map_idx));
         let (parent, value) = store
@@ -591,11 +609,7 @@ mod test {
     #[test]
     fn root_map_emptiness_preserves_cold_and_cached_lazy_ownership() {
         let source = init_doc();
-        let snapshot = source
-            .export(crate::encoding::ExportMode::Snapshot)
-            .unwrap();
-        let imported = LoroDoc::new();
-        imported.import(&snapshot).unwrap();
+        let imported = import_snapshot(&source);
         let map_id = ContainerID::new_root("map", ContainerType::Map);
         {
             let mut state = imported.app_state().lock();
@@ -647,11 +661,7 @@ mod test {
             .get_text("shared")
             .insert(0, "live", PosType::Unicode)
             .unwrap();
-        let snapshot = source
-            .export(crate::encoding::ExportMode::Snapshot)
-            .unwrap();
-        let imported = LoroDoc::new();
-        imported.import(&snapshot).unwrap();
+        let imported = import_snapshot(&source);
 
         // Decode the empty/tombstone-only map through its ordinary key API.
         assert_eq!(imported.get_map("shared").get("gone"), None);
@@ -847,11 +857,7 @@ mod test {
     #[test]
     fn snapshot_export_does_not_materialize_map_value_after_key_read() {
         let source = init_doc();
-        let snapshot = source
-            .export(crate::encoding::ExportMode::Snapshot)
-            .unwrap();
-        let imported = LoroDoc::new();
-        imported.import(&snapshot).unwrap();
+        let imported = import_snapshot(&source);
         let map_id = ContainerID::new_root("map", ContainerType::Map);
 
         assert_eq!(imported.get_map("map").get("key"), Some("value".into()));
@@ -880,11 +886,7 @@ mod test {
     #[test]
     fn snapshot_export_keeps_imported_state_lazy() {
         let source = init_doc();
-        let snapshot = source
-            .export(crate::encoding::ExportMode::Snapshot)
-            .unwrap();
-        let imported = LoroDoc::new();
-        imported.import(&snapshot).unwrap();
+        let imported = import_snapshot(&source);
         let map_id = ContainerID::new_root("map", ContainerType::Map);
 
         {
@@ -918,9 +920,7 @@ mod test {
         doc.get_map("second");
         assert_eq!(doc.state_frontiers(), version_before);
 
-        let snapshot = doc.export(crate::encoding::ExportMode::Snapshot).unwrap();
-        let round_tripped = LoroDoc::new();
-        round_tripped.import(&snapshot).unwrap();
+        let round_tripped = import_snapshot(&doc);
         let mut state = round_tripped.app_state().lock();
         assert!(state.store.contains_id(&second_id));
     }
@@ -936,9 +936,7 @@ mod test {
             .insert_container("child", MapHandler::new_detached())
             .unwrap();
         let child_id = child.id();
-        let snapshot = doc.export(crate::encoding::ExportMode::Snapshot).unwrap();
-        let round_tripped = LoroDoc::new();
-        round_tripped.import(&snapshot).unwrap();
+        let round_tripped = import_snapshot(&doc);
         let mut state = round_tripped.app_state().lock();
         assert!(state.store.contains_id(&child_id));
     }
@@ -964,16 +962,8 @@ mod test {
             .insert_container(0, MovableListHandler::new_detached())
             .unwrap()
             .id();
-        let updates = a
-            .export(crate::encoding::ExportMode::all_updates())
-            .unwrap();
 
-        let b = LoroDoc::new_auto_commit();
-        b.import(&updates).unwrap();
-        let snapshot = b.export(crate::encoding::ExportMode::Snapshot).unwrap();
-
-        let c = LoroDoc::new();
-        c.import(&snapshot).unwrap();
+        let c = import_via_updates_and_snapshot(&a);
         assert_eq!(a.get_deep_value(), c.get_deep_value());
         let mut state = c.app_state().lock();
         for id in [&map_child_id, &list_child_id, &movable_child_id] {
@@ -988,16 +978,8 @@ mod test {
         let a = LoroDoc::new_auto_commit();
         let node = a.get_tree("tree").create(TreeParentId::Root).unwrap();
         let meta_id = node.associated_meta_container();
-        let updates = a
-            .export(crate::encoding::ExportMode::all_updates())
-            .unwrap();
 
-        let b = LoroDoc::new_auto_commit();
-        b.import(&updates).unwrap();
-        let snapshot = b.export(crate::encoding::ExportMode::Snapshot).unwrap();
-
-        let c = LoroDoc::new();
-        c.import(&snapshot).unwrap();
+        let c = import_via_updates_and_snapshot(&a);
         let mut state = c.app_state().lock();
         assert!(state.store.contains_id(&meta_id));
     }
@@ -1013,16 +995,8 @@ mod test {
             .ensure_mergeable_text("notes")
             .unwrap()
             .id();
-        let updates = a
-            .export(crate::encoding::ExportMode::all_updates())
-            .unwrap();
 
-        let b = LoroDoc::new_auto_commit();
-        b.import(&updates).unwrap();
-        let snapshot = b.export(crate::encoding::ExportMode::Snapshot).unwrap();
-
-        let c = LoroDoc::new();
-        c.import(&snapshot).unwrap();
+        let c = import_via_updates_and_snapshot(&a);
         let mut state = c.app_state().lock();
         assert!(!state.store.contains_id(&child_id));
         assert!(
@@ -1040,11 +1014,7 @@ mod test {
             .get("child_map")
             .and_then(|value| value.as_container().cloned())
             .unwrap();
-        let snapshot = source
-            .export(crate::encoding::ExportMode::Snapshot)
-            .unwrap();
-        let imported = LoroDoc::new();
-        imported.import(&snapshot).unwrap();
+        let imported = import_snapshot(&source);
         let map_id = ContainerID::new_root("map", ContainerType::Map);
 
         assert_eq!(imported.get_deep_value(), expected);
@@ -1077,11 +1047,7 @@ mod test {
             assert!(state.store.contains_id(&child_id));
         }
 
-        let snapshot = target
-            .export(crate::encoding::ExportMode::Snapshot)
-            .unwrap();
-        let round_tripped = LoroDoc::new();
-        round_tripped.import(&snapshot).unwrap();
+        let round_tripped = import_snapshot(&target);
 
         let mut state = round_tripped.app_state().lock();
         assert!(state.store.contains_id(&child_id));
@@ -1120,6 +1086,14 @@ mod test {
             assert_eq!(doc.get_map(id).get("key"), Some((i as i64).into()));
         }
         decodes
+    }
+
+    fn read_doc_child_maps(doc: &LoroDoc, n: usize) {
+        let list = doc.get_list("list");
+        for i in 0..n {
+            let child_id = list.get(i).unwrap().as_container().unwrap().clone();
+            assert_eq!(doc.get_map(child_id).get("key"), Some((i as i64).into()));
+        }
     }
 
     fn cached_value_count(doc: &LoroDoc) -> usize {
@@ -1212,25 +1186,11 @@ mod test {
     fn handle_reads_bound_cached_container_values() {
         let n = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 4;
         let source = doc_with_many_child_maps(n);
-        let bytes = export_container_store(&source);
-        let mut store = decode_container_store(bytes);
-
-        let list_idx = store
-            .arena
-            .register_container(&ContainerID::new_root("list", ContainerType::List));
+        let (mut store, list_idx) =
+            decode_doc_store_with_root(&source, "list", ContainerType::List);
         assert_eq!(list_len(&mut store, list_idx), n);
-        for i in 0..n {
-            let value = list_get(&mut store, list_idx, i).unwrap();
-            let child_id = value.as_container().unwrap().clone();
-            let child_idx = store.arena.register_container(&child_id);
-            assert_eq!(store.map_get(child_idx, "key"), Some((i as i64).into()));
-        }
-
-        assert!(
-            store.store.cached_value_count_for_test() <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
-            "cached decoded values must stay bounded, got {}",
-            store.store.cached_value_count_for_test()
-        );
+        assert_store_child_maps_readable(&mut store, list_idx, n);
+        assert_store_cached_values_bounded(&store);
     }
 
     /// Only a lazy wrapper that stays resident copies its small KV value out of the decoded
@@ -1240,10 +1200,8 @@ mod test {
     fn only_resident_lazy_wrappers_copy_small_kv_values() {
         use crate::utils::DETACHED_KV_COPIES;
         let source = doc_with_many_child_maps(5);
-        let mut store = decode_container_store(export_container_store(&source));
-        let list_idx = store
-            .arena
-            .register_container(&ContainerID::new_root("list", ContainerType::List));
+        let (mut store, list_idx) =
+            decode_doc_store_with_root(&source, "list", ContainerType::List);
         let children: Vec<ContainerIdx> = (0..5)
             .map(|i| {
                 let value = list_get(&mut store, list_idx, i).unwrap();
@@ -1312,20 +1270,10 @@ mod test {
         let imported = LoroDoc::new_auto_commit();
         imported.import(&snapshot).unwrap();
 
-        let read_all = |doc: &LoroDoc| {
-            let list = doc.get_list("list");
-            for i in 0..n {
-                let value = list.get(i).unwrap();
-                let child_id = value.as_container().unwrap().clone();
-                let child = doc.get_map(child_id);
-                assert_eq!(child.get("key"), Some((i as i64).into()));
-            }
-        };
-
         // The first walk evicts the early children; the second walk re-reads
         // them through the KV fallback.
-        read_all(&imported);
-        read_all(&imported);
+        read_doc_child_maps(&imported, n);
+        read_doc_child_maps(&imported, n);
 
         // Mutating an evicted-then-reloaded container must persist.
         let first_id = imported
@@ -1337,11 +1285,7 @@ mod test {
             .clone();
         imported.get_map(first_id).insert("edited", true).unwrap();
 
-        let snapshot = imported
-            .export(crate::encoding::ExportMode::Snapshot)
-            .unwrap();
-        let round_tripped = LoroDoc::new();
-        round_tripped.import(&snapshot).unwrap();
+        let round_tripped = import_snapshot(&imported);
         assert_eq!(round_tripped.get_deep_value(), imported.get_deep_value());
     }
 
@@ -1351,26 +1295,12 @@ mod test {
     fn evicted_entries_stay_readable_when_all_loaded() {
         let n = DEFAULT_DECODED_VALUE_CACHE_LIMIT * 4;
         let source = doc_with_many_child_maps(n);
-        let bytes = export_container_store(&source);
-        let mut store = decode_container_store(bytes);
-
-        let list_idx = store
-            .arena
-            .register_container(&ContainerID::new_root("list", ContainerType::List));
+        let (mut store, list_idx) =
+            decode_doc_store_with_root(&source, "list", ContainerType::List);
         store.store.load_all();
 
-        for i in 0..n {
-            let value = list_get(&mut store, list_idx, i).unwrap();
-            let child_id = value.as_container().unwrap().clone();
-            let child_idx = store.arena.register_container(&child_id);
-            assert_eq!(store.map_get(child_idx, "key"), Some((i as i64).into()));
-        }
-
-        assert!(
-            store.store.cached_value_count_for_test() <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
-            "cached decoded values must stay bounded, got {}",
-            store.store.cached_value_count_for_test()
-        );
+        assert_store_child_maps_readable(&mut store, list_idx, n);
+        assert_store_cached_values_bounded(&store);
 
         // `AllLoaded` must not blind full enumeration to evicted entries: once
         // an eviction has happened, `load_all` re-scans the KV store instead of
@@ -1379,12 +1309,7 @@ mod test {
 
         // The first children were evicted during the walk; re-reading them must
         // fall back to the KV store even in AllLoaded mode.
-        for i in 0..n {
-            let value = list_get(&mut store, list_idx, i).unwrap();
-            let child_id = value.as_container().unwrap().clone();
-            let child_idx = store.arena.register_container(&child_id);
-            assert_eq!(store.map_get(child_idx, "key"), Some((i as i64).into()));
-        }
+        assert_store_child_maps_readable(&mut store, list_idx, n);
     }
 
     /// Mergeable children and tree meta maps are reachable through a parent
@@ -1428,20 +1353,12 @@ mod test {
         assert_eq!(notes.to_string(), "hello");
         let meta = doc.get_tree("tree").get_meta(node).unwrap();
         assert_eq!(meta.get("k"), Some("v".into()));
-        let list = doc.get_list("list");
-        for i in 0..filler {
-            let child_id = list.get(i).unwrap().as_container().unwrap().clone();
-            assert_eq!(doc.get_map(child_id).get("key"), Some((i as i64).into()));
-        }
-        {
-            let state = doc.app_state().lock();
-            assert!(
-                state.store.store.cached_value_count_for_test()
-                    <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
-                "the walk must have evicted cached values, got {}",
-                state.store.store.cached_value_count_for_test()
-            );
-        }
+        read_doc_child_maps(&doc, filler);
+        assert!(
+            cached_value_count(&doc) <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
+            "the walk must have evicted cached values, got {}",
+            cached_value_count(&doc)
+        );
 
         // Re-read through the parent marker / tree path after eviction, then
         // mutate both.
@@ -1452,9 +1369,7 @@ mod test {
         assert_eq!(meta.get("k"), Some("v".into()));
         meta.insert("k2", "v2").unwrap();
 
-        let snapshot = doc.export(crate::encoding::ExportMode::Snapshot).unwrap();
-        let round_tripped = LoroDoc::new();
-        round_tripped.import(&snapshot).unwrap();
+        let round_tripped = import_snapshot(&doc);
         assert_eq!(round_tripped.get_deep_value(), doc.get_deep_value());
         assert_eq!(
             round_tripped
@@ -1497,25 +1412,15 @@ mod test {
         first_map.insert("edited", true).unwrap();
 
         // Keep reading past the bound so eviction pops the stale entry.
-        for i in 0..n {
-            let child_id = list.get(i).unwrap().as_container().unwrap().clone();
-            assert_eq!(doc.get_map(child_id).get("key"), Some((i as i64).into()));
-        }
-        {
-            let state = doc.app_state().lock();
-            assert!(
-                state.store.store.cached_value_count_for_test()
-                    <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
-                "cached decoded values must stay bounded, got {}",
-                state.store.store.cached_value_count_for_test()
-            );
-        }
+        read_doc_child_maps(&doc, n);
+        assert!(
+            cached_value_count(&doc) <= DEFAULT_DECODED_VALUE_CACHE_LIMIT,
+            "cached decoded values must stay bounded, got {}",
+            cached_value_count(&doc)
+        );
 
         assert_eq!(first_map.get("edited"), Some(true.into()));
-        let round_tripped = LoroDoc::new();
-        round_tripped
-            .import(&doc.export(crate::encoding::ExportMode::Snapshot).unwrap())
-            .unwrap();
+        let round_tripped = import_snapshot(&doc);
         assert_eq!(round_tripped.get_deep_value(), doc.get_deep_value());
     }
 }

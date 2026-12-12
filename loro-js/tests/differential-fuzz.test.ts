@@ -11,9 +11,11 @@ import {
   generateScenario,
   minimizeScenario,
   runScenario,
+  type FuzzChecks,
+  type FuzzFeatures,
 } from "./fuzz/differential";
-import type { FuzzChecks, FuzzFeatures, RustOracle } from "./fuzz/differential";
-import { loadRustReference } from "./support/rust-reference";
+import { seedRange } from "./support/differential-common";
+import { loadRustReference, type RustReference } from "./support/rust-reference";
 
 // See context/loro-js-differential-fuzz.md. Without FUZZ_SEEDS this file runs
 // the fixed CI seeds below. Large runs, e.g.:
@@ -36,38 +38,30 @@ const MAP_LIST_TEXT_COUNTER: FuzzFeatures = {
   nested: false,
 };
 
-/**
- * Fixed seeds that must pass on every change. They need no WASM build.
- * `pending` seeds fail on main for the reasons listed; move each back into the
- * run once its fix lands.
- */
+/** Fixed seeds that must pass on every change. They need no WASM build. */
 const CI_RUNS: readonly {
   readonly name: string;
   readonly features: FuzzFeatures;
   readonly checks: FuzzChecks;
   readonly seeds: readonly number[];
-  readonly pending: ReadonlyMap<number, string>;
 }[] = [
   {
     name: "Map/List/Text/Counter: replay, checkout, snapshot, and event oracles",
     features: MAP_LIST_TEXT_COUNTER,
     checks: { events: true, checkout: true, snapshot: true, shallow: false },
-    seeds: Array.from({ length: 120 }, (_, index) => index),
-    pending: new Map(),
+    seeds: seedRange(0, 120),
   },
   {
     name: "MovableList and nested child containers: replay, checkout, snapshot, and event oracles",
     features: { ...MAP_LIST_TEXT_COUNTER, movableList: true, nested: true },
     checks: { events: true, checkout: true, snapshot: true, shallow: false },
-    seeds: Array.from({ length: 120 }, (_, index) => index),
-    pending: new Map(),
+    seeds: seedRange(0, 120),
   },
   {
     name: "nested child containers and snapshot imports: replay, checkout, snapshot, and event oracles",
     features: { ...MAP_LIST_TEXT_COUNTER, nested: true, snapshotSync: true },
     checks: { events: true, checkout: true, snapshot: true, shallow: false },
-    seeds: Array.from({ length: 120 }, (_, index) => index),
-    pending: new Map(),
+    seeds: seedRange(0, 120),
   },
 ];
 
@@ -77,7 +71,6 @@ describe.skipIf(env.FUZZ_SEEDS !== undefined)("differential fuzz (fixed seeds)",
     (run) => {
       const failures: string[] = [];
       for (const seed of run.seeds) {
-        if (run.pending.has(seed)) continue;
         const scenario = generateScenario(seed, { features: run.features });
         const failure = runScenario(scenario, { checks: run.checks });
         if (failure !== undefined) {
@@ -131,32 +124,19 @@ function parseChecks(input: string | undefined): FuzzChecks {
   };
 }
 
-function loadRust(): RustOracle | undefined {
-  if (env.FUZZ_WASM === undefined) return undefined;
-  const wasm = (
-    env.FUZZ_WASM === "1"
-      ? loadRustReference()
-      : createRequire(import.meta.url)(env.FUZZ_WASM)
-  ) as
-    | (Record<string, unknown> & {
-        LoroDoc: new () => ReturnType<RustOracle["newDoc"]>;
-        callPendingEvents(): void;
-      })
-    | undefined;
-  if (wasm === undefined)
-    throw new Error("FUZZ_WASM=1 needs the Rust WASM reference build");
-  return {
-    newDoc: () => new wasm.LoroDoc(),
-    newContainer: (type) => new (wasm[`Loro${type}`] as new () => unknown)(),
-    flushEvents: () => wasm.callPendingEvents(),
-  };
-}
-
 describe.runIf(env.FUZZ_SEEDS !== undefined)("differential fuzz (manual)", () => {
   test("runs the requested seeds", () => {
     const seeds = parseSeeds(env.FUZZ_SEEDS!);
     const features = parseFeatures(env.FUZZ_FEATURES);
-    const rust = loadRust();
+    const rust =
+      env.FUZZ_WASM === undefined
+        ? undefined
+        : env.FUZZ_WASM === "1"
+          ? loadRustReference()
+          : (createRequire(import.meta.url)(env.FUZZ_WASM) as RustReference);
+    if (env.FUZZ_WASM === "1" && rust === undefined) {
+      throw new Error("FUZZ_WASM=1 needs the Rust WASM reference build");
+    }
     const checks = parseChecks(env.FUZZ_CHECKS);
     const runOptions = {
       rust,

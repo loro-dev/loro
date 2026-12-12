@@ -1,11 +1,11 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use fractional_index::FractionalIndex;
+use loro_common::FxHashMap;
 use loro_common::{
     ContainerID, Counter, IdFull, IdLp, LoroError, LoroResult, LoroTreeError, LoroValue, PeerID,
     TreeID, ID,
 };
-use loro_common::FxHashMap;
 use smallvec::smallvec;
 
 use crate::{

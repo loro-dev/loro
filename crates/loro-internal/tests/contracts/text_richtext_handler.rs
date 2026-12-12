@@ -1,14 +1,24 @@
+use crate::common::{attrs, td_ins};
+use crate::contract_common::{first_text_chunk, richtext_json};
 use loro_internal::{
     cursor::{PosType, Side},
     handler::Handler,
-    handler::TextDelta,
     ContainerType, HandlerTrait, LoroDoc, LoroResult, TextHandler, ToJson,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
-fn richtext_json(text: &TextHandler) -> serde_json::Value {
-    text.get_richtext_value().to_json_value()
+fn assert_text_handler_bridge(text: &TextHandler, expected: &str, attached: bool) {
+    let handler = text.to_handler();
+    assert_eq!(handler.c_type(), ContainerType::Text);
+    assert_eq!(handler.kind(), ContainerType::Text);
+    assert_eq!(handler.is_attached(), attached);
+    assert_eq!(handler.attached_handler().is_some(), attached);
+    assert_eq!(handler.doc().is_some(), attached);
+    assert_eq!(handler.get_value().to_json_value(), json!(expected));
+    assert_eq!(handler.get_deep_value().to_json_value(), json!(expected));
+    assert!(<TextHandler as HandlerTrait>::from_handler(handler.clone()).is_some());
+    assert!(<Handler as HandlerTrait>::from_handler(handler).is_some());
 }
 
 #[test]
@@ -47,13 +57,7 @@ fn detached_text_handler_contract_covers_local_branch() -> LoroResult<()> {
     );
     assert!(text.char_at(99, PosType::Unicode).is_err());
     assert!(text.slice(3, 2, PosType::Unicode).is_err());
-
-    let mut seen = Vec::new();
-    text.iter(|chunk| {
-        seen.push(chunk.to_owned());
-        false
-    });
-    assert_eq!(seen, vec!["a".to_string()]);
+    assert_eq!(first_text_chunk(&text), "a");
 
     assert_eq!(
         richtext_json(&text),
@@ -66,31 +70,13 @@ fn detached_text_handler_contract_covers_local_branch() -> LoroResult<()> {
     assert_eq!(
         text.slice_delta(0, text.len_unicode(), PosType::Unicode)?,
         vec![
-            TextDelta::Insert {
-                insert: "a".to_string(),
-                attributes: None,
-            },
-            TextDelta::Insert {
-                insert: "😀文".to_string(),
-                attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "b".to_string(),
-                attributes: None,
-            },
+            td_ins("a", None),
+            td_ins("😀文", Some(attrs([("bold", true.into())]))),
+            td_ins("b", None),
         ]
     );
 
-    let handler = text.to_handler();
-    assert_eq!(handler.c_type(), ContainerType::Text);
-    assert!(!handler.is_attached());
-    assert!(handler.attached_handler().is_none());
-    assert!(handler.doc().is_none());
-    assert_eq!(handler.get_value().to_json_value(), json!("a😀文b"));
-    assert_eq!(handler.get_deep_value().to_json_value(), json!("a😀文b"));
-    assert!(<TextHandler as HandlerTrait>::from_handler(handler.clone()).is_some());
-    assert!(<Handler as HandlerTrait>::from_handler(handler).is_some());
-
+    assert_text_handler_bridge(&text, "a😀文b", false);
     text.diagnose();
 
     let plain = TextHandler::new_detached();
@@ -134,33 +120,18 @@ fn attached_text_handler_contract_covers_document_branch_and_handler_enum() -> L
         attached.convert_pos(2, PosType::Bytes, PosType::Unicode),
         Some(2)
     );
-
-    let mut seen = Vec::new();
-    attached.iter(|chunk| {
-        seen.push(chunk.to_owned());
-        false
-    });
-    assert_eq!(seen, vec!["a".to_string()]);
+    assert_eq!(first_text_chunk(&attached), "a");
 
     assert_eq!(
         attached.slice_delta(0, attached.len_unicode(), PosType::Unicode)?,
         vec![
-            TextDelta::Insert {
-                insert: "a".to_string(),
-                attributes: None,
-            },
-            TextDelta::Insert {
-                insert: "bc".to_string(),
-                attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
-            },
-            TextDelta::Insert {
-                insert: "d".to_string(),
-                attributes: None,
-            },
+            td_ins("a", None),
+            td_ins("bc", Some(attrs([("bold", true.into())]))),
+            td_ins("d", None),
         ]
     );
     assert_eq!(
-        attached.get_richtext_value().to_json_value(),
+        richtext_json(&attached),
         json!([
             {"insert": "a"},
             {"insert": "bc", "attributes": {"bold": true}},
@@ -172,15 +143,7 @@ fn attached_text_handler_contract_covers_document_branch_and_handler_enum() -> L
         json!({"body": "abcd"})
     );
 
-    let handler = attached.to_handler();
-    assert_eq!(handler.kind(), ContainerType::Text);
-    assert!(handler.is_attached());
-    assert!(handler.attached_handler().is_some());
-    assert!(handler.doc().is_some());
-    assert_eq!(handler.get_value().to_json_value(), json!("abcd"));
-    assert_eq!(handler.get_deep_value().to_json_value(), json!("abcd"));
-    assert!(<TextHandler as HandlerTrait>::from_handler(handler.clone()).is_some());
-    assert!(<Handler as HandlerTrait>::from_handler(handler.clone()).is_some());
+    assert_text_handler_bridge(&attached, "abcd", true);
 
     let before = attached.version_id();
     attached.insert_utf8(attached.len_utf8(), "!")?;
@@ -195,7 +158,7 @@ fn attached_text_handler_contract_covers_document_branch_and_handler_enum() -> L
         json!({"body": "ad!"})
     );
 
-    handler.clear()?;
+    attached.to_handler().clear()?;
     assert_eq!(attached.len_unicode(), 0);
     assert_eq!(attached.len_utf8(), 0);
     assert!(attached.version_id().is_some());
@@ -204,8 +167,8 @@ fn attached_text_handler_contract_covers_document_branch_and_handler_enum() -> L
         .expect("empty attached text");
     assert_eq!(cursor.id, None);
     assert_eq!(cursor.side, Side::Left);
-    assert_eq!(attached.char_at(0, PosType::Unicode).is_err(), true);
-    assert_eq!(attached.get_richtext_value().to_json_value(), json!([]));
+    assert!(attached.char_at(0, PosType::Unicode).is_err());
+    assert_eq!(richtext_json(&attached), json!([]));
 
     attached.diagnose();
     assert!(attached.char_at(0, PosType::Unicode).is_err());
@@ -219,13 +182,7 @@ fn text_handler_position_edge_cases_cover_unsupported_and_empty_ranges() -> Loro
     let text = TextHandler::new_detached();
     text.insert_utf8(0, "ab")?;
 
-    assert_eq!(
-        text.get_delta(),
-        vec![TextDelta::Insert {
-            insert: "ab".to_string(),
-            attributes: None,
-        }]
-    );
+    assert_eq!(text.get_delta(), vec![td_ins("ab", None)]);
     assert_eq!(
         text.convert_pos(0, PosType::Unicode, PosType::Unicode),
         Some(0)
@@ -238,16 +195,10 @@ fn text_handler_position_edge_cases_cover_unsupported_and_empty_ranges() -> Loro
 
     let doc = LoroDoc::new_auto_commit();
     let root = doc.get_map("root");
-    let attached = root.insert_container("body", text.clone())?;
+    let attached = root.insert_container("body", text)?;
 
     assert!(attached.is_attached());
-    assert_eq!(
-        attached.get_delta(),
-        vec![TextDelta::Insert {
-            insert: "ab".to_string(),
-            attributes: None,
-        }]
-    );
+    assert_eq!(attached.get_delta(), vec![td_ins("ab", None)]);
     assert_eq!(
         attached.convert_pos(0, PosType::Entity, PosType::Unicode),
         None

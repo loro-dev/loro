@@ -1,3 +1,6 @@
+mod common;
+#[path = "contracts/common.rs"]
+mod contract_common;
 #[path = "contracts/event_diff.rs"]
 mod event_diff;
 #[path = "contracts/handler.rs"]

@@ -1,7 +1,7 @@
 use crate::{change::Timestamp, LoroDoc};
 use loro_common::ContainerID;
-use rle::HasLength;
 use loro_common::FxHashMap;
+use rle::HasLength;
 
 #[derive(Debug, Clone)]
 pub struct DocAnalysis {

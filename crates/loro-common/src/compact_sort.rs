@@ -315,6 +315,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compact_test_support::{
+        assert_panics, Align128, Align128Val, Align64Zst, DropItem, DropTracker,
+    };
 
     fn run_heapsort<T: Ord>(slice: &mut [T]) {
         let len = slice.len();
@@ -415,49 +418,12 @@ mod tests {
 
     #[test]
     fn miri_compact_sort_non_copy_and_panic_safety() {
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-        use std::sync::Arc;
-
-        #[derive(Clone)]
-        struct DropItem {
-            key: i32,
-            seq: usize,
-            val: Box<i32>,
-            drops: Arc<AtomicUsize>,
-        }
-        impl PartialEq for DropItem {
-            fn eq(&self, other: &Self) -> bool {
-                self.key == other.key && self.seq == other.seq && self.val == other.val
-            }
-        }
-        impl Eq for DropItem {}
-        impl Drop for DropItem {
-            fn drop(&mut self) {
-                self.drops.fetch_add(1, AtomicOrdering::Relaxed);
-            }
-        }
-        impl Ord for DropItem {
-            fn cmp(&self, other: &Self) -> Ordering {
-                self.key.cmp(&other.key)
-            }
-        }
-        impl PartialOrd for DropItem {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
         // 1. Non-Copy Drop elements across insertion, heap, merge, and cached_key paths.
         for len in [0usize, 1, 2, 15, 16, 17, 18, 40] {
-            let drops = Arc::new(AtomicUsize::new(0));
+            let drops = DropTracker::new();
             {
                 let mut v1: Vec<DropItem> = (0..len)
-                    .map(|i| DropItem {
-                        key: ((i * 37 + 5) % 13) as i32,
-                        seq: i,
-                        val: Box::new(i as i32),
-                        drops: drops.clone(),
-                    })
+                    .map(|i| drops.item(((i * 37 + 5) % 13) as i32, i, i as i32))
                     .collect();
                 let mut v2 = v1.clone();
                 let mut v3 = v1.clone();
@@ -483,23 +449,18 @@ mod tests {
                     expected
                 );
             }
-            assert_eq!(drops.load(AtomicOrdering::Relaxed), len * 3);
+            assert_eq!(drops.count(), len * 3);
         }
 
         // 2. Comparator panics mid-sort must never leak or double-drop elements.
         for len in [8usize, 32] {
-            let drops = Arc::new(AtomicUsize::new(0));
+            let drops = DropTracker::new();
             {
                 let mut items: Vec<DropItem> = (0..len)
-                    .map(|i| DropItem {
-                        key: (len - i) as i32,
-                        seq: i,
-                        val: Box::new(i as i32),
-                        drops: drops.clone(),
-                    })
+                    .map(|i| drops.item((len - i) as i32, i, i as i32))
                     .collect();
                 let mut calls = 0usize;
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert_panics(|| {
                     run_mergesort(&mut items, |a, b| {
                         calls += 1;
                         if calls == 7 {
@@ -507,41 +468,23 @@ mod tests {
                         }
                         a.key.cmp(&b.key)
                     });
-                }));
-                assert!(res.is_err());
+                });
                 // All original items must remain intact once!
                 let mut vals: Vec<i32> = items.iter().map(|x| *x.val).collect();
                 vals.sort();
                 assert_eq!(vals, (0..len as i32).collect::<Vec<_>>());
             }
-            assert_eq!(drops.load(AtomicOrdering::Relaxed), len);
+            assert_eq!(drops.count(), len);
         }
     }
 
     #[test]
     fn miri_compact_sort_non_transitive_cmp_and_overaligned() {
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        #[repr(align(128))]
-        struct Align128(i32, Box<i32>);
-        impl Ord for Align128 {
-            fn cmp(&self, other: &Self) -> Ordering {
-                self.0.cmp(&other.0)
-            }
-        }
-        impl PartialOrd for Align128 {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        #[repr(align(64))]
-        struct Align64Zst;
-
         let mut z = vec![Align64Zst, Align64Zst, Align64Zst];
         run_mergesort(&mut z, |_, _| Ordering::Greater);
         assert_eq!(z.len(), 3);
 
-        let mut a1: Vec<Align128> = (0..25).rev().map(|i| Align128(i, Box::new(i))).collect();
+        let mut a1: Vec<Align128> = (0..25).rev().map(|i| Align128Val(i, Box::new(i))).collect();
         run_heapsort(&mut a1);
         assert!(a1.windows(2).all(|w| w[0].0 <= w[1].0));
         for item in &a1 {
@@ -553,7 +496,7 @@ mod tests {
         let mut tick = 0usize;
         run_mergesort(&mut a2, |x, y| {
             tick += 1;
-            if tick % 3 == 0 {
+            if tick.is_multiple_of(3) {
                 y.cmp(x)
             } else {
                 x.cmp(y)

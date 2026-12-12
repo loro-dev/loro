@@ -1,7 +1,7 @@
 use crate::sync::Mutex;
 use bytes::Bytes;
-use loro_kv_store::{mem_store::MemKvConfig, MemKvStore};
 use loro_common::FxHashSet;
+use loro_kv_store::{mem_store::MemKvConfig, MemKvStore};
 use std::{ops::Bound, sync::Arc};
 
 use crate::kv_store::{KvStore, SharedBlockCache};
@@ -100,6 +100,10 @@ impl KvWrapper {
         kv.scan_keys(start, end)
     }
 
+    pub(crate) fn contains_key(&self, key: &[u8]) -> bool {
+        self.kv.lock().contains_key(key)
+    }
+
     pub fn set_all(&self, updates: Vec<(Bytes, Bytes)>) {
         let mut kv = self.kv.lock();
         for (k, v) in updates {
@@ -107,17 +111,16 @@ impl KvWrapper {
         }
     }
 
-    #[allow(unused)]
-    pub(crate) fn contains_key(&self, key: &[u8]) -> bool {
-        self.kv.lock().contains_key(key)
-    }
-
     /// Build a fresh `KvWrapper` containing only the entries in `self` whose key
     /// is in `alive_keys` and whose value differs from `old_kv` (or is absent in `old_kv`).
     ///
     /// Performs a single 3-way sorted merge scan with zero point lookups and zero
     /// tombstone insertions.
-    pub(crate) fn diff_retained(&self, old_kv: &KvWrapper, alive_keys: &FxHashSet<Vec<u8>>) -> Self {
+    pub(crate) fn diff_retained(
+        &self,
+        old_kv: &KvWrapper,
+        alive_keys: &FxHashSet<Vec<u8>>,
+    ) -> Self {
         let out = KvWrapper::new_mem();
         if Arc::ptr_eq(&self.kv, &old_kv.kv) || alive_keys.is_empty() {
             return out;

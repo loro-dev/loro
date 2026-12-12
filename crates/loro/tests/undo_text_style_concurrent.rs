@@ -1,21 +1,33 @@
 //! Undo/redo of text styles next to a collaborator's concurrent edits
 //! (loro-dev/loro#1229, and the undo half of loro-dev/loro#1009).
 
-use loro::{ExpandType, ExportMode, LoroDoc, StyleConfig, StyleConfigMap, ToJson, UndoManager};
+use loro::{ExpandType, LoroDoc, StyleConfig, StyleConfigMap, ToJson};
 use serde_json::json;
 
-fn styled_doc(peer: u64, key: &str, expand: ExpandType) -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(peer).unwrap();
+mod common;
+use common::{map_child_text, peer, send, undo_mgr};
+
+fn styled_doc(peer_id: u64, key: &str, expand: ExpandType) -> LoroDoc {
+    let doc = peer(peer_id);
     let mut styles = StyleConfigMap::new();
     styles.insert(key.into(), StyleConfig::new().expand(expand));
     doc.config_text_style(styles);
     doc
 }
 
-fn sync(from: &LoroDoc, to: &LoroDoc) {
-    to.import(&from.export(ExportMode::updates(&to.oplog_vv())).unwrap())
-        .unwrap();
+fn styled_text_pair(
+    peer_a: u64,
+    peer_b: u64,
+    key: &str,
+    expand: ExpandType,
+    initial: &str,
+) -> (LoroDoc, LoroDoc) {
+    let a = styled_doc(peer_a, key, expand);
+    let b = styled_doc(peer_b, key, expand);
+    a.get_text("text").insert(0, initial).unwrap();
+    a.commit();
+    send(&a, &b);
+    (a, b)
 }
 
 fn delta(doc: &LoroDoc) -> serde_json::Value {
@@ -25,20 +37,15 @@ fn delta(doc: &LoroDoc) -> serde_json::Value {
 /// #1229 case 1: A marks red, B overwrites with blue, A undoes its red.
 #[test]
 fn undo_keeps_concurrent_remote_style_value() {
-    let a = styled_doc(1, "color", ExpandType::After);
-    let b = styled_doc(2, "color", ExpandType::After);
-    a.get_text("text").insert(0, "x").unwrap();
-    a.commit();
-    sync(&a, &b);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let (a, b) = styled_text_pair(1, 2, "color", ExpandType::After, "x");
+    let mut undo = undo_mgr(&a);
 
     a.get_text("text").mark(0..1, "color", "red").unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     b.get_text("text").mark(0..1, "color", "blue").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
 
     let expected = json!([{ "insert": "x", "attributes": { "color": "blue" } }]);
     assert_eq!(delta(&a), expected);
@@ -47,34 +54,32 @@ fn undo_keeps_concurrent_remote_style_value() {
     assert_eq!(delta(&a), expected);
     undo.redo().unwrap();
     assert_eq!(delta(&a), expected);
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(delta(&b), expected);
 }
 
 /// The undo only drops the keys the remote set, and only on the remote's range.
 #[test]
 fn undo_drops_only_overlapping_keys_and_ranges() {
-    let a = styled_doc(1, "color", ExpandType::After);
+    let a = peer(1);
     let mut styles = StyleConfigMap::new();
     styles.insert("color".into(), StyleConfig::new().expand(ExpandType::After));
     styles.insert("bold".into(), StyleConfig::new().expand(ExpandType::After));
     a.config_text_style(styles.clone());
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
+    let b = peer(2);
     b.config_text_style(styles);
     a.get_text("text").insert(0, "abcd").unwrap();
     a.commit();
-    sync(&a, &b);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    send(&a, &b);
+    let mut undo = undo_mgr(&a);
 
     a.get_text("text").mark(0..4, "color", "red").unwrap();
     a.get_text("text").mark(0..4, "bold", true).unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     b.get_text("text").mark(1..3, "color", "blue").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
 
     assert!(undo.undo().unwrap());
     assert_eq!(
@@ -90,46 +95,36 @@ fn undo_drops_only_overlapping_keys_and_ranges() {
 /// #1229 case 2: B removes A's red while A undoes it; A's redo must not bring red back.
 #[test]
 fn redo_keeps_concurrent_remote_style_removal() {
-    let a = styled_doc(1, "color", ExpandType::After);
-    let b = styled_doc(2, "color", ExpandType::After);
-    a.get_text("text").insert(0, "x").unwrap();
-    a.commit();
-    sync(&a, &b);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let (a, b) = styled_text_pair(1, 2, "color", ExpandType::After, "x");
+    let mut undo = undo_mgr(&a);
 
     a.get_text("text").mark(0..1, "color", "red").unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     b.get_text("text").unmark(0..1, "color").unwrap();
     b.commit();
 
     assert!(undo.undo().unwrap());
     let plain = json!([{ "insert": "x" }]);
     assert_eq!(delta(&a), plain);
-    sync(&b, &a);
+    send(&b, &a);
     assert_eq!(delta(&a), plain);
     undo.redo().unwrap();
     assert_eq!(delta(&a), plain);
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(delta(&b), plain);
 }
 
 /// Without concurrent style edits undo/redo of a mark still round-trips.
 #[test]
 fn undo_redo_mark_without_conflict() {
-    let a = styled_doc(1, "color", ExpandType::After);
-    let b = styled_doc(2, "color", ExpandType::After);
-    a.get_text("text").insert(0, "xy").unwrap();
-    a.commit();
-    sync(&a, &b);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let (a, b) = styled_text_pair(1, 2, "color", ExpandType::After, "xy");
+    let mut undo = undo_mgr(&a);
     a.get_text("text").mark(0..2, "color", "red").unwrap();
     a.commit();
     b.get_text("text").insert(2, "z").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
     let red = json!([
         { "insert": "xy", "attributes": { "color": "red" } },
         { "insert": "z" },
@@ -144,17 +139,16 @@ fn undo_redo_mark_without_conflict() {
 fn bold_after_concurrent_insert_at_start(peer_a: u64, peer_b: u64) {
     let a = styled_doc(peer_a, "bold", ExpandType::After);
     let b = styled_doc(peer_b, "bold", ExpandType::After);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&a);
     a.get_text("text").insert(0, "important note").unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
 
     a.get_text("text").mark(0..9, "bold", true).unwrap();
     a.commit();
     b.get_text("text").insert(0, "very ").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
     // Whether "very " takes the bold is decided by peer order (by design, #1009).
     let merged = delta(&a);
     assert!(
@@ -179,7 +173,7 @@ fn bold_after_concurrent_insert_at_start(peer_a: u64, peer_b: u64) {
     assert_eq!(delta(&a), merged, "peers {peer_a} {peer_b}");
     assert!(undo.undo().unwrap());
     assert_eq!(delta(&a), plain, "peers {peer_a} {peer_b}");
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(delta(&b), plain);
 }
 
@@ -196,21 +190,20 @@ fn undo_mark_removes_style_from_absorbed_concurrent_insert() {
 fn undo_mark_keeps_adjacent_remote_style() {
     let a = styled_doc(1, "bold", ExpandType::After);
     let b = styled_doc(2, "bold", ExpandType::After);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&a);
     a.get_text("text").insert(0, "xximportant").unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     b.get_text("text").mark(0..2, "bold", true).unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
 
     a.get_text("text").mark(2..11, "bold", true).unwrap();
     a.commit();
     // B types at the end of its own bold word (expand after keeps it bold).
     b.get_text("text").insert(2, "y").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
     assert!(undo.undo().unwrap());
     assert_eq!(
         delta(&a),
@@ -228,18 +221,17 @@ fn undo_mark_keeps_adjacent_remote_style() {
 fn undo_mark_removes_style_from_remote_text_typed_inside() {
     let a = styled_doc(1, "bold", ExpandType::After);
     let b = styled_doc(2, "bold", ExpandType::After);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&a);
     a.get_text("text").insert(0, "😀ab😀cd😀").unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     a.get_text("text").mark(1..6, "bold", true).unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     b.get_text("text").insert(3, "🎉x").unwrap();
     b.get_text("text").mark(0..1, "bold", true).unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
     assert_eq!(
         delta(&a),
         json!([{ "insert": "😀ab🎉x😀cd", "attributes": { "bold": true } }, { "insert": "😀" }])
@@ -259,7 +251,7 @@ fn undo_mark_removes_style_from_remote_text_typed_inside() {
     );
     assert!(undo.undo().unwrap());
     assert_eq!(delta(&a), undone);
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(delta(&b), undone);
 }
 
@@ -269,15 +261,14 @@ fn undo_mark_removes_style_from_remote_text_typed_inside() {
 fn undo_mark_when_only_inherited_text_remains(original: &str, inserted: &str) {
     let a = styled_doc(1, "bold", ExpandType::After);
     let b = styled_doc(2, "bold", ExpandType::After);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&a);
     a.get_text("text").insert(0, original).unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     let len = a.get_text("text").len_unicode();
     a.get_text("text").mark(0..len, "bold", true).unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     let text_b = b.get_text("text");
     let first = original.chars().next().unwrap().to_string();
     text_b.insert(first.chars().count(), inserted).unwrap();
@@ -285,7 +276,7 @@ fn undo_mark_when_only_inherited_text_remains(original: &str, inserted: &str) {
     let rest = len - first.chars().count();
     text_b.delete(inserted.chars().count(), rest).unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
     assert_eq!(
         delta(&a),
         json!([{ "insert": inserted, "attributes": { "bold": true } }])
@@ -301,7 +292,7 @@ fn undo_mark_when_only_inherited_text_remains(original: &str, inserted: &str) {
     );
     assert!(undo.undo().unwrap());
     assert_eq!(delta(&a), plain);
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(delta(&b), plain);
 }
 
@@ -319,8 +310,7 @@ fn typing_undo_next_to_styles_is_unchanged() {
     a.get_text("text").insert(0, "abc").unwrap();
     a.get_text("text").mark(0..3, "bold", true).unwrap();
     a.commit();
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&a);
     a.get_text("text").insert(3, "de").unwrap();
     a.commit();
     assert_eq!(
@@ -344,19 +334,14 @@ fn typing_undo_next_to_styles_is_unchanged() {
 /// writes B's blue back; undoing A's first red must leave that blue alone.
 #[test]
 fn undo_leaves_a_restored_collaborator_style_alone() {
-    let a = styled_doc(1, "color", ExpandType::After);
-    let b = styled_doc(2, "color", ExpandType::After);
-    a.get_text("text").insert(0, "xy").unwrap();
-    a.commit();
-    sync(&a, &b);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let (a, b) = styled_text_pair(1, 2, "color", ExpandType::After, "xy");
+    let mut undo = undo_mgr(&a);
     a.get_text("text").mark(0..2, "color", "red").unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     b.get_text("text").mark(0..2, "color", "blue").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
     a.get_text("text").mark(0..2, "color", "red").unwrap();
     a.commit();
 
@@ -373,7 +358,7 @@ fn undo_leaves_a_restored_collaborator_style_alone() {
         delta(&a),
         json!([{ "insert": "xy", "attributes": { "color": "red" } }])
     );
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(delta(&b), delta(&a));
 }
 
@@ -383,19 +368,14 @@ fn undo_leaves_a_restored_collaborator_style_alone() {
 /// back; the second removes only A's blue.
 #[test]
 fn undo_keeps_writers_of_adjacent_restored_styles_apart() {
-    let a = styled_doc(1, "color", ExpandType::None);
-    let b = styled_doc(2, "color", ExpandType::None);
-    a.get_text("text").insert(0, "xy").unwrap();
-    a.commit();
-    sync(&a, &b);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let (a, b) = styled_text_pair(1, 2, "color", ExpandType::None, "xy");
+    let mut undo = undo_mgr(&a);
     a.get_text("text").mark(0..1, "color", "blue").unwrap();
     a.commit();
-    sync(&a, &b);
+    send(&a, &b);
     b.get_text("text").mark(1..2, "color", "blue").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
     a.get_text("text").mark(0..2, "color", "red").unwrap();
     a.commit();
 
@@ -410,7 +390,7 @@ fn undo_keeps_writers_of_adjacent_restored_styles_apart() {
         { "insert": "y", "attributes": { "color": "blue" } },
     ]);
     assert_eq!(delta(&a), expected);
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(delta(&b), expected);
 }
 
@@ -419,16 +399,11 @@ fn undo_keeps_writers_of_adjacent_restored_styles_apart() {
 /// (red).
 #[test]
 fn redo_reapplies_own_style_over_a_value_its_undo_restored() {
-    let a = styled_doc(1, "color", ExpandType::After);
-    let b = styled_doc(2, "color", ExpandType::After);
-    a.get_text("text").insert(0, "xy").unwrap();
-    a.commit();
-    sync(&a, &b);
+    let (a, b) = styled_text_pair(1, 2, "color", ExpandType::After, "xy");
     b.get_text("text").mark(0..2, "color", "blue").unwrap();
     b.commit();
-    sync(&b, &a);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    send(&b, &a);
+    let mut undo = undo_mgr(&a);
     a.get_text("text").mark(0..2, "color", "red").unwrap();
     a.commit();
 
@@ -447,36 +422,28 @@ fn redo_reapplies_own_style_over_a_value_its_undo_restored() {
 /// ... unless the other peer wrote again after the undo: then redo keeps theirs.
 #[test]
 fn redo_keeps_a_style_another_peer_wrote_after_the_undo() {
-    let a = styled_doc(1, "color", ExpandType::After);
-    let b = styled_doc(2, "color", ExpandType::After);
-    a.get_text("text").insert(0, "xy").unwrap();
-    a.commit();
-    sync(&a, &b);
+    let (a, b) = styled_text_pair(1, 2, "color", ExpandType::After, "xy");
     b.get_text("text").mark(0..2, "color", "blue").unwrap();
     b.commit();
-    sync(&b, &a);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    send(&b, &a);
+    let mut undo = undo_mgr(&a);
     a.get_text("text").mark(0..2, "color", "red").unwrap();
     a.commit();
     assert!(undo.undo().unwrap());
-    sync(&a, &b);
+    send(&a, &b);
     b.get_text("text").mark(0..2, "color", "green").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
 
     undo.redo().unwrap();
     let green = json!([{ "insert": "xy", "attributes": { "color": "green" } }]);
     assert_eq!(delta(&a), green);
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(delta(&b), green);
 }
 
 fn child_text(doc: &LoroDoc) -> loro::LoroText {
-    match doc.get_map("m").get("t") {
-        Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) => t,
-        other => panic!("no child text: {other:?}"),
-    }
+    map_child_text(&doc.get_map("m"), "t")
 }
 
 /// A text an earlier undo recreated (a new container, `container_remap`) is
@@ -485,8 +452,7 @@ fn child_text(doc: &LoroDoc) -> loro::LoroText {
 fn undo_on_a_recreated_text_keeps_a_style_written_on_the_copy() {
     let a = styled_doc(1, "color", ExpandType::After);
     let b = styled_doc(2, "color", ExpandType::After);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&a);
     let text = a
         .get_map("m")
         .insert_container("t", loro::LoroText::new())
@@ -503,17 +469,17 @@ fn undo_on_a_recreated_text_keeps_a_style_written_on_the_copy() {
         child_text(&a).get_richtext_value().to_json_value(),
         json!([{ "insert": "xy", "attributes": { "color": "red" } }])
     );
-    sync(&a, &b);
+    send(&a, &b);
     child_text(&b).mark(0..2, "color", "blue").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
 
     // Undo A's red: it was written on the old container; the copy's color is
     // B's now.
     undo.undo().unwrap();
     let blue = json!([{ "insert": "xy", "attributes": { "color": "blue" } }]);
     assert_eq!(child_text(&a).get_richtext_value().to_json_value(), blue);
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(child_text(&b).get_richtext_value().to_json_value(), blue);
 }
 
@@ -522,18 +488,13 @@ fn undo_on_a_recreated_text_keeps_a_style_written_on_the_copy() {
 /// peer); undoing red shows B's blue, not the text before red.
 #[test]
 fn undo_lets_a_concurrent_losing_style_decide() {
-    let a = styled_doc(2, "color", ExpandType::After);
-    let b = styled_doc(1, "color", ExpandType::After);
-    a.get_text("text").insert(0, "xy").unwrap();
-    a.commit();
-    sync(&a, &b);
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let (a, b) = styled_text_pair(2, 1, "color", ExpandType::After, "xy");
+    let mut undo = undo_mgr(&a);
     a.get_text("text").mark(0..2, "color", "red").unwrap();
     a.commit();
     b.get_text("text").mark(0..2, "color", "blue").unwrap();
     b.commit();
-    sync(&b, &a);
+    send(&b, &a);
     assert_eq!(
         delta(&a),
         json!([{ "insert": "xy", "attributes": { "color": "red" } }])
@@ -542,7 +503,7 @@ fn undo_lets_a_concurrent_losing_style_decide() {
     assert!(undo.undo().unwrap());
     let blue = json!([{ "insert": "xy", "attributes": { "color": "blue" } }]);
     assert_eq!(delta(&a), blue);
-    sync(&a, &b);
+    send(&a, &b);
     assert_eq!(delta(&b), blue);
     assert!(undo.redo().unwrap());
     assert_eq!(

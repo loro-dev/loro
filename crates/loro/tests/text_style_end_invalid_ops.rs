@@ -12,6 +12,8 @@ use invalid_ops_support::{
 use loro::{ExportMode, IdSpan, LoroDoc};
 use serde_json::{json, Value};
 
+const TEXT: &str = "cid:root-t:Text";
+
 /// Peer 1 inserts "hello" into root text "t" (counters/lamports 0..=4).
 fn base() -> LoroDoc {
     let doc = doc_with_peer(1);
@@ -21,33 +23,27 @@ fn base() -> LoroDoc {
 }
 
 /// A single change by peer 1, causally after `base()`, holding `ops` from counter 5.
-fn forged(ops: Vec<Value>) -> String {
-    let ops: Vec<Value> = ops
-        .into_iter()
+fn forged(ops: &[(&str, Value)]) -> String {
+    let ops = ops
+        .iter()
         .enumerate()
-        .map(|(i, mut op)| {
-            op["counter"] = json!(5 + i);
-            op
-        })
+        .map(|(i, (container, content))| json_op(container, 5 + i as i64, content.clone()))
         .collect();
     single_change(&["1"], "5@0", &["4@0"], 5, ops)
 }
 
-fn mark_end_on(container: &str) -> Value {
-    json!({"container": container, "content": {"type": "mark_end"}})
+fn mark_end() -> Value {
+    json!({"type": "mark_end"})
 }
 
-fn mark_on(container: &str) -> Value {
+fn mark_start() -> Value {
     json!({
-        "container": container,
-        "content": {
-            "type": "mark",
-            "start": 0,
-            "end": 2,
-            "style_key": "bold",
-            "style_value": true,
-            "info": 0,
-        }
+        "type": "mark",
+        "start": 0,
+        "end": 2,
+        "style_key": "bold",
+        "style_value": true,
+        "info": 0,
     })
 }
 
@@ -68,6 +64,14 @@ fn assert_json_rejected(doc: &LoroDoc, json: String) {
     let before = DocSnapshot::of(doc);
     let result = doc.import_json_updates(json);
     assert_rejected_decode_err(doc, result, &before, assert_usable);
+}
+
+fn assert_base_rejected(ops: &[(&str, Value)], detached: bool) {
+    let doc = base();
+    if detached {
+        doc.detach();
+    }
+    assert_json_rejected(&doc, forged(ops));
 }
 
 /// One peer inserts "hello" into root text "t".
@@ -92,51 +96,40 @@ fn issue_1254_malformed_update_is_rejected() {
 
 #[test]
 fn style_end_after_insert_is_rejected() {
-    assert_json_rejected(&base(), forged(vec![mark_end_on("cid:root-t:Text")]));
+    assert_base_rejected(&[(TEXT, mark_end())], false);
 }
 
 #[test]
 fn style_end_after_insert_is_rejected_when_detached() {
-    let doc = base();
-    doc.detach();
-    assert_json_rejected(&doc, forged(vec![mark_end_on("cid:root-t:Text")]));
+    assert_base_rejected(&[(TEXT, mark_end())], true);
 }
 
 #[test]
 fn style_end_after_style_start_in_other_text_is_rejected() {
-    assert_json_rejected(
-        &base(),
-        forged(vec![
-            mark_on("cid:root-other:Text"),
-            mark_end_on("cid:root-t:Text"),
-        ]),
+    assert_base_rejected(
+        &[("cid:root-other:Text", mark_start()), (TEXT, mark_end())],
+        false,
     );
 }
 
 #[test]
 fn style_end_after_map_op_is_rejected() {
-    assert_json_rejected(
-        &base(),
-        forged(vec![
-            json!({
-                "container": "cid:root-m:Map",
-                "content": {"type": "insert", "key": "k", "value": 1}
-            }),
-            mark_end_on("cid:root-t:Text"),
-        ]),
+    assert_base_rejected(
+        &[
+            (
+                "cid:root-m:Map",
+                json!({"type": "insert", "key": "k", "value": 1}),
+            ),
+            (TEXT, mark_end()),
+        ],
+        false,
     );
 }
 
 #[test]
 fn style_end_as_first_op_of_peer_is_rejected() {
     let doc = doc_with_peer(2);
-    let json = single_change(
-        &["1"],
-        "0@0",
-        &[],
-        0,
-        vec![json_op("cid:root-t:Text", 0, json!({"type": "mark_end"}))],
-    );
+    let json = single_change(&["1"], "0@0", &[], 0, vec![json_op(TEXT, 0, mark_end())]);
     assert_json_rejected(&doc, json);
 }
 

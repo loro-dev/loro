@@ -1,5 +1,6 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import { LoroDoc } from "../bundler/index";
+import { makeDoc } from "./helpers";
 
 function pendingBytes(doc: LoroDoc): Uint8Array {
   const bytes = doc.exportPendingUpdates();
@@ -18,8 +19,7 @@ function append(doc: LoroDoc, value: string): Uint8Array {
 }
 
 function linearUpdates(base = "") {
-  const source = new LoroDoc();
-  source.setPeerId("1");
+  const source = makeDoc("1");
   if (base) append(source, base);
   const snapshot = source.export({ mode: "snapshot" });
   const a = append(source, "A");
@@ -130,15 +130,13 @@ describe("exportPendingUpdates", () => {
     const afterC = source.export({ mode: "snapshot" });
     const d = append(source, "D");
 
-    const secondPeer = new LoroDoc();
-    secondPeer.setPeerId("2");
+    const secondPeer = makeDoc("2");
     secondPeer.import(afterB);
     const secondPeerStart = secondPeer.oplogVersion();
     secondPeer.getMap("map").set("x", 1);
     const x = secondPeer.export({ mode: "update", from: secondPeerStart });
 
-    const thirdPeer = new LoroDoc();
-    thirdPeer.setPeerId("3");
+    const thirdPeer = makeDoc("3");
     thirdPeer.import(afterC);
     const thirdPeerStart = thirdPeer.oplogVersion();
     thirdPeer.getMap("map").set("y", 2);
@@ -174,8 +172,7 @@ describe("exportPendingUpdates", () => {
   });
 
   it("handles partially applied batches and overlapping pending ranges", () => {
-    const source = new LoroDoc();
-    source.setPeerId("1");
+    const source = makeDoc("1");
     append(source, "abcdefghij");
     const range = (start: number, len: number) => ({
       id: { peer: "1" as const, counter: start },
@@ -221,8 +218,7 @@ describe("exportPendingUpdates", () => {
 
   it("does not include, consume, or commit a local transaction while exporting remote pending updates", () => {
     const { snapshot, a, b } = linearUpdates("base|");
-    const doc = new LoroDoc();
-    doc.setPeerId("2");
+    const doc = makeDoc("2");
     doc.import(snapshot);
     doc.import(b);
     let commits = 0;

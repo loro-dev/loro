@@ -1485,21 +1485,23 @@ impl ChangeStore {
         let mut change_cache_bytes = 0usize;
         for block in inner.mem_parsed_kv.values() {
             let base = std::mem::size_of::<ChangesBlock>() + 64;
-            let content_bytes = match &block.content {
-                ChangesBlockContent::Changes(changes) => block
-                    .parsed_bytes
-                    .get_or_compute(changes)
-                    .saturating_add(block.estimated_size),
-                ChangesBlockContent::Bytes(b) => b
-                    .bytes
-                    .len()
-                    .saturating_add(if b.header.get().is_some() { 128 } else { 0 }),
-                ChangesBlockContent::Both(changes, b) => block
+            let parsed_bytes = |changes: &Arc<Vec<Change>>| {
+                block
                     .parsed_bytes
                     .get_or_compute(changes)
                     .saturating_add(block.estimated_size)
-                    .saturating_add(b.bytes.len())
-                    .saturating_add(if b.header.get().is_some() { 128 } else { 0 }),
+            };
+            let raw_bytes = |b: &ChangesBlockBytes| {
+                b.bytes
+                    .len()
+                    .saturating_add(if b.header.get().is_some() { 128 } else { 0 })
+            };
+            let content_bytes = match &block.content {
+                ChangesBlockContent::Changes(changes) => parsed_bytes(changes),
+                ChangesBlockContent::Bytes(b) => raw_bytes(b),
+                ChangesBlockContent::Both(changes, b) => {
+                    parsed_bytes(changes).saturating_add(raw_bytes(b))
+                }
             };
             change_cache_bytes = change_cache_bytes
                 .saturating_add(base)
@@ -1623,17 +1625,8 @@ impl ChangeStore {
                 }
             };
 
-            let start_idx = slice
-                .binary_search_by(|c| {
-                    if c.id.counter > span.counter.start {
-                        Ordering::Greater
-                    } else if c.ctr_end() <= span.counter.start {
-                        Ordering::Less
-                    } else {
-                        Ordering::Equal
-                    }
-                })
-                .unwrap_or_else(|x| x);
+            let start_idx =
+                search_change_by_counter(slice, span.counter.start).unwrap_or_else(|x| x);
             for c in &slice[start_idx..] {
                 if c.id.counter >= span.counter.end {
                     break;
@@ -1697,11 +1690,8 @@ impl ChangeStore {
         }
         let mut spans: Vec<IdSpan> = latest_vv
             .sub_iter(start_vv)
-            .filter_map(|mut span| {
-                let counter_lower_bound = shallow_since_vv.get(&span.peer).copied().unwrap_or(0);
-                span.counter.start = span.counter.start.max(counter_lower_bound);
-                span.counter.end = span.counter.end.max(counter_lower_bound);
-                (span.counter.start < span.counter.end).then_some(span)
+            .filter_map(|span| {
+                clamp_span_min(span, shallow_since_vv.get(&span.peer).copied().unwrap_or(0))
             })
             .collect();
         // Sort by peer so SSTable lookups advance sequentially instead of thrashing block cache.
@@ -1720,14 +1710,11 @@ impl ChangeStore {
         vv: &VersionVector,
     ) -> LoroResult<Bytes> {
         let new_store = ChangeStore::new_mem(&self.arena, self.merge_interval.clone());
-        for mut span in vv.sub_iter_im(start_vv) {
-            let counter_lower_bound = start_vv.get(&span.peer).copied().unwrap_or(0);
-            span.counter.start = span.counter.start.max(counter_lower_bound);
-            span.counter.end = span.counter.end.max(counter_lower_bound);
-            if span.counter.start >= span.counter.end {
-                continue;
+        for span in vv.sub_iter_im(start_vv) {
+            if let Some(span) = clamp_span_min(span, start_vv.get(&span.peer).copied().unwrap_or(0))
+            {
+                self.copy_span_to_store(span, &new_store)?;
             }
-            self.copy_span_to_store(span, &new_store)?;
         }
 
         Ok(new_store.encode_all(vv, frontiers))
@@ -1752,6 +1739,24 @@ fn compact_parsed_blocks_in(inner: &mut ChangeStoreInner) {
     for id in to_remove {
         inner.mem_parsed_kv.remove(&id);
     }
+}
+
+fn clamp_span_min(mut span: IdSpan, min_counter: Counter) -> Option<IdSpan> {
+    span.counter.start = span.counter.start.max(min_counter);
+    span.counter.end = span.counter.end.max(min_counter);
+    (span.counter.start < span.counter.end).then_some(span)
+}
+
+fn search_change_by_counter(changes: &[Change], counter: Counter) -> Result<usize, usize> {
+    changes.binary_search_by(|c| {
+        if c.id.counter > counter {
+            Ordering::Greater
+        } else if c.ctr_end() <= counter {
+            Ordering::Less
+        } else {
+            Ordering::Equal
+        }
+    })
 }
 
 mod mut_external_kv {
@@ -1944,7 +1949,7 @@ mod mut_external_kv {
                         counter_start < block.counter_range.1,
                         "Peer={} Block Counter Range={:?}, counter_start={}",
                         id.peer,
-                        &block.counter_range,
+                        block.counter_range,
                         counter_start
                     );
                     if counter_start > block.counter_range.0 {
@@ -2593,12 +2598,14 @@ impl ChangesBlock {
             .header
             .get()
             .expect("header should be initialized after ensure_header");
+        let block_err = |msg: &'static str| LoroError::DecodeError(msg.into());
         let peer = header.peer;
         let counter_range = (
             header.counter,
-            *header.counters.last().ok_or_else(|| {
-                LoroError::DecodeError("Decode block error: missing counters".into())
-            })?,
+            *header
+                .counters
+                .last()
+                .ok_or_else(|| block_err("Decode block error: missing counters"))?,
         );
         // `header.lamports` only stores the start lamport of each change (n entries),
         // while `header.counters` has n + 1 entries ending with the block's end counter.
@@ -2608,22 +2615,19 @@ impl ChangesBlock {
             .len()
             .checked_sub(2)
             .and_then(|i| header.counters.get(i))
-            .ok_or_else(|| LoroError::DecodeError("Decode block error: missing counters".into()))?;
+            .ok_or_else(|| block_err("Decode block error: missing counters"))?;
         let last_change_len = counter_range.1 - last_change_start;
         let lamport_range = (
-            *header.lamports.first().ok_or_else(|| {
-                LoroError::DecodeError("Decode block error: missing lamports".into())
-            })?,
+            *header
+                .lamports
+                .first()
+                .ok_or_else(|| block_err("Decode block error: missing lamports"))?,
             header
                 .lamports
                 .last()
-                .ok_or_else(|| {
-                    LoroError::DecodeError("Decode block error: missing lamports".into())
-                })?
+                .ok_or_else(|| block_err("Decode block error: missing lamports"))?
                 .checked_add(last_change_len as Lamport)
-                .ok_or_else(|| {
-                    LoroError::DecodeError("Decode block error: lamport overflow".into())
-                })?,
+                .ok_or_else(|| block_err("Decode block error: lamport overflow"))?,
         );
         // The decoded header owns its data, so it does not borrow the bytes being replaced.
         bytes.bytes = crate::utils::detach_small_kv_value(std::mem::take(&mut bytes.bytes));
@@ -2750,21 +2754,14 @@ impl ChangesBlock {
     }
 
     fn to_bytes(self: &mut Arc<Self>, a: &SharedArena) -> ChangesBlockBytes {
-        match &self.content {
-            ChangesBlockContent::Bytes(bytes) => bytes.clone(),
-            ChangesBlockContent::Both(_, bytes) => {
-                let bytes = bytes.clone();
-                let this = Arc::make_mut(self);
-                *this.content_mut() = ChangesBlockContent::Bytes(bytes.clone());
-                bytes
-            }
-            ChangesBlockContent::Changes(changes) => {
-                let bytes = ChangesBlockBytes::serialize(changes, a);
-                let this = Arc::make_mut(self);
-                *this.content_mut() = ChangesBlockContent::Bytes(bytes.clone());
-                bytes
-            }
-        }
+        let bytes = match &self.content {
+            ChangesBlockContent::Bytes(bytes) => return bytes.clone(),
+            ChangesBlockContent::Both(_, bytes) => bytes.clone(),
+            ChangesBlockContent::Changes(changes) => ChangesBlockBytes::serialize(changes, a),
+        };
+        let this = Arc::make_mut(self);
+        *this.content_mut() = ChangesBlockContent::Bytes(bytes.clone());
+        bytes
     }
 
     fn ensure_changes(self: &mut Arc<Self>, a: &SharedArena) -> LoroResult<()> {
@@ -2783,16 +2780,7 @@ impl ChangesBlock {
     }
 
     fn get_change_index_by_counter(&self, counter: Counter) -> Result<usize, usize> {
-        let changes = self.content.try_changes().unwrap();
-        changes.binary_search_by(|c| {
-            if c.id.counter > counter {
-                Ordering::Greater
-            } else if (c.id.counter + c.content_len() as Counter) <= counter {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        })
+        search_change_by_counter(self.content.try_changes().unwrap(), counter)
     }
 
     fn get_change_index_by_lamport_lte(&self, lamport: Lamport) -> Option<usize> {
@@ -2945,6 +2933,7 @@ impl ChangesBlockBytes {
 #[cfg(test)]
 mod test {
     use crate::cursor::PosType;
+    use crate::tests::{exchange, peer};
     use crate::{
         loro::ExportMode, oplog::convert_change_to_remote, state::TreeParentId, ListHandler,
         LoroDoc, MovableListHandler, TextHandler, TreeHandler,
@@ -2956,12 +2945,46 @@ mod test {
         PARSED_BYTES_RECOMPUTES.with(|n| n.get())
     }
 
+    fn doc_from_snapshot(snapshot: &[u8]) -> LoroDoc {
+        let doc = LoroDoc::new();
+        doc.import(snapshot).unwrap();
+        doc
+    }
+
+    fn doc_with_truncated_block(snapshot: &[u8], peer: PeerID) -> LoroDoc {
+        let doc = doc_from_snapshot(snapshot);
+        truncate_block(&doc.oplog().lock().change_store, ID::new(peer, 0));
+        doc
+    }
+
+    fn encode_oplog_and_end(doc: &LoroDoc) -> (Bytes, Counter) {
+        let oplog = doc.oplog().lock();
+        let end = oplog.vv().get(&1).copied().unwrap();
+        let bytes = oplog
+            .change_store
+            .encode_all(oplog.vv(), oplog.dag.frontiers());
+        (bytes, end)
+    }
+
+    fn kv_only_store_with_truncated_first_block() -> (ChangeStore, Counter) {
+        let (store, end, _) = kv_only_store_and_next_change();
+        truncate_block(&store, ID::new(1, 0));
+        (store, end)
+    }
+
+    fn assert_corrupt<T, E: std::fmt::Display>(res: Result<T, E>) {
+        let err = res.err().expect("expected corrupt block error");
+        assert!(
+            err.to_string().contains("cannot parse change block"),
+            "{err}"
+        );
+    }
+
     /// Statistics include the boxed payload of parsed ops, and only blocks whose
     /// content changed since the last statistics read are walked again.
     #[test]
     fn parsed_block_statistics_count_payloads_and_walk_only_changed_blocks() {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         for i in 0..8 {
             doc.get_map("m")
                 .insert("k", format!("{i:08}").repeat(8 * 1024).as_str())
@@ -3050,8 +3073,7 @@ mod test {
 
     #[test]
     fn identical_encoded_block_stays_lazy_and_dirty_cache_shadows_kv() {
-        let source = LoroDoc::new_auto_commit();
-        source.set_peer_id(1).unwrap();
+        let source = peer(1);
         source.set_change_merge_interval(-1);
         for _ in 0..40 {
             let text = source.get_text("t");
@@ -3099,20 +3121,15 @@ mod test {
 
     #[test]
     fn merged_cold_text_overlap_is_accepted_without_parsing_the_known_block() {
-        let history = LoroDoc::new_auto_commit();
-        history.set_peer_id(1).unwrap();
+        let history = peer(1);
         history.set_change_merge_interval(-1);
         for i in 0..40 {
             history.get_text("t").insert_unicode(i * 2, "a😀").unwrap();
             history.commit_then_renew();
         }
-        let target = LoroDoc::new_auto_commit();
-        target
-            .import(&history.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        let target = doc_from_snapshot(&history.export(ExportMode::Snapshot).unwrap());
 
-        let merged = LoroDoc::new_auto_commit();
-        merged.set_peer_id(1).unwrap();
+        let merged = peer(1);
         merged
             .get_text("t")
             .insert_unicode(0, &("a😀".repeat(40) + "Z"))
@@ -3152,8 +3169,7 @@ mod test {
 
     #[test]
     fn repeated_snapshot_updates_allocate_only_the_new_text_and_list_values() {
-        let source = LoroDoc::new_auto_commit();
-        source.set_peer_id(1).unwrap();
+        let source = peer(1);
         source.set_change_merge_interval(-1);
         for i in 0..40 {
             let text = source.get_text("t");
@@ -3162,10 +3178,7 @@ mod test {
             source.get_list("l").push(i).unwrap();
             source.commit_then_renew();
         }
-        let target = LoroDoc::new_auto_commit();
-        target
-            .import(&source.export(ExportMode::Snapshot).unwrap())
-            .unwrap();
+        let target = doc_from_snapshot(&source.export(ExportMode::Snapshot).unwrap());
         // Once local history is parsed, repeated snapshots must not allocate
         // another copy of any known strings, even with Unicode. List values
         // have no shared store: ops own them.
@@ -3200,8 +3213,7 @@ mod test {
         // ranges (empty for single-change blocks). The binary search in
         // `get_change_by_lamport_lte` then misclassified the block containing
         // the target lamport and looped forever.
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         // One big commit that splits into many blocks, with enough ops that
         // lamport lookups engage the binary search path
         // (lamport gap > MAX_BLOCK_SIZE * 8).
@@ -3211,14 +3223,7 @@ mod test {
         }
         doc.commit_then_renew();
 
-        let (bytes, end_counter) = {
-            let oplog = doc.oplog().lock();
-            let end = oplog.vv().get(&1).copied().unwrap();
-            let bytes = oplog
-                .change_store
-                .encode_all(oplog.vv(), oplog.dag.frontiers());
-            (bytes, end)
-        };
+        let (bytes, end_counter) = encode_oplog_and_end(&doc);
 
         let store = ChangeStore::new_for_test();
         let _ = store.import_all(bytes).unwrap();
@@ -3253,21 +3258,13 @@ mod test {
     /// Peer 1 history split into many blocks, encoded into a fresh store's KV only
     /// (nothing parsed into `mem_parsed_kv`), plus the change that comes next.
     fn kv_only_store_and_next_change() -> (ChangeStore, Counter, Change) {
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         for i in 0..100 {
             let text = doc.get_text(format!("t{i}").as_str());
             text.insert(0, &"x".repeat(30), PosType::Unicode).unwrap();
             doc.commit_then_renew();
         }
-        let (bytes, end) = {
-            let oplog = doc.oplog().lock();
-            let end = oplog.vv().get(&1).copied().unwrap();
-            let bytes = oplog
-                .change_store
-                .encode_all(oplog.vv(), oplog.dag.frontiers());
-            (bytes, end)
-        };
+        let (bytes, end) = encode_oplog_and_end(&doc);
         doc.get_text("t0").insert(0, "y", PosType::Unicode).unwrap();
         doc.commit_then_renew();
         let next = {
@@ -3377,18 +3374,10 @@ mod test {
             assert!(blocks
                 .iter()
                 .all(|(block, _, _)| block.counter_range.0 != broken.counter));
-            assert!(store
-                .corrupt_block_error()
-                .unwrap_err()
-                .to_string()
-                .contains("cannot parse change block"));
+            assert_corrupt(store.corrupt_block_error());
             // The legacy iterator also yields the healthy portions, without bounds asserts.
             assert!(store.iter_changes(span).count() > 0);
-            assert!(store
-                .try_iter_blocks(span)
-                .unwrap_err()
-                .to_string()
-                .contains("cannot parse change block"));
+            assert_corrupt(store.try_iter_blocks(span));
         }
     }
 
@@ -3410,8 +3399,7 @@ mod test {
 
     #[test]
     fn the_creator_resolver_reports_an_unparsable_block_instead_of_panicking() {
-        let (store, _, _) = kv_only_store_and_next_change();
-        truncate_block(&store, ID::new(1, 0));
+        let (store, _) = kv_only_store_with_truncated_first_block();
         let resolve = store.creator_resolver();
         assert!(store.corrupt_block_error().is_ok());
         assert_eq!(resolve(&store.arena, ID::new(1, 0)), CreatorOp::Corrupt);
@@ -3424,23 +3412,20 @@ mod test {
 
     #[test]
     fn every_reader_records_an_unparsable_block() {
-        let (store, end, _) = kv_only_store_and_next_change();
-        truncate_block(&store, ID::new(1, 0));
+        let (store, end) = kv_only_store_with_truncated_first_block();
         // Readers of the other blocks do not record anything.
         assert!(store.get_change(ID::new(1, end - 1)).is_some());
         assert!(store.corrupt_block_error().is_ok());
         assert!(store.get_change(ID::new(1, 0)).is_none());
         assert!(store.corrupt_block_error().is_err());
 
-        let (store, _, _) = kv_only_store_and_next_change();
-        truncate_block(&store, ID::new(1, 0));
+        let (store, _) = kv_only_store_with_truncated_first_block();
         let mut visited = 0;
         store.visit_all_changes(&mut |_| visited += 1);
         assert!(visited > 0);
         assert!(store.corrupt_block_error().is_err());
 
-        let (store, _, _) = kv_only_store_and_next_change();
-        truncate_block(&store, ID::new(1, 0));
+        let (store, _) = kv_only_store_with_truncated_first_block();
         assert!(store.get_change_by_lamport_lte(IdLp::new(1, 0)).is_none());
         assert!(store.corrupt_block_error().is_err());
     }
@@ -3450,8 +3435,7 @@ mod test {
     /// container (loro-dev/loro#1158), and that change is in a block that is not parsed at
     /// load. Returns the snapshot, the metadata id, and the peer that created the node.
     fn snapshot_with_a_container_only_the_history_knows() -> (Vec<u8>, ContainerID, PeerID) {
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
+        let a = peer(1);
         let tree = a.get_tree("tree");
         let parent = tree.create(TreeParentId::Root).unwrap();
         a.commit_then_renew();
@@ -3479,17 +3463,11 @@ mod test {
 
     #[test]
     fn a_doc_with_an_unparsable_block_neither_panics_nor_exports_partial_history() {
-        let (snapshot, meta, peer) = snapshot_with_a_container_only_the_history_knows();
-        let load = || {
-            let doc = LoroDoc::new();
-            doc.import(&snapshot).unwrap();
-            doc
-        };
+        let (snapshot, meta, peer_id) = snapshot_with_a_container_only_the_history_knows();
         // With the block intact, the lookup finds the container through the history.
-        assert!(load().has_container(&meta));
+        assert!(doc_from_snapshot(&snapshot).has_container(&meta));
 
-        let doc = load();
-        truncate_block(&doc.oplog().lock().change_store, ID::new(peer, 0));
+        let doc = doc_with_truncated_block(&snapshot, peer_id);
         let value = doc.get_deep_value();
         // The same lookup reaches the creator resolver, which used to panic under the state
         // lock. It now answers "not a container" and records the block.
@@ -3497,22 +3475,11 @@ mod test {
         assert_eq!(doc.get_deep_value(), value);
 
         // Entry points that return a `Result` refuse to work from the partial history.
-        let is_corrupt = |err: LoroError| {
-            assert!(
-                err.to_string().contains("cannot parse change block"),
-                "{err}"
-            );
-        };
-        is_corrupt(
-            doc.checkout(&Frontiers::from(ID::new(peer, 10)))
-                .unwrap_err(),
-        );
-        is_corrupt(
-            doc.diff(&Frontiers::from(ID::new(peer, 10)), &doc.oplog_frontiers())
-                .unwrap_err(),
-        );
-        is_corrupt(doc.import(&snapshot).unwrap_err());
-        is_corrupt(doc.fork_at(&doc.oplog_frontiers()).map(|_| ()).unwrap_err());
+        let mid = Frontiers::from(ID::new(peer_id, 10));
+        assert_corrupt(doc.checkout(&mid));
+        assert_corrupt(doc.diff(&mid, &doc.oplog_frontiers()));
+        assert_corrupt(doc.import(&snapshot));
+        assert_corrupt(doc.fork_at(&doc.oplog_frontiers()).map(|_| ()));
         assert!(doc.export(ExportMode::all_updates()).is_err());
         assert!(doc.export(ExportMode::Snapshot).is_err());
         assert!(LoroDoc::new().merge(&doc).is_err());
@@ -3521,15 +3488,13 @@ mod test {
 
     #[test]
     fn the_first_dag_reader_reports_unparsable_tree_history_without_changing_state() {
-        let (snapshot, _, peer) = snapshot_with_a_container_only_the_history_knows();
+        let (snapshot, _, peer_id) = snapshot_with_a_container_only_the_history_knows();
         for api in ["checkout", "diff", "revert", "frontiers", "travel", "cmp"] {
-            let doc = LoroDoc::new();
-            doc.import(&snapshot).unwrap();
-            truncate_block(&doc.oplog().lock().change_store, ID::new(peer, 0));
+            let doc = doc_with_truncated_block(&snapshot, peer_id);
             assert!(doc.oplog().lock().check_history_parsable().is_ok());
             let value = doc.get_deep_value();
             let state_frontiers = doc.state_frontiers();
-            let mid = Frontiers::from(ID::new(peer, 10));
+            let mid = Frontiers::from(ID::new(peer_id, 10));
             let result = match api {
                 "checkout" => doc.checkout(&mid).map_err(|err| err.to_string()),
                 "diff" => doc
@@ -3542,7 +3507,7 @@ mod test {
                     .map(|_| ())
                     .map_err(|err| err.to_string()),
                 "travel" => doc
-                    .travel_change_ancestors(&[ID::new(peer, 10)], &mut |_| {
+                    .travel_change_ancestors(&[ID::new(peer_id, 10)], &mut |_| {
                         std::ops::ControlFlow::Continue(())
                     })
                     .map_err(|err| err.to_string()),
@@ -3567,19 +3532,13 @@ mod test {
 
     #[test]
     fn a_detached_fork_records_unparsable_history_before_its_infallible_boundary_panics() {
-        let (snapshot, _, peer) = snapshot_with_a_container_only_the_history_knows();
-        let doc = LoroDoc::new();
-        doc.import(&snapshot).unwrap();
-        truncate_block(&doc.oplog().lock().change_store, ID::new(peer, 0));
+        let (snapshot, _, peer_id) = snapshot_with_a_container_only_the_history_knows();
+        let doc = doc_with_truncated_block(&snapshot, peer_id);
         let value = doc.get_deep_value();
         doc.detach();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.fork())).is_err());
         assert_eq!(doc.get_deep_value(), value);
-        assert!(doc
-            .checkout(&doc.oplog_frontiers())
-            .unwrap_err()
-            .to_string()
-            .contains("cannot parse change block"));
+        assert_corrupt(doc.checkout(&doc.oplog_frontiers()));
     }
 
     #[test]
@@ -3590,8 +3549,7 @@ mod test {
         // here: with a block that is really broken, these calls can still panic when the DAG
         // needs a node of that block, as they did before the failure was recorded at all.
         let (snapshot, _, _) = snapshot_with_a_container_only_the_history_knows();
-        let doc = LoroDoc::new();
-        doc.import(&snapshot).unwrap();
+        let doc = doc_from_snapshot(&snapshot);
         doc.set_peer_id(9).unwrap();
         doc.start_auto_commit();
         let undo = crate::UndoManager::new(&doc);
@@ -3626,15 +3584,9 @@ mod test {
     fn an_export_that_finds_an_unparsable_block_fails_instead_of_skipping_it() {
         // Nothing has recorded the block yet, so the export starts; it must not return
         // updates that silently leave the block's changes out.
-        let (snapshot, _, peer) = snapshot_with_a_container_only_the_history_knows();
-        let doc = LoroDoc::new();
-        doc.import(&snapshot).unwrap();
-        truncate_block(&doc.oplog().lock().change_store, ID::new(peer, 0));
-        let err = doc.export(ExportMode::all_updates()).unwrap_err();
-        assert!(
-            err.to_string().contains("cannot parse change block"),
-            "{err}"
-        );
+        let (snapshot, _, peer_id) = snapshot_with_a_container_only_the_history_knows();
+        let doc = doc_with_truncated_block(&snapshot, peer_id);
+        assert_corrupt(doc.export(ExportMode::all_updates()));
     }
 
     #[test]
@@ -3662,8 +3614,7 @@ mod test {
         // truncates back to it. Appends both push changes and merge ops into the last
         // change, so the restored store must encode exactly like one that never saw
         // the rolled-back changes.
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         // Keep the commits as separate changes; the store below merges them itself.
         doc.set_change_merge_interval(-1);
         let text = doc.get_text("t");
@@ -3727,8 +3678,7 @@ mod test {
         // used to scan only the external kv store. Local changes may exist
         // solely in `mem_parsed_kv` before any flush, so a lookup targeting a
         // lamport gap incorrectly returned `None`.
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let text = doc.get_text("t");
         text.insert(0, &"x".repeat(500), PosType::Unicode).unwrap();
         doc.commit_then_renew();
@@ -3736,8 +3686,7 @@ mod test {
         // An independent large change from peer 2 pushes peer 1's next
         // lamport far above its first change (gap > MAX_BLOCK_SIZE * 8, so
         // lookups below engage the binary search path).
-        let doc2 = LoroDoc::new_auto_commit();
-        doc2.set_peer_id(2).unwrap();
+        let doc2 = peer(2);
         let text2 = doc2.get_text("t2");
         text2
             .insert(0, &"y".repeat(3000), PosType::Unicode)
@@ -3841,17 +3790,8 @@ mod test {
             movable_list.mov(0, 1)?;
         }
 
-        // Sync B's changes to A
-        let b_changes = doc_b
-            .export(ExportMode::updates(&doc_a.oplog_vv()))
-            .unwrap();
-        doc_a.import(&b_changes)?;
-
-        // Sync C's changes to A
-        let c_changes = doc_c
-            .export(ExportMode::updates(&doc_a.oplog_vv()))
-            .unwrap();
-        doc_a.import(&c_changes)?;
+        exchange(&doc_a, &doc_b);
+        exchange(&doc_a, &doc_c);
 
         test_encode_decode(doc_a);
         Ok(())

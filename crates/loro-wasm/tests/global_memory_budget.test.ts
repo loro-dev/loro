@@ -12,8 +12,8 @@ import {
   tryReclaimGlobalToBudget,
   type GlobalMemoryBudget,
   type GlobalMemoryStats,
-  type MemoryLimitKind,
 } from "../bundler/index";
+import { expectMemoryLimitError, makeDoc } from "./helpers";
 
 // A file URL: Node rejects an absolute Windows path as a module specifier.
 const NODEJS_ENTRY = pathToFileURL(
@@ -22,6 +22,16 @@ const NODEJS_ENTRY = pathToFileURL(
     "../nodejs/index.js",
   ),
 ).href;
+const NODEJS_MEM_IMPORTS = `import { LoroDoc, setGlobalMemoryBudget, globalMemoryStats } from ${JSON.stringify(NODEJS_ENTRY)};`;
+
+function growLinearMemoryWithTransientDoc() {
+  const transient = new LoroDoc();
+  const transientText = transient.getText("large");
+  transientText.insert(0, "x".repeat(8 * 1024 * 1024));
+  transient.commit();
+  transientText.free();
+  transient.free();
+}
 
 function runNodeScriptJson<T = any>(
   script: string,
@@ -41,26 +51,6 @@ function runNodeScriptJson<T = any>(
   const line = res.stdout.split("\n").find((l) => l.startsWith(prefix));
   expect(line, opts.label).toBeDefined();
   return JSON.parse(line!.slice(prefix.length).trim()) as T;
-}
-
-function expectGlobalLimitError(
-  fn: () => void,
-  expectedKind: MemoryLimitKind = "GlobalBudget",
-) {
-  let caught: any;
-  try {
-    fn();
-  } catch (e) {
-    caught = e;
-  }
-  expect(caught).toBeInstanceOf(Error);
-  expect(caught.name).toBe("MemoryLimitExceededError");
-  expect(caught.code).toBe("MemoryLimitExceeded");
-  expect(caught.kind).toBe(expectedKind);
-  expect(typeof caught.usedBytes).toBe("number");
-  expect(typeof caught.limitBytes).toBe("number");
-  expect(caught.usedBytes).toBeGreaterThan(caught.limitBytes);
-  return caught;
 }
 
 afterEach(() => {
@@ -113,8 +103,7 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
     const docs: LoroDoc[] = [];
     const expected: unknown[] = [];
     for (let i = 0; i < 6; i++) {
-      const src = new LoroDoc();
-      src.setPeerId(i + 1);
+      const src = makeDoc(i + 1);
       for (let k = 0; k < 20; k++) {
         const m = src.getMap(`m_${k}`);
         m.set("payload", `d${i}_${k}_` + "x".repeat(512));
@@ -124,8 +113,7 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
       const snap = src.export({ mode: "snapshot" });
       src.free();
 
-      const d = new LoroDoc();
-      d.setPeerId(100 + i);
+      const d = makeDoc(100 + i);
       d.import(snap);
       for (let k = 0; k < 20; k++) {
         const m = d.getMap(`m_${k}`);
@@ -158,15 +146,13 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
   });
 
   it("rejects oversized Uint8Array before copying into WASM heap and rolls back oversized tryCommit/importBatch", () => {
-    const idle = new LoroDoc();
-    idle.setPeerId(1);
+    const idle = makeDoc(1);
     const idleText = idle.getText("t");
     idleText.insert(0, "p".repeat(16 * 1024));
     idleText.free();
     idle.commit();
 
-    const active = new LoroDoc();
-    active.setPeerId(2);
+    const active = makeDoc(2);
     const activeRoot = active.getMap("root");
     activeRoot.set("k", "v");
     active.commit();
@@ -186,23 +172,19 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
       return chars.join("");
     };
 
-    const s1 = new LoroDoc();
-    s1.setPeerId(101);
-    const s1t = s1.getText("t1");
-    s1t.insert(0, pseudoRandom(1, 24 * 1024));
-    s1t.free();
-    s1.commit();
-    const u1 = s1.export({ mode: "update" });
-    s1.free();
+    const makeTextUpdate = (peerId: number, key: string, seed: number) => {
+      const s = makeDoc(peerId);
+      const st = s.getText(key);
+      st.insert(0, pseudoRandom(seed, 24 * 1024));
+      st.free();
+      s.commit();
+      const bytes = s.export({ mode: "update" });
+      s.free();
+      return bytes;
+    };
 
-    const s2 = new LoroDoc();
-    s2.setPeerId(102);
-    const s2t = s2.getText("t2");
-    s2t.insert(0, pseudoRandom(2, 24 * 1024));
-    s2t.free();
-    s2.commit();
-    const u2 = s2.export({ mode: "update" });
-    s2.free();
+    const u1 = makeTextUpdate(101, "t1", 1);
+    const u2 = makeTextUpdate(102, "t2", 2);
 
     reclaimGlobalMemory();
     const base = globalMemoryStats();
@@ -216,15 +198,14 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
 
     // 1) Giant 8 MiB Uint8Array is rejected BEFORE allocating/growing WASM linear memory!
     const giant = new Uint8Array(8 * 1024 * 1024);
-    expectGlobalLimitError(() => active.import(giant), "GlobalBudget");
+    expectMemoryLimitError(() => active.import(giant), "GlobalBudget");
     expect(globalMemoryStats().wasmLinearMemoryBytes).toBe(linearBeforeGiant);
     expect(events).toBe(0);
 
     // 1b) With only maxHeapBytes set and headroom between 1x and 3x of an ASCII string
     // (100 KiB ASCII with 256 KiB headroom), LoroText.insert must NOT be falsely rejected
     // by a 3x worst-case UTF-8 preflight estimate.
-    const fitDoc = new LoroDoc();
-    fitDoc.setPeerId(77);
+    const fitDoc = makeDoc(77);
     const fitText = fitDoc.getText("fit");
     fitText.insert(0, "A".repeat(100 * 1024));
     expect(fitText.length).toBe(100 * 1024);
@@ -236,7 +217,7 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
     const bigText = active.getText("big");
     bigText.insert(0, "Z".repeat(512 * 1024));
     bigText.free();
-    expectGlobalLimitError(() => active.tryCommit(), "GlobalBudget");
+    expectMemoryLimitError(() => active.tryCommit(), "GlobalBudget");
     expect(active.toJSON()).toStrictEqual(snapBefore);
     expect(events).toBe(0);
 
@@ -248,7 +229,7 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
       highWatermarkBytes: tightBase.allocatedHeapBytes + 2 * 1024,
       targetWatermarkBytes: tightBase.allocatedHeapBytes,
     });
-    expectGlobalLimitError(() => active.importBatch([u1, u2]), "GlobalBudget");
+    expectMemoryLimitError(() => active.importBatch([u1, u2]), "GlobalBudget");
     expect(active.toJSON()).toStrictEqual(snapBefore);
 
     const perBlobRejectDetail = active.importBatchDetailed([u1, u2]);
@@ -294,7 +275,7 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
 
     // Tight ceiling makes tryReclaimGlobalToBudget fail cleanly.
     setGlobalMemoryBudget({ maxHeapBytes: 128 });
-    expectGlobalLimitError(() => tryReclaimGlobalToBudget(), "GlobalBudget");
+    expectMemoryLimitError(() => tryReclaimGlobalToBudget(), "GlobalBudget");
     unsub();
     activeRoot.free();
     active.free();
@@ -311,11 +292,7 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
     }
 
     const script = `
-      import {
-        LoroDoc,
-        setGlobalMemoryBudget,
-        globalMemoryStats,
-      } from ${JSON.stringify(NODEJS_ENTRY)};
+      ${NODEJS_MEM_IMPORTS}
 
       // Durable Object style guard inside a 64 MiB WASM hard ceiling (1024 pages).
       setGlobalMemoryBudget({
@@ -411,12 +388,7 @@ describe("Global WASM MemoryBudget & GlobalMemoryStats", () => {
 });
 
 it("does not repeatedly demote idle state after WASM pages stay high but heap is free", () => {
-  const transient = new LoroDoc();
-  const transientText = transient.getText("large");
-  transientText.insert(0, "x".repeat(8 * 1024 * 1024));
-  transient.commit();
-  transientText.free();
-  transient.free();
+  growLinearMemoryWithTransientDoc();
   const stats = globalMemoryStats();
   const linearLimit = Math.ceil(stats.wasmLinearMemoryBytes * 1.1);
   expect(stats.allocatedHeapBytes).toBeLessThan(linearLimit * 0.7);
@@ -445,12 +417,7 @@ it("does not repeatedly demote idle state after WASM pages stay high but heap is
 });
 
 it("tryReclaimGlobalToBudget accepts grown pages once the heap fits, and reports the pages", () => {
-  const transient = new LoroDoc();
-  const transientText = transient.getText("large");
-  transientText.insert(0, "x".repeat(8 * 1024 * 1024));
-  transient.commit();
-  transientText.free();
-  transient.free();
+  growLinearMemoryWithTransientDoc();
   const stats = globalMemoryStats();
   // Below the pages already allocated, but with room for the live heap.
   const linearLimit = stats.wasmLinearMemoryBytes - 65536;
@@ -473,11 +440,7 @@ it("tryReclaimGlobalToBudget accepts grown pages once the heap fits, and reports
 
 it("read-only toJSON fallback on large plain arrays does not blow WASM linear memory budget for subsequent tryCommit", () => {
   const parsed = runNodeScriptJson(`
-    import {
-      LoroDoc,
-      setGlobalMemoryBudget,
-      globalMemoryStats,
-    } from ${JSON.stringify(NODEJS_ENTRY)};
+    ${NODEJS_MEM_IMPORTS}
 
     const doc = new LoroDoc();
     const map = doc.getMap("m");
@@ -533,11 +496,7 @@ it("read-only toJSON on heavily escaped long strings and mixed object+scalar arr
   ] as const) {
     const parsed = runNodeScriptJson(
       `
-      import {
-        LoroDoc,
-        setGlobalMemoryBudget,
-        globalMemoryStats,
-      } from ${JSON.stringify(NODEJS_ENTRY)};
+      ${NODEJS_MEM_IMPORTS}
 
       const doc = new LoroDoc();
       const map = doc.getMap("m");
@@ -692,11 +651,7 @@ it("read-only doc.toJSON on cold snapshot loaded in a fresh process stays within
     runNodeScriptJson(
       `
       import fs from "node:fs";
-      import {
-        LoroDoc,
-        setGlobalMemoryBudget,
-        globalMemoryStats,
-      } from ${JSON.stringify(NODEJS_ENTRY)};
+      ${NODEJS_MEM_IMPORTS}
 
       const snapPath = ${JSON.stringify(snapPath)};
       const snap = new Uint8Array(fs.readFileSync(snapPath));

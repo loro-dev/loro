@@ -35,8 +35,8 @@ use crate::version::{Frontiers, ImVersionVector, VersionVector};
 use crate::LoroError;
 use change_store::{BlockOpRef, ChangeStoreRollback};
 use loro_common::{ContainerType, HasIdSpan, IdLp, IdSpan, TreeID};
-use rle::{HasLength, RleVec, Sliceable};
 use loro_common::{FxHashMap, FxHashSet};
+use rle::{HasLength, RleVec, Sliceable};
 
 pub use self::loro_dag::{AppDag, AppDagNode, FrontiersNotIncluded};
 pub(crate) use change_store::{encode_change_block, encode_single_op_update};
@@ -707,14 +707,9 @@ impl OpLog {
             return;
         };
         state.forget_parent_link_caches_after_failed_import();
-
-        // Also rolls back the arena; see `ChangeStore::rollback_import`.
         self.change_store
             .rollback_import(rollback.change_store, rollback.arena);
-        self.dag.rollback_import();
-        rollback.pending.rollback(&mut self.pending_changes);
-        self.history_cache.lock().free_all();
-        self.refresh_visible_op_count();
+        self.finish_rollback_tail(rollback.pending);
     }
 
     /// [`Self::rollback_import`] without the arena rollback, for a scope that only inserted a
@@ -725,11 +720,14 @@ impl OpLog {
         let Some(rollback) = self.import_rollback.take() else {
             return;
         };
-
         self.change_store
             .rollback_import_keeping_arena(rollback.change_store);
+        self.finish_rollback_tail(rollback.pending);
+    }
+
+    fn finish_rollback_tail(&mut self, pending: pending_changes::PendingChangesRollback) {
         self.dag.rollback_import();
-        rollback.pending.rollback(&mut self.pending_changes);
+        pending.rollback(&mut self.pending_changes);
         self.history_cache.lock().free_all();
         self.refresh_visible_op_count();
     }

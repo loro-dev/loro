@@ -47,17 +47,6 @@ impl GapBuffer {
         }
     }
 
-    #[allow(unused)]
-    pub fn push(&mut self, value: u8) -> Result<(), ()> {
-        if self.gap_len == 0 {
-            return Err(());
-        }
-        self.buffer[self.gap_start as usize] = value;
-        self.gap_start += 1;
-        self.gap_len -= 1;
-        Ok(())
-    }
-
     #[inline(always)]
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), ()> {
         self.insert_bytes(self.len(), bytes)
@@ -94,19 +83,9 @@ impl GapBuffer {
     }
 
     pub fn delete(&mut self, range: impl RangeBounds<usize>) {
-        let mut start = match range.start_bound() {
-            std::ops::Bound::Included(x) => *x,
-            std::ops::Bound::Excluded(x) => x + 1,
-            std::ops::Bound::Unbounded => 0,
-        };
-        let mut end = match range.end_bound() {
-            std::ops::Bound::Included(x) => x + 1,
-            std::ops::Bound::Excluded(x) => *x,
-            std::ops::Bound::Unbounded => self.len(),
-        };
-
-        end = end.min(self.len());
-        start = start.min(self.len()).min(end);
+        let range = crate::rle::resolve_range_bounds(range, self.len());
+        let end = range.end.min(self.len());
+        let start = range.start.min(end);
         if start == end {
             return;
         }
@@ -134,7 +113,7 @@ impl GapBuffer {
         )
     }
 
-    #[allow(unused)]
+    #[cfg(test)]
     pub fn to_vec(&self) -> Vec<u8> {
         let mut vec = Vec::with_capacity(self.len());
         let (left, right) = self.as_bytes();
@@ -189,16 +168,7 @@ impl Sliceable for GapBuffer {
     where
         Self: Sized,
     {
-        let start = match range.start_bound() {
-            std::ops::Bound::Included(x) => *x,
-            std::ops::Bound::Excluded(x) => x + 1,
-            std::ops::Bound::Unbounded => 0,
-        };
-        let end = match range.end_bound() {
-            std::ops::Bound::Included(x) => x + 1,
-            std::ops::Bound::Excluded(x) => *x,
-            std::ops::Bound::Unbounded => self.len(),
-        };
+        let Range { start, end } = crate::rle::resolve_range_bounds(range, self.len());
 
         self.delete(end..);
         self.delete(..start);

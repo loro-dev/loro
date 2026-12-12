@@ -11,9 +11,7 @@ use wasm_bindgen::JsValue;
 
 use super::{
     map_entry_child_cid,
-    walker::{
-        walk_js_plain, walk_snapshot_container, walk_snapshot_doc_roots, ContainerData,
-    },
+    walker::{walk_js_plain, walk_snapshot_container, walk_snapshot_doc_roots, ContainerData},
     ScalarRef,
 };
 use crate::JsResult;

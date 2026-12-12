@@ -40,11 +40,6 @@ impl<Attr: DeltaAttr> TextDelta<Attr> {
             return self;
         }
 
-        if s.len() <= MAX_STRING_SIZE {
-            self.push_insert(TextChunk(ArrayString::from(s).unwrap()), attr);
-            return self;
-        }
-
         for chunk in TextChunk::from_long_str(s) {
             self.push_insert(chunk, attr.clone());
         }

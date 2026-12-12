@@ -1,35 +1,26 @@
-import { readFileSync } from "node:fs";
-
 import { describe, expect, test } from "vitest";
 
 import { LoroDoc, type Delta, type JsonSchema } from "../src/index";
 import { applyDelta, normalizeDelta } from "./support/richtext-differential";
-import { loadRustReference, type RustReference } from "./support/rust-reference";
+import {
+  createFixtureLoader,
+  exchangeUpdates,
+  getRuntimeCases,
+  makeDoc,
+  makePeers,
+} from "./support/test-utils";
 
-const fixture = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(new URL(`./fixtures/rust/${name}`, import.meta.url)));
-
-function doc(peer: number): LoroDoc {
-  const created = new LoroDoc();
-  created.setPeerId(peer);
-  return created;
-}
-
-function sync(from: LoroDoc, to: LoroDoc): void {
-  to.import(from.export({ mode: "update" }));
-}
+const fixtures = createFixtureLoader(import.meta.url);
+const fixture = (name: string): Uint8Array => fixtures.bytes(`./fixtures/rust/${name}`);
 
 describe("text interoperability with Rust", () => {
   test("applies a remote delete by its position, like Rust's tracker", () => {
     // Rust's WASM build recorded `start_id` 0@7 for a delete of a, 😀, x: it
     // advanced the ID by the UTF-16 length of 😀, so the recorded IDs name b
     // instead of x. Rust applies the delete by position and keeps "b".
-    const { text, updates } = JSON.parse(
-      readFileSync(
-        new URL("./fixtures/rust/text-delete-positions.json", import.meta.url),
-        "utf8",
-      ),
-    ) as { text: string; updates: JsonSchema };
+    const { text, updates } = fixtures.json<{ text: string; updates: JsonSchema }>(
+      "./fixtures/rust/text-delete-positions.json",
+    );
     expect(text).toBe("b");
 
     const fromJson = new LoroDoc();
@@ -42,25 +33,23 @@ describe("text interoperability with Rust", () => {
   });
 
   test("orders a concurrent insert before a later sibling subtree", () => {
-    const peer1 = doc(1);
-    const peer2 = doc(2);
-    const peer3 = doc(3);
+    const [peer1, peer2, peer3] = makePeers(1, 2, 3);
     peer2.getText("t").insert(0, "9");
     peer2.commit();
     peer1.getText("t").insert(0, "b");
     peer1.commit();
-    sync(peer1, peer2);
+    exchangeUpdates(peer1, peer2);
     expect(peer2.getText("t").toString()).toBe("b9");
     peer2.getText("t").insert(1, "é");
     peer2.commit();
-    sync(peer1, peer3);
+    exchangeUpdates(peer1, peer3);
     peer3.getText("t").insert(1, "a");
     peer3.commit();
 
     // "a" follows b and é (b's subtree) but precedes 9, which is not in it.
     for (const target of [peer1, peer2, peer3]) {
       for (const source of [peer1, peer2, peer3]) {
-        if (source !== target) sync(source, target);
+        if (source !== target) exchangeUpdates(source, target);
       }
       expect(target.getText("t").toString()).toBe("béa9");
     }
@@ -84,7 +73,7 @@ describe("text interoperability with Rust", () => {
       ];
       p2.getText("t").insert(0, "a".repeat(100));
       p2.commit();
-      sync(p2, p4);
+      exchangeUpdates(p2, p4);
       p2.getText("t").insert(50, "B".repeat(40));
       p2.commit();
       p4.getText("t").insert(80, "c".repeat(30));
@@ -93,18 +82,17 @@ describe("text interoperability with Rust", () => {
       p1.commit();
       p3.getText("t").insert(0, "z");
       p3.commit();
-      for (const source of [p2, p4, p1, p3]) sync(source, target);
+      for (const source of [p2, p4, p1, p3]) exchangeUpdates(source, target);
       return target.getText("t").toString();
     };
     const expected = `ya${"a".repeat(49)}${"B".repeat(40)}${"a".repeat(30)}${"c".repeat(30)}${"a".repeat(20)}z`;
-    expect(scenario({ LoroDoc })).toBe(expected);
-    // The same edits in Rust, when its WASM build is available.
-    const rust: RustReference | undefined = loadRustReference();
-    expect(rust === undefined ? expected : scenario(rust)).toBe(expected);
+    for (const [, runtime] of getRuntimeCases()) {
+      expect(scenario(runtime)).toBe(expected);
+    }
   });
 
   test("writes multi-run deletes last run first, like Rust", () => {
-    const owner = doc(1);
+    const owner = makeDoc(1);
     const text = owner.getText("t");
     text.insert(0, "abcd");
     text.insert(2, "X");
@@ -125,7 +113,7 @@ describe("text interoperability with Rust", () => {
   });
 
   test("merges consecutive text inserts in a transaction, like Rust", () => {
-    const owner = doc(1);
+    const owner = makeDoc(1);
     const text = owner.getText("t");
     text.insert(0, "中文");
     owner.commit();
@@ -142,17 +130,16 @@ describe("text interoperability with Rust", () => {
   });
 
   test("checkout events restore an element deleted twice only once", () => {
-    const peer1 = doc(1);
-    const peer2 = doc(2);
+    const [peer1, peer2] = makePeers(1, 2);
     peer2.getText("t").insert(0, "中文");
     peer2.commit();
     const base = peer2.frontiers();
-    sync(peer2, peer1);
+    exchangeUpdates(peer2, peer1);
     peer2.getText("t").delete(0, 2);
     peer2.commit();
     peer1.getText("t").delete(1, 1);
     peer1.commit();
-    sync(peer2, peer1);
+    exchangeUpdates(peer2, peer1);
     peer1.getText("t").insert(0, "xyz");
     peer1.commit();
 
@@ -172,7 +159,7 @@ describe("text interoperability with Rust", () => {
   });
 
   test("text cursors follow Rust's position semantics", () => {
-    const owner = doc(1);
+    const owner = makeDoc(1);
     const text = owner.getText("t");
     const empty = text.getCursor(0, 0)!;
     expect(empty.pos()).toBeUndefined();

@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import { describe, expect, test } from "vitest";
 
 import {
@@ -10,9 +8,16 @@ import {
   type TreeStateSnapshot,
 } from "../src/codec/index";
 import { LoroDoc } from "../src/index";
+import { createFixtureLoader, makePeers } from "./support/test-utils";
 
-const fixture = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(new URL(`./fixtures/rust/${name}`, import.meta.url)));
+const fixtures = createFixtureLoader(import.meta.url);
+const fixture = (name: string): Uint8Array => fixtures.bytes(`./fixtures/rust/${name}`);
+
+function importDoc(bytes: Uint8Array): LoroDoc {
+  const doc = new LoroDoc();
+  doc.import(bytes);
+  return doc;
+}
 
 function treeStates(stateBytes: Uint8Array): TreeStateSnapshot[] {
   const store = decodeStateSnapshotStore(stateBytes);
@@ -68,8 +73,7 @@ function buildMovedTree(): {
   doc: LoroDoc;
   shallowRoot: ReturnType<LoroDoc["frontiers"]>;
 } {
-  const left = new LoroDoc();
-  left.setPeerId(5);
+  const [left, right] = makePeers(5, 6);
   const tree = left.getTree("tree");
   const root = tree.createNode();
   root.data.set("title", "root");
@@ -83,8 +87,6 @@ function buildMovedTree(): {
   left.commit();
   const base = left.oplogVersion();
 
-  const right = new LoroDoc();
-  right.setPeerId(6);
   right.import(left.export({ mode: "update" }));
   right.getTree("tree").move(third.id, root.id, 0);
   right.getTree("tree").delete(first.id);
@@ -103,8 +105,7 @@ function buildMovedTree(): {
 describe("tree state snapshots", () => {
   test("re-encode Rust tree state field-for-field", () => {
     const rust = fixture("snapshot.blob");
-    const doc = new LoroDoc();
-    doc.import(rust);
+    const doc = importDoc(rust);
     const expected = treeStates(decodeFastSnapshot(rust).state);
     expect(expected.length).toBeGreaterThan(0);
     expect(
@@ -139,8 +140,7 @@ describe("tree state snapshots", () => {
     }
 
     for (const bytes of [snapshot, shallow]) {
-      const imported = new LoroDoc();
-      imported.import(bytes);
+      const imported = importDoc(bytes);
       expect(imported.toJSON()).toEqual(doc.toJSON());
       expect(lastMoveIds(imported)).toEqual(moveIds);
     }
@@ -148,8 +148,7 @@ describe("tree state snapshots", () => {
 
   test("keep the committed Rust interop fixture in sync", () => {
     const { doc, shallowRoot } = buildMovedTree();
-    const fromFixture = new LoroDoc();
-    fromFixture.import(fixture("tree-move-updates.ts.blob"));
+    const fromFixture = importDoc(fixture("tree-move-updates.ts.blob"));
     expect(fromFixture.toJSON()).toEqual(doc.toJSON());
     expect(
       treeStates(decodeFastSnapshot(fixture("tree-move-snapshot.ts.blob")).state),

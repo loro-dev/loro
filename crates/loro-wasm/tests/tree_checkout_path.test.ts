@@ -1,30 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { LoroDoc } from "../bundler/index";
+import { applyUpdate, makeDoc, makePeerDocs } from "./helpers";
 
 // Repros from the loro.js differential fuzz (loro-dev/loro#1141). See
 // context/tree-checkout-window.md.
 
-function docWithPeer(peer: bigint): LoroDoc {
-  const doc = new LoroDoc();
-  doc.setPeerId(peer);
-  return doc;
-}
-
 function merged(docs: LoroDoc[]): LoroDoc {
   const doc = new LoroDoc();
-  for (const d of docs) doc.import(d.export({ mode: "update" }));
+  for (const d of docs) applyUpdate(d, doc, null);
   return doc;
 }
 
 describe("tree checkout path", () => {
   it("does not panic on a checkout sequence with a subscriber", () => {
-    const p1 = docWithPeer(1n);
+    const p1 = makeDoc(1n);
     p1.getList("l").insert(0, "x");
     const a = p1.getTree("tr").createNode();
     const b = p1.getTree("tr").createNode(a.id);
     p1.commit();
 
-    const p3 = docWithPeer(3n);
+    const p3 = makeDoc(3n);
     p3.import(
       p1.export({
         mode: "updates-in-range",
@@ -34,16 +29,16 @@ describe("tree checkout path", () => {
     p3.getList("l").insert(0, "y");
     p3.commit();
 
-    const p2 = docWithPeer(2n);
-    p2.import(p3.export({ mode: "update" }));
+    const p2 = makeDoc(2n);
+    applyUpdate(p3, p2, null);
     p2.getCounter("c").increment(1);
     p2.commit();
 
-    p3.import(p2.export({ mode: "update" }));
+    applyUpdate(p2, p3, null);
     p3.getMap("m").set("k", 1);
     p3.commit();
 
-    p2.import(p1.export({ mode: "update" }));
+    applyUpdate(p1, p2, null);
     p2.getTree("tr").getNodeByID(b.id)!.data.set("k", true);
     p2.commit();
 
@@ -65,22 +60,22 @@ describe("tree checkout path", () => {
   });
 
   it("removes a node when checking out a concurrent version without its creation", () => {
-    const [p1, p2, p3] = [1n, 2n, 3n].map(docWithPeer);
+    const [p1, p2, p3] = makePeerDocs(3);
     p1.getCounter("c").increment(1);
     p1.commit(); // 0@1
-    p3.import(p1.export({ mode: "update" }));
+    applyUpdate(p1, p3, null);
     p3.getTree("tr").createNode();
     p3.commit(); // 0@3, deps 0@1
     p2.getList("l").insert(0, 1);
     p2.getList("l").delete(0, 1);
     p2.commit(); // 0@2..1@2
-    p2.import(p1.export({ mode: "update" }));
+    applyUpdate(p1, p2, null);
     p2.getCounter("c").increment(1);
     p2.commit(); // 2@2, deps [0@1, 1@2]
-    p1.import(p2.export({ mode: "update" }));
+    applyUpdate(p2, p1, null);
     p1.getMap("m").set("k", 1);
     p1.commit(); // 1@1, deps 2@2
-    p2.import(p3.export({ mode: "update" }));
+    applyUpdate(p3, p2, null);
     p2.getText("t").insert(0, "x");
     p2.commit(); // 3@2, deps [2@2, 0@3]
 
@@ -100,7 +95,7 @@ describe("tree checkout path", () => {
 
 describe("tree checkout between old versions", () => {
   it("matches a direct checkout after scrubbing back and forth", () => {
-    const doc = docWithPeer(1n);
+    const doc = makeDoc(1n);
     const tree = doc.getTree("tree");
     const nodes = Array.from({ length: 30 }, () => tree.createNode().id);
     doc.commit();
@@ -126,7 +121,7 @@ describe("tree checkout between old versions", () => {
     ]);
     const expected = versions.map((v) => {
       const fresh = new LoroDoc();
-      fresh.import(doc.export({ mode: "update" }));
+      applyUpdate(doc, fresh, null);
       fresh.checkout(v);
       return fresh.getTree("tree").toJSON();
     });

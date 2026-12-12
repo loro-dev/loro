@@ -5,7 +5,9 @@ use loro_internal::{
 };
 
 use super::{
-    walker::{walk_budgeted_container, walk_budgeted_doc_roots, walk_budgeted_plain, ContainerData},
+    walker::{
+        walk_budgeted_container, walk_budgeted_doc_roots, walk_budgeted_plain, ContainerData,
+    },
     ScalarRef,
 };
 

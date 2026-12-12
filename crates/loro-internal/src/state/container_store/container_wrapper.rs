@@ -203,6 +203,15 @@ impl LazyDecodedValue {
         }
     }
 
+    fn ordered_map_to_loro_value(ordered: &OrderedMap<String, LoroValue>) -> LoroValue {
+        LoroValue::Map(
+            ordered
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<loro_common::LoroMapValue>(),
+        )
+    }
+
     fn to_loro_value(&self) -> LoroValue {
         match &self.kind {
             LazyDecodedValueKind::Value(value) | LazyDecodedValueKind::Text { value, .. } => {
@@ -212,12 +221,7 @@ impl LazyDecodedValue {
                 let mut initialized = false;
                 let v = value.get_or_init(|| {
                     initialized = true;
-                    LoroValue::Map(
-                        ordered
-                            .iter()
-                            .map(|(key, value)| (key.clone(), value.clone()))
-                            .collect::<loro_common::LoroMapValue>(),
-                    )
+                    Self::ordered_map_to_loro_value(ordered)
                 });
                 if initialized {
                     self.cached_bytes
@@ -233,16 +237,10 @@ impl LazyDecodedValue {
             LazyDecodedValueKind::Value(value) | LazyDecodedValueKind::Text { value, .. } => {
                 value.clone()
             }
-            LazyDecodedValueKind::Map { ordered, value } => {
-                value.get().cloned().unwrap_or_else(|| {
-                    LoroValue::Map(
-                        ordered
-                            .iter()
-                            .map(|(key, value)| (key.clone(), value.clone()))
-                            .collect::<loro_common::LoroMapValue>(),
-                    )
-                })
-            }
+            LazyDecodedValueKind::Map { ordered, value } => value
+                .get()
+                .cloned()
+                .unwrap_or_else(|| Self::ordered_map_to_loro_value(ordered)),
         }
     }
 
@@ -659,11 +657,6 @@ impl ContainerWrapper {
         Ok(Self::decode_header(bytes)?.parent)
     }
 
-    #[allow(unused)]
-    pub fn decode_parent(b: &[u8]) -> Option<ContainerID> {
-        Self::decode_header(b).unwrap().parent
-    }
-
     pub fn new_from_bytes(bytes: Bytes) -> Self {
         Self::try_new_from_bytes(bytes).unwrap()
     }
@@ -993,7 +986,6 @@ impl ContainerWrapper {
         self.flushed = flushed;
     }
 
-    #[allow(unused)]
     pub(crate) fn parent(&self) -> Option<&ContainerID> {
         self.parent.as_ref()
     }

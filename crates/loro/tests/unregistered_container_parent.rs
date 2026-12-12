@@ -8,36 +8,41 @@
 //! Every test compares against a document that imported the same history as
 //! updates, where every change is parsed on import.
 
+mod common;
+
+use common::{deep_json, peer, send};
 use loro::{
-    ContainerID, ContainerTrait, ExportMode, LoroDoc, LoroError, ToJson, TreeID, TreeParentId,
-    UndoManager, ID,
+    ContainerID, ContainerTrait, ContainerType, ExportMode, Frontiers, IdSpan, LoroDoc, LoroError,
+    LoroMap, LoroText, ToJson, TreeID, TreeParentId, UndoManager, VersionVector, ID,
 };
 use std::sync::{Arc, Mutex};
+
+fn add_map_filler(doc: &LoroDoc, map_name: &str, key_mod: Option<usize>, count: usize) {
+    let m = doc.get_map(map_name);
+    for i in 0..count {
+        match key_mod {
+            Some(modulo) => m.insert(&format!("k{}", i % modulo), i as i64).unwrap(),
+            None => m.insert("k", i as i64).unwrap(),
+        }
+        doc.commit();
+    }
+}
 
 /// Peer 2 creates `child` under `parent` while peer 1 deletes `parent`;
 /// `filler` later commits push the child's `Create` into an older block.
 fn concurrent_child_of_deleted_parent(filler: usize) -> (LoroDoc, TreeID) {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let tree = a.get_tree("tree");
     let parent = tree.create(TreeParentId::Root).unwrap();
     a.commit();
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
-    b.import(&a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    let b = peer(2);
+    send(&a, &b);
     let child = b.get_tree("tree").create(parent).unwrap();
     b.commit();
     tree.delete(parent).unwrap();
     a.commit();
-    a.import(&b.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
-    for i in 0..filler {
-        a.get_map("m")
-            .insert(&format!("k{}", i % 50), i as i64)
-            .unwrap();
-        a.commit();
-    }
+    send(&b, &a);
+    add_map_filler(&a, "m", Some(50), filler);
     (a, child)
 }
 
@@ -54,10 +59,8 @@ fn loaded(src: &LoroDoc) -> Vec<(&'static str, LoroDoc)> {
     let first_change = LoroDoc::new();
     first_change
         .import(
-            &src.export(ExportMode::updates_in_range(vec![loro::IdSpan::new(
-                1, 0, 1,
-            )]))
-            .unwrap(),
+            &src.export(ExportMode::updates_in_range(vec![IdSpan::new(1, 0, 1)]))
+                .unwrap(),
         )
         .unwrap();
     let fork = src.fork();
@@ -84,11 +87,25 @@ fn loaded(src: &LoroDoc) -> Vec<(&'static str, LoroDoc)> {
     ]
 }
 
+fn assert_all_loaded_agree<T: PartialEq + std::fmt::Debug>(
+    src: &LoroDoc,
+    mut f: impl FnMut(&str, &LoroDoc) -> T,
+) {
+    let mut expected = None;
+    for (how, doc) in loaded(src) {
+        let actual = f(how, &doc);
+        match &expected {
+            None => expected = Some(actual),
+            Some(exp) => assert_eq!(&actual, exp, "{how}"),
+        }
+    }
+}
+
 #[test]
 fn deleted_meta_queries_and_edits_after_loading() {
     let (src, child) = concurrent_child_of_deleted_parent(5000);
     let meta_id = child.associated_meta_container();
-    for (how, doc) in loaded(&src) {
+    assert_all_loaded_agree(&src, |how, doc| {
         let tree = doc.get_tree("tree");
         assert!(tree.is_node_deleted(&child).unwrap(), "{how}");
         let meta = tree.get_meta(child).unwrap();
@@ -103,7 +120,7 @@ fn deleted_meta_queries_and_edits_after_loading() {
             doc.get_container(meta_id.clone()).unwrap().is_deleted(),
             "{how}"
         );
-    }
+    });
 }
 
 #[test]
@@ -111,18 +128,18 @@ fn container_by_id_in_a_fresh_snapshot_doc() {
     // No handler registered the meta before the lookup.
     let (src, child) = concurrent_child_of_deleted_parent(5000);
     let meta_id = child.associated_meta_container();
-    for (how, doc) in loaded(&src) {
+    assert_all_loaded_agree(&src, |how, doc| {
         let meta = doc.get_container(meta_id.clone()).unwrap();
         assert!(meta.is_deleted(), "{how}");
         assert_eq!(doc.get_path_to_container(&meta_id), None, "{how}");
-    }
+    });
 }
 
 #[test]
 fn reviving_the_node_after_loading() {
     let (src, child) = concurrent_child_of_deleted_parent(5000);
     let meta_id = child.associated_meta_container();
-    for (how, doc) in loaded(&src) {
+    assert_all_loaded_agree(&src, |how, doc| {
         let tree = doc.get_tree("tree");
         let meta = tree.get_meta(child).unwrap();
         assert!(meta.is_deleted(), "{how}");
@@ -140,27 +157,17 @@ fn reviving_the_node_after_loading() {
             meta_id,
             "{how}"
         );
-    }
+    });
 }
 
 /// An update from another peer that revives `child` and sets `x` in its meta.
 fn revival_and_meta_edit_by_another_peer(src: &LoroDoc, child: TreeID) -> Vec<u8> {
-    let editor = LoroDoc::new();
-    editor.set_peer_id(4).unwrap();
-    editor
-        .import(&src.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    let editor = peer(4);
+    send(src, &editor);
     let before = editor.oplog_vv();
-    editor
-        .get_tree("tree")
-        .mov(child, TreeParentId::Root)
-        .unwrap();
-    editor
-        .get_tree("tree")
-        .get_meta(child)
-        .unwrap()
-        .insert("x", 1)
-        .unwrap();
+    let tree = editor.get_tree("tree");
+    tree.mov(child, TreeParentId::Root).unwrap();
+    tree.get_meta(child).unwrap().insert("x", 1).unwrap();
     editor.commit();
     editor.export(ExportMode::updates(&before)).unwrap()
 }
@@ -172,8 +179,7 @@ fn importing_an_edit_of_the_meta_with_a_subscriber() {
     let (src, child) = concurrent_child_of_deleted_parent(5000);
     let update = revival_and_meta_edit_by_another_peer(&src, child);
 
-    let mut expected = None;
-    for (how, doc) in loaded(&src) {
+    assert_all_loaded_agree(&src, |how, doc| {
         let tree_id = doc.get_tree("tree").id();
         let events = Arc::new(Mutex::new(vec![]));
         let e2 = events.clone();
@@ -201,12 +207,9 @@ fn importing_an_edit_of_the_meta_with_a_subscriber() {
             "{how}"
         );
         assert!(*tree_events.lock().unwrap() > 0, "{how}");
-        let events = events.lock().unwrap().clone();
-        match &expected {
-            None => expected = Some(events),
-            Some(expected) => assert_eq!(&events, expected, "{how}"),
-        }
-    }
+        let out = events.lock().unwrap().clone();
+        out
+    });
 }
 
 /// Undo and revert after the loaded doc revives the node itself. The local
@@ -215,9 +218,8 @@ fn importing_an_edit_of_the_meta_with_a_subscriber() {
 #[test]
 fn undo_and_revert_touching_the_meta() {
     let (src, child) = concurrent_child_of_deleted_parent(5000);
-    let mut expected = None;
-    for (how, doc) in loaded(&src) {
-        let mut undo = UndoManager::new(&doc);
+    assert_all_loaded_agree(&src, |how, doc| {
+        let mut undo = UndoManager::new(doc);
         let tree = doc.get_tree("tree");
         let before_revival = doc.oplog_frontiers();
         tree.mov(child, TreeParentId::Root).unwrap();
@@ -230,12 +232,8 @@ fn undo_and_revert_touching_the_meta() {
         assert!(undo.redo().unwrap(), "{how}");
         doc.revert_to(&before_revival).unwrap();
         doc.commit();
-        let value = doc.get_deep_value().to_json_value();
-        match &expected {
-            None => expected = Some(value),
-            Some(expected) => assert_eq!(&value, expected, "{how}"),
-        }
-    }
+        deep_json(doc)
+    });
 }
 
 /// Undoing a local edit transforms it against the changes imported since,
@@ -244,9 +242,8 @@ fn undo_and_revert_touching_the_meta() {
 fn undo_after_importing_an_edit_of_the_meta() {
     let (src, child) = concurrent_child_of_deleted_parent(5000);
     let update = revival_and_meta_edit_by_another_peer(&src, child);
-    let mut expected = None;
-    for (how, doc) in loaded(&src) {
-        let mut undo = UndoManager::new(&doc);
+    assert_all_loaded_agree(&src, |how, doc| {
+        let mut undo = UndoManager::new(doc);
         doc.get_map("m").insert("local", 1).unwrap();
         doc.commit();
         doc.import(&update).unwrap();
@@ -260,26 +257,22 @@ fn undo_after_importing_an_edit_of_the_meta() {
             "{how}"
         );
         assert!(doc.get_map("m").get("local").is_none(), "{how}");
-        let value = doc.get_deep_value().to_json_value();
-        match &expected {
-            None => expected = Some(value),
-            Some(expected) => assert_eq!(&value, expected, "{how}"),
-        }
-    }
+        deep_json(doc)
+    });
 }
 
 #[test]
 fn ids_that_no_op_creates_are_not_containers() {
     let (src, _) = concurrent_child_of_deleted_parent(5000);
     // 10@1 is a map insert, and 900000@1 is not in the history.
-    for id in [ID::new(1, 10), ID::new(1, 900_000)] {
-        let cid = ContainerID::new_normal(id, loro::ContainerType::Map);
-        for (how, doc) in loaded(&src) {
+    assert_all_loaded_agree(&src, |how, doc| {
+        for id in [ID::new(1, 10), ID::new(1, 900_000)] {
+            let cid = ContainerID::new_normal(id, ContainerType::Map);
             assert!(!doc.has_container(&cid), "{how} {id}");
             assert!(doc.get_container(cid.clone()).is_none(), "{how} {id}");
             assert_eq!(doc.get_path_to_container(&cid), None, "{how} {id}");
         }
-    }
+    });
 }
 
 /// The state found by `loro.js`'s review harness (seed 5, step 103): node
@@ -312,26 +305,41 @@ fn review_harness_dump() {
     }
 }
 
+fn forge_oob_list_update(base_bytes: &[u8], vv: &VersionVector, e: &LoroDoc) -> Vec<u8> {
+    let mut json = serde_json::to_value(e.export_json_updates(vv, &e.oplog_vv()).unwrap()).unwrap();
+    let last_op = json["changes"].as_array_mut().unwrap().last_mut().unwrap()["ops"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    assert_eq!(last_op["content"]["type"], "insert");
+    last_op["content"]["pos"] = 1000.into();
+    let carrier = LoroDoc::new();
+    carrier.import(base_bytes).unwrap();
+    carrier.detach();
+    carrier
+        .import_json_updates(serde_json::to_string(&json).unwrap())
+        .unwrap();
+    carrier.export(ExportMode::updates(vv)).unwrap()
+}
+
 /// A failed import may load old changes while computing its diff, e.g. to find the parent of
 /// a container that only the history knows. Loading a change registers the containers its
 /// ops use, and the rollback of the failed import drops registrations made during it, so the
 /// loaded change must not keep indices into them.
 #[test]
 fn failed_import_that_loads_an_old_change() {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let tree = a.get_tree("tree");
     let parent = tree.create(TreeParentId::Root).unwrap();
     a.commit();
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
-    b.import(&a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    let b = peer(2);
+    send(&a, &b);
     let child = b.get_tree("tree").create(parent).unwrap();
     // A container only this change mentions: it has no state entry and is only
     // registered once the change is loaded.
     b.get_map("b")
-        .insert_container("inner", loro::LoroText::new())
+        .insert_container("inner", LoroText::new())
         .unwrap()
         .insert(0, "inner")
         .unwrap();
@@ -342,18 +350,12 @@ fn failed_import_that_loads_an_old_change() {
     tree.delete(parent).unwrap();
     a.commit();
     a.import(&b_updates).unwrap();
-    for i in 0..5000 {
-        a.get_map("m")
-            .insert(&format!("k{}", i % 50), i as i64)
-            .unwrap();
-        a.commit();
-    }
+    add_map_filler(&a, "m", Some(50), 5000);
     let snapshot = a.export(ExportMode::Snapshot).unwrap();
 
     // Peer 4 (who has not seen the delete) edits `child`'s meta, then inserts a list
     // element far out of bounds, which the state rejects.
-    let e = LoroDoc::new();
-    e.set_peer_id(4).unwrap();
+    let e = peer(4);
     e.import(&b_updates).unwrap();
     e.get_tree("tree")
         .get_meta(child)
@@ -364,22 +366,7 @@ fn failed_import_that_loads_an_old_change() {
     list.insert(0, "seed").unwrap();
     list.insert(1, "tail").unwrap();
     e.commit();
-    let mut json =
-        serde_json::to_value(e.export_json_updates(&b_vv, &e.oplog_vv()).unwrap()).unwrap();
-    let last_op = json["changes"].as_array_mut().unwrap().last_mut().unwrap()["ops"]
-        .as_array_mut()
-        .unwrap()
-        .last_mut()
-        .unwrap();
-    assert_eq!(last_op["content"]["type"], "insert");
-    last_op["content"]["pos"] = 1000.into();
-    let carrier = LoroDoc::new();
-    carrier.import(&b_updates).unwrap();
-    carrier.detach();
-    carrier
-        .import_json_updates(serde_json::to_string(&json).unwrap())
-        .unwrap();
-    let bad = carrier.export(ExportMode::updates(&b_vv)).unwrap();
+    let bad = forge_oob_list_update(&b_updates, &b_vv, &e);
 
     let dst = import(&snapshot);
     dst.import(&bad)
@@ -388,7 +375,7 @@ fn failed_import_that_loads_an_old_change() {
     // New registrations may reuse the indices the rollback dropped.
     for i in 0..8 {
         dst.get_map("fresh")
-            .insert_container(&format!("c{i}"), loro::LoroMap::new())
+            .insert_container(&format!("c{i}"), LoroMap::new())
             .unwrap();
     }
     dst.commit();
@@ -410,8 +397,7 @@ fn failed_import_that_loads_an_old_change() {
 /// value slices past the end, and a later checkout that read them panicked.
 #[test]
 fn failed_import_that_loads_old_movable_list_values() {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let list = a.get_movable_list("ml");
     for i in 0..20 {
         list.insert(i, format!("v{i}")).unwrap();
@@ -422,10 +408,7 @@ fn failed_import_that_loads_old_movable_list_values() {
         list.set(i, format!("s{i}")).unwrap();
         a.commit();
     }
-    for i in 0..3000 {
-        a.get_map("m").insert("k", i).unwrap();
-        a.commit();
-    }
+    add_map_filler(&a, "m", None, 3000);
     let snapshot = a.export(ExportMode::Snapshot).unwrap();
     let vv = a.oplog_vv();
 
@@ -441,20 +424,7 @@ fn failed_import_that_loads_old_movable_list_values() {
         e.get_list("list").insert(0, 1).unwrap();
         e.get_list("list").insert(1, 2).unwrap();
         e.commit();
-        let mut json =
-            serde_json::to_value(e.export_json_updates(&vv, &e.oplog_vv()).unwrap()).unwrap();
-        let last_op = json["changes"].as_array_mut().unwrap().last_mut().unwrap()["ops"]
-            .as_array_mut()
-            .unwrap()
-            .last_mut()
-            .unwrap();
-        last_op["content"]["pos"] = 1000.into();
-        let carrier = import(&snapshot);
-        carrier.detach();
-        carrier
-            .import_json_updates(serde_json::to_string(&json).unwrap())
-            .unwrap();
-        let bad = carrier.export(ExportMode::updates(&vv)).unwrap();
+        let bad = forge_oob_list_update(&snapshot, &vv, &e);
 
         let dst = import(&snapshot);
         let reference = import(&snapshot);
@@ -468,12 +438,11 @@ fn failed_import_that_loads_old_movable_list_values() {
         for doc in [&dst, &reference] {
             doc.checkout(&inserted).unwrap();
         }
-        let value = |doc: &LoroDoc| doc.get_deep_value().to_json_value();
-        assert_eq!(value(&dst), value(&reference), "{edit}");
+        assert_eq!(deep_json(&dst), deep_json(&reference), "{edit}");
         for doc in [&dst, &reference] {
             doc.try_checkout_to_latest().unwrap();
         }
-        assert_eq!(value(&dst), value(&reference), "{edit}");
+        assert_eq!(deep_json(&dst), deep_json(&reference), "{edit}");
     }
 }
 
@@ -489,38 +458,28 @@ fn queries_race_with_history_readers() {
 
     // Peer 2 creates 32 children, spread over change blocks, under parents that peer 1
     // deletes concurrently.
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let tree = a.get_tree("tree");
     let parents: Vec<_> = (0..4)
         .map(|_| tree.create(TreeParentId::Root).unwrap())
         .collect();
     a.commit();
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
-    b.import(&a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    let b = peer(2);
+    send(&a, &b);
     let mut children = vec![];
     for p in parents.iter() {
         for _ in 0..8 {
             children.push(b.get_tree("tree").create(*p).unwrap());
             b.commit();
-            for k in 0..30 {
-                b.get_map("filler").insert("k", k).unwrap();
-                b.commit();
-            }
+            add_map_filler(&b, "filler", None, 30);
         }
     }
     for p in parents.iter() {
         tree.delete(*p).unwrap();
     }
     a.commit();
-    a.import(&b.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
-    for i in 0..1000 {
-        a.get_map("m").insert("k", i).unwrap();
-        a.commit();
-    }
+    send(&b, &a);
+    add_map_filler(&a, "m", None, 1000);
     let snapshot = a.export(ExportMode::Snapshot).unwrap();
 
     let trials: usize = std::env::var("UNREGISTERED_PARENT_THREAD_TRIALS")
@@ -586,15 +545,13 @@ fn queries_race_with_history_readers() {
 /// Trials: `UNREGISTERED_PARENT_THREAD_TRIALS` (default 120).
 #[test]
 fn queries_race_with_failing_imports() {
-    use loro::{LoroMap, VersionVector};
     use std::sync::Barrier;
     use std::time::Instant;
 
     // Peer 2 creates children under parents that peer 1 deletes concurrently, and map
     // children that it deletes again: none of them is in the state, except that a shallow
     // snapshot keeps the metas of deleted nodes.
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     let tree = a.get_tree("tree");
     let parents: Vec<_> = (0..4)
         .map(|_| tree.create(TreeParentId::Root).unwrap())
@@ -606,10 +563,8 @@ fn queries_race_with_failing_imports() {
     let root = a.oplog_frontiers();
     let root_vv = a.oplog_vv();
     let shallow_at_root = a.export(ExportMode::shallow_snapshot(&root)).unwrap();
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
-    b.import(&a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    let b = peer(2);
+    send(&a, &b);
     let mut ids = vec![];
     for (i, p) in parents.iter().enumerate() {
         for j in 0..8 {
@@ -624,22 +579,15 @@ fn queries_race_with_failing_imports() {
             ids.push(gone.id());
             b.get_map("gone").delete(&key).unwrap();
             b.commit();
-            for k in 0..30 {
-                b.get_map("filler").insert("k", k).unwrap();
-                b.commit();
-            }
+            add_map_filler(&b, "filler", None, 30);
         }
     }
     for p in parents.iter() {
         tree.delete(*p).unwrap();
     }
     a.commit();
-    a.import(&b.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
-    for i in 0..1000 {
-        a.get_map("m").insert("k", i).unwrap();
-        a.commit();
-    }
+    send(&b, &a);
+    add_map_filler(&a, "m", None, 1000);
     let vv = a.oplog_vv();
     let snapshot = a.export(ExportMode::Snapshot).unwrap();
     // A snapshot of a shallow document whose history starts at `root`. It received the
@@ -668,8 +616,7 @@ fn queries_race_with_failing_imports() {
     changes.push(empty);
     let bad_json = serde_json::to_string(&json).unwrap();
     // These depend on history before the shallow root.
-    let o = LoroDoc::new();
-    o.set_peer_id(10).unwrap();
+    let o = peer(10);
     o.import(&before_root).unwrap();
     for i in 0..1000 {
         o.get_map("old")
@@ -693,7 +640,7 @@ fn queries_race_with_failing_imports() {
     for counter in (0..vv.get(&2).copied().unwrap()).step_by(13) {
         ids.push(ContainerID::new_normal(
             ID::new(2, counter),
-            loro::ContainerType::Map,
+            ContainerType::Map,
         ));
     }
     let exists: Vec<bool> = ids.iter().map(|id| reference.has_container(id)).collect();
@@ -758,18 +705,11 @@ fn queries_race_with_failing_imports() {
 
 mod random {
     use super::*;
-    use loro::{LoroText, TreeID};
     use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
     fn random_history(seed: u64) -> LoroDoc {
         let mut rng = StdRng::seed_from_u64(seed);
-        let peers: Vec<LoroDoc> = (1..=3)
-            .map(|p| {
-                let d = LoroDoc::new();
-                d.set_peer_id(p).unwrap();
-                d
-            })
-            .collect();
+        let peers: Vec<LoroDoc> = (1..=3).map(peer).collect();
         for _ in 0..60 {
             let i = rng.gen_range(0..peers.len());
             let doc = &peers[i];
@@ -806,21 +746,13 @@ mod random {
                 },
                 7 => {
                     // Later history, so earlier changes end up in older blocks.
-                    for k in 0..rng.gen_range(50..300) {
-                        doc.get_map("filler")
-                            .insert(&format!("k{}", k % 20), k)
-                            .unwrap();
-                        doc.commit();
-                    }
+                    add_map_filler(doc, "filler", Some(20), rng.gen_range(50..300));
                     Ok(())
                 }
                 _ => {
                     let j = rng.gen_range(0..peers.len());
                     if i != j {
-                        let u = peers[j]
-                            .export(ExportMode::updates(&doc.oplog_vv()))
-                            .unwrap();
-                        doc.import(&u).unwrap();
+                        send(&peers[j], doc);
                     }
                     Ok(())
                 }
@@ -829,8 +761,7 @@ mod random {
         }
         let all = LoroDoc::new();
         for p in peers.iter() {
-            all.import(&p.export(ExportMode::all_updates()).unwrap())
-                .unwrap();
+            send(p, &all);
         }
         all
     }
@@ -861,9 +792,9 @@ mod random {
         }
         let vv = src.oplog_vv();
         let peers: Vec<_> = vv.iter().filter(|(_, n)| **n > 0).collect();
-        let (peer, end) = peers.choose(&mut rng).unwrap();
+        let (p, end) = peers.choose(&mut rng).unwrap();
         let root = src.vv_to_frontiers(
-            &src.frontiers_to_vv(&ID::new(**peer, rng.gen_range(0..**end)).into())
+            &src.frontiers_to_vv(&ID::new(**p, rng.gen_range(0..**end)).into())
                 .unwrap(),
         );
         let fork = src.fork();
@@ -960,10 +891,6 @@ mod random {
 
 /// Rewrite a change-block value and both checksum layers, as in the independent
 /// #1172 verifier. Import must remain lazy: no earlier query records the failure.
-fn snapshot_with_truncated_history(snapshot: &[u8], block_index: usize) -> (Vec<u8>, ID) {
-    snapshot_with_broken_history(snapshot, block_index, true)
-}
-
 fn snapshot_with_broken_history(
     snapshot: &[u8],
     block_index: usize,
@@ -1013,11 +940,8 @@ fn snapshot_with_broken_history(
     (forged, id)
 }
 
-#[test]
-fn register_only_import_rolls_back_when_only_old_block_headers_were_read() {
-    use loro::Frontiers;
-    let source = LoroDoc::new();
-    source.set_peer_id(1).unwrap();
+fn multi_block_source() -> (LoroDoc, Vec<u8>) {
+    let source = peer(1);
     source.set_change_merge_interval(-1);
     for i in 0..600 {
         source
@@ -1033,8 +957,13 @@ fn register_only_import_rolls_back_when_only_old_block_headers_were_read() {
         source.commit();
     }
     let snapshot = source.export(ExportMode::Snapshot).unwrap();
-    let remote = LoroDoc::new();
-    remote.set_peer_id(10).unwrap();
+    (source, snapshot)
+}
+
+#[test]
+fn register_only_import_rolls_back_when_only_old_block_headers_were_read() {
+    let (_source, snapshot) = multi_block_source();
+    let remote = peer(10);
     remote.get_map("map").insert("key", -1).unwrap();
     let updates = remote.export(ExportMode::all_updates()).unwrap();
     for block in 0..3 {
@@ -1047,9 +976,9 @@ fn register_only_import_rolls_back_when_only_old_block_headers_were_read() {
         let doc = LoroDoc::new();
         doc.import(&forged).unwrap();
         // These load every DAG header, draining unparsed_vv, but not block bodies.
-        for peer in [1, 2] {
+        for p in [1, 2] {
             assert!(doc
-                .try_frontiers_to_vv(&Frontiers::from(ID::new(peer, 0)))
+                .try_frontiers_to_vv(&Frontiers::from(ID::new(p, 0)))
                 .unwrap()
                 .is_some());
         }
@@ -1075,41 +1004,26 @@ fn register_only_import_rolls_back_when_only_old_block_headers_were_read() {
     }
 }
 
+fn unit_err<T, E: std::fmt::Display>(r: Result<T, E>) -> Result<(), String> {
+    r.map(|_| ()).map_err(|e| e.to_string())
+}
+
 #[test]
 fn fallible_history_readers_reject_a_truncated_block_on_the_first_read() {
-    use loro::{Frontiers, VersionVector};
-    let source = LoroDoc::new();
-    source.set_peer_id(1).unwrap();
-    source.set_change_merge_interval(-1);
-    for i in 0..600 {
-        source
-            .get_text("text")
-            .insert(0, &format!("line-{i:04}-xxxxxxxxxxxxxxxxxxxxxxxx"))
-            .unwrap();
-        source.get_map("map").insert("key", i).unwrap();
-        source.commit();
-    }
-    source.set_peer_id(2).unwrap();
-    for _ in 0..300 {
-        source.get_text("text").insert(0, &"y".repeat(30)).unwrap();
-        source.commit();
-    }
-    let snapshot = source.export(ExportMode::Snapshot).unwrap();
-    let remote = LoroDoc::new();
-    remote.set_peer_id(9).unwrap();
+    let (source, snapshot) = multi_block_source();
+    let remote = peer(9);
     remote.get_text("text").insert(0, "concurrent").unwrap();
     let updates = remote.export(ExportMode::all_updates()).unwrap();
     // Register-only imports normally skip state-apply rollback. Lazy history can
     // still fail after these changes are appended, so test that path separately.
-    let map_remote = LoroDoc::new();
-    map_remote.set_peer_id(10).unwrap();
+    let map_remote = peer(10);
     map_remote.get_map("map").insert("key", -1).unwrap();
     let map_updates = map_remote.export(ExportMode::all_updates()).unwrap();
     let json = remote
         .export_json_updates_without_peer_compression(&VersionVector::default(), &remote.oplog_vv())
         .unwrap();
     for block in 0..3 {
-        let (forged, id) = snapshot_with_truncated_history(&snapshot, block);
+        let (forged, id) = snapshot_with_broken_history(&snapshot, block, true);
         // Regenerate the WASM regression fixture from the same public-API rewrite:
         // LORO_HISTORY_FIXTURE=<path> cargo test -p loro --test
         // unregistered_container_parent fallible_history_readers
@@ -1170,101 +1084,49 @@ fn fallible_history_readers_reject_a_truncated_block_on_the_first_read() {
             let old_vv = doc.oplog_vv();
             let detached = doc.is_detached();
             let mut visits = 0;
-            let result: Result<(), String> = match api {
-                "checkout" => doc.checkout(&mid).map_err(|e| e.to_string()),
-                "diff" => doc
-                    .diff(&mid, &latest)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "revert_to" => doc.revert_to(&mid).map_err(|e| e.to_string()),
-                "import" => doc.import(&updates).map(|_| ()).map_err(|e| e.to_string()),
-                "import_map" => doc
-                    .import(&map_updates)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "detached_import" => doc
-                    .import(&dependent_updates)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "import_batch" => doc
-                    .import_batch(std::slice::from_ref(&updates))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "import_batch_multiple" => doc
-                    .import_batch(&[updates.clone(), map_updates.clone()])
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "import_json" => doc
-                    .import_json_updates(json.clone())
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "fork_at" => doc.fork_at(&mid).map(|_| ()).map_err(|e| e.to_string()),
-                "find_id_spans_between" => doc
-                    .try_find_id_spans_between(&mid, &latest)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "frontiers_to_vv" => doc
-                    .try_frontiers_to_vv(&mid)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "vv_to_frontiers" => doc
-                    .try_vv_to_frontiers(&vv)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "minimize_frontiers" => doc
-                    .try_minimize_frontiers(&redundant)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "travel_change_ancestors" => doc
-                    .travel_change_ancestors(&[id], &mut |_| {
+            let result = match api {
+                "checkout" => unit_err(doc.checkout(&mid)),
+                "diff" => unit_err(doc.diff(&mid, &latest)),
+                "revert_to" => unit_err(doc.revert_to(&mid)),
+                "import" => unit_err(doc.import(&updates)),
+                "import_map" => unit_err(doc.import(&map_updates)),
+                "detached_import" => unit_err(doc.import(&dependent_updates)),
+                "import_batch" => unit_err(doc.import_batch(std::slice::from_ref(&updates))),
+                "import_batch_multiple" => {
+                    unit_err(doc.import_batch(&[updates.clone(), map_updates.clone()]))
+                }
+                "import_json" => unit_err(doc.import_json_updates(json.clone())),
+                "fork_at" => unit_err(doc.fork_at(&mid)),
+                "find_id_spans_between" => unit_err(doc.try_find_id_spans_between(&mid, &latest)),
+                "frontiers_to_vv" => unit_err(doc.try_frontiers_to_vv(&mid)),
+                "vv_to_frontiers" => unit_err(doc.try_vv_to_frontiers(&vv)),
+                "minimize_frontiers" => unit_err(doc.try_minimize_frontiers(&redundant)),
+                "travel_change_ancestors" => {
+                    unit_err(doc.travel_change_ancestors(&[id], &mut |_| {
                         visits += 1;
                         std::ops::ControlFlow::Continue(())
-                    })
-                    .map_err(|e| e.to_string()),
-                "get_change_at" => doc
-                    .try_get_change(id)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "get_change_at_lamport" => doc
-                    .with_oplog(|oplog| oplog.try_get_change_with_lamport_lte(1, id.counter as u32))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "get_remote_change_at" => doc
-                    .with_oplog(|oplog| oplog.try_get_remote_change_at(id))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "get_changed_containers_in" => doc
-                    .try_get_changed_containers_in(id, 1)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "cmp_frontiers" => doc
-                    .cmp_frontiers(&mid, &latest)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "export_updates" => doc
-                    .export(ExportMode::all_updates())
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "export_updates_in_range" => doc
-                    .export(ExportMode::updates_in_range(vec![loro::IdSpan::new(
+                    }))
+                }
+                "get_change_at" => unit_err(doc.try_get_change(id)),
+                "get_change_at_lamport" => unit_err(doc.with_oplog(|oplog| {
+                    oplog.try_get_change_with_lamport_lte(1, id.counter as u32)
+                })),
+                "get_remote_change_at" => {
+                    unit_err(doc.with_oplog(|oplog| oplog.try_get_remote_change_at(id)))
+                }
+                "get_changed_containers_in" => unit_err(doc.try_get_changed_containers_in(id, 1)),
+                "cmp_frontiers" => unit_err(doc.cmp_frontiers(&mid, &latest)),
+                "export_updates" => unit_err(doc.export(ExportMode::all_updates())),
+                "export_updates_in_range" => {
+                    unit_err(doc.export(ExportMode::updates_in_range(vec![IdSpan::new(
                         1,
                         id.counter,
                         *source.oplog_vv().get(&1).unwrap(),
-                    )]))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "export_shallow" => doc
-                    .export(ExportMode::shallow_snapshot(&mid))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "export_state_only" => doc
-                    .export(ExportMode::state_only(Some(&mid)))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
-                "export_snapshot_at" => doc
-                    .export(ExportMode::snapshot_at(&mid))
-                    .map(|_| ())
-                    .map_err(|e| e.to_string()),
+                    )])))
+                }
+                "export_shallow" => unit_err(doc.export(ExportMode::shallow_snapshot(&mid))),
+                "export_state_only" => unit_err(doc.export(ExportMode::state_only(Some(&mid)))),
+                "export_snapshot_at" => unit_err(doc.export(ExportMode::snapshot_at(&mid))),
                 _ => unreachable!(),
             };
             let err = result.unwrap_err();
@@ -1289,7 +1151,7 @@ fn fallible_history_readers_reject_a_truncated_block_on_the_first_read() {
     // snapshot import. Its first unreadable block must also roll back cleanly.
     let root = Frontiers::from(ID::new(1, 38));
     let shallow = source.export(ExportMode::shallow_snapshot(&root)).unwrap();
-    let (forged, _) = snapshot_with_truncated_history(&shallow, 0);
+    let (forged, _) = snapshot_with_broken_history(&shallow, 0, true);
     let doc = LoroDoc::new();
     let value = doc.get_deep_value();
     let err = doc.import(&forged).unwrap_err();

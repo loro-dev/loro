@@ -6,10 +6,10 @@ use std::{
 
 use enum_as_inner::EnumAsInner;
 use generic_btree::rle::{HasLength as RleHasLength, Mergeable as GBSliceable};
+use loro_common::FxHashMap;
 use loro_common::{ContainerType, IdLp, IdSpan, LoroResult, TreeID};
 use loro_delta::DeltaRopeBuilder;
 use rle::{HasLength, Mergable, RleVec, Sliceable};
-use loro_common::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::utils::subscription::DeferredPanic;
@@ -332,10 +332,9 @@ impl RecordedOp {
                     diff.estimated_bytes()
                         + map_written.as_ref().map_or(0, |(key, value)| {
                             key.len()
-                                + value.as_ref().map_or(0, |v| {
-                                    v.estimated_heap_bytes()
-                                        .saturating_sub(std::mem::size_of::<LoroValue>())
-                                })
+                                + value
+                                    .as_ref()
+                                    .map_or(0, LoroValue::estimated_extra_heap_bytes)
                         })
                 }
                 RecordedOp::Movable(record) => record.estimated_bytes(),
@@ -851,7 +850,7 @@ impl Transaction {
         &mut self,
         ops: RleVec<[Op; 1]>,
         deps: Frontiers,
-        default_timestamp: impl FnOnce() -> Timestamp,
+        default_timestamp: &mut dyn FnMut() -> Timestamp,
     ) -> Change {
         Change {
             lamport: self.start_lamport,
@@ -862,6 +861,26 @@ impl Transaction {
                 .latest_timestamp
                 .max(self.timestamp.unwrap_or_else(default_timestamp)),
             commit_msg: take(&mut self.msg),
+        }
+    }
+
+    fn take_events_if(state: &mut DocState, take: bool) -> Vec<DocDiff> {
+        if take {
+            state.take_events()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn translate_mergeable_for_container(
+        arena: &SharedArena,
+        container: ContainerIdx,
+        key: &str,
+        value: LoroValue,
+    ) -> LoroValue {
+        match arena.idx_to_id(container) {
+            Some(id) => loro_common::translate_mergeable_marker_value(&id, key, value),
+            None => value,
         }
     }
 
@@ -919,11 +938,7 @@ impl Transaction {
             let mut state = doc.state.lock();
             state.abort_txn();
             state.clear_local_rollback_stack();
-            let events = if take_events_for_caller || emit_here {
-                state.take_events()
-            } else {
-                Vec::new()
-            };
+            let events = Self::take_events_if(&mut state, take_events_for_caller || emit_here);
             drop(state);
             let post_commit = self.finish_post_commit(doc_ref, emit_here, events, None);
             return Ok((Some(self.take_options()), post_commit));
@@ -935,8 +950,9 @@ impl Transaction {
         let has_pre_commit = !doc.pre_commit_subs.inner().is_empty_fast();
 
         let (mut oplog, mut state, change) = if has_pre_commit {
-            let change =
-                self.build_change(ops, deps, || doc.oplog.lock().get_timestamp_for_next_txn());
+            let change = self.build_change(ops, deps, &mut || {
+                doc.oplog.lock().get_timestamp_for_next_txn()
+            });
             let change_meta = ChangeMeta::from_change(&change);
             {
                 // add change to uncommit field of oplog
@@ -972,7 +988,7 @@ impl Transaction {
         } else {
             let oplog = doc.oplog.lock();
             let state = doc.state.lock();
-            let change = self.build_change(ops, deps, || oplog.get_timestamp_for_next_txn());
+            let change = self.build_change(ops, deps, &mut || oplog.get_timestamp_for_next_txn());
             (oplog, state, change)
         };
 
@@ -1041,11 +1057,7 @@ impl Transaction {
                 new_version: Cow::Borrowed(oplog.frontiers()),
             }),
         );
-        let events = if take_events_for_caller || emit_here {
-            state.take_events()
-        } else {
-            Vec::new()
-        };
+        let events = Self::take_events_if(&mut state, take_events_for_caller || emit_here);
         drop(state);
         drop(oplog);
         let post_commit = self.finish_post_commit(doc_ref, emit_here, events, local_update);
@@ -1310,14 +1322,12 @@ impl Transaction {
             } = &event
             {
                 if let Some(current) = state.get_map_value_by_key(container, key.as_ref()) {
-                    let translated = match state.arena.idx_to_id(container) {
-                        Some(id) => loro_common::translate_mergeable_marker_value(
-                            &id,
-                            key.as_ref(),
-                            current,
-                        ),
-                        None => current,
-                    };
+                    let translated = Self::translate_mergeable_for_container(
+                        &state.arena,
+                        container,
+                        key.as_ref(),
+                        current,
+                    );
                     if &translated == new_value {
                         return Ok(());
                     }
@@ -1397,8 +1407,8 @@ impl Transaction {
             event.rle_len(),
             op.atom_len(),
             "event:{:#?} \nop:{:#?}",
-            &event,
-            &op
+            event,
+            op
         );
 
         let container_hints = self.event_hints.entry(container).or_default();
@@ -1482,7 +1492,10 @@ impl Transaction {
 }
 
 impl Drop for Transaction {
-    #[cfg_attr(not(target_arch = "wasm32"), tracing::instrument(level = "debug", skip(self)))]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        tracing::instrument(level = "debug", skip(self))
+    )]
     fn drop(&mut self) {
         if !self.finished {
             // TODO: should we abort here or commit here?
@@ -1659,12 +1672,13 @@ fn change_to_diff(
                 EventHint::Map { key, value } => {
                     // Mirror `MapState::apply_diff_and_convert`: a marker write surfaces to
                     // subscribers as the deterministic Container, not the raw binary value.
-                    let parent_id = doc.arena.idx_to_id(container_idx);
-                    let value = value.map(|v| match parent_id.as_ref() {
-                        Some(pid) => {
-                            loro_common::translate_mergeable_marker_value(pid, key.as_ref(), v)
-                        }
-                        None => v,
+                    let value = value.map(|v| {
+                        Transaction::translate_mergeable_for_container(
+                            &doc.arena,
+                            container_idx,
+                            key.as_ref(),
+                            v,
+                        )
                     });
                     ans.push(TxnContainerDiff {
                         idx: container_idx,

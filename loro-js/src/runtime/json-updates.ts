@@ -1,3 +1,4 @@
+import { cloneRuntimeValue, type RuntimeValue } from "./containers";
 import type { JsonOp, JsonSchema, JsonValue, PeerID } from "./types";
 
 export type VersionRange = Readonly<Record<string, readonly [number, number]>>;
@@ -6,12 +7,13 @@ export function redactJsonUpdates(
   input: JsonSchema | string,
   versionRange: VersionRange,
 ): JsonSchema {
-  const parsed = typeof input === "string" ? (JSON.parse(input) as JsonSchema) : input;
-  const schema = cloneJsonUpdateValue(parsed) as JsonSchema;
+  const schema = (
+    typeof input === "string"
+      ? JSON.parse(input)
+      : cloneRuntimeValue(input as unknown as RuntimeValue)
+  ) as JsonSchema;
   for (const change of schema.changes) {
-    const peerToken = change.id.slice(change.id.indexOf("@") + 1);
-    const peer =
-      schema.peers === null ? peerToken : (schema.peers[Number(peerToken)] ?? peerToken);
+    const peer = jsonUpdatePeer(schema, change.id.slice(change.id.indexOf("@") + 1));
     const range = versionRange[peer];
     if (range === undefined) continue;
     for (const operation of change.ops) redactOperation(operation, range);
@@ -56,17 +58,6 @@ function redactValue(value: unknown): JsonValue {
 
 function inRange(counter: number, range: readonly [number, number]): boolean {
   return counter >= range[0] && counter < range[1];
-}
-
-function cloneJsonUpdateValue(value: unknown): unknown {
-  if (value instanceof Uint8Array) return value.slice();
-  if (Array.isArray(value)) return value.map(cloneJsonUpdateValue);
-  if (typeof value === "object" && value !== null) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, cloneJsonUpdateValue(item)]),
-    );
-  }
-  return value;
 }
 
 export function jsonUpdatePeer(schema: JsonSchema, compressedPeer: string): PeerID {

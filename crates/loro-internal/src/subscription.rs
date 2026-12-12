@@ -7,8 +7,8 @@ use crate::{
     utils::subscription::{DeferredPanic, SubscriberSet},
     ContainerDiff, LoroDoc, Subscription,
 };
-use loro_common::{ContainerID, ID};
 use loro_common::FxHashMap;
+use loro_common::{ContainerID, ID};
 use smallvec::SmallVec;
 use std::{collections::VecDeque, sync::Arc};
 
@@ -23,9 +23,7 @@ pub type Subscriber = Arc<dyn for<'a> Fn(DiffEvent<'a>) + Send + Sync>;
 impl LoroDoc {
     /// Subscribe to the changes of the peer id.
     pub fn subscribe_peer_id_change(&self, callback: PeerIdUpdateCallback) -> Subscription {
-        let (s, enable) = self.peer_id_change_subs.inner().insert((), callback);
-        enable();
-        s
+        self.peer_id_change_subs.subscribe((), callback)
     }
 }
 

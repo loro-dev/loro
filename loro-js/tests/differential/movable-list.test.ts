@@ -2,6 +2,8 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 import { describe, expect, test } from "vitest";
 
+import * as loroJs from "../../src/index";
+import { loadRustReference } from "../support/rust-reference";
 import {
   fuzz,
   fuzzScale,
@@ -10,7 +12,6 @@ import {
   type FuzzProfile,
   type SavedTrace,
 } from "./fuzz";
-import { loadLoroJs, loadReference } from "./reference";
 
 /**
  * Randomized differential tests of MovableList (and its child containers)
@@ -22,8 +23,8 @@ import { loadLoroJs, loadReference } from "./reference";
  * checkout never targets the current frontiers.
  */
 
-const rust = loadReference();
-const engines = { rust: rust!, js: loadLoroJs() };
+const rust = loadRustReference();
+const engines = { rust: rust!, js: loroJs };
 
 const none: FuzzProfile = {
   name: "",
@@ -110,29 +111,20 @@ const cases: Case[] = [
   },
 ];
 
-/**
- * Profiles that still diverge because loro.js models a MovableList element as
- * an item that moves inside the Fugue sequence. The Rust-compatible model in
- * context/loro-js-movable-list.md removes them from this set.
- */
-const KNOWN_DIVERGENT = new Set<string>([]);
-
 describe.skipIf(rust === undefined)("MovableList matches the Rust implementation", () => {
   test.each(cases)(
     "$name",
-    ({ name, profile, seeds, steps }) => {
+    ({ profile, seeds, steps }) => {
       const scale = fuzzScale(seeds, steps);
       const summary = fuzz(engines, profile, scale.seeds, scale.steps);
-      const expected = KNOWN_DIVERGENT.has(name) ? "diverges" : "converges";
       const first = summary.failures[0];
       expect({
         outcome: first === undefined ? "converges" : "diverges",
-        // Show the first divergence of a profile that should converge.
         detail:
-          expected === "converges" && first !== undefined
+          first !== undefined
             ? `${summary.failures.length}/${summary.seeds} seeds diverged\n${first.message}`
             : undefined,
-      }).toEqual({ outcome: expected, detail: undefined });
+      }).toEqual({ outcome: "converges", detail: undefined });
     },
     600_000,
   );

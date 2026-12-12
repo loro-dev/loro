@@ -1,14 +1,21 @@
-use crate::common::{text_insert, text_retain};
+use crate::common::{ld_del, ld_ins, ld_ret, td_del, td_ins, td_ret};
 use std::borrow::Cow;
-use std::iter::FromIterator;
 
-use loro::event::{Diff, DiffBatch, ListDiffItem, MapDelta};
+use loro::event::{Diff, DiffBatch, MapDelta};
 use loro::{
-    ApplyDiff, Container, ContainerID, ContainerType, Index, LoroDoc, LoroValue, TextDelta, ToJson,
+    ApplyDiff, Container, ContainerID, ContainerType, Index, LoroDoc, LoroValue, ToJson,
     TreeParentId, ValueOrContainer, ID,
 };
-use rustc_hash::FxHashMap;
 use serde_json::json;
+
+fn map_diff(entries: &[(&'static str, Option<ValueOrContainer>)]) -> Diff<'static> {
+    Diff::Map(MapDelta {
+        updated: entries
+            .iter()
+            .map(|(k, v)| (Cow::Borrowed(*k), v.clone()))
+            .collect(),
+    })
+}
 
 #[test]
 fn apply_diff_shallow_updates_strings_lists_and_maps() -> anyhow::Result<()> {
@@ -20,46 +27,35 @@ fn apply_diff_shallow_updates_strings_lists_and_maps() -> anyhow::Result<()> {
     ]));
 
     let text_diff = Diff::Text(vec![
-        text_retain(2),
-        TextDelta::Delete { delete: 2 },
-        text_insert(
-            "XY",
-            Some(FxHashMap::from_iter([("bold".to_string(), true.into())])),
-        ),
-        text_retain(2),
+        td_ret(2, &[]),
+        td_del(2),
+        td_ins("XY", &[("bold", true.into())]),
+        td_ret(2, &[]),
     ]);
-    text.apply_diff_shallow(&[text_diff.clone().into()]);
+    text.apply_diff_shallow(&[text_diff.into()]);
     assert_eq!(text.to_json_value(), json!("abXYef"));
 
     let list_diff = Diff::List(vec![
-        ListDiffItem::Retain { retain: 1 },
-        ListDiffItem::Delete { delete: 1 },
-        ListDiffItem::Insert {
-            insert: vec![
+        ld_ret(1),
+        ld_del(1),
+        ld_ins(
+            vec![
                 ValueOrContainer::Value(9.into()),
                 ValueOrContainer::Value(8.into()),
             ],
-            is_move: false,
-        },
-        ListDiffItem::Retain { retain: 1 },
+            false,
+        ),
+        ld_ret(1),
     ]);
-    list.apply_diff_shallow(&[list_diff.clone().into()]);
+    list.apply_diff_shallow(&[list_diff.into()]);
     assert_eq!(list.to_json_value(), json!([1, 9, 8, 3, 4]));
 
-    let map_diff = Diff::Map(MapDelta {
-        updated: FxHashMap::from_iter([
-            (
-                Cow::Borrowed("keep"),
-                Some(ValueOrContainer::Value("updated".into())),
-            ),
-            (
-                Cow::Borrowed("added"),
-                Some(ValueOrContainer::Value(42.into())),
-            ),
-            (Cow::Borrowed("remove"), None),
-        ]),
-    });
-    map.apply_diff_shallow(&[map_diff.clone().into()]);
+    let map_diff = map_diff(&[
+        ("keep", Some(ValueOrContainer::Value("updated".into()))),
+        ("added", Some(ValueOrContainer::Value(42.into()))),
+        ("remove", None),
+    ]);
+    map.apply_diff_shallow(&[map_diff.into()]);
     assert_eq!(map.to_json_value(), json!({"keep": "updated", "added": 42}));
 
     Ok(())
@@ -80,33 +76,26 @@ fn apply_diff_roundtrips_container_values_and_diff_batches() -> anyhow::Result<(
     let map_cid = ContainerID::new_normal(ID::new(1, 3), ContainerType::Map);
 
     let text_diff = Diff::Text(vec![
-        text_retain(1),
-        TextDelta::Delete { delete: 2 },
-        text_insert("Z", None),
-        text_retain(1),
+        td_ret(1, &[]),
+        td_del(2),
+        td_ins("Z", &[]),
+        td_ret(1, &[]),
     ]);
-    let list_diff = Diff::List(vec![ListDiffItem::Insert {
-        insert: vec![
-            ValueOrContainer::Container(Container::Map(embedded_map.clone())),
+    let list_diff = Diff::List(vec![ld_ins(
+        vec![
+            ValueOrContainer::Container(Container::Map(embedded_map)),
             ValueOrContainer::Value(1.into()),
         ],
-        is_move: false,
-    }]);
-    let map_diff = Diff::Map(MapDelta {
-        updated: FxHashMap::from_iter([
-            (
-                Cow::Borrowed("nested"),
-                Some(ValueOrContainer::Container(Container::Text(
-                    embedded_text.clone(),
-                ))),
-            ),
-            (
-                Cow::Borrowed("keep"),
-                Some(ValueOrContainer::Value(true.into())),
-            ),
-            (Cow::Borrowed("remove"), None),
-        ]),
-    });
+        false,
+    )]);
+    let map_diff = map_diff(&[
+        (
+            "nested",
+            Some(ValueOrContainer::Container(Container::Text(embedded_text))),
+        ),
+        ("keep", Some(ValueOrContainer::Value(true.into()))),
+        ("remove", None),
+    ]);
 
     batch.push(text_cid.clone(), text_diff.clone()).unwrap();
     batch.push(list_cid, list_diff.clone()).unwrap();
@@ -148,32 +137,26 @@ fn apply_path_creates_nested_containers_and_updates_tree_nodes() -> anyhow::Resu
     let title_path = vec![Index::Key("doc".into()), Index::Key("title".into())].into();
     root.apply(
         &title_path,
-        &[Diff::Text(vec![text_insert("Hello", None)]).into()],
+        &[Diff::Text(vec![td_ins("Hello", &[])]).into()],
     );
 
     let items_path = vec![Index::Key("doc".into()), Index::Key("items".into())].into();
     root.apply(
         &items_path,
-        &[Diff::List(vec![ListDiffItem::Insert {
-            insert: vec![ValueOrContainer::Container(Container::Map(
-                embedded_map.clone(),
-            ))],
-            is_move: false,
-        }])
+        &[Diff::List(vec![ld_ins(
+            vec![ValueOrContainer::Container(Container::Map(embedded_map))],
+            false,
+        )])
         .into()],
     );
 
     let meta_path = vec![Index::Key("doc".into()), Index::Key("meta".into())].into();
     root.apply(
         &meta_path,
-        &[Diff::Map(MapDelta {
-            updated: FxHashMap::from_iter([(
-                Cow::Borrowed("label"),
-                Some(ValueOrContainer::Container(Container::Text(
-                    embedded_text.clone(),
-                ))),
-            )]),
-        })
+        &[map_diff(&[(
+            "label",
+            Some(ValueOrContainer::Container(Container::Text(embedded_text))),
+        )])
         .into()],
     );
 
@@ -198,13 +181,7 @@ fn apply_path_creates_nested_containers_and_updates_tree_nodes() -> anyhow::Resu
     let node_path = vec![Index::Node(root_id)].into();
     tree_value.apply(
         &node_path,
-        &[Diff::Map(MapDelta {
-            updated: FxHashMap::from_iter([(
-                Cow::Borrowed("flag"),
-                Some(ValueOrContainer::Value(true.into())),
-            )]),
-        })
-        .into()],
+        &[map_diff(&[("flag", Some(ValueOrContainer::Value(true.into())))]).into()],
     );
 
     assert_eq!(

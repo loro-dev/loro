@@ -6,8 +6,8 @@ use generic_btree::{
 use loro_common::{
     Counter, IdFull, IdLp, IdSpan, InternalString, LoroError, LoroResult, LoroValue, ID,
 };
-use query::{ByteQuery, ByteQueryT};
 use loro_common::{FxHashMap, FxHashSet};
+use query::{ByteQuery, ByteQueryT};
 use serde::{ser::SerializeStruct, Serialize};
 use smallvec::SmallVec;
 use std::{
@@ -1683,20 +1683,17 @@ impl RichtextState {
         result
     }
 
-    /// Insert a text chunk from DiffCalculator at `entity_index`, returning
-    /// `(event_index, covering_styles)` without redundant `StyleRangeMap` lookups.
-    pub(crate) fn insert_text_at_entity_index(
+    fn query_insert_entity_pos(
         &mut self,
         entity_index: usize,
-        text: TextChunk,
-    ) -> (usize, &Styles) {
+    ) -> (Option<generic_btree::Cursor>, usize) {
         self.clear_cache();
         debug_assert!(
             entity_index <= self.len_entity(),
             "entity_index={} len={} self={:#?}",
             entity_index,
             self.len_entity(),
-            &self
+            self
         );
 
         let (c, f) = self
@@ -1704,6 +1701,17 @@ impl RichtextState {
             .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&entity_index);
         let cursor = c.map(|x| x.cursor);
         let event_index = if cursor.is_some() { f.event_index } else { 0 };
+        (cursor, event_index)
+    }
+
+    /// Insert a text chunk from DiffCalculator at `entity_index`, returning
+    /// `(event_index, covering_styles)` without redundant `StyleRangeMap` lookups.
+    pub(crate) fn insert_text_at_entity_index(
+        &mut self,
+        entity_index: usize,
+        text: TextChunk,
+    ) -> (usize, &Styles) {
+        let (cursor, event_index) = self.query_insert_entity_pos(entity_index);
         let elem_len = text.rle_len();
         let elem = RichtextStateChunk::Text(text);
 
@@ -1730,20 +1738,7 @@ impl RichtextState {
         style: Arc<StyleOp>,
         anchor_type: AnchorType,
     ) -> (usize, LeafIndex) {
-        self.clear_cache();
-        debug_assert!(
-            entity_index <= self.len_entity(),
-            "entity_index={} len={} self={:#?}",
-            entity_index,
-            self.len_entity(),
-            &self
-        );
-
-        let (c, f) = self
-            .tree
-            .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&entity_index);
-        let cursor = c.map(|x| x.cursor);
-        let event_index = if cursor.is_some() { f.event_index } else { 0 };
+        let (cursor, event_index) = self.query_insert_entity_pos(entity_index);
 
         if let Some(style_ranges) = self.style_ranges.as_mut() {
             style_ranges.insert_with_resolver(entity_index, 1, &self.tree);
@@ -2193,7 +2188,7 @@ impl RichtextState {
                 "pos: {}, len: {}, self.len(): {}",
                 pos,
                 len,
-                &self.len_entity(),
+                self.len_entity(),
             );
 
             self.clear_cache();
@@ -2558,11 +2553,6 @@ impl RichtextState {
                 attributes: attrs.to_option_map_without_null_value(),
             },
         )
-    }
-
-    #[allow(unused)]
-    pub fn to_vec(&self) -> Vec<RichtextSpan> {
-        self.iter().collect()
     }
 
     #[cfg(test)]

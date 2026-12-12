@@ -283,13 +283,24 @@ pub(crate) fn convert(value: LoroValue) -> JsResult<JsValue> {
     loro_common::try_loro_value_to_js_value(value)
 }
 
-impl From<ImportBlobMetadata> for JsImportBlobMetadata {
-    fn from(meta: ImportBlobMetadata) -> Self {
-        match import_blob_metadata_to_js(meta) {
-            Ok(value) => value,
-            Err(err) => wasm_bindgen::throw_val(err),
-        }
+pub(crate) fn for_each_js_entry(
+    entries: &Array,
+    entry_err: &str,
+    key_err: &str,
+    f: &mut dyn FnMut(String, JsValue) -> JsResult<()>,
+) -> JsResult<()> {
+    let len = js_array_len(entries)?;
+    for i in 0..len {
+        let entry = js_array_get(entries, i)?
+            .dyn_into::<Array>()
+            .map_err(|_| JsValue::from_str(entry_err))?;
+        let key = js_array_get(&entry, 0)?
+            .as_string()
+            .ok_or_else(|| JsValue::from_str(key_err))?;
+        let val = js_array_get(&entry, 1)?;
+        f(key, val)?;
     }
+    Ok(())
 }
 
 pub(crate) fn import_blob_metadata_to_js(
@@ -497,19 +508,16 @@ fn read_text_meta(obj: &Object) -> JsResult<TextMeta> {
         return Ok(TextMeta::default());
     };
     let entries = object_entries_checked(meta_obj)?;
-    let len = js_array_len(&entries)?;
     let mut meta = TextMeta::default();
-    for i in 0..len {
-        let entry = js_array_get(&entries, i)?;
-        let entry_arr = entry
-            .dyn_ref::<Array>()
-            .ok_or_else(|| JsValue::from_str("Expected an array"))?;
-        let key = js_array_get(entry_arr, 0)?
-            .as_string()
-            .ok_or_else(|| JsValue::from_str("Expected a string key"))?;
-        let val = js_array_get(entry_arr, 1)?;
-        meta.0.insert(key, js_value_to_loro_value(&val)?);
-    }
+    for_each_js_entry(
+        &entries,
+        "Expected an array",
+        "Expected a string key",
+        &mut |key, val| {
+            meta.0.insert(key, js_value_to_loro_value(&val)?);
+            Ok(())
+        },
+    )?;
     Ok(meta)
 }
 
@@ -538,36 +546,32 @@ pub(crate) fn js_to_map_delta(js: &JsValue) -> Result<ResolvedMapDelta, JsValue>
     let obj = js
         .dyn_ref::<Object>()
         .ok_or_else(|| JsValue::from_str("Expected an object"))?;
-    let mut delta = ResolvedMapDelta::new();
+    let mut delta = Some(ResolvedMapDelta::new());
 
     let entries = object_entries_checked(obj)?;
-    let len = js_array_len(&entries)?;
-    for i in 0..len {
-        let entry = js_array_get(&entries, i)?;
-        let entry_arr = entry
-            .dyn_into::<Array>()
-            .map_err(|_| JsValue::from_str("Invalid map delta entry"))?;
-        let key = js_array_get(&entry_arr, 0)?
-            .as_string()
-            .ok_or_else(|| JsValue::from_str("Map delta keys must be strings"))?;
-        let value = js_array_get(&entry_arr, 1)?;
+    for_each_js_entry(
+        &entries,
+        "Invalid map delta entry",
+        "Map delta keys must be strings",
+        &mut |key, value| {
+            let cur = delta.take().unwrap();
+            delta = Some(if value.is_undefined() {
+                cur.with_entry(key.into(), ResolvedMapValue::new_unset())
+            } else {
+                let resolved = js_value_to_value_or_handler(&value)?;
+                cur.with_entry(
+                    key.into(),
+                    ResolvedMapValue {
+                        idlp: IdLp::new(0, 0),
+                        value: Some(resolved),
+                    },
+                )
+            });
+            Ok(())
+        },
+    )?;
 
-        if value.is_undefined() {
-            delta = delta.with_entry(key.into(), ResolvedMapValue::new_unset());
-            continue;
-        }
-
-        let resolved = js_value_to_value_or_handler(&value)?;
-        delta = delta.with_entry(
-            key.into(),
-            ResolvedMapValue {
-                idlp: IdLp::new(0, 0),
-                value: Some(resolved),
-            },
-        );
-    }
-
-    Ok(delta)
+    Ok(delta.unwrap())
 }
 
 pub(crate) fn js_value_to_list_diff(js: &JsValue) -> Result<ListDiff, JsValue> {
@@ -605,18 +609,11 @@ fn js_entries_to_loro_map(
     invalid_entry: &str,
     key_err: &str,
 ) -> JsResult<LoroValue> {
-    let len = js_array_len(&entries)?;
     let mut map = FxHashMap::default();
-    for i in 0..len {
-        let entry = js_array_get(&entries, i)?
-            .dyn_into::<Array>()
-            .map_err(|_| JsValue::from_str(invalid_entry))?;
-        let key = js_array_get(&entry, 0)?
-            .as_string()
-            .ok_or_else(|| JsValue::from_str(key_err))?;
-        let value = js_array_get(&entry, 1)?;
+    for_each_js_entry(&entries, invalid_entry, key_err, &mut |key, value| {
         map.insert(key, js_value_to_loro_value(&value)?);
-    }
+        Ok(())
+    })?;
     Ok(LoroValue::Map(LoroMapValue::from(map)))
 }
 
@@ -686,16 +683,15 @@ fn push_json_entries(
 ) -> JsResult<()> {
     let len = js_array_len(&entries)?;
     let mut pairs = Vec::with_capacity((len as usize).min(1024));
-    for i in 0..len {
-        let entry = js_array_get(&entries, i)?
-            .dyn_into::<Array>()
-            .map_err(|_| JsValue::from_str("Invalid entry in JsonSchema object"))?;
-        let key = js_array_get(&entry, 0)?
-            .as_string()
-            .ok_or_else(|| JsValue::from_str("JsonSchema object keys must be strings"))?;
-        let val = js_array_get(&entry, 1)?;
-        pairs.push((key, val));
-    }
+    for_each_js_entry(
+        &entries,
+        "Invalid entry in JsonSchema object",
+        "JsonSchema object keys must be strings",
+        &mut |key, val| {
+            pairs.push((key, val));
+            Ok(())
+        },
+    )?;
     out.push(b'{');
     stack.push(JsonWork::Byte(b'}'));
     let next_depth = depth + 1;
@@ -891,6 +887,42 @@ fn json_values_to_js_array(vals: &[LoroValue], missing_as_null: bool) -> JsResul
     Ok(arr)
 }
 
+fn json_list_insert_to_js(
+    pos: u32,
+    value: &[LoroValue],
+    missing_as_null: bool,
+) -> JsResult<Object> {
+    Ok(js_obj! {
+        "type" => "insert",
+        "pos" => pos,
+        "value" => json_values_to_js_array(value, missing_as_null)?,
+    })
+}
+
+fn json_delete_to_js(pos: i32, len: i32, start_id: ID) -> JsResult<Object> {
+    Ok(js_obj! {
+        "type" => "delete",
+        "pos" => pos,
+        "len" => len,
+        "start_id" => start_id.to_string(),
+    })
+}
+
+fn json_tree_move_to_js(
+    ty: &str,
+    target: TreeID,
+    parent: Option<TreeID>,
+    fractional_index: String,
+    missing_js: &JsValue,
+) -> JsResult<Object> {
+    Ok(js_obj! {
+        "type" => ty,
+        "target" => target.to_string(),
+        "parent" => parent.map_or_else(|| missing_js.clone(), |p| JsValue::from_str(&p.to_string())),
+        "fractional_index" => fractional_index,
+    })
+}
+
 fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsResult<JsValue> {
     let missing_js = if missing_as_null {
         JsValue::NULL
@@ -899,30 +931,18 @@ fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsRe
     };
     let obj = match content {
         JsonOpContent::List(list_op) => match list_op {
-            JsonListOp::Insert { pos, value } => js_obj! {
-                "type" => "insert",
-                "pos" => *pos,
-                "value" => json_values_to_js_array(value, missing_as_null)?,
-            },
-            JsonListOp::Delete { pos, len, start_id } => js_obj! {
-                "type" => "delete",
-                "pos" => *pos,
-                "len" => *len,
-                "start_id" => start_id.to_string(),
-            },
+            JsonListOp::Insert { pos, value } => {
+                json_list_insert_to_js(*pos, value, missing_as_null)?
+            }
+            JsonListOp::Delete { pos, len, start_id } => json_delete_to_js(*pos, *len, *start_id)?,
         },
         JsonOpContent::MovableList(ml_op) => match ml_op {
-            JsonMovableListOp::Insert { pos, value } => js_obj! {
-                "type" => "insert",
-                "pos" => *pos,
-                "value" => json_values_to_js_array(value, missing_as_null)?,
-            },
-            JsonMovableListOp::Delete { pos, len, start_id } => js_obj! {
-                "type" => "delete",
-                "pos" => *pos,
-                "len" => *len,
-                "start_id" => start_id.to_string(),
-            },
+            JsonMovableListOp::Insert { pos, value } => {
+                json_list_insert_to_js(*pos, value, missing_as_null)?
+            }
+            JsonMovableListOp::Delete { pos, len, start_id } => {
+                json_delete_to_js(*pos, *len, *start_id)?
+            }
             JsonMovableListOp::Move { from, to, elem_id } => js_obj! {
                 "type" => "move",
                 "from" => *from,
@@ -952,12 +972,7 @@ fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsRe
                 "pos" => *pos,
                 "text" => text.as_str(),
             },
-            JsonTextOp::Delete { pos, len, start_id } => js_obj! {
-                "type" => "delete",
-                "pos" => *pos,
-                "len" => *len,
-                "start_id" => start_id.to_string(),
-            },
+            JsonTextOp::Delete { pos, len, start_id } => json_delete_to_js(*pos, *len, *start_id)?,
             JsonTextOp::Mark {
                 start,
                 end,
@@ -981,22 +996,24 @@ fn json_op_content_to_js(content: &JsonOpContent, missing_as_null: bool) -> JsRe
                 target,
                 parent,
                 fractional_index,
-            } => js_obj! {
-                "type" => "create",
-                "target" => target.to_string(),
-                "parent" => parent.map_or_else(|| missing_js.clone(), |p| JsValue::from_str(&p.to_string())),
-                "fractional_index" => fractional_index.to_string(),
-            },
+            } => json_tree_move_to_js(
+                "create",
+                *target,
+                *parent,
+                fractional_index.to_string(),
+                &missing_js,
+            )?,
             JsonTreeOp::Move {
                 target,
                 parent,
                 fractional_index,
-            } => js_obj! {
-                "type" => "move",
-                "target" => target.to_string(),
-                "parent" => parent.map_or_else(|| missing_js.clone(), |p| JsValue::from_str(&p.to_string())),
-                "fractional_index" => fractional_index.to_string(),
-            },
+            } => json_tree_move_to_js(
+                "move",
+                *target,
+                *parent,
+                fractional_index.to_string(),
+                &missing_js,
+            )?,
             JsonTreeOp::Delete { target } => js_obj! {
                 "type" => "delete",
                 "target" => target.to_string(),
@@ -1202,13 +1219,8 @@ pub(crate) fn js_to_text_delta(val: JsValue) -> JsResult<Vec<TextDelta>> {
 
 fn container_type_serde_to_js(ty: ContainerType) -> JsResult<JsValue> {
     Ok(match ty {
-        ContainerType::Text => JsValue::from_str("Text"),
-        ContainerType::Map => JsValue::from_str("Map"),
-        ContainerType::List => JsValue::from_str("List"),
-        ContainerType::MovableList => JsValue::from_str("MovableList"),
-        ContainerType::Tree => JsValue::from_str("Tree"),
-        ContainerType::Counter => JsValue::from_str("Counter"),
         ContainerType::Unknown(k) => js_obj! { "Unknown" => k as f64 }.into(),
+        other => JsValue::from_str(crate::container_type_to_str(other)),
     })
 }
 
@@ -1239,20 +1251,20 @@ fn container_id_serde_to_js(cid: &ContainerID) -> JsResult<JsValue> {
     })
 }
 
-fn id_serde_to_js(id: ID) -> JsResult<JsValue> {
+fn peer_counter_serde_to_js(peer: u64, counter: Counter) -> JsResult<JsValue> {
     Ok(js_obj! {
-        "peer" => JsValue::from(BigInt::from(id.peer)),
-        "counter" => id.counter,
+        "peer" => JsValue::from(BigInt::from(peer)),
+        "counter" => counter,
     }
     .into())
 }
 
+fn id_serde_to_js(id: ID) -> JsResult<JsValue> {
+    peer_counter_serde_to_js(id.peer, id.counter)
+}
+
 fn tree_id_serde_to_js(id: TreeID) -> JsResult<JsValue> {
-    Ok(js_obj! {
-        "peer" => JsValue::from(BigInt::from(id.peer)),
-        "counter" => id.counter,
-    }
-    .into())
+    peer_counter_serde_to_js(id.peer, id.counter)
 }
 
 fn idlp_serde_to_js(id: IdLp) -> JsResult<JsValue> {
@@ -1594,37 +1606,31 @@ pub(crate) fn remote_op_to_js(op: &RemoteOp<'_>) -> JsResult<JsValue> {
             js_obj! { "List" => inner }.into()
         }
         RawOpContent::Tree(tree_op) => {
+            let tree_move_body =
+                |target: TreeID, parent: Option<TreeID>, position: &[u8]| -> JsResult<JsValue> {
+                    Ok(js_obj! {
+                        "target" => tree_id_serde_to_js(target)?,
+                        "parent" => match parent {
+                            Some(p) => tree_id_serde_to_js(p)?,
+                            None => JsValue::UNDEFINED,
+                        },
+                        "position" => bytes_seq_to_js(position),
+                    }
+                    .into())
+                };
             let inner: JsValue = match tree_op.as_ref() {
                 TreeOp::Create {
                     target,
                     parent,
                     position,
-                } => js_obj! {
-                    "Create" => js_obj! {
-                        "target" => tree_id_serde_to_js(*target)?,
-                        "parent" => match parent {
-                            Some(p) => tree_id_serde_to_js(*p)?,
-                            None => JsValue::UNDEFINED,
-                        },
-                        "position" => bytes_seq_to_js(position.as_bytes()),
-                    }
-                }
-                .into(),
+                } => js_obj! { "Create" => tree_move_body(*target, *parent, position.as_bytes())? }
+                    .into(),
                 TreeOp::Move {
                     target,
                     parent,
                     position,
-                } => js_obj! {
-                    "Move" => js_obj! {
-                        "target" => tree_id_serde_to_js(*target)?,
-                        "parent" => match parent {
-                            Some(p) => tree_id_serde_to_js(*p)?,
-                            None => JsValue::UNDEFINED,
-                        },
-                        "position" => bytes_seq_to_js(position.as_bytes()),
-                    }
-                }
-                .into(),
+                } => js_obj! { "Move" => tree_move_body(*target, *parent, position.as_bytes())? }
+                    .into(),
                 TreeOp::Delete { target } => js_obj! {
                     "Delete" => js_obj! {
                         "target" => tree_id_serde_to_js(*target)?,

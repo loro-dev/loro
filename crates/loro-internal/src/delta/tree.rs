@@ -1,6 +1,6 @@
 use fractional_index::FractionalIndex;
-use loro_common::{IdFull, TreeID};
 use loro_common::{FxHashMap, FxHashSet};
+use loro_common::{IdFull, TreeID};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
 

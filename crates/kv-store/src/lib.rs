@@ -153,6 +153,8 @@ pub mod file_store;
 pub mod iter;
 pub mod mem_store;
 pub mod sstable;
+#[cfg(test)]
+pub(crate) mod test_support;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_store::FileKvStore;
 pub use iter::{KvIterator, MergeIterator};

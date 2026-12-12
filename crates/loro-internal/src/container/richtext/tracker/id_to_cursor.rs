@@ -2,9 +2,9 @@ use generic_btree::{
     rle::{HasLength, Mergeable},
     LeafIndex,
 };
+use loro_common::FxHashMap;
 use loro_common::{Counter, IdSpan, PeerID, ID};
 use rle::{HasLength as RHasLength, Mergable as RMergeable, Sliceable};
-use loro_common::FxHashMap;
 use smallvec::smallvec;
 
 use crate::container::richtext::richtext_state::impl_additive_btree;
@@ -42,7 +42,7 @@ impl IdToCursor {
         let list = self.map.entry(id.peer).or_default();
         if let Some(last) = list.last_mut() {
             let last_end = last.counter + last.cursor.rle_len() as Counter;
-            debug_assert!(last_end <= id.counter, "id:{}, {:#?}", id, &self);
+            debug_assert!(last_end <= id.counter, "id:{}, {:#?}", id, self);
             if last_end == id.counter
                 && last.cursor.can_merge(&cursor)
                 && last.cursor.rle_len() + cursor.rle_len() < MAX_FRAGMENT_LEN
@@ -505,31 +505,23 @@ mod insert_set {
             target_start_counter: i32,
             target_end_counter: i32,
         ) -> Box<dyn Iterator<Item = IterCursor> + '_> {
+            let clamp_iter_cursor = move |start: Counter, len: usize, leaf: LeafIndex| {
+                let id_span = IdSpan::new(
+                    cur_id.peer,
+                    start.max(target_start_counter).min(target_end_counter),
+                    (start + len as Counter)
+                        .max(target_start_counter)
+                        .min(target_end_counter),
+                );
+                (id_span.atom_len() != 0).then_some(IterCursor::Insert { leaf, id_span })
+            };
             match self {
                 InsertSet::Small(set) => {
                     let mut offset = 0;
                     Box::new(set.set.iter().filter_map(move |elem| {
-                        let id_span = IdSpan::new(
-                            cur_id.peer,
-                            (cur_id.counter + offset as Counter)
-                                .max(target_start_counter)
-                                .min(target_end_counter),
-                            (cur_id.counter + offset as Counter + elem.len as Counter)
-                                .max(target_start_counter)
-                                .min(target_end_counter),
-                        );
-
+                        let start = cur_id.counter + offset as Counter;
                         offset += elem.len;
-                        if id_span.atom_len() == 0 {
-                            return None;
-                        }
-
-                        let ans = IterCursor::Insert {
-                            leaf: elem.leaf,
-                            id_span,
-                        };
-
-                        Some(ans)
+                        clamp_iter_cursor(start, elem.len as usize, elem.leaf)
                     }))
                 }
                 InsertSet::Large(set) => {
@@ -538,7 +530,6 @@ mod insert_set {
                         match set.tree.query::<LengthFinder>(&(offset as usize)) {
                             Some(start) => (
                                 std::ops::Bound::Included(start.cursor),
-                                // NOTE: Can this be wrong?
                                 target_start_counter - start.cursor.offset as Counter,
                             ),
                             _ => (std::ops::Bound::Unbounded, cur_id.counter),
@@ -550,31 +541,12 @@ mod insert_set {
                     Box::new(
                         set.tree
                             .iter_range((start, std::ops::Bound::Unbounded))
-                            .map(move |b| {
-                                let id_span = IdSpan::new(
-                                    cur_id.peer,
-                                    (start_counter)
-                                        .max(target_start_counter)
-                                        .min(target_end_counter),
-                                    (start_counter + b.elem.rle_len() as Counter)
-                                        .max(target_start_counter)
-                                        .min(target_end_counter),
-                                );
-
-                                start_counter += b.elem.rle_len() as Counter;
-                                if id_span.atom_len() == 0 {
-                                    return None;
-                                }
-
-                                let ans = IterCursor::Insert {
-                                    leaf: b.elem.leaf,
-                                    id_span,
-                                };
-
-                                Some(ans)
-                            })
-                            .take_while(|x| x.is_some())
-                            .map(|x| x.unwrap()),
+                            .map_while(move |b| {
+                                let len = b.elem.rle_len();
+                                let cur = clamp_iter_cursor(start_counter, len, b.elem.leaf);
+                                start_counter += len as Counter;
+                                cur
+                            }),
                     )
                 }
             }
@@ -608,64 +580,36 @@ mod insert_set {
                 return;
             }
 
-            let mut cur_scan_index: usize = 0;
+            let mut cur: usize = 0;
             let old_set = std::mem::take(&mut self.set);
             let mut new_set = SmallVec::with_capacity(old_set.len() + 2);
-            let mut new_leaf_inserted = false;
+            let mut inserted = false;
             for insert in old_set.iter() {
-                if new_leaf_inserted {
-                    let end = cur_scan_index + insert.len as usize;
-                    if end <= to {
-                        cur_scan_index = end;
-                        continue;
+                let end = cur + insert.len as usize;
+                if end <= from || cur >= to {
+                    new_set.push(*insert);
+                } else {
+                    if cur < from {
+                        new_set.push(Insert {
+                            leaf: insert.leaf,
+                            len: (from - cur) as u32,
+                        });
                     }
-
-                    if cur_scan_index >= to {
-                        new_set.push(*insert);
-                    } else {
+                    if !inserted {
+                        new_set.push(Insert {
+                            leaf: new_leaf,
+                            len: (to - from) as u32,
+                        });
+                        inserted = true;
+                    }
+                    if end > to {
                         new_set.push(Insert {
                             leaf: insert.leaf,
                             len: (end - to) as u32,
                         });
                     }
-
-                    cur_scan_index = end;
-                    continue;
                 }
-
-                if cur_scan_index + insert.len as usize <= from {
-                    new_set.push(*insert);
-                    cur_scan_index += insert.len as usize;
-                } else {
-                    debug_assert!(!new_leaf_inserted);
-                    let elem_end = cur_scan_index + insert.len as usize;
-                    if cur_scan_index < from {
-                        new_set.push(Insert {
-                            leaf: insert.leaf,
-                            len: (from - cur_scan_index) as u32,
-                        });
-                        cur_scan_index = from;
-                    }
-
-                    if elem_end > to {
-                        new_set.push(Insert {
-                            leaf: new_leaf,
-                            len: (to - cur_scan_index) as u32,
-                        });
-                        new_set.push(Insert {
-                            leaf: insert.leaf,
-                            len: (elem_end - to) as u32,
-                        });
-                    } else {
-                        new_set.push(Insert {
-                            leaf: new_leaf,
-                            len: (to - cur_scan_index) as u32,
-                        });
-                    }
-
-                    new_leaf_inserted = true;
-                    cur_scan_index = elem_end;
-                }
+                cur = end;
             }
 
             self.set = new_set;
@@ -796,11 +740,6 @@ impl Cursor {
             to: leaf,
             from: from_id,
         }
-    }
-
-    #[allow(unused)]
-    pub fn new_delete(id_span: IdSpan) -> Self {
-        Self::Delete(id_span)
     }
 
     fn update_insert(&mut self, from: usize, to: usize, new_leaf: LeafIndex) {

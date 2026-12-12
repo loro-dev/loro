@@ -25,6 +25,7 @@ pub use loro_internal::undo::{OnPop, UndoItemMeta, UndoOrRedo};
 use loro_internal::version::shrink_frontiers;
 pub use loro_internal::version::ImVersionVector;
 use loro_internal::DocState;
+use loro_internal::FxHashSet;
 use loro_internal::LoroDoc as InnerLoroDoc;
 use loro_internal::OpLog;
 use loro_internal::{
@@ -33,7 +34,6 @@ use loro_internal::{
     TextHandler as InnerTextHandler, TreeHandler as InnerTreeHandler,
     UnknownHandler as InnerUnknownHandler,
 };
-use loro_internal::FxHashSet;
 use std::cmp::Ordering;
 use std::ops::ControlFlow;
 use std::ops::Range;

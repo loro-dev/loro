@@ -6,8 +6,8 @@ use loro_common::{
     ContainerID, IdFull, IdLp, LoroError, LoroResult, LoroTreeError, LoroValue, PeerID, TreeID,
     DELETED_TREE_ROOT, ID,
 };
-use rand::SeedableRng;
 use loro_common::{FxHashMap, FxHashSet};
+use rand::SeedableRng;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fmt::Debug;
@@ -79,26 +79,13 @@ pub enum TreeParentId {
 
 impl From<Option<TreeID>> for TreeParentId {
     fn from(id: Option<TreeID>) -> Self {
-        match id {
-            Some(id) => {
-                if TreeID::is_deleted_root(&id) {
-                    TreeParentId::Deleted
-                } else {
-                    TreeParentId::Node(id)
-                }
-            }
-            None => TreeParentId::Root,
-        }
+        id.map_or(TreeParentId::Root, Self::from)
     }
 }
 
 impl From<TreeID> for TreeParentId {
     fn from(id: TreeID) -> Self {
-        if TreeID::is_deleted_root(&id) {
-            TreeParentId::Deleted
-        } else {
-            TreeParentId::Node(id)
-        }
+        Self::from(&id)
     }
 }
 
@@ -355,8 +342,8 @@ mod btree {
     use generic_btree::{
         BTree, BTreeTrait, Cursor, FindResult, LeafIndex, LengthFinder, Query, UseLengthFinder,
     };
-    use loro_common::TreeID;
     use loro_common::FxHashMap;
+    use loro_common::TreeID;
 
     use super::NodePosition;
 
@@ -1323,25 +1310,11 @@ impl ContainerState for TreeState {
 
     /// Get the index of the child container
     fn get_child_index(&self, id: &ContainerID) -> Option<Index> {
-        let id = id.as_normal().unwrap();
-        let tree_id = TreeID {
-            peer: *id.0,
-            counter: *id.1,
-        };
-        if !self.trees.contains_key(&tree_id) || self.is_node_deleted(&tree_id).unwrap() {
-            None
-        } else {
-            Some(Index::Node(tree_id))
-        }
+        self.alive_tree_id(id).map(Index::Node)
     }
 
     fn contains_child(&self, id: &ContainerID) -> bool {
-        let id = id.as_normal().unwrap();
-        let tree_id = TreeID {
-            peer: *id.0,
-            counter: *id.1,
-        };
-        self.trees.contains_key(&tree_id) && !self.is_node_deleted(&tree_id).unwrap()
+        self.alive_tree_id(id).is_some()
     }
 
     fn get_child_containers(&self) -> Vec<ContainerID> {
@@ -1357,6 +1330,15 @@ impl ContainerState for TreeState {
 }
 
 impl TreeState {
+    fn alive_tree_id(&self, id: &ContainerID) -> Option<TreeID> {
+        let id = id.as_normal().unwrap();
+        let tree_id = TreeID {
+            peer: *id.0,
+            counter: *id.1,
+        };
+        (self.trees.contains_key(&tree_id) && !self.is_node_deleted(&tree_id).unwrap())
+            .then_some(tree_id)
+    }
     fn apply_diff_inner(
         &mut self,
         diff: InternalDiff,
@@ -1804,8 +1786,8 @@ mod snapshot {
     use std::borrow::Cow;
 
     use fractional_index::FractionalIndex;
-    use loro_common::{IdFull, PeerID, TreeID};
     use loro_common::{FxHashMap, FxHashSet};
+    use loro_common::{IdFull, PeerID, TreeID};
 
     use serde_columnar::columnar;
 
@@ -1983,26 +1965,25 @@ mod snapshot {
         where
             Self: Sized,
         {
-            let peers = decode_peer_table(&mut bytes, "Decode tree state failed")?;
+            const CTX: &str = "Decode tree state failed";
+            let err = |msg: &str| state_decode_error(format!("{CTX}: {msg}"));
+            let peers = decode_peer_table(&mut bytes, CTX)?;
 
             let mut tree = TreeState::new(idx, ctx.peer);
-            let encoded: EncodedTree = serde_columnar::from_bytes(bytes).map_err(|err| {
-                state_decode_error(format!("Decode tree state failed: invalid metadata: {err}"))
-            })?;
+            let encoded: EncodedTree = serde_columnar::from_bytes(bytes)
+                .map_err(|e| state_decode_error(format!("{CTX}: invalid metadata: {e}")))?;
             let fractional_indexes =
                 PositionArena::decode(&encoded.fractional_indexes)?.try_parse_to_positions()?;
             if encoded.node_ids.len() != encoded.nodes.len() {
-                return Err(state_decode_error(
-                    "Decode tree state failed: node id/node length mismatch",
-                ));
+                return Err(err("node id/node length mismatch"));
             }
             let node_ids = encoded
                 .node_ids
                 .iter()
                 .map(|x| {
                     Ok(TreeID::new(
-                        decode_peer_from_table(&peers, x.peer_idx, "Decode tree state failed")?,
-                        decode_counter(x.counter, "Decode tree state failed")?,
+                        decode_peer_from_table(&peers, x.peer_idx, CTX)?,
+                        decode_counter(x.counter, CTX)?,
                     ))
                 })
                 .collect::<loro_common::LoroResult<Vec<_>>>()?;
@@ -2011,37 +1992,28 @@ mod snapshot {
                 FxHashSet::with_capacity_and_hasher(node_ids.len(), Default::default());
             for (node_id, node) in node_ids.iter().zip(encoded.nodes) {
                 if !seen_ids.insert(*node_id) {
-                    return Err(state_decode_error(
-                        "Decode tree state failed: duplicate node id",
-                    ));
+                    return Err(err("duplicate node id"));
                 }
                 let parent = match node.parent_idx_plus_two {
                     0 => TreeParentId::Root,
                     1 => TreeParentId::Deleted,
-                    n => {
-                        let id = *node_ids.get(n - 2).ok_or_else(|| {
-                            state_decode_error(
-                                "Decode tree state failed: parent index out of range",
-                            )
-                        })?;
-                        TreeParentId::from(Some(id))
-                    }
+                    n => TreeParentId::from(Some(
+                        *node_ids
+                            .get(n - 2)
+                            .ok_or_else(|| err("parent index out of range"))?,
+                    )),
                 };
                 let last_move_op = decode_id_full(
                     &peers,
                     node.last_set_peer_idx,
                     node.last_set_counter,
                     node.last_set_lamport_sub_counter,
-                    "Decode tree state failed",
+                    CTX,
                 )?;
                 let position = FractionalIndex::from_bytes(
                     fractional_indexes
                         .get(node.fractional_index_idx)
-                        .ok_or_else(|| {
-                            state_decode_error(
-                                "Decode tree state failed: fractional index out of range",
-                            )
-                        })?
+                        .ok_or_else(|| err("fractional index out of range"))?
                         .clone(),
                 );
                 decoded.push(DecodedTreeNode {
@@ -2079,9 +2051,7 @@ mod snapshot {
                     last_move_op,
                     Some(node_position.position),
                 )
-                .map_err(|err| {
-                    state_decode_error(format!("Decode tree state failed: invalid node: {err}"))
-                })?;
+                .map_err(|e| state_decode_error(format!("{CTX}: invalid node: {e}")))?;
             }
             tree.recompute_deleted_flags();
             Ok(tree)

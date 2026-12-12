@@ -1,30 +1,16 @@
-use crate::common::deep_json;
+use crate::common::{deep_json, peer, send, sync, td_ins};
 use loro::{
     cursor::{PosType, Side},
     event::Diff,
     ContainerTrait, ExpandType, ExportMode, Index, LoroDoc, LoroList, LoroMap, LoroMovableList,
-    LoroResult, LoroText, StyleConfig, StyleConfigMap, TextDelta, ToJson, TreeParentId,
-    UndoManager, ValueOrContainer,
+    LoroResult, LoroText, StyleConfig, StyleConfigMap, ToJson, TreeParentId, UndoManager,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn assert_value(value: ValueOrContainer, expected: Value) {
-    assert_eq!(value.get_deep_value().to_json_value(), expected);
-}
-
-fn sync_all(a: &LoroDoc, b: &LoroDoc) -> LoroResult<()> {
-    let a_updates = a.export(ExportMode::updates(&b.oplog_vv()))?;
-    let b_updates = b.export(ExportMode::updates(&a.oplog_vv()))?;
-    a.import(&b_updates)?;
-    b.import(&a_updates)?;
-    Ok(())
-}
+use serde_json::json;
 
 #[test]
 fn nested_state_roundtrips_through_snapshots_checkout_and_revert() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(10)?;
+    let doc = peer(10);
 
     let workspace = doc.get_map("workspace");
     workspace.insert("title", "Spec")?;
@@ -40,9 +26,9 @@ fn nested_state_roundtrips_through_snapshots_checkout_and_revert() -> LoroResult
     tasks.insert(1, "loose note")?;
 
     let order = workspace.insert_container("order", LoroMovableList::new())?;
-    order.push("todo")?;
-    order.push("doing")?;
-    order.push("done")?;
+    for item in ["todo", "doing", "done"] {
+        order.push(item)?;
+    }
     order.mov(2, 1)?;
 
     let outline = doc.get_tree("outline");
@@ -81,7 +67,10 @@ fn nested_state_roundtrips_through_snapshots_checkout_and_revert() -> LoroResult
     let body_by_path = doc
         .get_by_path(&[Index::Key("workspace".into()), Index::Key("body".into())])
         .expect("body path should resolve");
-    assert_value(body_by_path, json!("Hello world"));
+    assert_eq!(
+        body_by_path.get_deep_value().to_json_value(),
+        json!("Hello world")
+    );
 
     let path_to_body = doc
         .get_path_to_container(&body.id())
@@ -91,8 +80,7 @@ fn nested_state_roundtrips_through_snapshots_checkout_and_revert() -> LoroResult
         Some(&Index::Key("body".into()))
     );
 
-    let snapshot = doc.export(ExportMode::Snapshot)?;
-    let restored = LoroDoc::from_snapshot(&snapshot)?;
+    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     assert_eq!(deep_json(&restored), expected_v1);
 
     body.insert(body.len_unicode(), "\nSecond line")?;
@@ -131,7 +119,7 @@ fn nested_state_roundtrips_through_snapshots_checkout_and_revert() -> LoroResult
     assert_eq!(deep_json(&doc), expected_v1);
 
     let replica = LoroDoc::new();
-    replica.import(&doc.export(ExportMode::all_updates())?)?;
+    send(&doc, &replica);
     assert_eq!(deep_json(&replica), expected_v1);
 
     Ok(())
@@ -139,15 +127,11 @@ fn nested_state_roundtrips_through_snapshots_checkout_and_revert() -> LoroResult
 
 #[test]
 fn concurrent_updates_converge_with_incremental_and_batch_imports() -> LoroResult<()> {
-    let a = LoroDoc::new();
-    a.set_peer_id(1)?;
-    let b = LoroDoc::new();
-    b.set_peer_id(2)?;
+    let a = peer(1);
+    let b = peer(2);
 
-    let text = a.get_text("doc");
-    text.insert(0, "base")?;
-    let settings = a.get_map("settings");
-    settings.insert("theme", "light")?;
+    a.get_text("doc").insert(0, "base")?;
+    a.get_map("settings").insert("theme", "light")?;
     let tree = a.get_tree("outline");
     let root = tree.create(TreeParentId::Root)?;
     tree.get_meta(root)?.insert("title", "root")?;
@@ -207,8 +191,7 @@ fn concurrent_updates_converge_with_incremental_and_batch_imports() -> LoroResul
 
 #[test]
 fn rich_text_unicode_styles_cursors_and_diffs_follow_contracts() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
+    let doc = peer(7);
 
     let mut styles = StyleConfigMap::default_rich_text_config();
     styles.insert("link".into(), StyleConfig::new().expand(ExpandType::Before));
@@ -221,28 +204,13 @@ fn rich_text_unicode_styles_cursors_and_diffs_follow_contracts() -> LoroResult<(
     text.mark(2..4, "tag", "tail")?;
 
     let middle = text.get_cursor(1, Side::Middle).expect("cursor at emoji");
-    let delta = text.slice_delta(1, 3, PosType::Unicode)?;
-    assert_eq!(delta.len(), 2);
-    match &delta[0] {
-        TextDelta::Insert { insert, attributes } => {
-            assert_eq!(insert, "😀");
-            assert_eq!(
-                attributes.as_ref().and_then(|x| x.get("link")),
-                Some(&"https://example.com".into())
-            );
-        }
-        other => panic!("expected emoji insert delta, got {other:?}"),
-    }
-    match &delta[1] {
-        TextDelta::Insert { insert, attributes } => {
-            assert_eq!(insert, "B");
-            assert_eq!(
-                attributes.as_ref().and_then(|x| x.get("tag")),
-                Some(&"tail".into())
-            );
-        }
-        other => panic!("expected B insert delta, got {other:?}"),
-    }
+    assert_eq!(
+        text.slice_delta(1, 3, PosType::Unicode)?,
+        vec![
+            td_ins("😀", &[("link", "https://example.com".into())]),
+            td_ins("B", &[("tag", "tail".into())]),
+        ]
+    );
 
     text.insert_utf16(3, "Z")?;
     assert_eq!(text.to_string(), "A😀ZBC");
@@ -281,8 +249,7 @@ fn rich_text_unicode_styles_cursors_and_diffs_follow_contracts() -> LoroResult<(
 
 #[test]
 fn undo_redo_tracks_changes_without_undoing_remote_updates() -> LoroResult<()> {
-    let local = LoroDoc::new();
-    local.set_peer_id(31)?;
+    let local = peer(31);
     let mut undo = UndoManager::new(&local);
     undo.set_merge_interval(0);
 
@@ -291,13 +258,12 @@ fn undo_redo_tracks_changes_without_undoing_remote_updates() -> LoroResult<()> {
     local.commit();
     undo.record_new_checkpoint()?;
 
-    let remote = LoroDoc::new();
-    remote.set_peer_id(32)?;
-    remote.import(&local.export(ExportMode::all_updates())?)?;
+    let remote = peer(32);
+    send(&local, &remote);
     remote.get_text("text").insert(0, "remote ")?;
     remote.commit();
 
-    local.import(&remote.export(ExportMode::updates(&local.oplog_vv()))?)?;
+    send(&remote, &local);
     assert_eq!(text.to_string(), "remote local");
 
     text.insert(text.len_unicode(), " edit")?;
@@ -323,7 +289,7 @@ fn undo_redo_tracks_changes_without_undoing_remote_updates() -> LoroResult<()> {
         json!(["local item"])
     );
 
-    sync_all(&local, &remote)?;
+    sync(&local, &remote);
     assert_eq!(deep_json(&local), deep_json(&remote));
 
     Ok(())

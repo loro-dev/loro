@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::ops::Range;
 
 use crate::rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert};
-use crate::{BTree, BTreeTrait, FindResult, Query, SplitInfo};
+use crate::{BTree, BTreeTrait, FindResult, Query};
 
 #[derive(Debug)]
 #[repr(transparent)]
@@ -39,35 +39,8 @@ impl<Key: Clone + Ord + Debug + 'static, Value: Clone + Debug + 'static> OrdTree
 
         if !result.found {
             self.len += 1;
-            let tree = &mut self.tree;
-            let data = Unmergeable((key, value));
-            let index = result.leaf();
-            let leaf = tree.leaf_nodes.get_mut(index.0).unwrap();
-            let parent = leaf.parent();
-
-            let mut is_full = false;
-            // Try to merge
-            if result.cursor.offset == 0 && data.can_merge(&leaf.elem) {
-                leaf.elem.merge_left(&data);
-            } else if result.cursor.offset == leaf.elem.rle_len() && leaf.elem.can_merge(&data) {
-                leaf.elem.merge_right(&data);
-            } else {
-                // Insert new leaf node
-                let child = tree.alloc_leaf_child(data, parent.unwrap_internal());
-                let SplitInfo {
-                    parent_idx: parent_index,
-                    insert_slot: insert_index,
-                    ..
-                } = tree.split_leaf_if_needed(result.cursor);
-                let parent = tree.internal.in_nodes.get_mut(parent_index).unwrap();
-                parent.children.insert(insert_index, child).unwrap();
-                is_full = parent.is_full();
-            }
-
-            tree.recursive_update_cache(parent, false, None);
-            if is_full {
-                tree.split(parent);
-            }
+            self.tree
+                .insert_by_path(result.cursor, Unmergeable((key, value)));
         } else {
             let leaf = self.tree.get_elem_mut(result.leaf()).unwrap();
             leaf.0 .1 = value;
@@ -141,7 +114,7 @@ impl<Key: Clone + Ord + Debug + 'static> OrdTreeSet<Key> {
         self.0.len == 0
     }
 
-    #[allow(unused)]
+    #[cfg(test)]
     fn check(&self) {
         self.0.check()
     }

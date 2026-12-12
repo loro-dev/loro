@@ -67,6 +67,21 @@ impl StyleKey {
 }
 
 impl StyleOp {
+    pub(crate) fn from_style_start(
+        lamport: Lamport,
+        id: loro_common::ID,
+        style: &crate::container::list::list_op::StyleOp,
+    ) -> Self {
+        Self {
+            lamport,
+            peer: id.peer,
+            cnt: id.counter,
+            key: style.key.clone(),
+            value: style.value.clone(),
+            info: style.info,
+        }
+    }
+
     pub fn to_style(&self) -> Style {
         Style {
             key: self.key.clone(),
