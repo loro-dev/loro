@@ -1,32 +1,28 @@
+mod common;
+
+use common::{peer, Lcg};
 use loro::{Frontiers, LoroDoc, TreeID, TreeParentId, ID};
 use std::time::{Duration, Instant};
 
 /// A tree with 2k nodes and `moves` random moves by one peer, committed every
 /// 500 moves.
 fn tree_history(moves: usize) -> LoroDoc {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let tree = doc.get_tree("tree");
     let mut nodes: Vec<TreeID> = Vec::new();
-    let mut seed = 1u64;
-    let mut next = move |n: usize| {
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        (seed >> 33) as usize % n
-    };
+    let mut rng = Lcg(1);
     for i in 0..2_000 {
         let parent = if i < 20 {
             TreeParentId::Root
         } else {
-            TreeParentId::Node(nodes[next(nodes.len())])
+            TreeParentId::Node(nodes[rng.below(nodes.len())])
         };
         nodes.push(tree.create(parent).unwrap());
     }
     doc.commit();
     for i in 0..moves {
-        let target = nodes[next(nodes.len())];
-        let parent = nodes[next(nodes.len())];
+        let target = nodes[rng.below(nodes.len())];
+        let parent = nodes[rng.below(nodes.len())];
         let _ = tree.mov(target, parent);
         if i % 500 == 499 {
             doc.commit();

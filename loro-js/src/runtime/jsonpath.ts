@@ -181,30 +181,17 @@ function readBracket(
   input: string,
   start: number,
 ): { readonly content: string; readonly end: number } {
-  let depth = 0;
-  let quote: string | undefined;
-  let escaped = false;
-  for (let index = start; index < input.length; index += 1) {
-    const character = input[index]!;
-    if (quote !== undefined) {
-      if (escaped) escaped = false;
-      else if (character === "\\") escaped = true;
-      else if (character === quote) quote = undefined;
-      continue;
+  let result: { readonly content: string; readonly end: number } | undefined;
+  scanOutsideQuotes(input, start, (character, index, squareDepth) => {
+    if (character === "]" && squareDepth === 1) {
+      result = { content: input.slice(start + 1, index), end: index + 1 };
+      return false;
     }
-    if (character === "'" || character === '"') {
-      quote = character;
-      continue;
-    }
-    if (character === "[") depth += 1;
-    else if (character === "]") {
-      depth -= 1;
-      if (depth === 0) {
-        return { content: input.slice(start + 1, index), end: index + 1 };
-      }
-    }
-  }
-  throw new SyntaxError(`unterminated JSONPath bracket at ${start}`);
+    return undefined;
+  });
+  if (result === undefined)
+    throw new SyntaxError(`unterminated JSONPath bracket at ${start}`);
+  return result;
 }
 
 function parseBracketSelector(content: string, recursive: boolean): Selector {
@@ -297,13 +284,6 @@ function applySelector(
       return values.flatMap(childValues);
     case "indices":
       for (const value of values) {
-        if (value instanceof LoroList) {
-          for (const rawIndex of selector.indices) {
-            const index = rawIndex < 0 ? value.length + rawIndex : rawIndex;
-            if (index >= 0 && index < value.length) output.push(value.get(index));
-          }
-          continue;
-        }
         if (value instanceof LoroTree) {
           for (const rawIndex of selector.indices) {
             const selected = value._rootJsonValueAt(rawIndex);
@@ -311,11 +291,12 @@ function applySelector(
           }
           continue;
         }
-        const children = sequenceValues(value);
-        if (children === undefined) continue;
+        if (!(value instanceof LoroList) && !Array.isArray(value)) continue;
         for (const rawIndex of selector.indices) {
-          const index = rawIndex < 0 ? children.length + rawIndex : rawIndex;
-          if (index >= 0 && index < children.length) output.push(children[index]);
+          const index = normalizeIndex(rawIndex, value.length);
+          if (index !== undefined) {
+            output.push(value instanceof LoroList ? value.get(index) : value[index]);
+          }
         }
       }
       return output;
@@ -332,9 +313,7 @@ function applySelector(
               selector.step,
             ),
           );
-          continue;
-        }
-        if (value instanceof LoroTree) {
+        } else if (value instanceof LoroTree) {
           output.push(
             ...sliceIndexedValues(
               value._rootCount(),
@@ -345,13 +324,18 @@ function applySelector(
               selector.step,
             ),
           );
-          continue;
+        } else if (Array.isArray(value)) {
+          output.push(
+            ...sliceIndexedValues(
+              value.length,
+              (index) => value[index],
+              (start, end) => value.slice(start, end),
+              selector.start,
+              selector.end,
+              selector.step,
+            ),
+          );
         }
-        const children = sequenceValues(value);
-        if (children === undefined) continue;
-        output.push(
-          ...sliceValues(children, selector.start, selector.end, selector.step),
-        );
       }
       return output;
     case "filter": {
@@ -366,48 +350,43 @@ function applySelector(
   }
 }
 
+const NOT_FOUND: LookupResult = { found: false, value: undefined };
+
+function normalizeIndex(rawIndex: number, length: number): number | undefined {
+  const index = rawIndex < 0 ? length + rawIndex : rawIndex;
+  return index >= 0 && index < length ? index : undefined;
+}
+
 function lookupChild(value: unknown, key: string): LookupResult {
   if (value instanceof LoroMap) {
     const record = value._entries.get(key);
-    if (record === undefined || record.deleted) {
-      return { found: false, value: undefined };
-    }
-    return { found: true, value: value.get(key) };
+    return record === undefined || record.deleted
+      ? NOT_FOUND
+      : { found: true, value: value.get(key) };
   }
   if (value instanceof Map) {
-    return value.has(key)
-      ? { found: true, value: value.get(key) }
-      : { found: false, value: undefined };
+    return value.has(key) ? { found: true, value: value.get(key) } : NOT_FOUND;
   }
-  if (value instanceof LoroList) {
-    if (!/^-?\d+$/u.test(key)) return { found: false, value: undefined };
+  if (value instanceof LoroList || value instanceof LoroTree || Array.isArray(value)) {
+    if (!/^-?\d+$/u.test(key)) return NOT_FOUND;
     const rawIndex = Number(key);
-    const index = rawIndex < 0 ? value.length + rawIndex : rawIndex;
-    return index >= 0 && index < value.length
-      ? { found: true, value: value.get(index) }
-      : { found: false, value: undefined };
-  }
-  if (value instanceof LoroTree) {
-    if (!/^-?\d+$/u.test(key)) return { found: false, value: undefined };
-    const selected = value._rootJsonValueAt(Number(key));
-    return selected === undefined
-      ? { found: false, value: undefined }
-      : { found: true, value: selected };
-  }
-  if (Array.isArray(value)) {
-    if (!/^-?\d+$/u.test(key)) return { found: false, value: undefined };
-    const rawIndex = Number(key);
-    const index = rawIndex < 0 ? value.length + rawIndex : rawIndex;
-    return index >= 0 && index < value.length
-      ? { found: true, value: value[index] }
-      : { found: false, value: undefined };
+    if (value instanceof LoroTree) {
+      const selected = value._rootJsonValueAt(rawIndex);
+      return selected === undefined ? NOT_FOUND : { found: true, value: selected };
+    }
+    const index = normalizeIndex(rawIndex, value.length);
+    if (index === undefined) return NOT_FOUND;
+    return {
+      found: true,
+      value: value instanceof LoroList ? value.get(index) : value[index],
+    };
   }
   if (typeof value === "object" && value !== null && !isContainer(value)) {
     return Object.prototype.hasOwnProperty.call(value, key)
       ? { found: true, value: (value as Record<string, unknown>)[key] }
-      : { found: false, value: undefined };
+      : NOT_FOUND;
   }
-  return { found: false, value: undefined };
+  return NOT_FOUND;
 }
 
 function childValues(value: unknown): unknown[] {
@@ -420,40 +399,6 @@ function childValues(value: unknown): unknown[] {
     return Object.values(value);
   }
   return [];
-}
-
-function sequenceValues(value: unknown): unknown[] | undefined {
-  if (value instanceof LoroList) return value.toArray();
-  if (value instanceof LoroTree) return value.toJSON();
-  return Array.isArray(value) ? [...value] : undefined;
-}
-
-function sliceValues(
-  values: readonly unknown[],
-  rawStart: number | undefined,
-  rawEnd: number | undefined,
-  rawStep: number | undefined,
-): unknown[] {
-  const step = rawStep ?? 1;
-  if (step === 0) return [];
-  const length = values.length;
-  const normalize = (value: number): number => {
-    const resolved = value < 0 ? length + value : value;
-    return Math.max(
-      step > 0 ? 0 : -1,
-      Math.min(step > 0 ? length : length - 1, resolved),
-    );
-  };
-  const start =
-    rawStart === undefined ? (step > 0 ? 0 : length - 1) : normalize(rawStart);
-  const end = rawEnd === undefined ? (step > 0 ? length : -1) : normalize(rawEnd);
-  const output: unknown[] = [];
-  if (step > 0) {
-    for (let index = start; index < end; index += step) output.push(values[index]);
-  } else {
-    for (let index = start; index > end; index += step) output.push(values[index]);
-  }
-  return output;
 }
 
 function sliceIndexedValues(
@@ -684,43 +629,18 @@ function readFilterPath(
   expression: string,
   start: number,
 ): { readonly value: string; readonly end: number } {
-  let index = start + 1;
-  let bracketDepth = 0;
-  let quote: string | undefined;
-  let escaped = false;
-  while (index < expression.length) {
-    const character = expression[index]!;
-    if (quote !== undefined) {
-      if (escaped) escaped = false;
-      else if (character === "\\") escaped = true;
-      else if (character === quote) quote = undefined;
-      index += 1;
-      continue;
-    }
-    if (character === "'" || character === '"') {
-      quote = character;
-      index += 1;
-      continue;
-    }
-    if (character === "[") {
-      bracketDepth += 1;
-      index += 1;
-      continue;
-    }
-    if (character === "]" && bracketDepth > 0) {
-      bracketDepth -= 1;
-      index += 1;
-      continue;
-    }
+  let end = expression.length;
+  scanOutsideQuotes(expression, start + 1, (character, index, squareDepth) => {
     if (
-      bracketDepth === 0 &&
+      squareDepth === 0 &&
       (/\s/u.test(character) || [")", ",", "!", "<", ">", "="].includes(character))
     ) {
-      break;
+      end = index;
+      return false;
     }
-    index += 1;
-  }
-  return { value: expression.slice(start, index), end: index };
+    return undefined;
+  });
+  return { value: expression.slice(start, end), end };
 }
 
 function readQuotedLiteral(
@@ -776,21 +696,20 @@ function primitiveCompare(left: unknown, right: unknown, operator: string): bool
         ? typeof b === "string" && a.includes(b)
         : Array.isArray(a) && a.some((value) => Object.is(value, b));
     case "<":
-      if (typeof a === "number" && typeof b === "number") return a < b;
-      if (typeof a === "string" && typeof b === "string") return a < b;
-      return false;
     case "<=":
-      if (typeof a === "number" && typeof b === "number") return a <= b;
-      if (typeof a === "string" && typeof b === "string") return a <= b;
-      return false;
     case ">":
-      if (typeof a === "number" && typeof b === "number") return a > b;
-      if (typeof a === "string" && typeof b === "string") return a > b;
-      return false;
-    case ">=":
-      if (typeof a === "number" && typeof b === "number") return a >= b;
-      if (typeof a === "string" && typeof b === "string") return a >= b;
-      return false;
+    case ">=": {
+      if (
+        (typeof a !== "number" || typeof b !== "number") &&
+        (typeof a !== "string" || typeof b !== "string")
+      ) {
+        return false;
+      }
+      if (operator === "<") return (a as number) < (b as number);
+      if (operator === "<=") return (a as number) <= (b as number);
+      if (operator === ">") return (a as number) > (b as number);
+      return (a as number) >= (b as number);
+    }
     default:
       throw new SyntaxError(`unsupported filter operator ${operator}`);
   }
@@ -860,14 +779,21 @@ function objectIdentity(value: unknown): object | undefined {
   return typeof value === "object" && value !== null ? value : undefined;
 }
 
-function splitTopLevel(input: string, separator: string): string[] {
-  const parts: string[] = [];
-  let start = 0;
+function scanOutsideQuotes(
+  input: string,
+  start: number,
+  onChar: (
+    character: string,
+    index: number,
+    squareDepth: number,
+    roundDepth: number,
+  ) => boolean | void,
+): void {
   let squareDepth = 0;
   let roundDepth = 0;
   let quote: string | undefined;
   let escaped = false;
-  for (let index = 0; index < input.length; index += 1) {
+  for (let index = start; index < input.length; index += 1) {
     const character = input[index]!;
     if (quote !== undefined) {
       if (escaped) escaped = false;
@@ -875,16 +801,27 @@ function splitTopLevel(input: string, separator: string): string[] {
       else if (character === quote) quote = undefined;
       continue;
     }
-    if (character === "'" || character === '"') quote = character;
-    else if (character === "[") squareDepth += 1;
-    else if (character === "]") squareDepth -= 1;
+    if (character === "'" || character === '"') {
+      quote = character;
+      continue;
+    }
+    if (onChar(character, index, squareDepth, roundDepth) === false) return;
+    if (character === "[") squareDepth += 1;
+    else if (character === "]" && squareDepth > 0) squareDepth -= 1;
     else if (character === "(") roundDepth += 1;
-    else if (character === ")") roundDepth -= 1;
-    else if (character === separator && squareDepth === 0 && roundDepth === 0) {
+    else if (character === ")" && roundDepth > 0) roundDepth -= 1;
+  }
+}
+
+function splitTopLevel(input: string, separator: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  scanOutsideQuotes(input, 0, (character, index, squareDepth, roundDepth) => {
+    if (character === separator && squareDepth === 0 && roundDepth === 0) {
       parts.push(input.slice(start, index));
       start = index + 1;
     }
-  }
+  });
   parts.push(input.slice(start));
   return parts;
 }

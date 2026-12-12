@@ -25,7 +25,7 @@ impl DiffCalculatorTrait for UnknownDiffCalculator {
         _idx: ContainerIdx,
         _oplog: &OpLog,
         _info: DiffCalcVersionInfo,
-        _on_new_container: impl FnMut(&ContainerID),
+        _on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         (InternalDiff::Unknown, DiffMode::Checkout)
     }

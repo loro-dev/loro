@@ -1,14 +1,17 @@
 //! `import_batch_detailed` changes the document as `import_batch` does and says what
 //! happened to each blob. See `context/import-batch-atomicity.md`.
 
+mod common;
+
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
 
+use common::{deep_json, peer, EventCounter};
 use loro::{
     ExportMode, ImportBatchDetail, ImportBlobOutcome, ImportStatus, JsonListOp, JsonOpContent,
-    LoroDoc, LoroError, LoroResult, ToJson, VersionRange, VersionVector, ID,
+    LoroDoc, LoroError, LoroResult, Subscription, VersionRange, VersionVector, ID,
 };
 use pretty_assertions::assert_eq;
 
@@ -37,8 +40,44 @@ fn used_op_id(peer: u64, counter: i32) -> ImportBlobOutcome {
     })
 }
 
-fn deep_json(doc: &LoroDoc) -> serde_json::Value {
-    doc.get_deep_value().to_json_value()
+struct LocalUpdateCounter {
+    count: Arc<AtomicUsize>,
+    _sub: Subscription,
+}
+
+impl LocalUpdateCounter {
+    fn subscribe(doc: &LoroDoc) -> Self {
+        let count = Arc::new(AtomicUsize::new(0));
+        let sink = count.clone();
+        let sub = doc.subscribe_local_update(Box::new(move |_| {
+            sink.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        Self { count, _sub: sub }
+    }
+
+    fn get(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+fn draft_doc(
+    peer_id: Option<u64>,
+    detached_editing: bool,
+) -> LoroResult<(LoroDoc, LocalUpdateCounter, usize)> {
+    let doc = match peer_id {
+        Some(id) => peer(id),
+        None => LoroDoc::new(),
+    };
+    let emitted = LocalUpdateCounter::subscribe(&doc);
+    if detached_editing {
+        doc.set_detached_editing(true);
+    }
+    doc.get_text("t").insert(0, "draft")?;
+    let pending = doc.get_pending_txn_len();
+    assert!(pending > 0);
+    assert_eq!(emitted.get(), 0);
+    Ok((doc, emitted, pending))
 }
 
 /// `1@0` writes "x". Each `update` is `7@0` on top of it, so two of them conflict.
@@ -50,8 +89,7 @@ struct Fork {
 
 impl Fork {
     fn new() -> LoroResult<Self> {
-        let dep_doc = LoroDoc::new();
-        dep_doc.set_peer_id(1)?;
+        let dep_doc = peer(1);
         dep_doc.get_text("t").insert(0, "x")?;
         dep_doc.commit();
         Ok(Self {
@@ -69,36 +107,34 @@ impl Fork {
         Ok(doc.export(ExportMode::updates(&self.dep_vv))?)
     }
 
-    /// A doc of `peer` that has the dep and one map entry of its own.
-    fn other(&self, peer: u64) -> LoroResult<LoroDoc> {
+    /// A doc of `peer_id` that has the dep and one map entry of its own.
+    fn other(&self, peer_id: u64) -> LoroResult<LoroDoc> {
         let doc = self.dep_doc.fork();
-        doc.set_peer_id(peer)?;
-        doc.get_map("m").insert(&peer.to_string(), true)?;
+        doc.set_peer_id(peer_id)?;
+        doc.get_map("m").insert(&peer_id.to_string(), true)?;
         doc.commit();
         Ok(doc)
     }
 
-    fn other_update(&self, peer: u64) -> LoroResult<Vec<u8>> {
+    fn other_update(&self, peer_id: u64) -> LoroResult<Vec<u8>> {
         Ok(self
-            .other(peer)?
+            .other(peer_id)?
             .export(ExportMode::updates(&self.dep_vv))?)
     }
 
     /// A doc that has the dep and `7@0` writing "A".
     fn doc_with_a(&self) -> LoroResult<LoroDoc> {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(100)?;
+        let doc = peer(100);
         doc.import(&self.dep)?;
         doc.import(&self.update("A")?)?;
         Ok(doc)
     }
 }
 
-/// Binary updates of `peer` with a list insert far past the end of the list. They
+/// Binary updates of `peer_id` with a list insert far past the end of the list. They
 /// decode into the op log, and only the state rejects them.
-fn update_the_state_rejects(peer: u64) -> LoroResult<Vec<u8>> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(peer)?;
+fn update_the_state_rejects(peer_id: u64) -> LoroResult<Vec<u8>> {
+    let doc = peer(peer_id);
     doc.get_list("list").insert(0, "seed")?;
     doc.get_list("list").insert(1, "tail")?;
     doc.commit();
@@ -194,8 +230,7 @@ fn a_blob_that_waits_is_pending_and_the_dep_reports_what_it_unlocked() -> LoroRe
 #[test]
 fn the_batch_status_covers_updates_parked_before_the_batch() -> LoroResult<()> {
     let fork = Fork::new()?;
-    let other = LoroDoc::new();
-    other.set_peer_id(8)?;
+    let other = peer(8);
     other.get_map("m").insert("k", 1)?;
     other.commit();
     let other = other.export(ExportMode::all_updates())?;
@@ -240,11 +275,7 @@ fn a_failed_closing_checkout_reports_every_blob_as_rolled_back() -> LoroResult<(
     doc.commit();
     let vv = doc.oplog_vv();
     let value = deep_json(&doc);
-    let events = Arc::new(AtomicUsize::new(0));
-    let counter = events.clone();
-    let _sub = doc.subscribe_root(Arc::new(move |_| {
-        counter.fetch_add(1, Ordering::SeqCst);
-    }));
+    let events = EventCounter::subscribe(&doc);
 
     let detail = doc.import_batch_detailed(&batch)?;
     let error = detail.rollback_error.expect("the state rejects the batch");
@@ -263,7 +294,7 @@ fn a_failed_closing_checkout_reports_every_blob_as_rolled_back() -> LoroResult<(
     assert!(!doc.is_detached());
     assert_eq!(doc.oplog_vv(), vv);
     assert_eq!(deep_json(&doc), value);
-    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert_eq!(events.get(), 0);
 
     // `import_batch` reports the same rollback as its error.
     assert!(doc
@@ -420,18 +451,8 @@ fn failed_to_decode(outcome: &ImportBlobOutcome) -> bool {
 fn undecodable_blobs_do_not_commit_a_local_draft() -> LoroResult<()> {
     // The op is already in the oplog version vector. Committing it is visible as
     // the pending transaction closing and a local update being published.
-    let doc = LoroDoc::new();
-    let emitted = Arc::new(AtomicUsize::new(0));
-    let emitted_in_callback = emitted.clone();
-    let _sub = doc.subscribe_local_update(Box::new(move |_| {
-        emitted_in_callback.fetch_add(1, Ordering::SeqCst);
-        true
-    }));
-    doc.get_text("t").insert(0, "draft")?;
+    let (doc, emitted, pending) = draft_doc(None, false)?;
     let vv = doc.oplog_vv();
-    let pending = doc.get_pending_txn_len();
-    assert!(pending > 0);
-    assert_eq!(emitted.load(Ordering::SeqCst), 0);
 
     let detail = doc.import_batch_detailed(&[vec![1, 2, 3], vec![]])?;
     assert_eq!(detail.blobs.len(), 2);
@@ -446,23 +467,15 @@ fn undecodable_blobs_do_not_commit_a_local_draft() -> LoroResult<()> {
     assert_eq!(doc.get_pending_txn_len(), pending);
     assert_eq!(doc.get_text("t").to_string(), "draft");
     assert!(!doc.is_detached());
-    assert_eq!(emitted.load(Ordering::SeqCst), 0);
+    assert_eq!(emitted.get(), 0);
 
-    let doc2 = LoroDoc::new();
-    let emitted2 = Arc::new(AtomicUsize::new(0));
-    let emitted2_in_callback = emitted2.clone();
-    let _sub2 = doc2.subscribe_local_update(Box::new(move |_| {
-        emitted2_in_callback.fetch_add(1, Ordering::SeqCst);
-        true
-    }));
-    doc2.get_text("t").insert(0, "draft")?;
-    let pending2 = doc2.get_pending_txn_len();
+    let (doc2, emitted2, pending2) = draft_doc(None, false)?;
     assert!(matches!(
         doc2.import_batch(&[vec![1, 2, 3], vec![]]),
         Err(LoroError::DecodeError(_))
     ));
     assert_eq!(doc2.get_pending_txn_len(), pending2);
-    assert_eq!(emitted2.load(Ordering::SeqCst), 0);
+    assert_eq!(emitted2.get(), 0);
     Ok(())
 }
 
@@ -470,8 +483,7 @@ fn undecodable_blobs_do_not_commit_a_local_draft() -> LoroResult<()> {
 /// A batch whose metadata never decodes must not reach that checkout.
 #[test]
 fn undecodable_blobs_do_not_renew_the_peer_id() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
+    let doc = peer(7);
     doc.set_detached_editing(true);
     assert_eq!(doc.peer_id(), 7);
     assert!(!doc.is_detached());
@@ -494,26 +506,13 @@ fn undecodable_blobs_do_not_renew_the_peer_id() -> LoroResult<()> {
 /// draft. `import_batch` keeps refusing the whole call before that.
 #[test]
 fn one_decodable_blob_still_imports_the_rest_and_commits() -> LoroResult<()> {
-    let other = LoroDoc::new();
-    other.set_peer_id(8)?;
+    let other = peer(8);
     other.get_map("m").insert("k", true)?;
     other.commit();
     let good = other.export(ExportMode::all_updates())?;
 
-    let doc = LoroDoc::new();
-    let emitted = Arc::new(AtomicUsize::new(0));
-    let emitted_in_callback = emitted.clone();
-    let _sub = doc.subscribe_local_update(Box::new(move |_| {
-        emitted_in_callback.fetch_add(1, Ordering::SeqCst);
-        true
-    }));
-    doc.set_peer_id(7)?;
-    doc.set_detached_editing(true);
-    doc.get_text("t").insert(0, "draft")?;
-    let pending = doc.get_pending_txn_len();
-    assert!(pending > 0);
+    let (doc, emitted, _) = draft_doc(Some(7), true)?;
     assert_eq!(doc.peer_id(), 7);
-    assert_eq!(emitted.load(Ordering::SeqCst), 0);
 
     let detail = doc.import_batch_detailed(&[good.clone(), vec![1, 2, 3]])?;
     assert!(
@@ -526,28 +525,18 @@ fn one_decodable_blob_still_imports_the_rest_and_commits() -> LoroResult<()> {
     assert_eq!(doc.get_text("t").to_string(), "draft");
     assert_eq!(deep_json(&doc)["m"], serde_json::json!({"k": true}));
     assert_eq!(doc.get_pending_txn_len(), 0);
-    assert_eq!(emitted.load(Ordering::SeqCst), 1);
+    assert_eq!(emitted.get(), 1);
     // Still the batch critical section: detached editing renews the peer id.
     assert_ne!(doc.peer_id(), 7);
     assert!(!doc.is_detached());
 
-    let twin = LoroDoc::new();
-    let emitted_twin = Arc::new(AtomicUsize::new(0));
-    let emitted_twin_in_callback = emitted_twin.clone();
-    let _sub_twin = twin.subscribe_local_update(Box::new(move |_| {
-        emitted_twin_in_callback.fetch_add(1, Ordering::SeqCst);
-        true
-    }));
-    twin.set_peer_id(7)?;
-    twin.set_detached_editing(true);
-    twin.get_text("t").insert(0, "draft")?;
-    let twin_pending = twin.get_pending_txn_len();
+    let (twin, emitted_twin, twin_pending) = draft_doc(Some(7), true)?;
     assert!(matches!(
         twin.import_batch(&[good, vec![1, 2, 3]]),
         Err(LoroError::DecodeError(_))
     ));
     assert_eq!(twin.get_pending_txn_len(), twin_pending);
-    assert_eq!(emitted_twin.load(Ordering::SeqCst), 0);
+    assert_eq!(emitted_twin.get(), 0);
     assert_eq!(twin.peer_id(), 7);
     assert!(deep_json(&twin).get("m").is_none());
     Ok(())
@@ -556,18 +545,8 @@ fn one_decodable_blob_still_imports_the_rest_and_commits() -> LoroResult<()> {
 /// A batch of one is the plain import shortcut. It commits first, in both calls.
 #[test]
 fn a_single_undecodable_blob_still_commits_like_import_batch() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    let emitted = Arc::new(AtomicUsize::new(0));
-    let emitted_in_callback = emitted.clone();
-    let _sub = doc.subscribe_local_update(Box::new(move |_| {
-        emitted_in_callback.fetch_add(1, Ordering::SeqCst);
-        true
-    }));
-    doc.set_peer_id(7)?;
-    doc.get_text("t").insert(0, "draft")?;
+    let (doc, emitted, _) = draft_doc(Some(7), false)?;
     let vv = doc.oplog_vv();
-    let pending = doc.get_pending_txn_len();
-    assert!(pending > 0);
     let detail = doc.import_batch_detailed(&[vec![1, 2, 3]])?;
     assert_eq!(detail.blobs.len(), 1);
     assert!(failed_to_decode(&detail.blobs[0]), "{:?}", detail.blobs[0]);
@@ -575,18 +554,10 @@ fn a_single_undecodable_blob_still_commits_like_import_batch() -> LoroResult<()>
     // The shortcut commits. The version vector already held the op.
     assert_eq!(doc.oplog_vv(), vv);
     assert_eq!(doc.get_pending_txn_len(), 0);
-    assert_eq!(emitted.load(Ordering::SeqCst), 1);
+    assert_eq!(emitted.get(), 1);
     assert_eq!(doc.get_text("t").to_string(), "draft");
 
-    let twin = LoroDoc::new();
-    let emitted_twin = Arc::new(AtomicUsize::new(0));
-    let emitted_twin_in_callback = emitted_twin.clone();
-    let _sub_twin = twin.subscribe_local_update(Box::new(move |_| {
-        emitted_twin_in_callback.fetch_add(1, Ordering::SeqCst);
-        true
-    }));
-    twin.set_peer_id(7)?;
-    twin.get_text("t").insert(0, "draft")?;
+    let (twin, emitted_twin, _) = draft_doc(Some(7), false)?;
     let twin_vv = twin.oplog_vv();
     assert!(matches!(
         twin.import_batch(&[vec![1, 2, 3]]),
@@ -595,7 +566,7 @@ fn a_single_undecodable_blob_still_commits_like_import_batch() -> LoroResult<()>
     assert_eq!(twin.oplog_vv(), twin_vv);
     assert_eq!(twin.oplog_vv(), doc.oplog_vv());
     assert_eq!(twin.get_pending_txn_len(), 0);
-    assert_eq!(emitted_twin.load(Ordering::SeqCst), 1);
+    assert_eq!(emitted_twin.get(), 1);
     Ok(())
 }
 

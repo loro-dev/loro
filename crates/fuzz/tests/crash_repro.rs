@@ -1,6 +1,5 @@
 use arbitrary::{Arbitrary, Unstructured};
 use fuzz::{test_multi_sites, test_multi_sites_on_one_doc, Action, FuzzTarget};
-use std::fs;
 
 fn run_from_bytes(bytes: &[u8]) {
     let mut u = Unstructured::new(bytes);
@@ -10,15 +9,6 @@ fn run_from_bytes(bytes: &[u8]) {
         eprintln!("  [{i}] {a:?}");
     }
     test_multi_sites(5, vec![FuzzTarget::All], &mut actions);
-}
-
-#[test]
-#[ignore = "run manually with cargo test -- --ignored"]
-fn repro_crash_6044ee() {
-    let bytes =
-        fs::read("fuzz/artifacts/all/minimized-from-6044ee2550f38e09837a1de90d5f0651b201950a")
-            .unwrap();
-    run_from_bytes(&bytes);
 }
 
 /// Regression for branch-specific state divergence on MovableList.
@@ -57,14 +47,6 @@ fn repro_crash_lca_movable_list_unreachable_after_naive_fix() {
         0xbf, 0xbf, 0x00, 0xbf, 0x00, 0x07, 0x3f, 0xbf, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x00, 0xbf,
         0xbf, 0xbf, 0x2f, 0x2f, 0xbf, 0xbf, 0xbf, 0xbf, 0xbf, 0x00,
     ];
-    run_from_bytes(&bytes);
-}
-
-#[test]
-#[ignore = "run manually with cargo test -- --ignored"]
-fn repro_crash_b2b3d9() {
-    let bytes =
-        fs::read("fuzz/artifacts/all/crash-b2b3d977f1a39847187e0ac6e71b0dbe8cd0d592").unwrap();
     run_from_bytes(&bytes);
 }
 

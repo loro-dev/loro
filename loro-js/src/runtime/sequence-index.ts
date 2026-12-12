@@ -1,5 +1,6 @@
+import { normalizeIdRuns } from "./internal";
 import { OrderedIndex } from "./ordered-index";
-import { SequenceDeletionIndex } from "./sequence-deletion-index";
+import { appendIdRun, SequenceDeletionIndex } from "./sequence-deletion-index";
 
 export interface SequenceId {
   readonly peer: bigint;
@@ -45,7 +46,6 @@ export abstract class SequenceSpan<T extends IndexedSequenceElement> {
   counterAt(offset: number): number {
     return this.idAt(offset).counter;
   }
-  abstract lamportAt(offset: number): number | undefined;
   abstract deletedAt(offset: number): boolean;
   abstract setDeletedAt(offset: number, deleted: boolean): void;
   abstract metricsAt(offset: number, includeLineBreaks?: boolean): SequenceMetrics;
@@ -173,7 +173,6 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
   readonly #lineBreakMetrics: ((element: T) => number) | undefined;
   #lineBreaksEnabled = false;
   readonly #locationsByPeer = new Map<bigint, CounterStore<SequenceLocation<T>>>();
-  readonly #locationsByLamportPeer = new Map<bigint, Map<number, SequenceLocation<T>>>();
   readonly #nodesByLocationId: SequenceNode<T>[] = [];
   readonly #deletionsByPeer = new Map<
     bigint,
@@ -286,8 +285,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     visit: (element: T) => void,
   ): void {
     this.#locationsByPeer.get(peer)?.forEach(start, end, (location) => {
-      const element =
-        typeof location === "number" ? this.#elementAtLocation(location) : location;
+      const element = this.#resolveLocation(location);
       if (this.#hasLazyDeletions) materializeElementDeletion(element, this.#metrics);
       visit(element);
     });
@@ -313,11 +311,6 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
   /** Visible elements with no UTF-16 width, such as rich-text style anchors. */
   get visibleZeroWidthLength(): number {
     return this.#root?.visibleZeroWidth ?? 0;
-  }
-
-  /** Physical elements with no UTF-16 width, including hidden ones. */
-  get allZeroWidthLength(): number {
-    return this.#root?.allZeroWidth ?? 0;
   }
 
   get spanCount(): number {
@@ -425,24 +418,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
   }
 
   visibleIdRuns(start: number, end: number): SequenceIdRun[] {
-    const boundedStart = Math.max(0, Math.min(start, this.visibleLength));
-    const boundedEnd = Math.max(boundedStart, Math.min(end, this.visibleLength));
-    const runs: { start: SequenceId; length: number }[] = [];
-    const append = (id: SequenceId, length = 1): void => {
-      if (length === 0) return;
-      const previous = runs[runs.length - 1];
-      if (
-        previous !== undefined &&
-        previous.start.peer === id.peer &&
-        previous.start.counter + previous.length === id.counter
-      ) {
-        previous.length += length;
-      } else {
-        runs.push({ start: { ...id }, length });
-      }
-    };
-    visitVisibleIdRuns(this.#root, boundedStart, boundedEnd, this.#metrics, append);
-    return runs;
+    return this.#idRuns(start, end, true);
   }
 
   visibleMetricRangesForIdRuns(
@@ -610,45 +586,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
 
   findByIdRaw(id: SequenceId): T | undefined {
     const location = this.#locationsByPeer.get(id.peer)?.get(id.counter);
-    return location === undefined
-      ? undefined
-      : typeof location === "number"
-        ? this.#elementAtLocation(location)
-        : location;
-  }
-
-  findByLamport(peer: bigint, lamport: number): T | undefined {
-    let lamports = this.#locationsByLamportPeer.get(peer);
-    if (lamports === undefined) {
-      const locations = this.#locationsByPeer.get(peer);
-      if (locations === undefined) return undefined;
-      const indexedLamports = new Map<number, SequenceLocation<T>>();
-      locations.forEach(0, Number.MAX_SAFE_INTEGER, (location) => {
-        const lamport =
-          typeof location === "number"
-            ? nodeLamport(
-                this.#nodeAtLocation(location),
-                location % SEQUENCE_LOCATION_STRIDE,
-              )
-            : location.lamport;
-        if (lamport !== undefined) {
-          indexedLamports.set(lamport, location);
-        }
-      });
-      lamports = indexedLamports;
-      this.#locationsByLamportPeer.set(peer, lamports);
-    }
-    const location = lamports.get(lamport);
-    const element =
-      location === undefined
-        ? undefined
-        : typeof location === "number"
-          ? this.#elementAtLocation(location)
-          : location;
-    if (element !== undefined && this.#hasLazyDeletions) {
-      materializeElementDeletion(element, this.#metrics);
-    }
-    return element;
+    return location === undefined ? undefined : this.#resolveLocation(location);
   }
 
   physicalIndexOf(element: T): number | undefined {
@@ -695,7 +633,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
       if (current === current.parent.right) {
         offset +=
           visibleMetric(current.parent.left, metric) +
-          ownVisibleMetric(current.parent, metric, this.#metrics);
+          ownVisibleMetric(current.parent, metric);
       }
       current = current.parent;
     }
@@ -724,7 +662,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
         return offset + visibleMetricBefore(node, ownOffset, metric, this.#metrics);
       }
       remaining -= ownVisibleCount(node);
-      offset += ownVisibleMetric(node, metric, this.#metrics);
+      offset += ownVisibleMetric(node, metric);
       node = node.right;
     }
     return undefined;
@@ -746,7 +684,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
       }
       remaining -= leftMetric;
       index += visibleCount(node.left);
-      const ownMetric = ownVisibleMetric(node, metric, this.#metrics);
+      const ownMetric = ownVisibleMetric(node, metric);
       if (remaining <= ownMetric) {
         const ownOffset = physicalOffsetAtMetricOffset(node, remaining, metric);
         return ownOffset === undefined
@@ -837,7 +775,34 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
 
   /** Visible index of the element that contains a metric unit (zero-based). */
   visibleIndexOfMetricUnit(unit: number, metric: Metric): number | undefined {
-    if (!Number.isSafeInteger(unit) || unit < 0) return undefined;
+    return this.#locateMetricUnit(unit, metric, true) as number | undefined;
+  }
+
+  /** ID runs of every physical element in `[start, end)`, hidden ones included. */
+  physicalIdRuns(start: number, end: number): SequenceIdRun[] {
+    return this.#idRuns(start, end, false);
+  }
+
+  /**
+   * The visible element whose metric range contains `offset`. With a 0/1
+   * metric this is the `offset`-th element that has the metric.
+   */
+  visibleAtMetricOffset(offset: number, metric: Metric): T | undefined {
+    return this.#locateMetricUnit(offset, metric, false) as T | undefined;
+  }
+
+  #locateMetricUnit(
+    unit: number,
+    metric: Metric,
+    returnVisibleIndex: boolean,
+  ): number | T | undefined {
+    if (
+      !Number.isSafeInteger(unit) ||
+      unit < 0 ||
+      unit >= visibleMetric(this.#root, metric)
+    ) {
+      return undefined;
+    }
     let node = this.#root;
     let remaining = unit;
     let index = 0;
@@ -849,85 +814,16 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
         continue;
       }
       remaining -= leftMetric;
-      index += visibleCount(node.left);
-      const ownMetric = ownVisibleMetric(node, metric, this.#metrics);
+      if (returnVisibleIndex) index += visibleCount(node.left);
+      const ownMetric = ownVisibleMetric(node, metric);
       if (remaining < ownMetric) {
-        const prefix =
-          metric === "utf16" ? node.visibleUtf16Prefix : node.visibleUtf8Prefix;
-        if (prefix === undefined) return index;
-        let low = 0;
-        let high = prefix.length - 1;
-        while (low < high) {
-          const middle = (low + high) >>> 1;
-          if (prefix[middle + 1]! > remaining) high = middle;
-          else low = middle + 1;
-        }
-        return index + visibleElementsBefore(node, low);
+        const offset = metricPrefixOffset(node, metric, remaining);
+        return returnVisibleIndex
+          ? index + visibleElementsBefore(node, offset)
+          : nodeElement(node, offset);
       }
       remaining -= ownMetric;
-      index += ownVisibleCount(node);
-      node = node.right;
-    }
-    return undefined;
-  }
-
-  /** ID runs of every physical element in `[start, end)`, hidden ones included. */
-  physicalIdRuns(start: number, end: number): SequenceIdRun[] {
-    const boundedStart = Math.max(0, Math.min(start, this.allLength));
-    const boundedEnd = Math.max(boundedStart, Math.min(end, this.allLength));
-    const runs: { start: SequenceId; length: number }[] = [];
-    visitPhysicalIdRuns(this.#root, boundedStart, boundedEnd, (id, length) => {
-      const previous = runs[runs.length - 1];
-      if (
-        previous !== undefined &&
-        previous.start.peer === id.peer &&
-        previous.start.counter + previous.length === id.counter
-      ) {
-        previous.length += length;
-      } else {
-        runs.push({ start: { ...id }, length });
-      }
-    });
-    return runs;
-  }
-
-  /**
-   * The visible element whose metric range contains `offset`. With a 0/1
-   * metric this is the `offset`-th element that has the metric.
-   */
-  visibleAtMetricOffset(offset: number, metric: Metric): T | undefined {
-    if (
-      !Number.isSafeInteger(offset) ||
-      offset < 0 ||
-      offset >= visibleMetric(this.#root, metric)
-    ) {
-      return undefined;
-    }
-    let node = this.#root;
-    let remaining = offset;
-    while (node !== undefined) {
-      pushNodeDeletion(node, this.#metrics);
-      const leftMetric = visibleMetric(node.left, metric);
-      if (remaining < leftMetric) {
-        node = node.left;
-        continue;
-      }
-      remaining -= leftMetric;
-      const ownMetric = ownVisibleMetric(node, metric, this.#metrics);
-      if (remaining < ownMetric) {
-        const prefix =
-          metric === "utf16" ? node.visibleUtf16Prefix : node.visibleUtf8Prefix;
-        if (prefix === undefined) return nodeElement(node, 0);
-        let low = 0;
-        let high = prefix.length - 1;
-        while (low < high) {
-          const middle = (low + high) >>> 1;
-          if (prefix[middle + 1]! > remaining) high = middle;
-          else low = middle + 1;
-        }
-        return nodeElement(node, low);
-      }
-      remaining -= ownMetric;
+      if (returnVisibleIndex) index += ownVisibleCount(node);
       node = node.right;
     }
     return undefined;
@@ -1001,170 +897,109 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
   }
 
   insertAtVisible(position: number, elements: readonly T[]): void {
-    if (position < 0 || position > this.visibleLength) {
-      throw new RangeError(`visible sequence position ${position} is out of range`);
-    }
-    const physical =
-      position === this.visibleLength
-        ? this.allLength
-        : this.physicalIndexOf(this.atVisible(position)!)!;
-    this.insertAtPhysical(physical, elements);
+    this.insertAtPhysical(this.#physicalInsertPosition(position), elements);
   }
 
   insertSpanAtVisible(position: number, span: SequenceSpan<T>): void {
-    if (position < 0 || position > this.visibleLength) {
-      throw new RangeError(`visible sequence position ${position} is out of range`);
-    }
-    const physical =
-      position === this.visibleLength
-        ? this.allLength
-        : this.physicalIndexOf(this.atVisible(position)!)!;
-    this.insertSpanAtPhysical(physical, span);
+    this.insertSpanAtPhysical(this.#physicalInsertPosition(position), span);
   }
 
   insertAtPhysical(position: number, elements: readonly T[]): void {
-    if (elements.length === 0) return;
-    if (position < 0 || position > this.allLength) {
-      throw new RangeError(`physical sequence position ${position} is out of range`);
-    }
-    if (elements.length === 1) {
-      const id = elements[0]!.id;
-      if (this.#locationsByPeer.get(id.peer)?.has(id.counter) === true) {
-        throw new Error(`duplicate sequence id ${id.counter}@${id.peer.toString()}`);
-      }
-    } else if (elements.length <= MAX_SEQUENCE_SPAN) {
-      for (let index = 0; index < elements.length; index += 1) {
-        const id = elements[index]!.id;
-        if (this.#locationsByPeer.get(id.peer)?.has(id.counter) === true) {
-          throw new Error(`duplicate sequence id ${id.counter}@${id.peer.toString()}`);
-        }
-        for (let previous = 0; previous < index; previous += 1) {
-          const other = elements[previous]!.id;
-          if (other.peer === id.peer && other.counter === id.counter) {
-            throw new Error(`duplicate sequence id ${id.counter}@${id.peer.toString()}`);
-          }
-        }
-      }
-    } else {
-      const ids = new Set<string>();
-      for (const element of elements) {
-        const key = `${element.id.peer}:${element.id.counter}`;
-        if (
-          ids.has(key) ||
-          this.#locationsByPeer.get(element.id.peer)?.has(element.id.counter) === true
-        ) {
-          throw new Error(
-            `duplicate sequence id ${element.id.counter}@${element.id.peer.toString()}`,
-          );
-        }
-        ids.add(key);
-      }
-    }
-    this.#invalidateCausalView();
-    if (this.#appendToPreviousNode(position, elements)) {
-      this.#structureVersion += 1;
-      return;
-    }
-    let insertedRoot: SequenceNode<T> | undefined;
-    if (elements.length <= MAX_SEQUENCE_SPAN) {
-      insertedRoot = this.#newNode(elements, true);
-    } else {
-      for (let start = 0; start < elements.length; start += MAX_SEQUENCE_SPAN) {
-        insertedRoot = merge(
-          insertedRoot,
-          this.#newNode(elements.slice(start, start + MAX_SEQUENCE_SPAN), true),
-          this.#metrics,
-        );
-      }
-    }
-    const appendAtTail = position === this.allLength;
-    const previousTailElement =
-      appendAtTail || this.#tail === undefined
-        ? undefined
-        : nodeElement(this.#tail, nodeLength(this.#tail) - 1);
-    if (appendAtTail) {
-      this.#root = this.#appendAtTail(this.#root, insertedRoot);
-    } else if (
-      insertedRoot !== undefined &&
-      insertedRoot.left === undefined &&
-      insertedRoot.right === undefined
-    ) {
-      this.#root = this.#insertSingleNode(this.#root, position, insertedRoot);
-    } else {
-      const [left, right] = this.#split(this.#root, position);
-      this.#root = merge(merge(left, insertedRoot, this.#metrics), right, this.#metrics);
-    }
-    if (this.#root !== undefined) this.#root.parent = undefined;
-    if (previousTailElement !== undefined) {
-      this.#tail = elementNode(previousTailElement)!;
-    }
-    this.#structureVersion += 1;
+    this.#insertStorageAtPhysical(position, elements, undefined);
   }
 
   insertSpanAtPhysical(position: number, span: SequenceSpan<T>): void {
-    if (span.length === 0) return;
+    this.#insertStorageAtPhysical(position, undefined, span);
+  }
+
+  #physicalInsertPosition(position: number): number {
+    if (position < 0 || position > this.visibleLength) {
+      throw new RangeError(`visible sequence position ${position} is out of range`);
+    }
+    return position === this.visibleLength
+      ? this.allLength
+      : this.physicalIndexOf(this.atVisible(position)!)!;
+  }
+
+  #assertIdAvailable(peer: bigint, counter: number): void {
+    if (this.#locationsByPeer.get(peer)?.has(counter) === true) {
+      throw new Error(`duplicate sequence id ${counter}@${peer.toString()}`);
+    }
+  }
+
+  #insertStorageAtPhysical(
+    position: number,
+    elements: readonly T[] | undefined,
+    span: SequenceSpan<T> | undefined,
+  ): void {
+    const length = span !== undefined ? span.length : elements!.length;
+    if (length === 0) return;
     if (position < 0 || position > this.allLength) {
       throw new RangeError(`physical sequence position ${position} is out of range`);
     }
-    if (span.length === 1) {
-      const peer = span.peerAt(0);
-      const counter = span.counterAt(0);
-      if (this.#locationsByPeer.get(peer)?.has(counter) === true) {
-        throw new Error(`duplicate sequence id ${counter}@${peer.toString()}`);
+    if (length === 1) {
+      const peer = span !== undefined ? span.peerAt(0) : elements![0]!.id.peer;
+      const counter = span !== undefined ? span.counterAt(0) : elements![0]!.id.counter;
+      this.#assertIdAvailable(peer, counter);
+    } else if (span !== undefined && span.idsAreUnique()) {
+      for (let offset = 0; offset < length; offset += 1) {
+        this.#assertIdAvailable(span.peerAt(offset), span.counterAt(offset));
       }
-    } else if (span.idsAreUnique()) {
-      for (let offset = 0; offset < span.length; offset += 1) {
-        const peer = span.peerAt(offset);
-        const counter = span.counterAt(offset);
-        if (this.#locationsByPeer.get(peer)?.has(counter) === true) {
-          throw new Error(`duplicate sequence id ${counter}@${peer.toString()}`);
-        }
-      }
-    } else if (span.length <= MAX_SEQUENCE_SPAN) {
-      for (let offset = 0; offset < span.length; offset += 1) {
-        const peer = span.peerAt(offset);
-        const counter = span.counterAt(offset);
-        if (this.#locationsByPeer.get(peer)?.has(counter) === true) {
-          throw new Error(`duplicate sequence id ${counter}@${peer.toString()}`);
-        }
+    } else if (length <= MAX_SEQUENCE_SPAN) {
+      for (let offset = 0; offset < length; offset += 1) {
+        const peer =
+          span !== undefined ? span.peerAt(offset) : elements![offset]!.id.peer;
+        const counter =
+          span !== undefined ? span.counterAt(offset) : elements![offset]!.id.counter;
+        this.#assertIdAvailable(peer, counter);
         for (let previous = 0; previous < offset; previous += 1) {
-          if (span.peerAt(previous) === peer && span.counterAt(previous) === counter) {
+          const otherPeer =
+            span !== undefined ? span.peerAt(previous) : elements![previous]!.id.peer;
+          const otherCounter =
+            span !== undefined
+              ? span.counterAt(previous)
+              : elements![previous]!.id.counter;
+          if (otherPeer === peer && otherCounter === counter) {
             throw new Error(`duplicate sequence id ${counter}@${peer.toString()}`);
           }
         }
       }
     } else {
       const ids = new Set<string>();
-      for (let offset = 0; offset < span.length; offset += 1) {
-        const peer = span.peerAt(offset);
-        const counter = span.counterAt(offset);
+      for (let offset = 0; offset < length; offset += 1) {
+        const peer =
+          span !== undefined ? span.peerAt(offset) : elements![offset]!.id.peer;
+        const counter =
+          span !== undefined ? span.counterAt(offset) : elements![offset]!.id.counter;
         const key = `${peer}:${counter}`;
-        if (ids.has(key) || this.#locationsByPeer.get(peer)?.has(counter) === true) {
+        if (ids.has(key)) {
           throw new Error(`duplicate sequence id ${counter}@${peer.toString()}`);
         }
+        this.#assertIdAvailable(peer, counter);
         ids.add(key);
       }
     }
     this.#invalidateCausalView();
-    if (this.#appendSpanToPreviousNode(position, span)) {
+    if (this.#appendToPreviousNode(position, elements, span)) {
       this.#structureVersion += 1;
       return;
     }
     let insertedRoot: SequenceNode<T> | undefined;
-    if (span.length <= MAX_SEQUENCE_SPAN) {
-      insertedRoot = this.#newNode(span, true);
+    if (length <= MAX_SEQUENCE_SPAN) {
+      insertedRoot = this.#newNode(span ?? elements!, true);
     } else {
-      for (let start = 0; start < span.length; start += MAX_SEQUENCE_SPAN) {
-        insertedRoot = merge(
-          insertedRoot,
-          this.#newNode(
-            span.slice(start, Math.min(span.length, start + MAX_SEQUENCE_SPAN)),
-            true,
-          ),
-          this.#metrics,
-        );
+      for (let start = 0; start < length; start += MAX_SEQUENCE_SPAN) {
+        const chunk =
+          span !== undefined
+            ? span.slice(start, Math.min(length, start + MAX_SEQUENCE_SPAN))
+            : elements!.slice(start, start + MAX_SEQUENCE_SPAN);
+        insertedRoot = merge(insertedRoot, this.#newNode(chunk, true), this.#metrics);
       }
     }
+    this.#attachInsertedRoot(position, insertedRoot);
+  }
+
+  #attachInsertedRoot(position: number, insertedRoot: SequenceNode<T> | undefined): void {
     const appendAtTail = position === this.allLength;
     const previousTailElement =
       appendAtTail || this.#tail === undefined
@@ -1226,24 +1061,13 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
       );
       recomputeToRoot(node, this.#metrics, false);
     }
-    if (deletedBy === undefined) return;
-    if (element.deletedByPeer === undefined && (element.deletedBy?.length ?? 0) === 0) {
-      element.deletedByPeer = deletedBy.peer;
-      element.deletedByCounter = deletedBy.counter;
-    } else (element.deletedBy ??= []).push(deletedBy);
-    this.#recordDeletionElement(element, deletedBy);
-    const previous = this.#maxCounterByPeer.get(deletedBy.peer) ?? 0;
-    if (deletedBy.counter + 1 > previous) {
-      this.#maxCounterByPeer.set(deletedBy.peer, deletedBy.counter + 1);
-    }
+    if (deletedBy !== undefined) this.#attachDeletion(element, deletedBy);
   }
 
   recordOperationId(id: SequenceId): void {
-    const previous = this.#maxCounterByPeer.get(id.peer) ?? 0;
-    const next = Math.max(previous, id.counter + 1);
-    if (next === previous) return;
-    this.#invalidateCausalView();
-    this.#maxCounterByPeer.set(id.peer, next);
+    if (this.#advanceOperationId(id.peer, id.counter)) {
+      this.#invalidateCausalView();
+    }
   }
 
   addDeletion(element: T, id: SequenceId): void {
@@ -1251,12 +1075,26 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
       throw new Error("cannot delete an element outside the sequence");
     }
     this.#invalidateCausalView();
+    this.#attachDeletion(element, id);
+  }
+
+  #advanceOperationId(peer: bigint, counter: number): boolean {
+    const previous = this.#maxCounterByPeer.get(peer) ?? 0;
+    const next = counter + 1;
+    if (next <= previous) return false;
+    this.#maxCounterByPeer.set(peer, next);
+    return true;
+  }
+
+  #attachDeletion(element: T, id: SequenceId): void {
     if (element.deletedByPeer === undefined && (element.deletedBy?.length ?? 0) === 0) {
       element.deletedByPeer = id.peer;
       element.deletedByCounter = id.counter;
-    } else (element.deletedBy ??= []).push(id);
+    } else {
+      (element.deletedBy ??= []).push(id);
+    }
     this.#recordDeletionElement(element, id);
-    this.recordOperationId(id);
+    this.#advanceOperationId(id.peer, id.counter);
   }
 
   deleteIdSpan(startId: SequenceId, length: number, deletedBy?: SequenceId): void {
@@ -1271,9 +1109,10 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     const targetedLimit = Math.max(64, Math.min(512, this.allLength >>> 8));
     const deleteByTree = this.#root?.idRunCount === 1 || spanLength > targetedLimit;
     const result = deleteByTree
-      ? markIdRunsDeleted(
+      ? markIdRunsVisibility(
           this.#root,
           counterRangesByPeer([{ start: startId, length: spanLength }]),
+          true,
           this.#metrics,
         )
       : this.#markLocatedIdSpanVisibility(startId, spanLength, true);
@@ -1282,10 +1121,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     this.#invalidateCausalView();
     if (deletedBy !== undefined) {
       this.#deletionRuns.add(startId, spanLength, deletedBy, length >= 0 ? 1 : -1);
-      this.recordOperationId({
-        peer: deletedBy.peer,
-        counter: deletedBy.counter + spanLength - 1,
-      });
+      this.#advanceOperationId(deletedBy.peer, deletedBy.counter + spanLength - 1);
     }
   }
 
@@ -1298,9 +1134,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     if (locations === undefined) return { found: false, changed: false };
     const elements: T[] = [];
     locations.forEach(startId.counter, startId.counter + length, (location) => {
-      elements.push(
-        typeof location === "number" ? this.#elementAtLocation(location) : location,
-      );
+      elements.push(this.#resolveLocation(location));
     });
     if (elements.length === 0) return { found: false, changed: false };
 
@@ -1355,28 +1189,27 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
   }
 
   setIdRunsDeleted(runs: readonly SequenceIdRun[]): void {
-    if (runs.length === 0) return;
-    const run = runs.length === 1 ? runs[0]! : undefined;
-    const targetedLimit = Math.max(64, Math.min(512, this.allLength >>> 8));
-    const updateByTree =
-      run === undefined || this.#root?.idRunCount === 1 || run.length > targetedLimit;
-    const result = updateByTree
-      ? markIdRunsDeleted(this.#root, counterRangesByPeer(runs), this.#metrics)
-      : this.#markLocatedIdSpanVisibility(run.start, run.length, true);
-    if (!result.changed) return;
-    if (updateByTree) this.#hasLazyDeletions = true;
-    this.#invalidateCausalView();
+    this.#setIdRunsVisibility(runs, true);
   }
 
   setIdRunsVisible(runs: readonly SequenceIdRun[]): void {
+    this.#setIdRunsVisibility(runs, false);
+  }
+
+  #setIdRunsVisibility(runs: readonly SequenceIdRun[], deleted: boolean): void {
     if (runs.length === 0) return;
     const run = runs.length === 1 ? runs[0]! : undefined;
     const targetedLimit = Math.max(64, Math.min(512, this.allLength >>> 8));
     const updateByTree =
       run === undefined || this.#root?.idRunCount === 1 || run.length > targetedLimit;
     const result = updateByTree
-      ? markIdRunsVisible(this.#root, counterRangesByPeer(runs), this.#metrics)
-      : this.#markLocatedIdSpanVisibility(run.start, run.length, false);
+      ? markIdRunsVisibility(
+          this.#root,
+          counterRangesByPeer(runs),
+          deleted,
+          this.#metrics,
+        )
+      : this.#markLocatedIdSpanVisibility(run.start, run.length, deleted);
     if (!result.changed) return;
     if (updateByTree) this.#hasLazyDeletions = true;
     this.#invalidateCausalView();
@@ -1459,7 +1292,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
         });
       }
     });
-    return normalizeSequenceIdRuns(runs);
+    return normalizeIdRuns(runs);
   }
 
   someDeletion(
@@ -1485,33 +1318,37 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
   moveVisible(from: number, to: number): void {
     const element = this.atVisible(from);
     if (element === undefined || from === to) return;
-    this.#invalidateCausalView();
-    const physical = this.physicalIndexOf(element)!;
-    const [before, selectedAndAfter] = this.#split(this.#root, physical);
-    const [selected, after] = this.#split(selectedAndAfter, 1);
-    this.#root = merge(before, after, this.#metrics);
+    const selected = this.#detachPhysical(this.physicalIndexOf(element)!);
     const destinationElement = this.atVisible(to);
     const destination =
       destinationElement === undefined
         ? this.allLength
         : this.physicalIndexOf(destinationElement)!;
-    const [left, right] = this.#split(this.#root, destination);
-    this.#root = merge(merge(left, selected, this.#metrics), right, this.#metrics);
-    if (this.#root !== undefined) this.#root.parent = undefined;
-    this.#tail = this.#root === undefined ? undefined : rightmost(this.#root);
-    this.#structureVersion += 1;
+    this.#insertMovedNode(selected, destination);
   }
 
   moveBefore(element: T, before: T | undefined): void {
     if (element === before) return;
     const physical = this.physicalIndexOf(element);
     if (physical === undefined) return;
+    const selected = this.#detachPhysical(physical);
+    const destination =
+      before === undefined ? this.allLength : this.physicalIndexOf(before);
+    this.#insertMovedNode(selected, destination);
+  }
+
+  #detachPhysical(physical: number): SequenceNode<T> | undefined {
     this.#invalidateCausalView();
     const [left, selectedAndRight] = this.#split(this.#root, physical);
     const [selected, right] = this.#split(selectedAndRight, 1);
     this.#root = merge(left, right, this.#metrics);
-    const destination =
-      before === undefined ? this.allLength : this.physicalIndexOf(before);
+    return selected;
+  }
+
+  #insertMovedNode(
+    selected: SequenceNode<T> | undefined,
+    destination: number | undefined,
+  ): void {
     if (destination === undefined) {
       this.#root = merge(this.#root, selected, this.#metrics);
     } else {
@@ -1528,52 +1365,41 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
   }
 
   nextVisible(element: T): T | undefined {
-    if (this.#hasLazyDeletions) materializeElementDeletion(element, this.#metrics);
-    const node = elementNode(element);
-    const offset = elementOffset(element);
-    if (node === undefined || offset === undefined) return undefined;
-    for (let index = offset + 1; index < nodeLength(node); index += 1) {
-      const next = nodeElement(node, index);
-      if (!next.deleted) return next;
-    }
-    const right = firstVisibleElement(node.right, this.#metrics);
-    if (right !== undefined) return right;
-    let current = node;
-    while (current.parent !== undefined) {
-      const parent = current.parent;
-      if (current === parent.left) {
-        for (let index = 0; index < nodeLength(parent); index += 1) {
-          const next = nodeElement(parent, index);
-          if (!next.deleted) return next;
-        }
-        const sibling = firstVisibleElement(parent.right, this.#metrics);
-        if (sibling !== undefined) return sibling;
-      }
-      current = parent;
-    }
-    return undefined;
+    return this.#adjacentVisible(element, true);
   }
 
   previousVisible(element: T): T | undefined {
+    return this.#adjacentVisible(element, false);
+  }
+
+  #adjacentVisible(element: T, forward: boolean): T | undefined {
     if (this.#hasLazyDeletions) materializeElementDeletion(element, this.#metrics);
     const node = elementNode(element);
     const offset = elementOffset(element);
     if (node === undefined || offset === undefined) return undefined;
-    for (let index = offset - 1; index >= 0; index -= 1) {
-      const previous = nodeElement(node, index);
-      if (!previous.deleted) return previous;
-    }
-    const left = lastVisibleElement(node.left, this.#metrics);
-    if (left !== undefined) return left;
+    const inOwn = visibleElementInNode(node, forward ? offset + 1 : offset - 1, forward);
+    if (inOwn !== undefined) return inOwn;
+    const inChild = edgeVisibleElement(
+      forward ? node.right : node.left,
+      forward,
+      this.#metrics,
+    );
+    if (inChild !== undefined) return inChild;
     let current = node;
     while (current.parent !== undefined) {
       const parent = current.parent;
-      if (current === parent.right) {
-        for (let index = nodeLength(parent) - 1; index >= 0; index -= 1) {
-          const previous = nodeElement(parent, index);
-          if (!previous.deleted) return previous;
-        }
-        const sibling = lastVisibleElement(parent.left, this.#metrics);
+      if (current === (forward ? parent.left : parent.right)) {
+        const inParent = visibleElementInNode(
+          parent,
+          forward ? 0 : nodeLength(parent) - 1,
+          forward,
+        );
+        if (inParent !== undefined) return inParent;
+        const sibling = edgeVisibleElement(
+          forward ? parent.right : parent.left,
+          forward,
+          this.#metrics,
+        );
         if (sibling !== undefined) return sibling;
       }
       current = parent;
@@ -1586,12 +1412,6 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
       if ((version.get(peer) ?? 0) < counter) return false;
     }
     return true;
-  }
-
-  causalVisible(version: ReadonlyMap<bigint, number>): T[] {
-    if (this.isFullyIncluded(version)) return this.visible();
-    const view = this.causalView(version);
-    return view.range(0, view.length);
   }
 
   causalView(version: ReadonlyMap<bigint, number>): SequenceView<T> {
@@ -1717,18 +1537,9 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
   }
 
   reset(): void {
-    this.#invalidateCausalView();
-    this.#root = undefined;
-    this.#tail = undefined;
-    this.#locationsByPeer.clear();
-    this.#locationsByLamportPeer.clear();
-    this.#nodesByLocationId.length = 0;
-    this.#deletionsByPeer.clear();
-    this.#scalarDeletionTargetsByPeer.clear();
+    this.#clearStorageState();
     this.#deletionRuns.reset();
     this.#maxCounterByPeer.clear();
-    this.#hasLazyDeletions = false;
-    this.#structureVersion += 1;
   }
 
   compact(
@@ -1778,16 +1589,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     });
     flushElements(true);
 
-    this.#invalidateCausalView();
-    this.#root = undefined;
-    this.#tail = undefined;
-    this.#locationsByPeer.clear();
-    this.#locationsByLamportPeer.clear();
-    this.#nodesByLocationId.length = 0;
-    this.#deletionsByPeer.clear();
-    this.#scalarDeletionTargetsByPeer.clear();
-    this.#hasLazyDeletions = false;
-    this.#structureVersion += 1;
+    this.#clearStorageState();
     for (const storage of packed) {
       if (storage instanceof SequenceSpan) {
         this.insertSpanAtPhysical(this.allLength, storage);
@@ -1798,6 +1600,18 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
         );
       }
     }
+  }
+
+  #clearStorageState(): void {
+    this.#invalidateCausalView();
+    this.#root = undefined;
+    this.#tail = undefined;
+    this.#locationsByPeer.clear();
+    this.#nodesByLocationId.length = 0;
+    this.#deletionsByPeer.clear();
+    this.#scalarDeletionTargetsByPeer.clear();
+    this.#hasLazyDeletions = false;
+    this.#structureVersion += 1;
   }
 
   #newNode(
@@ -1874,63 +1688,69 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
   }
 
   #recordNewElements(node: SequenceNode<T>): void {
+    if (!node.isSpan) {
+      const storage = node.element as T | T[];
+      if (Array.isArray(storage)) {
+        for (let offset = 0; offset < storage.length; offset += 1) {
+          this.#recordNewElement(node, offset, storage[offset]!);
+        }
+      } else {
+        this.#recordNewElement(node, 0, storage);
+      }
+      return;
+    }
     for (let offset = 0; offset < nodeLength(node); offset += 1) {
       this.#recordNewElement(node, offset);
     }
   }
 
-  #recordNewElement(node: SequenceNode<T>, offset: number): void {
-    if (!node.isSpan) {
-      this.#recordNewPlainElement(node, offset, nodeElement(node, offset));
-      return;
+  #recordNewElement(node: SequenceNode<T>, offset: number, plainElement?: T): void {
+    let idPeer: bigint;
+    let idCounter: number;
+    let location: SequenceLocation<T>;
+    if (node.isSpan) {
+      const span = node.element as SequenceSpan<T>;
+      idPeer = span.peerAt(offset);
+      idCounter = span.counterAt(offset);
+      location = node.locationId * SEQUENCE_LOCATION_STRIDE + offset;
+    } else {
+      const element = plainElement ?? nodeElement(node, offset);
+      setElementLocation(element, node, offset);
+      idPeer = element.id.peer;
+      idCounter = element.id.counter;
+      location = element;
     }
-    const idPeer = nodePeer(node, offset);
-    const idCounter = nodeCounter(node, offset);
-    const location = node.locationId * SEQUENCE_LOCATION_STRIDE + offset;
     let peer = this.#locationsByPeer.get(idPeer);
     if (peer === undefined) {
       peer = new CounterStore();
       this.#locationsByPeer.set(idPeer, peer);
     }
     peer.set(idCounter, location);
-    const lamport = nodeLamport(node, offset);
-    if (lamport !== undefined) {
-      this.#locationsByLamportPeer.get(idPeer)?.set(lamport, location);
-    }
-    const operationEnd = idCounter + 1;
-    const previousOperationEnd = this.#maxCounterByPeer.get(idPeer) ?? 0;
-    if (operationEnd > previousOperationEnd) {
-      this.#maxCounterByPeer.set(idPeer, operationEnd);
-    }
-    const deletionIds = (node.element as SequenceSpan<T>).deletionIdsAt(offset);
-    if (deletionIds.length > 0) {
-      const element = nodeElement(node, offset);
-      for (const deletionId of deletionIds) {
-        this.#recordDeletionElement(element, deletionId);
-        this.recordOperationId(deletionId);
+    this.#advanceOperationId(idPeer, idCounter);
+    if (node.isSpan) {
+      const deletionIds = (node.element as SequenceSpan<T>).deletionIdsAt(offset);
+      if (deletionIds.length > 0) {
+        this.#recordDeletionsForElement(nodeElement(node, offset), deletionIds);
+      }
+    } else {
+      const element = location as T;
+      if (element.deletedByPeer !== undefined && element.deletedByCounter !== undefined) {
+        this.#recordDeletionElement(element, {
+          peer: element.deletedByPeer,
+          counter: element.deletedByCounter,
+        });
+        this.#advanceOperationId(element.deletedByPeer, element.deletedByCounter);
+      }
+      if (element.deletedBy !== undefined && element.deletedBy.length > 0) {
+        this.#recordDeletionsForElement(element, element.deletedBy);
       }
     }
   }
 
-  #recordNewPlainElement(node: SequenceNode<T>, offset: number, element: T): void {
-    setElementLocation(element, node, offset);
-    let peer = this.#locationsByPeer.get(element.id.peer);
-    if (peer === undefined) {
-      peer = new CounterStore();
-      this.#locationsByPeer.set(element.id.peer, peer);
-    }
-    peer.set(element.id.counter, element);
-    if (element.lamport !== undefined) {
-      this.#locationsByLamportPeer.get(element.id.peer)?.set(element.lamport, element);
-    }
-    const operationEnd = element.id.counter + 1;
-    const previousOperationEnd = this.#maxCounterByPeer.get(element.id.peer) ?? 0;
-    if (operationEnd > previousOperationEnd) {
-      this.#maxCounterByPeer.set(element.id.peer, operationEnd);
-    }
-    for (const deletionId of sequenceDeletionIds(element)) {
+  #recordDeletionsForElement(element: T, deletionIds: readonly SequenceId[]): void {
+    for (const deletionId of deletionIds) {
       this.#recordDeletionElement(element, deletionId);
-      this.recordOperationId(deletionId);
+      this.#advanceOperationId(deletionId.peer, deletionId.counter);
     }
   }
 
@@ -1955,11 +1775,20 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
         ? node.locationId * SEQUENCE_LOCATION_STRIDE + offset
         : nodeElement(node, offset);
       this.#locationsByPeer.get(peer)?.set(counter, location);
-      const lamport = nodeLamport(node, offset);
-      if (lamport !== undefined) {
-        this.#locationsByLamportPeer.get(peer)?.set(lamport, location);
-      }
     }
+  }
+
+  #resolveLocation(location: SequenceLocation<T>): T {
+    return typeof location === "number" ? this.#elementAtLocation(location) : location;
+  }
+
+  #idRuns(start: number, end: number, visibleOnly: boolean): SequenceIdRun[] {
+    const total = visibleOnly ? this.visibleLength : this.allLength;
+    const boundedStart = Math.max(0, Math.min(start, total));
+    const boundedEnd = Math.max(boundedStart, Math.min(end, total));
+    const runs: { start: SequenceId; length: number }[] = [];
+    visitIdRuns(this.#root, boundedStart, boundedEnd, visibleOnly, this.#metrics, runs);
+    return runs;
   }
 
   #nodeAtLocation(location: number): SequenceNode<T> {
@@ -2076,171 +1905,67 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
     return [root, right];
   }
 
-  #appendToPreviousNode(position: number, elements: readonly T[]): boolean {
-    if (this.#lineBreaksEnabled) {
-      return this.#appendToPreviousNodeWithLineBreaks(position, elements);
-    }
-    if (position === 0) return false;
+  #appendCandidateNode(
+    position: number,
+    appendLength: number,
+    isSpan: boolean,
+  ): SequenceNode<T> | undefined {
+    if (position === 0) return undefined;
     const previous = this.atPhysical(position - 1);
-    if (previous === undefined) return false;
+    if (previous === undefined) return undefined;
     const node = elementNode(previous)!;
     const offset = elementOffset(previous)!;
     const length = nodeLength(node);
     if (
-      node.isSpan ||
+      node.isSpan !== isSpan ||
       offset !== length - 1 ||
-      length + elements.length > MAX_SEQUENCE_SPAN
+      length + appendLength > MAX_SEQUENCE_SPAN
     ) {
-      return false;
+      return undefined;
     }
+    return node;
+  }
 
-    const appendingAtTail = position === this.allLength;
-    const storage = node.element as T | T[];
-    const values = Array.isArray(storage) ? storage : [storage];
-    node.element = values;
-    const visibleOffsets = node.visibleOffsets ?? [0, node.ownVisibleCount];
-    const visibleUtf16Prefix = node.visibleUtf16Prefix ?? [0, node.ownVisibleUtf16];
-    const visibleUtf8Prefix = node.visibleUtf8Prefix ?? [0, node.ownVisibleUtf8];
-    for (let offset = 0; offset < elements.length; offset += 1) {
-      const element = elements[offset]!;
-      values.push(element);
-      this.#recordNewElement(node, length + offset);
-      if (!sequenceIdsContinue(node.ownLastId, element.id)) {
-        node.ownIdRunCount += 1;
-      }
-      node.ownLastId = element.id;
-      const metrics = this.#metrics(element);
-      node.ownUtf16 += metrics.utf16;
-      node.ownUtf8 += metrics.utf8;
-      const zeroWidth = metrics.utf16 === 0 ? 1 : 0;
-      node.ownZeroWidth += zeroWidth;
-      if (!element.deleted) {
-        if (node.ownVisibleCount === 0) {
-          node.ownFirstVisibleId = element.id;
-          node.ownVisibleIdRunCount = 1;
-        } else if (!sequenceIdsContinue(node.ownLastVisibleId!, element.id)) {
-          node.ownVisibleIdRunCount += 1;
-        }
-        node.ownLastVisibleId = element.id;
-        node.ownVisibleCount += 1;
-        node.ownVisibleUtf16 += metrics.utf16;
-        node.ownVisibleUtf8 += metrics.utf8;
-        node.ownVisibleZeroWidth += zeroWidth;
-      }
-      visibleOffsets.push(node.ownVisibleCount);
-      visibleUtf16Prefix.push(node.ownVisibleUtf16);
-      visibleUtf8Prefix.push(node.ownVisibleUtf8);
+  #appendToPreviousNode(
+    position: number,
+    elements: readonly T[] | undefined,
+    span: SequenceSpan<T> | undefined,
+  ): boolean {
+    const isSpan = span !== undefined;
+    const appendLength = isSpan ? span.length : elements!.length;
+    const node = this.#appendCandidateNode(position, appendLength, isSpan);
+    if (node === undefined) return false;
+    let values: T[] | undefined;
+    let appendedSpan: SequenceSpan<T> | undefined;
+    if (isSpan) {
+      appendedSpan = node.element as SequenceSpan<T>;
+      if (!appendedSpan.append(span)) return false;
+    } else {
+      const storage = node.element as T | T[];
+      values = Array.isArray(storage) ? storage : [storage];
+      node.element = values;
     }
-    node.ownCount += elements.length;
-    node.visibleOffsets = visibleOffsets;
-    node.visibleUtf16Prefix = visibleUtf16Prefix;
-    node.visibleUtf8Prefix = visibleUtf8Prefix;
-    recomputeToRoot(node, this.#metrics);
-    if (appendingAtTail) this.#tail = node;
+    this.#finishNodeAppend(
+      node,
+      nodeLength(node),
+      appendLength,
+      position === this.allLength,
+      values,
+      elements,
+      appendedSpan,
+    );
     return true;
   }
 
-  #appendToPreviousNodeWithLineBreaks(position: number, elements: readonly T[]): boolean {
-    if (position === 0) return false;
-    const previous = this.atPhysical(position - 1);
-    if (previous === undefined) return false;
-    const node = elementNode(previous)!;
-    const offset = elementOffset(previous)!;
-    const length = nodeLength(node);
-    if (
-      node.isSpan ||
-      offset !== length - 1 ||
-      length + elements.length > MAX_SEQUENCE_SPAN
-    ) {
-      return false;
-    }
-
-    const appendingAtTail = position === this.allLength;
-    const storage = node.element as T | T[];
-    const values = Array.isArray(storage) ? storage : [storage];
-    node.element = values;
-    const visibleOffsets = node.visibleOffsets ?? [0, node.ownVisibleCount];
-    const visibleUtf16Prefix = node.visibleUtf16Prefix ?? [0, node.ownVisibleUtf16];
-    const visibleUtf8Prefix = node.visibleUtf8Prefix ?? [0, node.ownVisibleUtf8];
-    const nodeLineBreaks = lineBreakMetrics(node);
-    let visibleLineBreakOffsets = nodeLineBreaks.visibleBreakOffsets;
-    if (visibleLineBreakOffsets === undefined && nodeLineBreaks.ownVisible !== 0) {
-      visibleLineBreakOffsets = buildVisibleLineBreakOffsets(node, length, this.#metrics);
-    }
-    for (let offset = 0; offset < elements.length; offset += 1) {
-      const element = elements[offset]!;
-      values.push(element);
-      this.#recordNewElement(node, length + offset);
-      if (!sequenceIdsContinue(node.ownLastId, element.id)) {
-        node.ownIdRunCount += 1;
-      }
-      node.ownLastId = element.id;
-      const metrics = this.#metrics(element);
-      node.ownUtf16 += metrics.utf16;
-      node.ownUtf8 += metrics.utf8;
-      const zeroWidth = metrics.utf16 === 0 ? 1 : 0;
-      node.ownZeroWidth += zeroWidth;
-      const lineBreaks = metrics.lineBreaks ?? 0;
-      nodeLineBreaks.own += lineBreaks;
-      if (!element.deleted) {
-        if (node.ownVisibleCount === 0) {
-          node.ownFirstVisibleId = element.id;
-          node.ownVisibleIdRunCount = 1;
-        } else if (!sequenceIdsContinue(node.ownLastVisibleId!, element.id)) {
-          node.ownVisibleIdRunCount += 1;
-        }
-        node.ownLastVisibleId = element.id;
-        node.ownVisibleCount += 1;
-        node.ownVisibleUtf16 += metrics.utf16;
-        node.ownVisibleUtf8 += metrics.utf8;
-        node.ownVisibleZeroWidth += zeroWidth;
-        nodeLineBreaks.ownVisible += lineBreaks;
-        visibleLineBreakOffsets = appendLineBreakOffsets(
-          visibleLineBreakOffsets,
-          length + offset + 1,
-          lineBreaks,
-        );
-      }
-      visibleOffsets.push(node.ownVisibleCount);
-      visibleUtf16Prefix.push(node.ownVisibleUtf16);
-      visibleUtf8Prefix.push(node.ownVisibleUtf8);
-    }
-    node.ownCount += elements.length;
-    node.visibleOffsets = visibleOffsets;
-    node.visibleUtf16Prefix = visibleUtf16Prefix;
-    node.visibleUtf8Prefix = visibleUtf8Prefix;
-    nodeLineBreaks.visibleBreakOffsets = visibleLineBreakOffsets;
-    recomputeToRoot(node, this.#metrics);
-    if (appendingAtTail) this.#tail = node;
-    return true;
-  }
-
-  #appendSpanToPreviousNode(position: number, span: SequenceSpan<T>): boolean {
-    if (position === 0) return false;
-    const previous = this.atPhysical(position - 1);
-    if (previous === undefined) return false;
-    const node = elementNode(previous)!;
-    const offset = elementOffset(previous)!;
-    const length = nodeLength(node);
-    if (
-      !node.isSpan ||
-      offset !== length - 1 ||
-      length + span.length > MAX_SEQUENCE_SPAN ||
-      !(node.element as SequenceSpan<T>).append(span)
-    ) {
-      return false;
-    }
-    this.#finishSpanAppend(node, length, span.length, position === this.allLength);
-    return true;
-  }
-
-  #finishSpanAppend(
+  #finishNodeAppend(
     node: SequenceNode<T>,
     oldLength: number,
     appendedLength: number,
     appendingAtTail: boolean,
+    values: T[] | undefined,
+    elements: readonly T[] | undefined,
+    span: SequenceSpan<T> | undefined,
   ): void {
-    node.ownCount += appendedLength;
     const visibleOffsets = node.visibleOffsets ?? [0, node.ownVisibleCount];
     const visibleUtf16Prefix = node.visibleUtf16Prefix ?? [0, node.ownVisibleUtf16];
     const visibleUtf8Prefix = node.visibleUtf8Prefix ?? [0, node.ownVisibleUtf8];
@@ -2258,20 +1983,33 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
         this.#metrics,
       );
     }
-    for (let insertedOffset = 0; insertedOffset < appendedLength; insertedOffset += 1) {
-      const offsetInNode = oldLength + insertedOffset;
-      this.#recordNewElement(node, offsetInNode);
-      const id = nodeId(node, offsetInNode);
+    for (let offset = 0; offset < appendedLength; offset += 1) {
+      const offsetInNode = oldLength + offset;
+      let id: SequenceId;
+      let value: SequenceMetrics;
+      let deleted: boolean;
+      if (span !== undefined) {
+        this.#recordNewElement(node, offsetInNode);
+        id = span.idAt(offsetInNode);
+        value = span.metricsAt(offsetInNode, trackLineBreaks);
+        deleted = span.deletedAt(offsetInNode);
+      } else {
+        const element = elements![offset]!;
+        values!.push(element);
+        this.#recordNewElement(node, offsetInNode, element);
+        id = element.id;
+        value = this.#metrics(element);
+        deleted = element.deleted;
+      }
       if (!sequenceIdsContinue(node.ownLastId, id)) node.ownIdRunCount += 1;
       node.ownLastId = id;
-      const value = nodeMetrics(node, offsetInNode, this.#metrics);
       node.ownUtf16 += value.utf16;
       node.ownUtf8 += value.utf8;
       const zeroWidth = value.utf16 === 0 ? 1 : 0;
       node.ownZeroWidth += zeroWidth;
       const lineBreaks = trackLineBreaks ? (value.lineBreaks ?? 0) : 0;
       if (nodeLineBreaks !== undefined) nodeLineBreaks.own += lineBreaks;
-      if (!nodeDeleted(node, offsetInNode)) {
+      if (!deleted) {
         if (node.ownVisibleCount === 0) {
           node.ownFirstVisibleId = id;
           node.ownVisibleIdRunCount = 1;
@@ -2296,6 +2034,7 @@ export class SequenceIndex<T extends IndexedSequenceElement> {
       visibleUtf16Prefix.push(node.ownVisibleUtf16);
       visibleUtf8Prefix.push(node.ownVisibleUtf8);
     }
+    node.ownCount += appendedLength;
     node.visibleOffsets = visibleOffsets;
     node.visibleUtf16Prefix = visibleUtf16Prefix;
     node.visibleUtf8Prefix = visibleUtf8Prefix;
@@ -2369,14 +2108,6 @@ export function someSequenceDeletion(
     return true;
   }
   return element.deletedBy?.some(predicate) ?? false;
-}
-
-function sequenceDeletionIds(element: IndexedSequenceElement): SequenceId[] {
-  const ids = element.deletedBy === undefined ? [] : [...element.deletedBy];
-  if (element.deletedByPeer !== undefined && element.deletedByCounter !== undefined) {
-    ids.unshift({ peer: element.deletedByPeer, counter: element.deletedByCounter });
-  }
-  return ids;
 }
 
 export function everySequenceDeletion(
@@ -2522,17 +2253,6 @@ function findNextIncludedPhysical<T extends IndexedSequenceElement>(
   );
 }
 
-function nodeLamport<T extends IndexedSequenceElement>(
-  node: SequenceNode<T>,
-  offset: number,
-): number | undefined {
-  return node.isSpan
-    ? (node.element as SequenceSpan<T>).lamportAt(offset)
-    : Array.isArray(node.element)
-      ? (node.element as T[])[offset]!.lamport
-      : (node.element as T).lamport;
-}
-
 function nodeDeleted<T extends IndexedSequenceElement>(
   node: SequenceNode<T>,
   offset: number,
@@ -2657,7 +2377,6 @@ function visibleElementsBefore<T extends IndexedSequenceElement>(
 function ownVisibleMetric<T extends IndexedSequenceElement>(
   node: SequenceNode<T>,
   metric: Metric,
-  _metrics: (element: T) => SequenceMetrics,
 ): number {
   return metric === "utf16" ? node.ownVisibleUtf16 : node.ownVisibleUtf8;
 }
@@ -2784,7 +2503,7 @@ function physicalOffsetAtMetricOffset<T extends IndexedSequenceElement>(
   const prefix = metric === "utf16" ? node.visibleUtf16Prefix : node.visibleUtf8Prefix;
   if (prefix === undefined) {
     if (offset === 0) return 0;
-    return offset === ownVisibleMetric(node, metric, listMetrics) ? 1 : undefined;
+    return offset === ownVisibleMetric(node, metric) ? 1 : undefined;
   }
   let low = 0;
   let high = prefix.length;
@@ -2794,6 +2513,23 @@ function physicalOffsetAtMetricOffset<T extends IndexedSequenceElement>(
     else low = middle + 1;
   }
   return prefix[low] === offset ? low : undefined;
+}
+
+function metricPrefixOffset<T extends IndexedSequenceElement>(
+  node: SequenceNode<T>,
+  metric: Metric,
+  remaining: number,
+): number {
+  const prefix = metric === "utf16" ? node.visibleUtf16Prefix : node.visibleUtf8Prefix;
+  if (prefix === undefined) return 0;
+  let low = 0;
+  let high = prefix.length - 1;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (prefix[middle + 1]! > remaining) high = middle;
+    else low = middle + 1;
+  }
+  return low;
 }
 
 function physicalOffsetAfterLineBreaks<T extends IndexedSequenceElement>(
@@ -2835,35 +2571,41 @@ function recomputeOwn<T extends IndexedSequenceElement>(
   node: SequenceNode<T>,
   metrics: (element: T) => SequenceMetrics,
 ): void {
-  if (!node.isSpan) {
-    recomputeOwnElements(node, metrics);
-    return;
-  }
+  const length = nodeLength(node);
   const trackLineBreaks = tracksLineBreaks(metrics);
   const nodeLineBreaks = trackLineBreaks ? lineBreakMetrics(node) : undefined;
-  node.ownFirstId = nodeId(node, 0);
-  node.ownLastId = nodeId(node, nodeLength(node) - 1);
-  node.ownIdRunCount = 1;
-  for (let offset = 1; offset < nodeLength(node); offset += 1) {
-    if (!sequenceIdsContinue(nodeId(node, offset - 1), nodeId(node, offset))) {
-      node.ownIdRunCount += 1;
+  const span = node.isSpan ? (node.element as SequenceSpan<T>) : undefined;
+  if (length === 1) {
+    let id: SequenceId;
+    let value: SequenceMetrics;
+    let deleted: boolean;
+    if (span !== undefined) {
+      id = span.idAt(0);
+      value = span.metricsAt(0, trackLineBreaks);
+      deleted = span.deletedAt(0);
+    } else {
+      const storage = node.element as T | T[];
+      const element = Array.isArray(storage) ? storage[0]! : storage;
+      id = element.id;
+      value = metrics(element);
+      deleted = element.deleted;
     }
-  }
-  if (nodeLength(node) === 1) {
-    const value = nodeMetrics(node, 0, metrics);
+    node.ownFirstId = id;
+    node.ownLastId = id;
+    node.ownIdRunCount = 1;
     node.ownUtf16 = value.utf16;
     node.ownUtf8 = value.utf8;
     node.ownZeroWidth = value.utf16 === 0 ? 1 : 0;
-    if (nodeLineBreaks !== undefined) nodeLineBreaks.own = value.lineBreaks ?? 0;
-    node.visibleOffsets = undefined;
-    node.visibleUtf16Prefix = undefined;
-    node.visibleUtf8Prefix = undefined;
     if (nodeLineBreaks !== undefined) {
-      nodeLineBreaks.visibleBreakOffsets = nodeDeleted(node, 0)
+      nodeLineBreaks.own = value.lineBreaks ?? 0;
+      nodeLineBreaks.visibleBreakOffsets = deleted
         ? undefined
         : appendLineBreakOffsets(undefined, 1, value.lineBreaks ?? 0);
     }
-    if (nodeDeleted(node, 0)) {
+    node.visibleOffsets = undefined;
+    node.visibleUtf16Prefix = undefined;
+    node.visibleUtf8Prefix = undefined;
+    if (deleted) {
       node.ownVisibleCount = 0;
       node.ownVisibleUtf16 = 0;
       node.ownVisibleUtf8 = 0;
@@ -2880,21 +2622,26 @@ function recomputeOwn<T extends IndexedSequenceElement>(
       if (nodeLineBreaks !== undefined) {
         nodeLineBreaks.ownVisible = value.lineBreaks ?? 0;
       }
-      node.ownFirstVisibleId = nodeId(node, 0);
-      node.ownLastVisibleId = nodeId(node, 0);
+      node.ownFirstVisibleId = id;
+      node.ownLastVisibleId = id;
       node.ownVisibleIdRunCount = 1;
     }
     return;
   }
+
+  const elements = span === undefined ? (node.element as T[]) : undefined;
+  node.ownIdRunCount = 0;
   node.ownVisibleCount = 0;
   node.ownVisibleUtf16 = 0;
   node.ownVisibleUtf8 = 0;
   node.ownVisibleZeroWidth = 0;
-  if (nodeLineBreaks !== undefined) nodeLineBreaks.ownVisible = 0;
   node.ownUtf16 = 0;
   node.ownUtf8 = 0;
   node.ownZeroWidth = 0;
-  if (nodeLineBreaks !== undefined) nodeLineBreaks.own = 0;
+  if (nodeLineBreaks !== undefined) {
+    nodeLineBreaks.own = 0;
+    nodeLineBreaks.ownVisible = 0;
+  }
   node.ownFirstVisibleId = undefined;
   node.ownLastVisibleId = undefined;
   node.ownVisibleIdRunCount = 0;
@@ -2902,16 +2649,35 @@ function recomputeOwn<T extends IndexedSequenceElement>(
   const visibleUtf16Prefix = [0];
   const visibleUtf8Prefix = [0];
   let visibleLineBreakOffsets: number[] | undefined;
-  for (let offset = 0; offset < nodeLength(node); offset += 1) {
-    const id = nodeId(node, offset);
-    const value = nodeMetrics(node, offset, metrics);
+  let prevId: SequenceId | undefined;
+  for (let offset = 0; offset < length; offset += 1) {
+    let id: SequenceId;
+    let value: SequenceMetrics;
+    let deleted: boolean;
+    if (span !== undefined) {
+      id = span.idAt(offset);
+      value = span.metricsAt(offset, trackLineBreaks);
+      deleted = span.deletedAt(offset);
+    } else {
+      const element = elements![offset]!;
+      id = element.id;
+      value = metrics(element);
+      deleted = element.deleted;
+    }
+    if (prevId === undefined) {
+      node.ownFirstId = id;
+      node.ownIdRunCount = 1;
+    } else if (!sequenceIdsContinue(prevId, id)) {
+      node.ownIdRunCount += 1;
+    }
+    prevId = id;
     node.ownUtf16 += value.utf16;
     node.ownUtf8 += value.utf8;
     const zeroWidth = value.utf16 === 0 ? 1 : 0;
     node.ownZeroWidth += zeroWidth;
     const lineBreaks = trackLineBreaks ? (value.lineBreaks ?? 0) : 0;
     if (nodeLineBreaks !== undefined) nodeLineBreaks.own += lineBreaks;
-    if (!nodeDeleted(node, offset)) {
+    if (!deleted) {
       if (node.ownVisibleCount === 0) {
         node.ownFirstVisibleId = id;
         node.ownVisibleIdRunCount = 1;
@@ -2936,121 +2702,7 @@ function recomputeOwn<T extends IndexedSequenceElement>(
     visibleUtf16Prefix.push(node.ownVisibleUtf16);
     visibleUtf8Prefix.push(node.ownVisibleUtf8);
   }
-  node.visibleOffsets = visibleOffsets;
-  node.visibleUtf16Prefix = visibleUtf16Prefix;
-  node.visibleUtf8Prefix = visibleUtf8Prefix;
-  if (nodeLineBreaks !== undefined) {
-    nodeLineBreaks.visibleBreakOffsets = visibleLineBreakOffsets;
-  }
-}
-
-function recomputeOwnElements<T extends IndexedSequenceElement>(
-  node: SequenceNode<T>,
-  metrics: (element: T) => SequenceMetrics,
-): void {
-  const trackLineBreaks = tracksLineBreaks(metrics);
-  const nodeLineBreaks = trackLineBreaks ? lineBreakMetrics(node) : undefined;
-  const storage = node.element as T | T[];
-  const elements = Array.isArray(storage) ? storage : undefined;
-  const first = elements?.[0] ?? (storage as T);
-  const last = elements?.at(-1) ?? (storage as T);
-  node.ownFirstId = first.id;
-  node.ownLastId = last.id;
-  node.ownIdRunCount = 1;
-  if (elements !== undefined) {
-    for (let offset = 1; offset < elements.length; offset += 1) {
-      if (!sequenceIdsContinue(elements[offset - 1]!.id, elements[offset]!.id)) {
-        node.ownIdRunCount += 1;
-      }
-    }
-  }
-  if (elements === undefined) {
-    const value = metrics(storage as T);
-    node.ownUtf16 = value.utf16;
-    node.ownUtf8 = value.utf8;
-    node.ownZeroWidth = value.utf16 === 0 ? 1 : 0;
-    if (nodeLineBreaks !== undefined) nodeLineBreaks.own = value.lineBreaks ?? 0;
-    node.visibleOffsets = undefined;
-    node.visibleUtf16Prefix = undefined;
-    node.visibleUtf8Prefix = undefined;
-    if (nodeLineBreaks !== undefined) {
-      nodeLineBreaks.visibleBreakOffsets = (storage as T).deleted
-        ? undefined
-        : appendLineBreakOffsets(undefined, 1, value.lineBreaks ?? 0);
-    }
-    if ((storage as T).deleted) {
-      node.ownVisibleCount = 0;
-      node.ownVisibleUtf16 = 0;
-      node.ownVisibleUtf8 = 0;
-      node.ownVisibleZeroWidth = 0;
-      if (nodeLineBreaks !== undefined) nodeLineBreaks.ownVisible = 0;
-      node.ownFirstVisibleId = undefined;
-      node.ownLastVisibleId = undefined;
-      node.ownVisibleIdRunCount = 0;
-    } else {
-      node.ownVisibleCount = 1;
-      node.ownVisibleUtf16 = value.utf16;
-      node.ownVisibleUtf8 = value.utf8;
-      node.ownVisibleZeroWidth = node.ownZeroWidth;
-      if (nodeLineBreaks !== undefined) {
-        nodeLineBreaks.ownVisible = value.lineBreaks ?? 0;
-      }
-      node.ownFirstVisibleId = (storage as T).id;
-      node.ownLastVisibleId = (storage as T).id;
-      node.ownVisibleIdRunCount = 1;
-    }
-    return;
-  }
-  node.ownVisibleCount = 0;
-  node.ownVisibleUtf16 = 0;
-  node.ownVisibleUtf8 = 0;
-  node.ownVisibleZeroWidth = 0;
-  if (nodeLineBreaks !== undefined) nodeLineBreaks.ownVisible = 0;
-  node.ownUtf16 = 0;
-  node.ownUtf8 = 0;
-  node.ownZeroWidth = 0;
-  if (nodeLineBreaks !== undefined) nodeLineBreaks.own = 0;
-  node.ownFirstVisibleId = undefined;
-  node.ownLastVisibleId = undefined;
-  node.ownVisibleIdRunCount = 0;
-  const visibleOffsets = [0];
-  const visibleUtf16Prefix = [0];
-  const visibleUtf8Prefix = [0];
-  let visibleLineBreakOffsets: number[] | undefined;
-  for (let offset = 0; offset < elements.length; offset += 1) {
-    const element = elements[offset]!;
-    const value = metrics(element);
-    node.ownUtf16 += value.utf16;
-    node.ownUtf8 += value.utf8;
-    const zeroWidth = value.utf16 === 0 ? 1 : 0;
-    node.ownZeroWidth += zeroWidth;
-    const lineBreaks = trackLineBreaks ? (value.lineBreaks ?? 0) : 0;
-    if (nodeLineBreaks !== undefined) nodeLineBreaks.own += lineBreaks;
-    if (!element.deleted) {
-      if (node.ownVisibleCount === 0) {
-        node.ownFirstVisibleId = element.id;
-        node.ownVisibleIdRunCount = 1;
-      } else if (!sequenceIdsContinue(node.ownLastVisibleId!, element.id)) {
-        node.ownVisibleIdRunCount += 1;
-      }
-      node.ownLastVisibleId = element.id;
-      node.ownVisibleCount += 1;
-      node.ownVisibleUtf16 += value.utf16;
-      node.ownVisibleUtf8 += value.utf8;
-      node.ownVisibleZeroWidth += zeroWidth;
-      if (nodeLineBreaks !== undefined) {
-        nodeLineBreaks.ownVisible += lineBreaks;
-        visibleLineBreakOffsets = appendLineBreakOffsets(
-          visibleLineBreakOffsets,
-          offset + 1,
-          lineBreaks,
-        );
-      }
-    }
-    visibleOffsets.push(node.ownVisibleCount);
-    visibleUtf16Prefix.push(node.ownVisibleUtf16);
-    visibleUtf8Prefix.push(node.ownVisibleUtf8);
-  }
+  node.ownLastId = prevId!;
   node.visibleOffsets = visibleOffsets;
   node.visibleUtf16Prefix = visibleUtf16Prefix;
   node.visibleUtf8Prefix = visibleUtf8Prefix;
@@ -3099,8 +2751,7 @@ function recomputeVisibility<T extends IndexedSequenceElement>(
   if (
     leftLastVisible !== undefined &&
     ownFirstVisible !== undefined &&
-    leftLastVisible.peer === ownFirstVisible.peer &&
-    leftLastVisible.counter + 1 === ownFirstVisible.counter
+    sequenceIdsContinue(leftLastVisible, ownFirstVisible)
   ) {
     node.visibleIdRunCount -= 1;
   }
@@ -3109,8 +2760,7 @@ function recomputeVisibility<T extends IndexedSequenceElement>(
   if (
     beforeRight !== undefined &&
     rightFirstVisible !== undefined &&
-    beforeRight.peer === rightFirstVisible.peer &&
-    beforeRight.counter + 1 === rightFirstVisible.counter
+    sequenceIdsContinue(beforeRight, rightFirstVisible)
   ) {
     node.visibleIdRunCount -= 1;
   }
@@ -3128,10 +2778,7 @@ function recomputeLineBreakVisibility<T extends IndexedSequenceElement>(
     (right === undefined ? 0 : lineBreakMetrics(right).visible);
 }
 
-function recompute<T extends IndexedSequenceElement>(
-  node: SequenceNode<T>,
-  _metrics: (element: T) => SequenceMetrics,
-): void {
+function recompute<T extends IndexedSequenceElement>(node: SequenceNode<T>): void {
   const left = node.left;
   const right = node.right;
   if (left === undefined && right === undefined) {
@@ -3161,18 +2808,10 @@ function recompute<T extends IndexedSequenceElement>(
   node.lastId = right?.lastId ?? node.ownLastId;
   node.idRunCount =
     (left?.idRunCount ?? 0) + node.ownIdRunCount + (right?.idRunCount ?? 0);
-  if (
-    left !== undefined &&
-    left.lastId.peer === node.ownFirstId.peer &&
-    left.lastId.counter + 1 === node.ownFirstId.counter
-  ) {
+  if (left !== undefined && sequenceIdsContinue(left.lastId, node.ownFirstId)) {
     node.idRunCount -= 1;
   }
-  if (
-    right !== undefined &&
-    node.ownLastId.peer === right.firstId.peer &&
-    node.ownLastId.counter + 1 === right.firstId.counter
-  ) {
+  if (right !== undefined && sequenceIdsContinue(node.ownLastId, right.firstId)) {
     node.idRunCount -= 1;
   }
   if (left !== undefined) left.parent = node;
@@ -3202,53 +2841,52 @@ function recomputeTracked<T extends IndexedSequenceElement>(
   node: SequenceNode<T>,
   metrics: (element: T) => SequenceMetrics,
 ): void {
-  recompute(node, metrics);
+  recompute(node);
   if (tracksLineBreaks(metrics)) recomputeLineBreakMetrics(node);
 }
 
-function applyNodeDeleted<T extends IndexedSequenceElement>(
+function applyNodeVisibility<T extends IndexedSequenceElement>(
   node: SequenceNode<T>,
+  deleted: boolean,
   metrics: (element: T) => SequenceMetrics,
 ): void {
-  if (node.lazyDeleted && node.visibleCount === 0) return;
+  if (
+    deleted
+      ? node.lazyDeleted && node.visibleCount === 0
+      : node.lazyVisible && node.visibleCount === node.allCount
+  ) {
+    return;
+  }
   for (let offset = 0; offset < nodeLength(node); offset += 1) {
-    setNodeDeleted(node, offset, true);
+    setNodeDeleted(node, offset, deleted);
   }
   recomputeOwn(node, metrics);
-  node.visibleCount = 0;
-  node.visibleUtf16 = 0;
-  node.visibleUtf8 = 0;
-  node.visibleZeroWidth = 0;
-  if (tracksLineBreaks(metrics)) lineBreakMetrics(node).visible = 0;
-  node.firstVisibleId = undefined;
-  node.lastVisibleId = undefined;
-  node.visibleIdRunCount = 0;
-  node.lazyDeleted = true;
-  node.lazyVisible = false;
-}
-
-function applyNodeVisible<T extends IndexedSequenceElement>(
-  node: SequenceNode<T>,
-  metrics: (element: T) => SequenceMetrics,
-): void {
-  if (node.lazyVisible && node.visibleCount === node.allCount) return;
-  for (let offset = 0; offset < nodeLength(node); offset += 1) {
-    setNodeDeleted(node, offset, false);
+  if (deleted) {
+    node.visibleCount = 0;
+    node.visibleUtf16 = 0;
+    node.visibleUtf8 = 0;
+    node.visibleZeroWidth = 0;
+    if (tracksLineBreaks(metrics)) lineBreakMetrics(node).visible = 0;
+    node.firstVisibleId = undefined;
+    node.lastVisibleId = undefined;
+    node.visibleIdRunCount = 0;
+    node.lazyDeleted = true;
+    node.lazyVisible = false;
+  } else {
+    node.visibleCount = node.allCount;
+    node.visibleUtf16 = node.allUtf16;
+    node.visibleUtf8 = node.allUtf8;
+    node.visibleZeroWidth = node.allZeroWidth;
+    if (tracksLineBreaks(metrics)) {
+      const value = lineBreakMetrics(node);
+      value.visible = value.all;
+    }
+    node.firstVisibleId = node.firstId;
+    node.lastVisibleId = node.lastId;
+    node.visibleIdRunCount = node.idRunCount;
+    node.lazyDeleted = false;
+    node.lazyVisible = true;
   }
-  recomputeOwn(node, metrics);
-  node.visibleCount = node.allCount;
-  node.visibleUtf16 = node.allUtf16;
-  node.visibleUtf8 = node.allUtf8;
-  node.visibleZeroWidth = node.allZeroWidth;
-  if (tracksLineBreaks(metrics)) {
-    const value = lineBreakMetrics(node);
-    value.visible = value.all;
-  }
-  node.firstVisibleId = node.firstId;
-  node.lastVisibleId = node.lastId;
-  node.visibleIdRunCount = node.idRunCount;
-  node.lazyDeleted = false;
-  node.lazyVisible = true;
 }
 
 function pushNodeDeletion<T extends IndexedSequenceElement>(
@@ -3256,14 +2894,9 @@ function pushNodeDeletion<T extends IndexedSequenceElement>(
   metrics: (element: T) => SequenceMetrics,
 ): void {
   if (!node.lazyDeleted && !node.lazyVisible) return;
-  if (node.left !== undefined) {
-    if (node.lazyDeleted) applyNodeDeleted(node.left, metrics);
-    else applyNodeVisible(node.left, metrics);
-  }
-  if (node.right !== undefined) {
-    if (node.lazyDeleted) applyNodeDeleted(node.right, metrics);
-    else applyNodeVisible(node.right, metrics);
-  }
+  const deleted = node.lazyDeleted;
+  if (node.left !== undefined) applyNodeVisibility(node.left, deleted, metrics);
+  if (node.right !== undefined) applyNodeVisibility(node.right, deleted, metrics);
   node.lazyDeleted = false;
   node.lazyVisible = false;
 }
@@ -3318,34 +2951,6 @@ function sequenceIdsContinue(left: SequenceId, right: SequenceId): boolean {
   return left.peer === right.peer && left.counter + 1 === right.counter;
 }
 
-function normalizeSequenceIdRuns(runs: readonly SequenceIdRun[]): SequenceIdRun[] {
-  const sorted = [...runs].sort((left, right) =>
-    left.start.peer < right.start.peer
-      ? -1
-      : left.start.peer > right.start.peer
-        ? 1
-        : left.start.counter - right.start.counter,
-  );
-  const output: { start: SequenceId; length: number }[] = [];
-  for (const run of sorted) {
-    const previous = output.at(-1);
-    if (
-      previous !== undefined &&
-      previous.start.peer === run.start.peer &&
-      run.start.counter <= previous.start.counter + previous.length
-    ) {
-      previous.length =
-        Math.max(
-          previous.start.counter + previous.length,
-          run.start.counter + run.length,
-        ) - previous.start.counter;
-    } else {
-      output.push({ start: { ...run.start }, length: run.length });
-    }
-  }
-  return output;
-}
-
 function recomputeToRoot<T extends IndexedSequenceElement>(
   node: SequenceNode<T>,
   metrics: (element: T) => SequenceMetrics,
@@ -3355,7 +2960,7 @@ function recomputeToRoot<T extends IndexedSequenceElement>(
   let current: SequenceNode<T> | undefined = node;
   if (!trackLineBreaks) {
     while (current !== undefined) {
-      if (includePhysical) recompute(current, metrics);
+      if (includePhysical) recompute(current);
       else recomputeVisibility(current);
       current = current.parent;
     }
@@ -3363,7 +2968,7 @@ function recomputeToRoot<T extends IndexedSequenceElement>(
   }
   while (current !== undefined) {
     if (includePhysical) {
-      recompute(current, metrics);
+      recompute(current);
       recomputeLineBreakMetrics(current);
     } else {
       recomputeVisibility(current);
@@ -3428,100 +3033,83 @@ function visitInOrder<T extends IndexedSequenceElement>(
   }
 }
 
-function visitPhysicalIdRuns<T extends IndexedSequenceElement>(
+function visitIdRuns<T extends IndexedSequenceElement>(
   node: SequenceNode<T> | undefined,
   start: number,
   end: number,
-  visit: (start: SequenceId, length: number) => void,
+  visibleOnly: boolean,
+  metrics: (element: T) => SequenceMetrics,
+  output: { start: SequenceId; length: number }[],
 ): void {
   if (node === undefined || start >= end) return;
-  if (start === 0 && end === node.allCount && node.idRunCount === 1) {
-    visit(node.firstId, node.allCount);
+  if (visibleOnly) {
+    const total = visibleCount(node);
+    if (
+      start === 0 &&
+      end === total &&
+      node.visibleIdRunCount === 1 &&
+      node.firstVisibleId !== undefined
+    ) {
+      appendIdRun(output, node.firstVisibleId.peer, node.firstVisibleId.counter, total);
+      return;
+    }
+    pushNodeDeletion(node, metrics);
+  } else if (start === 0 && end === node.allCount && node.idRunCount === 1) {
+    appendIdRun(output, node.firstId.peer, node.firstId.counter, node.allCount);
     return;
   }
-  const leftCount = allCount(node.left);
+
+  const leftCount = visibleOnly ? visibleCount(node.left) : allCount(node.left);
   if (start < leftCount) {
-    visitPhysicalIdRuns(node.left, start, Math.min(end, leftCount), visit);
+    visitIdRuns(node.left, start, Math.min(end, leftCount), visibleOnly, metrics, output);
   }
-  const ownCount = nodeLength(node);
+
+  const ownCount = visibleOnly ? ownVisibleCount(node) : nodeLength(node);
   const ownStart = Math.max(0, start - leftCount);
   const ownEnd = Math.min(ownCount, end - leftCount);
   if (ownStart < ownEnd) {
-    if (ownStart === 0 && ownEnd === ownCount && node.ownIdRunCount === 1) {
-      visit(node.ownFirstId, ownCount);
+    if (visibleOnly) {
+      if (
+        ownStart === 0 &&
+        ownEnd === ownCount &&
+        node.ownVisibleIdRunCount === 1 &&
+        node.ownFirstVisibleId !== undefined
+      ) {
+        appendIdRun(
+          output,
+          node.ownFirstVisibleId.peer,
+          node.ownFirstVisibleId.counter,
+          ownCount,
+        );
+      } else {
+        let visibleOffset = 0;
+        for (let offset = 0; offset < nodeLength(node); offset += 1) {
+          if (nodeDeleted(node, offset)) continue;
+          if (visibleOffset >= ownStart && visibleOffset < ownEnd) {
+            appendIdRun(output, nodePeer(node, offset), nodeCounter(node, offset), 1);
+          }
+          visibleOffset += 1;
+          if (visibleOffset >= ownEnd) break;
+        }
+      }
+    } else if (ownStart === 0 && ownEnd === ownCount && node.ownIdRunCount === 1) {
+      appendIdRun(output, node.ownFirstId.peer, node.ownFirstId.counter, ownCount);
     } else {
       for (let offset = ownStart; offset < ownEnd; offset += 1) {
-        visit(nodeId(node, offset), 1);
-      }
-    }
-  }
-  const rightStart = leftCount + ownCount;
-  if (end > rightStart) {
-    visitPhysicalIdRuns(
-      node.right,
-      Math.max(0, start - rightStart),
-      end - rightStart,
-      visit,
-    );
-  }
-}
-
-function visitVisibleIdRuns<T extends IndexedSequenceElement>(
-  node: SequenceNode<T> | undefined,
-  start: number,
-  end: number,
-  metrics: (element: T) => SequenceMetrics,
-  visit: (start: SequenceId, length: number) => void,
-): void {
-  if (node === undefined || start >= end) return;
-  const total = visibleCount(node);
-  if (
-    start === 0 &&
-    end === total &&
-    node.visibleIdRunCount === 1 &&
-    node.firstVisibleId !== undefined
-  ) {
-    visit(node.firstVisibleId, total);
-    return;
-  }
-
-  pushNodeDeletion(node, metrics);
-  const leftCount = visibleCount(node.left);
-  if (start < leftCount) {
-    visitVisibleIdRuns(node.left, start, Math.min(end, leftCount), metrics, visit);
-  }
-
-  const ownCount = ownVisibleCount(node);
-  const ownStart = Math.max(0, start - leftCount);
-  const ownEnd = Math.min(ownCount, end - leftCount);
-  if (ownStart < ownEnd) {
-    if (
-      ownStart === 0 &&
-      ownEnd === ownCount &&
-      node.ownVisibleIdRunCount === 1 &&
-      node.ownFirstVisibleId !== undefined
-    ) {
-      visit(node.ownFirstVisibleId, ownCount);
-    } else {
-      let visibleOffset = 0;
-      for (let offset = 0; offset < nodeLength(node); offset += 1) {
-        const element = nodeElement(node, offset);
-        if (element.deleted) continue;
-        if (visibleOffset >= ownStart && visibleOffset < ownEnd) visit(element.id, 1);
-        visibleOffset += 1;
-        if (visibleOffset >= ownEnd) break;
+        appendIdRun(output, nodePeer(node, offset), nodeCounter(node, offset), 1);
       }
     }
   }
 
   const rightStart = leftCount + ownCount;
   if (end > rightStart) {
-    visitVisibleIdRuns(
+    visitIdRuns(
       node.right,
       Math.max(0, start - rightStart),
       end - rightStart,
+      visibleOnly,
       metrics,
-      visit,
+      output,
     );
   }
 }
@@ -3655,9 +3243,10 @@ function countPhysicalIdsInRanges<T extends IndexedSequenceElement>(
   return count + countPhysicalIdsInRanges(node.right, targets);
 }
 
-function markIdRunsDeleted<T extends IndexedSequenceElement>(
+function markIdRunsVisibility<T extends IndexedSequenceElement>(
   node: SequenceNode<T> | undefined,
   targets: ReadonlyMap<bigint, readonly CounterRange[]>,
+  deleted: boolean,
   metrics: (element: T) => SequenceMetrics,
 ): DeleteRunResult {
   if (node === undefined) return { found: false, changed: false };
@@ -3670,92 +3259,30 @@ function markIdRunsDeleted<T extends IndexedSequenceElement>(
     );
     if (relation === 0) return { found: false, changed: false };
     if (relation === 1) {
-      const changed = node.visibleCount > 0;
-      applyNodeDeleted(node, metrics);
+      const changed = deleted ? node.visibleCount > 0 : node.visibleCount < node.allCount;
+      applyNodeVisibility(node, deleted, metrics);
       return { found: true, changed };
     }
   }
 
   pushNodeDeletion(node, metrics);
-  const left = markIdRunsDeleted(node.left, targets, metrics);
+  const left = markIdRunsVisibility(node.left, targets, deleted, metrics);
   let ownFound = false;
   let ownChanged = false;
   for (let offset = 0; offset < nodeLength(node); offset += 1) {
-    const element = nodeElement(node, offset);
-    if (
-      counterRangeRelation(
-        targets,
-        element.id.peer,
-        element.id.counter,
-        element.id.counter + 1,
-      ) !== 1
-    ) {
+    const peer = nodePeer(node, offset);
+    const counter = nodeCounter(node, offset);
+    if (counterRangeRelation(targets, peer, counter, counter + 1) !== 1) {
       continue;
     }
     ownFound = true;
-    if (!element.deleted) {
-      element.deleted = true;
+    if (nodeDeleted(node, offset) !== deleted) {
+      setNodeDeleted(node, offset, deleted);
       ownChanged = true;
     }
   }
   if (ownChanged) recomputeOwn(node, metrics);
-  const right = markIdRunsDeleted(node.right, targets, metrics);
-  const changed = left.changed || ownChanged || right.changed;
-  if (changed) {
-    recomputeVisibility(node);
-    if (tracksLineBreaks(metrics)) recomputeLineBreakVisibility(node);
-  }
-  return {
-    found: left.found || ownFound || right.found,
-    changed,
-  };
-}
-
-function markIdRunsVisible<T extends IndexedSequenceElement>(
-  node: SequenceNode<T> | undefined,
-  targets: ReadonlyMap<bigint, readonly CounterRange[]>,
-  metrics: (element: T) => SequenceMetrics,
-): DeleteRunResult {
-  if (node === undefined) return { found: false, changed: false };
-  if (node.idRunCount === 1) {
-    const relation = counterRangeRelation(
-      targets,
-      node.firstId.peer,
-      node.firstId.counter,
-      node.firstId.counter + node.allCount,
-    );
-    if (relation === 0) return { found: false, changed: false };
-    if (relation === 1) {
-      const changed = node.visibleCount < node.allCount;
-      applyNodeVisible(node, metrics);
-      return { found: true, changed };
-    }
-  }
-
-  pushNodeDeletion(node, metrics);
-  const left = markIdRunsVisible(node.left, targets, metrics);
-  let ownFound = false;
-  let ownChanged = false;
-  for (let offset = 0; offset < nodeLength(node); offset += 1) {
-    const element = nodeElement(node, offset);
-    if (
-      counterRangeRelation(
-        targets,
-        element.id.peer,
-        element.id.counter,
-        element.id.counter + 1,
-      ) !== 1
-    ) {
-      continue;
-    }
-    ownFound = true;
-    if (element.deleted) {
-      element.deleted = false;
-      ownChanged = true;
-    }
-  }
-  if (ownChanged) recomputeOwn(node, metrics);
-  const right = markIdRunsVisible(node.right, targets, metrics);
+  const right = markIdRunsVisibility(node.right, targets, deleted, metrics);
   const changed = left.changed || ownChanged || right.changed;
   if (changed) {
     recomputeVisibility(node);
@@ -3928,7 +3455,7 @@ function collectCausalIdRuns<T extends IndexedSequenceElement>(
   node: SequenceNode<T> | undefined,
   start: number,
   end: number,
-  output: SequenceIdRun[],
+  output: { start: SequenceId; length: number }[],
   count: (node: SequenceNode<T> | undefined) => number,
   isVisible: (element: T) => boolean,
 ): void {
@@ -3940,7 +3467,7 @@ function collectCausalIdRuns<T extends IndexedSequenceElement>(
     nodeCount === node.allCount &&
     node.idRunCount === 1
   ) {
-    appendSequenceIdRun(output, node.firstId, node.allCount);
+    appendIdRun(output, node.firstId.peer, node.firstId.counter, node.allCount);
     return;
   }
   const leftCount = count(node.left);
@@ -3959,7 +3486,7 @@ function collectCausalIdRuns<T extends IndexedSequenceElement>(
     const element = nodeElement(node, offset);
     if (!isVisible(element)) continue;
     if (start <= ownOffset && end > ownOffset) {
-      appendSequenceIdRun(output, element.id, 1);
+      appendIdRun(output, element.id.peer, element.id.counter, 1);
     }
     ownOffset += 1;
     if (ownOffset >= end) break;
@@ -3973,27 +3500,6 @@ function collectCausalIdRuns<T extends IndexedSequenceElement>(
       count,
       isVisible,
     );
-  }
-}
-
-function appendSequenceIdRun(
-  output: SequenceIdRun[],
-  start: SequenceId,
-  length: number,
-): void {
-  if (length <= 0) return;
-  const previous = output.at(-1);
-  if (
-    previous !== undefined &&
-    previous.start.peer === start.peer &&
-    previous.start.counter + previous.length === start.counter
-  ) {
-    output[output.length - 1] = {
-      start: previous.start,
-      length: previous.length + length,
-    };
-  } else {
-    output.push({ start: { ...start }, length });
   }
 }
 
@@ -4020,40 +3526,38 @@ function nextPhysicalElement<T extends IndexedSequenceElement>(
   return undefined;
 }
 
-function firstVisibleElement<T extends IndexedSequenceElement>(
-  node: SequenceNode<T> | undefined,
-  metrics: (element: T) => SequenceMetrics,
+function visibleElementInNode<T extends IndexedSequenceElement>(
+  node: SequenceNode<T>,
+  startOffset: number,
+  forward: boolean,
 ): T | undefined {
-  while (node !== undefined && node.visibleCount > 0) {
-    pushNodeDeletion(node, metrics);
-    if (visibleCount(node.left) > 0) {
-      node = node.left;
-      continue;
-    }
-    for (let offset = 0; offset < nodeLength(node); offset += 1) {
-      const element = nodeElement(node, offset);
-      if (!element.deleted) return element;
-    }
-    node = node.right;
+  const length = nodeLength(node);
+  const step = forward ? 1 : -1;
+  for (let offset = startOffset; offset >= 0 && offset < length; offset += step) {
+    if (!nodeDeleted(node, offset)) return nodeElement(node, offset);
   }
   return undefined;
 }
 
-function lastVisibleElement<T extends IndexedSequenceElement>(
+function edgeVisibleElement<T extends IndexedSequenceElement>(
   node: SequenceNode<T> | undefined,
+  fromStart: boolean,
   metrics: (element: T) => SequenceMetrics,
 ): T | undefined {
   while (node !== undefined && node.visibleCount > 0) {
     pushNodeDeletion(node, metrics);
-    if (visibleCount(node.right) > 0) {
-      node = node.right;
+    const primary = fromStart ? node.left : node.right;
+    if (visibleCount(primary) > 0) {
+      node = primary;
       continue;
     }
-    for (let offset = nodeLength(node) - 1; offset >= 0; offset -= 1) {
-      const element = nodeElement(node, offset);
-      if (!element.deleted) return element;
-    }
-    node = node.left;
+    const own = visibleElementInNode(
+      node,
+      fromStart ? 0 : nodeLength(node) - 1,
+      fromStart,
+    );
+    if (own !== undefined) return own;
+    node = fromStart ? node.right : node.left;
   }
   return undefined;
 }
@@ -4074,11 +3578,6 @@ function versionsEqual(
     if (right.get(peer) !== counter) return false;
   }
   return true;
-}
-
-interface CounterRange {
-  start: number;
-  end: number;
 }
 
 const MAX_COUNTER_DENSE_GAP = 4_096;
@@ -4267,11 +3766,11 @@ class CounterRangeTree {
     const index = this.#ranges.lowerBound(lower);
     const previous = this.#ranges.at(index - 1);
     if (previous !== undefined && previous.end > start) {
-      visitCounterRange(previous, start, end, visit);
+      visitCounterInterval(previous.start, previous.end, start, end, visit);
     }
     this.#ranges.forEachFrom(lower, (range) => {
       if (range.start >= end) return false;
-      visitCounterRange(range, start, end, visit);
+      visitCounterInterval(range.start, range.end, start, end, visit);
     });
   }
 }
@@ -4319,18 +3818,6 @@ function visitCounterInterval(
 ): void {
   const boundedEnd = Math.min(rangeEnd, end);
   for (let counter = Math.max(rangeStart, start); counter < boundedEnd; counter += 1) {
-    visit(counter);
-  }
-}
-
-function visitCounterRange(
-  range: CounterRange,
-  start: number,
-  end: number,
-  visit: (counter: number) => void,
-): void {
-  const rangeEnd = Math.min(range.end, end);
-  for (let counter = Math.max(range.start, start); counter < rangeEnd; counter += 1) {
     visit(counter);
   }
 }

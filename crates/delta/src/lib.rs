@@ -13,7 +13,6 @@ mod delta_rope;
 pub mod delta_trait;
 pub mod iter;
 pub mod text_delta;
-pub mod utf16;
 
 /// A [DeltaRope] is a rope-like data structure that can be used to represent
 /// a sequence of [DeltaItem]. It has efficient operations for composing other
@@ -45,34 +44,4 @@ pub enum DeltaItem<V, Attr> {
         attr: Attr,
         delete: usize,
     },
-}
-
-impl<V: DeltaValue, Attr: DeltaAttr> DeltaItem<V, Attr> {
-    fn is_insert(&self) -> bool {
-        match self {
-            DeltaItem::Retain { .. } => false,
-            DeltaItem::Replace { value, .. } => value.rle_len() > 0,
-        }
-    }
-
-    fn is_delete(&self) -> bool {
-        match self {
-            DeltaItem::Retain { .. } => false,
-            DeltaItem::Replace { value, delete, .. } => value.rle_len() == 0 && *delete > 0,
-        }
-    }
-
-    fn is_replace(&self) -> bool {
-        match self {
-            DeltaItem::Retain { .. } => false,
-            DeltaItem::Replace { .. } => true,
-        }
-    }
-
-    fn is_retain(&self) -> bool {
-        match self {
-            DeltaItem::Retain { .. } => true,
-            DeltaItem::Replace { .. } => false,
-        }
-    }
 }

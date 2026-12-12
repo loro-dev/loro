@@ -1,9 +1,8 @@
-use loro::{ContainerTrait, ExportMode, LoroDoc, ToJson, UndoManager};
+use loro::{ContainerTrait, ToJson, UndoManager};
 use serde_json::json;
-fn send(a: &LoroDoc, b: &LoroDoc) {
-    b.import_with(&a.export(ExportMode::all_updates()).unwrap(), "import")
-        .unwrap();
-}
+
+mod common;
+use common::{deep_json, peer, send_with};
 
 // The original issue history must still succeed. Internal fault injection
 // independently covers current main's application-error path.
@@ -11,8 +10,7 @@ fn send(a: &LoroDoc, b: &LoroDoc) {
 fn original_mergeable_revival_history_still_undoes_successfully() {
     for mixed in [false, true] {
         for map_first in [false, true] {
-            let a = LoroDoc::new();
-            a.set_peer_id(1).unwrap();
+            let a = peer(1);
             if map_first {
                 a.get_map("other").insert("base", 0).unwrap();
                 a.commit();
@@ -25,9 +23,8 @@ fn original_mergeable_revival_history_still_undoes_successfully() {
                 a.get_map("other").insert("base", 0).unwrap();
                 a.commit();
             }
-            let b = LoroDoc::new();
-            b.set_peer_id(2).unwrap();
-            send(&a, &b);
+            let b = peer(2);
+            send_with(&a, &b, "import");
             let lb = b.get_movable_list(la.id());
             let mut ua = UndoManager::new(&a);
             ua.add_exclude_origin_prefix("import");
@@ -43,18 +40,15 @@ fn original_mergeable_revival_history_still_undoes_successfully() {
             b.commit();
             root.delete("child").unwrap();
             a.commit();
-            send(&a, &b);
-            send(&b, &a);
+            send_with(&a, &b, "import");
+            send_with(&b, &a, "import");
             ua.undo().unwrap();
-            send(&a, &b);
+            send_with(&a, &b, "import");
             // The historical mergeable-revival trigger is already repaired.
             assert_eq!(lb.get_value().to_json_value(), json!([0, 1]));
             assert!(ub.undo().unwrap());
             assert_eq!(lb.get_value().to_json_value(), json!([0]));
-            assert_eq!(
-                b.get_map("other").get_value().to_json_value()["prior"],
-                json!(7)
-            );
+            assert_eq!(deep_json(&b)["other"]["prior"], json!(7));
             assert!(b.get_map("other").get("edited").is_none());
         }
     }

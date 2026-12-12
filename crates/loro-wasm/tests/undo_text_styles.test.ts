@@ -2,16 +2,10 @@
 // loro-dev/loro#1009). See context/undo-text-styles.md.
 import { describe, expect, test } from "vitest";
 import { LoroDoc, LoroText, UndoManager } from "../bundler/index";
+import { applyUpdate, makeStyledDoc } from "./helpers";
 
 function styledDoc(peer: number, key: string): LoroDoc {
-  const doc = new LoroDoc();
-  doc.setPeerId(peer);
-  doc.configTextStyle({ [key]: { expand: "after" } });
-  return doc;
-}
-
-function sync(from: LoroDoc, to: LoroDoc) {
-  to.import(from.export({ mode: "update", from: to.oplogVersion() }));
+  return makeStyledDoc({ [key]: { expand: "after" } }, peer);
 }
 
 describe("undo of text marks next to collaborators", () => {
@@ -20,14 +14,14 @@ describe("undo of text marks next to collaborators", () => {
     const b = styledDoc(2, "color");
     a.getText("text").insert(0, "x");
     a.commit();
-    sync(a, b);
+    applyUpdate(a, b);
     const undo = new UndoManager(a, { mergeInterval: 0 });
     a.getText("text").mark({ start: 0, end: 1 }, "color", "red");
     a.commit();
-    sync(a, b);
+    applyUpdate(a, b);
     b.getText("text").mark({ start: 0, end: 1 }, "color", "blue");
     b.commit();
-    sync(b, a);
+    applyUpdate(b, a);
 
     const blue = [{ insert: "x", attributes: { color: "blue" } }];
     expect(a.getText("text").toDelta()).toEqual(blue);
@@ -42,16 +36,16 @@ describe("undo of text marks next to collaborators", () => {
     const b = styledDoc(2, "color");
     a.getText("text").insert(0, "x");
     a.commit();
-    sync(a, b);
+    applyUpdate(a, b);
     const undo = new UndoManager(a, { mergeInterval: 0 });
     a.getText("text").mark({ start: 0, end: 1 }, "color", "red");
     a.commit();
-    sync(a, b);
+    applyUpdate(a, b);
     b.getText("text").unmark({ start: 0, end: 1 }, "color");
     b.commit();
 
     expect(undo.undo()).toBe(true);
-    sync(b, a);
+    applyUpdate(b, a);
     undo.redo();
     expect(a.getText("text").toDelta()).toEqual([{ insert: "x" }]);
   });
@@ -67,19 +61,19 @@ describe("undo of text marks next to collaborators", () => {
       const undo = new UndoManager(a, { mergeInterval: 0 });
       a.getText("text").insert(0, original);
       a.commit();
-      sync(a, b);
+      applyUpdate(a, b);
       // UTF-16 lengths: an emoji counts 2.
       const len = a.getText("text").length;
       a.getText("text").mark({ start: 0, end: len }, "bold", true);
       a.commit();
-      sync(a, b);
+      applyUpdate(a, b);
       const textB = b.getText("text");
       const first = [...original][0].length;
       textB.insert(first, inserted);
       textB.delete(0, first);
       textB.delete(inserted.length, len - first);
       b.commit();
-      sync(b, a);
+      applyUpdate(b, a);
 
       const bold = [{ insert: inserted, attributes: { bold: true } }];
       const plain = [{ insert: inserted }];
@@ -89,7 +83,7 @@ describe("undo of text marks next to collaborators", () => {
       expect(undo.redo()).toBe(true);
       expect(a.getText("text").toDelta()).toEqual(bold);
       expect(undo.undo()).toBe(true);
-      sync(a, b);
+      applyUpdate(a, b);
       expect(b.getText("text").toDelta()).toEqual(plain);
     },
   );
@@ -104,12 +98,12 @@ describe("undo of text marks next to collaborators", () => {
       const undo = new UndoManager(a, { mergeInterval: 0 });
       a.getText("text").insert(0, "important note");
       a.commit();
-      sync(a, b);
+      applyUpdate(a, b);
       a.getText("text").mark({ start: 0, end: 9 }, "bold", true);
       a.commit();
       b.getText("text").insert(0, "very ");
       b.commit();
-      sync(b, a);
+      applyUpdate(b, a);
 
       expect(undo.undo()).toBe(true);
       expect(a.getText("text").toDelta()).toEqual([
@@ -123,15 +117,15 @@ describe("undo of text marks next to collaborators", () => {
     const b = styledDoc(2, "color");
     a.getText("text").insert(0, "😀y");
     a.commit();
-    sync(a, b);
+    applyUpdate(a, b);
     const undo = new UndoManager(a, { mergeInterval: 0 });
     const end = a.getText("text").length; // 3: the emoji counts 2
     a.getText("text").mark({ start: 0, end }, "color", "red");
     a.commit();
-    sync(a, b);
+    applyUpdate(a, b);
     b.getText("text").mark({ start: 0, end }, "color", "blue");
     b.commit();
-    sync(b, a);
+    applyUpdate(b, a);
     a.getText("text").mark({ start: 0, end }, "color", "red");
     a.commit();
 
@@ -151,14 +145,14 @@ describe("undo of text marks next to collaborators", () => {
     const b = styledDoc(2, "color");
     a.getText("text").insert(0, "😀y");
     a.commit();
-    sync(a, b);
+    applyUpdate(a, b);
     const undo = new UndoManager(a, { mergeInterval: 0 });
     a.getText("text").mark({ start: 0, end: 2 }, "color", "blue");
     a.commit();
-    sync(a, b);
+    applyUpdate(a, b);
     b.getText("text").mark({ start: 2, end: 3 }, "color", "blue");
     b.commit();
-    sync(b, a);
+    applyUpdate(b, a);
     a.getText("text").mark({ start: 0, end: 3 }, "color", "red");
     a.commit();
 
@@ -179,10 +173,10 @@ describe("undo of text marks next to collaborators", () => {
       const b = styledDoc(2, "color");
       a.getText("text").insert(0, "😀y");
       a.commit();
-      sync(a, b);
+      applyUpdate(a, b);
       b.getText("text").mark({ start: 0, end: 3 }, "color", "blue");
       b.commit();
-      sync(b, a);
+      applyUpdate(b, a);
       const undo = new UndoManager(a, { mergeInterval: 0 });
       a.getText("text").mark({ start: 0, end: 3 }, "color", "red");
       a.commit();
@@ -191,10 +185,10 @@ describe("undo of text marks next to collaborators", () => {
         { insert: "😀y", attributes: { color: "blue" } },
       ]);
       if (remarkAfterUndo) {
-        sync(a, b);
+        applyUpdate(a, b);
         b.getText("text").mark({ start: 0, end: 3 }, "color", "green");
         b.commit();
-        sync(b, a);
+        applyUpdate(b, a);
       }
       undo.redo();
       expect(a.getText("text").toDelta()).toEqual([
@@ -219,10 +213,10 @@ describe("undo of text marks next to collaborators", () => {
     a.getMap("m").delete("t");
     a.commit();
     expect(undo.undo()).toBe(true);
-    sync(a, b);
+    applyUpdate(a, b);
     child(b).mark({ start: 0, end: 3 }, "color", "blue");
     b.commit();
-    sync(b, a);
+    applyUpdate(b, a);
 
     undo.undo();
     expect(child(a).toDelta()).toEqual([
@@ -235,13 +229,13 @@ describe("undo of text marks next to collaborators", () => {
     const b = styledDoc(1, "color");
     a.getText("text").insert(0, "😀y");
     a.commit();
-    sync(a, b);
+    applyUpdate(a, b);
     const undo = new UndoManager(a, { mergeInterval: 0 });
     a.getText("text").mark({ start: 0, end: 3 }, "color", "red");
     a.commit();
     b.getText("text").mark({ start: 0, end: 3 }, "color", "blue");
     b.commit();
-    sync(b, a);
+    applyUpdate(b, a);
     expect(a.getText("text").toDelta()).toEqual([
       { insert: "😀y", attributes: { color: "red" } },
     ]);

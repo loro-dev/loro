@@ -1,13 +1,96 @@
 import { describe, expect, test, vi } from "vitest";
 
+import type { LoroMovableList } from "../src/runtime/containers";
 import { LoroDoc } from "../src/runtime/document";
 import { SequenceIndex } from "../src/runtime/sequence-index";
-import type { LoroEventBatch } from "../src/runtime/types";
+import type { Frontiers, LoroEventBatch } from "../src/runtime/types";
+import { exchangeUpdates, failOnce, makeDoc, xorshift32 } from "./support/test-utils";
+
+function checkoutWithBatch(
+  doc: LoroDoc,
+  target: Frontiers | "latest",
+  mirror?: LoroDoc,
+  filter?: (id: string) => boolean,
+): LoroEventBatch {
+  let batch: LoroEventBatch | undefined;
+  const unsubscribe = doc.subscribe((event) => {
+    batch = event;
+  });
+  if (target === "latest") doc.checkoutToLatest();
+  else doc.checkout(target);
+  unsubscribe();
+  expect(batch).toBeDefined();
+  if (mirror !== undefined) {
+    const entries = filter
+      ? batch!.events.filter(({ target: id }) => filter(id))
+      : batch!.events;
+    mirror.applyDiff(entries.map(({ target: id, diff }) => [id, diff]));
+  }
+  return batch!;
+}
+
+function assertCompactRetreat(doc: LoroDoc, before: Frontiers, afterMirror: LoroDoc) {
+  const retreat = checkoutWithBatch(doc, before, afterMirror);
+  expect(afterMirror.getText("text").toDelta()).toEqual(doc.getText("text").toDelta());
+  expect(JSON.stringify(retreat.events[0]!.diff).length).toBeLessThan(256);
+}
+
+function seedMovableList(values: readonly string[] = ["a", "b", "c", "d"]) {
+  const doc = makeDoc(1);
+  const list = doc.getMovableList("list");
+  for (const value of values) list.push(value);
+  doc.commit();
+  return { doc, list };
+}
+
+function assertListCheckouts(doc: LoroDoc, sequence: readonly Frontiers[]) {
+  const list = doc.getMovableList("list");
+  const reset = vi.spyOn(list, "_reset");
+  for (const frontiers of sequence) {
+    const expected = doc.forkAt(frontiers).getMovableList("list").toJSON();
+    doc.checkout(frontiers);
+    expect(list.toJSON()).toEqual(expected);
+  }
+  expect(reset).not.toHaveBeenCalled();
+  return reset;
+}
+
+function setupConcurrentListBranches(
+  leftEdit: (list: LoroMovableList) => void,
+  rightEdit: (list: LoroMovableList) => void,
+) {
+  const { doc: seed } = seedMovableList();
+  const left = seed.fork();
+  left.setPeerId(2);
+  leftEdit(left.getMovableList("list"));
+  left.commit();
+  const leftFrontiers = left.frontiers();
+  const leftValue = left.getMovableList("list").toJSON();
+
+  const right = seed.fork();
+  right.setPeerId(3);
+  rightEdit(right.getMovableList("list"));
+  right.commit();
+  const rightFrontiers = right.frontiers();
+  const rightValue = right.getMovableList("list").toJSON();
+
+  exchangeUpdates(right, left);
+  const mergedFrontiers = left.frontiers();
+  const mergedValue = left.getMovableList("list").toJSON();
+  return {
+    left,
+    leftFrontiers,
+    leftValue,
+    rightFrontiers,
+    rightValue,
+    mergedFrontiers,
+    mergedValue,
+  };
+}
 
 describe("indexed version transitions", () => {
   test("retreats and restores indexed container state", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const text = doc.getText("text");
     const list = doc.getList("list");
     const map = doc.getMap("map");
@@ -50,8 +133,7 @@ describe("indexed version transitions", () => {
   });
 
   test("switches between concurrent indexed branches", () => {
-    const seed = new LoroDoc();
-    seed.setPeerId(1);
+    const seed = makeDoc(1);
     seed.getText("text").insert(0, "base");
     seed.getMap("map").set("base", true);
     seed.commit();
@@ -77,7 +159,7 @@ describe("indexed version transitions", () => {
     const rightFrontiers = right.frontiers();
     const rightValue = right.toJSON();
 
-    left.import(right.export({ mode: "update", from: left.oplogVersion() }));
+    exchangeUpdates(right, left);
     const merged = left.toJSON();
     left.checkout(leftFrontiers);
     expect(left.toJSON()).toEqual(leftValue);
@@ -88,8 +170,7 @@ describe("indexed version transitions", () => {
   });
 
   test("matches a rebuilt fork across conflicting concurrent versions", () => {
-    const seed = new LoroDoc();
-    seed.setPeerId(1);
+    const seed = makeDoc(1);
     const text = seed.getText("text");
     text.insert(0, "abc");
     seed.getList("list").push("base");
@@ -122,7 +203,7 @@ describe("indexed version transitions", () => {
     right.commit();
     const rightFrontiers = right.frontiers();
 
-    left.import(right.export({ mode: "update", from: seed.oplogVersion() }));
+    exchangeUpdates(right, left);
     const mergedFrontiers = left.frontiers();
     const resets = [
       left.getText("text"),
@@ -149,8 +230,7 @@ describe("indexed version transitions", () => {
   });
 
   test("emits a compact replayable diff without resetting indexed containers", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const text = doc.getText("text");
     const list = doc.getList("list");
     const map = doc.getMap("map");
@@ -175,44 +255,35 @@ describe("indexed version transitions", () => {
     doc.commit();
 
     const latestMirror = doc.fork();
-    let batch: LoroEventBatch | undefined;
-    doc.subscribe((event) => {
-      batch = event;
-    });
     const resets = [text, list, map, tree, counter].map((container) =>
       vi.spyOn(container, "_reset"),
     );
 
-    doc.checkout(baseFrontiers);
+    const retreatBatch = checkoutWithBatch(doc, baseFrontiers, latestMirror);
     expect(resets.every((reset) => reset.mock.calls.length === 0)).toBe(true);
-    expect(batch).toBeDefined();
-    latestMirror.applyDiff(batch!.events.map(({ target, diff }) => [target, diff]));
     expect(latestMirror.toJSON()).toEqual(doc.toJSON());
-    const textDiff = batch!.events.find(({ target }) => target === text.id)?.diff;
+    const textDiff = retreatBatch.events.find(({ target }) => target === text.id)?.diff;
     expect(JSON.stringify(textDiff).length).toBeLessThan(256);
 
     const baseMirror = doc.forkAt(baseFrontiers);
-    batch = undefined;
-    doc.checkoutToLatest();
-    expect(resets.every((reset) => reset.mock.calls.length === 0)).toBe(true);
-    expect(batch).toBeDefined();
-    baseMirror.applyDiff(
-      batch!.events
-        .filter(({ target }) => target !== tree.id)
-        .map(({ target, diff }) => [target, diff]),
+    const forwardBatch = checkoutWithBatch(
+      doc,
+      "latest",
+      baseMirror,
+      (id) => id !== tree.id,
     );
+    expect(resets.every((reset) => reset.mock.calls.length === 0)).toBe(true);
     expect(baseMirror.getText("text").toDelta()).toEqual(text.toDelta());
     expect(baseMirror.getList("list").toJSON()).toEqual(list.toJSON());
     expect(baseMirror.getMap("map").toJSON()).toEqual(map.toJSON());
     expect(baseMirror.getCounter("counter").value).toBe(counter.value);
-    expect(batch!.events.find(({ target }) => target === tree.id)?.diff.type).toBe(
+    expect(forwardBatch.events.find(({ target }) => target === tree.id)?.diff.type).toBe(
       "tree",
     );
   });
 
   test("calculates a retreat diff incrementally and restores the current state", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const text = doc.getText("text");
     const list = doc.getList("list");
     const map = doc.getMap("map");
@@ -255,76 +326,106 @@ describe("indexed version transitions", () => {
     );
   });
 
-  test("retreats and reapplies a full-range sequence deletion", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+  test.each([
+    {
+      name: "retreats and reapplies a full-range sequence deletion",
+      initText: "x".repeat(16_384),
+      edit: (text: ReturnType<LoroDoc["getText"]>) => text.delete(0, text.length),
+      beforeValue: "x".repeat(16_384),
+      afterValue: "",
+    },
+    {
+      name: "retreats and restores a full-range sequence insertion",
+      initText: "",
+      edit: (text: ReturnType<LoroDoc["getText"]>) => text.insert(0, "x".repeat(16_384)),
+      beforeValue: "",
+      afterValue: "x".repeat(16_384),
+    },
+  ])("$name", ({ initText, edit, beforeValue, afterValue }) => {
+    const doc = makeDoc(1);
     const text = doc.getText("text");
-    text.insert(0, "x".repeat(16_384));
+    if (initText.length > 0) {
+      text.insert(0, initText);
+      doc.commit();
+    }
+    const before = doc.frontiers();
+    const beforeMirror = doc.fork();
+
+    edit(text);
     doc.commit();
-    const beforeDelete = doc.frontiers();
-    const visibleMirror = doc.fork();
+    const after = doc.frontiers();
+    const afterMirror = doc.fork();
 
-    text.delete(0, text.length);
-    doc.commit();
-    const afterDelete = doc.frontiers();
-    const deletedMirror = doc.fork();
+    doc.checkout(before);
+    expect(text.toString()).toBe(beforeValue);
+    doc.checkout(after);
+    expect(text.toString()).toBe(afterValue);
 
-    doc.checkout(beforeDelete);
-    expect(text.toString()).toBe("x".repeat(16_384));
-    doc.checkout(afterDelete);
-    expect(text.toString()).toBe("");
+    checkoutWithBatch(doc, before, afterMirror);
+    expect(afterMirror.getText("text").toString()).toBe(text.toString());
 
-    let batch: LoroEventBatch | undefined;
-    doc.subscribe((event) => {
-      batch = event;
-    });
-    doc.checkout(beforeDelete);
-    expect(batch).toBeDefined();
-    deletedMirror.applyDiff(batch!.events.map(({ target, diff }) => [target, diff]));
-    expect(deletedMirror.getText("text").toString()).toBe(text.toString());
-
-    batch = undefined;
-    doc.checkout(afterDelete);
-    expect(batch).toBeDefined();
-    visibleMirror.applyDiff(batch!.events.map(({ target, diff }) => [target, diff]));
-    expect(visibleMirror.getText("text").toString()).toBe(text.toString());
+    checkoutWithBatch(doc, after, beforeMirror);
+    expect(beforeMirror.getText("text").toString()).toBe(text.toString());
   });
 
-  test("retreats and restores a full-range sequence insertion", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+  test.each([
+    {
+      name: "emits replayable range-based rich-text mark transitions",
+      initText: "a".repeat(16_384),
+      afterText: "a".repeat(16_384),
+      edit: (text: ReturnType<LoroDoc["getText"]>) =>
+        text.mark({ start: 1_024, end: 15_360 }, "bold", true),
+      testRetreat: true,
+      toLatest: false,
+      checkEvents: false,
+    },
+    {
+      name: "keeps a subscribed full-range delete and mark transition compact",
+      initText: "x".repeat(16_384),
+      afterText: "",
+      edit: (text: ReturnType<LoroDoc["getText"]>) => {
+        text.mark({ start: 0, end: text.length }, "bold", true);
+        text.delete(0, text.length);
+      },
+      testRetreat: false,
+      toLatest: false,
+      checkEvents: false,
+    },
+    {
+      name: "switches a large contiguous text deletion without rebuilding the text",
+      initText: "x".repeat(16_384),
+      afterText: "",
+      edit: (text: ReturnType<LoroDoc["getText"]>) => text.delete(0, text.length),
+      testRetreat: false,
+      toLatest: true,
+      checkEvents: true,
+    },
+  ])("$name", ({ initText, afterText, edit, testRetreat, toLatest, checkEvents }) => {
+    const doc = makeDoc(1);
     const text = doc.getText("text");
-    const beforeInsert = doc.frontiers();
-    const emptyMirror = doc.fork();
-    text.insert(0, "x".repeat(16_384));
+    text.insert(0, initText);
     doc.commit();
-    const afterInsert = doc.frontiers();
-    const visibleMirror = doc.fork();
+    const before = doc.frontiers();
+    const beforeMirror = doc.fork();
 
-    doc.checkout(beforeInsert);
-    expect(text.toString()).toBe("");
-    doc.checkout(afterInsert);
-    expect(text.toString()).toBe("x".repeat(16_384));
+    edit(text);
+    doc.commit();
+    const after = doc.frontiers();
+    const afterMirror = doc.fork();
 
-    let batch: LoroEventBatch | undefined;
-    doc.subscribe((event) => {
-      batch = event;
-    });
-    doc.checkout(beforeInsert);
-    expect(batch).toBeDefined();
-    visibleMirror.applyDiff(batch!.events.map(({ target, diff }) => [target, diff]));
-    expect(visibleMirror.getText("text").toString()).toBe(text.toString());
+    if (testRetreat) assertCompactRetreat(doc, before, afterMirror);
+    else doc.checkout(before);
+    expect(text.toString()).toBe(initText);
 
-    batch = undefined;
-    doc.checkout(afterInsert);
-    expect(batch).toBeDefined();
-    emptyMirror.applyDiff(batch!.events.map(({ target, diff }) => [target, diff]));
-    expect(emptyMirror.getText("text").toString()).toBe(text.toString());
+    const forward = checkoutWithBatch(doc, toLatest ? "latest" : after, beforeMirror);
+    expect(text.toString()).toBe(afterText);
+    const payload = checkEvents ? forward.events : forward.events[0]!.diff;
+    expect(JSON.stringify(payload).length).toBeLessThan(256);
+    expect(beforeMirror.getText("text").toDelta()).toEqual(text.toDelta());
   });
 
   test("keeps a range hidden while another concurrent deletion is included", () => {
-    const seed = new LoroDoc();
-    seed.setPeerId(1);
+    const seed = makeDoc(1);
     seed.getText("text").insert(0, "x".repeat(4_096));
     seed.commit();
     const baseFrontiers = seed.frontiers();
@@ -341,7 +442,7 @@ describe("indexed version transitions", () => {
     right.commit();
     const rightFrontiers = right.frontiers();
 
-    left.import(right.export({ mode: "update", from: seed.oplogVersion() }));
+    exchangeUpdates(right, left);
     expect(left.getText("text").toString()).toBe("");
     left.checkout(rightFrontiers);
     expect(left.getText("text").toString()).toBe("");
@@ -354,8 +455,7 @@ describe("indexed version transitions", () => {
   });
 
   test("retreats rich-text marks through per-element style history", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const text = doc.getText("text");
     text.insert(0, "abcdef");
     text.mark({ start: 1, end: 5 }, "bold", true);
@@ -382,163 +482,89 @@ describe("indexed version transitions", () => {
     expect(reset).not.toHaveBeenCalled();
   });
 
-  test("emits replayable range-based rich-text mark transitions", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const text = doc.getText("text");
-    text.insert(0, "a".repeat(16_384));
-    doc.commit();
-    const baseFrontiers = doc.frontiers();
-    const baseMirror = doc.fork();
-
-    text.mark({ start: 1_024, end: 15_360 }, "bold", true);
-    doc.commit();
-    const latestFrontiers = doc.frontiers();
-    const latestMirror = doc.fork();
-    let batch: LoroEventBatch | undefined;
-    doc.subscribe((event) => {
-      batch = event;
-    });
-
-    doc.checkout(baseFrontiers);
-    expect(batch).toBeDefined();
-    latestMirror.applyDiff(batch!.events.map(({ target, diff }) => [target, diff]));
-    expect(latestMirror.getText("text").toDelta()).toEqual(text.toDelta());
-    expect(JSON.stringify(batch!.events[0]!.diff).length).toBeLessThan(256);
-
-    batch = undefined;
-    doc.checkout(latestFrontiers);
-    expect(batch).toBeDefined();
-    baseMirror.applyDiff(batch!.events.map(({ target, diff }) => [target, diff]));
-    expect(baseMirror.getText("text").toDelta()).toEqual(text.toDelta());
-    expect(JSON.stringify(batch!.events[0]!.diff).length).toBeLessThan(256);
-  });
-
-  test("keeps a subscribed full-range delete and mark transition compact", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const text = doc.getText("text");
-    text.insert(0, "x".repeat(16_384));
-    doc.commit();
-    const baseFrontiers = doc.frontiers();
-    const mirror = doc.fork();
-
-    text.mark({ start: 0, end: text.length }, "bold", true);
-    text.delete(0, text.length);
-    doc.commit();
-    const latestFrontiers = doc.frontiers();
-    doc.checkout(baseFrontiers);
-
-    let batch: LoroEventBatch | undefined;
-    doc.subscribe((event) => {
-      batch = event;
-    });
-    doc.checkout(latestFrontiers);
-
-    expect(batch).toBeDefined();
-    expect(JSON.stringify(batch!.events[0]!.diff).length).toBeLessThan(256);
-    mirror.applyDiff(batch!.events.map(({ target, diff }) => [target, diff]));
-    expect(mirror.getText("text").toDelta()).toEqual(text.toDelta());
-  });
-
-  test("retreats movable-list value writes without rebuilding its order", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("list");
-    list.push("a");
-    list.push("b");
-    list.push("c");
-    doc.commit();
-    const baseFrontiers = doc.frontiers();
-
-    list.set(1, "B");
-    doc.commit();
-    const middleFrontiers = doc.frontiers();
-    list.set(1, "latest");
-    doc.commit();
-    const latestFrontiers = doc.frontiers();
-    const reset = vi.spyOn(list, "_reset");
-
-    for (const frontiers of [
-      baseFrontiers,
-      latestFrontiers,
-      middleFrontiers,
-      baseFrontiers,
-      latestFrontiers,
-    ]) {
-      const expected = doc.forkAt(frontiers).getMovableList("list").toJSON();
-      doc.checkout(frontiers);
-      expect(list.toJSON()).toEqual(expected);
-    }
-    expect(reset).not.toHaveBeenCalled();
-  });
-
-  test("retreats a movable-list transaction that mixes move, delete, and insert", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("list");
-    for (const value of ["a", "b", "c", "d"]) list.push(value);
-    doc.commit();
-    const baseFrontiers = doc.frontiers();
-
-    list.move(1, 3);
-    list.delete(3, 1);
-    list.insert(1, "x");
-    doc.commit();
-    const latestFrontiers = doc.frontiers();
-    const reset = vi.spyOn(list, "_reset");
-
-    for (const frontiers of [
-      baseFrontiers,
-      latestFrontiers,
-      baseFrontiers,
-      latestFrontiers,
-    ]) {
-      const expected = doc.forkAt(frontiers).getMovableList("list").toJSON();
-      doc.checkout(frontiers);
-      expect(list.toJSON()).toEqual(expected);
-    }
-    expect(reset).not.toHaveBeenCalled();
+  test.each([
+    {
+      name: "retreats movable-list value writes without rebuilding its order",
+      initial: ["a", "b", "c"],
+      build: (doc: LoroDoc, list: LoroMovableList, base: Frontiers) => {
+        list.set(1, "B");
+        doc.commit();
+        const middle = doc.frontiers();
+        list.set(1, "latest");
+        doc.commit();
+        const latest = doc.frontiers();
+        return [base, latest, middle, base, latest];
+      },
+    },
+    {
+      name: "retreats a movable-list transaction that mixes move, delete, and insert",
+      build: (doc: LoroDoc, list: LoroMovableList, base: Frontiers) => {
+        list.move(1, 3);
+        list.delete(3, 1);
+        list.insert(1, "x");
+        doc.commit();
+        const latest = doc.frontiers();
+        return [base, latest, base, latest];
+      },
+    },
+    {
+      name: "retreats and reapplies a sequential movable-list move suffix",
+      build: (doc: LoroDoc, list: LoroMovableList, base: Frontiers) => {
+        list.move(0, 3);
+        doc.commit();
+        const middle = doc.frontiers();
+        list.move(1, 0);
+        doc.commit();
+        const latest = doc.frontiers();
+        return [middle, base, latest, middle, latest];
+      },
+    },
+    {
+      name: "retreats a movable-list move suffix through recorded anchors",
+      build: (doc: LoroDoc, list: LoroMovableList, base: Frontiers) => {
+        list.move(0, 2);
+        doc.commit();
+        const middle = doc.frontiers();
+        list.move(3, 1);
+        doc.commit();
+        const latest = doc.frontiers();
+        return [base, middle, latest, base, latest];
+      },
+    },
+  ])("$name", ({ initial, build }) => {
+    const { doc, list } = seedMovableList(initial);
+    const sequence = build(doc, list, doc.frontiers());
+    assertListCheckouts(doc, sequence);
   });
 
   test("switches concurrent movable-list moves by replaying branch positions", () => {
-    const seed = new LoroDoc();
-    seed.setPeerId(1);
-    const seedList = seed.getMovableList("list");
-    for (const value of ["a", "b", "c", "d"]) seedList.push(value);
-    seed.commit();
-
-    const left = seed.fork();
-    left.setPeerId(2);
-    left.getMovableList("list").move(0, 2);
-    left.commit();
-    const leftFrontiers = left.frontiers();
-    const leftValue = left.getMovableList("list").toJSON();
-
-    const right = seed.fork();
-    right.setPeerId(3);
-    right.getMovableList("list").move(0, 1);
-    right.commit();
-    const rightFrontiers = right.frontiers();
-    const rightValue = right.getMovableList("list").toJSON();
-
-    left.import(right.export({ mode: "update", from: seed.oplogVersion() }));
-    const mergedFrontiers = left.frontiers();
-    const mergedValue = left.getMovableList("list").toJSON();
-    const list = left.getMovableList("list");
-    const reset = vi.spyOn(list, "_reset");
-
-    for (const [frontiers, expected] of [
+    const {
+      left,
+      leftFrontiers,
+      leftValue,
+      rightFrontiers,
+      rightValue,
+      mergedFrontiers,
+      mergedValue,
+    } = setupConcurrentListBranches(
+      (list) => list.move(0, 2),
+      (list) => list.move(0, 1),
+    );
+    const reset = assertListCheckouts(left, [
+      leftFrontiers,
+      rightFrontiers,
+      leftFrontiers,
+      mergedFrontiers,
+    ]);
+    for (const [frontiers, expectedValue] of [
       [leftFrontiers, leftValue],
       [rightFrontiers, rightValue],
       [leftFrontiers, leftValue],
       [mergedFrontiers, mergedValue],
     ] as const) {
       left.checkout(frontiers);
-      expect(list.toJSON()).toEqual(expected);
+      expect(left.getMovableList("list").toJSON()).toEqual(expectedValue);
     }
-    expect(reset).not.toHaveBeenCalled();
-
     const diffResetCalls = reset.mock.calls.length;
     const diff = left.diff(leftFrontiers, rightFrontiers, false);
     const mirror = left.forkAt(leftFrontiers);
@@ -547,193 +573,66 @@ describe("indexed version transitions", () => {
     expect(reset).toHaveBeenCalledTimes(diffResetCalls);
   });
 
-  test("retreats and reapplies a sequential movable-list move suffix", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("list");
-    for (const value of ["a", "b", "c", "d"]) list.push(value);
-    doc.commit();
-    const baseFrontiers = doc.frontiers();
-
-    list.move(0, 3);
-    doc.commit();
-    const middleFrontiers = doc.frontiers();
-    list.move(1, 0);
-    doc.commit();
-    const latestFrontiers = doc.frontiers();
-    const reset = vi.spyOn(list, "_reset");
-
-    for (const frontiers of [
-      middleFrontiers,
-      baseFrontiers,
-      latestFrontiers,
-      middleFrontiers,
-      latestFrontiers,
-    ]) {
-      const expected = doc.forkAt(frontiers).getMovableList("list").toJSON();
-      doc.checkout(frontiers);
-      expect(list.toJSON()).toEqual(expected);
-    }
-    expect(reset).not.toHaveBeenCalled();
-  });
-
-  test("retreats a movable-list move suffix through recorded anchors", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("list");
-    for (const value of ["a", "b", "c", "d"]) list.push(value);
-    doc.commit();
-    const baseFrontiers = doc.frontiers();
-
-    list.move(0, 2);
-    doc.commit();
-    const middleFrontiers = doc.frontiers();
-    list.move(3, 1);
-    doc.commit();
-    const latestFrontiers = doc.frontiers();
-    const reset = vi.spyOn(list, "_reset");
-
-    for (const frontiers of [
-      baseFrontiers,
-      middleFrontiers,
-      latestFrontiers,
-      baseFrontiers,
-      latestFrontiers,
-    ]) {
-      const expected = doc.forkAt(frontiers).getMovableList("list").toJSON();
-      doc.checkout(frontiers);
-      expect(list.toJSON()).toEqual(expected);
-    }
-    expect(reset).not.toHaveBeenCalled();
-  });
-
-  test("switches directly between concurrent movable-list move branches", () => {
-    const base = new LoroDoc();
-    base.setPeerId(1);
-    const baseList = base.getMovableList("list");
-    for (const value of ["a", "b", "c", "d"]) baseList.push(value);
-    base.commit();
-
-    const left = base.fork();
-    left.setPeerId(2);
-    left.getMovableList("list").move(0, 3);
-    left.commit();
-    const leftFrontiers = left.frontiers();
-
-    const right = base.fork();
-    right.setPeerId(3);
-    right.getMovableList("list").move(3, 0);
-    right.commit();
-    const rightFrontiers = right.frontiers();
-
-    left.import(right.export({ mode: "update" }));
-    const mergedFrontiers = left.frontiers();
-    const list = left.getMovableList("list");
-    const reset = vi.spyOn(list, "_reset");
-
-    for (const frontiers of [
+  test.each([
+    {
+      name: "switches directly between concurrent movable-list move branches",
+      leftEdit: (list: LoroMovableList) => list.move(0, 3),
+      rightEdit: (list: LoroMovableList) => list.move(3, 0),
+    },
+    {
+      name: "switches concurrent movable-list branches with inserted and deleted items",
+      leftEdit: (list: LoroMovableList) => {
+        list.move(0, 3);
+        list.insert(1, "L");
+      },
+      rightEdit: (list: LoroMovableList) => {
+        list.move(3, 0);
+        list.delete(2, 1);
+      },
+    },
+  ])("$name", ({ leftEdit, rightEdit }) => {
+    const { left, leftFrontiers, rightFrontiers, mergedFrontiers } =
+      setupConcurrentListBranches(leftEdit, rightEdit);
+    assertListCheckouts(left, [
       leftFrontiers,
       rightFrontiers,
       mergedFrontiers,
       rightFrontiers,
       leftFrontiers,
       mergedFrontiers,
-    ] as const) {
-      const expected = left.forkAt(frontiers).getMovableList("list").toJSON();
-      left.checkout(frontiers);
-      expect(list.toJSON()).toEqual(expected);
-    }
-    expect(reset).not.toHaveBeenCalled();
-  });
-
-  test("switches concurrent movable-list branches with inserted and deleted items", () => {
-    const base = new LoroDoc();
-    base.setPeerId(1);
-    const baseList = base.getMovableList("list");
-    for (const value of ["a", "b", "c", "d"]) baseList.push(value);
-    base.commit();
-
-    const left = base.fork();
-    left.setPeerId(2);
-    const leftList = left.getMovableList("list");
-    leftList.move(0, 3);
-    leftList.insert(1, "L");
-    left.commit();
-    const leftFrontiers = left.frontiers();
-
-    const right = base.fork();
-    right.setPeerId(3);
-    const rightList = right.getMovableList("list");
-    rightList.move(3, 0);
-    rightList.delete(2, 1);
-    right.commit();
-    const rightFrontiers = right.frontiers();
-
-    left.import(right.export({ mode: "update", from: base.oplogVersion() }));
-    const mergedFrontiers = left.frontiers();
-    const list = left.getMovableList("list");
-    const reset = vi.spyOn(list, "_reset");
-
-    for (const frontiers of [
-      leftFrontiers,
-      rightFrontiers,
-      mergedFrontiers,
-      rightFrontiers,
-      leftFrontiers,
-      mergedFrontiers,
-    ]) {
-      const expected = left.forkAt(frontiers).getMovableList("list").toJSON();
-      left.checkout(frontiers);
-      expect(list.toJSON()).toEqual(expected);
-    }
-    expect(reset).not.toHaveBeenCalled();
+    ]);
   });
 
   test("matches rebuilt movable-list branches across randomized concurrent moves", () => {
-    let random = 0x7a_19_42_c3;
-    const nextRandom = (): number => {
-      random ^= random << 13;
-      random ^= random >>> 17;
-      random ^= random << 5;
-      return random >>> 0;
+    const nextRandom = xorshift32(0x7a_19_42_c3);
+    const randomMoves = (base: LoroDoc, peer: number) => {
+      const branch = base.fork();
+      branch.setPeerId(peer);
+      const list = branch.getMovableList("list");
+      for (let move = 0; move < 4; move += 1) {
+        const from = nextRandom() % list.length;
+        const to = (from + 1 + (nextRandom() % (list.length - 1))) % list.length;
+        list.move(from, to);
+        branch.commit();
+      }
+      return { branch, frontiers: branch.frontiers() };
     };
 
     for (let scenario = 0; scenario < 24; scenario += 1) {
-      const base = new LoroDoc();
-      base.setPeerId(1);
+      const base = makeDoc(1);
       const baseList = base.getMovableList("list");
       for (let index = 0; index < 8; index += 1) baseList.push(index);
       base.commit();
 
-      const left = base.fork();
-      left.setPeerId(2);
-      const leftList = left.getMovableList("list");
-      for (let move = 0; move < 4; move += 1) {
-        const from = nextRandom() % leftList.length;
-        const to = (from + 1 + (nextRandom() % (leftList.length - 1))) % leftList.length;
-        leftList.move(from, to);
-        left.commit();
-      }
-      const leftFrontiers = left.frontiers();
-
-      const right = base.fork();
-      right.setPeerId(3);
-      const rightList = right.getMovableList("list");
-      for (let move = 0; move < 4; move += 1) {
-        const from = nextRandom() % rightList.length;
-        const to =
-          (from + 1 + (nextRandom() % (rightList.length - 1))) % rightList.length;
-        rightList.move(from, to);
-        right.commit();
-      }
-      const rightFrontiers = right.frontiers();
+      const { branch: left, frontiers: leftFrontiers } = randomMoves(base, 2);
+      const { branch: right, frontiers: rightFrontiers } = randomMoves(base, 3);
 
       const importMirror = left.fork();
       let importBatch: LoroEventBatch | undefined;
       const unsubscribe = left.subscribe((event) => {
         importBatch = event;
       });
-      left.import(right.export({ mode: "update", from: base.oplogVersion() }));
+      exchangeUpdates(right, left);
       unsubscribe();
       const mergedFrontiers = left.frontiers();
       const list = left.getMovableList("list");
@@ -745,20 +644,14 @@ describe("indexed version transitions", () => {
       expect(list.toJSON()).toEqual(
         left.forkAt(mergedFrontiers).getMovableList("list").toJSON(),
       );
-      const reset = vi.spyOn(list, "_reset");
-      for (const frontiers of [
+      const reset = assertListCheckouts(left, [
         leftFrontiers,
         rightFrontiers,
         mergedFrontiers,
         leftFrontiers,
         mergedFrontiers,
         rightFrontiers,
-      ]) {
-        const expected = left.forkAt(frontiers).getMovableList("list").toJSON();
-        left.checkout(frontiers);
-        expect(list.toJSON()).toEqual(expected);
-      }
-      expect(reset).not.toHaveBeenCalled();
+      ]);
 
       const expectedRight = left.forkAt(rightFrontiers).getMovableList("list").toJSON();
       const mirror = left.forkAt(leftFrontiers);
@@ -768,38 +661,8 @@ describe("indexed version transitions", () => {
     }
   });
 
-  test("switches a large contiguous text deletion without rebuilding the text", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const text = doc.getText("text");
-    const value = "x".repeat(16_384);
-    text.insert(0, value);
-    doc.commit();
-    const beforeDelete = doc.frontiers();
-
-    text.delete(0, value.length);
-    doc.commit();
-    expect(text.toString()).toBe("");
-
-    doc.checkout(beforeDelete);
-    expect(text.toString()).toBe(value);
-    const mirror = doc.forkAt(beforeDelete);
-    let batch: LoroEventBatch | undefined;
-    const unsubscribe = doc.subscribe((event) => {
-      batch = event;
-    });
-    doc.checkoutToLatest();
-    unsubscribe();
-    expect(text.toString()).toBe("");
-    expect(batch).toBeDefined();
-    expect(JSON.stringify(batch!.events).length).toBeLessThan(256);
-    mirror.applyDiff(batch!.events.map(({ target, diff }) => [target, diff]));
-    expect(mirror.getText("text").toString()).toBe("");
-  });
-
   test("keeps overlapping concurrent range deletions during branch switches", () => {
-    const base = new LoroDoc();
-    base.setPeerId(1);
+    const base = makeDoc(1);
     base.getText("text").insert(0, "x".repeat(1_024));
     base.commit();
     const baseFrontiers = base.frontiers();
@@ -816,7 +679,7 @@ describe("indexed version transitions", () => {
     right.commit();
     const rightFrontiers = right.frontiers();
 
-    left.import(right.export({ mode: "update", from: base.oplogVersion() }));
+    exchangeUpdates(right, left);
     left.checkout(rightFrontiers);
     expect(left.getText("text").length).toBe(424);
     left.checkout(baseFrontiers);
@@ -829,8 +692,7 @@ describe("indexed version transitions", () => {
   // concurrent deletes of one character must still delete it once.
   for (const inserts of [["ab"], ["a", "b"]]) {
     test(`deletes a character deleted by two peers once (${inserts.length} inserts)`, () => {
-      const source = new LoroDoc();
-      source.setPeerId(1);
+      const source = makeDoc(1);
       let position = 0;
       for (const text of inserts) {
         source.getText("t").insert(position, text);
@@ -865,15 +727,13 @@ describe("indexed version transitions", () => {
       expect(doc.getText("t").toString()).toBe("aX");
       expect(mirror.getText("t").toString()).toBe("aX");
       expect(batches).toBe(2);
-      const again = new LoroDoc();
-      again.import(doc.export({ mode: "snapshot" }));
+      const again = LoroDoc.fromSnapshot(doc.export({ mode: "snapshot" }));
       expect(again.getText("t").toString()).toBe("aX");
     });
   }
 
   test("leaves the state and version unchanged when a checkout throws", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const text = doc.getText("t");
     text.insert(0, "abc");
     doc.getMap("m").set("k", 1);
@@ -901,8 +761,7 @@ describe("indexed version transitions", () => {
   });
 
   test("leaves the state unchanged when a diff or its move back throws", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const text = doc.getText("t");
     const list = doc.getList("l");
     text.insert(0, "abc");
@@ -925,22 +784,19 @@ describe("indexed version transitions", () => {
       "setIdRunsDeleted",
       "setDeleted",
     ] as const) {
-      const original = SequenceIndex.prototype[method] as (...args: unknown[]) => unknown;
       for (let call = 1; call <= 3; call += 1) {
-        let calls = 0;
-        const failure = vi
-          .spyOn(SequenceIndex.prototype, method)
-          .mockImplementation(function (this: unknown, ...args: unknown[]) {
-            calls += 1;
-            if (calls === call) throw new Error(`${method} failed`);
-            return original.apply(this, args);
-          } as never);
+        const restore = failOnce(
+          SequenceIndex.prototype,
+          method,
+          call,
+          `${method} failed`,
+        );
         try {
           doc.diff(latest, base, false);
         } catch (error) {
           failures.push((error as Error).message);
         } finally {
-          failure.mockRestore();
+          restore();
         }
         expect(doc.frontiers()).toEqual(latest);
         expect(doc.toJSON()).toEqual(value);

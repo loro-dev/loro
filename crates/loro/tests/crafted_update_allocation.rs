@@ -1,49 +1,31 @@
 //! Crafted updates whose run-length columns declare far more rows than their
 //! bytes must be refused without expanding those runs (loro-dev/loro#1349).
-use base64::Engine;
+
+mod common;
+mod invalid_ops_support;
+
+use common::LargestAllocation;
+use invalid_ops_support::decode_base64;
 use loro::LoroDoc;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-struct LargestAllocation;
-
-static LARGEST: AtomicUsize = AtomicUsize::new(0);
-/// Serializes the tests in this file: they share the `LARGEST` counter.
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-unsafe impl GlobalAlloc for LargestAllocation {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        LARGEST.fetch_max(layout.size(), Relaxed);
-        System.alloc(layout)
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        LARGEST.fetch_max(size, Relaxed);
-        System.realloc(ptr, layout, size)
-    }
-}
 
 // Keep these tests in their own binary so unrelated tests cannot affect the counter.
 #[global_allocator]
-static ALLOCATOR: LargestAllocation = LargestAllocation;
+static ALLOC: LargestAllocation = LargestAllocation::new();
+
+/// Serializes the tests in this file: they share the `ALLOC` counter.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// No single allocation may come near the sizes the runs declare.
 const MAX_ALLOCATION: usize = 1024 * 1024;
 
 fn assert_import_is_refused_in_bounded_memory(label: &str, base64: &str) {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64)
-        .unwrap();
+    let bytes = decode_base64(base64);
     let doc = LoroDoc::new();
 
-    LARGEST.store(0, Relaxed);
+    ALLOC.reset();
     let result = doc.import(&bytes);
-    let largest = LARGEST.load(Relaxed);
+    let largest = ALLOC.largest();
     assert!(result.is_err(), "{label}: import was accepted: {result:?}");
     assert!(
         largest < MAX_ALLOCATION,
@@ -51,10 +33,9 @@ fn assert_import_is_refused_in_bounded_memory(label: &str, base64: &str) {
         bytes.len()
     );
 
-    LARGEST.store(0, Relaxed);
-    let meta = LoroDoc::decode_import_blob_meta(&bytes, true);
-    let largest = LARGEST.load(Relaxed);
-    let _ = meta;
+    ALLOC.reset();
+    let _meta = LoroDoc::decode_import_blob_meta(&bytes, true);
+    let largest = ALLOC.largest();
     assert!(
         largest < MAX_ALLOCATION,
         "{label}: decode_import_blob_meta allocated {largest} bytes in one block"

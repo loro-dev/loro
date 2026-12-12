@@ -11,10 +11,8 @@ import {
   LoroDoc,
   LoroList,
   LoroMap,
-  LoroMovableList,
   LoroText,
   LoroTree,
-  LoroTreeNode,
   OpId,
   Value,
   AwarenessListener,
@@ -121,6 +119,27 @@ export function newRootContainerID(
   return `cid:root-${name}:${type}`;
 }
 
+function startPeriodicCleanup(
+  isEmpty: () => boolean,
+  getTimer: () => number | undefined,
+  setTimer: (id: number | undefined) => void,
+  intervalMs: number,
+  onTick: () => void,
+) {
+  if (isEmpty() || getTimer() != null) {
+    return;
+  }
+
+  const id = setInterval(() => {
+    onTick();
+    if (isEmpty()) {
+      clearInterval(id);
+      setTimer(undefined);
+    }
+  }, intervalMs) as unknown as number;
+  setTimer(id);
+}
+
 /**
  * @deprecated Please use `EphemeralStore` instead.
  *
@@ -207,22 +226,22 @@ export class Awareness<T extends Value = Value> {
   }
 
   private startTimerIfNotEmpty() {
-    if (this.inner.isEmpty() || this.timer != null) {
-      return;
-    }
-
-    this.timer = setInterval(() => {
-      const removed = this.inner.removeOutdated();
-      if (removed.length > 0) {
-        this.listeners.forEach((listener) => {
-          listener({ updated: [], added: [], removed }, "timeout");
-        });
-      }
-      if (this.inner.isEmpty()) {
-        clearInterval(this.timer);
-        this.timer = undefined;
-      }
-    }, this.timeout / 2) as unknown as number;
+    startPeriodicCleanup(
+      () => this.inner.isEmpty(),
+      () => this.timer,
+      (id) => {
+        this.timer = id;
+      },
+      this.timeout / 2,
+      () => {
+        const removed = this.inner.removeOutdated();
+        if (removed.length > 0) {
+          this.listeners.forEach((listener) => {
+            listener({ updated: [], added: [], removed }, "timeout");
+          });
+        }
+      },
+    );
   }
 }
 
@@ -322,17 +341,15 @@ export class EphemeralStore<
   }
 
   private startTimerIfNotEmpty() {
-    if (this.inner.isEmpty() || this.timer != null) {
-      return;
-    }
-
-    this.timer = setInterval(() => {
-      this.inner.removeOutdated();
-      if (this.inner.isEmpty()) {
-        clearInterval(this.timer);
-        this.timer = undefined;
-      }
-    }, this.timeout / 2) as unknown as number;
+    startPeriodicCleanup(
+      () => this.inner.isEmpty(),
+      () => this.timer,
+      (id) => {
+        this.timer = id;
+      },
+      this.timeout / 2,
+      () => this.inner.removeOutdated(),
+    );
   }
 }
 
@@ -615,34 +632,6 @@ function decorateMethod(prototype: object, method: PropertyKey) {
 function decorateMethods(prototype: object, methods: PropertyKey[]) {
   for (const method of methods) {
     decorateMethod(prototype, method);
-  }
-}
-
-function decorateAllPrototypeMethods(prototype: object) {
-  const visited = new Set<PropertyKey>();
-  let current: object | null = prototype;
-  while (
-    current &&
-    current !== Object.prototype &&
-    current !== Function.prototype
-  ) {
-    for (const property of Object.getOwnPropertyNames(current)) {
-      if (property === "constructor" || visited.has(property)) {
-        continue;
-      }
-      visited.add(property);
-      decorateMethod(current, property);
-    }
-
-    for (const symbol of Object.getOwnPropertySymbols(current)) {
-      if (visited.has(symbol)) {
-        continue;
-      }
-      visited.add(symbol);
-      decorateMethod(current, symbol);
-    }
-
-    current = Object.getPrototypeOf(current) as object | null;
   }
 }
 

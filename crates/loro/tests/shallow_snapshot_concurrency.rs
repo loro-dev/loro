@@ -13,6 +13,9 @@
 //! - `C`: a peer holding full history up to some version, making updates on
 //!   top of it.
 
+mod common;
+
+use common::{from_shallow, from_snapshot, peer, send, sync};
 use loro::{ExportMode, Frontiers, IdSpan, LoroDoc, LoroError, TreeParentId, VersionVector};
 
 fn doc_with_independent_text_heads(peer_order: &[u64]) -> LoroDoc {
@@ -26,21 +29,18 @@ fn doc_with_independent_text_heads(peer_order: &[u64]) -> LoroDoc {
         .to_string();
     doc.get_text("text").insert(0, &first_value).unwrap();
     doc.commit();
-    for &peer in remaining_peers {
-        let other = LoroDoc::new();
-        other.set_peer_id(peer).unwrap();
-        let value = char::from_u32(0x40 + peer as u32).unwrap().to_string();
+    for &p in remaining_peers {
+        let other = peer(p);
+        let value = char::from_u32(0x40 + p as u32).unwrap().to_string();
         other.get_text("text").insert(0, &value).unwrap();
         other.commit();
-        doc.import(&other.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        send(&other, &doc);
     }
     doc
 }
 
 fn doc_with_shared_root(peer_order: &[u64]) -> (LoroDoc, Frontiers, Frontiers) {
-    let base = LoroDoc::new();
-    base.set_peer_id(100).unwrap();
+    let base = peer(100);
     base.get_text("text").insert(0, "before").unwrap();
     base.commit();
     let before_root = base.oplog_frontiers();
@@ -50,16 +50,13 @@ fn doc_with_shared_root(peer_order: &[u64]) -> (LoroDoc, Frontiers, Frontiers) {
     let base_snapshot = base.export(ExportMode::Snapshot).unwrap();
 
     let aggregate = LoroDoc::from_snapshot(&base_snapshot).unwrap();
-    for &peer in peer_order {
+    for &p in peer_order {
         let branch = LoroDoc::from_snapshot(&base_snapshot).unwrap();
-        branch.set_peer_id(peer).unwrap();
+        branch.set_peer_id(p).unwrap();
         let text = branch.get_text("text");
-        text.insert(text.len_unicode(), &format!(" [{peer}]"))
-            .unwrap();
+        text.insert(text.len_unicode(), &format!(" [{p}]")).unwrap();
         branch.commit();
-        aggregate
-            .import(&branch.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        send(&branch, &aggregate);
     }
 
     (aggregate, root, before_root)
@@ -70,8 +67,7 @@ fn doc_with_shared_root(peer_order: &[u64]) -> (LoroDoc, Frontiers, Frontiers) {
 /// vectors and frontiers at V (after phase 1), F (after phase 2, the shallow
 /// root), and the tip (after phase 3).
 fn build_doc_a() -> (LoroDoc, VersionVector, Frontiers, VersionVector, Frontiers) {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
 
     // Phase 1: content that ends up strictly before the shallow root.
     a.get_map("map").insert("a", 1).unwrap();
@@ -110,9 +106,7 @@ fn build_doc_a() -> (LoroDoc, VersionVector, Frontiers, VersionVector, Frontiers
 
 /// Bootstrap B from A's shallow snapshot at F and assert the root metadata.
 fn bootstrap_b(a: &LoroDoc, f_vv: &VersionVector, f_frontiers: &Frontiers) -> LoroDoc {
-    let blob = a.export(ExportMode::shallow_snapshot(f_frontiers)).unwrap();
-    let b = LoroDoc::new();
-    b.import(&blob).unwrap();
+    let b = from_shallow(a, f_frontiers);
     assert!(b.is_shallow());
     assert_eq!(b.shallow_since_frontiers(), *f_frontiers);
     // The ops included by shallow_since_vv are NOT in the doc; the shallow
@@ -122,9 +116,9 @@ fn bootstrap_b(a: &LoroDoc, f_vv: &VersionVector, f_frontiers: &Frontiers) -> Lo
     for id in f_frontiers.iter() {
         expected.insert(id.peer, id.counter);
     }
-    for (peer, counter) in expected.iter() {
+    for (p, counter) in expected.iter() {
         assert_eq!(
-            b.shallow_since_vv().get(peer).copied(),
+            b.shallow_since_vv().get(p).copied(),
             Some(*counter),
             "shallow_since_vv must exclude exactly the ops before the shallow root"
         );
@@ -132,6 +126,34 @@ fn bootstrap_b(a: &LoroDoc, f_vv: &VersionVector, f_frontiers: &Frontiers) -> Lo
     // The shallow replica shows the same latest state as the full doc.
     assert_eq!(b.get_deep_value(), a.get_deep_value());
     b
+}
+
+fn two_step_updates(
+    doc: LoroDoc,
+    peer_id: u64,
+    k1: &str,
+    k2: &str,
+) -> anyhow::Result<(i32, i32, Vec<u8>, Vec<u8>)> {
+    doc.set_peer_id(peer_id)?;
+    doc.get_map("map").insert(k1, 1)?;
+    doc.commit();
+    let end1 = *doc.oplog_vv().get(&peer_id).unwrap();
+    doc.get_map("map").insert(k2, 2)?;
+    doc.commit();
+    let end2 = *doc.oplog_vv().get(&peer_id).unwrap();
+    let first = doc.export(ExportMode::updates_in_range(vec![IdSpan::new(
+        peer_id, 0, end1,
+    )]))?;
+    let second = doc.export(ExportMode::updates_in_range(vec![IdSpan::new(
+        peer_id, end1, end2,
+    )]))?;
+    Ok((end1, end2, first, second))
+}
+
+fn doc_at(src: &LoroDoc, f: &Frontiers) -> anyhow::Result<LoroDoc> {
+    let doc = LoroDoc::new();
+    doc.import(&src.export(ExportMode::snapshot_at(f))?)?;
+    Ok(doc)
 }
 
 /// Case 1b/1c companions: history already included in the shallow root is a
@@ -170,8 +192,7 @@ fn update_based_on_version_before_shallow_root_is_rejected() -> anyhow::Result<(
     let b_value = b.get_deep_value();
 
     // C holds full history up to V < F and edits on top of it.
-    let c = LoroDoc::new();
-    c.import(&a.export(ExportMode::snapshot_at(&v_frontiers))?)?;
+    let c = doc_at(&a, &v_frontiers)?;
     c.set_peer_id(3)?;
     c.get_map("map").insert("from_c", true)?;
     c.commit();
@@ -191,8 +212,7 @@ fn update_based_on_version_before_shallow_root_is_rejected() -> anyhow::Result<(
     // A peer that never synced with A at all is rejected the same way: its
     // genesis change has empty deps, which the shallow doc treats as rooted
     // before the shallow root.
-    let d = LoroDoc::new();
-    d.set_peer_id(9)?;
+    let d = peer(9);
     d.get_text("text").insert(0, "stranger")?;
     d.commit();
     let err = b.import(&d.export(ExportMode::all_updates())?).unwrap_err();
@@ -214,19 +234,8 @@ fn pending_updates_after_root_apply_when_dependency_arrives() -> anyhow::Result<
     let b_value = b.get_deep_value();
 
     // C syncs with A exactly at F, then commits two changes in sequence.
-    let c = LoroDoc::new();
-    c.import(&a.export(ExportMode::snapshot_at(&f_frontiers))?)?;
-    c.set_peer_id(11)?;
-    c.get_map("map").insert("step1", 1)?;
-    c.commit();
-    let end1 = *c.oplog_vv().get(&11).unwrap();
-    c.get_map("map").insert("step2", 2)?;
-    c.commit();
-    let end2 = *c.oplog_vv().get(&11).unwrap();
-    let first = c.export(ExportMode::updates_in_range(vec![IdSpan::new(11, 0, end1)]))?;
-    let second = c.export(ExportMode::updates_in_range(vec![IdSpan::new(
-        11, end1, end2,
-    )]))?;
+    let c = doc_at(&a, &f_frontiers)?;
+    let (end1, end2, first, second) = two_step_updates(c, 11, "step1", "step2")?;
 
     // Importing the second change first: pending, not applied, no error.
     let status = b.import(&second)?;
@@ -262,18 +271,7 @@ fn concurrent_chain_rooted_before_shallow_root_can_never_merge() -> anyhow::Resu
 
     // D never synced with A: d1 is a genesis change, d2 depends on d1. Both
     // are concurrent with F.
-    let d = LoroDoc::new();
-    d.set_peer_id(13)?;
-    d.get_map("map").insert("d1", 1)?;
-    d.commit();
-    let end1 = *d.oplog_vv().get(&13).unwrap();
-    d.get_map("map").insert("d2", 2)?;
-    d.commit();
-    let end2 = *d.oplog_vv().get(&13).unwrap();
-    let d1 = d.export(ExportMode::updates_in_range(vec![IdSpan::new(13, 0, end1)]))?;
-    let d2 = d.export(ExportMode::updates_in_range(vec![IdSpan::new(
-        13, end1, end2,
-    )]))?;
+    let (_end1, _end2, d1, d2) = two_step_updates(LoroDoc::new(), 13, "d1", "d2")?;
 
     // d2's deps are unknown to B but not before the shallow root, so d2 is
     // parked as pending rather than rejected.
@@ -302,8 +300,7 @@ fn updates_causally_after_shallow_root_apply() -> anyhow::Result<()> {
     let b = bootstrap_b(&a, &f_vv, &f_frontiers);
 
     // C holds full history up to F and edits on top of it.
-    let c = LoroDoc::new();
-    c.import(&a.export(ExportMode::snapshot_at(&f_frontiers))?)?;
+    let c = doc_at(&a, &f_frontiers)?;
     c.set_peer_id(5)?;
     c.get_map("map").insert("after_f", "yes")?;
     c.get_text("text").insert(0, "C:")?;
@@ -314,8 +311,7 @@ fn updates_causally_after_shallow_root_apply() -> anyhow::Result<()> {
     assert!(status.pending.is_none());
     // The shallow doc converges with a full-history doc that saw the same
     // updates.
-    let full = LoroDoc::new();
-    full.import(&a.export(ExportMode::Snapshot)?)?;
+    let full = from_snapshot(&a);
     full.import(&c_updates)?;
     assert_eq!(b.get_deep_value(), full.get_deep_value());
     // Importing post-root updates does not move the shallow root.
@@ -342,8 +338,7 @@ fn shallow_doc_merges_back_into_full_history_doc() -> anyhow::Result<()> {
 
     // 2a: A' has full history and never saw the shallow snapshot. B's updates
     // (causally after F) apply normally.
-    let a_prime = LoroDoc::new();
-    a_prime.import(&a.export(ExportMode::Snapshot)?)?;
+    let a_prime = from_snapshot(&a);
     let b_updates = b.export(ExportMode::updates(&a_prime.oplog_vv()))?;
     let status = a_prime.import(&b_updates)?;
     assert!(status.pending.is_none());
@@ -354,8 +349,7 @@ fn shallow_doc_merges_back_into_full_history_doc() -> anyhow::Result<()> {
     // shallow snapshot (re-exported at the same root F) directly. The snapshot
     // is routed through its retained changes, so A'' receives B's edits but
     // keeps its full history.
-    let a_second = LoroDoc::new();
-    a_second.import(&a.export(ExportMode::Snapshot)?)?;
+    let a_second = from_snapshot(&a);
     let b_shallow = b.export(ExportMode::shallow_snapshot(&f_frontiers))?;
     let status = a_second.import(&b_shallow)?;
     assert!(status.pending.is_none());
@@ -373,8 +367,7 @@ fn shallow_doc_merges_back_into_full_history_doc() -> anyhow::Result<()> {
 /// equal F's own deps, which have already been trimmed from the shallow DAG.
 #[test]
 fn update_concurrent_with_root_frontier_is_rejected() -> anyhow::Result<()> {
-    let a = LoroDoc::new();
-    a.set_peer_id(1)?;
+    let a = peer(1);
     a.get_map("m").insert("before", 1)?;
     a.commit();
     let v = a.oplog_frontiers();
@@ -382,7 +375,7 @@ fn update_concurrent_with_root_frontier_is_rejected() -> anyhow::Result<()> {
     a.get_map("m").insert("root", 2)?;
     a.commit();
     let f = a.oplog_frontiers();
-    let b = LoroDoc::from_snapshot(&a.export(ExportMode::shallow_snapshot(&f))?)?;
+    let b = from_shallow(&a, &f);
     let before = b.get_deep_value();
     let c = LoroDoc::from_snapshot(&a.export(ExportMode::snapshot_at(&v))?)?;
     c.set_peer_id(2)?;
@@ -423,8 +416,7 @@ fn shallow_snapshot_with_multiple_heads_imports_into_empty_doc() -> anyhow::Resu
         }
         assert_eq!(meta.partial_end_vv, source.oplog_vv());
 
-        let nonempty = LoroDoc::new();
-        nonempty.set_peer_id(100)?;
+        let nonempty = peer(100);
         nonempty.get_text("other").insert(0, "z")?;
         nonempty.commit();
         nonempty.import(&shallow)?;
@@ -483,13 +475,13 @@ fn shallow_snapshot_multi_head_root_is_order_independent_and_syncable() -> anyho
     let imported_text = imported.get_text("text");
     imported_text.insert(imported_text.len_unicode(), " shallow")?;
     imported.commit();
-    source.import(&imported.export(ExportMode::updates(&source.oplog_vv()))?)?;
+    send(&imported, &source);
 
     source.set_peer_id(201)?;
     let source_text = source.get_text("text");
     source_text.insert(source_text.len_unicode(), " full")?;
     source.commit();
-    imported.import(&source.export(ExportMode::updates(&imported.oplog_vv()))?)?;
+    sync(&imported, &source);
     assert_eq!(imported.get_deep_value(), source.get_deep_value());
     assert_eq!(imported.oplog_frontiers(), source.oplog_frontiers());
     assert_eq!(imported.oplog_vv(), source.oplog_vv());
@@ -498,10 +490,20 @@ fn shallow_snapshot_multi_head_root_is_order_independent_and_syncable() -> anyho
     Ok(())
 }
 
+fn assert_shallow_matches_full(doc: &LoroDoc, expected_root: &Frontiers) -> anyhow::Result<()> {
+    let blob = doc.export(ExportMode::shallow_snapshot(&doc.oplog_frontiers()))?;
+    let meta = LoroDoc::decode_import_blob_meta(&blob, false)?;
+    assert_eq!(&meta.start_frontiers, expected_root);
+    let imported = LoroDoc::from_snapshot(&blob)?;
+    assert_eq!(&imported.shallow_since_frontiers(), expected_root);
+    assert_eq!(imported.get_deep_value(), doc.get_deep_value());
+    assert_eq!(imported.oplog_vv(), doc.oplog_vv());
+    Ok(())
+}
+
 #[test]
 fn shallow_snapshot_handles_partially_shared_and_merged_heads() -> anyhow::Result<()> {
-    let base = LoroDoc::new();
-    base.set_peer_id(300)?;
+    let base = peer(300);
     base.get_text("text").insert(0, "before")?;
     base.commit();
     base.get_text("text").insert(6, " root")?;
@@ -515,59 +517,38 @@ fn shallow_snapshot_handles_partially_shared_and_merged_heads() -> anyhow::Resul
     shared.commit();
     let shared_snapshot = shared.export(ExportMode::Snapshot)?;
 
-    let left = LoroDoc::from_snapshot(&shared_snapshot)?;
-    left.set_peer_id(302)?;
-    let left_text = left.get_text("text");
-    left_text.insert(left_text.len_unicode(), " left")?;
-    left.commit();
-    let right = LoroDoc::from_snapshot(&shared_snapshot)?;
-    right.set_peer_id(303)?;
-    let right_text = right.get_text("text");
-    right_text.insert(right_text.len_unicode(), " right")?;
-    right.commit();
-
-    let outside = LoroDoc::from_snapshot(&base_snapshot)?;
-    outside.set_peer_id(304)?;
-    outside.get_text("text").insert(11, " outside")?;
-    outside.commit();
+    let fork_append = |snap: &[u8], peer_id: u64, suffix: &str| -> anyhow::Result<LoroDoc> {
+        let d = LoroDoc::from_snapshot(snap)?;
+        d.set_peer_id(peer_id)?;
+        let t = d.get_text("text");
+        t.insert(t.len_unicode(), suffix)?;
+        d.commit();
+        Ok(d)
+    };
+    let left = fork_append(&shared_snapshot, 302, " left")?;
+    let right = fork_append(&shared_snapshot, 303, " right")?;
+    let outside = fork_append(&base_snapshot, 304, " outside")?;
 
     let partial = LoroDoc::from_snapshot(&base_snapshot)?;
-    partial.import(&left.export(ExportMode::all_updates())?)?;
-    partial.import(&right.export(ExportMode::all_updates())?)?;
-    partial.import(&outside.export(ExportMode::all_updates())?)?;
+    send(&left, &partial);
+    send(&right, &partial);
+    send(&outside, &partial);
     assert_eq!(partial.oplog_frontiers().len(), 3);
-    let partial_blob = partial.export(ExportMode::shallow_snapshot(&partial.oplog_frontiers()))?;
-    let partial_meta = LoroDoc::decode_import_blob_meta(&partial_blob, false)?;
-    assert_eq!(partial_meta.start_frontiers, root);
-    let partial_import = LoroDoc::from_snapshot(&partial_blob)?;
-    assert_eq!(partial_import.shallow_since_frontiers(), root);
-    assert_eq!(partial_import.get_deep_value(), partial.get_deep_value());
-    assert_eq!(partial_import.oplog_vv(), partial.oplog_vv());
+    assert_shallow_matches_full(&partial, &root)?;
 
     let merged = LoroDoc::from_snapshot(&base_snapshot)?;
-    merged.import(&left.export(ExportMode::all_updates())?)?;
-    merged.import(&right.export(ExportMode::all_updates())?)?;
+    send(&left, &merged);
+    send(&right, &merged);
     merged.set_peer_id(305)?;
     let merged_text = merged.get_text("text");
     merged_text.insert(merged_text.len_unicode(), " merged")?;
     merged.commit();
 
     let merged_with_outside = LoroDoc::from_snapshot(&base_snapshot)?;
-    merged_with_outside.import(&merged.export(ExportMode::all_updates())?)?;
-    merged_with_outside.import(&outside.export(ExportMode::all_updates())?)?;
+    send(&merged, &merged_with_outside);
+    send(&outside, &merged_with_outside);
     assert_eq!(merged_with_outside.oplog_frontiers().len(), 2);
-    let merged_blob = merged_with_outside.export(ExportMode::shallow_snapshot(
-        &merged_with_outside.oplog_frontiers(),
-    ))?;
-    let merged_meta = LoroDoc::decode_import_blob_meta(&merged_blob, false)?;
-    assert_eq!(merged_meta.start_frontiers, root);
-    let merged_import = LoroDoc::from_snapshot(&merged_blob)?;
-    assert_eq!(merged_import.shallow_since_frontiers(), root);
-    assert_eq!(
-        merged_import.get_deep_value(),
-        merged_with_outside.get_deep_value()
-    );
-    assert_eq!(merged_import.oplog_vv(), merged_with_outside.oplog_vv());
+    assert_shallow_matches_full(&merged_with_outside, &root)?;
 
     Ok(())
 }

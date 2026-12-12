@@ -47,8 +47,15 @@ jobs:
         with:
           deno-version: v2.x
 
-      - name: Install wasm-opt
-        run: npm i wasm-opt -g
+      - name: Install wasm-opt (Binaryen version_119)
+        run: |
+          mkdir -p "$HOME/.local"
+          curl -fsSL -o /tmp/binaryen.tar.gz https://github.com/WebAssembly/binaryen/releases/download/version_119/binaryen-version_119-arm64-macos.tar.gz
+          echo "c12dffafb3e3274026268e90577bd86d98186f7be32457618672f8ca437d8d53  /tmp/binaryen.tar.gz" | shasum -a 256 -c -
+          tar -xzf /tmp/binaryen.tar.gz -C "$HOME/.local" binaryen-version_119/bin/wasm-opt binaryen-version_119/lib
+          rm -f /tmp/binaryen.tar.gz
+          echo "$HOME/.local/binaryen-version_119/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/binaryen-version_119/bin/wasm-opt" --version
       - uses: jetli/wasm-pack-action@v0.4.0
         with:
           # Optional version of wasm-pack to install(eg. 'v0.9.1', 'latest')
@@ -57,12 +64,14 @@ jobs:
         uses: taiki-e/install-action@v1
         with:
           tool: nextest
-      - run: rustup toolchain install 1.83.0 --profile minimal
+      - run: rustup toolchain install 1.85.0 --profile minimal
       - run: rustup target add wasm32-unknown-unknown
       - uses: jetli/wasm-bindgen-action@v0.2.0
         with:
           version: "0.2.100"
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
       - name: Build WASM release-build
         run: pnpm release-wasm
       - name: Create Release Pull Request or Publish to npm
@@ -75,3 +84,6 @@ jobs:
           publish: pnpm run ci-release-wasm-publish
         env:
           GITHUB_TOKEN: ${{ github.token }}
+      - name: Prune WASM release target before cache save
+        if: always()
+        run: rm -rf target/wasm32-unknown-unknown/wasm-release target/wasm-release

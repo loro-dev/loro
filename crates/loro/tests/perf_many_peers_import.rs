@@ -21,19 +21,11 @@
 //! Run with:
 //! cargo test -p loro --release perf_concurrent_import_many_peers -- --ignored --nocapture --test-threads=1
 
+mod common;
+
+use common::{from_snapshot, send, Lcg};
 use loro::{ExportMode, Frontiers, LoroDoc};
 use std::time::{Duration, Instant};
-
-struct Lcg(u64);
-impl Lcg {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((self.0 >> 33) as usize) % n
-    }
-}
 
 fn sorted(frontiers: &Frontiers) -> Vec<(u64, i32)> {
     let mut ids: Vec<_> = frontiers.iter().map(|id| (id.peer, id.counter)).collect();
@@ -119,33 +111,19 @@ fn vv_to_frontiers_finds_heads_with_many_peers() {
         d.commit();
         if rng.below(3) == 0 {
             let (a, b) = (rng.below(3), rng.below(3));
-            docs[a]
-                .import(
-                    &docs[b]
-                        .export(ExportMode::updates(&docs[a].oplog_vv()))
-                        .unwrap(),
-                )
-                .unwrap();
+            send(&docs[b], &docs[a]);
         }
         seen.push(d.oplog_frontiers());
     }
     for i in 1..3 {
-        docs[0]
-            .import(
-                &docs[i]
-                    .export(ExportMode::updates(&docs[0].oplog_vv()))
-                    .unwrap(),
-            )
-            .unwrap();
+        send(&docs[i], &docs[0]);
     }
     seen.push(docs[0].oplog_frontiers());
     let versions: Vec<_> = seen
         .iter()
         .map(|f| (sorted(f), docs[0].frontiers_to_vv(f).unwrap()))
         .collect();
-    let cold = LoroDoc::new();
-    cold.import(&docs[0].export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    let cold = from_snapshot(&docs[0]);
     for doc in [&cold, &docs[0]] {
         for (heads, vv) in versions.iter().rev() {
             assert_eq!(&sorted(&doc.vv_to_frontiers(vv)), heads);

@@ -81,13 +81,13 @@ pub enum FilterExpression {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum LogicalOperator {
     And,
     Or,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum ComparisonOperator {
     Eq,
     Ne,
@@ -101,7 +101,7 @@ pub enum ComparisonOperator {
 
 impl Query {
     pub fn standard(expr: &str) -> Result<Self, JSONPathError> {
-        JSONPathParser::new().parse(expr)
+        JSONPathParser::standard().parse(expr)
     }
 
     pub fn is_singular(&self) -> bool {
@@ -114,11 +114,10 @@ impl Segment {
     pub fn is_singular(&self) -> bool {
         match self {
             Segment::Child { left, selectors } => {
-                selectors.len() == 1
-                    && selectors.first().is_some_and(|selector| {
-                        matches!(selector, Selector::Name { .. } | Selector::Index { .. })
-                    })
-                    && left.is_singular()
+                matches!(
+                    selectors.as_slice(),
+                    [Selector::Name { .. } | Selector::Index { .. }]
+                ) && left.is_singular()
             }
             Segment::Recursive { .. } => false,
             Segment::Root {} => true,
@@ -141,6 +140,16 @@ impl FilterExpression {
     }
 }
 
+fn write_joined<T: fmt::Display>(f: &mut fmt::Formatter<'_>, items: &[T]) -> fmt::Result {
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{item}")?;
+    }
+    Ok(())
+}
+
 impl fmt::Display for Query {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "${}", self.segments)
@@ -150,26 +159,16 @@ impl fmt::Display for Query {
 impl fmt::Display for Segment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Segment::Child { left, selectors } => write!(
-                f,
-                "{}[{}]",
-                left,
-                selectors
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
-            Segment::Recursive { left, selectors } => write!(
-                f,
-                "{}..[{}]",
-                left,
-                selectors
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            ),
+            Segment::Child { left, selectors } => {
+                write!(f, "{left}[")?;
+                write_joined(f, selectors)?;
+                f.write_char(']')
+            }
+            Segment::Recursive { left, selectors } => {
+                write!(f, "{left}..[")?;
+                write_joined(f, selectors)?;
+                f.write_char(']')
+            }
             Segment::Root {} => Ok(()),
         }
     }
@@ -178,27 +177,20 @@ impl fmt::Display for Segment {
 impl fmt::Display for Selector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Selector::Name { name, .. } => write!(f, "'{name}'"),
-            Selector::Index {
-                index: array_index, ..
-            } => write!(f, "{array_index}"),
-            Selector::Slice {
-                start, stop, step, ..
-            } => {
-                write!(
-                    f,
-                    "{}:{}:{}",
-                    start
-                        .and_then(|i| Some(i.to_string()))
-                        .unwrap_or(String::from("")),
-                    stop.and_then(|i| Some(i.to_string()))
-                        .unwrap_or(String::from("")),
-                    step.and_then(|i| Some(i.to_string()))
-                        .unwrap_or(String::from("1")),
-                )
+            Selector::Name { name } => write!(f, "'{name}'"),
+            Selector::Index { index } => write!(f, "{index}"),
+            Selector::Slice { start, stop, step } => {
+                if let Some(s) = start {
+                    write!(f, "{s}")?;
+                }
+                f.write_char(':')?;
+                if let Some(e) = stop {
+                    write!(f, "{e}")?;
+                }
+                write!(f, ":{}", step.unwrap_or(1))
             }
-            Selector::Wild { .. } => f.write_char('*'),
-            Selector::Filter { expression, .. } => write!(f, "?{expression}"),
+            Selector::Wild {} => f.write_char('*'),
+            Selector::Filter { expression } => write!(f, "?{expression}"),
         }
     }
 }
@@ -206,52 +198,34 @@ impl fmt::Display for Selector {
 impl fmt::Display for FilterExpression {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FilterExpression::True_ { .. } => f.write_str("true"),
-            FilterExpression::False_ { .. } => f.write_str("false"),
-            FilterExpression::Null { .. } => f.write_str("null"),
-            FilterExpression::StringLiteral { value, .. } => write!(f, "'{value}'"),
-            FilterExpression::Array { values, .. } => {
-                write!(
-                    f,
-                    "[{}]",
-                    values
-                        .iter()
-                        .map(|e| e.to_string())
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                )
+            FilterExpression::True_ {} => f.write_str("true"),
+            FilterExpression::False_ {} => f.write_str("false"),
+            FilterExpression::Null {} => f.write_str("null"),
+            FilterExpression::StringLiteral { value } => write!(f, "'{value}'"),
+            FilterExpression::Array { values } => {
+                f.write_char('[')?;
+                write_joined(f, values)?;
+                f.write_char(']')
             }
-            FilterExpression::Int { value, .. } => write!(f, "{value}"),
-            FilterExpression::Float { value, .. } => write!(f, "{value}"),
-            FilterExpression::Not { expression, .. } => write!(f, "!{expression}"),
+            FilterExpression::Int { value } => write!(f, "{value}"),
+            FilterExpression::Float { value } => write!(f, "{value}"),
+            FilterExpression::Not { expression } => write!(f, "!{expression}"),
             FilterExpression::Logical {
                 left,
                 operator,
                 right,
-                ..
             } => write!(f, "({left} {operator} {right})"),
             FilterExpression::Comparison {
                 left,
                 operator,
                 right,
-                ..
             } => write!(f, "{left} {operator} {right}"),
-            FilterExpression::RelativeQuery { query, .. } => {
-                write!(f, "@{}", query.segments)
-            }
-            FilterExpression::RootQuery { query, .. } => {
-                write!(f, "${}", query.segments)
-            }
-            FilterExpression::Function { name, args, .. } => {
-                write!(
-                    f,
-                    "{}({})",
-                    name,
-                    args.iter()
-                        .map(|a| a.to_string())
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                )
+            FilterExpression::RelativeQuery { query } => write!(f, "@{}", query.segments),
+            FilterExpression::RootQuery { query } => write!(f, "${}", query.segments),
+            FilterExpression::Function { name, args } => {
+                write!(f, "{name}(")?;
+                write_joined(f, args)?;
+                f.write_char(')')
             }
         }
     }
@@ -259,25 +233,25 @@ impl fmt::Display for FilterExpression {
 
 impl fmt::Display for LogicalOperator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LogicalOperator::And => f.write_str("&&"),
-            LogicalOperator::Or => f.write_str("||"),
-        }
+        f.write_str(match self {
+            Self::And => "&&",
+            Self::Or => "||",
+        })
     }
 }
 
 impl fmt::Display for ComparisonOperator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ComparisonOperator::Eq => f.write_str("=="),
-            ComparisonOperator::Ne => f.write_str("!="),
-            ComparisonOperator::Ge => f.write_str(">="),
-            ComparisonOperator::Gt => f.write_str(">"),
-            ComparisonOperator::Le => f.write_str("<="),
-            ComparisonOperator::Lt => f.write_str("<"),
-            ComparisonOperator::Contains => f.write_str("contains"),
-            ComparisonOperator::In => f.write_str("in"),
-        }
+        f.write_str(match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Ge => ">=",
+            Self::Gt => ">",
+            Self::Le => "<=",
+            Self::Lt => "<",
+            Self::Contains => "contains",
+            Self::In => "in",
+        })
     }
 }
 

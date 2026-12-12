@@ -4,8 +4,8 @@ import {
   UndoManager,
   type DocMemoryStats,
   type MemoryBudget,
-  type MemoryLimitKind,
 } from "../bundler/index";
+import { expectMemoryLimitError, makeDoc } from "./helpers";
 
 function sumRamFields(stats: DocMemoryStats): number {
   return (
@@ -24,46 +24,9 @@ function sumRamFields(stats: DocMemoryStats): number {
   );
 }
 
-function expectMemoryLimitError(
-  fn: () => unknown,
-  expectedKind: MemoryLimitKind,
-): Error & {
-  code: string;
-  kind: MemoryLimitKind;
-  usedBytes: number;
-  limitBytes: number;
-} {
-  let caught: unknown;
-  try {
-    fn();
-  } catch (err) {
-    caught = err;
-  }
-  expect(caught).toBeInstanceOf(Error);
-  const err = caught as Error & {
-    code?: unknown;
-    kind?: unknown;
-    usedBytes?: unknown;
-    limitBytes?: unknown;
-  };
-  expect(err.name).toBe("MemoryLimitExceededError");
-  expect(err.code).toBe("MemoryLimitExceeded");
-  expect(err.kind).toBe(expectedKind);
-  expect(typeof err.usedBytes).toBe("number");
-  expect(typeof err.limitBytes).toBe("number");
-  expect((err.usedBytes as number) > (err.limitBytes as number)).toBe(true);
-  return err as Error & {
-    code: string;
-    kind: MemoryLimitKind;
-    usedBytes: number;
-    limitBytes: number;
-  };
-}
-
 describe("MemoryBudget & DocMemoryStats", () => {
   it("reports structured memoryStats and round-trips MemoryBudget", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId("1");
+    const doc = makeDoc("1");
     for (let i = 0; i < 8; i++) {
       doc.getMap(`m_${i}`).set("k", "payload_".repeat(32));
     }
@@ -119,8 +82,7 @@ describe("MemoryBudget & DocMemoryStats", () => {
   });
 
   it("enforces tryCommit atomically with active subscribe listener", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId("1");
+    const doc = makeDoc("1");
     const text = doc.getText("t");
     text.insert(0, "start");
 
@@ -154,8 +116,7 @@ describe("MemoryBudget & DocMemoryStats", () => {
   });
 
   it("enforces ImportBlob, PendingPool, and DocBudget across import, importBatch, importBatchDetailed, and importJsonUpdates", () => {
-    const peer = new LoroDoc();
-    peer.setPeerId("1");
+    const peer = makeDoc("1");
     peer.getText("t").insert(0, "base ");
     peer.commit();
     const vv0 = peer.oplogVersion();
@@ -176,8 +137,7 @@ describe("MemoryBudget & DocMemoryStats", () => {
     expect(u2Big.length).toBeGreaterThan(blobLimit);
 
     // 1) ImportBlob checks across import, importBatch, importBatchDetailed, importJsonUpdates
-    const doc = new LoroDoc();
-    doc.setPeerId("2");
+    const doc = makeDoc("2");
     doc.setMemoryBudget({ maxImportBlobBytes: blobLimit });
 
     let events = 0;
@@ -212,8 +172,7 @@ describe("MemoryBudget & DocMemoryStats", () => {
     unsub();
 
     // 2) PendingPool rejection & mid-blob rollback
-    const receiver = new LoroDoc();
-    receiver.setPeerId("3");
+    const receiver = makeDoc("3");
     receiver.import(u1Small);
     const pendingBase = receiver.memoryStats().pendingBytes;
     expect(pendingBase).toBeGreaterThan(0);
@@ -225,8 +184,7 @@ describe("MemoryBudget & DocMemoryStats", () => {
     expect(receiver.memoryStats().pendingBytes).toBe(0);
 
     // 3) DocBudget rollback in importBatchDetailed
-    const batchDoc = new LoroDoc();
-    batchDoc.setPeerId("4");
+    const batchDoc = makeDoc("4");
     batchDoc.getText("local").insert(0, "keep");
     batchDoc.commit();
     const batchBase = batchDoc.memoryStats().totalBytes;
@@ -249,8 +207,7 @@ describe("MemoryBudget & DocMemoryStats", () => {
   });
 
   it("supports UndoManager maxUndoBytes config, setter, and usedBytes tracking", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId("1");
+    const doc = makeDoc("1");
     const text = doc.getText("t");
 
     const undo = new UndoManager(doc, {

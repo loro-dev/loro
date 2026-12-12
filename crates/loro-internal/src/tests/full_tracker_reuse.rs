@@ -10,26 +10,13 @@ use crate::undo::UndoManager;
 use crate::version::Frontiers;
 use crate::LoroDoc;
 
-use super::exchange;
+use super::{exchange, peer, Lcg};
 
 fn rebuilds() -> u64 {
     FULL_TRACKER_REBUILD_COUNT.with(|c| c.get())
 }
 
-/// Deterministic pseudo-random numbers, so a failure reproduces.
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        ((self.0 >> 33) as usize) % n.max(1)
-    }
-}
-
-fn edit(doc: &LoroDoc, rng: &mut Rng) {
+fn edit(doc: &LoroDoc, rng: &mut Lcg) {
     let text = doc.get_text("text");
     let len = text.len_unicode();
     match rng.below(4) {
@@ -54,10 +41,9 @@ fn edit(doc: &LoroDoc, rng: &mut Rng) {
 
 #[test]
 fn repeated_undos_rebuild_the_text_tracker_once() {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let text = doc.get_text("text");
-    let mut rng = Rng(7);
+    let mut rng = Lcg(7);
     for _ in 0..300 {
         edit(&doc, &mut rng);
     }
@@ -93,13 +79,11 @@ fn rich(doc: &LoroDoc) -> crate::LoroValue {
 #[test]
 fn a_kept_text_tracker_matches_a_fresh_one() {
     for seed in 0..12 {
-        let a = LoroDoc::new_auto_commit();
-        a.set_peer_id(1).unwrap();
-        let b = LoroDoc::new_auto_commit();
-        b.set_peer_id(2).unwrap();
+        let a = peer(1);
+        let b = peer(2);
         let undo = UndoManager::new(&a);
         undo.set_merge_interval(0);
-        let mut rng = Rng(seed);
+        let mut rng = Lcg(seed);
         let mut seen: Vec<Frontiers> = Vec::new();
 
         for step in 0..120 {

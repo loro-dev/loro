@@ -15,6 +15,71 @@ function measure(name, size, callback) {
   console.log(JSON.stringify({ name, size, milliseconds, result }));
 }
 
+function makeDoc(peer) {
+  const doc = new LoroDoc();
+  if (peer !== undefined) doc.setPeerId(peer);
+  return doc;
+}
+
+function makeTextDoc(peer, content) {
+  const doc = makeDoc(peer);
+  const text = doc.getText("text");
+  text.insert(0, content);
+  doc.commit();
+  return { doc, text };
+}
+
+function withSubscribed(doc, run) {
+  const unsubscribe = doc.subscribe(() => {});
+  try {
+    run();
+  } finally {
+    unsubscribe();
+  }
+}
+
+function measureCheckoutPair(prefix, size, doc, frontiers, readValue, suffix = "") {
+  measure(`${prefix}-retreat${suffix}`, size, () => {
+    doc.checkout(frontiers);
+    return readValue();
+  });
+  measure(`${prefix}-restore${suffix}`, size, () => {
+    doc.checkoutToLatest();
+    return readValue();
+  });
+}
+
+function measureConcurrentMovableSwitch(
+  name,
+  size,
+  baseDoc,
+  leftPeer,
+  rightPeer,
+  editLeft,
+  editRight,
+) {
+  const left = baseDoc.fork();
+  left.setPeerId(leftPeer);
+  editLeft(left.getMovableList("movable"));
+  left.commit();
+  const leftFrontiers = left.frontiers();
+  const right = baseDoc.fork();
+  right.setPeerId(rightPeer);
+  editRight(right.getMovableList("movable"));
+  right.commit();
+  const rightFrontiers = right.frontiers();
+  left.import(right.export({ mode: "update" }));
+  const run = (measureName) => {
+    left.checkout(leftFrontiers);
+    measure(measureName, size, () => {
+      left.checkout(rightFrontiers);
+      return left.getMovableList("movable").length;
+    });
+  };
+  run(name);
+  withSubscribed(left, () => run(`${name}-subscribed`));
+}
+
 for (const size of sizes) {
   const iterText = new LoroText();
   iterText._sequence.insertAtPhysical(
@@ -100,8 +165,7 @@ for (const size of sizes) {
   });
 
   measure("list-middle-insert", size, () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const list = doc.getList("list");
     for (let index = 0; index < size; index += 1) {
       list.insert(list.length >>> 1, index);
@@ -111,8 +175,7 @@ for (const size of sizes) {
 
   let mapDoc;
   measure("map-reverse-insert", size, () => {
-    mapDoc = new LoroDoc();
-    mapDoc.setPeerId(1);
+    mapDoc = makeDoc(1);
     const map = mapDoc.getMap("map");
     for (let index = size - 1; index >= 0; index -= 1) {
       map.set(String(index).padStart(8, "0"), index);
@@ -201,8 +264,7 @@ for (const size of sizes) {
 
   let treeDoc;
   measure("tree-root-append", size, () => {
-    treeDoc = new LoroDoc();
-    treeDoc.setPeerId(1);
+    treeDoc = makeDoc(1);
     const tree = treeDoc.getTree("tree");
     for (let index = 0; index < size; index += 1) tree.createNode();
     return tree.roots().length;
@@ -226,130 +288,87 @@ for (const size of sizes) {
   measure("tree-root-to-json", size, () => treeDoc.getTree("tree").toJSON().length);
   treeDoc = undefined;
 
-  const editDoc = new LoroDoc();
-  editDoc.setPeerId(1);
-  const editText = editDoc.getText("text");
-  editText.insert(0, "x".repeat(size));
-  editDoc.commit();
+  const { doc: editDoc, text: editText } = makeTextDoc(1, "x".repeat(size));
   const editFrontiers = editDoc.frontiers();
   measure("text-single-edit", size, () => {
     editText.insert(editText.length >>> 1, "y");
     editDoc.commit();
     return editText.length;
   });
-  const unsubscribe = editDoc.subscribe(() => {});
-  measure("text-single-edit-subscribed", size, () => {
-    editText.insert(editText.length >>> 1, "z");
-    editDoc.commit();
-    return editText.length;
+  withSubscribed(editDoc, () => {
+    measure("text-single-edit-subscribed", size, () => {
+      editText.insert(editText.length >>> 1, "z");
+      editDoc.commit();
+      return editText.length;
+    });
   });
-  unsubscribe();
-  measure("text-tail-retreat", size, () => {
-    editDoc.checkout(editFrontiers);
-    return editText.length;
-  });
-  measure("text-tail-restore", size, () => {
-    editDoc.checkoutToLatest();
-    return editText.length;
-  });
+  measureCheckoutPair("text-tail", size, editDoc, editFrontiers, () => editText.length);
 
-  const versionedInsertDoc = new LoroDoc();
-  versionedInsertDoc.setPeerId(35);
+  const versionedInsertDoc = makeDoc(35);
   const versionedInsertText = versionedInsertDoc.getText("text");
   const beforeFullInsert = versionedInsertDoc.frontiers();
   versionedInsertText.insert(0, "x".repeat(size));
   versionedInsertDoc.commit();
-  measure("text-full-range-insert-retreat", size, () => {
-    versionedInsertDoc.checkout(beforeFullInsert);
-    return versionedInsertText.length;
-  });
-  measure("text-full-range-insert-restore", size, () => {
-    versionedInsertDoc.checkoutToLatest();
-    return versionedInsertText.length;
-  });
-  const unsubscribeVersionedInsert = versionedInsertDoc.subscribe(() => {});
-  measure("text-full-range-insert-retreat-subscribed", size, () => {
-    versionedInsertDoc.checkout(beforeFullInsert);
-    return versionedInsertText.length;
-  });
-  measure("text-full-range-insert-restore-subscribed", size, () => {
-    versionedInsertDoc.checkoutToLatest();
-    return versionedInsertText.length;
-  });
-  unsubscribeVersionedInsert();
+  const measureInsertCheckout = (suffix = "") =>
+    measureCheckoutPair(
+      "text-full-range-insert",
+      size,
+      versionedInsertDoc,
+      beforeFullInsert,
+      () => versionedInsertText.length,
+      suffix,
+    );
+  measureInsertCheckout();
+  withSubscribed(versionedInsertDoc, () => measureInsertCheckout("-subscribed"));
 
-  const deleteDoc = new LoroDoc();
-  deleteDoc.setPeerId(6);
-  const deleteText = deleteDoc.getText("text");
-  deleteText.insert(0, "x".repeat(size));
-  deleteDoc.commit();
-  measure("text-id-span-delete", size, () => {
-    deleteText.delete(0, size);
-    deleteDoc.commit();
-    return deleteText.length;
-  });
-  const subscribedDeleteDoc = new LoroDoc();
-  subscribedDeleteDoc.setPeerId(26);
-  const subscribedDeleteText = subscribedDeleteDoc.getText("text");
-  subscribedDeleteText.insert(0, "x".repeat(size));
-  subscribedDeleteDoc.commit();
-  const unsubscribeDelete = subscribedDeleteDoc.subscribe(() => {});
-  measure("text-id-span-delete-subscribed", size, () => {
-    subscribedDeleteText.delete(0, size);
-    subscribedDeleteDoc.commit();
-    return subscribedDeleteText.length;
-  });
-  unsubscribeDelete();
+  for (const [name, peer, subscribed] of [
+    ["text-id-span-delete", 6, false],
+    ["text-id-span-delete-subscribed", 26, true],
+  ]) {
+    const { doc, text } = makeTextDoc(peer, "x".repeat(size));
+    const run = () =>
+      measure(name, size, () => {
+        text.delete(0, size);
+        doc.commit();
+        return text.length;
+      });
+    if (subscribed) withSubscribed(doc, run);
+    else run();
+  }
 
-  const versionedDeleteDoc = new LoroDoc();
-  versionedDeleteDoc.setPeerId(36);
-  const versionedDeleteText = versionedDeleteDoc.getText("text");
-  versionedDeleteText.insert(0, "x".repeat(size));
-  versionedDeleteDoc.commit();
+  const { doc: versionedDeleteDoc, text: versionedDeleteText } = makeTextDoc(
+    36,
+    "x".repeat(size),
+  );
   const beforeFullDelete = versionedDeleteDoc.frontiers();
   versionedDeleteText.delete(0, size);
   versionedDeleteDoc.commit();
-  measure("text-full-range-delete-retreat", size, () => {
-    versionedDeleteDoc.checkout(beforeFullDelete);
-    return versionedDeleteText.length;
-  });
-  measure("text-full-range-delete-restore", size, () => {
-    versionedDeleteDoc.checkoutToLatest();
-    return versionedDeleteText.length;
-  });
-  const unsubscribeVersionedDelete = versionedDeleteDoc.subscribe(() => {});
-  measure("text-full-range-delete-retreat-subscribed", size, () => {
-    versionedDeleteDoc.checkout(beforeFullDelete);
-    return versionedDeleteText.length;
-  });
-  measure("text-full-range-delete-restore-subscribed", size, () => {
-    versionedDeleteDoc.checkoutToLatest();
-    return versionedDeleteText.length;
-  });
-  unsubscribeVersionedDelete();
+  const measureDeleteCheckout = (suffix = "") =>
+    measureCheckoutPair(
+      "text-full-range-delete",
+      size,
+      versionedDeleteDoc,
+      beforeFullDelete,
+      () => versionedDeleteText.length,
+      suffix,
+    );
+  measureDeleteCheckout();
+  withSubscribed(versionedDeleteDoc, () => measureDeleteCheckout("-subscribed"));
 
-  const deleteMarkDoc = new LoroDoc();
-  deleteMarkDoc.setPeerId(37);
-  const deleteMarkText = deleteMarkDoc.getText("text");
-  deleteMarkText.insert(0, "x".repeat(size));
-  deleteMarkDoc.commit();
+  const { doc: deleteMarkDoc, text: deleteMarkText } = makeTextDoc(37, "x".repeat(size));
   const beforeDeleteMark = deleteMarkDoc.frontiers();
   deleteMarkText.mark({ start: 0, end: size }, "bold", true);
   deleteMarkText.delete(0, size);
   deleteMarkDoc.commit();
   deleteMarkDoc.checkout(beforeDeleteMark);
-  const unsubscribeDeleteMark = deleteMarkDoc.subscribe(() => {});
-  measure("text-full-range-delete-mark-forward-subscribed", size, () => {
-    deleteMarkDoc.checkoutToLatest();
-    return deleteMarkText.length;
+  withSubscribed(deleteMarkDoc, () => {
+    measure("text-full-range-delete-mark-forward-subscribed", size, () => {
+      deleteMarkDoc.checkoutToLatest();
+      return deleteMarkText.length;
+    });
   });
-  unsubscribeDeleteMark();
 
-  const scalarDeleteDoc = new LoroDoc();
-  scalarDeleteDoc.setPeerId(7);
-  const scalarDeleteText = scalarDeleteDoc.getText("text");
-  scalarDeleteText.insert(0, "x".repeat(size));
-  scalarDeleteDoc.commit();
+  const { text: scalarDeleteText } = makeTextDoc(7, "x".repeat(size));
   const scalarDeleteElements = scalarDeleteText._sequence.all();
   measure("text-id-span-delete-scalar-reference", size, () => {
     for (let index = 0; index < scalarDeleteElements.length; index += 1) {
@@ -360,8 +379,7 @@ for (const size of sizes) {
     return scalarDeleteText.length;
   });
 
-  const cursorDoc = new LoroDoc();
-  cursorDoc.setPeerId(16);
+  const cursorDoc = makeDoc(16);
   const cursorText = cursorDoc.getText("text");
   cursorText.insert(0, "x".repeat(size));
   const deletedCursor = cursorText.getCursor(0);
@@ -376,101 +394,70 @@ for (const size of sizes) {
     return checksum;
   });
 
-  const fullMarkDoc = new LoroDoc();
-  fullMarkDoc.setPeerId(24);
-  const fullMarkText = fullMarkDoc.getText("text");
-  fullMarkText.insert(0, "x".repeat(size));
-  fullMarkDoc.commit();
+  const { doc: fullMarkDoc, text: fullMarkText } = makeTextDoc(24, "x".repeat(size));
   const beforeFullMark = fullMarkDoc.frontiers();
   measure("text-full-range-mark", size, () => {
     fullMarkText.mark({ start: 0, end: size }, "bold", true);
     fullMarkDoc.commit();
     return fullMarkText.length;
   });
-  const subscribedMarkDoc = new LoroDoc();
-  subscribedMarkDoc.setPeerId(27);
-  const subscribedMarkText = subscribedMarkDoc.getText("text");
-  subscribedMarkText.insert(0, "x".repeat(size));
-  subscribedMarkDoc.commit();
-  const unsubscribeMark = subscribedMarkDoc.subscribe(() => {});
-  measure("text-full-range-mark-subscribed", size, () => {
-    subscribedMarkText.mark({ start: 0, end: size }, "bold", true);
-    subscribedMarkDoc.commit();
-    return subscribedMarkText.length;
+  const { doc: subscribedMarkDoc, text: subscribedMarkText } = makeTextDoc(
+    27,
+    "x".repeat(size),
+  );
+  withSubscribed(subscribedMarkDoc, () => {
+    measure("text-full-range-mark-subscribed", size, () => {
+      subscribedMarkText.mark({ start: 0, end: size }, "bold", true);
+      subscribedMarkDoc.commit();
+      return subscribedMarkText.length;
+    });
   });
-  unsubscribeMark();
-  measure("text-full-range-mark-retreat", size, () => {
-    fullMarkDoc.checkout(beforeFullMark);
-    return fullMarkText.length;
-  });
-  measure("text-full-range-mark-restore", size, () => {
-    fullMarkDoc.checkoutToLatest();
-    return fullMarkText.length;
-  });
+  measureCheckoutPair(
+    "text-full-range-mark",
+    size,
+    fullMarkDoc,
+    beforeFullMark,
+    () => fullMarkText.length,
+  );
   fullMarkDoc.checkout(beforeFullMark);
-  const unsubscribeFullMark = fullMarkDoc.subscribe(() => {});
-  measure("text-full-range-mark-restore-subscribed", size, () => {
-    fullMarkDoc.checkoutToLatest();
-    return fullMarkText.length;
+  withSubscribed(fullMarkDoc, () => {
+    measure("text-full-range-mark-restore-subscribed", size, () => {
+      fullMarkDoc.checkoutToLatest();
+      return fullMarkText.length;
+    });
   });
-  unsubscribeFullMark();
 
-  const markDoc = new LoroDoc();
-  markDoc.setPeerId(4);
-  const markText = markDoc.getText("text");
-  markText.insert(0, "x".repeat(size));
-  markDoc.commit();
+  const { doc: markDoc, text: markText } = makeTextDoc(4, "x".repeat(size));
   const beforeMark = markDoc.frontiers();
   markText.mark({ start: size >>> 1, end: (size >>> 1) + 1 }, "bold", true);
   markDoc.commit();
-  measure("text-mark-tail-retreat", size, () => {
-    markDoc.checkout(beforeMark);
-    return markText.length;
-  });
-  measure("text-mark-tail-restore", size, () => {
-    markDoc.checkoutToLatest();
-    return markText.length;
-  });
+  measureCheckoutPair("text-mark-tail", size, markDoc, beforeMark, () => markText.length);
 
-  const markHistoryDoc = new LoroDoc();
-  markHistoryDoc.setPeerId(14);
-  const markHistoryText = markHistoryDoc.getText("text");
-  markHistoryText.insert(0, "x");
-  markHistoryDoc.commit();
+  const { doc: markHistoryDoc, text: markHistoryText } = makeTextDoc(14, "x");
   let beforeLastMark;
   for (let index = 0; index < size; index += 1) {
     if (index === size - 1) beforeLastMark = markHistoryDoc.frontiers();
     markHistoryText.mark({ start: 0, end: 1 }, "bold", (index & 1) === 0);
     markHistoryDoc.commit();
   }
-  measure("text-repeated-mark-tail-retreat", size, () => {
-    markHistoryDoc.checkout(beforeLastMark);
-    return markHistoryText.length;
-  });
-  measure("text-repeated-mark-tail-restore", size, () => {
-    markHistoryDoc.checkoutToLatest();
-    return markHistoryText.length;
-  });
+  measureCheckoutPair(
+    "text-repeated-mark-tail",
+    size,
+    markHistoryDoc,
+    beforeLastMark,
+    () => markHistoryText.length,
+  );
 
-  const movableDoc = new LoroDoc();
-  movableDoc.setPeerId(5);
+  const movableDoc = makeDoc(5);
   const movable = movableDoc.getMovableList("list");
   for (let index = 0; index < size; index += 1) movable.push(index);
   movableDoc.commit();
   const beforeMove = movableDoc.frontiers();
   movable.move(0, movable.length - 1);
   movableDoc.commit();
-  measure("movable-tail-retreat", size, () => {
-    movableDoc.checkout(beforeMove);
-    return movable.length;
-  });
-  measure("movable-tail-restore", size, () => {
-    movableDoc.checkoutToLatest();
-    return movable.length;
-  });
+  measureCheckoutPair("movable-tail", size, movableDoc, beforeMove, () => movable.length);
 
-  const movableValueDoc = new LoroDoc();
-  movableValueDoc.setPeerId(15);
+  const movableValueDoc = makeDoc(15);
   const movableValue = movableValueDoc.getMovableList("list");
   movableValue.push(-1);
   movableValueDoc.commit();
@@ -480,19 +467,15 @@ for (const size of sizes) {
     movableValue.set(0, index);
     movableValueDoc.commit();
   }
-  measure("movable-repeated-set-tail-retreat", size, () => {
-    movableValueDoc.checkout(beforeLastSet);
-    return movableValue.get(0);
-  });
-  measure("movable-repeated-set-tail-restore", size, () => {
-    movableValueDoc.checkoutToLatest();
-    return movableValue.get(0);
-  });
+  measureCheckoutPair(
+    "movable-repeated-set-tail",
+    size,
+    movableValueDoc,
+    beforeLastSet,
+    () => movableValue.get(0),
+  );
 
-  const importSource = new LoroDoc();
-  importSource.setPeerId(2);
-  importSource.getText("text").insert(0, "x".repeat(size));
-  importSource.commit();
+  const { doc: importSource } = makeTextDoc(2, "x".repeat(size));
   const importTarget = new LoroDoc();
   importTarget.import(importSource.export({ mode: "update" }));
   const importVersion = importTarget.oplogVersion();
@@ -502,22 +485,17 @@ for (const size of sizes) {
     mode: "update",
     from: importVersion,
   });
-  const unsubscribeImport = importTarget.subscribe(() => {});
-  measure("text-tail-import-subscribed", size, () => {
-    importTarget.import(tailTextUpdate);
-    return importTarget.getText("text").length;
+  withSubscribed(importTarget, () => {
+    measure("text-tail-import-subscribed", size, () => {
+      importTarget.import(tailTextUpdate);
+      return importTarget.getText("text").length;
+    });
   });
-  unsubscribeImport();
 
   // A concurrent character that Fugue orders after a sibling's whole run of
   // 64 * size characters. Peer 1's character first builds the origin index.
-  const concurrentUpdate = (peer, text) => {
-    const doc = new LoroDoc();
-    doc.setPeerId(peer);
-    doc.getText("text").insert(0, text);
-    doc.commit();
-    return doc.export({ mode: "update" });
-  };
+  const concurrentUpdate = (peer, text) =>
+    makeTextDoc(peer, text).doc.export({ mode: "update" });
   const concurrentTarget = new LoroDoc();
   concurrentTarget.import(concurrentUpdate(2, "x".repeat(size * 64)));
   concurrentTarget.import(concurrentUpdate(1, "y"));
@@ -529,11 +507,7 @@ for (const size of sizes) {
 
   // Checking out across size / 4 scattered inserts: the transition checks each
   // op's elements, once per container rather than one tree walk per op.
-  const scatteredDoc = new LoroDoc();
-  scatteredDoc.setPeerId(4);
-  const scatteredText = scatteredDoc.getText("text");
-  scatteredText.insert(0, "x".repeat(size));
-  scatteredDoc.commit();
+  const { doc: scatteredDoc, text: scatteredText } = makeTextDoc(4, "x".repeat(size));
   const scatteredBase = scatteredDoc.frontiers();
   let scatteredSeed = 1;
   for (let index = 0; index < size >>> 2; index += 1) {
@@ -548,29 +522,24 @@ for (const size of sizes) {
     return scatteredText.length;
   });
 
-  const checkoutTextDoc = new LoroDoc();
-  checkoutTextDoc.setPeerId(3);
-  checkoutTextDoc.getText("text").insert(0, "x".repeat(size));
-  checkoutTextDoc.commit();
+  const { doc: checkoutTextDoc } = makeTextDoc(3, "x".repeat(size));
   const checkoutTextFrontiers = checkoutTextDoc.frontiers();
   checkoutTextDoc.getText("text").insert(size >>> 1, "y");
   checkoutTextDoc.commit();
-  checkoutTextDoc.checkout(checkoutTextFrontiers);
-  measure("text-tail-checkout", size, () => {
-    checkoutTextDoc.checkoutToLatest();
-    return checkoutTextDoc.getText("text").length;
-  });
-  checkoutTextDoc.checkout(checkoutTextFrontiers);
-  const unsubscribeCheckout = checkoutTextDoc.subscribe(() => {});
-  measure("text-tail-checkout-subscribed", size, () => {
-    checkoutTextDoc.checkoutToLatest();
-    return checkoutTextDoc.getText("text").length;
-  });
-  unsubscribeCheckout();
+  const measureTailCheckout = (measureName) => {
+    checkoutTextDoc.checkout(checkoutTextFrontiers);
+    measure(measureName, size, () => {
+      checkoutTextDoc.checkoutToLatest();
+      return checkoutTextDoc.getText("text").length;
+    });
+  };
+  measureTailCheckout("text-tail-checkout");
+  withSubscribed(checkoutTextDoc, () =>
+    measureTailCheckout("text-tail-checkout-subscribed"),
+  );
 
   measure("text-subscribed-batch", size, () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     doc.subscribe(() => {});
     const text = doc.getText("text");
     for (let index = 0; index < size; index += 1) {
@@ -584,8 +553,7 @@ for (const size of sizes) {
   let tailFrontiers;
   let tailVersion;
   measure("history-commit", size, () => {
-    historyDoc = new LoroDoc();
-    historyDoc.setPeerId(1);
+    historyDoc = makeDoc(1);
     const counter = historyDoc.getCounter("counter");
     for (let index = 0; index < size; index += 1) {
       if (index === size - 1) {
@@ -660,57 +628,30 @@ for (const size of sizes) {
   const movableBaseList = movableBase.getMovableList("movable");
   for (const value of ["a", "b", "c", "d"]) movableBaseList.push(value);
   movableBase.commit();
-  const movableLeft = movableBase.fork();
-  movableLeft.setPeerId(2);
-  movableLeft.getMovableList("movable").move(0, 3);
-  movableLeft.commit();
-  const movableLeftFrontiers = movableLeft.frontiers();
-  const movableRight = movableBase.fork();
-  movableRight.setPeerId(3);
-  movableRight.getMovableList("movable").move(3, 0);
-  movableRight.commit();
-  const movableRightFrontiers = movableRight.frontiers();
-  movableLeft.import(movableRight.export({ mode: "update" }));
-  movableLeft.checkout(movableLeftFrontiers);
-  measure("history-concurrent-movable-switch", size, () => {
-    movableLeft.checkout(movableRightFrontiers);
-    return movableLeft.getMovableList("movable").length;
-  });
-  movableLeft.checkout(movableLeftFrontiers);
-  const unsubscribeMovableSwitch = movableLeft.subscribe(() => {});
-  measure("history-concurrent-movable-switch-subscribed", size, () => {
-    movableLeft.checkout(movableRightFrontiers);
-    return movableLeft.getMovableList("movable").length;
-  });
-  unsubscribeMovableSwitch();
-
-  const mixedLeft = movableBase.fork();
-  mixedLeft.setPeerId(4);
-  const mixedLeftList = mixedLeft.getMovableList("movable");
-  mixedLeftList.move(0, 3);
-  mixedLeftList.insert(1, "left");
-  mixedLeft.commit();
-  const mixedLeftFrontiers = mixedLeft.frontiers();
-  const mixedRight = movableBase.fork();
-  mixedRight.setPeerId(5);
-  const mixedRightList = mixedRight.getMovableList("movable");
-  mixedRightList.move(3, 0);
-  mixedRightList.delete(2, 1);
-  mixedRight.commit();
-  const mixedRightFrontiers = mixedRight.frontiers();
-  mixedLeft.import(mixedRight.export({ mode: "update" }));
-  mixedLeft.checkout(mixedLeftFrontiers);
-  measure("history-concurrent-movable-mixed-switch", size, () => {
-    mixedLeft.checkout(mixedRightFrontiers);
-    return mixedLeft.getMovableList("movable").length;
-  });
-  mixedLeft.checkout(mixedLeftFrontiers);
-  const unsubscribeMixedSwitch = mixedLeft.subscribe(() => {});
-  measure("history-concurrent-movable-mixed-switch-subscribed", size, () => {
-    mixedLeft.checkout(mixedRightFrontiers);
-    return mixedLeft.getMovableList("movable").length;
-  });
-  unsubscribeMixedSwitch();
+  measureConcurrentMovableSwitch(
+    "history-concurrent-movable-switch",
+    size,
+    movableBase,
+    2,
+    3,
+    (list) => list.move(0, 3),
+    (list) => list.move(3, 0),
+  );
+  measureConcurrentMovableSwitch(
+    "history-concurrent-movable-mixed-switch",
+    size,
+    movableBase,
+    4,
+    5,
+    (list) => {
+      list.move(0, 3);
+      list.insert(1, "left");
+    },
+    (list) => {
+      list.move(3, 0);
+      list.delete(2, 1);
+    },
+  );
 
   const lookupRoot = historyDoc.getMap("lookup");
   const preserved = lookupRoot.ensureMergeableText("preserved");

@@ -1,27 +1,19 @@
+use crate::common::{assert_tree_error, deep_json, expect_tree, peer};
 use loro::{
     ContainerTrait, ExportMode, LoroDoc, LoroMap, LoroResult, LoroTree, ToJson, TreeID,
     TreeParentId,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
+use serde_json::json;
 
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
-
-fn assert_tree_error<T: core::fmt::Debug>(result: LoroResult<T>, expected: &str) {
-    let err = result.expect_err("tree operation should fail");
-    assert_eq!(err.to_string(), expected);
-}
+const FRAC_DISABLED_ERR: &str = "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`";
 
 #[test]
 fn detached_tree_attaches_into_map_and_keeps_contracts() -> LoroResult<()> {
     let tree = LoroTree::new();
     let probe = tree.clone();
 
-    assert!(!tree.is_attached());
-    assert!(tree.doc().is_none());
-    assert!(tree.get_attached().is_none());
+    assert!(!tree.is_attached() && tree.doc().is_none() && tree.get_attached().is_none());
     assert!(tree.is_empty());
     assert_eq!(tree.children(TreeParentId::Root), None);
     assert_eq!(tree.children_num(TreeParentId::Root), None);
@@ -35,8 +27,7 @@ fn detached_tree_attaches_into_map_and_keeps_contracts() -> LoroResult<()> {
         .insert("kind", "leaf")?;
     tree.get_meta(child)?.insert("title", "child")?;
 
-    assert!(tree.contains(root));
-    assert!(tree.contains(child));
+    assert!(tree.contains(root) && tree.contains(child));
     assert_eq!(tree.parent(root), Some(TreeParentId::Root));
     assert_eq!(tree.parent(child), Some(TreeParentId::Node(root)));
     assert_eq!(tree.children(TreeParentId::Root), Some(vec![root]));
@@ -44,17 +35,15 @@ fn detached_tree_attaches_into_map_and_keeps_contracts() -> LoroResult<()> {
     assert_eq!(tree.children_num(root), Some(1));
     assert_eq!(tree.get_last_move_id(&root), None);
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
-    let workspace = doc.get_map("workspace");
-    let attached_tree = workspace.insert_container("outline", tree)?;
+    let doc = peer(7);
+    let attached_tree = doc.get_map("workspace").insert_container("outline", tree)?;
 
-    assert!(attached_tree.is_attached());
-    assert!(attached_tree.doc().is_some());
-    assert!(attached_tree.get_attached().is_some());
-    assert!(probe.get_attached().is_some());
-    assert!(!probe.is_attached());
-    assert!(probe.doc().is_none());
+    assert!(
+        attached_tree.is_attached()
+            && attached_tree.doc().is_some()
+            && attached_tree.get_attached().is_some()
+    );
+    assert!(probe.get_attached().is_some() && !probe.is_attached() && probe.doc().is_none());
     assert_eq!(attached_tree.roots().len(), 1);
     let attached_root = attached_tree.roots()[0];
     assert_eq!(
@@ -75,8 +64,9 @@ fn detached_tree_attaches_into_map_and_keeps_contracts() -> LoroResult<()> {
     assert!(attached_tree.get_meta(attached_root)?.doc().is_some());
     assert!(attached_tree.get_meta(attached_child)?.doc().is_some());
 
-    let attached_root_meta = attached_tree.get_meta(attached_root)?;
-    attached_root_meta.insert("status", "live")?;
+    attached_tree
+        .get_meta(attached_root)?
+        .insert("status", "live")?;
     assert_eq!(
         attached_tree.get_value_with_meta().to_json_value(),
         json!([
@@ -105,17 +95,9 @@ fn detached_tree_attaches_into_map_and_keeps_contracts() -> LoroResult<()> {
     );
 
     doc.commit();
-    let snapshot = doc.export(ExportMode::Snapshot)?;
-    let restored = LoroDoc::from_snapshot(&snapshot)?;
+    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     assert_eq!(deep_json(&restored), deep_json(&doc));
-    let restored_tree = restored.get_map("workspace");
-    let restored_tree = restored_tree
-        .get("outline")
-        .unwrap()
-        .into_container()
-        .unwrap()
-        .into_tree()
-        .unwrap();
+    let restored_tree = expect_tree(restored.get_map("workspace").get("outline").unwrap());
     assert_eq!(restored_tree.roots().len(), 1);
     let restored_root = restored_tree.roots()[0];
     assert_eq!(
@@ -134,8 +116,7 @@ fn detached_tree_attaches_into_map_and_keeps_contracts() -> LoroResult<()> {
 
 #[test]
 fn attached_tree_fractional_index_toggle_and_cycle_contracts_follow_docs() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(11)?;
+    let doc = peer(11);
     let tree = doc.get_tree("outline");
 
     assert!(tree.is_fractional_index_enabled());
@@ -176,22 +157,14 @@ fn attached_tree_fractional_index_toggle_and_cycle_contracts_follow_docs() -> Lo
 
     tree.disable_fractional_index();
     assert!(!tree.is_fractional_index_enabled());
-    assert_tree_error(
-        tree.create_at(root, 0),
-        "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
-    );
-    assert_tree_error(
+    assert_tree_error(tree.create_at(root, 0), FRAC_DISABLED_ERR);
+    for res in [
         tree.mov_to(children[0], root, 0),
-        "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
-    );
-    assert_tree_error(
         tree.mov_before(children[1], children[0]),
-        "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
-    );
-    assert_tree_error(
         tree.mov_after(children[1], children[0]),
-        "Movable Tree Error: Fractional index is not enabled, you should enable it first by `LoroTree::set_enable_fractional_index`",
-    );
+    ] {
+        assert_tree_error(res, FRAC_DISABLED_ERR);
+    }
 
     let attached_to_root = tree.create(root)?;
     tree.mov(attached_to_root, TreeParentId::Root)?;
@@ -214,8 +187,7 @@ fn attached_tree_fractional_index_toggle_and_cycle_contracts_follow_docs() -> Lo
 
 #[test]
 fn attached_tree_delete_checkout_and_restore_keep_tree_history_contracts() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(19)?;
+    let doc = peer(19);
     let tree = doc.get_tree("outline");
     tree.enable_fractional_index(1);
 
@@ -234,8 +206,7 @@ fn attached_tree_delete_checkout_and_restore_keep_tree_history_contracts() -> Lo
     doc.commit();
     let before_delete_frontiers = doc.oplog_frontiers();
     let before_delete_snapshot = tree.get_value_with_meta().to_json_value();
-    let before_delete_nodes = tree.get_nodes(false);
-    assert_eq!(before_delete_nodes.len(), 18);
+    assert_eq!(tree.get_nodes(false).len(), 18);
     assert_eq!(tree.get_nodes(true).len(), 18);
     assert_eq!(tree.children(TreeParentId::Root), Some(roots.clone()));
 
@@ -252,8 +223,7 @@ fn attached_tree_delete_checkout_and_restore_keep_tree_history_contracts() -> Lo
     assert_eq!(tree.parent(roots[0]), Some(TreeParentId::Deleted));
 
     doc.commit();
-    let after_delete_snapshot = doc.export(ExportMode::Snapshot)?;
-    let after_delete_doc = LoroDoc::from_snapshot(&after_delete_snapshot)?;
+    let after_delete_doc = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     assert!(after_delete_doc.get_tree("outline").is_empty());
 
     doc.checkout(&before_delete_frontiers)?;
@@ -262,9 +232,9 @@ fn attached_tree_delete_checkout_and_restore_keep_tree_history_contracts() -> Lo
         before_delete_snapshot
     );
     assert_eq!(tree.children(TreeParentId::Root), Some(roots.clone()));
+    assert!(tree.contains(roots[0]));
     assert_eq!(tree.get_nodes(false).len(), 18);
     assert_eq!(tree.get_nodes(true).len(), 18);
-    assert!(tree.contains(roots[0]));
     assert!(!tree.is_empty());
 
     doc.try_checkout_to_latest().unwrap();

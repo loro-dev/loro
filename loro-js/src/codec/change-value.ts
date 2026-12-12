@@ -1,5 +1,6 @@
 import { ByteReader, ByteWriter } from "./bytes";
 import { LoroDecodeError, LoroEncodeError, decodeAssert } from "./errors";
+import { I32_MAX, I32_MIN, assertEncodeInt } from "./internal";
 import { readSleb128, readUleb128, writeSleb128, writeUleb128 } from "./leb128";
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
@@ -247,7 +248,7 @@ export function encodeChangeValueContent(value: ChangeValue): EncodedChangeValue
       break;
     case "delta-int":
       tag = 10;
-      assertI32(value.value, "delta integer");
+      assertEncodeInt(value.value, I32_MIN, I32_MAX, "delta integer");
       writeSleb128(writer, value.value);
       break;
     case "loro-value":
@@ -290,7 +291,7 @@ export function encodeChangeValueContent(value: ChangeValue): EncodedChangeValue
       writeUleb128(writer, value.subjectPeerIndex);
       writeUleb128(
         writer,
-        assertNonnegativeI32(value.subjectCounter, "tree subject counter"),
+        assertEncodeInt(value.subjectCounter, 0, I32_MAX, "tree subject counter"),
       );
       writeUleb128(writer, value.positionIndex);
       writer.writeU8(value.parentIsNull ? 1 : 0);
@@ -298,7 +299,7 @@ export function encodeChangeValueContent(value: ChangeValue): EncodedChangeValue
         writeUleb128(writer, value.parentPeerIndex);
         writeUleb128(
           writer,
-          assertNonnegativeI32(value.parentCounter, "tree parent counter"),
+          assertEncodeInt(value.parentCounter, 0, I32_MAX, "tree parent counter"),
         );
       }
       break;
@@ -469,19 +470,6 @@ function writeF64BE(writer: ByteWriter, value: number): void {
   const bytes = new Uint8Array(8);
   new DataView(bytes.buffer).setFloat64(0, value, false);
   writer.writeBytes(bytes);
-}
-
-function assertI32(value: number, label: string): void {
-  if (!Number.isSafeInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff) {
-    throw new LoroEncodeError(`${label} is out of range: ${value}`);
-  }
-}
-
-function assertNonnegativeI32(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 0 || value > 0x7fff_ffff) {
-    throw new LoroEncodeError(`${label} is out of range: ${value}`);
-  }
-  return value;
 }
 
 function assertCollectionLength(length: number): void {

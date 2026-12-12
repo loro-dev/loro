@@ -66,7 +66,7 @@ impl Frame {
         }
         match self.cid {
             Some(cid) if self.with_id => LoroValue::Map(
-                (rustc_hash::FxHashMap::from_iter([
+                (loro_common::FxHashMap::from_iter([
                     ("cid".to_string(), cid),
                     ("value".to_string(), self.value),
                 ]))

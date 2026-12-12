@@ -73,33 +73,19 @@ impl<V: Mergeable, Attr: PartialEq> Mergeable for DeltaItem<V, Attr> {
     }
 
     fn merge_right(&mut self, rhs: &Self) {
-        match (self, rhs) {
-            (DeltaItem::Retain { len: len1, .. }, DeltaItem::Retain { len: len2, .. }) => {
-                *len1 += len2
-            }
-            (
-                DeltaItem::Replace {
-                    value: value1,
-                    delete: del1,
-                    ..
-                },
-                DeltaItem::Replace {
-                    value: value2,
-                    delete: del2,
-                    ..
-                },
-            ) => {
-                value1.merge_right(value2);
-                *del1 += *del2;
-            }
-            _ => unreachable!(),
-        }
+        self.merge_impl(rhs, false);
     }
 
     fn merge_left(&mut self, left: &Self) {
-        match (self, left) {
+        self.merge_impl(left, true);
+    }
+}
+
+impl<V: Mergeable, Attr: PartialEq> DeltaItem<V, Attr> {
+    fn merge_impl(&mut self, other: &Self, left: bool) {
+        match (self, other) {
             (DeltaItem::Retain { len: len1, .. }, DeltaItem::Retain { len: len2, .. }) => {
-                *len1 += len2
+                *len1 += len2;
             }
             (
                 DeltaItem::Replace {
@@ -113,8 +99,12 @@ impl<V: Mergeable, Attr: PartialEq> Mergeable for DeltaItem<V, Attr> {
                     ..
                 },
             ) => {
-                value1.merge_left(value2);
-                *del1 += del2;
+                if left {
+                    value1.merge_left(value2);
+                } else {
+                    value1.merge_right(value2);
+                }
+                *del1 += *del2;
             }
             _ => unreachable!(),
         }
@@ -160,12 +150,6 @@ impl<V: DeltaValue, Attr: DeltaAttr> Sliceable for DeltaItem<V, Attr> {
                 }
             }
         }
-    }
-
-    /// slice in-place
-    #[inline(always)]
-    fn slice_(&mut self, range: impl RangeBounds<usize>) {
-        *self = self.slice(range);
     }
 
     fn split(&mut self, pos: usize) -> Self {
@@ -227,6 +211,15 @@ impl<V: DeltaValue, Attr: DeltaAttr> Sliceable for DeltaItem<V, Attr> {
             std::ops::Bound::Unbounded => self.rle_len(),
         };
 
+        let merge_or_some = |left: &mut Self, right: Self| {
+            if left.can_merge(&right) {
+                left.merge_right(&right);
+                (None, None)
+            } else {
+                (Some(right), None)
+            }
+        };
+
         match (start == 0, end == self.rle_len()) {
             (true, true) => {
                 f(self);
@@ -235,42 +228,22 @@ impl<V: DeltaValue, Attr: DeltaAttr> Sliceable for DeltaItem<V, Attr> {
             (true, false) => {
                 let right = self.split(end);
                 f(self);
-                if self.can_merge(&right) {
-                    self.merge_right(&right);
-                    (None, None)
-                } else {
-                    (Some(right), None)
-                }
+                merge_or_some(self, right)
             }
             (false, true) => {
                 let mut right = self.split(start);
                 f(&mut right);
-                if self.can_merge(&right) {
-                    self.merge_right(&right);
-                    (None, None)
-                } else {
-                    (Some(right), None)
-                }
+                merge_or_some(self, right)
             }
             (false, false) => {
                 let right = self.split(end);
                 let mut middle = self.split(start);
                 f(&mut middle);
                 if middle.can_remove() {
-                    if self.can_merge(&right) {
-                        self.merge_right(&right);
-                        (None, None)
-                    } else {
-                        (Some(right), None)
-                    }
+                    merge_or_some(self, right)
                 } else if middle.can_merge(&right) {
                     middle.merge_right(&right);
-                    if self.can_merge(&middle) {
-                        self.merge_right(&middle);
-                        (None, None)
-                    } else {
-                        (Some(middle), None)
-                    }
+                    merge_or_some(self, middle)
                 } else if self.can_merge(&middle) {
                     self.merge_right(&middle);
                     (Some(right), None)

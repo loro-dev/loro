@@ -1,39 +1,12 @@
+use crate::common::{expect_list, expect_movable_list, expect_text, expect_tree};
 use std::sync::Arc;
 
 use loro::{
-    Container, ContainerTrait, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroResult, LoroText,
-    LoroTree, ToJson, TreeID, TreeParentId, ValueOrContainer,
+    ContainerTrait, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroResult, LoroText, LoroTree,
+    ToJson, TreeID, TreeParentId,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
-
-fn expect_text(value: ValueOrContainer) -> LoroText {
-    match value {
-        ValueOrContainer::Container(Container::Text(text)) => text,
-        other => panic!("expected text container, found {other:?}"),
-    }
-}
-
-fn expect_list(value: ValueOrContainer) -> LoroList {
-    match value {
-        ValueOrContainer::Container(Container::List(list)) => list,
-        other => panic!("expected list container, found {other:?}"),
-    }
-}
-
-fn expect_movable_list(value: ValueOrContainer) -> LoroMovableList {
-    match value {
-        ValueOrContainer::Container(Container::MovableList(list)) => list,
-        other => panic!("expected movable list container, found {other:?}"),
-    }
-}
-
-fn expect_tree(value: ValueOrContainer) -> LoroTree {
-    match value {
-        ValueOrContainer::Container(Container::Tree(tree)) => tree,
-        other => panic!("expected tree container, found {other:?}"),
-    }
-}
 
 fn expect_root_array(value: &Value) -> &Vec<Value> {
     value.as_array().expect("tree json should be an array")

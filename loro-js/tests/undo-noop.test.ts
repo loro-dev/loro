@@ -106,3 +106,29 @@ test("destroy stops recording no-op commits while public subscribers remain", ()
   expect(publicEvents).toEqual([]);
   expect(undo.canUndo()).toBe(false);
 });
+
+test("onPush mutating the passed range does not corrupt stored UndoItem ranges", () => {
+  const doc = new LoroDoc();
+  doc.setPeerId(1);
+  const text = doc.getText("text");
+  let observedRange: { start: number; end: number } | undefined;
+  const undo = new UndoManager(doc, {
+    mergeInterval: 0,
+    onPush: (_isUndo, range) => {
+      observedRange = { start: range.start, end: range.end };
+      const mutableRange = range as { start: number; end: number };
+      mutableRange.start = 999;
+      mutableRange.end = 1000;
+      return { value: null, cursors: [] };
+    },
+  });
+
+  text.insert(0, "ab");
+  doc.commit();
+  expect(observedRange).toEqual({ start: 0, end: 2 });
+
+  expect(undo.undo()).toBe(true);
+  expect(text.toString()).toBe("");
+  expect(undo.redo()).toBe(true);
+  expect(text.toString()).toBe("ab");
+});

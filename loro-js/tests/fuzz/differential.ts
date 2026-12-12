@@ -15,26 +15,37 @@
 //   including checkouts into the retained range;
 // - optionally, a Rust/WASM `loro-crdt` build replays the same updates, checks
 //   out the same versions, and exchanges shallow snapshots with the runtime.
+import * as loroJs from "../../src/index";
 import {
-  LoroCounter,
   LoroDoc,
-  LoroList,
-  LoroMap,
-  LoroMovableList,
-  LoroText,
-  LoroTree,
-} from "../../src/runtime";
-import type { Container } from "../../src/runtime";
-import type {
-  ContainerID,
-  ContainerType,
-  Delta,
-  Frontiers,
-  LoroEventBatch,
-  OpId,
-  TreeDiffItem,
-  TreeID,
-} from "../../src/runtime/types";
+  type Container,
+  type ContainerID,
+  type ContainerType,
+  type Delta,
+  type ExportMode,
+  type Frontiers,
+  type LoroEventBatch,
+  type LoroList,
+  type LoroMap,
+  type LoroMovableList,
+  type LoroText,
+  type LoroTree,
+  type OpId,
+  type TreeDiffItem,
+  type TreeID,
+} from "../../src/index";
+import {
+  XorShiftRandom,
+  compareStrings,
+  containerTypeOf,
+  createDetachedContainer,
+  deltaLengthError,
+  errorMessage,
+  isContainer,
+  plain,
+} from "../support/differential-common";
+import type { RustReference } from "../support/rust-reference";
+import { applyListDelta, shrinkArray } from "../support/test-utils";
 
 export interface FuzzFeatures {
   readonly map: boolean;
@@ -117,32 +128,6 @@ export interface Scenario {
   readonly actions: readonly Action[];
 }
 
-/** A structural subset of the `loro-crdt` WASM `LoroDoc` used by the Rust oracle. */
-export interface RustDoc {
-  setPeerId(peer: bigint | number): void;
-  import(bytes: Uint8Array): unknown;
-  importBatch(blobs: Uint8Array[]): unknown;
-  export(mode: unknown): Uint8Array;
-  toJSON(): unknown;
-  commit(): void;
-  checkout(frontiers: Frontiers): void;
-  checkoutToLatest(): void;
-  attach(): void;
-  oplogVersion(): unknown;
-  shallowSinceFrontiers(): Frontiers;
-  configTextStyle(styles: unknown): void;
-  subscribe(listener: (batch: LoroEventBatch) => void): unknown;
-  getContainerById(id: ContainerID): unknown;
-}
-
-export interface RustOracle {
-  newDoc(): RustDoc;
-  /** A detached container of the given type. */
-  newContainer(type: ContainerType): unknown;
-  /** Delivers queued WASM events (`callPendingEvents`). */
-  flushEvents(): void;
-}
-
 export interface FuzzFailure {
   readonly check: string;
   readonly signature: string;
@@ -163,31 +148,9 @@ export class FuzzMismatch extends Error {
 // ---------------------------------------------------------------------------
 // Random generation
 
-export class Random {
-  #state: number;
-
+export class Random extends XorShiftRandom {
   constructor(seed: number) {
-    this.#state = (seed ^ 0x9e37_79b9) >>> 0 || 1;
-    for (let index = 0; index < 4; index += 1) this.next();
-  }
-
-  next(): number {
-    let x = this.#state;
-    x ^= x << 13;
-    x >>>= 0;
-    x ^= x >>> 17;
-    x ^= x << 5;
-    x >>>= 0;
-    this.#state = x;
-    return x;
-  }
-
-  below(limit: number): number {
-    return limit <= 0 ? 0 : this.next() % limit;
-  }
-
-  chance(numerator: number, denominator: number): boolean {
-    return this.below(denominator) < numerator;
+    super(seed ^ 0x9e37_79b9, 4);
   }
 }
 
@@ -225,7 +188,7 @@ export function generateScenario(seed: number, options: GenerateOptions = {}): S
         kind: "sync",
         from,
         to,
-        mode: syncModes[random.below(syncModes.length)]!,
+        mode: random.pick(syncModes),
         r: random.next(),
       });
     } else {
@@ -264,19 +227,7 @@ const TEXT_STYLES = {
   em: { expand: "before" },
 } as const;
 
-function sortValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortValue);
-  if (value instanceof Uint8Array) return Array.from(value);
-  if (value !== null && typeof value === "object") {
-    const output: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) {
-      const child = (value as Record<string, unknown>)[key];
-      if (child !== undefined) output[key] = sortValue(child);
-    }
-    return output;
-  }
-  return value;
-}
+const TEXT_STYLE_KEYS = Object.keys(TEXT_STYLES);
 
 function isEmptyValue(value: unknown): boolean {
   if (value === "" || value === 0 || value === null || value === undefined) return true;
@@ -287,7 +238,7 @@ function isEmptyValue(value: unknown): boolean {
 
 /** Deep JSON with sorted keys and empty root containers removed. */
 export function normalizeJson(value: unknown): Record<string, unknown> {
-  const sorted = sortValue(value) as Record<string, unknown>;
+  const sorted = plain(value) as Record<string, unknown>;
   const output: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(sorted)) {
     if (!isEmptyValue(child)) output[key] = child;
@@ -295,39 +246,34 @@ export function normalizeJson(value: unknown): Record<string, unknown> {
   return output;
 }
 
-interface ContainerLike {
-  readonly id: ContainerID;
-  kind(): string;
-}
-
-function isContainerLike(value: unknown): value is ContainerLike {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    typeof (value as { kind?: unknown }).kind === "function" &&
-    typeof (value as { id?: unknown }).id === "string"
-  );
+function containerChildren(container: Container): Container[] {
+  const kind = container.kind();
+  const out: Container[] = [];
+  if (kind === "Map") {
+    const map = container as LoroMap;
+    for (const key of map.keys().sort()) {
+      const child = map.get(key);
+      if (isContainer(child)) out.push(child);
+    }
+  } else if (kind === "List" || kind === "MovableList") {
+    const list = container as LoroList;
+    for (let index = 0; index < list.length; index += 1) {
+      const child = list.get(index);
+      if (isContainer(child)) out.push(child);
+    }
+  }
+  return out;
 }
 
 /** Rich-text deltas of every text reachable through maps and lists, keyed by id. */
-function collectTextDeltas(
-  doc: {
-    getContainerById(id: ContainerID): unknown;
-  },
-  json: unknown,
-): Record<string, unknown> {
+function collectTextDeltas(doc: LoroDoc, json: unknown): Record<string, unknown> {
   const output: Record<string, unknown> = {};
-  const visit = (handle: unknown): void => {
-    if (!isContainerLike(handle)) return;
-    const kind = handle.kind();
-    if (kind === "Text") {
-      output[handle.id] = sortValue((handle as unknown as LoroText).toDelta());
-    } else if (kind === "Map") {
-      const map = handle as unknown as LoroMap;
-      for (const key of map.keys().sort()) visit(map.get(key));
-    } else if (kind === "List" || kind === "MovableList") {
-      const list = handle as unknown as LoroList;
-      for (let index = 0; index < list.length; index += 1) visit(list.get(index));
+  const visit = (handle: Container | undefined): void => {
+    if (handle === undefined) return;
+    if (handle.kind() === "Text") {
+      output[handle.id] = plain((handle as LoroText).toDelta());
+    } else {
+      for (const child of containerChildren(handle)) visit(child);
     }
   };
   for (const root of ROOTS) {
@@ -343,10 +289,7 @@ export interface NormalizedValue {
   readonly texts?: Record<string, unknown>;
 }
 
-export function docValue(
-  doc: { toJSON(): unknown; getContainerById(id: ContainerID): unknown },
-  withStyles: boolean,
-): NormalizedValue {
+export function docValue(doc: LoroDoc, withStyles: boolean): NormalizedValue {
   const raw = doc.toJSON();
   const json = normalizeJson(raw);
   if (!withStyles) return { json };
@@ -416,10 +359,6 @@ type MirrorState =
   | { readonly kind: "Text"; value: string }
   | { readonly kind: "Counter"; value: number }
   | TreeMirror;
-
-function containerTypeOf(id: ContainerID): ContainerType {
-  return id.slice(id.lastIndexOf(":") + 1) as ContainerType;
-}
 
 function emptyMirror(id: ContainerID): MirrorState {
   const kind = containerTypeOf(id);
@@ -500,7 +439,7 @@ export class EventMirror {
   }
 
   #attach(value: unknown, moved: Set<ContainerID>): MirrorValue {
-    if (!isContainerLike(value)) return value;
+    if (!isContainer(value)) return value;
     const id = value.id;
     if (!moved.has(id)) this.#states.set(id, emptyMirror(id));
     return { __container: id } satisfies MirrorRef;
@@ -518,6 +457,8 @@ export class EventMirror {
     if (state.kind !== "List" && state.kind !== "MovableList") {
       throw new MirrorError(`list diff on ${state.kind}`);
     }
+    const error = deltaLengthError(state.value.length, delta);
+    if (error !== undefined) throw new MirrorError(`list ${error}`);
     const removed = new Set<ContainerID>();
     if (state.kind === "MovableList") {
       let index = 0;
@@ -533,30 +474,9 @@ export class EventMirror {
         }
       }
     }
-    const next: MirrorValue[] = [];
-    let index = 0;
-    for (const item of delta) {
-      if ("retain" in item) {
-        if (index + item.retain > state.value.length) {
-          throw new MirrorError(
-            `list retain ${item.retain} beyond ${state.value.length}`,
-          );
-        }
-        next.push(...state.value.slice(index, index + item.retain));
-        index += item.retain;
-      } else if ("delete" in item) {
-        if (index + item.delete > state.value.length) {
-          throw new MirrorError(
-            `list delete ${item.delete} beyond ${state.value.length}`,
-          );
-        }
-        index += item.delete;
-      } else {
-        for (const value of item.insert) next.push(this.#attach(value, removed));
-      }
-    }
-    next.push(...state.value.slice(index));
-    state.value = next;
+    state.value = applyListDelta(state.value, delta, (value) =>
+      this.#attach(value, removed),
+    );
   }
 
   #applyText(state: MirrorState, delta: readonly Delta<string>[]): void {
@@ -688,15 +608,15 @@ export class EventMirror {
 // ---------------------------------------------------------------------------
 // Scenario execution
 
-interface Mirrored<D> {
-  readonly doc: D;
+interface Mirrored {
+  readonly doc: LoroDoc;
   readonly mirror: EventMirror;
   mirrorError: unknown;
 }
 
-interface Peer extends Mirrored<LoroDoc> {
+interface Peer extends Mirrored {
   readonly name: string;
-  readonly rust: Mirrored<RustDoc> | undefined;
+  readonly rust: Mirrored | undefined;
 }
 
 /** A local edit resolved against the acting document. */
@@ -750,22 +670,120 @@ function childContainerTypes(features: FuzzFeatures): ContainerType[] {
   return types;
 }
 
-function newDetached(type: ContainerType): Container {
-  switch (type) {
-    case "Map":
-      return new LoroMap();
-    case "List":
-      return new LoroList();
-    case "Text":
-      return new LoroText();
-    case "Counter":
-      return new LoroCounter();
-    case "Tree":
-      return new LoroTree();
-    case "MovableList":
-      return new LoroMovableList();
+type OpAction = Extract<Action, { kind: "op" }>;
+
+type OpBuilder = (
+  container: Container,
+  action: OpAction,
+  features: FuzzFeatures,
+  childType: NewContainer,
+) => ConcreteOp | undefined;
+
+function buildListOp(
+  container: Container,
+  action: OpAction,
+  features: FuzzFeatures,
+  childType: NewContainer,
+): ConcreteOp {
+  const target = container.id;
+  const list = container as LoroMovableList;
+  const movable = container.kind() === "MovableList";
+  const length = list.length;
+  const choice = action.op % (movable ? 7 : 5);
+  const { a, b } = action;
+  if (length > 0 && (choice === 0 || choice === 1)) {
+    const pos = a % length;
+    return { target, method: "delete", args: [pos, 1 + (b % Math.min(3, length - pos))] };
   }
+  if (choice === 2 && features.nested) {
+    return { target, method: "insertContainer", args: [a % (length + 1), childType] };
+  }
+  if (movable && length > 0 && choice === 5) {
+    return { target, method: "move", args: [a % length, b % length] };
+  }
+  if (movable && length > 0 && choice === 6) {
+    return { target, method: "set", args: [a % length, scalar(b)] };
+  }
+  return { target, method: "insert", args: [a % (length + 1), scalar(b)] };
 }
+
+const OP_BUILDERS: Record<ContainerType, OpBuilder> = {
+  Map: (container, { op, a, b }, features, childType) => {
+    const key = `k${a % 5}`;
+    const choice = op % 5;
+    if (choice === 0) return { target: container.id, method: "delete", args: [key] };
+    if (choice === 1 && features.nested) {
+      return { target: container.id, method: "setContainer", args: [key, childType] };
+    }
+    return { target: container.id, method: "set", args: [key, scalar(b)] };
+  },
+  List: buildListOp,
+  MovableList: buildListOp,
+  Text: (container, { op, a, b }, features) => {
+    const target = container.id;
+    const text = container as LoroText;
+    const length = text.length;
+    const choice = op % (features.textStyle ? 6 : 4);
+    if (length > 0 && choice === 0) {
+      const pos = safeTextPos(text, a % length);
+      const end = safeTextPos(text, Math.min(length, pos + 1 + (b % 4)));
+      return end > pos ? { target, method: "delete", args: [pos, end - pos] } : undefined;
+    }
+    if (length > 0 && choice >= 4) {
+      const start = safeTextPos(text, a % length);
+      const end = safeTextPos(text, Math.min(length, start + 1 + (b % 5)));
+      if (end <= start) return undefined;
+      const key = TEXT_STYLE_KEYS[(b >>> 8) % TEXT_STYLE_KEYS.length]!;
+      return choice === 4 || (b & 1) === 0
+        ? {
+            target,
+            method: "mark",
+            args: [{ start, end }, key, (b >>> 12) % 3 === 0 ? null : (b >>> 12) % 5],
+          }
+        : { target, method: "unmark", args: [{ start, end }, key] };
+    }
+    return {
+      target,
+      method: "insert",
+      args: [safeTextPos(text, a % (length + 1)), textPiece(b)],
+    };
+  },
+  Counter: (container, { a }) => ({
+    target: container.id,
+    method: "increment",
+    args: [(a % 9) - 4 || 5],
+  }),
+  Tree: (container, { op, a, b }) => {
+    const target = container.id;
+    const tree = container as LoroTree;
+    const nodes = tree.getNodes().sort((x, y) => compareStrings(x.id, y.id));
+    const choice = op % 6;
+    const childCount = (parent: TreeID | undefined): number =>
+      parent === undefined
+        ? tree.roots().length
+        : tree.getNodeByID(parent)!.children().length;
+    if (nodes.length > 0 && choice === 0) {
+      return { target, method: "delete", args: [nodes[a % nodes.length]!.id] };
+    }
+    const parentIndex = b % (nodes.length + 1);
+    const parent = parentIndex === nodes.length ? undefined : nodes[parentIndex]!.id;
+    if (nodes.length > 0 && (choice === 1 || choice === 2)) {
+      const node = nodes[a % nodes.length]!.id;
+      const siblings = childCount(parent);
+      const sameParent = tree.getNodeByID(node)!.parent()?.id === parent;
+      return {
+        target,
+        method: "move",
+        args: [node, parent, (b >>> 8) % (sameParent ? siblings : siblings + 1)],
+      };
+    }
+    return {
+      target,
+      method: "createNode",
+      args: [parent, (a >>> 4) % (childCount(parent) + 1)],
+    };
+  },
+};
 
 function frontiersLiteral(frontiers: Frontiers): string {
   return JSON.stringify(frontiers.map((id) => ({ peer: id.peer, counter: id.counter })));
@@ -799,30 +817,32 @@ function renderOp(doc: string, op: ConcreteOp): string {
 }
 
 function executeOp(
-  doc: { getContainerById(id: ContainerID): unknown },
+  doc: LoroDoc,
   op: ConcreteOp,
-  create: (type: ContainerType) => unknown,
+  runtime: RustReference,
 ): string | undefined {
   try {
-    const container = doc.getContainerById(op.target) as Record<
+    const container = doc.getContainerById(op.target) as unknown as Record<
       string,
       (...args: unknown[]) => unknown
     >;
-    const args = op.args.map((arg) => (isNewContainer(arg) ? create(arg.__new) : arg));
+    const args = op.args.map((arg) =>
+      isNewContainer(arg) ? createDetachedContainer(runtime, arg.__new) : arg,
+    );
     container[op.method]!(...args);
     return undefined;
   } catch (error) {
-    return String((error as Error)?.message ?? error);
+    return errorMessage(error);
   }
 }
 
 function sortedChanges(doc: LoroDoc): [string, { counter: number; length: number }[]][] {
-  return [...doc.getAllChanges().entries()].sort(([a], [b]) => (a < b ? -1 : 1));
+  return [...doc.getAllChanges().entries()].sort(([a], [b]) => compareStrings(a, b));
 }
 
 export interface RunOptions {
   readonly checks?: FuzzChecks;
-  readonly rust?: RustOracle | undefined;
+  readonly rust?: RustReference | undefined;
   /** Run every action on Rust peers too and compare after each action. */
   readonly lockstep?: boolean;
   /** Upper bound on versions checked out after the scenario. */
@@ -837,9 +857,9 @@ class Runner {
   readonly trace: string[] = [];
   readonly roots: typeof ROOTS;
   readonly checks: FuzzChecks;
-  readonly rust: RustOracle | undefined;
+  readonly rust: RustReference | undefined;
   readonly lockstep: boolean;
-  rustReplay: Mirrored<RustDoc> | undefined;
+  rustReplay: Mirrored | undefined;
 
   constructor(
     readonly scenario: Scenario,
@@ -851,7 +871,7 @@ class Runner {
     this.lockstep = options.lockstep === true && options.rust !== undefined;
     for (let index = 0; index < scenario.peers; index += 1) {
       const doc = this.newDoc(index + 1);
-      let rust: Mirrored<RustDoc> | undefined;
+      let rust: Mirrored | undefined;
       if (this.lockstep) {
         const rustDoc = this.newRustDoc()!;
         rustDoc.setPeerId(BigInt(index + 1));
@@ -879,24 +899,21 @@ class Runner {
     this.options.onTrace?.(line);
   }
 
-  newDoc(peer?: number): LoroDoc {
-    const doc = new LoroDoc();
+  #initDoc(doc: LoroDoc, peer?: number): LoroDoc {
     if (peer !== undefined) doc.setPeerId(peer);
     if (this.scenario.features.textStyle) doc.configTextStyle(TEXT_STYLES);
     return doc;
   }
 
-  newRustDoc(): RustDoc | undefined {
-    const doc = this.rust?.newDoc();
-    if (doc !== undefined && this.scenario.features.textStyle) {
-      doc.configTextStyle(TEXT_STYLES);
-    }
-    return doc;
+  newDoc(peer?: number): LoroDoc {
+    return this.#initDoc(new LoroDoc(), peer);
   }
 
-  subscribe(
-    target: Mirrored<{ subscribe(listener: (batch: LoroEventBatch) => void): unknown }>,
-  ): void {
+  newRustDoc(): LoroDoc | undefined {
+    return this.rust === undefined ? undefined : this.#initDoc(new this.rust.LoroDoc());
+  }
+
+  subscribe(target: Mirrored): void {
     target.doc.subscribe((batch) => {
       if (target.mirrorError !== undefined) return;
       try {
@@ -911,26 +928,18 @@ class Runner {
     return docValue(doc, this.withStyles);
   }
 
-  rustValue(doc: RustDoc): NormalizedValue {
-    return docValue(doc, this.withStyles);
-  }
-
-  checkMirror(
-    target: Mirrored<{ toJSON(): unknown }>,
-    label: string,
-    check = "event",
-  ): void {
+  checkMirror(target: Mirrored, label: string, check = "event"): void {
     if (!this.checks.events) return;
     if (this.options.validateHarness === true && !check.startsWith("rust")) return;
     if (target.mirrorError !== undefined) {
-      const message = String((target.mirrorError as Error).message ?? target.mirrorError);
+      const message = errorMessage(target.mirrorError);
       throw new FuzzMismatch(
         `${check}-invalid`,
         message.replace(/\d+(@\d+)?/g, "N"),
         `${label}: ${message}`,
       );
     }
-    const mirrored = normalizeJson(sortValue(target.mirror.toJSON(this.roots)));
+    const mirrored = normalizeJson(target.mirror.toJSON(this.roots));
     const actual = normalizeJson(target.doc.toJSON());
     assertSameValue(
       `${check}-mirror`,
@@ -944,11 +953,11 @@ class Runner {
   checkPeer(peer: Peer, label: string): void {
     this.checkMirror(peer, label);
     if (peer.rust === undefined) return;
-    this.rust!.flushEvents();
+    this.rust!.callPendingEvents();
     assertSameValue(
       "lockstep",
       this.value(peer.doc),
-      this.rustValue(peer.rust.doc),
+      this.value(peer.rust.doc),
       ` (${peer.name} vs Rust after ${label})`,
     );
     this.checkMirror(peer.rust, `Rust ${label}`, "rust-event");
@@ -956,148 +965,37 @@ class Runner {
 
   // -- local edits -----------------------------------------------------------
 
-  containers(doc: LoroDoc): ContainerLike[] {
-    const output: ContainerLike[] = [];
-    const queue: ContainerLike[] = [];
-    for (const root of this.roots) {
-      queue.push(doc.getContainerById(`cid:root-${root.name}:${root.type}`) as never);
-    }
+  containers(doc: LoroDoc): Container[] {
+    const output: Container[] = [];
+    const queue: Container[] = this.roots.map(
+      (root) => doc.getContainerById(`cid:root-${root.name}:${root.type}`)!,
+    );
     while (queue.length > 0 && output.length < 32) {
       const container = queue.shift()!;
       output.push(container);
-      const kind = container.kind();
-      if (kind === "Map") {
-        const map = container as unknown as LoroMap;
-        for (const key of map.keys().sort()) {
-          const child = map.get(key);
-          if (isContainerLike(child)) queue.push(child);
-        }
-      } else if (kind === "List" || kind === "MovableList") {
-        const list = container as unknown as LoroList;
-        for (let index = 0; index < list.length; index += 1) {
-          const child = list.get(index);
-          if (isContainerLike(child)) queue.push(child);
-        }
-      } else if (kind === "Tree" && this.scenario.features.nested) {
-        const tree = container as unknown as LoroTree;
-        const nodes = tree.getNodes().sort((a, b) => (a.id < b.id ? -1 : 1));
-        for (const node of nodes) queue.push(node.data as unknown as ContainerLike);
+      if (container.kind() === "Tree" && this.scenario.features.nested) {
+        const nodes = (container as LoroTree)
+          .getNodes()
+          .sort((a, b) => compareStrings(a.id, b.id));
+        for (const node of nodes) queue.push(node.data);
+      } else {
+        queue.push(...containerChildren(container));
       }
     }
     return output;
   }
 
   /** Resolves an abstract edit against `doc`; undefined when it is a no-op. */
-  concreteOp(
-    doc: LoroDoc,
-    action: Extract<Action, { kind: "op" }>,
-  ): ConcreteOp | undefined {
+  concreteOp(doc: LoroDoc, action: OpAction): ConcreteOp | undefined {
     const containers = this.containers(doc);
     const container = containers[action.target % containers.length]!;
-    const target = container.id;
     const features = this.scenario.features;
     const types = childContainerTypes(features);
     const childType: NewContainer = { __new: types[action.b % types.length]! };
-    const { a, b } = action;
-    switch (container.kind()) {
-      case "Map": {
-        const key = `k${a % 5}`;
-        const choice = action.op % 5;
-        if (choice === 0) return { target, method: "delete", args: [key] };
-        if (choice === 1 && features.nested) {
-          return { target, method: "setContainer", args: [key, childType] };
-        }
-        return { target, method: "set", args: [key, scalar(b)] };
-      }
-      case "List":
-      case "MovableList": {
-        const list = container as unknown as LoroMovableList;
-        const movable = container.kind() === "MovableList";
-        const length = list.length;
-        const choice = action.op % (movable ? 7 : 5);
-        if (length > 0 && (choice === 0 || choice === 1)) {
-          const pos = a % length;
-          const len = 1 + (b % Math.min(3, length - pos));
-          return { target, method: "delete", args: [pos, len] };
-        }
-        if (choice === 2 && features.nested) {
-          return {
-            target,
-            method: "insertContainer",
-            args: [a % (length + 1), childType],
-          };
-        }
-        if (movable && length > 0 && choice === 5) {
-          return { target, method: "move", args: [a % length, b % length] };
-        }
-        if (movable && length > 0 && choice === 6) {
-          return { target, method: "set", args: [a % length, scalar(b)] };
-        }
-        return { target, method: "insert", args: [a % (length + 1), scalar(b)] };
-      }
-      case "Text": {
-        const text = container as unknown as LoroText;
-        const length = text.length;
-        const choice = action.op % (features.textStyle ? 6 : 4);
-        if (length > 0 && choice === 0) {
-          const pos = safeTextPos(text, a % length);
-          const end = safeTextPos(text, Math.min(length, pos + 1 + (b % 4)));
-          return end > pos
-            ? { target, method: "delete", args: [pos, end - pos] }
-            : undefined;
-        }
-        if (length > 0 && choice >= 4) {
-          const start = safeTextPos(text, a % length);
-          const end = safeTextPos(text, Math.min(length, start + 1 + (b % 5)));
-          if (end <= start) return undefined;
-          const keys = Object.keys(TEXT_STYLES);
-          const key = keys[(b >>> 8) % keys.length]!;
-          if (choice === 4 || (b & 1) === 0) {
-            const value = (b >>> 12) % 3 === 0 ? null : (b >>> 12) % 5;
-            return { target, method: "mark", args: [{ start, end }, key, value] };
-          }
-          return { target, method: "unmark", args: [{ start, end }, key] };
-        }
-        return {
-          target,
-          method: "insert",
-          args: [safeTextPos(text, a % (length + 1)), textPiece(b)],
-        };
-      }
-      case "Counter":
-        return { target, method: "increment", args: [(a % 9) - 4 || 5] };
-      case "Tree": {
-        const tree = container as unknown as LoroTree;
-        const nodes = tree.getNodes().sort((x, y) => (x.id < y.id ? -1 : 1));
-        const choice = action.op % 6;
-        const childCount = (parent: TreeID | undefined): number =>
-          parent === undefined
-            ? tree.roots().length
-            : tree.getNodeByID(parent)!.children().length;
-        if (nodes.length > 0 && choice === 0) {
-          return { target, method: "delete", args: [nodes[a % nodes.length]!.id] };
-        }
-        const parentIndex = b % (nodes.length + 1);
-        const parent = parentIndex === nodes.length ? undefined : nodes[parentIndex]!.id;
-        if (nodes.length > 0 && (choice === 1 || choice === 2)) {
-          const node = nodes[a % nodes.length]!.id;
-          const siblings = childCount(parent);
-          const current = tree.getNodeByID(node)!;
-          const sameParent = current.parent()?.id === parent;
-          const position = (b >>> 8) % (sameParent ? siblings : siblings + 1);
-          return { target, method: "move", args: [node, parent, position] };
-        }
-        return {
-          target,
-          method: "createNode",
-          args: [parent, (a >>> 4) % (childCount(parent) + 1)],
-        };
-      }
-    }
-    return undefined;
+    return OP_BUILDERS[container.kind()](container, action, features, childType);
   }
 
-  applyOp(index: number, action: Extract<Action, { kind: "op" }>): void {
+  applyOp(index: number, action: OpAction): void {
     const peer = this.peers[action.peer]!;
     if (peer.doc.isDetached()) {
       this.log(`${peer.name}.attach();`);
@@ -1108,12 +1006,10 @@ class Runner {
     const op = this.concreteOp(peer.doc, action);
     if (op !== undefined) {
       this.log(renderOp(peer.name, op));
-      const error = executeOp(peer.doc, op, newDetached);
+      const error = executeOp(peer.doc, op, loroJs);
       if (error !== undefined) this.log(`// throws: ${error}`);
       if (peer.rust !== undefined) {
-        const rustError = executeOp(peer.rust.doc, op, (type) =>
-          this.rust!.newContainer(type),
-        );
+        const rustError = executeOp(peer.rust.doc, op, this.rust!);
         if ((error === undefined) !== (rustError === undefined)) {
           throw new FuzzMismatch(
             "lockstep-throws",
@@ -1162,49 +1058,42 @@ class Runner {
       peer.doc.commit();
       peer.rust?.doc.commit();
     }
-    const rustFrom = from.rust?.doc;
-    const rustTo = to.rust?.doc;
-    switch (action.mode) {
-      case "update":
-        this.log(
-          `${to.name}.import(${from.name}.export({ mode: "update", from: ${to.name}.oplogVersion() }));`,
-        );
-        to.doc.import(from.doc.export({ mode: "update", from: to.doc.oplogVersion() }));
-        rustTo?.import(rustFrom!.export({ mode: "update", from: rustTo.oplogVersion() }));
-        break;
-      case "full":
-        this.log(`${to.name}.import(${from.name}.export({ mode: "update" }));`);
-        to.doc.import(from.doc.export({ mode: "update" }));
-        rustTo?.import(rustFrom!.export({ mode: "update" }));
-        break;
-      case "snapshot":
-        this.log(`${to.name}.import(${from.name}.export({ mode: "snapshot" }));`);
-        to.doc.import(from.doc.export({ mode: "snapshot" }));
-        rustTo?.import(rustFrom!.export({ mode: "snapshot" }));
-        break;
-      case "shuffled":
-      case "batch": {
-        const spans = this.missingSpans(from.doc, to.doc.oplogVersion());
-        shuffle(spans, new Random(action.r));
-        const exportSpan = (span: { id: OpId; len: number }): string =>
-          `${from.name}.export({ mode: "updates-in-range", spans: [${JSON.stringify(span)}] })`;
-        if (action.mode === "batch") {
-          this.log(`${to.name}.importBatch([${spans.map(exportSpan).join(", ")}]);`);
-        } else {
-          for (const span of spans) this.log(`${to.name}.import(${exportSpan(span)});`);
-        }
-        const blobs = (doc: { export(mode: unknown): Uint8Array }): Uint8Array[] =>
-          spans.map((span) => doc.export({ mode: "updates-in-range", spans: [span] }));
-        if (action.mode === "batch") {
-          to.doc.importBatch(blobs(from.doc));
-          rustTo?.importBatch(blobs(rustFrom!));
-        } else {
-          for (const blob of blobs(from.doc)) to.doc.import(blob);
-          if (rustTo !== undefined)
-            for (const blob of blobs(rustFrom!)) rustTo.import(blob);
-        }
-        break;
+    const transfer = (run: (src: LoroDoc, dst: LoroDoc) => void): void => {
+      run(from.doc, to.doc);
+      if (from.rust !== undefined && to.rust !== undefined) {
+        run(from.rust.doc, to.rust.doc);
       }
+    };
+    if (action.mode === "shuffled" || action.mode === "batch") {
+      const spans = this.missingSpans(from.doc, to.doc.oplogVersion());
+      shuffle(spans, new Random(action.r));
+      const exportSpan = (span: { id: OpId; len: number }): string =>
+        `${from.name}.export({ mode: "updates-in-range", spans: [${JSON.stringify(span)}] })`;
+      if (action.mode === "batch") {
+        this.log(`${to.name}.importBatch([${spans.map(exportSpan).join(", ")}]);`);
+      } else {
+        for (const span of spans) this.log(`${to.name}.import(${exportSpan(span)});`);
+      }
+      transfer((src, dst) => {
+        const blobs = spans.map((span) =>
+          src.export({ mode: "updates-in-range", spans: [span] }),
+        );
+        if (action.mode === "batch") dst.importBatch(blobs);
+        else for (const blob of blobs) dst.import(blob);
+      });
+    } else {
+      const modeExpr =
+        action.mode === "update"
+          ? `{ mode: "update", from: ${to.name}.oplogVersion() }`
+          : `{ mode: ${JSON.stringify(action.mode === "full" ? "update" : "snapshot")} }`;
+      this.log(`${to.name}.import(${from.name}.export(${modeExpr}));`);
+      transfer((src, dst) => {
+        const mode: ExportMode =
+          action.mode === "update"
+            ? { mode: "update", from: dst.oplogVersion() }
+            : { mode: action.mode === "full" ? "update" : "snapshot" };
+        dst.import(src.export(mode));
+      });
     }
     this.checkPeer(to, `import in action ${index}`);
   }
@@ -1310,7 +1199,7 @@ class Runner {
     }
 
     const updates = base.export({ mode: "update" });
-    const replay: Mirrored<LoroDoc> = {
+    const replay: Mirrored = {
       doc: this.newDoc(),
       mirror: new EventMirror(),
       mirrorError: undefined,
@@ -1330,11 +1219,11 @@ class Runner {
         this.subscribe(this.rustReplay);
       }
       rust.import(updates);
-      this.rust!.flushEvents();
+      this.rust!.callPendingEvents();
       assertSameValue(
         "rust-replay",
         replayValue,
-        this.rustValue(rust),
+        this.value(rust),
         " (loro-js replay vs Rust replay)",
       );
     }
@@ -1365,7 +1254,7 @@ class Runner {
     }
     if (this.checks.snapshot) {
       // Events are not mirrored here: the mirror would need the imported state as its base.
-      const snapshot: Mirrored<LoroDoc> = {
+      const snapshot: Mirrored = {
         doc: this.newDoc(),
         mirror: new EventMirror(),
         mirrorError: undefined,
@@ -1403,11 +1292,31 @@ class Runner {
     return versions;
   }
 
+  #tryCheckout(
+    doc: LoroDoc,
+    label: string,
+    frontiers: Frontiers,
+    throwCheck: string,
+    throwContext = "",
+  ): void {
+    this.log(`${label}.checkout(${frontiersLiteral(frontiers)});`);
+    try {
+      doc.checkout(frontiers);
+    } catch (error) {
+      const message = errorMessage(error);
+      throw new FuzzMismatch(
+        throwCheck,
+        normalizeMessage(message),
+        `${label}.checkout(${frontiersLiteral(frontiers)}) threw${throwContext}: ${message}`,
+      );
+    }
+  }
+
   checkoutEverywhere(
     label: string,
-    target: Mirrored<LoroDoc>,
+    target: Mirrored,
     versions: readonly Frontiers[],
-    rust: RustDoc | undefined,
+    rust: LoroDoc | undefined,
     mirrored = true,
   ): void {
     const base = this.peers[0]!.doc;
@@ -1415,26 +1324,17 @@ class Runner {
     shuffle(order, new Random(this.scenario.seed ^ 0x68e3_1da4));
     for (const frontiers of order) {
       const context = ` (${label}.checkout(${frontiersLiteral(frontiers)}))`;
-      this.log(`${label}.checkout(${frontiersLiteral(frontiers)});`);
-      try {
-        target.doc.checkout(frontiers);
-      } catch (error) {
-        const message = String((error as Error).message);
-        throw new FuzzMismatch(
-          `checkout-throws:${label}`,
-          normalizeMessage(message),
-          `${label}.checkout(${frontiersLiteral(frontiers)}) threw: ${message}`,
-        );
-      }
-      if (mirrored)
+      this.#tryCheckout(target.doc, label, frontiers, `checkout-throws:${label}`);
+      if (mirrored) {
         this.checkMirror(target, `${label} checkout ${frontiersLiteral(frontiers)}`);
+      }
       const expected = this.value(this.replayAt(base, frontiers));
       assertSameValue(`checkout:${label}`, this.value(target.doc), expected, context);
       if (rust !== undefined) {
         rust.checkout(frontiers);
-        assertSameValue("rust-checkout", expected, this.rustValue(rust), context);
+        assertSameValue("rust-checkout", expected, this.value(rust), context);
         if (this.rustReplay?.doc === rust) {
-          this.rust!.flushEvents();
+          this.rust!.callPendingEvents();
           this.checkMirror(this.rustReplay, `Rust ${label} checkout`, "rust-event");
         }
       }
@@ -1467,8 +1367,8 @@ class Runner {
         rustRoot.import(rustFull.export({ mode: "shallow-snapshot", frontiers: root }));
         const roots = [shallow, rustRoot].map((doc) =>
           frontiersLiteral(
-            [...doc.shallowSinceFrontiers()].sort((a, b) =>
-              a.peer === b.peer ? a.counter - b.counter : a.peer < b.peer ? -1 : 1,
+            [...doc.shallowSinceFrontiers()].sort(
+              (a, b) => compareStrings(a.peer, b.peer) || a.counter - b.counter,
             ),
           ),
         );
@@ -1481,7 +1381,7 @@ class Runner {
         }
         assertSameValue(
           "rust-imports-ts-shallow",
-          this.rustValue(rustShallow),
+          this.value(rustShallow),
           latest,
           context,
         );
@@ -1494,22 +1394,16 @@ class Runner {
       for (const frontiers of versions) {
         const order = since.compare(base.frontiersToVV(frontiers));
         if (order !== -1 && order !== 0) continue;
-        this.log(`shallow.checkout(${frontiersLiteral(frontiers)});`);
-        let actual: NormalizedValue;
-        try {
-          shallow.checkout(frontiers);
-          actual = this.value(shallow);
-        } catch (error) {
-          const message = String((error as Error).message);
-          throw new FuzzMismatch(
-            "shallow-checkout-throws",
-            normalizeMessage(message),
-            `shallow.checkout(${frontiersLiteral(frontiers)}) threw${context}: ${message}`,
-          );
-        }
+        this.#tryCheckout(
+          shallow,
+          "shallow",
+          frontiers,
+          "shallow-checkout-throws",
+          context,
+        );
         assertSameValue(
           "shallow-checkout",
-          actual,
+          this.value(shallow),
           this.value(this.replayAt(base, frontiers)),
           `${context} checkout ${frontiersLiteral(frontiers)}`,
         );
@@ -1579,7 +1473,7 @@ export function runScenario(
     const kind = phase.replace(/#\d+$/, "");
     return {
       check: `throws:${kind}`,
-      signature: `throws:${kind}:${normalizeMessage((error as Error)?.message ?? String(error))}`,
+      signature: `throws:${kind}:${normalizeMessage(errorMessage(error))}`,
       message: `${phase} threw: ${message}`,
       trace: runner.trace,
     };
@@ -1596,32 +1490,18 @@ export function minimizeScenario(
   options: RunOptions = {},
   budget = 4_000,
 ): Scenario {
-  let current = scenario;
   let runs = 0;
   const fails = (candidate: Scenario): boolean => {
+    if (runs >= budget) return false;
     runs += 1;
     return (
       runScenario(candidate, { ...options, onTrace: undefined })?.signature === signature
     );
   };
-  let chunk = Math.max(1, Math.floor(current.actions.length / 2));
-  while (chunk >= 1 && runs < budget) {
-    let removed = false;
-    for (let start = 0; start < current.actions.length && runs < budget; ) {
-      const actions = [
-        ...current.actions.slice(0, start),
-        ...current.actions.slice(start + chunk),
-      ];
-      const candidate = { ...current, actions };
-      if (actions.length < current.actions.length && fails(candidate)) {
-        current = candidate;
-        removed = true;
-      } else {
-        start += chunk;
-      }
-    }
-    if (!removed) chunk = Math.floor(chunk / 2);
-  }
+  let current: Scenario = {
+    ...scenario,
+    actions: shrinkArray(scenario.actions, (actions) => fails({ ...scenario, actions })),
+  };
   // Fewer peers make the reproduction easier to read.
   for (let peers = 2; peers < current.peers && runs < budget; peers += 1) {
     const actions = current.actions.filter((action) =>

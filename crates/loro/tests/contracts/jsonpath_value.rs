@@ -1,24 +1,12 @@
 #![cfg(feature = "jsonpath")]
 
+use crate::common::{deep_json, peer, results_json};
 use loro::{
     ContainerTrait, ExportMode, Index, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroText,
-    ToJson, TreeParentId, ValueOrContainer,
+    ToJson, TreeParentId,
 };
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
-
-fn results_json(results: &[ValueOrContainer]) -> Value {
-    Value::Array(
-        results
-            .iter()
-            .map(|value| value.get_deep_value().to_json_value())
-            .collect(),
-    )
-}
+use serde_json::json;
 
 #[test]
 fn jsonpath_prefers_non_empty_root_when_same_name_has_empty_container() -> anyhow::Result<()> {
@@ -31,31 +19,25 @@ fn jsonpath_prefers_non_empty_root_when_same_name_has_empty_container() -> anyho
     doc.commit();
 
     let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
-    assert_eq!(
-        results_json(&restored.jsonpath("$.items")?),
-        json!([[{ "id": "a", "value": 1 }]])
-    );
-    assert_eq!(
-        results_json(&restored.jsonpath("$.items[0].id")?),
-        json!(["a"])
-    );
-    assert_eq!(
-        results_json(&restored.jsonpath("$.*")?),
-        json!([[{ "id": "a", "value": 1 }]])
-    );
+    for (query, expected) in [
+        ("$.items", json!([[{ "id": "a", "value": 1 }]])),
+        ("$.items[0].id", json!(["a"])),
+        ("$.*", json!([[{ "id": "a", "value": 1 }]])),
+    ] {
+        assert_eq!(results_json(restored.jsonpath(query)?), expected, "{query}");
+    }
 
     Ok(())
 }
 
 fn build_doc() -> anyhow::Result<LoroDoc> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(11)?;
+    let doc = peer(11);
 
     let workspace = doc.get_map("workspace");
     workspace.insert("title", "Spec")?;
-
-    let body = workspace.insert_container("body", LoroText::new())?;
-    body.insert(0, "Hello world")?;
+    workspace
+        .insert_container("body", LoroText::new())?
+        .insert(0, "Hello world")?;
 
     let tasks = workspace.insert_container("tasks", LoroList::new())?;
     let first_task = tasks.insert_container(0, LoroMap::new())?;
@@ -64,9 +46,9 @@ fn build_doc() -> anyhow::Result<LoroDoc> {
     tasks.insert(1, "loose note")?;
 
     let order = workspace.insert_container("order", LoroMovableList::new())?;
-    order.push("todo")?;
-    order.push("doing")?;
-    order.push("done")?;
+    for item in ["todo", "doing", "done"] {
+        order.push(item)?;
+    }
     order.mov(2, 1)?;
 
     let outline = doc.get_tree("outline");
@@ -80,11 +62,7 @@ fn build_doc() -> anyhow::Result<LoroDoc> {
     Ok(doc)
 }
 
-#[test]
-fn jsonpath_returns_container_and_value_nodes_for_nested_state() -> anyhow::Result<()> {
-    let doc = build_doc()?;
-    let expected = deep_json(&doc);
-
+fn assert_body_and_task(doc: &LoroDoc) -> anyhow::Result<()> {
     let body = doc.jsonpath("$.workspace.body")?;
     assert_eq!(body.len(), 1);
     let body_container = body[0]
@@ -118,34 +96,10 @@ fn jsonpath_returns_container_and_value_nodes_for_nested_state() -> anyhow::Resu
             .map(|(_, index)| index),
         Some(&Index::Seq(0))
     );
+    Ok(())
+}
 
-    let task_title = doc.jsonpath("$.workspace.tasks[0].title")?;
-    assert_eq!(results_json(&task_title), json!(["draft"]));
-    assert!(task_title[0].as_value().is_some());
-
-    let movable = doc.jsonpath("$.workspace.order[1]")?;
-    assert_eq!(results_json(&movable), json!(["done"]));
-    assert!(movable[0].as_value().is_some());
-
-    assert_eq!(
-        doc.get_by_path(&[Index::Key("workspace".into()), Index::Key("body".into()),])
-            .expect("body should resolve by path")
-            .get_deep_value()
-            .to_json_value(),
-        json!("Hello world")
-    );
-    assert_eq!(
-        doc.get_by_path(&[
-            Index::Key("workspace".into()),
-            Index::Key("tasks".into()),
-            Index::Seq(0),
-            Index::Key("title".into()),
-        ])
-        .expect("nested task title should resolve by path")
-        .get_deep_value()
-        .to_json_value(),
-        json!("draft")
-    );
+fn assert_outline_titles(doc: &LoroDoc) {
     assert_eq!(
         doc.get_by_path(&[
             Index::Key("outline".into()),
@@ -169,15 +123,52 @@ fn jsonpath_returns_container_and_value_nodes_for_nested_state() -> anyhow::Resu
         .to_json_value(),
         json!("Child")
     );
+}
+
+#[test]
+fn jsonpath_returns_container_and_value_nodes_for_nested_state() -> anyhow::Result<()> {
+    let doc = build_doc()?;
+    let expected = deep_json(&doc);
+
+    assert_body_and_task(&doc)?;
+
+    let task_title = doc.jsonpath("$.workspace.tasks[0].title")?;
+    assert_eq!(results_json(&task_title), json!(["draft"]));
+    assert!(task_title[0].as_value().is_some());
+
+    let movable = doc.jsonpath("$.workspace.order[1]")?;
+    assert_eq!(results_json(&movable), json!(["done"]));
+    assert!(movable[0].as_value().is_some());
+
+    assert_eq!(
+        doc.get_by_path(&[Index::Key("workspace".into()), Index::Key("body".into())])
+            .expect("body should resolve by path")
+            .get_deep_value()
+            .to_json_value(),
+        json!("Hello world")
+    );
+    assert_eq!(
+        doc.get_by_path(&[
+            Index::Key("workspace".into()),
+            Index::Key("tasks".into()),
+            Index::Seq(0),
+            Index::Key("title".into()),
+        ])
+        .expect("nested task title should resolve by path")
+        .get_deep_value()
+        .to_json_value(),
+        json!("draft")
+    );
+    assert_outline_titles(&doc);
 
     let snapshot = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     assert_eq!(deep_json(&snapshot), expected);
     assert_eq!(
-        results_json(&snapshot.jsonpath("$.workspace.tasks[0].title")?),
+        results_json(snapshot.jsonpath("$.workspace.tasks[0].title")?),
         json!(["draft"])
     );
     assert_eq!(
-        results_json(&snapshot.jsonpath("$.workspace.order[1]")?),
+        results_json(snapshot.jsonpath("$.workspace.order[1]")?),
         json!(["done"])
     );
     assert!(snapshot
@@ -190,11 +181,11 @@ fn jsonpath_returns_container_and_value_nodes_for_nested_state() -> anyhow::Resu
     replica.import(&doc.export(ExportMode::all_updates())?)?;
     assert_eq!(deep_json(&replica), expected);
     assert_eq!(
-        results_json(&replica.jsonpath("$.workspace.body")?),
+        results_json(replica.jsonpath("$.workspace.body")?),
         json!(["Hello world"])
     );
     assert_eq!(
-        results_json(&replica.jsonpath("$.workspace.tasks[0].title")?),
+        results_json(replica.jsonpath("$.workspace.tasks[0].title")?),
         json!(["draft"])
     );
     assert_eq!(
@@ -217,61 +208,10 @@ fn jsonpath_returns_container_and_value_nodes_for_nested_state() -> anyhow::Resu
 #[test]
 fn path_queries_keep_tree_and_nested_container_contracts_after_roundtrip() -> anyhow::Result<()> {
     let doc = build_doc()?;
-    let snapshot = doc.export(ExportMode::Snapshot)?;
-    let restored = LoroDoc::from_snapshot(&snapshot)?;
+    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
 
-    let restored_body = restored.jsonpath("$.workspace.body")?;
-    let restored_task = restored.jsonpath("$.workspace.tasks[0]")?;
-
-    assert_eq!(
-        restored_body[0].get_deep_value().to_json_value(),
-        json!("Hello world")
-    );
-    assert_eq!(
-        restored_task[0].get_deep_value().to_json_value(),
-        json!({"done": false, "title": "draft"})
-    );
-
-    let restored_body_path = restored
-        .get_path_to_container(&restored_body[0].as_container().unwrap().id())
-        .expect("restored body should still be attached");
-    assert_eq!(
-        restored_body_path.last().map(|(_, index)| index),
-        Some(&Index::Key("body".into()))
-    );
-
-    let restored_task_path = restored
-        .get_path_to_container(&restored_task[0].as_container().unwrap().id())
-        .expect("restored task should still be attached");
-    assert_eq!(
-        restored_task_path.last().map(|(_, index)| index),
-        Some(&Index::Seq(0))
-    );
-
-    let tree_root_title = restored
-        .get_by_path(&[
-            Index::Key("outline".into()),
-            Index::Seq(0),
-            Index::Key("title".into()),
-        ])
-        .expect("tree root title should resolve after snapshot");
-    assert_eq!(
-        tree_root_title.get_deep_value().to_json_value(),
-        json!("Root")
-    );
-
-    let tree_child_title = restored
-        .get_by_path(&[
-            Index::Key("outline".into()),
-            Index::Seq(0),
-            Index::Seq(0),
-            Index::Key("title".into()),
-        ])
-        .expect("tree child title should resolve after snapshot");
-    assert_eq!(
-        tree_child_title.get_deep_value().to_json_value(),
-        json!("Child")
-    );
+    assert_body_and_task(&restored)?;
+    assert_outline_titles(&restored);
 
     Ok(())
 }

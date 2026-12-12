@@ -1,13 +1,10 @@
+use crate::common::{deep_json, expect_movable_list, peer};
 use loro::{
     ContainerTrait, ExportMode, Index, LoroDoc, LoroMovableList, LoroResult, LoroText, LoroTree,
     ToJson, TreeParentId,
 };
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
 
 fn assert_path_json(doc: &LoroDoc, path: &[Index], expected: Value) {
     let value = doc.get_by_path(path).expect("path should resolve");
@@ -16,8 +13,7 @@ fn assert_path_json(doc: &LoroDoc, path: &[Index], expected: Value) {
 
 #[test]
 fn tree_nested_in_map_survives_path_snapshot_and_import() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(11)?;
+    let doc = peer(11);
 
     let workspace = doc.get_map("workspace");
     let outline = workspace.insert_container("outline", LoroTree::new())?;
@@ -38,9 +34,9 @@ fn tree_nested_in_map_survives_path_snapshot_and_import() -> LoroResult<()> {
     history.push("grow")?;
     history.mov(0, 1)?;
 
-    agenda.push("draft")?;
-    agenda.push("review")?;
-    agenda.push("ship")?;
+    for item in ["draft", "review", "ship"] {
+        agenda.push(item)?;
+    }
     doc.commit();
 
     let expected_v1 = deep_json(&doc);
@@ -52,17 +48,14 @@ fn tree_nested_in_map_survives_path_snapshot_and_import() -> LoroResult<()> {
         history.get_deep_value().to_json_value(),
         json!(["grow", "born"])
     );
-    assert_path_json(
-        &doc,
-        &[
-            Index::Key("workspace".into()),
-            Index::Key("outline".into()),
-            Index::Seq(0),
-            Index::Key("history".into()),
-            Index::Seq(0),
-        ],
-        json!("grow"),
-    );
+    let history_path_idx = [
+        Index::Key("workspace".into()),
+        Index::Key("outline".into()),
+        Index::Seq(0),
+        Index::Key("history".into()),
+        Index::Seq(0),
+    ];
+    assert_path_json(&doc, &history_path_idx, json!("grow"));
     assert_eq!(
         doc.get_by_str_path("workspace/outline/0/history/0")
             .expect("string path should resolve")
@@ -82,17 +75,7 @@ fn tree_nested_in_map_survives_path_snapshot_and_import() -> LoroResult<()> {
 
     let restored = LoroDoc::from_snapshot(&snapshot_v1)?;
     assert_eq!(deep_json(&restored), expected_v1);
-    assert_path_json(
-        &restored,
-        &[
-            Index::Key("workspace".into()),
-            Index::Key("outline".into()),
-            Index::Seq(0),
-            Index::Key("history".into()),
-            Index::Seq(0),
-        ],
-        json!("grow"),
-    );
+    assert_path_json(&restored, &history_path_idx, json!("grow"));
 
     outline.mov_before(child_b, child_a)?;
     outline.delete(child_a)?;
@@ -101,21 +84,9 @@ fn tree_nested_in_map_survives_path_snapshot_and_import() -> LoroResult<()> {
     doc.commit();
 
     let expected_v2 = deep_json(&doc);
-    let snapshot_v2 = doc.export(ExportMode::Snapshot)?;
-
-    let restored_v2 = LoroDoc::from_snapshot(&snapshot_v2)?;
+    let restored_v2 = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     assert_eq!(deep_json(&restored_v2), expected_v2);
-    assert_path_json(
-        &restored_v2,
-        &[
-            Index::Key("workspace".into()),
-            Index::Key("outline".into()),
-            Index::Seq(0),
-            Index::Key("history".into()),
-            Index::Seq(0),
-        ],
-        json!("grow"),
-    );
+    assert_path_json(&restored_v2, &history_path_idx, json!("grow"));
 
     assert_eq!(outline.children(TreeParentId::Root).unwrap(), vec![root]);
     assert_eq!(outline.children(root).unwrap(), vec![child_b]);
@@ -130,49 +101,30 @@ fn tree_nested_in_map_survives_path_snapshot_and_import() -> LoroResult<()> {
 
 #[test]
 fn movable_list_converges_after_sync_and_roundtrips_through_paths() -> LoroResult<()> {
-    let base = LoroDoc::new();
-    base.set_peer_id(21)?;
-    let board = base.get_map("board");
-    let tasks = board.insert_container("tasks", LoroMovableList::new())?;
-    tasks.insert(0, "draft")?;
-    tasks.insert(1, "review")?;
-    tasks.insert(2, "ship")?;
-    let note = tasks.push_container(LoroText::new())?;
-    note.insert(0, "notes")?;
+    let base = peer(21);
+    let tasks = base
+        .get_map("board")
+        .insert_container("tasks", LoroMovableList::new())?;
+    for (idx, item) in ["draft", "review", "ship"].into_iter().enumerate() {
+        tasks.insert(idx, item)?;
+    }
+    tasks.push_container(LoroText::new())?.insert(0, "notes")?;
     base.commit();
 
     let base_updates = base.export(ExportMode::all_updates())?;
     let base_vv = base.oplog_vv();
 
-    let a = LoroDoc::new();
-    a.set_peer_id(22)?;
+    let a = peer(22);
     a.import(&base_updates)?;
-    let b = LoroDoc::new();
-    b.set_peer_id(23)?;
+    let b = peer(23);
     b.import(&base_updates)?;
 
-    let a_tasks = LoroMovableList::try_from_container(
-        a.get_map("board")
-            .get("tasks")
-            .expect("tasks should exist")
-            .into_container()
-            .expect("tasks should be a container"),
-    )
-    .expect("tasks should be a movable list");
-    a_tasks.mov(2, 0)?;
+    expect_movable_list(a.get_map("board").get("tasks").unwrap()).mov(2, 0)?;
     a.get_map("board").insert("status", "ready")?;
     a.commit();
     let a_update = a.export(ExportMode::updates(&base_vv))?;
 
-    let b_tasks = LoroMovableList::try_from_container(
-        b.get_map("board")
-            .get("tasks")
-            .expect("tasks should exist")
-            .into_container()
-            .expect("tasks should be a container"),
-    )
-    .expect("tasks should be a movable list");
-    b_tasks.push("deploy")?;
+    expect_movable_list(b.get_map("board").get("tasks").unwrap()).push("deploy")?;
     b.get_map("board").insert("priority", "p1")?;
     b.commit();
     let b_update = b.export(ExportMode::updates(&base_vv))?;
@@ -191,35 +143,24 @@ fn movable_list_converges_after_sync_and_roundtrips_through_paths() -> LoroResul
         })
     );
 
-    let batch = LoroDoc::new();
-    batch.set_peer_id(24)?;
+    let batch = peer(24);
     let status = batch.import_batch(&[a_update, b_update, base_updates])?;
     assert!(status.pending.is_none());
     assert_eq!(deep_json(&batch), deep_json(&a));
-    assert_eq!(
-        batch
-            .get_by_str_path("board/tasks/0")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("ship")
-    );
-    assert_eq!(
-        batch
-            .get_by_str_path("board/tasks/3")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("notes")
-    );
-    assert_eq!(
-        batch
-            .get_by_str_path("board/tasks/4")
-            .unwrap()
-            .get_deep_value()
-            .to_json_value(),
-        json!("deploy")
-    );
+    for (path, expected) in [
+        ("board/tasks/0", json!("ship")),
+        ("board/tasks/3", json!("notes")),
+        ("board/tasks/4", json!("deploy")),
+    ] {
+        assert_eq!(
+            batch
+                .get_by_str_path(path)
+                .unwrap()
+                .get_deep_value()
+                .to_json_value(),
+            expected
+        );
+    }
 
     Ok(())
 }

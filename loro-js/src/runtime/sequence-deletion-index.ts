@@ -1,3 +1,4 @@
+import { getOrCreate, normalizeIdRuns } from "./internal";
 import { OrderedIndex } from "./ordered-index";
 import type { SequenceId, SequenceIdRun } from "./sequence-index";
 
@@ -40,50 +41,31 @@ export class SequenceDeletionIndex {
       length,
       direction,
     };
-    const targets = this.#targets(targetStart.peer);
-    const targetEnd = targetStart.counter + length;
-    this.#ensureBoundary(targets, targetStart.counter);
-    this.#ensureBoundary(targets, targetEnd);
-    const existing: TargetSegment[] = [];
-    targets.forEachFrom(
-      { start: targetStart.counter, end: targetStart.counter, mappings: [] },
+    upsertSegmentRange(
+      this.#targets(targetStart.peer),
+      targetStart.counter,
+      targetStart.counter + length,
+      (start, end) => ({ start, end, mappings: [] }),
+      splitTargetSegment,
       (segment) => {
-        if (segment.start >= targetEnd) return false;
-        existing.push(segment);
+        addMapping(segment.mappings, mapping);
       },
     );
-    let cursor = targetStart.counter;
-    for (const segment of existing) {
-      if (cursor < segment.start) {
-        targets.add({ start: cursor, end: segment.start, mappings: [mapping] });
-      }
-      addMapping(segment.mappings, mapping);
-      cursor = segment.end;
-    }
-    if (cursor < targetEnd) {
-      targets.add({ start: cursor, end: targetEnd, mappings: [mapping] });
-    }
-
     this.#operations(deleteStart.peer).add({ ...mapping, serial: this.#serial++ });
   }
 
   deletionIdsAt(target: SequenceId): SequenceId[] {
     const segment = this.#targetSegmentAt(target);
-    if (segment === undefined) return [];
-    return segment.mappings.map((mapping) => ({
-      peer: mapping.deletePeer,
-      counter: deleteCounterAt(mapping, target.counter),
-    }));
+    return segment === undefined
+      ? []
+      : segment.mappings.map((mapping) => deletionIdAt(mapping, target.counter));
   }
 
   someDeletion(target: SequenceId, predicate: (id: SequenceId) => boolean): boolean {
     const segment = this.#targetSegmentAt(target);
     return (
       segment?.mappings.some((mapping) =>
-        predicate({
-          peer: mapping.deletePeer,
-          counter: deleteCounterAt(mapping, target.counter),
-        }),
+        predicate(deletionIdAt(mapping, target.counter)),
       ) ?? false
     );
   }
@@ -92,10 +74,7 @@ export class SequenceDeletionIndex {
     const segment = this.#targetSegmentAt(target);
     return (
       segment?.mappings.every((mapping) =>
-        predicate({
-          peer: mapping.deletePeer,
-          counter: deleteCounterAt(mapping, target.counter),
-        }),
+        predicate(deletionIdAt(mapping, target.counter)),
       ) ?? true
     );
   }
@@ -126,7 +105,7 @@ export class SequenceDeletionIndex {
         length: overlapEnd - overlapStart,
       });
     }
-    return normalizeRuns(selected);
+    return normalizeIdRuns(selected);
   }
 
   hasDeletionAt(
@@ -167,24 +146,23 @@ export class SequenceDeletionIndex {
   }
 
   #targets(peer: bigint): OrderedIndex<TargetSegment> {
-    let targets = this.#targetsByPeer.get(peer);
-    if (targets === undefined) {
-      targets = new OrderedIndex((left, right) => left.start - right.start);
-      this.#targetsByPeer.set(peer, targets);
-    }
-    return targets;
+    return getOrCreate(
+      this.#targetsByPeer,
+      peer,
+      () => new OrderedIndex((left, right) => left.start - right.start),
+    );
   }
 
   #operations(peer: bigint): OrderedIndex<OperationRun> {
-    let operations = this.#operationsByPeer.get(peer);
-    if (operations === undefined) {
-      operations = new OrderedIndex(
-        (left, right) =>
-          left.deleteStart - right.deleteStart || left.serial - right.serial,
-      );
-      this.#operationsByPeer.set(peer, operations);
-    }
-    return operations;
+    return getOrCreate(
+      this.#operationsByPeer,
+      peer,
+      () =>
+        new OrderedIndex(
+          (left, right) =>
+            left.deleteStart - right.deleteStart || left.serial - right.serial,
+        ),
+    );
   }
 
   #targetSegmentAt(target: SequenceId): TargetSegment | undefined {
@@ -195,22 +173,81 @@ export class SequenceDeletionIndex {
     const segment = targets.at(index);
     return segment !== undefined && target.counter < segment.end ? segment : undefined;
   }
+}
 
-  #ensureBoundary(targets: OrderedIndex<TargetSegment>, counter: number): void {
-    const index = targets._lowerBoundBy((segment) => segment.start - counter);
-    if (targets.at(index)?.start === counter) return;
-    const previous = targets.at(index - 1);
-    if (previous === undefined || counter >= previous.end) return;
-    targets.delete(previous);
-    const right = {
-      start: counter,
-      end: previous.end,
-      mappings: [...previous.mappings],
-    };
-    previous.end = counter;
-    targets.add(previous);
-    targets.add(right);
+export function ensureSegmentBoundary<T extends { start: number; end: number }>(
+  segments: OrderedIndex<T>,
+  counter: number,
+  split: (segment: T, counter: number) => T,
+): void {
+  const index = segments._lowerBoundBy((segment) => segment.start - counter);
+  if (segments.at(index)?.start === counter) return;
+  const previous = segments.at(index - 1);
+  if (previous === undefined || counter >= previous.end) return;
+  segments.delete(previous);
+  const right = split(previous, counter);
+  previous.end = counter;
+  segments.add(previous);
+  segments.add(right);
+}
+
+export function upsertSegmentRange<T extends { start: number; end: number }>(
+  segments: OrderedIndex<T>,
+  start: number,
+  end: number,
+  create: (start: number, end: number) => T,
+  split: (segment: T, counter: number) => T,
+  apply: (segment: T) => void,
+): void {
+  ensureSegmentBoundary(segments, start, split);
+  ensureSegmentBoundary(segments, end, split);
+  const existing: T[] = [];
+  segments.forEachFrom(create(start, start), (segment) => {
+    if (segment.start >= end) return false;
+    existing.push(segment);
+  });
+  let cursor = start;
+  for (const segment of existing) {
+    if (cursor < segment.start) {
+      const gap = create(cursor, segment.start);
+      apply(gap);
+      segments.add(gap);
+    }
+    apply(segment);
+    cursor = segment.end;
   }
+  if (cursor < end) {
+    const gap = create(cursor, end);
+    apply(gap);
+    segments.add(gap);
+  }
+}
+
+export function appendIdRun(
+  output: { start: SequenceId; length: number }[],
+  peer: bigint,
+  counter: number,
+  length: number,
+): void {
+  if (length <= 0) return;
+  const previous = output[output.length - 1];
+  if (
+    previous !== undefined &&
+    previous.start.peer === peer &&
+    previous.start.counter + previous.length === counter
+  ) {
+    previous.length += length;
+  } else {
+    output.push({ start: { peer, counter }, length });
+  }
+}
+
+function splitTargetSegment(segment: TargetSegment, counter: number): TargetSegment {
+  return {
+    start: counter,
+    end: segment.end,
+    mappings: [...segment.mappings],
+  };
 }
 
 function addMapping(mappings: DeletionMapping[], mapping: DeletionMapping): void {
@@ -228,37 +265,16 @@ function addMapping(mappings: DeletionMapping[], mapping: DeletionMapping): void
   mappings.push(mapping);
 }
 
+function deletionIdAt(mapping: DeletionMapping, targetCounter: number): SequenceId {
+  return {
+    peer: mapping.deletePeer,
+    counter: deleteCounterAt(mapping, targetCounter),
+  };
+}
+
 function deleteCounterAt(mapping: DeletionMapping, targetCounter: number): number {
   const offset = targetCounter - mapping.targetStart;
   return (
     mapping.deleteStart + (mapping.direction === 1 ? offset : mapping.length - 1 - offset)
   );
-}
-
-function normalizeRuns(runs: readonly SequenceIdRun[]): SequenceIdRun[] {
-  const sorted = [...runs].sort((left, right) =>
-    left.start.peer < right.start.peer
-      ? -1
-      : left.start.peer > right.start.peer
-        ? 1
-        : left.start.counter - right.start.counter,
-  );
-  const merged: { start: SequenceId; length: number }[] = [];
-  for (const run of sorted) {
-    const previous = merged.at(-1);
-    if (
-      previous !== undefined &&
-      previous.start.peer === run.start.peer &&
-      run.start.counter <= previous.start.counter + previous.length
-    ) {
-      previous.length =
-        Math.max(
-          previous.start.counter + previous.length,
-          run.start.counter + run.length,
-        ) - previous.start.counter;
-    } else {
-      merged.push({ start: { ...run.start }, length: run.length });
-    }
-  }
-  return merged;
 }

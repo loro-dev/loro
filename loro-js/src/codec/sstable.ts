@@ -547,34 +547,30 @@ function commonPrefixLength(a: Uint8Array, b: Uint8Array): number {
   return index;
 }
 
-function validateEntriesForEncoding(entries: readonly SstableEntry[]): void {
-  for (let index = 0; index < entries.length; index += 1) {
-    const current = entries[index]!;
+function validateSortedKeyedItems(
+  items: readonly { readonly key: Uint8Array }[],
+  dupMessage: string,
+): void {
+  for (let index = 0; index < items.length; index += 1) {
+    const current = items[index]!;
     if (current.key.length === 0) {
       throw new LoroEncodeError("SSTable keys cannot be empty");
     }
     if (current.key.length > 0xffff) {
       throw new LoroEncodeError("SSTable key exceeds u16 length");
     }
-    if (index > 0 && compareBytes(entries[index - 1]!.key, current.key) >= 0) {
-      throw new LoroEncodeError("SSTable keys must be unique");
+    if (index > 0 && compareBytes(items[index - 1]!.key, current.key) >= 0) {
+      throw new LoroEncodeError(dupMessage);
     }
   }
 }
 
+function validateEntriesForEncoding(entries: readonly SstableEntry[]): void {
+  validateSortedKeyedItems(entries, "SSTable keys must be unique");
+}
+
 function validateReplacementOrder(replacements: readonly SstableReplacement[]): void {
-  for (let index = 0; index < replacements.length; index += 1) {
-    const current = replacements[index]!;
-    if (current.key.length === 0) {
-      throw new LoroEncodeError("SSTable keys cannot be empty");
-    }
-    if (current.key.length > 0xffff) {
-      throw new LoroEncodeError("SSTable key exceeds u16 length");
-    }
-    if (index > 0 && compareBytes(replacements[index - 1]!.key, current.key) >= 0) {
-      throw new LoroEncodeError("SSTable replacement keys must be unique");
-    }
-  }
+  validateSortedKeyedItems(replacements, "SSTable replacement keys must be unique");
 }
 
 function validateEntryOrder(entries: readonly SstableEntry[]): void {

@@ -1,10 +1,7 @@
+use crate::common::deep_json;
 use loro::{ExportMode, Index, LoroDoc, LoroMap, LoroMovableList, LoroResult, LoroText, ToJson};
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
+use serde_json::json;
 
 #[test]
 fn movable_list_diff_apply_preserves_moves_container_replacements_and_reverse_patch(

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { LoroDoc, LoroMap, LoroText } from "../bundler/index";
+import { LoroMap, LoroText } from "../bundler/index";
+import { applyUpdate, makeDoc, makePeerDocs } from "./helpers";
 
 // A container that was reported deleted must count as alive again once it is
 // revived. See context/dead-container-cache.md.
 
 function deletedSubtree() {
-  const doc = new LoroDoc();
-  doc.setPeerId(1n);
+  const doc = makeDoc(1n);
   const tree = doc.getTree("tree");
   const parent = tree.createNode();
   const child = tree.createNode(parent.id);
@@ -39,13 +39,12 @@ describe("dead container cache", () => {
 
   it("revives tree metadata after an imported move", () => {
     const { doc, child, grandchild, meta } = deletedSubtree();
-    const other = new LoroDoc();
-    other.setPeerId(2n);
-    other.import(doc.export({ mode: "update" }));
+    const other = makeDoc(2n);
+    applyUpdate(doc, other, null);
     other.getTree("tree").move(child.id, undefined, 0);
     other.commit();
 
-    doc.import(other.export({ mode: "update", from: doc.oplogVersion() }));
+    applyUpdate(other, doc);
     expect(doc.getTree("tree").isNodeDeleted(grandchild.id)).toBe(false);
     expect(meta.isDeleted()).toBe(false);
     meta.set("key", 1);
@@ -53,17 +52,14 @@ describe("dead container cache", () => {
   });
 
   it("revives a movable list child after importing a concurrent move", () => {
-    const a = new LoroDoc();
-    a.setPeerId(1n);
+    const [a, b] = makePeerDocs(2);
     const list = a.getMovableList("list");
     list.insert(0, 0);
     const child = list.insertContainer(1, new LoroMap());
     child.set("x", 1);
     a.commit();
 
-    const b = new LoroDoc();
-    b.setPeerId(2n);
-    b.import(a.export({ mode: "update" }));
+    applyUpdate(a, b, null);
     b.getMap("pad").set("k", 1);
     b.commit();
     b.getMovableList("list").move(1, 0);
@@ -73,7 +69,7 @@ describe("dead container cache", () => {
     a.commit();
     expect(child.isDeleted()).toBe(true);
 
-    a.import(b.export({ mode: "update" }));
+    applyUpdate(b, a, null);
     expect(list.length).toBe(2);
     expect(child.isDeleted()).toBe(false);
     child.set("y", 2);
@@ -83,8 +79,7 @@ describe("dead container cache", () => {
 
 describe("dead container cache after a forward checkout", () => {
   it("drops the answer given at an older version", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1n);
+    const doc = makeDoc(1n);
     doc.getMap("m").set("a", 1);
     doc.commit();
     const v1 = doc.frontiers();
@@ -101,18 +96,15 @@ describe("dead container cache after a forward checkout", () => {
   });
 
   it("drops the answer given while detached after attach", () => {
-    const a = new LoroDoc();
-    a.setPeerId(1n);
+    const [a, b] = makePeerDocs(2);
     a.getMap("m").set("a", 1);
     a.commit();
-    const b = new LoroDoc();
-    b.setPeerId(2n);
-    b.import(a.export({ mode: "update" }));
+    applyUpdate(a, b, null);
     const text = a.getMap("m").setContainer("c", new LoroText());
     a.commit();
 
     b.detach();
-    b.import(a.export({ mode: "update" }));
+    applyUpdate(a, b, null);
     const inB = b.getContainerById(text.id) as LoroText;
     expect(inB.isDeleted()).toBe(true);
     b.attach();

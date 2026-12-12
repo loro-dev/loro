@@ -425,7 +425,7 @@ impl<T: HasCounter + HasLength> HasCounterSpan for T {}
 pub trait HasIdSpan: HasId + HasLength {
     fn intersect<T: HasIdSpan>(&self, other: &T) -> bool {
         let self_start = self.id_start();
-        let other_start = self.id_start();
+        let other_start = other.id_start();
         if self_start.peer != other_start.peer {
             false
         } else {

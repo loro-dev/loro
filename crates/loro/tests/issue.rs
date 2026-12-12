@@ -1,8 +1,12 @@
 #![allow(deprecated)]
 #![allow(unexpected_cfgs)]
+
+mod common;
+
+use common::{peer, send};
 use loro::{
-    cursor::Cursor, ContainerID, ContainerTrait, EncodedBlobMode, ExportMode, LoroDoc, LoroError,
-    LoroList, LoroText, UndoManager,
+    cursor::Cursor, ContainerID, ContainerTrait, EncodedBlobMode, ExportMode, Frontiers, LoroDoc,
+    LoroError, LoroList, LoroText, TextDelta, TreeID, UndoManager, ID,
 };
 use std::sync::{Arc, Mutex};
 use tracing::{trace, trace_span};
@@ -14,237 +18,78 @@ fn init() {
 
 #[test]
 fn test_event_hint_cross_container_merge_bug() {
-    let doc = LoroDoc::new();
-    let text_a = doc.get_text("text_a");
-    let text_b = doc.get_text("text_b");
+    for (init_a, init_b, exp_a, exp_b) in [
+        ("a", "b", "", ""),
+        ("hello", "world", "ello", "orld"),
+        ("12345", "abcde", "2345", "bcde"),
+    ] {
+        let doc = LoroDoc::new();
+        let text_a = doc.get_text("text_a");
+        let text_b = doc.get_text("text_b");
 
-    // Insert initial content
-    text_a.insert(0, "a").unwrap();
-    text_b.insert(0, "b").unwrap();
-    doc.commit();
+        text_a.insert(0, init_a).unwrap();
+        text_b.insert(0, init_b).unwrap();
+        doc.commit();
 
-    // Track events
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let events_clone = events.clone();
-
-    let _guard = doc.subscribe_root(Arc::new(move |batch| {
-        for event in batch.events {
-            events_clone
-                .lock()
-                .unwrap()
-                .push(event.target.name().to_string());
-        }
-    }));
-
-    // Delete from both containers - this should generate 2 events
-    text_a.delete(0, 1).unwrap();
-    text_b.delete(0, 1).unwrap();
-    doc.commit();
-
-    // Bug: Only 1 event is generated instead of 2
-    let events = events.lock().unwrap();
-    assert_eq!(
-        events.len(),
-        2,
-        "Expected 2 events, got {}: {:?}",
-        events.len(),
-        *events
-    );
-}
-
-#[test]
-fn test_event_hint_bug_reproduction() {
-    // This test specifically reproduces the EventHint merge bug
-    // by creating delete operations that will be merged incorrectly
-    let doc = LoroDoc::new();
-    let text_a = doc.get_text("text_a");
-    let text_b = doc.get_text("text_b");
-
-    // Insert content
-    text_a.insert(0, "hello").unwrap();
-    text_b.insert(0, "world").unwrap();
-    doc.commit();
-
-    // Track detailed event information
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let events_clone = events.clone();
-
-    let _guard = doc.subscribe_root(Arc::new(move |event_batch| {
-        let mut events_lock = events_clone.lock().unwrap();
-
-        for event in event_batch.events.iter() {
-            let container_name = event.target.name().as_str().to_string();
-
-            if let Some(text_diff) = event.diff.as_text() {
-                // Count total operations in the diff
-                let mut total_ops = 0;
-                let mut delete_ops = 0;
-                let mut retain_ops = 0;
-
-                for delta in text_diff.iter() {
-                    total_ops += 1;
-                    let delta_str = format!("{delta:?}");
-                    if delta_str.contains("Delete") {
-                        delete_ops += 1;
-                    } else if delta_str.contains("Retain") {
-                        retain_ops += 1;
-                    }
-                }
-
-                events_lock.push((container_name, total_ops, delete_ops, retain_ops));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+        let _guard = doc.subscribe_root(Arc::new(move |batch| {
+            let mut lock = events_clone.lock().unwrap();
+            for event in batch.events {
+                let name = event.target.name().as_str().to_string();
+                let (total, deletes) = event.diff.as_text().map_or((0, 0), |diff| {
+                    let deletes = diff
+                        .iter()
+                        .filter(|d| matches!(d, TextDelta::Delete { .. }))
+                        .count();
+                    (diff.len(), deletes)
+                });
+                lock.push((name, total, deletes));
             }
-        }
-    }));
+        }));
 
-    // Perform operations that should trigger the bug
-    // Delete from position 0 in text_a (deletes 'h')
-    text_a.delete(0, 1).unwrap();
-    // Delete from position 0 in text_b (deletes 'w')
-    text_b.delete(0, 1).unwrap();
-    doc.commit();
+        // Delete from both containers - this must generate 2 separate events.
+        text_a.delete(0, 1).unwrap();
+        text_b.delete(0, 1).unwrap();
+        doc.commit();
 
-    let events_lock = events.lock().unwrap();
-
-    println!("\n=== Bug Reproduction Test ===");
-    println!("Events received: {:?}", *events_lock);
-
-    // The bug would cause these events to be merged incorrectly
-    // We should have 2 events, one for each container
-    assert_eq!(
-        events_lock.len(),
-        2,
-        "Should have exactly 2 events, got {}",
-        events_lock.len()
-    );
-
-    // Each event should only contain operations for its own container
-    let text_a_events: Vec<_> = events_lock
-        .iter()
-        .filter(|(name, _, _, _)| name == "text_a")
-        .collect();
-    let text_b_events: Vec<_> = events_lock
-        .iter()
-        .filter(|(name, _, _, _)| name == "text_b")
-        .collect();
-
-    assert_eq!(text_a_events.len(), 1, "text_a should have exactly 1 event");
-    assert_eq!(text_b_events.len(), 1, "text_b should have exactly 1 event");
-
-    // Check the operations count
-    if let Some((_, total_ops, delete_ops, _)) = text_a_events.first() {
-        assert_eq!(*total_ops, 1, "text_a should have 1 operation");
-        assert_eq!(*delete_ops, 1, "text_a should have 1 delete operation");
-    }
-
-    if let Some((_, total_ops, delete_ops, retain_ops)) = text_b_events.first() {
-        // text_b might have a retain operation if the bug manifests
-        println!(
-            "text_b operations - total: {total_ops}, deletes: {delete_ops}, retains: {retain_ops}"
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            2,
+            "Expected 2 events, got {}: {:?}",
+            events.len(),
+            *events
         );
-        // If the bug exists, text_b might show unexpected operations
+        let a_events: Vec<_> = events.iter().filter(|(n, _, _)| n == "text_a").collect();
+        let b_events: Vec<_> = events.iter().filter(|(n, _, _)| n == "text_b").collect();
+        assert_eq!(a_events.len(), 1, "text_a should have exactly 1 event");
+        assert_eq!(b_events.len(), 1, "text_b should have exactly 1 event");
+        assert_eq!(a_events[0].1, 1, "text_a should have 1 operation");
+        assert_eq!(a_events[0].2, 1, "text_a should have 1 delete operation");
+        assert_eq!(text_a.to_string(), exp_a);
+        assert_eq!(text_b.to_string(), exp_b);
     }
-
-    // Verify final state
-    assert_eq!(text_a.to_string(), "ello");
-    assert_eq!(text_b.to_string(), "orld");
-}
-
-#[test]
-fn test_event_hint_merge_bug_clear_demonstration() {
-    // This test clearly demonstrates the EventHint merge bug
-    let doc = LoroDoc::new();
-    let text_a = doc.get_text("text_a");
-    let text_b = doc.get_text("text_b");
-
-    // Insert content
-    text_a.insert(0, "12345").unwrap();
-    text_b.insert(0, "abcde").unwrap();
-    doc.commit();
-
-    // Track which containers received events
-    let event_containers = Arc::new(Mutex::new(Vec::new()));
-    let event_containers_clone = event_containers.clone();
-
-    let _guard = doc.subscribe_root(Arc::new(move |event_batch| {
-        let mut containers = event_containers_clone.lock().unwrap();
-
-        println!("\n=== Event Batch ===");
-        println!("Total events in batch: {}", event_batch.events.len());
-
-        for (idx, event) in event_batch.events.iter().enumerate() {
-            let container_name = event.target.name().as_str().to_string();
-            println!("Event #{idx}: Container '{container_name}'");
-
-            if let Some(text_diff) = event.diff.as_text() {
-                println!("  Diff operations:");
-                for (i, delta) in text_diff.iter().enumerate() {
-                    println!("    Operation #{i}: {delta:?}");
-                }
-            }
-
-            containers.push(container_name);
-        }
-        println!("=== End Batch ===\n");
-    }));
-
-    println!("\nPerforming delete operations:");
-    println!("- Deleting position 0 from text_a (removes '1')");
-    println!("- Deleting position 0 from text_b (removes 'a')");
-
-    // These two operations should generate two separate events
-    // But due to the bug, they might be merged into one
-    text_a.delete(0, 1).unwrap();
-    text_b.delete(0, 1).unwrap();
-    doc.commit();
-
-    let containers = event_containers.lock().unwrap();
-
-    // This assertion will fail if the bug is present
-    assert_eq!(
-        containers.len(),
-        2,
-        "Expected 2 events (one for each container), but got {}. Events: {:?}",
-        containers.len(),
-        *containers
-    );
-
-    // Check that both containers received their own events
-    let text_a_count = containers.iter().filter(|&c| c == "text_a").count();
-    let text_b_count = containers.iter().filter(|&c| c == "text_b").count();
-
-    assert_eq!(text_a_count, 1, "text_a should have exactly 1 event");
-    assert_eq!(text_b_count, 1, "text_b should have exactly 1 event");
-
-    // Verify the final state is correct
-    assert_eq!(text_a.to_string(), "2345");
-    assert_eq!(text_b.to_string(), "bcde");
 }
 
 #[test]
 fn test_undo_counter_after_remote_update_issue_905() {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1).unwrap();
-    let mut undo_manager = UndoManager::new(&doc_a);
-    undo_manager.set_merge_interval(0);
+    let doc_a = peer(1);
+    let mut undo_manager = common::undo_mgr(&doc_a);
 
     let counter_a = doc_a.get_counter("counter");
     counter_a.increment(1.0).unwrap();
     doc_a.commit();
 
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2).unwrap();
-    doc_b
-        .import(&doc_a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    let doc_b = peer(2);
+    send(&doc_a, &doc_b);
 
     let counter_b = doc_b.get_counter("counter");
     assert_eq!(counter_b.get_value(), 1.0);
     counter_b.increment(1.0).unwrap();
     doc_b.commit();
 
-    doc_a
-        .import(&doc_b.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    send(&doc_b, &doc_a);
     assert_eq!(counter_a.get_value(), 2.0);
 
     assert!(undo_manager.can_undo());
@@ -258,11 +103,9 @@ fn test_undo_counter_after_remote_update_issue_905() {
 
 #[test]
 fn undo_max_steps_trim_after_remote_undo_should_not_panic() -> Result<(), LoroError> {
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1)?;
+    let doc_a = peer(1);
     let text_a = doc_a.get_text("text");
-    let mut undo_manager = UndoManager::new(&doc_a);
-    undo_manager.set_merge_interval(0);
+    let mut undo_manager = common::undo_mgr(&doc_a);
     undo_manager.set_max_undo_steps(3);
 
     text_a.insert(0, "A")?;
@@ -270,11 +113,10 @@ fn undo_max_steps_trim_after_remote_undo_should_not_panic() -> Result<(), LoroEr
 
     let doc_b = LoroDoc::from_snapshot(&doc_a.export(ExportMode::Snapshot)?)?;
     doc_b.set_peer_id(2)?;
-    let text_b = doc_b.get_text("text");
-    text_b.insert(0, "R")?;
+    doc_b.get_text("text").insert(0, "R")?;
     doc_b.commit();
 
-    doc_a.import(&doc_b.export(ExportMode::all_updates())?)?;
+    send(&doc_b, &doc_a);
     assert!(undo_manager.undo()?);
     assert_eq!(text_a.to_string(), "R");
 
@@ -304,7 +146,7 @@ fn import_doc_err() {
 
     let doc = LoroDoc::new();
     doc.import(&decoded_bytes).unwrap();
-    dbg!(doc.get_deep_value());
+    let _ = doc.get_deep_value();
 }
 
 #[test]
@@ -321,8 +163,7 @@ fn undo_tree_mov_between_children() {
     let doc_value_0 = doc.get_deep_value();
     tree.mov_after(a, b).unwrap();
     undo.undo().unwrap();
-    let doc_value_1 = doc.get_deep_value();
-    assert_eq!(doc_value_0, doc_value_1);
+    assert_eq!(doc_value_0, doc.get_deep_value());
 }
 
 #[test]
@@ -331,8 +172,7 @@ fn issue_822_tree_shallow_snapshot_roundtrip() {
     let doc = LoroDoc::new();
     doc.import(snapshot_bytes).expect("import snapshot blob");
 
-    let tree = doc.get_tree("nodes");
-    let tree_before = tree.get_value();
+    let tree_before = doc.get_tree("nodes").get_value();
     let doc_before = doc.get_value();
 
     let snapshot_meta =
@@ -345,12 +185,6 @@ fn issue_822_tree_shallow_snapshot_roundtrip() {
         doc.export(ExportMode::shallow_snapshot(&frontiers))
             .expect("export shallow snapshot")
     });
-
-    let snapshot_meta_1 = LoroDoc::decode_import_blob_meta(&shallow_bytes, false).unwrap();
-    assert!(matches!(
-        snapshot_meta_1.mode,
-        EncodedBlobMode::ShallowSnapshot
-    ));
 
     let shallow_meta =
         LoroDoc::decode_import_blob_meta(&shallow_bytes, false).expect("decode shallow meta");
@@ -366,77 +200,50 @@ fn issue_822_tree_shallow_snapshot_roundtrip() {
 
     assert!(shallow_doc.is_shallow());
     assert_eq!(doc.is_shallow(), imported_is_shallow);
-
-    let tree_after = shallow_doc.get_tree("nodes").get_value();
-    let doc_after = shallow_doc.get_value();
-
     assert_eq!(
-        tree_before, tree_after,
+        tree_before,
+        shallow_doc.get_tree("nodes").get_value(),
         "tree shallow value should roundtrip"
     );
-    assert_eq!(doc_before, doc_after, "doc shallow value should roundtrip");
+    assert_eq!(
+        doc_before,
+        shallow_doc.get_value(),
+        "doc shallow value should roundtrip"
+    );
+}
+
+fn assert_issue_928_pre_shallow_error(
+    trigger: impl FnOnce(&LoroDoc, &Frontiers, &Frontiers) -> Result<(), LoroError>,
+) {
+    let doc = peer(1);
+    let text = doc.get_text("t");
+    text.insert(0, "hello").unwrap();
+    doc.commit();
+    let pre_shallow_frontiers = doc.oplog_frontiers();
+
+    text.insert(5, " world").unwrap();
+    doc.commit();
+    let current_frontiers = doc.oplog_frontiers();
+
+    let shallow_doc = common::from_shallow(&doc, &current_frontiers);
+    let err = trigger(&shallow_doc, &pre_shallow_frontiers, &current_frontiers).unwrap_err();
+    assert_eq!(err, LoroError::SwitchToVersionBeforeShallowRoot);
+    assert!(!shallow_doc.is_detached());
+    assert_eq!(shallow_doc.get_text("t").to_string(), "hello world");
+
+    shallow_doc.get_text("t").insert(11, "!").unwrap();
+    shallow_doc.commit();
+    assert_eq!(shallow_doc.get_text("t").to_string(), "hello world!");
 }
 
 #[test]
 fn issue_928_diff_before_shallow_root_should_error_without_poisoning_doc() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
-
-    let text = doc.get_text("t");
-    text.insert(0, "hello").unwrap();
-    doc.commit();
-    let pre_shallow_frontiers = doc.oplog_frontiers();
-
-    text.insert(5, " world").unwrap();
-    doc.commit();
-    let current_frontiers = doc.oplog_frontiers();
-
-    let shallow_snapshot = doc
-        .export(ExportMode::shallow_snapshot(&current_frontiers))
-        .unwrap();
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&shallow_snapshot).unwrap();
-
-    let err = shallow_doc
-        .diff(&pre_shallow_frontiers, &current_frontiers)
-        .unwrap_err();
-    assert_eq!(err, LoroError::SwitchToVersionBeforeShallowRoot);
-    assert!(!shallow_doc.is_detached());
-    assert_eq!(shallow_doc.get_text("t").to_string(), "hello world");
-
-    shallow_doc.get_text("t").insert(11, "!").unwrap();
-    shallow_doc.commit();
-    assert_eq!(shallow_doc.get_text("t").to_string(), "hello world!");
+    assert_issue_928_pre_shallow_error(|doc, pre, cur| doc.diff(pre, cur).map(|_| ()));
 }
 
 #[test]
 fn issue_928_checkout_before_shallow_root_should_error_without_stopping_auto_commit() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
-
-    let text = doc.get_text("t");
-    text.insert(0, "hello").unwrap();
-    doc.commit();
-    let pre_shallow_frontiers = doc.oplog_frontiers();
-
-    text.insert(5, " world").unwrap();
-    doc.commit();
-    let current_frontiers = doc.oplog_frontiers();
-
-    let shallow_snapshot = doc
-        .export(ExportMode::shallow_snapshot(&current_frontiers))
-        .unwrap();
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&shallow_snapshot).unwrap();
-
-    let err = shallow_doc.checkout(&pre_shallow_frontiers).unwrap_err();
-    assert_eq!(err, LoroError::SwitchToVersionBeforeShallowRoot);
-    assert!(!shallow_doc.is_detached());
-    assert_eq!(shallow_doc.get_text("t").to_string(), "hello world");
-
-    shallow_doc.get_text("t").insert(11, "!").unwrap();
-    shallow_doc.commit();
-    assert_eq!(shallow_doc.get_text("t").to_string(), "hello world!");
+    assert_issue_928_pre_shallow_error(|doc, pre, _| doc.checkout(pre));
 }
 
 #[test]
@@ -452,7 +259,7 @@ fn fix_get_unknown_cursor_position() {
         loro::cursor::Side::Left,
         0,
     ));
-    assert!(matches!(pos, Err(..)));
+    assert!(pos.is_err());
 }
 
 #[test]
@@ -463,13 +270,7 @@ fn issue_924_fork_shallow_snapshot() {
     list_a.insert(1, "B").unwrap();
     list_a.insert(2, "C").unwrap();
 
-    let bytes = doc_a
-        .export(ExportMode::shallow_snapshot(&doc_a.oplog_frontiers()))
-        .unwrap();
-
-    let doc_b = LoroDoc::new();
-    doc_b.import(&bytes).unwrap();
-
+    let doc_b = common::from_shallow(&doc_a, &doc_a.oplog_frontiers());
     assert!(doc_b.is_shallow());
     assert!(!doc_b.is_detached());
 
@@ -502,32 +303,19 @@ fn get_unknown_cursor_position_but_its_in_pending() {
 
 /// Concurrent movable-tree moves must keep the incrementally maintained
 /// `DocState` identical to a fresh replay of the full oplog.
-///
-/// History shape: B creates four roots (B0..B3), then B reorders them
-/// (B4..B6) while A — knowing only B0..B3 — creates one root (A0) and
-/// reorders everything (A1..A3). A1..A3 are concurrent with B4..B6, but the
-/// receiving peer's frontier {B6, A0} is version-included in the merged
-/// version, which used to be misclassified as ImportGreaterUpdates: the tree
-/// fast path applied A1..A3 without adjudicating against B4..B6 and the
-/// materialized state diverged from replay. Run both import orders so either
-/// peer can be the one receiving the concurrent branch incrementally.
 #[test]
 fn tree_concurrent_moves_incremental_state_matches_replay() {
     fn canonical(doc: &LoroDoc) -> LoroDoc {
         let replay = LoroDoc::new();
         replay.get_tree("tree").enable_fractional_index(0);
-        replay
-            .import(&doc.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        send(doc, &replay);
         replay.checkout_to_latest();
         replay
     }
 
-    fn run(first_into_b: bool) {
-        let a = LoroDoc::new();
-        a.set_peer_id(1).unwrap();
-        let b = LoroDoc::new();
-        b.set_peer_id(2).unwrap();
+    for first_into_b in [true, false] {
+        let a = peer(1);
+        let b = peer(2);
         a.get_tree("tree").enable_fractional_index(0);
         b.get_tree("tree").enable_fractional_index(0);
         let ta = a.get_tree("tree");
@@ -538,8 +326,7 @@ fn tree_concurrent_moves_incremental_state_matches_replay() {
         let n2 = tb.create(None).unwrap();
         let n3 = tb.create(None).unwrap();
         b.commit();
-        a.import(&b.export(ExportMode::updates(&a.oplog_vv())).unwrap())
-            .unwrap();
+        send(&b, &a);
 
         tb.mov_to(n1, None, 0).unwrap();
         tb.mov_to(n2, None, 1).unwrap();
@@ -549,8 +336,7 @@ fn tree_concurrent_moves_incremental_state_matches_replay() {
 
         let na = ta.create(None).unwrap();
         a.commit();
-        b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-            .unwrap();
+        send(&a, &b);
 
         ta.mov_to(n3, None, 0).unwrap();
         ta.mov_to(n1, None, 1).unwrap();
@@ -579,9 +365,23 @@ fn tree_concurrent_moves_incremental_state_matches_replay() {
         assert_eq!(a.get_deep_value(), replay_a.get_deep_value());
         assert_eq!(b.get_deep_value(), replay_b.get_deep_value());
     }
+}
 
-    run(true);
-    run(false);
+fn tree_peer(id: u64, prefix: &[u8]) -> LoroDoc {
+    let doc = peer(id);
+    doc.get_tree("tree").enable_fractional_index(0);
+    doc.import(prefix).unwrap();
+    doc
+}
+
+fn assert_checkout_sequence(make_full: impl Fn() -> LoroDoc, sequence: &[&Frontiers]) {
+    let d = make_full();
+    for f in sequence {
+        let reference = make_full();
+        reference.checkout(f).unwrap();
+        d.checkout(f).unwrap();
+        assert_eq!(d.get_deep_value(), reference.get_deep_value());
+    }
 }
 
 /// Checkout between divergent versions whose meet is NOT a critical version
@@ -590,9 +390,7 @@ fn tree_concurrent_moves_incremental_state_matches_replay() {
 /// pins that such checkouts stay canonical.
 #[test]
 fn checkout_across_non_critical_meet_stays_canonical() {
-    use loro::{Frontiers, TreeID, ID};
-    let s = LoroDoc::new();
-    s.set_peer_id(9).unwrap();
+    let s = peer(9);
     s.get_tree("tree").enable_fractional_index(0);
     let ts = s.get_tree("tree");
     let _n = ts.create(None).unwrap();
@@ -600,20 +398,14 @@ fn checkout_across_non_critical_meet_stays_canonical() {
     s.commit();
     let prefix = s.export(ExportMode::all_updates()).unwrap();
 
-    let p1 = LoroDoc::new();
-    p1.set_peer_id(1).unwrap();
-    p1.get_tree("tree").enable_fractional_index(0);
-    p1.import(&prefix).unwrap();
+    let p1 = tree_peer(1, &prefix);
     let t1 = p1.get_tree("tree");
     let _m1 = t1.create(None).unwrap();
     t1.mov_to(TreeID::new(9, 0), None, 2).unwrap();
     p1.commit();
     let b1 = p1.export(ExportMode::updates(&s.oplog_vv())).unwrap();
 
-    let p2 = LoroDoc::new();
-    p2.set_peer_id(2).unwrap();
-    p2.get_tree("tree").enable_fractional_index(0);
-    p2.import(&prefix).unwrap();
+    let p2 = tree_peer(2, &prefix);
     let t2 = p2.get_tree("tree");
     t2.mov_to(TreeID::new(9, 0), None, 1).unwrap();
     let _m2 = t2.create(None).unwrap();
@@ -622,26 +414,15 @@ fn checkout_across_non_critical_meet_stays_canonical() {
 
     let v1 = Frontiers::from(vec![ID::new(1, 1), ID::new(2, 0)]);
     let v2 = Frontiers::from(vec![ID::new(2, 1), ID::new(1, 0)]);
-    let make_full = || {
-        let d = LoroDoc::new();
-        d.get_tree("tree").enable_fractional_index(0);
-        d.import(&prefix).unwrap();
-        d.import(&b1).unwrap();
-        d.import(&b2).unwrap();
-        d
-    };
-    let ref1 = make_full();
-    ref1.checkout(&v1).unwrap();
-    let ref2 = make_full();
-    ref2.checkout(&v2).unwrap();
-
-    let d = make_full();
-    d.checkout(&v1).unwrap();
-    assert_eq!(d.get_deep_value(), ref1.get_deep_value());
-    d.checkout(&v2).unwrap();
-    assert_eq!(d.get_deep_value(), ref2.get_deep_value());
-    d.checkout(&v1).unwrap();
-    assert_eq!(d.get_deep_value(), ref1.get_deep_value());
+    assert_checkout_sequence(
+        || {
+            let d = tree_peer(100, &prefix);
+            d.import(&b1).unwrap();
+            d.import(&b2).unwrap();
+            d
+        },
+        &[&v1, &v2, &v1],
+    );
 }
 
 /// Checkout where the diff region contains a LOW-lamport concurrent branch
@@ -651,9 +432,7 @@ fn checkout_across_non_critical_meet_stays_canonical() {
 /// forwarded and retreated.
 #[test]
 fn checkout_with_low_lamport_concurrent_branch_stays_canonical() {
-    use loro::{Frontiers, TreeID, ID};
-    let p = LoroDoc::new();
-    p.set_peer_id(9).unwrap();
+    let p = peer(9);
     p.get_tree("tree").enable_fractional_index(0);
     let tp = p.get_tree("tree");
     let _n = tp.create(None).unwrap();
@@ -665,55 +444,35 @@ fn checkout_with_low_lamport_concurrent_branch_stays_canonical() {
     p.commit();
     let prefix = p.export(ExportMode::all_updates()).unwrap();
 
-    let p3 = LoroDoc::new();
-    p3.set_peer_id(3).unwrap();
-    p3.get_tree("tree").enable_fractional_index(0);
-    p3.import(&blob_first).unwrap();
+    let p3 = tree_peer(3, &blob_first);
     let _x = p3.get_tree("tree").create(None).unwrap(); // 0@3, lamport 1
     p3.commit();
     let blob_o = p3.export(ExportMode::updates(&p.oplog_vv())).unwrap();
 
-    let p1 = LoroDoc::new();
-    p1.set_peer_id(1).unwrap();
-    p1.get_tree("tree").enable_fractional_index(0);
-    p1.import(&prefix).unwrap();
+    let p1 = tree_peer(1, &prefix);
     let t1 = p1.get_tree("tree");
     let _m1 = t1.create(None).unwrap();
     t1.mov_to(TreeID::new(9, 0), None, 3).unwrap();
     p1.commit();
     let bx = p1.export(ExportMode::updates(&p.oplog_vv())).unwrap();
 
-    let p2 = LoroDoc::new();
-    p2.set_peer_id(2).unwrap();
-    p2.get_tree("tree").enable_fractional_index(0);
-    p2.import(&prefix).unwrap();
+    let p2 = tree_peer(2, &prefix);
     let t2 = p2.get_tree("tree");
     t2.mov_to(TreeID::new(9, 0), None, 1).unwrap();
     let _m2 = t2.create(None).unwrap();
     p2.commit();
     let by = p2.export(ExportMode::updates(&p.oplog_vv())).unwrap();
 
-    let make_full = || {
-        let d = LoroDoc::new();
-        d.get_tree("tree").enable_fractional_index(0);
-        d.import(&prefix).unwrap();
-        d.import(&blob_o).unwrap();
-        d.import(&bx).unwrap();
-        d.import(&by).unwrap();
-        d
-    };
     let v1 = Frontiers::from(vec![ID::new(1, 1), ID::new(2, 0), ID::new(3, 0)]);
     let v2 = Frontiers::from(vec![ID::new(2, 1), ID::new(1, 0)]);
-    let ref1 = make_full();
-    ref1.checkout(&v1).unwrap();
-    let ref2 = make_full();
-    ref2.checkout(&v2).unwrap();
-
-    let d = make_full();
-    d.checkout(&v2).unwrap();
-    assert_eq!(d.get_deep_value(), ref2.get_deep_value());
-    d.checkout(&v1).unwrap(); // forward the lamport-1 branch across the window
-    assert_eq!(d.get_deep_value(), ref1.get_deep_value());
-    d.checkout(&v2).unwrap(); // and retreat it again
-    assert_eq!(d.get_deep_value(), ref2.get_deep_value());
+    assert_checkout_sequence(
+        || {
+            let d = tree_peer(100, &prefix);
+            d.import(&blob_o).unwrap();
+            d.import(&bx).unwrap();
+            d.import(&by).unwrap();
+            d
+        },
+        &[&v2, &v1, &v2],
+    );
 }

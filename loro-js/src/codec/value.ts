@@ -1,5 +1,6 @@
 import { readPostcardContainerId, writePostcardContainerId } from "./container-id";
 import { decodeAssert } from "./errors";
+import { decodePostcard, encodePostcard } from "./internal";
 import { PostcardReader, PostcardWriter } from "./postcard";
 import type { EncodedLoroValue } from "./types";
 
@@ -23,32 +24,24 @@ export function readPostcardValue(reader: PostcardReader, depth = 0): EncodedLor
       return { type: "i64", value: reader.readI64() };
     case 4:
       return { type: "string", value: reader.readString() };
-    case 5: {
-      const length = reader.readUsize();
-      decodeAssert(
-        length <= reader.input.remaining,
-        "postcard LoroValue list length exceeds remaining input",
-        reader.input.position,
-      );
-      const value: EncodedLoroValue[] = [];
-      for (let index = 0; index < length; index += 1) {
-        value.push(readPostcardValue(reader, depth + 1));
-      }
-      return { type: "list", value };
-    }
-    case 6: {
-      const length = reader.readUsize();
-      decodeAssert(
-        length <= Math.floor(reader.input.remaining / 2),
-        "postcard LoroValue map length exceeds remaining input",
-        reader.input.position,
-      );
-      const value: [string, EncodedLoroValue][] = [];
-      for (let index = 0; index < length; index += 1) {
-        value.push([reader.readString(), readPostcardValue(reader, depth + 1)]);
-      }
-      return { type: "map", value };
-    }
+    case 5:
+      return {
+        type: "list",
+        value: readValueList(
+          reader,
+          depth + 1,
+          "postcard LoroValue list length exceeds remaining input",
+        ),
+      };
+    case 6:
+      return {
+        type: "map",
+        value: readValueMap(
+          reader,
+          depth + 1,
+          "postcard LoroValue map length exceeds remaining input",
+        ),
+      };
     case 7:
       return { type: "container", value: readPostcardContainerId(reader) };
     case 8:
@@ -92,18 +85,11 @@ export function writePostcardValue(
       return;
     case "list":
       writer.writeU32(5);
-      writer.writeUsize(value.value.length);
-      for (const item of value.value) {
-        writePostcardValue(writer, item, depth + 1);
-      }
+      writeValueList(writer, value.value, depth + 1);
       return;
     case "map":
       writer.writeU32(6);
-      writer.writeUsize(value.value.length);
-      for (const [key, item] of value.value) {
-        writer.writeString(key);
-        writePostcardValue(writer, item, depth + 1);
-      }
+      writeValueMap(writer, value.value, depth + 1);
       return;
     case "container":
       writer.writeU32(7);
@@ -115,94 +101,111 @@ export function writePostcardValue(
   }
 }
 
+function readValueList(
+  reader: PostcardReader,
+  depth: number,
+  lengthErr: string,
+): EncodedLoroValue[] {
+  const length = reader.readUsize();
+  decodeAssert(length <= reader.input.remaining, lengthErr, reader.input.position);
+  const values: EncodedLoroValue[] = [];
+  for (let index = 0; index < length; index += 1) {
+    values.push(readPostcardValue(reader, depth));
+  }
+  return values;
+}
+
+function writeValueList(
+  writer: PostcardWriter,
+  values: readonly EncodedLoroValue[],
+  depth: number,
+): void {
+  writer.writeUsize(values.length);
+  for (const value of values) {
+    writePostcardValue(writer, value, depth);
+  }
+}
+
+function readValueMap(
+  reader: PostcardReader,
+  depth: number,
+  lengthErr: string,
+): [string, EncodedLoroValue][] {
+  const length = reader.readUsize();
+  decodeAssert(
+    length <= Math.floor(reader.input.remaining / 2),
+    lengthErr,
+    reader.input.position,
+  );
+  const entries: [string, EncodedLoroValue][] = [];
+  for (let index = 0; index < length; index += 1) {
+    entries.push([reader.readString(), readPostcardValue(reader, depth)]);
+  }
+  return entries;
+}
+
+function writeValueMap(
+  writer: PostcardWriter,
+  entries: readonly (readonly [string, EncodedLoroValue])[],
+  depth: number,
+): void {
+  writer.writeUsize(entries.length);
+  for (const [key, value] of entries) {
+    writer.writeString(key);
+    writePostcardValue(writer, value, depth);
+  }
+}
+
 export function decodePostcardValue(bytes: Uint8Array): EncodedLoroValue {
-  const reader = new PostcardReader(bytes);
-  const value = readPostcardValue(reader);
-  reader.assertEnd();
-  return value;
+  return decodePostcard(bytes, (reader) => readPostcardValue(reader));
 }
 
 export function encodePostcardValue(value: EncodedLoroValue): Uint8Array {
-  const writer = new PostcardWriter();
-  writePostcardValue(writer, value);
-  return writer.toUint8Array();
+  return encodePostcard(value, (writer, item) => writePostcardValue(writer, item));
 }
 
 export function readPostcardValues(reader: PostcardReader): EncodedLoroValue[] {
-  const length = reader.readUsize();
-  decodeAssert(
-    length <= reader.input.remaining,
+  return readValueList(
+    reader,
+    0,
     "postcard LoroValue vector length exceeds remaining input",
-    reader.input.position,
   );
-  const values: EncodedLoroValue[] = [];
-  for (let index = 0; index < length; index += 1) {
-    values.push(readPostcardValue(reader));
-  }
-  return values;
 }
 
 export function writePostcardValues(
   writer: PostcardWriter,
   values: readonly EncodedLoroValue[],
 ): void {
-  writer.writeUsize(values.length);
-  for (const value of values) {
-    writePostcardValue(writer, value);
-  }
+  writeValueList(writer, values, 0);
 }
 
 export function decodePostcardValues(bytes: Uint8Array): EncodedLoroValue[] {
-  const reader = new PostcardReader(bytes);
-  const values = readPostcardValues(reader);
-  reader.assertEnd();
-  return values;
+  return decodePostcard(bytes, readPostcardValues);
 }
 
 export function encodePostcardValues(values: readonly EncodedLoroValue[]): Uint8Array {
-  const writer = new PostcardWriter();
-  writePostcardValues(writer, values);
-  return writer.toUint8Array();
+  return encodePostcard(values, writePostcardValues);
 }
 
 export function readPostcardValueMap(
   reader: PostcardReader,
 ): [string, EncodedLoroValue][] {
-  const length = reader.readUsize();
-  decodeAssert(
-    length <= Math.floor(reader.input.remaining / 2),
-    "postcard LoroValue map length exceeds remaining input",
-    reader.input.position,
-  );
-  const entries: [string, EncodedLoroValue][] = [];
-  for (let index = 0; index < length; index += 1) {
-    entries.push([reader.readString(), readPostcardValue(reader)]);
-  }
-  return entries;
+  return readValueMap(reader, 0, "postcard LoroValue map length exceeds remaining input");
 }
 
 export function writePostcardValueMap(
   writer: PostcardWriter,
   entries: readonly (readonly [string, EncodedLoroValue])[],
 ): void {
-  writer.writeUsize(entries.length);
-  for (const [key, value] of entries) {
-    writer.writeString(key);
-    writePostcardValue(writer, value);
-  }
+  writeValueMap(writer, entries, 0);
 }
 
 export function decodePostcardValueMap(bytes: Uint8Array): [string, EncodedLoroValue][] {
-  const reader = new PostcardReader(bytes);
-  const entries = readPostcardValueMap(reader);
-  reader.assertEnd();
-  return entries;
+  return decodePostcard(bytes, readPostcardValueMap);
 }
 
 export function encodePostcardValueMap(
   entries: readonly (readonly [string, EncodedLoroValue])[],
 ): Uint8Array {
-  const writer = new PostcardWriter();
-  writePostcardValueMap(writer, entries);
-  return writer.toUint8Array();
+  return encodePostcard(entries, writePostcardValueMap);
 }

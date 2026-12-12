@@ -1,31 +1,19 @@
-import { readFileSync } from "node:fs";
-
 import { describe, expect, test } from "vitest";
 
-import { Cursor, LoroDoc, type JsonSchema } from "../src/index";
-import { loadRustReference } from "./support/rust-reference";
+import type { JsonSchema, LoroDoc } from "../src/index";
+import { createFixtureLoader, getRuntimeCases } from "./support/test-utils";
 
 // Written by loro.js 0.2.1 (scripts/write-legacy-fixtures.mjs). Later versions
 // read them the way Rust does; README.md "Upgrading from 0.2" documents the
 // differences.
-const fixtureUrl = (name: string): URL =>
-  new URL(`./fixtures/loro-js-0.2/${name}`, import.meta.url);
+const fixtures = createFixtureLoader(import.meta.url);
 const fixture = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(fixtureUrl(name)));
-const json = (name: string): unknown =>
-  JSON.parse(readFileSync(fixtureUrl(name), "utf8"));
-const legacy = json("expected.json") as Record<string, unknown>;
+  fixtures.bytes(`./fixtures/loro-js-0.2/${name}`);
+const json = <T = unknown>(name: string): T =>
+  fixtures.json<T>(`./fixtures/loro-js-0.2/${name}`);
+const legacy = json<Record<string, unknown>>("expected.json");
 
-interface Runtime {
-  readonly LoroDoc: typeof LoroDoc;
-  readonly Cursor: typeof Cursor;
-}
-
-const rust = loadRustReference();
-const runtimes: [string, Runtime][] = [["loro.js", { LoroDoc, Cursor }]];
-if (rust !== undefined) runtimes.push(["loro-crdt", rust]);
-
-describe.each(runtimes)(
+describe.each(getRuntimeCases())(
   "documents written by loro.js 0.2, read by %s",
   (name, runtime) => {
     const read = (load: (doc: LoroDoc) => void): LoroDoc => {
@@ -41,7 +29,7 @@ describe.each(runtimes)(
       );
       expect(fromUpdate.getText("t").toString()).toBe("béa9");
       const fromJson = read((doc) =>
-        doc.importJsonUpdates(json("text-concurrent.json") as JsonSchema),
+        doc.importJsonUpdates(json<JsonSchema>("text-concurrent.json")),
       );
       expect(fromJson.getText("t").toString()).toBe("béa9");
     });
@@ -79,7 +67,7 @@ describe.each(runtimes)(
       );
       expect(fromUpdate.getText("t").toDelta()).toEqual(rustReading);
       const fromJson = styled((doc) =>
-        doc.importJsonUpdates(json("richtext-positions.json") as JsonSchema),
+        doc.importJsonUpdates(json<JsonSchema>("richtext-positions.json")),
       );
       expect(fromJson.getText("t").toDelta()).toEqual(rustReading);
       // A snapshot keeps the 0.2 state, but its history reads like Rust.

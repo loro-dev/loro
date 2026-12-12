@@ -1,10 +1,7 @@
+use crate::common::deep_json;
 use loro::{ExportMode, LoroDoc, LoroResult, ToJson, TreeParentId};
 use pretty_assertions::assert_eq;
-use serde_json::{json, Value};
-
-fn deep_json(doc: &LoroDoc) -> Value {
-    doc.get_deep_value().to_json_value()
-}
+use serde_json::json;
 
 #[test]
 fn concurrent_delete_ancestor_and_move_descendant_out_keeps_moved_node_alive() -> LoroResult<()> {

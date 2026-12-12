@@ -1,16 +1,16 @@
 use enum_as_inner::EnumAsInner;
 use itertools::Itertools;
+use loro_common::FxHashMap;
 use loro_delta::{array_vec::ArrayVec, delta_trait::DeltaAttr, DeltaItem, DeltaRope};
-use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::{
     container::richtext::richtext_state::RichtextStateChunk,
-    delta::{Delta, MapDelta, Meta, MovableListInnerDelta, ResolvedMapDelta, TreeDelta, TreeDiff},
+    delta::{MapDelta, MovableListInnerDelta, ResolvedMapDelta, TreeDelta, TreeDiff},
     diff_calc::DiffMode,
     handler::ValueOrHandler,
-    op::SliceWithId,
+    op::ListRawSlice,
     utils::string_slice::StringSlice,
     InternalString,
 };
@@ -28,6 +28,9 @@ pub struct ContainerDiff {
     pub(crate) idx: ContainerIdx,
     pub is_unknown: bool,
     pub diff: Diff,
+    /// Hidden by a movable-list removal. A move may revive this original,
+    /// but the fresh child created by undo starts at the removal.
+    pub(crate) original_only: bool,
     /// Set when `diff` is a full-state revival of a container that kept its id and state.
     pub(crate) kept: Option<KeptChange>,
 }
@@ -122,6 +125,12 @@ pub struct DiffEvent<'a> {
     pub event_meta: &'a DocDiff,
 }
 
+impl DocDiff {
+    pub(crate) fn changes_for_undo(&self) -> impl Iterator<Item = &ContainerDiff> {
+        self.diff.iter().chain(&self.hidden_changes)
+    }
+}
+
 /// It's the exposed event type.
 /// It's exposed to the user. The user can use this to apply the diff to their local state.
 ///
@@ -139,6 +148,9 @@ pub struct DocDiff {
     pub origin: InternalString,
     pub by: EventTriggerKind,
     pub diff: Vec<ContainerDiff>,
+    /// Changes below a hidden container, without a public event path. An undo
+    /// may make the container visible again without recreating its contents.
+    pub(crate) hidden_changes: Vec<ContainerDiff>,
     /// The inverse of the local commits in this event, when an undo manager
     /// asked for it and they are contiguous. See [`crate::undo::LocalInverse`].
     pub(crate) local_inverse: Option<std::sync::Arc<crate::undo::LocalInverse>>,
@@ -277,9 +289,9 @@ impl DiffVariant {
 }
 
 #[non_exhaustive]
-#[derive(Clone, Debug, EnumAsInner)]
+#[derive(Debug, Clone, EnumAsInner)]
 pub(crate) enum InternalDiff {
-    ListRaw(Delta<SliceWithId>),
+    ListRaw(DeltaRope<ListRawSlice, ()>),
     /// This always uses entity indexes.
     RichtextRaw(DeltaRope<RichtextStateChunk, ()>),
     Map(MapDelta),
@@ -306,32 +318,6 @@ pub struct ListDeltaMeta {
     /// have this flag, because the insert content may not
     /// be moved from a deletion in the same delta.
     pub from_move: bool,
-}
-
-impl Meta for ListDeltaMeta {
-    fn is_empty(&self) -> bool {
-        !self.from_move
-    }
-
-    fn compose(
-        &mut self,
-        other: &Self,
-        type_pair: (crate::delta::DeltaType, crate::delta::DeltaType),
-    ) {
-        // We can't have two Some because we don't have `move_from` for Retain.
-        // And this function is only called when composing a insert/retain with a retain.
-        if let (crate::delta::DeltaType::Insert, crate::delta::DeltaType::Insert) = type_pair {
-            unreachable!()
-        }
-
-        self.from_move = self.from_move || other.from_move;
-    }
-
-    fn is_mergeable(&self, other: &Self) -> bool {
-        self.from_move == other.from_move
-    }
-
-    fn merge(&mut self, _other: &Self) {}
 }
 
 impl DeltaAttr for ListDeltaMeta {
@@ -388,7 +374,7 @@ impl DeltaAttr for TextMeta {
 /// - When `wasm` is enabled, it should use utf16 indexes.
 /// - When `wasm` is disabled, it should use unicode indexes.
 #[non_exhaustive]
-#[derive(Clone, Debug, EnumAsInner)]
+#[derive(Debug, Clone, EnumAsInner)]
 pub enum Diff {
     List(ListDiff),
     /// - When feature `wasm` is enabled, it should use utf16 indexes.
@@ -425,8 +411,9 @@ impl InternalDiff {
     pub(crate) fn compose(self, diff: InternalDiff) -> Result<Self, Self> {
         // PERF: avoid clone
         match (self, diff) {
-            (InternalDiff::ListRaw(a), InternalDiff::ListRaw(b)) => {
-                Ok(InternalDiff::ListRaw(a.compose(b)))
+            (InternalDiff::ListRaw(mut a), InternalDiff::ListRaw(b)) => {
+                a.compose(&b);
+                Ok(InternalDiff::ListRaw(a))
             }
             (InternalDiff::RichtextRaw(mut a), InternalDiff::RichtextRaw(b)) => {
                 a.compose(&b);
@@ -509,32 +496,6 @@ impl Diff {
             #[cfg(feature = "counter")]
             Diff::Counter(c) => *c == 0.0,
             Diff::Unknown => true,
-        }
-    }
-
-    #[allow(unused)]
-    pub(crate) fn concat(self, diff: Diff) -> Diff {
-        match (self, diff) {
-            (Diff::List(mut a), Diff::List(b)) => {
-                a.compose(&b);
-                Diff::List(a)
-            }
-            (Diff::Text(mut a), Diff::Text(b)) => {
-                a.compose(&b);
-                Diff::Text(a)
-            }
-            (Diff::Map(a), Diff::Map(b)) => {
-                let mut a = a;
-                for (k, v) in b.updated {
-                    a = a.with_entry(k, v);
-                }
-                Diff::Map(a)
-            }
-
-            (Diff::Tree(a), Diff::Tree(b)) => Diff::Tree(a.extend(b.diff)),
-            #[cfg(feature = "counter")]
-            (Diff::Counter(a), Diff::Counter(b)) => Diff::Counter(a + b),
-            _ => unreachable!(),
         }
     }
 

@@ -114,36 +114,12 @@ export class UndoManager {
 
   /** Consumes one item; returns false for a no-op even if undo history remains. */
   undo(): boolean {
-    if (this.#paused) return false;
-    const item = this.#undo.pop();
-    if (item === undefined) return false;
-    let redo: UndoItem | undefined;
-    try {
-      redo = this.#invert(item, true);
-      if (redo !== undefined) this.#redo.push(redo);
-    } catch (error) {
-      this.#undo.push(item);
-      throw error;
-    }
-    this.#pruneTracked();
-    return redo !== undefined;
+    return this.#step(true);
   }
 
   /** Consumes one item; returns false for a no-op even if redo history remains. */
   redo(): boolean {
-    if (this.#paused) return false;
-    const item = this.#redo.pop();
-    if (item === undefined) return false;
-    let undo: UndoItem | undefined;
-    try {
-      undo = this.#invert(item, false);
-      if (undo !== undefined) this.#pushUndo(undo, false);
-    } catch (error) {
-      this.#redo.push(item);
-      throw error;
-    }
-    this.#pruneTracked();
-    return undo !== undefined;
+    return this.#step(false);
   }
 
   peer(): PeerID {
@@ -236,25 +212,37 @@ export class UndoManager {
     this.clear();
   }
 
+  #step(isUndo: boolean): boolean {
+    if (this.#paused) return false;
+    const source = isUndo ? this.#undo : this.#redo;
+    const item = source.pop();
+    if (item === undefined) return false;
+    let inverted: UndoItem | undefined;
+    try {
+      inverted = this.#invert(item, isUndo);
+      if (inverted !== undefined) {
+        if (isUndo) this.#redo.push(inverted);
+        else this.#pushUndo(inverted);
+      }
+    } catch (error) {
+      source.push(item);
+      throw error;
+    }
+    this.#pruneTracked();
+    return inverted !== undefined;
+  }
+
   #record(event: LoroEventBatch): void {
     if (this.#applying) return;
-    const targets = new Set(event.events.map(({ target }) => target));
     if (event.by === "checkout") {
       if (!this.#paused) this.clear();
       return;
     }
-    if (event.by === "import") {
-      for (const target of targets) this.#remoteTargets.add(target);
-      return;
-    }
-    if (this.#paused) {
-      for (const target of targets) this.#remoteTargets.add(target);
-      return;
-    }
-    if (
+    const targets = new Set(event.events.map(({ target }) => target));
+    const excluded =
       event.origin !== undefined &&
-      [...this.#excludeOriginPrefixes].some((prefix) => event.origin!.startsWith(prefix))
-    ) {
+      [...this.#excludeOriginPrefixes].some((prefix) => event.origin!.startsWith(prefix));
+    if (event.by === "import" || this.#paused || excluded) {
       for (const target of targets) this.#remoteTargets.add(target);
       return;
     }
@@ -271,12 +259,7 @@ export class UndoManager {
       peer: span.peer,
       range,
       lamport: this.#doc._lamportOf(span.peer, range.start),
-      meta:
-        this.#onPush?.(
-          true,
-          { start: span.counter, end: span.counter + span.length },
-          event,
-        ) ?? EMPTY_META,
+      meta: this.#onPush?.(true, { ...range }, event) ?? EMPTY_META,
       timestamp: now,
       targets,
     };
@@ -300,7 +283,7 @@ export class UndoManager {
       previous.timestamp = now;
       for (const target of item.targets) previous.targets.add(target);
     } else {
-      this.#pushUndo(item, false);
+      this.#pushUndo(item);
     }
     this.#redo.clear();
     this.#remoteTargets.clear();
@@ -327,7 +310,7 @@ export class UndoManager {
         value: item.meta.value,
         cursors: this.#doc._transformUndoCursors(item.meta.cursors),
       };
-      this.#onPop?.(isUndo, poppedMeta, item.range);
+      this.#onPop?.(isUndo, poppedMeta, { ...item.range });
       if (span === undefined || span.length === 0) return undefined;
       const range = { start: span.counter, end: span.counter + span.length };
       this.#peer = span.peer;
@@ -336,7 +319,7 @@ export class UndoManager {
         peer: span.peer,
         range,
         lamport: this.#doc._lamportOf(span.peer, range.start),
-        meta: this.#onPush?.(!isUndo, range) ?? EMPTY_META,
+        meta: this.#onPush?.(!isUndo, { ...range }) ?? EMPTY_META,
         timestamp: Date.now(),
         targets: new Set(item.targets),
       };
@@ -411,10 +394,9 @@ export class UndoManager {
     return range !== undefined && id.counter < range.end;
   }
 
-  #pushUndo(item: UndoItem, clearRedo: boolean): void {
+  #pushUndo(item: UndoItem): void {
     this.#undo.push(item);
     this.#trimUndo();
-    if (clearRedo) this.#redo.clear();
   }
 
   #trimUndo(): void {

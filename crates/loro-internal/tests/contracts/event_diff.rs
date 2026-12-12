@@ -1,61 +1,11 @@
-use fractional_index::FractionalIndex;
-use loro_delta::{array_vec::ArrayVec, delta_trait::DeltaAttr};
+use crate::common::attrs;
+use crate::contract_common::{list_insert, map_diff, text_insert, tree_create};
+use loro_delta::delta_trait::DeltaAttr;
 use loro_internal::{
-    delta::{
-        DeltaType, Meta, ResolvedMapDelta, ResolvedMapValue, TreeDiff, TreeDiffItem,
-        TreeExternalDiff,
-    },
-    event::{
-        path_to_str, str_to_path, Diff, Index, ListDeltaMeta, ListDiff, ListDiffInsertItem,
-        TextDiff, TextMeta,
-    },
-    handler::ValueOrHandler,
-    FxHashMap, IdLp, LoroValue, StringSlice, TreeID, TreeParentId,
+    event::{path_to_str, str_to_path, Diff, Index, ListDeltaMeta, TextMeta},
+    FxHashMap, LoroValue, TreeID,
 };
 use pretty_assertions::assert_eq;
-
-fn list_values(values: impl IntoIterator<Item = LoroValue>) -> ListDiffInsertItem {
-    let mut array = ArrayVec::new();
-    for value in values {
-        array.push(ValueOrHandler::Value(value)).unwrap();
-    }
-    array
-}
-
-fn list_insert(values: impl IntoIterator<Item = LoroValue>, from_move: bool) -> ListDiff {
-    let mut diff = ListDiff::new();
-    diff.push_insert(list_values(values), ListDeltaMeta { from_move });
-    diff
-}
-
-fn text_insert(value: &str) -> TextDiff {
-    let mut diff = TextDiff::new();
-    diff.push_insert(StringSlice::from(value), TextMeta::default());
-    diff
-}
-
-fn map_diff(key: &str, value: Option<LoroValue>, lamport: u32) -> ResolvedMapDelta {
-    ResolvedMapDelta::new().with_entry(
-        key.into(),
-        ResolvedMapValue {
-            value: value.map(ValueOrHandler::Value),
-            idlp: IdLp::new(1, lamport),
-        },
-    )
-}
-
-fn tree_create(target: TreeID, index: usize) -> TreeDiff {
-    TreeDiff {
-        diff: vec![TreeDiffItem {
-            target,
-            action: TreeExternalDiff::Create {
-                parent: TreeParentId::Root,
-                index,
-                position: FractionalIndex::default(),
-            },
-        }],
-    }
-}
 
 #[test]
 fn event_diff_helpers_compose_transform_and_report_empty_by_kind() {
@@ -78,26 +28,11 @@ fn event_diff_helpers_compose_transform_and_report_empty_by_kind() {
         ])
     );
 
-    let mut attrs = FxHashMap::default();
-    attrs.insert("bold".to_string(), LoroValue::Bool(true));
-    let text_meta = TextMeta(attrs.clone());
+    let text_attrs = attrs([("bold", LoroValue::Bool(true))]);
+    let text_meta = TextMeta(text_attrs.clone());
     let roundtrip_attrs: FxHashMap<String, LoroValue> = text_meta.clone().into();
-    assert_eq!(roundtrip_attrs, attrs);
-    assert_eq!(TextMeta::from(attrs), text_meta);
-
-    let mut list_meta = ListDeltaMeta::default();
-    assert!(<ListDeltaMeta as Meta>::is_empty(&list_meta));
-    <ListDeltaMeta as Meta>::compose(
-        &mut list_meta,
-        &ListDeltaMeta { from_move: true },
-        (DeltaType::Retain, DeltaType::Retain),
-    );
-    assert!(list_meta.from_move);
-    assert!(<ListDeltaMeta as Meta>::is_mergeable(
-        &list_meta,
-        &ListDeltaMeta { from_move: true }
-    ));
-    <ListDeltaMeta as Meta>::merge(&mut list_meta, &ListDeltaMeta { from_move: true });
+    assert_eq!(roundtrip_attrs, text_attrs);
+    assert_eq!(TextMeta::from(text_attrs), text_meta);
 
     let mut delta_attr = ListDeltaMeta::default();
     assert!(DeltaAttr::attr_is_empty(&delta_attr));

@@ -284,3 +284,33 @@ pub trait Actionable: Debug {
     fn type_name(&self) -> &'static str;
     fn pre_process_container_value(&mut self) -> Option<&mut ContainerType>;
 }
+
+pub fn lca_biased_actions(actions: Vec<Action>) -> Vec<Action> {
+    let mut biased = Vec::with_capacity(actions.len().saturating_mul(2).min(128));
+    for (i, action) in actions.into_iter().take(48).enumerate() {
+        biased.push(action);
+
+        let site = ((i * 37) % 251) as u8;
+        let other = site.wrapping_add(1);
+        let version = (i as u32).wrapping_mul(97);
+        let injected = match i % 8 {
+            0 => Action::Sync {
+                from: site,
+                to: other,
+            },
+            1 => Action::DiffApply {
+                from: site,
+                to: other,
+            },
+            2 => Action::Checkout { site, to: version },
+            3 => Action::ForkAt { site, to: version },
+            4 => Action::ImportShallow { site, from: other },
+            5 => Action::ExportShallow { site },
+            6 => Action::StateOnlyRoundTrip { site },
+            _ => Action::Commit { site },
+        };
+        biased.push(injected);
+    }
+
+    biased
+}

@@ -605,6 +605,5 @@ python3 crates/examples/import_overlap_measure.py \
   --fat 1 --scenarios overlap_snap overlap_partial snap_plus
 ```
 
-Samples: [FAT=64 matrix](benchmarks/import-overlap-cost-fat64.csv),
-[FAT=1 controls](benchmarks/import-overlap-cost-fat1.csv).
+Historical sample outputs previously lived under `benchmarks/import-overlap-cost-fat64.csv` and `benchmarks/import-overlap-cost-fat1.csv` (removed from the workspace).
 The runner also saves full probe output and load readings to `raw.jsonl`.

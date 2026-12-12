@@ -102,18 +102,14 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
         }
 
         if left_del_len > 0 || should_insert {
-            let replace = DeltaItem::Replace {
-                value: if should_insert {
-                    this_value.clone()
-                } else {
-                    Default::default()
-                },
-                attr: if should_insert {
-                    this_attr.clone()
-                } else {
-                    Default::default()
-                },
-                delete: left_del_len,
+            let replace = if should_insert {
+                DeltaItem::Replace {
+                    value: this_value.clone(),
+                    attr: this_attr.clone(),
+                    delete: left_del_len,
+                }
+            } else {
+                DeltaItem::new_delete(left_del_len)
             };
             self.insert_values(*index, [replace]);
         }
@@ -139,32 +135,39 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
                     assert!(*len <= *left_del_len);
                     *left_del_len -= *len;
                     let diff = -(*len as isize);
-                    *item = DeltaItem::Replace {
-                        delete: *len,
-                        value: Default::default(),
-                        attr: Default::default(),
-                    };
+                    *item = DeltaItem::new_delete(*len);
                     Some(Len {
                         data_len: diff,
                         delta_len: 0,
                     })
                 }
                 DeltaItem::Replace { value, attr, .. } => {
-                    if *left_del_len >= value.rle_len() {
-                        let diff = value.rle_len() as isize;
-                        *left_del_len -= value.rle_len();
-                        *value = Default::default();
-                        *attr = Default::default();
-                        Some(Len {
-                            data_len: -diff,
-                            delta_len: -diff,
-                        })
-                    } else {
-                        unreachable!()
-                    }
+                    let vlen = value.rle_len();
+                    assert!(*left_del_len >= vlen);
+                    *left_del_len -= vlen;
+                    *value = Default::default();
+                    *attr = Default::default();
+                    let diff = -(vlen as isize);
+                    Some(Len {
+                        data_len: diff,
+                        delta_len: diff,
+                    })
                 }
             }
         });
+    }
+
+    fn is_replace_leaf(&self, leaf: LeafIndex) -> bool {
+        matches!(self.tree.get_elem(leaf), Some(DeltaItem::Replace { .. }))
+    }
+
+    fn adjacent_replace_leaf(&self, cursor: Cursor, next: bool) -> Option<LeafIndex> {
+        let neighbor = if next {
+            self.tree.next_elem(cursor)
+        } else {
+            self.tree.prev_elem(cursor)
+        }?;
+        self.is_replace_leaf(neighbor.leaf).then_some(neighbor.leaf)
     }
 
     fn _delete_batch_leaves(
@@ -174,48 +177,28 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
         left_del_len: &mut usize,
     ) {
         let absorb_into_prev = if from.cursor.offset == 0 {
-            self.tree.prev_elem(from.cursor).and_then(|prev| {
-                matches!(
-                    self.tree.get_elem(prev.leaf),
-                    Some(DeltaItem::Replace { .. })
-                )
-                .then_some(prev.leaf)
-            })
+            self.adjacent_replace_leaf(from.cursor, false)
         } else {
-            matches!(
-                self.tree.get_elem(from.cursor.leaf),
-                Some(DeltaItem::Replace { .. })
-            )
-            .then_some(from.cursor.leaf)
+            self.is_replace_leaf(from.cursor.leaf)
+                .then_some(from.cursor.leaf)
         };
 
         let mut kept_first = false;
         let mut total_input_deletes = 0usize;
-        self.tree
-            .update(from.cursor..to.cursor, &mut |item| match item {
+        self.tree.update(from.cursor..to.cursor, &mut |item| {
+            let keep = absorb_into_prev.is_none() && !kept_first;
+            let (data_drop, delta_drop) = match item {
                 DeltaItem::Retain { len, .. } => {
                     let consumed = *len;
                     assert!(consumed <= *left_del_len);
                     *left_del_len -= consumed;
                     total_input_deletes += consumed;
-                    if absorb_into_prev.is_none() && !kept_first {
-                        kept_first = true;
-                        *item = DeltaItem::Replace {
-                            delete: 1,
-                            value: Default::default(),
-                            attr: Default::default(),
-                        };
-                        Some(Len {
-                            data_len: -(consumed as isize),
-                            delta_len: 1 - (consumed as isize),
-                        })
+                    if keep {
+                        *item = DeltaItem::new_delete(1);
                     } else {
                         *len = 0;
-                        Some(Len {
-                            data_len: -(consumed as isize),
-                            delta_len: -(consumed as isize),
-                        })
                     }
+                    (consumed, consumed)
                 }
                 DeltaItem::Replace {
                     value,
@@ -229,22 +212,18 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
                     total_input_deletes += old_del;
                     *value = Default::default();
                     *attr = Default::default();
-                    if absorb_into_prev.is_none() && !kept_first {
-                        kept_first = true;
-                        *delete = 1;
-                        Some(Len {
-                            data_len: -(vlen as isize),
-                            delta_len: 1 - ((vlen + old_del) as isize),
-                        })
-                    } else {
-                        *delete = 0;
-                        Some(Len {
-                            data_len: -(vlen as isize),
-                            delta_len: -((vlen + old_del) as isize),
-                        })
-                    }
+                    *delete = usize::from(keep);
+                    (vlen, vlen + old_del)
                 }
-            });
+            };
+            if keep {
+                kept_first = true;
+            }
+            Some(Len {
+                data_len: -(data_drop as isize),
+                delta_len: isize::from(keep) - (delta_drop as isize),
+            })
+        });
 
         let final_delete = total_input_deletes + std::mem::take(left_del_len);
         if let Some(prev_leaf) = absorb_into_prev {
@@ -254,7 +233,7 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
                 from.cursor.leaf
             } else {
                 self.tree
-                    .next_elem(generic_btree::Cursor {
+                    .next_elem(Cursor {
                         leaf: from.cursor.leaf,
                         offset: 0,
                     })
@@ -269,34 +248,22 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
                 (true, None, None)
             });
             if final_delete > 0 {
-                if let Some(next) = self.tree.next_elem(generic_btree::Cursor {
+                if let Some(next) = self.tree.next_elem(Cursor {
                     leaf: target_leaf,
                     offset: 0,
                 }) {
-                    if let Some(DeltaItem::Replace {
-                        value,
-                        delete: next_del,
-                        ..
-                    }) = self.tree.get_elem(next.leaf)
-                    {
-                        if value.rle_len() == 0 {
-                            let extra = *next_del;
-                            self.add_delete_to_replace_leaf(target_leaf, extra);
-                            self.tree.update_leaf(next.leaf, |item| {
-                                let DeltaItem::Replace { delete, .. } = item else {
-                                    unreachable!()
-                                };
-                                *delete = 0;
-                                (true, None, None)
-                            });
-                        }
+                    if matches!(
+                        self.tree.get_elem(next.leaf),
+                        Some(DeltaItem::Replace { value, .. }) if value.rle_len() == 0
+                    ) {
+                        self.try_absorb_delete_into_neighbor(next.leaf, 0, 0, 0);
                     }
                 }
             }
         }
     }
 
-    fn add_delete_to_replace_leaf(&mut self, leaf: generic_btree::LeafIndex, extra: usize) {
+    fn add_delete_to_replace_leaf(&mut self, leaf: LeafIndex, extra: usize) {
         if extra == 0 {
             return;
         }
@@ -307,6 +274,62 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
             *delete += extra;
             (true, None, None)
         });
+    }
+
+    /// Tries to absorb a pure-delete edit on `leaf` (`start..end` with `del_len`) into
+    /// an adjacent `Replace` leaf (previous when `start == 0`, or next when deleting the
+    /// suffix of a `Retain`). Returns `true` if absorbed.
+    fn try_absorb_delete_into_neighbor(
+        &mut self,
+        leaf: LeafIndex,
+        start: usize,
+        end: usize,
+        del_len: usize,
+    ) -> bool {
+        let cursor = Cursor { leaf, offset: 0 };
+        if start == 0 {
+            if let Some(prev_leaf) = self.adjacent_replace_leaf(cursor, false) {
+                let mut absorbed_del = 0;
+                self.tree.update_leaf(leaf, |item| match item {
+                    DeltaItem::Retain { len, .. } => {
+                        debug_assert!(end <= *len);
+                        *len -= end;
+                        absorbed_del = del_len;
+                        (true, None, None)
+                    }
+                    DeltaItem::Replace { value, delete, .. } => {
+                        let value_len = value.rle_len();
+                        let value_end = value_len.min(end);
+                        let left = del_len.saturating_sub(value_end);
+                        if value_end == value_len {
+                            absorbed_del = *delete + left;
+                            *value = Default::default();
+                            *delete = 0;
+                        } else {
+                            *value = value.split(value_end);
+                            absorbed_del = left;
+                        }
+                        (true, None, None)
+                    }
+                });
+                self.add_delete_to_replace_leaf(prev_leaf, absorbed_del);
+                return true;
+            }
+        }
+        if matches!(self.tree.get_elem(leaf), Some(DeltaItem::Retain { len, .. }) if end == *len) {
+            if let Some(next_leaf) = self.adjacent_replace_leaf(cursor, true) {
+                self.tree.update_leaf(leaf, |item| {
+                    let DeltaItem::Retain { len, .. } = item else {
+                        unreachable!()
+                    };
+                    *len = start;
+                    (true, None, None)
+                });
+                self.add_delete_to_replace_leaf(next_leaf, del_len);
+                return true;
+            }
+        }
+        false
     }
 
     fn _replace_on_single_leaf(
@@ -320,73 +343,15 @@ impl<V: DeltaValue, Attr: DeltaAttr> DeltaRope<V, Attr> {
             delete: _,
         }: DeltaReplace<V, Attr>,
     ) {
-        if this_value.rle_len() == 0 && from.cursor.offset == 0 {
-            if let Some(prev) = self.tree.prev_elem(from.cursor) {
-                if matches!(
-                    self.tree.get_elem(prev.leaf),
-                    Some(DeltaItem::Replace { .. })
-                ) {
-                    let end = to.cursor.offset;
-                    let mut absorbed_del = 0;
-                    self.tree.update_leaf(from.cursor.leaf, |item| match item {
-                        DeltaItem::Retain {
-                            len: retain_len, ..
-                        } => {
-                            debug_assert!(end <= *retain_len);
-                            *retain_len -= end;
-                            absorbed_del = left_del_len;
-                            (true, None, None)
-                        }
-                        DeltaItem::Replace { value, delete, .. } => {
-                            let value_len = value.rle_len();
-                            let value_end = value_len.min(end);
-                            let left = left_del_len.saturating_sub(value_end);
-                            if value_end == value_len {
-                                absorbed_del = *delete + left;
-                                *value = Default::default();
-                                *delete = 0;
-                                (true, None, None)
-                            } else {
-                                let right = value.split(value_end);
-                                *value = right;
-                                absorbed_del = left;
-                                (true, None, None)
-                            }
-                        }
-                    });
-                    self.add_delete_to_replace_leaf(prev.leaf, absorbed_del);
-                    return;
-                }
-            }
-        }
-        if this_value.rle_len() == 0 {
-            if let Some(DeltaItem::Retain {
-                len: retain_len, ..
-            }) = self.tree.get_elem(from.cursor.leaf)
-            {
-                if to.cursor.offset == *retain_len {
-                    if let Some(next) = self.tree.next_elem(from.cursor) {
-                        if matches!(
-                            self.tree.get_elem(next.leaf),
-                            Some(DeltaItem::Replace { .. })
-                        ) {
-                            let start = from.cursor.offset;
-                            self.tree.update_leaf(from.cursor.leaf, |item| {
-                                let DeltaItem::Retain {
-                                    len: retain_len, ..
-                                } = item
-                                else {
-                                    unreachable!()
-                                };
-                                *retain_len = start;
-                                (true, None, None)
-                            });
-                            self.add_delete_to_replace_leaf(next.leaf, left_del_len);
-                            return;
-                        }
-                    }
-                }
-            }
+        if this_value.rle_len() == 0
+            && self.try_absorb_delete_into_neighbor(
+                from.cursor.leaf,
+                from.cursor.offset,
+                to.cursor.offset,
+                left_del_len,
+            )
+        {
+            return;
         }
         self.tree.update_leaf(from.cursor.leaf, |item| match item {
             DeltaItem::Retain {

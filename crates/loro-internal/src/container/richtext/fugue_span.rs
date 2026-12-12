@@ -98,7 +98,7 @@ impl RichtextChunk {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn len(&self) -> usize {
         match self.start {
             Self::UNKNOWN => self.end as usize,
@@ -231,7 +231,7 @@ impl OptionalStatus {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn get_or_insert(&mut self, default: Status) -> StatusMut<'_> {
         if !self.has_value {
             *self = Self::some(default);
@@ -272,7 +272,7 @@ pub(super) enum DiffStatus {
 }
 
 impl FugueSpan {
-    #[inline(always)]
+    #[inline]
     pub fn id_span(&self) -> IdSpan {
         IdSpan::new(
             self.id.peer,
@@ -385,7 +385,6 @@ impl CanRemove for FugueSpan {
 }
 
 impl FugueSpan {
-    #[allow(unused)]
     pub fn new(mut id: IdFull, content: RichtextChunk) -> Self {
         if id.peer == UNKNOWN_PEER_ID {
             id.lamport = UNKNOWN_REAL_ID_UNSET;

@@ -15,6 +15,7 @@ import {
   type RuntimeValue,
   type SequenceElement,
 } from "./containers";
+import { compareWriters, deepValuesEqual, internIndex } from "./internal";
 import {
   SequenceIndex,
   type SequenceIdRun,
@@ -108,10 +109,7 @@ export function compareLamportIds(
   left: { readonly lamport: number; readonly peer: bigint },
   right: { readonly lamport: number; readonly peer: bigint },
 ): number {
-  return (
-    left.lamport - right.lamport ||
-    (left.peer < right.peer ? -1 : left.peer > right.peer ? 1 : 0)
-  );
+  return compareWriters(left, right);
 }
 
 function positionWriter(position: MovablePosition): LastWriter {
@@ -143,42 +141,12 @@ function latestIncluded<T>(
   return undefined;
 }
 
+const RUNTIME_VALUE_EQUAL_OPTIONS = {
+  isContainer: (value: unknown): boolean => value instanceof LoroContainer,
+};
+
 export function runtimeValuesEqual(left: RuntimeValue, right: RuntimeValue): boolean {
-  if (left === right) return true;
-  if (left instanceof LoroContainer || right instanceof LoroContainer) return false;
-  if (left instanceof Uint8Array || right instanceof Uint8Array) {
-    if (!(left instanceof Uint8Array) || !(right instanceof Uint8Array)) return false;
-    return (
-      left.length === right.length && left.every((byte, index) => byte === right[index])
-    );
-  }
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
-      return false;
-    }
-    return left.every((item, index) => runtimeValuesEqual(item, right[index]!));
-  }
-  if (
-    typeof left === "object" &&
-    left !== null &&
-    typeof right === "object" &&
-    right !== null
-  ) {
-    const leftKeys = Object.keys(left);
-    const rightRecord = right as Record<string, RuntimeValue>;
-    return (
-      leftKeys.length === Object.keys(right).length &&
-      leftKeys.every(
-        (key) =>
-          Object.prototype.hasOwnProperty.call(right, key) &&
-          runtimeValuesEqual(
-            (left as Record<string, RuntimeValue>)[key]!,
-            rightRecord[key]!,
-          ),
-      )
-    );
-  }
-  return false;
+  return deepValuesEqual(left, right, RUNTIME_VALUE_EQUAL_OPTIONS);
 }
 
 export class MovableListState {
@@ -590,18 +558,20 @@ export class MovableListState {
     }
     for (const element of elements) positions.add(element.pos);
 
-    const before = new Map<MovablePosition, { index: number; value: RuntimeValue }>();
-    if (events !== undefined) {
+    const visibleSnapshot = (): Map<
+      MovablePosition,
+      { index: number; value: RuntimeValue }
+    > => {
+      const map = new Map<MovablePosition, { index: number; value: RuntimeValue }>();
       for (const position of positions) {
         const element = position.element;
         if (!position.deleted && element !== undefined && element.pos === position) {
-          before.set(position, {
-            index: this.userIndexOf(position),
-            value: element.value,
-          });
+          map.set(position, { index: this.userIndexOf(position), value: element.value });
         }
       }
-    }
+      return map;
+    };
+    const before = events === undefined ? undefined : visibleSnapshot();
 
     for (const position of positions) {
       const alive =
@@ -638,14 +608,8 @@ export class MovableListState {
       }
     }
 
-    if (events === undefined) return;
-    const after = new Map<MovablePosition, { index: number; value: RuntimeValue }>();
-    for (const position of positions) {
-      const element = position.element;
-      if (!position.deleted && element !== undefined && element.pos === position) {
-        after.set(position, { index: this.userIndexOf(position), value: element.value });
-      }
-    }
+    if (events === undefined || before === undefined) return;
+    const after = visibleSnapshot();
     const removed = [...before]
       .filter(([position, state]) => {
         const next = after.get(position);
@@ -724,15 +688,8 @@ export class MovableListState {
   ): MovableListStateSnapshot {
     const peers: bigint[] = [];
     const peerIndices = new Map<bigint, number>();
-    const peerIndex = (peer: bigint): bigint => {
-      let index = peerIndices.get(peer);
-      if (index === undefined) {
-        index = peers.length;
-        peers.push(peer);
-        peerIndices.set(peer, index);
-      }
-      return BigInt(index);
-    };
+    const peerIndex = (peer: bigint): bigint =>
+      BigInt(internIndex(peers, peerIndices, peer));
     const values: EncodedLoroValue[] = [];
     const items: {
       -readonly [Key in keyof MovableListStateItem]: MovableListStateItem[Key];
@@ -1025,15 +982,8 @@ export function sameMovableListStates(
   right: MovableListState,
 ): boolean {
   if (left.positions.visibleLength !== right.positions.visibleLength) return false;
-  const alive = (state: MovableListState): MovablePosition[] => {
-    const positions: MovablePosition[] = [];
-    state.positions.forEachVisible((position) => {
-      positions.push(position);
-    });
-    return positions;
-  };
-  const rightPositions = alive(right);
-  return alive(left).every((position, index) => {
+  const rightPositions = right.positions.visible();
+  return left.positions.visible().every((position, index) => {
     const other = rightPositions[index]!;
     if (position.id.peer !== other.id.peer || position.id.counter !== other.id.counter) {
       return false;

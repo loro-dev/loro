@@ -1,6 +1,6 @@
 use crate::sync::{Mutex, RwLock};
 use loro_common::ContainerID;
-use rustc_hash::FxHashSet;
+use loro_common::FxHashSet;
 
 pub use crate::container::richtext::config::{StyleConfig, StyleConfigMap};
 use crate::LoroDoc;

@@ -1,6 +1,6 @@
 # Undo/redo history boundaries
 
-Verified against code 2026-11-12; dead steps 2026-12-04.
+Verified against code 2026-11-12. Dead steps checked 2026-12-13.
 
 `crates/loro-internal/src/undo.rs`: `UndoManager::perform` performs at most
 one recorded `StackItem` per call to `undo` or `redo` (before it, the call
@@ -79,16 +79,16 @@ performed and undoes what is left.
 **The judge reuses the undo pipeline.** `dead_step_inverse` computes what
 `LoroDoc::undo_internal_with` would apply for the step, from the same pieces
 in the same order: the recorded inverse (`LocalInverse::seal`,
-`SealedInverse::full_diff`), the remap view, the rebase in `undo::undo` over
+`SealedInverse::full_diff`), the remap view, the rebase in `ContainerView::rebase` over
 the row's recorded changes, rule 1 of the ownership stage
 (`ownership::keep_owned`, which `ownership::decide` also starts with), and the
 movable-list identity plan (`movable_list::prepare`). The step is dead only if
 every entry of the result writes no op: an empty diff, an identity plan with
-no edit (`Plan::writes_nothing`), or a container that is gone for good. Map
-keys are judged by rule 1 alone, not by the rebase: the event of a container
-that came back is its whole content, which the rebase takes for a remote
-write of every key. It reads the state and two lamports; no history, no
-checkout.
+no edit (`Plan::writes_nothing`), or a container that is gone for good. In
+`StepMode::DryRun`, map keys go directly to the ownership check. A later
+edit on an original may leave the copy untouched, so dropping keys during
+the transform could hide a real undo. The check reads the state and two
+lamports without checking out history.
 
 **The dry run changes nothing**: no op, event or version, and no cache of
 the document, so a step that is kept leaves no trace of having been tried.
@@ -96,7 +96,7 @@ the document, so a step that is kept leaves no trace of having been tried.
 - Dead-container cache: neither read nor written. The judge shares
   `ownership`, `remap`, `text_styles`, `tree_revive` and `movable_list` with
   the real undo, and all their liveness queries are cache-free
-  (`DocState::presence`, `DocState::is_deleted_uncached`). A cached
+  (`DocState::presence`, `DocState::recovery`, `DocState::is_deleted_uncached`). A cached
   `is_deleted` in `keep_owned_map_keys` used to add the entry of a deleted
   child map during a dry run.
 - Arena: nothing registered (`keep_owned_map_keys` keeps the diff's container

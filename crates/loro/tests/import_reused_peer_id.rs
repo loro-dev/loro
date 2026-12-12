@@ -3,33 +3,16 @@
 //! applied, instead of panicking, poisoning the doc, or scrambling its state.
 //! See loro-dev/loro#1118.
 
+mod common;
+mod invalid_ops_support;
+
+use common::{deep_json, from_snapshot, send, undo_mgr};
+use invalid_ops_support::{assert_remote_sync, doc_with_peer, DocSnapshot};
 use loro::{
     ExportMode, IdSpan, ImportStatus, JsonChange, JsonListOp, JsonMapOp, JsonOpContent, JsonSchema,
-    LoroDoc, LoroError, LoroResult, LoroValue, ToJson, TreeParentId, UndoManager, VersionVector,
-    ID,
+    LoroDoc, LoroError, LoroResult, LoroValue, TreeParentId, VersionVector, ID,
 };
 use pretty_assertions::assert_eq;
-
-struct Before {
-    value: serde_json::Value,
-    vv: VersionVector,
-    frontiers: loro::Frontiers,
-}
-
-fn snapshot_of(doc: &LoroDoc) -> Before {
-    Before {
-        value: doc.get_deep_value().to_json_value(),
-        vv: doc.oplog_vv(),
-        frontiers: doc.oplog_frontiers(),
-    }
-}
-
-fn assert_unchanged(doc: &LoroDoc, before: &Before) {
-    assert_eq!(doc.get_deep_value().to_json_value(), before.value);
-    assert_eq!(doc.oplog_vv(), before.vv);
-    assert_eq!(doc.oplog_frontiers(), before.frontiers);
-    assert_eq!(doc.state_frontiers(), before.frontiers);
-}
 
 fn assert_used_op_id(err: LoroError, expected: ID) {
     match err {
@@ -38,33 +21,50 @@ fn assert_used_op_id(err: LoroError, expected: ID) {
     }
 }
 
+fn assert_rejected_used_op_id(
+    doc: &LoroDoc,
+    result: Result<ImportStatus, LoroError>,
+    expected: ID,
+    before: &DocSnapshot,
+) {
+    assert_used_op_id(result.unwrap_err(), expected);
+    before.assert_unchanged(doc);
+    assert!(!doc.is_detached());
+}
+
+fn assert_rejected_on_all_paths(
+    doc: &LoroDoc,
+    other: &LoroDoc,
+    expected: ID,
+    before: &DocSnapshot,
+) -> LoroResult<()> {
+    let updates = other.export(ExportMode::all_updates())?;
+    let snapshot = other.export(ExportMode::Snapshot)?;
+    let json = other.export_json_updates(&Default::default(), &other.oplog_vv())?;
+    for result in [
+        doc.import(&updates),
+        doc.import(&snapshot),
+        doc.import_batch(std::slice::from_ref(&updates)),
+        doc.import_batch(std::slice::from_ref(&snapshot)),
+        doc.import_batch(&[updates, snapshot]),
+        doc.import_json_updates(json),
+    ] {
+        assert_rejected_used_op_id(doc, result, expected, before);
+    }
+    Ok(())
+}
+
 /// After a rejected import the doc keeps working: it accepts local edits and
 /// legitimate remote updates, and it can be exported and dropped.
 fn assert_still_usable(doc: &LoroDoc) {
     doc.get_text("after").insert(0, "local").unwrap();
     doc.commit();
 
-    let remote = LoroDoc::new();
-    remote.set_peer_id(1000).unwrap();
-    remote
-        .import(&doc.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
-    remote.get_map("remote").insert("k", "v").unwrap();
-    remote.commit();
-    doc.import(&remote.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
-        .unwrap();
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        remote.get_deep_value().to_json_value()
-    );
+    assert_remote_sync(doc, ExportMode::all_updates(), Some(1000), |remote| {
+        remote.get_map("remote").insert("k", "v").unwrap();
+    });
 
-    let copy = LoroDoc::new();
-    copy.import(&doc.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    assert_eq!(
-        copy.get_deep_value().to_json_value(),
-        doc.get_deep_value().to_json_value()
-    );
+    assert_eq!(deep_json(&from_snapshot(doc)), deep_json(doc));
 }
 
 /// The reproduction from loro-dev/loro#1118: `history` and `other` both wrote
@@ -73,39 +73,17 @@ fn assert_still_usable(doc: &LoroDoc) {
 /// `history`'s text, which has length 1.
 #[test]
 fn import_overlapping_change_with_different_content_is_rejected() -> LoroResult<()> {
-    let history = LoroDoc::new();
-    history.set_peer_id(7)?;
+    let history = doc_with_peer(7);
     history.get_map("m").insert("k", 0)?;
     history.get_text("t").insert(0, "a")?;
     history.commit(); // 7@0, 7@1
 
-    let other = LoroDoc::new();
-    other.set_peer_id(7)?;
+    let other = doc_with_peer(7);
     other.get_text("t").insert(0, "xyz")?;
     other.commit(); // 7@0..=2
 
-    let before = snapshot_of(&history);
-    for update in [
-        other.export(ExportMode::all_updates())?,
-        other.export(ExportMode::Snapshot)?,
-    ] {
-        let err = history.import(&update).unwrap_err();
-        assert_used_op_id(err, ID::new(7, 0));
-        assert_unchanged(&history, &before);
-
-        let err = history.import_batch(&[update]).unwrap_err();
-        assert_used_op_id(err, ID::new(7, 0));
-        assert_unchanged(&history, &before);
-        assert!(!history.is_detached());
-    }
-
-    let json = other
-        .export_json_updates(&Default::default(), &other.oplog_vv())
-        .unwrap();
-    let err = history.import_json_updates(json).unwrap_err();
-    assert_used_op_id(err, ID::new(7, 0));
-    assert_unchanged(&history, &before);
-
+    let before = DocSnapshot::of(&history);
+    assert_rejected_on_all_paths(&history, &other, ID::new(7, 0), &before)?;
     assert_still_usable(&history);
     Ok(())
 }
@@ -114,22 +92,16 @@ fn import_overlapping_change_with_different_content_is_rejected() -> LoroResult<
 /// to succeed and silently scramble the text.
 #[test]
 fn import_overlapping_change_with_same_shape_is_rejected() -> LoroResult<()> {
-    let history = LoroDoc::new();
-    history.set_peer_id(7)?;
+    let history = doc_with_peer(7);
     history.get_text("t").insert(0, "hello")?;
     history.commit(); // 7@0..=4
 
-    let other = LoroDoc::new();
-    other.set_peer_id(7)?;
+    let other = doc_with_peer(7);
     other.get_text("t").insert(0, "hellO world")?;
     other.commit(); // 7@0..=10
 
-    let before = snapshot_of(&history);
-    let err = history
-        .import(&other.export(ExportMode::all_updates())?)
-        .unwrap_err();
-    assert_used_op_id(err, ID::new(7, 4));
-    assert_unchanged(&history, &before);
+    let before = DocSnapshot::of(&history);
+    assert_rejected_on_all_paths(&history, &other, ID::new(7, 4), &before)?;
     assert_still_usable(&history);
     Ok(())
 }
@@ -139,18 +111,15 @@ fn import_overlapping_change_with_same_shape_is_rejected() -> LoroResult<()> {
 /// overlapping change to trim.
 #[test]
 fn import_known_conflicting_change_followed_by_new_change_is_rejected() -> LoroResult<()> {
-    let history = LoroDoc::new();
-    history.set_peer_id(7)?;
+    let history = doc_with_peer(7);
     history.get_text("t").insert(0, "ab")?;
     history.commit(); // 7@0..=1
 
-    let other = LoroDoc::new();
-    other.set_peer_id(7)?;
+    let other = doc_with_peer(7);
     other.get_text("t").insert(0, "xy")?;
     other.commit(); // 7@0..=1
                     // Put a change from another peer in between so 7@2 starts a new change.
-    let helper = LoroDoc::new();
-    helper.set_peer_id(9)?;
+    let helper = doc_with_peer(9);
     helper.import(&other.export(ExportMode::all_updates())?)?;
     helper.get_map("m").insert("k", 1)?;
     helper.commit();
@@ -158,12 +127,8 @@ fn import_known_conflicting_change_followed_by_new_change_is_rejected() -> LoroR
     other.get_text("t").insert(2, "z")?;
     other.commit(); // 7@2, deps [7@1, 9@0]
 
-    let before = snapshot_of(&history);
-    let err = history
-        .import(&other.export(ExportMode::all_updates())?)
-        .unwrap_err();
-    assert_used_op_id(err, ID::new(7, 0));
-    assert_unchanged(&history, &before);
+    let before = DocSnapshot::of(&history);
+    assert_rejected_on_all_paths(&history, &other, ID::new(7, 0), &before)?;
     assert_still_usable(&history);
     Ok(())
 }
@@ -172,8 +137,7 @@ fn import_known_conflicting_change_followed_by_new_change_is_rejected() -> LoroR
 /// The import brings no new op, and it used to return `Ok` with nothing in
 /// `success` or `pending`: the fork's edits were dropped without a word.
 fn forked_conflict() -> LoroResult<(LoroDoc, LoroDoc)> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
+    let doc = doc_with_peer(7);
     doc.get_text("t").insert(0, "abc")?;
     doc.commit();
     let base = doc.state_frontiers();
@@ -191,31 +155,16 @@ fn forked_conflict() -> LoroResult<(LoroDoc, LoroDoc)> {
 #[test]
 fn import_with_only_known_conflicting_changes_is_rejected() -> LoroResult<()> {
     let (doc, fork) = forked_conflict()?;
-    let before = snapshot_of(&doc);
+    let before = DocSnapshot::of(&doc);
     let conflict = ID::new(7, 3);
 
-    let updates = fork.export(ExportMode::all_updates())?;
-    assert_used_op_id(doc.import(&updates).unwrap_err(), conflict);
-    assert_unchanged(&doc, &before);
-
-    let snapshot = fork.export(ExportMode::Snapshot)?;
-    assert_used_op_id(doc.import(&snapshot).unwrap_err(), conflict);
-    assert_unchanged(&doc, &before);
-
-    let batch = [updates.clone(), snapshot];
-    assert_used_op_id(doc.import_batch(&batch).unwrap_err(), conflict);
-    assert_unchanged(&doc, &before);
-
-    let json = fork.export_json_updates(&Default::default(), &fork.oplog_vv())?;
-    assert_used_op_id(doc.import_json_updates(json).unwrap_err(), conflict);
-    assert_unchanged(&doc, &before);
+    assert_rejected_on_all_paths(&doc, &fork, conflict, &before)?;
 
     // Only the tail of the fork, also without the shared prefix in it.
     let mut prefix = fork.oplog_vv();
     prefix.insert(7, 3);
     let tail = fork.export(ExportMode::updates(&prefix))?;
-    assert_used_op_id(doc.import(&tail).unwrap_err(), conflict);
-    assert_unchanged(&doc, &before);
+    assert_rejected_used_op_id(&doc, doc.import(&tail), conflict, &before);
 
     assert_still_usable(&doc);
     Ok(())
@@ -241,10 +190,10 @@ fn import_with_only_known_conflicting_changes_is_rejected_while_detached() -> Lo
 #[test]
 fn delta_from_the_receivers_version_cannot_reveal_the_conflict() -> LoroResult<()> {
     let (doc, fork) = forked_conflict()?;
-    let before = snapshot_of(&doc);
+    let before = DocSnapshot::of(&doc);
     let status = doc.import(&fork.export(ExportMode::updates(&doc.oplog_vv()))?)?;
     assert!(status.success.is_empty() && status.pending.is_none());
-    assert_unchanged(&doc, &before);
+    before.assert_unchanged(&doc);
     Ok(())
 }
 
@@ -268,21 +217,20 @@ fn reimporting_only_known_history_is_idempotent() -> LoroResult<()> {
         source.export(ExportMode::shallow_snapshot(&shallow_since))?,
     ];
     for doc in [&source, &replica] {
-        let before = snapshot_of(doc);
+        let before = DocSnapshot::of(doc);
         for _ in 0..2 {
             for blob in &blobs {
                 let status = doc.import(blob)?;
-                assert!(status.success.is_empty(), "{status:?}");
-                assert!(status.pending.is_none());
-                assert_unchanged(doc, &before);
+                assert_nothing_new(&status, false);
+                before.assert_unchanged(doc);
             }
             let status = doc.import_batch(&blobs[..5])?;
             assert!(status.success.is_empty(), "{status:?}");
-            assert_unchanged(doc, &before);
+            before.assert_unchanged(doc);
             let json = source.export_json_updates(&Default::default(), &source.oplog_vv())?;
             let status = doc.import_json_updates(json)?;
             assert!(status.success.is_empty(), "{status:?}");
-            assert_unchanged(doc, &before);
+            before.assert_unchanged(doc);
         }
     }
     Ok(())
@@ -298,8 +246,7 @@ struct ParkedFork {
 
 impl ParkedFork {
     fn new() -> LoroResult<Self> {
-        let dep_doc = LoroDoc::new();
-        dep_doc.set_peer_id(1)?;
+        let dep_doc = doc_with_peer(1);
         dep_doc.get_text("t").insert(0, "x")?;
         dep_doc.commit();
         Ok(Self {
@@ -431,8 +378,7 @@ fn update_that_could_apply_is_rejected_when_it_conflicts_with_a_parked_one() -> 
     let doc = LoroDoc::new();
     doc.import(&parked)?;
 
-    let applicable = LoroDoc::new();
-    applicable.set_peer_id(7)?;
+    let applicable = doc_with_peer(7);
     applicable.get_text("t").insert(0, "B")?;
     applicable.commit();
     let updates = applicable.export(ExportMode::all_updates())?;
@@ -450,19 +396,11 @@ fn conflict_with_a_parked_update_is_found_on_every_import_path() -> LoroResult<(
     let fork = ParkedFork::new()?;
     let parked = fork.update("A")?;
     let other = fork.writer("B")?;
-    let json = other.export_json_updates(&Default::default(), &other.oplog_vv())?;
 
     let doc = LoroDoc::new();
     doc.import(&parked)?;
-    for result in [
-        doc.import(&other.export(ExportMode::all_updates())?),
-        doc.import(&other.export(ExportMode::Snapshot)?),
-        doc.import_batch(&[other.export(ExportMode::all_updates())?]),
-        doc.import_json_updates(json),
-    ] {
-        assert_used_op_id(result.unwrap_err(), ID::new(7, 0));
-        assert_eq!(doc.oplog_vv(), Default::default());
-    }
+    let before = DocSnapshot::of(&doc);
+    assert_rejected_on_all_paths(&doc, &other, ID::new(7, 0), &before)?;
 
     doc.detach();
     let err = doc
@@ -518,8 +456,7 @@ fn assert_write_is_rejected(result: LoroResult<()>, peer: u64) {
 fn local_write_is_rejected_while_parked_changes_hold_its_id() -> LoroResult<()> {
     let parked = ParkedFork::new()?;
     let update = parked.update("ab")?;
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
+    let doc = doc_with_peer(7);
     assert_nothing_new(&doc.import(&update)?, true);
 
     assert_write_is_rejected(doc.get_map("m").insert("k", 1), 7);
@@ -539,8 +476,7 @@ fn local_write_is_rejected_while_parked_changes_hold_its_id() -> LoroResult<()> 
 #[test]
 fn another_peer_can_write_while_parked_changes_hold_the_id() -> LoroResult<()> {
     let parked = ParkedFork::new()?;
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
+    let doc = doc_with_peer(7);
     doc.import(&parked.update("ab")?)?;
     assert_write_is_rejected(doc.get_map("m").insert("k", 1), 7);
 
@@ -560,8 +496,7 @@ fn local_write_is_rejected_below_a_parked_tail() -> LoroResult<()> {
     let parked = ParkedFork::new()?;
     let writer = parked.writer("abcd")?;
     let tail = writer.export(ExportMode::updates_in_range(vec![IdSpan::new(7, 2, 5)]))?;
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
+    let doc = doc_with_peer(7);
     assert_nothing_new(&doc.import(&tail)?, true);
 
     assert_write_is_rejected(doc.get_map("m").insert("k", 1), 7);
@@ -571,8 +506,7 @@ fn local_write_is_rejected_below_a_parked_tail() -> LoroResult<()> {
 /// `1@0` waits for `7@0`, which a local write would fill with something else.
 #[test]
 fn local_write_is_rejected_when_a_parked_change_waits_for_its_id() -> LoroResult<()> {
-    let first = LoroDoc::new();
-    first.set_peer_id(7)?;
+    let first = doc_with_peer(7);
     first.get_text("t").insert(0, "x")?;
     first.commit();
     let dep = first.export(ExportMode::all_updates())?;
@@ -582,8 +516,7 @@ fn local_write_is_rejected_when_a_parked_change_waits_for_its_id() -> LoroResult
     second.commit();
     let update = second.export(ExportMode::updates(&first.oplog_vv()))?;
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
+    let doc = doc_with_peer(7);
     assert_nothing_new(&doc.import(&update)?, true);
     assert_write_is_rejected(doc.get_map("m").insert("k", 1), 7);
 
@@ -599,15 +532,13 @@ fn local_write_is_rejected_when_a_parked_change_waits_for_its_id() -> LoroResult
 #[test]
 fn local_write_is_rejected_under_every_dep_of_a_parked_change() -> LoroResult<()> {
     let writer = |peer: u64, key: &str| -> LoroResult<LoroDoc> {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(peer)?;
+        let doc = doc_with_peer(peer);
         doc.get_map("m").insert(key, peer as i64)?;
         doc.commit();
         Ok(doc)
     };
     let (five, seven) = (writer(5, "a")?, writer(7, "b")?);
-    let source = LoroDoc::new();
-    source.set_peer_id(9)?;
+    let source = doc_with_peer(9);
     source.import(&five.export(ExportMode::all_updates())?)?;
     source.import(&seven.export(ExportMode::all_updates())?)?;
     source.get_map("m").insert("x", 9)?;
@@ -630,8 +561,8 @@ fn local_write_is_rejected_under_every_dep_of_a_parked_change() -> LoroResult<()
     assert_write_is_rejected(doc.get_map("n").insert("k", 2), 7);
     doc.import(&seven.export(ExportMode::all_updates())?)?;
     assert_eq!(
-        doc.get_map("m").get_deep_value().to_json_value(),
-        source.get_map("m").get_deep_value().to_json_value()
+        doc.get_map("m").get_deep_value(),
+        source.get_map("m").get_deep_value()
     );
     Ok(())
 }
@@ -640,10 +571,8 @@ fn local_write_is_rejected_under_every_dep_of_a_parked_change() -> LoroResult<()
 #[test]
 fn writes_of_every_kind_report_parked_ids() -> LoroResult<()> {
     let parked = ParkedFork::new()?;
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
-    let mut undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
+    let doc = doc_with_peer(7);
+    let mut undo = undo_mgr(&doc);
     doc.get_text("t").insert(0, "a")?;
     doc.commit();
     let before_write = doc.oplog_frontiers();
@@ -660,17 +589,17 @@ fn writes_of_every_kind_report_parked_ids() -> LoroResult<()> {
     let update = writer.export(ExportMode::updates_in_range(vec![IdSpan::new(7, 2, 3)]))?;
     assert_nothing_new(&doc.import(&update)?, true);
 
-    let before = snapshot_of(&doc);
+    let before = DocSnapshot::of(&doc);
     assert_write_is_rejected(doc.revert_to(&before_write), 7);
-    assert_unchanged(&doc, &before);
+    before.assert_unchanged(&doc);
     let diff = doc.diff(&base, &before_write)?;
     assert_write_is_rejected(doc.apply_diff(diff), 7);
-    assert_unchanged(&doc, &before);
+    before.assert_unchanged(&doc);
     assert!(matches!(
         undo.undo(),
         Err(LoroError::ConcurrentOpsWithSamePeerID { peer: 7, .. })
     ));
-    assert_unchanged(&doc, &before);
+    before.assert_unchanged(&doc);
 
     doc.commit();
     doc.import(&parked.dep)?;
@@ -681,8 +610,7 @@ fn writes_of_every_kind_report_parked_ids() -> LoroResult<()> {
 }
 
 fn map_change(peer: u64, counter: i32, deps: Vec<ID>, values: &[LoroValue]) -> JsonChange {
-    let source = LoroDoc::new();
-    source.set_peer_id(peer).unwrap();
+    let source = doc_with_peer(peer);
     for i in 0..values.len() {
         source.get_map("m").insert("k", i as i64).unwrap();
     }
@@ -714,8 +642,7 @@ fn json_of(changes: Vec<JsonChange>) -> JsonSchema {
 /// Decodes fine and fails when applied to the state: a list insert past the end. The
 /// import is rolled back, and it says nothing about anything else in the doc.
 fn out_of_bounds_list_insert(peer: u64) -> JsonSchema {
-    let source = LoroDoc::new();
-    source.set_peer_id(peer).unwrap();
+    let source = doc_with_peer(peer);
     for i in 0..6 {
         source.get_list("l").insert(i, 0).unwrap();
     }
@@ -791,10 +718,11 @@ fn failed_import_that_unlocked_a_holder_keeps_it() -> LoroResult<()> {
     // Checked first: an update accepted here would hold the ids itself. The holder is
     // back, not just out of the way, so what it rejects stays rejected.
     let different = map_change(7, 1, vec![ID::new(7, 0)], &[LoroValue::I64(9)]);
-    match doc.import_json_updates(json_of(vec![different])) {
-        Err(LoroError::UsedOpID { id }) => assert_eq!(id, ID::new(7, 1)),
-        other => panic!("expected UsedOpID, got {other:?}"),
-    }
+    assert_used_op_id(
+        doc.import_json_updates(json_of(vec![different]))
+            .unwrap_err(),
+        ID::new(7, 1),
+    );
     assert_nothing_new(
         &doc.import_json_updates(json_of(vec![accepted.clone()]))?,
         true,
@@ -844,8 +772,7 @@ fn failed_import_leaves_no_claims_behind() -> LoroResult<()> {
 #[test]
 fn failed_import_keeps_parked_ids_from_local_writes() -> LoroResult<()> {
     let parked = ParkedFork::new()?;
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
+    let doc = doc_with_peer(7);
     doc.import(&parked.update("ab")?)?;
     doc.import_json_updates(out_of_bounds_list_insert(3))
         .unwrap_err();
@@ -873,10 +800,10 @@ fn import_that_contradicts_itself_is_rejected() -> LoroResult<()> {
         vec![over.clone(), direct.clone()],
     ] {
         let doc = LoroDoc::new();
-        match doc.import_json_updates(json_of(changes)) {
-            Err(LoroError::UsedOpID { id }) => assert_eq!(id, ID::new(7, 0)),
-            other => panic!("expected UsedOpID, got {other:?}"),
-        }
+        assert_used_op_id(
+            doc.import_json_updates(json_of(changes)).unwrap_err(),
+            ID::new(7, 0),
+        );
         assert_eq!(doc.oplog_vv().get(&7), None);
         doc.import(&parked.dep)?;
         assert_eq!(doc.get_text("t").to_string(), "x");
@@ -920,8 +847,7 @@ fn parked_changes_local_writes_and_rollback_in_every_order() -> LoroResult<()> {
     let parked = ParkedFork::new()?;
     let update = parked.update("ab")?;
     let conflicting = {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(7)?;
+        let doc = doc_with_peer(7);
         doc.get_map("m").insert("k", 1)?;
         doc.commit();
         doc.export(ExportMode::all_updates())?
@@ -963,8 +889,8 @@ fn parked_changes_local_writes_and_rollback_in_every_order() -> LoroResult<()> {
                 doc.get_list("l");
             }
             assert_eq!(
-                replay.get_deep_value().to_json_value(),
-                doc.get_deep_value().to_json_value(),
+                deep_json(&replay),
+                deep_json(&doc),
                 "{order:?} detached={detached}"
             );
         }
@@ -975,26 +901,20 @@ fn parked_changes_local_writes_and_rollback_in_every_order() -> LoroResult<()> {
 /// Builds a doc with every kind of op, syncing `replica` piecewise along the way so
 /// its change store splits and merges the history differently from `source`'s.
 fn build_source_and_piecewise_replica() -> LoroResult<(LoroDoc, LoroDoc)> {
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
-    let replica = LoroDoc::new();
-    replica.set_peer_id(2)?;
-    let sync = |from: &LoroDoc, to: &LoroDoc| -> LoroResult<()> {
-        to.import(&from.export(ExportMode::updates(&to.oplog_vv()))?)?;
-        Ok(())
-    };
+    let source = doc_with_peer(1);
+    let replica = doc_with_peer(2);
 
     let text = source.get_text("text");
     text.insert(0, "hello wörld 😀")?;
     source.commit();
-    sync(&source, &replica)?;
+    send(&source, &replica);
     text.delete(3, 4)?; // forward
     for i in (0..3).rev() {
         text.delete(i, 1)?; // backward, single-atom deletes
     }
     text.mark(0..2, "bold", true)?;
     source.commit();
-    sync(&source, &replica)?;
+    send(&source, &replica);
 
     let list = source.get_list("list");
     list.push(1)?;
@@ -1006,7 +926,7 @@ fn build_source_and_piecewise_replica() -> LoroResult<(LoroDoc, LoroDoc)> {
     map.insert("bin", vec![1u8, 2, 3])?;
     map.delete("bin")?;
     source.commit();
-    sync(&source, &replica)?;
+    send(&source, &replica);
 
     let mov = source.get_movable_list("mov");
     mov.push("a")?;
@@ -1026,10 +946,10 @@ fn build_source_and_piecewise_replica() -> LoroResult<(LoroDoc, LoroDoc)> {
     source.commit();
 
     // Changes from the replica's own peer in between, then more from `source`.
-    sync(&source, &replica)?;
+    send(&source, &replica);
     replica.get_text("text").insert(0, ">")?;
     replica.commit();
-    sync(&replica, &source)?;
+    send(&replica, &source);
     text.insert(1, "more")?;
     text.delete(0, 2)?;
     source.commit();
@@ -1040,56 +960,54 @@ fn build_source_and_piecewise_replica() -> LoroResult<(LoroDoc, LoroDoc)> {
 /// export format and however the change store split or merged it.
 #[test]
 fn reimporting_known_history_with_new_changes_still_succeeds() -> LoroResult<()> {
+    enum ReimportMode<'a> {
+        Updates(&'a [u8]),
+        Snapshot(&'a [u8]),
+        Batch(&'a [Vec<u8>]),
+        Json(&'a str),
+    }
+
     let (source, replica) = build_source_and_piecewise_replica()?;
-    let expected = source.get_deep_value().to_json_value();
-    let replica_vv = replica.oplog_vv();
-    assert_ne!(replica_vv, source.oplog_vv());
+    let expected = deep_json(&source);
+    assert_ne!(replica.oplog_vv(), source.oplog_vv());
 
     let full_updates = source.export(ExportMode::all_updates())?;
     let snapshot = source.export(ExportMode::Snapshot)?;
+    let batch = [full_updates.clone(), snapshot.clone()];
     let json = source
         .export_json_updates(&Default::default(), &source.oplog_vv())
         .unwrap();
     let json_updates = serde_json::to_string(&json).unwrap();
 
-    for (name, import) in [
-        (
-            "updates",
-            Box::new(|doc: &LoroDoc| doc.import(&full_updates).map(|_| ()))
-                as Box<dyn Fn(&LoroDoc) -> LoroResult<()>>,
-        ),
-        (
-            "snapshot",
-            Box::new(|doc: &LoroDoc| doc.import(&snapshot).map(|_| ())),
-        ),
-        (
-            "batch",
-            Box::new(|doc: &LoroDoc| {
-                doc.import_batch(&[full_updates.clone(), snapshot.clone()])
-                    .map(|_| ())
-            }),
-        ),
-        (
-            "json",
-            Box::new(|doc: &LoroDoc| doc.import_json_updates(json_updates.as_str()).map(|_| ())),
-        ),
+    for (name, mode) in [
+        ("updates", ReimportMode::Updates(&full_updates)),
+        ("snapshot", ReimportMode::Snapshot(&snapshot)),
+        ("batch", ReimportMode::Batch(&batch)),
+        ("json", ReimportMode::Json(&json_updates)),
     ] {
-        let doc = LoroDoc::new();
-        doc.import(&replica.export(ExportMode::Snapshot)?)?;
-        import(&doc).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert_eq!(doc.get_deep_value().to_json_value(), expected, "{name}");
+        let apply = |doc: &LoroDoc| match mode {
+            ReimportMode::Updates(bytes) | ReimportMode::Snapshot(bytes) => {
+                doc.import(bytes).map(|_| ())
+            }
+            ReimportMode::Batch(blobs) => doc.import_batch(blobs).map(|_| ()),
+            ReimportMode::Json(s) => doc.import_json_updates(s).map(|_| ()),
+        };
+
+        let doc = from_snapshot(&replica);
+        apply(&doc).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(deep_json(&doc), expected, "{name}");
 
         // The replica itself, whose change store holds the history split up.
         let doc = LoroDoc::new();
         doc.import(&replica.export(ExportMode::all_updates())?)?;
         doc.import(&replica.export(ExportMode::updates(&doc.oplog_vv()))?)?;
-        import(&doc).unwrap_or_else(|e| panic!("{name} (updates base): {e:?}"));
-        assert_eq!(doc.get_deep_value().to_json_value(), expected, "{name}");
+        apply(&doc).unwrap_or_else(|e| panic!("{name} (updates base): {e:?}"));
+        assert_eq!(deep_json(&doc), expected, "{name}");
     }
 
     // And in the other direction: the merged history into the piecewise one.
     replica.import(&full_updates)?;
-    assert_eq!(replica.get_deep_value().to_json_value(), expected);
+    assert_eq!(deep_json(&replica), expected);
     Ok(())
 }
 
@@ -1097,8 +1015,7 @@ fn reimporting_known_history_with_new_changes_still_succeeds() -> LoroResult<()>
 /// imported so that every imported change straddles the local counter end.
 #[test]
 fn reimporting_overlapping_ranges_of_the_same_history_succeeds() -> LoroResult<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
+    let source = doc_with_peer(1);
     let text = source.get_text("text");
     let mut versions = vec![source.oplog_vv()];
     for i in 0..20 {
@@ -1116,10 +1033,7 @@ fn reimporting_overlapping_ranges_of_the_same_history_succeeds() -> LoroResult<(
         let update = source.export(ExportMode::updates(&window[0]))?;
         target.import(&update)?;
     }
-    assert_eq!(
-        target.get_deep_value().to_json_value(),
-        source.get_deep_value().to_json_value()
-    );
+    assert_eq!(deep_json(&target), deep_json(&source));
     Ok(())
 }
 
@@ -1129,14 +1043,12 @@ fn reimporting_overlapping_ranges_of_the_same_history_succeeds() -> LoroResult<(
 #[test]
 fn rejected_import_inside_catch_unwind_can_drop_the_doc() {
     let result = std::panic::catch_unwind(|| {
-        let history = LoroDoc::new();
-        history.set_peer_id(7).unwrap();
+        let history = doc_with_peer(7);
         history.get_map("m").insert("k", 0).unwrap();
         history.get_text("t").insert(0, "a").unwrap();
         history.commit();
 
-        let other = LoroDoc::new();
-        other.set_peer_id(7).unwrap();
+        let other = doc_with_peer(7);
         other.get_text("t").insert(0, "xyz").unwrap();
         other.commit();
 
@@ -1148,7 +1060,7 @@ fn rejected_import_inside_catch_unwind_can_drop_the_doc() {
 }
 
 /// JSON updates for `doc`'s last change, moved to `peer` at `counter` with `deps`.
-fn forged_json_change(doc: &LoroDoc, peer: u64, counter: i32, deps: Vec<ID>) -> loro::JsonSchema {
+fn forged_json_change(doc: &LoroDoc, peer: u64, counter: i32, deps: Vec<ID>) -> JsonSchema {
     let mut json = doc
         .export_json_updates(&Default::default(), &doc.oplog_vv())
         .unwrap();
@@ -1170,20 +1082,18 @@ fn forged_json_change(doc: &LoroDoc, peer: u64, counter: i32, deps: Vec<ID>) -> 
 /// poisoning the doc (and aborting when it was dropped).
 #[test]
 fn import_change_that_skips_counters_is_rejected() -> LoroResult<()> {
-    let writer = LoroDoc::new();
-    writer.set_peer_id(8)?;
+    let writer = doc_with_peer(8);
     writer.get_text("t").insert(0, "xyz")?;
     writer.commit();
 
     // Into a doc that has none of peer 7, and into one that has 7@0..=1.
     for local_len in [0, 2] {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(7)?;
+        let doc = doc_with_peer(7);
         if local_len > 0 {
             doc.get_text("t").insert(0, &"a".repeat(local_len))?;
             doc.commit();
         }
-        let before = snapshot_of(&doc);
+        let before = DocSnapshot::of(&doc);
         let err = doc
             .import_json_updates(forged_json_change(&writer, 7, 5, vec![]))
             .unwrap_err();
@@ -1191,14 +1101,13 @@ fn import_change_that_skips_counters_is_rejected() -> LoroResult<()> {
             matches!(&err, LoroError::DecodeError(msg) if msg.contains("skips counters")),
             "{err:?}"
         );
-        assert_unchanged(&doc, &before);
+        before.assert_unchanged(&doc);
         doc.set_peer_id(100)?;
         assert_still_usable(&doc);
     }
 
     // The deps are satisfied by an earlier change of the same import.
-    let helper = LoroDoc::new();
-    helper.set_peer_id(9)?;
+    let helper = doc_with_peer(9);
     helper.get_map("m").insert("k", 1)?;
     helper.commit();
     let mut json = helper
@@ -1213,10 +1122,10 @@ fn import_change_that_skips_counters_is_rejected() -> LoroResult<()> {
     json.changes.push(change);
 
     let doc = LoroDoc::new();
-    let before = snapshot_of(&doc);
+    let before = DocSnapshot::of(&doc);
     let err = doc.import_json_updates(json).unwrap_err();
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
-    assert_unchanged(&doc, &before);
+    before.assert_unchanged(&doc);
     assert_still_usable(&doc);
     Ok(())
 }
@@ -1225,8 +1134,7 @@ fn import_change_that_skips_counters_is_rejected() -> LoroResult<()> {
 /// rejected for that.
 #[test]
 fn reimporting_into_a_shallow_doc_still_succeeds() -> LoroResult<()> {
-    let source = LoroDoc::new();
-    source.set_peer_id(1)?;
+    let source = doc_with_peer(1);
     let text = source.get_text("text");
     for i in 0..10 {
         text.insert(0, &format!("{i}"))?;
@@ -1238,19 +1146,13 @@ fn reimporting_into_a_shallow_doc_still_succeeds() -> LoroResult<()> {
     source.commit();
 
     shallow.import(&source.export(ExportMode::updates(&shallow.shallow_since_vv().to_vv()))?)?;
-    assert_eq!(
-        shallow.get_deep_value().to_json_value(),
-        source.get_deep_value().to_json_value()
-    );
+    assert_eq!(deep_json(&shallow), deep_json(&source));
 
     // The full history, which straddles the shallow root, plus one more change.
     text.insert(0, "more")?;
     source.commit();
     shallow.import(&source.export(ExportMode::all_updates())?)?;
-    assert_eq!(
-        shallow.get_deep_value().to_json_value(),
-        source.get_deep_value().to_json_value()
-    );
+    assert_eq!(deep_json(&shallow), deep_json(&source));
     Ok(())
 }
 
@@ -1258,10 +1160,9 @@ fn reimporting_into_a_shallow_doc_still_succeeds() -> LoroResult<()> {
 /// The first mismatch must still name the exact atom far inside the prefix.
 #[test]
 fn cold_history_conflict_inside_a_large_known_prefix_is_rejected() -> LoroResult<()> {
-    let history = LoroDoc::new();
-    let other = LoroDoc::new();
+    let history = doc_with_peer(7);
+    let other = doc_with_peer(7);
     for doc in [&history, &other] {
-        doc.set_peer_id(7)?;
         doc.set_change_merge_interval(-1);
     }
     for i in 0..3000 {
@@ -1282,16 +1183,13 @@ fn cold_history_conflict_inside_a_large_known_prefix_is_rejected() -> LoroResult
         for batch in [false, true] {
             let target = LoroDoc::new();
             target.import(&base)?;
-            let before = snapshot_of(&target);
-            let err = if batch {
-                target
-                    .import_batch(std::slice::from_ref(&blob))
-                    .unwrap_err()
+            let before = DocSnapshot::of(&target);
+            let res = if batch {
+                target.import_batch(std::slice::from_ref(&blob))
             } else {
-                target.import(&blob).unwrap_err()
+                target.import(&blob)
             };
-            assert_used_op_id(err, ID::new(7, 2000));
-            assert_unchanged(&target, &before);
+            assert_rejected_used_op_id(&target, res, ID::new(7, 2000), &before);
             assert_still_usable(&target);
         }
     }
@@ -1303,23 +1201,20 @@ fn cold_history_conflict_inside_a_large_known_prefix_is_rejected() -> LoroResult
 /// the overlap is equal and its new suffix must be accepted.
 #[test]
 fn cold_text_overlap_with_merged_updates_is_accepted() -> LoroResult<()> {
-    let history = LoroDoc::new();
-    history.set_peer_id(7)?;
+    let history = doc_with_peer(7);
     history.set_change_merge_interval(-1);
     for i in 0..3000 {
         history.get_text("t").insert(i * 2, "a😀")?;
         history.commit();
     }
 
-    let merged = LoroDoc::new();
-    merged.set_peer_id(7)?;
+    let merged = doc_with_peer(7);
     merged
         .get_text("t")
         .insert(0, &("a😀".repeat(3000) + "Z"))?;
     merged.commit();
 
-    let target = LoroDoc::new();
-    target.import(&history.export(ExportMode::Snapshot)?)?;
+    let target = from_snapshot(&history);
     target.import(&merged.export(ExportMode::all_updates())?)?;
     assert_eq!(target.get_deep_value(), merged.get_deep_value());
     assert_eq!(target.oplog_vv(), merged.oplog_vv());

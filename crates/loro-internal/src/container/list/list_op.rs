@@ -2,7 +2,7 @@ use std::{ops::Range, sync::Arc};
 
 use append_only_bytes::BytesSlice;
 use enum_as_inner::EnumAsInner;
-use loro_common::{ContainerType, HasId, HasIdSpan, IdLp, LoroError, LoroResult, LoroValue, ID};
+use loro_common::{ContainerType, HasId, IdLp, LoroError, LoroResult, LoroValue, ID};
 use rle::{HasLength, Mergable, Sliceable};
 use serde::{Deserialize, Serialize};
 
@@ -58,6 +58,74 @@ pub struct StyleOp {
     pub info: TextStyleInfoFlag,
 }
 
+/// Implements common accessors and RLE traits (`HasLength`, `HasId`, `Mergable`,
+/// `Sliceable`) for delete-span types paired with a leftmost target `id_start: ID`.
+macro_rules! impl_delete_span_with_id {
+    ($ty:ty, to_span: |$s:ident| $to_span:expr, from_parts: |$id:ident, $sp:ident| $from_parts:expr $(,)?) => {
+        impl $ty {
+            #[inline]
+            fn to_delete_span(self) -> DeleteSpan {
+                let $s = self;
+                $to_span
+            }
+            #[inline]
+            pub fn start(&self) -> isize {
+                self.to_delete_span().start()
+            }
+            #[inline]
+            pub fn end(&self) -> isize {
+                self.to_delete_span().end()
+            }
+            #[inline]
+            pub fn last(&self) -> isize {
+                self.to_delete_span().last()
+            }
+            #[inline]
+            pub fn is_reversed(&self) -> bool {
+                self.to_delete_span().is_reversed()
+            }
+        }
+
+        impl HasLength for $ty {
+            fn content_len(&self) -> usize {
+                self.to_delete_span().content_len()
+            }
+        }
+
+        impl HasId for $ty {
+            fn id_start(&self) -> ID {
+                self.id_start
+            }
+        }
+
+        impl Mergable for $ty {
+            fn is_mergable(&self, rhs: &Self, _conf: &()) -> bool {
+                self.to_delete_span().is_mergable_with_id(
+                    self.id_start,
+                    rhs.to_delete_span(),
+                    rhs.id_start,
+                )
+            }
+
+            fn merge(&mut self, rhs: &Self, _conf: &()) {
+                let ($id, $sp) = self.to_delete_span().merge_with_id(
+                    self.id_start,
+                    rhs.to_delete_span(),
+                    rhs.id_start,
+                );
+                *self = $from_parts;
+            }
+        }
+
+        impl Sliceable for $ty {
+            fn slice(&self, from: usize, to: usize) -> Self {
+                let ($id, $sp) = self.to_delete_span().slice_with_id(self.id_start, from, to);
+                $from_parts
+            }
+        }
+    };
+}
+
 /// Compact in-memory delete span stored inside [`InnerListOp::Delete`].
 /// Out-of-`i32` positions are clamped while preserving sign so validation rejects
 /// values exceeding [`UNKNOWN_SPAN_LEN`].
@@ -90,27 +158,13 @@ impl CompactDeleteSpan {
             signed_len: self.signed_len as isize,
         }
     }
-
-    #[inline]
-    pub fn start(&self) -> isize {
-        self.span().start()
-    }
-
-    #[inline]
-    pub fn end(&self) -> isize {
-        self.span().end()
-    }
-
-    #[inline]
-    pub fn last(&self) -> isize {
-        self.span().last()
-    }
-
-    #[inline]
-    pub fn is_reversed(&self) -> bool {
-        self.signed_len < 0
-    }
 }
+
+impl_delete_span_with_id!(
+    CompactDeleteSpan,
+    to_span: |s| s.span(),
+    from_parts: |id, span| Self::new(id, span.pos, span.signed_len),
+);
 
 impl From<DeleteSpanWithId> for CompactDeleteSpan {
     fn from(v: DeleteSpanWithId) -> Self {
@@ -124,42 +178,6 @@ impl From<CompactDeleteSpan> for DeleteSpanWithId {
             id_start: v.id_start,
             span: v.span(),
         }
-    }
-}
-
-impl HasLength for CompactDeleteSpan {
-    fn content_len(&self) -> usize {
-        self.signed_len.unsigned_abs() as usize
-    }
-}
-
-impl HasId for CompactDeleteSpan {
-    fn id_start(&self) -> ID {
-        self.id_start
-    }
-}
-
-impl Mergable for CompactDeleteSpan {
-    fn is_mergable(&self, rhs: &Self, conf: &()) -> bool
-    where
-        Self: Sized,
-    {
-        DeleteSpanWithId::from(*self).is_mergable(&DeleteSpanWithId::from(*rhs), conf)
-    }
-
-    fn merge(&mut self, rhs: &Self, conf: &())
-    where
-        Self: Sized,
-    {
-        let mut merged = DeleteSpanWithId::from(*self);
-        merged.merge(&DeleteSpanWithId::from(*rhs), conf);
-        *self = Self::from(merged);
-    }
-}
-
-impl Sliceable for CompactDeleteSpan {
-    fn slice(&self, from: usize, to: usize) -> Self {
-        Self::from(DeleteSpanWithId::from(*self).slice(from, to))
     }
 }
 
@@ -318,130 +336,13 @@ impl DeleteSpanWithId {
             },
         }
     }
-
-    #[inline]
-    pub fn start(&self) -> isize {
-        self.span.start()
-    }
-
-    #[inline]
-    pub fn end(&self) -> isize {
-        self.span.end()
-    }
-
-    #[inline]
-    pub fn last(&self) -> isize {
-        self.span.last()
-    }
-
-    #[inline]
-    pub fn is_reversed(&self) -> bool {
-        self.span.is_reversed()
-    }
 }
 
-impl HasLength for DeleteSpanWithId {
-    fn content_len(&self) -> usize {
-        self.span.content_len()
-    }
-}
-
-impl HasId for DeleteSpanWithId {
-    fn id_start(&self) -> ID {
-        self.id_start
-    }
-}
-
-impl Mergable for DeleteSpanWithId {
-    /// If two spans are mergeable, their ids should be continuous.
-    /// LHS's end id should be equal to RHS's start id.
-    /// But their spans may be in a reversed order.
-    fn is_mergable(&self, rhs: &Self, _conf: &()) -> bool
-    where
-        Self: Sized,
-    {
-        let this = self.span;
-        let other = rhs.span;
-        // merge continuous deletions:
-        // note that the previous deletions will affect the position of the later deletions
-        match (self.span.bidirectional(), rhs.span.bidirectional()) {
-            (true, true) => {
-                (this.pos == other.pos && self.id_start.inc(1) == rhs.id_start)
-                    || (this.pos == other.pos + 1 && self.id_start == rhs.id_start.inc(1))
-            }
-            (true, false) => {
-                if this.pos == other.prev_pos() {
-                    if other.signed_len > 0 {
-                        self.id_start.inc(1) == rhs.id_start
-                    } else {
-                        self.id_start == rhs.id_end()
-                    }
-                } else {
-                    false
-                }
-            }
-            (false, true) => {
-                if this.next_pos() == other.pos {
-                    if this.signed_len > 0 {
-                        self.id_end() == rhs.id_start
-                    } else {
-                        self.id_start == rhs.id_start.inc(1)
-                    }
-                } else {
-                    false
-                }
-            }
-            (false, false) => {
-                if this.next_pos() == other.pos && this.direction() == other.direction() {
-                    if self.span.signed_len > 0 {
-                        self.id_end() == rhs.id_start
-                    } else {
-                        self.id_start == rhs.id_end()
-                    }
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    fn merge(&mut self, rhs: &Self, _conf: &())
-    where
-        Self: Sized,
-    {
-        self.id_start.counter = rhs.id_start.counter.min(self.id_start.counter);
-        self.span.merge(&rhs.span, &())
-    }
-}
-
-impl Sliceable for DeleteSpanWithId {
-    fn slice(&self, from: usize, to: usize) -> Self {
-        Self {
-            id_start: if self.span.signed_len > 0 {
-                self.id_start.inc(from as i32)
-            } else {
-                // If the span is reversed, the id_start should be affected by `to`
-                //
-                // Example:
-                //
-                // a b c
-                // - - -  <-- deletions happen backward
-                // 0 1 2  <-- counter of the IDs
-                // ↑
-                // id_start
-                //
-                // If from=1, to=2
-                // a b c
-                // - - -  <-- deletions happen backward
-                // 0 1 2  <-- counter of the IDs
-                //   ↑
-                //   id_start
-                self.id_start.inc((self.atom_len() - to) as i32)
-            },
-            span: self.span.slice(from, to),
-        }
-    }
-}
+impl_delete_span_with_id!(
+    DeleteSpanWithId,
+    to_span: |s| s.span,
+    from_parts: |id_start, span| Self { id_start, span },
+);
 
 /// `len` can be negative so that we can merge text deletions efficiently.
 /// It looks like [crate::span::CounterSpan], but how should they merge ([Mergable] impl) and slice ([Sliceable] impl) are very different
@@ -541,6 +442,43 @@ impl DeleteSpan {
 
     pub fn len(&self) -> usize {
         self.signed_len.unsigned_abs()
+    }
+
+    /// Two spans with target IDs are mergeable when their positions merge and their
+    /// target IDs are contiguous in the merge direction (reversed when deleting backward).
+    fn is_mergable_with_id(self, id_start: ID, rhs: Self, rhs_id_start: ID) -> bool {
+        if !self.is_mergable(&rhs, &()) {
+            return false;
+        }
+        let forward = match (self.bidirectional(), rhs.bidirectional()) {
+            (true, true) => self.pos == rhs.pos,
+            (true, false) => rhs.signed_len > 0,
+            (false, _) => self.signed_len > 0,
+        };
+        if forward {
+            id_start.inc(self.content_len() as i32) == rhs_id_start
+        } else {
+            id_start == rhs_id_start.inc(rhs.content_len() as i32)
+        }
+    }
+
+    fn merge_with_id(mut self, id_start: ID, rhs: Self, rhs_id_start: ID) -> (ID, Self) {
+        self.merge(&rhs, &());
+        (
+            ID::new(id_start.peer, id_start.counter.min(rhs_id_start.counter)),
+            self,
+        )
+    }
+
+    fn slice_with_id(self, id_start: ID, from: usize, to: usize) -> (ID, Self) {
+        // When reversed, `id_start` is the leftmost target element so slicing `[from, to)`
+        // advances it by `len - to`.
+        let shift = if self.signed_len > 0 {
+            from
+        } else {
+            self.content_len() - to
+        };
+        (id_start.inc(shift as i32), self.slice(from, to))
     }
 }
 

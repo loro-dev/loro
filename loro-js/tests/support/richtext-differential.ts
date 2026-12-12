@@ -1,6 +1,14 @@
 import * as Js from "../../src/index";
 import type { Delta, Frontiers, LoroEventBatch, Value } from "../../src/index";
+import {
+  XorShiftRandom,
+  compareStrings,
+  runOnPair,
+  type EngineName,
+  type EnginePair,
+} from "./differential-common";
 import type { RustReference } from "./rust-reference";
+import { shrinkArray } from "./test-utils";
 
 /**
  * Differential rich-text scenarios between loro.js and the Rust implementation
@@ -14,7 +22,6 @@ import type { RustReference } from "./rust-reference";
  * replayed, shrunk (`shrinkActions`), and pasted into a regression test.
  */
 
-type Runtime = "rust" | "js";
 type Doc = Js.LoroDoc;
 type Text = Js.LoroText;
 type UndoManager = Js.UndoManager;
@@ -160,31 +167,6 @@ const DEFAULT_OPTIONS: Required<ScenarioOptions> = {
 
 export class DifferentialFailure extends Error {}
 
-class Random {
-  #state: number;
-
-  constructor(seed: number) {
-    this.#state = (seed * 2_654_435_761 + 0x9e37_79b9) >>> 0 || 1;
-  }
-
-  next(): number {
-    let value = this.#state;
-    value ^= value << 13;
-    value ^= value >>> 17;
-    value ^= value << 5;
-    this.#state = value >>> 0;
-    return this.#state;
-  }
-
-  int(bound: number): number {
-    return bound <= 0 ? 0 : this.next() % bound;
-  }
-
-  pick<T>(values: readonly T[]): T {
-    return values[this.int(values.length)]!;
-  }
-}
-
 /** Generates a replayable action list. Positions are resolved at run time. */
 export function generateActions(
   seed: number,
@@ -192,19 +174,19 @@ export function generateActions(
   options: ScenarioOptions = {},
 ): Action[] {
   const config = { ...DEFAULT_OPTIONS, ...options };
-  const random = new Random(seed);
+  const random = new XorShiftRandom(seed * 2_654_435_761 + 0x9e37_79b9);
   const actions: Action[] = [];
   const peerIds = Array.from({ length: config.peers }, (_, index) => index + 1);
   const commitMaybe = (peer: number): void => {
-    if (random.int(5) !== 0) actions.push({ type: "commit", peer });
+    if (random.below(5) !== 0) actions.push({ type: "commit", peer });
   };
   for (let step = 0; step < steps; step += 1) {
     const peer = random.pick(peerIds);
-    const roll = random.int(100);
+    const roll = random.below(100);
     const pos = random.next();
-    const len = 1 + random.int(6);
+    const len = 1 + random.below(6);
     if (roll < 32) {
-      const text = random.int(4) === 0 ? `${step % 10}` : random.pick(TEXTS);
+      const text = random.below(4) === 0 ? `${step % 10}` : random.pick(TEXTS);
       actions.push({ type: "insert", peer, pos, text, utf8: roll >= 26 });
       commitMaybe(peer);
     } else if (roll < 48) {
@@ -212,7 +194,7 @@ export function generateActions(
       commitMaybe(peer);
     } else if (roll < 62 && config.marks) {
       const key = random.pick(STYLE_KEYS);
-      const value = random.int(8) === 0 ? null : random.pick(STYLE_VALUES);
+      const value = random.below(8) === 0 ? null : random.pick(STYLE_VALUES);
       actions.push({ type: "mark", peer, pos, len, key, value });
       commitMaybe(peer);
     } else if (roll < 68 && config.marks) {
@@ -224,35 +206,35 @@ export function generateActions(
         type: "sync",
         from: peer,
         to,
-        json: random.int(2) === 0,
-        cross: config.crossRuntimeSync && random.int(2) === 0,
+        json: random.below(2) === 0,
+        cross: config.crossRuntimeSync && random.below(2) === 0,
       });
     } else if (roll < 80) {
-      actions.push({ type: "list", peer, op: random.int(4), pos, to: random.next() });
+      actions.push({ type: "list", peer, op: random.below(4), pos, to: random.next() });
       commitMaybe(peer);
     } else if (roll < 84 && config.checkout) {
       actions.push({ type: "checkout", peer, version: random.next() });
     } else if (roll < 88 && config.undo) {
-      actions.push({ type: random.int(3) === 0 ? "redo" : "undo", peer });
+      actions.push({ type: random.below(3) === 0 ? "redo" : "undo", peer });
     } else if (roll < 90 && config.revert) {
       actions.push({
         type: "revert",
         peer,
         version: random.next(),
-        inRust: random.int(2) === 0,
+        inRust: random.below(2) === 0,
       });
     } else if (roll < 93 && config.snapshots) {
       actions.push({
         type: "snapshot",
         peer,
-        fromRust: random.int(2) === 0,
+        fromRust: random.below(2) === 0,
         version: random.next(),
       });
     } else if (roll < 95 && config.snapshots) {
       actions.push({
         type: "shallow",
         peer,
-        fromRust: random.int(2) === 0,
+        fromRust: random.below(2) === 0,
         version: random.next(),
       });
     } else if (roll < 98 && config.cursors) {
@@ -265,7 +247,7 @@ export function generateActions(
 }
 
 interface Replica {
-  readonly runtime: Runtime;
+  readonly runtime: EngineName;
   readonly doc: Doc;
   readonly shadow: EventShadow;
   readonly undo: UndoManager | undefined;
@@ -275,22 +257,20 @@ interface EventShadow {
   delta: Delta<string>[];
 }
 
-interface Peer {
+interface Peer extends EnginePair<Replica> {
   readonly id: number;
-  readonly rust: Replica;
-  readonly js: Replica;
   readonly versions: Frontiers[];
   readonly cursors: { rust: Cursor; js: Cursor }[];
 }
 
 export class RichtextScenario {
-  readonly #rust: typeof Js;
+  readonly #rust: RustReference;
   readonly #options: Required<ScenarioOptions>;
   readonly #peers: Peer[] = [];
   readonly #log: string[] = [];
 
   constructor(rust: RustReference, options: ScenarioOptions = {}) {
-    this.#rust = rust as unknown as typeof Js;
+    this.#rust = rust;
     this.#options = { ...DEFAULT_OPTIONS, ...options };
     for (let index = 0; index < this.#options.peers; index += 1) {
       const id = index + 1;
@@ -305,7 +285,7 @@ export class RichtextScenario {
   }
 
   /** The replicas of a peer, for diagnostics. */
-  replicas(peer: number): { rust: Doc; js: Doc } {
+  replicas(peer: number): EnginePair<Doc> {
     const selected = this.#peer(peer);
     return { rust: selected.rust.doc, js: selected.js.doc };
   }
@@ -316,7 +296,7 @@ export class RichtextScenario {
     this.#compareAll("final sync");
   }
 
-  #replica(runtime: Runtime, peer: number): Replica {
+  #replica(runtime: EngineName, peer: number): Replica {
     const module = runtime === "rust" ? this.#rust : Js;
     const doc = new module.LoroDoc();
     doc.setPeerId(peer);
@@ -351,16 +331,13 @@ export class RichtextScenario {
       case "insert": {
         const peer = this.#peer(action.peer);
         const position = pickBoundary(this.#currentText(peer), action.pos, action.utf8);
-        const text = action.text;
-        if (action.utf8) {
-          this.#both(peer, `insertUtf8(${position}, ${JSON.stringify(text)})`, (r) =>
-            this.#text(r).insertUtf8(position, text),
-          );
-        } else {
-          this.#both(peer, `insert(${position}, ${JSON.stringify(text)})`, (r) =>
-            this.#text(r).insert(position, text),
-          );
-        }
+        const suffix = action.utf8 ? "Utf8" : "";
+        this.#both(
+          peer,
+          `insert${suffix}(${position}, ${JSON.stringify(action.text)})`,
+          (r) =>
+            this.#text(r)[action.utf8 ? "insertUtf8" : "insert"](position, action.text),
+        );
         return;
       }
       case "delete": {
@@ -373,38 +350,30 @@ export class RichtextScenario {
         );
         if (range === undefined) return;
         const [start, end] = range;
-        if (action.utf8) {
-          this.#both(peer, `deleteUtf8(${start}, ${end - start})`, (r) =>
-            this.#text(r).deleteUtf8(start, end - start),
-          );
-        } else {
-          this.#both(peer, `delete(${start}, ${end - start})`, (r) =>
-            this.#text(r).delete(start, end - start),
-          );
-        }
-        return;
-      }
-      case "mark": {
-        const peer = this.#peer(action.peer);
-        const range = pickRange(this.#currentText(peer), action.pos, action.len);
-        if (range === undefined) return;
-        const [start, end] = range;
-        const { key, value } = action;
-        this.#both(
-          peer,
-          `mark(${start}..${end}, ${key}, ${JSON.stringify(value)})`,
-          (r) => this.#text(r).mark({ start, end }, key, value),
+        const len = end - start;
+        const suffix = action.utf8 ? "Utf8" : "";
+        this.#both(peer, `delete${suffix}(${start}, ${len})`, (r) =>
+          this.#text(r)[action.utf8 ? "deleteUtf8" : "delete"](start, len),
         );
         return;
       }
+      case "mark":
       case "unmark": {
         const peer = this.#peer(action.peer);
         const range = pickRange(this.#currentText(peer), action.pos, action.len);
         if (range === undefined) return;
         const [start, end] = range;
-        this.#both(peer, `unmark(${start}..${end}, ${action.key})`, (r) =>
-          this.#text(r).unmark({ start, end }, action.key),
-        );
+        if (action.type === "mark") {
+          this.#both(
+            peer,
+            `mark(${start}..${end}, ${action.key}, ${JSON.stringify(action.value)})`,
+            (r) => this.#text(r).mark({ start, end }, action.key, action.value),
+          );
+        } else {
+          this.#both(peer, `unmark(${start}..${end}, ${action.key})`, (r) =>
+            this.#text(r).unmark({ start, end }, action.key),
+          );
+        }
         return;
       }
       case "commit":
@@ -438,18 +407,15 @@ export class RichtextScenario {
         // Run it in loro.js and check that Rust reads the resulting ops the same.
         const peer = this.#peer(action.peer);
         this.#commit(peer);
+        const runUndo = (replica: Replica): void => {
+          replica.undo?.[action.type]();
+        };
         if (this.#options.undoParity) {
-          this.#both(peer, action.type, (replica) => {
-            if (action.type === "redo") replica.undo?.redo();
-            else replica.undo?.undo();
-          });
+          this.#both(peer, action.type, runUndo);
           this.#commit(peer);
-          return;
+        } else {
+          this.#oneSided(peer, peer.js, action.type, () => runUndo(peer.js));
         }
-        this.#oneSided(peer, peer.js, action.type, () => {
-          if (action.type === "redo") peer.js.undo?.redo();
-          else peer.js.undo?.undo();
-        });
         return;
       }
       case "revert": {
@@ -516,19 +482,9 @@ export class RichtextScenario {
 
   #both(peer: Peer, label: string, action: (replica: Replica) => void): void {
     this.#log.push(`peer ${peer.id}: ${label}`);
-    const errors: { runtime: Runtime; error: unknown }[] = [];
-    for (const replica of [peer.rust, peer.js]) {
-      try {
-        action(replica);
-      } catch (error) {
-        errors.push({ runtime: replica.runtime, error });
-      }
-    }
-    if (errors.length === 1) {
-      this.#fail(
-        `${label}: only ${errors[0]!.runtime} threw: ${String(errors[0]!.error)}`,
-      );
-    }
+    runOnPair(peer, action, (failed, _ok, error) =>
+      this.#fail(`${label}: only ${failed} threw: ${String(error)}`),
+    );
     this.#compare(peer, label);
   }
 
@@ -660,11 +616,13 @@ export class RichtextScenario {
     label: string,
     versions: readonly Frontiers[],
   ): void {
-    const js = new Js.LoroDoc();
-    js.import(bytes);
-    const rust = new this.#rust.LoroDoc();
-    rust.import(bytes);
-    const reference = normalizeDelta(rust.getText("t").toDelta());
+    const docs: EnginePair<Doc> = {
+      rust: new this.#rust.LoroDoc(),
+      js: new Js.LoroDoc(),
+    };
+    docs.js.import(bytes);
+    docs.rust.import(bytes);
+    const reference = normalizeDelta(docs.rust.getText("t").toDelta());
     const source = normalizeDelta(this.#text(peer.rust).toDelta());
     if (JSON.stringify(reference) !== JSON.stringify(source)) {
       // Rust's shallow import falls back to the recorded delete IDs when they
@@ -672,28 +630,30 @@ export class RichtextScenario {
       // result. loro.js keeps the full-history (position) result.
       this.#log.push("  (the Rust import differs from its source)");
     }
-    this.#expectDelta(js, source, `${label}: loro.js import vs source`);
+    this.#expectDelta(docs.js, source, `${label}: loro.js import vs source`);
     if (!this.#options.snapshotCheckout || versions.length === 0) return;
     const both = (step: string, run: (doc: Doc) => void): boolean => {
-      const errors: string[] = [];
-      for (const doc of [rust, js]) {
-        try {
-          run(doc);
-        } catch (error) {
-          errors.push(String(error));
+      try {
+        return (
+          runOnPair(docs, run, (_failed, _ok, error) => {
+            throw new DifferentialFailure(
+              `${label}: ${step} threw only in one runtime: ${String(error)}`,
+            );
+          }) !== undefined
+        );
+      } catch (error) {
+        if (error instanceof DifferentialFailure) {
+          this.#fail(error.message);
         }
+        return false;
       }
-      if (errors.length === 1) {
-        this.#fail(`${label}: ${step} threw only in one runtime: ${errors[0]}`);
-      }
-      return errors.length === 0;
     };
     const states: Delta<string>[][] = [];
     for (const version of versions) {
       const step = `checkout ${JSON.stringify(version)}`;
       if (!both(step, (doc) => doc.checkout(version))) return;
-      states.push(normalizeDelta(rust.getText("t").toDelta()));
-      this.#expectDelta(js, states.at(-1)!, `${label}: ${step}`);
+      states.push(normalizeDelta(docs.rust.getText("t").toDelta()));
+      this.#expectDelta(docs.js, states.at(-1)!, `${label}: ${step}`);
     }
     states.splice(0, states.length - 2);
     if (versions.length >= 2) {
@@ -702,8 +662,9 @@ export class RichtextScenario {
       const diffs: { rust?: unknown; js?: unknown } = {};
       if (
         both(step, (doc) => {
-          const text = doc.diff(from, to).find(([id]) => id === "cid:root-t:Text")?.[1];
-          diffs[doc === js ? "js" : "rust"] = text;
+          diffs[doc === docs.js ? "js" : "rust"] = doc
+            .diff(from, to)
+            .find(([id]) => id === "cid:root-t:Text")?.[1];
         })
       ) {
         // Applied to the state at `from`, both diffs must give the state at `to`.
@@ -724,7 +685,7 @@ export class RichtextScenario {
       }
     }
     if (!both("attach", (doc) => doc.attach())) return;
-    this.#expectDelta(js, source, `${label}: attach`);
+    this.#expectDelta(docs.js, source, `${label}: attach`);
   }
 
   #createCursor(action: Extract<Action, { type: "cursor" }>): void {
@@ -806,16 +767,13 @@ export class RichtextScenario {
         this.#fail(`${label}: ${unit} length ${rustLength} != ${jsLength}`);
       }
     }
-    if (this.#options.events) {
-      for (const replica of [peer.js]) {
-        if (replica.doc.getPendingTxnLength() > 0) continue;
-        const events = normalizeDelta(replica.shadow.delta);
-        const state = normalizeDelta(this.#text(replica).toDelta());
-        if (JSON.stringify(events) !== JSON.stringify(state)) {
-          this.#fail(
-            `${label}: ${replica.runtime} events do not reproduce the state\n  events ${JSON.stringify(events)}\n  state  ${JSON.stringify(state)}`,
-          );
-        }
+    if (this.#options.events && peer.js.doc.getPendingTxnLength() === 0) {
+      const events = normalizeDelta(peer.js.shadow.delta);
+      const state = normalizeDelta(jsText.toDelta());
+      if (JSON.stringify(events) !== JSON.stringify(state)) {
+        this.#fail(
+          `${label}: js events do not reproduce the state\n  events ${JSON.stringify(events)}\n  state  ${JSON.stringify(state)}`,
+        );
       }
     }
     if (this.#options.cursors) this.#compareCursors(peer, label);
@@ -850,12 +808,6 @@ export class RichtextScenario {
 }
 
 /**
- * The JSON history as atomic ops sorted by ID: one entry per inserted scalar
- * with its entity position, plus every other non-delete op. Rust merges adjacent
- * ops of merged changes depending on internal encoding state, so this form
- * ignores how atoms are grouped into ops.
- */
-/**
  * A second roll derived from `roll`. The product's high bits, because the
  * multiplier is 1 modulo 16, so its low bits repeat `roll`'s.
  */
@@ -863,6 +815,12 @@ function secondRoll(roll: number): number {
   return Math.imul(roll, 0x9e37_79b1) >>> 16;
 }
 
+/**
+ * The JSON history as atomic ops sorted by ID: one entry per inserted scalar
+ * with its entity position, plus every other non-delete op. Rust merges adjacent
+ * ops of merged changes depending on internal encoding state, so this form
+ * ignores how atoms are grouped into ops.
+ */
 function atomicOps(doc: Doc): string[] {
   const json = doc.exportJsonUpdates();
   const peers = json.peers;
@@ -898,12 +856,9 @@ function atomicOps(doc: Doc): string[] {
     }
   }
   return atoms
-    .sort((left, right) =>
-      left.peer < right.peer
-        ? -1
-        : left.peer > right.peer
-          ? 1
-          : left.counter - right.counter,
+    .sort(
+      (left, right) =>
+        compareStrings(left.peer, right.peer) || left.counter - right.counter,
     )
     .map((atom) => `${atom.counter}@${atom.peer} ${atom.text}`);
 }
@@ -958,23 +913,13 @@ export function shrinkActions(
   actions: readonly Action[],
   options: ScenarioOptions = {},
 ): Action[] {
-  let current = [...actions];
-  const original = runActions(rust, current, options);
-  if (original === undefined) return current;
+  const original = runActions(rust, actions, options);
+  if (original === undefined) return [...actions];
   const kind = failureKind(original);
-  const stillFails = (candidate: readonly Action[]): boolean => {
+  return shrinkArray(actions, (candidate) => {
     const failure = runActions(rust, candidate, options);
     return failure !== undefined && failureKind(failure) === kind;
-  };
-  for (let chunk = Math.max(1, current.length >> 1); chunk >= 1; chunk >>= 1) {
-    let index = 0;
-    while (index < current.length) {
-      const candidate = [...current.slice(0, index), ...current.slice(index + chunk)];
-      if (stillFails(candidate)) current = candidate;
-      else index += chunk;
-    }
-  }
-  return current;
+  });
 }
 
 function failureKind(failure: string): string {
@@ -1039,7 +984,7 @@ function normalizeAttributes(
   if (attributes === undefined) return undefined;
   const entries = Object.entries(attributes)
     .filter(([, value]) => value !== null && value !== undefined)
-    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+    .sort(([left], [right]) => compareStrings(left, right));
   return entries.length === 0 ? undefined : Object.fromEntries(entries);
 }
 

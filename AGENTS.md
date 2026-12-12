@@ -2,7 +2,7 @@
 
 ## Project Snapshot
 
-Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
+Loro is a Rust CRDT workspace with JS/WASM packaging.
 
 - `crates/loro`: public Rust API; avoid breaking downstream users.
 - `crates/loro-internal`: core CRDT logic. Read its
@@ -14,7 +14,6 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
 - `crates/delta`, `crates/rle`, `crates/kv-store`, `crates/fractional_index`,
   `crates/loro-common`, and `packages/fractional-index`: shared primitives and
   packages.
-- `moon/`: MoonBit Loro binary codec; use [skills/moonbit/SKILL.md](skills/moonbit/SKILL.md).
 
 ## Context Index
 
@@ -34,6 +33,10 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   remains, which may all be dead.
   Stated with its four rules in `crates/loro-internal/src/undo/ownership.rs`
   and [context/undo-log.md](context/undo-log.md), "Which ops an undo may revert".
+- Undo container recovery: select the original or copy on the restored
+  document. A full revival event can mean zero edits to the selected text.
+  Preserve this distinction in replay, dry runs and detached catch-up.
+  See [context/undo-log.md](context/undo-log.md), "Which state comes back".
 - Undo/redo item boundaries, and skipping steps that remote edits left with no
   effect (`undo/dead_steps.rs`: only inside undo/redo, a dry run of the undo
   pipeline, no `on_pop`, nothing on import):
@@ -121,6 +124,11 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   [context/wasm-error-reporting.md](context/wasm-error-reporting.md).
 - WASM container id wrapper identity, lazy caching, and benchmark:
   [context/wasm-container-id-cache.md](context/wasm-container-id-cache.md).
+- WASM binary size optimizations (`[profile.wasm-release]`, `compact-map`,
+  `generic-btree` internal-node de-monomorphization, `wasm-opt` / LLVM flags,
+  Safari `reference-types` strip, Miri hardening, and Lean 4 proofs in
+  [CompactCollections.lean](crates/loro-common/proofs/CompactCollections.lean)):
+  [context/wasm-size-optimization.md](context/wasm-size-optimization.md).
 - Bounded decoded-value cache in `InnerStore` (second-chance FIFO, eviction
   safety contract, loro-dev/loro#1092):
   [context/container-value-cache.md](context/container-value-cache.md).
@@ -169,8 +177,6 @@ Loro is a Rust CRDT workspace with JS/WASM packaging and a MoonBit codec.
   `pnpm --dir examples/bundler-smoke-tests run test:browser`.
 - Fractional-index TS: `pnpm test-fractional-index`.
 - Fuzz smoke: `pnpm run-fuzz-corpus`.
-- MoonBit codec, when `moon` is available: from `moon/`, run `moon check`,
-  `moon test`, `moon fmt`.
 
 Use narrow checks first. Ask before broad fuzzing or long browser matrices.
 
@@ -187,8 +193,7 @@ Use narrow checks first. Ask before broad fuzzing or long browser matrices.
   `Err`. Returning wrong state is worse than panicking on an impossible internal
   invariant.
 - Add regression tests near behavior: `crates/loro/tests`,
-  `crates/loro-internal/tests`, module tests, `crates/loro-wasm/tests`, or
-  `moon/loro_codec/*_test.mbt`.
+  `crates/loro-internal/tests`, module tests, or `crates/loro-wasm/tests`.
 - Add a changeset for publishing behavior or package output changes.
 - Do not hand-edit generated WASM package output; regenerate it with package
   scripts.

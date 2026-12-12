@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import { describe, expect, test } from "vitest";
 
 import { decodeFastSnapshot, decodeStateSnapshotStore } from "../src/codec/index";
@@ -12,6 +10,7 @@ import {
   type TreeID,
 } from "../src/index";
 import { formatContainerId } from "../src/runtime/ids";
+import { createFixtureLoader, makeDoc } from "./support/test-utils";
 
 /**
  * Port of crates/loro/tests/shallow_snapshot_deleted_containers.rs
@@ -22,8 +21,8 @@ import { formatContainerId } from "../src/runtime/ids";
  */
 const RETAINED_FILLER = [0, 300];
 
-const fixture = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(new URL(`./fixtures/rust/${name}`, import.meta.url)));
+const fixtures = createFixtureLoader(import.meta.url);
+const fixture = (name: string): Uint8Array => fixtures.bytes(`./fixtures/rust/${name}`);
 
 const importBytes = (bytes: Uint8Array): LoroDoc => {
   const doc = new LoroDoc();
@@ -98,8 +97,7 @@ function importRemoteMoveToRoot(doc: LoroDoc, target: TreeID): void {
 }
 
 function docWithRowsDeletedBeforeCut(rows: number, fillerOps: number) {
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
   const map = doc.getMap("rows");
   const ids: ContainerID[] = [];
   for (let index = 0; index < rows; index += 1) {
@@ -117,8 +115,7 @@ function docWithRowsDeletedBeforeCut(rows: number, fillerOps: number) {
 
 /** `p -> c`; `p` is deleted before the cut and `c` is moved to the root after it. */
 function docWithChildRevivedFromDeletedParent(fillerOps: number) {
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
   const tree = doc.getTree("tree");
   const p = tree.createNode().id;
   const c = tree.createNode(p).id;
@@ -154,8 +151,7 @@ describe("shallow snapshots drop containers deleted before the root", () => {
   for (const fillerOps of RETAINED_FILLER) {
     for (const hide of ["delete the marker", "switch the kind"] as const) {
       test(`keeps a hidden mergeable child (${hide}, ${fillerOps} retained ops)`, () => {
-        const doc = new LoroDoc();
-        doc.setPeerId(1);
+        const doc = makeDoc(1);
         const map = doc.getMap("m");
         const text = map.ensureMergeableText("x");
         text.insert(0, "hello");
@@ -181,8 +177,7 @@ describe("shallow snapshots drop containers deleted before the root", () => {
   }
 
   test("keeps containers created after the root", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     doc.getMap("seed").set("a", 1);
     doc.commit();
     const cut = doc.frontiers();
@@ -226,8 +221,7 @@ describe("shallow snapshots drop containers deleted before the root", () => {
     });
 
     test(`keeps a directly deleted node revived by a remote move (${fillerOps})`, () => {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
+      const doc = makeDoc(1);
       const tree = doc.getTree("tree");
       const node = tree.createNode().id;
       fillMeta(doc, node, "node");
@@ -241,8 +235,7 @@ describe("shallow snapshots drop containers deleted before the root", () => {
     });
 
     test(`checkout matches full history across tree revivals (${fillerOps})`, () => {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
+      const doc = makeDoc(1);
       const tree = doc.getTree("tree");
       const p = tree.createNode().id;
       const c = tree.createNode(p).id;

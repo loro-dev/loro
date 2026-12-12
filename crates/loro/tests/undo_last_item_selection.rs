@@ -1,18 +1,19 @@
-use loro::{cursor::Side, ExportMode, LoroDoc, UndoItemMeta, UndoManager};
+use loro::{cursor::Side, UndoItemMeta};
 use std::sync::{Arc, Mutex};
+
+mod common;
+use common::{from_snapshot, peer, send, undo_mgr};
 
 #[test]
 fn last_undo_item_restores_selection_after_remote_edits() {
     // The control differs only by an older, unrelated undo item. Neither arm
     // imports a snapshot or clears the manager before editing.
     for older_item in [true, false] {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let text = doc.get_text("text");
         text.insert(0, "Hello world!").unwrap();
         doc.commit();
-        let mut undo = UndoManager::new(&doc);
-        undo.set_merge_interval(0);
+        let mut undo = undo_mgr(&doc);
         assert_eq!(undo.undo_count(), 0);
 
         if older_item {
@@ -42,25 +43,23 @@ fn last_undo_item_restores_selection_after_remote_edits() {
         text.delete(1, 4).unwrap();
         doc.commit();
         assert_eq!(undo.undo_count(), remaining + 1);
-        let peer = doc.fork();
-        peer.set_peer_id(2).unwrap();
-        peer.get_text("text").insert(0, "Hi ").unwrap();
-        peer.get_text("text").insert(4, "ii").unwrap();
-        peer.commit();
-        doc.import(&peer.export(ExportMode::updates(&doc.oplog_vv())).unwrap())
-            .unwrap();
+        let peer_doc = doc.fork();
+        peer_doc.set_peer_id(2).unwrap();
+        peer_doc.get_text("text").insert(0, "Hi ").unwrap();
+        peer_doc.get_text("text").insert(4, "ii").unwrap();
+        peer_doc.commit();
+        send(&peer_doc, &doc);
         assert_eq!(undo.undo_count(), remaining + 1);
         assert!(undo.undo().unwrap());
         assert_eq!(undo.undo_count(), remaining);
         assert_eq!(text.to_string(), "Hi Helloii world!");
 
-        let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
-        assert_eq!(restored.get_deep_value(), doc.get_deep_value());
-        assert_eq!(restored.oplog_vv(), doc.oplog_vv());
-        peer.import(&doc.export(ExportMode::updates(&peer.oplog_vv())).unwrap())
-            .unwrap();
-        assert_eq!(peer.get_deep_value(), doc.get_deep_value());
-        assert_eq!(peer.oplog_vv(), doc.oplog_vv());
+        let restored = from_snapshot(&doc);
+        send(&doc, &peer_doc);
+        for other in [restored, peer_doc] {
+            assert_eq!(other.get_deep_value(), doc.get_deep_value());
+            assert_eq!(other.oplog_vv(), doc.oplog_vv());
+        }
 
         let cursors = popped.lock().unwrap();
         let positions: Vec<_> = cursors

@@ -5,10 +5,7 @@ use generic_btree::rle::{HasLength, Mergeable, Sliceable, TryInsert};
 use rle::Mergable;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{
-    container::richtext::richtext_state::{unicode_to_utf8_index, utf16_to_utf8_index},
-    delta::DeltaValue,
-};
+use crate::container::richtext::richtext_state::{unicode_to_utf8_index, utf16_to_utf8_index};
 
 use super::utf16::{count_unicode_chars, count_utf16_len};
 
@@ -197,39 +194,6 @@ impl Serialize for StringSlice {
     }
 }
 
-impl DeltaValue for StringSlice {
-    fn value_extend(&mut self, other: Self) -> Result<(), Self> {
-        let other_len = other.event_len;
-        match (&mut self.bytes, &other.bytes) {
-            (Variant::BytesSlice(s), Variant::BytesSlice(o)) => match s.try_merge(o) {
-                Ok(_) => {
-                    self.event_len += other_len;
-                    Ok(())
-                }
-                Err(_) => Err(other),
-            },
-            (Variant::Owned(s), _) => {
-                s.push_str(other.as_str());
-                self.event_len += other_len;
-                Ok(())
-            }
-            _ => Err(other),
-        }
-    }
-
-    fn take(&mut self, length: usize) -> Self {
-        let right = self.split(length);
-        std::mem::replace(self, right)
-    }
-
-    /// Unicode length of the string
-    /// Utf16 length when in WASM
-    #[inline]
-    fn length(&self) -> usize {
-        self.event_len as usize
-    }
-}
-
 impl HasLength for StringSlice {
     #[inline]
     fn rle_len(&self) -> usize {
@@ -378,8 +342,6 @@ mod tests {
     use append_only_bytes::AppendOnlyBytes;
     use generic_btree::rle::{HasLength, Mergeable, Sliceable, TryInsert};
 
-    use crate::delta::DeltaValue;
-
     use super::*;
 
     #[test]
@@ -390,7 +352,6 @@ mod tests {
         assert_eq!(slice.len_unicode(), 4);
         assert_eq!(slice.len_utf16(), 5);
         let event_len = if cfg!(feature = "wasm") { 5 } else { 4 };
-        assert_eq!(slice.length(), event_len);
         assert_eq!(slice.rle_len(), event_len);
 
         let middle_range = if cfg!(feature = "wasm") { 1..4 } else { 1..3 };
@@ -401,9 +362,9 @@ mod tests {
         assert_eq!(slice.as_str(), "aé");
         assert_eq!(right.as_str(), "😀b");
 
-        let prefix = slice.take(1);
-        assert_eq!(prefix.as_str(), "a");
-        assert_eq!(slice.as_str(), "é");
+        let right2 = slice.split(1);
+        assert_eq!(slice.as_str(), "a");
+        assert_eq!(right2.as_str(), "é");
     }
 
     #[test]
@@ -445,7 +406,7 @@ mod tests {
         assert_eq!(left.as_str(), "left");
         assert_eq!(right.as_str(), "right");
         assert!(left.can_merge(&right));
-        left.value_extend(right).unwrap();
+        left.merge_right(&right);
         assert_eq!(left.as_str(), "leftright");
 
         let mut whole = StringSlice::from(bytes.slice(..));
@@ -513,11 +474,6 @@ mod tests {
             expected_event,
             "rle_len mismatch for {s:?}"
         );
-        assert_eq!(
-            slice.length(),
-            expected_event,
-            "DeltaValue::length mismatch for {s:?}"
-        );
     }
 
     #[test]
@@ -545,12 +501,12 @@ mod tests {
             owned.merge_right(&right);
             assert_lengths_consistent(&owned);
 
-            let taken = owned.take(2);
-            assert_lengths_consistent(&taken);
+            let mut rest = owned.split(2);
             assert_lengths_consistent(&owned);
+            assert_lengths_consistent(&rest);
 
-            owned.merge_left(&taken);
-            assert_lengths_consistent(&owned);
+            rest.merge_left(&owned);
+            assert_lengths_consistent(&rest);
 
             let mut bytes = AppendOnlyBytes::new();
             bytes.push_str(seed);
@@ -560,7 +516,7 @@ mod tests {
             let b = bytes.slice(b_start..);
             let mut contiguous = StringSlice::from(a);
             assert_lengths_consistent(&contiguous);
-            contiguous.value_extend(StringSlice::from(b)).unwrap();
+            contiguous.merge_right(&StringSlice::from(b));
             assert_lengths_consistent(&contiguous);
             let tail = contiguous.split(2);
             assert_lengths_consistent(&contiguous);

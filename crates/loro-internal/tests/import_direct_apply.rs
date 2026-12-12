@@ -1,41 +1,19 @@
 //! Differential & atomicity tests for the direct linear import fast path.
 
+mod common;
+
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
 
+use common::{doc, export_all, Rng};
 use loro_internal::{
     cursor::PosType,
     handler::{HandlerTrait, ListHandler, MapHandler, TextHandler},
     loro::ExportMode,
     LoroDoc, LoroError, LoroValue, MemoryBudget, MemoryLimitKind, TreeParentId,
 };
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    fn gen_range(&mut self, upper: usize) -> usize {
-        if upper == 0 {
-            0
-        } else {
-            (self.next() as usize) % upper
-        }
-    }
-}
-
-fn export_all(doc: &LoroDoc) -> Vec<u8> {
-    doc.export(ExportMode::all_updates()).unwrap()
-}
 
 fn assert_all_three_agree(updates: &[Vec<u8>]) {
     let quiet = LoroDoc::new();
@@ -58,15 +36,21 @@ fn assert_all_three_agree(updates: &[Vec<u8>]) {
     assert!(event_count.load(Ordering::SeqCst) > 0);
     assert_eq!(quiet.oplog_vv(), detached.oplog_vv());
     assert_eq!(quiet.state_frontiers(), quiet.oplog_frontiers());
-    assert_eq!(quiet.get_deep_value(), detached.get_deep_value());
-    assert_eq!(subscribed.get_deep_value(), detached.get_deep_value());
-    assert_eq!(
-        quiet.get_text("t").get_richtext_value(),
-        detached.get_text("t").get_richtext_value()
-    );
-    assert_eq!(
-        subscribed.get_text("t").get_richtext_value(),
-        detached.get_text("t").get_richtext_value()
+    let detached_deep = detached.get_deep_value();
+    let detached_rt = detached.get_text("t").get_richtext_value();
+    for candidate in [&quiet, &subscribed] {
+        assert_eq!(candidate.get_deep_value(), detached_deep);
+        assert_eq!(candidate.get_text("t").get_richtext_value(), detached_rt);
+    }
+}
+
+fn assert_compact_text_state(doc: &LoroDoc, expected: &str, label: &str) {
+    assert_eq!(doc.get_text("text").to_string(), expected);
+    let stats = doc.memory_stats();
+    assert!(
+        stats.state_bytes < 200_000,
+        "{label} materialized InnerState: state_bytes={}",
+        stats.state_bytes
     );
 }
 
@@ -102,9 +86,14 @@ fn randomized_multi_peer_linear_relay_matches_checkout_and_events() {
                 let text = src.get_text("t");
                 if text.len_unicode() >= 2 && step > 20 {
                     let start = rng.gen_range(text.len_unicode() - 1);
-                    let end = start + 1;
-                    text.mark(start, end, "bold", LoroValue::Bool(true), PosType::Unicode)
-                        .unwrap();
+                    text.mark(
+                        start,
+                        start + 1,
+                        "bold",
+                        LoroValue::Bool(true),
+                        PosType::Unicode,
+                    )
+                    .unwrap();
                 } else {
                     text.insert(0, "s", PosType::Unicode).unwrap();
                 }
@@ -170,9 +159,7 @@ fn randomized_multi_peer_linear_relay_matches_checkout_and_events() {
                     .unwrap();
             }
             10 => {
-                let tree = src.get_tree("tr");
-                let parent = TreeParentId::Root;
-                tree.create(parent).unwrap();
+                src.get_tree("tr").create(TreeParentId::Root).unwrap();
             }
             _ => {
                 let ml = src.get_movable_list("ml");
@@ -192,8 +179,7 @@ fn randomized_multi_peer_linear_relay_matches_checkout_and_events() {
 #[test]
 fn direct_import_skips_dangling_child_container_and_preserves_atomicity() {
     // 1. Deleted child container ops in a linear update fall back safely and match checkout.
-    let src = LoroDoc::new_auto_commit();
-    src.set_peer_id(1).unwrap();
+    let src = doc(1);
     let root_map = src.get_map("m");
     let child_text = root_map
         .insert_container("child", TextHandler::new_detached())
@@ -207,23 +193,15 @@ fn direct_import_skips_dangling_child_container_and_preserves_atomicity() {
     root_map.delete("child").unwrap();
     src.commit_then_renew();
     let u2 = src.export(ExportMode::updates(&vv1)).unwrap();
-    let vv2 = src.oplog_vv();
 
-    // Another peer keeps editing the child before seeing the delete, or creates a causal write
-    // targeting a deleted container via detached/imported op: create peer 2 with child alive,
-    // wait — linear extension on peer 2 after `u2` can't edit `child_text` directly because
-    // local `insert` rejects `ContainerDeleted`, so import an update containing a write to a
-    // deleted child created concurrently on peer 2 with causal dep on `u2` via `src` before delete,
-    // plus verify attached `[u1, u2]` matches checkout cleanly.
-    let p2 = LoroDoc::new_auto_commit();
-    p2.set_peer_id(2).unwrap();
+    let p2 = doc(2);
     p2.import(&u1).unwrap();
     let vv_p2 = p2.oplog_vv();
-    let p2_child = p2.get_text(child_id.clone());
-    p2_child.insert_unicode(5, " world").unwrap();
+    p2.get_text(child_id.clone())
+        .insert_unicode(5, " world")
+        .unwrap();
     p2.commit_then_renew();
     let u3 = p2.export(ExportMode::updates(&vv_p2)).unwrap();
-    let _ = vv2;
     assert_all_three_agree(&[u1.clone(), u2.clone(), u3]);
 
     let attached_deleted = LoroDoc::new();
@@ -235,20 +213,18 @@ fn direct_import_skips_dangling_child_container_and_preserves_atomicity() {
     // 2. Truncated update leaves doc unchanged.
     let mut bad = u1.clone();
     bad.truncate(4);
-    let doc = LoroDoc::new();
-    let err = doc.import(&bad).unwrap_err();
+    let doc_empty = LoroDoc::new();
+    let err = doc_empty.import(&bad).unwrap_err();
     assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
-    assert!(doc.oplog_frontiers().is_empty());
+    assert!(doc_empty.oplog_frontiers().is_empty());
 
     // 3. Linear append followed by DocBudget rejection without a subscriber rolls back cleanly.
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
+    let a = doc(1);
     a.get_text("t").insert_unicode(0, "base").unwrap();
     a.commit_then_renew();
     let base = export_all(&a);
 
-    let b = LoroDoc::new_auto_commit();
-    b.set_peer_id(2).unwrap();
+    let b = doc(2);
     b.import(&base).unwrap();
     let vv = b.oplog_vv();
     b.get_text("t").insert_unicode(4, " tail").unwrap();
@@ -262,8 +238,7 @@ fn direct_import_skips_dangling_child_container_and_preserves_atomicity() {
 
     let tight = target.memory_stats().total_bytes + 256;
     target.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(tight));
-    let big_src = LoroDoc::new_auto_commit();
-    big_src.set_peer_id(9).unwrap();
+    let big_src = doc(9);
     big_src
         .get_text("big")
         .insert_unicode(0, &"x".repeat(20_000))
@@ -280,8 +255,7 @@ fn direct_import_skips_dangling_child_container_and_preserves_atomicity() {
 #[test]
 fn direct_import_preserves_compact_lazy_text_state_memory() {
     // 1. Large append base + 50 alternating-peer append updates must stay in compact LazyLoad::Src.
-    let src = LoroDoc::new_auto_commit();
-    src.set_peer_id(1).unwrap();
+    let src = doc(1);
     src.get_text("text")
         .insert_unicode(0, &"a".repeat(50_000))
         .unwrap();
@@ -303,17 +277,10 @@ fn direct_import_preserves_compact_lazy_text_state_memory() {
     for u in &updates {
         imported.import(u).unwrap();
     }
-    assert_eq!(imported.get_text("text").to_string(), expected);
-    let stats = imported.memory_stats();
-    assert!(
-        stats.state_bytes < 200_000,
-        "append direct import materialized InnerState: state_bytes={}",
-        stats.state_bytes
-    );
+    assert_compact_text_state(&imported, &expected, "append direct import");
 
     // 2. Mixed insert + delete imported into an empty text falls back to DiffCalculator so LazyLoad::Src stays compact.
-    let churn = LoroDoc::new_auto_commit();
-    churn.set_peer_id(1).unwrap();
+    let churn = doc(1);
     let t = churn.get_text("text");
     t.insert_unicode(0, &"a".repeat(50_000)).unwrap();
     churn.commit_then_renew();
@@ -321,15 +288,8 @@ fn direct_import_preserves_compact_lazy_text_state_memory() {
     churn.commit_then_renew();
     t.insert_unicode(10, "xyz").unwrap();
     churn.commit_then_renew();
-    let churn_blob = export_all(&churn);
 
     let fresh = LoroDoc::new();
-    fresh.import(&churn_blob).unwrap();
-    assert_eq!(fresh.get_text("text").to_string(), t.to_string());
-    let stats2 = fresh.memory_stats();
-    assert!(
-        stats2.state_bytes < 200_000,
-        "initial mixed import materialized InnerState: state_bytes={}",
-        stats2.state_bytes
-    );
+    fresh.import(&export_all(&churn)).unwrap();
+    assert_compact_text_state(&fresh, &t.to_string(), "initial mixed import");
 }

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { LoroDoc, LoroMap, TreeID, UndoManager } from "../bundler/index";
+import { applyUpdate, makeDoc, makePeerDocs } from "./helpers";
 
 // loro-dev/loro#1158: in a document loaded from a snapshot (or `fork()`), the
 // metadata of a tree node created under an already deleted parent had no known
@@ -9,19 +10,16 @@ import { LoroDoc, LoroMap, TreeID, UndoManager } from "../bundler/index";
 
 /** Peer 2 creates `child` under `parent` while peer 1 deletes `parent`. */
 function history(): { src: LoroDoc; child: TreeID } {
-  const a = new LoroDoc();
-  a.setPeerId(1n);
+  const [a, b] = makePeerDocs(2);
   const tree = a.getTree("tree");
   const parent = tree.createNode();
   a.commit();
-  const b = new LoroDoc();
-  b.setPeerId(2n);
-  b.import(a.export({ mode: "update" }));
+  applyUpdate(a, b, null);
   const child = b.getTree("tree").createNode(parent.id).id;
   b.commit();
   tree.delete(parent.id);
   a.commit();
-  a.import(b.export({ mode: "update" }));
+  applyUpdate(b, a, null);
   // Later history, so the child's creation is in an older change block.
   for (let i = 0; i < 5000; i++) {
     a.getMap("m").set(`k${i % 50}`, i);
@@ -32,9 +30,8 @@ function history(): { src: LoroDoc; child: TreeID } {
 
 function loaded(src: LoroDoc): [string, LoroDoc][] {
   const load = (bytes: Uint8Array) => {
-    const doc = new LoroDoc();
+    const doc = makeDoc(9n);
     doc.import(bytes);
-    doc.setPeerId(9n);
     return doc;
   };
   const fork = src.fork();
@@ -50,9 +47,8 @@ const metaId = (node: TreeID) => `cid:${node}:Map`;
 
 /** An update from another peer that revives `child` and sets `x` in its meta. */
 function revivalAndMetaEdit(src: LoroDoc, child: TreeID): Uint8Array {
-  const editor = new LoroDoc();
-  editor.setPeerId(4n);
-  editor.import(src.export({ mode: "update" }));
+  const editor = makeDoc(4n);
+  applyUpdate(src, editor, null);
   const before = editor.oplogVersion();
   editor.getTree("tree").move(child, undefined);
   editor.getTree("tree").getNodeByID(child)!.data.set("x", 1);

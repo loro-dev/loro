@@ -2,16 +2,22 @@
 //! the document, its history and its subscribers as they were
 //! (loro-dev/loro#1154). See `context/apply-diff-atomicity.md`.
 
+mod common;
+
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
 
+use common::{
+    deep_json, diff_batch, from_snapshot, from_updates, ld_del, ld_ins, ld_ret, map_set, peer,
+    send, sync, td_del, td_ins, td_ret, EventCounter,
+};
 use loro::{
-    event::{Diff, DiffBatch, ListDiffItem, MapDelta},
+    event::{Diff, DiffBatch},
     ContainerID, ContainerTrait, ContainerType, ExportMode, Frontiers, LoroCounter, LoroDoc,
-    LoroList, LoroMap, LoroResult, LoroText, LoroValue, TextDelta, ToJson, TreeParentId,
-    UndoManager, ValueOrContainer, VersionVector,
+    LoroList, LoroMap, LoroResult, LoroText, LoroValue, TreeParentId, UndoManager,
+    ValueOrContainer, VersionVector,
 };
 use pretty_assertions::assert_eq;
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -30,7 +36,7 @@ struct Observed {
 
 fn observe(doc: &LoroDoc) -> Observed {
     Observed {
-        value: doc.get_deep_value().to_json_value(),
+        value: deep_json(doc),
         vv: doc.oplog_vv(),
         oplog_frontiers: doc.oplog_frontiers(),
         state_frontiers: doc.state_frontiers(),
@@ -42,7 +48,7 @@ fn observe(doc: &LoroDoc) -> Observed {
 /// The deep value without empty root containers: reading a root through a
 /// handler materializes it, a replay only shows roots with content.
 fn value_without_empty_roots(doc: &LoroDoc) -> Value {
-    let mut value = doc.get_deep_value().to_json_value();
+    let mut value = deep_json(doc);
     value.as_object_mut().unwrap().retain(|_, v| match v {
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
@@ -56,29 +62,12 @@ fn value_without_empty_roots(doc: &LoroDoc) -> Value {
 /// The doc agrees with a fresh replay of its own history and of its snapshot.
 fn assert_consistent_with_replay(doc: &LoroDoc) {
     let value = value_without_empty_roots(doc);
-    let from_updates = LoroDoc::new();
-    from_updates
-        .import(&doc.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
-    assert_eq!(value_without_empty_roots(&from_updates), value);
-    let from_snapshot = LoroDoc::new();
-    from_snapshot
-        .import(&doc.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    assert_eq!(value_without_empty_roots(&from_snapshot), value);
+    assert_eq!(value_without_empty_roots(&from_updates(doc)), value);
+    assert_eq!(value_without_empty_roots(&from_snapshot(doc)), value);
 }
 
 fn text_insert(s: &str) -> Diff<'static> {
-    Diff::Text(vec![TextDelta::Insert {
-        insert: s.into(),
-        attributes: None,
-    }])
-}
-
-fn map_diff(key: &'static str, value: ValueOrContainer) -> Diff<'static> {
-    let mut updated = rustc_hash::FxHashMap::default();
-    updated.insert(key.into(), Some(value));
-    Diff::Map(MapDelta { updated })
+    Diff::Text(vec![td_ins(s, None)])
 }
 
 fn root(name: &str, kind: ContainerType) -> ContainerID {
@@ -87,17 +76,13 @@ fn root(name: &str, kind: ContainerType) -> ContainerID {
 
 /// A batch whose first entries apply and whose last entry is out of bounds.
 fn batch_failing_at_the_end() -> DiffBatch {
-    let mut batch = DiffBatch::default();
-    batch
-        .push(root("text", ContainerType::Text), text_insert("partial"))
-        .unwrap();
-    batch
-        .push(
+    diff_batch([
+        (root("text", ContainerType::Text), text_insert("partial")),
+        (
             root("list", ContainerType::List),
-            Diff::List(vec![ListDiffItem::Delete { delete: 5 }]),
-        )
-        .unwrap();
-    batch
+            Diff::List(vec![ld_del(5)]),
+        ),
+    ])
 }
 
 #[test]
@@ -119,7 +104,7 @@ fn issue_1154_out_of_bound_entry_rolls_back_the_batch() {
     doc.get_text("text").insert(0, "ok").unwrap();
     doc.commit();
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         serde_json::json!({"list": [1], "text": "ok"})
     );
     assert_consistent_with_replay(&doc);
@@ -133,20 +118,15 @@ fn diff_type_mismatch_rolls_back_the_batch() {
     doc.commit();
     let before = observe(&doc);
 
-    let mut batch = DiffBatch::default();
-    batch
-        .push(
+    let batch = diff_batch([
+        (
             root("map", ContainerType::Map),
-            map_diff("k", ValueOrContainer::Value(2.into())),
-        )
-        .unwrap();
-    batch
-        .push(root("text", ContainerType::Text), text_insert("x"))
-        .unwrap();
-    // A text diff for a list container.
-    batch
-        .push(root("list", ContainerType::List), text_insert("y"))
-        .unwrap();
+            map_set("k", Some(ValueOrContainer::Value(2.into()))),
+        ),
+        (root("text", ContainerType::Text), text_insert("x")),
+        // A text diff for a list container.
+        (root("list", ContainerType::List), text_insert("y")),
+    ]);
     assert!(doc.apply_diff(batch).is_err());
     doc.commit();
     assert_eq!(observe(&doc), before);
@@ -159,16 +139,13 @@ fn missing_container_rolls_back_the_batch() {
     doc.commit();
     let before = observe(&doc);
 
-    let mut batch = DiffBatch::default();
-    batch
-        .push(root("text", ContainerType::Text), text_insert("x"))
-        .unwrap();
-    batch
-        .push(
+    let batch = diff_batch([
+        (root("text", ContainerType::Text), text_insert("x")),
+        (
             ContainerID::new_normal(loro::ID::new(42, 7), ContainerType::Text),
             text_insert("y"),
-        )
-        .unwrap();
+        ),
+    ]);
     let r = doc.apply_diff(batch);
     assert!(
         matches!(r, Err(loro::LoroError::ContainersNotFound { .. })),
@@ -183,8 +160,7 @@ fn missing_container_rolls_back_the_batch() {
 /// liveness answers behind at the op ids the next edits reuse.
 #[test]
 fn created_containers_are_discarded_and_their_ids_reused_cleanly() {
-    let source = LoroDoc::new();
-    source.set_peer_id(1).unwrap();
+    let source = peer(1);
     let map = source.get_map("map");
     let child = map.insert_container("child", LoroMap::new()).unwrap();
     child.insert("a", 1).unwrap();
@@ -207,8 +183,7 @@ fn created_containers_are_discarded_and_their_ids_reused_cleanly() {
         .diff(&Frontiers::default(), &source.oplog_frontiers())
         .unwrap();
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(2).unwrap();
+    let doc = peer(2);
     doc.get_list("list").push(1).unwrap();
     doc.get_counter("counter").increment(0.1).unwrap();
     doc.commit();
@@ -218,7 +193,7 @@ fn created_containers_are_discarded_and_their_ids_reused_cleanly() {
     failing
         .push(
             root("zzz", ContainerType::List),
-            Diff::List(vec![ListDiffItem::Delete { delete: 1 }]),
+            Diff::List(vec![ld_del(1)]),
         )
         .unwrap();
     assert!(doc.apply_diff(failing).is_err());
@@ -231,8 +206,8 @@ fn created_containers_are_discarded_and_their_ids_reused_cleanly() {
     // and tree nodes at the op ids the rolled back batch used.
     doc.apply_diff(full).unwrap();
     doc.commit();
-    let value = doc.get_deep_value().to_json_value();
-    let expected = source.get_deep_value().to_json_value();
+    let value = deep_json(&doc);
+    let expected = deep_json(&source);
     assert_eq!(value["map"], expected["map"]);
     assert_eq!(value["mlist"], expected["mlist"]);
     assert_eq!(doc.get_tree("tree").nodes().len(), 2);
@@ -265,7 +240,7 @@ fn uncommitted_edits_survive_a_failed_apply_diff() {
     assert!(doc.apply_diff(batch_failing_at_the_end()).is_err());
     doc.commit();
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         serde_json::json!({"list": [1, 2], "mine": "abc"})
     );
     let last = doc
@@ -282,14 +257,11 @@ fn uncommitted_edits_and_a_successful_apply_diff_keep_the_commit_options() {
     doc.commit();
     doc.set_next_commit_message("mine");
     doc.get_text("mine").insert(0, "abc").unwrap();
-    let mut batch = DiffBatch::default();
-    batch
-        .push(root("text", ContainerType::Text), text_insert("diff"))
-        .unwrap();
+    let batch = diff_batch([(root("text", ContainerType::Text), text_insert("diff"))]);
     doc.apply_diff(batch).unwrap();
     doc.commit();
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         serde_json::json!({"list": [1], "mine": "abc", "text": "diff"})
     );
     let last = doc
@@ -303,11 +275,7 @@ fn failed_apply_diff_emits_no_event() {
     let doc = LoroDoc::new();
     doc.get_list("list").push(1).unwrap();
     doc.commit();
-    let events = Arc::new(AtomicUsize::new(0));
-    let events_in_cb = events.clone();
-    let _sub = doc.subscribe_root(Arc::new(move |_| {
-        events_in_cb.fetch_add(1, Ordering::SeqCst);
-    }));
+    let events = EventCounter::subscribe(&doc);
     let updates = Arc::new(AtomicUsize::new(0));
     let updates_in_cb = updates.clone();
     let _sub2 = doc.subscribe_local_update(Box::new(move |_| {
@@ -317,13 +285,13 @@ fn failed_apply_diff_emits_no_event() {
 
     assert!(doc.apply_diff(batch_failing_at_the_end()).is_err());
     doc.commit();
-    assert_eq!(events.load(Ordering::SeqCst), 0);
+    assert_eq!(events.get(), 0);
     assert_eq!(updates.load(Ordering::SeqCst), 0);
 
     // A later edit is reported as usual.
     doc.get_text("text").insert(0, "x").unwrap();
     doc.commit();
-    assert_eq!(events.load(Ordering::SeqCst), 1);
+    assert_eq!(events.get(), 1);
     assert_eq!(updates.load(Ordering::SeqCst), 1);
 }
 
@@ -339,10 +307,7 @@ fn undo_manager_does_not_see_a_failed_apply_diff() {
     doc.commit();
     assert_eq!(undo.undo_count(), 1);
     assert!(undo.undo().unwrap());
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        serde_json::json!({"list": []})
-    );
+    assert_eq!(deep_json(&doc), serde_json::json!({"list": []}));
 }
 
 #[test]
@@ -359,24 +324,14 @@ fn failed_apply_diff_in_detached_editing_mode_keeps_the_checked_out_version() {
     doc.commit();
     let before = observe(&doc);
 
-    let mut batch = DiffBatch::default();
-    batch
-        .push(root("text", ContainerType::Text), text_insert("partial"))
-        .unwrap();
-    batch
-        .push(
-            root("list", ContainerType::List),
-            Diff::List(vec![ListDiffItem::Delete { delete: 5 }]),
-        )
-        .unwrap();
-    assert!(doc.apply_diff(batch).is_err());
+    assert!(doc.apply_diff(batch_failing_at_the_end()).is_err());
     doc.commit();
     assert!(doc.is_detached());
     assert_eq!(observe(&doc), before);
     doc.get_text("text").insert(0, ">").unwrap();
     doc.commit();
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         serde_json::json!({"list": [1], "text": ">draft"})
     );
 }
@@ -398,25 +353,16 @@ fn failed_apply_diff_on_a_shallow_doc() {
     .unwrap();
     let before = observe(&doc);
 
-    let mut batch = DiffBatch::default();
-    batch
-        .push(
+    let batch = diff_batch([
+        (
             root("text", ContainerType::Text),
-            Diff::Text(vec![
-                TextDelta::Retain {
-                    retain: 1,
-                    attributes: None,
-                },
-                TextDelta::Delete { delete: 1 },
-            ]),
-        )
-        .unwrap();
-    batch
-        .push(
+            Diff::Text(vec![td_ret(1, None), td_del(1)]),
+        ),
+        (
             root("list", ContainerType::List),
-            Diff::List(vec![ListDiffItem::Delete { delete: 5 }]),
-        )
-        .unwrap();
+            Diff::List(vec![ld_del(5)]),
+        ),
+    ]);
     assert!(doc.apply_diff(batch).is_err());
     doc.commit();
     assert_eq!(observe(&doc), before);
@@ -563,10 +509,8 @@ fn random_edit(doc: &LoroDoc, rng: &mut StdRng) -> LoroResult<()> {
 /// Builds a doc with a random history of `n` commits from two peers and
 /// returns it with the frontiers after each commit.
 fn random_history(rng: &mut StdRng, n: usize) -> (LoroDoc, Vec<Frontiers>) {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
+    let a = peer(1);
+    let b = peer(2);
     let mut versions = vec![Frontiers::default()];
     for _ in 0..n {
         let doc = if rng.gen_bool(0.5) { &a } else { &b };
@@ -575,15 +519,11 @@ fn random_history(rng: &mut StdRng, n: usize) -> (LoroDoc, Vec<Frontiers>) {
         }
         doc.commit();
         if rng.gen_bool(0.3) {
-            a.import(&b.export(ExportMode::all_updates()).unwrap())
-                .unwrap();
-            b.import(&a.export(ExportMode::all_updates()).unwrap())
-                .unwrap();
+            sync(&a, &b);
         }
         versions.push(a.oplog_frontiers());
     }
-    a.import(&b.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    send(&b, &a);
     versions.push(a.oplog_frontiers());
     (a, versions)
 }
@@ -731,37 +671,31 @@ fn failed_batch_is_retried_successfully() {
     let list = doc.get_list("list");
     list.push(1).unwrap();
     doc.commit();
-    let mut batch = DiffBatch::default();
-    batch
-        .push(
+    let child_id = ContainerID::new_normal(loro::ID::new(99, 0), ContainerType::Text);
+    let batch = diff_batch([
+        (
             root("map", ContainerType::Map),
-            map_diff(
+            map_set(
                 "child",
-                ValueOrContainer::Value(LoroValue::Container(ContainerID::new_normal(
-                    loro::ID::new(99, 0),
-                    ContainerType::Text,
+                Some(ValueOrContainer::Value(LoroValue::Container(
+                    child_id.clone(),
                 ))),
             ),
-        )
-        .unwrap();
-    batch
-        .push(
-            ContainerID::new_normal(loro::ID::new(99, 0), ContainerType::Text),
-            text_insert("child text"),
-        )
-        .unwrap();
+        ),
+        (child_id, text_insert("child text")),
+    ]);
     let mut failing = batch.clone();
     failing
         .push(
             root("list", ContainerType::List),
-            Diff::List(vec![ListDiffItem::Delete { delete: 3 }]),
+            Diff::List(vec![ld_del(3)]),
         )
         .unwrap();
     assert!(doc.apply_diff(failing).is_err());
     doc.apply_diff(batch).unwrap();
     doc.commit();
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         serde_json::json!({"list": [1], "map": {"child": "child text"}})
     );
     assert_consistent_with_replay(&doc);
@@ -803,8 +737,7 @@ fn edits_of_another_thread_during_a_failing_apply_diff_are_kept() {
 /// next edits reuse) give the same doc as on a twin that never made the call.
 #[test]
 fn edits_to_existing_containers_after_a_rollback_match_a_twin() {
-    let base = LoroDoc::new();
-    base.set_peer_id(1).unwrap();
+    let base = peer(1);
     let ml = base.get_movable_list("ml");
     ml.push("a").unwrap();
     ml.push("b").unwrap();
@@ -838,10 +771,9 @@ fn edits_to_existing_containers_after_a_rollback_match_a_twin() {
         .diff(&base.oplog_frontiers(), &source.oplog_frontiers())
         .unwrap();
 
-    let open = |peer| {
-        let doc = LoroDoc::new();
+    let open = |id| {
+        let doc = peer(id);
         doc.import(&snapshot).unwrap();
-        doc.set_peer_id(peer).unwrap();
         doc
     };
     let target = open(3);
@@ -851,7 +783,7 @@ fn edits_to_existing_containers_after_a_rollback_match_a_twin() {
     failing
         .push(
             root("zzz", ContainerType::List),
-            Diff::List(vec![ListDiffItem::Delete { delete: 1 }]),
+            Diff::List(vec![ld_del(1)]),
         )
         .unwrap();
     assert!(target.apply_diff(failing).is_err());
@@ -904,8 +836,7 @@ fn pending_edits_merged_with_a_failed_batch_keep_their_ops_and_events() {
         events
     }
     let open = || {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(3).unwrap();
+        let doc = peer(3);
         doc.get_list("list").push(1).unwrap();
         doc.get_text("text").insert(0, "xy").unwrap();
         doc.commit();
@@ -924,51 +855,29 @@ fn pending_edits_merged_with_a_failed_batch_keep_their_ops_and_events() {
     pending(&twin);
     let changes = target.len_changes();
 
-    let mut batch = DiffBatch::default();
-    batch
-        .push(
+    let batch = diff_batch([
+        (
             root("text", ContainerType::Text),
-            Diff::Text(vec![
-                TextDelta::Retain {
-                    retain: 5,
-                    attributes: None,
-                },
-                TextDelta::Insert {
-                    insert: "partial".into(),
-                    attributes: None,
-                },
-            ]),
-        )
-        .unwrap();
-    batch
-        .push(root("c", ContainerType::Counter), Diff::Counter(2.0))
-        .unwrap();
-    batch
-        .push(
+            Diff::Text(vec![td_ret(5, None), td_ins("partial", None)]),
+        ),
+        (root("c", ContainerType::Counter), Diff::Counter(2.0)),
+        (
             root("list", ContainerType::List),
             Diff::List(vec![
-                ListDiffItem::Retain { retain: 2 },
-                ListDiffItem::Insert {
-                    insert: vec![ValueOrContainer::Value(3.into())],
-                    is_move: false,
-                },
+                ld_ret(2),
+                ld_ins(vec![ValueOrContainer::Value(3.into())], false),
             ]),
-        )
-        .unwrap();
-    batch
-        .push(
+        ),
+        (
             root("zzz", ContainerType::List),
-            Diff::List(vec![ListDiffItem::Delete { delete: 1 }]),
-        )
-        .unwrap();
+            Diff::List(vec![ld_del(1)]),
+        ),
+    ]);
     assert!(target.apply_diff(batch).is_err());
     // Still pending: nothing was committed or reported.
     assert_eq!(target.len_changes(), changes);
     assert!(target_events.lock().unwrap().is_empty());
-    assert_eq!(
-        target.get_deep_value().to_json_value(),
-        twin.get_deep_value().to_json_value()
-    );
+    assert_eq!(deep_json(&target), deep_json(&twin));
 
     target.commit();
     twin.commit();

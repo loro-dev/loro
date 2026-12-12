@@ -1,27 +1,17 @@
 //! Regressions for #1245 and #1228: an inverse must not travel through
 //! the next local span and back through its inverse before composition.
-use loro::{ExportMode, LoroDoc, ToJson, UndoManager};
+use loro::{ToJson, UndoManager};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde_json::json;
 
-fn send(from: &LoroDoc, to: &LoroDoc) {
-    to.import(&from.export(ExportMode::updates(&to.oplog_vv())).unwrap())
-        .unwrap();
-}
-
-fn pair() -> (LoroDoc, LoroDoc) {
-    let a = LoroDoc::new();
-    a.set_peer_id(1).unwrap();
-    let b = LoroDoc::new();
-    b.set_peer_id(2).unwrap();
-    (a, b)
-}
+mod common;
+use common::{deep_json, peer, send, undo_mgr};
 
 #[test]
 fn undo_split_backspaces_preserves_order_and_remote_text() {
     for count in [2, 3, 5] {
         for remote_text in [false, true] {
-            let (a, b) = pair();
+            let (a, b) = (peer(1), peer(2));
             let text = a.get_text("text");
             text.insert(0, "abcdef").unwrap();
             a.commit();
@@ -64,10 +54,9 @@ fn undo_split_backspaces_preserves_order_and_remote_text() {
 fn undo_split_group_does_not_revive_intermediate_text() {
     for import_before_end in [false, true] {
         for separate_commits in [false, true] {
-            let (a, b) = pair();
+            let (a, b) = (peer(1), peer(2));
             let text = a.get_text("text");
-            let mut undo = UndoManager::new(&a);
-            undo.set_merge_interval(0);
+            let mut undo = undo_mgr(&a);
             undo.group_start().unwrap();
             text.insert(0, "x").unwrap();
             a.commit();
@@ -108,7 +97,7 @@ fn undo_split_random_groups_restore_before_and_redo_after() {
     // prefix anchored before an untouched character, so restoration is unambiguous.
     for seed in 0..2000 {
         let mut rng = StdRng::seed_from_u64(seed);
-        let (a, b) = pair();
+        let (a, b) = (peer(1), peer(2));
         let text = a.get_text("text");
         let before = "#abcdefghijklmnop";
         text.insert(0, before).unwrap();
@@ -160,7 +149,7 @@ fn undo_split_random_groups_restore_before_and_redo_after() {
 
 #[test]
 fn undo_split_mixed_containers_retains_remote_edits() {
-    let (a, b) = pair();
+    let (a, b) = (peer(1), peer(2));
     let text = a.get_text("text");
     text.insert(0, "abcdef").unwrap();
     let list = a.get_list("list");
@@ -227,13 +216,12 @@ fn undo_split_mixed_containers_retains_remote_edits() {
 
 #[test]
 fn undo_split_group_revives_movable_child_with_earlier_group_edits_removed() {
-    let (a, b) = pair();
+    let (a, b) = (peer(1), peer(2));
     let parent = a.get_list("parent");
     let child = parent.push_container(loro::LoroMovableList::new()).unwrap();
     child.push(7).unwrap();
     a.commit();
-    let mut undo = UndoManager::new(&a);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&a);
     child.push(8).unwrap();
     a.commit();
     undo.group_start().unwrap();
@@ -249,7 +237,7 @@ fn undo_split_group_revives_movable_child_with_earlier_group_edits_removed() {
     for _ in 0..3 {
         assert!(undo.undo().unwrap());
         assert_eq!(
-            a.get_deep_value().to_json_value(),
+            deep_json(&a),
             json!({"parent":[[7,8]], "meta":{"flag":true}})
         );
         assert!(undo.redo().unwrap());

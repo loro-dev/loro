@@ -13,7 +13,7 @@ async function bundleLoroEntry(
   const result = await esbuild.build({
     absWorkingDir: packageRoot,
     stdin: {
-      contents: `import { LoroDoc } from "loro-crdt"; export { LoroDoc };`,
+      contents: 'import { LoroDoc } from "loro-crdt"; export { LoroDoc };',
       resolveDir: packageRoot,
       loader: "js",
     },

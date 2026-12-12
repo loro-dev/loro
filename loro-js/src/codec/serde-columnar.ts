@@ -1,11 +1,9 @@
 import { ByteReader, ByteWriter } from "./bytes";
 import { LoroDecodeError, LoroEncodeError, decodeAssert } from "./errors";
-import { I64_MAX, I64_MIN, U64_MAX, readUlebNumber, writeUleb128 } from "./leb128";
+import { I32_MAX, I32_MIN, U32_MAX, U64_MAX, assertEncodeInt } from "./internal";
+import { I64_MAX, I64_MIN, readUlebNumber, writeUleb128 } from "./leb128";
 import { PostcardReader, PostcardWriter } from "./postcard";
 
-const U32_MAX = 0xffff_ffff;
-const I32_MIN = -0x8000_0000;
-const I32_MAX = 0x7fff_ffff;
 const I128_MIN = -(1n << 127n);
 const I128_MAX = (1n << 127n) - 1n;
 const U128_MAX = (1n << 128n) - 1n;
@@ -55,18 +53,7 @@ export function encodeColumnarVecWrapped(columns: readonly Uint8Array[]): Uint8A
 }
 
 export function decodeBoolRle(bytes: Uint8Array): boolean[] {
-  const reader = new ByteReader(bytes);
-  const values: boolean[] = [];
-  let state = false;
-  while (reader.remaining > 0) {
-    const length = readUlebNumber(reader, MAX_COLUMN_VALUES);
-    assertDecodedLength(values.length, length, "bool RLE");
-    for (let index = 0; index < length; index += 1) {
-      values.push(state);
-    }
-    state = !state;
-  }
-  return values;
+  return decodeBoolRleCore(bytes)[0];
 }
 
 export function encodeBoolRle(values: readonly boolean[]): Uint8Array {
@@ -91,13 +78,21 @@ export function encodeBoolRle(values: readonly boolean[]): Uint8Array {
 
 export function takeBoolRle(bytes: Uint8Array, count: number): [boolean[], Uint8Array] {
   assertCount(count);
+  return decodeBoolRleCore(bytes, count);
+}
+
+function decodeBoolRleCore(bytes: Uint8Array, count?: number): [boolean[], Uint8Array] {
   const reader = new ByteReader(bytes);
   const values: boolean[] = [];
   let state = false;
-  while (values.length < count) {
+  while (count === undefined ? reader.remaining > 0 : values.length < count) {
     decodeAssert(reader.remaining > 0, "bool RLE has too few elements", reader.position);
     const length = readUlebNumber(reader, MAX_COLUMN_VALUES);
-    decodeAssert(values.length + length <= count, "bool RLE has too many elements");
+    if (count === undefined) {
+      assertDecodedLength(values.length, length, "bool RLE");
+    } else {
+      decodeAssert(values.length + length <= count, "bool RLE has too many elements");
+    }
     for (let index = 0; index < length; index += 1) {
       values.push(state);
     }
@@ -107,39 +102,39 @@ export function takeBoolRle(bytes: Uint8Array, count: number): [boolean[], Uint8
 }
 
 export function decodeRleU8(bytes: Uint8Array): number[] {
-  return decodeAnyRle(bytes, readPostcardU8);
+  return decodeAnyRle(bytes, (r) => r.readU8());
 }
 
 export function encodeRleU8(values: readonly number[]): Uint8Array {
-  return encodeAnyRleLiteral(values, writePostcardU8);
+  return encodeAnyRleLiteral(values, (w, v) => w.writeU8(v));
 }
 
 export function decodeRleU32(bytes: Uint8Array): number[] {
-  return decodeAnyRle(bytes, readPostcardU32);
+  return decodeAnyRleU32(bytes);
 }
 
 export function encodeRleU32(values: readonly number[]): Uint8Array {
-  return encodeAnyRleLiteral(values, writePostcardU32);
+  return encodeAnyRleU32(values);
 }
 
 export function decodeAnyRleU32(bytes: Uint8Array): number[] {
-  return decodeAnyRle(bytes, readPostcardU32);
+  return decodeAnyRle(bytes, (r) => r.readU32());
 }
 
 export function encodeAnyRleU32(values: readonly number[]): Uint8Array {
-  return encodeAnyRleLiteral(values, writePostcardU32);
+  return encodeAnyRleLiteral(values, (w, v) => w.writeU32(v));
 }
 
 export function takeAnyRleU32(bytes: Uint8Array, count: number): [number[], Uint8Array] {
-  return takeAnyRle(bytes, count, readPostcardU32);
+  return takeAnyRle(bytes, count, (r) => r.readU32());
 }
 
 export function decodeAnyRleU64(bytes: Uint8Array): bigint[] {
-  return decodeAnyRle(bytes, readPostcardU64);
+  return decodeAnyRle(bytes, (r) => r.readU64());
 }
 
 export function encodeAnyRleU64(values: readonly bigint[]): Uint8Array {
-  return encodeAnyRleLiteral(values, writePostcardU64);
+  return encodeAnyRleLiteral(values, (w, v) => w.writeU64(v));
 }
 
 export function decodeAnyRleUsize(bytes: Uint8Array): bigint[] {
@@ -154,19 +149,19 @@ export function takeAnyRleUsize(
   bytes: Uint8Array,
   count: number,
 ): [bigint[], Uint8Array] {
-  return takeAnyRle(bytes, count, readPostcardU64);
+  return takeAnyRle(bytes, count, (r) => r.readU64());
 }
 
 export function decodeAnyRleI32(bytes: Uint8Array): number[] {
-  return decodeAnyRle(bytes, readPostcardI32);
+  return decodeAnyRle(bytes, (r) => r.readI32());
 }
 
 export function encodeAnyRleI32(values: readonly number[]): Uint8Array {
-  return encodeAnyRleLiteral(values, writePostcardI32);
+  return encodeAnyRleLiteral(values, (w, v) => w.writeI32(v));
 }
 
 export function takeAnyRleI32(bytes: Uint8Array, count: number): [number[], Uint8Array] {
-  return takeAnyRle(bytes, count, readPostcardI32);
+  return takeAnyRle(bytes, count, (r) => r.readI32());
 }
 
 export function decodeDeltaRleU32(bytes: Uint8Array): number[] {
@@ -174,7 +169,7 @@ export function decodeDeltaRleU32(bytes: Uint8Array): number[] {
 }
 
 export function encodeDeltaRleU32(values: readonly number[]): Uint8Array {
-  return encodeDeltaNumber(values, assertU32);
+  return encodeDeltaNumber(values, (v) => assertEncodeInt(v, 0, U32_MAX, "u32"));
 }
 
 export function decodeDeltaRleI32(bytes: Uint8Array): number[] {
@@ -182,48 +177,27 @@ export function decodeDeltaRleI32(bytes: Uint8Array): number[] {
 }
 
 export function encodeDeltaRleI32(values: readonly number[]): Uint8Array {
-  return encodeDeltaNumber(values, assertI32);
+  return encodeDeltaNumber(values, (v) => assertEncodeInt(v, I32_MIN, I32_MAX, "i32"));
 }
 
 export function decodeDeltaRleUsize(bytes: Uint8Array): bigint[] {
-  return decodeDelta(bytes, 0n, U64_MAX, identity);
+  return decodeDelta(bytes, 0n, U64_MAX);
 }
 
 export function encodeDeltaRleUsize(values: readonly bigint[]): Uint8Array {
-  return encodeDelta(values, assertUsize);
+  return encodeDelta(values, 0n, U64_MAX, "usize");
 }
 
 export function decodeDeltaRleIsize(bytes: Uint8Array): bigint[] {
-  return decodeDelta(bytes, I64_MIN, I64_MAX, identity);
+  return decodeDelta(bytes, I64_MIN, I64_MAX);
 }
 
 export function encodeDeltaRleIsize(values: readonly bigint[]): Uint8Array {
-  return encodeDelta(values, assertIsize);
+  return encodeDelta(values, I64_MIN, I64_MAX, "isize");
 }
 
 export function decodeDeltaOfDeltaI64(bytes: Uint8Array): bigint[] {
-  const reader = new ByteReader(bytes);
-  const first = readPostcardOptionalI64(reader);
-  decodeAssert(reader.remaining >= 1, "invalid delta-of-delta bytes", reader.position);
-  const lastUsedBits = reader.readU8();
-  const bitstream = reader.readRemaining();
-  if (first === undefined) {
-    decodeAssert(
-      lastUsedBits === 0 && bitstream.length === 0,
-      "invalid empty delta-of-delta encoding",
-    );
-    return [];
-  }
-  const bits = BitReader.forCompleteStream(bitstream, lastUsedBits);
-  const values = [first];
-  let previous = first;
-  let delta = 0n;
-  while (bits.remaining > 0) {
-    delta = checkedI64(delta + decodeDeltaOfDeltaValue(bits), "delta-of-delta delta");
-    previous = checkedI64(previous + delta, "delta-of-delta value");
-    values.push(previous);
-  }
-  return values;
+  return decodeDeltaOfDeltaI64Core(bytes)[0];
 }
 
 export function takeDeltaOfDeltaI64(
@@ -231,49 +205,73 @@ export function takeDeltaOfDeltaI64(
   count: number,
 ): [bigint[], Uint8Array] {
   assertCount(count);
-  const reader = new ByteReader(bytes);
+  return decodeDeltaOfDeltaI64Core(bytes, count);
+}
+
+function decodeDeltaOfDeltaI64Core(
+  bytes: Uint8Array,
+  count?: number,
+): [bigint[], Uint8Array] {
+  const reader = new PostcardReader(bytes);
   const first = readPostcardOptionalI64(reader);
-  decodeAssert(reader.remaining >= 1, "invalid delta-of-delta bytes", reader.position);
+  decodeAssert(
+    reader.input.remaining >= 1,
+    "invalid delta-of-delta bytes",
+    reader.input.position,
+  );
   const lastUsedBits = reader.readU8();
-  const bitstreamOffset = reader.position;
+  const bitstreamOffset = reader.input.position;
+  const bitstream = reader.input.readRemaining();
   if (first === undefined) {
-    decodeAssert(count === 0, "delta-of-delta has too few elements");
+    if (count !== undefined) {
+      decodeAssert(count === 0, "delta-of-delta has too few elements");
+    } else {
+      decodeAssert(bitstream.length === 0, "invalid empty delta-of-delta encoding");
+    }
     decodeAssert(lastUsedBits === 0, "invalid empty delta-of-delta encoding");
     return [[], bytes.subarray(bitstreamOffset)];
   }
-  decodeAssert(count > 0, "delta-of-delta has too many elements");
-  const bits = BitReader.forPrefix(bytes.subarray(bitstreamOffset));
   const values = [first];
   let previous = first;
   let delta = 0n;
+  if (count === undefined) {
+    const bits = BitReader.forCompleteStream(bitstream, lastUsedBits);
+    while (bits.remaining > 0) {
+      delta = checkedI64(delta + decodeDeltaOfDeltaValue(bits), "delta-of-delta delta");
+      previous = checkedI64(previous + delta, "delta-of-delta value");
+      values.push(previous);
+    }
+    return [values, bytes.subarray(bytes.length)];
+  }
+  decodeAssert(count > 0, "delta-of-delta has too many elements");
+  const bits = BitReader.forPrefix(bitstream);
   while (values.length < count) {
     delta = checkedI64(delta + decodeDeltaOfDeltaValue(bits), "delta-of-delta delta");
     previous = checkedI64(previous + delta, "delta-of-delta value");
     values.push(previous);
   }
-  if (count === 1) {
-    decodeAssert(lastUsedBits === 0, "invalid single-value delta-of-delta encoding");
-  } else {
-    const expectedLastUsed = bits.position % 8 || 8;
-    decodeAssert(
-      lastUsedBits === expectedLastUsed,
-      "delta-of-delta last-used-bits mismatch",
-    );
-  }
+  const expectedLastUsed = count === 1 ? 0 : bits.position % 8 || 8;
+  decodeAssert(
+    lastUsedBits === expectedLastUsed,
+    count === 1
+      ? "invalid single-value delta-of-delta encoding"
+      : "delta-of-delta last-used-bits mismatch",
+  );
   return [values, bytes.subarray(bitstreamOffset + Math.ceil(bits.position / 8))];
 }
 
 export function encodeDeltaOfDeltaI64(values: readonly bigint[]): Uint8Array {
   const writer = new ByteWriter();
+  const postcard = new PostcardWriter(writer);
   if (values.length === 0) {
-    writePostcardOptionalI64(writer, undefined);
+    writePostcardOptionalI64(postcard, undefined);
     writer.writeU8(0);
     return writer.toUint8Array();
   }
   for (const value of values) {
     assertBigIntRange(value, I64_MIN, I64_MAX, "i64");
   }
-  writePostcardOptionalI64(writer, values[0]!);
+  writePostcardOptionalI64(postcard, values[0]!);
   if (values.length === 1) {
     writer.writeU8(0);
     return writer.toUint8Array();
@@ -301,10 +299,13 @@ function readColumnarVec(reader: ByteReader): Uint8Array[] {
   return columns;
 }
 
-function decodeAnyRle<T>(bytes: Uint8Array, readValue: (reader: ByteReader) => T): T[] {
-  const reader = new ByteReader(bytes);
+function decodeAnyRle<T>(
+  bytes: Uint8Array,
+  readValue: (reader: PostcardReader) => T,
+): T[] {
+  const reader = new PostcardReader(bytes);
   const values: T[] = [];
-  while (reader.remaining > 0) {
+  while (reader.input.remaining > 0) {
     readAnyRleSegment(reader, values, MAX_COLUMN_VALUES, readValue);
   }
   return values;
@@ -313,31 +314,46 @@ function decodeAnyRle<T>(bytes: Uint8Array, readValue: (reader: ByteReader) => T
 function takeAnyRle<T>(
   bytes: Uint8Array,
   count: number,
-  readValue: (reader: ByteReader) => T,
+  readValue: (reader: PostcardReader) => T,
 ): [T[], Uint8Array] {
   assertCount(count);
-  const reader = new ByteReader(bytes);
+  const reader = new PostcardReader(bytes);
   const values: T[] = [];
   while (values.length < count) {
-    decodeAssert(reader.remaining > 0, "AnyRle has too few elements", reader.position);
+    decodeAssert(
+      reader.input.remaining > 0,
+      "AnyRle has too few elements",
+      reader.input.position,
+    );
     readAnyRleSegment(reader, values, count, readValue);
   }
-  return [values, bytes.subarray(reader.position)];
+  return [values, bytes.subarray(reader.input.position)];
+}
+
+function readRleSegmentHeader(reader: PostcardReader): {
+  isRun: boolean;
+  length: number;
+} {
+  const signedLength = reader.readI64();
+  decodeAssert(
+    signedLength !== 0n,
+    "AnyRle segment has zero length",
+    reader.input.position,
+  );
+  const lengthBigInt = signedLength < 0n ? -signedLength : signedLength;
+  decodeAssert(lengthBigInt <= BigInt(MAX_COLUMN_VALUES), "AnyRle segment is too long");
+  return { isRun: signedLength > 0n, length: Number(lengthBigInt) };
 }
 
 function readAnyRleSegment<T>(
-  reader: ByteReader,
+  reader: PostcardReader,
   values: T[],
   limit: number,
-  readValue: (reader: ByteReader) => T,
+  readValue: (reader: PostcardReader) => T,
 ): void {
-  const signedLength = readPostcardI64(reader);
-  decodeAssert(signedLength !== 0n, "AnyRle segment has zero length", reader.position);
-  const lengthBigInt = signedLength < 0n ? -signedLength : signedLength;
-  decodeAssert(lengthBigInt <= BigInt(MAX_COLUMN_VALUES), "AnyRle segment is too long");
-  const length = Number(lengthBigInt);
+  const { isRun, length } = readRleSegmentHeader(reader);
   decodeAssert(values.length + length <= limit, "AnyRle has too many elements");
-  if (signedLength > 0n) {
+  if (isRun) {
     const value = readValue(reader);
     for (let index = 0; index < length; index += 1) {
       values.push(value);
@@ -349,39 +365,39 @@ function readAnyRleSegment<T>(
   }
 }
 
+function beginAnyRleEncode(valuesLength: number): PostcardWriter {
+  const writer = new PostcardWriter();
+  if (valuesLength === 0) {
+    return writer;
+  }
+  if (valuesLength > MAX_COLUMN_VALUES) {
+    throw new LoroEncodeError(`AnyRle input is too long: ${valuesLength}`);
+  }
+  writer.writeI64(-BigInt(valuesLength));
+  return writer;
+}
+
 function encodeAnyRleLiteral<T>(
   values: readonly T[],
-  writeValue: (writer: ByteWriter, value: T) => void,
+  writeValue: (writer: PostcardWriter, value: T) => void,
 ): Uint8Array {
-  const writer = new ByteWriter();
-  if (values.length === 0) {
-    return writer.toUint8Array();
-  }
-  if (values.length > MAX_COLUMN_VALUES) {
-    throw new LoroEncodeError(`AnyRle input is too long: ${values.length}`);
-  }
-  writePostcardI64(writer, -BigInt(values.length));
+  const writer = beginAnyRleEncode(values.length);
   for (const value of values) {
     writeValue(writer, value);
   }
   return writer.toUint8Array();
 }
 
-function encodeDelta<T>(
-  values: readonly T[],
-  toBigInt: (value: T) => bigint,
+function encodeDelta(
+  values: readonly bigint[],
+  min: bigint,
+  max: bigint,
+  label: string,
 ): Uint8Array {
-  const writer = new ByteWriter();
-  if (values.length === 0) {
-    return writer.toUint8Array();
-  }
-  if (values.length > MAX_COLUMN_VALUES) {
-    throw new LoroEncodeError(`AnyRle input is too long: ${values.length}`);
-  }
-  writePostcardI64(writer, -BigInt(values.length));
+  const writer = beginAnyRleEncode(values.length).output;
   let previous = 0n;
-  for (const input of values) {
-    const value = toBigInt(input);
+  for (const value of values) {
+    assertBigIntRange(value, min, max, label);
     const delta = value - previous;
     assertBigIntRange(delta, I128_MIN, I128_MAX, "delta RLE delta");
     writePostcardI128(writer, delta);
@@ -390,38 +406,26 @@ function encodeDelta<T>(
   return writer.toUint8Array();
 }
 
-function decodeDelta<T>(
-  bytes: Uint8Array,
-  min: bigint,
-  max: bigint,
-  fromBigInt: (value: bigint) => T,
-): T[] {
-  const reader = new ByteReader(bytes);
-  const values: T[] = [];
+function decodeDelta(bytes: Uint8Array, min: bigint, max: bigint): bigint[] {
+  const reader = new PostcardReader(bytes);
+  const values: bigint[] = [];
   let value = 0n;
   const append = (delta: bigint): void => {
     value += delta;
     decodeAssert(value >= min && value <= max, "delta RLE value is out of range");
-    values.push(fromBigInt(value));
+    values.push(value);
   };
-  while (reader.remaining > 0) {
-    const signedLength = readPostcardI64(reader);
-    decodeAssert(signedLength !== 0n, "AnyRle segment has zero length", reader.position);
-    const lengthBigInt = signedLength < 0n ? -signedLength : signedLength;
-    decodeAssert(lengthBigInt <= BigInt(MAX_COLUMN_VALUES), "AnyRle segment is too long");
-    const length = Number(lengthBigInt);
-    decodeAssert(
-      values.length + length <= MAX_COLUMN_VALUES,
-      "AnyRle has too many elements",
-    );
-    if (signedLength > 0n) {
-      const delta = readPostcardI128(reader);
+  while (reader.input.remaining > 0) {
+    const { isRun, length } = readRleSegmentHeader(reader);
+    assertDecodedLength(values.length, length, "AnyRle");
+    if (isRun) {
+      const delta = readPostcardI128(reader.input);
       for (let index = 0; index < length; index += 1) {
         append(delta);
       }
     } else {
       for (let index = 0; index < length; index += 1) {
-        append(readPostcardI128(reader));
+        append(readPostcardI128(reader.input));
       }
     }
   }
@@ -432,14 +436,7 @@ function encodeDeltaNumber(
   values: readonly number[],
   validate: (value: number) => number,
 ): Uint8Array {
-  const writer = new ByteWriter();
-  if (values.length === 0) {
-    return writer.toUint8Array();
-  }
-  if (values.length > MAX_COLUMN_VALUES) {
-    throw new LoroEncodeError(`AnyRle input is too long: ${values.length}`);
-  }
-  writePostcardI64(writer, -BigInt(values.length));
+  const writer = beginAnyRleEncode(values.length).output;
   let previous = 0;
   for (const input of values) {
     const value = validate(input);
@@ -450,7 +447,7 @@ function encodeDeltaNumber(
 }
 
 function decodeDeltaNumber(bytes: Uint8Array, min: number, max: number): number[] {
-  const reader = new ByteReader(bytes);
+  const reader = new PostcardReader(bytes);
   const values: number[] = [];
   let value = 0;
   const append = (delta: number): void => {
@@ -458,85 +455,41 @@ function decodeDeltaNumber(bytes: Uint8Array, min: number, max: number): number[
     decodeAssert(value >= min && value <= max, "delta RLE value is out of range");
     values.push(value);
   };
-  while (reader.remaining > 0) {
-    const signedLength = readPostcardI64(reader);
-    decodeAssert(signedLength !== 0n, "AnyRle segment has zero length", reader.position);
-    const lengthBigInt = signedLength < 0n ? -signedLength : signedLength;
-    decodeAssert(lengthBigInt <= BigInt(MAX_COLUMN_VALUES), "AnyRle segment is too long");
-    const length = Number(lengthBigInt);
-    decodeAssert(
-      values.length + length <= MAX_COLUMN_VALUES,
-      "AnyRle has too many elements",
-    );
-    if (signedLength > 0n) {
-      const delta = readPostcardI128Number(reader);
+  while (reader.input.remaining > 0) {
+    const { isRun, length } = readRleSegmentHeader(reader);
+    assertDecodedLength(values.length, length, "AnyRle");
+    if (isRun) {
+      const delta = readPostcardI128Number(reader.input);
       for (let index = 0; index < length; index += 1) {
         append(delta);
       }
     } else {
       for (let index = 0; index < length; index += 1) {
-        append(readPostcardI128Number(reader));
+        append(readPostcardI128Number(reader.input));
       }
     }
   }
   return values;
 }
 
-function readPostcardU8(reader: ByteReader): number {
-  return reader.readU8();
-}
-
-function writePostcardU8(writer: ByteWriter, value: number): void {
-  writer.writeU8(value);
-}
-
-function readPostcardU32(reader: ByteReader): number {
-  return new PostcardReader(reader).readU32();
-}
-
-function writePostcardU32(writer: ByteWriter, value: number): void {
-  new PostcardWriter(writer).writeU32(value);
-}
-
-function readPostcardU64(reader: ByteReader): bigint {
-  return new PostcardReader(reader).readU64();
-}
-
-function writePostcardU64(writer: ByteWriter, value: bigint): void {
-  new PostcardWriter(writer).writeU64(value);
-}
-
-function readPostcardI32(reader: ByteReader): number {
-  return new PostcardReader(reader).readI32();
-}
-
-function writePostcardI32(writer: ByteWriter, value: number): void {
-  new PostcardWriter(writer).writeI32(value);
-}
-
-function readPostcardI64(reader: ByteReader): bigint {
-  return new PostcardReader(reader).readI64();
-}
-
-function writePostcardI64(writer: ByteWriter, value: bigint): void {
-  new PostcardWriter(writer).writeI64(value);
-}
-
-function readPostcardOptionalI64(reader: ByteReader): bigint | undefined {
-  const tag = readPostcardU64(reader);
+function readPostcardOptionalI64(reader: PostcardReader): bigint | undefined {
+  const tag = reader.readU64();
   if (tag === 0n) {
     return undefined;
   }
   if (tag === 1n) {
-    return readPostcardI64(reader);
+    return reader.readI64();
   }
-  throw new LoroDecodeError("invalid postcard Option<i64> tag", reader.position);
+  throw new LoroDecodeError("invalid postcard Option<i64> tag", reader.input.position);
 }
 
-function writePostcardOptionalI64(writer: ByteWriter, value: bigint | undefined): void {
-  writePostcardU64(writer, value === undefined ? 0n : 1n);
+function writePostcardOptionalI64(
+  writer: PostcardWriter,
+  value: bigint | undefined,
+): void {
+  writer.writeU64(value === undefined ? 0n : 1n);
   if (value !== undefined) {
-    writePostcardI64(writer, value);
+    writer.writeI64(value);
   }
 }
 
@@ -746,34 +699,6 @@ function assertCount(count: number): void {
   if (!Number.isSafeInteger(count) || count < 0 || count > MAX_COLUMN_VALUES) {
     throw new LoroDecodeError(`invalid requested column value count: ${count}`);
   }
-}
-
-function assertU32(value: number): number {
-  if (!Number.isSafeInteger(value) || value < 0 || value > 0xffff_ffff) {
-    throw new LoroEncodeError(`u32 is out of range: ${value}`);
-  }
-  return value;
-}
-
-function assertI32(value: number): number {
-  if (!Number.isSafeInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff) {
-    throw new LoroEncodeError(`i32 is out of range: ${value}`);
-  }
-  return value;
-}
-
-function assertUsize(value: bigint): bigint {
-  assertBigIntRange(value, 0n, U64_MAX, "usize");
-  return value;
-}
-
-function assertIsize(value: bigint): bigint {
-  assertBigIntRange(value, I64_MIN, I64_MAX, "isize");
-  return value;
-}
-
-function identity<T>(value: T): T {
-  return value;
 }
 
 function assertBigIntRange(value: bigint, min: bigint, max: bigint, label: string): void {

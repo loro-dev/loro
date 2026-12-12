@@ -1,40 +1,10 @@
 use std::{borrow::Cow, ops::Deref};
 
 use crate::InternalString;
-use loro_common::{ContainerID, ContainerType, Counter, LoroError, LoroResult, PeerID};
-use rustc_hash::FxHashSet;
+use loro_common::{ContainerID, ContainerType, LoroError, LoroResult, PeerID};
 use serde_columnar::columnar;
 
-use super::{
-    outdated_encode_reordered::PeerIdx,
-    value::{Value, ValueDecodedArenasTrait, ValueEncodeRegister},
-    value_register::ValueRegister,
-};
-
-#[derive(Debug)]
-pub struct EncodedRegisters<'a> {
-    pub(super) peer: ValueRegister<PeerID>,
-    pub(super) key: ValueRegister<InternalString>,
-    pub(super) tree_id: ValueRegister<EncodedTreeID>,
-    pub(super) position: either::Either<FxHashSet<&'a [u8]>, ValueRegister<&'a [u8]>>,
-}
-
-impl ValueEncodeRegister for EncodedRegisters<'_> {
-    fn key_mut(&mut self) -> &mut ValueRegister<InternalString> {
-        &mut self.key
-    }
-
-    fn peer_mut(&mut self) -> &mut ValueRegister<PeerID> {
-        &mut self.peer
-    }
-
-    fn encode_tree_op(
-        &mut self,
-        op: &crate::container::tree::tree_op::TreeOp,
-    ) -> super::value::Value<'static> {
-        Value::TreeMove(super::value::EncodedTreeMove::from_tree_op(op, self))
-    }
-}
+use super::{value::ValueDecodedArenasTrait, value_register::ValueRegister};
 
 #[columnar(vec, ser, de, iterable)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -92,7 +62,8 @@ impl Deref for ContainerArena {
 
 impl ContainerArena {
     pub fn encode(&self) -> Vec<u8> {
-        serde_columnar::to_vec(&self.containers).unwrap()
+        serde_columnar::to_vec(&self.containers)
+            .unwrap_or_else(|_| crate::encoding::columnar_encode_failed())
     }
 
     pub fn decode(bytes: &[u8]) -> LoroResult<Self> {
@@ -156,15 +127,6 @@ impl EncodedContainer {
             key_idx_or_counter,
         }
     }
-}
-
-#[derive(Clone, Hash, PartialEq, Eq, Debug)]
-#[columnar(vec, ser, de, iterable)]
-pub struct EncodedTreeID {
-    #[columnar(strategy = "Rle")]
-    pub peer_idx: PeerIdx,
-    #[columnar(strategy = "DeltaRle")]
-    pub counter: Counter,
 }
 
 #[derive(Clone)]
@@ -240,7 +202,7 @@ impl<'a> PositionArena<'a> {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        serde_columnar::to_vec(&self).unwrap()
+        serde_columnar::to_vec(&self).unwrap_or_else(|_| crate::encoding::columnar_encode_failed())
     }
 
     pub fn decode<'de: 'a>(bytes: &'de [u8]) -> LoroResult<Self> {
@@ -289,7 +251,7 @@ impl<'a> PositionArena<'a> {
             return Vec::new();
         }
 
-        serde_columnar::to_vec(&self).unwrap()
+        serde_columnar::to_vec(&self).unwrap_or_else(|_| crate::encoding::columnar_encode_failed())
     }
 
     pub fn decode_v2<'de: 'a>(bytes: &'de [u8]) -> LoroResult<Self> {

@@ -1,7 +1,6 @@
-use std::{
-    backtrace::{Backtrace, BacktraceStatus},
-    panic::Location,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::backtrace::{Backtrace, BacktraceStatus};
+use std::panic::Location;
 
 use serde_columnar::ColumnarError;
 use thiserror::Error;
@@ -12,7 +11,7 @@ pub type LoroResult<T> = Result<T, LoroError>;
 
 #[derive(Error, Debug, PartialEq)]
 pub enum LoroError {
-    #[error("Context's client_id({found:?}) does not match Container's client_id({expected:?})")]
+    #[error("Context's client_id({found}) does not match Container's client_id({expected})")]
     UnmatchedContext { expected: PeerID, found: PeerID },
     #[error("Decode error: Version vector error. Please provide correct version.")]
     DecodeVersionVectorError,
@@ -75,7 +74,7 @@ pub enum LoroError {
     EditWhenDetached,
     #[error("The given ID ({0}) is not contained by the doc")]
     UndoInvalidIdSpan(ID),
-    #[error("PeerID cannot be changed. Expected: {expected:?}, Actual: {actual:?}")]
+    #[error("PeerID cannot be changed. Expected: {expected}, Actual: {actual}")]
     UndoWithDifferentPeerId { expected: PeerID, actual: PeerID },
     #[error("There is already an active undo group, call `group_end` first")]
     UndoGroupAlreadyStarted,
@@ -360,16 +359,20 @@ fn format_internal_error_message(
     message: String,
     location: &'static Location<'static>,
 ) -> Box<str> {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut formatted = format!(
         "{message} at {}:{}:{}",
         location.file(),
         location.line(),
         location.column()
     );
-    let backtrace = Backtrace::capture();
-    if backtrace.status() == BacktraceStatus::Captured {
-        formatted.push_str("\nBacktrace:\n");
-        formatted.push_str(&backtrace.to_string());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let backtrace = Backtrace::capture();
+        if backtrace.status() == BacktraceStatus::Captured {
+            formatted.push_str("\nBacktrace:\n");
+            formatted.push_str(&backtrace.to_string());
+        }
     }
 
     formatted.into_boxed_str()

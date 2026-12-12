@@ -2,22 +2,21 @@ import { describe, expect, test } from "vitest";
 
 import { LoroDoc, LoroList, LoroText } from "../src/index";
 import type { ContainerID, Delta, LoroEventBatch } from "../src/index";
+import {
+  applyListDelta,
+  applyTextDelta,
+  exchangeUpdates,
+  makeDoc,
+  makePeers,
+} from "./support/test-utils";
 
 // A child container that an event attaches starts from empty for a listener,
 // so, as in Rust's DocState::apply_diff, its event must carry its whole state
 // ("revival") rather than a delta against the state it had while hidden.
 
-function peers(count: number): LoroDoc[] {
-  return Array.from({ length: count }, (_, index) => {
-    const doc = new LoroDoc();
-    doc.setPeerId(index + 1);
-    return doc;
-  });
-}
-
 function merged(...docs: LoroDoc[]): LoroDoc {
   const doc = new LoroDoc();
-  for (const source of docs) doc.import(source.export({ mode: "update" }));
+  for (const source of docs) exchangeUpdates(source, doc);
   return doc;
 }
 
@@ -33,7 +32,7 @@ function eventsOf(batches: readonly LoroEventBatch[]): unknown[] {
 describe("events for child containers attached by a checkout", () => {
   // The expected events are exactly what loro-crdt emits.
   test("carry the full state of a map child set back from null", () => {
-    const [p1] = peers(1) as [LoroDoc];
+    const p1 = makeDoc(1);
     const text = p1.getMap("map").setContainer("key", new LoroText());
     text.insert(0, "😀");
     p1.getMap("map").set("key", null);
@@ -50,7 +49,7 @@ describe("events for child containers attached by a checkout", () => {
   });
 
   test("carry the full state of a list child whose element is restored", () => {
-    const [p1] = peers(1) as [LoroDoc];
+    const p1 = makeDoc(1);
     const child = p1.getList("list").insertContainer(0, new LoroList());
     p1.commit();
     child.insert(0, 5);
@@ -69,10 +68,10 @@ describe("events for child containers attached by a checkout", () => {
   });
 
   test("replace a delta against the hidden state with the full state", () => {
-    const [p1, p2] = peers(2) as [LoroDoc, LoroDoc];
+    const [p1, p2] = makePeers(1, 2);
     const text = p1.getMap("map").setContainer("key", new LoroText());
     p1.commit();
-    p2.import(p1.export({ mode: "update" }));
+    exchangeUpdates(p1, p2);
     // Edited concurrently with the key being overwritten.
     (p2.getContainerById(text.id) as LoroText).insert(0, "ab");
     p2.commit();
@@ -96,24 +95,24 @@ describe("events for child containers attached by a checkout", () => {
   });
 
   test("revive a list child that a whole-value list diff deletes and re-inserts", () => {
-    const [p1, p2, p3] = peers(3) as [LoroDoc, LoroDoc, LoroDoc];
+    const [p1, p2, p3] = makePeers(1, 2, 3);
     p1.getList("list").insert(0, "s");
     p1.commit();
-    p2.import(p1.export({ mode: "update" }));
+    exchangeUpdates(p1, p2);
     const text = p2.getList("list").insertContainer(1, new LoroText());
     text.insert(0, "a");
     p2.commit();
-    p3.import(p1.export({ mode: "update" }));
-    p3.import(p2.export({ mode: "update" }));
+    exchangeUpdates(p1, p3);
+    exchangeUpdates(p2, p3);
     const version = p3.frontiers();
     p1.getList("list").insert(1, true);
     p1.commit();
-    p3.import(p1.export({ mode: "update" }));
+    exchangeUpdates(p1, p3);
     p3.checkout(version);
     // Imported while detached, so checkoutToLatest replays and diffs values.
     p2.getList("list").push(false);
     p2.commit();
-    p3.import(p2.export({ mode: "update", from: p3.oplogVersion() }));
+    exchangeUpdates(p2, p3);
 
     const batches: LoroEventBatch[] = [];
     p3.subscribe((batch) => batches.push(batch));
@@ -128,31 +127,23 @@ describe("events for child containers attached by a checkout", () => {
       if (event.diff.type === "text") {
         model.set(
           event.target,
-          applyText(model.get(event.target) as string, event.diff.diff),
+          applyTextDelta(model.get(event.target) as string, event.diff.diff),
         );
       } else if (event.diff.type === "list") {
-        const next: unknown[] = [];
-        const current = (model.get(event.target) ?? []) as unknown[];
-        let index = 0;
-        for (const item of event.diff.diff) {
-          if ("retain" in item) {
-            next.push(...current.slice(index, index + item.retain));
-            index += item.retain;
-          } else if ("delete" in item) {
-            index += item.delete;
-          } else {
-            for (const value of item.insert) {
+        model.set(
+          event.target,
+          applyListDelta(
+            (model.get(event.target) ?? []) as unknown[],
+            event.diff.diff as Delta<readonly unknown[]>[],
+            (value) => {
               if (value instanceof LoroText) {
                 model.set(value.id, "");
-                next.push({ child: value.id });
-              } else {
-                next.push(value);
+                return { child: value.id };
               }
-            }
-          }
-        }
-        next.push(...current.slice(index));
-        model.set(event.target, next);
+              return value;
+            },
+          ),
+        );
       }
     }
     const list = model.get("cid:root-list:List") as unknown[];
@@ -165,19 +156,3 @@ describe("events for child containers attached by a checkout", () => {
     expect(resolved).toEqual(["s", true, "a", false]);
   });
 });
-
-function applyText(text: string, delta: readonly Delta<string>[]): string {
-  let output = "";
-  let cursor = 0;
-  for (const item of delta) {
-    if ("retain" in item) {
-      output += text.slice(cursor, cursor + item.retain);
-      cursor += item.retain;
-    } else if ("delete" in item) {
-      cursor += item.delete;
-    } else {
-      output += item.insert;
-    }
-  }
-  return output + text.slice(cursor);
-}

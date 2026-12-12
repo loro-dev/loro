@@ -1,7 +1,7 @@
 use std::hash::Hash;
 
+use loro_common::FxHashMap;
 use loro_common::IdLp;
-use rustc_hash::FxHashMap;
 use serde::{ser::SerializeStruct, Serialize};
 
 use crate::{
@@ -51,7 +51,7 @@ impl MapValue {
     }
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Debug, Default, Clone)]
 pub struct ResolvedMapDelta {
     pub updated: FxHashMap<InternalString, ResolvedMapValue>,
 }
@@ -130,7 +130,7 @@ impl ResolvedMapDelta {
     }
 
     pub(crate) fn transform(&mut self, b: &ResolvedMapDelta, left_prior: bool) {
-        for (k, _) in b.updated.iter() {
+        for k in b.updated.keys() {
             if !left_prior {
                 self.updated.remove(k);
             }

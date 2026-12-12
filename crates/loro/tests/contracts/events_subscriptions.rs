@@ -1,7 +1,8 @@
+use crate::common::peer;
 use loro::{
     event::{Diff, ListDiffItem},
     CommitOptions, ContainerID, ContainerTrait, EventTriggerKind, ExportMode, Index, LoroDoc,
-    LoroList, LoroMovableList, LoroText, LoroTree, Timestamp, ID,
+    LoroList, LoroMovableList, LoroText, LoroTree, Subscription, Timestamp, ID,
 };
 use pretty_assertions::assert_eq;
 use std::sync::{
@@ -87,11 +88,28 @@ fn assert_path_contains(
     );
 }
 
+fn record_root_origins(doc: &LoroDoc) -> (Subscription, Arc<Mutex<Vec<String>>>) {
+    let origins = Arc::new(Mutex::new(Vec::new()));
+    let origins_clone = Arc::clone(&origins);
+    let sub = doc.subscribe_root(Arc::new(move |event| {
+        origins_clone.lock().unwrap().push(event.origin.to_owned());
+    }));
+    (sub, origins)
+}
+
+fn record_trigger_kinds(doc: &LoroDoc) -> (Subscription, Arc<Mutex<Vec<EventTriggerKind>>>) {
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let kinds_clone = Arc::clone(&kinds);
+    let sub = doc.subscribe_root(Arc::new(move |event| {
+        kinds_clone.lock().unwrap().push(event.triggered_by);
+    }));
+    (sub, kinds)
+}
+
 #[test]
 fn root_and_container_subscriptions_expose_current_target_and_diff_shapes() -> loro::LoroResult<()>
 {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(7)?;
+    let doc = peer(7);
 
     let root = doc.get_map("root");
     let root_id = root.id();
@@ -135,44 +153,24 @@ fn root_and_container_subscriptions_expose_current_target_and_diff_shapes() -> l
     assert_eq!(root_event.triggered_by, EventTriggerKind::Local);
     assert_eq!(root_event.origin, "");
     assert_eq!(root_event.current_target, None);
-    assert_diff(&root_event, &root_id, CapturedDiffKind::Map);
-    assert_path_contains(
-        &root_event,
-        &root_id,
-        (root_id.clone(), Index::Key("root".into())),
-    );
-    assert_diff(&root_event, &text.id(), CapturedDiffKind::Text);
-    assert_path_contains(
-        &root_event,
-        &text.id(),
-        (text.id(), Index::Key("text".into())),
-    );
-    assert_diff(
-        &root_event,
-        &list.id(),
-        CapturedDiffKind::List { has_move: false },
-    );
-    assert_path_contains(
-        &root_event,
-        &list.id(),
-        (list.id(), Index::Key("list".into())),
-    );
-    assert_diff(
-        &root_event,
-        &movable_list.id(),
-        CapturedDiffKind::List { has_move: true },
-    );
-    assert_path_contains(
-        &root_event,
-        &movable_list.id(),
-        (movable_list.id(), Index::Key("mov".into())),
-    );
-    assert_diff(&root_event, &tree.id(), CapturedDiffKind::Tree);
-    assert_path_contains(
-        &root_event,
-        &tree.id(),
-        (tree.id(), Index::Key("tree".into())),
-    );
+    for (id, kind, key) in [
+        (&root_id, CapturedDiffKind::Map, "root"),
+        (&text.id(), CapturedDiffKind::Text, "text"),
+        (
+            &list.id(),
+            CapturedDiffKind::List { has_move: false },
+            "list",
+        ),
+        (
+            &movable_list.id(),
+            CapturedDiffKind::List { has_move: true },
+            "mov",
+        ),
+        (&tree.id(), CapturedDiffKind::Tree, "tree"),
+    ] {
+        assert_diff(&root_event, id, kind);
+        assert_path_contains(&root_event, id, (id.clone(), Index::Key(key.into())));
+    }
 
     let container_event = container_events.lock().unwrap().first().cloned().unwrap();
     assert_eq!(container_event.triggered_by, EventTriggerKind::Local);
@@ -181,8 +179,8 @@ fn root_and_container_subscriptions_expose_current_target_and_diff_shapes() -> l
     assert_diff(&container_event, &root_id, CapturedDiffKind::Map);
     assert_path_contains(
         &container_event,
-        &root_id,
-        (root_id.clone(), Index::Key("root".into())),
+        &root_id.clone(),
+        (root_id, Index::Key("root".into())),
     );
 
     Ok(())
@@ -190,14 +188,8 @@ fn root_and_container_subscriptions_expose_current_target_and_diff_shapes() -> l
 
 #[test]
 fn root_subscription_reports_import_and_checkout_trigger_kinds() -> loro::LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(11)?;
-
-    let kinds = Arc::new(Mutex::new(Vec::<EventTriggerKind>::new()));
-    let kinds_clone = Arc::clone(&kinds);
-    let _sub = doc.subscribe_root(Arc::new(move |event| {
-        kinds_clone.lock().unwrap().push(event.triggered_by);
-    }));
+    let doc = peer(11);
+    let (_sub, kinds) = record_trigger_kinds(&doc);
 
     doc.get_text("text").insert(0, "a")?;
     doc.commit();
@@ -217,11 +209,7 @@ fn root_subscription_reports_import_and_checkout_trigger_kinds() -> loro::LoroRe
     );
 
     let imported = LoroDoc::new();
-    let import_kinds = Arc::new(Mutex::new(Vec::<EventTriggerKind>::new()));
-    let import_kinds_clone = Arc::clone(&import_kinds);
-    let _import_sub = imported.subscribe_root(Arc::new(move |event| {
-        import_kinds_clone.lock().unwrap().push(event.triggered_by);
-    }));
+    let (_import_sub, import_kinds) = record_trigger_kinds(&imported);
     imported.import(&doc.export(ExportMode::Snapshot)?)?;
 
     assert_eq!(
@@ -234,8 +222,7 @@ fn root_subscription_reports_import_and_checkout_trigger_kinds() -> loro::LoroRe
 
 #[test]
 fn pre_commit_can_rewrite_commit_metadata() -> loro::LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(13)?;
+    let doc = peer(13);
 
     let pre_commit_payloads = Arc::new(Mutex::new(Vec::<(String, String, Timestamp)>::new()));
     let pre_commit_payloads_clone = Arc::clone(&pre_commit_payloads);
@@ -249,14 +236,7 @@ fn pre_commit_can_rewrite_commit_metadata() -> loro::LoroResult<()> {
         true
     }));
 
-    let root_origins = Arc::new(Mutex::new(Vec::<String>::new()));
-    let root_origins_clone = Arc::clone(&root_origins);
-    let _root = doc.subscribe_root(Arc::new(move |event| {
-        root_origins_clone
-            .lock()
-            .unwrap()
-            .push(event.origin.to_owned());
-    }));
+    let (_root, root_origins) = record_root_origins(&doc);
 
     doc.set_next_commit_options(
         CommitOptions::new()
@@ -282,17 +262,8 @@ fn pre_commit_can_rewrite_commit_metadata() -> loro::LoroResult<()> {
 #[test]
 fn empty_commits_do_not_carry_explicit_options_but_barriers_preserve_message_and_timestamp(
 ) -> loro::LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(17)?;
-
-    let root_origins = Arc::new(Mutex::new(Vec::<String>::new()));
-    let root_origins_clone = Arc::clone(&root_origins);
-    let _root = doc.subscribe_root(Arc::new(move |event| {
-        root_origins_clone
-            .lock()
-            .unwrap()
-            .push(event.origin.to_owned());
-    }));
+    let doc = peer(17);
+    let (_root, root_origins) = record_root_origins(&doc);
 
     doc.commit_with(
         CommitOptions::new()
@@ -333,8 +304,7 @@ fn empty_commits_do_not_carry_explicit_options_but_barriers_preserve_message_and
 #[test]
 fn local_update_peer_id_and_first_commit_subscriptions_follow_their_contracts(
 ) -> loro::LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(21)?;
+    let doc = peer(21);
 
     let local_update_count = Arc::new(AtomicUsize::new(0));
     let local_update_count_clone = Arc::clone(&local_update_count);
@@ -385,8 +355,7 @@ fn local_update_peer_id_and_first_commit_subscriptions_follow_their_contracts(
 
 #[test]
 fn subscriptions_auto_unsubscribe_and_drop_follow_contract() -> loro::LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(29)?;
+    let doc = peer(29);
     let text = doc.get_text("text");
 
     let one_shot_roots = Arc::new(AtomicUsize::new(0));
@@ -430,8 +399,7 @@ fn subscriptions_auto_unsubscribe_and_drop_follow_contract() -> loro::LoroResult
 
 #[test]
 fn subscription_callbacks_can_queue_recursive_document_changes() -> loro::LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(30)?;
+    let doc = peer(30);
     let text = doc.get_text("text");
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -459,8 +427,7 @@ fn subscription_callbacks_can_queue_recursive_document_changes() -> loro::LoroRe
 #[test]
 fn detached_subscription_handle_keeps_callback_registered_for_document_lifetime(
 ) -> loro::LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(32)?;
+    let doc = peer(32);
     let text = doc.get_text("text");
 
     let calls = Arc::new(AtomicUsize::new(0));
@@ -482,8 +449,7 @@ fn detached_subscription_handle_keeps_callback_registered_for_document_lifetime(
 
 #[test]
 fn change_merge_interval_merges_adjacent_changes_with_matching_metadata() -> loro::LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(31)?;
+    let doc = peer(31);
     doc.set_change_merge_interval(1);
 
     doc.get_text("text").insert(0, "a")?;

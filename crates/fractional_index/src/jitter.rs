@@ -60,44 +60,8 @@ impl FractionalIndex {
         rng: &mut R,
         jitter: u8,
     ) -> Option<Vec<Self>> {
-        fn generate(
-            lower: Option<&FractionalIndex>,
-            upper: Option<&FractionalIndex>,
-            n: usize,
-            push: &mut impl FnMut(FractionalIndex),
-            rng: &mut impl Rng,
-            jitter: u8,
-        ) {
-            if n == 0 {
-                return;
-            }
-
-            let mid = n / 2;
-            let mid_ans = FractionalIndex::new_jitter(lower, upper, rng, jitter).unwrap();
-            if n == 1 {
-                push(mid_ans);
-                return;
-            }
-
-            generate(lower, Some(&mid_ans), mid, push, rng, jitter);
-            push(mid_ans.clone());
-            if n - mid - 1 == 0 {
-                return;
-            }
-            generate(Some(&mid_ans), upper, n - mid - 1, push, rng, jitter);
-        }
-
-        if n == 0 {
-            return Some(Vec::new());
-        }
-
-        match (lower, upper) {
-            (Some(a), Some(b)) if a >= b => return None,
-            _ => {}
-        }
-
-        let mut ans = Vec::with_capacity(n);
-        generate(lower, upper, n, &mut |v| ans.push(v), rng, jitter);
-        Some(ans)
+        Self::generate_n_evenly_with(lower, upper, n, |l, u| {
+            Self::new_jitter(l, u, rng, jitter).unwrap()
+        })
     }
 }

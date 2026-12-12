@@ -1,6 +1,13 @@
 import { ByteReader, ByteWriter, concatBytes } from "./bytes";
 import { containerTypeFromRawByte, containerTypeToRawByte } from "./container-id";
 import { LoroDecodeError, LoroEncodeError, decodeAssert } from "./errors";
+import {
+  I32_MAX,
+  I32_MIN,
+  assertEncodeInt,
+  bigintToIndex as bigintToNumber,
+  checkedDecodeInt,
+} from "./internal";
 import { readUlebNumber, writeUleb128 } from "./leb128";
 import { PostcardReader, PostcardWriter } from "./postcard";
 import {
@@ -31,8 +38,6 @@ import type { ContainerId, Id } from "./types";
 
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 const textEncoder = new TextEncoder();
-const I32_MIN = -0x8000_0000;
-const I32_MAX = 0x7fff_ffff;
 
 export interface ChangesHeader {
   readonly peer: bigint;
@@ -453,21 +458,9 @@ export function encodeDeleteStartIds(
 }
 
 function checkedI32(value: number, label: string): number {
-  decodeAssert(
-    Number.isSafeInteger(value) && value >= I32_MIN && value <= I32_MAX,
-    `${label} overflow`,
-  );
-  return value;
-}
-
-function bigintToNumber(value: bigint, max: number, label: string): number {
-  decodeAssert(value >= 0n && value <= BigInt(max), `${label} is out of range`);
-  return Number(value);
+  return checkedDecodeInt(value, I32_MIN, I32_MAX, `${label} overflow`);
 }
 
 function assertNonnegativeI32(value: number, label: string): number {
-  if (!Number.isSafeInteger(value) || value < 0 || value > I32_MAX) {
-    throw new LoroEncodeError(`${label} is out of range: ${value}`);
-  }
-  return value;
+  return assertEncodeInt(value, 0, I32_MAX, label);
 }

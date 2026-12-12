@@ -1,9 +1,9 @@
 import { expect, it } from "vitest";
 import { LoroDoc, LoroList, LoroMap, LoroText } from "../bundler/index";
+import { makeDoc, roundTripSnapshot, trackEvents } from "./helpers";
 
 it("snapshot batches match split imports with overlapping and concurrent updates", () => {
-  const source = new LoroDoc();
-  source.setPeerId(1);
+  const source = makeDoc(1);
   const node = source.getList("blocks").pushContainer(new LoroMap());
   node.set("nodeName", "paragraph");
   node.setContainer("attributes", new LoroMap());
@@ -13,8 +13,7 @@ it("snapshot batches match split imports with overlapping and concurrent updates
   text.mark({ start: 0, end: 4 }, "bold", true);
   source.commit();
   const snapshot = source.export({ mode: "snapshot" });
-  const concurrent = new LoroDoc();
-  concurrent.setPeerId(2);
+  const concurrent = makeDoc(2);
   concurrent.import(snapshot);
   concurrent.getMap("metadata").set("concurrent", true);
   concurrent.commit();
@@ -42,8 +41,7 @@ it("snapshot batches match split imports with overlapping and concurrent updates
       split.oplogVersion().toJSON(),
     );
     expect(batch.isDetached()).toBe(false);
-    const roundtrip = new LoroDoc();
-    roundtrip.import(batch.export({ mode: "snapshot" }));
+    const roundtrip = roundTripSnapshot(batch);
     expect(roundtrip.toJSON()).toEqual(split.toJSON());
   }
 });
@@ -64,14 +62,13 @@ it("a rejected update rolls back the bootstrap snapshot without emitting events"
   const target = new LoroDoc();
   const handle = target.getText("existing");
   const before = target.toJSON();
-  let events = 0;
-  target.subscribe(() => events++);
+  const events = trackEvents(target);
   expect(() => target.importBatch([snapshot, bad])).toThrow();
   expect(target.isDetached()).toBe(false);
   expect(target.frontiers()).toEqual([]);
   expect(target.oplogVersion().toJSON()).toEqual(new Map());
   expect(target.toJSON()).toEqual(before);
-  expect(events).toBe(0);
+  expect(events.count).toBe(0);
   handle.insert(0, "usable");
   target.commit();
   expect(handle.toString()).toBe("usable");

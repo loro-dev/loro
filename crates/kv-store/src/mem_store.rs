@@ -3,13 +3,14 @@ use crate::compress::CompressionType;
 use crate::sstable::{SharedBlockCache, SsTable, SsTableBuilder, SsTableIter};
 use crate::{KvIterator, MergeIterator};
 use bytes::Bytes;
+use loro_common::OrderedMap;
 
+use std::cmp::Ordering;
 use std::ops::Bound;
-use std::{cmp::Ordering, collections::BTreeMap};
 
 #[derive(Debug)]
 pub struct MemKvStore {
-    mem_table: BTreeMap<Bytes, Bytes>,
+    mem_table: OrderedMap<Bytes, Bytes>,
     mem_table_bytes: usize,
     // From the oldest to the newest
     ss_table: Vec<SsTable>,
@@ -98,7 +99,7 @@ impl MemKvStore {
 
     pub fn new(config: MemKvConfig) -> Self {
         Self {
-            mem_table: BTreeMap::new(),
+            mem_table: OrderedMap::new(),
             mem_table_bytes: 0,
             ss_table: Vec::new(),
             block_size: config.block_size,
@@ -161,17 +162,21 @@ impl MemKvStore {
     /// small writes, so multiple SSTables (with in-memory Bloom filters on L0/delta
     /// tables for fast negative point lookups) may remain until `export_all()` or
     /// full compaction.
+    fn new_builder(&self, use_bloom: bool, include_none: bool) -> SsTableBuilder {
+        if use_bloom {
+            SsTableBuilder::new_with_bloom(self.block_size, self.compression_type, include_none)
+        } else {
+            SsTableBuilder::new(self.block_size, self.compression_type, include_none)
+        }
+    }
+
     pub fn flush(&mut self) {
         if !self.mem_table.is_empty() {
             // Preserve tombstones whenever older SSTables exist so deletions
             // still shadow stale values without rewriting the full table.
             let has_older = !self.ss_table.is_empty();
             let include_none = self.should_encode_none || has_older;
-            let mut builder = if has_older {
-                SsTableBuilder::new_with_bloom(self.block_size, self.compression_type, include_none)
-            } else {
-                SsTableBuilder::new(self.block_size, self.compression_type, include_none)
-            };
+            let mut builder = self.new_builder(has_older, include_none);
             let mem_table = std::mem::take(&mut self.mem_table);
             self.mem_table_bytes = 0;
             for (k, v) in mem_table {
@@ -212,11 +217,7 @@ impl MemKvStore {
         // Drop tombstones when compacting all the way to the oldest table (start == 0)
         // unless `should_encode_none` requires retaining them.
         let include_none = self.should_encode_none || start > 0;
-        let mut builder = if start > 0 {
-            SsTableBuilder::new_with_bloom(self.block_size, self.compression_type, include_none)
-        } else {
-            SsTableBuilder::new(self.block_size, self.compression_type, include_none)
-        };
+        let mut builder = self.new_builder(start > 0, include_none);
         let iter = MergeIterator::new(
             self.ss_table[start..]
                 .iter()
@@ -274,23 +275,11 @@ impl MemKvStore {
             return false;
         }
 
-        match self.get(key) {
-            Some(v) => {
-                if old == Some(v) {
-                    self.set(key, new);
-                    true
-                } else {
-                    false
-                }
-            }
-            None => {
-                if old.is_none() {
-                    self.set(key, new);
-                    true
-                } else {
-                    false
-                }
-            }
+        if self.get(key) == old {
+            self.set(key, new);
+            true
+        } else {
+            false
         }
     }
 
@@ -341,7 +330,8 @@ impl MemKvStore {
                 .collect();
         }
 
-        let mut latest: BTreeMap<Bytes, crate::sstable::KeyStatus> = BTreeMap::new();
+        let mut latest: loro_common::FxHashMap<Bytes, crate::sstable::KeyStatus> =
+            loro_common::FxHashMap::default();
         for table in &self.ss_table {
             for (k, status) in table.scan_keys_with_status(start, end) {
                 latest.insert(k, status);
@@ -353,10 +343,12 @@ impl MemKvStore {
                 crate::sstable::KeyStatus::from_non_empty(!v.is_empty()),
             );
         }
-        latest
+        let mut keys: Vec<Bytes> = latest
             .into_iter()
             .filter_map(|(k, status)| status.is_live().then_some(k))
-            .collect()
+            .collect();
+        loro_common::compact_sort::sort_unstable(&mut keys);
+        keys
     }
 
     pub fn scan(
@@ -507,17 +499,22 @@ impl MemKvStore {
         ans
     }
 
-    /// Import a serialized store, verifying every block's checksum. Can be
-    /// called multiple times; later imports override earlier keys.
-    pub fn import_all(&mut self, bytes: Bytes) -> Result<(), String> {
+    fn import_all_inner(&mut self, bytes: Bytes, check_checksum: bool) -> Result<(), String> {
         if bytes.is_empty() {
             return Ok(());
         }
 
-        let ss_table = SsTable::import_all_with_cache(bytes, false, true, self.block_cache.clone())
-            .map_err(|e| e.to_string())?;
+        let ss_table =
+            SsTable::import_all_with(bytes, false, check_checksum, self.block_cache.clone())
+                .map_err(|e| e.to_string())?;
         self.ss_table.push(ss_table);
         Ok(())
+    }
+
+    /// Import a serialized store, verifying every block's checksum. Can be
+    /// called multiple times; later imports override earlier keys.
+    pub fn import_all(&mut self, bytes: Bytes) -> Result<(), String> {
+        self.import_all_inner(bytes, true)
     }
 
     /// Like [`Self::import_all`] but skips per-block checksum verification.
@@ -527,15 +524,7 @@ impl MemKvStore {
     /// checksum alone is insufficient because it can be recomputed over malformed
     /// inner blocks.
     pub fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-
-        let ss_table =
-            SsTable::import_all_with_cache(bytes, false, false, self.block_cache.clone())
-                .map_err(|e| e.to_string())?;
-        self.ss_table.push(ss_table);
-        Ok(())
+        self.import_all_inner(bytes, false)
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
@@ -611,17 +600,6 @@ impl MemKvStore {
 
         self.finish_export_builder(builder)
     }
-
-    #[allow(unused)]
-    fn check_encode_data_correctness(&self, bytes: &Bytes) {
-        let this_data: BTreeMap<Bytes, Bytes> =
-            self.scan(Bound::Unbounded, Bound::Unbounded).collect();
-        let mut other_kv = MemKvStore::new(Default::default());
-        other_kv.import_all(bytes.clone()).unwrap();
-        let other_data: BTreeMap<Bytes, Bytes> =
-            other_kv.scan(Bound::Unbounded, Bound::Unbounded).collect();
-        assert_eq!(this_data, other_data);
-    }
 }
 
 #[derive(Debug)]
@@ -653,6 +631,62 @@ where
             filter_empty,
         }
     }
+
+    fn step<const BACK: bool>(&mut self) -> Option<(Bytes, Bytes)> {
+        let preferred = if BACK {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+        loop {
+            let (mem_slot, other_mem, sst_slot) = if BACK {
+                (
+                    &mut self.back_mem,
+                    &mut self.current_mem,
+                    &mut self.back_sstable,
+                )
+            } else {
+                (
+                    &mut self.current_mem,
+                    &mut self.back_mem,
+                    &mut self.current_sstable,
+                )
+            };
+            if sst_slot.is_none() {
+                *sst_slot = if BACK {
+                    self.sst.next_back()
+                } else {
+                    self.sst.next()
+                };
+            }
+            if mem_slot.is_none() && other_mem.is_some() {
+                std::mem::swap(mem_slot, other_mem);
+            }
+            let take_mem = |mem_slot: &mut Option<(Bytes, Bytes)>, mem: &mut T| {
+                mem_slot.take().inspect(|_| {
+                    *mem_slot = if BACK { mem.next_back() } else { mem.next() };
+                })
+            };
+            let ans = match (mem_slot.as_ref(), sst_slot.as_ref()) {
+                (Some((mem_key, _)), Some((iter_key, _))) => match mem_key.cmp(iter_key) {
+                    ord if ord == preferred => take_mem(mem_slot, &mut self.mem),
+                    Ordering::Equal => {
+                        sst_slot.take();
+                        take_mem(mem_slot, &mut self.mem)
+                    }
+                    _ => sst_slot.take(),
+                },
+                (Some(_), None) => take_mem(mem_slot, &mut self.mem),
+                (None, Some(_)) => sst_slot.take(),
+                (None, None) => None,
+            };
+
+            if self.filter_empty && matches!(&ans, Some((_, v)) if v.is_empty()) {
+                continue;
+            }
+            return ans;
+        }
+    }
 }
 
 impl<T, S> Iterator for MemStoreIterator<T, S>
@@ -662,46 +696,7 @@ where
 {
     type Item = (Bytes, Bytes);
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.current_sstable.is_none() {
-                if let Some((k, v)) = self.sst.next() {
-                    self.current_sstable = Some((k, v));
-                }
-            }
-
-            if self.current_mem.is_none() && self.back_mem.is_some() {
-                std::mem::swap(&mut self.back_mem, &mut self.current_mem);
-            }
-            let ans = match (&self.current_mem, &self.current_sstable) {
-                (Some((mem_key, _)), Some((iter_key, _))) => match mem_key.cmp(iter_key) {
-                    Ordering::Less => self.current_mem.take().inspect(|_kv| {
-                        self.current_mem = self.mem.next();
-                    }),
-                    Ordering::Equal => {
-                        self.current_sstable.take();
-                        self.current_mem.take().inspect(|_kv| {
-                            self.current_mem = self.mem.next();
-                        })
-                    }
-                    Ordering::Greater => self.current_sstable.take(),
-                },
-                (Some(_), None) => self.current_mem.take().inspect(|_kv| {
-                    self.current_mem = self.mem.next();
-                }),
-                (None, Some(_)) => self.current_sstable.take(),
-                (None, None) => None,
-            };
-
-            if self.filter_empty {
-                if let Some((_k, v)) = &ans {
-                    if v.is_empty() {
-                        continue;
-                    }
-                }
-            }
-
-            return ans;
-        }
+        self.step::<false>()
     }
 }
 
@@ -711,52 +706,26 @@ where
     S: DoubleEndedIterator<Item = (Bytes, Bytes)>,
 {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.back_sstable.is_none() {
-            if let Some((k, v)) = self.sst.next_back() {
-                self.back_sstable = Some((k, v));
-            }
-        }
-
-        if self.back_mem.is_none() && self.current_mem.is_some() {
-            std::mem::swap(&mut self.back_mem, &mut self.current_mem);
-        }
-
-        let ans = match (&self.back_mem, &self.back_sstable) {
-            (Some((mem_key, _)), Some((iter_key, _))) => match mem_key.cmp(iter_key) {
-                Ordering::Greater => self.back_mem.take().inspect(|_kv| {
-                    self.back_mem = self.mem.next_back();
-                }),
-                Ordering::Equal => {
-                    self.back_sstable.take();
-                    self.back_mem.take().inspect(|_kv| {
-                        self.back_mem = self.mem.next_back();
-                    })
-                }
-                Ordering::Less => self.back_sstable.take(),
-            },
-            (Some(_), None) => self.back_mem.take().inspect(|_kv| {
-                self.back_mem = self.mem.next_back();
-            }),
-            (None, Some(_)) => self.back_sstable.take(),
-            (None, None) => None,
-        };
-        if self.filter_empty {
-            if let Some((_k, v)) = &ans {
-                if v.is_empty() {
-                    return self.next_back();
-                }
-            }
-        }
-        ans
+        self.step::<true>()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::vec;
-
+    use crate::test_support::{
+        import_store, roundtrip_store, scan_all, scan_all_rev, test_kv_config,
+    };
     use crate::{compress::CompressionType, mem_store::MemKvConfig, MemKvStore};
     use bytes::Bytes;
+
+    fn encode_none_config() -> MemKvConfig {
+        MemKvConfig::default().should_encode_none(true)
+    }
+
+    fn new_store() -> MemKvStore {
+        MemKvStore::new(encode_none_config())
+    }
+
     #[test]
     fn test_mem_kv_store() {
         let key = &[0];
@@ -785,23 +754,8 @@ mod tests {
         assert_eq!(new_store.size(), 0);
         new_store.import_all(bytes).unwrap();
 
-        let iter1 = store
-            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            .collect::<Vec<_>>();
-        let iter2 = new_store
-            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            .collect::<Vec<_>>();
-        assert_eq!(iter1, iter2);
-
-        let iter1 = store
-            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            .rev()
-            .collect::<Vec<_>>();
-        let iter2 = new_store
-            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            .rev()
-            .collect::<Vec<_>>();
-        assert_eq!(iter1, iter2);
+        assert_eq!(scan_all(&store), scan_all(&new_store));
+        assert_eq!(scan_all_rev(&store), scan_all_rev(&new_store));
     }
 
     #[test]
@@ -825,9 +779,7 @@ mod tests {
         assert_eq!(store.get(key3), Some(large_value2.clone()));
         assert_eq!(store.len(), 3);
 
-        let iter = store
-            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            .collect::<Vec<_>>();
+        let iter = scan_all(&store);
         assert_eq!(
             iter,
             vec![
@@ -870,21 +822,17 @@ mod tests {
         // exceed it after one full scan.
         const VALUE_SIZE: usize = 4 * 1024;
         const ENTRIES: usize = 2048;
-        let mut source = MemKvStore::new(MemKvConfig::default().should_encode_none(true));
+        let mut source = new_store();
         for i in 0..ENTRIES as u16 {
             source.set(&i.to_be_bytes(), Bytes::from(vec![i as u8; VALUE_SIZE]));
         }
-        let bytes = source.export_all();
-        let mut imported = MemKvStore::new(MemKvConfig::default().should_encode_none(true));
-        imported.import_all(bytes).unwrap();
+        let imported = roundtrip_store(&mut source, encode_none_config());
 
         assert_eq!(
             imported.get(&0_u16.to_be_bytes()),
             Some(Bytes::from(vec![0; VALUE_SIZE]))
         );
-        let entries = imported
-            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            .collect::<Vec<_>>();
+        let entries = scan_all(&imported);
         assert_eq!(entries.len(), ENTRIES);
         let cached = imported.cached_block_bytes();
         assert!(cached > 0);
@@ -896,23 +844,12 @@ mod tests {
 
     #[test]
     fn export_capacity_hint_covers_a_small_delta() {
-        let config = MemKvConfig::default()
-            .block_size(64)
-            .compression_type(CompressionType::None)
-            .should_encode_none(true);
-        let mut source = MemKvStore::new(config);
+        let config = test_kv_config(64, CompressionType::None).should_encode_none(true);
+        let mut source = MemKvStore::new(config.clone());
         for i in 0..128_u16 {
             source.set(&i.to_be_bytes(), Bytes::from(vec![i as u8; 32]));
         }
-        let bytes = source.export_all();
-
-        let mut imported = MemKvStore::new(
-            MemKvConfig::default()
-                .block_size(64)
-                .compression_type(CompressionType::None)
-                .should_encode_none(true),
-        );
-        imported.import_all(bytes).unwrap();
+        let mut imported = roundtrip_store(&mut source, config.clone());
         imported.set(&64_u16.to_be_bytes(), Bytes::from(vec![7; 48]));
         imported.set(&256_u16.to_be_bytes(), Bytes::from(vec![8; 48]));
 
@@ -920,13 +857,7 @@ mod tests {
         let exported = imported.export_all();
         assert!(exported.len() <= capacity_hint);
 
-        let mut round_tripped = MemKvStore::new(
-            MemKvConfig::default()
-                .block_size(64)
-                .compression_type(CompressionType::None)
-                .should_encode_none(true),
-        );
-        round_tripped.import_all(exported).unwrap();
+        let round_tripped = import_store(config, exported);
         assert_eq!(
             round_tripped.get(&64_u16.to_be_bytes()),
             Some(Bytes::from(vec![7; 48]))
@@ -941,17 +872,12 @@ mod tests {
     fn export_capacity_hint_is_bounded_for_a_compressible_delta() {
         let mut source = new_store();
         source.set(b"base", Bytes::from_static(b"value"));
-        let bytes = source.export_all();
-
-        let mut imported = new_store();
-        imported.import_all(bytes).unwrap();
+        let mut imported = roundtrip_store(&mut source, encode_none_config());
         let large_value = Bytes::from(vec![0; 1024 * 1024]);
         imported.set(b"large", large_value.clone());
 
         assert!(imported.export_capacity_hint() < large_value.len());
-        let exported = imported.export_all();
-        let mut round_tripped = new_store();
-        round_tripped.import_all(exported).unwrap();
+        let round_tripped = roundtrip_store(&mut imported, encode_none_config());
         assert_eq!(round_tripped.get(b"large"), Some(large_value));
     }
 
@@ -971,8 +897,7 @@ mod tests {
         let bytes = store.export_all();
         assert!(bytes.is_empty());
 
-        let mut imported = new_store();
-        imported.import_all(bytes).unwrap();
+        let imported = import_store(encode_none_config(), bytes);
         assert_eq!(imported.get(&[]), None);
         assert_eq!(imported.len(), 0);
     }
@@ -986,10 +911,7 @@ mod tests {
         store.export_all();
         store.set(key, Bytes::new());
         assert_eq!(store.get(key), None);
-        let iter = store
-            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            .collect::<Vec<_>>();
-        assert_eq!(iter.len(), 0);
+        assert_eq!(scan_all(&store).len(), 0);
         store.set(key, value.clone());
         assert_eq!(store.get(key), Some(value));
     }
@@ -1045,9 +967,7 @@ mod tests {
         store.set(b"a", a.clone());
         store.set(b"b", b.clone());
 
-        let bytes = store.export_all();
-        let mut imported = new_store();
-        imported.import_all(bytes).unwrap();
+        let imported = roundtrip_store(&mut store, encode_none_config());
         assert_eq!(imported.get(b"a"), Some(a));
         assert_eq!(imported.get(b"b"), Some(b));
     }
@@ -1062,24 +982,19 @@ mod tests {
         let value = Bytes::from(vec![7; usize::from(u16::MAX) + 1]);
         store.set(b"large", value.clone());
 
-        let bytes = store.export_all();
-        let mut imported = new_store();
-        imported.import_all(bytes).unwrap();
+        let imported = roundtrip_store(&mut store, encode_none_config());
         assert_eq!(imported.get(b"large"), Some(value));
     }
 
     #[test]
     fn incremental_export_does_not_populate_block_cache_for_untouched_blocks() {
-        let mut source = MemKvStore::new(MemKvConfig::default().should_encode_none(false));
+        let mut source = MemKvStore::new(MemKvConfig::default());
         for i in 0..400_u16 {
             let key = format!("k-{i:04}");
             let value = vec![(i % 251) as u8; 128];
             source.set(key.as_bytes(), Bytes::from(value));
         }
-        let base_bytes = source.export_all();
-
-        let mut store = MemKvStore::new(MemKvConfig::default().should_encode_none(false));
-        store.import_all(base_bytes).unwrap();
+        let mut store = roundtrip_store(&mut source, MemKvConfig::default());
         // Modify one key in the middle, delete one near the start, and insert one at the end.
         store.set(b"k-0200", Bytes::from_static(b"updated-middle"));
         store.remove(b"k-0010");
@@ -1093,8 +1008,7 @@ mod tests {
             "export_with_encoded_block should not pollute block_cache"
         );
 
-        let mut round_tripped = MemKvStore::new(MemKvConfig::default().should_encode_none(false));
-        round_tripped.import_all(exported).unwrap();
+        let round_tripped = import_store(MemKvConfig::default(), exported);
         assert_eq!(round_tripped.get(b"k-0010"), None);
         assert_eq!(
             round_tripped.get(b"k-0200"),
@@ -1116,8 +1030,7 @@ mod tests {
         let mut source = new_store();
         source.set(b"a", Bytes::from_static(b"keep"));
         source.set(b"b", Bytes::new());
-        let mut target = MemKvStore::new(MemKvConfig::default());
-        target.import_all(source.export_all()).unwrap();
+        let mut target = roundtrip_store(&mut source, MemKvConfig::default());
         target.set(b"z", Bytes::from_static(b"tail"));
         target.export_all();
         assert_eq!(
@@ -1140,9 +1053,10 @@ mod tests {
             builder.add(Bytes::copy_from_slice(key), Bytes::from_static(b"v"));
             builder.finish_current_block();
         }
-        let mut target =
-            MemKvStore::new(MemKvConfig::default().compression_type(CompressionType::None));
-        target.import_all(builder.build().export_all()).unwrap();
+        let mut target = import_store(
+            test_kv_config(MemKvStore::DEFAULT_BLOCK_SIZE, CompressionType::None),
+            builder.build().export_all(),
+        );
         target.set(b"b", Bytes::from_static(b"v"));
         target.set(b"d", Bytes::from_static(b"v"));
         for _ in 0..3 {
@@ -1155,11 +1069,10 @@ mod tests {
 
     #[test]
     fn incremental_flush_keeps_base_table_and_bounds_sstable_count() {
-        let mut store = MemKvStore::new(
-            MemKvConfig::default()
-                .compression_type(CompressionType::None)
-                .should_encode_none(false),
-        );
+        let mut store = MemKvStore::new(test_kv_config(
+            MemKvStore::DEFAULT_BLOCK_SIZE,
+            CompressionType::None,
+        ));
         for i in 0..200_u32 {
             let k = format!("base-{i:04}");
             let v = vec![(i % 251) as u8; 256];
@@ -1200,15 +1113,14 @@ mod tests {
 
         let exported = store.export_all();
         assert_eq!(store.ss_table_count(), 1);
-        let mut reloaded = MemKvStore::new(MemKvConfig::default().should_encode_none(false));
-        reloaded.import_all(exported).unwrap();
+        let reloaded = import_store(MemKvConfig::default(), exported);
         assert_eq!(reloaded.len(), 225);
         assert_eq!(reloaded.get(b"delta-0").as_deref(), Some(b"v0".as_slice()));
     }
 
     #[test]
     fn incremental_flush_tombstones_shadow_base_and_empty_tombstone_flush_skips_empty_sst() {
-        let mut store = MemKvStore::new(MemKvConfig::default().should_encode_none(false));
+        let mut store = MemKvStore::new(MemKvConfig::default());
         // Flushing only a tombstone into an empty store must not push an empty SSTable.
         store.remove(b"never-existed");
         store.flush();
@@ -1228,13 +1140,8 @@ mod tests {
         assert!(!store.contains_key(b"a"));
         assert_eq!(store.get(b"b").as_deref(), Some(b"new-b".as_slice()));
 
-        let fwd: Vec<_> = store
-            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            .collect();
-        let rev: Vec<_> = store
-            .scan(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded)
-            .rev()
-            .collect();
+        let fwd = scan_all(&store);
+        let rev = scan_all_rev(&store);
         assert_eq!(
             fwd,
             vec![(Bytes::from_static(b"b"), Bytes::from_static(b"new-b"))]
@@ -1245,9 +1152,7 @@ mod tests {
         assert_eq!(cloned.get(b"a"), None);
         assert_eq!(cloned.get(b"b").as_deref(), Some(b"new-b".as_slice()));
 
-        let exported = store.export_all();
-        let mut reloaded = MemKvStore::new(MemKvConfig::default().should_encode_none(false));
-        reloaded.import_all(exported).unwrap();
+        let reloaded = roundtrip_store(&mut store, MemKvConfig::default());
         assert_eq!(reloaded.get(b"a"), None);
         assert_eq!(reloaded.get(b"b").as_deref(), Some(b"new-b".as_slice()));
         assert_eq!(reloaded.len(), 1);
@@ -1261,9 +1166,7 @@ mod tests {
         // Disable block cache and compression so every unskipped SSTable probe counts as a
         // real block read and table sizes scale predictably for size-tiered retention.
         let mut store = MemKvStore::new(
-            MemKvConfig::default()
-                .should_encode_none(false)
-                .compression_type(CompressionType::None)
+            test_kv_config(MemKvStore::DEFAULT_BLOCK_SIZE, CompressionType::None)
                 .block_cache(SharedBlockCache::new(0)),
         );
 
@@ -1324,12 +1227,8 @@ mod tests {
         use std::ops::Bound;
 
         for compression in [CompressionType::LZ4, CompressionType::None] {
-            let mut store = MemKvStore::new(
-                MemKvConfig::default()
-                    .compression_type(compression)
-                    .block_size(4096)
-                    .block_cache(SharedBlockCache::new(0)),
-            );
+            let config = test_kv_config(4096, compression).block_cache(SharedBlockCache::new(0));
+            let mut store = MemKvStore::new(config.clone());
             let large_a = Bytes::from(vec![b'a'; 8 * 1024]);
             let large_b = Bytes::from(vec![b'b'; 8 * 1024]);
             store.set(b"\x80root_a", large_a);
@@ -1338,14 +1237,7 @@ mod tests {
             store.flush();
 
             // Re-import into a fresh store to mirror cold snapshot loading.
-            let exported = store.export_all();
-            let mut cold = MemKvStore::new(
-                MemKvConfig::default()
-                    .compression_type(compression)
-                    .block_size(4096)
-                    .block_cache(SharedBlockCache::new(0)),
-            );
-            cold.import_all(exported).unwrap();
+            let mut cold = roundtrip_store(&mut store, config);
 
             reset_test_block_reads();
             assert!(cold.contains_key(b"\x80root_a"));
@@ -1381,12 +1273,9 @@ mod tests {
         use crate::sstable::{SharedBlockCache, SIZE_OF_U32, XXH_SEED};
         use std::ops::Bound;
 
-        let mut store = MemKvStore::new(
-            MemKvConfig::default()
-                .compression_type(CompressionType::LZ4)
-                .block_size(4096)
-                .block_cache(SharedBlockCache::new(0)),
-        );
+        let config =
+            test_kv_config(4096, CompressionType::LZ4).block_cache(SharedBlockCache::new(0));
+        let mut store = MemKvStore::new(config.clone());
         let mut payload = vec![b'x'; 8 * 1024];
         for (i, b) in payload.iter_mut().enumerate().step_by(97) {
             *b = (i % 251) as u8;
@@ -1403,12 +1292,7 @@ mod tests {
         let new_checksum = xxhash_rust::xxh32::xxh32(&sst[block_start..lz4_end], XXH_SEED);
         sst[lz4_end..meta_offset].copy_from_slice(&new_checksum.to_le_bytes());
 
-        let mut cold = MemKvStore::new(
-            MemKvConfig::default()
-                .compression_type(CompressionType::LZ4)
-                .block_cache(SharedBlockCache::new(0)),
-        );
-        cold.import_all(Bytes::from(sst)).unwrap();
+        let cold = import_store(config, Bytes::from(sst));
 
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = cold.get(b"\x80big");
@@ -1422,9 +1306,5 @@ mod tests {
             let _ = cold.scan_keys(Bound::Unbounded, Bound::Unbounded);
         }))
         .is_err());
-    }
-
-    fn new_store() -> MemKvStore {
-        MemKvStore::new(MemKvConfig::default().should_encode_none(true))
     }
 }

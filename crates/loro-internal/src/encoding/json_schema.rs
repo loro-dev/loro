@@ -14,7 +14,6 @@ use crate::{
     OpLog, VersionVector,
 };
 use either::Either;
-use itertools::Itertools;
 use json::{JsonChange, JsonOpContent, JsonSchema};
 use loro_common::{
     ContainerID, ContainerType, Counter, HasCounterSpan, HasId, IdLp, IdSpan, LoroError,
@@ -55,24 +54,19 @@ pub(crate) fn try_export_json<'a, 'c: 'a>(
     let diff_changes = init_encode(oplog, &actual_start_vv, &actual_end_vv);
     // Legacy iteration records a bad block and skips it. Do not return that gap.
     oplog.check_history_parsable()?;
-    if with_peer_compression {
+    let (changes, peers) = if with_peer_compression {
         let mut peer_register = ValueRegister::<PeerID>::new();
         let changes = encode_changes(&diff_changes, &oplog.arena, Some(&mut peer_register));
-        Ok(JsonSchema {
-            changes,
-            schema_version: SCHEMA_VERSION,
-            peers: Some(peer_register.unwrap_vec()),
-            start_version: frontiers,
-        })
+        (changes, Some(peer_register.unwrap_vec()))
     } else {
-        let changes = encode_changes(&diff_changes, &oplog.arena, None);
-        Ok(JsonSchema {
-            changes,
-            schema_version: SCHEMA_VERSION,
-            peers: None,
-            start_version: frontiers,
-        })
-    }
+        (encode_changes(&diff_changes, &oplog.arena, None), None)
+    };
+    Ok(JsonSchema {
+        changes,
+        schema_version: SCHEMA_VERSION,
+        peers,
+        start_version: frontiers,
+    })
 }
 
 pub(crate) fn export_json_in_id_span(oplog: &OpLog, mut id_span: IdSpan) -> Vec<json::JsonChange> {
@@ -152,79 +146,98 @@ fn init_encode<'s, 'a: 's>(
             diff_changes.push(Either::Left(change));
         }
     }
-    diff_changes.sort_by_key(|x| match x {
+    loro_common::compact_sort::sort_by_key(&mut diff_changes, |x| match x {
         Either::Left(c) => c.lamport,
         Either::Right(c) => c.lamport,
     });
     diff_changes
 }
 
-fn register_id(id: &ID, peer_register: Option<&mut ValueRegister<PeerID>>) -> ID {
-    let peer = match peer_register {
-        Some(peer_register) => peer_register.register(&id.peer) as PeerID,
-        None => id.peer,
-    };
-    ID::new(peer as PeerID, id.counter)
-}
+trait PeerMapper {
+    type Error;
 
-fn register_idlp(idlp: &IdLp, peer_register: Option<&mut ValueRegister<PeerID>>) -> IdLp {
-    let peer = match peer_register {
-        Some(peer_register) => peer_register.register(&idlp.peer) as PeerID,
-        None => idlp.peer,
-    };
-    IdLp {
-        peer,
-        lamport: idlp.lamport,
+    fn map_peer(&mut self, peer: PeerID) -> Result<PeerID, Self::Error>;
+
+    fn map_id(&mut self, id: ID) -> Result<ID, Self::Error> {
+        Ok(ID::new(self.map_peer(id.peer)?, id.counter))
+    }
+
+    fn map_idlp(&mut self, idlp: IdLp) -> Result<IdLp, Self::Error> {
+        Ok(IdLp {
+            peer: self.map_peer(idlp.peer)?,
+            lamport: idlp.lamport,
+        })
+    }
+
+    fn map_tree_id(&mut self, tree: TreeID) -> Result<TreeID, Self::Error> {
+        Ok(TreeID {
+            peer: self.map_peer(tree.peer)?,
+            counter: tree.counter,
+        })
+    }
+
+    fn map_container_id(&mut self, container: ContainerID) -> Result<ContainerID, Self::Error> {
+        match container {
+            ContainerID::Normal {
+                peer,
+                counter,
+                container_type,
+            } => Ok(ContainerID::Normal {
+                peer: self.map_peer(peer)?,
+                counter,
+                container_type,
+            }),
+            r => Ok(r),
+        }
+    }
+
+    fn map_value(&mut self, value: &LoroValue) -> Result<LoroValue, Self::Error> {
+        if let LoroValue::Container(id) = value {
+            if id.is_normal() {
+                return Ok(LoroValue::Container(self.map_container_id(id.clone())?));
+            }
+        }
+        Ok(value.clone())
+    }
+
+    fn map_value_in_place(&mut self, value: &mut LoroValue) -> Result<(), Self::Error> {
+        if let LoroValue::Container(id) = value {
+            if id.is_normal() {
+                *id = self.map_container_id(id.clone())?;
+            }
+        }
+        Ok(())
     }
 }
 
-fn register_tree_id(tree: &TreeID, peer_register: Option<&mut ValueRegister<PeerID>>) -> TreeID {
-    TreeID {
-        peer: match peer_register {
-            Some(peer_register) => peer_register.register(&tree.peer) as PeerID,
-            None => tree.peer,
-        },
-        counter: tree.counter,
+impl PeerMapper for Option<&mut ValueRegister<PeerID>> {
+    type Error = std::convert::Infallible;
+
+    fn map_peer(&mut self, peer: PeerID) -> Result<PeerID, Self::Error> {
+        Ok(match self {
+            Some(peer_register) => peer_register.register(&peer) as PeerID,
+            None => peer,
+        })
     }
 }
 
-fn register_container_id(
-    container: ContainerID,
-    peer_register: Option<&mut ValueRegister<PeerID>>,
-) -> ContainerID {
-    match container {
-        ContainerID::Normal {
-            peer,
-            counter,
-            container_type,
-        } => ContainerID::Normal {
-            peer: match peer_register {
-                Some(peer_register) => peer_register.register(&peer) as PeerID,
-                None => peer,
-            },
-            counter,
-            container_type,
-        },
-        r => r,
+impl PeerMapper for &Option<Vec<PeerID>> {
+    type Error = LoroError;
+
+    fn map_peer(&mut self, peer: PeerID) -> LoroResult<PeerID> {
+        get_peer_from_peers(self, peer)
     }
 }
 
-fn convert_container_id(
-    container: ContainerID,
-    peers: &Option<Vec<PeerID>>,
-) -> LoroResult<ContainerID> {
-    match container {
-        ContainerID::Normal {
-            peer,
-            counter,
-            container_type,
-        } => Ok(ContainerID::Normal {
-            peer: get_peer_from_peers(peers, peer)?,
-            counter,
-            container_type,
-        }),
-        r => Ok(r),
-    }
+fn encode_list_values(
+    slice: &ValueSlice,
+    peer_register: &mut Option<&mut ValueRegister<PeerID>>,
+) -> Vec<LoroValue> {
+    slice
+        .as_slice()
+        .iter()
+        .map(|v| peer_register.map_value(v).unwrap())
+        .collect()
 }
 
 pub(crate) fn get_peer_from_peers(peers: &Option<Vec<PeerID>>, peer: PeerID) -> LoroResult<PeerID> {
@@ -234,27 +247,6 @@ pub(crate) fn get_peer_from_peers(peers: &Option<Vec<PeerID>>, peer: PeerID) -> 
         }),
         None => Ok(peer),
     }
-}
-
-fn convert_id(id: &ID, peers: &Option<Vec<PeerID>>) -> LoroResult<ID> {
-    Ok(ID {
-        peer: get_peer_from_peers(peers, id.peer)?,
-        counter: id.counter,
-    })
-}
-
-fn convert_idlp(idlp: &IdLp, peers: &Option<Vec<PeerID>>) -> LoroResult<IdLp> {
-    Ok(IdLp {
-        lamport: idlp.lamport,
-        peer: get_peer_from_peers(peers, idlp.peer)?,
-    })
-}
-
-fn convert_tree_id(tree: &TreeID, peers: &Option<Vec<PeerID>>) -> LoroResult<TreeID> {
-    Ok(TreeID {
-        peer: get_peer_from_peers(peers, tree.peer)?,
-        counter: tree.counter,
-    })
 }
 pub(crate) fn encode_change_to_json(change: ChangeRef<'_>, arena: &SharedArena) -> JsonSchema {
     let f = change.deps.clone();
@@ -300,34 +292,20 @@ pub(crate) fn encode_change(
         content,
     } in change.ops.iter()
     {
-        let mut container = arena.get_container_id(*container).unwrap();
-        if container.is_normal() {
-            container = register_container_id(container, peer_register.as_deref_mut());
-        }
+        let container = peer_register
+            .map_container_id(arena.get_container_id(*container).unwrap())
+            .unwrap();
         let op = match container.container_type() {
             ContainerType::List => match content {
                 InnerContent::List(list) => JsonOpContent::List(match list {
-                    InnerListOp::Insert { slice, pos } => {
-                        let mut values = slice.as_slice().to_vec();
-                        values.iter_mut().for_each(|x| {
-                            if let LoroValue::Container(id) = x {
-                                if id.is_normal() {
-                                    *id = register_container_id(
-                                        id.clone(),
-                                        peer_register.as_deref_mut(),
-                                    );
-                                }
-                            }
-                        });
-                        json::ListOp::Insert {
-                            pos: *pos,
-                            value: values,
-                        }
-                    }
+                    InnerListOp::Insert { slice, pos } => json::ListOp::Insert {
+                        pos: *pos,
+                        value: encode_list_values(slice, &mut peer_register),
+                    },
                     InnerListOp::Delete(span) => json::ListOp::Delete {
                         pos: span.pos,
                         len: span.signed_len,
-                        start_id: register_id(&span.id_start, peer_register.as_deref_mut()),
+                        start_id: peer_register.map_id(span.id_start).unwrap(),
                     },
                     _ => unreachable!(),
                 }),
@@ -335,27 +313,14 @@ pub(crate) fn encode_change(
             },
             ContainerType::MovableList => match content {
                 InnerContent::List(list) => JsonOpContent::MovableList(match list {
-                    InnerListOp::Insert { slice, pos } => {
-                        let mut values = slice.as_slice().to_vec();
-                        values.iter_mut().for_each(|x| {
-                            if let LoroValue::Container(id) = x {
-                                if id.is_normal() {
-                                    *id = register_container_id(
-                                        id.clone(),
-                                        peer_register.as_deref_mut(),
-                                    );
-                                }
-                            }
-                        });
-                        json::MovableListOp::Insert {
-                            pos: *pos,
-                            value: values,
-                        }
-                    }
+                    InnerListOp::Insert { slice, pos } => json::MovableListOp::Insert {
+                        pos: *pos,
+                        value: encode_list_values(slice, &mut peer_register),
+                    },
                     InnerListOp::Delete(span) => json::MovableListOp::Delete {
                         pos: span.pos,
                         len: span.signed_len,
-                        start_id: register_id(&span.id_start, peer_register.as_deref_mut()),
+                        start_id: peer_register.map_id(span.id_start).unwrap(),
                     },
                     InnerListOp::Move {
                         from,
@@ -364,28 +329,12 @@ pub(crate) fn encode_change(
                     } => json::MovableListOp::Move {
                         from: *from,
                         to: *to,
-                        elem_id: register_idlp(from_id, peer_register.as_deref_mut()),
+                        elem_id: peer_register.map_idlp(*from_id).unwrap(),
                     },
-                    InnerListOp::Set(set) => {
-                        let elem_id = &set.elem_id;
-                        let value = &set.value;
-                        let value = if let LoroValue::Container(id) = value {
-                            if id.is_normal() {
-                                LoroValue::Container(register_container_id(
-                                    id.clone(),
-                                    peer_register.as_deref_mut(),
-                                ))
-                            } else {
-                                value.clone()
-                            }
-                        } else {
-                            value.clone()
-                        };
-                        json::MovableListOp::Set {
-                            elem_id: register_idlp(elem_id, peer_register.as_deref_mut()),
-                            value,
-                        }
-                    }
+                    InnerListOp::Set(set) => json::MovableListOp::Set {
+                        elem_id: peer_register.map_idlp(set.elem_id).unwrap(),
+                        value: peer_register.map_value(&set.value).unwrap(),
+                    },
                     _ => unreachable!(),
                 }),
                 _ => unreachable!(),
@@ -403,7 +352,7 @@ pub(crate) fn encode_change(
                     InnerListOp::Delete(span) => json::TextOp::Delete {
                         pos: span.pos,
                         len: span.signed_len,
-                        start_id: register_id(&span.id_start, peer_register.as_deref_mut()),
+                        start_id: peer_register.map_id(span.id_start).unwrap(),
                     },
                     InnerListOp::StyleStart(style) => json::TextOp::Mark {
                         start: style.start,
@@ -418,58 +367,48 @@ pub(crate) fn encode_change(
                 _ => unreachable!(),
             },
             ContainerType::Map => match content {
-                InnerContent::Map(map) => {
-                    let key = &map.key;
-                    let value = &map.value;
-                    JsonOpContent::Map(if let Some(v) = value {
-                        let value = if let LoroValue::Container(id) = v {
-                            if id.is_normal() {
-                                LoroValue::Container(register_container_id(
-                                    id.clone(),
-                                    peer_register.as_deref_mut(),
-                                ))
-                            } else {
-                                v.clone()
-                            }
-                        } else {
-                            v.clone()
-                        };
-                        json::MapOp::Insert {
-                            key: key.to_string(),
-                            value,
-                        }
-                    } else {
-                        json::MapOp::Delete {
-                            key: key.to_string(),
-                        }
-                    })
-                }
-
+                InnerContent::Map(map) => JsonOpContent::Map(match &map.value {
+                    Some(v) => json::MapOp::Insert {
+                        key: map.key.to_string(),
+                        value: peer_register.map_value(v).unwrap(),
+                    },
+                    None => json::MapOp::Delete {
+                        key: map.key.to_string(),
+                    },
+                }),
                 _ => unreachable!(),
             },
-
             ContainerType::Tree => match content {
                 InnerContent::Tree(op) => JsonOpContent::Tree(match &**op {
                     TreeOp::Create {
                         target,
                         parent,
                         position,
-                    } => json::TreeOp::Create {
-                        target: register_tree_id(target, peer_register.as_deref_mut()),
-                        parent: parent.map(|p| register_tree_id(&p, peer_register.as_deref_mut())),
-                        fractional_index: position.clone(),
-                    },
-                    TreeOp::Move {
+                    }
+                    | TreeOp::Move {
                         target,
                         parent,
                         position,
-                    } => json::TreeOp::Move {
-                        target: register_tree_id(target, peer_register.as_deref_mut()),
-                        parent: parent.map(|p| register_tree_id(&p, peer_register.as_deref_mut())),
-                        fractional_index: position.clone(),
-                    },
+                    } => {
+                        let target = peer_register.map_tree_id(*target).unwrap();
+                        let parent = parent.map(|p| peer_register.map_tree_id(p).unwrap());
+                        let fractional_index = position.clone();
+                        if matches!(&**op, TreeOp::Create { .. }) {
+                            json::TreeOp::Create {
+                                target,
+                                parent,
+                                fractional_index,
+                            }
+                        } else {
+                            json::TreeOp::Move {
+                                target,
+                                parent,
+                                fractional_index,
+                            }
+                        }
+                    }
                     TreeOp::Delete { target } => json::TreeOp::Delete {
-                        target: register_tree_id(target, peer_register.as_deref_mut()),
+                        target: peer_register.map_tree_id(*target).unwrap(),
                     },
                 }),
                 _ => unreachable!(),
@@ -506,21 +445,20 @@ pub(crate) fn encode_change(
             content: op,
         });
     }
-    let c = json::JsonChange {
-        id: register_id(change.id, peer_register.as_deref_mut()),
+    let mut deps: Vec<ID> = change.deps.iter().collect();
+    // Make sure the order is deterministic
+    loro_common::compact_sort::sort(&mut deps);
+    json::JsonChange {
+        id: peer_register.map_id(*change.id).unwrap(),
         ops,
-        deps: change
-            .deps
-            .iter()
-            // Make sure the order is deterministic
-            .sorted()
-            .map(|id| register_id(&id, peer_register.as_deref_mut()))
+        deps: deps
+            .into_iter()
+            .map(|id| peer_register.map_id(id).unwrap())
             .collect(),
         lamport: *change.lamport,
         timestamp: *change.timestamp,
         msg: change.commit_msg.as_deref().map(|x| x.to_string()),
-    };
-    c
+    }
 }
 
 fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Change>> {
@@ -540,6 +478,7 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
     }
     validate_json_frontiers(&start_version)?;
 
+    let mut peer_map = &peers;
     let mut ans = Vec::with_capacity(changes.len());
     for json::JsonChange {
         id,
@@ -550,7 +489,7 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
         ops: json_ops,
     } in changes
     {
-        let id = convert_id(&id, &peers)?;
+        let id = peer_map.map_id(id)?;
         validate_json_id_counter(id, "change id")?;
         let mut ops: RleVec<[Op; 1]> = RleVec::new();
         let mut expected_counter = id.counter;
@@ -561,8 +500,10 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
         }
 
         for op in json_ops {
-            let next_counter = validate_json_op_counter(expected_counter, &op)?;
-            let op = decode_op(op, arena, &peers)?;
+            let next_counter = validate_json_op_step(expected_counter, &op).map_err(|msg| {
+                LoroError::DecodeError(format!("invalid json op counter: {msg}").into_boxed_str())
+            })?;
+            let op = decode_op(op, arena, peer_map)?;
             validate_json_op_created_container_ids(id.peer, &op)?;
             ops.push(op);
             expected_counter = next_counter;
@@ -570,7 +511,7 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
 
         let deps = deps
             .into_iter()
-            .map(|id| convert_id(&id, &peers))
+            .map(|id| peer_map.map_id(id))
             .collect::<LoroResult<Vec<_>>>()?;
         for dep in &deps {
             validate_json_id_counter(*dep, "dependency id")?;
@@ -589,73 +530,58 @@ fn decode_changes(json: JsonSchema, arena: &SharedArena) -> LoroResult<Vec<Chang
     Ok(ans)
 }
 
+fn validate_non_negative_counter(counter: Counter, name: &str) -> LoroResult<()> {
+    if counter < 0 {
+        return Err(LoroError::DecodeError(
+            format!("invalid json counter: {name} counter must be non-negative").into_boxed_str(),
+        ));
+    }
+
+    Ok(())
+}
+
 fn validate_json_frontiers(frontiers: &Frontiers) -> LoroResult<()> {
     for id in frontiers.iter() {
-        validate_json_id_counter(id, "start version id")?;
+        validate_non_negative_counter(id.counter, "start version id")?;
     }
 
     Ok(())
 }
 
 fn validate_json_id_counter(id: ID, name: &str) -> LoroResult<()> {
-    if id.counter < 0 {
-        return Err(LoroError::DecodeError(
-            format!("invalid json counter: {name} counter must be non-negative").into_boxed_str(),
-        ));
-    }
-
-    Ok(())
-}
-
-fn validate_json_tree_id_counter(id: &TreeID, name: &str) -> LoroResult<()> {
-    if id.counter < 0 {
-        return Err(LoroError::DecodeError(
-            format!("invalid json counter: {name} counter must be non-negative").into_boxed_str(),
-        ));
-    }
-
-    Ok(())
+    validate_non_negative_counter(id.counter, name)
 }
 
 fn validate_json_container_id_counter(id: &ContainerID, name: &str) -> LoroResult<()> {
     if let ContainerID::Normal { counter, .. } = id {
-        if *counter < 0 {
-            return Err(LoroError::DecodeError(
-                format!("invalid json counter: {name} counter must be non-negative")
-                    .into_boxed_str(),
-            ));
-        }
+        validate_non_negative_counter(*counter, name)?;
     }
 
     Ok(())
 }
 
-fn validate_json_op_counter(expected_counter: Counter, op: &json::JsonOp) -> LoroResult<Counter> {
+fn checked_json_op_len(op: &json::JsonOp) -> Result<Counter, &'static str> {
     let op_len = op.content.op_len();
     if op_len == 0 {
-        return Err(LoroError::DecodeError(
-            "invalid json op counter: op length must be greater than zero".into(),
-        ));
+        return Err("op length must be greater than zero");
     }
+    Counter::try_from(op_len).map_err(|_| "op length is too large")
+}
 
+fn validate_json_op_step(
+    expected_counter: Counter,
+    op: &json::JsonOp,
+) -> Result<Counter, &'static str> {
     if expected_counter < 0 || op.counter < 0 {
-        return Err(LoroError::DecodeError(
-            "invalid json op counter: op counters must be non-negative".into(),
-        ));
+        return Err("op counters must be non-negative");
     }
-
-    let op_len = Counter::try_from(op_len).map_err(|_| {
-        LoroError::DecodeError("invalid json op counter: op length is too large".into())
-    })?;
+    let op_len = checked_json_op_len(op)?;
     if op.counter != expected_counter {
-        return Err(LoroError::DecodeError(
-            "invalid json op counter: op counters must be contiguous with the change id".into(),
-        ));
+        return Err("op counters must be contiguous with the change id");
     }
-
     expected_counter
         .checked_add(op_len)
-        .ok_or_else(|| LoroError::DecodeError("invalid json op counter: counter overflow".into()))
+        .ok_or("op counter overflow")
 }
 
 fn validate_json_op_created_container_ids(peer: PeerID, op: &Op) -> LoroResult<()> {
@@ -766,13 +692,72 @@ fn validate_json_tree_create_target(target: &TreeID, expected_id: ID) -> LoroRes
     Ok(())
 }
 
-fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>) -> LoroResult<Op> {
+fn decode_list_insert_op(
+    pos: u32,
+    mut values: Vec<LoroValue>,
+    mut peers: &Option<Vec<PeerID>>,
+) -> LoroResult<InnerContent> {
+    for v in values.iter_mut() {
+        peers.map_value_in_place(v)?;
+    }
+    Ok(InnerContent::List(InnerListOp::Insert {
+        slice: ValueSlice::new(values),
+        pos,
+    }))
+}
+
+fn decode_delete_op(
+    pos: i32,
+    len: i32,
+    start_id: ID,
+    mut peers: &Option<Vec<PeerID>>,
+    name: &str,
+) -> LoroResult<InnerContent> {
+    let id_start = peers.map_id(start_id)?;
+    validate_non_negative_counter(id_start.counter, name)?;
+    Ok(InnerContent::List(InnerListOp::Delete(
+        DeleteSpanWithId {
+            id_start,
+            span: DeleteSpan {
+                pos: pos as isize,
+                signed_len: len as isize,
+            },
+        }
+        .into(),
+    )))
+}
+
+fn decode_tree_target_and_parent(
+    target: TreeID,
+    parent: Option<TreeID>,
+    mut peers: &Option<Vec<PeerID>>,
+    target_name: &str,
+    parent_name: &str,
+) -> LoroResult<(TreeID, Option<TreeID>)> {
+    let target = peers.map_tree_id(target)?;
+    validate_non_negative_counter(target.counter, target_name)?;
+    let parent = match parent {
+        Some(p) => {
+            let parent = peers.map_tree_id(p)?;
+            validate_non_negative_counter(parent.counter, parent_name)?;
+            Some(parent)
+        }
+        None => None,
+    };
+    Ok((target, parent))
+}
+
+fn decode_op(
+    op: json::JsonOp,
+    arena: &SharedArena,
+    mut peers: &Option<Vec<PeerID>>,
+) -> LoroResult<Op> {
     let json::JsonOp {
         counter,
         container,
         content,
     } = op;
-    let container = convert_container_id(container, peers)?;
+    let container = peers.map_container_id(container)?;
     validate_json_container_id_counter(&container, "op container")?;
     let idx = arena.register_container(&container);
     let content = match container.container_type() {
@@ -786,23 +771,8 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                         pos,
                     })
                 }
-                json::TextOp::Delete {
-                    pos,
-                    len,
-                    start_id: id_start,
-                } => {
-                    let id_start = convert_id(&id_start, peers)?;
-                    validate_json_id_counter(id_start, "text delete start id")?;
-                    InnerContent::List(InnerListOp::Delete(
-                        DeleteSpanWithId {
-                            id_start,
-                            span: DeleteSpan {
-                                pos: pos as isize,
-                                signed_len: len as isize,
-                            },
-                        }
-                        .into(),
-                    ))
+                json::TextOp::Delete { pos, len, start_id } => {
+                    decode_delete_op(pos, len, start_id, peers, "text delete start id")?
                 }
                 json::TextOp::Mark {
                     start,
@@ -827,35 +797,9 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
         },
         ContainerType::List => match content {
             JsonOpContent::List(list) => match list {
-                json::ListOp::Insert {
-                    pos,
-                    value: mut values,
-                } => {
-                    for v in values.iter_mut() {
-                        if let LoroValue::Container(id) = v {
-                            if id.is_normal() {
-                                *id = convert_container_id(id.clone(), peers)?;
-                            }
-                        }
-                    }
-                    InnerContent::List(InnerListOp::Insert {
-                        slice: ValueSlice::new(values),
-                        pos,
-                    })
-                }
+                json::ListOp::Insert { pos, value } => decode_list_insert_op(pos, value, peers)?,
                 json::ListOp::Delete { pos, len, start_id } => {
-                    let start_id = convert_id(&start_id, peers)?;
-                    validate_json_id_counter(start_id, "list delete start id")?;
-                    InnerContent::List(InnerListOp::Delete(
-                        DeleteSpanWithId {
-                            id_start: start_id,
-                            span: DeleteSpan {
-                                pos: pos as isize,
-                                signed_len: len as isize,
-                            },
-                        }
-                        .into(),
-                    ))
+                    decode_delete_op(pos, len, start_id, peers, "list delete start id")?
                 }
             },
             _ => {
@@ -866,53 +810,24 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
         },
         ContainerType::MovableList => match content {
             JsonOpContent::MovableList(list) => match list {
-                json::MovableListOp::Insert {
-                    pos,
-                    value: mut values,
-                } => {
-                    for v in values.iter_mut() {
-                        if let LoroValue::Container(id) = v {
-                            if id.is_normal() {
-                                *id = convert_container_id(id.clone(), peers)?;
-                            }
-                        }
-                    }
-                    InnerContent::List(InnerListOp::Insert {
-                        slice: ValueSlice::new(values),
-                        pos,
-                    })
+                json::MovableListOp::Insert { pos, value } => {
+                    decode_list_insert_op(pos, value, peers)?
                 }
                 json::MovableListOp::Delete { pos, len, start_id } => {
-                    let start_id = convert_id(&start_id, peers)?;
-                    validate_json_id_counter(start_id, "movable list delete start id")?;
-                    InnerContent::List(InnerListOp::Delete(
-                        DeleteSpanWithId {
-                            id_start: start_id,
-                            span: DeleteSpan {
-                                pos: pos as isize,
-                                signed_len: len as isize,
-                            },
-                        }
-                        .into(),
-                    ))
+                    decode_delete_op(pos, len, start_id, peers, "movable list delete start id")?
                 }
                 json::MovableListOp::Move {
                     from,
                     elem_id: from_id,
                     to,
-                } => {
-                    let from_id = convert_idlp(&from_id, peers)?;
-                    InnerContent::List(InnerListOp::Move {
-                        from,
-                        elem_id: from_id,
-                        to,
-                    })
-                }
+                } => InnerContent::List(InnerListOp::Move {
+                    from,
+                    elem_id: peers.map_idlp(from_id)?,
+                    to,
+                }),
                 json::MovableListOp::Set { elem_id, mut value } => {
-                    let elem_id = convert_idlp(&elem_id, peers)?;
-                    if let LoroValue::Container(id) = &mut value {
-                        *id = convert_container_id(id.clone(), peers)?;
-                    }
+                    let elem_id = peers.map_idlp(elem_id)?;
+                    peers.map_value_in_place(&mut value)?;
                     InnerContent::List(InnerListOp::new_set(elem_id, value))
                 }
             },
@@ -925,9 +840,7 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
         ContainerType::Map => match content {
             JsonOpContent::Map(map) => match map {
                 json::MapOp::Insert { key, mut value } => {
-                    if let LoroValue::Container(id) = &mut value {
-                        *id = convert_container_id(id.clone(), peers)?;
-                    }
+                    peers.map_value_in_place(&mut value)?;
                     InnerContent::Map(std::sync::Arc::new(MapSet {
                         key: key.into(),
                         value: Some(value),
@@ -951,16 +864,13 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                     parent,
                     fractional_index,
                 } => {
-                    let target = convert_tree_id(&target, peers)?;
-                    validate_json_tree_id_counter(&target, "tree create target")?;
-                    let parent = match parent {
-                        Some(p) => {
-                            let parent = convert_tree_id(&p, peers)?;
-                            validate_json_tree_id_counter(&parent, "tree create parent")?;
-                            Some(parent)
-                        }
-                        None => None,
-                    };
+                    let (target, parent) = decode_tree_target_and_parent(
+                        target,
+                        parent,
+                        peers,
+                        "tree create target",
+                        "tree create parent",
+                    )?;
                     InnerContent::Tree(Arc::new(TreeOp::Create {
                         target,
                         parent,
@@ -972,16 +882,13 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                     parent,
                     fractional_index,
                 } => {
-                    let target = convert_tree_id(&target, peers)?;
-                    validate_json_tree_id_counter(&target, "tree move target")?;
-                    let parent = match parent {
-                        Some(p) => {
-                            let parent = convert_tree_id(&p, peers)?;
-                            validate_json_tree_id_counter(&parent, "tree move parent")?;
-                            Some(parent)
-                        }
-                        None => None,
-                    };
+                    let (target, parent) = decode_tree_target_and_parent(
+                        target,
+                        parent,
+                        peers,
+                        "tree move target",
+                        "tree move parent",
+                    )?;
                     InnerContent::Tree(Arc::new(TreeOp::Move {
                         target,
                         parent,
@@ -989,8 +896,8 @@ fn decode_op(op: json::JsonOp, arena: &SharedArena, peers: &Option<Vec<PeerID>>)
                     }))
                 }
                 json::TreeOp::Delete { target } => {
-                    let target = convert_tree_id(&target, peers)?;
-                    validate_json_tree_id_counter(&target, "tree delete target")?;
+                    let target = peers.map_tree_id(target)?;
+                    validate_non_negative_counter(target.counter, "tree delete target")?;
                     InnerContent::Tree(Arc::new(TreeOp::Delete { target }))
                 }
             },
@@ -1090,7 +997,7 @@ pub mod json {
         pub schema_version: u8,
         #[serde(with = "self::serde_impl::frontiers")]
         pub start_version: Frontiers,
-        #[serde(with = "self::serde_impl::peer_id")]
+        #[serde(default, with = "self::serde_impl::peer_id")]
         pub peers: Option<Vec<PeerID>>,
         pub changes: Vec<JsonChange>,
     }
@@ -1133,15 +1040,13 @@ pub mod json {
         pub counter: i32,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(untagged)]
+    #[derive(Debug, Clone)]
     pub enum JsonOpContent {
         List(ListOp),
         MovableList(MovableListOp),
         Map(MapOp),
         Text(TextOp),
         Tree(TreeOp),
-        // #[serde(with = "self::serde_impl::future_op")]
         Future(FutureOpWrapper),
     }
 
@@ -1158,27 +1063,16 @@ pub mod json {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[derive(Debug, Clone)]
     pub struct FutureOpWrapper {
-        #[serde(flatten)]
         pub value: FutureOp,
         pub prop: i32,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum ListOp {
-        Insert {
-            pos: u32,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_values")]
-            value: Vec<LoroValue>,
-        },
-        Delete {
-            pos: i32,
-            len: i32,
-            #[serde(with = "self::serde_impl::id")]
-            start_id: ID,
-        },
+        Insert { pos: u32, value: Vec<LoroValue> },
+        Delete { pos: i32, len: i32, start_id: ID },
     }
 
     impl ListOp {
@@ -1190,32 +1084,12 @@ pub mod json {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum MovableListOp {
-        Insert {
-            pos: u32,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_values")]
-            value: Vec<LoroValue>,
-        },
-        Delete {
-            pos: i32,
-            len: i32,
-            #[serde(with = "self::serde_impl::id")]
-            start_id: ID,
-        },
-        Move {
-            from: u32,
-            to: u32,
-            #[serde(with = "self::serde_impl::idlp")]
-            elem_id: IdLp,
-        },
-        Set {
-            #[serde(with = "self::serde_impl::idlp")]
-            elem_id: IdLp,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_value")]
-            value: LoroValue,
-        },
+        Insert { pos: u32, value: Vec<LoroValue> },
+        Delete { pos: i32, len: i32, start_id: ID },
+        Move { from: u32, to: u32, elem_id: IdLp },
+        Set { elem_id: IdLp, value: LoroValue },
     }
 
     impl MovableListOp {
@@ -1229,21 +1103,13 @@ pub mod json {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum MapOp {
-        Insert {
-            key: String,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_value")]
-            value: LoroValue,
-        },
-        Delete {
-            key: String,
-        },
+        Insert { key: String, value: LoroValue },
+        Delete { key: String },
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum TextOp {
         Insert {
             pos: u32,
@@ -1252,14 +1118,12 @@ pub mod json {
         Delete {
             pos: i32,
             len: i32,
-            #[serde(with = "self::serde_impl::id")]
             start_id: ID,
         },
         Mark {
             start: u32,
             end: u32,
             style_key: String,
-            #[serde(serialize_with = "loro_common::serialize_json_schema_value")]
             style_value: LoroValue,
             info: u8,
         },
@@ -1277,33 +1141,24 @@ pub mod json {
         }
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum TreeOp {
         Create {
-            #[serde(with = "self::serde_impl::tree_id")]
             target: TreeID,
-            #[serde(with = "self::serde_impl::option_tree_id")]
             parent: Option<TreeID>,
-            #[serde(default, with = "self::serde_impl::fractional_index")]
             fractional_index: FractionalIndex,
         },
         Move {
-            #[serde(with = "self::serde_impl::tree_id")]
             target: TreeID,
-            #[serde(with = "self::serde_impl::option_tree_id")]
             parent: Option<TreeID>,
-            #[serde(default, with = "self::serde_impl::fractional_index")]
             fractional_index: FractionalIndex,
         },
         Delete {
-            #[serde(with = "self::serde_impl::tree_id")]
             target: TreeID,
         },
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    #[serde(tag = "type", rename_all = "snake_case")]
+    #[derive(Debug, Clone)]
     pub enum FutureOp {
         #[cfg(feature = "counter")]
         Counter(OwnedValue),
@@ -1312,15 +1167,18 @@ pub mod json {
 
     mod serde_impl {
 
-        use loro_common::{encode_loro_binary_string, ContainerID, ContainerType};
+        use super::{FractionalIndex, OwnedValue};
+        use loro_common::{
+            encode_loro_binary_string, ContainerID, ContainerType, IdLp, LoroValue, TreeID, ID,
+        };
         use serde::{
-            de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
-            ser::SerializeStruct,
+            de::{
+                DeserializeOwned, DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor,
+            },
+            ser::{SerializeMap, SerializeStruct},
             Deserialize, Deserializer, Serialize, Serializer,
         };
-
-        #[allow(unused_imports)]
-        use crate::encoding::OwnedValue;
+        use serde_json::{Map, Value};
 
         const MAX_JSON_OP_CONTENT_DEPTH: usize = 136;
 
@@ -1537,71 +1395,522 @@ pub mod json {
             }
         }
 
+        struct DisplayStr<'a, T: std::fmt::Display>(&'a T);
+        impl<T: std::fmt::Display> Serialize for DisplayStr<'_, T> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(&self.0.to_string())
+            }
+        }
+
+        struct OptDisplayStr<'a, T: std::fmt::Display>(&'a Option<T>);
+        impl<T: std::fmt::Display> Serialize for OptDisplayStr<'_, T> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self.0 {
+                    Some(v) => s.serialize_str(&v.to_string()),
+                    None => s.serialize_none(),
+                }
+            }
+        }
+
+        struct JsonSchemaValueRef<'a>(&'a LoroValue);
+        impl Serialize for JsonSchemaValueRef<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                loro_common::serialize_json_schema_value(self.0, s)
+            }
+        }
+
+        struct JsonSchemaValuesRef<'a>(&'a [LoroValue]);
+        impl Serialize for JsonSchemaValuesRef<'_> {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                loro_common::serialize_json_schema_values(self.0, s)
+            }
+        }
+
+        fn take_object<E: Error>(value: Value) -> Result<Map<String, Value>, E> {
+            match value {
+                Value::Object(map) => Ok(map),
+                _ => Err(E::custom("expected JSON object")),
+            }
+        }
+
+        fn take_field<T: DeserializeOwned, E: Error>(
+            map: &mut Map<String, Value>,
+            field: &'static str,
+        ) -> Result<T, E> {
+            let val = map.remove(field).ok_or_else(|| E::missing_field(field))?;
+            serde_json::from_value(val).map_err(E::custom)
+        }
+
+        fn take_str_field<E: Error>(
+            map: &mut Map<String, Value>,
+            field: &'static str,
+        ) -> Result<String, E> {
+            match map.remove(field).ok_or_else(|| E::missing_field(field))? {
+                Value::String(s) => Ok(s),
+                _ => Err(E::custom(format!("expected string for field `{field}`"))),
+            }
+        }
+
+        fn take_parsed<T, E: Error>(
+            map: &mut Map<String, Value>,
+            field: &'static str,
+            err_msg: &'static str,
+        ) -> Result<T, E>
+        where
+            T: for<'a> TryFrom<&'a str>,
+        {
+            let s = take_str_field(map, field)?;
+            T::try_from(s.as_str()).map_err(|_| E::custom(err_msg))
+        }
+
+        fn take_opt_tree_id<E: Error>(
+            map: &mut Map<String, Value>,
+            field: &'static str,
+        ) -> Result<Option<TreeID>, E> {
+            match map.remove(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => TreeID::try_from(s.as_str())
+                    .map(Some)
+                    .map_err(|_| E::custom("invalid TreeID format")),
+                Some(_) => Err(E::custom(format!("expected string or null for `{field}`"))),
+            }
+        }
+
+        fn hex_nibble<E: Error>(b: u8) -> Result<u8, E> {
+            match b {
+                b'0'..=b'9' => Ok(b - b'0'),
+                b'a'..=b'f' => Ok(b - b'a' + 10),
+                b'A'..=b'F' => Ok(b - b'A' + 10),
+                _ => Err(E::custom("invalid fractional index hex")),
+            }
+        }
+
+        fn parse_fractional_index_hex<E: Error>(s: &str) -> Result<FractionalIndex, E> {
+            let raw = s.as_bytes();
+            if !raw.len().is_multiple_of(2) {
+                return Err(E::custom("invalid fractional index hex length"));
+            }
+            let mut bytes = Vec::with_capacity(raw.len() / 2);
+            for pair in raw.chunks_exact(2) {
+                let hi = hex_nibble(pair[0])?;
+                let lo = hex_nibble(pair[1])?;
+                bytes.push((hi << 4) | lo);
+            }
+            Ok(FractionalIndex::from_bytes(bytes))
+        }
+
+        fn take_fractional_index<E: Error>(
+            map: &mut Map<String, Value>,
+        ) -> Result<FractionalIndex, E> {
+            match map.remove("fractional_index") {
+                None | Some(Value::Null) => Ok(FractionalIndex::default()),
+                Some(Value::String(s)) => parse_fractional_index_hex(&s),
+                Some(_) => Err(E::custom("expected string for field `fractional_index`")),
+            }
+        }
+
+        fn take_delete_fields<E: Error>(map: &mut Map<String, Value>) -> Result<(i32, i32, ID), E> {
+            Ok((
+                take_field(map, "pos")?,
+                take_field(map, "len")?,
+                take_parsed::<ID, E>(map, "start_id", "invalid ID format")?,
+            ))
+        }
+
+        fn take_tree_move_fields<E: Error>(
+            map: &mut Map<String, Value>,
+        ) -> Result<(TreeID, Option<TreeID>, FractionalIndex), E> {
+            Ok((
+                take_parsed::<TreeID, E>(map, "target", "invalid TreeID format")?,
+                take_opt_tree_id(map, "parent")?,
+                take_fractional_index(map)?,
+            ))
+        }
+
+        fn list_op_from_value<E: Error>(value: Value) -> Result<super::ListOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "insert" => Ok(super::ListOp::Insert {
+                    pos: take_field(&mut map, "pos")?,
+                    value: take_field(&mut map, "value")?,
+                }),
+                "delete" => {
+                    let (pos, len, start_id) = take_delete_fields(&mut map)?;
+                    Ok(super::ListOp::Delete { pos, len, start_id })
+                }
+                _ => Err(E::unknown_variant(&ty, &["insert", "delete"])),
+            }
+        }
+
+        fn movable_list_op_from_value<E: Error>(value: Value) -> Result<super::MovableListOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "insert" => Ok(super::MovableListOp::Insert {
+                    pos: take_field(&mut map, "pos")?,
+                    value: take_field(&mut map, "value")?,
+                }),
+                "delete" => {
+                    let (pos, len, start_id) = take_delete_fields(&mut map)?;
+                    Ok(super::MovableListOp::Delete { pos, len, start_id })
+                }
+                "move" => Ok(super::MovableListOp::Move {
+                    from: take_field(&mut map, "from")?,
+                    to: take_field(&mut map, "to")?,
+                    elem_id: take_parsed::<IdLp, E>(&mut map, "elem_id", "invalid IdLp format")?,
+                }),
+                "set" => Ok(super::MovableListOp::Set {
+                    elem_id: take_parsed::<IdLp, E>(&mut map, "elem_id", "invalid IdLp format")?,
+                    value: take_field(&mut map, "value")?,
+                }),
+                _ => Err(E::unknown_variant(
+                    &ty,
+                    &["insert", "delete", "move", "set"],
+                )),
+            }
+        }
+
+        fn map_op_from_value<E: Error>(value: Value) -> Result<super::MapOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "insert" => Ok(super::MapOp::Insert {
+                    key: take_str_field(&mut map, "key")?,
+                    value: take_field(&mut map, "value")?,
+                }),
+                "delete" => Ok(super::MapOp::Delete {
+                    key: take_str_field(&mut map, "key")?,
+                }),
+                _ => Err(E::unknown_variant(&ty, &["insert", "delete"])),
+            }
+        }
+
+        fn text_op_from_value<E: Error>(value: Value) -> Result<super::TextOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "insert" => Ok(super::TextOp::Insert {
+                    pos: take_field(&mut map, "pos")?,
+                    text: take_str_field(&mut map, "text")?,
+                }),
+                "delete" => {
+                    let (pos, len, start_id) = take_delete_fields(&mut map)?;
+                    Ok(super::TextOp::Delete { pos, len, start_id })
+                }
+                "mark" => Ok(super::TextOp::Mark {
+                    start: take_field(&mut map, "start")?,
+                    end: take_field(&mut map, "end")?,
+                    style_key: take_str_field(&mut map, "style_key")?,
+                    style_value: take_field(&mut map, "style_value")?,
+                    info: take_field(&mut map, "info")?,
+                }),
+                "mark_end" => Ok(super::TextOp::MarkEnd),
+                _ => Err(E::unknown_variant(
+                    &ty,
+                    &["insert", "delete", "mark", "mark_end"],
+                )),
+            }
+        }
+
+        fn tree_op_from_value<E: Error>(value: Value) -> Result<super::TreeOp, E> {
+            let mut map = take_object(value)?;
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                "create" => {
+                    let (target, parent, fractional_index) = take_tree_move_fields(&mut map)?;
+                    Ok(super::TreeOp::Create {
+                        target,
+                        parent,
+                        fractional_index,
+                    })
+                }
+                "move" => {
+                    let (target, parent, fractional_index) = take_tree_move_fields(&mut map)?;
+                    Ok(super::TreeOp::Move {
+                        target,
+                        parent,
+                        fractional_index,
+                    })
+                }
+                "delete" => Ok(super::TreeOp::Delete {
+                    target: take_parsed::<TreeID, E>(&mut map, "target", "invalid TreeID format")?,
+                }),
+                _ => Err(E::unknown_variant(&ty, &["create", "move", "delete"])),
+            }
+        }
+
+        fn future_op_from_map<E: Error>(mut map: Map<String, Value>) -> Result<super::FutureOp, E> {
+            let ty = take_str_field(&mut map, "type")?;
+            match ty.as_str() {
+                #[cfg(feature = "counter")]
+                "counter" => serde_json::from_value::<OwnedValue>(Value::Object(map))
+                    .map(super::FutureOp::Counter)
+                    .map_err(E::custom),
+                "unknown" => serde_json::from_value::<OwnedValue>(Value::Object(map))
+                    .map(super::FutureOp::Unknown)
+                    .map_err(E::custom),
+                _ => Err(E::unknown_variant(&ty, &["counter", "unknown"])),
+            }
+        }
+
+        fn future_op_wrapper_from_value<E: Error>(
+            value: Value,
+        ) -> Result<super::FutureOpWrapper, E> {
+            let mut map = take_object(value)?;
+            let prop: i32 = take_field(&mut map, "prop")?;
+            let value = future_op_from_map(map)?;
+            Ok(super::FutureOpWrapper { value, prop })
+        }
+
+        impl Serialize for super::JsonOpContent {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    super::JsonOpContent::List(v) => v.serialize(s),
+                    super::JsonOpContent::MovableList(v) => v.serialize(s),
+                    super::JsonOpContent::Map(v) => v.serialize(s),
+                    super::JsonOpContent::Text(v) => v.serialize(s),
+                    super::JsonOpContent::Tree(v) => v.serialize(s),
+                    super::JsonOpContent::Future(v) => v.serialize(s),
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::JsonOpContent {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let value = BufferedJsonValue::deserialize(d)?.0;
+                list_op_from_value::<D::Error>(value.clone())
+                    .map(super::JsonOpContent::List)
+                    .or_else(|_| {
+                        movable_list_op_from_value::<D::Error>(value.clone())
+                            .map(super::JsonOpContent::MovableList)
+                    })
+                    .or_else(|_| {
+                        map_op_from_value::<D::Error>(value.clone()).map(super::JsonOpContent::Map)
+                    })
+                    .or_else(|_| {
+                        text_op_from_value::<D::Error>(value.clone())
+                            .map(super::JsonOpContent::Text)
+                    })
+                    .or_else(|_| {
+                        tree_op_from_value::<D::Error>(value.clone())
+                            .map(super::JsonOpContent::Tree)
+                    })
+                    .or_else(|_| {
+                        future_op_wrapper_from_value::<D::Error>(value)
+                            .map(super::JsonOpContent::Future)
+                    })
+            }
+        }
+
+        macro_rules! serialize_tagged_map {
+            (
+                $ty:ty => {
+                    $(
+                        $pat:pat => ($tag:literal, $len:expr $(, $k:literal => $v:expr)*)
+                    ),+ $(,)?
+                }
+            ) => {
+                impl Serialize for $ty {
+                    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                        match self {
+                            $(
+                                $pat => {
+                                    let mut m = s.serialize_map(Some($len))?;
+                                    m.serialize_entry("type", $tag)?;
+                                    $(m.serialize_entry($k, $v)?;)*
+                                    m.end()
+                                }
+                            )+
+                        }
+                    }
+                }
+            };
+        }
+
+        macro_rules! impl_de_via_buffered_value {
+            ($($ty:ty => $from_fn:ident),+ $(,)?) => {
+                $(
+                    impl<'de> Deserialize<'de> for $ty {
+                        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                            $from_fn(BufferedJsonValue::deserialize(d)?.0)
+                        }
+                    }
+                )+
+            };
+        }
+
+        serialize_tagged_map!(super::ListOp => {
+            super::ListOp::Insert { pos, value } => (
+                "insert", 3, "pos" => pos, "value" => &JsonSchemaValuesRef(value)
+            ),
+            super::ListOp::Delete { pos, len, start_id } => (
+                "delete", 4, "pos" => pos, "len" => len, "start_id" => &DisplayStr(start_id)
+            ),
+        });
+
+        serialize_tagged_map!(super::MovableListOp => {
+            super::MovableListOp::Insert { pos, value } => (
+                "insert", 3, "pos" => pos, "value" => &JsonSchemaValuesRef(value)
+            ),
+            super::MovableListOp::Delete { pos, len, start_id } => (
+                "delete", 4, "pos" => pos, "len" => len, "start_id" => &DisplayStr(start_id)
+            ),
+            super::MovableListOp::Move { from, to, elem_id } => (
+                "move", 4, "from" => from, "to" => to, "elem_id" => &DisplayStr(elem_id)
+            ),
+            super::MovableListOp::Set { elem_id, value } => (
+                "set", 3, "elem_id" => &DisplayStr(elem_id), "value" => &JsonSchemaValueRef(value)
+            ),
+        });
+
+        serialize_tagged_map!(super::MapOp => {
+            super::MapOp::Insert { key, value } => (
+                "insert", 3, "key" => key, "value" => &JsonSchemaValueRef(value)
+            ),
+            super::MapOp::Delete { key } => (
+                "delete", 2, "key" => key
+            ),
+        });
+
+        serialize_tagged_map!(super::TextOp => {
+            super::TextOp::Insert { pos, text } => (
+                "insert", 3, "pos" => pos, "text" => text
+            ),
+            super::TextOp::Delete { pos, len, start_id } => (
+                "delete", 4, "pos" => pos, "len" => len, "start_id" => &DisplayStr(start_id)
+            ),
+            super::TextOp::Mark { start, end, style_key, style_value, info } => (
+                "mark",
+                6,
+                "start" => start,
+                "end" => end,
+                "style_key" => style_key,
+                "style_value" => &JsonSchemaValueRef(style_value),
+                "info" => info
+            ),
+            super::TextOp::MarkEnd => ("mark_end", 1),
+        });
+
+        serialize_tagged_map!(super::TreeOp => {
+            super::TreeOp::Create { target, parent, fractional_index } => (
+                "create",
+                4,
+                "target" => &DisplayStr(target),
+                "parent" => &OptDisplayStr(parent),
+                "fractional_index" => &DisplayStr(fractional_index)
+            ),
+            super::TreeOp::Move { target, parent, fractional_index } => (
+                "move",
+                4,
+                "target" => &DisplayStr(target),
+                "parent" => &OptDisplayStr(parent),
+                "fractional_index" => &DisplayStr(fractional_index)
+            ),
+            super::TreeOp::Delete { target } => (
+                "delete", 2, "target" => &DisplayStr(target)
+            ),
+        });
+
+        impl_de_via_buffered_value!(
+            super::ListOp => list_op_from_value,
+            super::MovableListOp => movable_list_op_from_value,
+            super::MapOp => map_op_from_value,
+            super::TextOp => text_op_from_value,
+            super::TreeOp => tree_op_from_value,
+            super::FutureOpWrapper => future_op_wrapper_from_value,
+        );
+
+        fn serialize_future_op_fields<M: SerializeMap>(
+            op: &super::FutureOp,
+            m: &mut M,
+        ) -> Result<(), M::Error> {
+            match op {
+                #[cfg(feature = "counter")]
+                super::FutureOp::Counter(v) => {
+                    m.serialize_entry("type", "counter")?;
+                    v.serialize_fields(m)
+                }
+                super::FutureOp::Unknown(v) => {
+                    m.serialize_entry("type", "unknown")?;
+                    v.serialize_fields(m)
+                }
+            }
+        }
+
+        impl Serialize for super::FutureOp {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut m = s.serialize_map(None)?;
+                serialize_future_op_fields(self, &mut m)?;
+                m.end()
+            }
+        }
+
+        impl<'de> Deserialize<'de> for super::FutureOp {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let map = take_object(BufferedJsonValue::deserialize(d)?.0)?;
+                future_op_from_map(map)
+            }
+        }
+
+        impl Serialize for super::FutureOpWrapper {
+            fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                let mut m = s.serialize_map(None)?;
+                serialize_future_op_fields(&self.value, &mut m)?;
+                m.serialize_entry("prop", &self.prop)?;
+                m.end()
+            }
+        }
+
         fn json_op_content_from_value<E: Error>(
             container: &ContainerID,
             value: serde_json::Value,
         ) -> Result<super::JsonOpContent, E> {
             match container.container_type() {
-                ContainerType::List => serde_json::from_value(value)
-                    .map(super::JsonOpContent::List)
-                    .map_err(E::custom),
-                ContainerType::MovableList => serde_json::from_value(value)
-                    .map(super::JsonOpContent::MovableList)
-                    .map_err(E::custom),
-                ContainerType::Map => serde_json::from_value(value)
-                    .map(super::JsonOpContent::Map)
-                    .map_err(E::custom),
-                ContainerType::Text => serde_json::from_value(value)
-                    .map(super::JsonOpContent::Text)
-                    .map_err(E::custom),
-                ContainerType::Tree => serde_json::from_value(value)
-                    .map(super::JsonOpContent::Tree)
-                    .map_err(E::custom),
-                ContainerType::Unknown(_) => serde_json::from_value(value)
-                    .map(super::JsonOpContent::Future)
-                    .map_err(E::custom),
+                ContainerType::List => list_op_from_value(value).map(super::JsonOpContent::List),
+                ContainerType::MovableList => {
+                    movable_list_op_from_value(value).map(super::JsonOpContent::MovableList)
+                }
+                ContainerType::Map => map_op_from_value(value).map(super::JsonOpContent::Map),
+                ContainerType::Text => text_op_from_value(value).map(super::JsonOpContent::Text),
+                ContainerType::Tree => tree_op_from_value(value).map(super::JsonOpContent::Tree),
+                ContainerType::Unknown(_) => {
+                    future_op_wrapper_from_value(value).map(super::JsonOpContent::Future)
+                }
                 #[cfg(feature = "counter")]
-                ContainerType::Counter => {
-                    match serde_json::from_value::<super::FutureOpWrapper>(value.clone()) {
-                        Ok(op) => Ok(super::JsonOpContent::Future(op)),
-                        Err(_) => {
-                            let value =
-                                serde_json::from_value::<OwnedValue>(value).map_err(E::custom)?;
-                            Ok(super::JsonOpContent::Future(super::FutureOpWrapper {
-                                prop: 0,
-                                value: super::FutureOp::Counter(value),
-                            }))
-                        }
+                ContainerType::Counter => match future_op_wrapper_from_value::<E>(value.clone()) {
+                    Ok(op) => Ok(super::JsonOpContent::Future(op)),
+                    Err(_) => {
+                        let value =
+                            serde_json::from_value::<OwnedValue>(value).map_err(E::custom)?;
+                        Ok(super::JsonOpContent::Future(super::FutureOpWrapper {
+                            prop: 0,
+                            value: super::FutureOp::Counter(value),
+                        }))
+                    }
+                },
+            }
+        }
+
+        macro_rules! string_serde_mod {
+            (single $mod_name:ident, $ty:path, $err:literal) => {
+                pub mod $mod_name {
+                    use serde::{Deserialize, Deserializer, Serializer};
+                    pub fn serialize<S: Serializer>(v: &$ty, s: S) -> Result<S::Ok, S::Error> {
+                        s.serialize_str(&v.to_string())
+                    }
+                    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<$ty, D::Error> {
+                        // NOTE: https://github.com/serde-rs/serde/issues/2467 we use String here
+                        let s = String::deserialize(d)?;
+                        <$ty>::try_from(s.as_str()).map_err(|_| serde::de::Error::custom($err))
                     }
                 }
-            }
+            };
         }
 
-        pub mod id {
-            use loro_common::ID;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(id: &ID, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.serialize_str(&id.to_string())
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<ID, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                // NOTE: https://github.com/serde-rs/serde/issues/2467    we use String here
-                let str: String = Deserialize::deserialize(d)?;
-                let id: ID = ID::try_from(str.as_str())
-                    .map_err(|_| serde::de::Error::custom("invalid ID format"))?;
-                Ok(id)
-            }
-        }
+        string_serde_mod!(single id, loro_common::ID, "invalid ID format");
 
         pub mod frontiers {
-            use itertools::Itertools;
             use loro_common::ID;
             use serde::{ser::SerializeMap, Deserializer, Serializer};
 
@@ -1612,17 +1921,16 @@ pub mod json {
                 S: Serializer,
             {
                 let mut map = s.serialize_map(Some(f.len()))?;
-                for id in f
-                    .iter()
-                    // Make sure the order is deterministic
-                    .sorted()
-                {
+                let mut ids: Vec<ID> = f.iter().collect();
+                // Make sure the order is deterministic
+                loro_common::compact_sort::sort(&mut ids);
+                for id in ids {
                     map.serialize_entry(&id.peer.to_string(), &id.counter)?;
                 }
                 map.end()
             }
 
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<Frontiers, D::Error>
+            pub fn deserialize<'de, D>(d: D) -> Result<Frontiers, D::Error>
             where
                 D: Deserializer<'de>,
             {
@@ -1657,24 +1965,18 @@ pub mod json {
             use loro_common::ID;
             use serde::{Deserialize, Deserializer, Serializer};
 
-            pub fn serialize<S>(deps: &[ID], s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.collect_seq(deps.iter().map(|x| x.to_string()))
+            pub fn serialize<S: Serializer>(deps: &[ID], s: S) -> Result<S::Ok, S::Error> {
+                s.collect_seq(deps.iter().map(ToString::to_string))
             }
 
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<Vec<ID>, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let deps: Vec<String> = Deserialize::deserialize(d)?;
-                deps.into_iter()
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<ID>, D::Error> {
+                Vec::<String>::deserialize(d)?
+                    .into_iter()
                     .map(|x| {
                         ID::try_from(x.as_str())
                             .map_err(|_| serde::de::Error::custom("invalid ID in deps"))
                     })
-                    .collect::<Result<Vec<_>, _>>()
+                    .collect()
             }
         }
 
@@ -1682,139 +1984,29 @@ pub mod json {
             use loro_common::PeerID;
             use serde::{Deserialize, Deserializer, Serializer};
 
-            pub fn serialize<S>(peers: &Option<Vec<PeerID>>, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
+            pub fn serialize<S: Serializer>(
+                peers: &Option<Vec<PeerID>>,
+                s: S,
+            ) -> Result<S::Ok, S::Error> {
                 match peers {
-                    Some(peers) => s.collect_seq(peers.iter().map(|x| x.to_string())),
+                    Some(peers) => s.collect_seq(peers.iter().map(ToString::to_string)),
                     None => s.serialize_none(),
                 }
             }
 
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<Option<Vec<PeerID>>, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let peers: Option<Vec<String>> = Deserialize::deserialize(d)?;
-                peers
+            pub fn deserialize<'de, D: Deserializer<'de>>(
+                d: D,
+            ) -> Result<Option<Vec<PeerID>>, D::Error> {
+                Option::<Vec<String>>::deserialize(d)?
                     .map(|x| {
                         x.into_iter()
                             .map(|x| {
                                 x.parse()
                                     .map_err(|_| serde::de::Error::custom("invalid peer id"))
                             })
-                            .collect::<Result<Vec<_>, _>>()
+                            .collect()
                     })
                     .transpose()
-            }
-        }
-
-        pub mod idlp {
-            use loro_common::IdLp;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(idlp: &IdLp, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.serialize_str(&idlp.to_string())
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<IdLp, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let str: String = Deserialize::deserialize(d)?;
-                let id: IdLp = IdLp::try_from(str.as_str())
-                    .map_err(|_| serde::de::Error::custom("invalid IdLp format"))?;
-                Ok(id)
-            }
-        }
-
-        pub mod tree_id {
-            use loro_common::TreeID;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(id: &TreeID, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.serialize_str(&id.to_string())
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<TreeID, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let str: String = Deserialize::deserialize(d)?;
-                let id: TreeID = TreeID::try_from(str.as_str())
-                    .map_err(|_| serde::de::Error::custom("invalid TreeID format"))?;
-                Ok(id)
-            }
-        }
-
-        pub mod option_tree_id {
-            use loro_common::TreeID;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(id: &Option<TreeID>, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                match id {
-                    Some(id) => s.serialize_str(&id.to_string()),
-                    None => s.serialize_none(),
-                }
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<Option<TreeID>, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let str: Option<String> = Deserialize::deserialize(d)?;
-                match str {
-                    Some(str) => {
-                        let id: TreeID = TreeID::try_from(str.as_str())
-                            .map_err(|_| serde::de::Error::custom("invalid TreeID format"))?;
-                        Ok(Some(id))
-                    }
-                    None => Ok(None),
-                }
-            }
-        }
-
-        pub mod fractional_index {
-            use fractional_index::FractionalIndex;
-            use serde::{Deserialize, Deserializer, Serializer};
-
-            pub fn serialize<S>(fi: &FractionalIndex, s: S) -> Result<S::Ok, S::Error>
-            where
-                S: Serializer,
-            {
-                s.serialize_str(&fi.to_string())
-            }
-
-            pub fn deserialize<'de, 'a, D>(d: D) -> Result<FractionalIndex, D::Error>
-            where
-                D: Deserializer<'de>,
-            {
-                let str: String = Deserialize::deserialize(d)?;
-                if !str.len().is_multiple_of(2) {
-                    return Err(serde::de::Error::custom(
-                        "invalid fractional index hex length",
-                    ));
-                }
-
-                let mut bytes = Vec::with_capacity(str.len() / 2);
-                for i in 0..str.len() / 2 {
-                    let byte = u8::from_str_radix(&str[i * 2..i * 2 + 2], 16).map_err(|e| {
-                        serde::de::Error::custom(format!("invalid fractional index hex: {e}"))
-                    })?;
-                    bytes.push(byte);
-                }
-
-                Ok(FractionalIndex::from_bytes(bytes))
             }
         }
     }
@@ -1831,15 +2023,6 @@ pub mod json {
         RedactError::InvalidSchema(message.into())
     }
 
-    fn checked_redact_op_len(op: &JsonOp) -> Result<Counter, RedactError> {
-        let len = op.content.op_len();
-        if len == 0 {
-            return Err(invalid_schema("op length must be greater than zero"));
-        }
-
-        Counter::try_from(len).map_err(|_| invalid_schema("op length is too large"))
-    }
-
     fn validate_redactable_change(change: &JsonChange) -> Result<usize, RedactError> {
         if change.id.counter < 0 {
             return Err(invalid_schema("change id counter must be non-negative"));
@@ -1847,19 +2030,8 @@ pub mod json {
 
         let mut expected_counter = change.id.counter;
         for op in &change.ops {
-            if op.counter < 0 {
-                return Err(invalid_schema("op counter must be non-negative"));
-            }
-            if op.counter != expected_counter {
-                return Err(invalid_schema(
-                    "op counters must be contiguous with the change id",
-                ));
-            }
-
-            let len = checked_redact_op_len(op)?;
-            expected_counter = expected_counter
-                .checked_add(len)
-                .ok_or_else(|| invalid_schema("op counter overflow"))?;
+            expected_counter =
+                super::validate_json_op_step(expected_counter, op).map_err(invalid_schema)?;
         }
 
         let len = expected_counter
@@ -1902,7 +2074,7 @@ pub mod json {
                     break;
                 }
 
-                let len = checked_redact_op_len(op)?;
+                let len = super::checked_json_op_len(op).map_err(invalid_schema)?;
                 let op_end = op
                     .counter
                     .checked_add(len)

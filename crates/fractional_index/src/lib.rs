@@ -77,6 +77,13 @@ pub(crate) fn new_after(bytes: &[u8]) -> Vec<u8> {
     bytes.into()
 }
 
+fn concat_bytes(prefix: &[u8], suffix: &[u8], extra_capacity: usize) -> Vec<u8> {
+    let mut ans = Vec::with_capacity(prefix.len() + suffix.len() + extra_capacity);
+    ans.extend_from_slice(prefix);
+    ans.extend_from_slice(suffix);
+    ans
+}
+
 pub(crate) fn new_between(left: &[u8], right: &[u8], extra_capacity: usize) -> Option<Vec<u8>> {
     let shorter_len = left.len().min(right.len()) - 1;
     for i in 0..shorter_len {
@@ -106,11 +113,7 @@ pub(crate) fn new_between(left: &[u8], right: &[u8], extra_capacity: usize) -> O
                     None
                 };
             }
-            let new_suffix = new_before(suffix);
-            let mut ans = Vec::with_capacity(new_suffix.len() + prefix.len() + extra_capacity);
-            ans.extend_from_slice(prefix);
-            ans.extend_from_slice(&new_suffix);
-            ans.into()
+            concat_bytes(prefix, &new_before(suffix), extra_capacity).into()
         }
         std::cmp::Ordering::Equal => {
             if left[i] < right[i] {
@@ -124,11 +127,7 @@ pub(crate) fn new_between(left: &[u8], right: &[u8], extra_capacity: usize) -> O
                 return None;
             }
             let (prefix, suffix) = left.split_at(shorter_len + 1);
-            let new_suffix = new_after(suffix);
-            let mut ans = Vec::with_capacity(new_suffix.len() + prefix.len() + extra_capacity);
-            ans.extend_from_slice(prefix);
-            ans.extend_from_slice(&new_suffix);
-            ans.into()
+            concat_bytes(prefix, &new_after(suffix), extra_capacity).into()
         }
     }
 }
@@ -143,11 +142,7 @@ fn new_between_at(left: &[u8], right: &[u8], i: usize, extra_capacity: usize) ->
         return ans;
     }
     let (prefix, suffix) = left.split_at(i + 1);
-    let new_suffix = new_after(suffix);
-    let mut ans = Vec::with_capacity(prefix.len() + new_suffix.len() + extra_capacity);
-    ans.extend_from_slice(prefix);
-    ans.extend_from_slice(&new_suffix);
-    ans
+    concat_bytes(prefix, &new_after(suffix), extra_capacity)
 }
 impl FractionalIndex {
     pub fn new(lower: Option<&FractionalIndex>, upper: Option<&FractionalIndex>) -> Option<Self> {
@@ -174,48 +169,50 @@ impl FractionalIndex {
         new_between(left, right, 1).map(FractionalIndex::from_vec_unterminated)
     }
 
-    pub fn generate_n_evenly(
+    pub(crate) fn generate_n_evenly_with(
         lower: Option<&FractionalIndex>,
         upper: Option<&FractionalIndex>,
         n: usize,
+        mut make: impl FnMut(Option<&FractionalIndex>, Option<&FractionalIndex>) -> Self,
     ) -> Option<Vec<Self>> {
         fn generate(
             lower: Option<&FractionalIndex>,
             upper: Option<&FractionalIndex>,
             n: usize,
-            push: &mut impl FnMut(FractionalIndex),
+            make: &mut impl FnMut(Option<&FractionalIndex>, Option<&FractionalIndex>) -> FractionalIndex,
+            ans: &mut Vec<FractionalIndex>,
         ) {
             if n == 0 {
                 return;
             }
-
             let mid = n / 2;
-            let mid_ans = FractionalIndex::new(lower, upper).unwrap();
+            let mid_ans = make(lower, upper);
             if n == 1 {
-                push(mid_ans);
+                ans.push(mid_ans);
                 return;
             }
-
-            generate(lower, Some(&mid_ans), mid, push);
-            push(mid_ans.clone());
-            if n - mid - 1 == 0 {
-                return;
-            }
-            generate(Some(&mid_ans), upper, n - mid - 1, push);
+            generate(lower, Some(&mid_ans), mid, make, ans);
+            ans.push(mid_ans.clone());
+            generate(Some(&mid_ans), upper, n - mid - 1, make, ans);
         }
 
         if n == 0 {
             return Some(Vec::new());
         }
-
-        match (lower, upper) {
-            (Some(a), Some(b)) if a >= b => return None,
-            _ => {}
+        if matches!((lower, upper), (Some(a), Some(b)) if a >= b) {
+            return None;
         }
-
         let mut ans = Vec::with_capacity(n);
-        generate(lower, upper, n, &mut |v| ans.push(v));
+        generate(lower, upper, n, &mut make, &mut ans);
         Some(ans)
+    }
+
+    pub fn generate_n_evenly(
+        lower: Option<&FractionalIndex>,
+        upper: Option<&FractionalIndex>,
+        n: usize,
+    ) -> Option<Vec<Self>> {
+        Self::generate_n_evenly_with(lower, upper, n, |l, u| Self::new(l, u).unwrap())
     }
 }
 

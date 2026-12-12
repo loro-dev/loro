@@ -8,8 +8,19 @@ import {
   LoroMovableList,
   LoroText,
   type ContainerID,
+  type Diff,
   type Frontiers,
 } from "../src/index";
+import { exchangeUpdates, makeDoc } from "./support/test-utils";
+
+type ListDiff = Extract<Diff, { readonly type: "list" }>["diff"];
+
+interface TreeDiffEntry {
+  readonly action: string;
+  readonly target: string;
+  readonly oldIndex?: number;
+  readonly oldParent?: string;
+}
 
 /**
  * `diff(from, to)` carries the whole state of a container that is unreachable
@@ -18,8 +29,7 @@ import {
  * mergeable children, where Rust currently duplicates the resurfaced content.
  */
 function revertAfter(build: (doc: LoroDoc) => void, edit: (doc: LoroDoc) => void) {
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
   build(doc);
   doc.commit();
   const target = doc.frontiers();
@@ -36,15 +46,62 @@ function revertAfter(build: (doc: LoroDoc) => void, edit: (doc: LoroDoc) => void
 const containerIds = (diff: [ContainerID, unknown][]): ContainerID[] =>
   diff.map(([id]) => id);
 
+function applyListDiff(
+  doc: LoroDoc,
+  target: ContainerID | { readonly id: ContainerID },
+  diff: ListDiff,
+  commit = true,
+): void {
+  const id = typeof target === "string" ? target : target.id;
+  doc.applyDiff([[id, { type: "list", diff }]]);
+  if (commit) doc.commit();
+}
+
+function setupMovableList(
+  items: readonly ({ readonly text: string } | string | number)[],
+  commit = true,
+) {
+  const doc = makeDoc(1);
+  const list = doc.getMovableList("l");
+  const texts: LoroText[] = [];
+  for (const item of items) {
+    if (typeof item === "object") {
+      const text = list.insertContainer(list.length, new LoroText());
+      text.insert(0, item.text);
+      texts.push(text);
+    } else {
+      list.push(item);
+    }
+  }
+  if (commit) doc.commit();
+  return { doc, list, texts };
+}
+
+function setupTree(name = "t", fractionalIndex = false) {
+  const doc = makeDoc(1);
+  const tree = doc.getTree(name);
+  if (fractionalIndex) tree.enableFractionalIndex(0);
+  return { doc, tree };
+}
+
+function treeDiff(diff: [ContainerID, unknown][], treeId: ContainerID): TreeDiffEntry[] {
+  return (diff.find(([id]) => id === treeId)![1] as { diff: TreeDiffEntry[] }).diff;
+}
+
+function applyDiffOnReplica(
+  doc: LoroDoc,
+  diff: Parameters<LoroDoc["applyDiff"]>[0],
+  from?: Frontiers,
+): LoroDoc {
+  const replica = from === undefined ? doc.fork() : doc.forkAt(from);
+  replica.setDetachedEditing(true);
+  replica.applyDiff(diff);
+  return replica;
+}
+
 describe("diff and revertTo for containers attached by the range", () => {
   test("does not repeat the content of a moved movable-list child", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("l");
-    const text = list.insertContainer(0, new LoroText());
-    text.insert(0, "xxxx");
-    list.push("tail");
-    doc.commit();
+    const { doc, list } = setupMovableList([{ text: "xxxx" }, "tail"]);
     const before = doc.frontiers();
     list.move(0, 1);
     doc.commit();
@@ -53,9 +110,7 @@ describe("diff and revertTo for containers attached by the range", () => {
     expect(containerIds(diff)).toEqual([list.id]);
 
     // Applied to a replica at the latest version, the child stays intact.
-    const replica = doc.fork();
-    replica.setDetachedEditing(true);
-    replica.applyDiff(diff);
+    const replica = applyDiffOnReplica(doc, diff);
     expect(replica.toJSON()).toEqual({ l: ["xxxx", "tail"] });
 
     doc.revertTo(before);
@@ -175,8 +230,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("applies to a replica that is still at the start version", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const map = doc.getMap("m");
     const child = map.setContainer("s", new LoroMap());
     child.set("a", 1);
@@ -186,37 +240,29 @@ describe("diff and revertTo for containers attached by the range", () => {
     doc.commit();
     const deleted = doc.frontiers();
     const diff = doc.diff(deleted, start);
-    const replica = doc.forkAt(deleted);
-    replica.setDetachedEditing(true);
-    replica.applyDiff(diff);
+    const replica = applyDiffOnReplica(doc, diff, deleted);
     expect(replica.toJSON()).toEqual({ m: { s: { a: 1 } } });
   });
 
   test("applyDiff moves an existing child with one undoable move", () => {
     for (const toEnd of [true, false]) {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
-      const list = doc.getMovableList("l");
-      const text = list.insertContainer(0, new LoroText());
-      text.insert(0, "xxxx");
-      for (let index = 0; index < 5; index += 1) list.push(index);
+      const { doc, list, texts } = setupMovableList(
+        [{ text: "xxxx" }, 0, 1, 2, 3, 4],
+        false,
+      );
+      const text = texts[0]!;
       if (!toEnd) list.move(0, 5);
       doc.commit();
       const before = doc.toJSON();
       const opsBefore = doc.opCount();
       const undo = new UndoManager(doc, { mergeInterval: 0 });
-      doc.applyDiff([
-        [
-          list.id,
-          {
-            type: "list",
-            diff: toEnd
-              ? [{ delete: 1 }, { retain: 5 }, { insert: [`🦜:${text.id}`] }]
-              : [{ insert: [`🦜:${text.id}`] }, { retain: 5 }, { delete: 1 }],
-          },
-        ],
-      ]);
-      doc.commit();
+      applyListDiff(
+        doc,
+        list,
+        toEnd
+          ? [{ delete: 1 }, { retain: 5 }, { insert: [`🦜:${text.id}`] }]
+          : [{ insert: [`🦜:${text.id}`] }, { retain: 5 }, { delete: 1 }],
+      );
       const after = doc.toJSON();
       expect(after).toEqual({
         l: toEnd ? [0, 1, 2, 3, 4, "xxxx"] : ["xxxx", 0, 1, 2, 3, 4],
@@ -231,35 +277,28 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("an applied move merges with a concurrent move like Rust's", () => {
-    const base = new LoroDoc();
-    base.setPeerId(1);
-    const list = base.getMovableList("l");
-    const text = list.insertContainer(0, new LoroText());
-    text.insert(0, "text");
-    for (const value of ["A", "B", "C"]) list.push(value);
-    base.commit();
-    const version = base.oplogVersion();
+    const {
+      doc: base,
+      list,
+      texts,
+    } = setupMovableList([{ text: "text" }, "A", "B", "C"]);
+    const text = texts[0]!;
 
     const mover = base.fork();
     mover.setPeerId(2);
-    mover.applyDiff([
-      [
-        list.id,
-        {
-          type: "list",
-          diff: [{ delete: 1 }, { retain: 3 }, { insert: [`🦜:${text.id}`] }],
-        },
-      ],
+    applyListDiff(mover, list, [
+      { delete: 1 },
+      { retain: 3 },
+      { insert: [`🦜:${text.id}`] },
     ]);
-    mover.commit();
     const concurrent = base.fork();
     concurrent.setPeerId(3);
     concurrent.getMovableList("l").move(3, 0);
     concurrent.commit();
 
     const receiver = base.fork();
-    receiver.import(mover.export({ mode: "update", from: version }));
-    receiver.import(concurrent.export({ mode: "update", from: version }));
+    exchangeUpdates(mover, receiver);
+    exchangeUpdates(concurrent, receiver);
     expect(receiver.toJSON()).toEqual({ l: ["C", "A", "B", "text"] });
   });
 
@@ -274,12 +313,11 @@ describe("diff and revertTo for containers attached by the range", () => {
       },
       (doc) => doc.getTree("tree").delete("0@1"),
     );
-    expect(
-      diff
-        .filter(([id]) => id === "cid:root-tree:Tree")
-        .flatMap(([, value]) => (value as { diff: { action: string }[] }).diff)
-        .map((item) => item.action),
-    ).toEqual(["create", "create", "create"]);
+    expect(treeDiff(diff, "cid:root-tree:Tree").map((item) => item.action)).toEqual([
+      "create",
+      "create",
+      "create",
+    ]);
     const [root] = (doc.toJSON() as { tree: TreeJson[] }).tree;
     expect(root!.children[0]!.meta).toEqual({ k: "v" });
     expect(root!.children[0]!.children[0]!.meta).toEqual({ t: "deep" });
@@ -290,9 +328,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   // shallow retreat that needs is fixed separately (loro-dev/loro#1127), whose
   // shallow-root-map-winner tests cover the combination.
   test("reports a tree move of a node that stays alive as a move", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const tree = doc.getTree("tree");
+    const { doc, tree } = setupTree("tree");
     const moved = tree.createNode();
     const target = tree.createNode();
     moved.data.set("x", "root");
@@ -301,21 +337,14 @@ describe("diff and revertTo for containers attached by the range", () => {
     tree.move(moved.id, target.id);
     doc.commit();
     const diff = doc.diff(root, doc.frontiers());
-    const items = diff.find(([id]) => id === tree.id)![1] as {
-      diff: { action: string }[];
-    };
-    expect(items.diff.map((item) => item.action)).toEqual(["move"]);
-    const replica = doc.forkAt(root);
-    replica.setDetachedEditing(true);
-    replica.applyDiff(diff);
+    expect(treeDiff(diff, tree.id).map((item) => item.action)).toEqual(["move"]);
+    const replica = applyDiffOnReplica(doc, diff, root);
     expect(replica.toJSON()).toEqual(doc.toJSON());
   });
 
   test("revives a parent whose child stayed alive elsewhere without duplicating it", () => {
     for (const withGrandchild of [false, true]) {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
-      const tree = doc.getTree("tree");
+      const { doc, tree } = setupTree("tree");
       const parent = tree.createNode();
       const child = parent.createNode();
       child.data.set("k", "v");
@@ -332,21 +361,17 @@ describe("diff and revertTo for containers attached by the range", () => {
       doc.commit();
 
       const diff = doc.diff(doc.frontiers(), before);
-      const items = diff.find(([id]) => id === tree.id)![1] as {
-        diff: { action: string; target: string }[];
-      };
+      const items = treeDiff(diff, tree.id);
       // As in Rust: the old copy of the child is deleted, then the parent and
       // its subtree are created.
-      expect(items.diff.map((item) => item.action)).toEqual(
+      expect(items.map((item) => item.action)).toEqual(
         withGrandchild
           ? ["delete", "create", "create", "create"]
           : ["delete", "create", "create"],
       );
-      expect(items.diff[0]!.target).toBe(child.id);
+      expect(items[0]!.target).toBe(child.id);
 
-      const replica = doc.fork();
-      replica.setDetachedEditing(true);
-      replica.applyDiff(diff);
+      const replica = applyDiffOnReplica(doc, diff);
       doc.revertTo(before);
       doc.commit();
       for (const result of [doc, replica]) {
@@ -362,9 +387,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("recreates a node moved out of a deleted ancestor", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const tree = doc.getTree("tree");
+    const { doc, tree } = setupTree("tree");
     const parent = tree.createNode();
     const child = parent.createNode();
     child.data.setContainer("text", new LoroText()).insert(0, "hello");
@@ -376,28 +399,22 @@ describe("diff and revertTo for containers attached by the range", () => {
     tree.move(child.id);
     doc.commit();
     const diff = doc.diff(from, doc.frontiers());
-    const treeItems = diff.find(([id]) => id === tree.id)![1] as {
-      diff: { action: string }[];
-    };
-    expect(treeItems.diff.map((item) => item.action)).toEqual(["create"]);
+    expect(treeDiff(diff, tree.id).map((item) => item.action)).toEqual(["create"]);
 
-    const replica = doc.forkAt(from);
-    replica.setDetachedEditing(true);
-    replica.applyDiff(diff);
+    const replica = applyDiffOnReplica(doc, diff, from);
     const [node] = (replica.toJSON() as { tree: TreeJson[] }).tree;
     expect(node!.meta).toEqual({ text: "hello", merge: "keep" });
   });
 
   test("undo reverts several moves of the same element", () => {
     const build = () => {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
-      const list = doc.getMovableList("l");
-      const text = list.insertContainer(0, new LoroText());
-      text.insert(0, "X");
-      for (const value of ["A", "B", "C"]) list.push(value);
-      doc.commit();
-      return { doc, list, text, undo: new UndoManager(doc, { mergeInterval: 0 }) };
+      const { doc, list, texts } = setupMovableList([{ text: "X" }, "A", "B", "C"]);
+      return {
+        doc,
+        list,
+        text: texts[0]!,
+        undo: new UndoManager(doc, { mergeInterval: 0 }),
+      };
     };
     const initial = { l: ["X", "A", "B", "C"] };
     const moves = (
@@ -406,31 +423,18 @@ describe("diff and revertTo for containers attached by the range", () => {
       text: LoroText,
       commitEach: boolean,
     ) => {
-      doc.applyDiff([
-        [
-          list.id,
-          {
-            type: "list",
-            diff: [{ delete: 1 }, { retain: 3 }, { insert: [`🦜:${text.id}`] }],
-          },
-        ],
+      applyListDiff(
+        doc,
+        list,
+        [{ delete: 1 }, { retain: 3 }, { insert: [`🦜:${text.id}`] }],
+        commitEach,
+      );
+      applyListDiff(doc, list, [
+        { retain: 1 },
+        { insert: [`🦜:${text.id}`] },
+        { retain: 2 },
+        { delete: 1 },
       ]);
-      if (commitEach) doc.commit();
-      doc.applyDiff([
-        [
-          list.id,
-          {
-            type: "list",
-            diff: [
-              { retain: 1 },
-              { insert: [`🦜:${text.id}`] },
-              { retain: 2 },
-              { delete: 1 },
-            ],
-          },
-        ],
-      ]);
-      doc.commit();
     };
 
     // Both moves in one undo step.
@@ -460,55 +464,25 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("applies unmerged adjacent delete items", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("l");
-    list.push("X");
-    list.push("Y");
-    const text = list.insertContainer(2, new LoroText());
-    text.insert(0, "T");
-    list.push("tail");
-    doc.commit();
-    doc.applyDiff([
-      [
-        list.id,
-        {
-          type: "list",
-          diff: [
-            { delete: 1 },
-            { delete: 2 },
-            { insert: ["new"] },
-            { retain: 1 },
-            { insert: [`🦜:${text.id}`] },
-          ],
-        },
-      ],
+    const { doc, list, texts } = setupMovableList(["X", "Y", { text: "T" }, "tail"]);
+    applyListDiff(doc, list, [
+      { delete: 1 },
+      { delete: 2 },
+      { insert: ["new"] },
+      { retain: 1 },
+      { insert: [`🦜:${texts[0]!.id}`] },
     ]);
-    doc.commit();
     expect(doc.toJSON()).toEqual({ l: ["new", "tail", "T"] });
   });
 
   test("moves several children out of one deleted range", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("l");
-    const a = list.insertContainer(0, new LoroText());
-    a.insert(0, "A");
-    const b = list.insertContainer(1, new LoroText());
-    b.insert(0, "B");
-    list.push("c");
-    doc.commit();
+    const { doc, list, texts } = setupMovableList([{ text: "A" }, { text: "B" }, "c"]);
+    const [a, b] = [texts[0]!, texts[1]!];
     const opsBefore = doc.opCount();
-    doc.applyDiff([
-      [
-        list.id,
-        {
-          type: "list",
-          diff: [{ delete: 3 }, { insert: [`🦜:${b.id}`, "new", `🦜:${a.id}`] }],
-        },
-      ],
+    applyListDiff(doc, list, [
+      { delete: 3 },
+      { insert: [`🦜:${b.id}`, "new", `🦜:${a.id}`] },
     ]);
-    doc.commit();
     expect(doc.toJSON()).toEqual({ l: ["B", "new", "A"] });
     // Delete "c", move B, insert "new"; A already ends up in place.
     expect(doc.opCount() - opsBefore).toBe(3);
@@ -517,10 +491,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("revives a wide subtree without spreading it into call arguments", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const tree = doc.getTree("t");
-    tree.enableFractionalIndex(0);
+    const { doc, tree } = setupTree("t", true);
     const parent = tree.createNode();
     for (let index = 0; index < 150_000; index += 1) parent.createNode();
     doc.commit();
@@ -528,14 +499,12 @@ describe("diff and revertTo for containers attached by the range", () => {
     tree.delete(parent.id);
     doc.commit();
     const diff = doc.diff(doc.frontiers(), before, true);
-    const items = diff.find(([id]) => id === tree.id)![1] as { diff: unknown[] };
-    expect(items.diff).toHaveLength(150_001);
+    expect(treeDiff(diff, tree.id)).toHaveLength(150_001);
   }, 60_000);
 
   test("undo of a deleted mergeable key keeps the child's identity", () => {
     for (const remoteFirst of [false, true]) {
-      const a = new LoroDoc();
-      a.setPeerId(1);
+      const a = makeDoc(1);
       const text = a.getMap("m").ensureMergeableText("s");
       text.insert(0, "hello");
       a.commit();
@@ -559,13 +528,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("undo replays the tracked move by identity after an excluded move", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("l");
-    list.insertContainer(0, new LoroText()).insert(0, "X");
-    list.push("A");
-    list.push("B");
-    doc.commit();
+    const { doc, list } = setupMovableList([{ text: "X" }, "A", "B"]);
     const undo = new UndoManager(doc, {
       mergeInterval: 0,
       excludeOriginPrefixes: ["system"],
@@ -580,25 +543,13 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("redo restores moves mixed with inserts in their original order", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("l");
-    const a = list.insertContainer(0, new LoroText());
-    a.insert(0, "A");
-    const b = list.insertContainer(1, new LoroText());
-    b.insert(0, "B");
-    doc.commit();
+    const { doc, list, texts } = setupMovableList([{ text: "A" }, { text: "B" }]);
+    const [a, b] = [texts[0]!, texts[1]!];
     const undo = new UndoManager(doc, { mergeInterval: 0 });
-    doc.applyDiff([
-      [
-        list.id,
-        {
-          type: "list",
-          diff: [{ delete: 2 }, { insert: [`🦜:${b.id}`, "new", `🦜:${a.id}`] }],
-        },
-      ],
+    applyListDiff(doc, list, [
+      { delete: 2 },
+      { insert: [`🦜:${b.id}`, "new", `🦜:${a.id}`] },
     ]);
-    doc.commit();
     const applied = doc.toJSON();
     expect(applied).toEqual({ l: ["B", "new", "A"] });
     for (let round = 0; round < 3; round += 1) {
@@ -610,8 +561,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("moves a child of a lazily imported nested list", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const source = makeDoc(1);
     const nested = source
       .getMovableList("outer")
       .insertContainer(0, new LoroMovableList());
@@ -619,29 +569,19 @@ describe("diff and revertTo for containers attached by the range", () => {
     text.insert(0, "hello");
     nested.push("tail");
     source.commit();
-    const doc = new LoroDoc();
-    doc.setPeerId(2);
+    const doc = makeDoc(2);
     doc.import(source.export({ mode: "snapshot" }));
-    doc.applyDiff([
-      [
-        nested.id,
-        {
-          type: "list",
-          diff: [{ delete: 1 }, { retain: 1 }, { insert: [`🦜:${text.id}`] }],
-        },
-      ],
+    applyListDiff(doc, nested, [
+      { delete: 1 },
+      { retain: 1 },
+      { insert: [`🦜:${text.id}`] },
     ]);
-    doc.commit();
     expect(doc.toJSON()).toEqual({ outer: [["tail", "hello"]] });
   });
 
   test("rejects malformed or out-of-bounds list deltas without applying them", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("l");
-    const text = list.insertContainer(0, new LoroText());
-    text.insert(0, "T");
-    list.push("s");
+    const { doc, list, texts } = setupMovableList([{ text: "T" }, "s"], false);
+    const text = texts[0]!;
     doc.getMap("m").set("k", 1);
     doc.commit();
     const before = doc.toJSON();
@@ -663,20 +603,11 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("deletes around a moved child without walking the deleted range", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("l");
-    const text = list.insertContainer(0, new LoroText());
-    text.insert(0, "X");
+    const { doc, list, texts } = setupMovableList([{ text: "X" }], false);
+    const text = texts[0]!;
     for (let index = 0; index < 200_000; index += 1) list.push(index);
     doc.commit();
-    doc.applyDiff([
-      [
-        list.id,
-        { type: "list", diff: [{ delete: 200_001 }, { insert: [`🦜:${text.id}`] }] },
-      ],
-    ]);
-    doc.commit();
+    applyListDiff(doc, list, [{ delete: 200_001 }, { insert: [`🦜:${text.id}`] }]);
     expect(doc.toJSON()).toEqual({ l: ["X"] });
     expect((list.get(0) as LoroText).id).toBe(text.id);
   });
@@ -684,8 +615,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   test("undo restores a mergeable child overwritten by another value", () => {
     const redone: { overwrite: string; matches: boolean }[] = [];
     for (const overwrite of ["scalar", "text"] as const) {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
+      const doc = makeDoc(1);
       const map = doc.getMap("m");
       const child = map.ensureMergeableText("s");
       child.insert(0, "hello");
@@ -712,10 +642,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("revives a deep chain in linear time with exact delete indices", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const tree = doc.getTree("t");
-    tree.enableFractionalIndex(0);
+    const { doc, tree } = setupTree("t", true);
     const root = tree.createNode();
     let node = root;
     for (let depth = 0; depth < 8000; depth += 1) node = node.createNode();
@@ -727,16 +654,12 @@ describe("diff and revertTo for containers attached by the range", () => {
     const diff = doc.diff(doc.frontiers(), before, true);
     // e7415e21 took about 18 ms here; the quadratic walk took about 23 s.
     expect(performance.now() - started).toBeLessThan(5000);
-    const items = diff.find(([id]) => id === tree.id)![1] as { diff: unknown[] };
-    expect(items.diff).toHaveLength(8001);
+    expect(treeDiff(diff, tree.id)).toHaveLength(8001);
   }, 60_000);
 
   test("reports the index at `from` for a moved-in node deleted before recreation", () => {
     for (const depth of [1, 3]) {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
-      const tree = doc.getTree("t");
-      tree.enableFractionalIndex(0);
+      const { doc, tree } = setupTree("t", true);
       const parent = tree.createNode();
       let child = parent.createNode();
       for (let level = 1; level < depth; level += 1) child = child.createNode();
@@ -751,10 +674,7 @@ describe("diff and revertTo for containers attached by the range", () => {
       // Roots at `from`: [child, sibling].
       expect(tree.roots().map((root) => root.id)).toEqual([child.id, sibling.id]);
       const diff = doc.diff(doc.frontiers(), before, true);
-      const items = diff.find(([id]) => id === tree.id)![1] as {
-        diff: { action: string; target: string; oldIndex?: number; oldParent?: string }[];
-      };
-      expect(items.diff[0]).toMatchObject({
+      expect(treeDiff(diff, tree.id)[0]).toMatchObject({
         action: "delete",
         target: child.id,
         oldIndex: 0,
@@ -765,13 +685,12 @@ describe("diff and revertTo for containers attached by the range", () => {
 
   test("undo follows a move's surviving original right neighbour", () => {
     const build = () => {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
-      const list = doc.getMovableList("l");
-      for (const value of ["A", "B", "C", "D"]) {
-        list.insertContainer(list.length, new LoroText()).insert(0, value);
-      }
-      doc.commit();
+      const { doc, list } = setupMovableList([
+        { text: "A" },
+        { text: "B" },
+        { text: "C" },
+        { text: "D" },
+      ]);
       const undo = new UndoManager(doc, {
         mergeInterval: 0,
         excludeOriginPrefixes: ["system"],
@@ -796,8 +715,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("undo keeps only the tracked ranges its stacks can still use", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const map = doc.getMap("m");
     const undo = new UndoManager(doc, {
       mergeInterval: 0,
@@ -821,8 +739,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   test("a commit with an UndoManager does not scan its stacks", () => {
     // Pruning the tracked ranges on every commit used to visit both stacks,
     // so a long session was quadratic (about 19 s here).
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const map = doc.getMap("m");
     const undo = new UndoManager(doc, { mergeInterval: 0, maxUndoSteps: 1e8 });
     const started = performance.now();
@@ -835,11 +752,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("undo keeps the ranges of another peer that a stacked move may meet", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const list = doc.getMovableList("l");
-    for (const value of ["A", "B", "C"]) list.push(value);
-    doc.commit();
+    const { doc, list } = setupMovableList(["A", "B", "C"]);
     const undo = new UndoManager(doc, {
       mergeInterval: 0,
       excludeOriginPrefixes: ["sys"],
@@ -870,10 +783,7 @@ describe("diff and revertTo for containers attached by the range", () => {
 
   test("tree delete indexes follow the order the deletes are applied in", () => {
     for (const newRootIndex of [0, 1]) {
-      const doc = new LoroDoc();
-      doc.setPeerId(1);
-      const tree = doc.getTree("t");
-      tree.enableFractionalIndex(0);
+      const { doc, tree } = setupTree("t", true);
       const parent = tree.createNode();
       const child = parent.createNode();
       child.data.set("k", "v");
@@ -887,12 +797,9 @@ describe("diff and revertTo for containers attached by the range", () => {
       extra.data.set("q", 1);
       doc.commit();
       const diff = doc.diff(doc.frontiers(), target, true);
-      const items = diff.find(([id]) => id === tree.id)![1] as {
-        diff: { action: string; target: string; oldIndex?: number }[];
-      };
       // Same as Rust: the new root first, then the moved-in child.
       expect(
-        items.diff.map((item) =>
+        treeDiff(diff, tree.id).map((item) =>
           item.action === "delete"
             ? `delete ${item.target}@${item.oldIndex}`
             : item.action,
@@ -907,10 +814,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   });
 
   test("recomputes delete indexes for many moved-in nodes in near-linear time", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
-    const tree = doc.getTree("t");
-    tree.enableFractionalIndex(0);
+    const { doc, tree } = setupTree("t", true);
     const parent = tree.createNode();
     const children = Array.from({ length: 4000 }, () => parent.createNode());
     doc.commit();
@@ -923,10 +827,7 @@ describe("diff and revertTo for containers attached by the range", () => {
     const diff = doc.diff(doc.frontiers(), target, true);
     // 784f/cabb took about 3 s here.
     expect(performance.now() - started).toBeLessThan(1500);
-    const items = diff.find(([id]) => id === tree.id)![1] as {
-      diff: { action: string; oldIndex?: number }[];
-    };
-    const deletes = items.diff.filter((item) => item.action === "delete");
+    const deletes = treeDiff(diff, tree.id).filter((item) => item.action === "delete");
     expect(deletes).toHaveLength(4000);
     // Deleted front to back from the root, each one is at index 0 by then.
     expect(deletes.every((item) => item.oldIndex === 0)).toBe(true);
@@ -935,8 +836,7 @@ describe("diff and revertTo for containers attached by the range", () => {
   test("validates a batch against the lengths its earlier entries produce", () => {
     // A list created by the batch starts empty: an invalid delta for it rejects
     // the whole batch before the map entry is written.
-    const created = new LoroDoc();
-    created.setPeerId(1);
+    const created = makeDoc(1);
     const map = created.getMap("m");
     map.set("before", 1);
     created.commit();
@@ -953,8 +853,7 @@ describe("diff and revertTo for containers attached by the range", () => {
     expect(created.toJSON()).toEqual({ m: { before: 1 } });
 
     // Entries for the same list apply in order, each seeing the previous result.
-    const twice = new LoroDoc();
-    twice.setPeerId(1);
+    const twice = makeDoc(1);
     const list = twice.getList("l");
     list.push("a");
     twice.commit();

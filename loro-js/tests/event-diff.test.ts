@@ -3,6 +3,13 @@ import { describe, expect, test } from "vitest";
 import { SequenceEventDiff } from "../src/runtime/event-diff";
 import { LoroDoc } from "../src/runtime";
 import type { Delta, LoroEventBatch } from "../src/runtime/types";
+import {
+  applyListDelta,
+  applyTextDelta,
+  makeDoc,
+  makePeers,
+  xorshift32,
+} from "./support/test-utils";
 
 describe("incremental event diffs", () => {
   test.each([1, 2])("importBatch labels %s blobs like Rust", (count) => {
@@ -10,8 +17,7 @@ describe("incremental event diffs", () => {
     const events: LoroEventBatch[] = [];
     doc.subscribe((event) => events.push(event));
     const blobs = [2, 3].slice(0, count).map((peer) => {
-      const source = new LoroDoc();
-      source.setPeerId(peer);
+      const source = makeDoc(peer);
       source.getMap("remote").set(String(peer), peer);
       return source.export({ mode: "update" });
     });
@@ -25,13 +31,7 @@ describe("incremental event diffs", () => {
     const original = "abcdefghijklmnopqrstuvwxyz";
     const diff = new SequenceEventDiff("text", original.length);
     let current = original;
-    let random = 0x51_7c_c1_b7;
-    const next = (): number => {
-      random ^= random << 13;
-      random ^= random >>> 17;
-      random ^= random << 5;
-      return random >>> 0;
-    };
+    const next = xorshift32(0x51_7c_c1_b7);
 
     for (let step = 0; step < 1_000; step += 1) {
       if (current.length === 0 || (next() & 1) === 0) {
@@ -56,13 +56,7 @@ describe("incremental event diffs", () => {
     const original = Array.from({ length: 32 }, (_, index) => index);
     const diff = new SequenceEventDiff("list", original.length);
     let current: unknown[] = [...original];
-    let random = 0x19_96_03_14;
-    const next = (): number => {
-      random ^= random << 13;
-      random ^= random >>> 17;
-      random ^= random << 5;
-      return random >>> 0;
-    };
+    const next = xorshift32(0x19_96_03_14);
 
     for (let step = 0; step < 1_000; step += 1) {
       if (current.length === 0 || (next() & 1) === 0) {
@@ -80,7 +74,9 @@ describe("incremental event diffs", () => {
 
     const result = diff.toDiff();
     expect(result.type).toBe("list");
-    expect(applyListDelta(original, result.diff as Delta<unknown[]>[])).toEqual(current);
+    expect(
+      applyListDelta<unknown>(original, result.diff as Delta<readonly unknown[]>[]),
+    ).toEqual(current);
   });
 
   test("keeps text formatting as an attributed retain", () => {
@@ -93,36 +89,22 @@ describe("incremental event diffs", () => {
   });
 
   test("emits operation-composed local diffs for every indexed container", () => {
-    const source = new LoroDoc();
-    source.setPeerId(1);
+    const [source, target] = makePeers(1, 2);
+    for (const doc of [source, target]) {
+      doc.getText("text").insert(0, "abcdef");
+      for (const value of ["a", "b", "c"]) {
+        doc.getList("list").push(value);
+        doc.getMovableList("movable").push(value);
+      }
+      doc.getMap("map").set("value", 1);
+      doc.getCounter("counter").increment(2);
+      doc.commit();
+    }
     const text = source.getText("text");
     const list = source.getList("list");
     const movable = source.getMovableList("movable");
     const map = source.getMap("map");
     const counter = source.getCounter("counter");
-    text.insert(0, "abcdef");
-    list.push("a");
-    list.push("b");
-    list.push("c");
-    movable.push("a");
-    movable.push("b");
-    movable.push("c");
-    map.set("value", 1);
-    counter.increment(2);
-    source.commit();
-
-    const target = new LoroDoc();
-    target.setPeerId(2);
-    target.getText("text").insert(0, "abcdef");
-    target.getList("list").push("a");
-    target.getList("list").push("b");
-    target.getList("list").push("c");
-    target.getMovableList("movable").push("a");
-    target.getMovableList("movable").push("b");
-    target.getMovableList("movable").push("c");
-    target.getMap("map").set("value", 1);
-    target.getCounter("counter").increment(2);
-    target.commit();
 
     let batch: LoroEventBatch | undefined;
     source.subscribe((event) => {
@@ -159,8 +141,7 @@ describe("incremental event diffs", () => {
   });
 
   test("records imported concurrent edits at their actual visible positions", () => {
-    const base = new LoroDoc();
-    base.setPeerId(1);
+    const base = makeDoc(1);
     base.getText("text").insert(0, "abcd");
     for (const value of ["a", "b", "c", "d"]) base.getList("list").push(value);
     for (const value of ["a", "b", "c"]) {
@@ -208,8 +189,7 @@ describe("incremental event diffs", () => {
   });
 
   test("emits only directly changed tree nodes", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(1);
+    const doc = makeDoc(1);
     const tree = doc.getTree("tree");
     tree.createNode();
     tree.createNode();
@@ -255,39 +235,3 @@ describe("incremental event diffs", () => {
     });
   });
 });
-
-function applyTextDelta(original: string, delta: readonly Delta<string>[]): string {
-  let cursor = 0;
-  let output = "";
-  for (const operation of delta) {
-    if ("retain" in operation) {
-      output += original.slice(cursor, cursor + operation.retain);
-      cursor += operation.retain;
-    } else if ("delete" in operation) {
-      cursor += operation.delete;
-    } else {
-      output += operation.insert;
-    }
-  }
-  return output + original.slice(cursor);
-}
-
-function applyListDelta(
-  original: readonly unknown[],
-  delta: readonly Delta<unknown[]>[],
-): unknown[] {
-  let cursor = 0;
-  const output: unknown[] = [];
-  for (const operation of delta) {
-    if ("retain" in operation) {
-      output.push(...original.slice(cursor, cursor + operation.retain));
-      cursor += operation.retain;
-    } else if ("delete" in operation) {
-      cursor += operation.delete;
-    } else {
-      output.push(...operation.insert);
-    }
-  }
-  output.push(...original.slice(cursor));
-  return output;
-}

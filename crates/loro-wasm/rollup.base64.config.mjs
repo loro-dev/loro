@@ -2,7 +2,7 @@ import typescript from '@rollup/plugin-typescript';
 import { nodeResolve } from '@rollup/plugin-node-resolve';
 import { wasm } from '@rollup/plugin-wasm';
 
-const base64Config = {
+export default {
     input: {
         'index': 'bundler/index.js',
     },
@@ -19,6 +19,9 @@ const base64Config = {
                 target: 'ES2020',
                 declaration: true,
                 outDir: 'base64',
+                paths: {
+                    'loro-wasm': ['./nodejs/loro_wasm.d.ts'],
+                },
             },
             exclude: ['tests/**/*', 'vite.config.*']
         }),
@@ -29,5 +32,3 @@ const base64Config = {
         }),
     ]
 };
-
-export default [base64Config];

@@ -1,8 +1,10 @@
-use loro::{ExportMode, LoroDoc, UndoManager};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Barrier,
 };
+
+mod common;
+use common::{from_updates, peer, undo_mgr};
 
 #[test]
 fn a_writer_waiting_during_undo_cannot_invalidate_its_plan() {
@@ -12,15 +14,13 @@ fn a_writer_waiting_during_undo_cannot_invalidate_its_plan() {
         .unwrap_or(128);
     let overlapped = AtomicUsize::new(0);
     for _ in 0..rounds {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let list = doc.get_movable_list("list");
         for i in 0..256 {
             list.push(i).unwrap();
         }
         doc.commit();
-        let mut undo = UndoManager::new(&doc);
-        undo.set_merge_interval(0);
+        let mut undo = undo_mgr(&doc);
         // Two moves of one list in one step: undo reads this step's identities by
         // checking out (its inverse is not recorded; context/undo-log.md), which
         // is the window this test covers.
@@ -52,10 +52,7 @@ fn a_writer_waiting_during_undo_cannot_invalidate_its_plan() {
         undo.undo().unwrap();
         list.push(999).unwrap();
         doc.commit();
-        let replica = LoroDoc::new();
-        replica
-            .import(&doc.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        let replica = from_updates(&doc);
         assert_eq!(doc.get_deep_value(), replica.get_deep_value());
     }
     assert!(overlapped.load(Ordering::Relaxed) > 0);

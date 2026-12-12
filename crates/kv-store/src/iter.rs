@@ -30,88 +30,79 @@ impl<T: KvIterator> MergeIterator<T> {
     pub fn new(iters: Vec<T>) -> Self {
         Self { iters }
     }
+
+    fn step<const BACK: bool>(&mut self) -> Option<(Bytes, Bytes)> {
+        let preferred = if BACK {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
+        };
+        let mut best_key = None;
+        let mut best_index = None;
+        let mut has_to_remove = false;
+        for (i, iter) in self.iters.iter_mut().enumerate() {
+            let key = if BACK {
+                iter.peek_next_back_key()
+            } else {
+                iter.peek_next_key()
+            };
+            if let Some(key) = key {
+                match &best_key {
+                    Some(cur) => match key.cmp(cur) {
+                        ord if ord == preferred => {
+                            best_key = Some(key);
+                            best_index = Some(i);
+                        }
+                        std::cmp::Ordering::Equal => {
+                            if BACK {
+                                iter.next_back();
+                            } else {
+                                iter.next();
+                            }
+                        }
+                        _ => {}
+                    },
+                    None => {
+                        best_key = Some(key);
+                        best_index = Some(i);
+                    }
+                }
+            } else {
+                has_to_remove = true;
+            }
+        }
+
+        let ans = best_index.and_then(|idx| {
+            if BACK {
+                self.iters[idx].next_back()
+            } else {
+                self.iters[idx].next()
+            }
+        });
+        if has_to_remove {
+            self.iters.retain(|x| {
+                if BACK {
+                    x.has_next_back()
+                } else {
+                    x.has_next()
+                }
+            });
+        }
+        ans
+    }
 }
 
 impl<T: KvIterator> Iterator for MergeIterator<T> {
     type Item = (Bytes, Bytes);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut min_key = None;
-        let mut min_index = None;
-        let mut has_to_remove = false;
-        for (i, iter) in self.iters.iter_mut().enumerate() {
-            if let Some(key) = iter.peek_next_key() {
-                if let Some(this_min_key) = &min_key {
-                    match key.cmp(this_min_key) {
-                        std::cmp::Ordering::Less => {
-                            min_key = Some(key);
-                            min_index = Some(i);
-                        }
-                        std::cmp::Ordering::Equal => {
-                            // the same key, skip it
-                            iter.next();
-                        }
-                        std::cmp::Ordering::Greater => {}
-                    }
-                } else {
-                    min_key = Some(key);
-                    min_index = Some(i);
-                }
-            } else {
-                has_to_remove = true;
-            }
-        }
-
-        let ans = if let Some(idx) = min_index {
-            self.iters[idx].next()
-        } else {
-            None
-        };
-
-        if has_to_remove {
-            self.iters.retain(|x| x.has_next());
-        }
-        ans
+        self.step::<false>()
     }
 }
 
 impl<T: KvIterator> DoubleEndedIterator for MergeIterator<T> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        let mut max_key = None;
-        let mut max_index = None;
-        let mut has_to_remove = false;
-        for (i, iter) in self.iters.iter_mut().enumerate() {
-            if let Some(key) = iter.peek_next_back_key() {
-                if let Some(this_max_key) = &max_key {
-                    match key.cmp(this_max_key) {
-                        std::cmp::Ordering::Less => {}
-                        std::cmp::Ordering::Equal => {
-                            // the same key, skip it
-                            iter.next_back();
-                        }
-                        std::cmp::Ordering::Greater => {
-                            max_key = Some(key);
-                            max_index = Some(i);
-                        }
-                    }
-                } else {
-                    max_key = Some(key);
-                    max_index = Some(i);
-                }
-            } else {
-                has_to_remove = true;
-            }
-        }
-        let ans = if let Some(idx) = max_index {
-            self.iters[idx].next_back()
-        } else {
-            None
-        };
-
-        if has_to_remove {
-            self.iters.retain(|x| x.has_next_back());
-        }
-        ans
+        self.step::<true>()
     }
 }
 

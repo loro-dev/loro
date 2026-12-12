@@ -52,7 +52,7 @@ fn undo_split_direct_span_transforms_last_inverse_to_latest() {
             .import(&doc.export(ExportMode::all_updates()).unwrap())
             .unwrap();
         // Include a remote edit after the final local span, too. This covers
-        // Either::Left(latest), whereas UndoManager supplies Either::Right.
+        // reading later changes by checkout. UndoManager supplies them directly.
         other
             .get_text("text")
             .insert(0, "Z", PosType::Unicode)

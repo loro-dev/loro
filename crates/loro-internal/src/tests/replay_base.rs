@@ -13,12 +13,41 @@ use crate::loro::ExportMode;
 use crate::oplog::CriticalVersionSearch;
 use crate::{LoroDoc, VersionVector};
 
-use super::exchange;
+use super::{exchange, peer, Lcg};
+use crate::diff_calc::FULL_TRACKER_REBUILD_COUNT;
+
+fn rebuilds() -> u64 {
+    FULL_TRACKER_REBUILD_COUNT.with(|c| c.get())
+}
+
+fn sync_from(dst: &LoroDoc, src: &LoroDoc) {
+    dst.import(&src.export(ExportMode::updates(&dst.oplog_vv())).unwrap())
+        .unwrap();
+}
+
+fn doc_from_snapshot(src: &LoroDoc) -> LoroDoc {
+    let doc = LoroDoc::new_auto_commit();
+    doc.import(&src.export(ExportMode::Snapshot).unwrap())
+        .unwrap();
+    doc
+}
+
+fn assert_checkout_oracle_matches(doc: &LoroDoc, container: &str) {
+    let incremental = doc.get_text(container).get_richtext_value();
+    let head = doc.oplog_frontiers();
+    let before = rebuilds();
+    doc.checkout(&crate::version::Frontiers::default()).unwrap();
+    doc.checkout(&head).unwrap();
+    assert!(
+        rebuilds() > before,
+        "the oracle round-trip must take the rebuild path"
+    );
+    assert_eq!(doc.get_text(container).get_richtext_value(), incremental);
+}
 
 /// Two peers that edit concurrently and fully sync after every round.
 fn criss_cross(rounds: usize) -> (LoroDoc, LoroDoc) {
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     a.get_text("t").insert_unicode(0, "base").unwrap();
     a.commit_then_renew();
     let b = a.fork();
@@ -60,25 +89,9 @@ fn one_concurrent_import(rounds: usize) -> (LoroDoc, VersionVector, VersionVecto
 fn randomized_sync_never_exhausts_the_search_budget() {
     use crate::oplog::CRITICAL_BASE_FALLBACK_COUNT;
 
-    struct Lcg(u64);
-    impl Lcg {
-        fn below(&mut self, n: usize) -> usize {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((self.0 >> 33) as usize) % n
-        }
-    }
     let mut rng = Lcg(0xC0FFEE);
 
-    let docs: Vec<LoroDoc> = (1..=3)
-        .map(|p| {
-            let d = LoroDoc::new_auto_commit();
-            d.set_peer_id(p).unwrap();
-            d
-        })
-        .collect();
+    let docs: Vec<LoroDoc> = (1..=3).map(peer).collect();
     docs[0].get_text("t").insert_unicode(0, "seed").unwrap();
     docs[0].commit_then_renew();
     let all = docs[0].export(ExportMode::all_updates()).unwrap();
@@ -86,15 +99,12 @@ fn randomized_sync_never_exhausts_the_search_budget() {
     docs[2].import(&all).unwrap();
 
     let fallbacks_before = CRITICAL_BASE_FALLBACK_COUNT.with(|c| c.get());
-    let rebuilds_before = crate::diff_calc::FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    let rebuilds_before = rebuilds();
     for _ in 0..600 {
         let i = rng.below(3);
         if rng.below(3) == 0 {
             let j = (i + 1 + rng.below(2)) % 3;
-            let u = docs[i]
-                .export(ExportMode::updates(&docs[j].oplog_vv()))
-                .unwrap();
-            docs[j].import(&u).unwrap();
+            sync_from(&docs[j], &docs[i]);
         } else {
             let t = docs[i].get_text("t");
             let pos = rng.below(t.len_unicode() + 1);
@@ -106,10 +116,7 @@ fn randomized_sync_never_exhausts_the_search_budget() {
         for i in 0..3 {
             for j in 0..3 {
                 if i != j {
-                    let u = docs[i]
-                        .export(ExportMode::updates(&docs[j].oplog_vv()))
-                        .unwrap();
-                    docs[j].import(&u).unwrap();
+                    sync_from(&docs[j], &docs[i]);
                 }
             }
         }
@@ -127,9 +134,9 @@ fn randomized_sync_never_exhausts_the_search_budget() {
         fallbacks, 0,
         "the bounded search fell back to the single-head descent"
     );
-    let rebuilds = crate::diff_calc::FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before;
     assert_eq!(
-        rebuilds, 0,
+        rebuilds() - rebuilds_before,
+        0,
         "randomized concurrent imports must not rebuild the tracker"
     );
 }
@@ -170,12 +177,10 @@ fn fixpoint_returns_the_greatest_cut() {
 
 #[test]
 fn disjoint_histories_have_no_cut_below_the_meet() {
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     a.get_text("t").insert_unicode(0, "aaa").unwrap();
     a.commit_then_renew();
-    let b = LoroDoc::new_auto_commit();
-    b.set_peer_id(2).unwrap();
+    let b = peer(2);
     b.get_text("t").insert_unicode(0, "bbb").unwrap();
     b.commit_then_renew();
 
@@ -214,8 +219,7 @@ fn style_straddle_forks() -> (LoroDoc, LoroDoc, LoroDoc) {
     use crate::version::Frontiers;
     use loro_common::ID;
 
-    let doc1 = LoroDoc::new_auto_commit();
-    doc1.set_peer_id(1).unwrap();
+    let doc1 = peer(1);
     doc1.get_text("r")
         .insert(0, "hello world", PosType::Unicode)
         .unwrap();
@@ -248,27 +252,12 @@ fn style_straddle_forks() -> (LoroDoc, LoroDoc, LoroDoc) {
 #[test]
 fn critical_base_may_cut_between_style_start_and_end() {
     let (doc1, doc2, doc3) = style_straddle_forks();
-    let target = LoroDoc::new_auto_commit();
-    target
-        .import(&doc1.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    target
-        .import(
-            &doc2
-                .export(ExportMode::updates(&target.oplog_vv()))
-                .unwrap(),
-        )
-        .unwrap();
+    let target = doc_from_snapshot(&doc1);
+    sync_from(&target, &doc2);
 
     let before = target.oplog_vv();
     let before_frontiers = target.oplog_frontiers();
-    target
-        .import(
-            &doc3
-                .export(ExportMode::updates(&target.oplog_vv()))
-                .unwrap(),
-        )
-        .unwrap();
+    sync_from(&target, &doc3);
     let after = target.oplog_vv();
     let after_frontiers = target.oplog_frontiers();
 
@@ -292,37 +281,24 @@ fn critical_base_may_cut_between_style_start_and_end() {
 
 #[test]
 fn style_straddling_base_converges_in_every_import_order() {
-    use crate::diff_calc::FULL_TRACKER_REBUILD_COUNT;
-    use crate::version::Frontiers;
-
     let (doc1, doc2, doc3) = style_straddle_forks();
-    let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    let rebuilds_before = rebuilds();
     // a: import 2 then 3. b: import 3 then 2. c: everything in one batch.
-    let a = LoroDoc::new_auto_commit();
-    a.import(&doc1.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    a.import(&doc2.export(ExportMode::updates(&a.oplog_vv())).unwrap())
-        .unwrap();
-    a.import(&doc3.export(ExportMode::updates(&a.oplog_vv())).unwrap())
-        .unwrap();
+    let a = doc_from_snapshot(&doc1);
+    sync_from(&a, &doc2);
+    sync_from(&a, &doc3);
 
-    let b = LoroDoc::new_auto_commit();
-    b.import(&doc1.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
-    b.import(&doc3.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-        .unwrap();
-    b.import(&doc2.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-        .unwrap();
+    let b = doc_from_snapshot(&doc1);
+    sync_from(&b, &doc3);
+    sync_from(&b, &doc2);
 
-    let rebuilds = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before;
     assert_eq!(
-        rebuilds, 0,
+        rebuilds() - rebuilds_before,
+        0,
         "the straddle imports must take the trusted path"
     );
 
-    let c = LoroDoc::new_auto_commit();
-    c.import(&doc1.export(ExportMode::Snapshot).unwrap())
-        .unwrap();
+    let c = doc_from_snapshot(&doc1);
     let all = vec![
         doc2.export(ExportMode::updates(&c.oplog_vv())).unwrap(),
         doc3.export(ExportMode::updates(&c.oplog_vv())).unwrap(),
@@ -343,16 +319,7 @@ fn style_straddling_base_converges_in_every_import_order() {
     // Independent oracle: a checkout round-trip through the empty frontiers
     // forces a full-history rebuild, so the trusted incremental result is
     // compared against the rebuild path — not just against itself.
-    let incremental = a.get_text("r").get_richtext_value();
-    let head = a.oplog_frontiers();
-    let oracle_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
-    a.checkout(&Frontiers::default()).unwrap();
-    a.checkout(&head).unwrap();
-    assert!(
-        FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) > oracle_before,
-        "the oracle round-trip must take the rebuild path"
-    );
-    assert_eq!(a.get_text("r").get_richtext_value(), incremental);
+    assert_checkout_oracle_matches(&a, "r");
 }
 
 /// Continuous two-peer sync with marks: text and styles converge, and the
@@ -361,20 +328,16 @@ fn style_straddling_base_converges_in_every_import_order() {
 #[test]
 fn criss_cross_sync_never_rebuilds_the_text_tracker() {
     use crate::cursor::PosType;
-    use crate::diff_calc::FULL_TRACKER_REBUILD_COUNT;
 
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
-    let b = LoroDoc::new_auto_commit();
-    b.set_peer_id(2).unwrap();
+    let a = peer(1);
+    let b = peer(2);
     a.get_text("r")
         .insert(0, "seed text here", PosType::Unicode)
         .unwrap();
     a.commit_then_renew();
-    b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-        .unwrap();
+    sync_from(&b, &a);
 
-    let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    let rebuilds_before = rebuilds();
     for round in 0..40 {
         for (d, s) in [(&a, "x"), (&b, "y")] {
             let t = d.get_text("r");
@@ -397,23 +360,15 @@ fn criss_cross_sync_never_rebuilds_the_text_tracker() {
         a.get_text("r").get_richtext_value(),
         b.get_text("r").get_richtext_value()
     );
-    let rebuilds = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before;
     assert_eq!(
-        rebuilds, 0,
+        rebuilds() - rebuilds_before,
+        0,
         "concurrent imports must not rebuild the tracker"
     );
 
     // Independent oracle: force one rebuild via a checkout round-trip and
     // compare it against the incrementally maintained state.
-    let incremental = a.get_text("r").get_richtext_value();
-    let head = a.oplog_frontiers();
-    a.checkout(&crate::version::Frontiers::default()).unwrap();
-    a.checkout(&head).unwrap();
-    assert!(
-        FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) > rebuilds_before,
-        "the oracle round-trip must take the rebuild path"
-    );
-    assert_eq!(a.get_text("r").get_richtext_value(), incremental);
+    assert_checkout_oracle_matches(&a, "r");
 }
 
 /// A persisted calculator replays ops the tracker has already applied
@@ -426,11 +381,10 @@ fn criss_cross_sync_never_rebuilds_the_text_tracker() {
 #[test]
 fn persisted_walks_do_not_duplicate_style_entries() {
     use crate::cursor::PosType;
-    use crate::diff_calc::{ContainerDiffCalculator, DiffCalculator, FULL_TRACKER_REBUILD_COUNT};
+    use crate::diff_calc::{ContainerDiffCalculator, DiffCalculator};
     use crate::handler::HandlerTrait;
 
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     a.get_text("t")
         .insert(0, "seed text", PosType::Unicode)
         .unwrap();
@@ -459,14 +413,14 @@ fn persisted_walks_do_not_duplicate_style_entries() {
     let oplog = a.oplog().lock();
     let idx = a.get_text("t").idx();
     let mut calc = DiffCalculator::new(true);
-    let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    let rebuilds_before = rebuilds();
     for w in stops.windows(2) {
         let before = oplog.dag.frontiers_to_vv(&w[0]).unwrap();
         let after = oplog.dag.frontiers_to_vv(&w[1]).unwrap();
         calc.calc_diff_internal(&oplog, &before, &w[0], &after, &w[1], None);
     }
     assert_eq!(
-        FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before,
+        rebuilds() - rebuilds_before,
         0,
         "a forward walk over critical bases must not rebuild (a rebuild would reset the style table and mask the leak)"
     );
@@ -489,7 +443,7 @@ fn persisted_walks_do_not_duplicate_style_entries() {
 /// must be reused by a later re-replay.
 #[test]
 fn straddling_walks_never_duplicate_style_entries() {
-    use crate::diff_calc::{ContainerDiffCalculator, DiffCalculator, FULL_TRACKER_REBUILD_COUNT};
+    use crate::diff_calc::{ContainerDiffCalculator, DiffCalculator};
     use crate::handler::HandlerTrait;
 
     let (doc1, doc2, doc3) = style_straddle_forks();
@@ -502,15 +456,12 @@ fn straddling_walks_never_duplicate_style_entries() {
     doc2.commit_then_renew();
     let target = LoroDoc::new_auto_commit();
     for d in [&doc1, &doc2, &doc3] {
-        target
-            .import(&d.export(ExportMode::updates(&target.oplog_vv())).unwrap())
-            .unwrap();
+        sync_from(&target, d);
     }
     let f0 = doc1.oplog_frontiers();
     let f1 = {
         let t = doc1.fork();
-        t.import(&doc2.export(ExportMode::updates(&t.oplog_vv())).unwrap())
-            .unwrap();
+        sync_from(&t, &doc2);
         t.oplog_frontiers()
     };
     let f2 = target.oplog_frontiers();
@@ -518,7 +469,7 @@ fn straddling_walks_never_duplicate_style_entries() {
     let oplog = target.oplog().lock();
     let idx = target.get_text("r").idx();
     let mut calc = DiffCalculator::new(true);
-    let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    let rebuilds_before = rebuilds();
     // Forward over a base that cuts between StyleStart and StyleEnd (the
     // fallback pushes), forward again (the fallback must reuse), retreat
     // (rebuild replaces the table), forward again (reuse after a rebuild).
@@ -540,7 +491,7 @@ fn straddling_walks_never_duplicate_style_entries() {
         assert_eq!(len, 2, "one entry per mark: the fallback's and the fork's");
     }
     assert_eq!(
-        FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before,
+        rebuilds() - rebuilds_before,
         1,
         "only the retreating step may rebuild"
     );
@@ -550,18 +501,13 @@ fn straddling_walks_never_duplicate_style_entries() {
 /// stops rebuilding once the replay base is certified critical.
 #[test]
 fn criss_cross_sync_never_rebuilds_the_list_tracker() {
-    use crate::diff_calc::FULL_TRACKER_REBUILD_COUNT;
-
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
-    let b = LoroDoc::new_auto_commit();
-    b.set_peer_id(2).unwrap();
+    let a = peer(1);
+    let b = peer(2);
     a.get_list("l").insert(0, "seed").unwrap();
     a.commit_then_renew();
-    b.import(&a.export(ExportMode::updates(&b.oplog_vv())).unwrap())
-        .unwrap();
+    sync_from(&b, &a);
 
-    let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    let rebuilds_before = rebuilds();
     for round in 0..40 {
         for (d, v) in [(&a, "x"), (&b, "y")] {
             d.get_list("l").insert(0, format!("{v}{round}")).unwrap();
@@ -570,9 +516,9 @@ fn criss_cross_sync_never_rebuilds_the_list_tracker() {
         exchange(&a, &b);
     }
     assert_eq!(a.get_deep_value(), b.get_deep_value());
-    let rebuilds = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before;
     assert_eq!(
-        rebuilds, 0,
+        rebuilds() - rebuilds_before,
+        0,
         "concurrent list imports must not rebuild the tracker"
     );
 }
@@ -583,10 +529,8 @@ fn half_synced_walk(
     rounds: usize,
     edit: impl Fn(&LoroDoc, usize),
 ) -> (LoroDoc, Vec<crate::version::Frontiers>) {
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
-    let b = LoroDoc::new_auto_commit();
-    b.set_peer_id(2).unwrap();
+    let a = peer(1);
+    let b = peer(2);
     let mut stops = vec![a.oplog_frontiers()];
     for round in 0..rounds {
         for d in [&a, &b] {
@@ -611,19 +555,19 @@ fn walk_and_measure(
     idx: crate::container::idx::ContainerIdx,
     table_len: impl Fn(&crate::diff_calc::ContainerDiffCalculator) -> usize,
 ) -> usize {
-    use crate::diff_calc::{DiffCalculator, FULL_TRACKER_REBUILD_COUNT};
+    use crate::diff_calc::DiffCalculator;
 
     let len = {
         let oplog = doc.oplog().lock();
         let mut calc = DiffCalculator::new(true);
-        let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+        let rebuilds_before = rebuilds();
         for w in stops.windows(2) {
             let before = oplog.dag.frontiers_to_vv(&w[0]).unwrap();
             let after = oplog.dag.frontiers_to_vv(&w[1]).unwrap();
             calc.calc_diff_internal(&oplog, &before, &w[0], &after, &w[1], None);
         }
         assert_eq!(
-            FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before,
+            rebuilds() - rebuilds_before,
             0,
             "a rebuild would reset the table and mask the growth"
         );
@@ -731,8 +675,7 @@ fn filtered_replay_preserves_full_causal_context() {
     use crate::handler::HandlerTrait;
     use loro_common::ID;
 
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     a.get_map("noise").insert("seed", 0).unwrap();
     a.commit_then_renew();
     let b = a.fork();
@@ -770,11 +713,9 @@ fn filtered_replay_preserves_full_causal_context() {
         .unwrap();
 
     for cold in [false, true] {
-        let restored = LoroDoc::new_auto_commit();
+        let restored;
         let doc = if cold {
-            restored
-                .import(&a.export(ExportMode::Snapshot).unwrap())
-                .unwrap();
+            restored = doc_from_snapshot(&a);
             &restored
         } else {
             &a
@@ -868,8 +809,7 @@ fn filtered_replay_preserves_critical_base_and_checkout_contract() {
 
 #[test]
 fn retreat_target_is_certified_critical() {
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     a.get_list("l").insert(0, "seed").unwrap();
     a.commit_then_renew();
     let target = a.oplog_vv();
@@ -896,14 +836,12 @@ fn retreat_target_is_certified_critical() {
 /// Peer 2's change does not cover peer 1's, so the target is not critical.
 #[test]
 fn retreat_over_concurrent_history_is_not_certified() {
-    let a = LoroDoc::new_auto_commit();
-    a.set_peer_id(1).unwrap();
+    let a = peer(1);
     a.get_list("l").insert(0, "a").unwrap();
     a.commit_then_renew();
     let target = a.oplog_vv();
     let target_frontiers = a.oplog_frontiers();
-    let b = LoroDoc::new_auto_commit();
-    b.set_peer_id(2).unwrap();
+    let b = peer(2);
     b.get_list("l").insert(0, "b").unwrap();
     b.commit_then_renew();
     a.import(&b.export(ExportMode::all_updates()).unwrap())
@@ -927,11 +865,9 @@ fn retreat_over_concurrent_history_is_not_certified() {
 /// The shape of an editor's "convert to paths": many movable lists in one commit.
 #[test]
 fn undo_of_a_commit_that_makes_lists_never_rebuilds_their_trackers() {
-    use crate::diff_calc::FULL_TRACKER_REBUILD_COUNT;
     use crate::{ListHandler, MapHandler, MovableListHandler, UndoManager};
 
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.get_list("history").insert(0, "older").unwrap();
     doc.get_map("root").insert("title", "paths").unwrap();
     doc.commit_then_renew();
@@ -959,13 +895,13 @@ fn undo_of_a_commit_that_makes_lists_never_rebuilds_their_trackers() {
     doc.commit_then_renew();
     let after = doc.get_deep_value();
 
-    let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    let rebuilds_before = rebuilds();
     assert!(undo.undo().unwrap());
     assert_eq!(doc.get_deep_value(), before);
     assert!(undo.redo().unwrap());
     assert_eq!(doc.get_deep_value(), after);
     assert_eq!(
-        FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before,
+        rebuilds() - rebuilds_before,
         0,
         "a retreat to a critical target must not rebuild the list trackers"
     );
@@ -973,11 +909,9 @@ fn undo_of_a_commit_that_makes_lists_never_rebuilds_their_trackers() {
 
 #[test]
 fn retreat_over_a_delete_below_the_base_rebuilds() {
-    use crate::diff_calc::FULL_TRACKER_REBUILD_COUNT;
     use crate::UndoManager;
 
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let list = doc.get_list("l");
     let movable = doc.get_movable_list("m");
     for i in 0..4 {
@@ -995,11 +929,11 @@ fn retreat_over_a_delete_below_the_base_rebuilds() {
     doc.commit_then_renew();
     let after = doc.get_deep_value();
 
-    let rebuilds_before = FULL_TRACKER_REBUILD_COUNT.with(|c| c.get());
+    let rebuilds_before = rebuilds();
     assert!(undo.undo().unwrap());
     assert_eq!(doc.get_deep_value(), before);
     assert!(
-        FULL_TRACKER_REBUILD_COUNT.with(|c| c.get()) - rebuilds_before >= 2,
+        rebuilds() - rebuilds_before >= 2,
         "both trackers deleted below-base content and must be rebuilt"
     );
     assert!(undo.redo().unwrap());
@@ -1010,21 +944,9 @@ fn retreat_over_a_delete_below_the_base_rebuilds() {
 fn randomized_undo_redo_of_list_edits_restores_every_state() {
     use crate::UndoManager;
 
-    struct Lcg(u64);
-    impl Lcg {
-        fn below(&mut self, n: usize) -> usize {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((self.0 >> 33) as usize) % n
-        }
-    }
-
     for seed in 0..8u64 {
         let mut rng = Lcg(seed);
-        let doc = LoroDoc::new_auto_commit();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let list = doc.get_list("l");
         let movable = doc.get_movable_list("m");
         list.insert(0, "seed").unwrap();

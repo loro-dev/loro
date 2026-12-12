@@ -2,6 +2,7 @@ import type { DecodedOperationContent } from "../codec/change-block-codec";
 import type { Id } from "../codec/types";
 import type { LastWriter, TreeNodeRecord } from "./containers";
 import { formatTreeId } from "./ids";
+import { compareWriters } from "./internal";
 import { OrderedIndex } from "./ordered-index";
 
 export type TreeMove = Extract<
@@ -28,7 +29,7 @@ interface Entry {
 export class TreeMoves {
   readonly nodes = new Map<string, Node>();
   readonly #entries = new Map<string, Entry>();
-  readonly #order = new OrderedIndex<Entry>(compareEntries);
+  readonly #order = new OrderedIndex<Entry>((a, b) => compareWriters(a.writer, b.writer));
   readonly #peers = new Map<bigint, OrderedIndex<Entry>>();
   readonly #version = new Map<bigint, number>();
   #lastActive: Entry | undefined;
@@ -60,7 +61,10 @@ export class TreeMoves {
     if (entry.active) return new Set();
     this.#version.set(id.peer, Math.max(this.#version.get(id.peer) ?? 0, id.counter + 1));
     this.#query = undefined;
-    if (this.#lastActive === undefined || compareEntries(this.#lastActive, entry) < 0) {
+    if (
+      this.#lastActive === undefined ||
+      compareWriters(this.#lastActive.writer, entry.writer) < 0
+    ) {
       this.#applyEntry(entry);
       this.#lastActive = entry;
       return new Set([formatTreeId(content.subject)]);
@@ -115,7 +119,9 @@ export class TreeMoves {
         (entry) => entry.id.counter - Math.max(current, target),
       );
       for (const entry of peer.valuesRange(start, end)) {
-        if (first === undefined || compareEntries(entry, first) < 0) first = entry;
+        if (first === undefined || compareWriters(entry.writer, first.writer) < 0) {
+          first = entry;
+        }
       }
     }
     return first;
@@ -197,11 +203,4 @@ export class TreeMoves {
     }
     return false;
   }
-}
-
-function compareEntries(a: Entry, b: Entry): number {
-  return (
-    a.writer.lamport - b.writer.lamport ||
-    (a.writer.peer < b.writer.peer ? -1 : a.writer.peer > b.writer.peer ? 1 : 0)
-  );
 }

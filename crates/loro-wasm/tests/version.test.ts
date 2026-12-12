@@ -6,19 +6,53 @@ import {
   OpId,
   VersionVector,
 } from "../bundler/index";
+import { applyUpdate, makeDoc } from "./helpers";
+
+function expectBlobMeta(
+  bytes: Uint8Array,
+  expected: {
+    mode: "update" | "snapshot";
+    changeNum?: number;
+    endPeer0?: number | undefined;
+    endPeer1?: number;
+    startPeer0Undefined?: boolean;
+  },
+) {
+  const meta = decodeImportBlobMeta(bytes, false);
+  expect(meta.mode).toBe(expected.mode);
+  if (expected.changeNum !== undefined) {
+    expect(meta.changeNum).toBe(expected.changeNum);
+  }
+  if (expected.startPeer0Undefined) {
+    expect(meta.partialStartVersionVector.get("0")).toBeUndefined();
+    expect(meta.partialStartVersionVector.get("1")).toBeFalsy();
+  } else {
+    expect(meta.partialStartVersionVector.get("0")).toBeFalsy();
+  }
+  if ("endPeer0" in expected) {
+    expect(meta.partialEndVersionVector.get("0")).toBe(expected.endPeer0);
+  }
+  if (expected.endPeer1 !== undefined) {
+    expect(meta.partialEndVersionVector.get("1")).toBe(expected.endPeer1);
+  }
+  expect(meta.startTimestamp).toBe(0);
+  if (expected.changeNum !== undefined) {
+    expect(meta.endTimestamp).toBe(0);
+    expect(meta.startFrontiers).toStrictEqual([]);
+  }
+  return meta;
+}
 
 describe("Frontiers", () => {
   it("two clients", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId(0);
+    const doc = makeDoc(0);
     const text = doc.getText("text");
     text.insert(0, "0");
     doc.commit();
 
     const v0 = doc.frontiers();
-    const docB = new LoroDoc();
-    docB.setPeerId(1);
-    docB.import(doc.export({ mode: "update" }));
+    const docB = makeDoc(1);
+    applyUpdate(doc, docB, null);
     expect(docB.cmpWithFrontiers(v0)).toBe(0);
     text.insert(1, "0");
     doc.commit();
@@ -27,22 +61,20 @@ describe("Frontiers", () => {
     textB.insert(0, "0");
     docB.commit();
     expect(docB.cmpWithFrontiers(doc.frontiers())).toBe(-1);
-    docB.import(doc.export({ mode: "update" }));
+    applyUpdate(doc, docB, null);
     expect(docB.cmpWithFrontiers(doc.frontiers())).toBe(1);
-    doc.import(docB.export({ mode: "update" }));
+    applyUpdate(docB, doc, null);
     expect(docB.cmpWithFrontiers(doc.frontiers())).toBe(0);
   });
 
   it("cmp frontiers", () => {
-    const doc1 = new LoroDoc();
-    doc1.setPeerId(1);
-    const doc2 = new LoroDoc();
-    doc2.setPeerId(2n);
+    const doc1 = makeDoc(1);
+    const doc2 = makeDoc(2n);
 
     doc1.getText("text").insert(0, "01234");
-    doc2.import(doc1.export({ mode: "update" }));
+    applyUpdate(doc1, doc2, null);
     doc2.getText("text").insert(0, "56789");
-    doc1.import(doc2.export({ mode: "update" }));
+    applyUpdate(doc2, doc1, null);
     doc1.getText("text").insert(0, "01234");
     doc1.commit();
 
@@ -105,13 +137,11 @@ it("peer id repr should be consistent", () => {
 });
 
 describe("Version", () => {
-  const a = new LoroDoc();
-  a.setPeerId(0n);
-  const b = new LoroDoc();
-  b.setPeerId(1n);
+  const a = makeDoc(0n);
+  const b = makeDoc(1n);
   a.getText("text").insert(0, "ha");
   b.getText("text").insert(0, "yo");
-  a.import(b.export({ mode: "update" }));
+  applyUpdate(b, a, null);
   a.getText("text").insert(0, "k");
   a.commit();
 
@@ -155,84 +185,50 @@ describe("Version", () => {
 });
 
 it("get import blob metadata on outdated-format", () => {
-  const doc0 = new LoroDoc();
-  doc0.setPeerId(0n);
+  const doc0 = makeDoc(0n);
   const text = doc0.getText("text");
   text.insert(0, "0");
   doc0.commit();
-  {
-    const bytes = doc0.export({ mode: "update" });
-    const meta = decodeImportBlobMeta(bytes, false);
-    expect(meta.changeNum).toBe(1);
-    expect(meta.partialStartVersionVector.get("0")).toBeFalsy();
-    expect(meta.partialEndVersionVector.get("0")).toBe(1);
-    expect(meta.startTimestamp).toBe(0);
-    expect(meta.endTimestamp).toBe(0);
-    expect(meta.mode).toBe("update");
-    expect(meta.startFrontiers.length).toBe(0);
-  }
+  expectBlobMeta(doc0.export({ mode: "update" }), {
+    mode: "update",
+    changeNum: 1,
+    endPeer0: 1,
+  });
 
-  const doc1 = new LoroDoc();
-  doc1.setPeerId(1);
+  const doc1 = makeDoc(1);
   doc1.getText("text").insert(0, "123");
-  doc1.import(doc0.export({ mode: "update" }));
-  {
-    const bytes = doc1.export({ mode: "update" });
-    const meta = decodeImportBlobMeta(bytes, false);
-    expect(meta.changeNum).toBe(2);
-    expect(meta.partialStartVersionVector.get("0")).toBeFalsy();
-    expect(meta.partialEndVersionVector.get("0")).toBe(1);
-    expect(meta.partialEndVersionVector.get("1")).toBe(3);
-    expect(meta.startTimestamp).toBe(0);
-    expect(meta.endTimestamp).toBe(0);
-    expect(meta.mode).toBe("update");
-    expect(meta.startFrontiers.length).toBe(0);
-  }
-  {
-    const bytes = doc1.export({ mode: "snapshot" });
-    const meta = decodeImportBlobMeta(bytes, false);
-    expect(meta.changeNum).toBe(2);
-    expect(meta.partialStartVersionVector.get("0")).toBeFalsy();
-    expect(meta.partialEndVersionVector.get("0")).toBe(1);
-    expect(meta.partialEndVersionVector.get("1")).toBe(3);
-    expect(meta.startTimestamp).toBe(0);
-    expect(meta.endTimestamp).toBe(0);
-    expect(meta.mode).toBe("snapshot");
-    expect(meta.startFrontiers.length).toBe(0);
-  }
-  {
-    const bytes = doc1.export({ mode: "update", from: doc0.oplogVersion() });
-    const meta = decodeImportBlobMeta(bytes, false);
-    expect(meta.changeNum).toBe(1);
-    expect(meta.partialStartVersionVector.get("0")).toBeUndefined();
-    expect(meta.partialStartVersionVector.get("1")).toBeFalsy();
-    expect(meta.partialEndVersionVector.get("0")).toBeUndefined();
-    expect(meta.partialEndVersionVector.get("1")).toBe(3);
-    expect(meta.startTimestamp).toBe(0);
-    expect(meta.endTimestamp).toBe(0);
-    expect(meta.mode).toBe("update");
-    expect(meta.startFrontiers).toStrictEqual([]);
-  }
+  applyUpdate(doc0, doc1, null);
+  expectBlobMeta(doc1.export({ mode: "update" }), {
+    mode: "update",
+    changeNum: 2,
+    endPeer0: 1,
+    endPeer1: 3,
+  });
+  expectBlobMeta(doc1.export({ mode: "snapshot" }), {
+    mode: "snapshot",
+    changeNum: 2,
+    endPeer0: 1,
+    endPeer1: 3,
+  });
+  expectBlobMeta(doc1.export({ mode: "update", from: doc0.oplogVersion() }), {
+    mode: "update",
+    changeNum: 1,
+    startPeer0Undefined: true,
+    endPeer0: undefined,
+    endPeer1: 3,
+  });
 });
 
 it("get import blob metadata on new format", () => {
-  const doc = new LoroDoc();
-  doc.setPeerId(0n);
+  const doc = makeDoc(0n);
   const text = doc.getText("text");
   text.insert(0, "01234");
   doc.commit();
-  {
-    const bytes = doc.export({ mode: "snapshot" });
-    const meta = decodeImportBlobMeta(bytes, false);
-    expect(meta.mode).toBe("snapshot");
-    expect(meta.partialStartVersionVector.get("0")).toBeFalsy();
-    expect(meta.partialEndVersionVector.get("0")).toBe(5);
-    expect(meta.startTimestamp).toBe(0);
-  }
-
-  {
-    const bytes = doc.export({ mode: "update" });
-    const meta = decodeImportBlobMeta(bytes, false);
-    expect(meta.mode).toBe("update");
-  }
+  expectBlobMeta(doc.export({ mode: "snapshot" }), {
+    mode: "snapshot",
+    endPeer0: 5,
+  });
+  expectBlobMeta(doc.export({ mode: "update" }), {
+    mode: "update",
+  });
 });

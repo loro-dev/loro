@@ -4,6 +4,7 @@ import { OrderedIndex } from "../src/runtime/ordered-index";
 import { SequenceDeletionIndex } from "../src/runtime/sequence-deletion-index";
 import { SequenceIndex } from "../src/runtime/sequence-index";
 import { TextStyleIndex } from "../src/runtime/text-style-index";
+import { xorshift32 } from "./support/test-utils";
 
 interface TestElement {
   readonly id: { readonly peer: bigint; readonly counter: number };
@@ -11,6 +12,26 @@ interface TestElement {
   deleted: boolean;
   readonly value: string;
 }
+
+function el(
+  counter: number,
+  value = String(counter),
+  peer = 1n,
+  deleted = false,
+): TestElement {
+  return { id: { peer, counter }, deleted, deletedBy: [], value };
+}
+
+function makeElements(
+  length: number,
+  value?: string | ((counter: number) => string),
+): TestElement[] {
+  return Array.from({ length }, (_, counter) =>
+    el(counter, typeof value === "function" ? value(counter) : value),
+  );
+}
+
+const vv = (...entries: [bigint, number][]): Map<bigint, number> => new Map(entries);
 
 describe("runtime indexes", () => {
   test("maintains sequence ranks, metrics, and id lookups", () => {
@@ -20,13 +41,7 @@ describe("runtime indexes", () => {
     }));
     const physical: TestElement[] = [];
     let counter = 0;
-    let random = 0x12_34_56_78;
-    const nextRandom = (): number => {
-      random ^= random << 13;
-      random ^= random >>> 17;
-      random ^= random << 5;
-      return random >>> 0;
-    };
+    const nextRandom = xorshift32(0x12_34_56_78);
     const visible = (): TestElement[] => physical.filter((element) => !element.deleted);
 
     for (let step = 0; step < 2_000; step += 1) {
@@ -35,12 +50,7 @@ describe("runtime indexes", () => {
       if (operation === 0) {
         const position = nextRandom() % (current.length + 1);
         const value = ["a", "文", "🙂", ""][nextRandom() % 4]!;
-        const element: TestElement = {
-          id: { peer: 1n, counter: counter++ },
-          deleted: false,
-          deletedBy: [],
-          value,
-        };
+        const element = el(counter++, value);
         const physicalPosition =
           position === current.length
             ? physical.length
@@ -136,12 +146,9 @@ describe("runtime indexes", () => {
     const sequence = new SequenceIndex<TestElement>();
     sequence.insertAtVisible(
       0,
-      Array.from({ length: 96 }, (_, counter) => ({
-        id: { peer: 1n, counter },
-        deleted: counter % 7 === 0,
-        deletedBy: [],
-        value: String(counter),
-      })),
+      Array.from({ length: 96 }, (_, counter) =>
+        el(counter, String(counter), 1n, counter % 7 === 0),
+      ),
     );
     let visits = 0;
     expect(
@@ -167,21 +174,11 @@ describe("runtime indexes", () => {
       utf16: element.value.length,
       utf8: new TextEncoder().encode(element.value).length,
     }));
-    const original = ["a", "🙂", "b", "c", "d"].map((value, counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value,
-    }));
+    const original = ["a", "🙂", "b", "c", "d"].map((value, counter) =>
+      el(counter, value),
+    );
     sequence.insertAtVisible(0, original);
-    sequence.insertAtVisible(2, [
-      {
-        id: { peer: 2n, counter: 0 },
-        deleted: false,
-        deletedBy: [],
-        value: "X",
-      },
-    ]);
+    sequence.insertAtVisible(2, [el(0, "X", 2n)]);
     sequence.setDeleted(original[3]!, true);
 
     expect(
@@ -242,11 +239,11 @@ describe("runtime indexes", () => {
     expect(styles.metasAt({ peer: 1n, counter: 50 }).get("bold")).toBe(inner);
     // A style applies once its end anchor (the op after its start) is included.
     expect(
-      styles.metasAt({ peer: 1n, counter: 50 }, new Map([[7n, 1]])).get("bold"),
+      styles.metasAt({ peer: 1n, counter: 50 }, vv([7n, 1])).get("bold"),
     ).toBeUndefined();
-    expect(
-      styles.metasAt({ peer: 1n, counter: 50 }, new Map([[7n, 2]])).get("bold"),
-    ).toBe(outer);
+    expect(styles.metasAt({ peer: 1n, counter: 50 }, vv([7n, 2])).get("bold")).toBe(
+      outer,
+    );
     const whole = [{ start: { peer: 1n, counter: 0 }, length: 100 }];
     const middle = [{ start: { peer: 1n, counter: 30 }, length: 20 }];
     expect(styles.everyWinner(middle, "bold", undefined, (meta) => meta === inner)).toBe(
@@ -287,7 +284,7 @@ describe("runtime indexes", () => {
       { start: { peer: 1n, counter: 0 }, length: 25 },
       { start: { peer: 1n, counter: 75 }, length: 25 },
     ]);
-    expect(styles.transitions(whole, "bold", new Map([[7n, 2]]), undefined)).toEqual([
+    expect(styles.transitions(whole, "bold", vv([7n, 2]), undefined)).toEqual([
       {
         run: { start: { peer: 1n, counter: 25 }, length: 50 },
         before: outer,
@@ -321,78 +318,37 @@ describe("runtime indexes", () => {
 
   test("indexes visibility at an earlier causal version", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const elements: TestElement[] = [
-      { id: { peer: 1n, counter: 0 }, deleted: false, deletedBy: [], value: "a" },
-      { id: { peer: 2n, counter: 0 }, deleted: false, deletedBy: [], value: "b" },
-      { id: { peer: 1n, counter: 1 }, deleted: false, deletedBy: [], value: "c" },
-    ];
+    const elements = [el(0, "a"), el(0, "b", 2n), el(1, "c")];
     sequence.insertAtPhysical(0, elements);
     sequence.setDeleted(elements[0]!, true);
     sequence.addDeletion(elements[0]!, { peer: 2n, counter: 1 });
 
-    const beforeConcurrentPeer = sequence.causalView(
-      new Map([
-        [1n, 2],
-        [2n, 0],
-      ]),
-    );
+    const beforeConcurrentPeer = sequence.causalView(vv([1n, 2], [2n, 0]));
     expect(beforeConcurrentPeer.length).toBe(2);
     expect(beforeConcurrentPeer.range(0, 2).map(({ value }) => value)).toEqual([
       "a",
       "c",
     ]);
     expect(beforeConcurrentPeer.at(1)?.value).toBe("c");
-    const mutableVersion = new Map([
-      [1n, 2],
-      [2n, 0],
-    ]);
+    const mutableVersion = vv([1n, 2], [2n, 0]);
     const immutableView = sequence.causalView(mutableVersion);
     mutableVersion.set(2n, 2);
     expect(
       immutableView.range(0, immutableView.length).map(({ value }) => value),
     ).toEqual(["a", "c"]);
-    expect(
-      sequence.causalView(
-        new Map([
-          [1n, 2],
-          [2n, 0],
-        ]),
-      ),
-    ).toBe(beforeConcurrentPeer);
+    expect(sequence.causalView(vv([1n, 2], [2n, 0]))).toBe(beforeConcurrentPeer);
 
-    const withoutPeerOneTail = sequence.causalView(
-      new Map([
-        [1n, 1],
-        [2n, 2],
-      ]),
-    );
+    const withoutPeerOneTail = sequence.causalView(vv([1n, 1], [2n, 2]));
     expect(
       withoutPeerOneTail.range(0, withoutPeerOneTail.length).map(({ value }) => value),
     ).toEqual(["b"]);
-    expect(
-      sequence.causalView(
-        new Map([
-          [1n, 2],
-          [2n, 0],
-        ]),
-      ),
-    ).toBe(beforeConcurrentPeer);
+    expect(sequence.causalView(vv([1n, 2], [2n, 0]))).toBe(beforeConcurrentPeer);
 
-    const latest = sequence.causalView(
-      new Map([
-        [1n, 2],
-        [2n, 2],
-      ]),
-    );
+    const latest = sequence.causalView(vv([1n, 2], [2n, 2]));
     expect(latest.range(0, latest.length).map(({ value }) => value)).toEqual(["b", "c"]);
 
     sequence.moveBefore(elements[2]!, elements[0]);
-    const afterMove = sequence.causalView(
-      new Map([
-        [1n, 2],
-        [2n, 0],
-      ]),
-    );
+    const afterMove = sequence.causalView(vv([1n, 2], [2n, 0]));
     expect(afterMove).not.toBe(beforeConcurrentPeer);
     expect(afterMove.range(0, afterMove.length).map(({ value }) => value)).toEqual([
       "c",
@@ -402,12 +358,7 @@ describe("runtime indexes", () => {
 
   test("packs batch inserts into bounded sequence spans", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const elements = Array.from({ length: 10_000 }, (_, counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value: "x",
-    }));
+    const elements = makeElements(10_000, "x");
     sequence.insertAtPhysical(0, elements);
 
     expect(sequence.spanCount).toBeLessThanOrEqual(Math.ceil(elements.length / 32));
@@ -422,12 +373,7 @@ describe("runtime indexes", () => {
 
   test("skips deleted subtrees when finding visible neighbors", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const elements = Array.from({ length: 10_000 }, (_, counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value: "x",
-    }));
+    const elements = makeElements(10_000, "x");
     sequence.insertAtPhysical(0, elements);
     sequence.deleteIdSpan({ peer: 1n, counter: 1 }, elements.length - 2, {
       peer: 2n,
@@ -442,12 +388,7 @@ describe("runtime indexes", () => {
 
   test("materializes lazy span deletions before restoring or restructuring", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const elements = Array.from({ length: 10_000 }, (_, counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value: String(counter),
-    }));
+    const elements = makeElements(10_000);
     sequence.insertAtPhysical(0, elements);
     sequence.deleteIdSpan({ peer: 1n, counter: 0 }, elements.length, {
       peer: 2n,
@@ -459,12 +400,7 @@ describe("runtime indexes", () => {
     expect(sequence.visibleIndexOf(elements[5_000]!)).toBe(0);
     expect(sequence.atPhysical(4_999)?.deleted).toBe(true);
 
-    const inserted: TestElement = {
-      id: { peer: 3n, counter: 0 },
-      deleted: false,
-      deletedBy: [],
-      value: "inserted",
-    };
+    const inserted = el(0, "inserted", 3n);
     sequence.insertAtPhysical(5_000, [inserted]);
     expect(sequence.visible()).toEqual([inserted, elements[5_000]]);
     expect(sequence.all().filter((element) => !element.deleted)).toEqual([
@@ -475,12 +411,7 @@ describe("runtime indexes", () => {
 
   test("keeps rank and range queries correct after lazy range restoration", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const elements = Array.from({ length: 10_000 }, (_, counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value: String(counter),
-    }));
+    const elements = makeElements(10_000);
     sequence.insertAtPhysical(0, elements);
     const all = [{ start: { peer: 1n, counter: 0 }, length: elements.length }];
     sequence.setIdRunsDeleted(all);
@@ -507,13 +438,7 @@ describe("runtime indexes", () => {
 
   test("deletes id spans while preserving causal delete order", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const elements = Array.from({ length: 96 }, (_, counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value: String(counter),
-    }));
-    sequence.insertAtPhysical(0, elements);
+    sequence.insertAtPhysical(0, makeElements(96));
     sequence.deleteIdSpan({ peer: 1n, counter: 20 }, 50, {
       peer: 2n,
       counter: 100,
@@ -527,33 +452,17 @@ describe("runtime indexes", () => {
     expect(sequence.elementsDeletedBy(2n, 100, 150).map(({ id }) => id.counter)).toEqual(
       Array.from({ length: 50 }, (_, counter) => counter + 20),
     );
-    const halfway = sequence.causalView(
-      new Map([
-        [1n, 96],
-        [2n, 125],
-      ]),
-    );
+    const halfway = sequence.causalView(vv([1n, 96], [2n, 125]));
     expect(halfway.length).toBe(71);
     expect(halfway.range(19, 22).map(({ id }) => id.counter)).toEqual([19, 45, 46]);
 
     const reversed = new SequenceIndex<TestElement>();
-    const reversedElements = Array.from({ length: 8 }, (_, counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value: String(counter),
-    }));
-    reversed.insertAtPhysical(0, reversedElements);
+    reversed.insertAtPhysical(0, makeElements(8));
     reversed.deleteIdSpan({ peer: 1n, counter: 2 }, -4, {
       peer: 2n,
       counter: 10,
     });
-    const partialReverse = reversed.causalView(
-      new Map([
-        [1n, 8],
-        [2n, 12],
-      ]),
-    );
+    const partialReverse = reversed.causalView(vv([1n, 8], [2n, 12]));
     expect(
       partialReverse.range(0, partialReverse.length).map(({ id }) => id.counter),
     ).toEqual([0, 1, 2, 3, 6, 7]);
@@ -561,12 +470,9 @@ describe("runtime indexes", () => {
 
   test("checks scalar and range deletions only on the restored ID runs", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const elements = Array.from({ length: 96 }, (_, counter) => ({
-      id: { peer: counter === 95 ? 4n : 1n, counter: counter === 95 ? 0 : counter },
-      deleted: false,
-      deletedBy: [],
-      value: String(counter),
-    }));
+    const elements = Array.from({ length: 96 }, (_, counter) =>
+      el(counter === 95 ? 0 : counter, String(counter), counter === 95 ? 4n : 1n),
+    );
     sequence.insertAtPhysical(0, elements);
     sequence.deleteIdSpan({ peer: 1n, counter: 0 }, 95, {
       peer: 2n,
@@ -576,42 +482,19 @@ describe("runtime indexes", () => {
     const restored = [{ start: { peer: 1n, counter: 0 }, length: 95 }];
 
     expect(
-      sequence.canShowIdRunsAt(
-        restored,
-        new Map([
-          [1n, 95],
-          [2n, 0],
-          [3n, 1],
-          [4n, 1],
-        ]),
-      ),
+      sequence.canShowIdRunsAt(restored, vv([1n, 95], [2n, 0], [3n, 1], [4n, 1])),
     ).toBe(true);
 
     sequence.addDeletion(elements[0]!, { peer: 3n, counter: 1 });
     expect(
-      sequence.canShowIdRunsAt(
-        restored,
-        new Map([
-          [1n, 95],
-          [2n, 0],
-          [3n, 2],
-          [4n, 1],
-        ]),
-      ),
+      sequence.canShowIdRunsAt(restored, vv([1n, 95], [2n, 0], [3n, 2], [4n, 1])),
     ).toBe(false);
   });
 
   test("coalesces adjacent single-element inserts into bounded spans", () => {
     const sequence = new SequenceIndex<TestElement>();
     for (let counter = 0; counter < 10_000; counter += 1) {
-      sequence.insertAtPhysical(sequence.allLength, [
-        {
-          id: { peer: 1n, counter },
-          deleted: false,
-          deletedBy: [],
-          value: String(counter),
-        },
-      ]);
+      sequence.insertAtPhysical(sequence.allLength, [el(counter)]);
     }
 
     expect(sequence.allLength).toBe(10_000);
@@ -625,29 +508,16 @@ describe("runtime indexes", () => {
 
   test("ranges across an excluded element", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const base = Array.from({ length: 6 }, (_, counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value: String.fromCharCode(97 + counter),
-    }));
-    sequence.insertAtPhysical(0, base);
-    sequence.recordOperationId({ peer: 1n, counter: 6 });
-    sequence.recordOperationId({ peer: 1n, counter: 7 });
-    sequence.recordOperationId({ peer: 1n, counter: 8 });
-    sequence.recordOperationId({ peer: 1n, counter: 9 });
-    sequence.insertAtPhysical(3, [
-      {
-        id: { peer: 1n, counter: 10 },
-        deleted: false,
-        deletedBy: [],
-        value: "X",
-      },
-    ]);
+    sequence.insertAtPhysical(
+      0,
+      makeElements(6, (counter) => String.fromCharCode(97 + counter)),
+    );
+    for (const counter of [6, 7, 8, 9]) sequence.recordOperationId({ peer: 1n, counter });
+    sequence.insertAtPhysical(3, [el(10, "X")]);
     sequence.recordOperationId({ peer: 1n, counter: 11 });
     sequence.recordOperationId({ peer: 1n, counter: 12 });
 
-    const view = sequence.causalView(new Map([[1n, 8]]));
+    const view = sequence.causalView(vv([1n, 8]));
     expect(view.length).toBe(6);
     expect(view.range(2, 4).map(({ value }) => value)).toEqual(["c", "d"]);
     expect(view.idRuns(0, view.length)).toEqual([
@@ -657,40 +527,20 @@ describe("runtime indexes", () => {
 
   test("seeks sparse operation counters without walking numeric gaps", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const first: TestElement = {
-      id: { peer: 1n, counter: 0 },
-      deleted: false,
-      deletedBy: [],
-      value: "a",
-    };
-    const distant: TestElement = {
-      id: { peer: 1n, counter: 1_000_000_000 },
-      deleted: false,
-      deletedBy: [],
-      value: "b",
-    };
+    const first = el(0, "a");
+    const distant = el(1_000_000_000, "b");
     sequence.insertAtPhysical(0, [first, distant]);
     sequence.setDeleted(first, true);
     sequence.addDeletion(first, { peer: 2n, counter: 1_000_000_000 });
 
-    const early = sequence.causalView(
-      new Map([
-        [1n, 1],
-        [2n, 0],
-      ]),
-    );
+    const early = sequence.causalView(vv([1n, 1], [2n, 0]));
     expect(early.range(0, early.length).map(({ value }) => value)).toEqual(["a"]);
     expect(sequence.elementsDeletedBy(2n, 999_999_999, 1_000_000_001)).toEqual([first]);
   });
 
   test("promotes a deletion counter to a set only for one-to-many deletes", () => {
     const sequence = new SequenceIndex<TestElement>();
-    const elements = Array.from({ length: 3 }, (_, counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value: String(counter),
-    }));
+    const elements = makeElements(3);
     sequence.insertAtPhysical(0, elements);
     for (const element of elements.slice(0, 2)) {
       sequence.setDeleted(element, true);
@@ -699,21 +549,9 @@ describe("runtime indexes", () => {
     sequence.addDeletion(elements[0]!, { peer: 3n, counter: 0 });
 
     expect(sequence.elementsDeletedBy(2n, 0, 1)).toEqual(elements.slice(0, 2));
-    const beforeDelete = sequence.causalView(
-      new Map([
-        [1n, 3],
-        [2n, 0],
-        [3n, 0],
-      ]),
-    );
+    const beforeDelete = sequence.causalView(vv([1n, 3], [2n, 0], [3n, 0]));
     expect(beforeDelete.range(0, beforeDelete.length)).toEqual(elements);
-    const afterSecondDelete = sequence.causalView(
-      new Map([
-        [1n, 3],
-        [2n, 0],
-        [3n, 1],
-      ]),
-    );
+    const afterSecondDelete = sequence.causalView(vv([1n, 3], [2n, 0], [3n, 1]));
     expect(afterSecondDelete.range(0, afterSecondDelete.length)).toEqual(
       elements.slice(1),
     );
@@ -722,15 +560,10 @@ describe("runtime indexes", () => {
   test("merges out-of-order counter runs", () => {
     const sequence = new SequenceIndex<TestElement>();
     const counters = [10, 0, 2, 1, 1_000_000_000, 11];
-    const elements = counters.map((counter) => ({
-      id: { peer: 1n, counter },
-      deleted: false,
-      deletedBy: [],
-      value: String(counter),
-    }));
+    const elements = counters.map((counter) => el(counter));
     sequence.insertAtPhysical(0, elements);
 
-    const early = sequence.causalView(new Map([[1n, 2]]));
+    const early = sequence.causalView(vv([1n, 2]));
     expect(early.range(0, early.length).map(({ id }) => id.counter)).toEqual([0, 1]);
 
     for (let index = 0; index < elements.length; index += 1) {

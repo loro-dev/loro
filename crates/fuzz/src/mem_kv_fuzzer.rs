@@ -157,24 +157,7 @@ impl MemKvFuzzer {
                     Bound::Excluded(&keys[*end][..])
                 };
 
-                let kv_scan: Vec<_> = self.kv.scan(start_bound, end_bound).collect();
-                let btree_scan: Vec<_> = self
-                    .btree
-                    .scan(start_bound, end_bound)
-                    .filter(|(_, v)| !v.is_empty())
-                    .collect();
-
-                assert_eq!(kv_scan, btree_scan);
-
-                let kv_scan: Vec<_> = self.kv.scan(start_bound, end_bound).rev().collect();
-                let btree_scan: Vec<_> = self
-                    .btree
-                    .scan(start_bound, end_bound)
-                    .filter(|(_, v)| !v.is_empty())
-                    .rev()
-                    .collect();
-
-                assert_eq!(kv_scan, btree_scan);
+                assert_scan_eq(&self.kv, &self.btree, start_bound, end_bound);
             }
             Action::ExportAndImport => {
                 let exported = self.kv.export_all();
@@ -199,53 +182,36 @@ impl MemKvFuzzer {
     }
 
     fn equal(&self) {
-        let kv_scan: Vec<_> = self.kv.scan(Bound::Unbounded, Bound::Unbounded).collect();
-        let btree_scan: Vec<_> = self
-            .btree
-            .scan(Bound::Unbounded, Bound::Unbounded)
-            .filter(|(_, v)| !v.is_empty())
-            .collect();
-        assert_eq!(kv_scan, btree_scan);
-
-        let kv_scan: Vec<_> = self
-            .kv
-            .scan(Bound::Unbounded, Bound::Unbounded)
-            .rev()
-            .collect();
-        let btree_scan: Vec<_> = self
-            .btree
-            .scan(Bound::Unbounded, Bound::Unbounded)
-            .filter(|(_, v)| !v.is_empty())
-            .rev()
-            .collect();
-
-        assert_eq!(kv_scan, btree_scan);
-
-        let merge_scan: Vec<_> = self
-            .merged_kv
-            .scan(Bound::Unbounded, Bound::Unbounded)
-            .collect();
-        let btree_scan: Vec<_> = self
-            .merged_btree
-            .scan(Bound::Unbounded, Bound::Unbounded)
-            .filter(|(_, v)| !v.is_empty())
-            .collect();
-        assert_eq!(merge_scan, btree_scan);
-
-        let merge_scan: Vec<_> = self
-            .merged_kv
-            .scan(Bound::Unbounded, Bound::Unbounded)
-            .rev()
-            .collect();
-        let btree_scan: Vec<_> = self
-            .merged_btree
-            .scan(Bound::Unbounded, Bound::Unbounded)
-            .filter(|(_, v)| !v.is_empty())
-            .rev()
-            .collect();
-
-        assert_eq!(merge_scan, btree_scan);
+        assert_scan_eq(&self.kv, &self.btree, Bound::Unbounded, Bound::Unbounded);
+        assert_scan_eq(
+            &self.merged_kv,
+            &self.merged_btree,
+            Bound::Unbounded,
+            Bound::Unbounded,
+        );
     }
+}
+
+fn assert_scan_eq(
+    kv: &MemKvStore,
+    btree: &BTreeMap<Bytes, Bytes>,
+    start: Bound<&[u8]>,
+    end: Bound<&[u8]>,
+) {
+    let kv_scan: Vec<_> = kv.scan(start, end).collect();
+    let btree_scan: Vec<_> = btree
+        .scan(start, end)
+        .filter(|(_, v)| !v.is_empty())
+        .collect();
+    assert_eq!(kv_scan, btree_scan);
+
+    let kv_scan: Vec<_> = kv.scan(start, end).rev().collect();
+    let btree_scan: Vec<_> = btree
+        .scan(start, end)
+        .filter(|(_, v)| !v.is_empty())
+        .rev()
+        .collect();
+    assert_eq!(kv_scan, btree_scan);
 }
 
 pub fn test_mem_kv_fuzzer(actions: &mut [Action]) {
@@ -278,67 +244,10 @@ where
     F: Fn(&mut [T]),
     T: Clone + std::fmt::Debug,
 {
-    std::panic::set_hook(Box::new(|_info| {
-        // ignore panic output
-        // println!("{:?}", _info);
-    }));
-    let f_ref: *const _ = &f;
-    let f_ref: usize = f_ref as usize;
-    #[allow(clippy::redundant_clone)]
-    let mut actions_clone = actions.clone();
-    let action_ref: usize = (&mut actions_clone) as *mut _ as usize;
-    #[allow(clippy::blocks_in_conditions)]
-    if std::panic::catch_unwind(|| {
-        // SAFETY: test
-        let f = unsafe { &*(f_ref as *const F) };
-        // SAFETY: test
-        let actions_ref = unsafe { &mut *(action_ref as *mut Vec<T>) };
-        f(actions_ref);
-    })
-    .is_ok()
-    {
-        println!("No Error Found");
-        return;
-    }
-    let mut minified = actions.clone();
-    let mut current_index = minified.len() as i64 - 1;
-    while current_index > 0 {
-        let a = minified.remove(current_index as usize);
-        let f_ref: *const _ = &f;
-        let f_ref: usize = f_ref as usize;
-        let mut actions_clone = minified.clone();
-        let action_ref: usize = (&mut actions_clone) as *mut _ as usize;
-        let mut re = false;
-        #[allow(clippy::blocks_in_conditions)]
-        if std::panic::catch_unwind(|| {
-            // SAFETY: test
-            let f = unsafe { &*(f_ref as *const F) };
-            // SAFETY: test
-            let actions_ref = unsafe { &mut *(action_ref as *mut Vec<T>) };
-            f(actions_ref);
-        })
-        .is_err()
-        {
-            re = true;
-        } else {
-            minified.insert(current_index as usize, a);
-        }
-        println!(
-            "{}/{} {}",
-            actions.len() as i64 - current_index,
-            actions.len(),
-            re
-        );
-        current_index -= 1;
-    }
-
-    println!("{:?}", &minified);
-    println!(
-        "Old Length {}, New Length {}",
-        actions.len(),
-        minified.len()
+    crate::crdt_fuzzer::minify_simple(
+        0,
+        move |_, actions| f(actions),
+        |_, actions| actions.to_vec(),
+        actions,
     );
-    if actions.len() > minified.len() {
-        minify_simple(f, minified);
-    }
 }

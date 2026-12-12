@@ -1,15 +1,10 @@
 //! Undo and redo bring a deleted tree node back with the same id, metadata and
 //! children instead of making a new node (loro-dev/loro#1212, #938 and #1311).
 
-use std::{
-    borrow::Cow,
-    sync::{Arc, Mutex},
-};
+use loro::{LoroDoc, LoroText, LoroValue, TreeID, TreeParentId};
 
-use loro::{
-    event::{Diff, DiffBatch, MapDelta},
-    ExportMode, LoroDoc, LoroText, LoroValue, TreeID, TreeParentId, UndoManager,
-};
+mod common;
+use common::{map_child_text, peer, send, undo_mgr, EventRecorder, TwoPeerUndo};
 
 fn name_of(doc: &LoroDoc, id: TreeID) -> Option<String> {
     let meta = doc.get_tree("t").get_meta(id).ok()?;
@@ -33,8 +28,7 @@ fn nodes_named(doc: &LoroDoc, name: &str) -> Vec<(TreeID, bool)> {
 #[test]
 fn undo_move_with_deleted_parent_keeps_node_id() {
     for into in [true, false] {
-        let doc = LoroDoc::new();
-        doc.set_peer_id(1).unwrap();
+        let doc = peer(1);
         let tree = doc.get_tree("t");
         let p = tree.create(TreeParentId::Root).unwrap();
         tree.get_meta(p).unwrap().insert("name", "P").unwrap();
@@ -60,8 +54,7 @@ fn undo_move_with_deleted_parent_keeps_node_id() {
             doc.commit();
         }
 
-        let mut undo = UndoManager::new(&doc);
-        undo.set_merge_interval(0);
+        let mut undo = undo_mgr(&doc);
         undo.add_exclude_origin_prefix("setup");
         let target = if into {
             TreeParentId::Node(p)
@@ -80,13 +73,8 @@ fn undo_move_with_deleted_parent_keeps_node_id() {
             assert_eq!(nodes_named(&doc, "N"), moved, "into={into}");
         }
         assert!(undo.undo().unwrap());
-        let text = tree.get_meta(n).unwrap().get("text").unwrap();
         assert_eq!(
-            text.into_container()
-                .unwrap()
-                .into_text()
-                .unwrap()
-                .to_string(),
+            map_child_text(&tree.get_meta(n).unwrap(), "text").to_string(),
             "words"
         );
     }
@@ -96,10 +84,8 @@ fn undo_move_with_deleted_parent_keeps_node_id() {
 /// keyed by the node's id.
 #[test]
 fn redo_create_then_edit_keeps_node_id() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
-    let mut undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
+    let doc = peer(1);
+    let mut undo = undo_mgr(&doc);
     undo.add_exclude_origin_prefix("setup");
     let tree = doc.get_tree("tree");
     let root = tree.create(TreeParentId::Root).unwrap();
@@ -132,48 +118,37 @@ fn redo_create_then_edit_keeps_node_id() {
 /// loro-dev/loro#1311: undoing a move of a node that a remote undo deleted.
 #[test]
 fn undo_move_of_remotely_deleted_node_makes_no_empty_node() {
-    let r0 = LoroDoc::new();
-    r0.set_peer_id(1).unwrap();
-    let r1 = LoroDoc::new();
-    r1.set_peer_id(2).unwrap();
-    let mut u0 = UndoManager::new(&r0);
-    u0.set_merge_interval(0);
-    let mut u1 = UndoManager::new(&r1);
-    u1.set_merge_interval(0);
-    let sync = |from: &LoroDoc, to: &LoroDoc| {
-        to.import(&from.export(ExportMode::updates(&to.oplog_vv())).unwrap())
-            .unwrap();
-    };
-    let t0 = r0.get_tree("t");
-    let t1 = r1.get_tree("t");
+    let mut t = TwoPeerUndo::new(1, 2);
+    let t0 = t.a.get_tree("t");
+    let t1 = t.b.get_tree("t");
 
     let a = t0.create(TreeParentId::Root).unwrap();
     t0.get_meta(a).unwrap().insert("name", "A").unwrap();
-    r0.commit();
+    t.a.commit();
     let b = t1.create(TreeParentId::Root).unwrap();
     t1.get_meta(b).unwrap().insert("name", "B").unwrap();
-    r1.commit();
-    sync(&r0, &r1);
+    t.b.commit();
+    send(&t.a, &t.b);
     t1.mov(a, b).unwrap();
-    r1.commit();
+    t.b.commit();
     t1.delete(b).unwrap();
-    r1.commit();
-    assert!(u1.undo().unwrap());
-    assert!(u0.undo().unwrap());
-    sync(&r0, &r1);
-    u1.undo().unwrap();
+    t.b.commit();
+    assert!(t.undo_b());
+    assert!(t.undo_a());
+    send(&t.a, &t.b);
+    t.undo_b();
 
     for id in t1.nodes() {
         if t1.is_node_deleted(&id).unwrap() {
             continue;
         }
-        let name = name_of(&r1, id);
+        let name = name_of(&t.b, id);
         assert!(name.is_some(), "live node {id} has no data");
     }
     assert_eq!(
         t1.get_nodes(true)
             .iter()
-            .filter(|n| name_of(&r1, n.id).as_deref() == Some("A"))
+            .filter(|n| name_of(&t.b, n.id).as_deref() == Some("A"))
             .count(),
         1,
         "A was copied"
@@ -184,8 +159,7 @@ fn undo_move_of_remotely_deleted_node_makes_no_empty_node() {
 /// does: a doc that applies the events ends up with the same state.
 #[test]
 fn undo_event_of_revived_node_carries_its_data() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let tree = doc.get_tree("t");
     let n = tree.create(TreeParentId::Root).unwrap();
     let meta = tree.get_meta(n).unwrap();
@@ -197,53 +171,19 @@ fn undo_event_of_revived_node_carries_its_data() {
     let child = tree.create(n).unwrap();
     tree.get_meta(child).unwrap().insert("name", "C").unwrap();
     doc.commit();
-    let mirror = LoroDoc::new();
-    mirror.set_peer_id(2).unwrap();
-    mirror
-        .import(&doc.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
+    let mirror = peer(2);
+    send(&doc, &mirror);
 
-    let mut undo = UndoManager::new(&doc);
-    undo.set_merge_interval(0);
+    let mut undo = undo_mgr(&doc);
     tree.delete(n).unwrap();
     doc.commit();
-    mirror
-        .import(&doc.export(ExportMode::updates(&mirror.oplog_vv())).unwrap())
-        .unwrap();
+    send(&doc, &mirror);
 
-    let batches: Arc<Mutex<Vec<DiffBatch>>> = Default::default();
-    let sink = batches.clone();
-    let sub = doc.subscribe_root(Arc::new(move |e| {
-        let mut batch = DiffBatch::default();
-        for d in e.events {
-            batch.push(d.target.clone(), owned_diff(d.diff)).unwrap();
-        }
-        sink.lock().unwrap().push(batch);
-    }));
+    let recorder = EventRecorder::subscribe(&doc);
     assert!(undo.undo().unwrap());
     doc.commit();
-    drop(sub);
     assert_eq!(nodes_named(&doc, "N"), vec![(n, false)]);
 
-    for batch in batches.lock().unwrap().drain(..) {
-        mirror.apply_diff(batch).unwrap();
-    }
-    mirror.commit();
+    recorder.drain_to(&mirror);
     assert_eq!(mirror.get_deep_value(), doc.get_deep_value());
-}
-
-fn owned_diff(diff: Diff<'_>) -> Diff<'static> {
-    match diff {
-        Diff::List(l) => Diff::List(l),
-        Diff::Text(t) => Diff::Text(t),
-        Diff::Map(m) => Diff::Map(MapDelta {
-            updated: m
-                .updated
-                .into_iter()
-                .map(|(k, v)| (Cow::Owned(k.into_owned()), v))
-                .collect(),
-        }),
-        Diff::Tree(t) => Diff::Tree(Cow::Owned(t.into_owned())),
-        _ => Diff::Unknown,
-    }
 }

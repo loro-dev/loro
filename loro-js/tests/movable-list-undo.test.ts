@@ -1,24 +1,22 @@
 import { describe, expect, test } from "vitest";
-import * as js from "../src/index";
-import { loadRustReference } from "./support/rust-reference";
+import type * as js from "../src/index";
+import { exchangeUpdates, getRuntimeCases, syncDocs } from "./support/test-utils";
 
-const rust = loadRustReference();
-
-for (const [name, engine] of [
-  ["loro.js", js],
-  ["Rust", rust],
-] as const) {
-  if (engine === undefined) continue;
+for (const [name, engine] of getRuntimeCases()) {
+  const isRust = name === "loro-crdt";
   describe(`${name} MovableList undo identities`, () => {
     const { LoroDoc, UndoManager, LoroText, LoroMovableList, LoroMap } = engine;
+    const doc = (peer: number) => {
+      const created = new LoroDoc();
+      created.setPeerId(peer);
+      return created;
+    };
     const pair = (values: number[]) => {
-      const a = new LoroDoc();
-      a.setPeerId(1);
+      const a = doc(1);
       values.forEach((value, i) => a.getMovableList("list").insert(i, value));
       a.commit();
-      const b = new LoroDoc();
-      b.setPeerId(2);
-      b.import(a.export({ mode: "update" }));
+      const b = doc(2);
+      exchangeUpdates(a, b);
       const undo = new UndoManager(a, { mergeInterval: 0 });
       return {
         a,
@@ -29,8 +27,7 @@ for (const [name, engine] of [
       };
     };
     const sync = (a: js.LoroDoc, b: js.LoroDoc) => {
-      b.import(a.export({ mode: "update" }));
-      a.import(b.export({ mode: "update" }));
+      syncDocs(a, b);
       expect(a.toJSON()).toEqual(b.toJSON());
     };
 
@@ -117,7 +114,7 @@ for (const [name, engine] of [
       sync(a, b);
       // In Rust, B's concurrent move won (peer 2 > peer 1), so A's undo leaves
       // element 0 at index 1; loro.js has not adopted the provenance rule yet.
-      expect(list.toArray()).toEqual(name === "Rust" ? [7, 99, 7] : [99, 7, 7]);
+      expect(list.toArray()).toEqual(isRust ? [7, 99, 7] : [99, 7, 7]);
     });
 
     test.each(["moved", "deleted", "crossed", "inserted"] as const)(
@@ -157,7 +154,7 @@ for (const [name, engine] of [
         if (kind === "move") list.move(0, 2);
         else list.set(0, 9);
         a.commit();
-        b.import(a.export({ mode: "update" }));
+        exchangeUpdates(a, b);
         remote.delete(kind === "move" ? 2 : 0, 1);
         b.commit();
         sync(a, b);
@@ -175,7 +172,7 @@ for (const [name, engine] of [
       const { a, b, undo, list, remote } = pair([7, 7]);
       list.insert(1, 7);
       a.commit();
-      b.import(a.export({ mode: "update" }));
+      exchangeUpdates(a, b);
       remote.move(1, 2);
       b.commit();
       sync(a, b);
@@ -235,7 +232,7 @@ for (const [name, engine] of [
       a.commit();
       b.getMap("remote").set("unrelated", true);
       b.commit();
-      a.import(b.export({ mode: "update" }));
+      exchangeUpdates(b, a);
       list.move(0, 2);
       a.commit();
       undo.groupEnd();
@@ -250,8 +247,7 @@ for (const [name, engine] of [
     test.each(["same-element", "neighbour-move", "neighbour-insert"] as const)(
       "identity replay after an excluded %s matches Rust",
       (kind) => {
-        const a = new LoroDoc();
-        a.setPeerId(1);
+        const a = doc(1);
         const list = a.getMovableList("list");
         const initial = kind === "same-element" ? ["X", "A", "B"] : ["A", "B", "C", "D"];
         for (const value of initial)
@@ -280,8 +276,7 @@ for (const [name, engine] of [
 
     test("move undo after snapshot hydration keeps the original identity", () => {
       const { a } = pair([0, 1, 2]);
-      const restored = new LoroDoc();
-      restored.setPeerId(3);
+      const restored = doc(3);
       restored.import(a.export({ mode: "snapshot" }));
       const undo = new UndoManager(restored, { mergeInterval: 0 });
       const list = restored.getMovableList("list");
@@ -296,8 +291,7 @@ for (const [name, engine] of [
     });
 
     test("a recreated list child keeps aliases for an older insertion undo", () => {
-      const a = new LoroDoc();
-      a.setPeerId(1);
+      const a = doc(1);
       const parent = a.getMovableList("parent");
       const child = parent.insertContainer(0, new LoroMovableList());
       child.insert(0, 0);
@@ -332,11 +326,9 @@ for (const [name, engine] of [
       b.commit();
       sync(a, b);
       undo.undo();
-      const expectedIndex = name === "Rust" ? 1 : 0;
+      const expectedIndex = isRust ? 1 : 0;
       expect((list.get(expectedIndex) as js.LoroText).id).toBe(child.id);
-      expect(list.toJSON()).toEqual(
-        name === "Rust" ? [0, "content", 1] : ["content", 0, 1],
-      );
+      expect(list.toJSON()).toEqual(isRust ? [0, "content", 1] : ["content", 0, 1]);
       sync(a, b);
     });
   });

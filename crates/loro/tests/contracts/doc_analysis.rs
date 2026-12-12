@@ -1,3 +1,4 @@
+use crate::common::{deep_json, peer};
 use std::ops::ControlFlow;
 
 use loro::{
@@ -7,14 +8,9 @@ use loro::{
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
-fn json_value(doc: &LoroDoc) -> serde_json::Value {
-    doc.get_deep_value().to_json_value()
-}
-
 #[test]
 fn doc_analysis_compaction_and_state_correctness_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(101)?;
+    let doc = peer(101);
     doc.set_record_timestamp(true);
     doc.set_change_merge_interval(0);
 
@@ -33,12 +29,12 @@ fn doc_analysis_compaction_and_state_correctness_follow_contract() -> anyhow::Re
     tree.get_meta(root)?.insert("kind", "root")?;
     doc.commit_with(CommitOptions::new().timestamp(20).commit_msg("tree"));
 
-    let nested = list.push_container(LoroMap::new())?;
-    nested.insert("name", "nested")?;
+    list.push_container(LoroMap::new())?
+        .insert("name", "nested")?;
     text.insert(text.len_unicode(), " world")?;
     doc.commit_with(CommitOptions::new().timestamp(30).commit_msg("extend"));
 
-    let before_compact = json_value(&doc);
+    let before_compact = deep_json(&doc);
     let analysis = doc.analyze();
     assert!(!analysis.is_empty());
     assert_eq!(analysis.dropped_len(), 0);
@@ -62,21 +58,19 @@ fn doc_analysis_compaction_and_state_correctness_follow_contract() -> anyhow::Re
 
     doc.check_state_correctness_slow();
     doc.compact_change_store();
-    assert_eq!(json_value(&doc), before_compact);
+    assert_eq!(deep_json(&doc), before_compact);
     doc.check_state_correctness_slow();
 
-    let snapshot = doc.export(ExportMode::Snapshot)?;
-    let imported = LoroDoc::from_snapshot(&snapshot)?;
+    let imported = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
     imported.check_state_correctness_slow();
-    assert_eq!(json_value(&imported), before_compact);
+    assert_eq!(deep_json(&imported), before_compact);
 
     Ok(())
 }
 
 #[test]
 fn checkout_history_cache_and_diff_application_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(102)?;
+    let doc = peer(102);
     doc.set_change_merge_interval(0);
 
     let text = doc.get_text("text");
@@ -95,19 +89,17 @@ fn checkout_history_cache_and_diff_application_follow_contract() -> anyhow::Resu
     map.insert("phase", "two")?;
     doc.commit();
     let v2 = doc.state_frontiers();
-    let expected_v2 = json_value(&doc);
+    let expected_v2 = deep_json(&doc);
 
     let diff_v0_v2 = doc.diff(&v0, &v2)?;
     let replay = LoroDoc::new();
     replay.apply_diff(diff_v0_v2)?;
-    assert_eq!(json_value(&replay), expected_v2);
+    assert_eq!(deep_json(&replay), expected_v2);
 
+    let expected_v1 = json!({"list": ["a"], "map": {"phase": "one"}, "text": "abc"});
     doc.checkout(&v1)?;
     assert!(doc.is_detached());
-    assert_eq!(
-        json_value(&doc),
-        json!({"list": ["a"], "map": {"phase": "one"}, "text": "abc"})
-    );
+    assert_eq!(deep_json(&doc), expected_v1);
     assert!(doc.has_history_cache());
 
     doc.free_history_cache();
@@ -116,21 +108,17 @@ fn checkout_history_cache_and_diff_application_follow_contract() -> anyhow::Resu
 
     doc.try_checkout_to_latest().unwrap();
     assert!(!doc.is_detached());
-    assert_eq!(json_value(&doc), expected_v2);
+    assert_eq!(deep_json(&doc), expected_v2);
 
     doc.revert_to(&v1)?;
-    assert_eq!(
-        json_value(&doc),
-        json!({"list": ["a"], "map": {"phase": "one"}, "text": "abc"})
-    );
+    assert_eq!(deep_json(&doc), expected_v1);
 
     Ok(())
 }
 
 #[test]
 fn change_traversal_exposes_changed_containers_and_id_spans() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(103)?;
+    let doc = peer(103);
     doc.set_change_merge_interval(0);
 
     let root = doc.get_map("root");
@@ -151,8 +139,7 @@ fn change_traversal_exposes_changed_containers_and_id_spans() -> anyhow::Result<
         .expect("single local commit frontier");
     let second_change = doc.get_change(second).expect("second change should exist");
 
-    let list = root.insert_container("items", LoroList::new())?;
-    list.push("a")?;
+    root.insert_container("items", LoroList::new())?.push("a")?;
     doc.commit_with(CommitOptions::new().commit_msg("third"));
     let third = doc
         .state_frontiers()
@@ -207,8 +194,7 @@ fn change_traversal_exposes_changed_containers_and_id_spans() -> anyhow::Result<
 
 #[test]
 fn version_comparison_travel_errors_and_snapshot_mode_contracts() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(106)?;
+    let doc = peer(106);
     doc.set_change_merge_interval(0);
 
     let root = doc.get_map("root");
@@ -243,9 +229,8 @@ fn version_comparison_travel_errors_and_snapshot_mode_contracts() -> anyhow::Res
         Err(ChangeTravelError::TargetIdNotFound(_))
     ));
 
-    let shallow_blob = doc.export(ExportMode::shallow_snapshot(&second))?;
     let shallow = LoroDoc::new();
-    shallow.import(&shallow_blob)?;
+    shallow.import(&doc.export(ExportMode::shallow_snapshot(&second))?)?;
     let shallow_err =
         shallow.travel_change_ancestors(&[first_id], &mut |_| ControlFlow::Continue(()));
     assert!(matches!(
@@ -266,8 +251,7 @@ fn version_comparison_travel_errors_and_snapshot_mode_contracts() -> anyhow::Res
 
 #[test]
 fn shallow_doc_state_check_and_export_boundaries_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(104)?;
+    let doc = peer(104);
     doc.set_change_merge_interval(0);
 
     let text = doc.get_text("text");
@@ -278,21 +262,21 @@ fn shallow_doc_state_check_and_export_boundaries_follow_contract() -> anyhow::Re
     text.insert(text.len_unicode(), "-beta")?;
     doc.get_map("meta").insert("stage", "beta")?;
     doc.commit_with(CommitOptions::new().timestamp(2));
-    let expected_latest = json_value(&doc);
+    let expected_latest = deep_json(&doc);
 
     let shallow_blob = doc.export(ExportMode::shallow_snapshot(&shallow_start))?;
     let shallow = LoroDoc::new();
     shallow.import(&shallow_blob)?;
     assert!(shallow.is_shallow());
     assert_eq!(shallow.shallow_since_frontiers(), shallow_start);
-    assert_eq!(json_value(&shallow), expected_latest);
+    assert_eq!(deep_json(&shallow), expected_latest);
     shallow.check_state_correctness_slow();
 
     let latest_updates = doc.export(ExportMode::updates(&shallow.shallow_since_vv().to_vv()))?;
     let imported = LoroDoc::new();
     imported.import(&shallow_blob)?;
     imported.import(&latest_updates)?;
-    assert_eq!(json_value(&imported), expected_latest);
+    assert_eq!(deep_json(&imported), expected_latest);
 
     Ok(())
 }
@@ -300,8 +284,9 @@ fn shallow_doc_state_check_and_export_boundaries_follow_contract() -> anyhow::Re
 #[test]
 fn path_queries_and_root_values_preserve_container_contracts() -> anyhow::Result<()> {
     let doc = LoroDoc::new();
-    let root = doc.get_map("root");
-    let list = root.insert_container("items", LoroList::new())?;
+    let list = doc
+        .get_map("root")
+        .insert_container("items", LoroList::new())?;
     let child = list.push_container(LoroMap::new())?;
     child.insert("name", "leaf")?;
     let text = child.insert_container("body", LoroText::new())?;
@@ -349,8 +334,7 @@ fn path_queries_and_root_values_preserve_container_contracts() -> anyhow::Result
 
 #[test]
 fn deleted_containers_snapshot_and_compaction_follow_contract() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(108)?;
+    let doc = peer(108);
     doc.set_change_merge_interval(0);
 
     let root = doc.get_map("root");
@@ -361,47 +345,34 @@ fn deleted_containers_snapshot_and_compaction_follow_contract() -> anyhow::Resul
     items.push("two")?;
     doc.commit();
 
-    let body_id = body.id();
-    let items_id = items.id();
-    assert_eq!(
-        doc.get_path_to_container(&body_id)
-            .unwrap()
-            .last()
-            .unwrap()
-            .1,
-        Index::Key("body".into())
-    );
-    assert_eq!(
-        doc.get_path_to_container(&items_id)
-            .unwrap()
-            .last()
-            .unwrap()
-            .1,
-        Index::Key("items".into())
-    );
+    for (id, key) in [(body.id(), "body"), (items.id(), "items")] {
+        assert_eq!(
+            doc.get_path_to_container(&id).unwrap().last().unwrap().1,
+            Index::Key(key.into())
+        );
+    }
 
     root.delete("body")?;
     root.delete("items")?;
     doc.commit();
 
-    let expected = json_value(&doc);
+    let expected = deep_json(&doc);
     assert_eq!(expected, json!({"root": {}}));
     doc.check_state_correctness_slow();
 
-    let snapshot = doc.export(ExportMode::Snapshot)?;
-    let restored = LoroDoc::from_snapshot(&snapshot)?;
-    assert_eq!(json_value(&restored), expected);
+    let restored = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot)?)?;
+    assert_eq!(deep_json(&restored), expected);
     restored.check_state_correctness_slow();
 
     restored.compact_change_store();
-    assert_eq!(json_value(&restored), expected);
+    assert_eq!(deep_json(&restored), expected);
     restored.check_state_correctness_slow();
 
     let shallow = doc.export(ExportMode::state_only(Some(&doc.state_frontiers())))?;
     let shallow_doc = LoroDoc::new();
     shallow_doc.import(&shallow)?;
     assert!(shallow_doc.is_shallow());
-    assert_eq!(json_value(&shallow_doc), expected);
+    assert_eq!(deep_json(&shallow_doc), expected);
 
     Ok(())
 }

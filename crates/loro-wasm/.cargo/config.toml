@@ -1,8 +1,9 @@
 [profile.release]
-lto = true
-opt-level = "s"
+lto = "fat"
+opt-level = "z"
 # Debug info only takes 4KB after gzipped, which is only 1% of the binary size.
 # But it's valuable for debugging.
 debug = true
 codegen-units = 1
 strip = true
+panic = "abort"

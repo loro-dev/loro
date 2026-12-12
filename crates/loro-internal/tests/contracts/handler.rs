@@ -1,13 +1,31 @@
+use crate::common::doc;
 use loro_internal::{
     handler::{Handler, ListHandler, MapHandler, MovableListHandler, TextHandler, TreeHandler},
-    HandlerTrait, LoroDoc, ToJson, TreeID, TreeParentId,
+    HandlerTrait, LoroResult, ToJson, TreeID, TreeParentId,
 };
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
+fn assert_detached_state<H: HandlerTrait>(h: &H) {
+    assert!(!h.is_attached());
+    assert!(h.attached_handler().is_none());
+    assert!(h.doc().is_none());
+    assert!(h.parent().is_none());
+}
+
+fn assert_roundtrip<H: HandlerTrait>(h: &H) {
+    assert!(H::from_handler(h.to_handler()).is_some());
+}
+
+fn clear_all(handlers: impl IntoIterator<Item = Handler>) -> LoroResult<()> {
+    for h in handlers {
+        h.clear()?;
+    }
+    Ok(())
+}
+
 #[test]
-fn detached_handlers_expose_local_values_ids_and_clear_contracts() -> loro_internal::LoroResult<()>
-{
+fn detached_handlers_expose_local_values_ids_and_clear_contracts() -> LoroResult<()> {
     let map = MapHandler::new_detached();
     map.insert("title", "draft")?;
     let text = map.insert_container("body", TextHandler::new_detached())?;
@@ -36,26 +54,11 @@ fn detached_handlers_expose_local_values_ids_and_clear_contracts() -> loro_inter
     assert_eq!(format!("{text:?}"), "TextHandler(Unattached)");
     assert_eq!(format!("{tree:?}"), "TreeHandler Detached");
 
-    assert!(!map.is_attached());
-    assert!(!list.is_attached());
-    assert!(!movable.is_attached());
-    assert!(!text.is_attached());
-    assert!(!tree.is_attached());
-    assert!(map.attached_handler().is_none());
-    assert!(list.attached_handler().is_none());
-    assert!(movable.attached_handler().is_none());
-    assert!(text.attached_handler().is_none());
-    assert!(tree.attached_handler().is_none());
-    assert!(map.doc().is_none());
-    assert!(list.doc().is_none());
-    assert!(movable.doc().is_none());
-    assert!(text.doc().is_none());
-    assert!(tree.doc().is_none());
-    assert!(map.parent().is_none());
-    assert!(list.parent().is_none());
-    assert!(movable.parent().is_none());
-    assert!(text.parent().is_none());
-    assert!(tree.parent().is_none());
+    assert_detached_state(&map);
+    assert_detached_state(&list);
+    assert_detached_state(&movable);
+    assert_detached_state(&text);
+    assert_detached_state(&tree);
 
     assert_eq!(
         map.get_deep_value().to_json_value(),
@@ -82,9 +85,7 @@ fn detached_handlers_expose_local_values_ids_and_clear_contracts() -> loro_inter
         Handler::Text(text.clone()),
         Handler::Tree(tree.clone()),
     ] {
-        assert!(!handler.is_attached());
-        assert!(handler.attached_handler().is_none());
-        assert!(handler.doc().is_none());
+        assert_detached_state(&handler);
         assert!(handler.get_attached().is_none());
         assert_eq!(handler.id().container_type(), handler.kind());
         assert_eq!(handler.c_type(), handler.kind());
@@ -92,20 +93,18 @@ fn detached_handlers_expose_local_values_ids_and_clear_contracts() -> loro_inter
         assert!(!handler.get_value().is_null());
     }
 
-    Handler::Text(text).clear()?;
-    Handler::List(list).clear()?;
-    Handler::MovableList(movable).clear()?;
-    Handler::Tree(tree).clear()?;
-    Handler::Map(map).clear()?;
-
-    Ok(())
+    clear_all([
+        Handler::Text(text),
+        Handler::List(list),
+        Handler::MovableList(movable),
+        Handler::Tree(tree),
+        Handler::Map(map),
+    ])
 }
 
 #[test]
-fn attached_handlers_report_parent_types_and_roundtrip_through_handler_enum(
-) -> loro_internal::LoroResult<()> {
-    let doc = LoroDoc::new_auto_commit();
-    doc.set_peer_id(66)?;
+fn attached_handlers_report_parent_types_and_roundtrip_through_handler_enum() -> LoroResult<()> {
+    let doc = doc(66);
 
     let root = doc.get_map("root");
     root.insert("title", "draft")?;
@@ -137,11 +136,11 @@ fn attached_handlers_report_parent_types_and_roundtrip_through_handler_enum(
     assert!(matches!(tree.parent(), Some(Handler::Map(_))));
     assert!(matches!(meta.parent(), Some(Handler::Tree(_))));
 
-    assert!(<TextHandler as HandlerTrait>::from_handler(text.to_handler()).is_some());
-    assert!(<MapHandler as HandlerTrait>::from_handler(map_under_list.to_handler()).is_some());
-    assert!(<ListHandler as HandlerTrait>::from_handler(list.to_handler()).is_some());
-    assert!(<MovableListHandler as HandlerTrait>::from_handler(movable.to_handler()).is_some());
-    assert!(<TreeHandler as HandlerTrait>::from_handler(tree.to_handler()).is_some());
+    assert_roundtrip(&text);
+    assert_roundtrip(&map_under_list);
+    assert_roundtrip(&list);
+    assert_roundtrip(&movable);
+    assert_roundtrip(&tree);
     assert!(<TreeHandler as HandlerTrait>::from_handler(root.to_handler()).is_none());
 
     for handler in [
@@ -164,11 +163,13 @@ fn attached_handlers_report_parent_types_and_roundtrip_through_handler_enum(
         assert!(!handler.get_deep_value().is_null());
     }
 
-    Handler::Text(text).clear()?;
-    Handler::List(list).clear()?;
-    Handler::MovableList(movable).clear()?;
-    Handler::Tree(tree).clear()?;
-    Handler::Map(root).clear()?;
+    clear_all([
+        Handler::Text(text),
+        Handler::List(list),
+        Handler::MovableList(movable),
+        Handler::Tree(tree),
+        Handler::Map(root),
+    ])?;
     assert_eq!(doc.get_deep_value().to_json_value(), json!({"root": {}}));
 
     assert!(doc

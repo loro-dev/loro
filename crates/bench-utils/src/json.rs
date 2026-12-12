@@ -62,7 +62,7 @@ fn normalize_value(value: &mut LoroValue) {
             }
         }
         LoroValue::Map(m) => {
-            for (_, v) in m.make_mut().iter_mut() {
+            for v in m.make_mut().values_mut() {
                 normalize_value(v);
             }
         }

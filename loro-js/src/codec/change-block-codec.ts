@@ -22,6 +22,15 @@ import {
   encodeChangeValueContent,
 } from "./change-value";
 import { LoroDecodeError, LoroEncodeError, decodeAssert } from "./errors";
+import {
+  I32_MAX,
+  I32_MIN,
+  assertEncodeInt,
+  assertEncodeU64,
+  bigintToIndex,
+  checkedDecodeInt,
+  internIndex,
+} from "./internal";
 import { decodePositionArena, encodePositionArena } from "./position-arena";
 import {
   ContainerType,
@@ -411,27 +420,17 @@ function decodeOperationContent(
     }
     throw new LoroDecodeError("invalid text operation value");
   }
-  if (type === ContainerType.List) {
+  if (type === ContainerType.List || type === ContainerType.MovableList) {
+    const isMovable = type === ContainerType.MovableList;
     if (value.type === "loro-value" && value.value.type === "list") {
-      decodeAssert(property >= 0, "invalid list insertion position");
-      return { type: "list-insert", position: property, values: value.value.value };
-    }
-    if (value.type === "delete-sequence") {
-      const deletion = takeDeletion(context);
+      decodeAssert(
+        property >= 0,
+        isMovable
+          ? "invalid movable-list insertion position"
+          : "invalid list insertion position",
+      );
       return {
-        type: "list-delete",
-        position: property,
-        length: deletion.length,
-        startId: deletion.startId,
-      };
-    }
-    throw new LoroDecodeError("invalid list operation value");
-  }
-  if (type === ContainerType.MovableList) {
-    if (value.type === "loro-value" && value.value.type === "list") {
-      decodeAssert(property >= 0, "invalid movable-list insertion position");
-      return {
-        type: "movable-list-insert",
+        type: isMovable ? "movable-list-insert" : "list-insert",
         position: property,
         values: value.value.value,
       };
@@ -439,13 +438,13 @@ function decodeOperationContent(
     if (value.type === "delete-sequence") {
       const deletion = takeDeletion(context);
       return {
-        type: "movable-list-delete",
+        type: isMovable ? "movable-list-delete" : "list-delete",
         position: property,
         length: deletion.length,
         startId: deletion.startId,
       };
     }
-    if (value.type === "list-move") {
+    if (isMovable && value.type === "list-move") {
       decodeAssert(property >= 0, "invalid movable-list destination");
       return {
         type: "movable-list-move",
@@ -463,7 +462,7 @@ function decodeOperationContent(
         },
       };
     }
-    if (value.type === "list-set") {
+    if (isMovable && value.type === "list-set") {
       return {
         type: "movable-list-set",
         elementId: {
@@ -479,7 +478,9 @@ function decodeOperationContent(
         value: value.value,
       };
     }
-    throw new LoroDecodeError("invalid movable-list operation value");
+    throw new LoroDecodeError(
+      isMovable ? "invalid movable-list operation value" : "invalid list operation value",
+    );
   }
   if (type === ContainerType.Tree) {
     if (value.type !== "raw-tree-move") {
@@ -547,6 +548,8 @@ function encodeOperationContent(
         value: { type: "string", value: content.value },
       };
     case "text-delete":
+    case "list-delete":
+    case "movable-list-delete":
       registerDeletion(deletions, tables, content.startId, content.length);
       return { property: content.position, value: { type: "delete-sequence" } };
     case "text-mark": {
@@ -568,21 +571,11 @@ function encodeOperationContent(
     case "text-mark-end":
       return { property: 0, value: { type: "null" } };
     case "list-insert":
-      return {
-        property: assertNonnegativePosition(content.position),
-        value: { type: "loro-value", value: { type: "list", value: content.values } },
-      };
-    case "list-delete":
-      registerDeletion(deletions, tables, content.startId, content.length);
-      return { property: content.position, value: { type: "delete-sequence" } };
     case "movable-list-insert":
       return {
         property: assertNonnegativePosition(content.position),
         value: { type: "loro-value", value: { type: "list", value: content.values } },
       };
-    case "movable-list-delete":
-      registerDeletion(deletions, tables, content.startId, content.length);
-      return { property: content.position, value: { type: "delete-sequence" } };
     case "movable-list-move":
       return {
         property: assertNonnegativePosition(content.to),
@@ -699,28 +692,14 @@ function initializeTables(block: DecodedChangeBlock): MutableTables {
 }
 
 function registerPeer(tables: MutableTables, peer: bigint): number {
-  const current = tables.peerIndices.get(peer);
-  if (current !== undefined) {
-    return current;
+  if (!tables.peerIndices.has(peer)) {
+    assertEncodeU64(peer, "peer ID");
   }
-  if (peer < 0n || peer > 0xffff_ffff_ffff_ffffn) {
-    throw new LoroEncodeError(`peer ID is out of range: ${peer}`);
-  }
-  const index = tables.peers.length;
-  tables.peers.push(peer);
-  tables.peerIndices.set(peer, index);
-  return index;
+  return internIndex(tables.peers, tables.peerIndices, peer);
 }
 
 function registerKey(tables: MutableTables, key: string): number {
-  const current = tables.keyIndices.get(key);
-  if (current !== undefined) {
-    return current;
-  }
-  const index = tables.keys.length;
-  tables.keys.push(key);
-  tables.keyIndices.set(key, index);
-  return index;
+  return internIndex(tables.keys, tables.keyIndices, key);
 }
 
 function registerContainer(tables: MutableTables, container: ContainerId): number {
@@ -751,40 +730,20 @@ function getIndex<T>(values: readonly T[], index: number, label: string): T {
   return values[index]!;
 }
 
-function bigintToIndex(value: bigint, max: number, label: string): number {
-  decodeAssert(
-    max >= 0 && value >= 0n && value <= BigInt(max),
-    `${label} is out of range`,
-  );
-  return Number(value);
-}
-
 function assertNonnegativePosition(value: number): number {
-  if (!Number.isSafeInteger(value) || value < 0 || value > 0x7fff_ffff) {
-    throw new LoroEncodeError(`position is out of range: ${value}`);
-  }
-  return value;
+  return assertEncodeInt(value, 0, I32_MAX, "position");
 }
 
 function assertOperationLength(value: number): void {
-  if (!Number.isSafeInteger(value) || value <= 0 || value > 0x7fff_ffff) {
-    throw new LoroEncodeError(`operation length is out of range: ${value}`);
-  }
+  assertEncodeInt(value, 1, I32_MAX, "operation length");
 }
 
 function checkedCounter(value: number): number {
-  decodeAssert(
-    Number.isSafeInteger(value) && value >= -0x8000_0000 && value <= 0x7fff_ffff,
-    "operation counter overflow",
-  );
-  return value;
+  return checkedDecodeInt(value, I32_MIN, I32_MAX, "operation counter overflow");
 }
 
 function checkedEncodeCounter(value: number): number {
-  if (!Number.isSafeInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff) {
-    throw new LoroEncodeError(`operation counter is out of range: ${value}`);
-  }
-  return value;
+  return assertEncodeInt(value, I32_MIN, I32_MAX, "operation counter");
 }
 
 function idsEqual(left: Id, right: Id): boolean {

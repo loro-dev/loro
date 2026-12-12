@@ -61,20 +61,6 @@ impl LoroDoc {
                 Ok::<_, LoroEncodeError>(snapshot)
             })
             .map_err(LoroError::from)?;
-        let doc = LoroDoc::new();
-        doc.set_memory_budget(self.memory_budget());
-        doc.set_config(&self.config);
-        doc.with_barrier(|| {
-            crate::encoding::fast_snapshot::decode_snapshot_inner(
-                snapshot,
-                &doc,
-                Default::default(),
-            )
-        })?;
-        if self.auto_commit.load(std::sync::atomic::Ordering::Relaxed) {
-            doc.start_auto_commit();
-        }
-        self.copy_tree_fractional_index_settings_to(&doc);
-        Ok(doc)
+        self.fork_from_snapshot(snapshot)
     }
 }

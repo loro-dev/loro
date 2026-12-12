@@ -66,7 +66,7 @@ map of every tree `Create` as kept (`KeptChange`, see
 the full state. The undo manager transforms its steps against the actual
 change (`ContainerDiff::change`), so the re-sent text no longer shifts a
 local step's positions (loro-dev/loro#1310). Checkout diffs that are
-applied to the same doc as new ops (`revert_to`, undo; `record_changes_only`)
+applied to the same doc as new ops (`revert_to`, undo; `Recording::changes_only`)
 mark those maps as kept as well: the node is moved back with the state it has,
 so only what changed between the two versions is applied to it
 ([undo-tree-revive.md](undo-tree-revive.md)).

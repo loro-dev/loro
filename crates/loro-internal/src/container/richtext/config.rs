@@ -1,5 +1,5 @@
+use loro_common::FxHashMap;
 use loro_common::InternalString;
-use rustc_hash::FxHashMap;
 
 use super::{ExpandType, TextStyleInfoFlag};
 
@@ -50,61 +50,22 @@ impl StyleConfigMap {
     }
 
     pub fn default_rich_text_config() -> Self {
-        let mut map = Self {
-            map: FxHashMap::default(),
+        const DEFAULTS: [(&str, ExpandType); 7] = [
+            ("bold", ExpandType::After),
+            ("italic", ExpandType::After),
+            ("underline", ExpandType::After),
+            ("link", ExpandType::None),
+            ("highlight", ExpandType::None),
+            ("comment", ExpandType::None),
+            ("code", ExpandType::None),
+        ];
+        Self {
+            map: DEFAULTS
+                .into_iter()
+                .map(|(k, expand)| (k.into(), StyleConfig { expand }))
+                .collect(),
             default_style: None,
-        };
-
-        map.map.insert(
-            "bold".into(),
-            StyleConfig {
-                expand: ExpandType::After,
-            },
-        );
-
-        map.map.insert(
-            "italic".into(),
-            StyleConfig {
-                expand: ExpandType::After,
-            },
-        );
-
-        map.map.insert(
-            "underline".into(),
-            StyleConfig {
-                expand: ExpandType::After,
-            },
-        );
-
-        map.map.insert(
-            "link".into(),
-            StyleConfig {
-                expand: ExpandType::None,
-            },
-        );
-
-        map.map.insert(
-            "highlight".into(),
-            StyleConfig {
-                expand: ExpandType::None,
-            },
-        );
-
-        map.map.insert(
-            "comment".into(),
-            StyleConfig {
-                expand: ExpandType::None,
-            },
-        );
-
-        map.map.insert(
-            "code".into(),
-            StyleConfig {
-                expand: ExpandType::None,
-            },
-        );
-
-        map
+        }
     }
 }
 

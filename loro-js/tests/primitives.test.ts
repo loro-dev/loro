@@ -14,41 +14,37 @@ import {
   writeUleb128,
   xxhash32,
 } from "../src/codec/index";
+import { xorshift32 } from "./support/test-utils";
+
+const encoder = new TextEncoder();
 
 describe("xxHash32", () => {
   test.each([
     [new Uint8Array(), 0, 0x02cc_5d05],
-    [new TextEncoder().encode("a"), 0, 0x550d_7456],
-    [new TextEncoder().encode("abc"), 0, 0x32d1_53ff],
-    [new TextEncoder().encode("message digest"), 0, 0x7c94_8494],
-    [new TextEncoder().encode("abc"), LORO_XXHASH_SEED, 0xa5f8_7ea0],
+    [encoder.encode("a"), 0, 0x550d_7456],
+    [encoder.encode("abc"), 0, 0x32d1_53ff],
+    [encoder.encode("message digest"), 0, 0x7c94_8494],
+    [encoder.encode("abc"), LORO_XXHASH_SEED, 0xa5f8_7ea0],
   ])("matches the reference vector", (input, seed, expected) => {
     expect(xxhash32(input, seed)).toBe(expected);
   });
 });
 
 describe("LEB128", () => {
-  test.each([0n, 1n, 127n, 128n, 0xffff_ffffn, 0xffff_ffff_ffff_ffffn])(
-    "round trips unsigned %s",
-    (value) => {
-      const writer = new ByteWriter();
-      writeUleb128(writer, value);
-      const reader = new ByteReader(writer.toUint8Array());
-      expect(readUleb128(reader)).toBe(value);
-      expect(reader.remaining).toBe(0);
-    },
-  );
-
-  test.each([-0x8000_0000_0000_0000n, -65n, -1n, 0n, 63n, 64n, 0x7fff_ffff_ffff_ffffn])(
-    "round trips signed %s",
-    (value) => {
-      const writer = new ByteWriter();
-      writeSleb128(writer, value);
-      const reader = new ByteReader(writer.toUint8Array());
-      expect(readSleb128(reader)).toBe(value);
-      expect(reader.remaining).toBe(0);
-    },
-  );
+  test.each([
+    ...[0n, 1n, 127n, 128n, 0xffff_ffffn, 0xffff_ffff_ffff_ffffn].map(
+      (value) => ["unsigned", value, writeUleb128, readUleb128] as const,
+    ),
+    ...[-0x8000_0000_0000_0000n, -65n, -1n, 0n, 63n, 64n, 0x7fff_ffff_ffff_ffffn].map(
+      (value) => ["signed", value, writeSleb128, readSleb128] as const,
+    ),
+  ])("round trips %s %s", (_kind, value, write, read) => {
+    const writer = new ByteWriter();
+    write(writer, value);
+    const reader = new ByteReader(writer.toUint8Array());
+    expect(read(reader)).toBe(value);
+    expect(reader.remaining).toBe(0);
+  });
 
   test("uses signed LEB128 rather than postcard zigzag", () => {
     const writer = new ByteWriter();
@@ -101,12 +97,9 @@ describe("SLEB128 fast paths", () => {
         values.push((1n << bits) + delta, -(1n << bits) + delta);
       }
     }
-    let state = 0x2545f491;
+    const next = xorshift32(0x2545f491);
     for (let index = 0; index < 5000; index += 1) {
-      state ^= state << 13;
-      state ^= state >>> 17;
-      state ^= state << 5;
-      values.push(BigInt(state) * BigInt(index + 1));
+      values.push(BigInt(next() | 0) * BigInt(index + 1));
     }
     const numberMismatches: bigint[] = [];
     for (const value of values) {

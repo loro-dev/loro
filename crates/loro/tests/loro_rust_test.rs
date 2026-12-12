@@ -18,7 +18,7 @@ use loro::{
     event::{Diff, DiffBatch, ListDiffItem},
     loro_value, CommitOptions, ContainerID, ContainerTrait, ContainerType, ExportMode, Frontiers,
     FrontiersNotIncluded, IdSpan, Index, LoroDoc, LoroError, LoroList, LoroMap, LoroMapValue,
-    LoroStringValue, LoroText, LoroValue, ToJson, TreeParentId,
+    LoroStringValue, LoroText, LoroValue, Subscription, ToJson, TreeID, TreeParentId,
 };
 use loro_internal::{
     encoding::EncodedBlobMode, fx_map, handler::TextDelta, id::ID, version_range, vv, LoroResult,
@@ -27,11 +27,145 @@ use rand::{Rng, SeedableRng};
 use serde_json::json;
 use tracing::trace_span;
 
+mod common;
 mod integration_test;
+use common::{deep_json, from_shallow, from_snapshot, from_updates, peer, send, sync as sync_docs};
 
 #[ctor::ctor]
 fn init() {
     dev_utils::setup_test_log();
+}
+
+fn subscribe_text_mirror(doc: &LoroDoc, text: &LoroText, target: LoroText) -> Subscription {
+    doc.subscribe(
+        &text.id(),
+        Arc::new(move |x| {
+            for event in x.events {
+                let Some(delta) = event.diff.as_text() else {
+                    continue;
+                };
+                target.apply_delta(delta).unwrap();
+            }
+        }),
+    )
+}
+
+fn doc_shallow_since(doc: &LoroDoc, id: ID) -> LoroDoc {
+    let bytes = doc.export(ExportMode::shallow_snapshot_since(id)).unwrap();
+    let shallow = LoroDoc::new();
+    shallow.import(&bytes).unwrap();
+    shallow
+}
+
+fn assert_outdated_import_rejected(doc: &LoroDoc, bytes: &[u8]) {
+    let vv_before = doc.oplog_vv();
+    let state_before = doc.get_deep_value();
+    let err = doc.import(bytes).unwrap_err();
+    assert_eq!(err, LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
+    assert_eq!(doc.oplog_vv(), vv_before);
+    assert_eq!(doc.get_deep_value(), state_before);
+}
+
+fn assert_checkout_before_shallow_root(doc: &LoroDoc, peer_id: u64, counter: i32) {
+    let err = doc.checkout(&ID::new(peer_id, counter).into()).unwrap_err();
+    assert_eq!(err, LoroError::SwitchToVersionBeforeShallowRoot);
+}
+
+fn shallow_tree_two_children() -> LoroValue {
+    loro_value!([
+        {
+            "parent": null,
+            "meta": {},
+            "id": "0@0",
+            "index": 0,
+            "children": [
+                {
+                    "parent": "0@0",
+                    "meta": {},
+                    "id": "1@0",
+                    "index": 0,
+                    "children": [],
+                    "fractional_index": "80",
+                },
+                {
+                    "parent": "0@0",
+                    "meta": {},
+                    "id": "3@0",
+                    "index": 1,
+                    "children": [],
+                    "fractional_index": "8180",
+                },
+            ],
+            "fractional_index": "80",
+        }
+    ])
+}
+
+fn setup_named_tree() -> (LoroDoc, TreeID, TreeID, TreeID) {
+    let doc = LoroDoc::new();
+    let tree = doc.get_tree("tree");
+    let root = tree.create(TreeParentId::Root).unwrap();
+    let child1 = tree.create(TreeParentId::Node(root)).unwrap();
+    let child2 = tree.create(TreeParentId::Node(root)).unwrap();
+    let grandchild = tree.create(TreeParentId::Node(child1)).unwrap();
+    for (node, name) in [
+        (root, "root"),
+        (child1, "child1"),
+        (child2, "child2"),
+        (grandchild, "grandchild"),
+    ] {
+        tree.get_meta(node).unwrap().insert("name", name).unwrap();
+    }
+    (doc, root, child1, grandchild)
+}
+
+fn assert_str_path_str(doc: &LoroDoc, path: &str, expected: &str) {
+    assert_eq!(
+        doc.get_by_str_path(path)
+            .unwrap()
+            .into_value()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+        LoroStringValue::from(expected)
+    );
+}
+
+fn assert_map_str(map: &LoroMap, key: &str, expected: &str) {
+    assert_eq!(
+        map.get(key)
+            .unwrap()
+            .as_value()
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .as_str(),
+        expected
+    );
+}
+
+fn assert_path_map_key(doc: &LoroDoc, path: &[Index], key: &str, expected: &str) {
+    let map = doc
+        .get_by_path(path)
+        .unwrap()
+        .into_container()
+        .unwrap()
+        .into_map()
+        .unwrap();
+    assert_map_str(&map, key, expected);
+}
+
+fn assert_path_str(doc: &LoroDoc, path: &[Index], expected: &str) {
+    assert_eq!(
+        doc.get_by_path(path)
+            .unwrap()
+            .into_value()
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .as_str(),
+        expected
+    );
 }
 
 #[test]
@@ -44,19 +178,16 @@ fn insert_an_inserted_movable_handler() -> Result<(), LoroError> {
     list.insert(2, 3)?;
     list.insert(3, 4)?;
     list.insert(4, 5)?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({"list": [1, 2, 3, 4, 5]})
-    );
+    assert_eq!(deep_json(&doc), json!({"list": [1, 2, 3, 4, 5]}));
     let list2 = doc.get_list("list2");
     let list3 = list2.insert_container(0, list)?;
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         json!({"list": [1, 2, 3, 4, 5], "list2": [[1, 2, 3, 4, 5]]})
     );
     list3.insert(0, 10)?;
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         json!({"list": [1, 2, 3, 4, 5], "list2": [[10, 1, 2, 3, 4, 5]]})
     );
     Ok(())
@@ -100,26 +231,11 @@ fn movable_list() -> Result<(), LoroError> {
     list.insert(0, 1)?;
     list.insert(0, 2)?;
     list.insert(0, 3)?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": [3, 2, 1]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({ "list": [3, 2, 1] }));
     list.mov(0, 2)?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": [2, 1, 3]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({ "list": [2, 1, 3] }));
     list.mov(0, 1)?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": [1, 2, 3]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({ "list": [1, 2, 3] }));
 
     Ok(())
 }
@@ -140,41 +256,20 @@ fn list_checkout() -> Result<(), LoroError> {
     doc.get_list("list").delete(0, 1)?;
     doc.commit();
     doc.checkout(&f1)?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": ["", {}]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({ "list": ["", {}] }));
     doc.checkout(&f2)?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": [""]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({ "list": [""] }));
     doc.checkout(&f0)?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": [{}]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({ "list": [{}] }));
     doc.checkout(&f1)?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": ["", {}]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({ "list": ["", {}] }));
     Ok(())
 }
 
 #[test]
 #[parallel]
 fn timestamp() {
-    let doc1 = LoroDoc::new();
-    doc1.set_peer_id(1).unwrap();
+    let doc1 = peer(1);
     doc1.get_text("text").insert(0, "0").unwrap();
     doc1.commit();
     doc1.with_oplog(|oplog| {
@@ -203,11 +298,9 @@ fn timestamp() {
 #[test]
 #[parallel]
 fn cmp_frontiers() {
-    let doc1 = LoroDoc::new();
-    doc1.set_peer_id(1).unwrap();
+    let doc1 = peer(1);
     doc1.get_text("text").insert(0, "012345").unwrap();
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2).unwrap();
+    let doc2 = peer(2);
     let snapshot = doc1.export(ExportMode::Snapshot).unwrap();
     doc2.import(&snapshot).unwrap();
     doc2.get_text("text").insert(0, "6789").unwrap();
@@ -245,11 +338,9 @@ fn cmp_frontiers() {
 #[test]
 #[parallel]
 fn get_change_at_lamport() {
-    let doc1 = LoroDoc::new();
-    doc1.set_peer_id(1).unwrap();
+    let doc1 = peer(1);
     doc1.get_text("text").insert(0, "012345").unwrap();
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2).unwrap();
+    let doc2 = peer(2);
     let snapshot = doc1.export(ExportMode::Snapshot).unwrap();
     doc2.import(&snapshot).unwrap();
     doc2.get_text("text").insert(0, "6789").unwrap();
@@ -279,19 +370,7 @@ fn time_travel() {
     let doc2 = LoroDoc::new();
     let text = doc.get_text("text");
     let text2 = doc2.get_text("text");
-    let _g = doc.subscribe(
-        &text.id(),
-        Arc::new(move |x| {
-            for event in x.events {
-                let Some(delta) = event.diff.as_text() else {
-                    continue;
-                };
-                text2.apply_delta(delta).unwrap();
-            }
-        }),
-    );
-
-    let text2 = doc2.get_text("text");
+    let _g = subscribe_text_mirror(&doc, &text, text2.clone());
     text.insert(0, "[14497138626449185274] ").unwrap();
     doc.commit();
     text.mark(5..15, "link", true).unwrap();
@@ -313,20 +392,7 @@ fn travel_back_should_remove_styles() {
     let doc2 = LoroDoc::new();
     let text = doc.get_text("text");
     let text2 = doc2.get_text("text");
-    let _g = doc.subscribe(
-        &text.id(),
-        Arc::new(move |x| {
-            for event in x.events {
-                let Some(delta) = event.diff.as_text() else {
-                    continue;
-                };
-                // dbg!(&delta);
-                text2.apply_delta(delta).unwrap();
-            }
-        }),
-    );
-
-    let text2 = doc2.get_text("text");
+    let _g = subscribe_text_mirror(&doc, &text, text2.clone());
     text.insert(0, "Hello world!").unwrap();
     doc.commit();
     let f = doc.state_frontiers();
@@ -356,37 +422,16 @@ fn travel_back_should_remove_styles() {
 #[test]
 #[parallel]
 fn list() -> LoroResult<()> {
-    use loro::{LoroDoc, ToJson};
-    use serde_json::json;
     let doc = LoroDoc::new();
     check_sync_send(&doc);
     let list = doc.get_list("list");
     list.insert(0, 123)?;
     list.insert(1, 123)?;
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "list": [123, 123]
-        })
-    );
-    let doc_b = LoroDoc::new();
-    let updates = doc.export(ExportMode::all_updates()).unwrap();
-    doc_b.import(&updates)?;
-    assert_eq!(
-        doc_b.get_deep_value().to_json_value(),
-        json!({
-            "list": [123, 123]
-        })
-    );
-    let doc_c = LoroDoc::new();
-    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-    doc_c.import(&snapshot)?;
-    assert_eq!(
-        doc_c.get_deep_value().to_json_value(),
-        json!({
-            "list": [123, 123]
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({ "list": [123, 123] }));
+    let doc_b = from_updates(&doc);
+    assert_eq!(deep_json(&doc_b), json!({ "list": [123, 123] }));
+    let doc_c = from_snapshot(&doc);
+    assert_eq!(deep_json(&doc_c), json!({ "list": [123, 123] }));
     let list = doc_c.get_list("list");
     assert_eq!(list.get_deep_value().to_json_value(), json!([123, 123]));
     Ok(())
@@ -395,8 +440,6 @@ fn list() -> LoroResult<()> {
 #[test]
 #[parallel]
 fn map() -> LoroResult<()> {
-    use loro::{LoroDoc, LoroValue, ToJson};
-    use serde_json::json;
     let doc = LoroDoc::new();
     let map = doc.get_map("map");
     map.insert("key", "value")?;
@@ -407,7 +450,7 @@ fn map() -> LoroResult<()> {
     let text = map.insert_container("text", LoroText::new())?;
     text.insert(0, "Hello world!")?;
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         json!({
             "map": {
                 "key": "value",
@@ -424,10 +467,7 @@ fn map() -> LoroResult<()> {
 #[test]
 #[parallel]
 fn tree() {
-    use loro::{LoroDoc, ToJson};
-
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     let tree = doc.get_tree("tree");
     let root = tree.create(None).unwrap();
     let root2 = tree.create(None).unwrap();
@@ -447,9 +487,6 @@ fn check_sync_send(_doc: impl Sync + Send) {}
 #[test]
 #[parallel]
 fn richtext_test() {
-    use loro::{LoroDoc, ToJson};
-    use serde_json::json;
-
     let doc = LoroDoc::new();
     let text = doc.get_text("text");
     text.insert(0, "Hello world!").unwrap();
@@ -474,20 +511,14 @@ fn richtext_test() {
 #[test]
 #[parallel]
 fn sync() {
-    use loro::{LoroDoc, ToJson};
-    use serde_json::json;
-
     let doc = LoroDoc::new();
     let text = doc.get_text("text");
     text.insert(0, "Hello world!").unwrap();
-    let bytes = doc.export(ExportMode::all_updates()).unwrap();
-    let doc_b = LoroDoc::new();
-    doc_b.import(&bytes).unwrap();
+    let doc_b = from_updates(&doc);
     assert_eq!(doc.get_deep_value(), doc_b.get_deep_value());
     let text_b = doc_b.get_text("text");
     text_b.mark(0..5, "bold", true).unwrap();
-    let updates = doc_b.export(ExportMode::updates(&doc.oplog_vv())).unwrap();
-    doc.import(&updates).unwrap();
+    send(&doc_b, &doc);
     assert_eq!(
         text.get_richtext_value().to_json_value(),
         json!([
@@ -500,22 +531,16 @@ fn sync() {
 #[test]
 #[parallel]
 fn save() {
-    use loro::LoroDoc;
-
     let doc = LoroDoc::new();
     let text = doc.get_text("text");
     text.insert(0, "123").unwrap();
-    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-
-    let new_doc = LoroDoc::new();
-    new_doc.import(&snapshot).unwrap();
+    let new_doc = from_snapshot(&doc);
     assert_eq!(new_doc.get_deep_value(), doc.get_deep_value());
 }
 
 #[test]
 #[parallel]
 fn subscribe() {
-    use loro::LoroDoc;
     use std::sync::{atomic::AtomicBool, Arc};
 
     let doc = LoroDoc::new();
@@ -561,7 +586,7 @@ fn prelim_support() -> LoroResult<()> {
     map.insert("1", "223")?; // "223" now presents in the json value of doc
     let list = map.insert_container("list", LoroList::new())?; // creating sub-container will be easier
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         json!({
             "map": {
                 "child_map": {
@@ -578,7 +603,7 @@ fn prelim_support() -> LoroResult<()> {
     text.insert(0, "56")?;
     list.insert(0, 123)?;
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         json!({
             "map": {
                 "child_map": {
@@ -596,8 +621,7 @@ fn prelim_support() -> LoroResult<()> {
 #[test]
 #[parallel]
 fn decode_import_blob_meta() -> LoroResult<()> {
-    let doc_1 = LoroDoc::new();
-    doc_1.set_peer_id(1)?;
+    let doc_1 = peer(1);
     doc_1.get_text("text").insert(0, "123")?;
     {
         let bytes = doc_1.export(ExportMode::all_updates()).unwrap();
@@ -620,8 +644,7 @@ fn decode_import_blob_meta() -> LoroResult<()> {
         assert_eq!(meta.change_num, 1);
     }
 
-    let doc_2 = LoroDoc::new();
-    doc_2.set_peer_id(2)?;
+    let doc_2 = peer(2);
     let snapshot = doc_1.export(ExportMode::Snapshot).unwrap();
     doc_2.import(&snapshot).unwrap();
     doc_2.get_text("text").insert(0, "123")?;
@@ -665,13 +688,11 @@ fn decode_import_blob_meta() -> LoroResult<()> {
 #[test]
 #[parallel]
 fn decode_import_blob_meta_1() -> LoroResult<()> {
-    let doc0 = LoroDoc::new();
-    doc0.set_peer_id(0)?;
+    let doc0 = peer(0);
     doc0.get_text("text").insert(0, "0")?;
     doc0.commit();
 
-    let doc1 = LoroDoc::new();
-    doc1.set_peer_id(1)?;
+    let doc1 = peer(1);
     doc1.get_text("text").insert(0, "123")?;
     let updates = doc0.export(ExportMode::all_updates()).unwrap();
     doc1.import(&updates).unwrap();
@@ -742,14 +763,7 @@ fn get_container_by_str_path() {
         .unwrap()
         .insert(0, 100)
         .unwrap();
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "map": {
-                "key": [100, 99]
-            }
-        })
-    );
+    assert_eq!(deep_json(&doc), json!({ "map": { "key": [100, 99] } }));
     let v = doc.get_by_str_path("map/key/1").unwrap();
     assert_eq!(v.into_value().unwrap().into_i64().unwrap(), 99);
     let v = doc.get_by_str_path("map/key/0").unwrap();
@@ -760,21 +774,9 @@ fn get_container_by_str_path() {
         .unwrap()
         .insert(0, "123")
         .unwrap();
-    let v = doc.get_by_str_path("map/text/0").unwrap();
-    assert_eq!(
-        v.into_value().unwrap().into_string().unwrap().to_string(),
-        "1"
-    );
-    let v = doc.get_by_str_path("map/text/1").unwrap();
-    assert_eq!(
-        v.into_value().unwrap().into_string().unwrap().to_string(),
-        "2"
-    );
-    let v = doc.get_by_str_path("map/text/2").unwrap();
-    assert_eq!(
-        v.into_value().unwrap().into_string().unwrap().to_string(),
-        "3"
-    );
+    assert_str_path_str(&doc, "map/text/0", "1");
+    assert_str_path_str(&doc, "map/text/1", "2");
+    assert_str_path_str(&doc, "map/text/2", "3");
 
     let tree = doc.get_tree("tree");
     let node = tree.create(None).unwrap();
@@ -782,23 +784,13 @@ fn get_container_by_str_path() {
 
     let node_value = doc.get_by_str_path(&format!("tree/{node}")).unwrap();
     assert!(node_value.into_container().unwrap().is_map());
-    let node_map = doc.get_by_str_path(&format!("tree/{node}/key")).unwrap();
-    assert_eq!(
-        node_map
-            .into_value()
-            .unwrap()
-            .into_string()
-            .unwrap()
-            .to_string(),
-        "value"
-    );
+    assert_str_path_str(&doc, &format!("tree/{node}/key"), "value");
 }
 
 #[test]
 #[parallel]
 fn get_cursor() {
-    let doc1 = LoroDoc::new();
-    doc1.set_peer_id(1).unwrap();
+    let doc1 = peer(1);
     let text = doc1.get_text("text");
     text.insert(0, "6789").unwrap();
     let pos_7 = text.get_cursor(1, Default::default()).unwrap();
@@ -811,8 +803,7 @@ fn get_cursor() {
     assert_eq!(pos_info.current.pos, 7);
 
     // test merge
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2).unwrap();
+    let doc2 = peer(2);
     let text2 = doc2.get_text("text");
     text2.insert(0, "ab").unwrap();
     let pos_a = text2.get_cursor(0, Default::default()).unwrap();
@@ -1037,12 +1028,8 @@ fn new_update_encode_mode() {
 
     doc.commit();
 
-    // Create another doc
-    let doc2 = LoroDoc::new();
-
-    // Export updates from doc and import to doc2
-    let updates = doc.export(loro::ExportMode::all_updates());
-    doc2.import(&updates.unwrap()).unwrap();
+    // Create another doc and import all updates from doc
+    let doc2 = from_updates(&doc);
 
     // Check equality
     assert_eq!(doc.get_deep_value(), doc2.get_deep_value());
@@ -1059,8 +1046,7 @@ fn new_update_encode_mode() {
     doc2.commit();
 
     // Export updates from doc2 and import to doc
-    let updates2 = doc2.export(loro::ExportMode::updates(&doc.oplog_vv()));
-    doc.import(&updates2.unwrap()).unwrap();
+    send(&doc2, &doc);
 
     // Check equality after syncing back
     assert_eq!(doc.get_deep_value(), doc2.get_deep_value());
@@ -1125,8 +1111,7 @@ fn apply_random_ops(doc: &LoroDoc, seed: u64, mut op_len: usize) {
 #[test]
 #[parallel]
 fn test_shallow_sync() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     apply_random_ops(&doc, 123, 11);
     let bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(
         doc.peer_id(),
@@ -1145,13 +1130,11 @@ fn test_shallow_sync() {
     assert_eq!(trim_end, 10);
 
     apply_random_ops(&new_doc, 1234, 5);
-    let updates = new_doc.export(loro::ExportMode::updates_owned(doc.oplog_vv()));
-    doc.import(&updates.unwrap()).unwrap();
+    send(&new_doc, &doc);
     assert_eq!(doc.get_deep_value(), new_doc.get_deep_value());
 
     apply_random_ops(&doc, 11, 5);
-    let updates = doc.export(loro::ExportMode::updates_owned(new_doc.oplog_vv()));
-    new_doc.import(&updates.unwrap()).unwrap();
+    send(&doc, &new_doc);
     assert_eq!(doc.get_deep_value(), new_doc.get_deep_value());
 }
 
@@ -1160,18 +1143,14 @@ fn test_shallow_sync() {
 fn test_shallow_empty() {
     let doc = LoroDoc::new();
     apply_random_ops(&doc, 123, 11);
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot(&Frontiers::default()));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap()).unwrap();
+    let new_doc = from_shallow(&doc, &Frontiers::default());
     assert_eq!(doc.get_deep_value(), new_doc.get_deep_value());
     apply_random_ops(&new_doc, 0, 10);
     let updates = new_doc.export(ExportMode::all_updates()).unwrap();
     doc.import(&updates).unwrap();
     assert_eq!(doc.get_deep_value(), new_doc.get_deep_value());
 
-    let bytes = new_doc.export(loro::ExportMode::Snapshot);
-    let doc_c = LoroDoc::new();
-    doc_c.import(&bytes.unwrap()).unwrap();
+    let doc_c = from_snapshot(&new_doc);
     assert_eq!(doc_c.get_deep_value(), new_doc.get_deep_value());
 }
 
@@ -1180,22 +1159,12 @@ fn test_shallow_empty() {
 fn test_shallow_import_outdated_updates() {
     let doc = LoroDoc::new();
     apply_random_ops(&doc, 123, 11);
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(
-        doc.peer_id(),
-        5,
-    )));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap()).unwrap();
+    let new_doc = doc_shallow_since(&doc, ID::new(doc.peer_id(), 5));
 
     let other_doc = LoroDoc::new();
     apply_random_ops(&other_doc, 123, 11);
     let updates = other_doc.export(ExportMode::all_updates()).unwrap();
-    let vv_before_import = new_doc.oplog_vv();
-    let state_before_import = new_doc.get_deep_value();
-    let err = new_doc.import(&updates).unwrap_err();
-    assert_eq!(err, LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
-    assert_eq!(new_doc.oplog_vv(), vv_before_import);
-    assert_eq!(new_doc.get_deep_value(), state_before_import);
+    assert_outdated_import_rejected(&new_doc, &updates);
 }
 
 #[test]
@@ -1203,12 +1172,7 @@ fn test_shallow_import_outdated_updates() {
 fn test_shallow_import_pending_updates_that_is_outdated() {
     let doc = LoroDoc::new();
     apply_random_ops(&doc, 123, 11);
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(
-        doc.peer_id(),
-        5,
-    )));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap()).unwrap();
+    let new_doc = doc_shallow_since(&doc, ID::new(doc.peer_id(), 5));
 
     let other_doc = LoroDoc::new();
     apply_random_ops(&other_doc, 123, 5);
@@ -1218,12 +1182,7 @@ fn test_shallow_import_pending_updates_that_is_outdated() {
     let bytes_b = other_doc.export(ExportMode::updates(&vv)).unwrap();
     // pending
     new_doc.import(&bytes_b).unwrap();
-    let vv_before_import = new_doc.oplog_vv();
-    let state_before_import = new_doc.get_deep_value();
-    let err = new_doc.import(&bytes_a).unwrap_err();
-    assert_eq!(err, LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
-    assert_eq!(new_doc.oplog_vv(), vv_before_import);
-    assert_eq!(new_doc.get_deep_value(), state_before_import);
+    assert_outdated_import_rejected(&new_doc, &bytes_a);
 }
 
 #[test]
@@ -1231,15 +1190,8 @@ fn test_shallow_import_pending_updates_that_is_outdated() {
 fn test_calling_exporting_snapshot_on_shallow_doc() {
     let doc = LoroDoc::new();
     apply_random_ops(&doc, 123, 11);
-    let bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(
-        doc.peer_id(),
-        5,
-    )));
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap()).unwrap();
-    let snapshot = new_doc.export(loro::ExportMode::Snapshot);
-    let doc_c = LoroDoc::new();
-    doc_c.import(&snapshot.unwrap()).unwrap();
+    let new_doc = doc_shallow_since(&doc, ID::new(doc.peer_id(), 5));
+    let doc_c = from_snapshot(&new_doc);
     assert_eq!(doc_c.get_deep_value(), new_doc.get_deep_value());
     assert_eq!(new_doc.shallow_since_vv(), doc_c.shallow_since_vv());
 }
@@ -1249,30 +1201,13 @@ fn test_calling_exporting_snapshot_on_shallow_doc() {
 fn sync_two_shallow_docs() {
     let doc = LoroDoc::new();
     apply_random_ops(&doc, 123, 11);
-    let bytes = doc
-        .export(loro::ExportMode::shallow_snapshot_since(ID::new(
-            doc.peer_id(),
-            10,
-        )))
-        .unwrap();
-
-    let doc_a = LoroDoc::new();
-    doc_a.import(&bytes).unwrap();
-    let doc_b = LoroDoc::new();
-    doc_b.import(&bytes).unwrap();
+    let doc_a = doc_shallow_since(&doc, ID::new(doc.peer_id(), 10));
+    let doc_b = doc_shallow_since(&doc, ID::new(doc.peer_id(), 10));
     apply_random_ops(&doc_a, 12312, 10);
     apply_random_ops(&doc_b, 2312, 10);
 
     // Sync doc_a and doc_b
-    let bytes_a = doc_a
-        .export(ExportMode::updates(&doc_b.oplog_vv()))
-        .unwrap();
-    let bytes_b = doc_b
-        .export(ExportMode::updates(&doc_a.oplog_vv()))
-        .unwrap();
-
-    doc_a.import(&bytes_b).unwrap();
-    doc_b.import(&bytes_a).unwrap();
+    sync_docs(&doc_a, &doc_b);
 
     // Check if doc_a and doc_b are equal after syncing
     assert_eq!(doc_a.get_deep_value(), doc_b.get_deep_value());
@@ -1292,13 +1227,7 @@ fn test_map_checkout_on_shallow_doc() {
     doc.get_map("map").insert("3", 3).unwrap();
     doc.get_map("map").insert("2", 4).unwrap();
 
-    let new_doc_bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(
-        doc.peer_id(),
-        1,
-    )));
-
-    let new_doc = LoroDoc::new();
-    new_doc.import(&new_doc_bytes.unwrap()).unwrap();
+    let new_doc = doc_shallow_since(&doc, ID::new(doc.peer_id(), 1));
     assert_eq!(
         new_doc.get_deep_value(),
         loro_value!({
@@ -1344,10 +1273,7 @@ fn test_map_checkout_on_shallow_doc() {
         })
     );
 
-    let err = new_doc
-        .checkout(&ID::new(doc.peer_id(), 0).into())
-        .unwrap_err();
-    assert_eq!(err, LoroError::SwitchToVersionBeforeShallowRoot);
+    assert_checkout_before_shallow_root(&new_doc, doc.peer_id(), 0);
 }
 
 #[test]
@@ -1408,13 +1334,7 @@ fn test_movable_list_checkout_on_shallow_doc() -> LoroResult<()> {
     list.mov(1, 0)?;
     list.delete(0, 1)?;
     list.set(0, 0)?;
-    let new_doc_bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(
-        doc.peer_id(),
-        2,
-    )));
-
-    let new_doc = LoroDoc::new();
-    new_doc.import(&new_doc_bytes.unwrap()).unwrap();
+    let new_doc = doc_shallow_since(&doc, ID::new(doc.peer_id(), 2));
     assert_eq!(
         new_doc.get_deep_value(),
         loro_value!({
@@ -1437,18 +1357,14 @@ fn test_movable_list_checkout_on_shallow_doc() -> LoroResult<()> {
         })
     );
 
-    let err = new_doc
-        .checkout(&ID::new(doc.peer_id(), 1).into())
-        .unwrap_err();
-    assert_eq!(err, LoroError::SwitchToVersionBeforeShallowRoot);
+    assert_checkout_before_shallow_root(&new_doc, doc.peer_id(), 1);
     Ok(())
 }
 
 #[test]
 #[parallel]
 fn test_tree_checkout_on_shallow_doc() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0)?;
+    let doc = peer(0);
     let tree = doc.get_tree("tree");
     tree.enable_fractional_index(0);
     let root = tree.create(None)?;
@@ -1457,41 +1373,10 @@ fn test_tree_checkout_on_shallow_doc() -> LoroResult<()> {
     let child2 = tree.create(None).unwrap();
     tree.mov(child2, root)?;
 
-    let new_doc_bytes = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(
-        doc.peer_id(),
-        1,
-    )));
-
-    let new_doc = LoroDoc::new();
-    new_doc.import(&new_doc_bytes.unwrap()).unwrap();
+    let new_doc = doc_shallow_since(&doc, ID::new(doc.peer_id(), 1));
     assert_eq!(
         new_doc.get_deep_value(),
-        loro_value!({
-            "tree": [
-                {
-                    "parent": null,
-                    "meta":{},
-                    "id": "0@0",
-                    "index": 0,
-                    "children": [{
-                        "parent": "0@0",
-                        "meta":{},
-                        "id": "1@0",
-                        "index": 0,
-                        "children": [],
-                        "fractional_index": "80",
-                    },{
-                        "parent": "0@0",
-                        "meta":{},
-                        "id": "3@0",
-                        "index": 1,
-                        "children": [],
-                        "fractional_index": "8180",
-                    },],
-                    "fractional_index": "80",
-                },
-            ]
-        })
+        loro_value!({ "tree": shallow_tree_two_children() })
     );
     new_doc.checkout(&ID::new(doc.peer_id(), 2).into()).unwrap();
     assert_eq!(
@@ -1544,50 +1429,17 @@ fn test_tree_checkout_on_shallow_doc() -> LoroResult<()> {
     new_doc.checkout_to_latest();
     assert_eq!(
         new_doc.get_deep_value(),
-        loro_value!({
-            "tree": [
-                {
-                    "parent": null,
-                    "meta":{},
-                    "id": "0@0",
-                    "index": 0,
-                    "children": [
-                        {
-                            "parent": "0@0",
-                            "meta":{},
-                            "id": "1@0",
-                            "index": 0,
-                            "children": [],
-                            "fractional_index": "80",
-                        },
-                        {
-                            "parent": "0@0",
-                            "meta":{},
-                            "id": "3@0",
-                            "index": 1,
-                            "children": [],
-                            "fractional_index": "8180",
-                        },
-                    ],
-                    "fractional_index": "80",
-                },
-
-            ]
-        })
+        loro_value!({ "tree": shallow_tree_two_children() })
     );
 
-    let err = new_doc
-        .checkout(&ID::new(doc.peer_id(), 0).into())
-        .unwrap_err();
-    assert_eq!(err, LoroError::SwitchToVersionBeforeShallowRoot);
+    assert_checkout_before_shallow_root(&new_doc, doc.peer_id(), 0);
     Ok(())
 }
 
 #[test]
 #[parallel]
 fn test_tree_with_other_ops_checkout_on_shallow_doc() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0)?;
+    let doc = peer(0);
     let tree = doc.get_tree("tree");
     let root = tree.create(None)?;
     tree.enable_fractional_index(0);
@@ -1604,63 +1456,29 @@ fn test_tree_with_other_ops_checkout_on_shallow_doc() -> LoroResult<()> {
     tree.mov(child2, child1)?;
     tree.delete(child1)?;
 
-    let new_doc_bytes = doc.export(loro::ExportMode::shallow_snapshot(&shallow_frontiers));
-
-    let new_doc = LoroDoc::new();
-    new_doc.import(&new_doc_bytes.unwrap()).unwrap();
+    let new_doc = from_shallow(&doc, &shallow_frontiers);
 
     new_doc.checkout(&shallow_frontiers)?;
     let value = new_doc.get_deep_value();
     assert_eq!(
         value,
-        loro_value!(
-            {
-                "map":{
-                    "0":0,
-                    "1":1,
-                },
-                "tree":[
-                {
-                    "parent": null,
-                    "meta":{},
-                    "id": "0@0",
-                    "index": 0,
-                    "children": [{
-                        "parent": "0@0",
-                        "meta":{},
-                        "id": "1@0",
-                        "index": 0,
-                        "children": [],
-                        "fractional_index": "80",
-                    },
-                    {
-                        "parent": "0@0",
-                        "meta":{},
-                        "id": "3@0",
-                        "index": 1,
-                        "children": [],
-                        "fractional_index": "8180",
-                    },],
-                    "fractional_index": "80",
-                },
-
-            ]
-            }
-        )
+        loro_value!({
+            "map": {
+                "0": 0,
+                "1": 1,
+            },
+            "tree": shallow_tree_two_children()
+        })
     );
 
-    let err = new_doc
-        .checkout(&ID::new(doc.peer_id(), 0).into())
-        .unwrap_err();
-    assert_eq!(err, LoroError::SwitchToVersionBeforeShallowRoot);
+    assert_checkout_before_shallow_root(&new_doc, doc.peer_id(), 0);
     Ok(())
 }
 
 #[test]
 #[parallel]
 fn test_shallow_can_remove_unreachable_states() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let map = doc.get_map("map");
     map.insert("1", 1)?; // 0
     let list = map.insert_container("0", LoroList::new())?; // 1
@@ -1697,9 +1515,7 @@ fn test_shallow_can_remove_unreachable_states() -> LoroResult<()> {
     doc.checkout_to_latest();
 
     {
-        let snapshot = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(1, 3)));
-        let new_doc = LoroDoc::new();
-        new_doc.import(&snapshot.unwrap())?;
+        let new_doc = doc_shallow_since(&doc, ID::new(1, 3));
         let a = new_doc.analyze();
         assert_eq!(a.len(), 4);
         assert_eq!(a.dropped_len(), 3);
@@ -1710,9 +1526,7 @@ fn test_shallow_can_remove_unreachable_states() -> LoroResult<()> {
     }
 
     {
-        let snapshot = doc.export(loro::ExportMode::shallow_snapshot_since(ID::new(1, 4)));
-        let new_doc = LoroDoc::new();
-        new_doc.import(&snapshot.unwrap())?;
+        let new_doc = doc_shallow_since(&doc, ID::new(1, 4));
         assert_eq!(new_doc.analyze().dropped_len(), 0);
     }
 
@@ -1839,21 +1653,11 @@ fn test_fork_at_target_frontiers() {
     let new_doc = LoroDoc::new();
     new_doc.import(&snapshot.unwrap()).unwrap();
     assert_eq!(new_doc.state_frontiers(), f);
-    assert_eq!(
-        new_doc.get_deep_value().to_json_value(),
-        json!({
-            "list": [""]
-        })
-    );
+    assert_eq!(deep_json(&new_doc), json!({ "list": [""] }));
     new_doc
         .import(&doc.export(loro::ExportMode::all_updates()).unwrap())
         .unwrap();
-    assert_eq!(
-        new_doc.get_deep_value().to_json_value(),
-        json!({
-            "list": [1]
-        })
-    );
+    assert_eq!(deep_json(&new_doc), json!({ "list": [1] }));
 }
 
 #[test]
@@ -1889,20 +1693,14 @@ fn test_encode_snapshot_when_checkout() {
     doc.get_text("text").insert(5, " World").unwrap();
     doc.commit();
     doc.checkout(&f).unwrap();
-    let snapshot = doc.export(loro::ExportMode::snapshot());
-    let new_doc = LoroDoc::new();
-    new_doc.import(&snapshot.unwrap()).unwrap();
-    assert_eq!(
-        new_doc.get_deep_value().to_json_value(),
-        json!({"text": "Hello World"})
-    );
+    let new_doc = from_snapshot(&doc);
+    assert_eq!(deep_json(&new_doc), json!({"text": "Hello World"}));
 }
 
 #[test]
 #[parallel]
 fn test_travel_change_ancestors() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.get_text("text").insert(0, "Hello").unwrap();
     doc.commit();
     let doc2 = doc.fork();
@@ -2098,8 +1896,7 @@ fn test_loro_doc() {
 #[test]
 #[parallel]
 fn test_fork_at_should_restore_attached_state() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0).unwrap();
+    let doc = peer(0);
     doc.get_text("text").insert(0, "Hello").unwrap();
     doc.fork_at(&[ID::new(0, 0)].into()).unwrap();
     assert!(!doc.is_detached());
@@ -2111,8 +1908,7 @@ fn test_fork_at_should_restore_attached_state() {
 #[test]
 #[parallel]
 fn test_fork_at_should_return_error_for_invalid_frontiers() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0).unwrap();
+    let doc = peer(0);
     doc.get_text("text").insert(0, "Hello").unwrap();
     let err = doc.fork_at(&Frontiers::from_id(ID::new(9, 9))).unwrap_err();
     assert!(matches!(err, LoroError::NotFoundError(..)));
@@ -2121,16 +1917,10 @@ fn test_fork_at_should_return_error_for_invalid_frontiers() {
 #[test]
 #[parallel]
 fn test_fork_at_should_return_error_for_shallow_doc() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.get_text("text").insert(0, "Hello").unwrap();
     doc.commit();
-    let shallow_bytes = doc
-        .export(ExportMode::shallow_snapshot(&doc.oplog_frontiers()))
-        .unwrap();
-
-    let shallow_doc = LoroDoc::new();
-    shallow_doc.import(&shallow_bytes).unwrap();
+    let shallow_doc = from_shallow(&doc, &doc.oplog_frontiers());
 
     let err = shallow_doc
         .fork_at(&shallow_doc.oplog_frontiers())
@@ -2141,8 +1931,7 @@ fn test_fork_at_should_return_error_for_shallow_doc() {
 #[test]
 #[parallel]
 fn test_fork_when_detached() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0).unwrap();
+    let doc = peer(0);
     doc.get_text("text").insert(0, "Hello, world!").unwrap();
     doc.checkout(&[ID::new(0, 5)].into()).unwrap();
     let new_doc = doc.fork();
@@ -2218,8 +2007,7 @@ fn should_avoid_initialize_new_container_accidentally() {
 #[test]
 #[parallel]
 fn test_decode_import_blob_meta_mode() {
-    let doc0 = LoroDoc::new();
-    doc0.set_peer_id(0).unwrap();
+    let doc0 = peer(0);
     doc0.get_text("text").insert(0, "Hello").unwrap();
     doc0.commit_with(CommitOptions::default().timestamp(100));
     let blob = doc0.export(loro::ExportMode::snapshot()).unwrap();
@@ -2231,8 +2019,7 @@ fn test_decode_import_blob_meta_mode() {
     assert_eq!(meta.partial_start_vv.len(), 0);
 
     // Check Updates mode
-    let doc1 = LoroDoc::new();
-    doc1.set_peer_id(1).unwrap();
+    let doc1 = peer(1);
     doc1.get_text("text").insert(0, "World").unwrap();
     let blob = doc1
         .export(loro::ExportMode::Updates {
@@ -2269,8 +2056,7 @@ fn test_decode_import_blob_meta_mode() {
 #[test]
 #[parallel]
 fn test_decode_import_blob_meta_shallow_since() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0).unwrap();
+    let doc = peer(0);
     doc.get_text("t").insert(0, "12345").unwrap();
     doc.commit_with(CommitOptions::default().timestamp(10));
     let bytes = doc
@@ -2286,8 +2072,7 @@ fn test_decode_import_blob_meta_shallow_since() {
 #[test]
 #[parallel]
 fn test_decode_import_blob_meta_updates_range() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0).unwrap();
+    let doc = peer(0);
     doc.get_text("t").insert(0, "12345").unwrap();
     doc.set_peer_id(1).unwrap();
     doc.get_text("t").insert(0, "67890").unwrap();
@@ -2303,8 +2088,7 @@ fn test_decode_import_blob_meta_updates_range() {
 #[test]
 #[parallel]
 fn should_import_snapshot_before_shallow_snapshot() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0).unwrap();
+    let doc = peer(0);
     doc.get_text("text").insert(0, "Hello").unwrap();
     doc.commit();
     let snapshot = doc.export(ExportMode::Snapshot).unwrap();
@@ -2389,8 +2173,7 @@ fn origin_does_not_persist_across_empty_commits() {
         Arc, Mutex,
     };
 
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0).unwrap();
+    let doc = peer(0);
 
     let got = Arc::new(AtomicBool::new(false));
     let got2 = got.clone();
@@ -2417,8 +2200,7 @@ fn origin_does_not_persist_across_empty_commits() {
 #[test]
 #[parallel]
 fn get_changed_containers_in() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(0).unwrap();
+    let doc = peer(0);
     let text = doc.get_text("text");
     text.insert(0, "H").unwrap();
     let map = doc.get_map("map");
@@ -2436,7 +2218,7 @@ fn get_changed_containers_in() {
 
     map.insert("key1", "value1").unwrap();
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
+        deep_json(&doc),
         json!({
             "text": "H",
             "map": {
@@ -2476,21 +2258,17 @@ fn change_count() {
 
     doc.compact_change_store();
     assert_eq!(doc.len_changes(), n);
-    let bytes = doc.export(loro::ExportMode::Snapshot);
-    let new_doc = LoroDoc::new();
-    new_doc.import(&bytes.unwrap()).unwrap();
+    let new_doc = from_snapshot(&doc);
     assert_eq!(new_doc.len_changes(), n);
 }
 
 #[test]
 #[parallel]
 fn loro_import_batch_status() {
-    let doc_1 = LoroDoc::new();
-    doc_1.set_peer_id(1).unwrap();
+    let doc_1 = peer(1);
     doc_1.get_text("text").insert(0, "Hello world!").unwrap();
 
-    let doc_2 = LoroDoc::new();
-    doc_2.set_peer_id(2).unwrap();
+    let doc_2 = peer(2);
     doc_2.get_text("text").insert(0, "Hello world!").unwrap();
 
     let blob11 = doc_1
@@ -2542,26 +2320,17 @@ fn test_get_or_create_container_with_null() {
     // No key -- should work
     root.get_or_create_container("key", LoroMap::new()).unwrap();
     doc.commit();
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({ "root": { "key": {} } })
-    );
+    assert_eq!(deep_json(&doc), json!({ "root": { "key": {} } }));
 
     // Set to null -- should work
     root.insert("key", LoroValue::Null).unwrap();
     doc.commit();
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({ "root": { "key": null } })
-    );
+    assert_eq!(deep_json(&doc), json!({ "root": { "key": null } }));
 
     // Key is null, create a container -- should work
     let result = root.get_or_create_container("key", LoroMap::new());
     result.unwrap();
-    assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({ "root": { "key": {} } })
-    );
+    assert_eq!(deep_json(&doc), json!({ "root": { "key": {} } }));
 }
 
 #[test]
@@ -2596,52 +2365,18 @@ fn test_event_order() {
 #[test]
 #[parallel]
 fn test_rust_get_value_by_path() {
-    let doc = LoroDoc::new();
-    let tree = doc.get_tree("tree");
-    let root = tree.create(None).unwrap();
-    let child1 = tree.create(root).unwrap();
-    let child2 = tree.create(root).unwrap();
-    let grandchild = tree.create(child1).unwrap();
-
-    // Set up metadata for nodes
-    tree.get_meta(root).unwrap().insert("name", "root").unwrap();
-    tree.get_meta(child1)
-        .unwrap()
-        .insert("name", "child1")
-        .unwrap();
-    tree.get_meta(child2)
-        .unwrap()
-        .insert("name", "child2")
-        .unwrap();
-    tree.get_meta(grandchild)
-        .unwrap()
-        .insert("name", "grandchild")
-        .unwrap();
+    let (doc, root, child1, grandchild) = setup_named_tree();
 
     // Test getting values by path
     let root_meta = doc.get_by_str_path(&format!("tree/{root}")).unwrap();
-    let root_name = doc.get_by_str_path(&format!("tree/{root}/name")).unwrap();
     let child1_meta = doc.get_by_str_path(&format!("tree/{child1}")).unwrap();
-    let child1_name = doc.get_by_str_path(&format!("tree/{child1}/name")).unwrap();
-    let grandchild_name = doc
-        .get_by_str_path(&format!("tree/{grandchild}/name"))
-        .unwrap();
 
     // Verify the values
     assert!(root_meta.into_container().unwrap().is_map());
-    assert_eq!(
-        root_name.into_value().unwrap().into_string().unwrap(),
-        LoroStringValue::from("root")
-    );
     assert!(child1_meta.into_container().unwrap().is_map());
-    assert_eq!(
-        child1_name.into_value().unwrap().into_string().unwrap(),
-        LoroStringValue::from("child1")
-    );
-    assert_eq!(
-        grandchild_name.into_value().unwrap().into_string().unwrap(),
-        LoroStringValue::from("grandchild")
-    );
+    assert_str_path_str(&doc, &format!("tree/{root}/name"), "root");
+    assert_str_path_str(&doc, &format!("tree/{child1}/name"), "child1");
+    assert_str_path_str(&doc, &format!("tree/{grandchild}/name"), "grandchild");
 
     // Test non-existent paths
     assert!(doc.get_by_str_path("tree/nonexistent").is_none());
@@ -2650,42 +2385,10 @@ fn test_rust_get_value_by_path() {
         .is_none());
 
     // Verify values accessed by index
-    assert_eq!(
-        doc.get_by_str_path("tree/0/name")
-            .unwrap()
-            .into_value()
-            .unwrap()
-            .into_string()
-            .unwrap(),
-        LoroStringValue::from("root")
-    );
-    assert_eq!(
-        doc.get_by_str_path("tree/0/0/name")
-            .unwrap()
-            .into_value()
-            .unwrap()
-            .into_string()
-            .unwrap(),
-        LoroStringValue::from("child1")
-    );
-    assert_eq!(
-        doc.get_by_str_path("tree/0/1/name")
-            .unwrap()
-            .into_value()
-            .unwrap()
-            .into_string()
-            .unwrap(),
-        LoroStringValue::from("child2")
-    );
-    assert_eq!(
-        doc.get_by_str_path("tree/0/0/0/name")
-            .unwrap()
-            .into_value()
-            .unwrap()
-            .into_string()
-            .unwrap(),
-        LoroStringValue::from("grandchild")
-    );
+    assert_str_path_str(&doc, "tree/0/name", "root");
+    assert_str_path_str(&doc, "tree/0/0/name", "child1");
+    assert_str_path_str(&doc, "tree/0/1/name", "child2");
+    assert_str_path_str(&doc, "tree/0/0/0/name", "grandchild");
 
     // Test invalid index paths
     assert!(doc.get_by_str_path("tree/1").is_none()); // Invalid root index
@@ -2709,8 +2412,7 @@ fn travel_before_commit() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 #[parallel]
 fn test_export_json_in_id_span() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
 
     // Test list operations
     let list = doc.get_list("list");
@@ -2759,8 +2461,7 @@ fn test_export_json_in_id_span() -> LoroResult<()> {
     assert_eq!(changes[2].id.counter, 2);
 
     // Test with multiple peers
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2)?;
+    let doc2 = peer(2);
     doc2.get_list("list").insert(0, 3)?;
     doc2.commit();
     let snapshot = doc2.export(ExportMode::Snapshot).unwrap();
@@ -2776,10 +2477,8 @@ fn test_export_json_in_id_span() -> LoroResult<()> {
     assert_eq!(changes.len(), 0);
 
     // Test concurrent operations
-    let doc1 = LoroDoc::new();
-    doc1.set_peer_id(1)?;
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2)?;
+    let doc1 = peer(1);
+    let doc2 = peer(2);
 
     // Make concurrent changes
     doc1.get_text("text").insert(0, "Hello")?;
@@ -2802,9 +2501,7 @@ fn test_export_json_in_id_span() -> LoroResult<()> {
     assert_eq!(changes2[0].id.peer, 2);
 
     // Verify that the changes can be imported back
-    let doc3 = LoroDoc::new();
-    let snapshot = doc1.export(ExportMode::Snapshot).unwrap();
-    doc3.import(&snapshot)?;
+    let doc3 = from_snapshot(&doc1);
     assert_eq!(
         doc3.get_text("text").to_string(),
         doc1.get_text("text").to_string()
@@ -2879,9 +2576,7 @@ fn test_export_json_in_id_span_with_complex_operations() -> LoroResult<()> {
     assert!(!changes[0].ops.is_empty());
 
     // Verify that all changes can be imported back
-    let doc2 = LoroDoc::new();
-    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-    doc2.import(&snapshot)?;
+    let doc2 = from_snapshot(&doc);
     assert_eq!(doc2.get_deep_value(), doc.get_deep_value());
 
     Ok(())
@@ -2890,8 +2585,7 @@ fn test_export_json_in_id_span_with_complex_operations() -> LoroResult<()> {
 #[test]
 #[parallel]
 fn test_find_spans_between() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
 
     // Make some changes to create version history
     doc.get_text("text").insert(0, "Hello")?;
@@ -2922,8 +2616,7 @@ fn test_find_spans_between() -> LoroResult<()> {
     assert_eq!(span.end, 11); // To latest change
 
     // Test with multiple peers
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2)?;
+    let doc2 = peer(2);
     doc2.get_text("text").insert(0, "Hi")?;
     doc2.commit();
     let snapshot = doc2.export(ExportMode::Snapshot).unwrap();
@@ -2979,8 +2672,7 @@ fn test_find_spans_between() -> LoroResult<()> {
 #[test]
 #[parallel]
 fn revert_to() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     doc.get_text("text").insert(0, "Hello")?;
     doc.commit();
     let f1 = doc.state_frontiers();
@@ -3006,8 +2698,7 @@ fn revert_to() -> anyhow::Result<()> {
 #[test]
 #[parallel]
 fn test_diff_and_apply_on_another_doc() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     doc.get_list("list").insert(0, "a")?;
     doc.get_list("list").insert(1, "b")?;
     let f0 = doc.state_frontiers();
@@ -3018,21 +2709,17 @@ fn test_diff_and_apply_on_another_doc() -> LoroResult<()> {
     let diff = doc.diff(&f0, &f1)?;
     let diff_revert = doc.diff(&f1, &f0)?;
 
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2)?;
+    let doc2 = peer(2);
     doc2.get_list("list").insert(0, 1)?;
     doc2.get_list("list").insert(1, 2)?;
     doc2.commit();
     doc2.apply_diff(diff.clone())?;
     assert_eq!(
-        doc2.get_deep_value().to_json_value(),
+        deep_json(&doc2),
         json!({"list": [1, 2, "hi"], "map": {"key": "value"}})
     );
     doc2.apply_diff(diff_revert)?;
-    assert_eq!(
-        doc2.get_deep_value().to_json_value(),
-        json!({"list": [1, 2], "map": {}})
-    );
+    assert_eq!(deep_json(&doc2), json!({"list": [1, 2], "map": {}}));
 
     let diff_str = format!("{diff:#?}");
     assert_eq!(
@@ -3086,8 +2773,7 @@ fn test_diff_and_apply_on_another_doc() -> LoroResult<()> {
 #[test]
 #[parallel]
 fn test_diff_and_apply_on_another_doc_with_child_container() -> LoroResult<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     doc.get_list("list").insert(0, "a")?;
     doc.get_list("list").insert(1, "b")?;
     let f0 = doc.state_frontiers();
@@ -3101,21 +2787,17 @@ fn test_diff_and_apply_on_another_doc_with_child_container() -> LoroResult<()> {
     let diff = doc.diff(&f0, &f1)?;
     let diff_revert = doc.diff(&f1, &f0)?;
 
-    let doc2 = LoroDoc::new();
-    doc2.set_peer_id(2)?;
+    let doc2 = peer(2);
     doc2.get_list("list").insert(0, 1)?;
     doc2.get_list("list").insert(1, 2)?;
     doc2.commit();
     doc2.apply_diff(diff.clone())?;
     assert_eq!(
-        doc2.get_deep_value().to_json_value(),
+        deep_json(&doc2),
         json!({"list": [1, 2, "hi"], "map": {"key": "value"}})
     );
     doc2.apply_diff(diff_revert)?;
-    assert_eq!(
-        doc2.get_deep_value().to_json_value(),
-        json!({"list": [1, 2], "map": {}})
-    );
+    assert_eq!(deep_json(&doc2), json!({"list": [1, 2], "map": {}}));
 
     let diff_str = format!("{diff:#?}");
     assert_eq!(
@@ -3208,18 +2890,8 @@ fn test_set_merge_interval() {
     doc.get_text("text").insert(0, "Hello").unwrap();
     doc.commit_with(CommitOptions::default().timestamp(200));
     assert_eq!(doc.len_changes(), 2);
-    {
-        let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-        let new_doc = LoroDoc::new();
-        new_doc.import(&snapshot).unwrap();
-        assert_eq!(new_doc.len_changes(), 2);
-    }
-    {
-        let updates = doc.export(ExportMode::all_updates()).unwrap();
-        let new_doc = LoroDoc::new();
-        new_doc.import(&updates).unwrap();
-        assert_eq!(new_doc.len_changes(), 2);
-    }
+    assert_eq!(from_snapshot(&doc).len_changes(), 2);
+    assert_eq!(from_updates(&doc).len_changes(), 2);
 }
 
 #[test]
@@ -3230,18 +2902,14 @@ fn test_child_container_attach_behavior() {
     let doc = LoroDoc::new();
     doc.get_map("meta").insert_container("map", map).unwrap();
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "meta": { "map": { "child": {} } }
-        })
+        deep_json(&doc),
+        json!({ "meta": { "map": { "child": {} } } })
     );
     let attached = child.get_attached().unwrap();
     attached.insert("key", "value").unwrap();
     assert_eq!(
-        doc.get_deep_value().to_json_value(),
-        json!({
-            "meta": { "map": { "child": { "key": "value" } } }
-        })
+        deep_json(&doc),
+        json!({ "meta": { "map": { "child": { "key": "value" } } } })
     );
 }
 
@@ -3300,14 +2968,9 @@ fn test_loro_tree_move() {
 #[test]
 #[parallel]
 fn test_export_json_updates_in_shallow_snapshot() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.get_text("text").insert(0, "123").unwrap();
-    let snapshot = doc
-        .export(ExportMode::shallow_snapshot_since(ID::new(1, 2)))
-        .unwrap();
-    let new_doc = LoroDoc::new();
-    new_doc.import(&snapshot).unwrap();
+    let new_doc = doc_shallow_since(&doc, ID::new(1, 2));
     new_doc
         .export_json_updates(&Default::default(), &new_doc.oplog_vv())
         .unwrap();
@@ -3317,8 +2980,7 @@ fn test_export_json_updates_in_shallow_snapshot() {
 #[parallel]
 fn should_call_subscription_after_diff() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.get_text("text").insert(0, "Hello").unwrap();
     let called = Arc::new(AtomicBool::new(false));
     let called_clone = called.clone();
@@ -3337,33 +2999,7 @@ fn should_call_subscription_after_diff() {
 #[test]
 #[parallel]
 fn test_get_value_by_path() {
-    let doc = LoroDoc::new();
-    let tree = doc.get_tree("tree");
-
-    // Create a tree structure:
-    // root
-    //  |- child1
-    //  |   |- grandchild
-    //  |- child2
-    let root = tree.create(TreeParentId::Root).unwrap();
-    let child1 = tree.create(TreeParentId::Node(root)).unwrap();
-    let child2 = tree.create(TreeParentId::Node(root)).unwrap();
-    let grandchild = tree.create(TreeParentId::Node(child1)).unwrap();
-
-    // Set metadata for each node
-    tree.get_meta(root).unwrap().insert("name", "root").unwrap();
-    tree.get_meta(child1)
-        .unwrap()
-        .insert("name", "child1")
-        .unwrap();
-    tree.get_meta(child2)
-        .unwrap()
-        .insert("name", "child2")
-        .unwrap();
-    tree.get_meta(grandchild)
-        .unwrap()
-        .insert("name", "grandchild")
-        .unwrap();
+    let (doc, root, child1, grandchild) = setup_named_tree();
 
     // Test accessing nodes by index
     let path = vec![
@@ -3372,18 +3008,7 @@ fn test_get_value_by_path() {
         Index::Seq(0), // child1
         Index::Seq(0), // grandchild
     ];
-    let value = doc.get_by_path(&path).unwrap();
-    let map = value.into_container().unwrap().into_map().unwrap();
-    assert_eq!(
-        map.get("name")
-            .unwrap()
-            .as_value()
-            .unwrap()
-            .as_string()
-            .unwrap()
-            .as_str(),
-        "grandchild"
-    );
+    assert_path_map_key(&doc, &path, "name", "grandchild");
 
     // Test accessing nodes by ID
     let path = vec![
@@ -3392,18 +3017,7 @@ fn test_get_value_by_path() {
         Index::Node(child1),
         Index::Node(grandchild),
     ];
-    let value = doc.get_by_path(&path).unwrap();
-    let map = value.into_container().unwrap().into_map().unwrap();
-    assert_eq!(
-        map.get("name")
-            .unwrap()
-            .as_value()
-            .unwrap()
-            .as_string()
-            .unwrap()
-            .as_str(),
-        "grandchild"
-    );
+    assert_path_map_key(&doc, &path, "name", "grandchild");
 
     // Test accessing node metadata directly
     let path = vec![
@@ -3411,11 +3025,7 @@ fn test_get_value_by_path() {
         Index::Node(root),
         Index::Key("name".into()),
     ];
-    let value = doc.get_by_path(&path).unwrap();
-    assert_eq!(
-        value.into_value().unwrap().as_string().unwrap().as_str(),
-        "root"
-    );
+    assert_path_str(&doc, &path, "root");
 
     // Test accessing node metadata through index
     let path = vec![
@@ -3423,11 +3033,7 @@ fn test_get_value_by_path() {
         Index::Seq(0), // root
         Index::Key("name".into()),
     ];
-    let value = doc.get_by_path(&path).unwrap();
-    assert_eq!(
-        value.into_value().unwrap().as_string().unwrap().as_str(),
-        "root"
-    );
+    assert_path_str(&doc, &path, "root");
 }
 
 #[test]
@@ -3445,21 +3051,8 @@ fn test_by_str_path() {
     let container = doc.get_by_str_path("tree/0/0/0").unwrap();
     assert!(container.is_container());
     let map = container.into_container().unwrap().into_map().unwrap();
-    assert_eq!(
-        map.get("type")
-            .unwrap()
-            .as_value()
-            .unwrap()
-            .as_string()
-            .unwrap()
-            .as_str(),
-        "grandChild"
-    );
-    let value = doc.get_by_str_path("tree/0/0/0/type").unwrap();
-    assert_eq!(
-        value.into_value().unwrap().as_string().unwrap().as_str(),
-        "grandChild"
-    );
+    assert_map_str(&map, "type", "grandChild");
+    assert_str_path_str(&doc, "tree/0/0/0/type", "grandChild");
 }
 
 #[test]
@@ -3493,8 +3086,7 @@ fn test_memory_leak() {
 #[test]
 #[parallel]
 fn test_iter_change_on_edge() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.set_change_merge_interval(10);
     doc.get_text("text").insert(0, "hello").unwrap();
     doc.commit_with(CommitOptions::default().timestamp(1000));
@@ -3571,9 +3163,7 @@ fn test_delete_root_containers() {
     m.make_mut()
         .insert("m".into(), LoroValue::Map(LoroMapValue::default()));
     assert_eq!(doc.get_deep_value(), LoroValue::Map(m.clone()));
-    let snapshot = doc.export(ExportMode::Snapshot).unwrap();
-    let new_doc = LoroDoc::new();
-    new_doc.import(&snapshot).unwrap();
+    let new_doc = from_snapshot(&doc);
     assert_eq!(new_doc.get_deep_value(), LoroValue::Map(m.clone()));
 }
 
@@ -3598,8 +3188,7 @@ fn test_hide_empty_root_containers() {
 #[test]
 #[parallel]
 fn test_from_shallow_snapshot() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.get_text("text").insert(0, "Hello").unwrap();
     doc.commit();
     let snapshot = doc
@@ -3616,8 +3205,7 @@ fn test_from_shallow_snapshot() {
 #[test]
 #[parallel]
 fn test_from_snapshot_bytes() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.get_text("text").insert(0, "Hello").unwrap();
     doc.commit();
     let shallow_frontiers = doc.oplog_frontiers();
@@ -3657,8 +3245,7 @@ fn test_from_snapshot_bytes() {
 #[test]
 #[parallel]
 fn test_checkout_to_unknown_version() {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1).unwrap();
+    let doc = peer(1);
     doc.get_text("text").insert(0, "Hello").unwrap();
     let result = doc.checkout(&Frontiers::from([ID::new(2, 2), ID::new(1, 1)]));
     assert!(result.is_err());

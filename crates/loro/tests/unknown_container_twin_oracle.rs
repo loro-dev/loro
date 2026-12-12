@@ -11,12 +11,14 @@
 //!
 //! `LORO_UNKNOWN_TWIN_SEEDS` / `LORO_UNKNOWN_TWIN_START` run more seeds.
 
+mod common;
 mod unknown_container_support;
 
+use common::diff_batch;
 use loro::{
     event::{Diff, DiffBatch},
     ContainerID, LoroDoc, LoroList, LoroMap, LoroMovableList, LoroResult, LoroTree, TreeID,
-    UndoManager,
+    UndoManager, ValueOrContainer,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use unknown_container_support::*;
@@ -141,6 +143,21 @@ fn build(doc: &LoroDoc) {
     e2.insert_container("u", counter()).unwrap();
 }
 
+fn opt_map(v: Option<ValueOrContainer>) -> Option<LoroMap> {
+    v.and_then(|v| v.into_container().ok())
+        .and_then(|c| c.into_map().ok())
+}
+
+fn opt_list(v: Option<ValueOrContainer>) -> Option<LoroList> {
+    v.and_then(|v| v.into_container().ok())
+        .and_then(|c| c.into_list().ok())
+}
+
+fn opt_mlist(v: Option<ValueOrContainer>) -> Option<LoroMovableList> {
+    v.and_then(|v| v.into_container().ok())
+        .and_then(|c| c.into_movable_list().ok())
+}
+
 fn pick<T: Clone>(rng: &mut StdRng, v: &[T]) -> Option<T> {
     if v.is_empty() {
         None
@@ -200,13 +217,9 @@ fn edit_nm(nm: &LoroMap, rng: &mut StdRng) {
 
 fn random_edit(doc: &LoroDoc, rng: &mut StdRng) {
     let m = doc.get_map("m");
-    let child = |key: &str| m.get(key).and_then(|v| v.into_container().ok());
     match rng.gen_range(0..17) {
         0 => {
-            let lists = ["l"]
-                .into_iter()
-                .filter_map(|k| child(k).and_then(|c| c.into_list().ok()))
-                .collect::<Vec<_>>();
+            let lists: Vec<_> = opt_list(m.get("l")).into_iter().collect();
             if let Some(l) = pick(rng, &lists) {
                 if !l.is_empty() {
                     l.delete(rng.gen_range(0..l.len()), 1).unwrap();
@@ -216,7 +229,7 @@ fn random_edit(doc: &LoroDoc, rng: &mut StdRng) {
             }
         }
         1 | 2 => {
-            if let Some(ml) = child("ml").and_then(|c| c.into_movable_list().ok()) {
+            if let Some(ml) = opt_mlist(m.get("ml")) {
                 let len = ml.len();
                 match (len, rng.gen_range(0..3)) {
                     (0, _) => ml.push("z").unwrap(),
@@ -253,7 +266,7 @@ fn random_edit(doc: &LoroDoc, rng: &mut StdRng) {
             }
         }
         5 => {
-            if let Some(nm) = child("nm").and_then(|c| c.into_map().ok()) {
+            if let Some(nm) = opt_map(m.get("nm")) {
                 edit_nm(&nm, rng);
             }
         }
@@ -296,11 +309,7 @@ fn random_edit(doc: &LoroDoc, rng: &mut StdRng) {
                 0 => m.delete("smap").unwrap(),
                 1 => smap.delete("u").unwrap(),
                 2 => {
-                    if let Some(Ok(sl)) = smap
-                        .get("l")
-                        .and_then(|v| v.into_container().ok())
-                        .map(|c| c.into_list())
-                    {
+                    if let Some(sl) = opt_list(smap.get("l")) {
                         if !sl.is_empty() {
                             sl.delete(0, 1).unwrap();
                         }
@@ -337,7 +346,7 @@ fn random_edit(doc: &LoroDoc, rng: &mut StdRng) {
             }
         }
         10 => {
-            if let Some(deep) = child("deep").and_then(|c| c.into_map().ok()) {
+            if let Some(deep) = opt_map(m.get("deep")) {
                 match rng.gen_range(0..4) {
                     0 => deep.delete("s2").unwrap(),
                     1 => {
@@ -346,11 +355,7 @@ fn random_edit(doc: &LoroDoc, rng: &mut StdRng) {
                     }
                     2 => {
                         let s2 = deep.ensure_mergeable_map("s2").unwrap();
-                        if let Some(Ok(n)) = s2
-                            .get("n")
-                            .and_then(|v| v.into_container().ok())
-                            .map(|c| c.into_map())
-                        {
+                        if let Some(n) = opt_map(s2.get("n")) {
                             if rng.gen_bool(0.5) {
                                 n.delete("k").unwrap();
                             } else {
@@ -372,11 +377,7 @@ fn random_edit(doc: &LoroDoc, rng: &mut StdRng) {
             match rng.gen_range(0..3) {
                 0 if !l2.is_empty() => l2.delete(rng.gen_range(0..l2.len()), 1).unwrap(),
                 1 if !l2.is_empty() => {
-                    if let Some(Ok(lm)) = l2
-                        .get(0)
-                        .and_then(|v| v.into_container().ok())
-                        .map(|c| c.into_map())
-                    {
+                    if let Some(lm) = opt_map(l2.get(0)) {
                         edit_nm(&lm, rng);
                     }
                 }
@@ -399,11 +400,7 @@ fn random_edit(doc: &LoroDoc, rng: &mut StdRng) {
                     .mov(rng.gen_range(0..len), rng.gen_range(0..len))
                     .unwrap(),
                 (_, 2) => {
-                    if let Some(Ok(e)) = mlm
-                        .get(rng.gen_range(0..len))
-                        .and_then(|v| v.into_container().ok())
-                        .map(|c| c.into_map())
-                    {
+                    if let Some(e) = opt_map(mlm.get(rng.gen_range(0..len))) {
                         edit_nm(&e, rng);
                     }
                 }
@@ -674,32 +671,20 @@ fn build_collab(doc: &LoroDoc) {
 fn holder_maps(doc: &LoroDoc) -> Vec<LoroMap> {
     let mut ans = Vec::new();
     let m = doc.get_map("m");
-    if let Some(Ok(nm)) = m
-        .get("nm")
-        .and_then(|v| v.into_container().ok())
-        .map(|c| c.into_map())
-    {
+    if let Some(nm) = opt_map(m.get("nm")) {
         ans.push(nm);
     }
     for name in ["l2", "l3"] {
         let l = doc.get_list(name);
         for i in 0..l.len() {
-            if let Some(Ok(e)) = l
-                .get(i)
-                .and_then(|v| v.into_container().ok())
-                .map(|c| c.into_map())
-            {
+            if let Some(e) = opt_map(l.get(i)) {
                 ans.push(e);
             }
         }
     }
     let mlm = doc.get_movable_list("mlm");
     for i in 0..mlm.len() {
-        if let Some(Ok(e)) = mlm
-            .get(i)
-            .and_then(|v| v.into_container().ok())
-            .map(|c| c.into_map())
-        {
+        if let Some(e) = opt_map(mlm.get(i)) {
             ans.push(e);
         }
     }
@@ -866,10 +851,7 @@ fn shuffled(b: &DiffBatch, seed: u64, mode: u8) -> DiffBatch {
             }
         }
     }
-    let mut out = DiffBatch::default();
-    for (c, d) in items {
-        out.push(c, d).unwrap();
-    }
+    let mut out = diff_batch(items);
     out.set_full_state(b.is_full_state());
     out
 }
@@ -877,10 +859,7 @@ fn shuffled(b: &DiffBatch, seed: u64, mode: u8) -> DiffBatch {
 fn sync(a: &LoroDoc, b: &LoroDoc) {
     a.commit();
     b.commit();
-    let ua = a.export(loro::ExportMode::updates(&b.oplog_vv())).unwrap();
-    let ub = b.export(loro::ExportMode::updates(&a.oplog_vv())).unwrap();
-    b.import(&ua).unwrap();
-    a.import(&ub).unwrap();
+    common::sync(a, b);
 }
 
 /// Outcome of an operation on the forged doc, compared with its twin.

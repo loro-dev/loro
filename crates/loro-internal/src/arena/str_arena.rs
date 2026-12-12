@@ -124,13 +124,6 @@ impl StrArena {
         self.bytes.slice(start..end)
     }
 
-    #[inline]
-    pub fn slice_str_by_unicode(&mut self, range: impl RangeBounds<usize>) -> &str {
-        let (start, end) = self.unicode_range_to_utf8_range(range);
-        // SAFETY: we know that the range is valid
-        unsafe { std::str::from_utf8_unchecked(&self.bytes[start..end]) }
-    }
-
     fn unicode_range_to_utf8_range(&mut self, range: impl RangeBounds<usize>) -> (usize, usize) {
         if self.is_empty() {
             return (0, 0);

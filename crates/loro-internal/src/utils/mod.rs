@@ -7,6 +7,19 @@ pub(crate) mod utf16;
 
 use bytes::Bytes;
 
+#[inline(never)]
+pub(crate) fn source_position_info_impl(file: &str, line: u32) -> Box<str> {
+    format!("Position: {file}:{line}").into_boxed_str()
+}
+
+macro_rules! source_position_info {
+    ($file:expr, $line:expr) => {
+        $crate::utils::source_position_info_impl($file, $line)
+    };
+}
+
+pub(crate) use source_position_info;
+
 /// Largest KV value that [`detach_small_kv_value`] copies.
 ///
 /// A value read from the KV store is a slice of a decoded block of about 4 KiB, so

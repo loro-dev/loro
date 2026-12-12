@@ -25,23 +25,26 @@
 //! Scale the ping-pong with:
 //! LORO_PERF_ROUNDS=1000 LORO_PERF_OPS=50 cargo test -p loro --release perf_concurrent_import_ping_pong -- --ignored --nocapture --test-threads=1
 
+mod common;
+
+use common::{peer, send, Lcg};
 use loro::{ExportMode, LoroDoc};
 use std::time::{Duration, Instant};
 
-struct Lcg(u64);
-impl Lcg {
-    fn below(&mut self, n: usize) -> usize {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let f = ((self.0 >> 11) as f64) / ((1u64 << 53) as f64);
-        (f * n as f64) as usize
-    }
-}
-
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
+}
+
+fn setup_note_pair(initial_len: usize) -> (LoroDoc, LoroDoc) {
+    let doc_a = peer(1);
+    let doc_b = peer(2);
+    doc_a
+        .get_text("t")
+        .insert(0, &"a".repeat(initial_len))
+        .unwrap();
+    doc_a.commit();
+    send(&doc_a, &doc_b);
+    (doc_a, doc_b)
 }
 
 /// Two devices in a live editing session on a 100 KB note: both type, sync
@@ -61,16 +64,8 @@ fn perf_concurrent_import_ping_pong() {
         .unwrap_or(25);
 
     // --- control: one-way stream, no concurrency ---
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1).unwrap();
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2).unwrap();
+    let (doc_a, doc_b) = setup_note_pair(100 * 1024);
     let text_a = doc_a.get_text("t");
-    text_a.insert(0, &"a".repeat(100 * 1024)).unwrap();
-    doc_a.commit();
-    doc_b
-        .import(&doc_a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
     let mut rng = Lcg(99);
     let mut worst = Duration::ZERO;
     for _ in 0..rounds {
@@ -92,17 +87,9 @@ fn perf_concurrent_import_ping_pong() {
     );
 
     // --- ping-pong: both sides edit every round ---
-    let doc_a = LoroDoc::new();
-    doc_a.set_peer_id(1).unwrap();
-    let doc_b = LoroDoc::new();
-    doc_b.set_peer_id(2).unwrap();
+    let (doc_a, doc_b) = setup_note_pair(100 * 1024);
     let text_a = doc_a.get_text("t");
     let text_b = doc_b.get_text("t");
-    text_a.insert(0, &"a".repeat(100 * 1024)).unwrap();
-    doc_a.commit();
-    doc_b
-        .import(&doc_a.export(ExportMode::all_updates()).unwrap())
-        .unwrap();
 
     let mut rng = Lcg(99);
     let mut worst_import = Duration::ZERO;
@@ -153,20 +140,11 @@ fn perf_concurrent_import_ping_pong() {
 #[ignore]
 fn perf_single_concurrent_edit_after_long_history() {
     for &n in &[10_000usize, 20_000, 40_000] {
-        let doc_a = LoroDoc::new();
-        doc_a.set_peer_id(1).unwrap();
-        let text_a = doc_a.get_text("t");
-        let mut rng = Lcg(3);
-        text_a.insert(0, &"a".repeat(1000)).unwrap();
-        doc_a.commit();
-
         // Second device synced early, then went offline.
-        let doc_b = LoroDoc::new();
-        doc_b.set_peer_id(2).unwrap();
-        doc_b
-            .import(&doc_a.export(ExportMode::all_updates()).unwrap())
-            .unwrap();
+        let (doc_a, doc_b) = setup_note_pair(1000);
+        let text_a = doc_a.get_text("t");
         let b_vv = doc_a.oplog_vv();
+        let mut rng = Lcg(3);
 
         // Long sequential typing history on device A.
         for _ in 0..n {
@@ -190,13 +168,7 @@ fn perf_single_concurrent_edit_after_long_history() {
 
         // After a full sync, the next concurrent edit only replays the ops
         // since that sync point.
-        doc_b
-            .import(
-                &doc_a
-                    .export(ExportMode::updates(&doc_b.oplog_vv()))
-                    .unwrap(),
-            )
-            .unwrap();
+        send(&doc_a, &doc_b);
         let b_vv2 = doc_a.oplog_vv();
         for _ in 0..10 {
             let len = text_a.len_unicode();

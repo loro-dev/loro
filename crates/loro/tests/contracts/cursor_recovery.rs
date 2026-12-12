@@ -1,3 +1,4 @@
+use crate::common::peer;
 use loro::{
     cursor::{Cursor, Side},
     CannotFindRelativePosition, ExportMode, LoroDoc, LoroError, LoroMap, ToJson, ID,
@@ -34,8 +35,7 @@ fn cursor_decode_rejects_negative_counters() {
 
 #[test]
 fn cursor_queries_reject_negative_counters_without_poisoning_the_document() -> anyhow::Result<()> {
-    let doc = LoroDoc::new();
-    doc.set_peer_id(1)?;
+    let doc = peer(1);
     let text = doc.get_text("text");
     text.insert(0, "hello")?;
     let list = doc.get_list("list");

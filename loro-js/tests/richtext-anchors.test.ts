@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import { describe, expect, test } from "vitest";
 
 import {
@@ -16,7 +14,13 @@ import {
   type JsonSchema,
 } from "../src/index";
 import { applyDelta, normalizeDelta } from "./support/richtext-differential";
-import { loadRustReference } from "./support/rust-reference";
+import {
+  createFixtureLoader,
+  getRuntimeCases,
+  makeDoc,
+  makePeers,
+  syncDocs,
+} from "./support/test-utils";
 
 /**
  * Rust-side fixtures from `scripts/write-rust-richtext-fixtures.cjs`: loro-crdt
@@ -32,16 +36,13 @@ interface RustFixture {
   readonly updates: JsonSchema;
 }
 
-const fixtureUrl = (name: string): URL =>
-  new URL(`./fixtures/rust/${name}`, import.meta.url);
+const fixtures = createFixtureLoader(import.meta.url);
 const rustFixture = (name: string): RustFixture =>
-  JSON.parse(readFileSync(fixtureUrl(`${name}.json`), "utf8")) as RustFixture;
-const rustBlob = (name: string): Uint8Array =>
-  new Uint8Array(readFileSync(fixtureUrl(name)));
+  fixtures.json<RustFixture>(`./fixtures/rust/${name}.json`);
+const rustBlob = (name: string): Uint8Array => fixtures.bytes(`./fixtures/rust/${name}`);
 
 function newDoc(): LoroDoc {
-  const doc = new LoroDoc();
-  doc.setPeerId(1);
+  const doc = makeDoc(1);
   doc.configTextStyle({ bold: { expand: "after" }, link: { expand: "none" } });
   return doc;
 }
@@ -219,19 +220,15 @@ describe("rich-text style anchors match Rust positions", () => {
     const base = newDoc();
     base.getText("text").insert(0, "ab");
     base.commit();
-    const left = new LoroDoc();
-    left.setPeerId(2);
+    const [left, right] = makePeers(2, 3);
     left.import(base.export({ mode: "update" }));
-    const right = new LoroDoc();
-    right.setPeerId(3);
     right.import(base.export({ mode: "update" }));
     left.configTextStyle({ bold: { expand: "after" } });
     left.getText("text").mark({ start: 0, end: 1 }, "bold", true);
     left.commit();
     right.getText("text").insert(1, "X");
     right.commit();
-    left.import(right.export({ mode: "update" }));
-    right.import(left.export({ mode: "update" }));
+    syncDocs(left, right);
     // X was inserted concurrently after "a" without seeing the mark; Fugue
     // places it after the end anchor, outside the style.
     for (const doc of [left, right]) {
@@ -303,15 +300,6 @@ describe("rich-text style anchors match Rust positions", () => {
   });
 });
 
-interface Runtime {
-  readonly LoroDoc: typeof LoroDoc;
-  readonly LoroText: typeof LoroText;
-}
-
-const rust = loadRustReference();
-const runtimes: [string, Runtime][] = [["loro.js", { LoroDoc, LoroText }]];
-if (rust !== undefined) runtimes.push(["loro-crdt", rust]);
-
 /** The values of the style marks in a Text state of an encoded state store. */
 function markValues(stateBytes: Uint8Array): unknown[] {
   const store = decodeStateSnapshotStore(stateBytes);
@@ -323,11 +311,19 @@ function markValues(stateBytes: Uint8Array): unknown[] {
   );
 }
 
-describe.each(runtimes)("rich-text anchors in %s", (runtimeName, runtime) => {
+describe.each(getRuntimeCases())("rich-text anchors in %s", (runtimeName, runtime) => {
+  const runtimeDoc = (
+    peer?: number,
+    style?: Parameters<LoroDoc["configTextStyle"]>[0],
+  ): LoroDoc => {
+    const doc = new runtime.LoroDoc();
+    if (peer !== undefined) doc.setPeerId(peer);
+    if (style !== undefined) doc.configTextStyle(style);
+    return doc;
+  };
+
   test("inserts into a nested text that a snapshot loaded lazily", () => {
-    const source = new runtime.LoroDoc();
-    source.setPeerId(1);
-    source.configTextStyle({ bold: { expand: "before" } });
+    const source = runtimeDoc(1, { bold: { expand: "before" } });
     const text = source.getMap("m").setContainer("t", new runtime.LoroText());
     text.insert(0, "abcd");
     text.mark({ start: 0, end: 4 }, "bold", true);
@@ -335,9 +331,7 @@ describe.each(runtimes)("rich-text anchors in %s", (runtimeName, runtime) => {
     const snapshot = source.export({ mode: "snapshot" });
 
     const insertInto = (position: number): Delta<string>[] => {
-      const doc = new runtime.LoroDoc();
-      doc.setPeerId(2);
-      doc.configTextStyle({ bold: { expand: "before" } });
+      const doc = runtimeDoc(2, { bold: { expand: "before" } });
       doc.import(snapshot);
       // Not read before the insert, so the text is still unhydrated.
       const nested = doc.getMap("m").get("t") as LoroText;
@@ -357,10 +351,8 @@ describe.each(runtimes)("rich-text anchors in %s", (runtimeName, runtime) => {
     "shallow snapshots null a %s style that no text is left in",
     (expand) => {
       const shallow = (styleDiesAfterRoot: boolean): Uint8Array => {
-        const doc = new runtime.LoroDoc();
-        doc.setPeerId(1);
+        const doc = runtimeDoc(1, { link: { expand } });
         doc.setChangeMergeInterval(0);
-        doc.configTextStyle({ link: { expand } });
         const text = doc.getText("t");
         text.insert(0, "x");
         doc.commit();
@@ -394,16 +386,14 @@ describe.each(runtimes)("rich-text anchors in %s", (runtimeName, runtime) => {
       const writesLatest = runtimeName === "loro.js";
       expect(markValues(dead.state)).toEqual(writesLatest ? [kept] : []);
       expect(markValues(late.state)).toEqual(writesLatest ? ["private"] : []);
-      const replica = new runtime.LoroDoc();
+      const replica = runtimeDoc();
       replica.import(shallow(false));
       expect(replica.getText("t").toString()).toBe("");
     },
   );
 
   test("a checkout that adds only a mark's start anchor changes no text", () => {
-    const doc = new runtime.LoroDoc();
-    doc.setPeerId(5);
-    doc.configTextStyle({ bold: { expand: "after" } });
+    const doc = runtimeDoc(5, { bold: { expand: "after" } });
     const text = doc.getText("t");
     text.insert(0, "abc");
     doc.commit();
@@ -432,9 +422,7 @@ describe.each(runtimes)("rich-text anchors in %s", (runtimeName, runtime) => {
   });
 
   test("a snapshot's anchors survive moving between old versions", () => {
-    const source = new runtime.LoroDoc();
-    source.setPeerId(1);
-    source.configTextStyle({ link: { expand: "none" } });
+    const source = runtimeDoc(1, { link: { expand: "none" } });
     source.getText("t").insert(0, "init");
     source.getText("t").mark({ start: 1, end: 4 }, "link", "y");
     // The movable-list set keeps the checkout from moving through anchors only.
@@ -449,8 +437,7 @@ describe.each(runtimes)("rich-text anchors in %s", (runtimeName, runtime) => {
       [5, 3],
       [4, 3],
     ] as const) {
-      const doc = new runtime.LoroDoc();
-      doc.configTextStyle({ link: { expand: "none" } });
+      const doc = runtimeDoc(undefined, { link: { expand: "none" } });
       doc.import(snapshot);
       const latest = doc.frontiers();
       doc.checkout(at(first));
@@ -465,8 +452,7 @@ describe.each(runtimes)("rich-text anchors in %s", (runtimeName, runtime) => {
       expect(normalizeDelta(doc.getText("t").toDelta())).toEqual(normalizeDelta(styled));
     }
 
-    const doc = new runtime.LoroDoc();
-    doc.configTextStyle({ link: { expand: "none" } });
+    const doc = runtimeDoc(undefined, { link: { expand: "none" } });
     doc.import(snapshot);
     doc.checkout(at(5));
     doc.checkout(at(3));

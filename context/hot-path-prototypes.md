@@ -6,9 +6,9 @@ These are experimental changes on `2370ab89` plus the earlier candidate patch.
 They have not been merged. Benchmark results and validation limits belong to the
 separate Tonbo experiment report.
 
-The reproducible native workload and retained measurements are in
-`crates/loro/examples/perf_hot_paths.rs` and
-`benchmarks/hot-paths-20261118/README.md`.
+The reproducible native workload is in
+`crates/loro/examples/perf_hot_paths.rs` (the 2026-11-18 raw benchmark
+artifacts were pruned from the repository and remain in git history).
 
 ## Default transaction and read overhead
 
@@ -83,8 +83,9 @@ references (`RegistryRef`) never touch `user_handles`.
 `BasicHandler::with_doc_state` borrows `self.doc.state` for the lock guard's
 lifetime instead of cloning its `Arc` on every read. `&self` keeps the owner
 alive; access-tick updates and the scope of the state lock are unchanged.
-The matched native experiment and remaining scalar lookup costs are recorded
-in `benchmarks/hot-paths-20261118/followup.md`.
+The matched native experiment and remaining scalar lookup costs were recorded in
+the 2026-11-18 follow-up benchmark artifacts (pruned from the tree; see git
+history).
 
 ## Compact text and list inverses, and O(1) undo stack byte accounting
 
@@ -177,9 +178,9 @@ stored slice when commits merge. Rich text caches five position indexes inline
 and keeps an eligible text leaf across replacement edits. See
 [internal encoding](internal-encoding.md#local-updates-and-small-blocks),
 [rich-text insert positions](richtext-insert-positions.md#the-insert-cursor-cache),
-and the [WASM event invariant](../crates/loro-wasm/AGENTS.md#pending-events-invariant).
-The [CRDT benchmark report](../benchmarks/crdt-hotpaths-20261118/README.md)
-records the release WASM A/B measurements.
+and the [WASM event invariant](../crates/loro-wasm/AGENTS.md#pending-events-invariant)
+(release WASM A/B measurements were recorded in the 2026-11-18 CRDT hotpaths
+benchmark report, now pruned to git history).
 
 
 The follow-up's `CrdtRope::first_non_future_at_or_after` counts non-future

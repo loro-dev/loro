@@ -3,22 +3,23 @@
 //! recovery, boundary intersections, and undo queries.
 
 use std::{
-    collections::BTreeMap,
     ops::{Deref, DerefMut, Range, RangeBounds},
     sync::Arc,
 };
 
 use generic_btree::{
     rle::{CanRemove, HasLength, Mergeable, Sliceable, TryInsert},
-    BTree, BTreeTrait, ElemSlice, LeafIndex, LengthFinder, UseLengthFinder,
+    BTree, ElemSlice, LeafIndex, LengthFinder,
 };
-use loro_common::{PeerID, ID};
+use loro_common::{FxHashMap, FxHashSet, OrderedMap, PeerID, ID};
 use once_cell::sync::Lazy;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{change::Lamport, delta::StyleMeta};
 
-use super::{richtext_state::RichtextStateChunk, AnchorType, StyleKey, StyleOp};
+use super::{
+    richtext_state::{impl_additive_btree, RichtextStateChunk},
+    AnchorType, StyleKey, StyleOp,
+};
 
 const INITIAL_TREE_LEN: usize = usize::MAX / 4;
 
@@ -156,18 +157,18 @@ impl DetachedStarts {
 struct ContentSweep {
     elems: Vec<Elem>,
     total_len: usize,
-    active_by_key: FxHashMap<StyleKey, BTreeMap<StylePriority, ActiveStyle>>,
+    active_by_key: FxHashMap<StyleKey, OrderedMap<StylePriority, ActiveStyle>>,
     active_count: usize,
     unclosed_starts: FxHashMap<ID, LeafIndex>,
 }
 
 fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) -> ContentSweep {
-    let mut active_sets: FxHashMap<StyleKey, BTreeMap<StylePriority, Arc<StyleOp>>> =
+    let mut active_sets: FxHashMap<StyleKey, Vec<(StylePriority, Arc<StyleOp>)>> =
         FxHashMap::default();
     let mut cur_styles = Styles::default();
     let mut elems: Vec<Elem> = Vec::new();
     let mut total_len: usize = 0;
-    let mut active_by_key: FxHashMap<StyleKey, BTreeMap<StylePriority, ActiveStyle>> =
+    let mut active_by_key: FxHashMap<StyleKey, OrderedMap<StylePriority, ActiveStyle>> =
         FxHashMap::default();
     let mut active_count: usize = 0;
     let mut start_leaves: FxHashMap<ID, LeafIndex> = FxHashMap::default();
@@ -206,10 +207,11 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
                     start_leaves.insert(id, leaf);
                     let key = style.get_style_key();
                     let prio = StylePriority::from(style.as_ref());
-                    active_sets
-                        .entry(key.clone())
-                        .or_default()
-                        .insert(prio, style.clone());
+                    let set = active_sets.entry(key.clone()).or_default();
+                    match set.binary_search_by_key(&prio, |(p, _)| *p) {
+                        Ok(pos) => set[pos].1 = style.clone(),
+                        Err(pos) => set.insert(pos, (prio, style.clone())),
+                    }
                     match cur_styles.get_mut(&key) {
                         Some(existing) => {
                             if style.as_ref() > existing.winner.as_ref() {
@@ -247,8 +249,10 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
                     active_count += 1;
                 }
                 if let Some(set) = active_sets.get_mut(&key) {
-                    set.remove(&prio);
-                    if let Some((_, new_winner)) = set.last_key_value() {
+                    if let Ok(pos) = set.binary_search_by_key(&prio, |(p, _)| *p) {
+                        set.remove(pos);
+                    }
+                    if let Some((_, new_winner)) = set.last() {
                         cur_styles.insert(key, StyleValue::new(new_winner.clone()));
                     } else {
                         cur_styles.remove(&key);
@@ -277,7 +281,7 @@ fn sweep_content_tree(tree: &impl EntityTree, is_unclosed: impl Fn(ID) -> bool) 
 #[derive(Debug, Clone)]
 pub(super) struct StyleRangeMap {
     tree: BTree<RangeNumMapTrait>,
-    active_by_key: FxHashMap<StyleKey, BTreeMap<StylePriority, ActiveStyle>>,
+    active_by_key: FxHashMap<StyleKey, OrderedMap<StylePriority, ActiveStyle>>,
     active_count: usize,
     unclosed_starts: FxHashMap<ID, LeafIndex>,
     detached: DetachedStarts,
@@ -355,15 +359,18 @@ impl Default for StyleRangeMap {
 type YieldStyle<'a> = Option<&'a mut dyn FnMut(&Styles, usize)>;
 
 impl StyleRangeMap {
-    pub fn new() -> Self {
+    fn empty_tree() -> BTree<RangeNumMapTrait> {
         let mut tree = BTree::new();
         tree.push(Elem {
             styles: Default::default(),
             len: INITIAL_TREE_LEN,
         });
+        tree
+    }
 
+    pub fn new() -> Self {
         Self {
-            tree,
+            tree: Self::empty_tree(),
             active_by_key: FxHashMap::default(),
             active_count: 0,
             unclosed_starts: FxHashMap::default(),
@@ -372,12 +379,7 @@ impl StyleRangeMap {
     }
 
     fn reset_to_empty(&mut self) {
-        let mut tree = BTree::new();
-        tree.push(Elem {
-            styles: Default::default(),
-            len: INITIAL_TREE_LEN,
-        });
-        self.tree = tree;
+        self.tree = Self::empty_tree();
         self.active_by_key.clear();
         self.active_count = 0;
         self.detached.clear();
@@ -413,6 +415,7 @@ impl StyleRangeMap {
 
     /// Verify Level A, Level B, `unclosed_starts`, and `detached` invariants
     /// against an independent sweep of `tree`.
+    #[cfg(debug_assertions)]
     pub(super) fn verify_against_tree(&self, tree: &impl EntityTree) {
         assert!(
             self.detached.is_empty() && self.detached.groups.is_empty(),
@@ -479,6 +482,7 @@ impl StyleRangeMap {
         );
     }
 
+    #[cfg(debug_assertions)]
     pub(super) fn assert_tree_has_no_styles(tree: &impl EntityTree) {
         tree.for_each_chunk(&mut |_, chunk| {
             assert!(
@@ -602,31 +606,15 @@ impl StyleRangeMap {
         if range.is_empty() || !self.has_style() {
             return false;
         }
-
-        let mut query = self.tree.query::<LengthFinder>(&range.start).unwrap();
-        let mut pos = range.start;
-        loop {
-            let elem = self.tree.get_elem(query.cursor.leaf).unwrap();
-            if elem.styles.contains_key(key) {
-                return true;
+        let mut found = false;
+        self.walk_forward_from(range.start, |elem_range, styles| {
+            if elem_range.end > range.start && styles.contains_key(key) {
+                found = true;
+                return false;
             }
-
-            let remaining_in_elem = elem.len - query.cursor.offset;
-            let next_pos = pos + remaining_in_elem;
-            if next_pos >= range.end {
-                break;
-            }
-
-            match self.tree.next_elem(query.cursor) {
-                Some(next_cursor) => {
-                    pos = next_pos;
-                    query.cursor = next_cursor;
-                }
-                None => break,
-            }
-        }
-
-        false
+            elem_range.end < range.end
+        });
+        found
     }
 
     /// Whether every position in the range already resolves `key` to `value`.
@@ -639,31 +627,15 @@ impl StyleRangeMap {
         if range.is_empty() || !self.has_style() {
             return false;
         }
-
-        let mut query = self.tree.query::<LengthFinder>(&range.start).unwrap();
-        let mut pos = range.start;
-        loop {
-            let elem = self.tree.get_elem(query.cursor.leaf).unwrap();
-            let remaining_in_elem = elem.len - query.cursor.offset;
-            if remaining_in_elem > 0 && !elem.styles.has_key_value(key, value) {
+        let mut all_match = true;
+        self.walk_forward_from(range.start, |elem_range, styles| {
+            if elem_range.end > range.start && !styles.has_key_value(key, value) {
+                all_match = false;
                 return false;
             }
-
-            let next_pos = pos + remaining_in_elem;
-            if next_pos >= range.end {
-                break;
-            }
-
-            match self.tree.next_elem(query.cursor) {
-                Some(next_cursor) => {
-                    pos = next_pos;
-                    query.cursor = next_cursor;
-                }
-                None => break,
-            }
-        }
-
-        true
+            elem_range.end < range.end
+        });
+        all_match
     }
 
     fn find_highest_covering_below(
@@ -718,60 +690,65 @@ impl StyleRangeMap {
                 out.insert(key.clone(), StyleValue::new(w_l.clone()));
                 continue;
             }
-            if w_l.as_ref() > w_r.as_ref() {
+            let (smaller, covers) = if w_l.as_ref() > w_r.as_ref() {
                 // w_l does not cover `pos`. Check whether w_r covers `pos - 1`.
-                let covers_left = match self
+                let covers = self
                     .active_by_key
                     .get(key)
                     .and_then(|m| m.get(&StylePriority::from(w_r.as_ref())))
-                {
-                    Some(active) => match active.start {
+                    .is_some_and(|active| match active.start {
                         StartAnchor::Leaf(start_leaf) => {
-                            let r_leaf =
-                                *right_leaf_cache.get_or_insert_with(|| tree.leaf_at_entity(pos));
-                            r_leaf != Some(start_leaf)
+                            *right_leaf_cache.get_or_insert_with(|| tree.leaf_at_entity(pos))
+                                != Some(start_leaf)
                         }
                         StartAnchor::Detached(gid) => self.detached.pos(gid) < pos,
-                    },
-                    None => false,
-                };
-                if covers_left {
-                    out.insert(key.clone(), StyleValue::new(w_r.clone()));
-                } else if let Some(buried) = self.find_highest_covering_below(
-                    key,
-                    StylePriority::from(w_r.as_ref()),
-                    pos,
-                    tree,
-                ) {
-                    out.insert(key.clone(), StyleValue::new(buried));
-                }
+                    });
+                (w_r, covers)
             } else {
                 // w_r > w_l: w_r does not cover `pos - 1`. Check whether w_l covers `pos`.
-                let covers_right = match self
+                let covers = self
                     .active_by_key
                     .get(key)
                     .and_then(|m| m.get(&StylePriority::from(w_l.as_ref())))
-                {
-                    Some(active) => {
-                        let l_leaf =
-                            *left_leaf_cache.get_or_insert_with(|| tree.leaf_at_entity(pos - 1));
-                        l_leaf != Some(active.end_leaf)
-                    }
-                    None => false,
-                };
-                if covers_right {
-                    out.insert(key.clone(), StyleValue::new(w_l.clone()));
-                } else if let Some(buried) = self.find_highest_covering_below(
+                    .is_some_and(|active| {
+                        *left_leaf_cache.get_or_insert_with(|| tree.leaf_at_entity(pos - 1))
+                            != Some(active.end_leaf)
+                    });
+                (w_l, covers)
+            };
+            let winner = if covers {
+                Some(smaller.clone())
+            } else {
+                self.find_highest_covering_below(
                     key,
-                    StylePriority::from(w_l.as_ref()),
+                    StylePriority::from(smaller.as_ref()),
                     pos,
                     tree,
-                ) {
-                    out.insert(key.clone(), StyleValue::new(buried));
-                }
+                )
+            };
+            if let Some(style_op) = winner {
+                out.insert(key.clone(), StyleValue::new(style_op));
             }
         }
         Styles { styles: out }
+    }
+
+    fn grow_leaf_len(&mut self, leaf: LeafIndex, len: usize) -> &Styles {
+        self.tree.update_leaf(leaf, |x| {
+            x.len += len;
+            (true, None, None)
+        });
+        &self.tree.get_elem(leaf).unwrap().styles
+    }
+
+    fn remove_active(&mut self, key: &StyleKey, prio: StylePriority) -> Option<ActiveStyle> {
+        let map = self.active_by_key.get_mut(key)?;
+        let active = map.remove(&prio)?;
+        self.active_count -= 1;
+        if map.is_empty() {
+            self.active_by_key.remove(key);
+        }
+        Some(active)
     }
 
     /// Insert entities at `pos` with length `len`, computing the intersection
@@ -807,11 +784,7 @@ impl StyleRangeMap {
         let right = self.tree.shift_path_by_one_offset(left).unwrap();
         if left.leaf == right.leaf {
             self.detached.shift_for_insert(pos, len);
-            self.tree.update_leaf(left.leaf, |x| {
-                x.len += len;
-                (true, None, None)
-            });
-            return &self.tree.get_elem(left.leaf).unwrap().styles;
+            return self.grow_leaf_len(left.leaf, len);
         }
 
         let styles = {
@@ -822,18 +795,10 @@ impl StyleRangeMap {
         self.detached.shift_for_insert(pos, len);
 
         if styles == self.tree.get_elem(left.leaf).unwrap().styles {
-            self.tree.update_leaf(left.leaf, |x| {
-                x.len += len;
-                (true, None, None)
-            });
-            return &self.tree.get_elem(left.leaf).unwrap().styles;
+            return self.grow_leaf_len(left.leaf, len);
         }
         if styles == self.tree.get_elem(right.leaf).unwrap().styles {
-            self.tree.update_leaf(right.leaf, |x| {
-                x.len += len;
-                (true, None, None)
-            });
-            return &self.tree.get_elem(right.leaf).unwrap().styles;
+            return self.grow_leaf_len(right.leaf, len);
         }
 
         let (target, _) = self.tree.insert_by_path(right, Elem { len, styles });
@@ -1040,7 +1005,7 @@ impl StyleRangeMap {
                 tree.visit_start_anchors_in_range(gap_lo..gap_hi, key, &mut |op| {
                     candidates.push(StylePriority::from(op));
                 });
-                candidates.sort_unstable_by(|a, b| b.cmp(a));
+                loro_common::compact_sort::sort_unstable_by(&mut candidates, |a, b| b.cmp(a));
                 self.fill_gaps_from_iter(
                     &mut uncovered,
                     &mut patches,
@@ -1059,7 +1024,7 @@ impl StyleRangeMap {
         for gap in uncovered {
             patches.push((gap, None));
         }
-        patches.sort_unstable_by_key(|(r, _)| r.start);
+        loro_common::compact_sort::sort_unstable_by_key(&mut patches, |(r, _)| r.start);
 
         for (patch_range, new_winner) in patches {
             let r = self.tree.range::<LengthFinder>(patch_range).unwrap();
@@ -1133,21 +1098,12 @@ impl StyleRangeMap {
         let mut newly_detached_gid: Option<DetachedGroupId> = None;
         for op in drained_starts {
             let id = op.id();
-            if both_drained.contains(&id) {
-                let key = op.get_style_key();
-                let prio = StylePriority::from(op.as_ref());
-                if let Some(map) = self.active_by_key.get_mut(&key) {
-                    if map.remove(&prio).is_some() {
-                        self.active_count -= 1;
-                        if map.is_empty() {
-                            self.active_by_key.remove(&key);
-                        }
-                    }
-                }
-                continue;
-            }
             let key = op.get_style_key();
             let prio = StylePriority::from(op.as_ref());
+            if both_drained.contains(&id) {
+                self.remove_active(&key, prio);
+                continue;
+            }
             if let Some(active) = self
                 .active_by_key
                 .get_mut(&key)
@@ -1174,18 +1130,10 @@ impl StyleRangeMap {
             let id = op.id();
             let key = op.get_style_key();
             let prio = StylePriority::from(op.as_ref());
-            let Some(active) = self
-                .active_by_key
-                .get_mut(&key)
-                .and_then(|m| m.remove(&prio))
-            else {
+            let Some(active) = self.remove_active(&key, prio) else {
                 // Already removed via `both_drained`.
                 continue;
             };
-            self.active_count -= 1;
-            if self.active_by_key.get(&key).is_some_and(|m| m.is_empty()) {
-                self.active_by_key.remove(&key);
-            }
 
             let start_pos = match active.start {
                 StartAnchor::Leaf(start_leaf) => {
@@ -1252,7 +1200,7 @@ impl StyleRangeMap {
         for gap in uncovered {
             patches.push((gap, None));
         }
-        patches.sort_unstable_by_key(|(r, _)| r.start);
+        loro_common::compact_sort::sort_unstable_by_key(&mut patches, |(r, _)| r.start);
         patches
     }
 
@@ -1280,12 +1228,6 @@ impl StyleRangeMap {
     #[inline]
     pub(crate) fn has_style(&self) -> bool {
         self.active_count > 0
-    }
-}
-
-impl UseLengthFinder<RangeNumMapTrait> for RangeNumMapTrait {
-    fn get_len(cache: &isize) -> usize {
-        *cache as usize
     }
 }
 
@@ -1339,42 +1281,13 @@ impl CanRemove for Elem {
     }
 }
 
-impl BTreeTrait for RangeNumMapTrait {
-    type Elem = Elem;
-    type Cache = isize;
-    type CacheDiff = isize;
-    const USE_DIFF: bool = true;
-
-    fn calc_cache_internal(
-        cache: &mut Self::Cache,
-        caches: &[generic_btree::Child<Self>],
-    ) -> isize {
-        let new_cache = caches.iter().map(|c| c.cache).sum();
-        let diff = new_cache - *cache;
-        *cache = new_cache;
-        diff
-    }
-
-    fn merge_cache_diff(diff1: &mut Self::CacheDiff, diff2: &Self::CacheDiff) {
-        *diff1 += diff2;
-    }
-
-    fn apply_cache_diff(cache: &mut Self::Cache, diff: &Self::CacheDiff) {
-        *cache += diff;
-    }
-
-    fn get_elem_cache(elem: &Self::Elem) -> Self::Cache {
-        elem.len as isize
-    }
-
-    fn new_cache_to_diff(cache: &Self::Cache) -> Self::CacheDiff {
-        *cache
-    }
-
-    fn sub_cache(cache_lhs: &Self::Cache, cache_rhs: &Self::Cache) -> Self::CacheDiff {
-        *cache_lhs - *cache_rhs
-    }
-}
+impl_additive_btree!(
+    RangeNumMapTrait,
+    elem: Elem,
+    cache: isize,
+    get_elem_cache: |elem| elem.len as isize,
+    use_length_finder: |cache| *cache as usize,
+);
 
 #[cfg(test)]
 mod test {
@@ -1614,5 +1527,29 @@ mod test {
                 );
             }
         }
+    }
+
+    #[test]
+    fn range_contains_key_excludes_adjacent_left_span() {
+        use crate::container::richtext::{RichtextState, TextStyleInfoFlag};
+        use append_only_bytes::BytesSlice;
+        use loro_common::{IdFull, LoroValue};
+
+        let mut state = RichtextState::default();
+        state.insert_at_entity_index(0, BytesSlice::from_bytes(b"abcde"), IdFull::new(1, 0, 0));
+        let style = Arc::new(StyleOp {
+            lamport: 10,
+            peer: 1,
+            cnt: 10,
+            key: "bold".into(),
+            info: TextStyleInfoFlag::default(),
+            value: LoroValue::Bool(true),
+        });
+        state.mark_with_entity_index(0..3, style);
+        let bold = StyleKey::Key("bold".into());
+        // Start anchor is at entity 0, "abc" at [1, 4), End anchor at 4, "de" at [5, 7).
+        assert!(state.range_has_style_key(1..2, &bold));
+        assert!(state.range_has_style_key(3..6, &bold));
+        assert!(!state.range_has_style_key(5..7, &bold));
     }
 }

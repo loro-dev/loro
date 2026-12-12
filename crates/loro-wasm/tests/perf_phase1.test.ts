@@ -1,18 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
-  LoroCounter,
   LoroDoc,
   LoroList,
   LoroMap,
-  LoroMovableList,
-  LoroText,
-  LoroTree,
 } from "../bundler/index";
+import { makeDoc, nextTick } from "./helpers";
 
 describe("Phase 1 optimizations", () => {
   it("toJSON handles all containers, mergeable children, tree meta, binary, and hidden empty roots", () => {
-    const doc = new LoroDoc();
-    doc.setPeerId("1");
+    const doc = makeDoc("1");
 
     const text = doc.getText("text");
     text.insert(0, "Hello");
@@ -114,8 +110,7 @@ describe("Phase 1 optimizations", () => {
       return chars.join("");
     };
 
-    const src = new LoroDoc();
-    src.setPeerId("1");
+    const src = makeDoc("1");
     const chunkA = makeIncompressibleText(1, 140 * 1024);
     const chunkB = makeIncompressibleText(2, 140 * 1024);
     const chunkC = makeIncompressibleText(3, 140 * 1024);
@@ -159,8 +154,7 @@ describe("Phase 1 optimizations", () => {
   });
 
   it("compactChangeStore flushes pending subscription events and free helpers preserve state", async () => {
-    const doc = new LoroDoc();
-    doc.setPeerId("1");
+    const doc = makeDoc("1");
     let eventCount = 0;
     const errors: unknown[] = [];
     const origError = console.error;
@@ -186,7 +180,7 @@ describe("Phase 1 optimizations", () => {
       doc.checkoutToLatest();
       expect(doc.getText("t").toString()).toBe("one two");
 
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await nextTick(10);
       expect(eventCount).toBeGreaterThanOrEqual(2);
       expect(errors).toEqual([]);
     } finally {
