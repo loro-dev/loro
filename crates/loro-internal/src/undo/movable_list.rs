@@ -49,7 +49,7 @@ pub(crate) struct ElementRemap {
     journal: Vec<(ContainerID, CompactIdLp, Option<CompactIdLp>)>,
     /// The containers the last successful step recreated (`original, copy`),
     /// until the undo manager has handed the copies their originals' remote
-    /// changes (`remap::copy_recorded_changes`).
+    /// changes (`Stack::copy_recorded_changes`).
     new_copies: Vec<(ContainerID, ContainerID)>,
 }
 
@@ -1214,11 +1214,12 @@ pub(crate) type Revivals = FxHashMap<ContainerID, (usize, Snapshot)>;
 /// delta keeps the values but cannot supply these ids after cloning its parent.
 pub(crate) fn capture_revivals(
     doc: &LoroDoc,
-    diff: &DiffBatch,
+    events: &[crate::DocDiff],
     span_index: usize,
     revivals: &mut Revivals,
 ) {
-    for (cid, diff) in diff.iter() {
+    for item in events.iter().flat_map(|event| &event.diff) {
+        let (cid, diff) = (&item.id, &item.diff);
         if cid.container_type() != loro_common::ContainerType::MovableList {
             continue;
         }

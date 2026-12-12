@@ -467,6 +467,63 @@ impl ChangedIdxSet {
     }
 }
 
+/// The most restrictive missing edge determines recovery for the whole path.
+/// Keep this order: a copied ancestor gives all descendants fresh identities.
+/// A missing tree edge hides edits from apply, even below a mergeable marker.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Recovery {
+    Live,
+    Mergeable,
+    Tree,
+    Movable,
+    Recreated,
+}
+
+impl Recovery {
+    fn child(parent: ContainerType, mergeable: bool) -> Self {
+        match parent {
+            ContainerType::Tree => Self::Tree,
+            ContainerType::MovableList => Self::Movable,
+            _ if mergeable => Self::Mergeable,
+            _ => Self::Recreated,
+        }
+    }
+
+    pub(crate) fn keeps_state(self) -> bool {
+        matches!(self, Self::Live | Self::Mergeable | Self::Tree)
+    }
+}
+
+enum EventTarget {
+    Visible(Vec<(ContainerID, Index)>),
+    Hidden,
+    OriginalOnly,
+}
+
+/// A history read keeps the actual edits alongside full revival events.
+/// Undo selects between them after returning to the current document.
+#[derive(Default, Clone, Copy)]
+pub(crate) enum Recording {
+    #[default]
+    Events,
+    Revert,
+    History,
+}
+
+impl Recording {
+    fn changes_only(&self) -> bool {
+        !matches!(self, Self::Events)
+    }
+
+    fn retains(&self, recovery: Recovery, by_import: bool) -> bool {
+        match recovery {
+            Recovery::Live | Recovery::Mergeable | Recovery::Tree => true,
+            Recovery::Recreated => false,
+            Recovery::Movable => by_import || matches!(self, Self::History),
+        }
+    }
+}
+
 pub struct DocState {
     pub(super) peer: Arc<AtomicU64>,
 
@@ -498,10 +555,6 @@ pub struct DocState {
 
     dead_containers_cache: DeadContainersCache,
     alive_containers_cache: Option<AliveContainersCache>,
-    /// Set while recording for a caller that only uses actual changes
-    /// ([`crate::undo::DiffBatch::from_changes`]: revert, undo). Containers that keep their
-    /// state are then not revived at all, which skips building full states nobody reads.
-    record_changes_only: bool,
     /// Stack of active local rollback scopes (`budget_base_scope` and nested
     /// `apply_diff` / `revert_to` scopes). See [`Self::begin_local_rollback`].
     local_rollback_stack: Vec<LocalRollbackJournal>,
@@ -841,7 +894,6 @@ impl DocState {
             observer_activity,
             dead_containers_cache: Default::default(),
             alive_containers_cache: None,
-            record_changes_only: false,
             local_rollback_stack: Vec::new(),
             import_undo: None,
         }
@@ -898,7 +950,11 @@ impl DocState {
     }
 
     pub fn start_recording(&mut self) {
-        self.event_recorder.recording_diff = true;
+        self.start_recording_with(Recording::Events);
+    }
+
+    pub(crate) fn start_recording_with(&mut self, mode: Recording) {
+        self.event_recorder.explicit = Some(mode);
         if self.event_recorder.diff_start_version.is_none() {
             self.event_recorder.diff_start_version = Some(self.frontiers.clone());
         }
@@ -924,7 +980,7 @@ impl DocState {
     pub(crate) fn sync_subscriber_recording(&mut self) {
         if self.event_recorder.subscriber_recording && !self.observer_has_subscribers() {
             self.event_recorder.subscriber_recording = false;
-            if !self.event_recorder.recording_diff {
+            if self.event_recorder.explicit.is_none() {
                 self.event_recorder = Default::default();
             }
         }
@@ -933,15 +989,15 @@ impl DocState {
     #[inline(always)]
     pub(crate) fn recording_flags(&self) -> RecordingFlags {
         RecordingFlags {
-            explicit: self.event_recorder.recording_diff,
+            explicit: self.event_recorder.explicit,
             subscriber: self.event_recorder.subscriber_recording && self.observer_has_subscribers(),
         }
     }
 
     #[inline]
     pub(crate) fn restore_recording_flags(&mut self, flags: RecordingFlags) {
-        if flags.explicit {
-            self.start_recording();
+        if let Some(mode) = flags.explicit {
+            self.start_recording_with(mode);
         }
         if flags.subscriber {
             self.start_subscriber_recording();
@@ -955,7 +1011,7 @@ impl DocState {
 
     #[inline(always)]
     pub fn is_recording(&self) -> bool {
-        self.event_recorder.recording_diff
+        self.event_recorder.explicit.is_some()
             || (self.event_recorder.subscriber_recording && self.observer_has_subscribers())
     }
 
@@ -1150,9 +1206,8 @@ impl DocState {
         });
         let mut to_revive_in_next_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
         let mut to_revive_in_this_layer: FxHashSet<ContainerIdx> = FxHashSet::default();
-        // Revived containers that kept their id and state: a mergeable child re-activated by
-        // a container that is not itself revived, and what such a container holds. Their event
-        // still carries the full state; `KeptChange` records their actual change.
+        // A revived child that kept its identity reports full content to
+        // subscribers. KeptChange records the actual edit for undo.
         let mut kept: FxHashSet<ContainerIdx> = FxHashSet::default();
         let mut last_depth = 0;
         let len = diffs.len();
@@ -1248,38 +1303,26 @@ impl DocState {
                                     state.apply_diff_and_convert(internal_diff, ctx)
                                 };
                                 let arena = &self.arena;
-                                let changes_only = self.record_changes_only;
-                                // A tree `Create` names a node's metadata map, whose id
-                                // is the node's and whose state outlives the node being
-                                // deleted, or deleted and re-created by an import's diff
-                                // (loro-dev/loro#1310). A node that is new has no state
-                                // yet, or its own diff, which is then the change.
-                                // The same holds for a checkout whose diff is applied to
-                                // this doc as new ops (`record_changes_only`: undo,
-                                // `revert_to`): the node is moved back with the state it
-                                // has, so only what changed between the two versions is
-                                // applied to it. Its full state would overwrite what other
-                                // peers wrote while the node was deleted, which neither
-                                // version contains (loro-dev/loro#1361).
-                                let creates_tree_meta = (by_import || changes_only)
-                                    && matches!(external_diff, Diff::Tree(_));
+                                let recording = self.recording();
+                                let changes_only = recording.changes_only();
+                                // Public events carry full contents. Undo also needs the
+                                // actual edits for children that keep their identities.
                                 trigger_on_new_container(
                                     &external_diff,
                                     |cid| {
-                                        if changes_only && !is_revived && is_mergeable(arena, cid) {
+                                        let mergeable = is_mergeable(arena, cid);
+                                        if changes_only && !is_revived && mergeable {
                                             // It keeps its state; its own diff (if any) is
                                             // its change.
                                             return;
                                         }
                                         to_revive_in_next_layer.insert(cid);
+                                        let recovery = Recovery::child(idx.get_type(), mergeable);
+                                        let retains = || recording.retains(recovery, by_import);
                                         let keeps_state = if is_revived {
-                                            is_kept
-                                                && (!inserted.contains(&cid)
-                                                    || is_mergeable(arena, cid))
+                                            is_kept && (!inserted.contains(&cid) || retains())
                                         } else {
-                                            // A container that keeps its id re-activates a
-                                            // mergeable child at its deterministic cid.
-                                            creates_tree_meta || is_mergeable(arena, cid)
+                                            mergeable || ((by_import || changes_only) && retains())
                                         };
                                         if keeps_state {
                                             kept.insert(cid);
@@ -2034,8 +2077,11 @@ impl DocState {
         }
     }
 
-    pub(crate) fn set_record_changes_only(&mut self, on: bool) {
-        self.record_changes_only = on;
+    fn recording(&self) -> &Recording {
+        self.event_recorder
+            .explicit
+            .as_ref()
+            .unwrap_or(&Recording::Events)
     }
 
     /// The container's current state as a full-state diff, the shape revival events use.
@@ -2775,8 +2821,10 @@ impl DocState {
                         diff: container_diff.diff.into_external().unwrap(),
                         is_unknown,
                         path,
+                        original_only: false,
                         kept: container_diff.kept,
                     }],
+                    hidden_changes: Vec::new(),
                     local_inverse: diff0.local_inverse,
                 };
             }
@@ -2784,6 +2832,12 @@ impl DocState {
 
         let triggered_by = diffs[0].by;
         debug_assert!(diffs.iter().all(|x| x.by == triggered_by));
+        let track_hidden = self.recording().changes_only()
+            || (triggered_by != EventTriggerKind::Checkout
+                && self
+                    .doc
+                    .upgrade()
+                    .is_some_and(|doc| doc.active_undo_managers.load(Ordering::Acquire) > 0));
         let mut containers = FxHashMap::default();
         let to = (*diffs.last().unwrap().new_version).to_owned();
         let origin = diffs[0].origin.clone();
@@ -2800,35 +2854,10 @@ impl DocState {
                 let Some((last_container_diff, last_kept, _)) =
                     containers.get_mut(&container_diff.idx)
                 else {
-                    // Undo/revert need actual changes even when the target
-                    // version hides this container. These internal batches use
-                    // container ids, not paths; public events still omit it.
-                    let path = self.get_path(container_diff.idx).or_else(|| {
-                        (self.record_changes_only
-                            && self.is_hidden_only_by_mergeable_edges(container_diff.idx))
-                        .then(Vec::new)
-                    });
-                    if let Some(path) = path {
-                        containers.insert(
-                            container_diff.idx,
-                            (container_diff.diff, container_diff.kept, path),
-                        );
-                    } else {
-                        // if we cannot find the path to the container, the container must be overwritten afterwards.
-                        // So we can ignore the diff from it.
-                        let _container_id = self
-                            .arena
-                            .idx_to_id(container_diff.idx)
-                            .map(|x| x.to_string())
-                            .unwrap_or_else(|| "unknown".to_string());
-                        #[cfg(feature = "logging")]
-                        loro_common::warn!(
-                            "⚠️ WARNING: ignore event because cannot find its path {:#?} container id:{}",
-                            &container_diff,
-                            _container_id
-                        );
+                    let idx = container_diff.idx;
+                    if let Some(target) = self.event_target(idx, track_hidden) {
+                        containers.insert(idx, (container_diff.diff, container_diff.kept, target));
                     }
-
                     continue;
                 };
                 // Compose in place. Cloning the accumulated diff here made a
@@ -2856,30 +2885,31 @@ impl DocState {
                 };
             }
         }
-        let mut diff: Vec<_> = containers
-            .into_iter()
-            .map(|(container, (diff, kept, path))| {
-                let idx = container;
-                let id = self.arena.get_container_id(idx).unwrap();
-                let is_unknown = id.is_unknown();
+        let mut hidden_changes = Vec::new();
+        let mut diff = Vec::with_capacity(containers.len());
+        for (idx, (change, kept, target)) in containers {
+            let id = self.arena.get_container_id(idx).unwrap();
+            let (output, path, original_only) = match target {
+                EventTarget::Visible(path) => (&mut diff, path, false),
+                EventTarget::Hidden => (&mut hidden_changes, Vec::new(), false),
+                EventTarget::OriginalOnly => (&mut hidden_changes, Vec::new(), true),
+            };
+            output.push(ContainerDiff {
+                is_unknown: id.is_unknown(),
+                id,
+                idx,
+                diff: change.into_external().unwrap(),
+                path,
+                original_only,
+                kept,
+            });
+        }
 
-                ContainerDiff {
-                    id,
-                    idx,
-                    diff: diff.into_external().unwrap(),
-                    is_unknown,
-                    path,
-                    kept,
-                }
-            })
-            .collect();
-
-        // Sort by path length, so caller can apply the diff from the root to the leaf.
-        // Otherwise, the caller may use a wrong path to apply the diff.
-
+        // Parents must be applied before children. Internal batches can
+        // include hidden mergeable children with no public path.
         loro_common::compact_sort::sort_by_key(&mut diff, |x| {
             (
-                if self.record_changes_only {
+                if self.recording().changes_only() {
                     self.arena.get_depth(x.idx).map_or(0, |d| d.get() as usize)
                 } else {
                     x.path.len()
@@ -2897,6 +2927,7 @@ impl DocState {
             origin,
             by: triggered_by,
             diff,
+            hidden_changes,
             local_inverse,
         }
     }
@@ -2921,12 +2952,43 @@ impl DocState {
         self.presence(idx) == Presence::Alive
     }
 
-    /// A missing mergeable marker can return at the same id. A broken normal
-    /// edge instead requires recreation, whose full state supplies its edits.
-    fn is_hidden_only_by_mergeable_edges(&mut self, idx: ContainerIdx) -> bool {
-        self.walk_parent_chain(idx, None, |id| !id.is_mergeable())
-            .outcome
-            == ParentChainOutcome::TopLevelRoot
+    fn event_target(&mut self, idx: ContainerIdx, track_hidden: bool) -> Option<EventTarget> {
+        if let Some(path) = self.get_path(idx) {
+            return Some(EventTarget::Visible(path));
+        }
+        if !track_hidden {
+            return None;
+        }
+        match self.recovery(idx) {
+            // Undo/revert address mergeable children by id even while hidden.
+            Recovery::Live | Recovery::Mergeable if self.recording().changes_only() => {
+                Some(EventTarget::Visible(Vec::new()))
+            }
+            Recovery::Live | Recovery::Mergeable | Recovery::Tree => Some(EventTarget::Hidden),
+            Recovery::Movable => Some(EventTarget::OriginalOnly),
+            Recovery::Recreated => None,
+        }
+    }
+
+    /// Walk only once, without changing the dead-container cache in a dry run.
+    pub(crate) fn recovery(&mut self, idx: ContainerIdx) -> Recovery {
+        let mut result = Recovery::Live;
+        let walk = self.walk_parent_chain(idx, None, |id, parent| {
+            result = result.max(Recovery::child(parent, id.is_mergeable()));
+            result == Recovery::Recreated
+        });
+        if walk.outcome == ParentChainOutcome::TopLevelRoot {
+            result
+        } else {
+            Recovery::Recreated
+        }
+    }
+
+    /// Only decide after resolving the step's target on the latest state.
+    pub(crate) fn needs_movable_copy(&mut self, target: &ContainerID) -> bool {
+        self.arena
+            .id_to_idx(target)
+            .is_some_and(|idx| self.recovery(idx) == Recovery::Movable)
     }
 
     // The container may be overwritten, so it may return None.
@@ -3397,15 +3459,15 @@ pub(crate) fn trigger_on_new_container(
     };
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Default, Clone, Copy)]
 pub(crate) struct RecordingFlags {
-    pub(crate) explicit: bool,
-    pub(crate) subscriber: bool,
+    explicit: Option<Recording>,
+    subscriber: bool,
 }
 
 #[derive(Default, Clone)]
 pub(crate) struct EventRecorder {
-    recording_diff: bool,
+    explicit: Option<Recording>,
     subscriber_recording: bool,
     // A batch of diffs will be converted to a event when
     // they cannot be merged with the next diff.

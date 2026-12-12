@@ -21,7 +21,7 @@
 use std::ops::Range;
 
 use loro_common::FxHashMap;
-use loro_common::{ContainerID, IdSpan, InternalString, LoroResult};
+use loro_common::{ContainerID, IdSpan, InternalString, LoroError, LoroResult};
 use loro_delta::DeltaItem;
 use smallvec::SmallVec;
 
@@ -34,6 +34,7 @@ use crate::{
     },
     cursor::PosType,
     event::{Diff, TextDiff},
+    handler::{Handler, TextHandler},
     op::InnerContent,
     txn::{Restores, Transaction},
     undo::DiffBatch,
@@ -42,20 +43,58 @@ use crate::{
 
 type KeptKeys = SmallVec<[InternalString; 2]>;
 
-/// The style writes a step makes besides its positional diff, from
-/// [`restyle_text_diffs`]: applied by [`apply_style_marks`] in the step's
-/// transaction.
+/// Ranges refer to the text before the step. Write visible marks before a
+/// native list edit can hide their text (#1394). Only marks waiting for a
+/// retained parent may cross into the positional phase.
 #[derive(Default)]
 pub(crate) struct StyleWrites {
-    /// Per text (the container actually written, after `container_remap`),
-    /// the marks that write values back.
-    texts: Vec<(ContainerID, Vec<StyleMark>)>,
+    visible: Vec<(ContainerID, Vec<StyleMark>)>,
+    deferred: FxHashMap<ContainerID, Vec<StyleMark>>,
 }
 
+#[derive(Default)]
+pub(crate) struct DeferredStyles(FxHashMap<ContainerID, Vec<StyleMark>>);
+
 impl StyleWrites {
-    /// No mark to write.
     pub(crate) fn is_empty(&self) -> bool {
-        self.texts.is_empty()
+        self.visible.is_empty() && self.deferred.is_empty()
+    }
+
+    pub(crate) fn apply_visible(
+        self,
+        doc: &LoroDoc,
+        txn: &mut Transaction,
+    ) -> LoroResult<DeferredStyles> {
+        for (id, marks) in self.visible {
+            let Some(Handler::Text(text)) = doc.get_handler(id) else {
+                return Err(LoroError::NotFoundError("undo text is missing".into()));
+            };
+            apply_marks(&text, txn, marks)?;
+        }
+        Ok(DeferredStyles(self.deferred))
+    }
+}
+
+impl DeferredStyles {
+    /// Called only after the reachability check, before positions change.
+    /// An ancestor may still be hidden, in which case its marks stay unwritten.
+    pub(crate) fn apply_before_edit(
+        &mut self,
+        doc: &LoroDoc,
+        id: &ContainerID,
+        handler: &Handler,
+    ) -> LoroResult<()> {
+        let Some(marks) = self.0.remove(id) else {
+            return Ok(());
+        };
+        let Handler::Text(text) = handler else {
+            unreachable!("style writes target text")
+        };
+        let mut guard = doc.txn.lock();
+        let txn = guard
+            .as_mut()
+            .ok_or_else(|| LoroError::TransactionError("undo transaction is missing".into()))?;
+        apply_marks(text, txn, marks)
     }
 }
 
@@ -117,7 +156,6 @@ pub(crate) fn restyle_text_diffs(
     }
     let in_step = |op: &StyleOp| rule.step.contains(op.idlp());
     let may_revert = |op: &StyleOp| rule.owns_value(op.idlp());
-    let mut kept = Vec::new();
     for (cid, styled, has_step_ops) in texts {
         // The step's style ops may mark a text its diff does not name.
         view.cover(&mut doc.state.lock(), &cid);
@@ -125,13 +163,13 @@ pub(crate) fn restyle_text_diffs(
         let Some(idx) = doc.arena.id_to_idx(target) else {
             continue;
         };
-        let overrides = {
+        let (recovery, overrides) = {
             let mut state = doc.state.lock();
-            // A deleted text keeps its state, but the step does not touch it.
-            if state.is_deleted_uncached(idx) {
+            let recovery = state.recovery(idx);
+            if !recovery.keeps_state() {
                 continue;
             }
-            state.with_state_mut(idx, |state| {
+            let overrides = state.with_state_mut(idx, |state| {
                 state.as_richtext_state_mut().and_then(|text| {
                     text.inner_mut().undo_style_overrides(
                         in_step,
@@ -140,53 +178,37 @@ pub(crate) fn restyle_text_diffs(
                         has_step_ops,
                     )
                 })
-            })
+            });
+            (recovery, overrides)
         };
         let Some(overrides) = overrides else {
             continue;
         };
-        kept.push((cid.clone(), overrides.keep));
-        if !overrides.marks.is_empty() {
-            writes.texts.push((target.clone(), overrides.marks));
-        }
-    }
-    for (cid, keep) in kept {
         if let Some(Diff::Text(text)) = diff.cid_to_events.get_mut(&cid) {
-            *text = without_kept_keys(text, &keep);
+            *text = without_kept_keys(text, &overrides.keep);
+        }
+        if !overrides.marks.is_empty() {
+            if recovery != crate::state::Recovery::Live {
+                // The step may restore a style even when its positional diff
+                // is empty. Visit the text after the parent in either case.
+                if !diff.cid_to_events.contains_key(&cid) {
+                    diff.upsert(cid.clone(), Diff::Text(Default::default()));
+                }
+                writes.deferred.insert(target.clone(), overrides.marks);
+            } else {
+                writes.visible.push((target.clone(), overrides.marks));
+            }
         }
     }
     writes
 }
 
-/// Apply the step's own style writes in its transaction, before its positional
-/// diff (marks do not move event positions, so the diff still applies). A mark
-/// that writes an op makes it the winner of its key on its range: the
-/// transaction records which op it restored (a mark's first op is its
-/// `StyleStart`, the style's op id).
-pub(crate) fn apply_style_marks(
-    doc: &LoroDoc,
-    txn: &mut Transaction,
-    writes: &StyleWrites,
-) -> LoroResult<()> {
-    for (cid, marks) in &writes.texts {
-        let Some(text) = doc
-            .get_handler(cid.clone())
-            .and_then(|h| h.into_text().ok())
-        else {
-            continue;
-        };
-        for m in marks {
-            txn.with_restores(Restores::value(m.restored), |txn| {
-                text.mark_with_txn(
-                    txn,
-                    m.start,
-                    m.end,
-                    m.key.clone(),
-                    m.value.clone(),
-                    PosType::Event,
-                )
-            })?;
-        }
+/// Keep one write per restored op so each style keeps its original writer.
+fn apply_marks(text: &TextHandler, txn: &mut Transaction, marks: Vec<StyleMark>) -> LoroResult<()> {
+    for m in marks {
+        txn.with_restores(Restores::value(m.restored), |txn| {
+            text.mark_with_txn(txn, m.start, m.end, m.key, m.value, PosType::Event)
+        })?;
     }
     Ok(())
 }

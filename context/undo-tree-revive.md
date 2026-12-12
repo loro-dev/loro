@@ -1,6 +1,6 @@
 # Undo of Tree Deletions: Bringing a Subtree Back As It Is
 
-Verified against code 2026-11-30 (collaboration rule: after the ownership-stage refactor). Issue: loro-dev/loro#1361.
+Verified against code 2026-12-12. Issues: loro-dev/loro#1361, #1383.
 
 A deleted tree node is only moved under the deleted root. The state keeps its
 id, its metadata map, the containers in it and its children. So undoing a
@@ -63,9 +63,8 @@ undoes an item that also holds a later edit (two spans, so undo checks out).
 The name went back and the key was deleted, on every peer.
 
 `DocState::apply_diff` now treats the metadata map of each tree `Create` as
-kept (`creates_tree_meta`, `KeptChange`) for checkouts with
-`record_changes_only` too, which is what undo's `checkout_calc_diff` and
-`revert_to` use, as it already did for imports. `DiffBatch::from_changes` then
+kept (`Recovery::Retained`, `KeptChange`) for internal checkouts
+(`Recording::changes_only`) as well as imports. `DiffBatch::from_changes` then
 carries what changed in that map and in the containers below it between the
 two versions, and nothing when nothing did. Applied to the current state, that
 reverts the step's own edits and leaves everyone else's.
@@ -73,6 +72,26 @@ reverts the step's own edits and leaves everyone else's.
 For `revert_to` the first of the two versions is the current state, so the
 changes are the whole difference and the result is the target state, as
 before.
+
+## Rebasing a step on edits made while the node was deleted
+
+When a peer deletes the first character of `abc` while this peer's tree
+node is deleted, its text state still changes. The import has no public path
+for that text, so the subscriber diff still omits it. Undo needs the actual
+change to shift the inverse of typing `X` after `abc`: the node comes back
+with the text it has now, not the text it had when the step was recorded.
+
+`DocState::diffs_to_event` keeps hidden changes separately from the public
+diff. `DocState::recovery` checks the whole parent chain. A tree node
+or mergeable marker keeps its state if all ancestors keep theirs. A removed movable-list element can be revived by a peer, but undo
+of its removal creates a fresh copy from the deletion step. A later edit
+to the hidden original must not shift positions in that copy.
+
+For retained state, the undo manager includes hidden changes in its local
+checkpoint's affected containers and in the later changes it rebases
+against, including when catching up from a missed event. It does not add
+them to the batch being applied. A permanently removed ordinary map/list
+child is still not considered a hidden container.
 
 ## Recorded inverses (`txn.rs` `tree_op_inverse`, `undo/tree_revive.rs`)
 

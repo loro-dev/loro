@@ -28,6 +28,9 @@ pub struct ContainerDiff {
     pub(crate) idx: ContainerIdx,
     pub is_unknown: bool,
     pub diff: Diff,
+    /// Hidden by a movable-list removal. A move may revive this original,
+    /// but the fresh child created by undo starts at the removal.
+    pub(crate) original_only: bool,
     /// Set when `diff` is a full-state revival of a container that kept its id and state.
     pub(crate) kept: Option<KeptChange>,
 }
@@ -122,6 +125,12 @@ pub struct DiffEvent<'a> {
     pub event_meta: &'a DocDiff,
 }
 
+impl DocDiff {
+    pub(crate) fn changes_for_undo(&self) -> impl Iterator<Item = &ContainerDiff> {
+        self.diff.iter().chain(&self.hidden_changes)
+    }
+}
+
 /// It's the exposed event type.
 /// It's exposed to the user. The user can use this to apply the diff to their local state.
 ///
@@ -139,6 +148,9 @@ pub struct DocDiff {
     pub origin: InternalString,
     pub by: EventTriggerKind,
     pub diff: Vec<ContainerDiff>,
+    /// Changes below a hidden container, without a public event path. An undo
+    /// may make the container visible again without recreating its contents.
+    pub(crate) hidden_changes: Vec<ContainerDiff>,
     /// The inverse of the local commits in this event, when an undo manager
     /// asked for it and they are contiguous. See [`crate::undo::LocalInverse`].
     pub(crate) local_inverse: Option<std::sync::Arc<crate::undo::LocalInverse>>,
