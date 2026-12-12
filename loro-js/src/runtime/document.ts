@@ -71,6 +71,8 @@ import {
   type TextStyle,
   type TreeNodeRecord,
 } from "./containers";
+import { CounterSum, counterDelta, counterDiff, counterDiffSum } from "./counter";
+import { COUNTER_SUMS_KEY, SnapshotCounters } from "./counter-snapshot";
 import { TreeMoves } from "./tree-moves";
 import { SequenceEventDiff } from "./event-diff";
 import {
@@ -160,7 +162,6 @@ const VERSION_KEY = Uint8Array.of(0x76, 0x76);
 const FRONTIERS_KEY = Uint8Array.of(0x66, 0x72);
 const START_VERSION_KEY = Uint8Array.of(0x73, 0x76);
 const START_FRONTIERS_KEY = Uint8Array.of(0x73, 0x66);
-const COUNTER_F64_VIEW = new DataView(new ArrayBuffer(8));
 let fallbackPeer = 1n;
 
 interface HistoryRecord {
@@ -178,6 +179,7 @@ interface DecodedImportData {
   readonly mode: EncodeMode;
   readonly records: HistoryRecord[];
   readonly snapshot?: FastSnapshotBody;
+  readonly oplogEntries?: readonly SstableEntry[];
   readonly startVersion?: VersionVector;
   readonly startFrontiers?: CodecId[];
   readonly endVersion?: VersionVector;
@@ -192,6 +194,7 @@ interface DeferredSnapshotHistory {
 }
 
 interface DeferredSnapshotState {
+  readonly counters: SnapshotCounters;
   readonly store: Extract<LazyStateSnapshotStore, { readonly kind: "sstable" }>;
   // The version of the encoded state.
   readonly version: VersionVector;
@@ -272,7 +275,7 @@ type PendingEventState =
         }
       >;
     }
-  | { readonly kind: "counter"; readonly before: number }
+  | { readonly kind: "counter"; readonly before: CounterSum }
   | {
       readonly kind: "tree";
       readonly originals: Map<TreeID, TreeEventNode | undefined>;
@@ -846,7 +849,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         this.#pendingHistory.size === 0 &&
         this.#shallowRootStore === undefined;
       const isShallowSnapshot = snapshot.shallowRootState.length > 0;
-      const shallowRoot =
+      let shallowRoot =
         initializeFromSnapshot && isShallowSnapshot
           ? decodeShallowRootMetadata(
               snapshot.shallowRootState.slice(),
@@ -855,7 +858,6 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               true,
             )
           : undefined;
-      const rootStore = shallowRoot?.rootStore;
       const canonicalStartMetadata =
         shallowRoot !== undefined
           ? encodedStartVersion !== undefined && encodedStartFrontiers !== undefined
@@ -871,13 +873,38 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         encodedEndVersion !== undefined &&
         encodedEndFrontiers !== undefined &&
         !this.#hasEventSubscribers();
+      const lazyCounters = new SnapshotCounters();
       const lazyStateStore = canUseLazyState
-        ? decodeLazyStateSnapshotStore(snapshot.state.slice())
+        ? decodeLazyStateSnapshotStore(
+            snapshot.state.slice(),
+            undefined,
+            ({ id, wrapper }) => lazyCounters.set(id, wrapper.state),
+          )
         : undefined;
-      const stateStore =
+      let stateStore =
         lazyStateStore?.kind === "sstable"
           ? undefined
           : decodeStateSnapshotStore(snapshot.state);
+      if (initializeFromSnapshot) {
+        const rootCounters = new SnapshotCounters(shallowRoot?.rootStore);
+        const counters =
+          stateStore === undefined ? lazyCounters : new SnapshotCounters(stateStore);
+        counters.read(oplogEntries, rootCounters, shallowRoot?.rootVersion, function* () {
+          for (const entry of oplogEntries) {
+            if (entry.key.length === 12) {
+              for (const record of readValidatedChangeBlock(entry)) yield record.change;
+            }
+          }
+        });
+        if (shallowRoot !== undefined) {
+          shallowRoot = {
+            ...shallowRoot,
+            rootStore: rootCounters.restore(shallowRoot.rootStore),
+          };
+        }
+        if (stateStore !== undefined) stateStore = counters.restore(stateStore);
+      }
+      const rootStore = shallowRoot?.rootStore;
       const rootEntries =
         rootStore !== undefined && stateStore?.kind === "sstable"
           ? stateStoreEntriesByKey(rootStore)
@@ -914,7 +941,11 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         );
         this.#installShallowRoot(shallowRoot, rootEntries);
         if (lazyStateStore?.kind === "sstable") {
-          this.#deferredSnapshotState = { store: lazyStateStore, version: endVersion };
+          this.#deferredSnapshotState = {
+            store: lazyStateStore,
+            version: endVersion,
+            counters: lazyCounters,
+          };
           deferredChanged = new Set(lazyStateStore.roots.map(formatContainerId));
           for (const root of lazyStateStore.roots) this.#getOrCreateContainer(root);
         } else {
@@ -1042,7 +1073,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const snapshotSeed = initializeFromSnapshot
       ? ordered.find(({ snapshot }) => snapshot !== undefined)
       : undefined;
-    const shallowRoot =
+    let shallowRoot =
       snapshotSeed?.snapshot !== undefined &&
       snapshotSeed.snapshot.shallowRootState.length > 0
         ? decodeShallowRootMetadata(
@@ -1052,6 +1083,25 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             false,
           )
         : undefined;
+    let seedState: StateSnapshotStore | undefined;
+    if (snapshotSeed?.snapshot !== undefined) {
+      seedState = decodeStateSnapshotStore(snapshotSeed.snapshot.state);
+      const rootCounters = new SnapshotCounters(shallowRoot?.rootStore);
+      const counters = new SnapshotCounters(seedState);
+      counters.read(
+        snapshotSeed.oplogEntries!,
+        rootCounters,
+        shallowRoot?.rootVersion,
+        () => snapshotSeed.records.map(({ change }) => change),
+      );
+      if (shallowRoot !== undefined) {
+        shallowRoot = {
+          ...shallowRoot,
+          rootStore: rootCounters.restore(shallowRoot.rootStore),
+        };
+      }
+      seedState = counters.restore(seedState);
+    }
     const rootStore = shallowRoot?.rootStore;
     this.#installShallowRoot(shallowRoot, undefined);
 
@@ -1072,7 +1122,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         if (this.#hasEventSubscribers()) {
           beforeValues = this.#captureEventValues(integration.added);
         }
-        const stateStore = decodeStateSnapshotStore(snapshotSeed.snapshot.state);
+        const stateStore = seedState!;
         if (rootStore !== undefined && stateStore.kind === "empty") {
           this.#rebuildFromHistory();
         } else {
@@ -2071,8 +2121,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       return;
     }
     if (diff.type === "counter" && container instanceof LoroCounter) {
-      const change = diff.increment - container.value;
-      if (change !== 0) container.increment(change);
+      const change = counterDiffSum(diff).merge(container._sum, -1);
+      for (const part of change.increments()) if (part !== 0) container.increment(part);
       return;
     }
     if (diff.type === "text" && container instanceof LoroText) {
@@ -2175,7 +2225,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     } else if (container instanceof LoroText) {
       if (container.length > 0) container.delete(0, container.length);
     } else if (container instanceof LoroCounter) {
-      if (container.value !== 0) container.increment(-container.value);
+      for (const part of container._sum.increments())
+        if (part !== 0) container.increment(-part);
     } else if (container instanceof LoroTree) {
       for (const root of container.roots()) container.delete(root.id);
     }
@@ -2510,7 +2561,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     if (diff.type === "counter") {
       if (!(container instanceof LoroCounter))
         throw diffKindMismatch(container, diff.type);
-      container.increment(diff.increment);
+      for (const part of counterDiffSum(diff).increments()) container.increment(part);
       return;
     }
 
@@ -4403,7 +4454,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
           : this.#getOrCreateContainer(entry.wrapper.parent, undefined, false);
       container._attach(this, id, parent);
       container._reset();
-      this.#hydrateContainerState(container, entry.wrapper.state);
+      this.#hydrateContainerState(
+        container,
+        deferred.counters.get(id) ?? entry.wrapper.state,
+      );
       this.#markSnapshotSequence(container, deferred.version);
       this.#snapshotContainerDepths.set(key, entry.wrapper.depth);
       this.#hydratedSnapshotContainers.add(key);
@@ -4724,7 +4778,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
   #recordCounterEventOriginal(recording: EventRecording, counter: LoroCounter): void {
     this.#eventState(recording, counter, "counter", () => ({
       kind: "counter",
-      before: counter.value,
+      before: counter._sum,
     }));
   }
 
@@ -4788,7 +4842,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         }
         diffs.set(id, { type: "map", updated: Object.fromEntries(updated) });
       } else if (state.kind === "counter" && container instanceof LoroCounter) {
-        diffs.set(id, { type: "counter", increment: container.value - state.before });
+        diffs.set(id, counterDiff(container._sum.merge(state.before, -1)));
       } else if (state.kind === "tree" && container instanceof LoroTree) {
         const before: TreeEventNode[] = [];
         const after: TreeEventNode[] = [];
@@ -5137,7 +5191,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       case "future":
         if (container instanceof LoroCounter) {
           const delta = counterDelta(content);
-          if (delta !== undefined) container._value += delta;
+          if (delta !== undefined) container._sum = container._sum.add(delta);
         }
     }
   }
@@ -5278,14 +5332,16 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
 
     const snapshot = decodeFastSnapshotBody(parsed.body);
+    const oplogEntries = decodeSstable(snapshot.oplog);
     const { startVersion, startFrontiers, endVersion, records } = parseOplogSstable(
-      decodeSstable(snapshot.oplog),
+      oplogEntries,
       { decodeRecords: true, validateKeys: true },
     );
     return {
       mode: parsed.mode,
       records,
       snapshot,
+      oplogEntries,
       ...(startVersion === undefined ? {} : { startVersion }),
       ...(startFrontiers === undefined ? {} : { startFrontiers }),
       ...(endVersion === undefined ? {} : { endVersion }),
@@ -5635,7 +5691,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const movableOps = new Map<LoroMovableList, MovableTransitionOp[]>();
     const mapKeys = new Map<LoroMap, Set<string>>();
     const treeSubjects = new Map<LoroTree, Map<string, CodecId>>();
-    const counters = new Map<LoroCounter, number>();
+    const counters = new Map<LoroCounter, CounterSum>();
     const collect = (records: readonly HistoryRecord[], direction: -1 | 1): void => {
       for (const { change } of records) {
         const causalVersion = this.#causalVersionAt(change.dependencies);
@@ -5777,7 +5833,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
             const counter = container as LoroCounter;
             counters.set(
               counter,
-              (counters.get(counter) ?? 0) + direction * counterDelta(content)!,
+              (counters.get(counter) ?? new CounterSum()).add(
+                counterDelta(content)!,
+                direction,
+              ),
             );
           }
           causalVersion.set(
@@ -6003,7 +6062,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
 
     for (const [counter, adjustment] of counters) {
       if (recording !== undefined) this.#recordCounterEventOriginal(recording, counter);
-      counter._value += adjustment;
+      counter._sum = counter._sum.merge(adjustment);
     }
   }
 
@@ -7176,7 +7235,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
               .filter(
                 (entry) =>
                   !bytesEqual(entry.key, VERSION_KEY) &&
-                  !bytesEqual(entry.key, FRONTIERS_KEY),
+                  !bytesEqual(entry.key, FRONTIERS_KEY) &&
+                  !bytesEqual(entry.key, COUNTER_SUMS_KEY),
               )
               .map(({ key, value }) => ({ key, value })),
             ...this.#historyOrder.values().map(encodeRecordEntry),
@@ -7197,7 +7257,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
    * delta does not touch keep their encoded entries. Otherwise it replays the
    * history once on an isolated staging document.
    */
-  #encodeLatestState(): Uint8Array {
+  #encodeLatestState(): EncodedState {
     const current = this.version();
     const latest = this.#historyVersion();
     const allForward = this.#recordsInVersionRange(current, latest);
@@ -7209,10 +7269,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     const forward = this.#filterContainerRecords(allForward, rebuilds, false);
     const retreat = this.#filterContainerRecords(allRetreat, rebuilds, false);
     if (!this.#canTransitionRecords([...retreat, ...forward])) {
-      return encodeStateSnapshotStore(
-        this.forkAt(this.oplogFrontiers()).#buildStateStore(),
-        { compression: "auto" },
-      );
+      return encodeSnapshotState(this.forkAt(this.oplogFrontiers()).#buildStateStore());
     }
     let restored = false;
     try {
@@ -7228,12 +7285,10 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }
   }
 
-  #encodeDeferredSnapshotState(): Uint8Array {
+  #encodeDeferredSnapshotState(): EncodedState {
     const deferred = this.#deferredSnapshotState;
     if (deferred === undefined) {
-      return encodeStateSnapshotStore(this.#buildStateStore(), {
-        compression: "auto",
-      });
+      return encodeSnapshotState(this.#buildStateStore());
     }
     const replacements = [] as {
       id: CodecContainerId;
@@ -7248,6 +7303,19 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
     }[];
     for (const id of this.#deletedSnapshotContainers.values()) {
       replacements.push({ id, wrapper: undefined });
+    }
+    for (const id of deferred.counters.correctedValues) {
+      const key = this.#containerKey(id);
+      if (
+        this.#deletedSnapshotContainers.has(key) ||
+        this.#dirtySnapshotContainers.has(key)
+      )
+        continue;
+      const { wrapper } = getLazyStateSnapshotContainer(deferred.store, id)!;
+      replacements.push({
+        id,
+        wrapper: { ...wrapper, state: deferred.counters.get(id)! },
+      });
     }
     for (const key of this.#dirtySnapshotContainers) {
       if (this.#deletedSnapshotContainers.has(key)) continue;
@@ -7266,9 +7334,15 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
         },
       });
     }
-    return rewriteLazyStateSnapshotStore(deferred.store, replacements, {
-      compression: "auto",
-    });
+    const counters = new SnapshotCounters();
+    for (const [key, sum] of deferred.counters.sums) counters.sums.set(key, sum);
+    for (const { id, wrapper } of replacements) counters.set(id, wrapper?.state);
+    return {
+      bytes: rewriteLazyStateSnapshotStore(deferred.store, replacements, {
+        compression: "auto",
+      }),
+      counters,
+    };
   }
 
   #encodeShallowSnapshot(requestedFrontiers: Frontiers): Uint8Array {
@@ -7332,8 +7406,8 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       historyEntries,
       latestVersion,
       latestFrontiers,
-      encodeStateSnapshotStore(latestStore, { compression: "auto" }),
-      encodeStateSnapshotStore(rootStore, { compression: "auto" }),
+      encodeSnapshotState(latestStore),
+      encodeSnapshotState(rootStore),
     );
   }
 
@@ -7893,11 +7967,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       };
     }
     if (container instanceof LoroCounter) {
-      COUNTER_F64_VIEW.setFloat64(0, container.value, true);
-      return {
-        kind: CodecContainerType.Counter,
-        bits: COUNTER_F64_VIEW.getBigUint64(0, true),
-      };
+      return container._sum;
     }
     if (container instanceof LoroMovableList) {
       return container._state.encodeSnapshot((value) => this.#encodeSnapshotValue(value));
@@ -8112,8 +8182,7 @@ export class LoroDoc<T extends Record<string, Container> = Record<string, Contai
       container instanceof LoroCounter &&
       state.kind === CodecContainerType.Counter
     ) {
-      COUNTER_F64_VIEW.setBigUint64(0, state.bits, true);
-      container._value = COUNTER_F64_VIEW.getFloat64(0, true);
+      container._sum = CounterSum.fromState(state);
     } else if (
       container instanceof LoroMovableList &&
       state.kind === CodecContainerType.MovableList
@@ -8536,12 +8605,24 @@ function encodeRecordEntry(record: HistoryRecord): SstableEntry {
   };
 }
 
+interface EncodedState {
+  readonly bytes: Uint8Array;
+  readonly counters: SnapshotCounters;
+}
+
+function encodeSnapshotState(store: StateSnapshotStore): EncodedState {
+  return {
+    bytes: encodeStateSnapshotStore(store, { compression: "auto" }),
+    counters: new SnapshotCounters(store),
+  };
+}
+
 function encodeFastSnapshotDocument(
   historyEntries: SstableEntry[],
   latestVersion: VersionVector,
   latestFrontiers: readonly CodecId[],
-  state: Uint8Array,
-  shallowRootState: Uint8Array = new Uint8Array(),
+  state: EncodedState,
+  shallowRootState?: EncodedState,
 ): Uint8Array {
   historyEntries.push(
     {
@@ -8553,12 +8634,13 @@ function encodeFastSnapshotDocument(
       value: encodePostcardFrontiers(latestFrontiers),
     },
   );
+  state.counters.write(historyEntries, shallowRootState?.counters);
   return encodeDocument(
     EncodeMode.FastSnapshot,
     encodeFastSnapshotBody({
       oplog: encodeSstable(historyEntries, { compression: "auto" }),
-      state,
-      shallowRootState,
+      state: state.bytes,
+      shallowRootState: shallowRootState?.bytes ?? new Uint8Array(),
     }),
   );
 }
@@ -9380,15 +9462,6 @@ function latestIncludedOperation(
   return latest;
 }
 
-function counterDelta(
-  content: Extract<DecodedOperationContent, { type: "future" }>,
-): number | undefined {
-  if (content.value.type === "double") return content.value.value;
-  if (content.value.type === "i64") return Number(content.value.value);
-  if (content.value.type === "delta-int") return content.value.value;
-  return undefined;
-}
-
 function publicChange(change: DecodedChange): Change {
   return {
     peer: peerIdToString(change.id.peer),
@@ -10188,8 +10261,7 @@ function operationWriter(change: DecodedChange, operation: DecodedOperation): La
 
 function captureBlueprint(container: Container): ContainerBlueprint {
   if (container instanceof LoroText) return { kind: "Text", value: container.toDelta() };
-  if (container instanceof LoroCounter)
-    return { kind: "Counter", value: container.value };
+  if (container instanceof LoroCounter) return { kind: "Counter", value: container._sum };
   if (container instanceof LoroMovableList) {
     return { kind: "MovableList", value: [...container._rawValues()] };
   }
@@ -10215,7 +10287,8 @@ function restoreBlueprint(container: Container, blueprint: ContainerBlueprint): 
     container.applyDelta(blueprint.value as never);
   } else if (container instanceof LoroCounter) {
     // Rust's CounterHandler::attach increments by the detached value, even 0.
-    container.increment(blueprint.value as number);
+    for (const part of (blueprint.value as CounterSum).increments())
+      container.increment(part);
   } else if (container instanceof LoroList) {
     for (const value of blueprint.value as unknown[]) {
       if (isContainer(value)) container.pushContainer(value);
@@ -10347,7 +10420,7 @@ function containerEventValue(container: LoroContainer): unknown {
       fractionalIndex: node.fractionalIndex() ?? "",
     })) satisfies TreeEventNode[];
   }
-  if (container instanceof LoroCounter) return container.value;
+  if (container instanceof LoroCounter) return container._sum;
   return (container as LoroList).toArray();
 }
 
@@ -10416,10 +10489,11 @@ function containerDiff(
     };
   }
   if (container instanceof LoroCounter) {
-    return {
-      type: "counter",
-      increment: container.value - (typeof beforeValue === "number" ? beforeValue : 0),
-    };
+    return counterDiff(
+      beforeValue instanceof CounterSum
+        ? container._sum.merge(beforeValue, -1)
+        : container._sum,
+    );
   }
   return {
     type: "list",

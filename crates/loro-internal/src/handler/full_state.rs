@@ -41,8 +41,10 @@ pub(crate) fn align_full_state(
         }
         #[cfg(feature = "counter")]
         (Diff::Counter(target), Diff::Counter(current)) => {
-            let delta = target - current;
-            (matches!(handler, Handler::Counter(_)) && delta != 0.0).then_some(Diff::Counter(delta))
+            let mut delta = target.clone();
+            delta.subtract(current);
+            (matches!(handler, Handler::Counter(_)) && !delta.is_zero())
+                .then_some(Diff::Counter(delta))
         }
         (Diff::Text(target), Diff::Text(current)) => match align_text(target, &current) {
             Some(edit) => (!edit.is_empty()).then_some(Diff::Text(edit)),

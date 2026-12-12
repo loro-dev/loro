@@ -879,9 +879,7 @@ pub(crate) struct CommitInverse {
 }
 
 /// The counter part of the inverse of `commits` (oldest first) over `span`:
-/// as the checkout's counter diff calculator computes it, starting at 0 and
-/// subtracting each increment in op order (float addition is not associative,
-/// so composing per-op inverses could give another value). Counters created in
+/// subtract the increments exactly, as checkout does. Counters created in
 /// `span` are left out, as in [`drop_containers_created_in`].
 fn counter_inverses<'a>(
     commits: impl Iterator<Item = &'a CommitInverse>,
@@ -890,7 +888,7 @@ fn counter_inverses<'a>(
 ) {
     #[cfg(feature = "counter")]
     {
-        let mut sums: Vec<(&ContainerID, f64)> = Vec::new();
+        let mut sums: Vec<(&ContainerID, crate::counter_sum::CounterSum)> = Vec::new();
         for (cid, increment) in commits.flat_map(|c| match &c.kind {
             CommitInverseKind::Compact(_) => [].iter(),
             CommitInverseKind::General(g) => g.counter_ops.iter(),
@@ -899,8 +897,12 @@ fn counter_inverses<'a>(
                 continue;
             }
             match sums.iter_mut().find(|(c, _)| *c == cid) {
-                Some((_, sum)) => *sum -= increment,
-                None => sums.push((cid, 0. - increment)),
+                Some((_, sum)) => sum.add(*increment, true),
+                None => {
+                    let mut sum = crate::counter_sum::CounterSum::default();
+                    sum.add(*increment, true);
+                    sums.push((cid, sum));
+                }
             }
         }
         for (cid, sum) in sums {

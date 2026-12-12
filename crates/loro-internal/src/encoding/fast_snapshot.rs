@@ -22,6 +22,7 @@ use crate::{
     encoding::shallow_snapshot,
     oplog::ChangeStore,
     sync::AtomicUsize,
+    utils::kv_wrapper::KvWrapper,
     version::Frontiers,
     LoroDoc, OpLog, VersionVector,
 };
@@ -37,6 +38,29 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// The root may already have an encoded, pruned copy. All root stores
+    /// passed here contain the root frontiers key.
+    pub(super) fn from_stores(
+        oplog_bytes: Bytes,
+        state: Option<&KvWrapper>,
+        root: Option<(&KvWrapper, Option<Bytes>)>,
+    ) -> Result<Self, LoroEncodeError> {
+        #[cfg(feature = "counter")]
+        return super::counter_snapshot::encode(
+            super::counter_snapshot::History::Prepared(oplog_bytes),
+            state,
+            root,
+        );
+        #[cfg(not(feature = "counter"))]
+        Ok(Self {
+            oplog_bytes,
+            state_bytes: state.map(KvWrapper::export),
+            shallow_root_state_bytes: root
+                .map(|(kv, cached)| cached.unwrap_or_else(|| kv.export()))
+                .unwrap_or_default(),
+        })
+    }
+
     pub(super) fn encoded_len(&self) -> Option<usize> {
         let state_len = self
             .state_bytes
@@ -283,6 +307,9 @@ fn decode_snapshot_into_empty_doc(
     let arena_checkpoint = oplog.arena.checkpoint_for_rollback();
     let decode_result = (|| -> LoroResult<()> {
         oplog.decode_change_store(oplog_bytes)?;
+        #[cfg(feature = "counter")]
+        let (counters, shallow_root_state_bytes) =
+            super::counter_snapshot::decode(&oplog, shallow_root_state_bytes)?;
         let state_frontiers;
         if shallow_root_state_bytes.is_empty() {
             ensure_cov::notify_cov("loro_internal::import::snapshot::normal");
@@ -322,6 +349,14 @@ fn decode_snapshot_into_empty_doc(
             }
         }
 
+        #[cfg(feature = "counter")]
+        if !need_calc {
+            counters.restore(&oplog, &state.store)?;
+        } else if matches!(counters, super::counter_snapshot::Counters::Current(ref records) if !records.is_empty())
+        {
+            // A root-only snapshot has no live wrappers to extend.
+            return Err(LoroError::DecodeDataCorruptionError);
+        }
         state.init_with_states_and_version(state_frontiers, &oplog, vec![], false, origin)?;
         oplog.set_block_cache(doc.kv_block_cache.clone());
         state.set_block_cache(doc.kv_block_cache.clone());
@@ -388,6 +423,15 @@ fn encode_snapshot_inner_with(
     }
 
     assert!(!state.is_in_txn());
+    #[cfg(feature = "counter")]
+    if !was_detached {
+        state.store.flush();
+        return super::counter_snapshot::encode(
+            super::counter_snapshot::History::Live(&oplog),
+            Some(state.store.kv()),
+            None,
+        );
+    }
     let oplog_bytes = oplog.encode_change_store();
     if oplog.is_shallow() {
         assert_eq!(
@@ -409,11 +453,8 @@ fn encode_snapshot_inner_with(
     // full snapshot does not need to walk the alive-container graph: flushing the store and
     // exporting the kv bytes is sufficient, and it keeps snapshot-backed state lazy. Only
     // shallow snapshot export still derives the alive set (to filter retained keys).
-    let snapshot: Result<Snapshot, LoroEncodeError> = Ok(Snapshot {
-        oplog_bytes,
-        state_bytes: Some(state.store.encode()),
-        shallow_root_state_bytes: Bytes::new(),
-    });
+    state.store.flush();
+    let snapshot = Snapshot::from_stores(oplog_bytes, Some(state.store.kv()), None);
     if was_detached {
         drop(state);
         doc._checkout_without_emitting(&old_state_frontiers, false, true)

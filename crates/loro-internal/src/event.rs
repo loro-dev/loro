@@ -298,7 +298,7 @@ pub(crate) enum InternalDiff {
     Tree(TreeDelta),
     MovableList(MovableListInnerDelta),
     #[cfg(feature = "counter")]
-    Counter(f64),
+    Counter(CounterSum),
     Unknown,
 }
 
@@ -364,6 +364,9 @@ impl DeltaAttr for TextMeta {
     }
 }
 
+#[cfg(feature = "counter")]
+pub use crate::counter_sum::CounterSum;
+
 /// Diff is the diff between two versions of a container.
 /// It's used to describe the change of a container and the events.
 ///
@@ -383,7 +386,7 @@ pub enum Diff {
     Map(ResolvedMapDelta),
     Tree(TreeDiff),
     #[cfg(feature = "counter")]
-    Counter(f64),
+    Counter(CounterSum),
     Unknown,
 }
 
@@ -403,7 +406,7 @@ impl InternalDiff {
             InternalDiff::MovableList(t) => t.is_empty(),
             // 0 is empty. A smaller nonzero delta such as 1e-17 is a real increment.
             #[cfg(feature = "counter")]
-            InternalDiff::Counter(c) => *c == 0.0,
+            InternalDiff::Counter(c) => c.is_zero(),
             InternalDiff::Unknown => true,
         }
     }
@@ -420,6 +423,11 @@ impl InternalDiff {
                 Ok(InternalDiff::RichtextRaw(a))
             }
             (InternalDiff::Map(a), InternalDiff::Map(b)) => Ok(InternalDiff::Map(a.compose(b))),
+            #[cfg(feature = "counter")]
+            (InternalDiff::Counter(mut a), InternalDiff::Counter(b)) => {
+                a.merge(b);
+                Ok(InternalDiff::Counter(a))
+            }
             (InternalDiff::Tree(a), InternalDiff::Tree(b)) => Ok(InternalDiff::Tree(a.compose(b))),
             (a, _) => Err(a),
         }
@@ -444,7 +452,7 @@ impl Diff {
                 *a = std::mem::take(a).compose(b.clone());
             }
             #[cfg(feature = "counter")]
-            (Diff::Counter(a), Diff::Counter(b)) => *a += b,
+            (Diff::Counter(a), Diff::Counter(b)) => a.merge(b.clone()),
             // Unknown containers have no diff content
             (Diff::Unknown, Diff::Unknown) => {}
             (_, _) => unreachable!(),
@@ -466,7 +474,10 @@ impl Diff {
 
             (Diff::Tree(a), Diff::Tree(b)) => Ok(Diff::Tree(a.compose(b))),
             #[cfg(feature = "counter")]
-            (Diff::Counter(a), Diff::Counter(b)) => Ok(Diff::Counter(a + b)),
+            (Diff::Counter(mut a), Diff::Counter(b)) => {
+                a.merge(b);
+                Ok(Diff::Counter(a))
+            }
             (a, _) => Err(a),
         }
     }
@@ -494,7 +505,7 @@ impl Diff {
             Diff::Tree(t) => t.diff.is_empty(),
             // Same rule as `InternalDiff`: only an exact 0 is an empty counter diff.
             #[cfg(feature = "counter")]
-            Diff::Counter(c) => *c == 0.0,
+            Diff::Counter(c) => c.is_zero(),
             Diff::Unknown => true,
         }
     }
@@ -570,7 +581,7 @@ impl Diff {
                 tree.diff.capacity() * std::mem::size_of::<crate::delta::TreeDiffItem>()
             }
             #[cfg(feature = "counter")]
-            Diff::Counter(_) => 0,
+            Diff::Counter(sum) => sum.heap_bytes(),
             Diff::Unknown => 0,
         }
     }

@@ -72,6 +72,9 @@ const MAX_ROOT_HISTORY_NAME_BYTES: usize = 256 * 1024;
 /// |b"sv"                        |Shallow VV        |
 /// |b"sf"                        |Shallow Frontiers |
 /// |12 bytes PeerID + Counter    |Encoded Block     |
+///
+/// The snapshot encoder may add a `cs` key for counter precision to a
+/// private copy. See `encoding::counter_snapshot`.
 #[derive(Debug, Clone)]
 pub struct ChangeStore {
     inner: Arc<Mutex<ChangeStoreInner>>,
@@ -454,6 +457,17 @@ impl ChangeStore {
     #[cfg(test)]
     fn new_for_test() -> Self {
         Self::new_mem(&SharedArena::new(), Arc::new(AtomicI64::new(0)))
+    }
+
+    /// Snapshot-only metadata must never leak into the live change store.
+    #[cfg(feature = "counter")]
+    pub(crate) fn snapshot_copy(
+        &self,
+        vv: &VersionVector,
+        frontiers: &Frontiers,
+    ) -> Box<dyn KvStore> {
+        self.flush_and_compact(vv, frontiers);
+        self.external_kv.lock().clone_boxed()
     }
 
     pub(super) fn encode_all(&self, vv: &VersionVector, frontiers: &Frontiers) -> Bytes {
@@ -1765,6 +1779,23 @@ mod mut_external_kv {
     use super::*;
 
     impl ChangeStore {
+        // This metadata belongs to the encoded snapshot, not the live op
+        // log. In particular it must not survive edits or a later export.
+        #[cfg(feature = "counter")]
+        pub(crate) fn take_counter_snapshot(&self) -> Option<(Bytes, Bytes, Bytes)> {
+            let mut kv = self.external_kv.lock();
+            let key = crate::encoding::counter_snapshot::KEY;
+            if !kv.contains_key(key) {
+                return None;
+            }
+            let data = kv.remove(key)?;
+            Some((
+                data,
+                kv.get(START_FRONTIERS_KEY).unwrap_or_default(),
+                kv.get(FRONTIERS_KEY).unwrap_or_default(),
+            ))
+        }
+
         #[tracing::instrument(skip_all, level = "debug", name = "change_store import_all")]
         pub(crate) fn import_all(&self, bytes: Bytes) -> Result<BatchDecodeInfo, LoroError> {
             let (vv_bytes, start_vv_bytes, frontiers_bytes, start_frontiers_bytes) = {

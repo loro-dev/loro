@@ -571,10 +571,9 @@ struct LocalRollbackJournal {
     /// `StrArena` byte checkpoint captured at scope entry so rolled-back text inserts release
     /// their appended bytes instead of permanently bloating `arena_bytes`.
     str_checkpoint: crate::arena::StrArenaCheckpoint,
-    /// The value of each counter before the transaction's first op on it:
-    /// subtracting the increments again may not give back the same float.
+    /// Preserve any low bits that were invisible in the public value.
     #[cfg(feature = "counter")]
-    counters: FxHashMap<ContainerIdx, f64>,
+    counters: FxHashMap<ContainerIdx, crate::counter_sum::CounterSum>,
 }
 
 struct AliveContainersCache {
@@ -1562,7 +1561,7 @@ impl DocState {
             journal
                 .counters
                 .entry(op.container)
-                .or_insert_with(|| counter.value());
+                .or_insert_with(|| counter.value().clone());
         }
         // A local move can take a node out of a deleted subtree. Movable-list
         // elements cannot be revived locally: a deleted one has no index.

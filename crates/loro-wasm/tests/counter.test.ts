@@ -12,6 +12,28 @@ describe("counter", () => {
     expect(counter.value).toBe(2);
   });
 
+  it("keeps the remainder in a live diff and honors changes to its increment", () => {
+    const source = new LoroDoc();
+    const counter = source.getCounter("n");
+    const big = 2 ** 53;
+    counter.increment(big);
+    counter.increment(1);
+    source.commit();
+
+    const diff = source.diff([], source.frontiers());
+    const target = new LoroDoc();
+    target.applyDiff(diff);
+    target.getCounter("n").decrement(big);
+    expect(target.getCounter("n").value).toBe(1);
+
+    const delta = diff[0][1] as CounterDiff;
+    expect(delta).toEqual({ type: "counter", increment: big });
+    Object.assign(delta, { increment: 7 });
+    const edited = new LoroDoc();
+    edited.applyDiff(diff);
+    expect(edited.getCounter("n").value).toBe(7);
+  });
+
   it("encode", async () => {
     const doc = new LoroDoc();
     const counter = doc.getCounter("counter");
