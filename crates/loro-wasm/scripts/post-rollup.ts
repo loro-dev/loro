@@ -27,10 +27,6 @@ async function replaceInFile(filePath: string) {
       `import("${target}")`,
     );
 
-    if (isWebIndexJs) {
-      content = `export { default } from "./loro_wasm.js";\n${content}`;
-    }
-
     if (
       filePath.endsWith("index.js") &&
       !filePath.includes("nodejs") &&
