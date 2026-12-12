@@ -1,6 +1,6 @@
 # Rich-Text Insert Positions and Delete IDs
 
-Verified against code 2026-12-13 (style boundaries).
+Verified against code 2026-12-13 (style boundaries and legacy marks).
 
 ## Selections inside a Unicode scalar
 
@@ -12,8 +12,23 @@ expand the selection to include the whole scalar (#1370).
 Align in `TextHandler::prepare_mark_params` while holding the text state.
 Both the operation and the event use that selection (`MarkRange`). Doing
 this in `mark` alone misses `applyDelta`, which calls `mark_with_txn`
-directly. Rounding both ends down can turn a nonempty selection into a
-zero-length style that another peer cannot import.
+directly. Rounding both ends to the same position can turn a nonempty
+selection into a zero-length style.
+
+### Reading legacy empty marks
+
+Older writers turned `mark_utf16(2..3)` in `a😀b` into a mark at `2..2`.
+The writer's text stayed plain. Its internal sequence became
+`a 😀 [start] [end] b`. An insert before the anchors then puts `b` at
+entity index 5. Dropping the anchors would break a later delete at 5.
+Expanding the old mark would change the recorded formatting.
+
+Replay both anchors with their original IDs. The first insertion shifts the
+end position by one, so equal recorded positions produce adjacent anchors.
+The [decoder rule](internal-encoding.md#legacy-empty-text-marks) applies to
+stored operations only. Keep rejecting empty selections in
+`TextHandler::validate_mark_args`. See `legacy_split_character_mark_preserves_later_edits`
+in `crates/loro/tests/text_invalid_ops.rs`.
 
 ## Where local text goes next to style anchors
 

@@ -9,6 +9,7 @@ import {
 } from "../bundler/index";
 import {
   applyUpdate,
+  base64ToBytes,
   expectCursorPos,
   expectDefined,
   makeDoc,
@@ -157,6 +158,30 @@ describe("richtext", () => {
         attributes: { bold: true },
       },
     ]);
+  });
+
+  it("recovers an old partial emoji mark and syncs subsequent edits", () => {
+    const doc = makeDoc(1);
+    const text = doc.getText("t");
+    text.insert(0, "a😀b");
+    doc.commit();
+    const peer = doc.fork();
+    doc.setPeerId(2);
+
+    // Incremental update from loro-crdt 1.20.0, peer 1, mark(2..3).
+    const update = base64ToBytes(
+      "bG9ybwAAAAAAAAAAAAAAAOj0VuIABEQDAgMCAREBAQAAAAAAAAAAAQEAAAAAAAUBAAABAAYBBAECAAIHBGJvbGQBdAAQAQQCBAADAwQDAwMMAAIEAQAEhAAAAQ==",
+    );
+    doc.import(update);
+    expect(text.toDelta()).toEqual([{ insert: "a😀b" }]);
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    text.insert(3, "X");
+    doc.commit();
+    applyUpdate(doc, peer);
+    expect(peer.getText("t").toDelta()).toEqual([{ insert: "a😀Xb" }]);
+    expect(undo.undo()).toBe(true);
+    applyUpdate(doc, peer);
+    expect(peer.getText("t").toDelta()).toEqual([{ insert: "a😀b" }]);
   });
 
   it("applyDelta aligns partial emoji marks for events and sync", async () => {
