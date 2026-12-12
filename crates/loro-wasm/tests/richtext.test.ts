@@ -159,6 +159,31 @@ describe("richtext", () => {
     ]);
   });
 
+  it("applyDelta aligns partial emoji marks for events and sync", async () => {
+    const doc = makeDoc(1);
+    const text = doc.getText("text");
+    text.insert(0, "a😀b");
+    doc.commit();
+    const peer = doc.fork();
+    const changes: TextDiff["diff"][] = [];
+    text.subscribe(({ events }) => {
+      for (const event of events) changes.push((event.diff as TextDiff).diff);
+    });
+
+    // Offset 2 is inside the emoji. Mark its second half, then clear its first.
+    for (const [offset, bold] of [[2, true], [1, null]] as const) {
+      text.applyDelta([{ retain: offset }, { retain: 1, attributes: { bold } }]);
+      doc.commit();
+      applyUpdate(doc, peer);
+      await nextTick(1);
+      expect(changes.shift()).toEqual([
+        { retain: 1 },
+        { retain: 2, attributes: { bold } },
+      ]);
+      expect(peer.getText("text").toDelta()).toEqual(text.toDelta());
+    }
+  });
+
   it("apply delta", async () => {
     const styles = {
       link: { expand: "none" },

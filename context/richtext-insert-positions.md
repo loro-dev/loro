@@ -1,6 +1,19 @@
 # Rich-Text Insert Positions and Delete IDs
 
-Verified against code 2026-11-18.
+Verified against code 2026-12-13 (style boundaries).
+
+## Selections inside a Unicode scalar
+
+An emoji such as `😀` takes two UTF-16 units and four UTF-8 bytes.
+`RichtextState::split_code_point` returns its enclosing range when an offset
+falls inside it. Insert and delete reject that offset. Marks and unmarks
+expand the selection to include the whole scalar (#1370).
+
+Align in `TextHandler::prepare_mark_params` while holding the text state.
+Both the operation and the event use that selection (`MarkRange`). Doing
+this in `mark` alone misses `applyDelta`, which calls `mark_with_txn`
+directly. Rounding both ends down can turn a nonempty selection into a
+zero-length style that another peer cannot import.
 
 ## Where local text goes next to style anchors
 

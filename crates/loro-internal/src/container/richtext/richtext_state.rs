@@ -2824,38 +2824,51 @@ impl RichtextState {
         }
     }
 
-    /// Validates that `pos` lies on a Unicode scalar boundary in `pos_type`.
-    /// Out-of-bounds positions (`pos > len`) return `Ok(())` so callers handle
-    /// bounds checks independently.
-    pub(crate) fn validate_boundary(&self, pos: usize, pos_type: PosType) -> LoroResult<()> {
-        let err = match pos_type {
-            PosType::Bytes => LoroError::UTF8InUnicodeCodePoint { pos },
-            PosType::Utf16 => LoroError::UTF16InUnicodeCodePoint { pos },
-            PosType::Event if cfg!(feature = "wasm") => LoroError::UTF16InUnicodeCodePoint { pos },
-            _ => return Ok(()),
-        };
+    /// If an offset splits a Unicode scalar, return its bounds in the caller's
+    /// units. Callers check out-of-bounds positions separately.
+    fn split_code_point(&self, pos: usize, pos_type: PosType) -> Option<Range<usize>> {
+        if !matches!(
+            resolve_event_pos_type(pos_type),
+            PosType::Bytes | PosType::Utf16
+        ) {
+            return None;
+        }
         let len = self.len(pos_type);
-        if pos > len || len == self.len_unicode() {
+        if pos == 0 || pos >= len || len == self.len_unicode() {
+            return None;
+        }
+        // ByteQuery and Utf16Query round down to the scalar start. The cursor
+        // offset counts scalars within this text chunk, so the next boundary
+        // of a split scalar is always in the same chunk.
+        let mut cursor = self.query_cursor(pos, pos_type).unwrap();
+        let start = tree_index_from_cursor(&self.tree, cursor, pos_type);
+        if start == pos {
+            return None;
+        }
+        cursor.offset += 1;
+        Some(start..tree_index_from_cursor(&self.tree, cursor, pos_type))
+    }
+
+    pub(crate) fn validate_boundary(&self, pos: usize, pos_type: PosType) -> LoroResult<()> {
+        if self.split_code_point(pos, pos_type).is_none() {
             return Ok(());
         }
-        let event_idx = if pos_type == PosType::Event {
-            pos
-        } else {
-            self.index_to_event_index(pos, pos_type)
-        };
-        let unicode_pos = self.event_index_to_unicode_index(event_idx);
-        let roundtrip_event = self.index_to_event_index(unicode_pos, PosType::Unicode);
-        let roundtrip_pos = if pos_type == PosType::Event {
-            Some(roundtrip_event)
-        } else if roundtrip_event <= self.len_event() {
-            Some(self.event_index_to_index(roundtrip_event, pos_type))
-        } else {
-            None
-        };
-        if roundtrip_pos != Some(pos) {
-            return Err(err);
-        }
-        Ok(())
+        Err(match resolve_event_pos_type(pos_type) {
+            PosType::Bytes => LoroError::UTF8InUnicodeCodePoint { pos },
+            PosType::Utf16 => LoroError::UTF16InUnicodeCodePoint { pos },
+            _ => unreachable!(),
+        })
+    }
+
+    /// Style ranges cover whole scalars, including partial selections (#1370).
+    pub(crate) fn align_mark_range(&self, range: Range<usize>, pos_type: PosType) -> Range<usize> {
+        let start = self
+            .split_code_point(range.start, pos_type)
+            .map_or(range.start, |r| r.start);
+        let end = self
+            .split_code_point(range.end, pos_type)
+            .map_or(range.end, |r| r.end);
+        start..end
     }
 }
 
