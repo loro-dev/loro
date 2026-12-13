@@ -1,6 +1,6 @@
 # Shallow snapshots and concurrent peers
 
-Verified against code 2026-09-04. Test references:
+Verified against code 2026-12-13. Test references:
 `crates/loro/tests/shallow_snapshot_concurrency.rs`.
 
 This note states what a doc bootstrapped from a `shallow-snapshot` export
@@ -59,11 +59,33 @@ first retained op.
    changes. (`pending_updates_after_root_apply_when_dependency_arrives`)
 
 6. **Reverse direction is safe.** Updates B exports (causally after F) import
-   normally into a full-history doc A′ that never saw the shallow snapshot.
+   normally into a full-history doc A′ that already has F.
    Importing B's shallow snapshot into A′ transfers the retained history (so
    A′ receives B's edits) but does not make A′ shallow: A′ keeps its full
    history and can still check out versions before F.
    (`shallow_doc_merges_back_into_full_history_doc`)
+
+## Sending a shallow snapshot to a peer with local edits
+
+An empty attached document can initialize from the snapshot's root state.
+A document with history merges only the retained operations. Its applied
+version vector must already cover the history omitted before F. Otherwise
+`import` returns `LoroError::ImportUpdatesThatDependsOnOutdatedVersion`
+without buffering the snapshot. Request updates from a full-history peer
+using the receiver's version vector, then retry if needed. Repeating the
+same snapshot alone cannot supply the missing operations.
+
+For example, in #1040 the server writes a schema version and a client then
+creates a tree node. A snapshot at the node creation retains that operation
+but omits the schema write. Another peer writing the same value independently
+still lacks the original operation. Once it receives that write, it can merge
+the snapshot even with concurrent local edits.
+
+When the two writers started independently, exporting at both heads retains
+the entire history. A receiver with local edits can merge it directly.
+Multiple heads that share earlier history may still omit a prefix.
+See `shallow_snapshot_requires_only_the_omitted_prefix` and
+`shared_root_multi_head_snapshot_fails_only_its_own_blob`.
 
 ## The one lossy case
 
@@ -89,6 +111,3 @@ will never see their work).
   `SwitchToVersionBeforeShallowRoot` on a shallow doc (covered by
   `cargo test -p loro --test issue issue_928` and
   `cargo test -p loro --test contracts shallow`).
-- A shallow snapshot imported into a **non-empty** doc only contributes its
-  retained changes; its state sections are used only when initializing an
-  empty doc.

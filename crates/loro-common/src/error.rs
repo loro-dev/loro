@@ -88,7 +88,7 @@ pub enum LoroError {
     EndIndexLessThanStartIndex { start: usize, end: usize },
     #[error("Invalid root container name! Don't include '/' or '\\0'")]
     InvalidRootContainerName,
-    #[error("Import Failed: The dependencies of the importing updates are not included in the shallow history of the doc.")]
+    #[error("Import failed: Required history was trimmed by the incoming shallow snapshot or by this document's shallow root.")]
     ImportUpdatesThatDependsOnOutdatedVersion,
     #[error(
         "You cannot switch a document to a version before the shallow history's start version."

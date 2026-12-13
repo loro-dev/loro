@@ -881,8 +881,12 @@ impl LoroDoc {
         /// assert_eq!(a.get_deep_value(), b.get_deep_value());
         /// ```
         /// Pitfalls:
-        /// - Missing dependencies: check the returned [`ImportStatus`]. If `pending` is non-empty,
-        ///   fetch those missing ranges (e.g., using `export(ExportMode::updates(&doc.oplog_vv()))`) and re-import.
+        /// - For updates, [`ImportStatus::pending`] lists the buffered operations. Request
+        ///   updates from the sender using this doc's [`Self::oplog_vv`] to fill the gaps.
+        /// - A shallow snapshot can initialize an empty attached doc. To merge it into
+        ///   existing history, this doc must already cover the operations the snapshot
+        ///   omitted. Otherwise import returns [`LoroError::ImportUpdatesThatDependsOnOutdatedVersion`].
+        ///   Request the missing updates from a replica with full history and retry.
         /// - Auto-commit: `import` finalizes the current transaction before applying incoming data.
         /// - Reused peer ids: when `bytes` differ from this doc's ops with the same ids, the
         ///   import returns [`LoroError::UsedOpID`] and changes nothing, even if it brings no
@@ -1079,7 +1083,8 @@ impl LoroDoc {
         ///
         /// This is empty if the doc is not shallow.
         ///
-        /// The ops included by the shallow history start frontiers are not in the doc.
+        /// The frontier ops themselves are retained. [`Self::shallow_since_vv`]
+        /// describes the operations omitted before them.
         pub fn shallow_since_frontiers(&self) -> Frontiers;
         /// Get the total number of operations in the `OpLog`
         pub fn len_ops(&self) -> usize;

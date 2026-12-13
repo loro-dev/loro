@@ -1024,6 +1024,41 @@ fn pending_snapshot_fixture(shallow: bool) -> (LoroDoc, Vec<u8>, Vec<u8>, Vec<u8
 }
 
 #[test]
+fn rejected_shallow_merge_preserves_pending_and_emits_no_events() {
+    let (source, snapshot, update, _) = pending_snapshot_fixture(true);
+    let target = peer(2);
+    target.get_map("local").insert("key", 1).unwrap();
+    target.commit_then_renew();
+    let local = target.export(ExportMode::all_updates()).unwrap();
+    assert!(target.import(&update).unwrap().pending.is_some());
+    let before = DocSnapshot::capture(&target);
+    let (events, _sub) = subscribe_event_counter(&target);
+
+    assert_eq!(
+        target.import(&snapshot).unwrap_err(),
+        LoroError::ImportUpdatesThatDependsOnOutdatedVersion
+    );
+    before.assert_unchanged(&target);
+    assert_eq!(pending_len(&target), 1);
+    assert_eq!(events.load(Ordering::SeqCst), 0);
+
+    // Deliver only the history up to the snapshot. The original parked
+    // update must still be there and apply as part of this import.
+    let tip = LoroDoc::decode_import_blob_meta(&snapshot, false)
+        .unwrap()
+        .partial_end_vv;
+    let missing = source
+        .export(ExportMode::updates_in_range(
+            VersionVector::default().get_missing_span(&tip),
+        ))
+        .unwrap();
+    assert!(target.import(&missing).unwrap().pending.is_none());
+    assert_eq!(pending_len(&target), 0);
+    source.import(&local).unwrap();
+    assert_converged(&target, &source);
+}
+
+#[test]
 fn pending_snapshot_preserves_lazy_state() {
     use crate::HandlerTrait;
     for shallow in [false, true] {

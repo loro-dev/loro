@@ -923,7 +923,14 @@ impl ChangeStore {
     ) -> Result<Vec<Change>, LoroError> {
         let arena = SharedArena::new();
         let store = ChangeStore::new_mem(&arena, Arc::new(AtomicI64::new(0)));
-        let _ = store.import_all(bytes)?;
+        // This path merges only retained ops. The snapshot's root state can
+        // initialize an empty doc, but cannot supply missing history here.
+        // Check the omitted prefix before any retained ops can become pending.
+        if let Some((start_vv, _)) = store.import_all(bytes)?.start_version {
+            if !oplog.vv().includes_vv(&start_vv) {
+                return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
+            }
+        }
         let external = store.external_kv.lock();
         let mut inner = store.inner.lock();
         let mut changes = Vec::new();
