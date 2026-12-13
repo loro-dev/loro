@@ -74,7 +74,12 @@ Three ways to answer it, cheapest first:
    live version and every op replayed so far, the live tree plus that map is the
    author's tree, and `TreeState::is_ancestor_with_overlay` answers in `O(depth)`.
    The first op that breaks the chain (a concurrent import, a tree the state does
-   not hold) closes that tree's overlay for the rest of the import. It never skips
+   not hold) closes that tree's overlay for the rest of the import. Building the
+   op's version is `O(peers)`, so two cases skip it: an op that follows the tree's
+   last replayed op in the same DAG node (`continue_run`), and the first op of a
+   tree whose DAG node depends exactly on the live frontiers with no gap in its
+   author's counters (`extend_live`). A change of 10,000 root creates against a doc
+   with 1,000 peers spent 155 ms here without them (`main`: 14 ms). It never skips
    a check: an op established only by `check_exists = false` (named node known in
    the change) is still checked. This keeps the common "create a folder and move
    existing nodes into it" change off the history index

@@ -143,6 +143,16 @@ struct TreeOverlay {
     parents: FxHashMap<TreeID, TreeParentId>,
     /// The end counter of the last replayed op of each peer.
     replayed: FxHashMap<PeerID, Counter>,
+    /// The last replayed op and the counter range of its DAG node. A later op in that
+    /// node only depends on the ops before it in the node, so it is still in the chain
+    /// without comparing versions.
+    run: Option<OverlayRun>,
+}
+
+struct OverlayRun {
+    peer: PeerID,
+    last: Counter,
+    node_end: Counter,
 }
 
 impl LiveTreeOverlay<'_> {
@@ -169,6 +179,7 @@ impl LiveTreeOverlay<'_> {
         r: &TreeParentRef,
         edge: Option<TreeID>,
         before: &VersionVector,
+        node: &AppDagNode,
     ) -> Option<bool> {
         let entry = self.trees.entry(r.container).or_insert_with(|| {
             matches!(
@@ -192,17 +203,84 @@ impl LiveTreeOverlay<'_> {
             return None;
         }
         let tree = entry.as_mut().expect("checked in_chain");
-        let Some(State::TreeState(live)) = self.state.store.get_container(r.container) else {
+        tree.run = Some(OverlayRun {
+            peer: r.op_id.peer,
+            last: r.op_id.counter,
+            node_end: node.cnt + node.len as Counter,
+        });
+        Some(walk_and_apply(self.state, tree, r, edge))
+    }
+
+    /// [`Self::check_and_apply`] for the first op of a tree whose DAG node starts
+    /// right at the live version: its deps are the live frontiers and its author's
+    /// earlier ops are all in the live version, so the op's version is the live
+    /// version plus its own node's earlier ops, without building that version.
+    /// `None` when that is not shown.
+    fn extend_live(
+        &mut self,
+        r: &TreeParentRef,
+        edge: Option<TreeID>,
+        node: &AppDagNode,
+    ) -> Option<bool> {
+        if node.deps != self.state.frontiers
+            || self.vv.get(&r.op_id.peer).copied().unwrap_or(0) != node.cnt
+        {
+            return None;
+        }
+        let entry = self.trees.entry(r.container).or_insert_with(|| {
+            matches!(
+                self.state.store.get_container(r.container),
+                Some(State::TreeState(_))
+            )
+            .then(TreeOverlay::default)
+        });
+        let tree = entry.as_mut()?;
+        if !tree.replayed.is_empty() {
+            return None;
+        }
+        tree.run = Some(OverlayRun {
+            peer: r.op_id.peer,
+            last: r.op_id.counter,
+            node_end: node.cnt + node.len as Counter,
+        });
+        Some(walk_and_apply(self.state, tree, r, edge))
+    }
+
+    /// [`Self::check_and_apply`] for an op that follows the tree's last replayed op
+    /// in the same DAG node, without its version. `None` when it does not.
+    fn continue_run(&mut self, r: &TreeParentRef, edge: Option<TreeID>) -> Option<bool> {
+        let tree = self.trees.get_mut(&r.container)?.as_mut()?;
+        let run = tree.run.as_mut()?;
+        if run.peer != r.op_id.peer
+            || r.op_id.counter <= run.last
+            || r.op_id.counter >= run.node_end
+        {
+            return None;
+        }
+        run.last = r.op_id.counter;
+        Some(walk_and_apply(self.state, tree, r, edge))
+    }
+}
+
+/// Whether `edge` closes a cycle in the live tree plus `tree`'s replayed ops; if not,
+/// replays `r` into `tree`.
+fn walk_and_apply(
+    state: &mut DocState,
+    tree: &mut TreeOverlay,
+    r: &TreeParentRef,
+    edge: Option<TreeID>,
+) -> bool {
+    let cyclic = edge.is_some_and(|parent| {
+        let Some(State::TreeState(live)) = state.store.get_container(r.container) else {
             unreachable!("the tree state was present when its overlay opened")
         };
-        let cyclic = edge
-            .is_some_and(|parent| live.is_ancestor_with_overlay(&r.target, parent, &tree.parents));
-        if !cyclic {
-            tree.parents.insert(r.target, r.new_parent);
-            tree.replayed.insert(r.op_id.peer, r.op_id.counter + 1);
-        }
-        Some(cyclic)
+        live.is_ancestor_with_overlay(&r.target, parent, &tree.parents)
+    });
+    if !cyclic {
+        tree.parents.insert(r.target, r.new_parent);
+        tree.replayed.insert(r.op_id.peer, r.op_id.counter + 1);
     }
+    cyclic
 }
 
 struct StyleEndRef {
@@ -2138,6 +2216,7 @@ impl OpLog {
             // node is provably absent before the op: not in the live tree at the
             // scope's start version, and not touched by an earlier imported op.
             let known_new = r.is_fresh_create
+                && matches!(r.new_parent, TreeParentId::Node(_))
                 && !touched.contains(&(r.container, r.target))
                 && overlay
                     .as_mut()
@@ -2177,14 +2256,23 @@ impl OpLog {
         if edge == Some(r.target) {
             return Err(cycle_err());
         }
-        let overlay = overlay.filter(|o| o.is_open(r.container));
+        let mut overlay = overlay.filter(|o| o.is_open(r.container));
         if edge.is_none() && overlay.is_none() {
             return Ok(());
+        }
+        // Most ops of a change follow the previous one in the same DAG node; they need
+        // neither the DAG lookup nor a version comparison. The shallow-root check is
+        // not needed either: the chain starts at the live version, which covers it.
+        if let Some(cyclic) = overlay.as_mut().and_then(|o| o.continue_run(r, edge)) {
+            return if cyclic { Err(cycle_err()) } else { Ok(()) };
         }
         let node = self
             .dag
             .try_get(r.op_id)?
             .ok_or(LoroError::FrontiersNotFound(r.op_id))?;
+        if let Some(cyclic) = overlay.as_mut().and_then(|o| o.extend_live(r, edge, &node)) {
+            return if cyclic { Err(cycle_err()) } else { Ok(()) };
+        }
         // The DAG node's dependencies plus the author's prefix include earlier ops
         // of this change and exclude concurrent moves already on this replica.
         let mut before = self.dag.try_ensure_vv_for(&node)?.to_vv();
@@ -2203,7 +2291,7 @@ impl OpLog {
         // the author's tree, so the check walks it in `O(depth)` without building the
         // tree history index.
         if let Some(overlay) = overlay {
-            if let Some(cyclic) = overlay.check_and_apply(r, edge, &before) {
+            if let Some(cyclic) = overlay.check_and_apply(r, edge, &before, &node) {
                 return if cyclic { Err(cycle_err()) } else { Ok(()) };
             }
         }
