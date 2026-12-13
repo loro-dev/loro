@@ -690,12 +690,13 @@ fn undo_after_purge_of_unreachable_root() {
     doc.commit();
     assert_eq!(text.to_string(), "");
 
-    // Undoing the purge may not write to the unreachable text: nothing changes.
-    undo.undo().unwrap();
+    // Undoing the purge may not write to the unreachable text: nothing changes,
+    // and the call reports that no step had an effect.
+    assert!(!undo.undo().unwrap());
     assert!(tree.is_node_deleted(&node).unwrap());
     assert_eq!(text.to_string(), "");
     // Undoing the owner's deletion brings the node back with the emptied text.
-    undo.undo().unwrap();
+    assert!(undo.undo().unwrap());
     assert!(!tree.is_node_deleted(&node).unwrap());
     assert_eq!(text.to_string(), "");
     assert!(!contains(&shallow(&doc), SECRET_TEXT));
@@ -774,4 +775,147 @@ fn failing_purge_during_concurrent_apply_diff_changes_nothing() {
             999
         );
     }
+}
+
+/// Replicas made from a full and a shallow snapshot of `doc`.
+fn snapshot_replicas(doc: &LoroDoc) -> Vec<(&'static str, LoroDoc)> {
+    let full = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
+    let shallow_doc = LoroDoc::new();
+    shallow_doc.import(&shallow(doc)).unwrap();
+    vec![("full", full), ("shallow", shallow_doc)]
+}
+
+/// Each replica imports `doc`'s later updates and must read `id` as `doc` does.
+fn assert_replicas_follow(doc: &LoroDoc, replicas: &[(&str, LoroDoc)], id: &ContainerID) {
+    let expected =
+        loro::ValueOrContainer::Container(doc.get_container(id.clone()).unwrap()).get_deep_value();
+    for (name, replica) in replicas {
+        replica
+            .import(
+                &doc.export(ExportMode::updates(&replica.oplog_vv()))
+                    .unwrap(),
+            )
+            .unwrap_or_else(|e| panic!("{name} replica cannot import: {e:?}"));
+        let value = loro::ValueOrContainer::Container(replica.get_container(id.clone()).unwrap())
+            .get_deep_value();
+        assert_eq!(value, expected, "{name} replica diverged");
+        if let (Some(loro::Container::Text(a)), Some(loro::Container::Text(b))) = (
+            doc.get_container(id.clone()),
+            replica.get_container(id.clone()),
+        ) {
+            assert_eq!(b.to_delta(), a.to_delta(), "{name} replica styles diverged");
+        }
+    }
+}
+
+fn style_both(doc: &LoroDoc) {
+    let mut config = loro::StyleConfigMap::new();
+    config.insert(
+        "bold".into(),
+        loro::StyleConfig {
+            expand: loro::ExpandType::Both,
+        },
+    );
+    doc.config_text_style(config);
+}
+
+/// Review of #1419: a purged text keeps its (both-expand) style anchors in state.
+/// Dropping that state from snapshots shifted every later position on replicas.
+#[test]
+#[parallel]
+fn purged_text_with_both_expand_mark_still_syncs_after_owner_revival() {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).unwrap();
+    style_both(&doc);
+    let mut undo = loro::UndoManager::new(&doc);
+    let tree = doc.get_tree("blocks");
+    let node = tree.create(TreeParentId::Root).unwrap();
+    let text = tree
+        .get_meta(node)
+        .unwrap()
+        .ensure_mergeable_text("body")
+        .unwrap();
+    text.insert(0, SECRET_TEXT).unwrap();
+    text.mark(0..SECRET_TEXT.len(), "bold", true).unwrap();
+    doc.commit();
+    tree.delete(node).unwrap();
+    doc.commit();
+    doc.try_delete_root_container(text.id()).unwrap();
+    doc.commit();
+    let replicas = snapshot_replicas(&doc);
+
+    // The purge's own step changes nothing (one `undo()` returning `false`); the
+    // next one undoes the owner's deletion.
+    assert!(!undo.undo().unwrap());
+    assert!(tree.is_node_deleted(&node).unwrap());
+    assert!(undo.undo().unwrap());
+    assert!(!tree.is_node_deleted(&node).unwrap());
+    text.insert(0, "new").unwrap();
+    doc.commit();
+    assert_replicas_follow(&doc, &replicas, &text.id());
+    assert_replicas_follow(&doc, &replicas, &tree.id());
+}
+
+#[test]
+#[parallel]
+fn purged_root_text_with_both_expand_mark_still_syncs() {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).unwrap();
+    style_both(&doc);
+    let text = doc.get_text("t");
+    text.insert(0, SECRET_TEXT).unwrap();
+    text.mark(0..SECRET_TEXT.len(), "bold", true).unwrap();
+    doc.commit();
+    doc.try_delete_root_container(text.id()).unwrap();
+    doc.commit();
+    let replicas = snapshot_replicas(&doc);
+
+    text.insert(0, "new").unwrap();
+    doc.commit();
+    assert_replicas_follow(&doc, &replicas, &text.id());
+}
+
+/// A purged tree keeps its deleted nodes in state; undo moves them back.
+#[test]
+#[parallel]
+fn purged_tree_still_syncs_after_undo_revives_nodes() {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).unwrap();
+    let mut undo = loro::UndoManager::new(&doc);
+    let tree = doc.get_tree("tree");
+    let a = tree.create(TreeParentId::Root).unwrap();
+    let b = tree.create(TreeParentId::Node(a)).unwrap();
+    tree.get_meta(b).unwrap().insert("k", "v").unwrap();
+    doc.commit();
+    doc.try_delete_root_container(tree.id()).unwrap();
+    doc.commit();
+    let replicas = snapshot_replicas(&doc);
+
+    undo.undo().unwrap();
+    assert!(!tree.is_node_deleted(&a).unwrap());
+    tree.create(TreeParentId::Node(b)).unwrap();
+    doc.commit();
+    assert_replicas_follow(&doc, &replicas, &tree.id());
+}
+
+/// A purged map's deleted keys: undo writes them again, and replicas agree.
+#[test]
+#[parallel]
+fn purged_map_still_syncs_after_undo() {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).unwrap();
+    let mut undo = loro::UndoManager::new(&doc);
+    let map = doc.get_map("m");
+    map.insert("k", "v").unwrap();
+    map.insert("j", 1).unwrap();
+    doc.commit();
+    doc.try_delete_root_container(map.id()).unwrap();
+    doc.commit();
+    let replicas = snapshot_replicas(&doc);
+
+    // A concurrent peer that saw the map before the purge writes another key.
+    undo.undo().unwrap();
+    map.insert("x", 2).unwrap();
+    doc.commit();
+    assert_replicas_follow(&doc, &replicas, &map.id());
 }

@@ -10,3 +10,8 @@ Their content no longer stays in the document state, in state-only exports, or
 in shallow snapshots exported at a frontier after the purge. The old child
 container of a normal (non-mergeable) map value that was overwritten is not
 reached. A purge that fails changes nothing.
+
+Snapshots keep the state of a deleted root text that still holds style anchors
+(for example of a mark with `expand: "both"`), so a replica made from the
+snapshot can import later edits to that text. They used to drop it, and the
+import failed with "text diff retains 1 items but state only has 0".

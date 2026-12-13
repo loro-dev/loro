@@ -1017,10 +1017,23 @@ impl ContainerWrapper {
         }
     }
 
+    /// Whether a deleted root's state can be left out of the store (and so of
+    /// snapshots) without losing anything later ops need: its value is cleared, and
+    /// a text holds no style anchors either. Text op positions are entity indexes
+    /// and every anchor counts as one, so a replica without them misplaces every
+    /// later op on the text (or fails to import it). See
+    /// `context/delete-root-container.md`.
     pub(crate) fn is_deleted_root_value_cleared(&mut self) -> bool {
         use crate::state::deleted_root_container_value_is_cleared as is_cleared;
         match &mut self.data {
-            ContainerData::State(state) => is_cleared(self.kind, &state.get_value()),
+            ContainerData::State(state) => {
+                is_cleared(self.kind, &state.get_value())
+                    && state
+                        .as_richtext_state()
+                        .is_none_or(|text| text.len_entity() == 0)
+            }
+            // A lazy text's value does not show its anchors; keep it.
+            ContainerData::Lazy(_) if self.kind == ContainerType::Text => false,
             ContainerData::Lazy(lazy) => lazy
                 .value
                 .as_ref()

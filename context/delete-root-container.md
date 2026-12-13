@@ -61,14 +61,32 @@ A container of a type this version does not know cannot be emptied
 (`Handler::clear_with_txn` returns `ArgErr`), so a purge that reaches one fails
 as a whole ([unknown-containers.md](unknown-containers.md)).
 
+## What a snapshot keeps of a purged root
+
+`InnerStore::flush` leaves a deleted root's state out of the store, and so out
+of snapshots, when `ContainerWrapper::is_deleted_root_value_cleared` holds: the
+value is cleared and, for a text, no style anchors are left (a text loaded
+lazily is always kept). Text op positions are entity indexes and every anchor
+counts as one, so a replica that lost them failed to import the next edit
+("text diff retains 1 items but state only has 0") or misplaced it; a
+both-expand mark keeps its anchors after its text is deleted. Same rule as
+[shallow-snapshot-style-redaction.md](shallow-snapshot-style-redaction.md):
+anchors stay. Such a root is then visible (empty) on an importer, which does
+not know it was deleted. Before #1419 this also broke plain roots on main.
+
+Maps and trees keep the old rule: tests show replicas from full and shallow
+snapshots follow an undo that writes the map's keys again or moves the deleted
+tree nodes back.
+
 ## Undo and history
 
 - A full `ExportMode::Snapshot` still carries the original insert ops in its
   history; removing them needs history redaction and is out of scope.
 - The purge is a local step for an `UndoManager`. For an unreachable root the
-  undo has nothing it may write to and is a no-op; undoing the earlier delete of
-  the owning tree node brings the owner back, and with it the (now empty)
-  mergeable container.
+  undo has nothing it may write to: that `undo()` call changes nothing and
+  returns `false`, and `can_undo()` stays true. The next call undoes the earlier
+  delete of the owning tree node, which brings the owner back with the (now
+  empty) mergeable container.
 
 ## Tests
 
