@@ -13,7 +13,8 @@ use std::sync::Arc;
 use common::send;
 use invalid_ops_support::{
     assert_decode_err, assert_rejected_decode_err, assert_remote_sync, decode_base64,
-    doc_from_snapshot, doc_with_peer, json_op, single_change, DocSnapshot, Victim,
+    doc_from_all_updates, doc_from_snapshot, doc_with_peer, json_op, single_change, DocSnapshot,
+    Victim,
 };
 use loro::{
     ExportMode, IdSpan, ImportStatus, LoroDoc, LoroError, LoroValue, Subscription, TreeID,
@@ -1121,4 +1122,83 @@ fn detached_budgeted_import_batch_validates_tree_refs() {
             assert_usable(&v.doc);
         }
     }
+}
+
+/// Peer 99's change of [`create_reusing_a_legacy_node_id_is_cycle_checked`] that puts
+/// `5@99` under `1@2`, as a binary update on top of [`legacy_reused_target_doc`],
+/// exported by a build without the cycle check.
+const LEGACY_CYCLE_UPDATE: &str = "bG9ybwAAAAAAAAAAAAAAAJHOaY8ABGkABgIGARsCYwAAAAAAAAACAAAAAAAAAAEBAQEBAQIAAAAFAQAAAQAGAQQBAwAABQR0cmVlCQECAgEAAwEBgA4BBAIMAAIMAAIMEAIMAQAaAAAAAQABAAEAAgABAAMAAQAEAAEABQAAAQE=";
+
+/// In [`legacy_reused_target_doc`], node `5@99` exists (made by op `0@2`) with child
+/// `1@2`. Peer 99's op `5@99` is a `Create` whose target is its own id, yet the node
+/// is not new: placing it under its own child closes a cycle and is rejected on every
+/// path, while placing it under the root is accepted.
+#[test]
+fn create_reusing_a_legacy_node_id_is_cycle_checked() {
+    let peer99 = |parent: Option<&str>| {
+        let mut ops: Vec<Value> = (0..5)
+            .map(|c| {
+                tree_op(
+                    c,
+                    json!({"type": "create", "target": format!("{c}@1"), "parent": null,
+                           "fractional_index": "80"}),
+                )
+            })
+            .collect();
+        ops.push(tree_op(
+            5,
+            json!({"type": "create", "target": "5@1", "parent": parent,
+                   "fractional_index": "80"}),
+        ));
+        single_change(&["2", "99"], "0@1", &["1@0"], 2, ops)
+    };
+    let cycle = peer99(Some("1@0"));
+    assert!(legacy_reused_target_doc()
+        .get_tree("tree")
+        .contains(TreeID::new(99, 5)));
+
+    for detached in [false, true] {
+        let doc = legacy_reused_target_doc();
+        if detached {
+            doc.detach();
+        }
+        let before = DocSnapshot::of(&doc);
+        assert_decode_err(doc.import_json_updates(cycle.clone()));
+        before.assert_unchanged(&doc);
+    }
+
+    // The same change in a batch: peer 99's ops arrive as a second blob.
+    let legal = {
+        let doc = legacy_reused_target_doc();
+        doc.import_json_updates(peer99(None)).unwrap();
+        assert_eq!(
+            doc.get_tree("tree").parent(TreeID::new(99, 5)),
+            Some(TreeParentId::Root)
+        );
+        assert_eq!(
+            doc.get_tree("tree").parent(TreeID::new(2, 1)),
+            Some(TreeParentId::Node(TreeID::new(99, 5)))
+        );
+        doc
+    };
+    let base = legacy_reused_target_doc();
+    let update = legal.export(ExportMode::updates(&base.oplog_vv())).unwrap();
+    let other = doc_from_all_updates(12, &base);
+    other.get_tree("tree").create(None).unwrap();
+    other.commit();
+    let other_update = other.export(ExportMode::updates(&base.oplog_vv())).unwrap();
+    let hostile = decode_base64(LEGACY_CYCLE_UPDATE);
+    let doc = legacy_reused_target_doc();
+    let before = DocSnapshot::of(&doc);
+    assert_decode_err(doc.import(&hostile));
+    before.assert_unchanged(&doc);
+    assert_decode_err(doc.import_batch(&[other_update.clone(), hostile]));
+    before.assert_unchanged(&doc);
+    assert!(!doc.is_detached());
+
+    doc.import_batch(&[other_update, update]).unwrap();
+    assert_eq!(
+        doc.get_tree("tree").parent(TreeID::new(99, 5)),
+        Some(TreeParentId::Root)
+    );
 }

@@ -57,11 +57,18 @@ counter includes earlier edits in the same change.
 
 Three ways to answer it, cheapest first:
 
-1. A fresh `Create` (its target is its own op id, `is_fresh_create`) under another
-   node cannot close a cycle: the node had no descendants before the op.
-2. Live state plus overlay (`LiveTreeOverlay`). `LoroDoc` passes the `DocState` to
-   `validate_op_refs_in_import_scope_with_state` when its frontiers equal the
-   oplog's before the import. Every tree op of the imported changes is recorded
+1. A `Create` whose target is its own op id (`is_fresh_create`) under another node
+   skips the check only when the node is provably new (`known_new`): absent from
+   the live tree at the scope's start version and not touched by an earlier op of
+   the import. The id alone is not proof: history from before loro-dev/loro#468 can
+   hold a node with that id made by another op, children included
+   (`create_reusing_a_legacy_node_id_is_cycle_checked`). Without a usable live state
+   such a `Create` gets the full check.
+2. Live state plus overlay (`LiveTreeOverlay`). `LoroDoc::import` passes the
+   `DocState` to `validate_op_refs_in_import_scope_with_state` when its frontiers
+   equal the oplog's before the import, and an attached `import_batch` passes it in
+   `BatchImportGuard::finish` (no snapshot bootstrap). It is used only when its
+   version equals the scope's start version (`ImportRollback::start_vv`). Every tree op of the imported changes is recorded
    (root moves and deletes too) and replayed, in insertion order, into a per-tree
    map of parents over the live `TreeState`. While each op's version contains the
    live version and every op replayed so far, the live tree plus that map is the

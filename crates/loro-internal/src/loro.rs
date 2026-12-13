@@ -5426,9 +5426,25 @@ impl BatchImportGuard<'_> {
         let mut checkout = Ok(());
         if self.was_attached {
             // The blobs were imported while detached inside this scope, so their
-            // op references (movable-list elements, style end anchors) are validated
-            // here, once per batch.
-            let validation = doc.oplog.lock().validate_op_refs_in_import_scope();
+            // op references (movable-list elements, style end anchors, tree parents
+            // and cycles) are validated here, once per batch. Without a snapshot
+            // bootstrap the state is still at the version the scope began at, so tree
+            // cycle checks can read it (`OpLog::validate_tree_edge`).
+            let validation = {
+                let mut oplog = doc.oplog.lock();
+                if self.snapshot_checkpoint.is_none()
+                    && oplog.has_tree_parent_refs_in_import_scope()
+                {
+                    let mut state = doc.state.lock();
+                    match oplog.dag.frontiers_to_vv(&state.frontiers) {
+                        Some(vv) => oplog
+                            .validate_op_refs_in_import_scope_with_state(Some((&mut *state, &vv))),
+                        None => oplog.validate_op_refs_in_import_scope(),
+                    }
+                } else {
+                    oplog.validate_op_refs_in_import_scope()
+                }
+            };
             // A quota may reject the batch after the checkout changed the state;
             // record how to undo it (see `state/undo_log.rs`).
             let record_undo = self.has_doc_budget && self.snapshot_checkpoint.is_none();

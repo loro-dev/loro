@@ -97,6 +97,8 @@ pub(crate) struct ImportRollback {
     /// (causal) order, not validated yet
     /// (`OpLog::validate_tree_parent_refs_in_import_scope`).
     tree_parent_refs: Vec<TreeParentRef>,
+    /// The op log's version when this scope began.
+    start_vv: Arc<VersionVector>,
 }
 
 struct TreeParentRef {
@@ -146,6 +148,17 @@ struct TreeOverlay {
 impl LiveTreeOverlay<'_> {
     fn is_open(&self, container: ContainerIdx) -> bool {
         !matches!(self.trees.get(&container), Some(None))
+    }
+
+    /// Whether `node` is absent from the live tree, i.e. no op at or before the
+    /// version the import scope started at created or moved it. A tree the state does
+    /// not hold counts as absent only when that version is empty.
+    fn lacks_node(&mut self, container: ContainerIdx, node: &TreeID) -> bool {
+        match self.state.store.get_container(container) {
+            Some(State::TreeState(tree)) => tree.parent(node).is_none(),
+            None => self.vv.is_empty(),
+            Some(_) => false,
+        }
     }
 
     /// Whether `edge` closes a cycle as of `r`, then replays `r`. `None`, and the tree
@@ -699,6 +712,7 @@ impl OpLog {
         self.dag.begin_import_rollback(old_vv.clone());
         self.import_rollback = Some(ImportRollback {
             arena,
+            start_vv: old_vv.clone(),
             change_store: ChangeStoreRollback::new(old_vv),
             pending: Default::default(),
             movable_list_refs: Vec::new(),
@@ -2051,8 +2065,9 @@ impl OpLog {
     }
 
     /// Like [`Self::validate_op_refs_in_import_scope`], but optionally provides the
-    /// live `DocState` and its exact `VersionVector` before this import so sequential
-    /// tree cycle checks can run in `O(depth)` without cold-replaying history cache.
+    /// live `DocState` and its exact `VersionVector` so sequential tree cycle checks
+    /// can run in `O(depth)` without cold-replaying history cache. The state must be
+    /// exactly at the version the import rollback scope began at.
     pub(crate) fn validate_op_refs_in_import_scope_with_state(
         &mut self,
         live_state: Option<(&mut DocState, &VersionVector)>,
@@ -2082,6 +2097,10 @@ impl OpLog {
             return Ok(());
         };
         let refs = std::mem::take(&mut rollback.tree_parent_refs);
+        // The live state stands for the history before this scope only when it is
+        // exactly at the scope's start version.
+        let start_vv = rollback.start_vv.clone();
+        let live_state = live_state.filter(|(_, vv)| **vv == *start_vv);
         let mut overlay = live_state.map(|(state, vv)| LiveTreeOverlay {
             state,
             vv,
@@ -2089,6 +2108,8 @@ impl OpLog {
         });
         // What a parent id resolves to does not depend on the op that names it.
         let mut parents: FxHashMap<TreeID, Option<ResolvedTreeParent>> = FxHashMap::default();
+        // Nodes an op recorded earlier in this scope creates, moves or deletes.
+        let mut touched: FxHashSet<(ContainerIdx, TreeID)> = FxHashSet::default();
         for r in refs {
             if r.check_exists {
                 let parent = *parents
@@ -2111,7 +2132,18 @@ impl OpLog {
                     ));
                 }
             }
-            self.validate_tree_edge(&r, overlay.as_mut())?;
+            // A `Create` whose target is its own op id is usually a new node, but
+            // history from before loro-dev/loro#468 can hold a node with that id made
+            // by another op, children included. Only skip its cycle check when the
+            // node is provably absent before the op: not in the live tree at the
+            // scope's start version, and not touched by an earlier imported op.
+            let known_new = r.is_fresh_create
+                && !touched.contains(&(r.container, r.target))
+                && overlay
+                    .as_mut()
+                    .is_some_and(|o| o.lacks_node(r.container, &r.target));
+            touched.insert((r.container, r.target));
+            self.validate_tree_edge(&r, known_new, overlay.as_mut())?;
         }
 
         Ok(())
@@ -2123,15 +2155,14 @@ impl OpLog {
     fn validate_tree_edge(
         &self,
         r: &TreeParentRef,
+        known_new: bool,
         overlay: Option<&mut LiveTreeOverlay<'_>>,
     ) -> Result<(), LoroError> {
-        // A fresh `Create` (target == op id) did not exist before the op, so it has no
-        // descendants to close a cycle with.
+        // A node that did not exist before the op has no descendants to close a
+        // cycle with.
         let edge = match r.new_parent {
             // A delete's `new_parent` is `Deleted`, so only `Create`/`Move` get here.
-            TreeParentId::Node(parent) if !(r.is_fresh_create && parent != r.target) => {
-                Some(parent)
-            }
+            TreeParentId::Node(parent) if !(known_new && parent != r.target) => Some(parent),
             _ => None,
         };
         let cycle_err = || {
