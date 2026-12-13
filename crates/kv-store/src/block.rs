@@ -9,14 +9,18 @@ use loro_common::LoroResult;
 use once_cell::sync::OnceCell;
 
 use crate::{
-    compress::{compress, decompress_slice, CompressionType},
+    compress::{compress, decompress_slice, decompress_with_limit, CompressionType},
     sstable::{get_common_prefix_len_and_strip, SIZE_OF_U32, XXH_SEED},
 };
 
+use super::mem_store::EntryCheck;
 use super::sstable::{invalid_bytes, SIZE_OF_U16, SIZE_OF_U8};
 
 pub(crate) const MAX_NORMAL_BLOCK_DATA_LEN: usize = u16::MAX as usize;
 const MAX_NORMAL_BLOCK_ENTRIES: usize = u16::MAX as usize;
+// Data, one u16 offset per entry and the trailing entry count.
+const MAX_NORMAL_BLOCK_DECODED_LEN: usize =
+    MAX_NORMAL_BLOCK_DATA_LEN + SIZE_OF_U16 * (MAX_NORMAL_BLOCK_ENTRIES + 1);
 
 #[derive(Debug, Clone)]
 pub struct LargeValueBlock {
@@ -140,16 +144,59 @@ impl NormalBlock {
         first_key: Bytes,
         compression_type: CompressionType,
     ) -> LoroResult<NormalBlock> {
-        let Some(compressed_len) = raw_block_and_check.len().checked_sub(SIZE_OF_U32) else {
-            return Err(invalid_bytes());
-        };
-
+        let compressed_len = raw_block_and_check
+            .len()
+            .checked_sub(SIZE_OF_U32)
+            .ok_or_else(invalid_bytes)?;
         let mut data = vec![];
-        decompress_slice(
+        decompress_with_limit(
             &mut data,
             &raw_block_and_check[..compressed_len],
             compression_type,
+            MAX_NORMAL_BLOCK_DECODED_LEN,
         )?;
+        let (data_end, _) = Self::validate_decoded_data(&data, &first_key, None)?;
+        let offsets = data[data_end..data.len() - SIZE_OF_U16]
+            .chunks_exact(SIZE_OF_U16)
+            .map(|mut chunk| chunk.get_u16_le())
+            .collect();
+        data.truncate(data_end);
+        Ok(NormalBlock {
+            data: Bytes::from(data.into_boxed_slice()),
+            encoded_data: OnceCell::new(),
+            offsets,
+            first_key,
+        })
+    }
+
+    /// Borrow uncompressed blocks and read offsets in place. Validation
+    /// needs the final key for the index check, never a resident block.
+    pub(crate) fn validate_slice(
+        payload: &[u8],
+        first_key: &[u8],
+        compression_type: CompressionType,
+        check: Option<EntryCheck>,
+    ) -> LoroResult<Vec<u8>> {
+        let mut decoded = Vec::new();
+        let data = if compression_type.is_none() {
+            payload
+        } else {
+            decompress_with_limit(
+                &mut decoded,
+                payload,
+                compression_type,
+                MAX_NORMAL_BLOCK_DECODED_LEN,
+            )?;
+            &decoded
+        };
+        Ok(Self::validate_decoded_data(data, first_key, check)?.1)
+    }
+
+    fn validate_decoded_data(
+        data: &[u8],
+        first_key: &[u8],
+        check: Option<EntryCheck>,
+    ) -> LoroResult<(usize, Vec<u8>)> {
         if data.len() < SIZE_OF_U16 {
             return Err(invalid_bytes());
         }
@@ -172,36 +219,22 @@ impl NormalBlock {
         }
 
         let offsets = &data[data_end..data.len() - SIZE_OF_U16];
-        let offsets: Vec<u16> = offsets
-            .chunks(SIZE_OF_U16)
-            .map(|mut chunk| chunk.get_u16_le())
-            .collect();
-        Self::validate_decoded_data(&data[..data_end], &offsets, &first_key)?;
-        data.truncate(data_end);
-        Ok(NormalBlock {
-            data: Bytes::from(data.into_boxed_slice()),
-            encoded_data: OnceCell::new(),
-            offsets,
-            first_key,
-        })
-    }
-
-    fn validate_decoded_data(data: &[u8], offsets: &[u16], first_key: &[u8]) -> LoroResult<()> {
-        if offsets.first().copied() != Some(0) {
+        let data = &data[..data_end];
+        let mut offsets = offsets
+            .chunks_exact(SIZE_OF_U16)
+            .map(|mut b| b.get_u16_le() as usize);
+        if offsets.next() != Some(0) {
             return Err(invalid_bytes());
         }
-
-        let mut prev_key: Vec<u8> = Vec::with_capacity(first_key.len());
-        let mut curr_key: Vec<u8> = Vec::with_capacity(first_key.len());
-        let mut prev_offset = 0usize;
-        for (idx, offset) in offsets.iter().map(|x| *x as usize).enumerate() {
-            let offset_end = offsets
-                .get(idx + 1)
-                .map_or(data.len(), |next| *next as usize);
-            if offset < prev_offset || offset > offset_end || offset_end > data.len() {
+        let mut prev_key = Vec::with_capacity(first_key.len());
+        let mut curr_key = Vec::with_capacity(first_key.len());
+        let mut offset = 0;
+        for (idx, offset_end) in offsets.chain(std::iter::once(data_end)).enumerate() {
+            if offset > offset_end || offset_end > data_end {
                 return Err(invalid_bytes());
             }
 
+            let mut value_start = offset;
             curr_key.clear();
             if idx == 0 {
                 curr_key.extend_from_slice(first_key);
@@ -228,6 +261,7 @@ impl NormalBlock {
                     return Err(invalid_bytes());
                 }
 
+                value_start = key_end;
                 curr_key.reserve(common_prefix_len + key_suffix_len);
                 curr_key.extend_from_slice(&first_key[..common_prefix_len]);
                 curr_key.extend_from_slice(&data[header_end..key_end]);
@@ -237,11 +271,14 @@ impl NormalBlock {
                 return Err(invalid_bytes());
             }
 
-            prev_offset = offset;
+            if let Some(check) = check {
+                check(&curr_key, data[value_start..offset_end].first().copied())?;
+            }
+            offset = offset_end;
             std::mem::swap(&mut prev_key, &mut curr_key);
         }
 
-        Ok(())
+        Ok((data_end, prev_key))
     }
 
     /// Returns `(common_prefix_len, key_suffix_range, value_range)` for validated entry `idx`.
@@ -818,3 +855,71 @@ impl_kv_double_ended_iter!(
     peek_back_curr_key,
     peek_back_curr_value
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lz4(data: &[u8]) -> Bytes {
+        let mut out = Vec::new();
+        compress(&mut out, data, CompressionType::LZ4);
+        out.into()
+    }
+
+    #[test]
+    fn decompression_stops_at_the_limit() {
+        let frame = lz4(&vec![0; 16 << 20]);
+        assert!(frame.len() < 128 << 10, "{}", frame.len());
+        let mut out = Vec::new();
+        assert!(decompress_with_limit(&mut out, &frame, CompressionType::LZ4, 1000).is_err());
+        assert!(out.len() <= 1001, "{}", out.len());
+
+        let mut out = Vec::new();
+        decompress_with_limit(&mut out, &lz4(&[7; 1000]), CompressionType::LZ4, 1000).unwrap();
+        assert_eq!(out, [7; 1000]);
+
+        let mut out = Vec::new();
+        let raw = Bytes::from(vec![7; 1001]);
+        assert!(decompress_with_limit(&mut out, &raw, CompressionType::None, 1000).is_err());
+    }
+
+    #[test]
+    fn normal_block_larger_than_the_format_allows_is_rejected() {
+        let mut raw = lz4(&vec![0; MAX_NORMAL_BLOCK_DECODED_LEN + 1]).to_vec();
+        raw.extend_from_slice(&[0; SIZE_OF_U32]);
+        let key = Bytes::from_static(b"k");
+        assert!(Block::try_decode_slice(&raw, false, key, CompressionType::LZ4).is_err());
+    }
+
+    #[test]
+    fn full_normal_block_round_trips_through_lz4() {
+        let mut builder = BlockBuilder::new(usize::MAX);
+        let mut i = 0u32;
+        while builder.add(&i.to_be_bytes(), &[1; 16]) {
+            i += 1;
+        }
+        let block = builder.build();
+        let mut encoded = Vec::new();
+        let compression_type = block.encode(&mut encoded, CompressionType::LZ4);
+        assert_eq!(compression_type, CompressionType::LZ4);
+        let decoded =
+            Block::try_decode_slice(&encoded, false, block.first_key(), compression_type).unwrap();
+        assert_eq!(decoded.data(), block.data());
+        assert_eq!(decoded.len(), block.len());
+    }
+
+    #[test]
+    fn large_value_block_round_trips_through_lz4() {
+        let value = vec![1; 4 << 20];
+        let mut builder = BlockBuilder::new(4096);
+        assert!(builder.add(b"k", &value));
+        let block = builder.build();
+        assert!(block.is_large());
+        let mut encoded = Vec::new();
+        let compression_type = block.encode(&mut encoded, CompressionType::LZ4);
+        assert_eq!(compression_type, CompressionType::LZ4);
+        let decoded =
+            Block::try_decode_slice(&encoded, true, block.first_key(), compression_type).unwrap();
+        assert_eq!(decoded.data(), value);
+    }
+}

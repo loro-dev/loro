@@ -277,9 +277,16 @@ mod tests {
         doc.commit_then_renew();
     }
 
-    fn store(bytes: Bytes) -> KvWrapper {
+    fn state_store(bytes: Bytes) -> KvWrapper {
         let kv = KvWrapper::new_mem();
         kv.import(bytes).unwrap();
+        kv
+    }
+
+    // KvWrapper checks state container IDs. The op log has its own key space.
+    fn oplog_store(bytes: Bytes) -> crate::kv_store::MemKvStore {
+        let mut kv = crate::kv_store::MemKvStore::new(Default::default());
+        kv.import_all(bytes).unwrap();
         kv
     }
 
@@ -320,14 +327,15 @@ mod tests {
     fn eight_byte_wrapper_and_legacy_recovery() {
         let doc = source();
         let mut snapshot = snapshot_sections(&doc);
-        let state = store(snapshot.state_bytes.take().unwrap());
+        let state = state_store(snapshot.state_bytes.take().unwrap());
         let (key, data) = counters(&state).next().unwrap();
         let offset = ContainerWrapper::payload_offset(&data).unwrap();
         assert_eq!(&data[offset..], &BIG.to_le_bytes());
 
-        let ops = store(snapshot.oplog_bytes);
-        let old_metadata = ops.remove(KEY).unwrap();
-        snapshot.oplog_bytes = ops.export();
+        let mut ops = oplog_store(snapshot.oplog_bytes);
+        let old_metadata = ops.get(KEY).unwrap();
+        ops.remove(KEY);
+        snapshot.oplog_bytes = ops.export_all();
         snapshot.state_bytes = Some(state.export());
         let copy = peer(2);
         copy.import(&assemble_snapshot_blob(&snapshot)).unwrap();
@@ -339,14 +347,14 @@ mod tests {
         // are well-formed. Reconstruct the whole value from retained ops.
         add(&doc, -BIG);
         let mut stale = snapshot_sections(&doc);
-        let state = store(stale.state_bytes.take().unwrap());
+        let state = state_store(stale.state_bytes.take().unwrap());
         let mut rounded = data[..offset].to_vec();
         rounded.extend_from_slice(&0f64.to_le_bytes());
         state.insert(&key, rounded.into());
         stale.state_bytes = Some(state.export());
-        let ops = store(stale.oplog_bytes);
-        ops.insert(KEY, old_metadata);
-        stale.oplog_bytes = ops.export();
+        let mut ops = oplog_store(stale.oplog_bytes);
+        ops.set(KEY, old_metadata);
+        stale.oplog_bytes = ops.export_all();
         let restored = peer(3);
         restored.import(&assemble_snapshot_blob(&stale)).unwrap();
         assert_eq!(
@@ -361,7 +369,7 @@ mod tests {
         let valid = assemble_snapshot_blob(&snapshot_sections(&doc));
         for kind in 0..4 {
             let mut snapshot = snapshot_sections(&doc);
-            let ops = store(snapshot.oplog_bytes);
+            let mut ops = oplog_store(snapshot.oplog_bytes);
             let mut data = ops.get(KEY).unwrap().to_vec();
             let (_, records) = postcard::take_from_bytes::<(u8, &[u8], &[u8])>(&data).unwrap();
             let offset = data.len() - records.len();
@@ -373,8 +381,8 @@ mod tests {
                 2 => data.extend_from_within(offset..), // duplicate record
                 _ => *data.last_mut().unwrap() ^= 1, // disagrees with the wrapper
             }
-            ops.insert(KEY, data.into());
-            snapshot.oplog_bytes = ops.export();
+            ops.set(KEY, data.into());
+            snapshot.oplog_bytes = ops.export_all();
             let target = peer(2);
             assert!(target.import(&assemble_snapshot_blob(&snapshot)).is_err());
             assert!(target.oplog_frontiers().is_empty());

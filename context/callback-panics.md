@@ -1,6 +1,6 @@
 # User Callbacks That Panic
 
-Verified against code 2026-10-16.
+Verified against code 2026-12-13.
 
 Subscribers, pre-commit callbacks, and local-update callbacks are user code. A
 panic in one of them reaches the caller of the Loro method that ran it. It must
@@ -46,10 +46,20 @@ callback re-enter the doc in the middle of the commit.
 A panic inside Loro (a bug) while it holds the op log or state lock still
 poisons that lock, and `LoroMutex` turns every later lock into a panic.
 `with_barrier` keeps the txn lock clean and re-raises the original panic, not the
-poisoned-lock panic of its cleanup. Dropping a doc with a poisoned lock still
-panics (`LoroDoc::drop` → `implicit_commit_then_stop`).
+poisoned-lock panic of its cleanup.
+
+On the last user handle, `LoroDoc::drop` skips the implicit commit if any of
+`txn`, `oplog`, `state`, `diff_calculator` or `memory_budget` is poisoned.
+Checking all five before the commit also covers cleanup work that a simple
+pending edit may never reach. The nonblocking `is_poisoned` check leaves the
+lock poisoned. It prevents a second panic during unwinding and does not make
+the document usable again. The normal handle release still runs.
 
 ## Tests
+
+`loro::test::dropping_a_doc_with_a_poisoned_lock_does_not_panic` exercises
+each of the five locks with a pending edit, both on ordinary drop and during
+unwinding. The pre-commit counter must stay at zero in all ten cases.
 
 `crates/loro/tests/callback_panic.rs`: a panicking pre-commit callback, root
 subscriber, and local-update subscriber, and a subscriber that panics during

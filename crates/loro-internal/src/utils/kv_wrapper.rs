@@ -34,6 +34,7 @@ impl KvWrapper {
                 // set false because it's depended by GC snapshot's import & export
                 MemKvConfig::default()
                     .should_encode_none(false)
+                    .check_entry_tag(Some(crate::state::container_store::check_state_entry))
                     .block_cache(block_cache),
             ))),
         }

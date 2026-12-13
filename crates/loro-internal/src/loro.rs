@@ -6265,6 +6265,46 @@ mod test {
         assert!(msg.contains("poisoned LoroMutex"), "{msg}");
     }
 
+    /// A second panic while dropping the last handle during unwinding aborts
+    /// the process. Keep a real pending edit so the implicit commit has work.
+    #[test]
+    fn dropping_a_doc_with_a_poisoned_lock_does_not_panic() {
+        macro_rules! check_drop {
+            ($lock:ident) => {
+                for unwinding in [false, true] {
+                    let doc = LoroDoc::new_auto_commit();
+                    let commits = Arc::new(AtomicUsize::new(0));
+                    let count = commits.clone();
+                    let _sub = doc.subscribe_pre_commit(Box::new(move |_| {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }));
+                    doc.get_text("text").insert_unicode(0, "a").unwrap();
+                    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = doc.$lock.lock();
+                        panic!("poison {}", stringify!($lock));
+                    }));
+                    assert!(doc.$lock.is_poisoned());
+                    let result = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                        let doc = doc;
+                        if unwinding {
+                            panic!("unwinding");
+                        }
+                        drop(doc);
+                    }));
+                    assert_eq!(result.is_err(), unwinding, "{}", stringify!($lock));
+                    assert_eq!(commits.load(Ordering::Relaxed), 0, "{}", stringify!($lock));
+                }
+            };
+        }
+
+        check_drop!(txn);
+        check_drop!(oplog);
+        check_drop!(state);
+        check_drop!(diff_calculator);
+        check_drop!(memory_budget);
+    }
+
     #[test]
     fn repeated_independent_scalar_root_imports_scan_history_once() {
         let base = peer(1);
@@ -8011,6 +8051,7 @@ impl LoroDoc {
             crate::kv_store::MemKvConfig::default().block_cache(self.kv_block_cache.clone());
         let state_cfg = crate::kv_store::MemKvConfig::default()
             .should_encode_none(false)
+            .check_entry_tag(Some(crate::state::container_store::check_state_entry))
             .block_cache(self.kv_block_cache.clone());
         let (oplog_kv, state_kv): (
             Box<dyn crate::kv_store::KvStore>,
