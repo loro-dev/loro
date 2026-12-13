@@ -5,9 +5,16 @@ Verified against code 2026-12-13 (port of loro-dev/loro#1116, review fixes in #1
 `LoroDoc::try_delete_root_container` (`crates/loro-internal/src/loro.rs`) empties
 a root and everything nested in it with ordinary deletion ops, and adds the root
 to `Configure::deleted_root_containers` so the value and snapshots hide it.
-`delete_root_container` keeps its old `()` signature: it ignores `ArgErr` and
-`NotFoundError` (a non-root or missing container, as before) and logs other
-errors. loro-crdt `deleteRootContainer` calls the lenient one.
+`delete_root_container` keeps its old `()` signature: it ignores a non-root
+`cid` and `NotFoundError` (as before) and logs every other error with
+`tracing::warn!`, including the `ArgErr` of a nested unknown container.
+loro-crdt `deleteRootContainer` calls the lenient one, so in JS those failures
+are not thrown.
+
+Hiding is local: `deleted_root_containers` is neither synced nor stored. Peers
+see the deletion ops; a root whose state still has to be exported (below) shows
+up empty on importers. Public docs (`crates/loro/src/lib.rs`, the WASM binding
+and the changeset) must not promise that a purge erases everything.
 
 ## Why a purge scope
 

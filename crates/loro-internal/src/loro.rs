@@ -5055,17 +5055,24 @@ impl LoroDoc {
     }
 
     /// Like [`Self::try_delete_root_container`], but does nothing for a container that
-    /// is not a root or that the document does not have, and logs other errors.
+    /// is not a root or that the document does not have (as it always did), and logs
+    /// every other error with `tracing::warn!`, including the `ArgErr` of a nested
+    /// container of a type this version does not know.
     pub fn delete_root_container(&self, cid: ContainerID) {
+        if !cid.is_root() {
+            return;
+        }
         match self.try_delete_root_container(cid) {
-            // Non-root and missing containers were always ignored here.
-            Ok(()) | Err(LoroError::ArgErr(_) | LoroError::NotFoundError(_)) => {}
+            Ok(()) | Err(LoroError::NotFoundError(_)) => {}
             Err(e) => warn!("delete_root_container failed: {e:?}"),
         }
     }
 
-    /// Empties a root container and every container nested in it with deletion ops,
-    /// and hides the root from the document value. The root may already be
+    /// Deletes the visible content of a root container and of every container nested
+    /// in it with ordinary ops, and hides the root in this document only
+    /// (`Configure::deleted_root_containers` is neither synced nor stored). State that
+    /// later ops need stays: a text keeps its style anchors, and with them the values
+    /// of both-expand marks. See `context/delete-root-container.md`. The root may already be
     /// unreachable, such as a mergeable root whose owning tree node was deleted.
     ///
     /// All or nothing: on `Err` the document's state, history and transaction are as

@@ -2,18 +2,18 @@
 "loro-crdt": patch
 ---
 
-`deleteRootContainer` now empties a root container that is already unreachable,
-such as a mergeable root whose owning tree node was deleted, together with every
-container nested in it (child containers, tree node metadata and mergeable
-children, also a mergeable child whose map key was later overwritten or deleted).
-Their content no longer stays in the document state, in state-only exports, or
-in shallow snapshots exported at a frontier after the purge. The old child
-container of a normal (non-mergeable) map value that was overwritten is not
-reached, and a root or mergeable text keeps the value of a mark whose style
-expands both ways (`expand: "both"`) in snapshots, since such a mark still
-applies to text inserted at its place. A purge that fails changes nothing.
+`deleteRootContainer` now also works on a root container that is already
+unreachable, such as a mergeable root whose owning tree node was deleted, and
+deletes the visible content of every container nested in it (child containers,
+tree node metadata and mergeable children, also a mergeable child whose map key
+was later overwritten or deleted). The deletions are ordinary ops; hiding the
+root stays local to the document. It does not erase everything: history keeps
+the original ops, the old child container of an overwritten normal map value is
+not reached, and a text keeps the style anchors later edits need, with the
+values of marks whose style expands both ways (`expand: "both"`). A purge that
+fails changes nothing.
 
-Snapshots keep the state of a deleted root text that still holds style anchors
-(for example of a mark with `expand: "both"`), so a replica made from the
-snapshot can import later edits to that text. They used to drop it, and the
-import failed with "text diff retains 1 items but state only has 0".
+Snapshots keep the state of a deleted root text that still holds style anchors,
+so a replica made from the snapshot can import later edits to that text. They
+used to drop it, and the import failed with "text diff retains 1 items but
+state only has 0". Such a root is now exported as an empty root.

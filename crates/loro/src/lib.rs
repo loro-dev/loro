@@ -1808,35 +1808,39 @@ impl LoroDoc {
         /// doc.commit();
         /// ```
         pub fn subscribe_pre_commit(&self, callback: PreCommitCallback) -> Subscription;
-        /// Delete all content from a root container and from every container nested in
-        /// it, and hide the root from the document. See
-        /// [`LoroDoc::try_delete_root_container`] for what is reached.
+        /// Delete the visible content of a root container and of every container nested
+        /// in it, and hide the root in this document. See
+        /// [`LoroDoc::try_delete_root_container`] for what is reached and what stays.
         ///
-        /// When a root container is empty and hidden:
-        /// - It won't show up in `get_deep_value()` results
-        /// - Its state is not included in exported snapshots (a full
-        ///   `ExportMode::Snapshot` still carries its ops in history)
-        ///
-        /// Only works on root containers (containers without parents). Does nothing for
-        /// a container that is not a root or that the document does not have, and only
-        /// logs other errors; use [`LoroDoc::try_delete_root_container`] to see them.
+        /// Does nothing for a container that is not a root or that the document does
+        /// not have, and only logs other errors (including a nested container of a type
+        /// this version does not know); use [`LoroDoc::try_delete_root_container`] to
+        /// see them.
         pub fn delete_root_container(&self, cid: ContainerID);
-        /// Delete all content from a root container and from every container nested in
-        /// it, and hide the root from the document, reporting failures.
+        /// Delete the visible content of a root container and of every container nested
+        /// in it, and hide the root in this document, reporting failures.
         ///
         /// Nested containers are the children in each container's current state, the
         /// metadata maps of all tree nodes (deleted ones too) and every stored mergeable
         /// child, also one whose map key was later overwritten or deleted. The old child
         /// container of an overwritten normal (non-mergeable) map value is not reached.
-        ///
         /// This also works on a root that is already unreachable, such as a mergeable
-        /// root whose owning tree node was deleted. The deletions are ordinary ops, so
-        /// peers converge when they import them.
+        /// root whose owning tree node was deleted.
         ///
-        /// Not everything is gone afterwards: a full `ExportMode::Snapshot` keeps the
-        /// ops in history, and a root or mergeable text keeps the value of a mark whose
-        /// style expands both ways in its state (and so in snapshots), since an empty
-        /// mark of that kind still applies to text inserted at its place.
+        /// What it does and does not do:
+        /// - The content is removed with ordinary deletion ops, so peers that import
+        ///   them see it removed too.
+        /// - Hiding is local to this document: it is not synced and not stored. Here
+        ///   the root is left out of `get_deep_value()` and, once cleared, of exported
+        ///   snapshots. Another document shows it as an empty root, unless it calls
+        ///   [`LoroDoc::set_hide_empty_root_containers`].
+        /// - State that later ops need stays. A text keeps its style anchors, and with
+        ///   them the value of every mark whose style expands both ways
+        ///   ([`ExpandType::Both`]): such a root is still exported (empty, so
+        ///   importers show it as `""`), and text inserted at the mark's place later
+        ///   takes that value. A mergeable text keeps them as well.
+        /// - History is not erased: a full `ExportMode::Snapshot` keeps the original
+        ///   ops. This is not a way to redact content.
         ///
         /// All or nothing: on `Err` the document is as before the call. Errors with
         /// `ArgErr` for a non-root container or a nested container of a type this version

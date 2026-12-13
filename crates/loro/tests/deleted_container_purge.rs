@@ -868,10 +868,27 @@ fn purged_root_text_with_both_expand_mark_still_syncs() {
     doc.commit();
     doc.try_delete_root_container(text.id()).unwrap();
     doc.commit();
+    // Hidden here, but the anchors stay, so the snapshot still carries the root.
+    assert_eq!(doc.get_deep_value().to_json_value(), serde_json::json!({}));
     let replicas = snapshot_replicas(&doc);
+    for (name, replica) in &replicas {
+        assert_eq!(
+            replica.get_deep_value().to_json_value(),
+            serde_json::json!({"t": ""}),
+            "{name}"
+        );
+    }
 
+    // Text inserted at the empty both-expand pair takes its value, everywhere.
     text.insert(0, "new").unwrap();
     doc.commit();
+    assert_eq!(
+        text.to_delta(),
+        vec![loro::TextDelta::Insert {
+            insert: "new".into(),
+            attributes: Some([("bold".to_string(), true.into())].into_iter().collect()),
+        }]
+    );
     assert_replicas_follow(&doc, &replicas, &text.id());
 }
 
