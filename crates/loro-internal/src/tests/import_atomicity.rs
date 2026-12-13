@@ -82,32 +82,39 @@ fn seed_and_later_updates() -> (LoroDoc, Vec<u8>, Vec<u8>) {
 }
 
 #[test]
-fn import_batch_defers_shallow_snapshot_before_loading_it() {
+fn import_batch_schedules_shallow_snapshots_before_loading_them() {
     use crate::loro::BatchBlobSortKey;
     use std::cell::RefCell;
 
     let (source, prefix, _) = seed_and_later_updates();
-    let snapshot = source
+    let root = source.oplog_frontiers();
+    let snapshot = source.export(ExportMode::shallow_snapshot(&root)).unwrap();
+    let before = source.oplog_vv();
+    source.get_map("map").insert("tail", 3).unwrap();
+    source.commit_then_renew();
+    let later = source
         .export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))
         .unwrap();
-    for detailed in [false, true] {
+    for (fresh, detailed) in [(false, false), (false, true), (true, false), (true, true)] {
         let target = peer(2);
-        target.get_map("local").insert("key", 1).unwrap();
-        target.commit_then_renew();
+        let inputs = if fresh {
+            [later.clone(), snapshot.clone()]
+        } else {
+            target.get_map("local").insert("key", 1).unwrap();
+            target.commit_then_renew();
+            [snapshot.clone(), prefix.clone()]
+        };
         let calls = RefCell::new(Vec::new());
         let mut decode = BatchBlobSortKey::decoder();
-        let loaders = [snapshot.clone(), prefix.clone()]
-            .into_iter()
-            .enumerate()
-            .map(|(index, blob)| {
-                let bytes = bytes::Bytes::from(blob);
-                let key = decode(bytes.clone()).unwrap();
-                let calls = &calls;
-                (key, move || {
-                    calls.borrow_mut().push(index);
-                    Ok(bytes)
-                })
-            });
+        let loaders = inputs.into_iter().enumerate().map(|(index, blob)| {
+            let bytes = bytes::Bytes::from(blob);
+            let key = decode(bytes.clone()).unwrap();
+            let calls = &calls;
+            (key, move || {
+                calls.borrow_mut().push(index);
+                Ok(bytes)
+            })
+        });
         let status = if detailed {
             let blobs = loaders.map(|(key, load)| (Ok(key), load)).collect();
             let result = target
@@ -122,7 +129,13 @@ fn import_batch_defers_shallow_snapshot_before_loading_it() {
         };
         assert_eq!(calls.into_inner(), [1, 0]);
         assert!(status.pending.is_none());
-        assert!(target.oplog_vv().includes_vv(&source.oplog_vv()));
+        if fresh {
+            assert_eq!(target.shallow_since_frontiers(), root);
+            assert_converged(&target, &source);
+        } else {
+            assert!(target.oplog_vv().includes_vv(&before));
+            assert!(!target.is_shallow());
+        }
         assert!(!target.is_detached());
     }
 }

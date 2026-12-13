@@ -14,8 +14,8 @@ query while state lags behind imported history can cache a live child as deleted
 `OpLog`, so a batch of N blobs costs one state apply instead of N.
 
 For an attached document with no applied history and snapshot-compatible state,
-the first full or shallow snapshot after mode sorting uses the same
-`init_snapshot_preserving_pending` bootstrap as standalone `import`
+the selected full or shallow snapshot uses the same
+`init_snapshot_preserving_pending_with` bootstrap as standalone `import`
 (loro-dev/loro#1193, #1215). A full snapshot's state stays lazy; only unlocked pending
 changes and following updates need checkout. Shallow snapshots load their root and
 optional overlay, replaying the retained tail when the overlay is omitted. The
@@ -30,6 +30,20 @@ including the snapshot, restores the pending set, and clears the diff calculator
 stay queued until the closing checkout succeeds; per-blob imports do not emit them.
 
 ## Shallow snapshots waiting for another blob (#1040)
+
+Choose the bootstrap before deferring any merges. A full snapshot takes
+priority. With only shallow snapshots, `import_blobs_as_batch` moves the
+one omitting the fewest operations to the front, keeping the other blobs in
+their sorted order. The sum of nonnegative counters in `shallow_prefix`
+strictly increases when the omitted history grows by inclusion. Equal totals
+keep the existing change-count order. This ranks candidates without loading
+their payloads. It does not prove that incomparable histories can merge.
+
+For X → A → B and a concurrent C based on A, bootstrapping at B trims A
+and makes C impossible to apply. Bootstrapping at A preserves that dependency,
+even when the B snapshot retains more changes. Regression coverage lives in
+`fresh_batch_keeps_the_dependency_of_a_concurrent_branch` and
+`import_batch_schedules_shallow_snapshots_before_loading_them`.
 
 After the optional bootstrap, `import_blobs_as_batch` uses the omitted prefix
 in `BatchBlobSortKey::shallow_prefix` to defer a shallow snapshot whose prefix
@@ -206,7 +220,8 @@ tried, so there is no detail to give.
 The result is `ImportBatchDetail { blobs, status, rollback_error }` (`src/encoding.rs`),
 with one `ImportBlobOutcome` per input blob:
 
-- Blobs are initially sorted by mode and change count. A shallow snapshot
+- Blobs are initially sorted by mode and change count. Bootstrap favors a
+  full snapshot, then the smallest omitted prefix. A shallow snapshot
   waiting for its omitted prefix can run later. `blobs` is
   in **input order**, and each `Imported(status)` holds what that blob's import
   returned at its turn. Its `pending` can be gone by the end of the batch, and the dep

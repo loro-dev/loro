@@ -80,6 +80,11 @@ without buffering the snapshot. Request updates from a full-history peer
 using the receiver's version vector, then retry if needed. Repeating the
 same snapshot alone cannot supply the missing operations.
 
+On a fresh document both batch APIs initialize from a full snapshot when
+available. Among shallow snapshots they prefer the one that omits the fewest
+operations, so a later cut cannot discard a dependency that an earlier
+snapshot would have retained.
+
 `import_batch` and `import_batch_detailed` can receive the missing prefix in
 the same batch, in either order. They defer the snapshot while other blobs
 can supply its dependencies. If the receiver itself has already trimmed a

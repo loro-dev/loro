@@ -3870,6 +3870,21 @@ impl LoroDoc {
             }))
         .then(|| SnapshotRollbackBaseline::capture_if_empty_for_batch(self))
         .flatten();
+        if snapshot_checkpoint.is_some() {
+            // Only the first snapshot installs a root. A later cut can discard
+            // dependencies needed by another branch before the queue runs.
+            // A strictly earlier prefix omits fewer ops, even if it retains
+            // fewer changes. Count ops in u64 also on 32-bit targets.
+            // Stop at the first other mode so a full snapshot always wins.
+            if let Some((first, _)) = blobs
+                .iter()
+                .map_while(|(_, meta, _)| meta.shallow_prefix.as_deref())
+                .enumerate()
+                .min_by_key(|(_, vv)| vv.values().map(|&end| end.max(0) as u64).sum::<u64>())
+            {
+                blobs[..=first].rotate_right(1);
+            }
+        }
         let (pre_batch_frontiers, has_created_journal) =
             if was_attached && snapshot_checkpoint.is_none() && has_doc_budget {
                 let mut state = self.state.lock();

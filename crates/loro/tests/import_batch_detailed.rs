@@ -593,7 +593,7 @@ fn an_undecodable_batch_still_reports_updates_parked_before_it() -> LoroResult<(
 }
 
 // #1040: X -> A -> B. Each shallow snapshot retains just its last write.
-// Both snapshots have the same sort key, and updates sort after snapshots.
+// Both snapshots retain one change, and updates sort after snapshots.
 fn shallow_chain() -> LoroResult<[Vec<u8>; 3]> {
     let source = peer(1);
     source.get_map("m").insert("x", 1)?;
@@ -605,6 +605,80 @@ fn shallow_chain() -> LoroResult<[Vec<u8>; 3]> {
         Ok(source.export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))?)
     };
     Ok([x, snapshot(2, "a")?, snapshot(3, "b")?])
+}
+
+#[test]
+fn fresh_batch_keeps_the_dependency_of_a_concurrent_branch() -> LoroResult<()> {
+    // X -> A -> B [-> tail]. C also depends on A. Bootstrapping at B
+    // would trim A and make C impossible to apply.
+    let source = peer(1);
+    source.get_map("m").insert("x", 1)?;
+    source.commit();
+    source.set_peer_id(2)?;
+    source.get_map("m").insert("a", 1)?;
+    source.commit();
+    let a = source.oplog_frontiers();
+    let early = source.export(ExportMode::shallow_snapshot(&a))?;
+    let full = source.export(ExportMode::Snapshot)?;
+    let branch = LoroDoc::from_snapshot(&full)?;
+    branch.set_peer_id(4)?;
+    branch.get_map("m").insert("c", 1)?;
+    let c = branch.export(ExportMode::updates(&source.oplog_vv()))?;
+
+    source.set_peer_id(3)?;
+    source.get_map("m").insert("b", 1)?;
+    source.commit();
+    let b = source.oplog_frontiers();
+    for tail in [false, true] {
+        if tail {
+            source.set_peer_id(5)?;
+            source.get_map("m").insert("tail", 1)?;
+            source.commit();
+        }
+        let late = source.export(ExportMode::shallow_snapshot(&b))?;
+        assert_eq!(
+            LoroDoc::decode_import_blob_meta(&early, false)?.change_num,
+            1
+        );
+        assert_eq!(
+            LoroDoc::decode_import_blob_meta(&late, false)?.change_num,
+            if tail { 2 } else { 1 }
+        );
+        let expected = source.fork();
+        expected.import(&c)?;
+
+        for early_index in [0, 1] {
+            let mut blobs = [early.clone(), late.clone(), c.clone()];
+            blobs.swap(0, early_index);
+            for detailed in [false, true] {
+                let doc = peer(8);
+                let result = if detailed {
+                    let detail = doc.import_batch_detailed(&blobs)?;
+                    assert!(detail.rollback_error.is_none());
+                    assert_eq!(detail.blobs[early_index], imported(&[(1, 0, 1), (2, 0, 1)]));
+                    let mut suffix = vec![(3, 0, 1)];
+                    if tail {
+                        suffix.push((5, 0, 1));
+                    }
+                    assert_eq!(detail.blobs[1 - early_index], imported(&suffix));
+                    assert_eq!(detail.blobs[2], imported(&[(4, 0, 1)]));
+                    detail.status
+                } else {
+                    doc.import_batch(&blobs)?
+                };
+                assert!(result.pending.is_none());
+                assert_eq!(doc.shallow_since_frontiers(), a);
+                assert_eq!(doc.oplog_vv(), expected.oplog_vv());
+                assert_eq!(doc.get_deep_value(), expected.get_deep_value());
+            }
+        }
+
+        let target = peer(9);
+        target.import_batch(&[late, early.clone(), c.clone(), full.clone()])?;
+        assert!(!target.is_shallow());
+        assert_eq!(target.get_deep_value(), expected.get_deep_value());
+    }
+    Ok(())
 }
 
 #[test]
