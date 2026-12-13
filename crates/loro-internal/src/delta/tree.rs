@@ -1,5 +1,5 @@
 use fractional_index::FractionalIndex;
-use loro_common::{FxHashMap, FxHashSet};
+use loro_common::FxHashSet;
 use loro_common::{IdFull, TreeID};
 use std::fmt::Debug;
 use std::ops::{Deref, DerefMut};
@@ -44,39 +44,21 @@ impl TreeDiff {
         self
     }
 
-    fn to_hash_map_mut(&mut self) -> FxHashMap<TreeID, usize> {
-        let mut ans = FxHashSet::default();
-        for index in (0..self.diff.len()).rev() {
-            let target = self.diff[index].target;
-            if ans.contains(&target) {
-                self.diff.remove(index);
-                continue;
-            }
-            ans.insert(target);
-        }
-        self.iter()
-            .map(|x| x.target)
-            .enumerate()
-            .map(|(i, x)| (x, i))
-            .collect()
-    }
-
     pub(crate) fn transform(&mut self, b: &TreeDiff, left_prior: bool) {
-        // println!("\ntransform prior {:?} {:?} \nb {:?}", left_prior, self, b);
         if b.is_empty() || self.is_empty() {
             return;
         }
         if !left_prior {
-            let mut self_update = self.to_hash_map_mut();
-            let mut to_remove: Vec<_> = b
-                .iter()
-                .map(|x| x.target)
-                .filter_map(|x| self_update.remove(&x))
+            // Keep only the last item for each target, and drop the targets `b`
+            // also changes. One pass from the back, so it stays linear.
+            let mut seen: FxHashSet<TreeID> = b.iter().map(|x| x.target).collect();
+            let mut kept: Vec<TreeDiffItem> = std::mem::take(&mut self.diff)
+                .into_iter()
+                .rev()
+                .filter(|x| seen.insert(x.target))
                 .collect();
-            loro_common::compact_sort::sort_unstable(&mut to_remove);
-            for i in to_remove.into_iter().rev() {
-                self.remove(i);
-            }
+            kept.reverse();
+            self.diff = kept;
         }
     }
 }
