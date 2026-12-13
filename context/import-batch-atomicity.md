@@ -22,8 +22,13 @@ optional overlay, replaying the retained tail when the overlay is omitted. The
 bootstrap temporarily removes pre-existing pending changes and re-imports their
 original claimed spans after initialization; invalid/pruned dependencies reject the
 blob and restore its original pending set. Non-empty state/history and explicitly
-detached documents keep the ordinary path. The snapshot installs a new DAG, so the suffix rollback journal
-begins **after** snapshot decoding. `BatchImportGuard::snapshot_checkpoint` keeps the
+detached documents keep the ordinary path. A failed candidate leaves the document
+eligible for the next snapshot, with the original pending changes and empty
+container handles intact. Each attempt can replace the DAG. Start the suffix
+rollback journal once, after the first successful initialization or before the
+first ordinary update if all snapshots failed. If every candidate fails and
+there are no updates, there is no journal to commit.
+`BatchImportGuard::snapshot_checkpoint` keeps the
 pre-snapshot arena checkpoint and original pending claims: if the closing
 validation/checkout fails, the guard resets both state and history to empty,
 including the snapshot, restores the pending set, and clears the diff calculator. Container indices remain valid for existing handles. Snapshot events
@@ -31,10 +36,12 @@ stay queued until the closing checkout succeeds; per-blob imports do not emit th
 
 ## Shallow snapshots waiting for another blob (#1040)
 
-Choose the bootstrap before deferring any merges. A full snapshot takes
-priority. With only shallow snapshots, `import_blobs_as_batch` moves the
-one omitting the fewest operations to the front, keeping the other blobs in
-their sorted order. The sum of nonnegative counters in `shallow_prefix`
+Before deferring any merges, `import_blobs_as_batch` tries full snapshots
+first, then shallow snapshots in ascending order of omitted operations.
+Stop initializing after the first success. A failed loader, checksum check
+or decode gets its own result in input order. Counting results to decide
+whether initialization already happened would turn the next valid snapshot
+into a merge against empty history. The sum of nonnegative counters in `shallow_prefix`
 strictly increases when the omitted history grows by inclusion. Equal totals
 keep the existing change-count order. This ranks candidates without loading
 their payloads. It does not prove that incomparable histories can merge.
@@ -42,8 +49,10 @@ their payloads. It does not prove that incomparable histories can merge.
 For X → A → B and a concurrent C based on A, bootstrapping at B trims A
 and makes C impossible to apply. Bootstrapping at A preserves that dependency,
 even when the B snapshot retains more changes. Regression coverage lives in
-`fresh_batch_keeps_the_dependency_of_a_concurrent_branch` and
-`import_batch_schedules_shallow_snapshots_before_loading_them`.
+`fresh_batch_keeps_the_dependency_of_a_concurrent_branch`,
+`failed_snapshot_does_not_consume_the_bootstrap_slot`,
+`failed_bootstrap_loaders_run_once_in_candidate_order` and
+`fallback_bootstrap_rolls_back_to_before_the_first_attempt`.
 
 After the optional bootstrap, `import_blobs_as_batch` uses the omitted prefix
 in `BatchBlobSortKey::shallow_prefix` to defer a shallow snapshot whose prefix

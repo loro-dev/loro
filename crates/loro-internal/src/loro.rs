@@ -3871,19 +3871,22 @@ impl LoroDoc {
         .then(|| SnapshotRollbackBaseline::capture_if_empty_for_batch(self))
         .flatten();
         if snapshot_checkpoint.is_some() {
-            // Only the first snapshot installs a root. A later cut can discard
-            // dependencies needed by another branch before the queue runs.
-            // A strictly earlier prefix omits fewer ops, even if it retains
-            // fewer changes. Count ops in u64 also on 32-bit targets.
-            // Stop at the first other mode so a full snapshot always wins.
-            if let Some((first, _)) = blobs
-                .iter()
-                .map_while(|(_, meta, _)| meta.shallow_prefix.as_deref())
-                .enumerate()
-                .min_by_key(|(_, vv)| vv.values().map(|&end| end.max(0) as u64).sum::<u64>())
-            {
-                blobs[..=first].rotate_right(1);
-            }
+            // A later cut can discard another branch's dependencies. Rank all
+            // shallow candidates by omitted ops in case an earlier one fails.
+            // Full snapshots stay first and equal cuts keep change-count order.
+            let shallow = encoding::EncodedBlobMode::ShallowSnapshot;
+            let start = blobs.partition_point(|(_, meta, _)| meta.mode < shallow);
+            let end = blobs.partition_point(|(_, meta, _)| meta.mode <= shallow);
+            loro_common::compact_sort::sort_by_cached_key(
+                &mut blobs[start..end],
+                |(_, meta, _)| {
+                    let vv = meta
+                        .shallow_prefix
+                        .as_ref()
+                        .expect("shallow snapshot prefix");
+                    vv.values().map(|&end| end.max(0) as u64).sum::<u64>()
+                },
+            );
         }
         let (pre_batch_frontiers, has_created_journal) =
             if was_attached && snapshot_checkpoint.is_none() && has_doc_budget {
@@ -3935,10 +3938,12 @@ impl LoroDoc {
             let mut queue = VecDeque::from(blobs);
             let mut unchecked = queue.len();
             while let Some((index, meta, source)) = queue.pop_front() {
+                // A failed candidate has a result but leaves the doc eligible
+                // for bootstrap. Only the suffix journal ends that phase.
                 let bootstrap = guard
                     .snapshot_checkpoint
                     .as_ref()
-                    .filter(|_| results.is_empty());
+                    .filter(|_| !guard.has_import_rollback && meta.mode.is_snapshot());
                 // Defer before consuming a one-shot loader. After a full pass
                 // with no VV advance, run the remaining blobs normally so the
                 // actual bytes still get size, checksum and prefix validation.
@@ -3980,10 +3985,17 @@ impl LoroDoc {
                         checkpoint.restore_empty_containers(&mut guard.doc.state.lock());
                     }
                     let mut oplog = guard.doc.oplog.lock();
-                    // Snapshot decoding installs a new DAG; start the ordinary
-                    // suffix journal only after that installation (or its reset).
+                    // A failed decode may have reset the DAG and batch flag.
+                    // No journal can span another attempt to install a DAG.
                     oplog.batch_importing = true;
-                    oplog.begin_import_rollback();
+                    if result.is_ok()
+                        || queue
+                            .front()
+                            .is_some_and(|(_, next, _)| !next.mode.is_snapshot())
+                    {
+                        oplog.begin_import_rollback();
+                        guard.has_import_rollback = true;
+                    }
                     result
                 } else {
                     loaded.and_then(|input| {
@@ -5210,7 +5222,7 @@ struct BatchImportGuard<'a> {
     /// we are detached. `_checkout_to_latest_without_commit` requires it to be held.
     txn: Option<LoroMutexGuard<'a, Option<Transaction>>>,
     options: Option<CommitOptions>,
-    /// A full snapshot initialized a previously empty document. On checkout
+    /// The empty document before any bootstrap attempt. On checkout
     /// failure both its lazy state and its history must be reset, not just the
     /// updates recorded in the suffix journal.
     snapshot_checkpoint: Option<SnapshotRollbackBaseline>,
@@ -5524,7 +5536,9 @@ impl BatchImportGuard<'_> {
                 if self.has_created_journal {
                     self.discard_or_remove_created_journal(&mut doc.state.lock(), false);
                 }
-                doc.oplog.lock().commit_import_rollback();
+                if self.has_import_rollback {
+                    doc.oplog.lock().commit_import_rollback();
+                }
                 if self.has_doc_budget {
                     doc.emit_events();
                 }

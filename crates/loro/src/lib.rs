@@ -608,6 +608,8 @@ impl LoroDoc {
         ///
         /// The data can be in arbitrary order. The import result will be the same.
         /// A shallow snapshot can use history supplied by another blob in this batch.
+        /// If a snapshot fails to initialize a fresh document, the next snapshot
+        /// can still initialize it.
         /// Auto-commit: same as [`import`], this finalizes the current transaction first.
         ///
         /// # Partial success

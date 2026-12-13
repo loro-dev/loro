@@ -608,6 +608,107 @@ fn shallow_chain() -> LoroResult<[Vec<u8>; 3]> {
 }
 
 #[test]
+fn failed_snapshot_does_not_consume_the_bootstrap_slot() -> LoroResult<()> {
+    let [_, early, late] = shallow_chain()?;
+    let bad = with_bad_checksum(early);
+    let expected = LoroDoc::from_snapshot(&late)?;
+    for bad_index in [0, 1] {
+        let mut blobs = [bad.clone(), late.clone()];
+        blobs.swap(0, bad_index);
+        for detailed in [false, true] {
+            let doc = peer(8);
+            if detailed {
+                let detail = doc.import_batch_detailed(&blobs)?;
+                assert!(detail.rollback_error.is_none());
+                assert_eq!(
+                    detail.blobs[bad_index],
+                    ImportBlobOutcome::Failed(LoroError::DecodeChecksumMismatchError)
+                );
+                let applied = status(&[(1, 0, 1), (2, 0, 1), (3, 0, 1)], None);
+                assert_eq!(detail.status, applied);
+                assert_eq!(
+                    detail.blobs[1 - bad_index],
+                    ImportBlobOutcome::Imported(applied)
+                );
+            } else {
+                assert_eq!(
+                    doc.import_batch(&blobs).unwrap_err(),
+                    LoroError::DecodeChecksumMismatchError
+                );
+            }
+            assert!(!doc.is_detached());
+            assert!(doc.export_pending_updates()?.is_none());
+            assert_eq!(
+                doc.shallow_since_frontiers(),
+                expected.shallow_since_frontiers()
+            );
+            assert_eq!(doc.oplog_vv(), expected.oplog_vv());
+            assert_eq!(doc.get_deep_value(), expected.get_deep_value());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn all_bootstraps_fail_without_losing_empty_roots_or_pending() -> LoroResult<()> {
+    let [x, a, b] = shallow_chain()?;
+    let blobs = [with_bad_checksum(b), with_bad_checksum(a)];
+    let fork = Fork::new()?;
+    for detailed in [false, true] {
+        let doc = peer(8);
+        let handle = doc.get_text("empty");
+        let parked = doc.import(&fork.update("pending")?)?.pending;
+        let pending = doc.export_pending_updates()?;
+        assert!(pending.is_some());
+        let before = doc.get_deep_value();
+        let events = EventCounter::subscribe(&doc);
+        if detailed {
+            let detail = doc.import_batch_detailed(&blobs)?;
+            assert!(detail.rollback_error.is_none());
+            assert!(detail.status.success.is_empty());
+            assert_eq!(detail.status.pending, parked);
+            assert_eq!(
+                detail.blobs,
+                vec![
+                    ImportBlobOutcome::Failed(LoroError::DecodeChecksumMismatchError),
+                    ImportBlobOutcome::Failed(LoroError::DecodeChecksumMismatchError),
+                ]
+            );
+        } else {
+            assert_eq!(
+                doc.import_batch(&blobs).unwrap_err(),
+                LoroError::DecodeChecksumMismatchError
+            );
+        }
+        assert!(!doc.is_detached());
+        assert!(doc.oplog_vv().is_empty());
+        assert_eq!(doc.get_deep_value(), before);
+        assert_eq!(doc.export_pending_updates()?, pending);
+        assert_eq!(events.get(), 0);
+        doc.import(&fork.dep)?;
+        assert_eq!(doc.get_text("t").to_string(), "xpending");
+        handle.insert(0, "usable")?;
+        assert_eq!(handle.to_string(), "usable");
+
+        // The first ordinary update still runs when all snapshots failed.
+        let fresh = peer(9);
+        let updates = [blobs[0].clone(), blobs[1].clone(), x.clone()];
+        if detailed {
+            let detail = fresh.import_batch_detailed(&updates)?;
+            assert!(detail.rollback_error.is_none());
+            assert_eq!(detail.blobs[2], imported(&[(1, 0, 1)]));
+        } else {
+            assert_eq!(
+                fresh.import_batch(&updates).unwrap_err(),
+                LoroError::DecodeChecksumMismatchError
+            );
+        }
+        assert_eq!(fresh.oplog_vv().get(&1), Some(&1));
+    }
+    Ok(())
+}
+
+#[test]
 fn fresh_batch_keeps_the_dependency_of_a_concurrent_branch() -> LoroResult<()> {
     // X -> A -> B [-> tail]. C also depends on A. Bootstrapping at B
     // would trim A and make C impossible to apply.
