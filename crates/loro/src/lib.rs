@@ -607,6 +607,9 @@ impl LoroDoc {
         /// Import a batch of updates/snapshot.
         ///
         /// The data can be in arbitrary order. The import result will be the same.
+        /// A shallow snapshot can use history supplied by another blob in this batch.
+        /// If a snapshot fails to initialize a fresh document, the next snapshot
+        /// can still initialize it.
         /// Auto-commit: same as [`import`], this finalizes the current transaction first.
         ///
         /// # Partial success
@@ -881,8 +884,14 @@ impl LoroDoc {
         /// assert_eq!(a.get_deep_value(), b.get_deep_value());
         /// ```
         /// Pitfalls:
-        /// - Missing dependencies: check the returned [`ImportStatus`]. If `pending` is non-empty,
-        ///   fetch those missing ranges (e.g., using `export(ExportMode::updates(&doc.oplog_vv()))`) and re-import.
+        /// - For updates, [`ImportStatus::pending`] lists the buffered operations. Request
+        ///   updates from the sender using this doc's [`Self::oplog_vv`] to fill the gaps.
+        /// - Import a shallow snapshot into a fresh attached doc to initialize it.
+        ///   Persisted empty roots also count as stored state, even with zero operations.
+        /// - Merging a shallow snapshot returns [`LoroError::ImportUpdatesThatDependsOnOutdatedVersion`]
+        ///   if this doc lacks the omitted history or has itself trimmed a dependency
+        ///   of a new operation. In the former case, fetch the missing history and retry.
+        ///   In the latter, merge on a replica that retains the dependency.
         /// - Auto-commit: `import` finalizes the current transaction before applying incoming data.
         /// - Reused peer ids: when `bytes` differ from this doc's ops with the same ids, the
         ///   import returns [`LoroError::UsedOpID`] and changes nothing, even if it brings no
@@ -1079,7 +1088,8 @@ impl LoroDoc {
         ///
         /// This is empty if the doc is not shallow.
         ///
-        /// The ops included by the shallow history start frontiers are not in the doc.
+        /// The frontier ops themselves are retained. [`Self::shallow_since_vv`]
+        /// describes the operations omitted before them.
         pub fn shallow_since_frontiers(&self) -> Frontiers;
         /// Get the total number of operations in the `OpLog`
         pub fn len_ops(&self) -> usize;

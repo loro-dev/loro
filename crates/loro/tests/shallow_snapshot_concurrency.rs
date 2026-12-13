@@ -16,7 +16,10 @@
 mod common;
 
 use common::{from_shallow, from_snapshot, peer, send, sync};
-use loro::{ExportMode, Frontiers, IdSpan, LoroDoc, LoroError, TreeParentId, VersionVector};
+use loro::{
+    ExportMode, Frontiers, IdSpan, ImportBlobOutcome, LoroDoc, LoroError, TreeParentId,
+    VersionVector,
+};
 
 fn doc_with_independent_text_heads(peer_order: &[u64]) -> LoroDoc {
     let doc = LoroDoc::new();
@@ -550,5 +553,227 @@ fn shallow_snapshot_handles_partially_shared_and_merged_heads() -> anyhow::Resul
     assert_eq!(merged_with_outside.oplog_frontiers().len(), 2);
     assert_shallow_matches_full(&merged_with_outside, &root)?;
 
+    Ok(())
+}
+
+fn schema_doc(id: u64) -> LoroDoc {
+    let doc = peer(id);
+    doc.get_map("meta").insert("schemaVersion", 1).unwrap();
+    doc.commit();
+    doc
+}
+
+// #1040: the same schema value written by a different peer cannot satisfy
+// the tree creation's dependency on the original schema write.
+#[test]
+fn shallow_snapshot_requires_only_the_omitted_prefix() -> anyhow::Result<()> {
+    let server = schema_doc(1);
+    let prefix = server.export(ExportMode::all_updates())?;
+    let client = peer(2);
+    client.import(&prefix)?;
+    let node = client.get_tree("nodes").create(TreeParentId::Root)?;
+    client.commit();
+    send(&client, &server);
+
+    let heads = server.oplog_frontiers();
+    assert_eq!(heads.len(), 1);
+    let blob = server.export(ExportMode::shallow_snapshot(&heads))?;
+    let pristine = peer(4);
+    assert!(pristine.import(&blob)?.pending.is_none());
+    assert_eq!(pristine.shallow_since_frontiers(), heads);
+    assert_eq!(pristine.shallow_since_vv().get(&1), Some(&1));
+    assert_eq!(pristine.get_deep_value(), server.get_deep_value());
+
+    let target = schema_doc(3);
+    let before = target.oplog_vv();
+    for _ in 0..2 {
+        assert_eq!(
+            target.import(&blob).unwrap_err(),
+            LoroError::ImportUpdatesThatDependsOnOutdatedVersion
+        );
+        assert_eq!(target.oplog_vv(), before);
+        assert!(target.export_pending_updates()?.is_none());
+    }
+
+    // Supply just the omitted write. The root op must still come from the retry.
+    target.import(&prefix)?;
+    assert!(!target.oplog_vv().contains_key(&2));
+    assert!(target.import(&blob)?.pending.is_none());
+    assert_eq!(target.get_tree("nodes").nodes(), vec![node]);
+    assert!(!target.is_shallow());
+    assert!(target.oplog_vv().includes_vv(&before));
+    target.get_text("text").insert(0, "local")?;
+    server.get_text("text").insert(0, "remote")?;
+    sync(&target, &server);
+    assert_eq!(target.oplog_vv(), server.oplog_vv());
+    assert_eq!(target.get_deep_value(), server.get_deep_value());
+    Ok(())
+}
+
+#[test]
+fn independent_heads_keep_the_full_history_for_a_concurrent_receiver() -> anyhow::Result<()> {
+    let server = schema_doc(5);
+    let client = schema_doc(6);
+    let node = client.get_tree("nodes").create(TreeParentId::Root)?;
+    client.commit();
+    send(&client, &server);
+    let heads = server.oplog_frontiers();
+    assert_eq!(heads.len(), 2);
+    let blob = server.export(ExportMode::shallow_snapshot(&heads))?;
+    let meta = LoroDoc::decode_import_blob_meta(&blob, false)?;
+    assert!(meta.start_frontiers.is_empty());
+    assert!(meta.partial_start_vv.is_empty());
+    for target in [peer(8), schema_doc(7)] {
+        let before = target.oplog_vv();
+        assert!(target.import(&blob)?.pending.is_none());
+        assert_eq!(target.get_tree("nodes").nodes(), vec![node]);
+        assert!(target.oplog_vv().includes_vv(&before));
+        assert!(target.oplog_vv().includes_vv(&server.oplog_vv()));
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_root_multi_head_snapshot_fails_only_its_own_blob() -> anyhow::Result<()> {
+    let (source, root, _) = doc_with_shared_root(&[1, 2]);
+    let heads = source.oplog_frontiers();
+    assert_eq!(heads.len(), 2);
+    let blob = source.export(ExportMode::shallow_snapshot(&heads))?;
+    assert_eq!(
+        LoroDoc::decode_import_blob_meta(&blob, false)?.start_frontiers,
+        root
+    );
+    let good = peer(4);
+    good.get_map("other").insert("ok", true)?;
+    let blobs = [blob, good.export(ExportMode::all_updates())?];
+    let target = schema_doc(3);
+    let detail = target.import_batch_detailed(&blobs)?;
+    assert!(detail.rollback_error.is_none());
+    assert!(matches!(
+        detail.blobs.as_slice(),
+        [
+            ImportBlobOutcome::Failed(LoroError::ImportUpdatesThatDependsOnOutdatedVersion),
+            ImportBlobOutcome::Imported(_)
+        ]
+    ));
+    assert!(detail.status.pending.is_none());
+    let ordinary = schema_doc(3);
+    assert_eq!(
+        ordinary.import_batch(&blobs).unwrap_err(),
+        LoroError::ImportUpdatesThatDependsOnOutdatedVersion
+    );
+    let expected = schema_doc(3);
+    send(&good, &expected);
+    for doc in [target, ordinary] {
+        assert!(!doc.is_detached());
+        assert!(doc.export_pending_updates()?.is_none());
+        assert_eq!(doc.oplog_vv(), expected.oplog_vv());
+        assert_eq!(doc.get_deep_value(), expected.get_deep_value());
+        send(&source, &doc);
+        assert_eq!(
+            doc.get_text("text").to_string(),
+            source.get_text("text").to_string()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn receiver_cut_rejects_a_mixed_shallow_snapshot_atomically() -> anyhow::Result<()> {
+    // X -> V -> F -> after
+    //      \-> concurrent -> descendant
+    let source = schema_doc(1);
+    source.get_map("m").insert("v", 1)?;
+    source.commit();
+    let branch = from_snapshot(&source);
+    branch.set_peer_id(2)?;
+    branch.get_map("m").insert("concurrent", 1)?;
+    branch.commit();
+    branch.set_peer_id(6)?;
+    branch.get_map("m").insert("descendant", 1)?;
+    branch.commit();
+    source.set_peer_id(3)?;
+    source.get_map("m").insert("f", 1)?;
+    source.commit();
+    let target = from_shallow(&source, &source.oplog_frontiers());
+    let before = target.oplog_vv();
+    let state = target.get_deep_value();
+    let events = common::EventCounter::subscribe(&target);
+    source.set_peer_id(5)?;
+    source.get_map("m").insert("after", 1)?;
+    source.commit();
+    let valid = source.export(ExportMode::updates(&before))?;
+    send(&branch, &source);
+
+    let blob = source.export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))?;
+    let meta = LoroDoc::decode_import_blob_meta(&blob, false)?;
+    assert!(before.includes_vv(&meta.partial_start_vv));
+    assert_eq!(meta.partial_start_vv.get(&1), Some(&1));
+    assert_eq!(target.shallow_since_vv().get(&1), Some(&2));
+    for _ in 0..2 {
+        assert_eq!(
+            target.import(&blob).unwrap_err(),
+            LoroError::ImportUpdatesThatDependsOnOutdatedVersion
+        );
+        assert_eq!(target.oplog_vv(), before);
+        assert_eq!(target.get_deep_value(), state);
+        assert!(target.export_pending_updates()?.is_none());
+        assert_eq!(events.get(), 0);
+    }
+    // A separate valid blob in the same batch still applies.
+    let updates_target = from_snapshot(&target);
+    let detail = target.import_batch_detailed(&[blob, valid])?;
+    assert!(matches!(
+        detail.blobs.as_slice(),
+        [
+            ImportBlobOutcome::Failed(LoroError::ImportUpdatesThatDependsOnOutdatedVersion),
+            ImportBlobOutcome::Imported(_)
+        ]
+    ));
+    assert!(detail.status.pending.is_none());
+    assert_eq!(events.get(), 1);
+
+    // Ordinary updates keep their existing partial-success contract.
+    let updates = source.export(ExportMode::updates(&before))?;
+    assert_eq!(
+        updates_target.import(&updates).unwrap_err(),
+        LoroError::ImportUpdatesThatDependsOnOutdatedVersion
+    );
+    assert_eq!(updates_target.oplog_vv(), target.oplog_vv());
+    assert_eq!(updates_target.get_deep_value(), target.get_deep_value());
+    Ok(())
+}
+
+#[test]
+fn persisted_empty_roots_require_history_for_a_shallow_merge() -> anyhow::Result<()> {
+    let source = schema_doc(1);
+    source.get_map("meta").insert("later", 2)?;
+    source.commit();
+    let blob = source.export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))?;
+    let fresh = peer(2);
+    let handle = fresh.get_map("meta");
+    assert!(fresh.import(&blob)?.pending.is_none());
+    assert!(handle.get("later").is_some());
+
+    let empty = peer(3);
+    empty.get_map("meta");
+    empty.get_text("empty");
+    let saved = empty.export(ExportMode::Snapshot)?;
+    let restored = LoroDoc::from_snapshot(&saved)?;
+    let imported = peer(4);
+    imported.import(&saved)?;
+    for target in [empty, restored, imported] {
+        let state = target.get_deep_value();
+        assert_eq!(
+            target.import(&blob).unwrap_err(),
+            LoroError::ImportUpdatesThatDependsOnOutdatedVersion
+        );
+        assert!(target.oplog_vv().is_empty());
+        assert_eq!(target.get_deep_value(), state);
+        assert!(target.export_pending_updates()?.is_none());
+        send(&source, &target);
+        assert!(target.get_map("meta").get("later").is_some());
+        assert_eq!(target.oplog_vv(), source.oplog_vv());
+    }
     Ok(())
 }

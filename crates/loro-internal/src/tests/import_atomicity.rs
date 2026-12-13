@@ -82,6 +82,113 @@ fn seed_and_later_updates() -> (LoroDoc, Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn import_batch_schedules_shallow_snapshots_before_loading_them() {
+    use crate::loro::BatchBlobSortKey;
+    use std::cell::RefCell;
+
+    let (source, prefix, _) = seed_and_later_updates();
+    let root = source.oplog_frontiers();
+    let snapshot = source.export(ExportMode::shallow_snapshot(&root)).unwrap();
+    let before = source.oplog_vv();
+    source.get_map("map").insert("tail", 3).unwrap();
+    source.commit_then_renew();
+    let later = source
+        .export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))
+        .unwrap();
+    for (fresh, detailed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let target = peer(2);
+        let inputs = if fresh {
+            [later.clone(), snapshot.clone()]
+        } else {
+            target.get_map("local").insert("key", 1).unwrap();
+            target.commit_then_renew();
+            [snapshot.clone(), prefix.clone()]
+        };
+        let calls = RefCell::new(Vec::new());
+        let mut decode = BatchBlobSortKey::decoder();
+        let loaders = inputs.into_iter().enumerate().map(|(index, blob)| {
+            let bytes = bytes::Bytes::from(blob);
+            let key = decode(bytes.clone()).unwrap();
+            let calls = &calls;
+            (key, move || {
+                calls.borrow_mut().push(index);
+                Ok(bytes)
+            })
+        });
+        let status = if detailed {
+            let blobs = loaders.map(|(key, load)| (Ok(key), load)).collect();
+            let result = target
+                .import_batch_detailed_with_loaders(blobs, false)
+                .unwrap();
+            assert!(result.rollback_error.is_none());
+            result.status
+        } else {
+            target
+                .import_batch_with_loaders(loaders.collect(), false)
+                .unwrap()
+        };
+        assert_eq!(calls.into_inner(), [1, 0]);
+        assert!(status.pending.is_none());
+        if fresh {
+            assert_eq!(target.shallow_since_frontiers(), root);
+            assert_converged(&target, &source);
+        } else {
+            assert!(target.oplog_vv().includes_vv(&before));
+            assert!(!target.is_shallow());
+        }
+        assert!(!target.is_detached());
+    }
+}
+
+#[test]
+fn failed_bootstrap_loaders_run_once_in_candidate_order() {
+    use crate::loro::BatchBlobSortKey;
+    use std::cell::RefCell;
+
+    let (source, _, _) = seed_and_later_updates();
+    let mut snapshots = Vec::new();
+    for i in 0..3 {
+        source.get_map("map").insert("tail", i).unwrap();
+        source.commit_then_renew();
+        let root = source.oplog_frontiers();
+        snapshots.push(source.export(ExportMode::shallow_snapshot(&root)).unwrap());
+    }
+    let expected = LoroDoc::new();
+    expected.import(&snapshots[1]).unwrap();
+    snapshots.push(source.export(ExportMode::Snapshot).unwrap());
+    let calls = RefCell::new(Vec::new());
+    let mut decode = BatchBlobSortKey::decoder();
+    let loaders = snapshots
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(index, blob)| {
+            let bytes = bytes::Bytes::from(blob);
+            let key = decode(bytes.clone());
+            let calls = &calls;
+            (key, move || {
+                calls.borrow_mut().push(index);
+                match index {
+                    3 | 0 => Err(LoroError::DecodeChecksumMismatchError),
+                    _ => Ok(bytes),
+                }
+            })
+        });
+    let target = peer(2);
+    let result = target
+        .import_batch_detailed_with_loaders(loaders.collect(), false)
+        .unwrap();
+    assert_eq!(calls.into_inner(), [3, 0, 1, 2]);
+    assert!(result.rollback_error.is_none());
+    assert!(result.status.pending.is_none());
+    assert_eq!(
+        target.shallow_since_frontiers(),
+        expected.shallow_since_frontiers()
+    );
+    assert_converged(&target, &source);
+}
+
+#[test]
 fn import_batch_snapshot_keeps_untouched_state_lazy() {
     use crate::HandlerTrait;
     let source = peer(1);
@@ -1024,6 +1131,41 @@ fn pending_snapshot_fixture(shallow: bool) -> (LoroDoc, Vec<u8>, Vec<u8>, Vec<u8
 }
 
 #[test]
+fn rejected_shallow_merge_preserves_pending_and_emits_no_events() {
+    let (source, snapshot, update, _) = pending_snapshot_fixture(true);
+    let target = peer(2);
+    target.get_map("local").insert("key", 1).unwrap();
+    target.commit_then_renew();
+    let local = target.export(ExportMode::all_updates()).unwrap();
+    assert!(target.import(&update).unwrap().pending.is_some());
+    let before = DocSnapshot::capture(&target);
+    let (events, _sub) = subscribe_event_counter(&target);
+
+    assert_eq!(
+        target.import(&snapshot).unwrap_err(),
+        LoroError::ImportUpdatesThatDependsOnOutdatedVersion
+    );
+    before.assert_unchanged(&target);
+    assert_eq!(pending_len(&target), 1);
+    assert_eq!(events.load(Ordering::SeqCst), 0);
+
+    // Deliver only the history up to the snapshot. The original parked
+    // update must still be there and apply as part of this import.
+    let tip = LoroDoc::decode_import_blob_meta(&snapshot, false)
+        .unwrap()
+        .partial_end_vv;
+    let missing = source
+        .export(ExportMode::updates_in_range(
+            VersionVector::default().get_missing_span(&tip),
+        ))
+        .unwrap();
+    assert!(target.import(&missing).unwrap().pending.is_none());
+    assert_eq!(pending_len(&target), 0);
+    source.import(&local).unwrap();
+    assert_converged(&target, &source);
+}
+
+#[test]
 fn pending_snapshot_preserves_lazy_state() {
     use crate::HandlerTrait;
     for shallow in [false, true] {
@@ -1048,6 +1190,68 @@ fn pending_snapshot_preserves_lazy_state() {
     }
 }
 
+fn malformed_suffix(source: &LoroDoc, all: &[u8]) -> Vec<u8> {
+    let (_, mut bad) = make_json_list_update_with_four_ops(91);
+    move_last_list_insert_far_out_of_bounds(&mut bad);
+    bad.changes[0].deps = source.oplog_frontiers().iter().collect();
+    // Resolve Lamport against this real dependency, as normal JSON import does.
+    let carrier = LoroDoc::new();
+    carrier.detach();
+    carrier.import(all).unwrap();
+    carrier
+        .import_json_updates(serde_json::to_string(&bad).unwrap())
+        .unwrap();
+    carrier
+        .export(ExportMode::updates(&source.oplog_vv()))
+        .unwrap()
+}
+
+#[test]
+fn fallback_bootstrap_rolls_back_to_before_the_first_attempt() {
+    use crate::encoding::ImportBlobOutcome::{Failed, RolledBack};
+
+    let (source, snapshot, pending, all) = pending_snapshot_fixture(true);
+    // Fail inside the full snapshot decoder after it has installed history.
+    let mut corrupt = source.export(ExportMode::Snapshot).unwrap();
+    corrupt_snapshot_state_bytes(&mut corrupt);
+    let inputs = [snapshot, corrupt, malformed_suffix(&source, &all)];
+    let target = peer(8);
+    let text = target.get_text("text");
+    target.import(&pending).unwrap();
+    let before = DocSnapshot::capture(&target);
+    let parked = target.export_pending_updates().unwrap();
+    let (events, _sub) = subscribe_event_counter(&target);
+
+    for detailed in [false, true] {
+        let err = if detailed {
+            let result = target.import_batch_detailed(&inputs).unwrap();
+            assert!(matches!(
+                result.blobs.as_slice(),
+                [RolledBack, Failed(_), RolledBack]
+            ));
+            assert!(result.status.success.is_empty());
+            assert!(result.status.pending.is_some());
+            result.rollback_error.unwrap()
+        } else {
+            target.import_batch(&inputs).unwrap_err()
+        };
+        assert!(err.to_string().contains("list diff"), "{err:?}");
+        before.assert_unchanged(&target);
+        assert!(!target.is_detached());
+        assert!(!target.oplog().lock().has_import_rollback());
+        assert_eq!(target.export_pending_updates().unwrap(), parked);
+        assert_eq!(events.load(Ordering::SeqCst), 0);
+    }
+
+    // Without the bad suffix the fallback unlocks the original parked change.
+    let result = target.import_batch_detailed(&inputs[..2]).unwrap();
+    assert!(result.rollback_error.is_none());
+    assert!(result.status.pending.is_none());
+    assert!(target.is_shallow());
+    assert_converged(&target, &source);
+    assert_eq!(text.to_string(), "base pending");
+}
+
 #[test]
 fn pending_snapshot_failure_restores_pending_handles_and_events() {
     for shallow in [false, true] {
@@ -1062,19 +1266,7 @@ fn pending_snapshot_failure_restores_pending_handles_and_events() {
             // A suffix failure exercises the batch-wide checkpoint, after pending
             // was successfully unlocked by the snapshot. Standalone fails its apply.
             let result = if batch {
-                let (_, mut bad) = make_json_list_update_with_four_ops(91);
-                move_last_list_insert_far_out_of_bounds(&mut bad);
-                bad.changes[0].deps = source.oplog_frontiers().iter().collect();
-                // Resolve Lamport against this real dependency, as normal JSON import does.
-                let carrier = LoroDoc::new();
-                carrier.detach();
-                carrier.import(&all).unwrap();
-                carrier
-                    .import_json_updates(serde_json::to_string(&bad).unwrap())
-                    .unwrap();
-                let suffix = carrier
-                    .export(ExportMode::updates(&source.oplog_vv()))
-                    .unwrap();
+                let suffix = malformed_suffix(&source, &all);
                 target.import_batch(&[snapshot.clone(), suffix])
             } else {
                 fail_next_import_state_apply_for_test();

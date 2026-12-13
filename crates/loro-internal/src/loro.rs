@@ -94,7 +94,7 @@ use rle::HasLength;
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::BinaryHeap,
+    collections::{BinaryHeap, VecDeque},
     ops::ControlFlow,
     sync::{
         atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -3873,6 +3873,24 @@ impl LoroDoc {
             }))
         .then(|| SnapshotRollbackBaseline::capture_if_empty_for_batch(self))
         .flatten();
+        if snapshot_checkpoint.is_some() {
+            // A later cut can discard another branch's dependencies. Rank all
+            // shallow candidates by omitted ops in case an earlier one fails.
+            // Full snapshots stay first and equal cuts keep change-count order.
+            let shallow = encoding::EncodedBlobMode::ShallowSnapshot;
+            let start = blobs.partition_point(|(_, meta, _)| meta.mode < shallow);
+            let end = blobs.partition_point(|(_, meta, _)| meta.mode <= shallow);
+            loro_common::compact_sort::sort_by_cached_key(
+                &mut blobs[start..end],
+                |(_, meta, _)| {
+                    let vv = meta
+                        .shallow_prefix
+                        .as_ref()
+                        .expect("shallow snapshot prefix");
+                    vv.values().map(|&end| end.max(0) as u64).sum::<u64>()
+                },
+            );
+        }
         let (pre_batch_frontiers, has_created_journal) =
             if was_attached && snapshot_checkpoint.is_none() && has_doc_budget {
                 let mut state = self.state.lock();
@@ -3920,16 +3938,37 @@ impl LoroDoc {
         // terminates execution; only returned errors can be recovered there.
         let loop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut results = Vec::with_capacity(blobs.len());
-            for (order, (index, _meta, source)) in blobs.into_iter().enumerate() {
+            let mut queue = VecDeque::from(blobs);
+            let mut unchecked = queue.len();
+            while let Some((index, meta, source)) = queue.pop_front() {
+                // A failed candidate has a result but leaves the doc eligible
+                // for bootstrap. Only the suffix journal ends that phase.
+                let bootstrap = guard
+                    .snapshot_checkpoint
+                    .as_ref()
+                    .filter(|_| !guard.has_import_rollback && meta.mode.is_snapshot());
+                // Defer before consuming a one-shot loader. After a full pass
+                // with no VV advance, run the remaining blobs normally so the
+                // actual bytes still get size, checksum and prefix validation.
+                if unchecked > 0 {
+                    unchecked -= 1;
+                    if bootstrap.is_none()
+                        && meta
+                            .shallow_prefix
+                            .as_ref()
+                            .is_some_and(|prefix| !guard.doc.oplog.lock().vv().includes_vv(prefix))
+                    {
+                        queue.push_back((index, meta, source));
+                        continue;
+                    }
+                }
                 #[cfg(test)]
                 take_panic_at_batch_import_blob_for_test();
                 let loaded = match source {
                     BatchBlobSource::Immediate(data) => Ok(data),
                     BatchBlobSource::Loader(load) => load().map(BlobBytes::Bytes),
                 };
-                let result = if let Some(checkpoint) =
-                    guard.snapshot_checkpoint.as_ref().filter(|_| order == 0)
-                {
+                let result = if let Some(checkpoint) = bootstrap {
                     // Do not emit the snapshot event until the closing checkout
                     // succeeds. Its state is part of the batch's rollback scope.
                     let result = loaded.and_then(|input| {
@@ -3949,10 +3988,17 @@ impl LoroDoc {
                         checkpoint.restore_empty_containers(&mut guard.doc.state.lock());
                     }
                     let mut oplog = guard.doc.oplog.lock();
-                    // Snapshot decoding installs a new DAG; start the ordinary
-                    // suffix journal only after that installation (or its reset).
+                    // A failed decode may have reset the DAG and batch flag.
+                    // No journal can span another attempt to install a DAG.
                     oplog.batch_importing = true;
-                    oplog.begin_import_rollback();
+                    if result.is_ok()
+                        || queue
+                            .front()
+                            .is_some_and(|(_, next, _)| !next.mode.is_snapshot())
+                    {
+                        oplog.begin_import_rollback();
+                        guard.has_import_rollback = true;
+                    }
                     result
                 } else {
                     loaded.and_then(|input| {
@@ -3965,6 +4011,9 @@ impl LoroDoc {
                     })
                 };
                 if let Ok(s) = &result {
+                    if !s.success.is_empty() {
+                        unchecked = queue.len();
+                    }
                     for (peer, (start, end)) in s.success.iter() {
                         match success.0.entry(*peer) {
                             HashMapEntry::Occupied(mut e) => {
@@ -5171,7 +5220,7 @@ struct BatchImportGuard<'a> {
     /// we are detached. `_checkout_to_latest_without_commit` requires it to be held.
     txn: Option<LoroMutexGuard<'a, Option<Transaction>>>,
     options: Option<CommitOptions>,
-    /// A full snapshot initialized a previously empty document. On checkout
+    /// The empty document before any bootstrap attempt. On checkout
     /// failure both its lazy state and its history must be reset, not just the
     /// updates recorded in the suffix journal.
     snapshot_checkpoint: Option<SnapshotRollbackBaseline>,
@@ -5200,6 +5249,8 @@ struct BatchRun {
 pub struct BatchBlobSortKey {
     mode: encoding::EncodedBlobMode,
     change_num: u32,
+    // Scheduling hint only. The change store checks the actual snapshot at import.
+    shallow_prefix: Option<Box<VersionVector>>,
 }
 
 impl From<ImportBlobMetadata> for BatchBlobSortKey {
@@ -5207,6 +5258,8 @@ impl From<ImportBlobMetadata> for BatchBlobSortKey {
         Self {
             mode: meta.mode,
             change_num: meta.change_num,
+            shallow_prefix: (meta.mode == encoding::EncodedBlobMode::ShallowSnapshot)
+                .then(|| Box::new(meta.partial_start_vv)),
         }
     }
 }
@@ -5225,6 +5278,7 @@ impl BatchBlobSortKey {
             EncodeMode::FastUpdates => Ok(Self {
                 mode: encoding::EncodedBlobMode::Updates,
                 change_num: scratch.count_changes(body.as_slice())?,
+                shallow_prefix: None,
             }),
             EncodeMode::FastSnapshot => match body {
                 BlobBytes::Slice(slice) => encoding::fast_snapshot::decode_snapshot_blob_meta(
@@ -5480,7 +5534,9 @@ impl BatchImportGuard<'_> {
                 if self.has_created_journal {
                     self.discard_or_remove_created_journal(&mut doc.state.lock(), false);
                 }
-                doc.oplog.lock().commit_import_rollback();
+                if self.has_import_rollback {
+                    doc.oplog.lock().commit_import_rollback();
+                }
                 if self.has_doc_budget {
                     doc.emit_events();
                 }

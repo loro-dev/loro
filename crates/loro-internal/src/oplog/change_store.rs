@@ -920,10 +920,18 @@ impl ChangeStore {
         bytes: Bytes,
         oplog: &crate::OpLog,
         values: super::ImportedValues,
+        is_shallow_snapshot: bool,
     ) -> Result<Vec<Change>, LoroError> {
         let arena = SharedArena::new();
         let store = ChangeStore::new_mem(&arena, Arc::new(AtomicI64::new(0)));
-        let _ = store.import_all(bytes)?;
+        // This path merges only retained ops. The snapshot's root state can
+        // initialize an empty doc, but cannot supply missing history here.
+        // Check the omitted prefix before any retained ops can become pending.
+        if let Some((start_vv, _)) = store.import_all(bytes)?.start_version {
+            if !oplog.vv().includes_vv(&start_vv) {
+                return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
+            }
+        }
         let external = store.external_kv.lock();
         let mut inner = store.inner.lock();
         let mut changes = Vec::new();
@@ -954,6 +962,20 @@ impl ChangeStore {
         drop(external);
         loro_common::compact_sort::sort_unstable_by_key(&mut changes, |c| c.lamport);
         let changes = oplog.check_and_trim_known_part_in_arena(changes, values, &arena)?;
+        // The receiver can cover the omitted prefix yet have trimmed a dep
+        // of a new branch itself. Reject the whole shallow snapshot here:
+        // applying other branches could leave descendants parked forever.
+        // Check only new suffixes, since known ops can have trimmed deps.
+        if is_shallow_snapshot && oplog.is_shallow() {
+            for change in &changes {
+                if oplog
+                    .dag
+                    .try_import_deps_before_shallow_root(&change.deps)?
+                {
+                    return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
+                }
+            }
+        }
         Ok(changes
             .into_iter()
             .map(|mut change| {

@@ -24,7 +24,7 @@ If an agent asks "how does Loro encoding work?", start here:
   `ExportMode`, `EncodeMode`, `parse_header_and_body`, `encode_with`,
   `decode_oplog_changes`, `decode_snapshot`, `decode_import_blob_meta`.
 - [crates/loro-internal/src/loro.rs](../crates/loro-internal/src/loro.rs):
-  `LoroDoc::_import_with` chooses snapshot-vs-updates application behavior.
+  `LoroDoc::import_without_emitting_input` chooses snapshot-vs-updates application behavior.
 - [crates/loro-internal/src/encoding/fast_snapshot.rs](../crates/loro-internal/src/encoding/fast_snapshot.rs):
   `Snapshot`, `encode_snapshot_inner`, `decode_snapshot_inner`, `encode_updates`,
   `decode_updates`.
@@ -110,10 +110,15 @@ crate version themselves. Regressions: `test_from_snapshot_bytes` in
 
 `decode_snapshot_inner` only initializes directly when importing into an empty
 document. If a snapshot is imported into a non-empty document,
-`LoroDoc::_import_with` routes through decoded oplog changes instead. Failed
+`LoroDoc::import_without_emitting_input` routes through decoded oplog changes instead. Failed
 direct snapshot import must reset both state and oplog.
-“Empty” here means no applied DAG history and snapshot-compatible state; parked
-changes alone do not rule out initialization. `LoroDoc::init_snapshot_preserving_pending`
+“Empty” here means an attached doc with no applied DAG history and snapshot-compatible
+state. Parked changes alone do not rule out initialization. Acquiring empty root
+handles is fine. Once an export persists them or an import restores them,
+`InnerStore::can_import_snapshot` refuses to replace a nonempty KV store.
+The direct state decoder requires an empty store even when the VV is empty.
+Use a fresh doc for bootstrap or supply full history to merge into that store.
+`LoroDoc::init_snapshot_preserving_pending_with`
 takes the original parking set aside, loads both snapshot state and history, then
 imports its claimed spans through the ordinary known-id, dependency, reference and
 state validation paths. Each id uses its original claimant, so overlaps previously
@@ -138,6 +143,32 @@ full/shallow snapshots, replay-only/overlay shallow state, chained pending, even
 re-applied to a mirror, and subsequent edit/export/replay) and the `pending_snapshot_*`
 tests in `crates/loro-internal/src/tests/import_atomicity.rs` (lazy state, rollback,
 corrupt snapshots, conflicting ids, pruned deps and JSON-lossy duplicate claims).
+
+On the history-only path, `ChangeStore::decode_snapshot_for_updates` checks
+that the receiver’s applied version vector covers the omitted prefix from
+`BatchDecodeInfo::start_version` before merging blocks (#1040).
+Bootstrap installs this prefix as `shallow_since_vv`. The root operation itself is retained.
+The receiver may have concurrent edits and need not have that root operation.
+If the prefix is missing, return `ImportUpdatesThatDependsOnOutdatedVersion`
+before changing history or parking anything. A [batch](import-batch-atomicity.md)
+defers that check until other blobs have had a chance to supply the prefix.
+
+The same error can also mean that the **receiver** already trimmed a dependency.
+`fast_snapshot::decode_oplog` identifies a shallow snapshot by its root section,
+including snapshots with an empty prefix. After known operations are trimmed,
+`decode_snapshot_for_updates` checks the remaining dependencies against the
+receiver's shallow root in the temporary arena. Reject the entire shallow
+snapshot if a new branch depends on trimmed history. Otherwise a valid branch
+could apply while descendants of the rejected branch remain pending. Ordinary
+updates keep their existing partial-success behavior.
+
+Previously this path discarded the incoming start version.
+`import_changes_to_oplog` checked only the receiver's shallow cut and could
+not resolve the root's Lamport. `import_unknown_lamport_pending_changes`
+then parked the root. The returned range identified the blocked op, while
+the dependency it needed was absent from the snapshot. Independent heads
+can produce an empty cut, but multiple heads sharing a prefix can also trim
+history. See `crates/loro/tests/shallow_snapshot_concurrency.rs`.
 
 The non-empty path compares byte-identical known blocks without parsing them;
 unmatched incoming blocks use a temporary arena, and only checked new suffixes
@@ -745,7 +776,7 @@ text check. Test: `cargo test -p loro --test import_text_insert_length`.
 
 ## Common Misconceptions
 
-- "Outdated modes are still supported because `LoroDoc::_import_with` branches on
+- "Outdated modes are still supported because `LoroDoc::import_without_emitting_input` branches on
   them." They are detected, then route to decode paths that return unsupported.
 - "`outdated_encode_reordered.rs` is dead." It is legacy-named but still contains
   active op/value helpers.
