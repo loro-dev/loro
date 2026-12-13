@@ -456,25 +456,37 @@ fn shallow_replica_with_unclosed_start_applies_tail_after_local_edit() -> LoroRe
     Ok(())
 }
 
-/// Typing next to many anchors (loro-dev/loro#1420 review): `n` marks of one
-/// key with different values on one character, then five characters typed
-/// after it. Prints the median time per keystroke. Run in release:
+/// Typing next to many anchors (loro-dev/loro#1420 review). Prints the
+/// first keystroke (the one that plans over the whole anchor run) and the
+/// median of the four after it. Shapes: `n` marks of one key on `a`, then
+/// typing after `a`; and `n` marks on `b` of `azb` plus one on `a`
+/// (`far`), typing after `a`. Run in release:
 /// `cargo test --release -p loro --test richtext_insert_styles perf_typing_next_to_many_anchors -- --ignored --nocapture`
 #[test]
 #[ignore = "benchmark"]
 fn perf_typing_next_to_many_anchors() -> LoroResult<()> {
-    for (key, expand, after) in [
-        ("b", ExpandType::After, ""),
-        ("l", ExpandType::None, ""),
-        ("l", ExpandType::None, "z"),
-        ("s", ExpandType::Before, "z"),
+    for (key, expand, shape) in [
+        ("b", ExpandType::After, "a"),
+        ("l", ExpandType::None, "a"),
+        ("l", ExpandType::None, "az"),
+        ("s", ExpandType::Before, "az"),
+        ("l", ExpandType::None, "far"),
+        ("s", ExpandType::Before, "far"),
     ] {
-        for n in [1000, 2000, 4000] {
+        for n in [4000, 8000, 16000] {
             let doc = doc_with(1, &[(key, expand)]);
             let t = doc.get_text("t");
-            t.insert(0, &format!("a{after}"))?;
-            for i in 0..n {
-                t.mark(0..1, key, i as i64)?;
+            if shape == "far" {
+                t.insert(0, "azb")?;
+                for i in 0..n {
+                    t.mark(2..3, key, i as i64)?;
+                }
+                t.mark(0..1, key, -1)?;
+            } else {
+                t.insert(0, shape)?;
+                for i in 0..n {
+                    t.mark(0..1, key, i as i64)?;
+                }
             }
             doc.commit();
             let mut times = Vec::new();
@@ -483,10 +495,12 @@ fn perf_typing_next_to_many_anchors() -> LoroResult<()> {
                 t.insert(1 + i, "X")?;
                 times.push(started.elapsed());
             }
-            times.sort();
+            let first = times[0];
+            let mut rest = times[1..].to_vec();
+            rest.sort();
             println!(
-                "{key} {expand:?} after={after:?} n={n}: median {:?} per keystroke",
-                times[2]
+                "{key} {expand:?} {shape} n={n}: first {first:?}, then median {:?}",
+                rest[2]
             );
         }
     }

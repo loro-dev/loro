@@ -72,16 +72,28 @@ legacy pick below (ties go left).
   neighbour's resolved styles already equal the desired ones, gap 0 wins
   without walking the run; the right neighbour comes from one Unicode query
   (`right_neighbour_after_anchors`). This is typing at the end of a style.
-  Otherwise the run is walked once with `GapCover`: per key, the ops started
-  in the run (by priority) and the left neighbour's highest op the run has
-  not closed, so each anchor updates one key's winner and the mismatch
+  Mirror: when the legacy pick is gap `n` and the right neighbour's styles
+  already equal the desired ones, gap `n` wins after the pointer walk that
+  finds the legacy pick (O(n), as `find_best_insert_pos`), with no Level B
+  lookups. Otherwise the run is walked once with `GapCover`: per key, the ops
+  started in the run (by priority) and the left neighbour's highest op the run
+  has not closed, so each anchor updates one key's winner and the mismatch
   count. The chosen gap is replayed to build the fixes. A run of `n` anchors
-  costs O(n log n). Recomputing every gap's whole cover made one keystroke
-  after `n` marks of one key Θ(n²) (69 ms at n = 4000 in release). Checks:
+  costs O(n log n), plus the Level B lookups when the run closes a left
+  winner: `highest_covering_below` can scan every lower-priority op of that
+  key, wherever it lies, so that term depends on how many ops of the key
+  exist, not on `n` (the mirror fast path avoids it for typing after a
+  one-character style next to many marks of the same key elsewhere).
+  Recomputing every gap's whole cover made one keystroke after `n` marks of
+  one key Θ(n²) (69 ms at n = 4000 in release). Checks:
   `local_insert_planner_work_is_not_quadratic_in_the_anchor_run` (work
-  counter), `perf_typing_next_to_many_anchors` (ignored benchmark), and the
+  counter, which also counts Level B candidates),
+  `perf_typing_next_to_many_anchors` (ignored benchmark; prints the first
+  keystroke separately, since later ones usually leave the run), and the
   loro.js timing test in `richtext-insert-styles.test.ts`. loro.js
-  `#localInsertPlan` has the same fast path and incremental walk.
+  `#localInsertPlan` has the gap-0 fast path and the incremental walk; it
+  reads the left neighbour's lower ops from the element's style history, so it
+  needs no Level B lookups.
 - A start anchor whose end is not in this version (op-level frontiers,
   loro-dev/loro#1165; `StyleRangeMap::unclosed_start_leaf`) adds nothing to
   the cover: the style applies to nothing yet. It still counts as an entity

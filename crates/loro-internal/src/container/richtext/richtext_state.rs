@@ -1459,15 +1459,17 @@ fn same_resolved_values(a: &ResolvedStyles, b: &ResolvedStyles) -> bool {
 }
 
 /// Work counter for the local insert planner, so tests can check its
-/// complexity without timing (`insert_pos_cache_test`).
-mod plan_work {
+/// complexity without timing (`insert_pos_cache_test`). Counts anchors walked,
+/// steps, and the Level B candidates `StyleRangeMap::find_highest_covering_below`
+/// scans (also when the text insert itself calls it).
+pub(super) mod plan_work {
     #[cfg(test)]
     thread_local! {
         static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[inline(always)]
-    pub(super) fn add(_n: usize) {
+    pub(in crate::container::richtext) fn add(_n: usize) {
         #[cfg(test)]
         WORK.with(|w| w.set(w.get() + _n));
     }
@@ -1865,11 +1867,14 @@ impl RichtextState {
     /// `context/shallow-snapshot-style-redaction.md`). Gaps `0` and `n` are
     /// never inside such a pair, so a candidate always exists.
     ///
-    /// Cost: O(K + log N) when the first anchor is one new text stays in
-    /// front of and the left neighbour's styles are already the desired ones
-    /// (typing at the end of a style); otherwise O(n log n + K) for a run of
-    /// `n` anchors and `K` keys, plus the Level B lookups for winners the run
-    /// closes. Never quadratic in `n`.
+    /// Cost: O(K + log N) when the legacy pick is gap 0 and the left
+    /// neighbour's styles are already the desired ones (typing at the end of
+    /// a style); O(n + K) when it is gap `n` and the right neighbour's styles
+    /// are; otherwise O(n log n + K) for a run of `n` anchors and `K` keys,
+    /// plus the Level B lookups for winners the run closes
+    /// (`StyleRangeMap::highest_covering_below`). Each lookup can scan every
+    /// lower-priority op of that key, so this last term depends on how many
+    /// ops of the key exist elsewhere, not on `n`.
     fn plan_insert_in_anchor_run(
         &self,
         first_anchor: Cursor,
@@ -1978,6 +1983,15 @@ impl RichtextState {
             FxHashMap::default()
         };
         let desired = Self::desired_insert_styles(&left_resolved, &right_resolved);
+
+        // The mirror of the fast path above: gap `n` is covered by exactly the
+        // right neighbour's styles (every style covering it ends after the
+        // run). If that is the legacy pick and already gives the desired
+        // values, nothing beats it, and the Level B lookups of the full walk
+        // (which can scan many ops of a key far away) are skipped.
+        if legacy == n && same_resolved_values(&right_resolved, &desired) {
+            return (position_cursor(n), entity_index + n, Vec::new());
+        }
 
         let new_cover = || GapCover::new(left_styles, &desired, entity_index);
         let mut cover = new_cover();

@@ -357,6 +357,34 @@ fn local_insert_planner_work_is_not_quadratic_in_the_anchor_run() {
         super::plan_work::take()
     }
 
+    // Many ops of one key on `b`, then one on `a` (`none`): only that one's
+    // end anchor lies after `a`, and gap n (right neighbour `z`, plain) is
+    // both the legacy pick and right, so the planner must not follow the
+    // closed winner into the ops on `b` (Level B candidates are counted).
+    fn work_far(n: usize) -> usize {
+        let doc = LoroDoc::new_auto_commit();
+        let mut styles = StyleConfigMap::new();
+        for (key, expand) in STYLES {
+            styles.insert(key.into(), StyleConfig::new().expand(expand));
+        }
+        doc.config_text_style(styles);
+        let text = doc.get_text("text");
+        text.insert(0, "azb", PosType::Unicode).unwrap();
+        for i in 0..n {
+            text.mark(2, 3, "none", (i as i64).into(), PosType::Unicode)
+                .unwrap();
+        }
+        text.mark(0, 1, "none", (-1i64).into(), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+        super::plan_work::take();
+        text.insert(1, "X", PosType::Unicode).unwrap();
+        super::plan_work::take()
+    }
+    let small = work_far(250);
+    let large = work_far(1000);
+    assert!(small <= 64 && large <= 64, "far ops: {small} vs {large}");
+
     // `after`: the end anchors stay after new text and the left value is the
     // desired one, so no run is walked.
     let small = work("after", 250, "");

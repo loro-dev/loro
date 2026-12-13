@@ -672,6 +672,7 @@ impl StyleRangeMap {
     ) -> Option<Arc<StyleOp>> {
         let map = self.active_by_key.get(key)?;
         for (_, active) in map.range(..upper_exclusive).rev() {
+            super::richtext_state::plan_work::add(1);
             let start = self.active_start_pos(active, tree);
             if start >= pos {
                 continue;
