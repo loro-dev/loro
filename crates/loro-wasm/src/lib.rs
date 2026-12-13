@@ -1566,8 +1566,9 @@ fn clear_empty_root_sub(slot: &Mutex<Option<RootEventSubState>>) {
 
 impl LoroDoc {
     fn read_json(&self) -> JsResult<JsValue> {
-        to_json::doc_to_json_js_value(
+        to_json::to_json_js_value(
             &self.doc,
+            None,
             #[cfg(feature = "low-memory")]
             &self.read_cache,
         )
@@ -1681,12 +1682,7 @@ impl LoroDoc {
     ))]
     #[wasm_bindgen(js_name = "fromSnapshot")]
     pub fn from_snapshot(snapshot: &Uint8Array) -> JsResult<LoroDoc> {
-        // Decide before wasm-bindgen would allocate an entire input Vec.
-        let snapshot = paged_snapshot::snapshotBytes(snapshot)?;
-        if paged_snapshot::is_large(&snapshot)? {
-            return Self::from_snapshot_paged(&snapshot, None);
-        }
-        let doc = LoroDocInner::from_snapshot_bytes(Bytes::from(snapshot.to_vec()))?;
+        let doc = paged_snapshot::open_auto(snapshot)?;
         doc.start_auto_commit();
         Ok(Self::from_inner(doc))
     }
@@ -1703,7 +1699,7 @@ impl LoroDoc {
     ))]
     #[wasm_bindgen(js_name = "fromSnapshotPaged")]
     pub fn from_snapshot_paged(snapshot: &Uint8Array, transfer: Option<bool>) -> JsResult<LoroDoc> {
-        let doc = paged_snapshot::open(snapshot, transfer.unwrap_or(false))?;
+        let doc = paged_snapshot::open_paged(snapshot, transfer.unwrap_or(false))?;
         doc.start_auto_commit();
         Ok(Self::from_inner(doc))
     }

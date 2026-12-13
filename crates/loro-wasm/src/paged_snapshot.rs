@@ -49,7 +49,7 @@ export function snapshotRead(buffer, offset, length, memory, dest) {
 ")]
 extern "C" {
     #[wasm_bindgen(catch)]
-    pub(super) fn snapshotBytes(input: &Uint8Array) -> JsResult<Uint8Array>;
+    fn snapshotBytes(input: &Uint8Array) -> JsResult<Uint8Array>;
     #[wasm_bindgen(catch)]
     fn snapshotLength(input: &Uint8Array) -> JsResult<u32>;
     #[wasm_bindgen(catch)]
@@ -104,15 +104,19 @@ impl SnapshotSource for HostBytes {
     }
 }
 
-pub(super) fn is_large(snapshot: &Uint8Array) -> JsResult<bool> {
+pub(super) fn open_auto(snapshot: &Uint8Array) -> JsResult<LoroDocInner> {
     // Several mid-size documents can be hot in the same WASM instance.
     // Account for the decoded state and scratch buffers used by their
     // next import, not just the cost of the initial copy.
     const PAGED_SNAPSHOT_BYTES: u32 = 4 * 1024 * 1024;
-    Ok(snapshotLength(snapshot)? >= PAGED_SNAPSHOT_BYTES)
+    let snapshot = snapshotBytes(snapshot)?;
+    if snapshotLength(&snapshot)? >= PAGED_SNAPSHOT_BYTES {
+        return open_paged(&snapshot, false);
+    }
+    Ok(LoroDocInner::from_snapshot_bytes(snapshot.to_vec().into())?)
 }
 
-pub(super) fn open(snapshot: &Uint8Array, transfer: bool) -> JsResult<LoroDocInner> {
+pub(super) fn open_paged(snapshot: &Uint8Array, transfer: bool) -> JsResult<LoroDocInner> {
     let owned = snapshotCopy(snapshot, transfer)?;
     let len = snapshotSize(&owned) as usize;
     let data = HostBytes {

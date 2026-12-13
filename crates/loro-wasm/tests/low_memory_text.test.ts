@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { LoroDoc, type LoroEventBatch } from "../bundler/index";
+import { LoroDoc, UndoManager, type LoroEventBatch } from "../bundler/index";
 
 // The ordinary LoroDoc API is also the contract for compact plain text.
 it("stops at a text run and snapshots remaining runs before reentrant edits", () => {
@@ -133,3 +133,33 @@ it("preserves history, cursors and UTF-8 edits across a large paste and a later 
     replica.free();
   }
 }, 30_000);
+
+it("edits several disjoint regions of styled text at Unicode offsets", () => {
+  const doc = new LoroDoc();
+  const text = doc.getText("text");
+  const before = "中😀abc 🏔️ old ✨end";
+  const after = "中😀xyz 🏔️ new ✨end";
+  text.insert(0, before);
+  text.mark({ start: 0, end: 3 }, "bold", true);
+  text.mark(
+    { start: before.indexOf("✨"), end: before.length },
+    "italic",
+    true,
+  );
+  doc.commit();
+  const original = text.toDelta();
+  const undo = new UndoManager(doc, { mergeInterval: 0 });
+  text.update(after);
+  doc.commit();
+  expect(text.toString()).toBe(after);
+  const result = text.toDelta();
+  expect(result[0].attributes?.bold).toBe(true);
+  expect(result[result.length - 1].attributes?.italic).toBe(true);
+  expect(undo.undo()).toBe(true);
+  expect(text.toDelta()).toEqual(original);
+  expect(undo.redo()).toBe(true);
+  expect(text.toDelta()).toEqual(result);
+  undo.free();
+  text.free();
+  doc.free();
+});

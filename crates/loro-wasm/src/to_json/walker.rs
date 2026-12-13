@@ -986,11 +986,11 @@ pub(super) fn walk_budgeted_plain(
 pub(super) fn walk_snapshot_doc_roots<'a>(
     source: &mut SnapshotSource<'a>,
     sink: &mut JsValueSink,
-    roots: Vec<(InternalString, Cow<'a, ContainerID>)>,
+    roots: Vec<(InternalString, ContainerID)>,
 ) -> JsResult<()> {
     let roots = roots
         .into_iter()
-        .map(|(k, c)| (k, WalkRef::Snapshot(c)))
+        .map(|(k, c)| (k, WalkRef::Snapshot(Cow::Owned(c))))
         .collect();
     walk_doc_roots_inner(
         &mut AnySource::Snapshot(source),

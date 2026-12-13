@@ -3,7 +3,6 @@ import {
   LoroDoc,
   LoroMap,
   LoroText,
-  UndoManager,
   globalMemoryStats,
   getGlobalMemoryBudget,
   setGlobalMemoryBudget,
@@ -11,7 +10,7 @@ import {
 
 it("accepts plain JS byte arrays on the copying snapshot API only", () => {
   const doc = new LoroDoc();
-  doc.getMap("m").set("key", "value");
+  withHandle(doc.getMap("m"), (map) => map.set("key", "value"));
   const bytes = doc.export({ mode: "snapshot" });
   for (const array of [Array.from(bytes), Uint16Array.from(bytes)]) {
     const input = array as unknown as Uint8Array;
@@ -20,36 +19,6 @@ it("accepts plain JS byte arrays on the copying snapshot API only", () => {
     expect(() => LoroDoc.fromSnapshotPaged(input)).toThrow(TypeError);
     copy.free();
   }
-  doc.free();
-});
-
-it("edits several disjoint regions of styled text at Unicode offsets", () => {
-  const doc = new LoroDoc();
-  const text = doc.getText("text");
-  const before = "中😀abc 🏔️ old ✨end";
-  const after = "中😀xyz 🏔️ new ✨end";
-  text.insert(0, before);
-  text.mark({ start: 0, end: 3 }, "bold", true);
-  text.mark(
-    { start: before.indexOf("✨"), end: before.length },
-    "italic",
-    true,
-  );
-  doc.commit();
-  const original = text.toDelta();
-  const undo = new UndoManager(doc, { mergeInterval: 0 });
-  text.update(after);
-  doc.commit();
-  expect(text.toString()).toBe(after);
-  const result = text.toDelta();
-  expect(result[0].attributes?.bold).toBe(true);
-  expect(result[result.length - 1].attributes?.italic).toBe(true);
-  expect(undo.undo()).toBe(true);
-  expect(text.toDelta()).toEqual(original);
-  expect(undo.redo()).toBe(true);
-  expect(text.toDelta()).toEqual(result);
-  undo.free();
-  text.free();
   doc.free();
 });
 

@@ -16,7 +16,7 @@ pub mod handler;
 pub mod sync;
 pub use state::container_tree;
 #[cfg(feature = "low-memory")]
-pub use state::{SnapshotReader, SnapshotValue};
+pub use state::{SnapshotRead, SnapshotReader, SnapshotValue};
 
 use crate::sync::{AtomicBool, AtomicUsize};
 use std::sync::Arc;

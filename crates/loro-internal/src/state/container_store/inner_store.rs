@@ -21,12 +21,6 @@ use std::sync::Arc;
 
 use super::container_wrapper::{ContainerWrapper, ListReadView, MapReadView};
 
-#[cfg(feature = "low-memory")]
-type CachedOverrides<'a> = (
-    &'a crate::kv_store::ReadRevision,
-    &'a dyn Fn(&ContainerID, &Arc<()>) -> bool,
-);
-
 const PAGE_SIZE: usize = 64;
 const REFAULT_WINDOW_EPOCHS: u64 = 4;
 const REFAULT_COOLDOWN_EPOCHS: u64 = 16;
@@ -820,10 +814,13 @@ impl InnerStore {
     #[cfg(feature = "low-memory")]
     pub(crate) fn snapshot_for_large_read(
         &mut self,
-        cache: bool,
-        single_container: bool,
-        reuse: Option<CachedOverrides<'_>>,
+        read: crate::SnapshotRead<'_>,
     ) -> LoroResult<Option<crate::state::SnapshotReader>> {
+        use crate::SnapshotRead;
+        let cache = matches!(
+            read,
+            SnapshotRead::Cached | SnapshotRead::Incremental { .. }
+        );
         // Small documents are cheaper on the usual fast path. Avoid copying
         // a large mutable state to service a potentially tiny container read.
         let threshold = if cache { 256 * 1024 } else { 1024 * 1024 };
@@ -842,7 +839,7 @@ impl InnerStore {
         const MAX_OVERLAY: usize = 8 * 1024;
         // A whole-document read will visit the graph anyway. Falling
         // back to an eager snapshot there could load all the cold data.
-        if single_container
+        if matches!(read, SnapshotRead::Container)
             && self.live_pages > MAX_OVERLAY / PAGE_SIZE
             && self
                 .iter_entries()
@@ -856,13 +853,19 @@ impl InnerStore {
         let epoch = if cache { self.kv.read_epoch() } else { None };
         // After a flush or a new KV generation even entries with an old
         // stamp may be requested by the consumer. Keep their values then.
-        let already_rendered = reuse.and_then(|(old, predicate)| {
-            epoch
-                .as_ref()?
-                .changes_since(old)?
-                .is_empty()
-                .then_some(predicate)
-        });
+        let already_rendered = match read {
+            SnapshotRead::Incremental {
+                previous,
+                already_rendered,
+            } if epoch
+                .as_ref()
+                .and_then(|e| e.changes_since(previous))
+                .is_some_and(|keys| keys.is_empty()) =>
+            {
+                Some(already_rendered)
+            }
+            _ => None,
+        };
         let stamp = cache.then(|| std::sync::Arc::new(()));
         let ctx = Self::make_ctx(&self.config, &self.peer);
         for (slot, entry) in Self::iter_pages_mut(&mut self.pages) {

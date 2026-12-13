@@ -6,13 +6,13 @@
 //! refreshed when their write stamp changes. User JS receives a fresh deep copy of the resolved graph.
 
 use super::{
-    js_fallback::{JsValueSink, SnapshotSource},
-    walker::{walk_snapshot_container, walk_snapshot_doc_roots, ContainerData},
+    js_fallback::{JsValueSink, SnapshotRoots, SnapshotSource},
+    walker::{walk_snapshot_container, ContainerData},
 };
 use crate::JsResult;
 use loro_internal::{
-    loro_common::{ContainerID, ContainerType, Counter, InternalString, PeerID},
-    FxHashMap, LoroDoc, SnapshotReader,
+    loro_common::{ContainerID, ContainerType, Counter, PeerID},
+    FxHashMap, LoroDoc, SnapshotRead, SnapshotReader,
 };
 use std::{borrow::Cow, cell::Cell, sync::Arc};
 use wasm_bindgen::prelude::*;
@@ -295,39 +295,30 @@ impl ReadCache {
         }
         let generation = self.generation.get();
         let saved = self.data.take();
-        let (reader, epoch, roots) = {
-            let mut state = doc.app_state().lock();
-            // An unlinked override can become visible through an edited
-            // parent. Only skip slots for which a private link already exists.
-            let reader = match &saved {
-                Some(cache) => state.incremental_snapshot_reader(&cache.epoch, &|id, stamp| {
-                    cache
-                        .overrides
-                        .get(id)
-                        .is_some_and(|(old, _)| Arc::ptr_eq(old, stamp))
-                        && cache.links.get(id).is_some()
-                })?,
-                None => state.snapshot_reader(true)?,
-            };
-            let Some(reader) = reader else {
-                return Ok(None);
-            };
-            let Some(epoch) = reader.epoch() else {
-                return Ok(None);
-            };
-            let mut roots = if container.is_none() {
-                state.visible_root_containers()?
-            } else {
-                Vec::new()
-            };
-            loro_internal::loro_common::compact_sort::sort_by(&mut roots, |a, b| {
-                a.0.as_str().cmp(b.0.as_str())
-            });
-            let roots = roots
-                .into_iter()
-                .map(|(name, _, id, _)| (name, id))
-                .collect();
-            (reader, epoch, roots)
+        // An unlinked override can become visible through an edited
+        // parent. Only skip slots for which a private link already exists.
+        let captured = match &saved {
+            Some(cache) => SnapshotRoots::capture(
+                doc,
+                container,
+                SnapshotRead::Incremental {
+                    previous: &cache.epoch,
+                    already_rendered: &|id, stamp| {
+                        cache
+                            .overrides
+                            .get(id)
+                            .is_some_and(|(old, _)| Arc::ptr_eq(old, stamp))
+                            && cache.links.get(id).is_some()
+                    },
+                },
+            ),
+            None => SnapshotRoots::capture(doc, container, SnapshotRead::Cached),
+        };
+        let Some((reader, roots)) = captured? else {
+            return Ok(None);
+        };
+        let Some(epoch) = reader.epoch() else {
+            return Ok(None);
         };
         // A checkpoint flushes dirty containers into KV. Refresh exactly
         // those keys, even if the wrappers have since been evicted.
@@ -355,7 +346,7 @@ impl ReadCache {
                 vec![],
             ),
         };
-        let result = cache.render(&reader, roots, container, changed)?;
+        let result = cache.render(&reader, roots, changed)?;
         if self.generation.get() == generation && self.use_cache() {
             self.data.set(Some(cache));
         }
@@ -398,8 +389,7 @@ impl Cache {
     fn render(
         &mut self,
         reader: &SnapshotReader,
-        roots: Vec<(InternalString, ContainerID)>,
-        container: Option<&ContainerID>,
+        roots: SnapshotRoots<'_>,
         changed: Vec<ContainerID>,
     ) -> JsResult<JsValue> {
         // Dirty wrappers can live for many edits. Rebuild only those whose
@@ -430,25 +420,16 @@ impl Cache {
         let mut seen = loro_internal::FxHashSet::default();
         pending.retain(|id| self.links.get(id).is_some() && seen.insert(id.clone()));
         let mut sink = JsValueSink::private();
+        let deep = roots.deep();
         let root = {
             let mut src = SnapshotSource::Cells(CellWalk {
                 reader,
                 slots: &mut self.links,
                 pending: &mut pending,
                 first: false,
-                deep: container.is_some(),
+                deep,
             });
-            if let Some(id) = container {
-                // Container toJSON preserves deep-value map order. Never share
-                // these templates with a document reader (different key order).
-                walk_snapshot_container(&mut src, &mut sink, Cow::Borrowed(id))?;
-            } else {
-                let refs = roots
-                    .into_iter()
-                    .map(|(name, id)| (name, Cow::Owned(id)))
-                    .collect();
-                walk_snapshot_doc_roots(&mut src, &mut sink, refs)?;
-            }
+            roots.walk(&mut src, &mut sink)?;
             std::mem::take(&mut sink.root)
         };
         while let Some(id) = pending.pop() {
@@ -457,7 +438,7 @@ impl Cache {
                 slots: &mut self.links,
                 pending: &mut pending,
                 first: true,
-                deep: container.is_some(),
+                deep,
             });
             walk_snapshot_container(&mut src, &mut sink, Cow::Borrowed(&id))?;
             setLink(self.links.get(&id).unwrap(), std::mem::take(&mut sink.root))?;

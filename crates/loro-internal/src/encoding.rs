@@ -638,7 +638,7 @@ mod paged_snapshot_tests {
         let reader = doc
             .app_state()
             .lock()
-            .snapshot_reader(true)
+            .snapshot_reader(crate::SnapshotRead::Cached)
             .unwrap()
             .unwrap();
         let text = doc.get_text("body");

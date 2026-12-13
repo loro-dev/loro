@@ -303,6 +303,33 @@ pub enum SnapshotValue<'block, 'reader> {
     Container(ContainerShallowValue),
 }
 
+/// Cached reads track dirty wrappers, including reads of a single container.
+/// Only an incremental read can omit values already rendered by the caller.
+#[cfg(feature = "low-memory")]
+pub enum SnapshotRead<'a> {
+    Document,
+    Container,
+    Cached,
+    Incremental {
+        previous: &'a crate::kv_store::ReadRevision,
+        /// Runs under the state lock. Never call user code here. A positive
+        /// answer promises the caller will not request this value again.
+        already_rendered: &'a dyn Fn(&ContainerID, &Arc<()>) -> bool,
+    },
+}
+
+#[cfg(feature = "low-memory")]
+impl std::fmt::Debug for SnapshotRead<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Document => "Document",
+            Self::Container => "Container",
+            Self::Cached => "Cached",
+            Self::Incremental { .. } => "Incremental",
+        })
+    }
+}
+
 /// A read-only view of state at one point in time. Any callbacks run after
 /// releasing both the state lock and the local clone's KV lock.
 #[cfg(feature = "low-memory")]
@@ -2379,27 +2406,11 @@ impl DocState {
     }
 
     #[cfg(feature = "low-memory")]
-    pub fn snapshot_reader(&mut self, cache: bool) -> LoroResult<Option<SnapshotReader>> {
-        self.store.snapshot_for_large_read(cache, false, None)
-    }
-
-    /// A reader for an incremental consumer. A positive result from
-    /// `already_rendered` means that key has been fully rendered and will
-    /// not be requested again in this read. The predicate runs under the
-    /// state lock, so it must not call user code.
-    #[cfg(feature = "low-memory")]
-    pub fn incremental_snapshot_reader(
+    pub fn snapshot_reader(
         &mut self,
-        previous: &crate::kv_store::ReadRevision,
-        already_rendered: &dyn Fn(&ContainerID, &Arc<()>) -> bool,
+        read: SnapshotRead<'_>,
     ) -> LoroResult<Option<SnapshotReader>> {
-        self.store
-            .snapshot_for_large_read(true, false, Some((previous, already_rendered)))
-    }
-
-    #[cfg(feature = "low-memory")]
-    pub fn container_snapshot_reader(&mut self) -> LoroResult<Option<SnapshotReader>> {
-        self.store.snapshot_for_large_read(false, true, None)
+        self.store.snapshot_for_large_read(read)
     }
 
     pub fn register_container_id(&self, cid: &ContainerID) -> ContainerIdx {
