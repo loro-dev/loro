@@ -242,6 +242,11 @@ impl<T> LoroMutex<T> {
     }
 
     #[inline]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.lock.is_poisoned()
+    }
+
+    #[inline]
     fn mark_stats_dirty(&self) {
         if let Some(dirty) = self.stats_dirty.get() {
             dirty.mark();
@@ -420,12 +425,6 @@ impl<T> LoroMutex<T> {
     pub(crate) fn is_held_by_current_thread(&self) -> bool {
         debug_assert_eq!(self.kind, LockKind::Txn as u8);
         self.holder.load(Ordering::SeqCst) == crate::sync::thread_mark()
-    }
-
-    /// Whether a thread panicked while holding the lock. Every later
-    /// [`Self::lock`] of a poisoned lock panics.
-    pub(crate) fn is_poisoned(&self) -> bool {
-        self.lock.is_poisoned()
     }
 
     /// Returns whether the mutex appears locked at this instant.

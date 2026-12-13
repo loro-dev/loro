@@ -305,14 +305,16 @@ impl Drop for LoroDoc {
                 }
             }
 
-            let guard = ReleaseOnUnwind(&mut self.inner);
-            // After a panic inside Loro poisoned one of these locks, the commit
-            // would panic again on it, and abort the process if the doc is being
-            // dropped while unwinding. The doc cannot commit anyway, so skip it.
-            if !(self.txn.is_poisoned() || self.oplog.is_poisoned() || self.state.is_poisoned()) {
+            let any_poisoned = self.inner.txn.is_poisoned()
+                || self.inner.oplog.is_poisoned()
+                || self.inner.state.is_poisoned()
+                || self.inner.diff_calculator.is_poisoned()
+                || self.inner.memory_budget.is_poisoned();
+            if !any_poisoned {
+                let guard = ReleaseOnUnwind(&mut self.inner);
                 let _ = self.implicit_commit_then_stop();
+                std::mem::forget(guard);
             }
-            std::mem::forget(guard);
 
             match self
                 .inner
