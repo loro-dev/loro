@@ -156,6 +156,13 @@ pub(crate) fn js_to_version_vector(
     ref_from_checked_abi::<VersionVector>(ptr_u32, "VersionVector")
 }
 
+// Keep the public {type, increment} shape. A live diff passed back to
+// applyDiff can represent a sum that needs several binary64 operations.
+// Weak keys avoid retaining either the event or the document.
+thread_local! {
+    static COUNTER_DIFFS: js_sys::WeakMap = js_sys::WeakMap::new();
+}
+
 pub(crate) fn resolved_diff_to_js(value: &Diff, for_json: bool) -> JsResult<JsValue> {
     let obj = match value {
         Diff::Tree(tree) => js_obj! {
@@ -187,10 +194,18 @@ pub(crate) fn resolved_diff_to_js(value: &Diff, for_json: bool) -> JsResult<JsVa
             "type" => "map",
             "updated" => map_delta_to_js(map, for_json)?,
         },
-        Diff::Counter(v) => js_obj! {
-            "type" => "counter",
-            "increment" => *v,
-        },
+        Diff::Counter(sum) => {
+            let obj = js_obj! {
+                "type" => "counter",
+                "increment" => sum.value(),
+            };
+            if let Some(bytes) = sum.diff_tail() {
+                COUNTER_DIFFS.with(|cache| {
+                    cache.set(&obj, &Uint8Array::from(bytes.as_slice()));
+                });
+            }
+            obj
+        }
         // Unknown diffs come from containers written by a newer version of
         // Loro; surface a readable error instead of trapping the instance.
         // (`Diff` is `#[non_exhaustive]`, so future variants land here too.)
@@ -217,11 +232,22 @@ pub(crate) fn js_diff_to_inner_diff(js: JsValue) -> JsResult<Diff> {
         "map" => Ok(Diff::Map(js_to_map_delta(&crate::js_get_prop(
             &obj, "updated",
         )?)?)),
-        "counter" => Ok(Diff::Counter(
-            crate::js_get_prop(&obj, "increment")?
+        "counter" => {
+            let value = crate::js_get_prop(&obj, "increment")?
                 .as_f64()
-                .ok_or("increment must be number")?,
-        )),
+                .ok_or("increment must be number")?;
+            let tail = COUNTER_DIFFS.with(|cache| cache.get(&obj));
+            // A caller may have edited the public number. In that case the
+            // original tail no longer matches and the new number wins.
+            let sum = tail
+                .dyn_into::<Uint8Array>()
+                .ok()
+                .and_then(|bytes| {
+                    loro_internal::event::CounterSum::decode(value, &bytes.to_vec()).ok()
+                })
+                .unwrap_or_else(|| value.into());
+            Ok(Diff::Counter(sum))
+        }
         "tree" => Ok(Diff::Tree((&crate::js_get_prop(&obj, "diff")?).try_into()?)),
         "list" => Ok(Diff::List(js_value_to_list_diff(&crate::js_get_prop(
             &obj, "diff",

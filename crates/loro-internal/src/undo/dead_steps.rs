@@ -83,9 +83,6 @@
 //! dead steps on top drops them all (there is no bound: the default limit is
 //! 100 undo steps).
 
-use std::cell::RefCell;
-
-use either::Either;
 use loro_common::FxHashMap;
 use loro_common::{ContainerID, HasIdSpan, IdSpan};
 use loro_delta::DeltaItem;
@@ -95,7 +92,7 @@ use super::{
     ownership::{self, Ownership},
     provenance::StepOps,
     remap::ContainerView,
-    DiffBatch, LocalInverse, SealedInverse,
+    DiffBatch, LocalInverse, SealedInverse, StepMode,
 };
 use crate::{
     event::Diff, loro::resolve_container_remap, state::Presence, version::Frontiers, LoroDoc,
@@ -105,19 +102,6 @@ use crate::{
 /// reads the whole inverse. Such a step is nearly always one that puts
 /// content back (the undo of a large deletion), which cannot die anyway.
 pub(crate) const MAX_JUDGED_INVERSE_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RecordedStepMode {
-    /// Dry run for dead-step skipping: short-circuits on always-writing
-    /// entries, keeps un-rebased map entries so rule 1 sees every key the step
-    /// could write, skips cloning `last_event_a` until dead verdict, and
-    /// never mutates caches or reads history.
-    DryRun,
-    /// Real undo/redo execution (non-verified fast path): captures
-    /// `last_event_a` for `before_diff`, keeps rebased map entries, and builds
-    /// movable-list scopes from records.
-    Full,
-}
 
 pub(crate) struct PreparedRecordedStep<'a> {
     pub(crate) sealed: SealedInverse,
@@ -130,8 +114,8 @@ pub(crate) struct PreparedRecordedStep<'a> {
 }
 
 /// Shared recorded-step preparation used by both [`dead_step_inverse`]
-/// (`RecordedStepMode::DryRun`) and `LoroDoc::undo_internal_with`
-/// (`RecordedStepMode::Full`): seals the single-run recorded inverse, rebases
+/// (`StepMode::DryRun`) and `LoroDoc::undo_internal_with`
+/// (`StepMode::Full`): seals the single-run recorded inverse, rebases
 /// it over `later` with container remap tracking, and builds the movable-list
 /// inverses without touching history.
 pub(crate) fn prepare_recorded_step<'a>(
@@ -141,7 +125,7 @@ pub(crate) fn prepare_recorded_step<'a>(
     inverse: &LocalInverse,
     later: &DiffBatch,
     container_remap: &'a FxHashMap<ContainerID, ContainerID>,
-    mode: RecordedStepMode,
+    mode: StepMode,
 ) -> Option<PreparedRecordedStep<'a>> {
     // The recorded inverse replaces the checkouts only for exactly this
     // transition, and one run.
@@ -151,7 +135,7 @@ pub(crate) fn prepare_recorded_step<'a>(
     let sealed = inverse
         .seal()
         .filter(|inv| inv.span == *span && inv.deps == *deps)?;
-    if mode == RecordedStepMode::DryRun {
+    if mode == StepMode::DryRun {
         // Content the step puts back is written wherever its position ends up
         // (and a counter always changes): nothing to compute while the container
         // is there, or can come back.
@@ -165,66 +149,17 @@ pub(crate) fn prepare_recorded_step<'a>(
             }
         }
     }
-    let full = sealed.full_diff(doc)?;
-
+    let mut diff = sealed.full_diff(doc)?;
+    let last_event_a = (mode == StepMode::Full).then(|| diff.clone());
     let mut view = ContainerView::new(container_remap, id_span);
-    let mut followed = Vec::new();
-    let mut maps = Vec::new();
-    let mut last_event_a = None;
-    let recorded = RefCell::new(Some(full));
-    let mut diff = super::undo(
-        spans.to_vec(),
-        Either::Right(later),
-        |_, _| {
-            recorded
-                .borrow_mut()
-                .take()
-                .expect("a step of one run asks for one inverse")
-        },
-        &mut |inverse, later| {
-            match mode {
-                RecordedStepMode::DryRun => {
-                    maps = inverse
-                        .cid_to_events
-                        .iter()
-                        .filter(|(_, d)| matches!(d, Diff::Map(_)))
-                        .map(|(cid, d)| (cid.clone(), d.clone()))
-                        .collect();
-                }
-                RecordedStepMode::Full => {
-                    last_event_a = Some(inverse.clone());
-                }
-            }
-            if view.follows_nothing() {
-                return None;
-            }
-            view.cover_diff(doc, inverse);
-            followed = view.followed(inverse);
-            ContainerView::later_as_the_step_meets_it(&followed, later?)
-        },
-    );
-    if mode == RecordedStepMode::DryRun {
-        // Map keys are judged by rule 1 alone, on the inverse as it was before
-        // the rebase. The rebase drops every key the later changes wrote, and
-        // "wrote" includes the event of a container that came back (a remote move
-        // revived its list element or tree node): that event is the container's
-        // whole content, with this peer's own values in it. Undoing right then
-        // writes nothing, but once the container is deleted again the step means
-        // its copy and has an effect. So a key only counts as dead when another
-        // peer's op decides it now. Rule 1 on more keys than the step would
-        // write cannot keep fewer of them.
-        for (cid, d) in maps {
-            diff.upsert(cid, d);
-        }
-    }
-    view.cover_diff(doc, &diff);
+    let followed = view.rebase(doc, &mut diff, Some(later), mode);
     let lists: Vec<_> = sealed
         .movable
         .iter()
         .map(|r| r.to_inverse(&sealed.deps))
         .collect();
     movable_list::cover_remaps(doc, &mut view, &lists, &Default::default());
-    let all_scopes = if mode == RecordedStepMode::Full {
+    let all_scopes = if mode == StepMode::Full {
         movable_list::scopes_from_records(&sealed.movable)
     } else {
         Default::default()
@@ -308,7 +243,7 @@ pub(crate) fn dead_step_inverse(
         inverse,
         later,
         container_remap,
-        RecordedStepMode::DryRun,
+        StepMode::DryRun,
     )?;
 
     // Rule 1 (context/undo-log.md, "Which ops an undo may revert").

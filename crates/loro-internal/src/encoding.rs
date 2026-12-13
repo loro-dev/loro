@@ -1,4 +1,6 @@
 pub(crate) mod arena;
+#[cfg(feature = "counter")]
+pub(crate) mod counter_snapshot;
 pub(crate) mod fast_snapshot;
 pub(crate) mod json_schema;
 mod outdated_encode_reordered;

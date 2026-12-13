@@ -392,22 +392,20 @@ pub(crate) fn export_shallow_snapshot_inner(
 
             // The stored shallow-root bytes may predate dead-style redaction
             // (e.g. imported from an older export), so re-run it before reuse.
-            let shallow_root_state_bytes =
-                if redact_export_states(&shallow_root_kv, overlay_kv.as_ref())? {
-                    // The cloned root kv has no FRONTIERS_KEY (InnerStore::decode
-                    // strips it on import); restore it before export.
-                    shallow_root_kv.insert(FRONTIERS_KEY, start_from.encode().into());
-                    shallow_root_kv.export()
-                } else {
-                    shallow_root_state_bytes
-                };
+            let redacted = redact_export_states(&shallow_root_kv, overlay_kv.as_ref())?;
+            // The cloned root kv has no FRONTIERS_KEY (InnerStore::decode
+            // strips it on import); restore it before export.
+            shallow_root_kv.insert(FRONTIERS_KEY, start_from.encode().into());
 
             return Ok((
-                Snapshot {
+                Snapshot::from_stores(
                     oplog_bytes,
-                    state_bytes: overlay_kv.map(|kv| kv.export()),
-                    shallow_root_state_bytes,
-                },
+                    overlay_kv.as_ref(),
+                    Some((
+                        &shallow_root_kv,
+                        (!redacted).then_some(shallow_root_state_bytes),
+                    )),
+                )?,
                 start_from,
             ));
         }
@@ -621,15 +619,12 @@ fn encode_shallow_sections(
 ) -> Result<Snapshot, LoroEncodeError> {
     shallow_root_state_kv.retain_keys(&alive_c_bytes);
     redact_export_states(&shallow_root_state_kv, latest_state_kv.as_ref())?;
-    let state_bytes = latest_state_kv.map(|kv| kv.export());
     shallow_root_state_kv.insert(FRONTIERS_KEY, start_from.encode().into());
-    let shallow_root_state_bytes = shallow_root_state_kv.export();
-
-    Ok(Snapshot {
+    Snapshot::from_stores(
         oplog_bytes,
-        state_bytes,
-        shallow_root_state_bytes,
-    })
+        latest_state_kv.as_ref(),
+        Some((&shallow_root_state_kv, None)),
+    )
 }
 
 fn has_unknown_container(mut idxs: impl Iterator<Item = ContainerIdx>) -> bool {
@@ -937,11 +932,7 @@ pub(crate) fn encode_snapshot_at_inner(
         }
         let version = frontiers_to_vv_for_export(&oplog, frontiers, "encode_snapshot_at")?;
         let state_kv = prepare_snapshot_container_state(&mut state, &version)?;
-        Ok(Snapshot {
-            oplog_bytes,
-            state_bytes: Some(state_kv.export()),
-            shallow_root_state_bytes: Bytes::new(),
-        })
+        Snapshot::from_stores(oplog_bytes, Some(&state_kv), None)
     })();
     let restore_result = restore_export_doc_state(doc, &version_before_start, is_attached);
     let snapshot = result?;

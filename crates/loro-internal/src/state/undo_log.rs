@@ -39,10 +39,9 @@ pub(crate) enum StateUndo {
     /// `None`: the node did not exist.
     Tree(Vec<(TreeID, Option<TreeStateNode>)>),
     MovableList(super::movable_list_state::MovableListUndo),
-    /// The value before the diff (subtracting the increment again may not
-    /// give back the same float).
+    /// The entire accumulator before the diff, including rounding residue.
     #[cfg(feature = "counter")]
-    Counter(f64),
+    Counter(crate::counter_sum::CounterSum),
     /// Nothing changes.
     None,
 }

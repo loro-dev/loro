@@ -689,6 +689,7 @@ export function decodeStateSnapshotStore(
 export function decodeLazyStateSnapshotStore(
   bytes: Uint8Array,
   options?: DecodeSstableOptions,
+  onCounter?: (entry: StateSnapshotContainerEntry) => void,
 ): LazyStateSnapshotStore {
   if (bytes.length === 0) return { kind: "absent" };
   if (bytesEqual(bytes, EMPTY_STATE_SENTINEL)) return { kind: "empty" };
@@ -697,6 +698,7 @@ export function decodeLazyStateSnapshotStore(
   const roots: ContainerId[] = [];
   const frontiers = scanSnapshotStoreEntries(table.entries(), ({ id, wrapper }) => {
     if (id.kind === "root" && wrapper.parent === undefined) roots.push(id);
+    if (id.containerType === ContainerType.Counter) onCounter?.({ id, wrapper });
   });
   table.validate();
   return { kind: "sstable", frontiers, roots, table };

@@ -135,7 +135,7 @@ impl Marks {
     /// A checkout retreats the step op by op, so its tree items are the
     /// recorded ones in the same order, and for a node that kept its state it
     /// reports what the step changed in its metadata, as the recorded inverse
-    /// does (`DocState::apply_diff`, `record_changes_only`). Two things differ:
+    /// does (`DocState::apply_diff`, `Recording::changes_only`). Two things differ:
     ///
     /// - It reports nothing for a container that ends below a deleted node, so
     ///   those entries are dropped: the edits an undo made inside a subtree

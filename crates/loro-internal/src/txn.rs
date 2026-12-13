@@ -1766,7 +1766,7 @@ fn change_to_diff(
                 EventHint::Counter(diff) => {
                     ans.push(TxnContainerDiff {
                         idx: container_idx,
-                        diff: Diff::Counter(diff),
+                        diff: Diff::Counter(diff.into()),
                     });
                 }
             }

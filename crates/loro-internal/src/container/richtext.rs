@@ -74,6 +74,7 @@ impl StyleOp {
         id: loro_common::ID,
         style: &crate::container::list::list_op::StyleOp,
     ) -> Self {
+        debug_assert!(style.has_replayable_range());
         Self {
             lamport,
             peer: id.peer,

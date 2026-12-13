@@ -1116,12 +1116,6 @@ impl InnerStore {
         })
     }
 
-    #[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
-    pub(crate) fn encode_segments(&mut self) -> Vec<crate::kv_store::SnapshotSlice> {
-        self.flush();
-        self.kv.export_segments()
-    }
-
     pub(crate) fn encode(&mut self) -> Bytes {
         self.flush();
         self.kv.export()

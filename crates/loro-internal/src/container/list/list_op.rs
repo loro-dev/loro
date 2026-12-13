@@ -58,6 +58,19 @@ pub struct StyleOp {
     pub info: TextStyleInfoFlag,
 }
 
+impl StyleOp {
+    pub(crate) fn has_replayable_range(&self) -> bool {
+        // Older writers (#1370) could round a partial UTF-8/UTF-16 selection
+        // to the gap *after* a character. Only accept that shape with the
+        // flags emitted by those writers. Keep both anchors in place because
+        // later edits count them, even though they enclose no text.
+        self.start < self.end
+            || (self.start == self.end
+                && self.start > 0
+                && self.info == TextStyleInfoFlag::new(self.info.expand_type()))
+    }
+}
+
 /// Implements common accessors and RLE traits (`HasLength`, `HasId`, `Mergable`,
 /// `Sliceable`) for delete-span types paired with a leftmost target `id_start: ID`.
 macro_rules! impl_delete_span_with_id {
@@ -246,7 +259,7 @@ impl InnerListOp {
             }
             InnerListOp::Move { from, to, .. } => in_range(*from as i64) && in_range(*to as i64),
             InnerListOp::StyleStart(style) => {
-                style.start < style.end
+                style.has_replayable_range()
                     && in_range(style.start as i64)
                     && in_range(style.end as i64)
             }
@@ -765,7 +778,30 @@ mod test {
 
     use crate::{container::list::list_op::DeleteSpanWithId, op::ListSlice};
 
-    use super::{DeleteSpan, InnerListOp, ListOp};
+    use super::{DeleteSpan, InnerListOp, ListOp, TextStyleInfoFlag};
+
+    #[test]
+    fn legacy_empty_mark_requires_a_positive_position_and_writer_flags() {
+        let check = |start, end, info| {
+            InnerListOp::new_style_start(
+                start,
+                end,
+                "bold".into(),
+                true.into(),
+                TextStyleInfoFlag::from_byte(info),
+            )
+            .check_positions()
+        };
+        for flags in 0..=u8::MAX {
+            // Alive, with any combination of expand-before and expand-after.
+            let emitted = matches!(flags, 0x80 | 0x82 | 0x84 | 0x86);
+            assert_eq!(check(1, 1, flags).is_ok(), emitted);
+            assert!(check(0, 0, flags).is_err());
+            assert!(check(2, 1, flags).is_err());
+            assert!(check(u32::MAX, u32::MAX, flags).is_err());
+            assert!(check(0, 1, flags).is_ok());
+        }
+    }
 
     #[test]
     fn fix_fields_order() {

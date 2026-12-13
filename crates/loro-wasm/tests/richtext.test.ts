@@ -9,6 +9,7 @@ import {
 } from "../bundler/index";
 import {
   applyUpdate,
+  base64ToBytes,
   expectCursorPos,
   expectDefined,
   makeDoc,
@@ -157,6 +158,55 @@ describe("richtext", () => {
         attributes: { bold: true },
       },
     ]);
+  });
+
+  it("recovers an old partial emoji mark and syncs subsequent edits", () => {
+    const doc = makeDoc(1);
+    const text = doc.getText("t");
+    text.insert(0, "a😀b");
+    doc.commit();
+    const peer = doc.fork();
+    doc.setPeerId(2);
+
+    // Incremental update from loro-crdt 1.20.0, peer 1, mark(2..3).
+    const update = base64ToBytes(
+      "bG9ybwAAAAAAAAAAAAAAAOj0VuIABEQDAgMCAREBAQAAAAAAAAAAAQEAAAAAAAUBAAABAAYBBAECAAIHBGJvbGQBdAAQAQQCBAADAwQDAwMMAAIEAQAEhAAAAQ==",
+    );
+    doc.import(update);
+    expect(text.toDelta()).toEqual([{ insert: "a😀b" }]);
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    text.insert(3, "X");
+    doc.commit();
+    applyUpdate(doc, peer);
+    expect(peer.getText("t").toDelta()).toEqual([{ insert: "a😀Xb" }]);
+    expect(undo.undo()).toBe(true);
+    applyUpdate(doc, peer);
+    expect(peer.getText("t").toDelta()).toEqual([{ insert: "a😀b" }]);
+  });
+
+  it("applyDelta aligns partial emoji marks for events and sync", async () => {
+    const doc = makeDoc(1);
+    const text = doc.getText("text");
+    text.insert(0, "a😀b");
+    doc.commit();
+    const peer = doc.fork();
+    const changes: TextDiff["diff"][] = [];
+    text.subscribe(({ events }) => {
+      for (const event of events) changes.push((event.diff as TextDiff).diff);
+    });
+
+    // Offset 2 is inside the emoji. Mark its second half, then clear its first.
+    for (const [offset, bold] of [[2, true], [1, null]] as const) {
+      text.applyDelta([{ retain: offset }, { retain: 1, attributes: { bold } }]);
+      doc.commit();
+      applyUpdate(doc, peer);
+      await nextTick(1);
+      expect(changes.shift()).toEqual([
+        { retain: 1 },
+        { retain: 2, attributes: { bold } },
+      ]);
+      expect(peer.getText("text").toDelta()).toEqual(text.toDelta());
+    }
   });
 
   it("apply delta", async () => {

@@ -279,7 +279,11 @@ common prefix or suffix can still be expensive. The line diff is unchanged.
   This does not change the replay base, DAG traversal, or winning IDs.
 - `fast_snapshot::encode_snapshot_inner_with` encodes attached state first
   so that merging history can reuse the compression buffers. A detached
-  snapshot still needs the checkout before encoding state. In the KV store,
+  snapshot still needs the checkout before encoding state. With Counter
+  enabled, `counter_snapshot::encode_live` uses the same section encoders
+  for full and segmented output. It writes any precision metadata to a
+  private copy of the history store and leaves live wrappers intact.
+  In the KV store,
   an overlapping memtable entry replaces an entire single-value block.
   `export_with_encoded_block` can discard that block without decoding it.
 - `LoroDoc::export_snapshot_parts` keeps the export barrier and history

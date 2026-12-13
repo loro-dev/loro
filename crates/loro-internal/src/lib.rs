@@ -55,6 +55,8 @@ pub mod awareness;
 pub mod change;
 pub mod configure;
 pub mod container;
+#[cfg(feature = "counter")]
+mod counter_sum;
 pub mod cursor;
 pub mod dag;
 pub mod encoding;
