@@ -1,6 +1,7 @@
 # Rich-Text Insert Positions and Delete IDs
 
-Verified against code 2026-12-13 (style boundaries and legacy marks).
+Verified against code 2026-12-13 (style boundaries, legacy marks, and local
+inserts from displayed neighbours).
 
 ## Selections inside a Unicode scalar
 
@@ -35,7 +36,98 @@ in `crates/loro/tests/text_invalid_ops.rs`.
 `RichtextState` (`crates/loro-internal/src/container/richtext/richtext_state.rs`)
 keeps every style's start and end anchors in the text. An anchor has entity
 length 1 and length 0 in bytes, Unicode, UTF-16, and event indexes, so one user
-position can name several entity positions. `find_best_insert_pos` picks one:
+position can name several entity positions: the gaps of the run of anchors
+between the two displayed neighbours (`locate_insert_gap`).
+
+### Local text inserts (loro-dev/loro#1240)
+
+`TextHandler::insert` (attached, through `insert_with_txn_and_attr`, and
+detached) uses `get_entity_index_for_local_text_insert`. The rule is stated on
+what the user sees, not on anchors. Per style key, with L and R the displayed
+neighbours and their resolved values (`resolve_styles`: greatest
+`(lamport, peer)`, null means absent), the new text should get
+(`desired_insert_styles`):
+
+1. the value L and R share;
+2. else L's value if the style op it comes from expands after;
+3. else R's value if its op expands before;
+4. else nothing.
+
+So nothing comes from a style no displayed character carries (an unmark leaves
+no value, and a deleted character is not a neighbour), and two documents that
+display the same styles give the same result whatever their hidden anchors.
+
+`plan_insert_in_anchor_run` walks the run's gaps, keeping the styles that cover
+each (L's styles, plus a start anchor's style, minus an end anchor's), and
+picks a gap whose resolved values equal the desired ones, the one nearest the
+legacy pick below (ties go left).
+
+- `StyleRangeMap` leaves keep only each key's winner
+  ([style-range-map.md](style-range-map.md)). When the run closes L's winner of
+  a key, the planner asks the active-range index for the next covering op
+  (`StyleRangeMap::highest_covering_below`), and stops at the first op the run
+  does not close: that op covers every gap, so lower ones never win.
+- Cost (loro-dev/loro#1420 review). Fast path: when the first anchor is one
+  new text stays in front of (the legacy pick is gap 0) and the left
+  neighbour's resolved styles already equal the desired ones, gap 0 wins
+  without walking the run; the right neighbour comes from one Unicode query
+  (`right_neighbour_after_anchors`). This is typing at the end of a style.
+  Mirror: when the legacy pick is gap `n` and the right neighbour's styles
+  already equal the desired ones, gap `n` wins after the pointer walk that
+  finds the legacy pick (O(n), as `find_best_insert_pos`), with no Level B
+  lookups. Otherwise the run is walked once with `GapCover`: per key, the ops
+  started in the run (by priority) and the left neighbour's highest op the run
+  has not closed, so each anchor updates one key's winner and the mismatch
+  count. The chosen gap is replayed to build the fixes. A run of `n` anchors
+  costs O(n log n), plus the Level B lookups when the run closes a left
+  winner: `highest_covering_below` can scan every lower-priority op of that
+  key, wherever it lies, so that term depends on how many ops of the key
+  exist, not on `n` (the mirror fast path avoids it for typing after a
+  one-character style next to many marks of the same key elsewhere).
+  Recomputing every gap's whole cover made one keystroke after `n` marks of
+  one key Θ(n²) (69 ms at n = 4000 in release). Checks:
+  `local_insert_planner_work_is_not_quadratic_in_the_anchor_run` (work
+  counter, which also counts Level B candidates),
+  `perf_typing_next_to_many_anchors` (ignored benchmark; prints the first
+  keystroke separately, since later ones usually leave the run), and the
+  loro.js timing test in `richtext-insert-styles.test.ts`. loro.js
+  `#localInsertPlan` has the gap-0 fast path and the incremental walk; it
+  reads the left neighbour's lower ops from the element's style history, so it
+  needs no Level B lookups.
+- A start anchor whose end is not in this version (op-level frontiers,
+  loro-dev/loro#1165; `StyleRangeMap::unclosed_start_leaf`) adds nothing to
+  the cover: the style applies to nothing yet. It still counts as an entity
+  position. loro.js checks that the end anchor (`counter + 1`) is in the
+  sequence, since `forkAt` an op-level version rebuilds history with no
+  `_styleVersion` to filter by.
+- A gap between the start and end anchor of one style that both lie in the
+  run is never chosen. Such a style covers no displayed character; typing into
+  it would revive it, and a shallow snapshot may have redacted its value
+  ([shallow-snapshot-style-redaction.md](shallow-snapshot-style-redaction.md)),
+  so full and shallow replicas would render the new text differently. Gaps
+  `0` and `n` are never inside such a pair. If no gap matches (concurrent anchors in an
+unlucky order, e.g. `bold` start before `sup` start where only `sup` is
+wanted), it takes the gap with the fewest wrong keys and returns
+`InsertStyleFix`es: after the insert op, the handler writes a mark (the
+desired op's value and expand flag) or an unmark (the wrong op's flag,
+`to_delete`) over exactly the new text (`mark_with_txn_and_flag`). Each
+mark adds two anchors, so every fix resolves its entity range again from the
+caller's position and length (`prepare_mark_params`, which also skips a mark
+that changes nothing); a range computed once goes stale after the first fix. An insert
+with attributes (`apply_delta`) sets every key itself and writes no fixes.
+`PosType::Entity` names one exact position and keeps the legacy rule.
+
+Why the old anchor-only rule was wrong (all four shapes of #1240): it used one
+stop for every key, so an anchor of one key carried the text past another
+key's anchor; it treated anchors of unmarked or deleted styles like live ones,
+and an unmark is a style with the expand reversed (`ExpandType::reverse`), so
+after unmarking a both-expanding style the scan stopped inside the original
+pair; and two adjacent marks with one value leave a gap between the first's
+end and the second's start that one mark does not have.
+
+### Legacy rule (mark endpoints, `PosType::Entity`, tie-break)
+
+`find_best_insert_pos` picks one gap by anchors alone:
 
 1. Scan the anchors after the previous character from left to right. Stop at
    the first anchor that new text stays in front of
@@ -43,11 +135,11 @@ position can name several entity positions. `find_best_insert_pos` picks one:
    value), or an anchor that prefers inserts before it
    (`TextStyleInfoFlag::prefer_insert_before`: a start anchor that does not
    expand before, an end anchor that expands after).
-2. Walk back over the scanned anchors while they prefer inserts before them.
+   Insert in front of it, or after the run when no anchor stops the scan.
 
-`TextHandler::insert` next to anchors and both ends of `TextHandler::mark`
-go through `get_entity_index_for_text_insert`, which applies this rule. loro.js follows
-the same rule from loro-dev/loro#1137 on (`LoroText.#insertPosition`).
+Both ends of `TextHandler::mark` go through `get_entity_index_for_text_insert`,
+which applies this rule. loro.js mirrors both: `LoroText.#insertPosition`
+(legacy) and `LoroText.#localInsertPlan` (local inserts).
 
 ## The insert cursor cache
 
@@ -64,7 +156,10 @@ insert (`anchor_rules_may_move_insert`):
   is the cursor itself; this is typing at the end of a bold range.
 
 A cursor on an anchor, or at the start of a text chunk right after an anchor,
-falls back to `find_best_insert_pos`. Typing continues from the end of the new
+falls back to `find_best_insert_pos`. Local text inserts
+(`get_entity_index_for_local_text_insert`) use the cache only inside text,
+between text chunks, or at a text end; at the end of a text chunk followed by
+anchors they plan from that run directly, without the tree query. Typing continues from the end of the new
 text, which is usually followed by text or by an anchor the text stays in front
 of, so typically only the first keystroke next to an anchor pays for the query.
 Before loro-dev/loro#1135 the cache was trusted at

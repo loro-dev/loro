@@ -101,8 +101,42 @@ fn cold_lookup(state: &RichtextState, pos: usize, pos_type: PosType) -> usize {
         .0
 }
 
+fn cold_local_lookup(
+    state: &RichtextState,
+    pos: usize,
+    pos_type: PosType,
+) -> (usize, Vec<super::InsertStyleFix>) {
+    let mut cold = state.clone();
+    cold.clear_cache();
+    let (index, _, fixes) = cold
+        .get_entity_index_for_local_text_insert(pos, pos_type)
+        .unwrap();
+    (index, fixes)
+}
+
 fn assert_cache_matches_cold_lookup(state: &mut RichtextState, text: &str, context: &str) {
     for pos_type in POS_TYPES {
+        // Local text inserts (loro-dev/loro#1240) plan from the cache too.
+        let positions = boundaries(text, pos_type, state.len_entity());
+        let mut warm = state.clone();
+        for &pos in &positions {
+            let expected = cold_local_lookup(&warm, pos, pos_type);
+            let (index, cursor, fixes) = warm
+                .get_entity_index_for_local_text_insert(pos, pos_type)
+                .unwrap();
+            assert_eq!(
+                (index, fixes),
+                expected,
+                "{context}: local {pos_type:?} {pos} from the previous position in {text:?}"
+            );
+            if let Some(cursor) = cursor {
+                assert_eq!(
+                    warm.get_index_from_cursor(cursor, PosType::Entity),
+                    Some(index)
+                );
+            }
+        }
+
         let positions = boundaries(text, pos_type, state.len_entity());
         // Starting from the cursor the last edit left behind.
         for &pos in &positions {
@@ -290,5 +324,81 @@ fn delete_insert_matches_cold_cursor_and_full_replay() {
                 cold.commit_then_renew();
             }
         }
+    }
+}
+
+/// The local insert planner (loro-dev/loro#1240) must not be quadratic in the
+/// number of anchors between two characters. Many marks of one key on one
+/// character leave that many end anchors after it; typing there must cost
+/// O(1) work when the left neighbour already has the desired styles (the
+/// fast path), and O(n) otherwise, measured by the planner's work counter.
+#[test]
+fn local_insert_planner_work_is_not_quadratic_in_the_anchor_run() {
+    // Returns the planner work for typing 5 characters after the anchors.
+    fn work(key: &str, n: usize, text_after: &str) -> usize {
+        let doc = LoroDoc::new_auto_commit();
+        let mut styles = StyleConfigMap::new();
+        for (key, expand) in STYLES {
+            styles.insert(key.into(), StyleConfig::new().expand(expand));
+        }
+        doc.config_text_style(styles);
+        let text = doc.get_text("text");
+        text.insert(0, &format!("a{text_after}"), PosType::Unicode)
+            .unwrap();
+        for i in 0..n {
+            text.mark(0, 1, key, (i as i64).into(), PosType::Unicode)
+                .unwrap();
+        }
+        doc.commit_then_renew();
+        super::plan_work::take();
+        for i in 0..5 {
+            text.insert(1 + i, "X", PosType::Unicode).unwrap();
+        }
+        super::plan_work::take()
+    }
+
+    // Many ops of one key on `b`, then one on `a` (`none`): only that one's
+    // end anchor lies after `a`, and gap n (right neighbour `z`, plain) is
+    // both the legacy pick and right, so the planner must not follow the
+    // closed winner into the ops on `b` (Level B candidates are counted).
+    fn work_far(n: usize) -> usize {
+        let doc = LoroDoc::new_auto_commit();
+        let mut styles = StyleConfigMap::new();
+        for (key, expand) in STYLES {
+            styles.insert(key.into(), StyleConfig::new().expand(expand));
+        }
+        doc.config_text_style(styles);
+        let text = doc.get_text("text");
+        text.insert(0, "azb", PosType::Unicode).unwrap();
+        for i in 0..n {
+            text.mark(2, 3, "none", (i as i64).into(), PosType::Unicode)
+                .unwrap();
+        }
+        text.mark(0, 1, "none", (-1i64).into(), PosType::Unicode)
+            .unwrap();
+        doc.commit_then_renew();
+        super::plan_work::take();
+        text.insert(1, "X", PosType::Unicode).unwrap();
+        super::plan_work::take()
+    }
+    let small = work_far(250);
+    let large = work_far(1000);
+    assert!(small <= 64 && large <= 64, "far ops: {small} vs {large}");
+
+    // `after`: the end anchors stay after new text and the left value is the
+    // desired one, so no run is walked.
+    let small = work("after", 250, "");
+    let large = work("after", 1000, "");
+    assert!(small <= 64 && large <= 64, "after: {small} vs {large}");
+    // `none`/`before` at the text end or before plain text: the planner walks
+    // the run once (gap n wins), and the Level B lookups that follow the
+    // closed winners are linear in total.
+    for (key, after) in [("none", ""), ("none", "b"), ("before", "b"), ("both", "b")] {
+        let small = work(key, 250, after);
+        let large = work(key, 1000, after);
+        assert!(
+            large <= 5 * small + 64,
+            "{key} {after:?}: {small} for 250 anchors, {large} for 1000"
+        );
     }
 }

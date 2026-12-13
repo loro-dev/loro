@@ -1441,8 +1441,30 @@ export class LoroText extends LoroContainer {
   }
 
   insert(pos: number, text: string): void {
-    const entity = this.#insertPosition(pos);
-    if (text.length === 0) return;
+    if (text.length === 0) {
+      this.#insertPosition(pos);
+      return;
+    }
+    const { entity, fixes } = this.#localInsertPlan(pos);
+    this.#insertAtEntity(entity, text);
+    if (fixes.length === 0) return;
+    // No position among the anchors gives the text the styles its displayed
+    // neighbors imply; Rust's `insert_with_txn_and_attr` marks it. Each mark
+    // adds anchors, so every fix resolves its entity range again from the
+    // UTF-16 range, and skips a mark that changes nothing, as `mark` does.
+    for (const fix of fixes) {
+      const start = this.#insertPosition(pos);
+      const end = this.#insertPosition(pos + text.length);
+      if (this.#markIsRedundant(start, end, fix.key, fix.value)) continue;
+      if (this._doc === undefined) {
+        this.#markDetached(start, end, fix.key, fix.value, fix.info);
+      } else {
+        this._doc._textMark(this, start, end, fix.key, fix.value, fix.info);
+      }
+    }
+  }
+
+  #insertAtEntity(entity: number, text: string): void {
     if (this._doc === undefined) {
       const span = TextSequenceSpan.fromText(
         text,
@@ -1454,9 +1476,9 @@ export class LoroText extends LoroContainer {
       this._detachedCounter += span.length;
       this._sequence.insertSpanAtVisible(entity, span);
       this.#inheritGapStyles(span.idAt(0), span.length);
-      return;
+    } else {
+      this._doc._textInsert(this, entity, text);
     }
-    this._doc._textInsert(this, entity, text);
   }
 
   push(text: string): void {
@@ -1563,8 +1585,11 @@ export class LoroText extends LoroContainer {
           throw new RangeError(`delta position ${position} is out of range`);
         }
         const attributes = operation.attributes ?? {};
-        const overrides = this.#insertOverrides(position, attributes);
-        this.insert(position, operation.insert);
+        // As in Rust, the attributes set every key, so the insert writes no
+        // style fixes of its own.
+        const { entity } = this.#localInsertPlan(position);
+        const overrides = this.#insertOverrides(entity, attributes);
+        this.#insertAtEntity(entity, operation.insert);
         marks.push({ start: position, end: position + length, attributes: overrides });
         position += length;
       } else if ("delete" in operation) {
@@ -2099,6 +2124,246 @@ export class LoroText extends LoroContainer {
   }
 
   /**
+   * Rust's `get_entity_index_for_local_text_insert` (loro-dev/loro#1240):
+   * where a local insert at a UTF-16 position goes, and the styles it must
+   * write on the inserted text.
+   *
+   * The text should take, per key, the value both displayed neighbors share,
+   * else the left neighbor's if its style expands after, else the right
+   * neighbor's if its style expands before, else nothing. Among the positions
+   * in the run of anchors between the neighbors, this picks one whose covering
+   * styles resolve to exactly that, preferring the one closest to
+   * `#insertPosition`; when none does, the position with the fewest wrong keys
+   * and marks that fix them. Never a position inside a pair whose two anchors
+   * are both in the run.
+   */
+  #localInsertPlan(position: number): {
+    entity: number;
+    fixes: { key: string; value: RuntimeValue; info: number }[];
+  } {
+    // Hydrates a lazily loaded text and checks the position.
+    const direct = this.#entityAt(position);
+    if (direct === undefined) {
+      throw new RangeError(`text position ${position} is out of range`);
+    }
+    const sequence = this._sequence;
+    if (sequence.visibleZeroWidthLength === 0) return { entity: direct, fixes: [] };
+    const first =
+      position === 0 ? 0 : sequence.visibleIndexOfMetricUnit(position - 1, "utf16")! + 1;
+    const firstAnchor = sequence.atVisible(first)?.anchor;
+    if (firstAnchor === undefined) return { entity: first, fixes: [] };
+
+    const version = this._styleVersion;
+    const applies = (style: TextStyle) =>
+      version === undefined ||
+      style.startId.counter + 1 < (version.get(style.startId.peer) ?? 0);
+    const historiesAt = (entity: number): ReadonlyMap<string, readonly TextStyle[]> => {
+      const element = sequence.atVisible(entity);
+      return (
+        (element === undefined ? undefined : this._styleIndex.membershipAt(element.id)) ??
+        EMPTY_HISTORIES
+      );
+    };
+    // The winner of each key among a history (oldest first), unmarks dropped.
+    const resolve = (histories: ReadonlyMap<string, readonly TextStyle[]>) => {
+      const winners = new Map<string, TextStyle>();
+      for (const [key, history] of histories) {
+        for (let i = history.length - 1; i >= 0; i -= 1) {
+          const style = history[i]!;
+          if (!applies(style)) continue;
+          if (style.value !== null) winners.set(key, style);
+          break;
+        }
+      }
+      return winners;
+    };
+    const leftHistories = first > 0 ? historiesAt(first - 1) : EMPTY_HISTORIES;
+    const left = resolve(leftHistories);
+    const rightEntity =
+      position < sequence.visibleUtf16Length
+        ? sequence.visibleIndexOfMetricUnit(position, "utf16")
+        : undefined;
+    const right =
+      rightEntity === undefined
+        ? new Map<string, TextStyle>()
+        : resolve(historiesAt(rightEntity));
+    const desired = new Map<string, TextStyle>();
+    for (const key of new Set([...left.keys(), ...right.keys()])) {
+      const l = left.get(key);
+      const r = right.get(key);
+      let chosen: TextStyle | undefined;
+      if (l !== undefined && r !== undefined && styleValuesEqual(l.value, r.value)) {
+        chosen = l;
+      } else if (l !== undefined && (l.info & 0b100) !== 0) {
+        chosen = l;
+      } else if (r !== undefined && (r.info & 0b010) !== 0) {
+        chosen = r;
+      }
+      if (chosen !== undefined) desired.set(key, chosen);
+    }
+    const matches = (d: TextStyle | undefined, r: TextStyle | undefined) =>
+      d === undefined
+        ? r === undefined
+        : r !== undefined && styleValuesEqual(d.value, r.value);
+
+    // Fast path: the legacy pick is gap 0 (the first anchor stays after new
+    // text) and gap 0, covered by exactly the left neighbour's styles, already
+    // gives the desired values. Nothing beats it; the run is not walked.
+    if (
+      anchorStaysAfterInsert(firstAnchor) &&
+      left.size === desired.size &&
+      [...left].every(([key, style]) => matches(desired.get(key), style))
+    ) {
+      return { entity: first, fixes: [] };
+    }
+
+    const anchors: TextAnchor[] = [];
+    sequence.forEachVisibleRange(first, sequence.visibleLength, (element) => {
+      if (element.anchor === undefined) return false;
+      anchors.push(element.anchor);
+      return undefined;
+    });
+    const n = anchors.length;
+    let legacy = anchors.findIndex(anchorStaysAfterInsert);
+    if (legacy < 0) legacy = n;
+    const idOf = (style: TextStyle) => `${style.startId.peer}:${style.startId.counter}`;
+    const hasEnd = (style: TextStyle) =>
+      sequence.findById({ peer: style.startId.peer, counter: style.startId.counter + 1 })
+        ?.anchor?.isEnd === true;
+
+    // A gap between the start and end anchor of one style that both lie in
+    // the run is never chosen: that style covers no displayed character, and
+    // typing into it would bring it back (and differ from a replica whose
+    // shallow snapshot redacted its value). Gaps 0 and n are never inside.
+    const insidePair: boolean[] = new Array<boolean>(n + 1).fill(false);
+    {
+      const startAt = new Map<string, number>();
+      const diff = new Array<number>(n + 2).fill(0);
+      anchors.forEach((anchor, i) => {
+        const id = idOf(anchor.style);
+        if (!anchor.isEnd) {
+          startAt.set(id, i);
+          return;
+        }
+        const j = startAt.get(id);
+        if (j !== undefined) {
+          diff[j + 1]! += 1;
+          diff[i + 1]! -= 1;
+        }
+      });
+      let depth = 0;
+      for (let gap = 0; gap <= n; gap += 1) {
+        depth += diff[gap]!;
+        insidePair[gap] = depth > 0;
+      }
+    }
+
+    // The styles covering a gap, kept per key while stepping over the run:
+    // the ops started in the run and not ended (a max-heap with lazy
+    // deletion), and the highest op covering the left neighbour that the run
+    // has not closed. Each step updates one key; O(n log n) for the run.
+    const makeCover = () => {
+      const started = new Map<string, StyleMaxHeap>();
+      const startedIds = new Set<string>();
+      const endedIds = new Set<string>();
+      const closedLeft = new Set<string>();
+      const leftHead = new Map<string, number>();
+      const wrong = new Set<string>();
+      const advance = (key: string, from: number) => {
+        const history = leftHistories.get(key) ?? [];
+        let i = from;
+        while (i >= 0 && (!applies(history[i]!) || closedLeft.has(idOf(history[i]!))))
+          i -= 1;
+        leftHead.set(key, i);
+      };
+      const winner = (key: string): TextStyle | undefined => {
+        const index = leftHead.get(key) ?? -1;
+        const head = index >= 0 ? leftHistories.get(key)![index] : undefined;
+        const heap = started.get(key);
+        while (heap !== undefined && heap.size > 0 && endedIds.has(idOf(heap.peek()!)))
+          heap.pop();
+        const top = heap?.peek();
+        if (head === undefined) return top;
+        if (top === undefined) return head;
+        return styleWins(top, head) ? top : head;
+      };
+      const refresh = (key: string) => {
+        const w = winner(key);
+        if (matches(desired.get(key), w?.value === null ? undefined : w))
+          wrong.delete(key);
+        else wrong.add(key);
+      };
+      for (const [key, history] of leftHistories) advance(key, history.length - 1);
+      for (const key of new Set([...leftHistories.keys(), ...desired.keys()]))
+        refresh(key);
+      const cross = (anchor: TextAnchor) => {
+        const { style, isEnd } = anchor;
+        if (!applies(style)) return;
+        // A start whose end is not in this document (a fork at an op-level
+        // version, loro-dev/loro#1165) applies to nothing; it still counts as
+        // an entity position.
+        if (!isEnd && !hasEnd(style)) return;
+        const id = idOf(style);
+        if (!isEnd) {
+          let heap = started.get(style.key);
+          if (heap === undefined) {
+            heap = new StyleMaxHeap();
+            started.set(style.key, heap);
+          }
+          heap.push(style);
+          startedIds.add(id);
+        } else if (startedIds.has(id)) {
+          endedIds.add(id);
+        } else {
+          // It covered the left neighbour.
+          closedLeft.add(id);
+          const index = leftHead.get(style.key) ?? -1;
+          const head = index >= 0 ? leftHistories.get(style.key)![index] : undefined;
+          if (head !== undefined && idOf(head) === id) advance(style.key, index - 1);
+        }
+        refresh(style.key);
+      };
+      return { wrong, winner, cross };
+    };
+
+    let cover = makeCover();
+    let best: { k: number; wrong: number; distance: number } | undefined;
+    for (let k = 0; k <= n; k += 1) {
+      if (k > 0) cover.cross(anchors[k - 1]!);
+      if (insidePair[k]) continue;
+      const wrong = cover.wrong.size;
+      const distance = Math.abs(k - legacy);
+      if (
+        best === undefined ||
+        wrong < best.wrong ||
+        (wrong === best.wrong && distance < best.distance)
+      ) {
+        best = { k, wrong, distance };
+      }
+    }
+    const fixes: { key: string; value: RuntimeValue; info: number }[] = [];
+    if (best!.wrong > 0) {
+      // Replay up to the chosen gap to know which keys are wrong there.
+      cover = makeCover();
+      for (let i = 0; i < best!.k; i += 1) cover.cross(anchors[i]!);
+      for (const key of cover.wrong) {
+        const d = desired.get(key);
+        if (d !== undefined) {
+          fixes.push({ key, value: d.value, info: d.info });
+        } else {
+          fixes.push({
+            key,
+            value: null,
+            info: reverseStyleInfo(cover.winner(key)!.info),
+          });
+        }
+      }
+      fixes.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    }
+    return { entity: first + best!.k, fixes };
+  }
+
+  /**
    * Whether a mark would change nothing, as Rust checks before writing one:
    * every entity position of the range already resolves the key to the value,
    * or it is an unmark and no position has the key at all.
@@ -2122,13 +2387,19 @@ export class LoroText extends LoroContainer {
   }
 
   /** Detached text marks like Rust's `mark_for_detached`, with local anchors. */
-  #markDetached(start: number, end: number, key: string, value: RuntimeValue): void {
+  #markDetached(
+    start: number,
+    end: number,
+    key: string,
+    value: RuntimeValue,
+    info: number = DETACHED_STYLE_INFO,
+  ): void {
     const counter = this._detachedCounter;
     this._detachedCounter += 2;
     const style: TextStyle = {
       startId: { peer: 0n, counter },
       lamport: counter,
-      info: DETACHED_STYLE_INFO,
+      info,
       value,
       key,
       end,
@@ -2150,15 +2421,14 @@ export class LoroText extends LoroContainer {
   }
 
   /**
-   * Rust's `insert_with_txn_and_attr`: the styles text inserted at a position
-   * would get, compared with the requested attributes. Returns the marks that
-   * make the inserted text carry exactly those attributes.
+   * Rust's `insert_with_txn_and_attr`: the styles text inserted at an entity
+   * position would get, compared with the requested attributes. Returns the
+   * marks that make the inserted text carry exactly those attributes.
    */
   #insertOverrides(
-    position: number,
+    entity: number,
     attributes: Readonly<Record<string, Value>>,
   ): [string, unknown][] {
-    const entity = this.#insertPosition(position);
     const inherited = new Map<string, RuntimeValue>();
     if (entity > 0 && entity < this._sequence.visibleLength) {
       // Rust's `get_styles_for_insert`: the styles shared by both visible
@@ -2368,6 +2638,65 @@ function anchorStaysAfterInsert(anchor: TextAnchor): boolean {
   const { style, isEnd } = anchor;
   if (isEnd) return (style.info & 0b100) !== 0;
   return style.value === null || style.value === false || (style.info & 0b010) === 0;
+}
+
+const EMPTY_HISTORIES: ReadonlyMap<string, readonly TextStyle[]> = new Map();
+
+/** A max-heap of styles by Rust's `StyleOp` order (`styleWins`). */
+class StyleMaxHeap {
+  readonly #items: TextStyle[] = [];
+
+  get size(): number {
+    return this.#items.length;
+  }
+
+  peek(): TextStyle | undefined {
+    return this.#items[0];
+  }
+
+  push(style: TextStyle): void {
+    const items = this.#items;
+    items.push(style);
+    let i = items.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (!styleWins(items[i]!, items[parent]!)) break;
+      [items[i], items[parent]] = [items[parent]!, items[i]!];
+      i = parent;
+    }
+  }
+
+  pop(): void {
+    const items = this.#items;
+    const last = items.pop();
+    if (last === undefined || items.length === 0) return;
+    items[0] = last;
+    let i = 0;
+    for (;;) {
+      const l = 2 * i + 1;
+      const r = l + 1;
+      let top = i;
+      if (l < items.length && styleWins(items[l]!, items[top]!)) top = l;
+      if (r < items.length && styleWins(items[r]!, items[top]!)) top = r;
+      if (top === i) return;
+      [items[i], items[top]] = [items[top]!, items[i]!];
+      i = top;
+    }
+  }
+}
+
+/** Rust's `StyleOp` order: the greater `(lamport, peer)` wins. */
+function styleWins(a: TextStyleMeta, b: TextStyleMeta): boolean {
+  if (a.lamport !== b.lamport) return a.lamport > b.lamport;
+  return a.startId.peer > b.startId.peer;
+}
+
+/** Rust's `TextStyleInfoFlag::to_delete`: both and none swap. */
+function reverseStyleInfo(info: number): number {
+  const before = (info & 0b010) !== 0;
+  const after = (info & 0b100) !== 0;
+  const bits = before === after ? (before ? 0 : 0b110) : info & 0b110;
+  return 0x80 | bits;
 }
 
 function intersectHistories<Meta>(

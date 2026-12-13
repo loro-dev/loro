@@ -4,13 +4,15 @@ use generic_btree::{
     BTree, BTreeTrait, Cursor, LeafIndex,
 };
 use loro_common::{
-    Counter, IdFull, IdLp, IdSpan, InternalString, LoroError, LoroResult, LoroValue, ID,
+    Counter, IdFull, IdLp, IdSpan, InternalString, Lamport, LoroError, LoroResult, LoroValue,
+    PeerID, ID,
 };
 use loro_common::{FxHashMap, FxHashSet};
 use query::{ByteQuery, ByteQueryT};
 use serde::{ser::SerializeStruct, Serialize};
 use smallvec::SmallVec;
 use std::{
+    collections::BTreeMap,
     fmt::{Display, Formatter},
     ops::{Bound, RangeBounds},
 };
@@ -34,7 +36,7 @@ use self::query::{
 
 use super::{
     style_range_map::{EntityTree, StyleRangeMap, Styles},
-    AnchorType, RichtextSpan, StyleKey, StyleOp,
+    AnchorType, RichtextSpan, StyleKey, StyleOp, TextStyleInfoFlag,
 };
 
 pub(crate) use crate::cursor::PosType;
@@ -1403,6 +1405,207 @@ impl EntityTree for BTree<RichtextTreeTrait> {
     }
 }
 
+/// See [`RichtextState::locate_insert_gap`].
+enum InsertGap {
+    Direct(Option<Cursor>, usize),
+    Anchors {
+        first_anchor: Cursor,
+        entity_index: usize,
+    },
+}
+
+/// A style that a local insert must write on the inserted text because no
+/// position among the style anchors gives it the styles its displayed
+/// neighbours imply (see [`RichtextState::get_entity_index_for_local_text_insert`]).
+/// A null `value` removes the key.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InsertStyleFix {
+    pub(crate) key: InternalString,
+    pub(crate) value: LoroValue,
+    pub(crate) info: TextStyleInfoFlag,
+}
+
+type ResolvedStyles = FxHashMap<InternalString, Arc<StyleOp>>;
+
+/// The value each key resolves to among `styles`: the greatest
+/// `(lamport, peer)`, with null meaning absent. Ops are kept so the expand
+/// setting of the winner can be read.
+fn resolve_styles<'a>(styles: impl IntoIterator<Item = &'a Arc<StyleOp>>) -> ResolvedStyles {
+    let mut ans: ResolvedStyles = FxHashMap::default();
+    for op in styles {
+        match ans.get_mut(&op.key) {
+            Some(cur) => {
+                if **cur < **op {
+                    *cur = op.clone();
+                }
+            }
+            None => {
+                ans.insert(op.key.clone(), op.clone());
+            }
+        }
+    }
+    ans.retain(|_, op| !op.value.is_null());
+    ans
+}
+
+fn same_style_op(a: &StyleOp, b: &StyleOp) -> bool {
+    a.peer == b.peer && a.cnt == b.cnt && a.lamport == b.lamport
+}
+
+fn same_resolved_values(a: &ResolvedStyles, b: &ResolvedStyles) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| b.get(k).is_some_and(|w| w.value == v.value))
+}
+
+/// Work counter for the local insert planner, so tests can check its
+/// complexity without timing (`insert_pos_cache_test`). Counts anchors walked,
+/// steps, and the Level B candidates `StyleRangeMap::find_highest_covering_below`
+/// scans (also when the text insert itself calls it).
+pub(super) mod plan_work {
+    #[cfg(test)]
+    thread_local! {
+        static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[inline(always)]
+    pub(in crate::container::richtext) fn add(_n: usize) {
+        #[cfg(test)]
+        WORK.with(|w| w.set(w.get() + _n));
+    }
+
+    #[cfg(test)]
+    pub(super) fn take() -> usize {
+        WORK.with(|w| w.replace(0))
+    }
+}
+
+/// The styles covering one gap of an anchor run, kept incrementally while the
+/// planner steps over the run (see `RichtextState::plan_insert_in_anchor_run`):
+/// per key, the ops started in the run that have not ended, and the highest
+/// op covering the left neighbour that the run has not closed yet. Each step
+/// updates one key's winner and whether it differs from `desired`.
+struct GapCover<'a> {
+    desired: &'a ResolvedStyles,
+    /// Entity index of the left neighbour (for Level B lookups).
+    left_index: usize,
+    started: FxHashMap<InternalString, BTreeMap<(Lamport, PeerID), &'a Arc<StyleOp>>>,
+    left_head: FxHashMap<InternalString, Arc<StyleOp>>,
+    /// Left ops whose end anchor the run has passed.
+    closed_left: FxHashSet<ID>,
+    /// Keys whose resolved value differs from `desired`.
+    wrong: FxHashSet<InternalString>,
+}
+
+impl<'a> GapCover<'a> {
+    fn new(left: &Styles, desired: &'a ResolvedStyles, entity_index: usize) -> Self {
+        let mut this = Self {
+            desired,
+            left_index: entity_index.saturating_sub(1),
+            started: FxHashMap::default(),
+            left_head: left
+                .values()
+                .map(|v| (v.winner().key.clone(), v.winner().clone()))
+                .collect(),
+            closed_left: FxHashSet::default(),
+            wrong: FxHashSet::default(),
+        };
+        let keys: Vec<InternalString> = this
+            .left_head
+            .keys()
+            .chain(desired.keys())
+            .cloned()
+            .collect();
+        for key in keys {
+            this.refresh(&key);
+        }
+        plan_work::add(this.left_head.len() + desired.len());
+        this
+    }
+
+    fn winner(&self, key: &InternalString) -> Option<&Arc<StyleOp>> {
+        let started = self
+            .started
+            .get(key)
+            .and_then(|m| m.last_key_value())
+            .map(|(_, op)| *op);
+        match (self.left_head.get(key), started) {
+            (Some(a), Some(b)) => Some(if **a < **b { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn refresh(&mut self, key: &InternalString) {
+        let value = self
+            .winner(key)
+            .map(|op| &op.value)
+            .filter(|v| !v.is_null());
+        if value != self.desired.get(key).map(|op| &op.value) {
+            self.wrong.insert(key.clone());
+        } else {
+            self.wrong.remove(key);
+        }
+    }
+
+    /// Step over one anchor of the run.
+    fn cross(
+        &mut self,
+        style: &'a Arc<StyleOp>,
+        anchor_type: AnchorType,
+        style_ranges: &StyleRangeMap,
+        tree: &BTree<RichtextTreeTrait>,
+    ) {
+        plan_work::add(1);
+        let prio = (style.lamport, style.peer);
+        match anchor_type {
+            // A start whose end is not in this version (an op-level
+            // frontier, loro-dev/loro#1165) applies to nothing; it still
+            // counts as an entity position.
+            AnchorType::Start if style_ranges.unclosed_start_leaf(style.id()).is_some() => return,
+            AnchorType::Start => {
+                self.started
+                    .entry(style.key.clone())
+                    .or_default()
+                    .insert(prio, style);
+            }
+            AnchorType::End => {
+                let ended_in_run = self
+                    .started
+                    .get_mut(&style.key)
+                    .and_then(|m| m.remove(&prio))
+                    .is_some();
+                if !ended_in_run {
+                    // It covered the left neighbour.
+                    self.closed_left.insert(style.id());
+                    if self
+                        .left_head
+                        .get(&style.key)
+                        .is_some_and(|head| same_style_op(head, style))
+                    {
+                        // Leaves keep only each key's winner
+                        // (`style-range-map.md`): find the next op of this
+                        // key covering the left neighbour that the run has
+                        // not closed.
+                        let key = StyleKey::Key(style.key.clone());
+                        let mut head = self.left_head.remove(&style.key).unwrap();
+                        while let Some(next) =
+                            style_ranges.highest_covering_below(&key, &head, self.left_index, tree)
+                        {
+                            plan_work::add(1);
+                            head = next;
+                            if !self.closed_left.contains(&head.id()) {
+                                self.left_head.insert(style.key.clone(), head);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.refresh(&style.key);
+    }
+}
+
 impl RichtextState {
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
         let cache = self.tree.root_cache();
@@ -1520,6 +1723,344 @@ impl RichtextState {
         };
         self.check_cache();
         result
+    }
+
+    /// Where a local text insert at `pos` goes, and the styles it must write
+    /// on the inserted text (loro-dev/loro#1240).
+    ///
+    /// The inserted text should take, for each key, what its two displayed
+    /// neighbours imply (see [`Self::desired_insert_styles`]), whatever style
+    /// anchors lie between them. Among the positions in that run of anchors,
+    /// this picks one whose covering styles resolve to exactly those values,
+    /// preferring the one closest to the legacy pick of `find_best_insert_pos`.
+    /// When none does (concurrent anchors in an unlucky order), it picks the
+    /// position with the fewest wrong keys and returns marks that fix them.
+    ///
+    /// `PosType::Entity` names an exact entity position and keeps the legacy
+    /// rule.
+    pub(crate) fn get_entity_index_for_local_text_insert(
+        &mut self,
+        pos: usize,
+        pos_type: PosType,
+    ) -> Result<(usize, Option<Cursor>, Vec<InsertStyleFix>), LoroError> {
+        if pos_type == PosType::Entity || !self.has_styles() || self.tree.is_empty() {
+            let (index, cursor) = self.get_entity_index_for_text_insert(pos, pos_type)?;
+            return Ok((index, cursor, Vec::new()));
+        }
+
+        self.check_cache();
+        let cached = self.try_get_cached_cursor(pos, pos_type).and_then(|c| {
+            let elem = self.tree.get_elem(c.leaf)?;
+            if !matches!(elem, RichtextStateChunk::Text { .. }) {
+                return None;
+            }
+            if c.offset == 0 {
+                // At the start of a text chunk: only safe when no anchor
+                // precedes it.
+                let after_anchor = self.tree.prev_elem(c).is_some_and(|prev| {
+                    matches!(
+                        self.tree.get_elem(prev.leaf),
+                        Some(RichtextStateChunk::Style { .. })
+                    )
+                });
+                return (!after_anchor).then_some((c, None));
+            }
+            if c.offset < elem.rle_len() {
+                return Some((c, None));
+            }
+            match self.tree.next_elem(c) {
+                Some(next)
+                    if matches!(
+                        self.tree.get_elem(next.leaf),
+                        Some(RichtextStateChunk::Style { .. })
+                    ) =>
+                {
+                    Some((c, Some(next)))
+                }
+                _ => Some((c, None)),
+            }
+        });
+
+        let (index, cursor, fixes) = match cached {
+            Some((c, None)) => {
+                let index = self.get_cache_entity_index().unwrap() + c.offset;
+                (index, Some(c), Vec::new())
+            }
+            Some((c, Some(first_anchor))) => {
+                let index = self.get_cache_entity_index().unwrap() + c.offset;
+                let (cursor, index, fixes) = self.plan_insert_in_anchor_run(first_anchor, index);
+                (index, Some(cursor), fixes)
+            }
+            None => {
+                let gap = match pos_type {
+                    PosType::Bytes => self.locate_insert_gap::<ByteQueryT>(pos),
+                    PosType::Unicode => self.locate_insert_gap::<UnicodeQueryT>(pos),
+                    PosType::Utf16 => self.locate_insert_gap::<Utf16QueryT>(pos),
+                    PosType::Event => self.locate_insert_gap::<EventIndexQueryT>(pos),
+                    PosType::Entity => unreachable!(),
+                };
+                match gap {
+                    InsertGap::Direct(cursor, index) => (index, cursor, Vec::new()),
+                    InsertGap::Anchors {
+                        first_anchor,
+                        entity_index,
+                    } => {
+                        let (cursor, index, fixes) =
+                            self.plan_insert_in_anchor_run(first_anchor, entity_index);
+                        (index, Some(cursor), fixes)
+                    }
+                }
+            }
+        };
+
+        if let Some(c) = cursor {
+            debug_assert_eq!(
+                self.get_index_from_cursor(c, PosType::Entity).unwrap(),
+                index
+            );
+            self.record_cache(c.leaf, index, PosType::Entity, c.offset, Some(index));
+        }
+        self.check_cache();
+        Ok((index, cursor, fixes))
+    }
+
+    /// The values a character inserted between `left` and `right` (the
+    /// displayed neighbours, empty at a text end) should have, per key:
+    ///
+    /// - the value both neighbours share;
+    /// - else the left neighbour's value if its style expands after;
+    /// - else the right neighbour's value if its style expands before;
+    /// - else nothing.
+    ///
+    /// The expand setting is the one of the style op the neighbour's value
+    /// comes from. An unmark leaves no value, so it never extends.
+    fn desired_insert_styles(left: &ResolvedStyles, right: &ResolvedStyles) -> ResolvedStyles {
+        let mut ans = FxHashMap::default();
+        for key in left.keys().chain(right.keys()) {
+            if ans.contains_key(key) {
+                continue;
+            }
+            let l = left.get(key);
+            let r = right.get(key);
+            let chosen = match (l, r) {
+                (Some(l), Some(r)) if l.value == r.value => Some(l),
+                _ => l
+                    .filter(|l| l.info.expand_after())
+                    .or_else(|| r.filter(|r| r.info.expand_before())),
+            };
+            if let Some(op) = chosen {
+                ans.insert(key.clone(), op.clone());
+            }
+        }
+        ans
+    }
+
+    /// See [`Self::get_entity_index_for_local_text_insert`]. `first_anchor`
+    /// is the first anchor of the run after the left neighbour (or at the
+    /// text start), at entity index `entity_index`.
+    ///
+    /// Gap `k` of the run is the position in front of its `k`-th anchor
+    /// (`n` = after the last one). A gap between the start and end anchor of
+    /// one style that both lie in the run is never chosen: that style covers
+    /// no displayed character, and typing into it would bring it back (and
+    /// make full and shallow-redacted replicas disagree,
+    /// `context/shallow-snapshot-style-redaction.md`). Gaps `0` and `n` are
+    /// never inside such a pair, so a candidate always exists.
+    ///
+    /// Cost: O(K + log N) when the legacy pick is gap 0 and the left
+    /// neighbour's styles are already the desired ones (typing at the end of
+    /// a style); O(n + K) when it is gap `n` and the right neighbour's styles
+    /// are; otherwise O(n log n + K) for a run of `n` anchors and `K` keys,
+    /// plus the Level B lookups for winners the run closes
+    /// (`StyleRangeMap::highest_covering_below`). Each lookup can scan every
+    /// lower-priority op of that key, so this last term depends on how many
+    /// ops of the key exist elsewhere, not on `n`.
+    fn plan_insert_in_anchor_run(
+        &self,
+        first_anchor: Cursor,
+        entity_index: usize,
+    ) -> (Cursor, usize, Vec<InsertStyleFix>) {
+        let style_ranges = self.style_ranges.as_ref().unwrap();
+        let left_styles: &Styles = if entity_index > 0 {
+            style_ranges.styles_at(entity_index - 1)
+        } else {
+            &EMPTY_STYLES
+        };
+        let left_resolved = resolve_styles(left_styles.values().map(|v| v.winner()));
+
+        // Fast path: the legacy pick is gap 0 (the first anchor stays after
+        // new text), and gap 0, covered by exactly the left neighbour's
+        // styles, already gives the desired values. Nothing can beat it, so
+        // the run need not be walked.
+        if let Some(RichtextStateChunk::Style { style, anchor_type }) =
+            self.tree.get_elem(first_anchor.leaf)
+        {
+            if insert_stays_before_anchor(style, *anchor_type) {
+                let right_resolved = match self.right_neighbour_after_anchors(first_anchor) {
+                    Some(right_index) => resolve_styles(
+                        style_ranges
+                            .styles_at(right_index)
+                            .values()
+                            .map(|v| v.winner()),
+                    ),
+                    None => FxHashMap::default(),
+                };
+                let desired = Self::desired_insert_styles(&left_resolved, &right_resolved);
+                plan_work::add(1);
+                if same_resolved_values(&left_resolved, &desired) {
+                    return (first_anchor, entity_index, Vec::new());
+                }
+            }
+        }
+
+        let mut anchors: Vec<(&Arc<StyleOp>, AnchorType, Cursor)> = Vec::new();
+        let mut iter = Some(first_anchor);
+        let mut has_right = false;
+        while let Some(c) = iter {
+            match self.tree.get_elem(c.leaf) {
+                Some(RichtextStateChunk::Style { style, anchor_type }) => {
+                    anchors.push((style, *anchor_type, c));
+                    iter = self.tree.next_elem(c);
+                }
+                Some(RichtextStateChunk::Text(_)) => {
+                    has_right = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+        let n = anchors.len();
+        debug_assert!(n > 0);
+        plan_work::add(n);
+        let position_cursor = |k: usize| -> Cursor {
+            if k < n {
+                anchors[k].2
+            } else {
+                iter.unwrap_or_else(|| self.tree.end_cursor().unwrap())
+            }
+        };
+
+        // The pick of `find_best_insert_pos`, used to break ties.
+        let legacy = anchors
+            .iter()
+            .position(|(s, t, _)| insert_stays_before_anchor(s, *t))
+            .unwrap_or(n);
+
+        // Gaps inside a pair whose two anchors are both in the run, by a
+        // difference array over the gaps.
+        let mut inside_pair = vec![false; n + 1];
+        {
+            let mut start_at: FxHashMap<ID, usize> = FxHashMap::default();
+            let mut diff = vec![0i32; n + 2];
+            for (i, (style, anchor_type, _)) in anchors.iter().enumerate() {
+                match anchor_type {
+                    AnchorType::Start => {
+                        start_at.insert(style.id(), i);
+                    }
+                    AnchorType::End => {
+                        if let Some(&j) = start_at.get(&style.id()) {
+                            diff[j + 1] += 1;
+                            diff[i + 1] -= 1;
+                        }
+                    }
+                }
+            }
+            let mut depth = 0;
+            for (gap, inside) in inside_pair.iter_mut().enumerate() {
+                depth += diff[gap];
+                *inside = depth > 0;
+            }
+        }
+
+        let right_resolved = if has_right {
+            resolve_styles(
+                style_ranges
+                    .styles_at(entity_index + n)
+                    .values()
+                    .map(|v| v.winner()),
+            )
+        } else {
+            FxHashMap::default()
+        };
+        let desired = Self::desired_insert_styles(&left_resolved, &right_resolved);
+
+        // The mirror of the fast path above: gap `n` is covered by exactly the
+        // right neighbour's styles (every style covering it ends after the
+        // run). If that is the legacy pick and already gives the desired
+        // values, nothing beats it, and the Level B lookups of the full walk
+        // (which can scan many ops of a key far away) are skipped.
+        if legacy == n && same_resolved_values(&right_resolved, &desired) {
+            return (position_cursor(n), entity_index + n, Vec::new());
+        }
+
+        let new_cover = || GapCover::new(left_styles, &desired, entity_index);
+        let mut cover = new_cover();
+        let mut best: Option<(usize, usize, usize)> = None;
+        for k in 0..=n {
+            if k > 0 {
+                let (style, anchor_type, _) = anchors[k - 1];
+                cover.cross(style, anchor_type, style_ranges, &self.tree);
+            }
+            if inside_pair[k] {
+                continue;
+            }
+            let wrong = cover.wrong.len();
+            let distance = k.abs_diff(legacy);
+            if best.is_none_or(|(_, w, d)| (wrong, distance) < (w, d)) {
+                best = Some((k, wrong, distance));
+            }
+        }
+
+        let (k, wrong, _) = best.unwrap();
+        let mut fixes = Vec::with_capacity(wrong);
+        if wrong > 0 {
+            // Replay up to `k` to know which keys are wrong there.
+            let mut cover = new_cover();
+            for (style, anchor_type, _) in &anchors[..k] {
+                cover.cross(style, *anchor_type, style_ranges, &self.tree);
+            }
+            for key in cover.wrong.iter() {
+                match desired.get(key) {
+                    Some(op) => fixes.push(InsertStyleFix {
+                        key: key.clone(),
+                        value: op.value.clone(),
+                        info: op.info,
+                    }),
+                    None => {
+                        let info = cover.winner(key).unwrap().info.to_delete();
+                        fixes.push(InsertStyleFix {
+                            key: key.clone(),
+                            value: LoroValue::Null,
+                            info,
+                        });
+                    }
+                }
+            }
+            // Deterministic op order.
+            fixes.sort_by(|a, b| a.key.cmp(&b.key));
+        }
+
+        (position_cursor(k), entity_index + k, fixes)
+    }
+
+    /// The entity index of the first text element after the run of anchors
+    /// that starts at `first_anchor`, or `None` at the text end. One tree
+    /// query by Unicode index: anchors have Unicode length 0, so the query
+    /// lands on the right neighbour.
+    fn right_neighbour_after_anchors(&self, first_anchor: Cursor) -> Option<usize> {
+        type Query = IndexQueryWithEntityIndex<UnicodeQueryT, RichtextTreeTrait>;
+        let unicode = tree_index_from_cursor(&self.tree, first_anchor, PosType::Unicode);
+        if unicode >= self.len_unicode() {
+            return None;
+        }
+        let (q, f) = self.tree.query_with_finder_return::<Query>(&unicode);
+        let q = q.unwrap();
+        debug_assert!(matches!(
+            self.tree.get_elem(q.leaf()),
+            Some(RichtextStateChunk::Text(_))
+        ));
+        debug_assert_eq!(q.cursor.offset, 0);
+        Some(f.entity_index() + q.cursor.offset)
     }
 
     /// Whether the anchor rules of `find_best_insert_pos` could put an insert
@@ -1972,6 +2513,57 @@ impl RichtextState {
         }
 
         (Some(iter), entity_index)
+    }
+
+    /// Where text inserted at `pos` (in `Q` units) may go: directly at a
+    /// cursor when no style anchor is there, or anywhere in the run of anchors
+    /// that starts at `first_anchor` (at `entity_index`). Same lookup as
+    /// [`Self::find_best_insert_pos`], without choosing a gap.
+    fn locate_insert_gap<Q: QueryByLen<RichtextTreeTrait>>(&self, pos: usize) -> InsertGap {
+        type Query<Q> = IndexQueryWithEntityIndex<Q, RichtextTreeTrait>;
+        if self.tree.is_empty() {
+            return InsertGap::Direct(None, 0);
+        }
+
+        if pos == 0 {
+            let first = self.tree.start_cursor().unwrap();
+            let elem = self.tree.get_elem(first.leaf).unwrap();
+            if matches!(elem, RichtextStateChunk::Text { .. }) || Q::get_elem_len(elem) != 0 {
+                return InsertGap::Direct(Some(first), 0);
+            }
+            return InsertGap::Anchors {
+                first_anchor: first,
+                entity_index: 0,
+            };
+        }
+
+        // The query prefers right when there are empty elements (style
+        // anchors), so the nodes between (pos-1) and pos are all anchors.
+        let (q, f) = self.tree.query_with_finder_return::<Query<Q>>(&(pos - 1));
+        let q = q.unwrap();
+        let entity_index = f.entity_index() + 1;
+        let elem = self.tree.get_elem(q.leaf()).unwrap();
+        let mut right = q.cursor;
+        right.offset += 1;
+        if elem.rle_len() > right.offset {
+            return InsertGap::Direct(Some(right), entity_index);
+        }
+        match self.tree.next_elem(q.cursor) {
+            None => InsertGap::Direct(self.tree.end_cursor(), entity_index),
+            Some(x) => {
+                if matches!(
+                    self.tree.get_elem(x.leaf),
+                    Some(RichtextStateChunk::Text { .. })
+                ) {
+                    InsertGap::Direct(Some(x), entity_index)
+                } else {
+                    InsertGap::Anchors {
+                        first_anchor: x,
+                        entity_index,
+                    }
+                }
+            }
+        }
     }
 
     fn get_entity_index_from_path(&self, right: generic_btree::Cursor) -> usize {

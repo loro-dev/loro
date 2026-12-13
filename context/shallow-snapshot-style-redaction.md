@@ -1,6 +1,6 @@
 # Shallow Snapshot Dead-Style Redaction
 
-Verified against code 2026-10-17
+Verified against code 2026-12-13
 
 Shallow snapshot export nulls out the values of rich-text style pairs that are
 "dead" at the shallow root — pairs whose anchors no longer enclose any text.
@@ -34,12 +34,17 @@ a content-redaction mechanism).
    entity indexes and every style anchor counts as one element. Removing an
    anchor from the root state would shift the positions of every retained-tail
    and future op and corrupt replay.
-2. **Pairs with expand type `Both` are never redacted.** An empty both-expand
-   pair still captures future inserts (`find_best_insert_pos` walks past the
-   start anchor and stops before the end anchor), so its value is live data:
-   nulling it would make a shallow replica render differently from full-history
-   replicas — a convergence violation. For After/None/Before, insertion can
-   never land inside an empty pair, so the value is unobservable.
+2. **Pairs with expand type `Both` are never redacted.** An insert op whose
+   entity position lies inside an empty both-expand pair takes its style, so
+   its value is live data: nulling it would make a shallow replica render
+   differently from full-history replicas — a convergence violation. Since
+   loro-dev/loro#1240 local typing follows the displayed neighbours and no
+   longer lands inside such a pair, but clients before that fix do
+   (`find_best_insert_pos` walks past the start anchor and stops before the end
+   anchor), and their ops must render the same everywhere
+   (`shallow_snapshot_keeps_live_both_expand_style_value` forges one). For
+   After/None/Before, insertion can never land inside an empty pair, so the
+   value is unobservable.
 3. **Why "dead at the root" is permanent.** The only way text can appear inside
    an empty non-both pair is an insert concurrent with the range deletion. Such
    an op has deps before the shallow root and every import path rejects it via
@@ -55,11 +60,14 @@ a content-redaction mechanism).
 5. **Null-valued anchors are a pre-existing state shape.** Unmark creates them,
    decode accepts them, and the insert-position logic handles them
    (a null/false-valued start anchor blocks insertion before it), so the
-   redacted state needs no decode-side changes. Side effect: on a redacted
-   replica a local insert next to a dead expand-before pair lands before the
-   start anchor instead of after the end anchor. Both positions are the same
-   text position and ops carry absolute entity positions, so replicas still
-   converge.
+   redacted state needs no decode-side changes. Local text inserts never go
+   between the two anchors of a pair that lie in the same anchor run
+   (`plan_insert_in_anchor_run`, loro-dev/loro#1240), so a dead pair's value
+   (redacted or not) never reaches typed text. Before that rule, typing into
+   such a gap showed the value on a full replica and nothing on a redacted
+   one. The legacy tie-break may still pick another gap on a redacted replica
+   (a null start anchor stops its scan); any gap outside the pair resolves the
+   same styles on both, so replicas converge.
 6. **Redaction runs after `remove_same`.** A latest-state entry that was
    byte-identical to the root entry dedups away and resolves to the root's
    redacted version on import, which matches what whitelist redaction would

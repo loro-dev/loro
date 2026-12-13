@@ -2271,6 +2271,15 @@ impl LoroText {
         /// may read or mutate the document without re-entering internal state locks.
         pub fn iter(&self, callback: impl FnMut(&str) -> bool);
         /// Insert a string at the given unicode position.
+        ///
+        /// The new text takes, for each style key, what its two displayed
+        /// neighbours imply: the value both share, else the left one's if its
+        /// style expands after, else the right one's if it expands before,
+        /// else nothing. Hidden style anchors (removed, deleted or split
+        /// styles) do not change the result; when no position among them
+        /// gives exactly those styles, the insert also writes the mark or
+        /// unmark that does (loro-dev/loro#1240). The other `insert_*`
+        /// methods follow the same rule.
         pub fn insert(&self, pos: usize, s: &str) -> LoroResult<()> = insert_unicode;
         /// Insert a string at the given utf-8 position.
         pub fn insert_utf8(&self, pos: usize, s: &str) -> LoroResult<()>;

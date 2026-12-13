@@ -2032,15 +2032,54 @@ impl TextHandler {
                     return Err(out_of_bound(pos, len));
                 }
                 t.value.validate_boundary(pos, pos_type)?;
-                let (index, _) = t
+                let (index, _, style_fixes) = t
                     .value
-                    .get_entity_index_for_text_insert(pos, pos_type)
+                    .get_entity_index_for_local_text_insert(pos, pos_type)
                     .unwrap();
                 t.value.insert_at_entity_index(
                     index,
                     BytesSlice::from_bytes(s.as_bytes()),
                     IdFull::NONE_ID,
                 );
+                if !s.is_empty() && !style_fixes.is_empty() {
+                    // See `insert_with_txn_and_attr` (loro-dev/loro#1240).
+                    // Each mark adds anchors, so every fix resolves its
+                    // entity range again from the caller's position.
+                    let (unicode_len, utf16_len) = text_units(s);
+                    let len = match pos_type {
+                        PosType::Bytes => s.len(),
+                        PosType::Unicode => unicode_len,
+                        PosType::Utf16 => utf16_len,
+                        PosType::Event => event_len(s),
+                        PosType::Entity => unreachable!("entity inserts get no style fixes"),
+                    };
+                    for fix in style_fixes {
+                        let is_delete = fix.value.is_null();
+                        let Some(range) = Self::prepare_mark_params(
+                            &mut t.value,
+                            &fix.key,
+                            &fix.value,
+                            pos,
+                            pos + len,
+                            pos_type,
+                            is_delete,
+                        )?
+                        else {
+                            continue;
+                        };
+                        t.value.mark_with_entity_index(
+                            range.entity,
+                            Arc::new(StyleOp {
+                                lamport: 0,
+                                peer: 0,
+                                cnt: 0,
+                                key: fix.key,
+                                value: fix.value,
+                                info: fix.info,
+                            }),
+                        );
+                    }
+                }
                 Ok(())
             }
             MaybeDetached::Attached(a) => {
@@ -2141,7 +2180,7 @@ impl TextHandler {
         }
 
         let inner = self.inner.try_attached_state()?;
-        let (entity_index, event_index, styles) = inner.with_state(|state| {
+        let (entity_index, event_index, styles, style_fixes) = inner.with_state(|state| {
             let state = state.as_richtext_state_mut().unwrap();
             #[cfg(feature = "low-memory")]
             if attr.is_none_or(|a| a.is_empty()) {
@@ -2153,7 +2192,7 @@ impl TextHandler {
                     let (entity, event) = p
                         .edit_position(pos, pos_type)
                         .ok_or_else(|| text_boundary_error(pos, pos_type))?;
-                    return Ok((entity, event, StyleMeta::default()));
+                    return Ok((entity, event, StyleMeta::default(), Vec::new()));
                 }
             }
             let rt = state.inner_mut();
@@ -2177,16 +2216,16 @@ impl TextHandler {
                 // Without anchors or surrogate pairs the event offset already
                 // is the entity offset. Let the insertion locate its leaf once.
                 if rt.len_event() == rt.len_unicode() {
-                    return Ok((pos, pos, StyleMeta::default()));
+                    return Ok((pos, pos, StyleMeta::default(), Vec::new()));
                 }
                 let (entity_index, _) = rt
                     .get_entity_index_for_text_insert(pos, pos_type)
                     .map_err(|_| LoroError::UTF16InUnicodeCodePoint { pos })?;
-                return Ok((entity_index, pos, StyleMeta::default()));
+                return Ok((entity_index, pos, StyleMeta::default(), Vec::new()));
             }
 
-            let (entity_index, cursor) = rt
-                .get_entity_index_for_text_insert(pos, pos_type)
+            let (entity_index, cursor, style_fixes) = rt
+                .get_entity_index_for_local_text_insert(pos, pos_type)
                 .map_err(|_| text_boundary_error(pos, pos_type))?;
             let event_index = if let Some(cursor) = cursor {
                 if pos_type == PosType::Event {
@@ -2207,7 +2246,7 @@ impl TextHandler {
                 0
             };
             let styles = rt.get_styles_at_entity_index_for_insert(entity_index);
-            Ok((entity_index, event_index, styles))
+            Ok((entity_index, event_index, styles, style_fixes))
         })?;
 
         let mut override_styles = Vec::new();
@@ -2257,6 +2296,32 @@ impl TextHandler {
             },
             &inner.doc,
         )?;
+
+        // No position among the style anchors gives the new text the styles
+        // its displayed neighbours imply (loro-dev/loro#1240). With `attr`,
+        // the caller's overrides already set every key.
+        if attr.is_none() && !style_fixes.is_empty() {
+            let len = match pos_type {
+                PosType::Bytes => s.len(),
+                PosType::Unicode => unicode_len,
+                PosType::Utf16 => utf16_len,
+                PosType::Event => event_len,
+                PosType::Entity => unreachable!("entity inserts get no style fixes"),
+            };
+            // Each mark adds anchors, so every fix resolves its entity range
+            // again from `pos` (`prepare_mark_params`).
+            for fix in style_fixes {
+                self.mark_with_txn_and_flag(
+                    txn,
+                    pos,
+                    pos + len,
+                    fix.key,
+                    fix.value,
+                    pos_type,
+                    Some(fix.info),
+                )?;
+            }
+        }
 
         Ok(override_styles)
     }
@@ -2470,6 +2535,22 @@ impl TextHandler {
         value: LoroValue,
         pos_type: PosType,
     ) -> LoroResult<()> {
+        self.mark_with_txn_and_flag(txn, start, end, key, value, pos_type, None)
+    }
+
+    /// [`Self::mark_with_txn`] with the expand flag given instead of read from
+    /// the style config when `flag` is `Some`.
+    #[allow(clippy::too_many_arguments)]
+    fn mark_with_txn_and_flag(
+        &self,
+        txn: &mut Transaction,
+        start: usize,
+        end: usize,
+        key: impl Into<InternalString>,
+        value: LoroValue,
+        pos_type: PosType,
+        flag: Option<TextStyleInfoFlag>,
+    ) -> LoroResult<()> {
         let is_delete = Self::validate_mark_args(start, end, &value)?;
         let inner = self.inner.try_attached_state()?;
         let key: InternalString = key.into();
@@ -2484,7 +2565,9 @@ impl TextHandler {
         };
 
         let style_config = doc_state.config.text_style_config.read();
-        let flag = if is_delete {
+        let flag = if let Some(flag) = flag {
+            flag
+        } else if is_delete {
             style_config
                 .get_style_flag_for_unmark(&key)
                 .ok_or_else(|| LoroError::StyleConfigMissing(key.clone()))?
