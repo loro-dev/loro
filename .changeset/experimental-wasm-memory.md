@@ -4,7 +4,7 @@
 
 Use compact plain text pages, smaller transaction buffers and segmented snapshot output in the standard WASM package. Single-threaded WASM reads snapshots of at least 4 MiB in blocks from a private JS buffer. Use `LoroDoc.fromSnapshotPaged(bytes, true)` to transfer a dedicated buffer, or keep using `fromSnapshot(bytes)` to retain ownership.
 
-Repeated large document and container reads can now reuse private JS templates automatically. This trades JS memory and setup time for faster repeated reads. Each result remains independently mutable. Use `setJsonCacheEnabled(false)` to disable caching on a handle. The experimental Node document pool for keeping inactive documents in a local temporary file remains opt-in.
+Repeated large document and container reads can now reuse private JS templates automatically. This trades JS memory and setup time for faster repeated reads. Each result remains independently mutable. Use `setJsonCacheEnabled(false)` to disable caching on a handle. The experimental Node document pool for keeping inactive documents in a local temporary file remains opt-in. Pooled root reads keep the document resident until nested callbacks return or throw.
 
 Stream cold history when building indexes, checking out old versions or merging concurrent updates. Resolve recent concurrent map writes from a bounded range of history when possible. Keep newly encoded blocks of paged documents in private JS buffers and move cold state there after bursts of imports. Large string and binary map writes can start a new history block and use host storage even in a new document.
 

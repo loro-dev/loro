@@ -3,14 +3,13 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createDocPool } = require("../experimental/node-pool/pool.cjs");
 const { TemporaryStorage } = require("../experimental/node-pool/disk.cjs");
-const lib = require("loro-crdt/nodejs");
+const raw = require("loro-crdt/nodejs");
 const { createNodeDocPool } = require("loro-crdt/experimental/node-pool");
-const raw = lib;
 
 test("public constructor is scoped to its pool", (t) => {
   const pool = createNodeDocPool({ capacity: 8, largeImportBytes: 1 });
   t.after(() => pool.close());
-  assert.notEqual(pool.LoroDoc, lib.LoroDoc);
+  assert.notEqual(pool.LoroDoc, raw.LoroDoc);
   const a = new pool.LoroDoc(),
     b = new pool.LoroDoc();
   a.getText("body").insert(0, "👋");
@@ -25,15 +24,14 @@ test("public constructor is scoped to its pool", (t) => {
   assert.throws(() => createNodeDocPool({ capacity: 0 }), RangeError);
 });
 
-function setup(t, capacity = 1, Storage = TemporaryStorage) {
-  const storage = new Storage();
-  const pool = createDocPool(lib, storage, { capacity });
+function setup(t, capacity = 1) {
+  const pool = createNodeDocPool({ capacity });
   t.after(() => pool.close());
-  return { pool, storage, Doc: pool.LoroDoc };
+  return { pool, Doc: pool.LoroDoc };
 }
 
 test("keep peers, callbacks and original handles through repeated eviction", (t) => {
-  const { pool, Doc, storage } = setup(t);
+  const { pool, Doc } = setup(t);
   const d = new Doc(),
     other = new Doc(),
     list = d.getList("stuff"),
@@ -71,7 +69,8 @@ test("keep peers, callbacks and original handles through repeated eviction", (t)
     assert.deepEqual(d.toJSON(), target.toJSON());
   }
   assert.equal(pool.stats.high, 1);
-  assert.ok(storage.stats.fileBytes < storage.stats.writtenBytes / 3);
+  const { fileBytes, writtenBytes } = pool.stats.storage;
+  assert.ok(fileBytes < writtenBytes / 3);
   cur.free();
   d.park();
   off();
@@ -87,7 +86,7 @@ test("keep peers, callbacks and original handles through repeated eviction", (t)
 
 test("pending import is kept until missing dependencies arrive", (t) => {
   const { Doc, pool } = setup(t);
-  const source = new lib.LoroDoc(),
+  const source = new raw.LoroDoc(),
     u = [];
   const stop = source.subscribeLocalUpdates((x) => u.push(x));
   const text = source.getText("body");
@@ -135,10 +134,11 @@ test("uncommitted writes and native leases are never evicted", (t) => {
   assert.equal(pool.active, 1);
 });
 
-test("full disk, failed reads or bad checksums preserve the last good state", (t) => {
+// Exercise real file IO and WASM. Only the two failure cases replace storage.
+function setupFaults(t, largeImportBytes) {
   class Faulty extends TemporaryStorage {
     put(data) {
-      if (this.full) throw new Error("full");
+      if (this.full) throw new Error("storage full");
       return super.put(data);
     }
     get(record) {
@@ -148,7 +148,14 @@ test("full disk, failed reads or bad checksums preserve the last good state", (t
       return x;
     }
   }
-  const { storage, Doc } = setup(t, 1, Faulty);
+  const storage = new Faulty();
+  const pool = createDocPool(storage, { capacity: 1, largeImportBytes });
+  t.after(() => pool.close());
+  return { storage, Doc: pool.LoroDoc };
+}
+
+test("full disk, failed reads or bad checksums preserve the last good state", (t) => {
+  const { storage, Doc } = setupFaults(t);
   const a = new Doc(),
     b = new Doc();
   a.getMap("v").set("k", 1);
@@ -204,16 +211,8 @@ test("reuse only complete, current snapshots independently of caller-owned bytes
 });
 
 test("a failed snapshot cache write cannot lose a later edit or block export", (t) => {
-  class Faulty extends TemporaryStorage {
-    put(bytes) {
-      if (this.full) throw new Error("storage full");
-      return super.put(bytes);
-    }
-  }
-  const storage = new Faulty();
-  const pool = createDocPool(lib, storage, { capacity: 1, large: 1 });
-  t.after(() => pool.close());
-  const doc = new pool.LoroDoc();
+  const { storage, Doc } = setupFaults(t, 1);
+  const doc = new Doc();
   const text = doc.getText("body");
   text.insert(0, "first");
   doc.commit();
@@ -291,6 +290,32 @@ test("nested callbacks, cancellation and reentrant getters", (t) => {
   a.commit();
   assert.equal(map.get("k").test, 42);
   assert.equal(c.getText("t").toString(), "c");
+});
+
+test("a reentrant root read prevents eviction and releases the document on throw", (t) => {
+  const { Doc } = setup(t);
+  const doc = new Doc();
+  const map = doc.getMap("m");
+  // Binary values force the JS object builder. Reenter through its own-property write.
+  map.set("blob", new Uint8Array([7]));
+  doc.commit();
+  const define = Object.defineProperty;
+  let parked;
+  try {
+    Object.defineProperty = (obj, key, desc) => {
+      if (key === "blob") {
+        parked = doc.park();
+        throw new Error("interrupted read");
+      }
+      return define(obj, key, desc);
+    };
+    assert.throws(() => map.toJSON(), /interrupted read/);
+  } finally {
+    Object.defineProperty = define;
+  }
+  assert.equal(parked, false);
+  assert.ok(doc.park());
+  assert.deepEqual(map.toJSON().blob, new Uint8Array([7]));
 });
 
 test("callbacks receiving multiple peers survive fresh loads", (t) => {

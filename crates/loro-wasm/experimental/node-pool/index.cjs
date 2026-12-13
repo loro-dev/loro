@@ -1,5 +1,4 @@
 "use strict";
-const loro = require("../../nodejs/index.js");
 const { createDocPool } = require("./pool.cjs");
 const { TemporaryStorage } = require("./disk.cjs");
 
@@ -7,7 +6,7 @@ const { TemporaryStorage } = require("./disk.cjs");
 function createNodeDocPool({ capacity, largeImportBytes, dir } = {}) {
   const storage = new TemporaryStorage(dir);
   try {
-    return createDocPool(loro, storage, { capacity, large: largeImportBytes });
+    return createDocPool(storage, { capacity, largeImportBytes });
   } catch (error) {
     storage.close();
     throw error;
