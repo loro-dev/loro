@@ -2649,6 +2649,21 @@ impl DocState {
             .collect()
     }
 
+    /// Top-level (non-mergeable) root containers that currently have a store
+    /// entry. Uses a root-only key scan (`load_root_containers`), so lazily
+    /// imported docs stay lazy.
+    pub(crate) fn existing_top_level_roots(&mut self) -> Vec<ContainerIdx> {
+        let flag = self.store.load_root_containers();
+        self.arena
+            .top_level_root_containers(flag)
+            .into_iter()
+            .filter(|idx| {
+                let id = self.arena.get_container_id(*idx).unwrap();
+                self.store.contains_id(&id)
+            })
+            .collect()
+    }
+
     fn get_all_alive_container_indices_from_roots(
         &mut self,
         roots: &[ContainerIdx],

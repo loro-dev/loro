@@ -439,15 +439,22 @@ pub(crate) fn export_shallow_snapshot_inner(
                 // at-root content even with the set mirrored.)
                 *root_state.config.deleted_root_containers.lock() =
                     doc.config().deleted_root_containers.lock().clone();
-                // Root containers exist on the live doc once they are accessed,
-                // even when they have no ops; the replay doc cannot know about
-                // those. Mirror the live store's root entries so the exported root
-                // state ships the same empty root containers the checkout path
-                // would. `existing_retention_roots` is a root-only key scan — a
-                // full `load_all` here would defeat lazily imported docs.
+                // Top-level root containers exist on the live doc once they are
+                // accessed, even when they have no ops; the replay doc cannot
+                // know about those. Mirror only the live store's top-level root
+                // entries so the exported root state ships the same empty roots
+                // the checkout path would. Mergeable containers are excluded:
+                // any mergeable child that existed at the root is already
+                // present from `pre_root_updates` (or reached via its parent's
+                // marker during `capture_alive_state`), whereas a mergeable
+                // child created after the root under a post-root parent has no
+                // known parent in `root_doc` and would panic in
+                // `ContainerWrapper::new`. `existing_top_level_roots` is a
+                // root-only key scan — a full `load_all` here would defeat
+                // lazily imported docs.
                 {
                     let mut live_state = doc.app_state().lock();
-                    for idx in live_state.existing_retention_roots() {
+                    for idx in live_state.existing_top_level_roots() {
                         let cid = live_state.arena.get_container_id(idx).unwrap();
                         root_state.store.ensure_container(&cid);
                     }
@@ -1736,6 +1743,210 @@ mod tests {
                 }
                 let again = import_doc(&bytes);
                 assert_eq!(again.get_deep_value(), imported, "{case}");
+            }
+        }
+    }
+
+    /// Regression test for loro-dev/loro#1361 (Section D):
+    /// In the forward-replay branch (`ops_num >= MIN_RETAINED_OPS_FOR_FORWARD_ROOT_STATE`),
+    /// mirroring mergeable containers into `root_doc` panicked with
+    /// `InternalError: a container gets state only once its parent is known`
+    /// whenever a mergeable child was created after the shallow root under a
+    /// parent container that did not exist at the root.
+    #[test]
+    fn forward_replay_shallow_export_with_post_root_mergeable_children() {
+        use crate::handler::{MapHandler, TextHandler, TreeHandler};
+        use crate::state::TreeParentId;
+
+        enum Case {
+            // #1361 Section D controls:
+            MergeableMapUnderPostRootTreeNode,
+            MergeableMapUnderPreRootTreeNode,
+            PlainValueUnderPostRootTreeNode,
+            // Nested mergeable chain under a post-root tree node:
+            NestedMergeableChainUnderPostRootTreeNode,
+            // Post-root normal parents of other container types:
+            MergeableUnderPostRootMapChild,
+            MergeableUnderPostRootListChild,
+            MergeableUnderPostRootMovableListChild,
+        }
+
+        let cases = [
+            (
+                "post-root tree node + mergeable map",
+                Case::MergeableMapUnderPostRootTreeNode,
+            ),
+            (
+                "pre-root tree node + mergeable map",
+                Case::MergeableMapUnderPreRootTreeNode,
+            ),
+            (
+                "post-root tree node + plain value",
+                Case::PlainValueUnderPostRootTreeNode,
+            ),
+            (
+                "post-root tree node + nested mergeable chain",
+                Case::NestedMergeableChainUnderPostRootTreeNode,
+            ),
+            (
+                "post-root map child + mergeable chain",
+                Case::MergeableUnderPostRootMapChild,
+            ),
+            (
+                "post-root list child + mergeable child",
+                Case::MergeableUnderPostRootListChild,
+            ),
+            (
+                "post-root movable-list child + mergeable child",
+                Case::MergeableUnderPostRootMovableListChild,
+            ),
+        ];
+
+        // Cover:
+        // - below threshold (checkout path): 8 ops (< 16)
+        // - forward-replay without overlay: 20 ops (>= 16, <= 256)
+        // - forward-replay with overlay: 300 ops (> 256)
+        for tail_ops in [8usize, MIN_RETAINED_OPS_FOR_FORWARD_ROOT_STATE + 4, 300] {
+            for (name, case) in &cases {
+                let doc = LoroDoc::new_auto_commit();
+                doc.set_peer_id(1).unwrap();
+
+                let tree: TreeHandler = doc.get_tree("t");
+                let existing_node = tree.create(TreeParentId::Root).unwrap();
+                tree.get_meta(existing_node)
+                    .unwrap()
+                    .insert("name", "a")
+                    .unwrap();
+                // Pre-root hidden mergeable state must still survive shallow export.
+                let pre_hidden = doc
+                    .get_map("pre_root")
+                    .ensure_mergeable_map("hidden")
+                    .unwrap();
+                pre_hidden.insert("kept", 42i64).unwrap();
+                doc.get_map("pre_root").delete("hidden").unwrap();
+                doc.commit_then_renew();
+
+                let root = doc.oplog_frontiers();
+
+                match case {
+                    Case::MergeableMapUnderPostRootTreeNode => {
+                        let node = tree.create(TreeParentId::Root).unwrap();
+                        let props = tree
+                            .get_meta(node)
+                            .unwrap()
+                            .ensure_mergeable_map("props")
+                            .unwrap();
+                        props.insert("w", 1i64).unwrap();
+                    }
+                    Case::MergeableMapUnderPreRootTreeNode => {
+                        let props = tree
+                            .get_meta(existing_node)
+                            .unwrap()
+                            .ensure_mergeable_map("props")
+                            .unwrap();
+                        props.insert("w", 1i64).unwrap();
+                    }
+                    Case::PlainValueUnderPostRootTreeNode => {
+                        let node = tree.create(TreeParentId::Root).unwrap();
+                        tree.get_meta(node).unwrap().insert("w", 1i64).unwrap();
+                    }
+                    Case::NestedMergeableChainUnderPostRootTreeNode => {
+                        let node = tree.create(TreeParentId::Root).unwrap();
+                        let lvl1 = tree
+                            .get_meta(node)
+                            .unwrap()
+                            .ensure_mergeable_map("style")
+                            .unwrap();
+                        let lvl2 = lvl1.ensure_mergeable_map("fill").unwrap();
+                        lvl2.insert("opacity", 0.5f64).unwrap();
+                        let label: TextHandler = lvl2.ensure_mergeable_text("label").unwrap();
+                        label.insert(0, "ok", PosType::Unicode).unwrap();
+                    }
+                    Case::MergeableUnderPostRootMapChild => {
+                        let child_map = doc
+                            .get_map("parent_map")
+                            .insert_container("child", MapHandler::new_detached())
+                            .unwrap();
+                        let m = child_map
+                            .ensure_mergeable_map("m1")
+                            .unwrap()
+                            .ensure_mergeable_map("m2")
+                            .unwrap();
+                        m.insert("v", "nested").unwrap();
+                    }
+                    Case::MergeableUnderPostRootListChild => {
+                        let child_map = doc
+                            .get_list("parent_list")
+                            .insert_container(0, MapHandler::new_detached())
+                            .unwrap();
+                        let m = child_map.ensure_mergeable_map("props").unwrap();
+                        m.insert("k", 7i64).unwrap();
+                    }
+                    Case::MergeableUnderPostRootMovableListChild => {
+                        let child_map = doc
+                            .get_movable_list("parent_mlist")
+                            .insert_container(0, MapHandler::new_detached())
+                            .unwrap();
+                        let m = child_map.ensure_mergeable_map("props").unwrap();
+                        m.insert("k", 9i64).unwrap();
+                    }
+                }
+
+                let filler = doc.get_map("m");
+                for i in 0..tail_ops {
+                    filler.insert("k", i as i64).unwrap();
+                }
+                doc.commit_then_renew();
+
+                let expected_latest = doc.get_deep_value();
+                let bytes = doc
+                    .export(ExportMode::shallow_snapshot(&root))
+                    .unwrap_or_else(|e| panic!("{name} (tail={tail_ops}): export failed: {e:?}"));
+
+                // Source doc must remain usable and readable after export.
+                assert_eq!(
+                    doc.get_deep_value(),
+                    expected_latest,
+                    "{name} (tail={tail_ops}): source doc state corrupted"
+                );
+                doc.checkout(&root).unwrap();
+                let expected_at_root = doc.get_deep_value();
+                doc.checkout_to_latest();
+                doc.get_map("m").insert("after_export", true).unwrap();
+                doc.commit_then_renew();
+
+                // Exported shallow snapshot must import cleanly and preserve
+                // both latest state and at-root state (including pre-root hidden
+                // mergeable state).
+                let imported = import_doc(&bytes);
+                assert!(imported.is_shallow(), "{name} (tail={tail_ops})");
+                assert_eq!(
+                    imported.get_deep_value(),
+                    expected_latest,
+                    "{name} (tail={tail_ops}): imported latest mismatch"
+                );
+                imported.checkout(&root).unwrap();
+                assert_eq!(
+                    imported.get_deep_value(),
+                    expected_at_root,
+                    "{name} (tail={tail_ops}): imported at-root mismatch"
+                );
+                imported.checkout_to_latest();
+                assert_eq!(
+                    imported.get_deep_value(),
+                    expected_latest,
+                    "{name} (tail={tail_ops}): imported checkout_to_latest mismatch"
+                );
+                // Re-ensuring the pre-root hidden mergeable map recovers its preserved state.
+                let recovered = imported
+                    .get_map("pre_root")
+                    .ensure_mergeable_map("hidden")
+                    .unwrap();
+                assert_eq!(
+                    recovered.get_deep_value().as_map().unwrap().get("kept"),
+                    Some(&LoroValue::I64(42)),
+                    "{name} (tail={tail_ops}): pre-root hidden mergeable state lost"
+                );
             }
         }
     }
