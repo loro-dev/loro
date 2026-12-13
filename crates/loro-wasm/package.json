@@ -58,6 +58,10 @@
       "require": "./nodejs/index.js",
       "default": "./nodejs/index.js"
     },
+    "./experimental/node-pool": {
+      "types": "./experimental/node-pool/index.d.cts",
+      "node": "./experimental/node-pool/index.cjs"
+    },
     "./bundler/*": "./bundler/*",
     "./browser/*": "./browser/*",
     "./web/*": "./web/*",
@@ -71,6 +75,7 @@
     "./nodejs",
     "./web",
     "./base64",
+    "./experimental/node-pool",
     "CHANGELOG.md",
     "README.md",
     "LICENSE",
@@ -79,7 +84,7 @@
   "scripts": {
     "build-dev": "deno run -A ./scripts/build.ts dev && rollup -c && deno run -A ./scripts/post-rollup.ts && npm run test",
     "build-release": "deno run -A ./scripts/build.ts release && rollup -c && deno run -A ./scripts/post-rollup.ts && npm run test",
-    "test": "npm run test:declarations && node --no-experimental-require-module ./scripts/test-commonjs.cjs && node --expose-gc ./node_modules/vitest/vitest.mjs run && npx tsc --noEmit && cd ./deno_tests && deno test -A && cd ../bun_tests && bun test",
+    "test": "npm run test:declarations && node --no-experimental-require-module ./scripts/test-commonjs.cjs && node --test ./scripts/test-node-pool.cjs && node --expose-gc ./node_modules/vitest/vitest.mjs run && npx tsc --noEmit && cd ./deno_tests && deno test -A && cd ../bun_tests && bun test",
     "test:declarations": "tsc --project tests/declarations/tsconfig.json",
     "test:snapshot-memory": "node --expose-gc ./scripts/measure-snapshot-round-memory.cjs"
   },

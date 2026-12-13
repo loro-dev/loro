@@ -17,6 +17,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
 
 ## Context Index
 
+- Adaptive WASM storage, JSON reads and the experimental Node
+  document pool: [context/wasm-low-memory.md](context/wasm-low-memory.md).
 - Experimental hot-path allocation changes and their invariants:
   [context/hot-path-prototypes.md](context/hot-path-prototypes.md).
 

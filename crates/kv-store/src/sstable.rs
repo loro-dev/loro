@@ -275,6 +275,8 @@ impl BloomFilter {
 }
 
 pub(crate) struct SsTableBuilder {
+    #[cfg(feature = "low-memory")]
+    output: Option<Box<ExportSegments>>,
     block_builder: BlockBuilder,
     first_key: Bytes,
     last_key: Bytes,
@@ -286,7 +288,117 @@ pub(crate) struct SsTableBuilder {
     bloom_hashes: Option<Vec<u64>>,
 }
 
+/// For incremental export, preserve long runs of unchanged blocks as
+/// ranges of the immutable source. `data` only holds newly encoded bytes.
+#[cfg(feature = "low-memory")]
+#[derive(Debug)]
+struct ExportSegments {
+    source: crate::SnapshotSlice,
+    len: usize,
+    parts: Vec<crate::SnapshotSlice>,
+}
+
+#[cfg(feature = "low-memory")]
+impl ExportSegments {
+    fn flush(&mut self, data: &mut Vec<u8>) {
+        if !data.is_empty() {
+            self.len += data.len();
+            self.parts.push(Bytes::from(std::mem::take(data)).into());
+        }
+    }
+
+    fn extend(&mut self, range: std::ops::Range<usize>) {
+        let part = self.source.slice(range);
+        self.len += part.len();
+        if !self.parts.last_mut().is_some_and(|p| p.try_join(&part)) {
+            self.parts.push(part)
+        }
+    }
+}
+
 impl SsTableBuilder {
+    fn data_len(&self) -> usize {
+        #[cfg(feature = "low-memory")]
+        if let Some(out) = &self.output {
+            return out.len + self.data.len();
+        }
+        self.data.len()
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn start_segments(&mut self, source: crate::SnapshotSlice) {
+        self.output = Some(Box::new(ExportSegments {
+            source,
+            len: 0,
+            parts: vec![],
+        }));
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn finish_segments(mut self) -> Vec<crate::SnapshotSlice> {
+        if self.is_empty() {
+            return vec![];
+        }
+        self.complete_segments().0.parts
+    }
+
+    #[cfg(feature = "low-memory")]
+    fn complete_segments(&mut self) -> (Box<ExportSegments>, usize) {
+        self.finish_current_block();
+        let meta_offset = self.data_len() as u32;
+        BlockMeta::encode_meta(&self.meta, &mut self.data);
+        self.data.put_u32_le(meta_offset);
+        let mut output = self.output.take().unwrap();
+        output.flush(&mut self.data);
+        (output, meta_offset as usize)
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn finish_paged(
+        mut self,
+        write: crate::SnapshotWriter,
+        cache: SharedBlockCache,
+    ) -> SsTable {
+        let (output, meta_offset) = self.complete_segments();
+        let source = output.source.persist(output.parts, write);
+        let mut table = SsTable::from_parts(
+            SsTableBacking::External(source),
+            self.meta.into(),
+            meta_offset,
+            cache,
+            None,
+        );
+        // Only a completed build that strips tombstones can vouch for every
+        // ordinary block. Never infer this from externally supplied metadata.
+        table.small_blocks_are_live = !self.include_none;
+        table
+    }
+
+    #[cfg(feature = "low-memory")]
+    fn reuse_block(&mut self, table: &SsTable, idx: usize) -> bool {
+        if self.output.is_none() {
+            return false;
+        }
+        self.finish_current_block();
+        let meta = &table.meta[idx];
+        let offset = self.data_len();
+        let end = table
+            .meta
+            .get(idx + 1)
+            .map_or(table.meta_offset, |m| m.offset);
+        let output = self.output.as_mut().unwrap();
+        output.flush(&mut self.data);
+        output.extend(meta.offset..end);
+        self.meta.push(BlockMeta {
+            offset,
+            is_large: meta.is_large,
+            compression_type: meta.compression_type,
+            first_key: meta.first_key.clone(),
+            last_key: meta.last_key.clone(),
+        });
+        true
+    }
+
     pub fn new(block_size: usize, compression_type: CompressionType, include_none: bool) -> Self {
         Self::with_capacity(block_size, compression_type, include_none, 0)
     }
@@ -312,6 +424,8 @@ impl SsTableBuilder {
         data.put_u32_le(u32::from_le_bytes(MAGIC_BYTES));
         data.put_u8(CURRENT_SCHEMA_VERSION);
         Self {
+            #[cfg(feature = "low-memory")]
+            output: None,
             block_builder: BlockBuilder::new(block_size),
             first_key: Bytes::new(),
             last_key: Bytes::new(),
@@ -322,6 +436,11 @@ impl SsTableBuilder {
             include_none,
             bloom_hashes: None,
         }
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn reserve_bytes(&mut self, hint: usize) {
+        self.data.reserve_exact(hint)
     }
 
     pub fn add(&mut self, key: Bytes, value: Bytes) {
@@ -337,6 +456,41 @@ impl SsTableBuilder {
             hashes.push(BloomFilter::hash_key(&key));
         }
 
+        // A large block owns exactly one value. Reuse its Bytes until
+        // compression completes instead of first copying into BlockBuilder.
+        if cfg!(feature = "low-memory")
+            && (value.len() > self.block_size
+                || value.len() > crate::block::MAX_NORMAL_BLOCK_DATA_LEN)
+        {
+            self.finish_current_block();
+            // Isolate large frames. This lets compression use its output as
+            // scratch, and avoids growing a multi-megabyte Vec for the
+            // checksum or later small blocks.
+            #[cfg(feature = "low-memory")]
+            let separate = value.len() >= 256 * 1024;
+            #[cfg(feature = "low-memory")]
+            if separate {
+                if let Some(parts) = &mut self.output {
+                    parts.flush(&mut self.data);
+                }
+            }
+            self.first_key = key.clone();
+            self.add_new_block_inner(&Block::Large(crate::block::LargeValueBlock {
+                key,
+                value_bytes: value,
+                encoded_bytes: Default::default(),
+            }));
+            #[cfg(feature = "low-memory")]
+            if separate {
+                if let Some(parts) = &mut self.output {
+                    if self.data.capacity() - self.data.len() > 128 * 1024 {
+                        self.data.shrink_to_fit();
+                    }
+                    parts.flush(&mut self.data);
+                }
+            }
+            return;
+        }
         if self.first_key.is_empty() {
             self.first_key = key.clone();
         }
@@ -373,11 +527,36 @@ impl SsTableBuilder {
                 && meta.compression_type == CompressionType::None);
         // Large blocks carry a single non-empty entry and cannot be coalesced.
         if compression_compatible && meta.is_large {
+            #[cfg(feature = "low-memory")]
+            if self.reuse_block(table, block_idx) {
+                return;
+            }
             table.with_raw_block(block_idx, |raw| self.add_raw_block(meta, raw));
+            return;
+        }
+        // After the first paged merge the output has already filtered all
+        // tombstones. Re-reading those immutable ranges just to recheck them
+        // would decompress the whole small-key history on each later flush.
+        #[cfg(feature = "low-memory")]
+        if table.small_blocks_are_live
+            && compression_compatible
+            && self.reuse_block(table, block_idx)
+        {
             return;
         }
         table.with_raw_block(block_idx, |raw| {
             let block = table.decode_block_from_raw(block_idx, raw);
+            // An incremental export needn't pack every small block from the
+            // base. Repacking can otherwise copy most of a sparse document.
+            // Still strip tombstones whenever the result must omit them.
+            #[cfg(feature = "low-memory")]
+            if self.output.is_some()
+                && compression_compatible
+                && (self.include_none || !block.has_empty_value())
+                && self.reuse_block(table, block_idx)
+            {
+                return;
+            }
             if !self.should_repack_block(&block) && meta.compression_type == self.compression_type {
                 self.add_raw_block(meta, raw);
             } else {
@@ -422,7 +601,7 @@ impl SsTableBuilder {
 
     fn add_new_block_inner(&mut self, block: &Block) {
         assert!(self.block_builder.is_empty());
-        let offset = self.data.len();
+        let offset = self.data_len();
         let real_compression_type = block.encode(&mut self.data, self.compression_type);
         let is_large = block.is_large();
         // Detach boundary keys once per block so metadata never pins external buffers.
@@ -463,6 +642,9 @@ impl SsTableBuilder {
         let meta_offset = buf.len() as u32;
         BlockMeta::encode_meta(&self.meta, &mut buf);
         buf.put_u32_le(meta_offset);
+        if cfg!(feature = "low-memory") && buf.capacity() - buf.len() > 128 * 1024 {
+            buf.shrink_to_fit()
+        }
         let meta: Arc<[BlockMeta]> = Arc::from(self.meta);
         let bloom = self
             .bloom_hashes
@@ -627,6 +809,8 @@ impl quick_cache::Weighter<(u64, usize), Arc<Block>> for BlockDataWeighter {
 #[derive(Debug)]
 struct SharedBlockCacheInner {
     max_bytes: AtomicUsize,
+    #[cfg(feature = "low-memory")]
+    one_pass: bool,
     /// Wrapped in `Arc` so readers release the `RwLock` guard before running disk I/O
     /// (`SpillFile::read_slice`) or LZ4 decompression inside `quick_cache::get_or_insert_with`.
     cache: RwLock<Option<Arc<BlockCache>>>,
@@ -654,6 +838,8 @@ impl SharedBlockCache {
         Self {
             inner: Arc::new(SharedBlockCacheInner {
                 max_bytes: AtomicUsize::new(max_bytes),
+                #[cfg(feature = "low-memory")]
+                one_pass: false,
                 cache: RwLock::new(None),
                 has_explicit_max: AtomicBool::new(has_explicit_max),
                 has_parent: AtomicBool::new(false),
@@ -666,6 +852,16 @@ impl SharedBlockCache {
     /// When `max_bytes == 0`, block reads decode on demand without caching.
     pub fn new(max_bytes: usize) -> Self {
         Self::new_with_flag(max_bytes, true)
+    }
+
+    /// A short-lived cache for one consistent traversal of the state.
+    /// A large block has a single key, so keeping it would only evict
+    /// multi-key blocks that this traversal may need again.
+    #[cfg(feature = "low-memory")]
+    pub fn for_snapshot_read(max_bytes: usize) -> Self {
+        let mut cache = Self::new(max_bytes);
+        Arc::get_mut(&mut cache.inner).unwrap().one_pass = true;
+        cache
     }
 
     /// Creates a shared block cache with the default 4 MiB per-document budget.
@@ -849,6 +1045,25 @@ impl SharedBlockCache {
                     .get_or_insert_with(|| {
                         let max_blocks = (max_bytes / crate::MemKvStore::DEFAULT_BLOCK_SIZE).max(1);
                         let estimated_blocks = table_blocks_hint.clamp(1, max_blocks);
+                        #[cfg(feature = "low-memory")]
+                        if inner.one_pass {
+                            // Reuse is local to the current traversal. Reserving
+                            // most space for long-term frequency means even
+                            // consecutive reads can miss on the same block.
+                            let options = quick_cache::OptionsBuilder::new()
+                                .shards(1)
+                                .estimated_items_capacity(estimated_blocks)
+                                .weight_capacity(max_bytes as u64)
+                                .hot_allocation(0.05)
+                                .build()
+                                .unwrap();
+                            return Arc::new(BlockCache::with_options(
+                                options,
+                                BlockDataWeighter,
+                                quick_cache::DefaultHashBuilder::default(),
+                                quick_cache::sync::DefaultLifecycle::default(),
+                            ));
+                        }
                         Arc::new(BlockCache::with_weighter(
                             estimated_blocks,
                             max_bytes as u64,
@@ -965,6 +1180,8 @@ impl Drop for SpillFile {
 #[derive(Debug, Clone)]
 enum SsTableBacking {
     Memory(Bytes),
+    #[cfg(feature = "low-memory")]
+    External(crate::SnapshotSlice),
     #[cfg(not(target_arch = "wasm32"))]
     File(Arc<SpillFile>),
 }
@@ -977,6 +1194,8 @@ pub struct SsTable {
     pub(crate) meta: Arc<[BlockMeta]>,
     meta_bytes: usize,
     pub(crate) meta_offset: usize,
+    #[cfg(feature = "low-memory")]
+    small_blocks_are_live: bool,
     cache_scope: TableCacheScope,
     /// Optional in-memory Bloom filter (not serialized on wire) for fast negative
     /// point lookups on incremental L0/delta SSTables.
@@ -1016,6 +1235,8 @@ impl SsTable {
             meta,
             meta_bytes,
             meta_offset,
+            #[cfg(feature = "low-memory")]
+            small_blocks_are_live: false,
             cache_scope,
             bloom,
         }
@@ -1029,6 +1250,8 @@ impl SsTable {
             meta: self.meta.clone(),
             meta_bytes: self.meta_bytes,
             meta_offset: self.meta_offset,
+            #[cfg(feature = "low-memory")]
+            small_blocks_are_live: self.small_blocks_are_live,
             cache_scope: self.cache_scope.clone_with_cache(block_cache),
             bloom: self.bloom.clone(),
         }
@@ -1037,6 +1260,8 @@ impl SsTable {
     pub fn export_all(&self) -> Bytes {
         match &self.backing {
             SsTableBacking::Memory(data) => data.clone(),
+            #[cfg(feature = "low-memory")]
+            SsTableBacking::External(bytes) => bytes.load(0..bytes.len()),
             #[cfg(not(target_arch = "wasm32"))]
             SsTableBacking::File(file) => {
                 let bytes = Bytes::from(
@@ -1057,6 +1282,8 @@ impl SsTable {
     pub fn estimated_memory_bytes(&self) -> usize {
         let backing_bytes = match &self.backing {
             SsTableBacking::Memory(data) => data.len(),
+            #[cfg(feature = "low-memory")]
+            SsTableBacking::External(bytes) => bytes.len(),
             #[cfg(not(target_arch = "wasm32"))]
             SsTableBacking::File(_) => std::mem::size_of::<SpillFile>(),
         };
@@ -1074,6 +1301,8 @@ impl SsTable {
     pub fn spilled_disk_bytes(&self) -> usize {
         match &self.backing {
             SsTableBacking::Memory(_) => 0,
+            #[cfg(feature = "low-memory")]
+            SsTableBacking::External(_) => 0,
             #[cfg(not(target_arch = "wasm32"))]
             SsTableBacking::File(file) => file.len,
         }
@@ -1134,8 +1363,35 @@ impl SsTable {
         check_checksum: bool,
         block_cache: SharedBlockCache,
     ) -> LoroResult<Self> {
+        let (meta, meta_offset) = Self::parse_index(
+            bytes.len(),
+            &bytes[..bytes.len().min(5)],
+            |i| (&bytes[i..]).get_u32_le() as usize,
+            |range| bytes.slice(range),
+        )?;
+        if validate_blocks {
+            Self::validate_blocks(&meta, &bytes, meta_offset)?;
+        }
+        if check_checksum {
+            Self::check_block_checksum(&meta, &bytes, meta_offset)?;
+        }
+        Ok(Self::from_parts(
+            SsTableBacking::Memory(bytes),
+            meta,
+            meta_offset,
+            block_cache,
+            None,
+        ))
+    }
+
+    fn parse_index(
+        data_len: usize,
+        bytes: &[u8],
+        read_offset: impl FnOnce(usize) -> usize,
+        read_meta: impl FnOnce(std::ops::Range<usize>) -> Bytes,
+    ) -> LoroResult<(Arc<[BlockMeta]>, usize)> {
         // magic number + schema version + meta offset
-        if bytes.len() < SIZE_OF_U32 + SIZE_OF_U8 + SIZE_OF_U32 {
+        if data_len < SIZE_OF_U32 + SIZE_OF_U8 + SIZE_OF_U32 {
             return Err(LoroError::DecodeError("Invalid sstable bytes".into()));
         }
         let magic_number = u32::from_le_bytes((&bytes[..SIZE_OF_U32]).try_into().unwrap());
@@ -1154,25 +1410,63 @@ impl SsTable {
                 ))
             }
         }
-        let data_len = bytes.len();
-        let meta_offset = (&bytes[data_len - SIZE_OF_U32..]).get_u32_le() as usize;
+
+        let meta_offset = read_offset(data_len - SIZE_OF_U32);
         if meta_offset >= data_len - SIZE_OF_U32 {
             return Err(invalid_bytes());
         }
-        let raw_meta = bytes.slice(meta_offset..data_len - SIZE_OF_U32);
+        let raw_meta = read_meta(meta_offset..data_len - SIZE_OF_U32);
         let meta = BlockMeta::decode_meta(raw_meta)?;
         Self::validate_block_ranges(&meta, meta_offset)?;
-        if validate_blocks {
-            Self::validate_blocks(&meta, &bytes, meta_offset)?;
-        }
-        if check_checksum {
-            Self::check_block_checksum(&meta, &bytes, meta_offset)?;
+        Ok((meta, meta_offset))
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn from_snapshot_slice(
+        bytes: crate::SnapshotSlice,
+        cache: SharedBlockCache,
+    ) -> LoroResult<Self> {
+        let prefix = bytes.load(0..bytes.len().min(5));
+        let (meta, meta_offset) = Self::parse_index(
+            bytes.len(),
+            &prefix,
+            |i| bytes.read_u32_le(i) as usize,
+            |range| bytes.load(range),
+        )?;
+        // Check every inner checksum before installing the table, exactly
+        // like import_all_with(..., check_checksum=true). Very large blocks
+        // need not be allocated here, even if the snapshot is invalid.
+        let mut scratch = vec![0; bytes.len().min(256 * 1024)];
+        // Fetch whole adjacent blocks together. In WASM two host calls per
+        // small block (body and checksum) can dominate opening a snapshot.
+        // The index has already been checked for ordered, non-overlapping
+        // ranges. A block larger than the window still uses streaming XXH32.
+        let mut window = 0..0;
+        for (i, block) in meta.iter().enumerate() {
+            let start = block.offset;
+            let end = meta.get(i + 1).map_or(meta_offset, |m| m.offset);
+            let valid = if end - start > scratch.len() {
+                let body_end = end - SIZE_OF_U32;
+                bytes.checksum(start..body_end, XXH_SEED, &mut scratch)
+                    == bytes.read_u32_le(body_end)
+            } else {
+                if end > window.end {
+                    window = start..start.saturating_add(scratch.len()).min(meta_offset);
+                    bytes
+                        .slice(window.clone())
+                        .read_into(&mut scratch[..window.len()]);
+                }
+                block_checksum_ok(&scratch[start - window.start..end - window.start])
+            };
+            if !valid {
+                return Err(LoroError::DecodeChecksumMismatchError);
+            }
         }
         Ok(Self::from_parts(
-            SsTableBacking::Memory(bytes),
+            SsTableBacking::External(bytes),
             meta,
             meta_offset,
-            block_cache,
+            cache,
             None,
         ))
     }
@@ -1265,6 +1559,8 @@ impl SsTable {
             .map_or(self.meta_offset, |m| m.offset);
         match &self.backing {
             SsTableBacking::Memory(data) => f(&data[offset..offset_end]),
+            #[cfg(feature = "low-memory")]
+            SsTableBacking::External(bytes) => f(&bytes.load(offset..offset_end)),
             #[cfg(not(target_arch = "wasm32"))]
             SsTableBacking::File(file) => {
                 let raw = file
@@ -1290,12 +1586,38 @@ impl SsTable {
     }
 
     pub(crate) fn read_block(&self, block_idx: usize) -> Arc<Block> {
+        #[cfg(feature = "low-memory")]
+        if let SsTableBacking::External(bytes) = &self.backing {
+            let meta = &self.meta[block_idx];
+            if meta.is_large {
+                let end = self
+                    .meta
+                    .get(block_idx + 1)
+                    .map_or(self.meta_offset, |m| m.offset);
+                let payload = bytes.slice(meta.offset..end - SIZE_OF_U32);
+                let value = match meta.compression_type {
+                    CompressionType::None => Some(payload.load(0..payload.len())),
+                    CompressionType::LZ4 => crate::compress::large_external_value(&payload),
+                };
+                if let Some(value_bytes) = value {
+                    return Arc::new(Block::Large(crate::block::LargeValueBlock {
+                        value_bytes,
+                        encoded_bytes: Default::default(),
+                        key: meta.first_key.clone(),
+                    }));
+                }
+            }
+        }
         self.with_raw_block(block_idx, |raw| {
             Arc::new(self.decode_block_from_raw(block_idx, raw))
         })
     }
 
     pub(crate) fn read_block_cached(&self, block_idx: usize) -> Arc<Block> {
+        #[cfg(feature = "low-memory")]
+        if self.cache_scope.block_cache.inner.one_pass && self.meta[block_idx].is_large {
+            return self.read_block(block_idx);
+        }
         self.cache_scope
             .read_cached(block_idx, || self.read_block(block_idx))
     }
@@ -1453,9 +1775,27 @@ impl SsTable {
         })
     }
 
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn export_source(&self) -> Option<crate::SnapshotSlice> {
+        match &self.backing {
+            SsTableBacking::External(source) => Some(source.clone()),
+            SsTableBacking::Memory(data) if data.len() >= 8 * 1024 * 1024 => {
+                Some(data.clone().into())
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn is_external(&self) -> bool {
+        matches!(self.backing, SsTableBacking::External(_))
+    }
+
     pub fn data_size(&self) -> usize {
         match &self.backing {
             SsTableBacking::Memory(data) => data.len(),
+            #[cfg(feature = "low-memory")]
+            SsTableBacking::External(bytes) => bytes.len(),
             #[cfg(not(target_arch = "wasm32"))]
             SsTableBacking::File(file) => file.len,
         }

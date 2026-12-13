@@ -52,11 +52,24 @@ macro_rules! impl_wasm_container_common {
     (
         $ty:ident,
         handler = $handler:path,
+        $(read_cache = $cache_ty:ty,)?
         kind = $kind_str:literal => $kind_ty:ty,
         attached = $attached_ty:ty,
         subscribe = $sub_mode:ident
         $(, $extra:ident $(= $extra_ty:ty)? )* $(,)?
     ) => {
+        impl $ty {
+            pub(crate) fn from_handler(handler: $handler) -> Self {
+                Self {
+                    handler,
+                    $(
+                        #[cfg(feature = "low-memory")]
+                        read_cache: <$cache_ty>::default(),
+                    )?
+                }
+            }
+        }
+
         impl Default for $ty {
             fn default() -> Self {
                 Self::new()
@@ -68,9 +81,7 @@ macro_rules! impl_wasm_container_common {
             /// Create a new detached container (not attached to any LoroDoc).
             #[wasm_bindgen(constructor)]
             pub fn new() -> Self {
-                Self {
-                    handler: <$handler>::new_detached(),
-                }
+                Self::from_handler(<$handler>::new_detached())
             }
 
             pub fn kind(&self) -> $kind_ty {
@@ -145,7 +156,20 @@ macro_rules! impl_wasm_container_common {
             /// Get the JSON representation of the container, resolving child containers recursively.
             #[wasm_bindgen(js_name = "toJSON")]
             pub fn to_json(&self) -> crate::JsResult<wasm_bindgen::JsValue> {
-                crate::to_json::handler_to_json_js_value(&self.handler)
+                crate::to_json::handler_to_json_js_value(
+                    &self.handler,
+                    #[cfg(feature = "low-memory")]
+                    &self.read_cache,
+                )
+            }
+
+            /// Override automatic caching for this attached handle. Results are
+            /// independent. Disable or free the handle to drop its private cache.
+            /// The document and other handles have independent settings.
+            #[cfg(feature = "low-memory")]
+            #[wasm_bindgen(js_name = "setJsonCacheEnabled")]
+            pub fn set_json_cache_enabled(&self, enabled: bool) {
+                self.read_cache.set_enabled(enabled)
             }
 
             /// Get the shallow value of the container.
@@ -188,9 +212,7 @@ macro_rules! impl_doc_get_container {
                 pub fn $fn_name(&self, cid: &JsIntoContainerID) -> JsResult<$ret> {
                     let container_id =
                         resolve_typed_container_id(&self.doc, cid, ContainerType::$kind)?;
-                    Ok($ret {
-                        handler: self.doc.$inner_method(container_id),
-                    })
+                    Ok($ret::from_handler(self.doc.$inner_method(container_id)))
                 }
             )+
         }
@@ -208,7 +230,7 @@ macro_rules! impl_ensure_mergeable {
                 $(#[$meta])*
                 pub fn $fn_name(&self, key: &str) -> JsResult<$ret> {
                     let handler = self.handler.$fn_name(key)?;
-                    Ok($ret { handler })
+                    Ok($ret::from_handler(handler))
                 }
             )+
         }
@@ -235,6 +257,12 @@ macro_rules! delegate_wasm {
 }
 
 mod container_tree;
+#[cfg(all(
+    feature = "low-memory",
+    target_arch = "wasm32",
+    not(target_feature = "atomics")
+))]
+mod paged_snapshot;
 mod to_json;
 
 use bytes::Bytes;
@@ -258,7 +286,7 @@ use loro_internal::{
         Handler, ListHandler, MapHandler, TextHandler, TreeHandler, UpdateOptions, ValueOrHandler,
     },
     id::{Counter, PeerID, TreeID, ID},
-    loro::{CommitOptions, ExportMode},
+    loro::{BatchBlobSortKey, CommitOptions, ExportMode},
     loro_common::{check_root_container_name, IdSpanVector},
     memory::{DocMemoryStats, GlobalMemoryBudget, GlobalMemoryStats, MemoryBudget},
     reclaim_global_memory, set_global_memory_budget, try_reclaim_global_to_budget,
@@ -551,6 +579,8 @@ struct RootEventSubState {
 
 #[wasm_bindgen]
 pub struct LoroDoc {
+    #[cfg(feature = "low-memory")]
+    read_cache: to_json::ReadCache,
     doc: LoroDocInner,
     root_event_sub: Arc<Mutex<Option<RootEventSubState>>>,
 }
@@ -954,18 +984,14 @@ fn make_streaming_batch_loaders<'a, M>(
     doc: &'a LoroDocInner,
     array: &'a Array,
     len: usize,
-    mut decode_meta: impl FnMut(Result<Bytes, loro_internal::LoroError>) -> JsResult<M>,
-) -> JsResult<
-    Vec<(
-        M,
-        impl FnOnce() -> Result<Bytes, loro_internal::LoroError> + 'a,
-    )>,
-> {
+    mut on_key: impl FnMut(LoroResult<BatchBlobSortKey>) -> JsResult<M>,
+) -> JsResult<Vec<(M, impl FnOnce() -> LoroResult<Bytes> + 'a)>> {
+    let mut decode = BatchBlobSortKey::decoder();
     let mut blobs = Vec::with_capacity(len);
     for i in 0..len {
         let item = array.get(i as u32);
-        let meta = decode_meta(js_u8_to_bytes_checked(doc, &item))?;
-        blobs.push((meta, move || {
+        let key = on_key(js_u8_to_bytes_checked(doc, &item).and_then(&mut decode))?;
+        blobs.push((key, move || {
             js_u8_to_bytes_checked(doc, &array.get(i as u32))
         }));
     }
@@ -1484,16 +1510,22 @@ delegate_wasm!(LoroDoc {
     fn memory_stats(&self) -> JsResult<JsDocMemoryStats> => Ok(doc_memory_stats_to_js(&self.doc.memory_stats())?.into());
     /// Aggressively reclaim caches and demote cold container states, returning estimated freed bytes.
     #[wasm_bindgen(js_name = "reclaimMemory")]
-    fn reclaim_memory(&self) -> f64 => self.doc.reclaim_memory() as f64;
+    fn reclaim_memory(&self) -> f64 => {
+        self.forget_json();
+        self.doc.reclaim_memory() as f64
+    };
     /// Reclaim memory and throw `MemoryLimitExceededError` if usage still exceeds `maxDocBytes`.
     #[wasm_bindgen(js_name = "tryReclaimToBudget")]
-    fn try_reclaim_to_budget(&self) -> JsResult<JsDocMemoryStats> => Ok(doc_memory_stats_to_js(&self.doc.try_reclaim_to_budget()?)?.into());
+    fn try_reclaim_to_budget(&self) -> JsResult<JsDocMemoryStats> => {
+        self.forget_json();
+        Ok(doc_memory_stats_to_js(&self.doc.try_reclaim_to_budget()?)?.into())
+    };
     /// Get the shallow json format of the document state.
     #[wasm_bindgen(js_name = "getShallowValue")]
     fn get_shallow_value(&self) -> JsResult<JsLoroRootShallowValue> => Ok(JsValue::from(self.doc.get_value()).into());
     /// Get the json format of the entire document state.
     #[wasm_bindgen(js_name = "toJSON")]
-    fn to_json(&self) -> JsResult<JsValue> => to_json::doc_to_json_js_value(&self.doc);
+    fn to_json(&self) -> JsResult<JsValue> => self.read_json();
     /// Debug the size of the history
     #[wasm_bindgen(js_name = "debugHistory")]
     fn debug_history(&self) => {
@@ -1533,9 +1565,31 @@ fn clear_empty_root_sub(slot: &Mutex<Option<RootEventSubState>>) {
 }
 
 impl LoroDoc {
+    fn read_json(&self) -> JsResult<JsValue> {
+        to_json::to_json_js_value(
+            &self.doc,
+            None,
+            #[cfg(feature = "low-memory")]
+            &self.read_cache,
+        )
+    }
+
+    fn forget_json(&self) {
+        #[cfg(feature = "low-memory")]
+        self.read_cache.clear();
+    }
+
     fn from_inner(doc: LoroDocInner) -> Self {
+        #[cfg(all(
+            feature = "low-memory",
+            target_arch = "wasm32",
+            not(target_feature = "atomics")
+        ))]
+        doc.oplog().lock().set_history_writer(paged_snapshot::store);
         Self {
             doc,
+            #[cfg(feature = "low-memory")]
+            read_cache: Default::default(),
             root_event_sub: Arc::new(Mutex::new(None)),
         }
     }
@@ -1551,6 +1605,15 @@ impl LoroDoc {
         let doc = LoroDocInner::new();
         doc.start_auto_commit();
         Self::from_inner(doc)
+    }
+
+    /// Override automatic caching for repeated large document reads.
+    /// Each toJSON() result is still mutable and independent. Reclaiming
+    /// memory drops the cache. Pass false to prevent caching on this handle.
+    #[cfg(feature = "low-memory")]
+    #[wasm_bindgen(js_name = "setJsonCacheEnabled")]
+    pub fn set_json_cache_enabled(&self, enabled: bool) {
+        self.read_cache.set_enabled(enabled)
     }
 
     /// Set how many lazily loaded container values handler reads may cache.
@@ -1597,9 +1660,46 @@ impl LoroDoc {
     }
 
     /// Create a loro document from the snapshot.
+    #[cfg(not(all(
+        feature = "low-memory",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    )))]
     #[wasm_bindgen(js_name = "fromSnapshot")]
     pub fn from_snapshot(snapshot: Vec<u8>) -> JsResult<LoroDoc> {
         let doc = LoroDocInner::from_snapshot_bytes(Bytes::from(snapshot))?;
+        doc.start_auto_commit();
+        Ok(Self::from_inner(doc))
+    }
+
+    /// Create a Loro document from the snapshot. In single-threaded WASM,
+    /// compressed snapshots of 4 MiB or more use a private JS backing
+    /// buffer. Small snapshots keep the contiguous WASM fast path.
+    #[cfg(all(
+        feature = "low-memory",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    ))]
+    #[wasm_bindgen(js_name = "fromSnapshot")]
+    pub fn from_snapshot(snapshot: &Uint8Array) -> JsResult<LoroDoc> {
+        let doc = paged_snapshot::open_auto(snapshot)?;
+        doc.start_auto_commit();
+        Ok(Self::from_inner(doc))
+    }
+
+    /// Open a snapshot in a private, immutable JS byte buffer. Its index and
+    /// decoded blocks live in WASM. By default the input is copied.
+    /// Pass true only for a whole, transferable ArrayBuffer you own. This
+    /// detaches all views of the buffer, even if decoding subsequently fails.
+    /// Requires ArrayBuffer.prototype.transferToFixedLength for transfer.
+    #[cfg(all(
+        feature = "low-memory",
+        target_arch = "wasm32",
+        not(target_feature = "atomics")
+    ))]
+    #[wasm_bindgen(js_name = "fromSnapshotPaged")]
+    pub fn from_snapshot_paged(snapshot: &Uint8Array, transfer: Option<bool>) -> JsResult<LoroDoc> {
+        let doc = paged_snapshot::open_paged(snapshot, transfer.unwrap_or(false))?;
         doc.start_auto_commit();
         Ok(Self::from_inner(doc))
     }
@@ -1791,11 +1891,41 @@ impl LoroDoc {
         })
     }
 
+    #[cfg(not(feature = "low-memory"))]
     /// Export the document based on the specified ExportMode.
     pub fn export(&self, mode: JsExportMode) -> JsResult<Vec<u8>> {
         let export_mode = js_to_export_mode(mode)
             .map_err(|e| JsValue::from_str(&format!("Invalid export mode. Error: {:?}", e)))?;
         Ok(self.doc.export(export_mode)?)
+    }
+
+    #[cfg(feature = "low-memory")]
+    /// Export the document based on the specified ExportMode.
+    pub fn export(&self, mode: JsExportMode) -> JsResult<js_sys::Uint8Array> {
+        let export_mode = js_to_export_mode(mode)
+            .map_err(|e| JsValue::from_str(&format!("Invalid export mode. Error: {:?}", e)))?;
+        let parts = match export_mode {
+            ExportMode::Snapshot => self.doc.export_snapshot_parts(None)?,
+            ExportMode::ShallowSnapshot(f) => self.doc.export_snapshot_parts(Some(&f))?,
+            _ => {
+                return Ok(js_sys::Uint8Array::from(
+                    self.doc.export(export_mode)?.as_slice(),
+                ))
+            }
+        };
+        // Avoid a JS call and a subarray allocation for every header
+        // and section when the entire envelope fits in one WASM page.
+        if parts.encoded_len() <= 64 * 1024 {
+            return Ok(js_sys::Uint8Array::from(parts.concat().as_slice()));
+        }
+        let u8s = js_sys::Uint8Array::new_with_length(
+            u32::try_from(parts.encoded_len()).map_err(|_| JsError::new("Snapshot too large"))?,
+        );
+        parts.write_into(|offset, chunk| {
+            u8s.subarray(offset as u32, (offset + chunk.len()) as u32)
+                .copy_from(chunk)
+        });
+        Ok(u8s)
     }
 
     /// Export updates in the given range in JSON format.
@@ -1867,8 +1997,8 @@ impl LoroDoc {
     pub fn import_batch(&self, data: JsBinaryArray) -> JsResult<JsImportStatus> {
         let (array, len, total_bytes) = js_binary_array_info(data)?;
         let status = if len > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
-            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, |bytes| {
-                Ok(LoroDocInner::decode_import_blob_meta_bytes(bytes?, false)?)
+            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, |key| {
+                key.map_err(Into::into)
             })?;
             self.doc.import_batch_with_loaders(blobs, false)?
         } else {
@@ -1885,9 +2015,7 @@ impl LoroDoc {
         let detail = if len == 0 {
             self.doc.import_batch_detailed_bytes(Vec::new())?
         } else if len > 1 && total_bytes > STREAMING_BATCH_BYTES_THRESHOLD {
-            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, |bytes| {
-                Ok(bytes.and_then(|b| LoroDocInner::decode_import_blob_meta_bytes(b, false)))
-            })?;
+            let blobs = make_streaming_batch_loaders(&self.doc, &array, len, Ok)?;
             self.doc.import_batch_detailed_with_loaders(blobs, false)?
         } else {
             let blobs: Vec<_> = (0..len)
@@ -2695,7 +2823,7 @@ delegate_wasm!(LoroText {
     #[allow(clippy::inherent_to_string)]
     #[wasm_bindgen(js_name = "toString")]
     fn to_string(&self) -> String =>
-        self.handler.get_value().as_string().unwrap().to_string();
+        self.handler.to_string();
 
     /// Get the text in [Delta](https://quilljs.com/docs/delta/) format.
     #[wasm_bindgen(js_name = "toDelta")]
@@ -2717,7 +2845,8 @@ delegate_wasm!(LoroText {
     fn length(&self) -> usize => self.handler.len_utf16();
 
     /// Push a string to the end of the text.
-    fn push(&mut self, s: &str) -> JsResult<()> => self.handler.push_str(s).map_err(Into::into);
+    // Like insert, push can be called through the same handle from an iter callback.
+    fn push(&self, s: &str) -> JsResult<()> => self.handler.push_str(s).map_err(Into::into);
 
     /// Get the editor of the text at the given position.
     fn getEditorOf(&self, pos: usize) -> Option<JsStrPeerID> =>
@@ -2833,11 +2962,14 @@ impl LoroText {
 #[wasm_bindgen]
 pub struct LoroMap {
     handler: MapHandler,
+    #[cfg(feature = "low-memory")]
+    read_cache: to_json::ReadCache,
 }
 
 impl_wasm_container_common!(
     LoroMap,
     handler = MapHandler,
+    read_cache = to_json::ReadCache,
     kind = "Map" => JsMapStr,
     attached = JsLoroMapOrUndefined,
     subscribe = skip_ts,
@@ -3051,11 +3183,14 @@ macro_rules! impl_wasm_list_common {
 #[wasm_bindgen]
 pub struct LoroList {
     handler: ListHandler,
+    #[cfg(feature = "low-memory")]
+    read_cache: to_json::ReadCache,
 }
 
 impl_wasm_container_common!(
     LoroList,
     handler = ListHandler,
+    read_cache = to_json::ReadCache,
     kind = "List" => JsListStr,
     attached = JsLoroListOrUndefined,
     subscribe = skip_ts,
@@ -3078,11 +3213,14 @@ delegate_wasm!(LoroList {
 #[wasm_bindgen]
 pub struct LoroMovableList {
     handler: MovableListHandler,
+    #[cfg(feature = "low-memory")]
+    read_cache: to_json::ReadCache,
 }
 
 impl_wasm_container_common!(
     LoroMovableList,
     handler = MovableListHandler,
+    read_cache = to_json::ReadCache,
     kind = "MovableList" => JsMovableListStr,
     attached = JsLoroListOrUndefined,
     subscribe = skip_ts,
@@ -3149,6 +3287,8 @@ impl LoroMovableList {
 #[wasm_bindgen]
 pub struct LoroTree {
     handler: TreeHandler,
+    #[cfg(feature = "low-memory")]
+    read_cache: to_json::ReadCache,
 }
 
 extern crate alloc;
@@ -3239,7 +3379,7 @@ delegate_wasm!(LoroTreeNode {
 
     /// Get the associated metadata map container of a tree node.
     #[wasm_bindgen(getter, skip_typescript)]
-    fn data(&self) -> JsResult<LoroMap> => Ok(LoroMap { handler: self.tree.get_meta(self.id)? });
+    fn data(&self) -> JsResult<LoroMap> => Ok(LoroMap::from_handler(self.tree.get_meta(self.id)?));
 
     /// Check if the node is deleted.
     #[wasm_bindgen(js_name = "isDeleted")]
@@ -3301,11 +3441,9 @@ impl LoroTreeNode {
                 .tree
                 .get_all_hierarchy_nodes_under(TreeParentId::Node(self.id)),
         };
-        LoroTree {
-            handler: self.tree.clone(),
-        }
-        .get_node_with_children(vec![node], true)
-        .map(|nodes| nodes.get(0))
+        LoroTree::from_handler(self.tree.clone())
+            .get_node_with_children(vec![node], true)
+            .map(|nodes| nodes.get(0))
     }
 
     // Using custom typescript for generic parameter on the returned node
@@ -3336,6 +3474,7 @@ impl LoroTreeNode {
 impl_wasm_container_common!(
     LoroTree,
     handler = TreeHandler,
+    read_cache = to_json::ReadCache,
     kind = "Tree" => JsTreeStr,
     attached = JsLoroTreeOrUndefined,
     subscribe = skip_ts,
@@ -3421,9 +3560,7 @@ impl LoroTree {
             .map(|x| JsValue::from_str(&x.to_string()))
             .unwrap_or(JsValue::undefined());
         let position = v.fractional_index.to_string();
-        let map = LoroMap {
-            handler: self.handler.get_meta_for_existing_node(v.id)?,
-        };
+        let map = LoroMap::from_handler(self.handler.get_meta_for_existing_node(v.id)?);
         let meta: JsValue = if resolve_meta {
             map.to_json()?
         } else {

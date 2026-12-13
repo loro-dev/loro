@@ -221,6 +221,37 @@ fn backward_deletes_keep_the_stored_direction_when_commits_merge() {
 }
 
 #[test]
+fn singleton_lengths_cross_block_key_and_message_prefix_boundaries() {
+    let doc = LoroDoc::new_auto_commit();
+    let replica = LoroDoc::new_auto_commit();
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let inbox = updates.clone();
+    let _subscription = doc.subscribe_local_update(Box::new(move |bytes| {
+        inbox.lock().unwrap().push(bytes.clone());
+        true
+    }));
+
+    // Include a block whose payload fits in one or two bytes of length
+    // but whose metadata pushes the complete block over the next boundary.
+    for (i, n) in [1, 96, 127, 128, 16_350, 16_383, 16_384]
+        .into_iter()
+        .enumerate()
+    {
+        let text = doc.get_text("text");
+        let before = doc.oplog_vv();
+        text.insert_utf16(0, &"x".repeat(n)).unwrap();
+        doc.commit_then_renew();
+        check_update(&doc, &replica, before, &updates);
+
+        let before = doc.oplog_vv();
+        let map = doc.get_map("m");
+        map.insert(&"k".repeat(n), i as i64).unwrap();
+        doc.commit_with(CommitOptions::new().commit_msg(&"m".repeat(n)));
+        check_update(&doc, &replica, before, &updates);
+    }
+}
+
+#[test]
 fn singleton_columns_match_range_export_across_container_ops() {
     let doc = LoroDoc::new_auto_commit();
     let replica = LoroDoc::new_auto_commit();

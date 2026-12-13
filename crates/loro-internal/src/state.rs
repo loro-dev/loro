@@ -287,11 +287,108 @@ pub use value_decode::{
 /// `FxHashMap` bucket order of [`MapState::get_value`]. Cold `Map`/`List`/`MovableList`
 /// containers return [`Self::ColdPostcard`] so callers can stream directly from the
 /// raw snapshot bytes without materializing `BTreeMap`/`FxHashMap`/`Vec<LoroValue>`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ContainerShallowValue {
     Value(LoroValue),
     SharedMap(Box<FxHashMap<InternalString, LoroValue>>),
     ColdPostcard(ColdPostcard),
+}
+
+#[cfg(feature = "low-memory")]
+#[derive(Debug)]
+pub enum SnapshotValue<'block, 'reader> {
+    Text(&'block str),
+    // Unlike cold text, resident values live for the entire walk.
+    Overlay(&'reader ContainerID, &'reader ContainerShallowValue),
+    Container(ContainerShallowValue),
+}
+
+/// Cached reads track dirty wrappers, including reads of a single container.
+/// Only an incremental read can omit values already rendered by the caller.
+#[cfg(feature = "low-memory")]
+pub enum SnapshotRead<'a> {
+    Document,
+    Container,
+    Cached,
+    Incremental {
+        previous: &'a crate::kv_store::ReadRevision,
+        /// Runs under the state lock. Never call user code here. A positive
+        /// answer promises the caller will not request this value again.
+        already_rendered: &'a dyn Fn(&ContainerID, &Arc<()>) -> bool,
+    },
+}
+
+#[cfg(feature = "low-memory")]
+impl std::fmt::Debug for SnapshotRead<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Document => "Document",
+            Self::Container => "Container",
+            Self::Cached => "Cached",
+            Self::Incremental { .. } => "Incremental",
+        })
+    }
+}
+
+/// A read-only view of state at one point in time. Any callbacks run after
+/// releasing both the state lock and the local clone's KV lock.
+#[cfg(feature = "low-memory")]
+pub struct SnapshotReader {
+    epoch: Option<crate::kv_store::ReadRevision>,
+    kv: crate::utils::kv_wrapper::KvWrapper,
+    overlay: FxHashMap<ContainerID, (Option<ContainerShallowValue>, Option<Arc<()>>)>,
+    arena: SharedArena,
+    config: Configure,
+    peer: PeerID,
+}
+
+#[cfg(feature = "low-memory")]
+impl std::fmt::Debug for SnapshotReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotReader")
+            .field("resident", &self.overlay.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "low-memory")]
+impl SnapshotReader {
+    pub fn epoch(&self) -> Option<crate::kv_store::ReadRevision> {
+        self.epoch.clone()
+    }
+    /// Each stamp remains identical only while the overlay is unmodified.
+    pub fn stamped_overrides(&self) -> impl Iterator<Item = (&ContainerID, &Arc<()>)> {
+        self.overlay
+            .iter()
+            .filter_map(|(id, (_, stamp))| stamp.as_ref().map(|s| (id, s)))
+    }
+    pub fn with_value<'reader, R>(
+        &'reader self,
+        id: &ContainerID,
+        visit: impl FnOnce(SnapshotValue<'_, 'reader>) -> R,
+    ) -> LoroResult<R> {
+        if let Some((id, (shallow, _))) = self.overlay.get_key_value(id) {
+            let shallow = shallow.as_ref().ok_or_else(|| {
+                LoroError::internal("snapshot requested an already rendered override")
+            })?;
+            return Ok(visit(SnapshotValue::Overlay(id, shallow)));
+        }
+        let Some(bytes) = self.kv.get(&id.to_bytes()) else {
+            return Ok(visit(SnapshotValue::Container(
+                ContainerShallowValue::Value(id.container_type().default_value()),
+            )));
+        };
+        container_store::ContainerWrapper::with_cold_value(
+            bytes,
+            id,
+            &self.arena,
+            ContainerCreationContext {
+                configure: &self.config,
+                peer: self.peer,
+            },
+            visit,
+        )
+    }
 }
 
 fn visible_container_value_is_empty(kind: ContainerType, value: &LoroValue) -> bool {
@@ -2306,6 +2403,14 @@ impl DocState {
             .store
             .try_get_shallow_value_shared_ephemeral(idx)?
             .unwrap_or_else(|| ContainerShallowValue::Value(idx.get_type().default_value())))
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub fn snapshot_reader(
+        &mut self,
+        read: SnapshotRead<'_>,
+    ) -> LoroResult<Option<SnapshotReader>> {
+        self.store.snapshot_for_large_read(read)
     }
 
     pub fn register_container_id(&self, cid: &ContainerID) -> ContainerIdx {

@@ -47,3 +47,36 @@ it("returns an ordinary Map and full decimal peer ID for a single-peer import", 
     replica.free();
   }
 });
+
+it("keeps UTF-16 positions when two emoji and two style anchors cancel out in the length", () => {
+  const doc = new LoroDoc();
+  const replica = new LoroDoc();
+  doc.configTextStyle({ bold: { expand: "after" } });
+  const text = doc.getText("text");
+  const remote = replica.getText("text");
+  const updates: Uint8Array[] = [];
+  const stop = doc.subscribeLocalUpdates((bytes) => updates.push(bytes));
+  try {
+    text.insert(0, "a😀bc🚀d");
+    text.mark({ start: 0, end: 1 }, "bold", true);
+    doc.commit();
+    // The event length and the entity length are both 8, yet the entity
+    // offset of 'b' is 4 and its UTF-16 offset is 3.
+    text.delete(3, 1);
+    doc.commit();
+    expect(text.toString()).toBe("a😀c🚀d");
+    text.insert(3, "中");
+    doc.commit();
+    expect(updates).toHaveLength(3);
+    for (const bytes of updates) replica.import(bytes);
+    expect(remote.toString()).toBe("a😀中c🚀d");
+    expect(remote.toDelta()).toEqual(text.toDelta());
+    expect(replica.frontiers()).toEqual(doc.frontiers());
+  } finally {
+    stop();
+    text.free();
+    remote.free();
+    doc.free();
+    replica.free();
+  }
+});

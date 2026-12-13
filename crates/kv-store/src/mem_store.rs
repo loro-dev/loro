@@ -8,8 +8,40 @@ use loro_common::OrderedMap;
 use std::cmp::Ordering;
 use std::ops::Bound;
 
+/// A bounded list of keys written since a snapshot reader subscribed.
+/// Never holds values. A different generation (including an import, clone,
+/// or overflow) asks the consumer to rebuild all of its derived data.
+#[cfg(feature = "low-memory")]
+#[derive(Clone, Debug, Default)]
+pub struct ReadRevision {
+    generation: std::sync::Arc<()>,
+    position: usize,
+    keys: std::sync::Arc<Vec<Bytes>>,
+}
+
+#[cfg(feature = "low-memory")]
+impl ReadRevision {
+    pub fn changes_since(&self, previous: &Self) -> Option<&[Bytes]> {
+        if !std::sync::Arc::ptr_eq(&self.generation, &previous.generation) {
+            return None;
+        }
+        let count = self.position.checked_sub(previous.position)?;
+        self.keys.get(self.keys.len().checked_sub(count)?..)
+    }
+
+    /// Keep only the position after consuming an unusually large batch.
+    pub fn into_cursor(mut self) -> Self {
+        if self.keys.len() >= 512 {
+            self.keys = Default::default();
+        }
+        self
+    }
+}
+
 #[derive(Debug)]
 pub struct MemKvStore {
+    #[cfg(feature = "low-memory")]
+    read_epoch: Option<ReadRevision>,
     mem_table: OrderedMap<Bytes, Bytes>,
     mem_table_bytes: usize,
     // From the oldest to the newest
@@ -31,6 +63,8 @@ impl Clone for MemKvStore {
             .map(|t| t.clone_with_cache(block_cache.clone()))
             .collect();
         Self {
+            #[cfg(feature = "low-memory")]
+            read_epoch: None,
             mem_table: self.mem_table.clone(),
             mem_table_bytes: self.mem_table_bytes,
             ss_table,
@@ -96,9 +130,13 @@ impl MemKvStore {
     const EXPORT_ENTRY_OVERHEAD: usize = 8;
     const MEM_ENTRY_OVERHEAD: usize = 64;
     const MAX_SS_TABLES: usize = 6;
+    #[cfg(feature = "low-memory")]
+    const MAX_SEALED_TABLES: usize = 32;
 
     pub fn new(config: MemKvConfig) -> Self {
         Self {
+            #[cfg(feature = "low-memory")]
+            read_epoch: None,
             mem_table: OrderedMap::new(),
             mem_table_bytes: 0,
             ss_table: Vec::new(),
@@ -155,13 +193,6 @@ impl MemKvStore {
                 .sum::<usize>()
     }
 
-    /// Flushes the in-memory write buffer into an incremental L0 SSTable and runs
-    /// size-tiered suffix compaction (bounded by `MAX_SS_TABLES`) when needed.
-    ///
-    /// Unlike [`Self::export_all`], `flush` avoids rewriting a large base SSTable on
-    /// small writes, so multiple SSTables (with in-memory Bloom filters on L0/delta
-    /// tables for fast negative point lookups) may remain until `export_all()` or
-    /// full compaction.
     fn new_builder(&self, use_bloom: bool, include_none: bool) -> SsTableBuilder {
         if use_bloom {
             SsTableBuilder::new_with_bloom(self.block_size, self.compression_type, include_none)
@@ -170,7 +201,97 @@ impl MemKvStore {
         }
     }
 
+    /// Flushes the in-memory write buffer into an incremental L0 SSTable and runs
+    /// size-tiered suffix compaction (bounded by `MAX_SS_TABLES`) when needed.
+    ///
+    /// Unlike [`Self::export_all`], `flush` avoids rewriting a large base SSTable on
+    /// small writes, so multiple SSTables (with in-memory Bloom filters on L0/delta
+    /// tables for fast negative point lookups) may remain until `export_all()` or
+    /// full compaction.
     pub fn flush(&mut self) {
+        #[cfg(feature = "low-memory")]
+        if self.flush_paged() {
+            return;
+        }
+        self.flush_buffer();
+        self.maybe_compact_sstables();
+    }
+
+    /// Compress recent history without a synchronous rewrite of older
+    /// payloads. For in-memory tables, stop adding delta tables at a
+    /// bounded count until the next explicit flush or export.
+    #[cfg(feature = "low-memory")]
+    pub fn seal_buffer(&mut self) {
+        if !self.flush_paged() && self.ss_table.len() < Self::MAX_SEALED_TABLES {
+            self.flush_buffer();
+        }
+    }
+
+    /// A fresh document may not have a snapshot to page from. Build its
+    /// first paged table once. Subsequent seals reuse unchanged blocks.
+    #[cfg(feature = "low-memory")]
+    pub fn seal_to_writer(&mut self, write: crate::SnapshotWriter) {
+        if self.flush_paged() || self.mem_table.is_empty() {
+            return;
+        }
+        let mut builder = SsTableBuilder::new(
+            self.block_size,
+            self.compression_type,
+            self.should_encode_none,
+        );
+        builder.start_segments(Bytes::new().into());
+        for (k, v) in self.merge_from(0) {
+            builder.add(k, v);
+        }
+        self.install_paged(builder, write);
+    }
+
+    /// Keep only the index resident for a writable, paged base. Reading
+    /// untouched blocks or rewriting their bytes would scale with history.
+    #[cfg(feature = "low-memory")]
+    fn flush_paged(&mut self) -> bool {
+        let Some(source) = self
+            .ss_table
+            .first()
+            .filter(|table| table.is_external())
+            .and_then(SsTable::export_source)
+        else {
+            return false;
+        };
+        let Some(write) = source.writer() else {
+            return false;
+        };
+        if self.mem_table.is_empty() && self.ss_table.len() == 1 {
+            return true;
+        }
+        let builder = self.segment_builder(source);
+        self.install_paged(builder, write);
+        true
+    }
+
+    #[cfg(feature = "low-memory")]
+    fn segment_builder(&self, source: crate::SnapshotSlice) -> SsTableBuilder {
+        let mut builder = SsTableBuilder::new(
+            self.block_size,
+            self.compression_type,
+            self.should_encode_none,
+        );
+        builder.start_segments(source);
+        self.add_encoded_blocks(&mut builder, self.merge_from(1));
+        builder
+    }
+
+    #[cfg(feature = "low-memory")]
+    fn install_paged(&mut self, builder: SsTableBuilder, write: crate::SnapshotWriter) {
+        let next =
+            (!builder.is_empty()).then(|| builder.finish_paged(write, self.block_cache.clone()));
+        self.ss_table.clear();
+        self.ss_table.extend(next);
+        self.mem_table.clear();
+        self.mem_table_bytes = 0;
+    }
+
+    fn flush_buffer(&mut self) {
         if !self.mem_table.is_empty() {
             // Preserve tombstones whenever older SSTables exist so deletions
             // still shadow stale values without rewriting the full table.
@@ -187,7 +308,6 @@ impl MemKvStore {
                     .push(builder.build_with_cache(self.block_cache.clone()));
             }
         }
-        self.maybe_compact_sstables();
     }
 
     fn maybe_compact_sstables(&mut self) {
@@ -212,12 +332,31 @@ impl MemKvStore {
         }
     }
 
+    // Keep Vec from doubling a multi-megabyte buffer for the last few
+    // bytes. Existing tables can overlap, so bound even compressed hints.
+    #[cfg(feature = "low-memory")]
+    fn merge_reservation(&self, start: usize) -> usize {
+        let bytes = self.ss_table[start..]
+            .iter()
+            .fold(0usize, |len, t| len.saturating_add(t.data_size()));
+        if bytes < 256 * 1024 {
+            return 0;
+        }
+        let slack = (bytes / 50).max(self.mem_table_bytes.min(bytes / 4));
+        bytes
+            .saturating_add(slack)
+            .saturating_add(self.block_size)
+            .min(32 * 1024 * 1024)
+    }
+
     fn compact_sstables_from(&mut self, start: usize) {
         debug_assert!(start + 1 < self.ss_table.len());
         // Drop tombstones when compacting all the way to the oldest table (start == 0)
         // unless `should_encode_none` requires retaining them.
         let include_none = self.should_encode_none || start > 0;
         let mut builder = self.new_builder(start > 0, include_none);
+        #[cfg(feature = "low-memory")]
+        builder.reserve_bytes(self.merge_reservation(start));
         let iter = MergeIterator::new(
             self.ss_table[start..]
                 .iter()
@@ -253,12 +392,42 @@ impl MemKvStore {
         None
     }
 
+    #[cfg(feature = "low-memory")]
+    pub fn read_epoch(&mut self) -> ReadRevision {
+        let current = self.read_epoch.get_or_insert_with(Default::default);
+        let out = current.clone();
+        // Preserve a small multi-read window, but handle a whole batch of
+        // cold state evictions without invalidating every snapshot link.
+        if current.keys.len() >= 512 {
+            current.keys = Default::default();
+        }
+        out
+    }
+
+    #[cfg(feature = "low-memory")]
+    fn record_key(&mut self, key: &Bytes) {
+        let Some(revision) = &mut self.read_epoch else {
+            return;
+        };
+        if std::sync::Arc::strong_count(&revision.generation) == 1
+            || revision.keys.len() >= 16 * 1024
+            || revision.position == usize::MAX
+            || key.len() > 128
+        {
+            self.read_epoch = None;
+        } else {
+            revision.position += 1;
+            std::sync::Arc::make_mut(&mut revision.keys).push(key.clone());
+        }
+    }
     pub fn set(&mut self, key: &[u8], value: Bytes) {
         if key.is_empty() {
             return;
         }
 
         let k = Bytes::copy_from_slice(key);
+        #[cfg(feature = "low-memory")]
+        self.record_key(&k);
         let added = k.len() + value.len() + Self::MEM_ENTRY_OVERHEAD;
         if let Some(old) = self.mem_table.insert(k, value) {
             self.mem_table_bytes = self
@@ -458,13 +627,24 @@ impl MemKvStore {
             self.compression_type,
             self.should_encode_none,
         );
-        // we could use scan() here, we should keep the empty value
-        let iter = MemStoreIterator::new(
+        #[cfg(feature = "low-memory")]
+        builder.reserve_bytes(self.merge_reservation(0));
+        for (k, v) in self.merge_from(0) {
+            builder.add(k, v);
+        }
+
+        self.finish_export_builder(builder)
+    }
+
+    /// Newer tables override older ones. Keep tombstones until the merge
+    /// reaches the base, so a deletion in a sealed delta stays deleted.
+    fn merge_from(&self, first: usize) -> impl Iterator<Item = (Bytes, Bytes)> + '_ {
+        MemStoreIterator::new(
             self.mem_table
                 .range::<[u8], _>((Bound::Unbounded, Bound::Unbounded))
                 .map(|(k, v)| (k.clone(), v.clone())),
             MergeIterator::new(
-                self.ss_table
+                self.ss_table[first..]
                     .iter()
                     .rev()
                     .map(|table| {
@@ -473,13 +653,7 @@ impl MemKvStore {
                     .collect(),
             ),
             false,
-        );
-
-        for (k, v) in iter {
-            builder.add(k, v);
-        }
-
-        self.finish_export_builder(builder)
+        )
     }
 
     fn finish_export_builder(&mut self, builder: SsTableBuilder) -> Bytes {
@@ -491,12 +665,33 @@ impl MemKvStore {
             }
             return Bytes::new();
         }
+        #[cfg(feature = "low-memory")]
+        if self.ss_table.iter().any(SsTable::is_external) {
+            // Export is a read. Do not turn a host-backed snapshot into a
+            // full resident table: the next save would need both in memory.
+            let data = builder
+                .build_with_cache(self.block_cache.clone())
+                .export_all();
+            self.seal_after_export();
+            return data;
+        }
         self.mem_table.clear();
         self.mem_table_bytes = 0;
         let ss = builder.build_with_cache(self.block_cache.clone());
         let ans = ss.export_all();
         let _ = std::mem::replace(&mut self.ss_table, vec![ss]);
         ans
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub fn import_snapshot_slice(&mut self, bytes: crate::SnapshotSlice) -> Result<(), String> {
+        if !bytes.is_empty() {
+            let table = SsTable::from_snapshot_slice(bytes, self.block_cache.clone())
+                .map_err(|e| e.to_string())?;
+            self.read_epoch.take();
+            self.ss_table.push(table);
+        }
+        Ok(())
     }
 
     fn import_all_inner(&mut self, bytes: Bytes, check_checksum: bool) -> Result<(), String> {
@@ -507,6 +702,8 @@ impl MemKvStore {
         let ss_table =
             SsTable::import_all_with(bytes, false, check_checksum, self.block_cache.clone())
                 .map_err(|e| e.to_string())?;
+        #[cfg(feature = "low-memory")]
+        self.read_epoch.take();
         self.ss_table.push(ss_table);
         Ok(())
     }
@@ -528,19 +725,71 @@ impl MemKvStore {
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
+    /// Export without restaging an imported snapshot in linear memory.
+    /// Most small edits only rewrite the last few blocks and the index.
+    #[cfg(feature = "low-memory")]
+    pub fn export_segments(&mut self) -> Vec<crate::SnapshotSlice> {
+        // A writable base uses the same checkpoint as flush, even for tiny
+        // edits. Otherwise each save rechecks all the same dirty blocks.
+        if self.flush_paged() {
+            return self
+                .ss_table
+                .first()
+                .and_then(SsTable::export_source)
+                .into_iter()
+                .collect();
+        }
+
+        // A read-only base can still lend unchanged ranges to this export.
+        let Some(source) = self
+            .ss_table
+            .first()
+            .filter(|table| table.is_external() || self.ss_table.len() == 1)
+            .and_then(SsTable::export_source)
+        else {
+            return vec![self.export_all().into()];
+        };
+        if self.mem_table.is_empty() && self.ss_table.len() == 1 {
+            return vec![source];
+        }
+        let result = self.segment_builder(source).finish_segments();
+        self.seal_after_export();
+        result
+    }
+
+    #[cfg(feature = "low-memory")]
+    fn seal_after_export(&mut self) {
+        if self.mem_table_bytes > 1024 * 1024 {
+            self.seal_buffer();
+        }
+    }
+
+    #[tracing::instrument(level = "debug", skip(self))]
     fn export_with_encoded_block(&mut self) -> Bytes {
         ensure_cov::notify_cov("kv-store::mem_store::export_with_encoded_block");
         let mut builder = self.new_export_builder();
+        self.add_encoded_blocks(
+            &mut builder,
+            self.mem_table.iter().map(|(k, v)| (k.clone(), v.clone())),
+        );
+        self.finish_export_builder(builder)
+    }
+
+    fn add_encoded_blocks(
+        &self,
+        builder: &mut SsTableBuilder,
+        newer: impl Iterator<Item = (Bytes, Bytes)>,
+    ) {
         let table = &self.ss_table[0];
-        let mut mem_iter = self.mem_table.iter().peekable();
+        let mut mem_iter = newer.peekable();
 
         for (block_idx, meta) in table.meta.iter().enumerate() {
-            while let Some((mem_k, mem_v)) = mem_iter.peek() {
+            while let Some((mem_k, _)) = mem_iter.peek() {
                 if mem_k.as_ref() >= meta.first_key.as_ref() {
                     break;
                 }
-                builder.add((*mem_k).clone(), (*mem_v).clone());
-                mem_iter.next();
+                let (key, value) = mem_iter.next().unwrap();
+                builder.add(key, value);
             }
 
             let block_last = meta.last_key.as_ref().unwrap_or(&meta.first_key);
@@ -553,6 +802,16 @@ impl MemKvStore {
                 continue;
             }
 
+            // A large block contains just its first key. An overlapping
+            // write replaces it entirely, including a tombstone. Decoding
+            // the old value here can briefly duplicate the whole document.
+            if meta.is_large {
+                let (key, value) = mem_iter.next().unwrap();
+                debug_assert_eq!(key, meta.first_key);
+                builder.add(key, value);
+                continue;
+            }
+
             let block = table.read_block(block_idx);
 
             let mut iter = BlockIter::new(block);
@@ -561,11 +820,11 @@ impl MemKvStore {
                     match mem_iter.peek() {
                         Some((mem_k, mem_v)) => match k.as_ref().cmp(mem_k.as_ref()) {
                             Ordering::Greater => {
-                                builder.add((*mem_k).clone(), (*mem_v).clone());
+                                builder.add(mem_k.clone(), mem_v.clone());
                                 mem_iter.next();
                             }
                             Ordering::Equal => {
-                                builder.add(k, (*mem_v).clone());
+                                builder.add(k, mem_v.clone());
                                 mem_iter.next();
                                 iter.next();
                                 break;
@@ -585,20 +844,18 @@ impl MemKvStore {
                 }
             }
 
-            while let Some((mem_k, mem_v)) = mem_iter.peek() {
+            while let Some((mem_k, _)) = mem_iter.peek() {
                 if mem_k.as_ref() > block_last.as_ref() {
                     break;
                 }
-                builder.add((*mem_k).clone(), (*mem_v).clone());
-                mem_iter.next();
+                let (key, value) = mem_iter.next().unwrap();
+                builder.add(key, value);
             }
         }
 
         for (mem_k, mem_v) in mem_iter {
-            builder.add(mem_k.clone(), mem_v.clone());
+            builder.add(mem_k, mem_v);
         }
-
-        self.finish_export_builder(builder)
     }
 }
 
@@ -1067,6 +1324,51 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "low-memory")]
+    #[test]
+    fn sealing_preserves_overwrites_and_deletes_across_flush_and_export() {
+        let mut store = MemKvConfig::default().build();
+        store.set(b"removed", Bytes::from_static(b"old"));
+        store.set(b"retained", Bytes::from_static(b"first"));
+        store.seal_buffer();
+        let base_size = store.ss_table[0].data_size();
+        store.remove(b"removed");
+        for i in 1..=MemKvStore::MAX_SEALED_TABLES {
+            store.set(b"latest", Bytes::from(i.to_string()));
+            store.set(
+                format!("key-{i}").as_bytes(),
+                Bytes::from(vec![i as u8; 4097]),
+            );
+            store.seal_buffer();
+            assert_eq!(store.ss_table[0].data_size(), base_size);
+        }
+        // The last update is still in the memtable. A normal flush must
+        // restore the smaller table count and retain newest-wins ordering.
+        assert_eq!(store.ss_table_count(), MemKvStore::MAX_SEALED_TABLES);
+        assert!(!store.mem_table.is_empty());
+        let check = |s: &MemKvStore| {
+            assert_eq!(s.len(), MemKvStore::MAX_SEALED_TABLES + 2);
+            assert_eq!(s.get(b"removed"), None);
+            assert_eq!(s.get(b"retained").as_deref(), Some(b"first".as_slice()));
+            assert_eq!(
+                s.get(b"latest"),
+                Some(Bytes::from(MemKvStore::MAX_SEALED_TABLES.to_string()))
+            );
+            for i in 1..=MemKvStore::MAX_SEALED_TABLES {
+                assert_eq!(
+                    s.get(format!("key-{i}").as_bytes()),
+                    Some(Bytes::from(vec![i as u8; 4097]))
+                );
+            }
+        };
+        check(&store);
+        let mut flushed = store.clone();
+        flushed.flush();
+        assert!(flushed.ss_table_count() <= MemKvStore::MAX_SS_TABLES);
+        check(&flushed);
+        check(&import_store(MemKvConfig::default(), store.export_all()));
+    }
+
     #[test]
     fn incremental_flush_keeps_base_table_and_bounds_sstable_count() {
         let mut store = MemKvStore::new(test_kv_config(
@@ -1219,6 +1521,38 @@ mod tests {
             "expected Bloom filters to keep 500 cold point reads near 1x, got {reads} block reads across {} SSTables",
             store.ss_table_count()
         );
+    }
+
+    #[test]
+    fn exporting_replacements_skips_the_old_large_values() {
+        use crate::sstable::{reset_test_block_reads, test_block_decodes};
+        for compression in [CompressionType::LZ4, CompressionType::None] {
+            let config = test_kv_config(4096, compression);
+            let mut store = MemKvStore::new(config.clone());
+            let large = Bytes::from(vec![b'a'; 8192]);
+            for key in [b"b", b"d", b"f", b"h"] {
+                store.set(key, large.clone());
+            }
+            let mut cold = roundtrip_store(&mut store, config.clone());
+            let replacement = Bytes::from(vec![b'c'; 16384]);
+            cold.set(b"a", Bytes::from_static(b"before"));
+            cold.set(b"b", replacement.clone());
+            cold.set(b"c", Bytes::from_static(b"between"));
+            cold.set(b"d", Bytes::from_static(b"small"));
+            cold.remove(b"f");
+            cold.set(b"i", Bytes::from_static(b"after"));
+            reset_test_block_reads();
+            let bytes = cold.export_all();
+            assert_eq!(test_block_decodes(), 0, "{compression:?}");
+            let out = import_store(config, bytes);
+            assert_eq!(out.get(b"a").as_deref(), Some(b"before".as_slice()));
+            assert_eq!(out.get(b"b"), Some(replacement));
+            assert_eq!(out.get(b"c").as_deref(), Some(b"between".as_slice()));
+            assert_eq!(out.get(b"d").as_deref(), Some(b"small".as_slice()));
+            assert_eq!(out.get(b"f"), None);
+            assert_eq!(out.get(b"h"), Some(large));
+            assert_eq!(out.get(b"i").as_deref(), Some(b"after".as_slice()));
+        }
     }
 
     #[test]

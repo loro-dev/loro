@@ -1,6 +1,6 @@
 # Hot-path prototypes
 
-Verified against code 2026-12-04.
+Verified against code 2026-12-13.
 
 These are experimental changes on `2370ab89` plus the earlier candidate patch.
 They have not been merged. Benchmark results and validation limits belong to the
@@ -31,7 +31,8 @@ into one. `Observer` splits `root_subs` and `container_subs` (sharing an
 both its captured document quota and its budget rollback scope are absent.
 `InnerStore::with_container_for_read` (`inner_store.rs`) preserves
 `StorePage::cached_state_bytes` on read hits unless a wrapper transitions into a
-materialized `State` (including `RichtextState` `LazyLoad::Src -> Dst`), and
+materialized `State` (including `RichtextState`'s transition from the loader to
+the rich tree or [compact text pages](wasm-low-memory.md)), and
 `ContainerWrapper::try_mark_value_cache_hit` (`container_wrapper.rs`) updates the
 second-chance bit in place using `LazyDecodedValue::cached_bytes` without
 re-walking decoded maps/lists or invalidating page state statistics.
@@ -182,6 +183,62 @@ and the [WASM event invariant](../crates/loro-wasm/AGENTS.md#pending-events-inva
 (release WASM A/B measurements were recorded in the 2026-11-18 CRDT hotpaths
 benchmark report, now pruned to git history).
 
+### Measuring WASM text edits and reopening a document
+
+Use the Loro factory from `zxch3n/crdt-benchmarks` at
+`e699425e5fd71300183c4cc4b21b210534211733` for comparable results. Point
+`loro-crdt` in that checkout at each isolated release build. Verify the
+resolved Node entry point and WASM digest before timing. The B4 loop calls
+259,778 individual edits. The factory subscribes to local updates and commits
+every top-level edit, even when the benchmark supplies an empty callback.
+Its timed region includes the final text check. Snapshot export and parsing
+are separate measurements. B4x100 runs the trace 100 times on one document.
+
+For a separate diagnostic, build with `pnpm release-wasm`, then run from the
+Loro workspace with `BENCH` pointing to the above benchmark checkout.
+
+```sh
+node --expose-gc crates/loro-wasm/scripts/bench-crdt-b4.mjs \
+  "$BENCH/js-lib/b4-editing-trace.js" crates/loro-wasm/nodejs 7
+```
+
+The diagnostic uses the binding directly. `commitEach` delivers one update
+per edit. `commitOnce` keeps the individual edits and delays notification
+until the end. `reopenSnapshot` checks the entire re-exported history against
+the original. `snapshotPlusTail` loads a snapshot 1,000 edits behind and
+imports one aggregated update. It checks the final frontier and checks out the
+earlier version. Both reopen timers start with the bytes in memory and
+include reading the full string. `initializeTextOnly` folds the ASCII trace
+into a gap buffer, then initializes a fresh document with one insert. It
+discards the original IDs, deletions and history. Only the factory gives
+the upstream B4 score.
+
+For C1.2 use the actual peer count in `js-lib/c1.js` (30,000 in this
+revision despite the 100K label). This crosses the [WASM streaming batch
+threshold](import-batch-atomicity.md). In `convert.rs`, `setImportRange`
+converts each unsigned 64-bit peer to a decimal string in JS and inserts
+the span in one call, for both the success and pending maps.
+
+### Rebuilding a single writer's plain text history in bulk
+
+A separate experiment starts with an empty document and a complete ASCII
+edit log. It packs the position and one character or deletion into a u32.
+While reading the log once, keep the insertion counters of visible characters
+in a gap buffer. This gives each deletion its exact target ID. Combine runs
+only when positions, target IDs and deletion direction agree. At the end,
+consecutive surviving counters give the chunks for `RichtextState::from_chunks`.
+Building the text tree from them avoids replaying the operations a second time.
+
+Comparing just the final string misses history changes. In B4, merging
+consecutive same-position deletes into a range first changes the target at
+counter 3,679. Compare the expanded operations, including the target of
+every deletion, and verify checkout and subsequent edits after a round trip.
+This experiment has no public API. It changes commit boundaries and does
+not deliver a local update per edit. Its memory use grows with the input,
+and large cursor jumps can make a gap buffer quadratic. Measure first use
+and repeated imports separately, including JS packing in both.
+
+### Concurrent sequence replay
 
 The follow-up's `CrdtRope::first_non_future_at_or_after` counts non-future
 atoms in each B-tree subtree (`Cache::non_future: u32`, using mod-$2^{32}$

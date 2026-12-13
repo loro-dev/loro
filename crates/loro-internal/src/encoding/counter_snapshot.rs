@@ -32,19 +32,13 @@ fn counters(kv: &KvWrapper) -> impl Iterator<Item = (Bytes, Bytes)> + '_ {
 
 /// Shallow and historical exports already prepared a filtered op store.
 /// On the common full-snapshot path avoid an export/import round trip.
-pub(super) enum History<'a> {
+enum History<'a> {
     Live(&'a OpLog),
     Prepared(Bytes),
 }
 
 impl History<'_> {
-    fn encode(self, records: Option<Vec<u8>>) -> Result<Bytes, LoroEncodeError> {
-        let Some(records) = records else {
-            return Ok(match self {
-                Self::Live(log) => log.encode_change_store(),
-                Self::Prepared(bytes) => bytes,
-            });
-        };
+    fn with_records(self, records: Vec<u8>) -> Result<Box<dyn KvStore>, LoroEncodeError> {
         let mut ops: Box<dyn KvStore> = match self {
             Self::Live(log) => log.change_store().snapshot_copy(log.vv(), log.frontiers()),
             Self::Prepared(bytes) => {
@@ -58,31 +52,60 @@ impl History<'_> {
         let mut meta = postcard::to_stdvec(&(1u8, &start[..], &end[..])).unwrap();
         meta.extend(records);
         ops.set(KEY, meta.into());
-        Ok(ops.export_all())
+        Ok(ops)
     }
 }
 
 /// Only clone a store if we need to shorten a wrapper. In particular,
 /// exporting a snapshot must not discard precision in the live KV.
+fn prepare_section(
+    kv: &KvWrapper,
+    is_root: bool,
+    records: &mut Option<Vec<u8>>,
+) -> Result<Option<KvWrapper>, LoroEncodeError> {
+    let mut copy = None;
+    for (key, data) in counters(kv) {
+        let records = records.get_or_insert_with(Vec::new);
+        let end = ContainerWrapper::payload_offset(&data)? + 8;
+        if data.len() > end {
+            postcard::to_io(&(is_root, &key[..], &data[end..]), &mut *records).unwrap();
+            copy.get_or_insert_with(|| kv.clone())
+                .insert(&key, data.slice(..end));
+        }
+    }
+    Ok(copy)
+}
+
+pub(super) fn encode_live<T>(
+    log: &OpLog,
+    state: &KvWrapper,
+    encode_state: impl FnOnce(&KvWrapper) -> T,
+    encode_copy: impl FnOnce(&mut dyn KvStore) -> T,
+    encode_log: impl FnOnce(&OpLog) -> T,
+) -> Result<Snapshot<T>, LoroEncodeError> {
+    let mut records = None;
+    let copy = prepare_section(state, false, &mut records)?;
+    let state_bytes = encode_state(copy.as_ref().unwrap_or(state));
+    drop(copy);
+    let oplog_bytes = match records {
+        Some(records) => encode_copy(History::Live(log).with_records(records)?.as_mut()),
+        None => encode_log(log),
+    };
+    Ok(Snapshot {
+        oplog_bytes,
+        state_bytes: Some(state_bytes),
+        shallow_root_state_bytes: Bytes::new(),
+    })
+}
+
 pub(super) fn encode(
-    history: History<'_>,
+    oplog_bytes: Bytes,
     state: Option<&KvWrapper>,
     root: Option<(&KvWrapper, Option<Bytes>)>,
 ) -> Result<Snapshot, LoroEncodeError> {
-    let mut records = Vec::new();
-    let mut has_counters = false;
+    let mut records = None;
     let mut section = |kv: &KvWrapper, cached: Option<Bytes>, is_root: bool| {
-        let mut copy = None;
-        for (key, data) in counters(kv) {
-            has_counters = true;
-            let end = ContainerWrapper::payload_offset(&data)? + 8;
-            if data.len() > end {
-                postcard::to_io(&(is_root, &key[..], &data[end..]), &mut records).unwrap();
-                copy.get_or_insert_with(|| kv.clone())
-                    .insert(&key, data.slice(..end));
-            }
-        }
-        Ok::<_, LoroEncodeError>(match copy {
+        Ok::<_, LoroEncodeError>(match prepare_section(kv, is_root, &mut records)? {
             Some(kv) => kv.export(),
             None => cached.unwrap_or_else(|| kv.export()),
         })
@@ -93,7 +116,12 @@ pub(super) fn encode(
     };
     let state_bytes = state.map(|kv| section(kv, None, false)).transpose()?;
     Ok(Snapshot {
-        oplog_bytes: history.encode(has_counters.then_some(records))?,
+        oplog_bytes: match records {
+            Some(records) => History::Prepared(oplog_bytes)
+                .with_records(records)?
+                .export_all(),
+            None => oplog_bytes,
+        },
         state_bytes,
         shallow_root_state_bytes,
     })
@@ -260,6 +288,32 @@ mod tests {
         add(&doc, BIG);
         add(&doc, 1.);
         doc
+    }
+
+    #[cfg(feature = "low-memory")]
+    #[test]
+    fn segmented_counter_snapshots_preserve_precision_and_checkout() {
+        let doc = peer(1);
+        add(&doc, BIG);
+        let earlier = doc.state_frontiers();
+        add(&doc, 1.);
+        for detached in [false, true] {
+            if detached {
+                doc.checkout(&earlier).unwrap();
+            }
+            let before = doc.state_frontiers();
+            let bytes = doc.export_snapshot_parts(None).unwrap().concat();
+            assert_eq!(doc.state_frontiers(), before);
+            assert_eq!(doc.is_detached(), detached);
+            assert_eq!(
+                bytes,
+                doc.export(crate::encoding::ExportMode::Snapshot).unwrap()
+            );
+            let copy = peer(2);
+            copy.import(&bytes).unwrap();
+            add(&copy, -BIG);
+            assert_eq!(copy.get_counter("n").get_value().into_double().unwrap(), 1.);
+        }
     }
 
     #[test]

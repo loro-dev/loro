@@ -1056,7 +1056,7 @@ impl PosCache {
     }
 
     #[allow(unused)]
-    fn get_len(&self, pos_type: PosType) -> i32 {
+    pub(super) fn get_len(&self, pos_type: PosType) -> i32 {
         match pos_type {
             PosType::Bytes => self.bytes,
             PosType::Unicode => self.unicode_len,
@@ -1164,7 +1164,7 @@ pub(crate) use impl_additive_btree;
 
 pub(crate) struct RichtextTreeTrait;
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct EntityRangeInfo {
     pub id_start: ID,
     pub entity_start: usize,
@@ -2019,6 +2019,55 @@ impl RichtextState {
         (start, end)
     }
 
+    /// Event and entity lengths can coincide accidentally when a document
+    /// has both astral text and style anchors. Check both against scalars.
+    fn event_positions_are_entities(&self) -> bool {
+        self.len_unicode() == self.len_entity() && self.len_event() == self.len_unicode()
+    }
+
+    /// The handler has already validated both ends in event coordinates.
+    pub(crate) fn text_ranges_for_delete(
+        &mut self,
+        pos: usize,
+        len: usize,
+    ) -> LoroResult<EntityRanges> {
+        if len == 0 || !self.event_positions_are_entities() {
+            return self.get_text_entity_ranges(pos, len, PosType::Event);
+        }
+
+        // At a leaf boundary a deletion takes its first ID from the right.
+        // Save this lookup for drain_by_entity_index under the same transaction.
+        let start = self
+            .try_get_cached_cursor(pos, PosType::Entity)
+            .and_then(|c| self.tree.prefer_right(c))
+            .or_else(|| self.query_cursor(pos, PosType::Entity))
+            .expect("validated non-empty text range");
+        self.record_cache(start.leaf, pos, PosType::Entity, start.offset, None);
+        let Some(RichtextStateChunk::Text(text)) = self.tree.get_elem(start.leaf) else {
+            unreachable!("a tree without anchors contains only text");
+        };
+        let ranges = if start.offset + len <= text.rle_len() {
+            smallvec::smallvec![EntityRangeInfo {
+                id_start: text.id().inc(start.offset as i32),
+                entity_start: pos,
+                entity_end: pos + len,
+                event_len: len,
+            }]
+        } else {
+            let end = self
+                .tree
+                .query::<query::EndQuery<EventIndexQueryT>>(&(pos + len))
+                .expect("validated text range end")
+                .cursor;
+            self.text_ranges_between(start, end, pos)
+        };
+        debug_assert_eq!(
+            ranges,
+            self.get_text_entity_ranges(pos, len, PosType::Event)?
+        );
+        Ok(ranges)
+    }
+
     pub(crate) fn get_text_entity_ranges(
         &self,
         pos: usize,
@@ -2030,12 +2079,18 @@ impl RichtextState {
             return Ok(EntityRanges::new());
         }
 
-        let mut ans: EntityRanges = SmallVec::new();
         let (start_q, end_q) = self.query_range_cursors(pos, pos + len, pos_type);
         let (start, end) = (start_q.unwrap(), end_q.unwrap());
+        Ok(self.text_ranges_between(start, end, self.get_entity_index_from_path(start)))
+    }
 
-        // TODO: assert end cursor is valid
-        let mut entity_index = self.get_entity_index_from_path(start);
+    fn text_ranges_between(
+        &self,
+        start: Cursor,
+        end: Cursor,
+        mut entity_index: usize,
+    ) -> EntityRanges {
+        let mut ans: EntityRanges = SmallVec::new();
         for span in self.tree.iter_range(start..end) {
             let start = span.start.unwrap_or(0);
             let end = span.end.unwrap_or(span.elem.rle_len());
@@ -2075,7 +2130,7 @@ impl RichtextState {
             }
         }
 
-        Ok(ans)
+        ans
     }
 
     pub(crate) fn get_text_slice_by_event_index(
@@ -2173,7 +2228,6 @@ impl RichtextState {
     }
 
     // PERF: can be splitted into two methods. One is without cursor_to_event_index
-    // PERF: can be speed up a lot by detecting whether the range is in a single leaf first
     /// This is used to accept changes from DiffCalculator
     #[instrument(skip(self, f))]
     pub(crate) fn drain_by_entity_index(
@@ -2191,12 +2245,28 @@ impl RichtextState {
                 self.len_entity(),
             );
 
-            self.clear_cache();
-            // PERF: may use cache to speed up
             let range = pos..pos + len;
-            let (start, start_f) = self
-                .tree
-                .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&range.start);
+            let cached = if self.event_positions_are_entities() {
+                self.try_get_cached_cursor(pos, PosType::Entity)
+                    .filter(|c| c.offset < self.tree.get_elem(c.leaf).unwrap().rle_len())
+            } else {
+                None
+            };
+            self.clear_cache();
+            let (start, start_event_index) = if let Some(cursor) = cached {
+                (
+                    Some(generic_btree::QueryResult {
+                        cursor,
+                        found: true,
+                    }),
+                    pos,
+                )
+            } else {
+                let (q, finder) = self
+                    .tree
+                    .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&range.start);
+                (q, finder.event_index)
+            };
             let start_cursor = start.unwrap().cursor();
             let elem = self.tree.get_elem(start_cursor.leaf).unwrap();
 
@@ -2247,7 +2317,7 @@ impl RichtextState {
                     };
                     self.record_cache(
                         start_cursor.leaf,
-                        start_f.event_index,
+                        start_event_index,
                         event_pos_type,
                         start_cursor.offset,
                         Some(pos),
@@ -2255,7 +2325,7 @@ impl RichtextState {
                     self.check_cache();
                 }
 
-                start_f.event_index + event_len
+                start_event_index + event_len
             } else {
                 let (end, end_f) = self
                     .tree
@@ -2279,7 +2349,7 @@ impl RichtextState {
             });
 
             DrainInfo {
-                start_event_index: start_f.event_index,
+                start_event_index,
                 end_event_index,
                 affected_style_range: affected_range.map(|entity_range| {
                     (
@@ -2481,6 +2551,18 @@ impl RichtextState {
     #[inline]
     pub fn iter_chunk(&self) -> impl Iterator<Item = &RichtextStateChunk> {
         self.tree.iter()
+    }
+
+    pub(crate) fn text_spans(&self) -> (String, Vec<usize>) {
+        let mut text = String::with_capacity(self.len_utf8());
+        let mut ends = Vec::new();
+        for span in self.iter_chunk() {
+            if let RichtextStateChunk::Text(t) = span {
+                text.push_str(t.as_str());
+                ends.push(text.len());
+            }
+        }
+        (text, ends)
     }
 
     fn collect_coalesced_spans<T>(

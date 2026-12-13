@@ -54,11 +54,34 @@ container granularity before consulting the DAG:
    `ImportGreaterUpdates` mode.
 
 Registers are harmless because their diffs need no positional context, but the
-overlapping maps must still be resolved from the history cache (the calculator
+overlapping maps must still be resolved from history (the calculator
 is started in `Import` mode for them): persisted state drops the lamport
 metadata of deleted roots and dead containers, so comparing lamports against
 the state is not sound for concurrent ops. Containers with no concurrent old
 ops keep the fast path; they are not marked `source_not_in_op_context`.
+
+With `low-memory`, a single-use forward import can avoid constructing the
+full checkout index. `DiffCalculator::resolve_recent_map_imports` uses the
+following property of a forward transition. For each map key the old set
+of writes is a subset of the new set. Keep the greatest incoming
+`(lamport, peer)` per key. A greater old write suppresses that candidate,
+including when the old write deleted the key. Losing candidates emit no
+diff. A winning write carries its metadata even when the value is equal.
+
+Let `m` be the minimum Lamport timestamp among the candidates. A peer
+whose last old counter has timestamp `l < m` cannot win. Otherwise only
+its last `l - m + 1` counters can win or tie, since each counter advances
+the timestamp by at least one. Intersect each range with the old version
+vector, including when the last change straddles its end. Scan these
+ranges once for all affected maps. Validate the blocks through the normal
+fallible change iterator. The old writer comes from history even if its
+container is invisible. The replay base and mode selection are unchanged.
+
+Use the original index when it exists, for shallow documents, for more
+than 256 peers or 8,192 candidate old counters in total, or when a bound
+is unknown. Checkout still needs the general two-version lookup. See
+`recent_map_import_*` in `src/diff_calc.rs` for tie, deletion, nested
+child, and wide-window cases.
 
 On a shallow doc the history cache seeds a map's shallow-root entries only
 when that map is first resolved (`ContainerHistoryCache::ensure_shallow_map_seeded`),
@@ -85,8 +108,8 @@ movable-list `value_id`) next to the value. A checkout must move that metadata
 even when both versions hold an equal value written by different ops (a value
 rewritten after the target, e.g. by `revert_to`).
 
-`MapDiffCalculator` (Checkout/Import) compares the winners at `from` and `to`
-by op id only (`MapHistoryCache::changed_winners_for_keys`): the same winner is
+`MapHistoryCache::resolve_winners` compares the winners at `from` and `to`
+by op id across all maps that need the checkout index. The same winner is
 skipped without reading any value, and a different winner is emitted with the
 `to` value. The `from` value is never fetched, because the state applying the
 diff is already at `from` (the isolated-import fast path diffs from the empty
@@ -97,6 +120,15 @@ value changes. `MovableListState` does the same for element values. This keeps
 equal-value checkouts at the cost of `main` before the fix: the added state
 write per key is paid for by the dropped `from` value lookup (loro-dev/loro#1124;
 benchmark: `crates/loro/examples/map_equal_value_bench.rs`).
+
+The low-memory reader holds a bounded window of decoded history. Reading
+in key order could decode a whole block for every winner. Sorting within
+one map would still repeat that work when writes to many small maps share
+blocks. The diff calculator now computes frontier bounds once, seeds each
+affected shallow map, and resolves the pending reads in peer and Lamport
+order across containers. For each peer this is counter order. Only the
+reads are reordered. Each calculator keeps its key table and announces new
+children when the depth-ordered walk reaches it.
 
 Skipping those entries left the later op's metadata in the checked-out state.
 Shallow and state-only exports build their root state through such a checkout,

@@ -60,9 +60,11 @@ pushes grew the values arena the same way (500 pushes, about 125,000 copies).
   (`skip_applied`). A checkout that replays ops the persisted tracker already
   has used to record them again on every step, growing the tables and using up
   their `u32` index space (`persisted_walks_record_each_*_once`).
-- Local text ops (`SharedArena::convert_raw_op`) and JSON text imports still
+- Local text ops (`SharedArena::convert_raw_op`) and JSON text imports normally
   allocate in the string arena. That cost is linear in the text written or
-  imported.
+  imported. The [standard WASM package](wasm-low-memory.md) routes local
+  transaction inserts through `convert_txn_op` and a separate rolling buffer.
+  The indexed arena still serves JSON imports.
 
 ## Pitfalls
 

@@ -17,7 +17,7 @@ use crate::{
         richtext::{richtext_state::RichtextStateChunk, AnchorType, StyleOp},
         tree::tree_op::TreeOp,
     },
-    delta::MapValue,
+    delta::{MapDelta, MapValue},
     diff_calc::tree::{MoveLamportAndID, TreeCacheForDiff},
     encoding::value_register::ValueRegister,
     op::{InnerContent, RichOp, SliceWithId},
@@ -169,7 +169,7 @@ impl ContainerHistoryCache {
 
         let (for_checkout_cache, for_importing_cache) =
             (&mut self.for_checkout, &mut self.for_importing);
-        self.change_store.visit_all_changes(&mut |c| {
+        self.change_store.index_all_changes(&mut |c| {
             Self::insert_change_ops(
                 for_checkout_cache,
                 for_importing_cache,
@@ -335,9 +335,8 @@ impl ContainerHistoryCache {
 
     /// Ensure the checkout index exists and holds `idx`'s shallow-root map entries.
     ///
-    /// Map entries are only read per container (`MapDiffCalculator` asks for its
-    /// own container's changed keys), so each map is seeded the first time a
-    /// diff needs it instead of seeding every map in the shallow root up front.
+    /// Seed only the maps a diff needs, before resolving their changed keys
+    /// together. Loading the entire shallow root can be expensive.
     pub(crate) fn ensure_shallow_map_seeded(&mut self, idx: ContainerIdx) {
         self.ensure_all_caches_exist();
         if !self.shallow_maps_seeded.insert(idx) {
@@ -644,11 +643,14 @@ impl MapHistoryCache {
         )
     }
 
-    fn entry_info(entry: &MapHistoryCacheEntry, oplog: &OpLog) -> GroupedMapOpInfo {
+    fn entry_info(
+        entry: &MapHistoryCacheEntry,
+        read: &mut impl FnMut(ID) -> Option<crate::oplog::BlockChangeRef>,
+    ) -> MapValue {
         let value = match &entry.value {
             Either::Left(cnt) => {
-                let op = oplog
-                    .get_op_that_includes(ID::new(entry.peer, *cnt))
+                let op = read(ID::new(entry.peer, *cnt))
+                    .and_then(|c| c.get_op_with_counter(*cnt))
                     .unwrap();
                 debug_assert_eq!(op.atom_len(), 1);
                 match &op.content {
@@ -658,51 +660,76 @@ impl MapHistoryCache {
             }
             Either::Right(v) => (**v).clone(),
         };
-        GroupedMapOpInfo {
+        MapValue {
             value,
-            lamport: entry.lamport,
+            lamp: entry.lamport,
             peer: entry.peer,
         }
     }
 
-    /// Returns, for each candidate `key` in `container`, the winning op at `to`
-    /// whenever it differs from the winning op at `from` (`None` when no op sets
-    /// the key at `to`).
-    ///
-    /// Every key whose value can differ between two versions must have been
-    /// written by an op inside the replayed span, so a diff only ever needs the
-    /// candidate keys instead of the whole container. This keeps map diffing
-    /// proportional to the update instead of to the size of the map.
-    ///
-    /// Winners are compared by op id only, so only the `to` value is ever
-    /// fetched. A different winner can still carry an equal value; the caller's
-    /// state has the `from` value and tells the two cases apart (see
-    /// `MapDiffCalculator::calculate_diff`).
-    pub fn changed_winners_for_keys(
+    /// Keep only keys with different winning IDs. A different winner can carry
+    /// an equal value. MapState needs its writer even when no event is emitted.
+    /// A missing winner removes the key, distinct from a winning delete op.
+    pub(crate) fn resolve_winners(
         &self,
-        container: ContainerIdx,
+        maps: &mut [(ContainerIdx, MapDelta)],
         from: VersionLamportBound<'_>,
         to: VersionLamportBound<'_>,
-        keys: impl Iterator<Item = InternalString>,
         oplog: &OpLog,
-    ) -> Vec<(InternalString, Option<GroupedMapOpInfo>)> {
-        let mut ans = Vec::new();
-        for key in keys {
-            let Some(key_idx) = self.keys.get(&key) else {
-                continue;
-            };
-            let key_idx = key_idx as u32;
-            let from_entry = self.latest_entry_at_vv(container, key_idx, from.vv, from.max_lamport);
-            let to_entry = self.latest_entry_at_vv(container, key_idx, to.vv, to.max_lamport);
-            match (from_entry, to_entry) {
-                (None, None) => {}
-                (Some(_), None) => ans.push((key, None)),
-                (Some(a), Some(b)) if a.lamport == b.lamport && a.peer == b.peer => {}
-                (_, Some(b)) => ans.push((key, Some(Self::entry_info(b, oplog)))),
-            }
+    ) {
+        #[cfg(feature = "low-memory")]
+        let mut pending = smallvec::SmallVec::<[(usize, &MapHistoryCacheEntry); 4]>::new();
+        #[cfg(not(feature = "low-memory"))]
+        let mut read = |id| oplog.get_change_at(id);
+        #[cfg_attr(not(feature = "low-memory"), allow(clippy::unused_enumerate_index))]
+        for (_slot, (container, map)) in maps.iter_mut().enumerate() {
+            map.updated.retain(|key, value| {
+                let Some(idx) = self.keys.get(key) else {
+                    return false;
+                };
+                let idx = idx as u32;
+                let old = self.latest_entry_at_vv(*container, idx, from.vv, from.max_lamport);
+                let new = self.latest_entry_at_vv(*container, idx, to.vv, to.max_lamport);
+                match (old, new) {
+                    (None, None) => return false,
+                    (Some(a), Some(b)) if a.lamport == b.lamport && a.peer == b.peer => {
+                        return false
+                    }
+                    (Some(_), None) => *value = None,
+                    (_, Some(entry)) => {
+                        #[cfg(feature = "low-memory")]
+                        {
+                            *value = None;
+                            pending.push((_slot, entry));
+                        }
+                        #[cfg(not(feature = "low-memory"))]
+                        {
+                            *value = Some(Self::entry_info(entry, &mut read));
+                        }
+                    }
+                }
+                true
+            });
         }
 
-        ans
+        #[cfg(feature = "low-memory")]
+        {
+            // Within a peer Lamport order is counter order. Sort across maps:
+            // interleaved writes to many small maps share the same blocks.
+            // The original tables keep their iteration order for callbacks.
+            loro_common::compact_sort::sort_unstable_by_key(&mut pending, |(_, e)| {
+                (e.peer, e.lamport)
+            });
+            for group in pending.chunk_by(|a, b| a.1.peer == b.1.peer) {
+                let mut read = oplog.change_store().replay_reader();
+                for (slot, entry) in group {
+                    // The immutable index owns the interned keys for this entire read.
+                    let key = &self.keys.vec()[entry.key.1 as usize];
+                    let value = maps[*slot].1.updated.get_mut(key).unwrap();
+                    *value = Some(Self::entry_info(entry, &mut read));
+                }
+            }
+        }
     }
 }
 

@@ -7,6 +7,8 @@ over graceful degradation.
 
 ## Internal Map
 
+- The [WASM storage policy](../../context/wasm-low-memory.md) covers compact
+  text, transaction storage, history flushes, paged snapshots and JSON reads.
 - Transaction capacity, lock-free user handle counting, shared handler ownership,
   and compact text/list inverse optimizations:
   [../../context/hot-path-prototypes.md](../../context/hot-path-prototypes.md).
@@ -72,6 +74,10 @@ over graceful degradation.
   [../../context/version-input-contract.md](../../context/version-input-contract.md).
   `ChangeStore` is also read without the op log lock, so keep its lock order:
   [../../context/arena-parent-links.md](../../context/arena-parent-links.md).
+  `visit_history_blocks` holds the KV lock then the inner lock. Resident
+  blocks win. Callbacks must never reenter the store. Resolve cold map
+  winners across containers in one pass per diff, before child notifications.
+  See [map diff rules](docs/diff_calc.md#register-only-concurrency).
 - Retained memory by component, what forces a full history parse, explicit parsed-cache
   release versus ordinary flushing, which kept KV values are copied out of their
   decoded blocks (`utils::detach_small_kv_value`), and why replay callers must pass a `from`

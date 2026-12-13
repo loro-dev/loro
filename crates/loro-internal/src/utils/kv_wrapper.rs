@@ -51,12 +51,17 @@ impl KvWrapper {
         }
     }
 
-    pub fn import(&self, bytes: Bytes) -> Result<(), String> {
+    pub fn import(&self, bytes: impl Into<crate::kv_store::SnapshotInput>) -> Result<(), String> {
         let mut kv = self.kv.lock();
         // Snapshot bytes are external input. The document-level checksum does not replace
         // validation of the checksums embedded in each SSTable block: a producer can emit a
         // self-consistent outer envelope containing an invalid inner table.
-        kv.import_all(bytes)
+        bytes.into().import(&mut *kv)
+    }
+
+    #[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
+    pub(crate) fn export_segments(&self) -> Vec<crate::kv_store::SnapshotSlice> {
+        self.kv.lock().export_segments()
     }
 
     pub fn export(&self) -> Bytes {
@@ -182,6 +187,10 @@ impl KvWrapper {
         self.kv.lock().is_empty()
     }
 
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn read_epoch(&self) -> Option<crate::kv_store::ReadRevision> {
+        self.kv.lock().read_epoch()
+    }
     pub(crate) fn estimated_memory_bytes(&self) -> usize {
         self.kv.lock().estimated_memory_bytes()
     }

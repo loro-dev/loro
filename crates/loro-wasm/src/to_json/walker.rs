@@ -200,7 +200,9 @@ impl<'a> AnySource<'a, '_, '_> {
             (Self::Live(src), WalkRef::Live(cref), AnySink::Budgeted(sink)) => {
                 src.fetch(cref, sink).map_err(WalkErr::from)
             }
-            (Self::Snapshot(src), WalkRef::Snapshot(cref), AnySink::Js(_)) => Ok(src.fetch(cref)),
+            (Self::Snapshot(src), WalkRef::Snapshot(cref), AnySink::Js(_sink)) => {
+                src.fetch(cref, _sink).map_err(WalkErr::from)
+            }
             _ => unreachable!("mismatched toJSON source/sink pairing"),
         }
     }
@@ -984,11 +986,11 @@ pub(super) fn walk_budgeted_plain(
 pub(super) fn walk_snapshot_doc_roots<'a>(
     source: &mut SnapshotSource<'a>,
     sink: &mut JsValueSink,
-    roots: Vec<(InternalString, Cow<'a, ContainerID>)>,
+    roots: Vec<(InternalString, ContainerID)>,
 ) -> JsResult<()> {
     let roots = roots
         .into_iter()
-        .map(|(k, c)| (k, WalkRef::Snapshot(c)))
+        .map(|(k, c)| (k, WalkRef::Snapshot(Cow::Owned(c))))
         .collect();
     walk_doc_roots_inner(
         &mut AnySource::Snapshot(source),

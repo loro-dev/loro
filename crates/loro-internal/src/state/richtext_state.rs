@@ -17,7 +17,7 @@ use crate::{
     delta::{StyleMeta, StyleMetaItem},
     event::{Diff, InternalDiff, TextDiff},
     op::{Op, RawOp},
-    utils::{lazy::LazyLoad, string_slice::StringSlice},
+    utils::string_slice::StringSlice,
     LoroDocInner,
 };
 
@@ -34,10 +34,39 @@ fn snapshot_scalar_count(s: &str) -> usize {
     s.chars().count()
 }
 
+#[cfg(feature = "low-memory")]
+use crate::container::richtext::packed::PackedText;
+use crate::container::richtext::richtext_state::PosType;
+
+/// Style operations materialize the regular rich-text tree. Keep exact
+/// operation IDs and all position units across this transition.
+#[derive(Debug, Clone)]
+enum TextStorage {
+    Loader(RichtextStateLoader),
+    #[cfg(feature = "low-memory")]
+    Packed(Box<PackedText>),
+    Rich(InnerState),
+}
+
+impl TextStorage {
+    fn get_mut(&mut self) -> &mut InnerState {
+        let dst = match self {
+            Self::Rich(d) => return d,
+            Self::Loader(s) => InnerState::from(std::mem::take(s)),
+            #[cfg(feature = "low-memory")]
+            Self::Packed(p) => InnerState::from_chunks(p.chunks()),
+        };
+        *self = Self::Rich(dst);
+        let Self::Rich(dst) = self else {
+            unreachable!()
+        };
+        dst
+    }
+}
 #[derive(Debug, Clone)]
 pub struct RichtextState {
     idx: ContainerIdx,
-    state: LazyLoad<RichtextStateLoader, InnerState>,
+    state: TextStorage,
     /// This is used to indicate whether the richtext state is changed, so the downstream has an easy way to cache
     /// NOTE: We need to ensure the invariance that the version id is always increased when the richtext state is changed
     version_id: usize,
@@ -53,7 +82,7 @@ impl RichtextState {
     pub fn new(idx: ContainerIdx) -> Self {
         Self {
             idx,
-            state: LazyLoad::Src(Default::default()),
+            state: TextStorage::Loader(Default::default()),
             version_id: 0,
         }
     }
@@ -73,7 +102,7 @@ impl RichtextState {
 
     #[inline(always)]
     pub(crate) fn is_loaded(&self) -> bool {
-        matches!(self.state, LazyLoad::Dst(_))
+        !matches!(self.state, TextStorage::Loader(_))
     }
 
     /// Get the text content of the richtext
@@ -81,26 +110,41 @@ impl RichtextState {
     /// This uses `mut` because we may need to build the state from snapshot
     #[inline]
     pub fn to_string_mut(&mut self) -> String {
-        self.state.get_mut().to_string()
+        match &self.state {
+            #[cfg(feature = "low-memory")]
+            TextStorage::Packed(p) => p.plain_string(),
+            _ => self.state.get_mut().to_string(),
+        }
     }
 
     #[allow(unused)]
     #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
         match &self.state {
-            LazyLoad::Src(s) => s.elements.is_empty(),
-            LazyLoad::Dst(d) => d.is_empty(),
+            TextStorage::Loader(s) => s.elements.is_empty(),
+            TextStorage::Rich(d) => d.is_empty(),
+            #[cfg(feature = "low-memory")]
+            TextStorage::Packed(p) => p.len(PosType::Entity) == 0,
         }
     }
 
     fn iter_chunks(&self) -> impl Iterator<Item = &RichtextStateChunk> + '_ {
         match &self.state {
-            LazyLoad::Src(s) => either::Either::Left(s.elements.iter()),
-            LazyLoad::Dst(s) => either::Either::Right(s.iter_chunk()),
+            TextStorage::Loader(s) => either::Either::Left(s.elements.iter()),
+            TextStorage::Rich(s) => either::Either::Right(s.iter_chunk()),
+            #[cfg(feature = "low-memory")]
+            TextStorage::Packed(_) => unreachable!("packed text uses a streaming visitor"),
         }
     }
 
     pub(crate) fn iter_raw(&self, callback: &mut dyn FnMut(&RichtextStateChunk)) {
+        #[cfg(feature = "low-memory")]
+        if let TextStorage::Packed(p) = &self.state {
+            for c in p.chunks() {
+                callback(&c)
+            }
+            return;
+        }
         for c in self.iter_chunks() {
             callback(c);
         }
@@ -155,6 +199,10 @@ impl RichtextState {
     }
 
     pub fn get_index_of_id(&self, id: ID) -> Option<usize> {
+        #[cfg(feature = "low-memory")]
+        if let TextStorage::Packed(p) = &self.state {
+            return p.id_position(id, false);
+        }
         let mut index = 0;
         for elem in self.iter_chunks() {
             let span = elem.get_id_span();
@@ -169,6 +217,10 @@ impl RichtextState {
     }
 
     pub fn get_text_index_of_id(&self, id: ID, use_event_index: bool) -> Option<usize> {
+        #[cfg(feature = "low-memory")]
+        if let TextStorage::Packed(p) = &self.state {
+            return p.id_position(id, use_event_index);
+        }
         let mut index = 0;
         for elem in self.iter_chunks() {
             let span = elem.get_id_span();
@@ -390,6 +442,67 @@ mod tests {
 }
 
 impl RichtextState {
+    #[cfg(feature = "low-memory")]
+    fn try_apply_packed(
+        &mut self,
+        richtext: &DeltaRope<RichtextStateChunk, ()>,
+        mut out: Option<&mut TextDiff>,
+    ) -> bool {
+        let Some(p) = self.try_packed() else {
+            return false;
+        };
+        // Do not change text until all insertions can use the compact tree.
+        if !richtext.iter().all(|item| match item {
+            loro_delta::DeltaItem::Retain { .. } => true,
+            loro_delta::DeltaItem::Replace { value, .. } => match value {
+                RichtextStateChunk::Text(t) => t.unicode_len() == 0 || p.register(t.id_full()),
+                _ => false,
+            },
+        }) {
+            return false;
+        }
+
+        let (mut at, mut event) = (0, 0);
+        for e in richtext.iter() {
+            match e {
+                loro_delta::DeltaItem::Retain { len, .. } => at += len,
+                loro_delta::DeltaItem::Replace { value, delete, .. } => {
+                    let RichtextStateChunk::Text(t) = value else {
+                        unreachable!()
+                    };
+                    let n = t.unicode_len() as usize;
+                    if let Some(ans) = out.as_deref_mut() {
+                        if n == 0 && *delete == 0 {
+                            continue;
+                        }
+                        let start = p.entity_index_to_event_index(at);
+                        if start > event {
+                            ans.push_retain(start - event, Default::default());
+                        }
+                        if *delete != 0 {
+                            ans.push_delete(p.entity_index_to_event_index(at + delete) - start);
+                        }
+                        if n > 0 {
+                            ans.push_insert(
+                                StringSlice::from(t.bytes().clone()),
+                                Default::default(),
+                            );
+                        }
+                        event = start + t.event_len() as usize;
+                    }
+                    if *delete != 0 {
+                        p.delete(at, *delete);
+                    }
+                    if n > 0 {
+                        assert!(p.insert(at, t.as_str(), n, t.id_full()));
+                        at += n;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn apply_delta_incremental(
         &mut self,
         richtext: &DeltaRope<RichtextStateChunk, ()>,
@@ -598,6 +711,10 @@ impl ContainerState for RichtextState {
         };
 
         let mut ans: TextDiff = TextDiff::new();
+        #[cfg(feature = "low-memory")]
+        if self.try_apply_packed(&richtext, Some(&mut ans)) {
+            return Diff::Text(ans);
+        }
         self.apply_delta_incremental(&richtext, Some(&mut ans));
         Diff::Text(ans)
     }
@@ -612,8 +729,10 @@ impl ContainerState for RichtextState {
             validate_sequence_delta_bounds, SequenceBoundsKind, SequenceOp,
         };
         let initial_len = match &self.state {
-            LazyLoad::Src(s) => s.entity_index,
-            LazyLoad::Dst(s) => s.len_entity(),
+            TextStorage::Loader(s) => s.entity_index,
+            TextStorage::Rich(s) => s.len_entity(),
+            #[cfg(feature = "low-memory")]
+            TextStorage::Packed(p) => p.len(PosType::Entity),
         };
         validate_sequence_delta_bounds(
             SequenceBoundsKind::Text,
@@ -644,7 +763,11 @@ impl ContainerState for RichtextState {
                 loro_delta::DeltaItem::Replace { value, delete, .. } => {
                     if *delete > 0 {
                         let old = index + deleted - inserted;
-                        let chunks = self.state.get_mut().chunks_in_entity_range(old, *delete);
+                        let chunks = match &self.state {
+                            #[cfg(feature = "low-memory")]
+                            TextStorage::Packed(p) => p.chunks_in_entity_range(old, *delete),
+                            _ => self.state.get_mut().chunks_in_entity_range(old, *delete),
+                        };
                         steps.push(RichtextUndoStep::Deleted { index, chunks });
                         deleted += delete;
                     }
@@ -704,10 +827,14 @@ impl ContainerState for RichtextState {
             unreachable!()
         };
 
-        if let LazyLoad::Src(loader) = &mut self.state {
-            if loader.try_apply_append_delta(&richtext) {
+        if let TextStorage::Loader(loader) = &mut self.state {
+            if loader.keep_appends_lazy() && loader.try_apply_append_delta(&richtext) {
                 return Ok(());
             }
+        }
+        #[cfg(feature = "low-memory")]
+        if self.try_apply_packed(&richtext, None) {
+            return Ok(());
         }
 
         // Fast path for plain-text deltas (no style anchors / style ranges).
@@ -860,15 +987,31 @@ impl ContainerState for RichtextState {
                 }
                 list_op::InnerListOp::InsertText {
                     slice,
-                    unicode_len: _,
+                    #[cfg(feature = "low-memory")]
+                    unicode_len,
                     pos,
+                    ..
                 } => {
-                    if let LazyLoad::Src(loader) = &mut self.state {
-                        if !loader.has_style_anchors() && *pos as usize == loader.entity_index {
+                    if let TextStorage::Loader(loader) = &mut self.state {
+                        if loader.keep_appends_lazy()
+                            && !loader.has_style_anchors()
+                            && *pos as usize == loader.entity_index
+                        {
                             let chunk =
                                 RichtextStateChunk::try_new(slice.clone(), r_op.id_full()).unwrap();
                             loader.push(chunk);
                             return Ok(ApplyLocalOpReturn::default());
+                        }
+                    }
+                    #[cfg(feature = "low-memory")]
+                    if let Some(p) = self.try_packed() {
+                        if p.insert(
+                            *pos as usize,
+                            std::str::from_utf8(slice).unwrap(),
+                            *unicode_len as usize,
+                            r_op.id_full(),
+                        ) {
+                            return Ok(Default::default());
                         }
                     }
                     self.state.get_mut().insert_at_entity_index(
@@ -878,6 +1021,11 @@ impl ContainerState for RichtextState {
                     );
                 }
                 list_op::InnerListOp::Delete(del) => {
+                    #[cfg(feature = "low-memory")]
+                    if let TextStorage::Packed(p) = &mut self.state {
+                        p.delete(del.start() as usize, rle::HasLength::atom_len(&del));
+                        return Ok(Default::default());
+                    }
                     self.state.get_mut().drain_by_entity_index(
                         del.start() as usize,
                         rle::HasLength::atom_len(&del),
@@ -919,6 +1067,13 @@ impl ContainerState for RichtextState {
 
     fn to_diff(&mut self, _doc: &Weak<LoroDocInner>) -> Diff {
         let mut delta = TextDiff::new();
+        #[cfg(feature = "low-memory")]
+        if let Some(p) = self.try_packed() {
+            if !p.is_empty() {
+                delta.push_insert(StringSlice::from(p.plain_string()), Default::default());
+            }
+            return Diff::Text(delta);
+        }
         for span in self.state.get_mut().iter() {
             delta.push_insert(
                 span.text,
@@ -932,8 +1087,10 @@ impl ContainerState for RichtextState {
     // value is a list
     fn get_value(&mut self) -> LoroValue {
         match &self.state {
-            LazyLoad::Src(loader) => loader.to_plain_string().into(),
-            LazyLoad::Dst(_) => self.state.get_mut().to_string().into(),
+            TextStorage::Loader(loader) => loader.to_plain_string().into(),
+            #[cfg(feature = "low-memory")]
+            TextStorage::Packed(p) => p.plain_string().into(),
+            TextStorage::Rich(_) => self.state.get_mut().to_string().into(),
         }
     }
 
@@ -950,42 +1107,50 @@ impl RichtextState {
     #[inline(always)]
     pub fn len_entity(&self) -> usize {
         match &self.state {
-            LazyLoad::Src(s) => s.entity_index,
-            LazyLoad::Dst(d) => d.len_entity(),
+            TextStorage::Loader(s) => s.entity_index,
+            TextStorage::Rich(d) => d.len_entity(),
+            #[cfg(feature = "low-memory")]
+            TextStorage::Packed(p) => p.len(PosType::Entity),
         }
     }
 
     #[inline]
     pub fn len_event(&mut self) -> usize {
-        self.state.get_mut().len_event()
+        self.len(PosType::Event)
     }
 
     #[inline]
     pub fn len_unicode(&mut self) -> usize {
-        self.state.get_mut().len_unicode()
+        self.len(PosType::Unicode)
     }
 
     #[inline]
     pub fn get_richtext_value(&mut self) -> LoroValue {
+        #[cfg(feature = "low-memory")]
+        if let Some(p) = self.try_packed() {
+            return p.get_richtext_value();
+        }
         self.state.get_mut().get_richtext_value()
     }
 
     #[inline]
     pub(crate) fn has_styles(&self) -> bool {
         match &self.state {
-            LazyLoad::Src(s) => s.has_style_anchors(),
-            LazyLoad::Dst(d) => d.has_style_anchors(),
+            TextStorage::Loader(s) => s.has_style_anchors(),
+            TextStorage::Rich(d) => d.has_style_anchors(),
+            #[cfg(feature = "low-memory")]
+            TextStorage::Packed(_) => false,
         }
     }
 
     #[inline]
     pub(crate) fn is_empty_lazy_loader(&self) -> bool {
-        matches!(&self.state, LazyLoad::Src(s) if s.elements.is_empty())
+        matches!(&self.state, TextStorage::Loader(s) if s.elements.is_empty())
     }
 
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
         let inner = match &self.state {
-            LazyLoad::Src(loader) => {
+            TextStorage::Loader(loader) => {
                 let text_bytes: usize = loader
                     .elements
                     .iter()
@@ -1004,18 +1169,59 @@ impl RichtextState {
                     .saturating_add(text_bytes)
                     .saturating_add(anchor_bytes)
             }
-            LazyLoad::Dst(inner) => inner.estimated_heap_bytes(),
+            TextStorage::Rich(inner) => inner.estimated_heap_bytes(),
+            #[cfg(feature = "low-memory")]
+            TextStorage::Packed(p) => p.estimated_bytes(),
         };
         std::mem::size_of::<Self>().saturating_add(inner)
     }
 
     pub(crate) fn reclaim_auxiliary_caches(&mut self) {
-        if let LazyLoad::Dst(inner) = &mut self.state {
+        if let TextStorage::Rich(inner) = &mut self.state {
             inner.reclaim_auxiliary_caches();
         }
     }
 
     #[inline]
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn try_packed(&mut self) -> Option<&mut PackedText> {
+        if let TextStorage::Loader(loader) = &self.state {
+            if !loader.has_style_anchors() {
+                let mut p = crate::container::richtext::packed::PackedBuilder::default();
+                for x in &loader.elements {
+                    let RichtextStateChunk::Text(t) = x else {
+                        unreachable!()
+                    };
+                    if !p.push(t.as_str(), t.unicode_len() as usize, t.id_full()) {
+                        return None;
+                    }
+                }
+                self.state = TextStorage::Packed(Box::new(p.finish()));
+            }
+        }
+        match &mut self.state {
+            TextStorage::Packed(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn encoded_capacity(&self) -> usize {
+        match &self.state {
+            TextStorage::Packed(p) => p.encoded_capacity(),
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&mut self, ty: PosType) -> usize {
+        #[cfg(feature = "low-memory")]
+        if let Some(p) = self.try_packed() {
+            return p.len(ty);
+        }
+        self.state.get_mut().len(ty)
+    }
+
     pub(crate) fn inner_mut(&mut self) -> &mut InnerState {
         self.state.get_mut()
     }
@@ -1041,6 +1247,13 @@ impl From<RichtextStateLoader> for InnerState {
 }
 
 impl RichtextStateLoader {
+    // A fresh, append-only field already shares its bytes with the log.
+    // Avoid allocating a B-tree and an ID table for a handful of chunks.
+    #[inline]
+    fn keep_appends_lazy(&self) -> bool {
+        !cfg!(feature = "low-memory") || self.elements.len() < 16
+    }
+
     #[inline]
     fn has_style_anchors(&self) -> bool {
         self.has_closed_styles || !self.unclosed_starts.is_empty()
@@ -1169,10 +1382,9 @@ mod snapshot {
             },
             ContainerCreationContext, ContainerState, FastStateSnapshot,
         },
-        utils::lazy::LazyLoad,
     };
 
-    use super::{RichtextState, RichtextStateLoader};
+    use super::{RichtextState, RichtextStateLoader, TextStorage};
 
     #[columnar(vec, ser, de, iterable)]
     #[derive(Debug, Clone)]
@@ -1396,6 +1608,84 @@ mod snapshot {
         Ok(Some((out, redacted)))
     }
 
+    // Read all four columns in lockstep. With no marks, every row consumes
+    // at least one scalar from the already decoded value. No row vector or
+    // second copy of the whole string is needed.
+    #[cfg(feature = "low-memory")]
+    fn decode_plain(
+        bytes: &[u8],
+        text: &str,
+        peers: &[PeerID],
+    ) -> LoroResult<Option<super::PackedText>> {
+        const CTX: &str = "Decode richtext state failed";
+        fn take<'a, T: serde::Deserialize<'a>>(rest: &mut &'a [u8]) -> LoroResult<T> {
+            let (v, tail) = postcard::take_from_bytes(rest)
+                .map_err(|e| state_decode_error(format!("{CTX}: invalid columns: {e}")))?;
+            *rest = tail;
+            Ok(v)
+        }
+        let mut rest = bytes;
+        if take::<usize>(&mut rest)? != 3 || take::<usize>(&mut rest)? != 4 {
+            return Err(state_decode_error(format!("{CTX}: invalid column count")));
+        }
+        use serde_columnar::DeltaRleDecoder;
+        let mut who = DeltaRleDecoder::<usize>::new(take(&mut rest)?);
+        let mut counters = DeltaRleDecoder::<i32>::new(take(&mut rest)?);
+        let mut biases = DeltaRleDecoder::<i32>::new(take(&mut rest)?);
+        let mut lengths = DeltaRleDecoder::<i32>::new(take(&mut rest)?);
+        if rest != [0, 0] {
+            return Ok(None);
+        }
+
+        let mut packed = crate::container::richtext::packed::PackedBuilder::default();
+        let mut left = text;
+        let mut remaining = super::snapshot_scalar_count(text);
+        loop {
+            match (
+                who.next().transpose()?,
+                counters.next().transpose()?,
+                biases.next().transpose()?,
+                lengths.next().transpose()?,
+            ) {
+                (Some(peer), Some(ctr), Some(bias), Some(len)) => {
+                    let id = decode_id_full(peers, peer, ctr, bias, CTX)?;
+                    // A later split may encode the final scalar as a new
+                    // span. Both its counter and its Lamport value must fit
+                    // the signed delta columns accepted by decode_id_full.
+                    if len <= 0
+                        || len as usize > remaining
+                        || ctr.checked_add(len).is_none()
+                        || (id.lamport as i32).checked_add(len - 1).is_none()
+                    {
+                        return Err(state_decode_error(format!(
+                            "{CTX}: invalid text span length"
+                        )));
+                    }
+                    let n = len as usize;
+                    let end = if remaining == left.len() {
+                        n
+                    } else {
+                        left.char_indices().nth(n).map_or(left.len(), |(at, _)| at)
+                    };
+                    let (chunk, next) = left.split_at(end);
+                    if !packed.push(chunk, n, id) {
+                        return Ok(None);
+                    }
+                    left = next;
+                    remaining -= n;
+                }
+                (None, None, None, None) => break,
+                _ => return Err(state_decode_error(format!("{CTX}: column lengths differ"))),
+            }
+        }
+        if !left.is_empty() {
+            return Err(state_decode_error(format!(
+                "{CTX}: text value not fully covered"
+            )));
+        }
+        Ok(Some(packed.finish()))
+    }
+
     impl FastStateSnapshot for RichtextState {
         /// Encodes the RichtextState into a compact binary format for fast snapshot storage and retrieval.
         ///
@@ -1412,6 +1702,37 @@ mod snapshot {
         ///    - value: The style value
         ///    - info: Additional style information as a byte
         fn encode_snapshot_fast<W: std::io::prelude::Write>(&mut self, mut w: W) {
+            #[cfg(feature = "low-memory")]
+            if let TextStorage::Packed(p) = &self.state {
+                // Postcard string = number of UTF-8 bytes followed by its content.
+                let len = p.len(crate::cursor::PosType::Bytes);
+                postcard::to_io(&len, &mut w).unwrap();
+                for part in p.pages() {
+                    loro_common::write_all_infallible(&mut w, part.as_bytes())
+                }
+
+                let mut peers = ValueRegister::new();
+                let mut cols: [serde_columnar::DeltaRleEncoder; 4] = Default::default();
+                for (id, n) in p.spans() {
+                    let (peer, counter, bias) = encode_id_full(id, &mut peers);
+                    cols[0].append(peer).unwrap();
+                    cols[1].append(counter).unwrap();
+                    cols[2].append(bias).unwrap();
+                    cols[3].append(n as i32).unwrap();
+                }
+                write_peer_table(peers.vec(), &mut w);
+                // Same layout as EncodedText::encode: three fields, four DeltaRle columns.
+                postcard::to_io(&3usize, &mut w).unwrap();
+                postcard::to_io(&4usize, &mut w).unwrap();
+                for col in cols {
+                    let bytes = col.finish().unwrap();
+                    postcard::to_io(&bytes.len(), &mut w).unwrap();
+                    loro_common::write_all_infallible(&mut w, &bytes);
+                }
+                postcard::to_io(&0usize, &mut w).unwrap();
+                postcard::to_io(&0usize, &mut w).unwrap();
+                return;
+            }
             let value = self.get_value().into_string().unwrap();
             postcard::to_io(&*value, &mut w).unwrap();
             let mut spans = Vec::new();
@@ -1501,6 +1822,12 @@ mod snapshot {
             let string = string
                 .into_string()
                 .map_err(|_| err("value is not a string"))?;
+            #[cfg(feature = "low-memory")]
+            if let Some(p) = decode_plain(bytes, &string, &peers)? {
+                text.state = TextStorage::Packed(Box::new(p));
+                text.version_id = 1;
+                return Ok(text);
+            }
             let mut bytes_buf = append_only_bytes::AppendOnlyBytes::new();
             bytes_buf.push_str(&string);
             let bytes_slice = bytes_buf.slice(..);
@@ -1583,7 +1910,7 @@ mod snapshot {
             // start op but not the end op (their counters are consecutive), and
             // `checkout` keeps the lone start anchor the same way. The style applies
             // to nothing until the end anchor arrives (loro-dev/loro#1165).
-            text.state = LazyLoad::Src(loader);
+            text.state = TextStorage::Loader(loader);
             // NOTE: We need to ensure the invariance that the version id is always increased when the richtext state is changed
             // This is used to avoid the version_id to be the same as the previous zero version
             text.version_id = 1;
@@ -1626,6 +1953,61 @@ mod snapshot {
             for len in 0..old.len() {
                 assert!(EncodedText::decode(&old[..len]).is_err());
             }
+        }
+
+        #[cfg(feature = "low-memory")]
+        #[test]
+        fn plain_pages_match_columnar_snapshots_and_reject_damaged_rows() {
+            let idx = ContainerIdx::from_index_and_type(0, ContainerType::Text);
+            let text = "中🦊a".repeat(700);
+            let columns = EncodedText {
+                spans: vec![span(100, 2000), span(12, 100)],
+                marks: vec![],
+                keys: vec![],
+            };
+            let original = columns.encode();
+            let packed = decode_plain(&original, &text, &[PEER]).unwrap().unwrap();
+            assert_eq!(packed.plain_string(), text);
+            let mut rt = RichtextState::new(idx);
+            rt.state = TextStorage::Packed(Box::new(packed));
+            let mut buf = Vec::new();
+            rt.encode_snapshot_fast(&mut buf);
+            let (value, mut rest) = RichtextState::decode_value(&buf).unwrap();
+            assert_eq!(value.as_string().unwrap().as_str(), text);
+            assert_eq!(decode_peer_table(&mut rest, "test").unwrap(), [PEER]);
+            assert_eq!(rest, original);
+
+            // A malformed unmarked payload must not skip validation on the
+            // streaming path. An unrecognized suffix uses the full decoder.
+            for i in 0..original.len() {
+                let short = &original[..i];
+                assert!(match decode_plain(short, &text, &[PEER]) {
+                    Ok(None) => EncodedText::decode(short).is_err(),
+                    Err(_) => true,
+                    Ok(Some(_)) => false,
+                });
+            }
+            for spans in [
+                vec![span(0, 2101)],
+                vec![span(5, 2099)],
+                vec![span(-1, 2100)],
+                vec![span(i32::MAX, 2100)],
+                vec![EncodedTextSpan {
+                    lamport_sub_counter: i32::MAX,
+                    ..span(0, 2100)
+                }],
+                vec![span(8, 0)],
+                vec![span(2, -1)],
+            ] {
+                let data = EncodedText {
+                    spans,
+                    marks: vec![],
+                    keys: vec![],
+                }
+                .encode();
+                assert!(decode_plain(&data, &text, &[PEER]).is_err());
+            }
+            assert!(decode_plain(&original, &text, &[]).is_err());
         }
 
         #[test]

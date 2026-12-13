@@ -171,6 +171,12 @@ pub(crate) fn restyle_text_diffs(
             }
             let overrides = state.with_state_mut(idx, |state| {
                 state.as_richtext_state_mut().and_then(|text| {
+                    // A style lookup during plain-text undo must not expand
+                    // all pages into individual rich-text chunks.
+                    #[cfg(feature = "low-memory")]
+                    if !text.has_styles() {
+                        return None;
+                    }
                     text.inner_mut().undo_style_overrides(
                         in_step,
                         may_revert,

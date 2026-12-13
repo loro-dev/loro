@@ -265,6 +265,31 @@ impl DagNode for Change {
 }
 
 impl Change {
+    /// The encoding estimate intentionally treats a map assignment as three
+    /// bytes. A single operation may, however, retain a multi-megabyte
+    /// string or binary value. Track large payloads without changing the
+    /// rules for splitting a change into wire operations.
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn large_map_bytes(&self) -> usize {
+        use crate::op::InnerContent;
+        use loro_common::LoroValue;
+        self.ops.iter().fold(0usize, |bytes, op| {
+            let InnerContent::Map(set) = &op.content else {
+                return bytes;
+            };
+            let len = match set.value.as_ref() {
+                Some(LoroValue::String(s)) => s.len(),
+                Some(LoroValue::Binary(b)) => b.len(),
+                _ => 0,
+            };
+            if len < 4096 {
+                bytes
+            } else {
+                bytes.saturating_add(len)
+            }
+        })
+    }
+
     pub fn can_merge_right(&self, other: &Self, merge_interval: i64) -> bool {
         if other.id.peer == self.id.peer
             && other.id.counter == self.id.counter + self.content_len() as Counter

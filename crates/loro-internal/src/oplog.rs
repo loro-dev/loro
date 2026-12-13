@@ -42,6 +42,9 @@ pub use self::loro_dag::{AppDag, AppDagNode, FrontiersNotIncluded};
 pub(crate) use change_store::{encode_change_block, encode_single_op_update};
 pub use change_store::{BlockChangeRef, ChangeStore};
 
+#[cfg(feature = "low-memory")]
+const MAP_WINDOW: u64 = 4 * 1024 * 1024;
+
 /// [OpLog] store all the ops i.e. the history.
 /// It allows multiple [AppState] to attach to it.
 /// So you can derive different versions of the state from the [OpLog].
@@ -55,6 +58,15 @@ pub struct OpLog {
     visible_op_count: Arc<AtomicUsize>,
     change_store: ChangeStore,
     history_cache: Mutex<ContainerHistoryCache>,
+    #[cfg(feature = "low-memory")]
+    // Cumulative so small spans also use the streaming path after
+    // large local values have been flushed (one counter can be megabytes).
+    large_map_bytes: u64,
+    #[cfg(feature = "low-memory")]
+    history_writer: Option<crate::kv_store::SnapshotWriter>,
+    /// Set only for snapshots that can also store newly encoded blocks.
+    #[cfg(feature = "low-memory")]
+    pub(crate) paged_import_bytes: Option<usize>,
     /// Pending changes that haven't been applied to the dag.
     /// A change can be imported only when all its deps are already imported.
     /// Key is the ID of the missing dep
@@ -276,6 +288,12 @@ impl OpLog {
             dag: AppDag::new(change_store.clone()),
             change_store,
             arena,
+            #[cfg(feature = "low-memory")]
+            large_map_bytes: 0,
+            #[cfg(feature = "low-memory")]
+            history_writer: None,
+            #[cfg(feature = "low-memory")]
+            paged_import_bytes: None,
             pending_changes: Default::default(),
             batch_importing: false,
             configure: cfg,
@@ -341,6 +359,13 @@ impl OpLog {
     #[inline]
     pub fn dag(&self) -> &AppDag {
         &self.dag
+    }
+
+    /// Let new documents archive large local map values in the same host
+    /// storage as a paged snapshot. The writer must never call user code.
+    #[cfg(feature = "low-memory")]
+    pub fn set_history_writer(&mut self, writer: crate::kv_store::SnapshotWriter) {
+        self.history_writer = Some(writer);
     }
 
     pub fn change_store(&self) -> &ChangeStore {
@@ -810,6 +835,33 @@ impl OpLog {
         self.change_store.install_kv_backend(new_backend);
     }
 
+    /// Count accepted inputs, not just local counters. A receiving client can
+    /// otherwise retain every decoded remote operation indefinitely. Only
+    /// pack after the outer import scope has committed.
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn pack_imported_bytes(&mut self, added: usize) -> bool {
+        let Some(bytes) = self.paged_import_bytes.as_mut() else {
+            return false;
+        };
+        *bytes = bytes.saturating_add(added);
+        // Amortize a paged merge across a longer burst when there is room.
+        // Use live allocations: WASM linear memory never shrinks after a spike.
+        let live = crate::memory::tracked_allocated_heap_bytes();
+        let window = if live > 0 && live < 16 * 1024 * 1024 {
+            2 * 1024 * 1024
+        } else {
+            512 * 1024
+        };
+        if *bytes < window || self.has_import_rollback() || self.dag.has_pending_txn() {
+            return false;
+        }
+        self.paged_import_bytes = Some(0);
+        self.change_store
+            .pack_edits(self.dag.vv(), self.dag.frontiers());
+        self.change_store.seal_buffer(None);
+        true
+    }
+
     pub(crate) fn compact_history(&self) {
         if self.import_rollback.is_none() && !self.dag.has_pending_txn() {
             self.change_store
@@ -876,7 +928,44 @@ impl OpLog {
             "local change {} under parked history",
             change.id,
         );
-        Ok(self.insert_new_change_inner(change, true, encode_update))
+        // Amortize conversion of parsed edits to compact history. Use
+        // crossed counter windows so a long insertion cannot skip a flush.
+        // Seal cold blocks less often. Never trigger a growing merge of
+        // earlier history on a single keystroke.
+        #[cfg(feature = "low-memory")]
+        let (pack, flush) = {
+            const PARSED_WINDOW: i32 = 64 * 1024;
+            const KV_WINDOW: i32 = 1024 * 1024;
+            let start = change.id.counter;
+            let end = change.ctr_end();
+            let bytes = change.large_map_bytes() as u64;
+            let before = self.large_map_bytes;
+            self.large_map_bytes = before.saturating_add(bytes);
+            let large_values = before / MAP_WINDOW != self.large_map_bytes / MAP_WINDOW;
+            // A single transaction larger than the entire preceding map
+            // payload still shares its values with the current state. Do
+            // not allocate an extra encoding of it just because its size
+            // crossed the threshold. Repeated overwrites must still pack
+            // old history. The DAG is only stable *after* insertion.
+            let defer = bytes > MAP_WINDOW && bytes > before;
+            (
+                !defer && (large_values || start / PARSED_WINDOW != end / PARSED_WINDOW),
+                large_values || start / KV_WINDOW != end / KV_WINDOW,
+            )
+        };
+        let update = self.insert_new_change_inner(change, true, encode_update);
+        #[cfg(feature = "low-memory")]
+        if pack && !self.has_import_rollback() && !self.dag.has_pending_txn() {
+            self.change_store
+                .pack_edits(self.dag.vv(), self.dag.frontiers());
+            if flush {
+                self.change_store.seal_buffer(
+                    self.history_writer
+                        .filter(|_| self.large_map_bytes >= MAP_WINDOW),
+                );
+            }
+        }
+        Ok(update)
     }
 
     /// Trim the known part of change
@@ -997,7 +1086,14 @@ impl OpLog {
     }
 
     pub(crate) fn get_max_lamport_at(&self, id: ID) -> Lamport {
-        self.get_change_at(id)
+        // Each checkout consults both endpoint changes. Looking them up via the
+        // parsed cache would retain every visited version of a large map value.
+        // The bound still uses the last op's start, not the requested counter.
+        #[cfg(feature = "low-memory")]
+        let change = self.change_store.replay_reader()(id);
+        #[cfg(not(feature = "low-memory"))]
+        let change = self.get_change_at(id);
+        change
             .map(|c| {
                 let change_counter = c.id.counter as u32;
                 c.lamport + c.ops().last().map(|op| op.counter).unwrap_or(0) as u32 - change_counter
@@ -1117,6 +1213,30 @@ impl OpLog {
         decode_oplog(self, data, values)
     }
 
+    fn add_change_containers(
+        change: &Change,
+        span: IdSpan,
+        containers: &mut FxHashSet<ContainerIdx>,
+        last_container: &mut Option<ContainerIdx>,
+    ) {
+        let start_counter = span.counter.min().max(change.id.counter);
+        let end_counter = span.counter.norm_end();
+        let start = change
+            .ops
+            .binary_search_by(|op| op.ctr_last().cmp(&start_counter))
+            .unwrap_or_else(|e| e);
+        for op in &change.ops.vec()[start..] {
+            if op.counter >= end_counter {
+                break;
+            }
+
+            if *last_container != Some(op.container) {
+                containers.insert(op.container);
+                *last_container = Some(op.container);
+            }
+        }
+    }
+
     /// Containers that have at least one op inside `spans`.
     ///
     /// Only `op.container` is needed, so this scans the borrowed changes
@@ -1130,23 +1250,21 @@ impl OpLog {
         // probe when it hasn't changed.
         let mut last_container = None;
         for span in spans {
-            for change in self.change_store.try_iter_changes(span)? {
-                let start_counter = span.counter.min().max(change.id.counter);
-                let end_counter = span.counter.norm_end();
-                let start = change
-                    .ops
-                    .binary_search_by(|op| op.ctr_last().cmp(&start_counter))
-                    .unwrap_or_else(|e| e);
-                for op in &change.ops.vec()[start..] {
-                    if op.counter >= end_counter {
-                        break;
-                    }
-
-                    if last_container != Some(op.container) {
-                        containers.insert(op.container);
-                        last_container = Some(op.container);
-                    }
+            #[cfg(feature = "low-memory")]
+            let span = if self.paged_import_bytes.is_some()
+                || self.large_map_bytes >= MAP_WINDOW
+                || span.counter.end.saturating_sub(span.counter.start) >= 256
+            {
+                let span = self.change_store.collect_cold_span(span, &mut containers)?;
+                if span.counter.start == span.counter.end {
+                    continue;
                 }
+                span
+            } else {
+                span
+            };
+            for change in self.change_store.try_iter_changes(span)? {
+                Self::add_change_containers(&change, span, &mut containers, &mut last_container);
             }
         }
 
@@ -1650,6 +1768,23 @@ impl OpLog {
         let mut cur_cnt = 0;
         let vv = Rc::new(RefCell::new(VersionVector::default()));
         let mut last_dag_node_start: Option<ID> = None;
+        // A backwards checkout walks the changes being undone. Keeping every
+        // discarded value in the parsed change cache defeats history packing.
+        #[cfg(feature = "low-memory")]
+        let mut cold = self.change_store.replay_reader();
+        #[cfg(feature = "low-memory")]
+        let mut read_change = move |id| {
+            if diff_mode == DiffMode::Checkout
+                || self.large_map_bytes >= MAP_WINDOW
+                || self.paged_import_bytes.is_some()
+            {
+                cold(id)
+            } else {
+                self.change_store.get_change(id)
+            }
+        };
+        #[cfg(not(feature = "low-memory"))]
+        let read_change = move |id| self.change_store.get_change(id);
         Ok((
             ReplayBase {
                 vv: replay_base_vv.clone(),
@@ -1686,7 +1821,7 @@ impl OpLog {
                                     continue;
                                 }
                             }
-                            let change = match self.change_store.get_change(ID::new(peer, cnt)) {
+                            let change = match read_change(ID::new(peer, cnt)) {
                                 Some(change) => change,
                                 None => {
                                     self.check_history_parsable()?;

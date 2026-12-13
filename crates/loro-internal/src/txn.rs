@@ -198,6 +198,13 @@ impl crate::LoroDoc {
     }
 }
 
+#[cfg(feature = "low-memory")]
+mod pending_hints;
+#[cfg(feature = "low-memory")]
+use pending_hints::PendingHints;
+#[cfg(not(feature = "low-memory"))]
+type PendingHints = Vec<EventHint>;
+
 pub struct Transaction {
     peer: PeerID,
     origin: InternalString,
@@ -211,7 +218,7 @@ pub struct Transaction {
     /// Sum of [`Op::payload_heap_bytes`] over `local_ops`, kept as ops are pushed
     /// and rolled back so budget checks never walk the transaction.
     local_ops_payload_bytes: usize,
-    event_hints: FxHashMap<ContainerIdx, Vec<EventHint>>,
+    event_hints: FxHashMap<ContainerIdx, PendingHints>,
     pub(super) arena: SharedArena,
     finished: bool,
     emit_on_commit: bool,
@@ -944,6 +951,8 @@ impl Transaction {
             return Ok((Some(self.take_options()), post_commit));
         }
 
+        #[cfg(feature = "low-memory")]
+        self.arena.finish_txn_storage(self.len());
         let ops = std::mem::take(&mut self.local_ops);
         self.local_ops_payload_bytes = 0;
         let deps = take(&mut self.frontiers);
@@ -1003,6 +1012,12 @@ impl Transaction {
             None
         };
 
+        // The recording decision is now final, even if a pre-commit hook
+        // installed a listener. Release unused hints before encoding a large update.
+        #[cfg(feature = "low-memory")]
+        {
+            self.event_hints = Default::default();
+        }
         let last_id = change.id_last();
         // The state's version when the transaction began.
         let txn_start = change.deps.clone();
@@ -1069,11 +1084,20 @@ impl Transaction {
         let ops_bytes = (self.local_ops.len() * std::mem::size_of::<Op>())
             .saturating_add(self.local_ops_payload_bytes);
         let hints_bytes = self.event_hints.capacity()
-            * (std::mem::size_of::<ContainerIdx>() + std::mem::size_of::<Vec<EventHint>>() + 8)
+            * (std::mem::size_of::<ContainerIdx>() + std::mem::size_of::<PendingHints>() + 8)
             + self
                 .event_hints
                 .values()
-                .map(|v| v.capacity() * std::mem::size_of::<EventHint>())
+                .map(|v| {
+                    #[cfg(feature = "low-memory")]
+                    {
+                        v.heap_bytes()
+                    }
+                    #[cfg(not(feature = "low-memory"))]
+                    {
+                        v.capacity() * std::mem::size_of::<EventHint>()
+                    }
+                })
                 .sum::<usize>();
         let inverse_bytes = match &self.local_inverse {
             LocalInverseRecorder::Compact(inserts) => {
@@ -1191,8 +1215,13 @@ impl Transaction {
                 continue;
             }
             let hints = self.event_hints.get_mut(&container).unwrap();
-            hints.truncate(len);
-            *hints.last_mut().unwrap() = last.unwrap();
+            #[cfg(feature = "low-memory")]
+            hints.restore(len, last.unwrap());
+            #[cfg(not(feature = "low-memory"))]
+            {
+                hints.truncate(len);
+                *hints.last_mut().unwrap() = last.unwrap();
+            }
         }
         if self.event_hints.is_empty() {
             self.event_hints = FxHashMap::default();
@@ -1344,6 +1373,9 @@ impl Transaction {
             content,
         };
 
+        #[cfg(feature = "low-memory")]
+        let op = self.arena.convert_txn_op(&raw_op, self.start_counter);
+        #[cfg(not(feature = "low-memory"))]
         let op = self.arena.convert_raw_op(&raw_op);
         let inverse = self
             .local_inverse
@@ -1521,9 +1553,9 @@ pub(crate) struct TxnContainerDiff {
 fn change_to_diff(
     change: &Change,
     doc: Arc<LoroDocInner>,
-    event_hints: FxHashMap<ContainerIdx, Vec<EventHint>>,
+    event_hints: FxHashMap<ContainerIdx, PendingHints>,
 ) -> Vec<TxnContainerDiff> {
-    let mut ans: Vec<TxnContainerDiff> = Vec::with_capacity(change.ops.len());
+    let mut ans: Vec<TxnContainerDiff> = Vec::with_capacity(event_hints.len());
     let peer = change.id.peer;
     let mut lamport = change.lamport;
 

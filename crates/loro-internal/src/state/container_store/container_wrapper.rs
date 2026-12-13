@@ -114,6 +114,10 @@ pub(crate) struct ContainerWrapper {
     parent: Option<ContainerID>,
     data: ContainerData,
     flushed: bool,
+    /// One identity per snapshot that first observed this dirty value.
+    /// Unlike an access epoch this also changes across uncommitted writes.
+    #[cfg(feature = "low-memory")]
+    read_stamp: Option<std::sync::Arc<()>>,
     /// Whether this wrapper is currently enqueued in the store's bounded
     /// decoded-value cache (`InnerStore::value_cache_queue`).
     in_value_cache_queue: bool,
@@ -314,6 +318,8 @@ impl ContainerWrapper {
             kind: idx.get_type(),
             data: ContainerData::State(state),
             flushed: false,
+            #[cfg(feature = "low-memory")]
+            read_stamp: None,
             in_value_cache_queue: false,
             value_cache_referenced: false,
             state_referenced: true,
@@ -356,7 +362,7 @@ impl ContainerWrapper {
         ctx: ContainerCreationContext,
     ) -> &mut State {
         self.decode_state(idx, ctx).unwrap();
-        self.flushed = false;
+        self.set_flushed(false);
         self.state_referenced = true;
         match &mut self.data {
             ContainerData::State(state) => state,
@@ -433,7 +439,15 @@ impl ContainerWrapper {
         idx: ContainerIdx,
         ctx: ContainerCreationContext,
     ) -> LoroResult<(Option<ContainerID>, crate::state::ContainerShallowValue)> {
-        let expected_kind = idx.get_type();
+        Self::read_cold(bytes, idx.get_type(), || idx, ctx)
+    }
+
+    fn read_cold(
+        bytes: Bytes,
+        expected_kind: ContainerType,
+        idx: impl FnOnce() -> ContainerIdx,
+        ctx: ContainerCreationContext,
+    ) -> LoroResult<(Option<ContainerID>, crate::state::ContainerShallowValue)> {
         let cold_kind = match expected_kind {
             ContainerType::Map => Some(crate::state::ColdCollectionKind::Map),
             ContainerType::List | ContainerType::MovableList => {
@@ -458,8 +472,35 @@ impl ContainerWrapper {
         }
         let mut temporary = Self::try_new_from_bytes(bytes)?;
         let parent = temporary.parent().cloned();
-        let value = temporary.try_get_value(idx, ctx)?;
+        let value = temporary.try_get_value(idx(), ctx)?;
         Ok((parent, crate::state::ContainerShallowValue::Value(value)))
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn with_cold_value<'reader, R>(
+        bytes: Bytes,
+        id: &ContainerID,
+        arena: &SharedArena,
+        ctx: ContainerCreationContext,
+        visit: impl FnOnce(crate::state::SnapshotValue<'_, 'reader>) -> R,
+    ) -> LoroResult<R> {
+        use crate::state::SnapshotValue;
+        let kind = id.container_type();
+        if kind == ContainerType::Text {
+            // Borrow the leading postcard string directly from the validated
+            // block. The full text can be several MiB for a single container.
+            let header = Self::decode_header(&bytes)?;
+            if header.kind != kind {
+                return Err(LoroError::DecodeError(
+                    "Decode container state failed: container kind mismatch".into(),
+                ));
+            }
+            let (text, _) = postcard::take_from_bytes::<&str>(&bytes[header.payload_offset..])
+                .map_err(|_| LoroError::DecodeError("Decode text value failed".into()))?;
+            return Ok(visit(SnapshotValue::Text(text)));
+        }
+        let (_, value) = Self::read_cold(bytes, kind, || arena.register_container(id), ctx)?;
+        Ok(visit(SnapshotValue::Container(value)))
     }
 
     pub(crate) fn shallow_value_from_cold_bytes(
@@ -588,13 +629,9 @@ impl ContainerWrapper {
         }
         self.decode_value(idx, ctx).unwrap();
         match &mut self.data {
-            ContainerData::State(state) => Some(
-                state
-                    .as_richtext_state_mut()
-                    .unwrap()
-                    .inner_mut()
-                    .len(pos_type),
-            ),
+            ContainerData::State(state) => {
+                Some(state.as_richtext_state_mut().unwrap().len(pos_type))
+            }
             ContainerData::Lazy(lazy) => lazy.value.as_ref()?.text_len(pos_type),
         }
     }
@@ -613,7 +650,18 @@ impl ContainerWrapper {
         // Depth
         // ParentID
         // StateSnapshot
-        let mut output = Vec::new();
+        #[cfg(feature = "low-memory")]
+        let cap = state
+            .as_richtext_state()
+            .map(|s| s.encoded_capacity())
+            .unwrap_or(0);
+        #[cfg(not(feature = "low-memory"))]
+        let cap = 0usize;
+        let mut output = if cap > 64 * 1024 {
+            Vec::with_capacity(cap.saturating_add(128))
+        } else {
+            Vec::new()
+        };
         output.push(self.kind.to_u8());
         loro_common::write_uleb128(&mut output, self.depth as u64);
         postcard::to_io(&self.parent, &mut output).unwrap();
@@ -694,6 +742,8 @@ impl ContainerWrapper {
                 bytes_offset_for_state: None,
             })),
             flushed: true,
+            #[cfg(feature = "low-memory")]
+            read_stamp: None,
             in_value_cache_queue: false,
             value_cache_referenced: false,
             state_referenced: false,
@@ -984,6 +1034,15 @@ impl ContainerWrapper {
 
     pub(crate) fn set_flushed(&mut self, flushed: bool) {
         self.flushed = flushed;
+        #[cfg(feature = "low-memory")]
+        self.read_stamp.take();
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(super) fn read_stamp(&mut self, current: &std::sync::Arc<()>) -> std::sync::Arc<()> {
+        self.read_stamp
+            .get_or_insert_with(|| current.clone())
+            .clone()
     }
 
     pub(crate) fn parent(&self) -> Option<&ContainerID> {

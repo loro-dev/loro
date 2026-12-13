@@ -914,7 +914,26 @@ impl LoroDoc {
         origin: InternalString,
         values: ImportedValues,
     ) -> Result<ImportStatus, LoroError> {
+        #[cfg(feature = "low-memory")]
+        let input_len = input.as_slice().len();
         let result = self.import_without_emitting_input(input, origin, values, true);
+        #[cfg(feature = "low-memory")]
+        if result.as_ref().is_ok_and(|r| !r.success.is_empty()) {
+            let packed = self.oplog().lock().pack_imported_bytes(input_len);
+            if packed {
+                // Demote cold, already committed containers only after a
+                // burst of remote data, without dropping hot query indexes.
+                let mut state = self.app_state().lock();
+                // Avoid immediately serializing a large write again. It
+                // is likely to be hot and can require equally large scratch
+                // space before the state can be dropped.
+                let target = (512usize * 1024).max(input_len.saturating_mul(2));
+                if state.state_estimated_bytes() > target.saturating_mul(2) {
+                    state.demote_cold_states(target, &Default::default(), false);
+                    state.flush_kv();
+                }
+            }
+        }
         // The import rollback scope has closed, so history compaction is now
         // safe even for budgets that configure only soft watermarks.
         self.enforce_memory_watermarks_with_txn_bytes(0, false);
@@ -3524,7 +3543,7 @@ impl LoroDoc {
     /// payload on demand and dropping each buffer immediately after its turn.
     pub fn import_batch_with_loaders<'a, F>(
         &self,
-        blobs: Vec<(ImportBlobMetadata, F)>,
+        blobs: Vec<(impl Into<BatchBlobSortKey>, F)>,
         json_lossy: bool,
     ) -> LoroResult<ImportStatus>
     where
@@ -3656,7 +3675,7 @@ impl LoroDoc {
     /// Detailed counterpart of [`Self::import_batch_with_loaders`].
     pub fn import_batch_detailed_with_loaders<'a, F>(
         &self,
-        blobs: Vec<(LoroResult<ImportBlobMetadata>, F)>,
+        blobs: Vec<(LoroResult<impl Into<BatchBlobSortKey>>, F)>,
         json_lossy: bool,
     ) -> LoroResult<ImportBatchDetail>
     where
@@ -4612,6 +4631,22 @@ impl LoroDoc {
         state.get_path(idx)
     }
 
+    /// Parts of a single snapshot, to copy directly to the JS heap.
+    #[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
+    #[doc(hidden)]
+    pub fn export_snapshot_parts(
+        &self,
+        shallow_since: Option<&Frontiers>,
+    ) -> Result<encoding::SnapshotParts, LoroEncodeError> {
+        self.touch_access_tick();
+        self.with_barrier(|| {
+            self.oplog.lock().check_history_parsable()?;
+            let parts = encoding::export_snapshot_parts(self, shallow_since)?;
+            self.oplog.lock().check_history_parsable()?;
+            Ok(parts)
+        })
+    }
+
     #[instrument(skip(self))]
     pub fn export(&self, mode: ExportMode) -> Result<Vec<u8>, LoroEncodeError> {
         self.export_inner(mode, true)
@@ -5160,7 +5195,11 @@ struct BatchRun {
     rollback_error: Option<LoroError>,
 }
 
-struct BatchBlobSortKey {
+/// Only the fields needed to order a batch. Streaming callers can discard
+/// each validated payload before loading the next one.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct BatchBlobSortKey {
     mode: encoding::EncodedBlobMode,
     change_num: u32,
 }
@@ -5175,12 +5214,19 @@ impl From<ImportBlobMetadata> for BatchBlobSortKey {
 }
 
 impl BatchBlobSortKey {
+    /// Use one decoder per streaming batch, then drop it before import.
+    /// This shares the same bounded scratch space as an in-memory batch.
+    pub fn decoder() -> impl FnMut(Bytes) -> LoroResult<Self> {
+        let mut scratch = BatchUpdateScratch::default();
+        move |bytes| Self::decode(&BlobBytes::Bytes(bytes), &mut scratch)
+    }
+
     fn decode(input: &BlobBytes<'_>, scratch: &mut BatchUpdateScratch) -> LoroResult<Self> {
         let (mode, body) = parse_header_and_body_blob(input.clone(), false)?;
         match mode {
             EncodeMode::FastUpdates => Ok(Self {
                 mode: encoding::EncodedBlobMode::Updates,
-                change_num: scratch.count_changes(body.into_bytes())?,
+                change_num: scratch.count_changes(body.as_slice())?,
             }),
             EncodeMode::FastSnapshot => match body {
                 BlobBytes::Slice(slice) => encoding::fast_snapshot::decode_snapshot_blob_meta(
@@ -5203,7 +5249,7 @@ struct BatchUpdateScratch {
 }
 
 impl BatchUpdateScratch {
-    fn count_changes(&mut self, body: bytes::Bytes) -> LoroResult<u32> {
+    fn count_changes(&mut self, body: &[u8]) -> LoroResult<u32> {
         // Limit retained temporary container IDs between blobs. A large blob
         // gets a separate arena and cannot increase the lifetime of its data.
         const REUSE_BYTES: usize = 64 * 1024;

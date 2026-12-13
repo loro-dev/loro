@@ -35,4 +35,6 @@ ctor = "0.2"
 dev-utils = { path = "../dev-utils" }
 
 [features]
+# Experimental small-footprint processing of large documents.
+low-memory = []
 compact-map = ["loro-common/compact-map"]

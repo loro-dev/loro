@@ -45,8 +45,8 @@ position can name several entity positions. `find_best_insert_pos` picks one:
    expand before, an end anchor that expands after).
 2. Walk back over the scanned anchors while they prefer inserts before them.
 
-`TextHandler::insert` and both ends of `TextHandler::mark` go through
-`get_entity_index_for_text_insert`, which applies this rule. loro.js follows
+`TextHandler::insert` next to anchors and both ends of `TextHandler::mark`
+go through `get_entity_index_for_text_insert`, which applies this rule. loro.js follows
 the same rule from loro-dev/loro#1137 on (`LoroText.#insertPosition`).
 
 ## The insert cursor cache
@@ -76,6 +76,18 @@ miss preserves the cache. A partial single-leaf text deletion reuses the
 leaf and records its event-coordinate and entity prefixes. A removed leaf,
 a style anchor deletion, or a multi-leaf delete clears the cache. A later
 insert still checks the anchor rules before using the cached cursor.
+
+For plain text, validated event offsets are entity offsets if all three lengths
+(events, Unicode scalars and entities) agree. Checking just events against
+entities is insufficient. In WASM, two astral characters add two UTF-16 units
+and a single mark adds two entities, so the totals could agree by accident.
+In this case `short_text.test.ts` checks that the normal conversion still runs.
+
+When offsets do agree, `TextHandler::insert_with_txn_and_attr` can leave locating the
+leaf to the insertion itself. `RichtextState::text_ranges_for_delete` uses the
+leaf on the right at a boundary, takes the deleted ID from that leaf and saves
+the cursor for `drain_by_entity_index`. Multi-leaf deletes still walk each
+span and split by ID. Debug builds check the ranges against the general lookup.
 
 - Test: `richtext_state/insert_pos_cache_test.rs` compares every cached answer
   with a cold lookup for all five `PosType`s on random documents (all expand

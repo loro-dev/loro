@@ -152,7 +152,11 @@ pub mod compress;
 pub mod file_store;
 pub mod iter;
 pub mod mem_store;
+#[cfg(feature = "low-memory")]
+mod snapshot_source;
 pub mod sstable;
+#[cfg(feature = "low-memory")]
+pub use snapshot_source::{SnapshotSlice, SnapshotSource, SnapshotWriter};
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(not(target_arch = "wasm32"))]
