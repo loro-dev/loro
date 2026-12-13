@@ -1,6 +1,6 @@
 # `import_batch` Atomicity and the Detached-Mode Invariant
 
-Verified against code 2026-12-12.
+Verified against code 2026-12-13.
 
 `LoroDoc::import_batch` (`crates/loro-internal/src/loro.rs`) stops the auto-commit txn,
 keeps the txn mutex for the whole critical section, force-detaches with
@@ -57,6 +57,14 @@ agree again, which is what lets the doc stay attached. `import_batch` opens
 the state-apply error. Before that checkout, `finish` also validates the movable-list element references
 of every blob in the batch ([movable-list-op-validation.md](movable-list-op-validation.md)).
 A failure there rolls the batch back the same way.
+
+A doc that was already detached gets a batch-wide scope only when it has
+`max_doc_bytes` or `max_pending_bytes`. Its blobs then skip their own op reference
+checks too (an enclosing scope exists), so `finish` runs
+`validate_op_refs_in_import_scope` on that branch as well, before the budget check
+and the commit. A failure rolls the batch back and the doc stays detached with no
+event. Regression: `detached_budgeted_import_batch_validates_tree_refs`
+(`crates/loro/tests/tree_parent_invalid_ops.rs`).
 
 Consequences to keep in mind:
 

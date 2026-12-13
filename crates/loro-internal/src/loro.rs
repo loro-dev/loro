@@ -5496,7 +5496,20 @@ impl BatchImportGuard<'_> {
                 }
             }
         } else if self.has_import_rollback {
-            if self.has_doc_budget {
+            // A detached doc with a memory budget opens this scope for the batch, so
+            // each blob skipped its own op reference checks (tree parents and cycles,
+            // movable-list elements, style end anchors): run them once here, before
+            // anything is committed.
+            let validation = doc.oplog.lock().validate_op_refs_in_import_scope();
+            if let Err(e) = validation {
+                let mut oplog = doc.oplog.lock();
+                let mut state = doc.state.lock();
+                oplog.rollback_import(&mut state);
+                drop(state);
+                drop(oplog);
+                *doc.diff_calculator.lock() = DiffCalculator::new(true);
+                checkout = Err(e);
+            } else if self.has_doc_budget {
                 doc.enforce_memory_watermarks_with_txn_bytes(0, false);
                 if let Err(budget_err) = doc.check_doc_budget(Some(self.linear_before), || {
                     doc.memory_stats_with_txn_bytes(0)

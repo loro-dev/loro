@@ -88,7 +88,9 @@ exists, so a replayed self-parent op from an older build is never effective.
   checks (`validate_op_refs_in_import_scope`), before any state is applied, so it covers
   the same paths as the movable-list and style-end checks: attached and detached
   imports, `import_batch`, JSON updates, unlocked pending changes, and snapshots
-  imported into a non-empty doc (they are imported as changes).
+  imported into a non-empty doc (they are imported as changes). A multi-blob
+  `import_batch` with a batch-wide scope runs it once in `BatchImportGuard::finish`,
+  for an attached doc and for a detached doc with a memory budget alike.
 - `import_op_can_reject` opens a scope for detached imports of such ops; attached
   imports already open one for every tree op.
 

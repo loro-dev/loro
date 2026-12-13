@@ -1055,3 +1055,70 @@ fn cycle_closed_before_a_later_reparent_in_the_same_change_is_rejected() {
         }
     }
 }
+
+/// [`chain_moves`]`(&[(0, Some(2)), (1, None)])` as a binary update on top of
+/// [`chain_doc`], exported by a build without the cycle check.
+const CHAIN_CYCLE_UPDATE: &str = "bG9ybwAAAAAAAAAAAAAAAMv0xXUABE8DAgMCAREBAQAAAAAAAAAAAQEAAAAAAAUBAAABAAYBBAEDAAAFBHRyZWUJAQICAQADAQGADgEEAgQAAgQAAgQQAgQBAAoAAAAAAAIAAQAB";
+
+/// A detached doc with a memory budget imports a multi-blob batch inside one
+/// batch-wide rollback scope, so the blobs skip their own op reference checks. The
+/// batch must still reject a hostile blob (an unknown parent, a cycle) as a whole,
+/// stay detached and silent, and accept the same batch with a legal blob instead.
+#[test]
+fn detached_budgeted_import_batch_validates_tree_refs() {
+    fn update_from(base: &LoroDoc, peer: u64, edit: impl FnOnce(&LoroDoc)) -> Vec<u8> {
+        let doc = doc_from_snapshot(peer, base);
+        edit(&doc);
+        doc.commit();
+        doc.export(ExportMode::updates(&base.oplog_vv())).unwrap()
+    }
+    let budgets = [
+        loro::MemoryBudget::new().with_max_doc_bytes(1 << 30),
+        loro::MemoryBudget::new().with_max_pending_bytes(1 << 20),
+    ];
+    let chain_legal = {
+        let doc = chain_doc();
+        let tree = doc.get_tree("tree");
+        tree.mov(TreeID::new(1, 1), None).unwrap();
+        tree.mov(TreeID::new(1, 0), TreeID::new(1, 2)).unwrap();
+        doc.commit();
+        doc.export(ExportMode::updates(&chain_doc().oplog_vv()))
+            .unwrap()
+    };
+    let cases: [(LoroDoc, Vec<u8>, Vec<u8>); 2] = [
+        (
+            base(),
+            Shape::MoveSamePeer.blobs().0,
+            update_from(&base(), 10, |d| {
+                d.get_tree("tree").create(None).unwrap();
+            }),
+        ),
+        (chain_doc(), decode_base64(CHAIN_CYCLE_UPDATE), chain_legal),
+    ];
+    for budget in budgets {
+        for (source, hostile, legal) in &cases {
+            let valid = update_from(source, 9, |d| {
+                d.get_tree("tree").create(None).unwrap();
+            });
+            let v = Victim::from_doc(doc_from_snapshot(3, source), true);
+            v.doc.set_memory_budget(budget.clone());
+            v.doc.detach();
+            let before = DocSnapshot::of_victim(&v);
+            let result = v.doc.import_batch(&[valid.clone(), hostile.clone()]);
+            assert_decode_err(result);
+            before.assert_unchanged(&v.doc);
+            assert!(v.doc.is_detached());
+
+            v.doc.import_batch(&[valid, legal.clone()]).unwrap();
+            assert!(v.doc.is_detached());
+            v.doc.checkout_to_latest();
+            let expected = doc_from_snapshot(11, source);
+            expected.import(legal).unwrap();
+            assert_eq!(
+                v.doc.get_tree("tree").nodes().len(),
+                expected.get_tree("tree").nodes().len() + 1
+            );
+            assert_usable(&v.doc);
+        }
+    }
+}
