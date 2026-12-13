@@ -3272,3 +3272,27 @@ fn has_container_test() {
     assert!(doc.has_container(&text.id()));
     assert!(doc.has_container(&list.id()));
 }
+
+// https://github.com/loro-dev/loro/issues/1408
+#[test]
+fn import_new_root_with_unvalidated_name_does_not_panic() {
+    for name in ["a\0b", "a/b", "", "🤝:x"] {
+        let source = LoroDoc::new();
+        source.get_map(name).insert("key", 1).unwrap();
+        source.commit();
+        let updates = source.export(ExportMode::all_updates()).unwrap();
+
+        let doc = LoroDoc::new();
+        doc.get_map("messages").insert("key", 2).unwrap();
+        doc.commit();
+        doc.import(&updates).unwrap();
+        assert_eq!(doc.get_deep_value(), {
+            let mut expected = source.get_deep_value().into_map().unwrap().unwrap();
+            expected.extend([(
+                "messages".to_string(),
+                doc.get_map("messages").get_deep_value(),
+            )]);
+            LoroValue::Map(expected.into())
+        });
+    }
+}

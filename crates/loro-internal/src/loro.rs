@@ -4890,6 +4890,10 @@ fn isolated_scalar_root_batch(
             let InnerContent::Map(map) = &op.content else {
                 return None;
             };
+            // Imported names are not validated, and `new_root` panics on an invalid one.
+            if !loro_common::check_root_container_name(&name) {
+                return None;
+            }
             if let Some(value) = &map.value {
                 if value.is_container()
                     || loro_common::parse_mergeable_marker(
