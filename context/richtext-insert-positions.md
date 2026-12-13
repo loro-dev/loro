@@ -67,6 +67,21 @@ legacy pick below (ties go left).
   a key, the planner asks the active-range index for the next covering op
   (`StyleRangeMap::highest_covering_below`), and stops at the first op the run
   does not close: that op covers every gap, so lower ones never win.
+- Cost (loro-dev/loro#1420 review). Fast path: when the first anchor is one
+  new text stays in front of (the legacy pick is gap 0) and the left
+  neighbour's resolved styles already equal the desired ones, gap 0 wins
+  without walking the run; the right neighbour comes from one Unicode query
+  (`right_neighbour_after_anchors`). This is typing at the end of a style.
+  Otherwise the run is walked once with `GapCover`: per key, the ops started
+  in the run (by priority) and the left neighbour's highest op the run has
+  not closed, so each anchor updates one key's winner and the mismatch
+  count. The chosen gap is replayed to build the fixes. A run of `n` anchors
+  costs O(n log n). Recomputing every gap's whole cover made one keystroke
+  after `n` marks of one key Θ(n²) (69 ms at n = 4000 in release). Checks:
+  `local_insert_planner_work_is_not_quadratic_in_the_anchor_run` (work
+  counter), `perf_typing_next_to_many_anchors` (ignored benchmark), and the
+  loro.js timing test in `richtext-insert-styles.test.ts`. loro.js
+  `#localInsertPlan` has the same fast path and incremental walk.
 - A start anchor whose end is not in this version (op-level frontiers,
   loro-dev/loro#1165; `StyleRangeMap::unclosed_start_leaf`) adds nothing to
   the cover: the style applies to nothing yet. It still counts as an entity

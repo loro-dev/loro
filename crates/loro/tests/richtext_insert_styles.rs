@@ -456,6 +456,43 @@ fn shallow_replica_with_unclosed_start_applies_tail_after_local_edit() -> LoroRe
     Ok(())
 }
 
+/// Typing next to many anchors (loro-dev/loro#1420 review): `n` marks of one
+/// key with different values on one character, then five characters typed
+/// after it. Prints the median time per keystroke. Run in release:
+/// `cargo test --release -p loro --test richtext_insert_styles perf_typing_next_to_many_anchors -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn perf_typing_next_to_many_anchors() -> LoroResult<()> {
+    for (key, expand, after) in [
+        ("b", ExpandType::After, ""),
+        ("l", ExpandType::None, ""),
+        ("l", ExpandType::None, "z"),
+        ("s", ExpandType::Before, "z"),
+    ] {
+        for n in [1000, 2000, 4000] {
+            let doc = doc_with(1, &[(key, expand)]);
+            let t = doc.get_text("t");
+            t.insert(0, &format!("a{after}"))?;
+            for i in 0..n {
+                t.mark(0..1, key, i as i64)?;
+            }
+            doc.commit();
+            let mut times = Vec::new();
+            for i in 0..5 {
+                let started = std::time::Instant::now();
+                t.insert(1 + i, "X")?;
+                times.push(started.elapsed());
+            }
+            times.sort();
+            println!(
+                "{key} {expand:?} after={after:?} n={n}: median {:?} per keystroke",
+                times[2]
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The attributes of each displayed character.
 fn per_char_attributes(doc: &LoroDoc) -> Vec<serde_json::Map<String, Value>> {
     let mut ans = Vec::new();

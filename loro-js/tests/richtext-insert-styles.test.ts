@@ -284,4 +284,41 @@ describe("local insert styles (#1240)", () => {
       });
     }
   });
+
+  test("typing next to many anchors is not quadratic in their number", () => {
+    // Many marks of one key on `a` leave that many end anchors after it.
+    // Typing there resolved every gap's whole cover, which made one
+    // keystroke quadratic in the number of anchors (4x the marks took ~16x
+    // the time).
+    const typingMs = (expand: Expand, marks: number, after: string): number => {
+      const doc = docWith(1, { k: expand });
+      const t = doc.getText("t");
+      t.insert(0, `a${after}`);
+      for (let i = 0; i < marks; i += 1) t.mark({ start: 0, end: 1 }, "k", i);
+      doc.commit();
+      let best = Infinity;
+      for (let run = 0; run < 3; run += 1) {
+        const started = performance.now();
+        for (let i = 0; i < 5; i += 1) t.insert(1, "X");
+        best = Math.min(best, performance.now() - started);
+        t.delete(1, 5);
+      }
+      return best;
+    };
+    for (const [expand, after] of [
+      ["after", ""],
+      ["none", ""],
+      ["none", "b"],
+      ["before", "b"],
+    ] as const) {
+      const small = typingMs(expand, 300, after);
+      const large = typingMs(expand, 1_200, after);
+      // `expand` and `after` name the failing case.
+      expect({ expand, after, fast: large / Math.max(small, 0.05) < 8 }).toEqual({
+        expand,
+        after,
+        fast: true,
+      });
+    }
+  }, 60_000);
 });

@@ -326,3 +326,51 @@ fn delete_insert_matches_cold_cursor_and_full_replay() {
         }
     }
 }
+
+/// The local insert planner (loro-dev/loro#1240) must not be quadratic in the
+/// number of anchors between two characters. Many marks of one key on one
+/// character leave that many end anchors after it; typing there must cost
+/// O(1) work when the left neighbour already has the desired styles (the
+/// fast path), and O(n) otherwise, measured by the planner's work counter.
+#[test]
+fn local_insert_planner_work_is_not_quadratic_in_the_anchor_run() {
+    // Returns the planner work for typing 5 characters after the anchors.
+    fn work(key: &str, n: usize, text_after: &str) -> usize {
+        let doc = LoroDoc::new_auto_commit();
+        let mut styles = StyleConfigMap::new();
+        for (key, expand) in STYLES {
+            styles.insert(key.into(), StyleConfig::new().expand(expand));
+        }
+        doc.config_text_style(styles);
+        let text = doc.get_text("text");
+        text.insert(0, &format!("a{text_after}"), PosType::Unicode)
+            .unwrap();
+        for i in 0..n {
+            text.mark(0, 1, key, (i as i64).into(), PosType::Unicode)
+                .unwrap();
+        }
+        doc.commit_then_renew();
+        super::plan_work::take();
+        for i in 0..5 {
+            text.insert(1 + i, "X", PosType::Unicode).unwrap();
+        }
+        super::plan_work::take()
+    }
+
+    // `after`: the end anchors stay after new text and the left value is the
+    // desired one, so no run is walked.
+    let small = work("after", 250, "");
+    let large = work("after", 1000, "");
+    assert!(small <= 64 && large <= 64, "after: {small} vs {large}");
+    // `none`/`before` at the text end or before plain text: the planner walks
+    // the run once (gap n wins), and the Level B lookups that follow the
+    // closed winners are linear in total.
+    for (key, after) in [("none", ""), ("none", "b"), ("before", "b"), ("both", "b")] {
+        let small = work(key, 250, after);
+        let large = work(key, 1000, after);
+        assert!(
+            large <= 5 * small + 64,
+            "{key} {after:?}: {small} for 250 anchors, {large} for 1000"
+        );
+    }
+}

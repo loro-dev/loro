@@ -2141,46 +2141,52 @@ export class LoroText extends LoroContainer {
     entity: number;
     fixes: { key: string; value: RuntimeValue; info: number }[];
   } {
-    const legacyEntity = this.#insertPosition(position);
+    // Hydrates a lazily loaded text and checks the position.
+    const direct = this.#entityAt(position);
+    if (direct === undefined) {
+      throw new RangeError(`text position ${position} is out of range`);
+    }
     const sequence = this._sequence;
-    if (sequence.visibleZeroWidthLength === 0) return { entity: legacyEntity, fixes: [] };
+    if (sequence.visibleZeroWidthLength === 0) return { entity: direct, fixes: [] };
     const first =
       position === 0 ? 0 : sequence.visibleIndexOfMetricUnit(position - 1, "utf16")! + 1;
-    const anchors: TextAnchor[] = [];
-    sequence.forEachVisibleRange(first, sequence.visibleLength, (element) => {
-      if (element.anchor === undefined) return false;
-      anchors.push(element.anchor);
-      return undefined;
-    });
-    if (anchors.length === 0) return { entity: legacyEntity, fixes: [] };
-    const n = anchors.length;
-    const legacy = legacyEntity - first;
+    const firstAnchor = sequence.atVisible(first)?.anchor;
+    if (firstAnchor === undefined) return { entity: first, fixes: [] };
+
     const version = this._styleVersion;
     const applies = (style: TextStyle) =>
       version === undefined ||
       style.startId.counter + 1 < (version.get(style.startId.peer) ?? 0);
-    const resolve = (styles: Iterable<TextStyle>): Map<string, TextStyle> => {
+    const historiesAt = (entity: number): ReadonlyMap<string, readonly TextStyle[]> => {
+      const element = sequence.atVisible(entity);
+      return (
+        (element === undefined ? undefined : this._styleIndex.membershipAt(element.id)) ??
+        EMPTY_HISTORIES
+      );
+    };
+    // The winner of each key among a history (oldest first), unmarks dropped.
+    const resolve = (histories: ReadonlyMap<string, readonly TextStyle[]>) => {
       const winners = new Map<string, TextStyle>();
-      for (const style of styles) {
-        if (!applies(style)) continue;
-        const current = winners.get(style.key);
-        if (current === undefined || styleWins(style, current)) {
-          winners.set(style.key, style);
+      for (const [key, history] of histories) {
+        for (let i = history.length - 1; i >= 0; i -= 1) {
+          const style = history[i]!;
+          if (!applies(style)) continue;
+          if (style.value !== null) winners.set(key, style);
+          break;
         }
       }
-      for (const [key, style] of winners) if (style.value === null) winners.delete(key);
       return winners;
     };
-    const membership = (entity: number): TextStyle[] => {
-      const element = sequence.atVisible(entity);
-      if (element === undefined) return [];
-      const histories = this._styleIndex.membershipAt(element.id);
-      return histories === undefined ? [] : [...histories.values()].flat();
-    };
-    const leftStyles = first > 0 ? membership(first - 1) : [];
-    const rightStyles = first + n < sequence.visibleLength ? membership(first + n) : [];
-    const left = resolve(leftStyles);
-    const right = resolve(rightStyles);
+    const leftHistories = first > 0 ? historiesAt(first - 1) : EMPTY_HISTORIES;
+    const left = resolve(leftHistories);
+    const rightEntity =
+      position < sequence.visibleUtf16Length
+        ? sequence.visibleIndexOfMetricUnit(position, "utf16")
+        : undefined;
+    const right =
+      rightEntity === undefined
+        ? new Map<string, TextStyle>()
+        : resolve(historiesAt(rightEntity));
     const desired = new Map<string, TextStyle>();
     for (const key of new Set([...left.keys(), ...right.keys()])) {
       const l = left.get(key);
@@ -2195,74 +2201,158 @@ export class LoroText extends LoroContainer {
       }
       if (chosen !== undefined) desired.set(key, chosen);
     }
-    const wrongKeys = (resolved: Map<string, TextStyle>): string[] => {
-      const keys: string[] = [];
-      for (const key of new Set([...desired.keys(), ...resolved.keys()])) {
-        const d = desired.get(key);
-        const r = resolved.get(key);
-        if (d === undefined && r === undefined) continue;
-        if (d === undefined || r === undefined || !styleValuesEqual(d.value, r.value)) {
-          keys.push(key);
-        }
-      }
-      return keys;
-    };
+    const matches = (d: TextStyle | undefined, r: TextStyle | undefined) =>
+      d === undefined
+        ? r === undefined
+        : r !== undefined && styleValuesEqual(d.value, r.value);
+
+    // Fast path: the legacy pick is gap 0 (the first anchor stays after new
+    // text) and gap 0, covered by exactly the left neighbour's styles, already
+    // gives the desired values. Nothing beats it; the run is not walked.
+    if (
+      anchorStaysAfterInsert(firstAnchor) &&
+      left.size === desired.size &&
+      [...left].every(([key, style]) => matches(desired.get(key), style))
+    ) {
+      return { entity: first, fixes: [] };
+    }
+
+    const anchors: TextAnchor[] = [];
+    sequence.forEachVisibleRange(first, sequence.visibleLength, (element) => {
+      if (element.anchor === undefined) return false;
+      anchors.push(element.anchor);
+      return undefined;
+    });
+    const n = anchors.length;
+    let legacy = anchors.findIndex(anchorStaysAfterInsert);
+    if (legacy < 0) legacy = n;
+    const idOf = (style: TextStyle) => `${style.startId.peer}:${style.startId.counter}`;
+
     // A gap between the start and end anchor of one style that both lie in
     // the run is never chosen: that style covers no displayed character, and
     // typing into it would bring it back (and differ from a replica whose
     // shallow snapshot redacted its value). Gaps 0 and n are never inside.
     const insidePair: boolean[] = new Array<boolean>(n + 1).fill(false);
-    for (let i = 0; i < n; i += 1) {
-      const start = anchors[i]!;
-      if (start.isEnd) continue;
-      for (let j = i + 1; j < n; j += 1) {
-        const end = anchors[j]!;
-        if (
-          end.isEnd &&
-          end.style.startId.peer === start.style.startId.peer &&
-          end.style.startId.counter === start.style.startId.counter
-        ) {
-          for (let gap = i + 1; gap <= j; gap += 1) insidePair[gap] = true;
-          break;
+    {
+      const startAt = new Map<string, number>();
+      const diff = new Array<number>(n + 2).fill(0);
+      anchors.forEach((anchor, i) => {
+        const id = idOf(anchor.style);
+        if (!anchor.isEnd) {
+          startAt.set(id, i);
+          return;
         }
+        const j = startAt.get(id);
+        if (j !== undefined) {
+          diff[j + 1]! += 1;
+          diff[i + 1]! -= 1;
+        }
+      });
+      let depth = 0;
+      for (let gap = 0; gap <= n; gap += 1) {
+        depth += diff[gap]!;
+        insidePair[gap] = depth > 0;
       }
     }
-    const cover = new Set<TextStyle>(leftStyles);
-    let best:
-      | { k: number; distance: number; wrong: string[]; resolved: Map<string, TextStyle> }
-      | undefined;
+
+    // The styles covering a gap, kept per key while stepping over the run:
+    // the ops started in the run and not ended (a max-heap with lazy
+    // deletion), and the highest op covering the left neighbour that the run
+    // has not closed. Each step updates one key; O(n log n) for the run.
+    const makeCover = () => {
+      const started = new Map<string, StyleMaxHeap>();
+      const startedIds = new Set<string>();
+      const endedIds = new Set<string>();
+      const closedLeft = new Set<string>();
+      const leftHead = new Map<string, number>();
+      const wrong = new Set<string>();
+      const advance = (key: string, from: number) => {
+        const history = leftHistories.get(key) ?? [];
+        let i = from;
+        while (i >= 0 && (!applies(history[i]!) || closedLeft.has(idOf(history[i]!))))
+          i -= 1;
+        leftHead.set(key, i);
+      };
+      const winner = (key: string): TextStyle | undefined => {
+        const index = leftHead.get(key) ?? -1;
+        const head = index >= 0 ? leftHistories.get(key)![index] : undefined;
+        const heap = started.get(key);
+        while (heap !== undefined && heap.size > 0 && endedIds.has(idOf(heap.peek()!)))
+          heap.pop();
+        const top = heap?.peek();
+        if (head === undefined) return top;
+        if (top === undefined) return head;
+        return styleWins(top, head) ? top : head;
+      };
+      const refresh = (key: string) => {
+        const w = winner(key);
+        if (matches(desired.get(key), w?.value === null ? undefined : w))
+          wrong.delete(key);
+        else wrong.add(key);
+      };
+      for (const [key, history] of leftHistories) advance(key, history.length - 1);
+      for (const key of new Set([...leftHistories.keys(), ...desired.keys()]))
+        refresh(key);
+      const cross = (anchor: TextAnchor) => {
+        const { style, isEnd } = anchor;
+        if (!applies(style)) return;
+        const id = idOf(style);
+        if (!isEnd) {
+          let heap = started.get(style.key);
+          if (heap === undefined) {
+            heap = new StyleMaxHeap();
+            started.set(style.key, heap);
+          }
+          heap.push(style);
+          startedIds.add(id);
+        } else if (startedIds.has(id)) {
+          endedIds.add(id);
+        } else {
+          // It covered the left neighbour.
+          closedLeft.add(id);
+          const index = leftHead.get(style.key) ?? -1;
+          const head = index >= 0 ? leftHistories.get(style.key)![index] : undefined;
+          if (head !== undefined && idOf(head) === id) advance(style.key, index - 1);
+        }
+        refresh(style.key);
+      };
+      return { wrong, winner, cross };
+    };
+
+    let cover = makeCover();
+    let best: { k: number; wrong: number; distance: number } | undefined;
     for (let k = 0; k <= n; k += 1) {
-      if (k > 0) {
-        const { style, isEnd } = anchors[k - 1]!;
-        if (isEnd) cover.delete(style);
-        else cover.add(style);
-      }
+      if (k > 0) cover.cross(anchors[k - 1]!);
       if (insidePair[k]) continue;
-      const resolved = resolve(cover);
-      const wrong = wrongKeys(resolved);
+      const wrong = cover.wrong.size;
       const distance = Math.abs(k - legacy);
       if (
         best === undefined ||
-        wrong.length < best.wrong.length ||
-        (wrong.length === best.wrong.length && distance < best.distance)
+        wrong < best.wrong ||
+        (wrong === best.wrong && distance < best.distance)
       ) {
-        best = { k, distance, wrong, resolved };
+        best = { k, wrong, distance };
       }
     }
     const fixes: { key: string; value: RuntimeValue; info: number }[] = [];
-    for (const key of best!.wrong) {
-      const d = desired.get(key);
-      if (d !== undefined) {
-        fixes.push({ key, value: d.value, info: d.info });
-      } else {
-        fixes.push({
-          key,
-          value: null,
-          info: reverseStyleInfo(best!.resolved.get(key)!.info),
-        });
+    if (best!.wrong > 0) {
+      // Replay up to the chosen gap to know which keys are wrong there.
+      cover = makeCover();
+      for (let i = 0; i < best!.k; i += 1) cover.cross(anchors[i]!);
+      for (const key of cover.wrong) {
+        const d = desired.get(key);
+        if (d !== undefined) {
+          fixes.push({ key, value: d.value, info: d.info });
+        } else {
+          fixes.push({
+            key,
+            value: null,
+            info: reverseStyleInfo(cover.winner(key)!.info),
+          });
+        }
       }
+      fixes.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     }
-    fixes.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     return { entity: first + best!.k, fixes };
   }
 
@@ -2541,6 +2631,51 @@ function anchorStaysAfterInsert(anchor: TextAnchor): boolean {
   const { style, isEnd } = anchor;
   if (isEnd) return (style.info & 0b100) !== 0;
   return style.value === null || style.value === false || (style.info & 0b010) === 0;
+}
+
+const EMPTY_HISTORIES: ReadonlyMap<string, readonly TextStyle[]> = new Map();
+
+/** A max-heap of styles by Rust's `StyleOp` order (`styleWins`). */
+class StyleMaxHeap {
+  readonly #items: TextStyle[] = [];
+
+  get size(): number {
+    return this.#items.length;
+  }
+
+  peek(): TextStyle | undefined {
+    return this.#items[0];
+  }
+
+  push(style: TextStyle): void {
+    const items = this.#items;
+    items.push(style);
+    let i = items.length - 1;
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (!styleWins(items[i]!, items[parent]!)) break;
+      [items[i], items[parent]] = [items[parent]!, items[i]!];
+      i = parent;
+    }
+  }
+
+  pop(): void {
+    const items = this.#items;
+    const last = items.pop();
+    if (last === undefined || items.length === 0) return;
+    items[0] = last;
+    let i = 0;
+    for (;;) {
+      const l = 2 * i + 1;
+      const r = l + 1;
+      let top = i;
+      if (l < items.length && styleWins(items[l]!, items[top]!)) top = l;
+      if (r < items.length && styleWins(items[r]!, items[top]!)) top = r;
+      if (top === i) return;
+      [items[i], items[top]] = [items[top]!, items[i]!];
+      i = top;
+    }
+  }
 }
 
 /** Rust's `StyleOp` order: the greater `(lamport, peer)` wins. */
