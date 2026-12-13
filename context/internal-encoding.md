@@ -112,8 +112,13 @@ crate version themselves. Regressions: `test_from_snapshot_bytes` in
 document. If a snapshot is imported into a non-empty document,
 `LoroDoc::import_without_emitting_input` routes through decoded oplog changes instead. Failed
 direct snapshot import must reset both state and oplog.
-“Empty” here means no applied DAG history and snapshot-compatible state; parked
-changes alone do not rule out initialization. `LoroDoc::init_snapshot_preserving_pending_with`
+“Empty” here means an attached doc with no applied DAG history and snapshot-compatible
+state. Parked changes alone do not rule out initialization. Acquiring empty root
+handles is fine. Once an export persists them or an import restores them,
+`InnerStore::can_import_snapshot` refuses to replace a nonempty KV store.
+The direct state decoder requires an empty store even when the VV is empty.
+Use a fresh doc for bootstrap or supply full history to merge into that store.
+`LoroDoc::init_snapshot_preserving_pending_with`
 takes the original parking set aside, loads both snapshot state and history, then
 imports its claimed spans through the ordinary known-id, dependency, reference and
 state validation paths. Each id uses its original claimant, so overlaps previously
@@ -145,8 +150,17 @@ that the receiver’s applied version vector covers the omitted prefix from
 Bootstrap installs this prefix as `shallow_since_vv`. The root operation itself is retained.
 The receiver may have concurrent edits and need not have that root operation.
 If the prefix is missing, return `ImportUpdatesThatDependsOnOutdatedVersion`
-before changing history or parking anything. In a batch the check uses the
-applied VV at the blob's turn, so earlier successful blobs count.
+before changing history or parking anything. A [batch](import-batch-atomicity.md)
+defers that check until other blobs have had a chance to supply the prefix.
+
+The same error can also mean that the **receiver** already trimmed a dependency.
+`fast_snapshot::decode_oplog` identifies a shallow snapshot by its root section,
+including snapshots with an empty prefix. After known operations are trimmed,
+`decode_snapshot_for_updates` checks the remaining dependencies against the
+receiver's shallow root in the temporary arena. Reject the entire shallow
+snapshot if a new branch depends on trimmed history. Otherwise a valid branch
+could apply while descendants of the rejected branch remain pending. Ordinary
+updates keep their existing partial-success behavior.
 
 Previously this path discarded the incoming start version.
 `import_changes_to_oplog` checked only the receiver's shallow cut and could

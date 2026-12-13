@@ -67,13 +67,25 @@ first retained op.
 
 ## Sending a shallow snapshot to a peer with local edits
 
-An empty attached document can initialize from the snapshot's root state.
-A document with history merges only the retained operations. Its applied
+A fresh attached document can initialize from the snapshot's root state.
+Opening empty containers is fine. Exporting a snapshot can persist those
+empty roots, and restoring that export also gives the document stored state.
+Even with zero operations, a document with stored roots takes the merge path.
+To initialize directly, import into a fresh document before saving it.
+
+A document on the merge path uses only the retained operations. Its applied
 version vector must already cover the history omitted before F. Otherwise
 `import` returns `LoroError::ImportUpdatesThatDependsOnOutdatedVersion`
 without buffering the snapshot. Request updates from a full-history peer
 using the receiver's version vector, then retry if needed. Repeating the
 same snapshot alone cannot supply the missing operations.
+
+`import_batch` and `import_batch_detailed` can receive the missing prefix in
+the same batch, in either order. They defer the snapshot while other blobs
+can supply its dependencies. If the receiver itself has already trimmed a
+dependency of a new operation, the same error rejects the whole shallow
+snapshot. In that case use a replica that retains the required history.
+Other valid blobs in the batch still apply.
 
 For example, in #1040 the server writes a schema version and a client then
 creates a tree node. A snapshot at the node creation retains that operation

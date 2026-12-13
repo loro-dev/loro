@@ -1,6 +1,6 @@
 # `import_batch` Atomicity and the Detached-Mode Invariant
 
-Verified against code 2026-12-12.
+Verified against code 2026-12-13.
 
 `LoroDoc::import_batch` (`crates/loro-internal/src/loro.rs`) stops the auto-commit txn,
 keeps the txn mutex for the whole critical section, force-detaches with
@@ -28,6 +28,25 @@ pre-snapshot arena checkpoint and original pending claims: if the closing
 validation/checkout fails, the guard resets both state and history to empty,
 including the snapshot, restores the pending set, and clears the diff calculator. Container indices remain valid for existing handles. Snapshot events
 stay queued until the closing checkout succeeds; per-blob imports do not emit them.
+
+## Shallow snapshots waiting for another blob (#1040)
+
+After the optional bootstrap, `import_blobs_as_batch` uses the omitted prefix
+in `BatchBlobSortKey::shallow_prefix` to defer a shallow snapshot whose prefix
+is missing. For example, a batch can contain a snapshot that retains A and
+an update supplying its predecessor X. Mode sorting puts the snapshot first.
+Defer it before consuming the source so that a streaming `FnOnce` loader runs
+only once and its bytes need not be kept during other imports.
+
+The loop counts how many entries remain to check at the current applied VV.
+Any import with a nonempty success range starts a new pass over the remaining
+queue. Once a pass makes no progress, drain the blocked sources through normal
+validation. Size, checksum, loader errors and the actual prefix in the payload
+still determine the result. No failed import is retried. In particular the
+receiver having trimmed a dependency is a different cause of
+`ImportUpdatesThatDependsOnOutdatedVersion` and cannot be repaired this way.
+The original input index follows the source through the queue. All applications
+stay inside the same rollback scope and closing checkout.
 
 ## The invariant
 
@@ -187,7 +206,8 @@ tried, so there is no detail to give.
 The result is `ImportBatchDetail { blobs, status, rollback_error }` (`src/encoding.rs`),
 with one `ImportBlobOutcome` per input blob:
 
-- Blobs are imported sorted by mode and change count, not in input order. `blobs` is
+- Blobs are initially sorted by mode and change count. A shallow snapshot
+  waiting for its omitted prefix can run later. `blobs` is
   in **input order**, and each `Imported(status)` holds what that blob's import
   returned at its turn. Its `pending` can be gone by the end of the batch, and the dep
   that unlocked it counts those changes in its own `success`.

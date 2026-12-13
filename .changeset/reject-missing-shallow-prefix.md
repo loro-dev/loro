@@ -2,4 +2,4 @@
 "loro-crdt": patch
 ---
 
-Importing a shallow snapshot into a document missing the history it omits now throws an error instead of leaving the snapshot pending indefinitely (#1040). Sync the missing updates from a full-history peer and retry. Empty documents can still initialize directly from the snapshot.
+Shallow snapshot imports now reject missing history instead of leaving operations pending indefinitely (#1040). A batch can supply the missing history in any order. If the receiving document has trimmed a required dependency, the entire shallow snapshot is rejected. Fresh documents can still initialize directly from a snapshot.

@@ -591,3 +591,102 @@ fn an_undecodable_batch_still_reports_updates_parked_before_it() -> LoroResult<(
     assert_eq!(doc.oplog_vv(), vv);
     Ok(())
 }
+
+// #1040: X -> A -> B. Each shallow snapshot retains just its last write.
+// Both snapshots have the same sort key, and updates sort after snapshots.
+fn shallow_chain() -> LoroResult<[Vec<u8>; 3]> {
+    let source = peer(1);
+    source.get_map("m").insert("x", 1)?;
+    let x = source.export(ExportMode::all_updates())?;
+    let snapshot = |id, key: &str| -> LoroResult<Vec<u8>> {
+        source.set_peer_id(id)?;
+        source.get_map("m").insert(key, 1)?;
+        source.commit();
+        Ok(source.export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))?)
+    };
+    Ok([x, snapshot(2, "a")?, snapshot(3, "b")?])
+}
+
+#[test]
+fn batch_supplies_omitted_history_in_either_order() -> LoroResult<()> {
+    let chain = shallow_chain()?;
+    for order in [
+        vec![0, 1],
+        vec![1, 0],
+        vec![1, 2],
+        vec![2, 1],
+        vec![2, 1, 0],
+    ] {
+        let blobs = order.iter().map(|&i| chain[i].clone()).collect::<Vec<_>>();
+        let spans = order
+            .iter()
+            .map(|&i| (i as u64 + 1, 0, 1))
+            .collect::<Vec<_>>();
+        let expected = peer(8);
+        expected.get_map("m").insert("local", 1)?;
+        for blob in &chain[..=*order.iter().max().unwrap()] {
+            expected.import(blob)?;
+        }
+
+        for detailed in [false, true] {
+            let doc = peer(8);
+            doc.get_map("m").insert("local", 1)?;
+            if !order.contains(&0) {
+                doc.import(&chain[0])?;
+            }
+            let result = if detailed {
+                let detail = doc.import_batch_detailed(&blobs)?;
+                assert!(detail.rollback_error.is_none());
+                assert_eq!(
+                    detail.blobs,
+                    spans
+                        .iter()
+                        .map(|&span| imported(&[span]))
+                        .collect::<Vec<_>>()
+                );
+                detail.status
+            } else {
+                doc.import_batch(&blobs)?
+            };
+            assert_eq!(result, status(&spans, None));
+            assert!(!doc.is_detached());
+            assert!(doc.export_pending_updates()?.is_none());
+            assert_eq!(doc.oplog_vv(), expected.oplog_vv());
+            assert_eq!(doc.get_deep_value(), expected.get_deep_value());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deferred_shallow_snapshots_share_batch_validation_and_rollback() -> LoroResult<()> {
+    let [x, a, b] = shallow_chain()?;
+    let doc = peer(8);
+    doc.get_map("m").insert("local", 1)?;
+    doc.commit();
+    let before = doc.oplog_vv();
+    let detail =
+        doc.import_batch_detailed(&[b, a.clone(), x.clone(), update_the_state_rejects(9)?])?;
+    assert!(detail.rollback_error.is_some());
+    assert!(detail
+        .blobs
+        .iter()
+        .all(|outcome| matches!(outcome, ImportBlobOutcome::RolledBack)));
+    assert_eq!(detail.status, status(&[], None));
+    assert_eq!(doc.oplog_vv(), before);
+    assert!(!doc.is_detached());
+
+    // Even a blocked snapshot must pass the usual checksum check.
+    let detail = doc.import_batch_detailed(&[with_bad_checksum(a.clone()), a.clone()])?;
+    assert_eq!(
+        detail.blobs,
+        vec![
+            ImportBlobOutcome::Failed(LoroError::DecodeChecksumMismatchError),
+            ImportBlobOutcome::Failed(LoroError::ImportUpdatesThatDependsOnOutdatedVersion),
+        ]
+    );
+    assert_eq!(detail.status, status(&[], None));
+    assert_eq!(doc.oplog_vv(), before);
+    assert!(doc.import_batch(&[a, x])?.pending.is_none());
+    Ok(())
+}

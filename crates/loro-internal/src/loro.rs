@@ -94,7 +94,7 @@ use rle::HasLength;
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::BinaryHeap,
+    collections::{BinaryHeap, VecDeque},
     ops::ControlFlow,
     sync::{
         atomic::Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -3917,16 +3917,35 @@ impl LoroDoc {
         // terminates execution; only returned errors can be recovered there.
         let loop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut results = Vec::with_capacity(blobs.len());
-            for (order, (index, _meta, source)) in blobs.into_iter().enumerate() {
+            let mut queue = VecDeque::from(blobs);
+            let mut unchecked = queue.len();
+            while let Some((index, meta, source)) = queue.pop_front() {
+                let bootstrap = guard
+                    .snapshot_checkpoint
+                    .as_ref()
+                    .filter(|_| results.is_empty());
+                // Defer before consuming a one-shot loader. After a full pass
+                // with no VV advance, run the remaining blobs normally so the
+                // actual bytes still get size, checksum and prefix validation.
+                if unchecked > 0 {
+                    unchecked -= 1;
+                    if bootstrap.is_none()
+                        && meta
+                            .shallow_prefix
+                            .as_ref()
+                            .is_some_and(|prefix| !guard.doc.oplog.lock().vv().includes_vv(prefix))
+                    {
+                        queue.push_back((index, meta, source));
+                        continue;
+                    }
+                }
                 #[cfg(test)]
                 take_panic_at_batch_import_blob_for_test();
                 let loaded = match source {
                     BatchBlobSource::Immediate(data) => Ok(data),
                     BatchBlobSource::Loader(load) => load().map(BlobBytes::Bytes),
                 };
-                let result = if let Some(checkpoint) =
-                    guard.snapshot_checkpoint.as_ref().filter(|_| order == 0)
-                {
+                let result = if let Some(checkpoint) = bootstrap {
                     // Do not emit the snapshot event until the closing checkout
                     // succeeds. Its state is part of the batch's rollback scope.
                     let result = loaded.and_then(|input| {
@@ -3962,6 +3981,9 @@ impl LoroDoc {
                     })
                 };
                 if let Ok(s) = &result {
+                    if !s.success.is_empty() {
+                        unchecked = queue.len();
+                    }
                     for (peer, (start, end)) in s.success.iter() {
                         match success.0.entry(*peer) {
                             HashMapEntry::Occupied(mut e) => {
@@ -5202,6 +5224,8 @@ struct BatchRun {
 pub struct BatchBlobSortKey {
     mode: encoding::EncodedBlobMode,
     change_num: u32,
+    // Scheduling hint only. The change store checks the actual snapshot at import.
+    shallow_prefix: Option<Box<VersionVector>>,
 }
 
 impl From<ImportBlobMetadata> for BatchBlobSortKey {
@@ -5209,6 +5233,8 @@ impl From<ImportBlobMetadata> for BatchBlobSortKey {
         Self {
             mode: meta.mode,
             change_num: meta.change_num,
+            shallow_prefix: (meta.mode == encoding::EncodedBlobMode::ShallowSnapshot)
+                .then(|| Box::new(meta.partial_start_vv)),
         }
     }
 }
@@ -5227,6 +5253,7 @@ impl BatchBlobSortKey {
             EncodeMode::FastUpdates => Ok(Self {
                 mode: encoding::EncodedBlobMode::Updates,
                 change_num: scratch.count_changes(body.as_slice())?,
+                shallow_prefix: None,
             }),
             EncodeMode::FastSnapshot => match body {
                 BlobBytes::Slice(slice) => encoding::fast_snapshot::decode_snapshot_blob_meta(

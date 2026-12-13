@@ -607,6 +607,7 @@ impl LoroDoc {
         /// Import a batch of updates/snapshot.
         ///
         /// The data can be in arbitrary order. The import result will be the same.
+        /// A shallow snapshot can use history supplied by another blob in this batch.
         /// Auto-commit: same as [`import`], this finalizes the current transaction first.
         ///
         /// # Partial success
@@ -883,10 +884,12 @@ impl LoroDoc {
         /// Pitfalls:
         /// - For updates, [`ImportStatus::pending`] lists the buffered operations. Request
         ///   updates from the sender using this doc's [`Self::oplog_vv`] to fill the gaps.
-        /// - A shallow snapshot can initialize an empty attached doc. To merge it into
-        ///   existing history, this doc must already cover the operations the snapshot
-        ///   omitted. Otherwise import returns [`LoroError::ImportUpdatesThatDependsOnOutdatedVersion`].
-        ///   Request the missing updates from a replica with full history and retry.
+        /// - Import a shallow snapshot into a fresh attached doc to initialize it.
+        ///   Persisted empty roots also count as stored state, even with zero operations.
+        /// - Merging a shallow snapshot returns [`LoroError::ImportUpdatesThatDependsOnOutdatedVersion`]
+        ///   if this doc lacks the omitted history or has itself trimmed a dependency
+        ///   of a new operation. In the former case, fetch the missing history and retry.
+        ///   In the latter, merge on a replica that retains the dependency.
         /// - Auto-commit: `import` finalizes the current transaction before applying incoming data.
         /// - Reused peer ids: when `bytes` differ from this doc's ops with the same ids, the
         ///   import returns [`LoroError::UsedOpID`] and changes nothing, even if it brings no

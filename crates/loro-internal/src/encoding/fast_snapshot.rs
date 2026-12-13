@@ -583,34 +583,14 @@ fn encode_sections<T>(
     snapshot
 }
 
-fn parse_oplog_len_range(bytes: &[u8]) -> Result<usize, LoroError> {
-    let oplog_len = bytes
-        .get(0..4)
-        .ok_or_else(|| LoroError::DecodeError("decode_oplog: missing length prefix".into()))?;
-    let oplog_len = u32::from_le_bytes(
-        oplog_len
-            .try_into()
-            .expect("slice length checked to be exactly 4"),
-    ) as usize;
-    let end = 4usize
-        .checked_add(oplog_len)
-        .ok_or_else(|| LoroError::DecodeError("decode_oplog: invalid oplog length".into()))?;
-    if bytes.len() < end {
-        return Err(LoroError::DecodeError(
-            "decode_oplog: invalid oplog length".into(),
-        ));
-    }
-    Ok(end)
-}
-
 pub(crate) fn decode_oplog(
     oplog: &mut OpLog,
     bytes: BlobBytes<'_>,
     values: crate::oplog::ImportedValues,
 ) -> Result<Vec<Change>, LoroError> {
-    let end = parse_oplog_len_range(bytes.as_slice())?;
-    let oplog_bytes = bytes.slice_range(4..end);
-    let mut changes = ChangeStore::decode_snapshot_for_updates(oplog_bytes, oplog, values)?;
+    let (oplog_bytes, is_shallow) = _decode_snapshot_meta_partial(bytes)?;
+    let mut changes =
+        ChangeStore::decode_snapshot_for_updates(oplog_bytes, oplog, values, is_shallow)?;
     loro_common::compact_sort::sort_unstable_by_key(&mut changes, |x| x.lamport);
     Ok(changes)
 }

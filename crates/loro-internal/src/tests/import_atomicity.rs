@@ -82,6 +82,52 @@ fn seed_and_later_updates() -> (LoroDoc, Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn import_batch_defers_shallow_snapshot_before_loading_it() {
+    use crate::loro::BatchBlobSortKey;
+    use std::cell::RefCell;
+
+    let (source, prefix, _) = seed_and_later_updates();
+    let snapshot = source
+        .export(ExportMode::shallow_snapshot(&source.oplog_frontiers()))
+        .unwrap();
+    for detailed in [false, true] {
+        let target = peer(2);
+        target.get_map("local").insert("key", 1).unwrap();
+        target.commit_then_renew();
+        let calls = RefCell::new(Vec::new());
+        let mut decode = BatchBlobSortKey::decoder();
+        let loaders = [snapshot.clone(), prefix.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(index, blob)| {
+                let bytes = bytes::Bytes::from(blob);
+                let key = decode(bytes.clone()).unwrap();
+                let calls = &calls;
+                (key, move || {
+                    calls.borrow_mut().push(index);
+                    Ok(bytes)
+                })
+            });
+        let status = if detailed {
+            let blobs = loaders.map(|(key, load)| (Ok(key), load)).collect();
+            let result = target
+                .import_batch_detailed_with_loaders(blobs, false)
+                .unwrap();
+            assert!(result.rollback_error.is_none());
+            result.status
+        } else {
+            target
+                .import_batch_with_loaders(loaders.collect(), false)
+                .unwrap()
+        };
+        assert_eq!(calls.into_inner(), [1, 0]);
+        assert!(status.pending.is_none());
+        assert!(target.oplog_vv().includes_vv(&source.oplog_vv()));
+        assert!(!target.is_detached());
+    }
+}
+
+#[test]
 fn import_batch_snapshot_keeps_untouched_state_lazy() {
     use crate::HandlerTrait;
     let source = peer(1);
