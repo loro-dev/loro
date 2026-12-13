@@ -29,15 +29,16 @@ const sourcemapPathTransform = (relativePath, sourcemapPath) => {
   return relativePath;
 };
 
-const createConfig = (format, tsTarget, outputDir) => ({
+const createConfig = (format, tsTarget, outputDir, entry = 'index.ts') => ({
   input: {
-    'index': 'index.ts',
+    'index': entry,
   },
   output: {
     dir: outputDir,
     format: format,
     sourcemap: true,
     sourcemapPathTransform,
+    paths: outputDir === 'web' ? { 'loro-wasm': './loro_wasm.js' } : undefined,
     entryFileNames: '[name].js',
   },
   plugins: [
@@ -65,7 +66,7 @@ export default [
   createConfig('cjs', 'ES2020', 'nodejs'),
 
   // ESM for Web
-  createConfig('es', 'ES2020', 'web'),
+  createConfig('es', 'ES2020', 'web', 'index.web.mjs'),
 
   // ESM for browser bundlers that do not support top-level await.
   createConfig('es', 'ES2020', 'browser'),
