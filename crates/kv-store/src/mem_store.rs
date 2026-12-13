@@ -8,6 +8,8 @@ use loro_common::OrderedMap;
 use std::cmp::Ordering;
 use std::ops::Bound;
 
+pub(crate) type EntryCheck = fn(&[u8], Option<u8>) -> loro_common::LoroResult<()>;
+
 /// A bounded list of keys written since a snapshot reader subscribed.
 /// Never holds values. A different generation (including an import, clone,
 /// or overflow) asks the consumer to rebuild all of its derived data.
@@ -51,6 +53,7 @@ pub struct MemKvStore {
     /// It's only true when using it to fuzz.
     /// Otherwise, importing and exporting GC snapshot relies on this field being false to work.
     should_encode_none: bool,
+    entry_check: Option<EntryCheck>,
     block_cache: SharedBlockCache,
 }
 
@@ -71,6 +74,7 @@ impl Clone for MemKvStore {
             block_size: self.block_size,
             compression_type: self.compression_type,
             should_encode_none: self.should_encode_none,
+            entry_check: self.entry_check,
             block_cache,
         }
     }
@@ -81,6 +85,7 @@ pub struct MemKvConfig {
     block_size: usize,
     compression_type: CompressionType,
     should_encode_none: bool,
+    entry_check: Option<EntryCheck>,
     block_cache: SharedBlockCache,
 }
 
@@ -90,6 +95,7 @@ impl Default for MemKvConfig {
             block_size: MemKvStore::DEFAULT_BLOCK_SIZE,
             compression_type: CompressionType::LZ4,
             should_encode_none: false,
+            entry_check: None,
             block_cache: SharedBlockCache::default_per_doc(),
         }
     }
@@ -112,6 +118,13 @@ impl MemKvConfig {
 
     pub fn should_encode_none(mut self, should_encode_none: bool) -> Self {
         self.should_encode_none = should_encode_none;
+        self
+    }
+
+    /// Check each key and the first byte of its value (None for a tombstone)
+    /// before installing a checked table. Large values can stay compressed.
+    pub fn check_entry_tag(mut self, check: Option<EntryCheck>) -> Self {
+        self.entry_check = check;
         self
     }
 
@@ -143,6 +156,7 @@ impl MemKvStore {
             block_size: config.block_size,
             compression_type: config.compression_type,
             should_encode_none: config.should_encode_none,
+            entry_check: config.entry_check,
             block_cache: config.block_cache,
         }
     }
@@ -178,6 +192,7 @@ impl MemKvStore {
                 .block_size(self.block_size)
                 .compression_type(self.compression_type)
                 .should_encode_none(self.should_encode_none)
+                .check_entry_tag(self.entry_check)
                 .block_cache(self.block_cache.clone()),
         )
     }
@@ -686,29 +701,35 @@ impl MemKvStore {
     #[cfg(feature = "low-memory")]
     pub fn import_snapshot_slice(&mut self, bytes: crate::SnapshotSlice) -> Result<(), String> {
         if !bytes.is_empty() {
-            let table = SsTable::from_snapshot_slice(bytes, self.block_cache.clone())
-                .map_err(|e| e.to_string())?;
+            let table =
+                SsTable::from_snapshot_slice(bytes, self.block_cache.clone(), self.entry_check)
+                    .map_err(|e| e.to_string())?;
             self.read_epoch.take();
             self.ss_table.push(table);
         }
         Ok(())
     }
 
-    fn import_all_inner(&mut self, bytes: Bytes, check_checksum: bool) -> Result<(), String> {
+    fn import_all_inner(&mut self, bytes: Bytes, validate: bool) -> Result<(), String> {
         if bytes.is_empty() {
             return Ok(());
         }
 
-        let ss_table =
-            SsTable::import_all_with(bytes, false, check_checksum, self.block_cache.clone())
-                .map_err(|e| e.to_string())?;
+        let ss_table = SsTable::import_all_with(
+            bytes,
+            validate,
+            validate,
+            self.block_cache.clone(),
+            self.entry_check,
+        )
+        .map_err(|e| e.to_string())?;
         #[cfg(feature = "low-memory")]
         self.read_epoch.take();
         self.ss_table.push(ss_table);
         Ok(())
     }
 
-    /// Import a serialized store, verifying every block's checksum. Can be
+    /// Verify block checksums, structure and configured entry tags. Can be
     /// called multiple times; later imports override earlier keys.
     pub fn import_all(&mut self, bytes: Bytes) -> Result<(), String> {
         self.import_all_inner(bytes, true)
@@ -981,6 +1002,43 @@ mod tests {
 
     fn new_store() -> MemKvStore {
         MemKvStore::new(encode_none_config())
+    }
+
+    #[test]
+    fn checked_import_validates_normal_and_large_tags_before_install() {
+        fn validate(key: &[u8], tag: Option<u8>) -> loro_common::LoroResult<()> {
+            if key.first().copied() != tag {
+                return Err(loro_common::LoroError::DecodeDataCorruptionError);
+            }
+            Ok(())
+        }
+        for compression in [CompressionType::LZ4, CompressionType::None] {
+            for len in [32, 320 * 1024] {
+                let mut source = MemKvConfig::default().compression_type(compression).build();
+                source.set(b"a", Bytes::from_static(b"apple"));
+                source.set(b"b", Bytes::from(vec![b'x'; len]));
+                let bad = source.export_all();
+                source.set(b"b", Bytes::from(vec![b'b'; len]));
+                let good = source.export_all();
+
+                let mut target = MemKvConfig::default()
+                    .check_entry_tag(Some(validate))
+                    .build();
+                assert!(target.import_all(bad.clone()).is_err());
+                assert!(target.is_empty());
+                target.import_all(good.clone()).unwrap();
+                assert_eq!(target.get(b"b").unwrap().len(), len);
+
+                #[cfg(feature = "low-memory")]
+                {
+                    let mut paged = target.empty_like();
+                    assert!(paged.import_snapshot_slice(bad.into()).is_err());
+                    assert!(paged.is_empty());
+                    paged.import_snapshot_slice(good.into()).unwrap();
+                    assert_eq!(paged.get(b"b").unwrap().len(), len);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1603,7 +1661,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_lz4_large_value_fails_contains_key_and_scan_keys_like_get() {
+    fn corrupt_lz4_large_value_is_rejected_before_lazy_reads() {
         use crate::sstable::{SharedBlockCache, SIZE_OF_U32, XXH_SEED};
         use std::ops::Bound;
 
@@ -1618,7 +1676,7 @@ mod tests {
         let mut sst = store.export_all().to_vec();
 
         // Corrupt the LZ4 block length inside the single LargeValueBlock and recompute its xxh32
-        // so import succeeds and lazy reads must reject the corrupted LZ4 frame.
+        // so the failure comes from frame validation, even with a matching checksum.
         let meta_offset = u32::from_le_bytes(sst[sst.len() - 4..].try_into().unwrap()) as usize;
         let block_start = 5usize;
         let lz4_end = meta_offset - SIZE_OF_U32;
@@ -1626,7 +1684,16 @@ mod tests {
         let new_checksum = xxhash_rust::xxh32::xxh32(&sst[block_start..lz4_end], XXH_SEED);
         sst[lz4_end..meta_offset].copy_from_slice(&new_checksum.to_le_bytes());
 
-        let cold = import_store(config, Bytes::from(sst));
+        let mut cold = MemKvStore::new(config);
+        let sst = Bytes::from(sst);
+        assert!(cold.import_all(sst.clone()).is_err());
+        assert!(cold.is_empty());
+        #[cfg(feature = "low-memory")]
+        assert!(cold.import_snapshot_slice(sst.clone().into()).is_err());
+
+        // Preserve the lazy-reader contract for the explicit trusted path:
+        // an invalid frame must never be mistaken for a live value.
+        cold.import_all_unchecked(sst).unwrap();
 
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = cold.get(b"\x80big");

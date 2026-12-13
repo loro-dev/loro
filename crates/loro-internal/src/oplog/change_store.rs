@@ -925,7 +925,6 @@ impl ChangeStore {
         let store = ChangeStore::new_mem(&arena, Arc::new(AtomicI64::new(0)));
         let _ = store.import_all(bytes)?;
         let external = store.external_kv.lock();
-        let mut inner = store.inner.lock();
         let mut changes = Vec::new();
         for (key, bytes) in external.scan(Bound::Unbounded, Bound::Unbounded) {
             if key.len() != 12 {
@@ -935,22 +934,8 @@ impl ChangeStore {
             if oplog.change_store.contains_encoded_block(id, &bytes) {
                 continue;
             }
-            // Test builds of `import_all` may cache parsed blocks; take them directly
-            // instead of parsing again or cloning changes that will be dropped.
-            if let Some(block) = inner.mem_parsed_kv.remove(&id) {
-                let block = Arc::try_unwrap(block).expect("temporary store owns its blocks");
-                match block.content {
-                    ChangesBlockContent::Changes(c) | ChangesBlockContent::Both(c, _) => {
-                        changes
-                            .extend(Arc::try_unwrap(c).expect("temporary store owns its changes"));
-                    }
-                    ChangesBlockContent::Bytes(b) => changes.extend(b.parse(&arena)?),
-                }
-            } else {
-                changes.extend(Self::decode_block_bytes(&bytes, &arena)?);
-            }
+            changes.extend(Self::decode_block_bytes(&bytes, &arena)?);
         }
-        drop(inner);
         drop(external);
         loro_common::compact_sort::sort_unstable_by_key(&mut changes, |c| c.lamport);
         let changes = oplog.check_and_trim_known_part_in_arena(changes, values, &arena)?;
@@ -2286,17 +2271,37 @@ mod mut_external_kv {
                     .map_err(|_| LoroError::DecodeDataCorruptionError)?
             };
 
-            #[cfg(test)]
-            {
-                // This is for tests
-                for (peer, cnt) in vv.iter() {
-                    self.get_change(ID::new(*peer, *cnt - 1))
-                        .ok_or(LoroError::DecodeDataCorruptionError)?;
-                }
-            }
-
             let frontiers = Frontiers::decode(&frontiers_bytes.unwrap_or_default())
                 .map_err(|_| LoroError::DecodeDataCorruptionError)?;
+            // Each frontier is its peer's last op. Its block is checked by
+            // validate_frontiers_and_head_summary below. For the other peers
+            // inspect just the last retained block's range, never its ops.
+            for id in frontiers.iter() {
+                let end = id
+                    .counter
+                    .checked_add(1)
+                    .ok_or(LoroError::DecodeDataCorruptionError)?;
+                if id.counter < 0 || vv.get(&id.peer) != Some(&end) {
+                    return Err(LoroError::DecodeDataCorruptionError);
+                }
+            }
+            {
+                let store = self.external_kv.lock();
+                for (&peer, &end) in vv.iter() {
+                    let start = start_vv.get(&peer).copied().unwrap_or(0);
+                    if start < 0 || end < start {
+                        return Err(LoroError::DecodeDataCorruptionError);
+                    }
+                    if end == start || frontiers.contains(&ID::new(peer, end - 1)) {
+                        continue;
+                    }
+                    let (key, bytes) = find_block_in_kv(&**store, ID::new(peer, end - 1))
+                        .ok_or(LoroError::DecodeDataCorruptionError)?;
+                    if Self::encoded_block_counter_range(&bytes)? != (key.counter, end) {
+                        return Err(LoroError::DecodeDataCorruptionError);
+                    }
+                }
+            }
             {
                 let mut inner = self.inner.lock();
                 inner.may_have_unparsed_bodies = !vv.is_empty();

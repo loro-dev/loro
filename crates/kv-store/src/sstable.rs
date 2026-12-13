@@ -1,4 +1,5 @@
-use super::block::{impl_kv_double_ended_iter, BlockIter};
+use super::block::{impl_kv_double_ended_iter, BlockIter, NormalBlock};
+use super::mem_store::EntryCheck;
 use crate::{
     block::{Block, BlockBuilder},
     compress::CompressionType,
@@ -1328,8 +1329,8 @@ impl SsTable {
     /// Import an SsTable, verifying every block's checksum. This is the safe
     /// default for callers that don't have an outer integrity guarantee.
     ///
-    /// `validate_blocks` additionally eagerly decodes every block to validate
-    /// block metadata and key ordering. The cheap structural
+    /// `validate_blocks` also checks frame structure, block metadata and key
+    /// ordering before infallible lazy reads. The cheap structural
     /// `validate_block_ranges` check always runs regardless.
     ///
     /// # Errors
@@ -1343,6 +1344,7 @@ impl SsTable {
             validate_blocks,
             true,
             SharedBlockCache::default_per_doc(),
+            None,
         )
     }
 
@@ -1354,7 +1356,13 @@ impl SsTable {
     /// checksum alone is insufficient because it can be recomputed over malformed
     /// inner blocks.
     pub fn import_all_unchecked(bytes: Bytes) -> LoroResult<Self> {
-        Self::import_all_with(bytes, false, false, SharedBlockCache::default_per_doc())
+        Self::import_all_with(
+            bytes,
+            false,
+            false,
+            SharedBlockCache::default_per_doc(),
+            None,
+        )
     }
 
     pub(crate) fn import_all_with(
@@ -1362,6 +1370,7 @@ impl SsTable {
         validate_blocks: bool,
         check_checksum: bool,
         block_cache: SharedBlockCache,
+        check: Option<EntryCheck>,
     ) -> LoroResult<Self> {
         let (meta, meta_offset) = Self::parse_index(
             bytes.len(),
@@ -1369,11 +1378,15 @@ impl SsTable {
             |i| (&bytes[i..]).get_u32_le() as usize,
             |range| bytes.slice(range),
         )?;
-        if validate_blocks {
-            Self::validate_blocks(&meta, &bytes, meta_offset)?;
-        }
-        if check_checksum {
-            Self::check_block_checksum(&meta, &bytes, meta_offset)?;
+        for (i, block) in meta.iter().enumerate() {
+            let end = meta.get(i + 1).map_or(meta_offset, |m| m.offset);
+            let raw = &bytes[block.offset..end];
+            if check_checksum && !block_checksum_ok(raw) {
+                return Err(LoroError::DecodeChecksumMismatchError);
+            }
+            if validate_blocks {
+                Self::validate_block(&meta, i, raw, check)?;
+            }
         }
         Ok(Self::from_parts(
             SsTableBacking::Memory(bytes),
@@ -1425,6 +1438,7 @@ impl SsTable {
     pub(crate) fn from_snapshot_slice(
         bytes: crate::SnapshotSlice,
         cache: SharedBlockCache,
+        check: Option<EntryCheck>,
     ) -> LoroResult<Self> {
         let prefix = bytes.load(0..bytes.len().min(5));
         let (meta, meta_offset) = Self::parse_index(
@@ -1434,8 +1448,8 @@ impl SsTable {
             |range| bytes.load(range),
         )?;
         // Check every inner checksum before installing the table, exactly
-        // like import_all_with(..., check_checksum=true). Very large blocks
-        // need not be allocated here, even if the snapshot is invalid.
+        // like import_all_with(..., check_checksum=true). Raw large values
+        // need only streaming checksums and a one-byte tag.
         let mut scratch = vec![0; bytes.len().min(256 * 1024)];
         // Fetch whole adjacent blocks together. In WASM two host calls per
         // small block (body and checksum) can dominate opening a snapshot.
@@ -1445,10 +1459,20 @@ impl SsTable {
         for (i, block) in meta.iter().enumerate() {
             let start = block.offset;
             let end = meta.get(i + 1).map_or(meta_offset, |m| m.offset);
-            let valid = if end - start > scratch.len() {
+            if end - start > scratch.len() {
                 let body_end = end - SIZE_OF_U32;
-                bytes.checksum(start..body_end, XXH_SEED, &mut scratch)
-                    == bytes.read_u32_le(body_end)
+                if bytes.checksum(start..body_end, XXH_SEED, &mut scratch)
+                    != bytes.read_u32_le(body_end)
+                {
+                    return Err(LoroError::DecodeChecksumMismatchError);
+                }
+                if block.is_large && block.compression_type.is_none() {
+                    // A raw single-value block only needs its first byte.
+                    Self::validate_large(&meta, i, Some(bytes.load(start..start + 1)[0]), check)?;
+                } else {
+                    Self::validate_block(&meta, i, &bytes.load(start..end), check)?;
+                }
+                window = 0..0;
             } else {
                 if end > window.end {
                     window = start..start.saturating_add(scratch.len()).min(meta_offset);
@@ -1456,10 +1480,11 @@ impl SsTable {
                         .slice(window.clone())
                         .read_into(&mut scratch[..window.len()]);
                 }
-                block_checksum_ok(&scratch[start - window.start..end - window.start])
-            };
-            if !valid {
-                return Err(LoroError::DecodeChecksumMismatchError);
+                let raw = &scratch[start - window.start..end - window.start];
+                if !block_checksum_ok(raw) {
+                    return Err(LoroError::DecodeChecksumMismatchError);
+                }
+                Self::validate_block(&meta, i, raw, check)?;
             }
         }
         Ok(Self::from_parts(
@@ -1491,34 +1516,60 @@ impl SsTable {
         Ok(())
     }
 
-    fn validate_blocks(meta: &[BlockMeta], bytes: &Bytes, meta_offset: usize) -> LoroResult<()> {
-        let mut last_key = None;
-        for i in 0..meta.len() {
-            let offset = meta[i].offset;
-            let offset_end = meta.get(i + 1).map_or(meta_offset, |m| m.offset);
-            let block = Block::try_decode_slice(
-                &bytes[offset..offset_end],
-                meta[i].is_large,
-                meta[i].first_key.clone(),
-                meta[i].compression_type,
-            )?;
-
-            let block_last_key = block.last_key();
-            if meta[i].last_key.as_ref().unwrap_or(&meta[i].first_key) != &block_last_key
-                || meta[i].first_key > block_last_key
-                || last_key
-                    .as_ref()
-                    .is_some_and(|last_key| last_key >= &meta[i].first_key)
-            {
-                return Err(invalid_bytes());
-            }
-
-            last_key = Some(block_last_key);
+    fn validate_block(
+        meta: &[BlockMeta],
+        i: usize,
+        raw: &[u8],
+        check: Option<EntryCheck>,
+    ) -> LoroResult<()> {
+        let m = &meta[i];
+        let payload = &raw[..raw.len() - SIZE_OF_U32];
+        if m.is_large {
+            let tag = match m.compression_type {
+                CompressionType::None => payload.first().copied(),
+                CompressionType::LZ4 => match crate::compress::lz4_frame_tag(payload) {
+                    Some(tag) => tag,
+                    None => {
+                        Block::try_decode_slice(raw, true, m.first_key.clone(), m.compression_type)?
+                            .data()
+                            .first()
+                            .copied()
+                    }
+                },
+            };
+            return Self::validate_large(meta, i, tag, check);
         }
+        let last = NormalBlock::validate_slice(payload, &m.first_key, m.compression_type, check)?;
+        Self::validate_last_key(meta, i, &last)
+    }
 
+    fn validate_large(
+        meta: &[BlockMeta],
+        i: usize,
+        tag: Option<u8>,
+        check: Option<EntryCheck>,
+    ) -> LoroResult<()> {
+        let key = &meta[i].first_key;
+        if let Some(check) = check {
+            check(key, tag)?;
+        }
+        Self::validate_last_key(meta, i, key)
+    }
+
+    fn validate_last_key(meta: &[BlockMeta], i: usize, last: &[u8]) -> LoroResult<()> {
+        let m = &meta[i];
+        if m.first_key.is_empty()
+            || m.last_key.as_deref().unwrap_or(&m.first_key) != last
+            || meta
+                .get(i + 1)
+                .is_some_and(|next| last >= next.first_key.as_ref())
+        {
+            return Err(invalid_bytes());
+        }
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn check_block_checksum(
         meta: &[BlockMeta],
         bytes: &Bytes,
@@ -2513,7 +2564,7 @@ mod test {
         doc_cache.set_parent(Some(&parent_cache));
 
         let (owned, dropped) = tracked_bytes(raw_table);
-        let table = SsTable::import_all_with(owned, false, true, doc_cache.clone()).unwrap();
+        let table = SsTable::import_all_with(owned, false, true, doc_cache.clone(), None).unwrap();
         assert!(
             table.meta_len() > 64,
             "expected >64 blocks, got {}",

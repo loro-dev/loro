@@ -145,22 +145,55 @@ are moved into the document arena. This changes no on-wire format. See
 [import-peer-id-reuse.md](import-peer-id-reuse.md) for the semantic fallback and
 [arena-parent-links.md](arena-parent-links.md) for converted-op parent links.
 
-In release builds, `ChangeStore::import_all` (`change_store.rs`) validates
+### What is checked before a snapshot becomes readable
+
+Verified against code 2026-12-13. For #1392, checking only the checksums left
+several failures for the first infallible read. Changing read signatures would
+break callers. A separate checked constructor would leave existing callers
+exposed. The default path checks the structures needed to dispatch those reads
+and leaves the contents lazy.
+
+- `MemKvStore::import_all` and paged import validate the table before installing
+  it. Normal blocks are decoded one at a time, including offsets, key prefixes,
+  ordering and agreement with the index. This adds work proportional to the
+  normal blocks even when the application reads only a few keys. Validation
+  does not fill the block cache. For a large single value, raw bytes and standard
+  independent LZ4 frames can be checked without allocating the decoded value.
+  Other frame types use the ordinary decoder.
+- State stores use `check_state_entry` to parse the container ID and require
+  the same type in the key and the wrapper's first byte. This protects both
+  map decoding and the tree meta walk. Empty values are tombstones. The
+  reserved frontiers key is metadata. This check does not decode the rest
+  of a wrapper or verify its parent graph.
+- `ChangeStore::import_all` compares the version vector with the frontier
+  counters and checks the last retained block range for other peers. A peer
+  entirely below a shallow cut has no retained block to read. The shared
+  `HeaderColumnCursor::read_lengths` rejects empty changes, including the last
+  one whose length is implicit. A separate guard in `AppDag::compute_vv_dfs`
+  rejects an edge to an active ancestor. A pending sibling or a completed
+  shared dependency is valid.
+- The checks apply to tables that are consumed. Import into a nonempty doc
+  can use only the history. Import success does not certify all lazy state
+  payloads or change bodies. The explicit unchecked KV path is for trusted
+  bytes only.
+
+Run `cargo test -p loro --test snapshot_validation` for the seven examples,
+atomic retry and batch import. `cargo test -p loro-internal --lib ensure_vv_for`
+covers cycles and shared dependencies directly.
+
+`ChangeStore::import_all` (`change_store.rs`) validates
 `frontiers` via `validate_frontiers_and_head_summary` +
 `decode_lamport_and_timestamp_at` (`block_encode.rs`, `block_meta_encode.rs`)
 instead of calling `get_change` on each frontier ID. Only the `EncodedBlock`
 header and `change_meta` timestamp delta-of-delta column are read (with a
-single sequential SSTable cursor scan when `frontiers.len() >= 64` and all
-counters start at `0`), leaving `mem_parsed_kv` empty and `SharedArena`
+single sequential SSTable cursor scan when `frontiers.len() >= 64`), leaving `mem_parsed_kv` empty and `SharedArena`
 untouched while returning `(next_lamport, max_timestamp)` in `BatchDecodeInfo`.
 `AppDag` (`loro_dag.rs`) caches `(head_next_lamport, head_max_timestamp)` at
 the current frontiers and updates them incrementally across local transactions,
 remote imports, merged commits (`ChangeStore::insert_change*` returns the
 stored timestamp), and import rollbacks so subsequent `Transaction` creation
-stays $O(1)$ without loading cold DAG nodes or change blocks. (Note: `#[cfg(test)]`
-inside `loro-internal` still parses each peer's last block in `import_all`;
-integration tests in `crates/loro/tests/hot_path_regressions.rs` exercise the
-release behavior.)
+stays $O(1)$ without loading cold DAG nodes or change blocks. See
+`crates/loro/tests/hot_path_regressions.rs`.
 
 Default snapshot export does not walk the alive-container graph. It relies on a
 write-time invariant: every container brought alive by an applied op or diff
@@ -170,8 +203,8 @@ gets a store entry when the reference is applied
 diffs — this covers empty children that have no ops of their own and therefore
 no diff, plus tree `Create` meta maps). Full export is then `flush` + KV export:
 byte-faithful, never decodes lazy wrappers, and never materializes state, so a
-malformed imported entry round-trips instead of erroring (validation happens
-where the wrapper is actually read). Ensured-but-empty mergeable children are
+malformed payload beyond the type byte may still round-trip before the
+wrapper is read. Ensured-but-empty mergeable children are
 deliberately NOT materialized — the parent map's marker is their single source
 of truth and `has_container` must stop resolving them when the marker is
 removed (`loro_get_container_for_deleted_mergeable_children`).
@@ -731,6 +764,22 @@ readable copy of itself (loro-dev/loro#1293). `decode_block` now requires
 patched in after the block's value buffer is filled is checked after the
 patch. `visit_text_insert_block` (the known-history reader) already had the
 text check. Test: `cargo test -p loro --test import_text_insert_length`.
+
+## Decoded size is bounded by the declared ranges
+
+Verified against code 2026-12-13. The op and delete-id columns of a change
+block are run-length encoded, so a few bytes can declare many entries.
+`decode_block` reads both lazily and requires that every op has `len >= 1` and
+that the ops cover each change's counter range exactly: an op may not run past
+the end of its change, and the last op of the block must end at the block's
+counter end. So the ops decoded from a block never outnumber its counter range.
+`visit_text_insert_block` refuses zero-length ops too. In `loro-kv-store`,
+`NormalBlock::decode_slice` caps output at `MAX_NORMAL_BLOCK_DECODED_LEN` (196,607 bytes),
+the largest block its own checks accept. A large-value block holds one value of
+any size, so it has no such limit. The counter range itself can still be large
+(up to `i32::MAX`); a decode budget for imports would bound that. Tests:
+`cargo test -p loro-internal --lib block_encode::test`
+and `cargo test -p loro-kv-store block::tests`.
 
 ## Validation Shortcuts
 

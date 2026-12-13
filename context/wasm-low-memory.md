@@ -58,8 +58,12 @@ disposable. Never transfer a pooled Node buffer or the WASM heap.
   on the input or escaping views of linear memory are allowed there.
 - `encoding/fast_snapshot.rs::from_snapshot_source` checks the envelope
   and section ranges. `SsTable::from_snapshot_slice` checks the index
-  and every block checksum. Use a 256 KiB window for adjacent blocks and
-  stream larger blocks through the same scratch space.
+  and every block checksum. It checks block structure and state type tags
+  before installing a table (see [snapshot validation](internal-encoding.md#what-is-checked-before-a-snapshot-becomes-readable)).
+  Adjacent blocks share a 256 KiB window. Larger blocks stream their checksum
+  through that space. A large raw value needs only its first byte after that
+  pass. A compressed block larger than the window also needs its encoded
+  bytes temporarily for frame validation.
   Opening still reads the full input. The history lookup that validates
   frontiers uses a temporary one-pass block cache. Obtaining a timestamp
   from a large head change must not pin the decoded block in the regular

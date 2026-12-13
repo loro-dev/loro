@@ -148,7 +148,7 @@ impl<'a> HeaderColumnCursor<'a> {
         counter_len: Counter,
         mut on_change: impl FnMut(usize, Counter, Counter),
     ) -> LoroResult<Counter> {
-        if counter_len < 0 {
+        if counter_len <= 0 {
             return Err(block_err("Decode block error: invalid counter length"));
         }
         self.check_min_len(n_changes)?;
@@ -157,6 +157,9 @@ impl<'a> HeaderColumnCursor<'a> {
         for idx in 0..n_changes - 1 {
             let len = Counter::try_from(read_leb_u64(&mut self.bytes)?)
                 .map_err(|_| LoroError::DecodeDataCorruptionError)?;
+            if len == 0 {
+                return Err(block_err("Decode block error: empty change"));
+            }
             known_len = known_len
                 .checked_add(len)
                 .ok_or_else(|| block_err("Decode block error: counter length overflow"))?;
@@ -168,7 +171,7 @@ impl<'a> HeaderColumnCursor<'a> {
         }
         let last_len = counter_len
             .checked_sub(known_len)
-            .filter(|&l| l >= 0)
+            .filter(|&l| l > 0)
             .ok_or_else(|| block_err("Decode block error: invalid counter length"))?;
         let final_counter = cur_counter
             .checked_add(last_len)
@@ -620,6 +623,18 @@ mod tests {
         *overflow.last_mut().unwrap() |= 0b00000101;
         overflow.push(0);
         assert!(decode_delta_of_delta::<i64>(&overflow, 3).is_err());
+    }
+
+    #[test]
+    fn reject_empty_changes_including_the_implicit_last_change() {
+        for (lengths, count, total) in [(&[0][..], 2, 1), (&[1][..], 2, 1), (&[][..], 1, 0)] {
+            let mut cursor = HeaderColumnCursor {
+                peer_bytes: &[],
+                peer_num: 1,
+                bytes: lengths,
+            };
+            assert!(cursor.read_lengths(count, 0, total, |_, _, _| {}).is_err());
+        }
     }
 
     #[test]

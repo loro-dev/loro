@@ -71,6 +71,19 @@ impl DerefMut for ContainerStore {
 }
 
 pub(crate) const FRONTIERS_KEY: &[u8] = b"fr";
+
+/// Reads dispatch by the key's type, but the lazy decoder uses the value's
+/// type. They must agree before an infallible read can observe the entry.
+pub(crate) fn check_state_entry(key: &[u8], tag: Option<u8>) -> LoroResult<()> {
+    if key != FRONTIERS_KEY {
+        let id = loro_common::ContainerID::try_from_bytes(key)?;
+        if tag.is_some_and(|kind| kind != id.container_type().to_u8()) {
+            return Err(loro_common::LoroError::DecodeDataCorruptionError);
+        }
+    }
+    Ok(())
+}
+
 impl std::fmt::Debug for ContainerStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContainerStore")

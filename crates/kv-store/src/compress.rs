@@ -146,8 +146,22 @@ pub(crate) fn decompress_slice(
     data: &[u8],
     compression_type: CompressionType,
 ) -> Result<(), LoroError> {
+    decompress_with_limit(out, data, compression_type, isize::MAX as usize)
+}
+
+pub(crate) fn decompress_with_limit(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    compression_type: CompressionType,
+    max_len: usize,
+) -> Result<(), LoroError> {
     match compression_type {
         CompressionType::None => {
+            if data.len() > max_len {
+                return Err(LoroError::DecodeError(
+                    "Raw block exceeds size limit".into(),
+                ));
+            }
             let new_len = out
                 .len()
                 .checked_add(data.len())
@@ -160,11 +174,11 @@ pub(crate) fn decompress_slice(
             Ok(())
         }
         CompressionType::LZ4 => {
-            match try_decompress_independent_lz4_frame_with_limit(out, data, isize::MAX as u64) {
+            match try_decompress_independent_lz4_frame_with_limit(out, data, max_len as u64) {
                 FastLz4Result::Decoded => Ok(()),
                 FastLz4Result::Corrupt(msg) => Err(LoroError::DecodeError(msg.into())),
                 FastLz4Result::Fallback => {
-                    decompress_lz4_frame_fallback_with_limit(out, data, isize::MAX as u64)
+                    decompress_lz4_frame_fallback_with_limit(out, data, max_len as u64)
                 }
             }
         }
@@ -399,9 +413,28 @@ fn visit_independent_lz4_frame_with_limit<'a>(
 /// so corrupted trailing blocks or truncated frames always return `None`, forcing callers to
 /// take the full decode path and surface the same corruption failure as `get()`.
 pub(crate) fn lz4_frame_is_non_empty_fast(data: &[u8]) -> Option<bool> {
-    visit_independent_lz4_frame_with_limit(data, isize::MAX as u64, |_| Ok(()))
-        .ok()
-        .map(|total| total > 0)
+    lz4_frame_tag(data).map(|tag| tag.is_some())
+}
+
+/// Outer None asks the caller to run the general decoder. A valid empty
+/// frame returns Some(None). Independent blocks have no dictionary, so
+/// their first nonempty sequence must start with a literal.
+pub(crate) fn lz4_frame_tag(data: &[u8]) -> Option<Option<u8>> {
+    let mut tag = None;
+    visit_independent_lz4_frame_with_limit(data, isize::MAX as u64, |block| {
+        if tag.is_none() {
+            let mut at = 0;
+            if !block.uncompressed {
+                at = 1;
+                let n = (block.data[0] >> 4) as usize;
+                read_lz4_ext_len(block.data, &mut at, n, n).ok_or(FastLz4Result::Fallback)?;
+            }
+            tag = Some(*block.data.get(at).ok_or(FastLz4Result::Fallback)?);
+        }
+        Ok(())
+    })
+    .ok()?;
+    Some(tag)
 }
 
 // An external block normally needs an input buffer *and* an output

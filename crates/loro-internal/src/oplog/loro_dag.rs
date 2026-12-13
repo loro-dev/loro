@@ -1314,9 +1314,12 @@ impl AppDag {
         mut load: impl FnMut(ID) -> LoroResult<Option<AppDagNode>>,
         mut memo: Option<&mut FxHashMap<ID, ImVersionVector>>,
     ) -> LoroResult<bool> {
-        // Iterative DFS. Skip diamond re-visits whose vv has already been computed (#929).
+        // Only nodes waiting for their children are ancestors. Queued siblings
+        // may depend on each other, or share a dependency (#929).
+        let mut active = FxHashSet::default();
         let mut steps = 0usize;
         while let Some(top_node) = stack.pop() {
+            active.remove(&top_node.id_start());
             if let Some(limit) = max_steps {
                 steps += 1;
                 if steps > limit {
@@ -1349,7 +1352,7 @@ impl AppDag {
                         if memo.is_some() {
                             return Ok(false);
                         }
-                        panic!("deps should be in the dag");
+                        return Err(LoroError::DecodeDataCorruptionError);
                     };
                     let cached = node
                         .vv
@@ -1358,7 +1361,11 @@ impl AppDag {
                         .cloned();
                     let Some(dep_vv) = cached else {
                         if all_deps_processed {
+                            active.insert(top_node.id_start());
                             stack.push(top_node.clone());
+                        }
+                        if active.contains(&node.id_start()) {
+                            return Err(LoroError::DecodeDataCorruptionError);
                         }
                         all_deps_processed = false;
                         stack.push(node);
@@ -1926,6 +1933,23 @@ mod ensure_vv_for_tests {
         let dag = AppDag::new(store);
         dag.unparsed_vv.lock().insert(1, 1);
         let _ = dag.try_get(ID::new(1, 0));
+    }
+
+    #[test]
+    fn ensure_vv_rejects_cycles_without_caching_a_partial_result() {
+        for peer in [1, 2] {
+            let store = ChangeStore::new_mem(&SharedArena::new(), Arc::new(AtomicI64::new(0)));
+            let dag = AppDag::new(store);
+            let a = make_dag_node(1, 0, 1, Frontiers::from_id(ID::new(peer, 0)));
+            let b = make_dag_node(2, 0, 1, Frontiers::from_id(a.id_start()));
+            dag.map.lock().insert(a.id_start(), a.clone());
+            dag.map.lock().insert(b.id_start(), b.clone());
+            assert!(matches!(
+                dag.try_ensure_vv_for(&a),
+                Err(LoroError::DecodeDataCorruptionError)
+            ));
+            assert!(a.vv.get().is_none() && b.vv.get().is_none());
+        }
     }
 
     /// Regression for loro-dev/loro#929: when computing the vv for a node
