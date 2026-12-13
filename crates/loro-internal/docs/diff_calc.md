@@ -54,11 +54,34 @@ container granularity before consulting the DAG:
    `ImportGreaterUpdates` mode.
 
 Registers are harmless because their diffs need no positional context, but the
-overlapping maps must still be resolved from the history cache (the calculator
+overlapping maps must still be resolved from history (the calculator
 is started in `Import` mode for them): persisted state drops the lamport
 metadata of deleted roots and dead containers, so comparing lamports against
 the state is not sound for concurrent ops. Containers with no concurrent old
 ops keep the fast path; they are not marked `source_not_in_op_context`.
+
+With `low-memory`, a single-use forward import can avoid constructing the
+full checkout index. `DiffCalculator::resolve_recent_map_imports` uses the
+following property of a forward transition. For each map key the old set
+of writes is a subset of the new set. Keep the greatest incoming
+`(lamport, peer)` per key. A greater old write suppresses that candidate,
+including when the old write deleted the key. Losing candidates emit no
+diff. A winning write carries its metadata even when the value is equal.
+
+Let `m` be the minimum Lamport timestamp among the candidates. A peer
+whose last old counter has timestamp `l < m` cannot win. Otherwise only
+its last `l - m + 1` counters can win or tie, since each counter advances
+the timestamp by at least one. Intersect each range with the old version
+vector, including when the last change straddles its end. Scan these
+ranges once for all affected maps. Validate the blocks through the normal
+fallible change iterator. The old writer comes from history even if its
+container is invisible. The replay base and mode selection are unchanged.
+
+Use the original index when it exists, for shallow documents, for more
+than 256 peers or 8,192 candidate old counters in total, or when a bound
+is unknown. Checkout still needs the general two-version lookup. See
+`recent_map_import_*` in `src/diff_calc.rs` for tie, deletion, nested
+child, and wide-window cases.
 
 On a shallow doc the history cache seeds a map's shallow-root entries only
 when that map is first resolved (`ContainerHistoryCache::ensure_shallow_map_seeded`),

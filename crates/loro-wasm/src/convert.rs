@@ -25,7 +25,7 @@ use loro_internal::{
     },
     IdSpan,
 };
-use loro_internal::{Counter, CounterSpan, FxHashMap, ListDiffItem, StringSlice};
+use loro_internal::{Counter, FxHashMap, ListDiffItem, StringSlice};
 use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 
 use crate::{
@@ -349,7 +349,7 @@ pub(crate) fn handler_to_js_value(handler: Handler, for_json: bool) -> JsResult<
     macro_rules! from_handler {
         ($(($kind_str:literal, $variant:ident, $wrapper:ident),)*) => {
             match handler {
-                $(Handler::$variant(h) => $wrapper { handler: h }.into(),)*
+                $(Handler::$variant(h) => $wrapper::from_handler(h).into(),)*
                 Handler::Unknown(_) => {
                     return Err(JsValue::from_str(
                         "You are attempting to access an unknown container, which may be created by a newer version of loro-crdt",
@@ -365,9 +365,13 @@ pub(crate) fn handler_to_js_value(handler: Handler, for_json: bool) -> JsResult<
 #[wasm_bindgen(inline_js = "
 const ImportStatusMap = Map;
 const setImportStatus = Function.call.bind(Map.prototype.set);
+export function setImportRange(map, peer, start, end) {
+    // wasm-bindgen passes u64 as a BigInt. Keep the full ID for the string key.
+    setImportStatus(map, `${peer}`, { start, end });
+}
 export function singlePeerImportStatus(peer, start, end) {
     const success = new ImportStatusMap();
-    setImportStatus(success, peer, { start, end });
+    setImportRange(success, peer, start, end);
     return { success, pending: null };
 }
 export function arrayLen(arr) { return arr.length >>> 0; }
@@ -377,7 +381,9 @@ export function hasOwnSymbols(obj) { return Object.getOwnPropertySymbols(obj).le
 ")]
 extern "C" {
     #[wasm_bindgen(js_name = singlePeerImportStatus)]
-    fn single_peer_import_status(peer: &str, start: Counter, end: Counter) -> JsValue;
+    fn single_peer_import_status(peer: u64, start: Counter, end: Counter) -> JsValue;
+    #[wasm_bindgen(js_name = setImportRange)]
+    fn set_import_range(map: &Map, peer: u64, start: Counter, end: Counter);
     #[wasm_bindgen(catch, js_name = arrayLen)]
     pub(crate) fn js_array_len(arr: &Array) -> JsResult<u32>;
     #[wasm_bindgen(catch, js_name = objectEntries)]
@@ -396,20 +402,7 @@ pub(crate) fn import_status_to_js_value(status: ImportStatus) -> JsResult<JsValu
     if status.pending.is_none() {
         let mut successes = status.success.iter();
         if let (Some((peer, &(start, end))), None) = (successes.next(), successes.next()) {
-            let mut digits = [0; 20];
-            let mut value = *peer;
-            let mut offset = digits.len();
-            loop {
-                offset -= 1;
-                digits[offset] = b'0' + (value % 10) as u8;
-                value /= 10;
-                if value == 0 {
-                    break;
-                }
-            }
-            let peer = std::str::from_utf8(&digits[offset..])
-                .map_err(|err| JsValue::from_str(&err.to_string()))?;
-            return Ok(single_peer_import_status(peer, start, end));
+            return Ok(single_peer_import_status(*peer, start, end));
         }
     }
 
@@ -456,15 +449,8 @@ pub(crate) fn import_batch_detail_to_js_value(detail: ImportBatchDetail) -> JsRe
 
 fn id_span_vector_to_js_value(v: VersionRange) -> JsValue {
     let map = Map::new();
-    for (k, v) in v.iter() {
-        Map::set(
-            &map,
-            &JsValue::from_str(&k.to_string()),
-            &JsValue::from(CounterSpan {
-                start: v.0,
-                end: v.1,
-            }),
-        );
+    for (&peer, &(start, end)) in v.iter() {
+        set_import_range(&map, peer, start, end);
     }
     map.into()
 }

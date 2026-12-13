@@ -12,6 +12,8 @@
 
 pub(crate) mod config;
 mod fugue_span;
+#[cfg(feature = "low-memory")]
+pub(crate) mod packed;
 pub(crate) mod richtext_state;
 mod style_range_map;
 pub(crate) mod tracker;

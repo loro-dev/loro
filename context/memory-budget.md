@@ -1,8 +1,17 @@
 # LoroDoc Bounded Memory Budget
 
-Verified against code 2026-12-04.
+Verified against code 2026-12-13.
 
 ## Overview
+
+For automatic WASM storage selection, testing a WASM linker
+limit, and swapping whole Node documents to a temporary file, see
+[low-memory WASM](wasm-low-memory.md). The document estimate includes
+encoded KV lengths even if paged input keeps their backing bytes in JS.
+The Rust allocator counters measure actual WASM allocations. The JS heap,
+optional private JSON templates, caller buffers and pool file have their
+own lifetimes. A document budget, the WASM linear limit and RSS therefore
+measure different things.
 
 `MemoryBudget` (`crates/loro-internal/src/memory.rs`, re-exported by `loro` and `loro-crdt` WASM) lets callers cap and inspect a document's RAM footprint without silently dropping history or corrupting shared transactions.
 

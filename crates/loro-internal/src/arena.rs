@@ -834,6 +834,41 @@ impl SharedArena {
     }
 
     #[inline]
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn convert_txn_op(&self, op: &RawOp, start_counter: Counter) -> Op {
+        // A transaction only needs an owning slice. Keep these writes out
+        // of the permanently indexed strings used by legacy decoders.
+        if let RawOpContent::List(ListOp::Insert {
+            slice: ListSlice::RawStr { str, unicode_len },
+            pos,
+        }) = &op.content
+        {
+            let slice = self
+                .str_write()
+                .alloc_op(str, ID::new(op.id.peer, start_counter));
+            return Op {
+                counter: op.id.counter,
+                container: op.container,
+                content: InnerContent::List(InnerListOp::InsertText {
+                    slice,
+                    unicode_len: *unicode_len as u32,
+                    pos: (*pos).min(u32::MAX as usize) as u32,
+                }),
+            };
+        }
+        self.convert_raw_op(op)
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn finish_txn_storage(&self, atoms: usize) {
+        // One scalar uses at most four bytes. Avoid touching the arena on
+        // the common short edit path.
+        if atoms >= str_arena::OP_TAIL_BYTES / 4 {
+            self.str_write().finish_large_transaction()
+        }
+    }
+
+    #[inline]
     pub fn convert_raw_op(&self, op: &RawOp) -> Op {
         self.inner_convert_op(
             op.content.clone(),
@@ -1018,7 +1053,7 @@ impl SharedArena {
                     + 8,
             ));
         drop(c);
-        let str_bytes = self.inner.str.lock().bytes_len();
+        let str_bytes = self.inner.str.lock().storage_bytes();
         container_bytes.saturating_add(str_bytes)
     }
 

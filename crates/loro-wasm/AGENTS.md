@@ -9,9 +9,13 @@ Rollup/build scripts, package exports, and WASM-specific tests.
 Run commands from the repository root unless noted.
 
 - Build/test release package: `pnpm release-wasm`.
+- Automatic paging, JSON caching, memory limits and the experimental Node
+  pool: [context/wasm-low-memory.md](../../context/wasm-low-memory.md).
 - Local dev package build: `pnpm -C crates/loro-wasm build-dev`.
 - Package-local release build: `pnpm -C crates/loro-wasm build-release`.
 - Package-local tests after an existing build: `pnpm -C crates/loro-wasm test`.
+- CRDT benchmarks and the B4 text replay vs snapshot diagnostic:
+  [context/hot-path-prototypes.md](../../context/hot-path-prototypes.md#measuring-wasm-text-edits-and-reopening-a-document).
 - Fast bundler smoke tests after entrypoint/export changes:
   `pnpm test-bundlers`.
 - Browser runtime smoke tests for packaging changes:
@@ -152,10 +156,16 @@ and attached container `toJSON()` (`LoroMap`, `LoroList`, `LoroMovableList`,
   **before** collecting). Drops `DocState` before calling `JSON.parse`.
 - **Two-phase fallback lock invariant (`js_fallback.rs` + `walker.rs`)**: Never
   hold a `DocState` lock while constructing JS values or triggering re-entrant
-  JS/GC work. Every fallback entry strictly separates `collect_*_snapshot` (reads
-  state and drops `DocState` before returning) from `JsValueSink` +
+  JS/GC work. Separate `collect_*_snapshot` or the low-memory `SnapshotReader`
+  (reads state and drops `DocState` before returning) from `JsValueSink` +
   `SnapshotSource` (builds JS objects iteratively from owned/shared snapshots and
   `ColdPostcard` bytes without touching `DocState`).
+- **Paged reads** in single-threaded WASM may copy bytes under a lock using
+  captured intrinsics only. Never accept user callbacks as a backing source.
+  `to_json/read_cache.rs` keeps private templates. It must return fresh mutable
+  arrays, objects and byte buffers, even when a caller mutates a previous result.
+  Each handle tracks its own reads. A container starts at a
+  single link and uses deep-value key order throughout its subtree.
 - **Key enumeration order**: Independent container `toJSON()` must match
   `DocState::deep_value_of` key order without duplicating map key strings
   (`SharedMap` exact-capacity reserve / `ColdPostcard::scan_container` single-pass

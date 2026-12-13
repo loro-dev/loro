@@ -192,3 +192,57 @@ it("preserves per-blob preflight failures in single and small detailed batches",
     expect(detail.rollbackError).toBeNull();
   }
 });
+
+it("preflights each streaming update before applying a strict batch", () => {
+  const large = update(501, (doc) => doc.getMap("m").set("data", new Uint8Array(270_000)));
+  expect(large.length).toBeGreaterThan(256 * 1024);
+  const small = update(502, (doc) => doc.getText("t").insert(0, "X"));
+  // Keep every length and header intact, break only the UTF-8 payload.
+  // The checksum is checked later, at each blob's turn. A header-only check
+  // would let the first blob through before discovering the error.
+  const invalid = small.slice();
+  expect(invalid[invalid.length - 1]).toBe("X".charCodeAt(0));
+  invalid[invalid.length - 1] = 0xff;
+  const batch = [large, invalid, small];
+  const strict = new LoroDoc();
+  const detailed = new LoroDoc();
+  try {
+    expect(() => strict.importBatch(batch)).toThrow();
+    expect(strict.opCount()).toBe(0);
+    const result = detailed.importBatchDetailed(batch);
+    expect(result.blobs).toEqual([
+      imported("501"),
+      { type: "failed", error: expect.any(String) },
+      imported("502"),
+    ]);
+    expect(detailed.opCount()).toBe(2);
+    expect(detailed.getText("t").toString()).toBe("X");
+    expect(result.rollbackError).toBeNull();
+  } finally {
+    strict.free();
+    detailed.free();
+  }
+});
+
+it("preserves distinct 64-bit peer IDs in a multi-peer import result", () => {
+  const peers = ["18446744073709551613", "18446744073709551614"] as const;
+  const batch = peers.map((peer) => {
+    const doc = new LoroDoc();
+    try {
+      doc.setPeerId(peer);
+      doc.getMap("m").set(peer, true);
+      return doc.export({ mode: "update" });
+    } finally {
+      doc.free();
+    }
+  });
+  const target = new LoroDoc();
+  try {
+    const { success, pending } = target.importBatch(batch);
+    expect(success).toBeInstanceOf(Map);
+    expect(success).toEqual(new Map(peers.map((id) => [id, { start: 0, end: 1 }])));
+    expect(pending).toBeNull();
+  } finally {
+    target.free();
+  }
+});

@@ -1,6 +1,6 @@
 # `import_batch` Atomicity and the Detached-Mode Invariant
 
-Verified against code 2026-11-23.
+Verified against code 2026-12-12.
 
 `LoroDoc::import_batch` (`crates/loro-internal/src/loro.rs`) stops the auto-commit txn,
 keeps the txn mutex for the whole critical section, force-detaches with
@@ -222,13 +222,16 @@ with one `ImportBlobOutcome` per input blob:
   found before anything is applied, but the weaker guarantee of the nested scope below
   (a legacy blob that fails mid-decode keeps its prefix) applies here too.
 
-The borrowed and owned in-memory batch entry points need only the mode and
-change count to sort FastUpdates. Their metadata pass still decodes every
-update block in an isolated arena so malformed operation bodies fail at the
-same stage. Small update bodies reuse that arena for up to 64 KiB of input,
-and the arena is dropped before applying any updates. The sort-key pass
-does not create a peer or draw a random peer ID. The loop retains the per-blob limits, checksum checks, rollback
-boundaries and import order; loaders still supply their metadata separately.
+Sorting FastUpdates requires only the mode and change count. Both in-memory
+batches and the WASM streaming path (`make_streaming_batch_loaders`, multiple
+blobs over 256 KiB in total) use `BatchBlobSortKey`. The metadata pass still
+decodes every update block in an isolated arena so malformed operation bodies
+fail at the same stage. It drops each block's changes after counting them.
+Small update bodies reuse that arena for up to 64 KiB of input. Large ones get
+their own arena. The scratch space is dropped before applying any updates.
+This pass draws no random peer ID for FastUpdates. Snapshots keep their own
+metadata decoder. Streaming loaders still read each blob again at its turn,
+with the same per-blob limits, checksum checks, rollback boundaries and order.
 
 In `loro-crdt`, `importBatchDetailed` returns plain objects (`{ type: "imported" |
 "failed" | "rolledBack" }`, errors as the strings `import` throws) and is in the

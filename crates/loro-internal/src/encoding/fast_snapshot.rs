@@ -30,9 +30,9 @@ use loro_common::{HasCounterSpan, IdSpan, InternalString, LoroEncodeError, LoroE
 
 use super::{BlobBytes, EncodedBlobMode, ImportBlobMetadata, ParsedHeaderAndBody};
 pub(crate) const EMPTY_MARK: &[u8] = b"E";
-pub(crate) struct Snapshot {
-    pub oplog_bytes: Bytes,
-    pub state_bytes: Option<Bytes>,
+pub(crate) struct Snapshot<T = Bytes> {
+    pub oplog_bytes: T,
+    pub state_bytes: Option<T>,
     pub shallow_root_state_bytes: Bytes,
 }
 
@@ -104,38 +104,41 @@ struct SnapshotSectionRanges {
 }
 
 fn parse_snapshot_section_ranges(bytes: &[u8]) -> LoroResult<SnapshotSectionRanges> {
-    fn read_len_and_range(
-        bytes: &[u8],
-        offset: &mut usize,
-        name: &str,
-    ) -> LoroResult<Range<usize>> {
-        let len_bytes = bytes.get(*offset..*offset + 4).ok_or_else(|| {
-            LoroError::DecodeError(
-                "decode_snapshot: unexpected end of snapshot bytes"
-                    .to_string()
-                    .into_boxed_str(),
-            )
-        })?;
-        let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-        *offset += 4;
+    snapshot_ranges(bytes.len(), |i| {
+        u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
+    })
+}
+
+fn snapshot_ranges(
+    len: usize,
+    read_u32: impl Fn(usize) -> u32,
+) -> LoroResult<SnapshotSectionRanges> {
+    let mut offset = 0;
+    let mut read_len_and_range = |name: &str| -> LoroResult<Range<usize>> {
+        if len - offset < 4 {
+            return Err(LoroError::DecodeError(
+                "decode_snapshot: unexpected end of snapshot bytes".into(),
+            ));
+        }
+        let count = read_u32(offset) as usize;
+        offset += 4;
         let end = offset
-            .checked_add(len)
-            .filter(|&end| end <= bytes.len())
+            .checked_add(count)
+            .filter(|&end| end <= len)
             .ok_or_else(|| {
                 LoroError::DecodeError(
                     format!("decode_snapshot: invalid {name} bytes length").into_boxed_str(),
                 )
             })?;
-        let range = *offset..end;
-        *offset = end;
+        let range = offset..end;
+        offset = end;
         Ok(range)
-    }
+    };
 
-    let mut offset = 0usize;
-    let oplog = read_len_and_range(bytes, &mut offset, "oplog")?;
-    let state = read_len_and_range(bytes, &mut offset, "state")?;
-    let shallow = read_len_and_range(bytes, &mut offset, "shallow root")?;
-    if offset != bytes.len() {
+    let oplog = read_len_and_range("oplog")?;
+    let state = read_len_and_range("state")?;
+    let shallow = read_len_and_range("shallow root")?;
+    if offset != len {
         return Err(LoroError::DecodeError(
             "decode_snapshot: trailing bytes after snapshot"
                 .to_string()
@@ -148,6 +151,66 @@ fn parse_snapshot_section_ranges(bytes: &[u8]) -> LoroResult<SnapshotSectionRang
         state,
         shallow,
     })
+}
+
+#[cfg(feature = "low-memory")]
+impl LoroDoc {
+    /// Open an immutable, paged snapshot. All checksums are verified at open.
+    /// Only the complete state and history of a regular snapshot stay paged.
+    pub fn from_snapshot_source(
+        source: Arc<dyn crate::kv_store::SnapshotSource>,
+    ) -> LoroResult<Self> {
+        use crate::kv_store::{SnapshotInput, SnapshotSlice};
+        let writable = source.writer().is_some();
+        let bytes = SnapshotSlice::new(source);
+        let header = bytes.load(0..bytes.len().min(super::MIN_HEADER_SIZE));
+        let (checksum, mode) = super::parse_header_parts(&header, false)?;
+        if !matches!(mode, super::EncodeMode::FastSnapshot) {
+            return Err(LoroError::DecodeError("Expected a fast snapshot".into()));
+        }
+        let mut scratch = vec![0; bytes.len().min(256 * 1024)];
+        let actual = bytes.checksum(20..bytes.len(), super::XXH_SEED, &mut scratch);
+        drop(scratch);
+        if actual.to_le_bytes() != checksum[12..16] {
+            return Err(LoroError::DecodeChecksumMismatchError);
+        }
+        let body = bytes.slice(super::MIN_HEADER_SIZE..bytes.len());
+        let ranges = snapshot_ranges(body.len(), |i| body.read_u32_le(i))?;
+        let state = body.slice(ranges.state);
+        let snapshot = Snapshot {
+            oplog_bytes: SnapshotInput::External(body.slice(ranges.oplog)),
+            state_bytes: if state.len() == EMPTY_MARK.len()
+                && &state.load(0..state.len())[..] == EMPTY_MARK
+            {
+                None
+            } else {
+                Some(SnapshotInput::External(state))
+            },
+            shallow_root_state_bytes: body.load(ranges.shallow),
+        };
+        let doc = Self::new();
+        // Single-value blocks in a paged document already have backing
+        // storage. Keep the initial cache small for indexes and hot small
+        // keys, without overriding an application-provided shared budget.
+        doc.kv_block_cache.set_max_bytes(512 * 1024);
+        // Validating the head can read a multi-MiB change block just to
+        // determine its Lamport and timestamp. Keep this one-off lookup
+        // out of the long-lived document and process caches.
+        doc.oplog()
+            .lock()
+            .set_block_cache(crate::kv_store::SharedBlockCache::for_snapshot_read(
+                256 * 1024,
+            ));
+        doc.with_barrier(|| decode_snapshot_into_empty_doc(snapshot, &doc, Default::default()))?;
+        {
+            let mut oplog = doc.oplog().lock();
+            oplog.set_block_cache(doc.kv_block_cache.clone());
+            if writable {
+                oplog.paged_import_bytes = Some(0);
+            }
+        }
+        Ok(doc)
+    }
 }
 
 pub(crate) fn _decode_snapshot(bytes: BlobBytes<'_>) -> LoroResult<Snapshot> {
@@ -238,8 +301,8 @@ fn rollback_failed_snapshot_import(
     state.set_block_cache(doc.kv_block_cache.clone());
 }
 
-fn decode_snapshot_into_empty_doc(
-    snapshot: Snapshot,
+fn decode_snapshot_into_empty_doc<T: Into<crate::kv_store::SnapshotInput>>(
+    snapshot: Snapshot<T>,
     doc: &LoroDoc,
     origin: InternalString,
 ) -> Result<(), LoroError> {
@@ -299,7 +362,9 @@ fn decode_snapshot_into_empty_doc(
             )?;
             state.store.decode_state_by_two_bytes(
                 shallow_root_state_bytes,
-                state_bytes.unwrap_or_default(),
+                state_bytes
+                    .map(|data| data.into().into_bytes())
+                    .unwrap_or_default(),
             )?;
 
             let shallow_root_store = state.shallow_root_store().cloned();
@@ -350,7 +415,10 @@ fn decode_snapshot_into_empty_doc(
 }
 
 impl OpLog {
-    pub(super) fn decode_change_store(&mut self, bytes: bytes::Bytes) -> LoroResult<()> {
+    pub(super) fn decode_change_store(
+        &mut self,
+        bytes: impl Into<crate::kv_store::SnapshotInput>,
+    ) -> LoroResult<()> {
         let v = self.change_store().import_all(bytes)?;
         self.dag.set_version_by_fast_snapshot_import(v)?;
         self.refresh_visible_op_count();
@@ -372,6 +440,41 @@ fn encode_snapshot_inner_with(
     doc: &LoroDoc,
     cached_root: shallow_snapshot::CachedShallowRoot,
 ) -> Result<Snapshot, LoroEncodeError> {
+    encode_sections(
+        doc,
+        cached_root,
+        |state| state.store.encode(),
+        OpLog::encode_change_store,
+        |b| b,
+    )
+}
+
+#[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
+pub(super) fn encode_segments(
+    doc: &LoroDoc,
+) -> Result<Snapshot<Vec<crate::kv_store::SnapshotSlice>>, LoroEncodeError> {
+    encode_sections(
+        doc,
+        shallow_snapshot::CachedShallowRoot::Prune,
+        |state| state.store.encode_segments(),
+        |log| {
+            log.change_store().encode_segments(
+                log.dag.vv(),
+                log.dag.frontiers(),
+                !log.has_import_rollback() && !log.dag.has_pending_txn(),
+            )
+        },
+        |data| vec![data.into()],
+    )
+}
+
+fn encode_sections<T>(
+    doc: &LoroDoc,
+    cached_root: shallow_snapshot::CachedShallowRoot,
+    encode_state: impl Fn(&mut crate::state::DocState) -> T,
+    encode_log: impl FnOnce(&OpLog) -> T,
+    wrap: impl Fn(Bytes) -> T,
+) -> Result<Snapshot<T>, LoroEncodeError> {
     assert!(doc.drop_pending_events().is_empty());
     let old_state_frontiers = doc.state_frontiers();
     let was_detached = doc.is_detached();
@@ -384,11 +487,19 @@ fn encode_snapshot_inner_with(
         drop(state);
         drop(oplog);
         let (snapshot, _) = shallow_snapshot::export_shallow_snapshot_inner(doc, &f, cached_root)?;
-        return Ok(snapshot);
+        return Ok(Snapshot {
+            oplog_bytes: wrap(snapshot.oplog_bytes),
+            state_bytes: snapshot.state_bytes.map(wrap),
+            shallow_root_state_bytes: snapshot.shallow_root_state_bytes,
+        });
     }
 
     assert!(!state.is_in_txn());
-    let oplog_bytes = oplog.encode_change_store();
+    // State compression releases its scratch space before merging the
+    // history tables. Detached state must first check out the latest version.
+    let early_state =
+        (cfg!(feature = "low-memory") && !was_detached).then(|| encode_state(&mut state));
+    let oplog_bytes = encode_log(&oplog);
     if oplog.is_shallow() {
         assert_eq!(
             oplog.shallow_since_frontiers(),
@@ -409,9 +520,9 @@ fn encode_snapshot_inner_with(
     // full snapshot does not need to walk the alive-container graph: flushing the store and
     // exporting the kv bytes is sufficient, and it keeps snapshot-backed state lazy. Only
     // shallow snapshot export still derives the alive set (to filter retained keys).
-    let snapshot: Result<Snapshot, LoroEncodeError> = Ok(Snapshot {
+    let snapshot: Result<Snapshot<T>, LoroEncodeError> = Ok(Snapshot {
         oplog_bytes,
-        state_bytes: Some(state.store.encode()),
+        state_bytes: Some(early_state.unwrap_or_else(|| encode_state(&mut state))),
         shallow_root_state_bytes: Bytes::new(),
     });
     if was_detached {
@@ -471,9 +582,8 @@ pub(crate) fn encode_updates_in_range<W: std::io::Write>(
 
 fn visit_update_blocks(
     mut reader: &[u8],
-    mut decode_block: impl FnMut(&[u8]) -> LoroResult<Vec<Change>>,
-) -> LoroResult<Vec<Change>> {
-    let mut changes = Vec::new();
+    mut visit: impl FnMut(&[u8]) -> LoroResult<()>,
+) -> LoroResult<()> {
     while !reader.is_empty() {
         let len = leb128::read::unsigned(&mut reader)
             .map_err(|_| LoroError::DecodeError("decode_updates: invalid block length".into()))?;
@@ -482,15 +592,10 @@ fn visit_update_blocks(
         let bytes = reader.get(..len).ok_or_else(|| {
             LoroError::DecodeError("decode_updates: truncated block payload".into())
         })?;
-        let block_changes = decode_block(bytes)?;
-        if changes.is_empty() {
-            changes = block_changes;
-        } else {
-            changes.extend(block_changes);
-        }
+        visit(bytes)?;
         reader = &reader[len..];
     }
-    Ok(changes)
+    Ok(())
 }
 
 /// Decode FastUpdates from borrowed or owned bytes. Each block is parsed once.
@@ -499,10 +604,17 @@ pub(crate) fn decode_updates(
     oplog: &mut OpLog,
     body: impl AsRef<[u8]>,
 ) -> Result<Vec<Change>, LoroError> {
-    let mut changes = visit_update_blocks(body.as_ref(), |bytes| {
-        oplog
+    let mut changes = Vec::new();
+    visit_update_blocks(body.as_ref(), |bytes| {
+        let block = oplog
             .change_store()
-            .decode_update_block_slice(bytes, oplog.vv())
+            .decode_update_block_slice(bytes, oplog.vv())?;
+        if changes.is_empty() {
+            changes = block;
+        } else {
+            changes.extend(block);
+        }
+        Ok(())
     })?;
     if changes.len() > 1 {
         loro_common::compact_sort::sort_unstable_by_key(&mut changes, |x| x.lamport);
@@ -510,13 +622,15 @@ pub(crate) fn decode_updates(
     Ok(changes)
 }
 
-pub(crate) fn count_updates_for_batch(body: Bytes, arena: &SharedArena) -> LoroResult<u32> {
-    // Validate in isolation before any blob is applied. The sort key only
-    // needs the count and does not create a peer.
-    let changes = visit_update_blocks(body.as_ref(), |bytes| {
-        ChangeStore::decode_block_bytes(body.slice_ref(bytes), arena)
+pub(crate) fn count_updates_for_batch(body: &[u8], arena: &SharedArena) -> LoroResult<u32> {
+    // Validate the complete body before any blob is applied, but only retain
+    // the count across blocks. Large updates can contain many decoded ops.
+    let mut count = 0usize;
+    visit_update_blocks(body, |bytes| {
+        count += ChangeStore::decode_block_bytes(bytes, arena)?.len();
+        Ok(())
     })?;
-    Ok(changes.len() as u32)
+    u32::try_from(count).map_err(|_| LoroError::DecodeDataCorruptionError)
 }
 
 fn new_metadata_oplog() -> OpLog {

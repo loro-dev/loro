@@ -256,6 +256,103 @@ doc.free();
 A handle still works after `doc.free()` while it's alive, since it keeps the
 document.
 
+## How WASM manages document memory
+
+The standard package groups plain text and operation IDs into compact
+pages, compresses older changes as you edit and avoids an extra full
+snapshot buffer in WASM. Existing constructors, edits and synchronous
+local updates work without configuration or filesystem access.
+
+There is no default memory ceiling. Adding styles can materialize the
+full rich-text tree. Large transactions, checkouts and retained undo steps
+can also use additional memory. Inspect `globalMemoryStats()` to measure
+the WASM heap separately from JS memory.
+
+### Loading and reading large snapshots
+
+In single-threaded WASM, `LoroDoc.fromSnapshot(bytes)`
+keeps a private copy of snapshots of 4 MiB or more in a JS buffer. The
+index and decoded blocks live in WASM. Keep the regular constructor if
+the caller still uses the input. To give up a dedicated buffer and avoid
+the copy, use `LoroDoc.fromSnapshotPaged(bytes, true)`. This detaches
+**all views** of the buffer even if decoding fails. The entire underlying
+`ArrayBuffer` must be transferable and the runtime must support
+`ArrayBuffer.prototype.transferToFixedLength`. Omit `true` for a copy,
+including when using subarrays or pooled Node buffers.
+
+When saving or compacting a paged document, the store can keep newly
+encoded blocks in additional private JS buffers. A new document can also
+use these buffers to archive large map writes. Replacing a large map
+string still records every version. For text that changes a little at a
+time, use a `LoroText` and edit the affected range or call `text.update()`.
+It compares the common prefix and suffix before allocating diff buffers.
+
+```ts
+const doc = LoroDoc.fromSnapshot(bytes);
+try {
+  for (const patch of updates) {
+    doc.import(patch);
+    render(doc.toJSON());
+  }
+} finally {
+  doc.free();
+}
+```
+
+Repeated reads of a large graph can automatically reuse private JS
+templates, including for documents built from updates. The first read
+counts the containers it visits. A later read can build templates when
+the graph and document are large enough and there is WASM heap headroom.
+Building templates can make that read slower. Each result is independently
+mutable. Reading just the changed container is usually cheaper.
+
+The document and each attached list, movable list, map or tree handle
+have independent caches. Reuse the handle across reads. Caching a
+document and one of its children may retain two copies of shared data.
+`doc.reclaimMemory()` drops the document's templates. Free container
+handles separately. To disable caching for a handle, call
+`handle.setJsonCacheEnabled(false)`. Passing `true` requests caching from
+the first eligible read and skips the automatic heap pressure check.
+The JS heap, input and output buffers and process RSS are separate from
+the WASM linear memory limit.
+
+## Keeping many documents open in a Node worker
+
+On POSIX, the experimental Node pool can move inactive documents into a
+private temporary file. Named text, list and map handles and local update
+subscriptions survive a reload. Each edit and commit uses the usual Loro
+engine. Disk access is synchronous, so use a worker for interactive apps.
+
+```js
+const { createNodeDocPool } = require("loro-crdt/experimental/node-pool")
+const pool = createNodeDocPool({ capacity: 128 })
+try {
+  const doc = new pool.LoroDoc()
+  const body = doc.getText("body")
+  body.insert(0, "First draft")
+  doc.commit()
+  doc.park() // Optional. The pool also evicts inactive documents on demand.
+  console.log(body.toString()) // Reloads the document.
+  body.free()
+  doc.free()
+} finally {
+  pool.close()
+}
+```
+
+The capacity counts active documents. Pending edits, updates with missing
+dependencies and callbacks can keep extra documents active. The scoped
+constructor exposes a subset of the Loro API. Call `doc.unwrap()` for a
+borrowed native document and the full API. That document will remain active
+until freed. Borrowed native handles must be released before closing the pool.
+By default the pool makes room before importing 8 MiB or more. At capacity
+it can also cache a full snapshot of that size when you export a committed
+document, saving a second export at eviction. Set `largeImportBytes` to
+adjust this threshold. Repeatedly switching between inactive documents
+requires disk reads and can be slower than keeping them open.
+The file is discarded on close. Save your own snapshots and pending updates
+for durability.
+
 ## Undoing a deleted map key makes a new child container
 
 A child made with `setContainer` comes back under a new container ID when undo

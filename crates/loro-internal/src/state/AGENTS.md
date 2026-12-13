@@ -8,6 +8,9 @@ before changing mergeable child behavior.
 
 ## Local Entry Points
 
+- `richtext_state.rs` and `../container/richtext/packed.rs`: optional plain
+  text pages, ID and position invariants and style fallback.
+  See [compact text storage and snapshot reads](../../../../context/wasm-low-memory.md).
 - `value_decode.rs`: iterative postcard map/list value reader. Its layout,
   destruction and WASM conversion contracts are in
   [../../../../context/deep-value-stack-safety.md](../../../../context/deep-value-stack-safety.md).

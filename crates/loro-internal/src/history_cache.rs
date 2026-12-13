@@ -169,7 +169,7 @@ impl ContainerHistoryCache {
 
         let (for_checkout_cache, for_importing_cache) =
             (&mut self.for_checkout, &mut self.for_importing);
-        self.change_store.visit_all_changes(&mut |c| {
+        self.change_store.index_all_changes(&mut |c| {
             Self::insert_change_ops(
                 for_checkout_cache,
                 for_importing_cache,
@@ -644,11 +644,14 @@ impl MapHistoryCache {
         )
     }
 
-    fn entry_info(entry: &MapHistoryCacheEntry, oplog: &OpLog) -> GroupedMapOpInfo {
+    fn entry_info(
+        entry: &MapHistoryCacheEntry,
+        read: &mut impl FnMut(ID) -> Option<crate::oplog::BlockChangeRef>,
+    ) -> GroupedMapOpInfo {
         let value = match &entry.value {
             Either::Left(cnt) => {
-                let op = oplog
-                    .get_op_that_includes(ID::new(entry.peer, *cnt))
+                let op = read(ID::new(entry.peer, *cnt))
+                    .and_then(|c| c.get_op_with_counter(*cnt))
                     .unwrap();
                 debug_assert_eq!(op.atom_len(), 1);
                 match &op.content {
@@ -687,6 +690,12 @@ impl MapHistoryCache {
         oplog: &OpLog,
     ) -> Vec<(InternalString, Option<GroupedMapOpInfo>)> {
         let mut ans = Vec::new();
+        // The checkout index stores IDs. Read the winning values without
+        // retaining each superseded winner on subsequent checkouts.
+        #[cfg(feature = "low-memory")]
+        let mut read = oplog.change_store().replay_reader();
+        #[cfg(not(feature = "low-memory"))]
+        let mut read = |id| oplog.get_change_at(id);
         for key in keys {
             let Some(key_idx) = self.keys.get(&key) else {
                 continue;
@@ -698,7 +707,7 @@ impl MapHistoryCache {
                 (None, None) => {}
                 (Some(_), None) => ans.push((key, None)),
                 (Some(a), Some(b)) if a.lamport == b.lamport && a.peer == b.peer => {}
-                (_, Some(b)) => ans.push((key, Some(Self::entry_info(b, oplog)))),
+                (_, Some(b)) => ans.push((key, Some(Self::entry_info(b, &mut read)))),
             }
         }
 

@@ -287,11 +287,77 @@ pub use value_decode::{
 /// `FxHashMap` bucket order of [`MapState::get_value`]. Cold `Map`/`List`/`MovableList`
 /// containers return [`Self::ColdPostcard`] so callers can stream directly from the
 /// raw snapshot bytes without materializing `BTreeMap`/`FxHashMap`/`Vec<LoroValue>`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ContainerShallowValue {
     Value(LoroValue),
     SharedMap(Box<FxHashMap<InternalString, LoroValue>>),
     ColdPostcard(ColdPostcard),
+}
+
+#[cfg(feature = "low-memory")]
+#[derive(Debug)]
+pub enum SnapshotValue<'a> {
+    Text(&'a str),
+    Container(ContainerShallowValue),
+}
+
+/// A read-only view of state at one point in time. Any callbacks run after
+/// releasing both the state lock and the local clone's KV lock.
+#[cfg(feature = "low-memory")]
+pub struct SnapshotReader {
+    epoch: Option<crate::kv_store::ReadRevision>,
+    kv: crate::utils::kv_wrapper::KvWrapper,
+    overlay: FxHashMap<ContainerID, (Option<ContainerShallowValue>, Option<Arc<()>>)>,
+    arena: SharedArena,
+    config: Configure,
+    peer: PeerID,
+}
+
+#[cfg(feature = "low-memory")]
+impl std::fmt::Debug for SnapshotReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotReader")
+            .field("resident", &self.overlay.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "low-memory")]
+impl SnapshotReader {
+    pub fn epoch(&self) -> Option<crate::kv_store::ReadRevision> {
+        self.epoch.clone()
+    }
+    /// Each stamp remains identical only while the overlay is unmodified.
+    pub fn stamped_overrides(&self) -> impl Iterator<Item = (&ContainerID, &Arc<()>)> {
+        self.overlay
+            .iter()
+            .filter_map(|(id, (_, stamp))| stamp.as_ref().map(|s| (id, s)))
+    }
+    pub fn with_value<R>(
+        &self,
+        id: &ContainerID,
+        visit: impl FnOnce(SnapshotValue<'_>) -> R,
+    ) -> LoroResult<R> {
+        if let Some((shallow, _)) = self.overlay.get(id) {
+            let shallow = shallow.as_ref().expect("cached override requested twice");
+            return Ok(visit(SnapshotValue::Container(shallow.clone())));
+        }
+        let Some(bytes) = self.kv.get(&id.to_bytes()) else {
+            return Ok(visit(SnapshotValue::Container(
+                ContainerShallowValue::Value(id.container_type().default_value()),
+            )));
+        };
+        container_store::ContainerWrapper::with_cold_value(
+            bytes,
+            id,
+            &self.arena,
+            ContainerCreationContext {
+                configure: &self.config,
+                peer: self.peer,
+            },
+            visit,
+        )
+    }
 }
 
 fn visible_container_value_is_empty(kind: ContainerType, value: &LoroValue) -> bool {
@@ -2261,6 +2327,30 @@ impl DocState {
             .store
             .try_get_shallow_value_shared_ephemeral(idx)?
             .unwrap_or_else(|| ContainerShallowValue::Value(idx.get_type().default_value())))
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub fn snapshot_reader(&mut self, cache: bool) -> LoroResult<Option<SnapshotReader>> {
+        self.store.snapshot_for_large_read(cache, false, None)
+    }
+
+    /// A reader for an incremental consumer. A positive result from
+    /// `already_rendered` means that key has been fully rendered and will
+    /// not be requested again in this read. The predicate runs under the
+    /// state lock, so it must not call user code.
+    #[cfg(feature = "low-memory")]
+    pub fn incremental_snapshot_reader(
+        &mut self,
+        previous: &crate::kv_store::ReadRevision,
+        already_rendered: &dyn Fn(&ContainerID, &Arc<()>) -> bool,
+    ) -> LoroResult<Option<SnapshotReader>> {
+        self.store
+            .snapshot_for_large_read(true, false, Some((previous, already_rendered)))
+    }
+
+    #[cfg(feature = "low-memory")]
+    pub fn container_snapshot_reader(&mut self) -> LoroResult<Option<SnapshotReader>> {
+        self.store.snapshot_for_large_read(false, true, None)
     }
 
     pub fn register_container_id(&self, cid: &ContainerID) -> ContainerIdx {

@@ -4,10 +4,7 @@ use crate::{
     container::{
         idx::ContainerIdx,
         list::list_op::{DeleteSpan, DeleteSpanWithId, ListOp},
-        richtext::{
-            richtext_state::{PosType, RichtextStateChunk},
-            RichtextState, StyleKey, StyleOp, TextStyleInfoFlag,
-        },
+        richtext::{richtext_state::PosType, RichtextState, StyleKey, StyleOp, TextStyleInfoFlag},
     },
     cursor::{Cursor, Side},
     delta::{StyleMeta, TreeExternalDiff},
@@ -1740,6 +1737,9 @@ macro_rules! with_richtext_state {
 }
 
 macro_rules! with_richtext_or_cached_str {
+    ($self:expr, |$s:ident| $state_body:expr) => {
+        with_richtext_or_cached_str!($self, true, |$s| $state_body, |_never| unreachable!())
+    };
     ($self:expr, $force_state:expr, |$s:ident| $state_body:expr, |$a:ident| $cached_body:expr) => {
         match &$self.inner {
             MaybeDetached::Detached(t) => {
@@ -1749,7 +1749,12 @@ macro_rules! with_richtext_or_cached_str {
             }
             MaybeDetached::Attached(a) if a.has_decoded_state() || $force_state => {
                 a.with_state(|state| {
-                    let $s = state.as_richtext_state_mut().unwrap().inner_mut();
+                    let state = state.as_richtext_state_mut().unwrap();
+                    #[cfg(feature = "low-memory")]
+                    if let Some($s) = state.try_packed() {
+                        return $state_body;
+                    }
+                    let $s = state.inner_mut();
                     $state_body
                 })
             }
@@ -1779,7 +1784,7 @@ impl TextHandler {
     }
 
     pub fn get_richtext_value(&self) -> LoroValue {
-        with_richtext_state!(self, |s| s.get_richtext_value())
+        with_richtext_or_cached_str!(self, |s| s.get_richtext_value())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1849,19 +1854,14 @@ impl TextHandler {
 
     pub fn iter(&self, mut callback: impl FnMut(&str) -> bool) {
         // Do not call user callbacks while holding the state lock; callbacks may re-enter Loro.
-        let spans: Vec<String> = with_richtext_state!(self, |s| {
-            s.iter_chunk()
-                .filter_map(|span| match span {
-                    RichtextStateChunk::Text(t) => Some(t.as_str().to_owned()),
-                    RichtextStateChunk::Style { .. } => None,
-                })
-                .collect()
-        });
-
-        for span in spans {
-            if !callback(span.as_str()) {
+        // One owned buffer and byte offsets avoid a separate allocation per edit.
+        let (text, ends) = with_richtext_or_cached_str!(self, |s| s.text_spans());
+        let mut start = 0;
+        for end in ends {
+            if !callback(&text[start..end]) {
                 return;
             }
+            start = end;
         }
     }
 
@@ -1966,7 +1966,11 @@ impl TextHandler {
         self.validate_text_boundary(start_index, pos_type)?;
         self.validate_text_boundary(end_index, pos_type)?;
 
-        let ans = with_richtext_state!(self, |s| s.slice_delta(start_index, end_index, pos_type))?;
+        let ans = with_richtext_or_cached_str!(self, |s| s.slice_delta(
+            start_index,
+            end_index,
+            pos_type
+        ))?;
         Ok(ans
             .into_iter()
             .map(|(s, a)| TextDelta::Insert {
@@ -2125,7 +2129,21 @@ impl TextHandler {
 
         let inner = self.inner.try_attached_state()?;
         let (entity_index, event_index, styles) = inner.with_state(|state| {
-            let rt = state.as_richtext_state_mut().unwrap().inner_mut();
+            let state = state.as_richtext_state_mut().unwrap();
+            #[cfg(feature = "low-memory")]
+            if attr.is_none_or(|a| a.is_empty()) {
+                if let Some(p) = state.try_packed() {
+                    let n = p.len(pos_type);
+                    if pos > n {
+                        return Err(out_of_bound(pos, n));
+                    }
+                    let (entity, event) = p
+                        .edit_position(pos, pos_type)
+                        .ok_or_else(|| text_boundary_error(pos, pos_type))?;
+                    return Ok((entity, event, StyleMeta::default()));
+                }
+            }
+            let rt = state.inner_mut();
 
             // Bounds check
             if pos_type != PosType::Entity {
@@ -2143,7 +2161,9 @@ impl TextHandler {
                 && !rt.has_style_anchors()
                 && normalize_pos_type(pos_type) == normalize_pos_type(PosType::Event)
             {
-                if cfg!(not(feature = "wasm")) {
+                // Without anchors or surrogate pairs the event offset already
+                // is the entity offset. Let the insertion locate its leaf once.
+                if rt.len_event() == rt.len_unicode() {
                     return Ok((pos, pos, StyleMeta::default()));
                 }
                 let (entity_index, _) = rt
@@ -2252,7 +2272,21 @@ impl TextHandler {
         let mut event_pos = 0;
         let mut event_len = 0;
         let ranges = inner.with_state(|state| {
-            let rt = state.as_richtext_state_mut().unwrap().inner_mut();
+            let state = state.as_richtext_state_mut().unwrap();
+            #[cfg(feature = "low-memory")]
+            if let Some(p) = state.try_packed() {
+                let end = checked_range_end(pos, len, p.len(pos_type))?;
+                let (a, start_event) = p
+                    .edit_position(pos, pos_type)
+                    .ok_or_else(|| text_boundary_error(pos, pos_type))?;
+                let (b, end_event) = p
+                    .edit_position(end, pos_type)
+                    .ok_or_else(|| text_boundary_error(end, pos_type))?;
+                event_pos = start_event;
+                event_len = end_event - start_event;
+                return Ok(p.delete_ranges(a, b));
+            }
+            let rt = state.inner_mut();
             let text_len = rt.len(pos_type);
             let end = checked_range_end(pos, len, text_len)
                 .inspect_err(|_| error!("pos={} len={} len={}", pos, len, text_len))?;
@@ -2273,7 +2307,7 @@ impl TextHandler {
                 event_len = event_end - event_pos;
             }
 
-            rt.get_text_entity_ranges(event_pos, event_len, PosType::Event)
+            rt.text_ranges_for_delete(event_pos, event_len)
         })?;
 
         //debug_assert_eq!(ranges.iter().map(|x| x.event_len).sum::<usize>(), len);
@@ -2584,7 +2618,7 @@ impl TextHandler {
             return Ok(());
         }
 
-        let mut len = with_richtext_state!(self, |s| s.len(PosType::Event));
+        let mut len = self.len(PosType::Event);
         for pending_mark in marks {
             if pending_mark.start >= len {
                 self.insert_with_txn(
@@ -2613,9 +2647,23 @@ impl TextHandler {
 
     pub fn update(&self, text: &str, options: UpdateOptions) -> Result<(), UpdateTimeoutError> {
         let old_str = self.to_string();
-        let new = text.chars().map(|x| x as u32).collect::<Vec<u32>>();
-        let old = old_str.chars().map(|x| x as u32).collect::<Vec<u32>>();
-        let mut proxy = OperateProxy::new(text_update::DiffHook::new(self, &new));
+        let (start, before, after) = text_update::changed_region(&old_str, text);
+        if before.is_empty() {
+            if after.is_empty() {
+                return Ok(());
+            }
+            drop(old_str);
+            return Ok(self.insert_unicode(start, after)?);
+        }
+        if after.is_empty() {
+            let len = before.chars().count();
+            drop(old_str);
+            return Ok(self.delete_unicode(start, len)?);
+        }
+        let old = before.chars().map(u32::from).collect::<Vec<_>>();
+        drop(old_str);
+        let new = after.chars().map(u32::from).collect::<Vec<_>>();
+        let mut proxy = OperateProxy::new(text_update::DiffHook::new(self, &new, start));
         let result = diff(&mut proxy, options, &old, &new);
         proxy.unwrap().finish(result)
     }
@@ -2660,9 +2708,8 @@ impl TextHandler {
     ) -> Option<Cursor> {
         match &self.inner {
             MaybeDetached::Detached(_) => None,
-            MaybeDetached::Attached(a) => {
-                let (id, len, origin_pos) = a.with_state(|s| {
-                    let s = s.as_richtext_state_mut().unwrap().inner_mut();
+            MaybeDetached::Attached(_) => {
+                let (id, len, origin_pos) = with_richtext_or_cached_str!(self, |s| {
                     let kind = if get_by_event_index {
                         PosType::Event
                     } else {
@@ -2685,11 +2732,11 @@ impl TextHandler {
     }
 
     pub(crate) fn convert_entity_index_to_event_index(&self, entity_index: usize) -> usize {
-        with_richtext_state!(self, |s| s.entity_index_to_event_index(entity_index))
+        with_richtext_or_cached_str!(self, |s| s.entity_index_to_event_index(entity_index))
     }
 
     pub fn get_delta(&self) -> Vec<TextDelta> {
-        with_richtext_state!(self, |s| s.to_text_delta())
+        with_richtext_or_cached_str!(self, |s| s.to_text_delta())
     }
 
     pub fn is_deleted(&self) -> bool {

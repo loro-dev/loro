@@ -172,6 +172,41 @@ fn cached_insert_position_matches_cold_lookup_near_style_anchors() {
 }
 
 #[test]
+fn plain_deletions_keep_the_ids_of_the_selected_text_across_leaf_boundaries() {
+    let doc = LoroDoc::new_auto_commit();
+    let text = doc.get_text("text");
+    text.insert_utf16(0, "a中déf").unwrap();
+    text.insert_utf16(2, "bc").unwrap();
+    text.insert_utf16(4, "字").unwrap();
+    doc.commit_then_renew();
+
+    // The cached leaf sometimes ends at the next deletion's start. Compare
+    // all starts and lengths to the ordinary event-coordinate traversal.
+    doc.app_state().lock().with_state_mut(text.idx(), |state| {
+        let rt = state.as_richtext_state_mut().unwrap().inner_state_mut();
+        for pos in 0..rt.len_event() {
+            for len in 1..=rt.len_event() - pos {
+                let expected = rt.get_text_entity_ranges(pos, len, PosType::Event).unwrap();
+                assert_eq!(rt.text_ranges_for_delete(pos, len).unwrap(), expected);
+            }
+        }
+    });
+    // Partial leaf, complete leaf, then multiple noncontiguous ID ranges.
+    text.delete(2, 1, PosType::Utf16).unwrap();
+    text.delete(3, 1, PosType::Utf16).unwrap();
+    text.delete(1, 3, PosType::Utf16).unwrap();
+    assert_eq!(text.to_string(), "aéf");
+    let replica = LoroDoc::new_auto_commit();
+    replica
+        .import(
+            &doc.export(crate::encoding::ExportMode::all_updates())
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(replica.get_text("text").to_string(), "aéf");
+}
+
+#[test]
 fn delete_insert_matches_cold_cursor_and_full_replay() {
     use crate::encoding::ExportMode;
 

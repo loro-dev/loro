@@ -7,6 +7,8 @@ schema, and validation entry points.
 
 ## Local Entry Points
 
+- [Low-memory snapshots](../../../../context/wasm-low-memory.md) documents
+  immutable paged input, segmented WASM output and streaming text columns.
 - `../encoding.rs`: `ExportMode`, `EncodeMode`, 22-byte `loro` header, checksum
   validation, top-level dispatch, and `decode_import_blob_meta`.
 - `fast_snapshot.rs`: current `FastSnapshot` and `FastUpdates` body layouts.

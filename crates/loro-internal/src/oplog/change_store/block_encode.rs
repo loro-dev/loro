@@ -298,7 +298,29 @@ fn encode_block_inner(
         values: value_bytes.into(),
     };
 
+    #[cfg(feature = "low-memory")]
+    if out.values.len() >= 64 * 1024 {
+        return (encode_with_value_buffer(out), block_header);
+    }
     (postcard::to_allocvec(&out).unwrap(), block_header)
+}
+
+/// In the postcard layout the last column is a length-prefixed byte
+/// sequence. Preserve the ordinary serializer for all preceding fields,
+/// then slide the values forward in their own allocation. Growing a
+/// second vector one byte at a time otherwise doubles multi-MiB payloads.
+#[cfg(feature = "low-memory")]
+fn encode_with_value_buffer(mut block: EncodedBlock<'_>) -> Vec<u8> {
+    let mut values = std::mem::take(&mut block.values).into_owned();
+    let mut prefix = postcard::to_allocvec(&block).unwrap();
+    assert_eq!(prefix.pop(), Some(0), "missing empty values column");
+    loro_common::write_uleb128(&mut prefix, values.len() as u64);
+    let len = values.len();
+    values.reserve_exact(prefix.len());
+    values.resize(len + prefix.len(), 0);
+    values.copy_within(..len, prefix.len());
+    values[..prefix.len()].copy_from_slice(&prefix);
+    values
 }
 
 /// Encode the common single-row columns directly. Their wire layout is the
@@ -335,87 +357,82 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
         &mut registers.key_register,
     );
 
-    let mut header = smallvec::SmallVec::<[u8; 64]>::new();
-    push_uleb128_small(&mut header, registers.peer_register.len() as u64);
-    for peer in registers.peer_register.vec() {
-        header.extend_from_slice(&peer.to_le_bytes());
-    }
-    header.extend_from_slice(bool_column(self_dep));
-    // Zero foreign deps, empty peer-index RLE, empty counter and Lamport
-    // delta-of-delta columns (None, zero used tail bits).
-    header.extend_from_slice(&[1, 0, 0, 0, 0, 0]);
+    use crate::encoding::uleb128_len;
+    use loro_common::write_uleb128;
+    let peers = registers.peer_register.vec();
+    let keys = registers.key_register.vec();
+    let values = values.as_bytes();
+    let msg = change.commit_msg.as_deref().unwrap_or("").as_bytes();
+    let len = op.atom_len() as u64;
+    let timestamp = zigzag(change.timestamp());
+    let keys_len: usize = keys
+        .iter()
+        .map(|k| uleb128_len(k.len() as u64) + k.len())
+        .sum();
+    let update = encoding::encode_single_update_block(values.len() + msg.len() + keys_len, |out| {
+        write_uleb128(out, change.id.counter as u32 as u64);
+        write_uleb128(out, len);
+        write_uleb128(out, change.lamport() as u64);
+        write_uleb128(out, len);
+        out.push(1); // one change
 
-    let msg = change.commit_msg.as_deref().unwrap_or("");
-    let ts = change.timestamp();
-    let mut meta = smallvec::SmallVec::<[u8; 64]>::new();
-    // Wire-equivalent to `postcard::to_io(&(Some(ts), 0u8, -1isize, msg.len() as u32), &mut meta)`.
-    meta.push(1);
-    push_uleb128_small(&mut meta, ((ts >> 63) as u64) ^ ((ts as u64) << 1));
-    meta.push(0);
-    meta.push(1);
-    push_uleb128_small(&mut meta, msg.len() as u64);
-    meta.extend_from_slice(msg.as_bytes());
+        // Peer table, self-dependency BoolRle, zero foreign dependencies
+        // and empty peer, counter and Lamport delta columns.
+        let n = peers.len() as u64;
+        let tail = [1, 1, 0, 0, 0, 0, 0];
+        let header_len =
+            uleb128_len(n) + std::mem::size_of_val(peers) + usize::from(self_dep) + tail.len();
+        write_uleb128(out, header_len as u64);
+        write_uleb128(out, n);
+        for peer in peers {
+            out.extend_from_slice(&peer.to_le_bytes());
+        }
+        if self_dep {
+            out.push(0);
+        }
+        out.extend_from_slice(&tail);
 
-    let mut keys = smallvec::SmallVec::<[u8; 64]>::new();
-    write_keys(registers.key_register.vec(), &mut keys);
+        // Some(timestamp), no delta tail bits, one literal message length.
+        let msg_len = msg.len() as u64;
+        let meta_len = 3 + uleb128_len(timestamp) + uleb128_len(msg_len) + msg.len();
+        write_uleb128(out, meta_len as u64);
+        out.push(1);
+        write_uleb128(out, timestamp);
+        out.extend_from_slice(&[0, 1]);
+        write_uleb128(out, msg_len);
+        out.extend_from_slice(msg);
 
-    let mut cols = [[0; 20]; 4];
-    let [a, b, c, d] = &mut cols;
-    // ContainerArena writes ordinary serialized rows (one row, four fields).
-    let mut cid_bytes = [0; 32];
-    let cid_bytes = postcard::to_slice(
-        &(
-            1u8,
-            4u8,
-            cid.is_root,
-            cid.kind,
-            cid.peer_idx,
-            cid.key_idx_or_counter,
-        ),
-        &mut cid_bytes,
-    )
-    .unwrap();
+        // ContainerArena serializes an ordinary row of four fields.
+        write_single_row(out, 4, |out| {
+            out.extend_from_slice(&[cid.is_root as u8, cid.kind]);
+            write_uleb128(out, cid.peer_idx as u64);
+            write_uleb128(out, zigzag(cid.key_idx_or_counter.into()));
+        });
+        write_uleb128(out, keys_len as u64);
+        write_keys(keys, &mut *out);
+        out.push(0); // no tree positions
 
-    let ops = [
-        literal_column(0i128, a),
-        literal_column(prop as i128, b),
-        literal_column(kind, c),
-        literal_column(op.atom_len() as u32, d),
-    ];
-    let mut op_bytes = [0; 96];
-    let op_bytes = postcard::to_slice(&(1u8, ops.as_slice()), &mut op_bytes).unwrap();
+        // Four length-prefixed literal columns. Container index 0 and
+        // value type (a raw u8) each take exactly two bytes including -1.
+        write_single_row(out, 4, |out| {
+            out.extend_from_slice(&[2, 1, 0]);
+            write_literal(out, zigzag(prop.into()));
+            out.extend_from_slice(&[2, 1, kind]);
+            write_literal(out, len);
+        });
 
-    let mut delete_bytes = [0; 64];
-    let delete_bytes: &[u8] = if let Some(delete) = deletes.first() {
-        let columns = [
-            literal_column(delete.peer_idx as i128, a),
-            literal_column(delete.counter as i128, b),
-            literal_column(delete.len as i128, c),
-        ];
-        postcard::to_slice(&(1u8, columns.as_slice()), &mut delete_bytes).unwrap()
-    } else {
-        &[]
-    };
-
-    let update = encoding::encode_update_slices(
-        [
-            change.id.counter as u32,
-            op.atom_len() as u32,
-            change.lamport(),
-            op.atom_len() as u32,
-            1,
-        ],
-        [
-            &header,
-            &meta,
-            cid_bytes,
-            &keys,
-            &[],
-            op_bytes,
-            delete_bytes,
-            values.as_bytes(),
-        ],
-    );
+        if let Some(delete) = deletes.first() {
+            write_single_row(out, 3, |out| {
+                write_literal(out, zigzag(delete.peer_idx as i64));
+                write_literal(out, zigzag(delete.counter.into()));
+                write_literal(out, zigzag(delete.len as i64));
+            });
+        } else {
+            out.push(0);
+        }
+        write_uleb128(out, values.len() as u64);
+        out.extend_from_slice(values);
+    });
     #[cfg(debug_assertions)]
     {
         let general = encode_block(std::slice::from_ref(change), arena);
@@ -431,20 +448,25 @@ pub(crate) fn encode_single_op_update(change: &Change, arena: &SharedArena) -> O
 }
 
 #[inline]
-fn push_uleb128_small<A: smallvec::Array<Item = u8>>(out: &mut smallvec::SmallVec<A>, val: u64) {
-    loro_common::write_uleb128_io(out, val);
+fn zigzag(value: i64) -> u64 {
+    ((value >> 63) as u64) ^ ((value as u64) << 1)
 }
 
-fn bool_column(value: bool) -> &'static [u8] {
-    if value {
-        &[0, 1]
-    } else {
-        &[1]
-    }
+/// Only for the container, op and delete rows. At most four integer fields
+/// (each at most ten bytes plus a literal prefix) fit a one-byte length.
+fn write_single_row(out: &mut Vec<u8>, fields: u8, write: impl FnOnce(&mut Vec<u8>)) {
+    let prefix = out.len();
+    out.extend_from_slice(&[0, 1, fields]);
+    write(out);
+    let len = out.len() - prefix - 1;
+    debug_assert!(len < 128);
+    out[prefix] = len as u8;
 }
 
-fn literal_column<T: Serialize>(value: T, buffer: &mut [u8]) -> &[u8] {
-    postcard::to_slice(&(-1isize, value), buffer).unwrap()
+/// A literal run of one is the signed count -1 (ZigZag 1), then its value.
+fn write_literal(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&[1 + encoding::uleb128_len(value) as u8, 1]);
+    loro_common::write_uleb128(out, value);
 }
 
 fn encode_keys(keys: &[loro_common::InternalString]) -> Vec<u8> {
@@ -1094,6 +1116,24 @@ mod test {
     use crate::{cursor::PosType, loro::ExportMode, IdSpan, LoroDoc};
 
     use super::*;
+
+    #[cfg(feature = "low-memory")]
+    #[test]
+    fn reused_values_buffer_matches_postcard_at_length_boundaries() {
+        let source = LoroDoc::new_auto_commit();
+        source.set_peer_id(1).unwrap();
+        source.get_text("text").insert_unicode(0, "🌏").unwrap();
+        source.commit_then_renew();
+        let oplog = source.oplog().lock();
+        let change = oplog.change_store().get_change(ID::new(1, 0)).unwrap();
+        let bytes = encode_block(std::slice::from_ref(&*change), &oplog.arena);
+        for len in [0, 1, 127, 128, 16383, 16384, 65536, 2_097_151, 2_097_152] {
+            let mut block: EncodedBlock<'_> = postcard::from_bytes(&bytes).unwrap();
+            block.values = Cow::Owned((0..len).map(|i| i as u8).collect());
+            let expected = postcard::to_allocvec(&block).unwrap();
+            assert_eq!(encode_with_value_buffer(block), expected);
+        }
+    }
 
     #[test]
     fn cached_header_does_not_trust_modified_metadata_count() {

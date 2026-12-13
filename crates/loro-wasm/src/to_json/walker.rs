@@ -200,7 +200,9 @@ impl<'a> AnySource<'a, '_, '_> {
             (Self::Live(src), WalkRef::Live(cref), AnySink::Budgeted(sink)) => {
                 src.fetch(cref, sink).map_err(WalkErr::from)
             }
-            (Self::Snapshot(src), WalkRef::Snapshot(cref), AnySink::Js(_)) => Ok(src.fetch(cref)),
+            (Self::Snapshot(src), WalkRef::Snapshot(cref), AnySink::Js(_sink)) => {
+                src.fetch(cref, _sink).map_err(WalkErr::from)
+            }
             _ => unreachable!("mismatched toJSON source/sink pairing"),
         }
     }

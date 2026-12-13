@@ -86,6 +86,8 @@ doctest = false
 bench = false
 
 [features]
+# Experimental small-footprint processing of large documents.
+low-memory = ["loro-kv-store/low-memory"]
 # "wasm" will use utf-16 index by default when using text related stuff; But it'll use utf-8 encoding internally.
 wasm = ["wasm-bindgen", "js-sys", "loro-common/wasm"]
 # whether to use list slice instead of raw str in text container

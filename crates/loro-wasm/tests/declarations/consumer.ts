@@ -6,6 +6,17 @@ import "loro-crdt/nodejs";
 import "loro-crdt/web";
 import "loro-crdt/browser";
 import "loro-crdt/base64";
+import { createNodeDocPool } from "loro-crdt/experimental/node-pool";
+
+const pool = createNodeDocPool({ capacity: 3 });
+const pooledDoc = new pool.LoroDoc();
+pooledDoc.getText("body").insert(0, "a");
+pooledDoc.getMap("m").set("count", 1);
+pooledDoc.getList("items").insert(0, true);
+pooledDoc.commit();
+pooledDoc.park();
+pooledDoc.unwrap().getTree("tree");
+pool.close();
 
 // Issue #1179's consumer, plus the three affected public APIs.
 const doc = new LoroDoc();

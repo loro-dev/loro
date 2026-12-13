@@ -8,6 +8,39 @@ pub use loro_kv_store::{MemKvConfig, MemKvStore, SharedBlockCache};
 use std::ops::Bound;
 use std::sync::Arc;
 
+#[cfg(feature = "low-memory")]
+pub use loro_kv_store::{mem_store::ReadRevision, SnapshotSlice, SnapshotSource, SnapshotWriter};
+
+pub(crate) enum SnapshotInput {
+    Owned(Bytes),
+    #[cfg(feature = "low-memory")]
+    External(SnapshotSlice),
+}
+
+impl From<Bytes> for SnapshotInput {
+    fn from(bytes: Bytes) -> Self {
+        Self::Owned(bytes)
+    }
+}
+
+impl SnapshotInput {
+    pub(crate) fn import(self, store: &mut dyn KvStore) -> Result<(), String> {
+        match self {
+            Self::Owned(data) => store.import_all(data),
+            #[cfg(feature = "low-memory")]
+            Self::External(data) => store.import_snapshot_slice(data),
+        }
+    }
+
+    pub(crate) fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Owned(data) => data,
+            #[cfg(feature = "low-memory")]
+            Self::External(data) => data.load(0..data.len()),
+        }
+    }
+}
+
 pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn get(&self, key: &[u8]) -> Option<Bytes>;
     fn set(&mut self, key: &[u8], value: Bytes);
@@ -28,13 +61,25 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn is_empty(&self) -> bool;
     fn size(&self) -> usize;
     fn export_all(&mut self) -> Bytes;
+    #[cfg(feature = "low-memory")]
+    fn export_segments(&mut self) -> Vec<SnapshotSlice> {
+        vec![self.export_all().into()]
+    }
     fn import_all(&mut self, bytes: Bytes) -> Result<(), String>;
+    #[cfg(feature = "low-memory")]
+    fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
+        self.import_all(bytes.load(0..bytes.len()))
+    }
     /// Like [`Self::import_all`], but for callers that already guarantee the
     /// blob's integrity via an outer checksum, so per-block checksums may be
     /// skipped. The default falls back to the checked [`Self::import_all`]; only
     /// override it where the fast path is safe (e.g. SsTable-backed stores).
     fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
         self.import_all(bytes)
+    }
+    #[cfg(feature = "low-memory")]
+    fn read_epoch(&mut self) -> Option<crate::kv_store::ReadRevision> {
+        None
     }
     fn clone_store(&self) -> Arc<Mutex<dyn KvStore>>;
     fn clone_boxed(&self) -> Box<dyn KvStore> {
@@ -54,6 +99,9 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     }
     fn set_block_cache(&mut self, _cache: SharedBlockCache) {}
     fn flush(&mut self) {}
+    /// Optionally compress pending writes without merging old tables.
+    #[cfg(feature = "low-memory")]
+    fn seal_buffer(&mut self, _writer: Option<SnapshotWriter>) {}
     /// The first failure to write spilled tables to disk since the previous call.
     /// Such tables stay in memory; only out-of-core backends report anything.
     fn take_spill_error(&mut self) -> Option<String> {
@@ -214,7 +262,28 @@ fn get_common_prefix_len_and_strip<'a, T: AsRef<[u8]> + ?Sized>(
     (common_prefix_len as u8, suffix)
 }
 
-impl_kv_store_backend!(MemKvStore);
+impl_kv_store_backend!(MemKvStore, {
+    #[cfg(feature = "low-memory")]
+    fn export_segments(&mut self) -> Vec<SnapshotSlice> {
+        MemKvStore::export_segments(self)
+    }
+    #[cfg(feature = "low-memory")]
+    fn read_epoch(&mut self) -> Option<crate::kv_store::ReadRevision> {
+        Some(MemKvStore::read_epoch(self))
+    }
+    #[cfg(feature = "low-memory")]
+    fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
+        MemKvStore::import_snapshot_slice(self, bytes)
+    }
+    #[cfg(feature = "low-memory")]
+    fn seal_buffer(&mut self, writer: Option<SnapshotWriter>) {
+        if let Some(write) = writer {
+            self.seal_to_writer(write);
+        } else {
+            MemKvStore::seal_buffer(self);
+        }
+    }
+});
 
 #[cfg(not(target_arch = "wasm32"))]
 impl_kv_store_backend!(FileKvStore, {

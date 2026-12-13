@@ -72,17 +72,50 @@ impl<'a> DiffCursor<'a> {
     }
 }
 
+/// Same prefix-first trimming as diff_impl::conquer, before allocating
+/// either Unicode scalar vector or the two Myers scratch vectors. Equal
+/// bytes can end part-way through a UTF-8 scalar at either boundary.
+pub(super) fn changed_region<'a, 'b>(old: &'a str, new: &'b str) -> (usize, &'a str, &'b str) {
+    let mut prefix = old
+        .as_bytes()
+        .iter()
+        .zip(new.as_bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let start = old[..prefix].chars().count();
+    let (old, new) = (&old[prefix..], &new[prefix..]);
+    let mut suffix = old
+        .as_bytes()
+        .iter()
+        .rev()
+        .zip(new.as_bytes().iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(old.len() - suffix) {
+        suffix -= 1;
+    }
+    (
+        start,
+        &old[..old.len() - suffix],
+        &new[..new.len() - suffix],
+    )
+}
+
 pub(super) struct DiffHook<'a> {
     cursor: DiffCursor<'a>,
     new: &'a [u32],
 }
 
 impl<'a> DiffHook<'a> {
-    pub(crate) fn new(text: &'a TextHandler, new: &'a [u32]) -> Self {
-        Self {
-            cursor: DiffCursor::new(text),
-            new,
-        }
+    pub(crate) fn new(text: &'a TextHandler, new: &'a [u32], start: usize) -> Self {
+        // Diff indices are relative to the changed region. The cursor
+        // writes to absolute Unicode positions in the original document.
+        let mut cursor = DiffCursor::new(text);
+        cursor.current_index = start;
+        Self { cursor, new }
     }
 
     pub(super) fn finish(
@@ -192,5 +225,107 @@ impl DiffHandler for DiffHookForLine<'_> {
             |a, b| lines_char_len(&self.lines, &self.old[a..b]),
             delete_len,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_region;
+
+    #[test]
+    fn trimmed_updates_emit_the_same_operations_as_full_scalar_diff() {
+        use crate::{
+            diff::{diff, OperateProxy},
+            handler::UpdateOptions,
+            loro::ExportMode,
+            tests::peer,
+        };
+
+        let mid = "步😀z".repeat(80);
+        for (a, b) in [
+            ("hello", "hello"),
+            ("", "🧑‍🚀"),
+            ("🌍", ""),
+            ("ababaa", "aaabab"),
+            ("e\u{301}🎈你好", "é🎂你们好"),
+            (&format!("🏡{mid}old"), &format!("家{mid}now")),
+        ] {
+            let before = format!("😀中abab{a}✨tail");
+            let after = format!("😀中abab{b}✨tail");
+            for refined in [true, false] {
+                let opts = || UpdateOptions {
+                    use_refined_diff: refined,
+                    timeout_ms: None,
+                };
+                let run = |trim: bool| {
+                    let doc = peer(7);
+                    let text = doc.get_text("t");
+                    text.insert_unicode(0, &before).unwrap();
+                    doc.commit_then_renew();
+                    if trim {
+                        text.update(&after, opts()).unwrap();
+                    } else {
+                        let old = before.chars().map(u32::from).collect::<Vec<_>>();
+                        let new = after.chars().map(u32::from).collect::<Vec<_>>();
+                        let mut proxy = OperateProxy::new(super::DiffHook::new(&text, &new, 0));
+                        let result = diff(&mut proxy, opts(), &old, &new);
+                        proxy.unwrap().finish(result).unwrap();
+                    }
+                    doc.commit_then_renew();
+                    assert_eq!(text.to_string(), after);
+                    doc.export(ExportMode::all_updates()).unwrap()
+                };
+                assert_eq!(run(true), run(false));
+            }
+        }
+    }
+
+    #[test]
+    fn changed_region_matches_scalar_diff_trimming() {
+        // Pairs sharing lead bytes, trailing bytes and partial emoji.
+        let cases = [
+            "",
+            "aaa",
+            "a",
+            "aba",
+            "a🧑‍🚀b",
+            "a🧑‍🌾b",
+            "é",
+            "ê",
+            "ñ",
+            "đ",
+            "ɑ",
+            "汉",
+            "字",
+            "\0",
+            "\r\n",
+        ];
+        for left in cases {
+            for right in cases {
+                for (prefix, suffix) in [("", ""), ("中🐈", "🐈tail"), ("aaa", "aa")] {
+                    let a = format!("{prefix}{left}{suffix}");
+                    let b = format!("{prefix}{right}{suffix}");
+                    let (n, old, new) = changed_region(&a, &b);
+                    let same = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
+                    let x = a.chars().skip(same).collect::<String>();
+                    let y = b.chars().skip(same).collect::<String>();
+                    let end = x
+                        .chars()
+                        .rev()
+                        .zip(y.chars().rev())
+                        .take_while(|(x, y)| x == y)
+                        .count();
+                    assert_eq!(n, same);
+                    assert_eq!(
+                        old,
+                        x.chars().take(x.chars().count() - end).collect::<String>()
+                    );
+                    assert_eq!(
+                        new,
+                        y.chars().take(y.chars().count() - end).collect::<String>()
+                    );
+                }
+            }
+        }
     }
 }

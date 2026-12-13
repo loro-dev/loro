@@ -1,12 +1,20 @@
 # Internal Encoding Context
 
-Verified against code 2026-11-18.
+Verified against code 2026-12-13.
 
 Loro has one binary blob envelope, two current binary body formats, two
 recognized-but-unsupported legacy top-level modes, and a separate JSON updates
 schema. The most common mistake is to treat `outdated_encode_reordered.rs` as an
 obsolete file; only top-level blob modes 1 and 2 are obsolete. Several helpers in
 that file are still used by current fast paths.
+
+The [standard WASM package](wasm-low-memory.md) writes the same snapshot envelope
+in parts and reads and writes unstyled text columns incrementally. The
+grouping of spans and compressed blocks may differ between builds.
+`fast_snapshot::LoroDoc::from_snapshot_source` validates the envelope and
+imports a regular snapshot using an immutable byte source. This is a storage
+choice. There is no additional encoding mode. See the
+[reader and lifetime rules](wasm-low-memory.md#paged-snapshot-input).
 
 ## Two-Hop Answer
 
@@ -311,21 +319,26 @@ lookup if they grow. Byte-only exports skip the cached `ChangesBlockHeader`.
 `local_update_encoding.rs` checks the wire bytes against the exact range
 and imports updates into a replica.
 
-A one-op change with no foreign dependencies or Tree positions can encode
-its singleton column runs into stack buffers. It writes the block into the
-final update buffer using the ordinary postcard wire layout and envelope.
-The debug path compares against the general block encoder, including the
-length prefix. Both encoders share op/value registration and serialization.
+A one-op change with no foreign dependencies or Tree positions writes its
+singleton column runs into the final update buffer. In `block_encode.rs`,
+`write_single_row` only takes fixed-count integer fields small enough for
+a one-byte row length. Peer tables, keys, messages and values have variable
+lengths. `encode_single_update_block` reserves the minimum block prefix width
+from those payloads and widens it if metadata crosses a ULEB128 boundary.
+The debug path compares the bytes against the general block encoder, including
+the length prefix. Both paths use the same op/value registration, postcard
+wire layout and checksum.
 
 A FastUpdates decoder reuses the first nonempty block's change vector and
-sorts only if two or more changes are present. For in-memory batches, the
+sorts only if two or more changes are present. For in-memory and streaming batches, the
 sort-key pass validates all update bodies in a temporary arena and keeps
 only the change count and mode. Checksum verification and history application
 still occur at each blob's turn. See
 [import-batch-atomicity.md](import-batch-atomicity.md).
 
-For many-peer snapshots, a cached-block miss at counter zero can use an
-exact KV lookup. A peer's earlier blocks cannot precede that key. Canonical
+For many-peer histories, a lookup at counter zero can use the exact key
+in memory and in KV. No earlier block of that peer can cover zero, so a range
+that includes counter zero also skips the predecessor lookup. Canonical
 ordered frontiers reserve their map from the decoded peer count. Duplicate
 or unordered input uses the existing deduplication. Postcard already
 provides the decoded entry count to the version-vector map decoder.

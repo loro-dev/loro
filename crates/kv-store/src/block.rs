@@ -15,7 +15,7 @@ use crate::{
 
 use super::sstable::{invalid_bytes, SIZE_OF_U16, SIZE_OF_U8};
 
-const MAX_NORMAL_BLOCK_DATA_LEN: usize = u16::MAX as usize;
+pub(crate) const MAX_NORMAL_BLOCK_DATA_LEN: usize = u16::MAX as usize;
 const MAX_NORMAL_BLOCK_ENTRIES: usize = u16::MAX as usize;
 
 #[derive(Debug, Clone)]

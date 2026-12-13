@@ -1,5 +1,9 @@
 mod budget;
 mod js_fallback;
+#[cfg(feature = "low-memory")]
+mod read_cache;
+#[cfg(feature = "low-memory")]
+pub(crate) use read_cache::ReadCache;
 mod walker;
 
 use js_sys::{Array, Object};
@@ -69,17 +73,35 @@ pub(super) fn map_has_child<'a, K: AsRef<str> + 'a>(
 /// intermediate whole-document deep `LoroValue` tree. Runs strictly iteratively
 /// using a heap worklist so arbitrarily nested documents cannot overflow the stack.
 ///
-/// Fast path: streams UTF-8 JSON into a single memory-budgeted buffer and parses it
+/// Large graphs can use an immutable snapshot or private templates. The
+/// small-document path streams UTF-8 JSON into a memory-budgeted buffer and parses it
 /// in one `JSON.parse` boundary crossing. Falls back to the two-phase JS-object
 /// builder whenever a `Binary` value, non-finite floating-point number, or
 /// memory-budget cap is encountered.
-pub(crate) fn doc_to_json_js_value(doc: &InnerLoroDoc) -> JsResult<JsValue> {
+pub(crate) fn doc_to_json_js_value(
+    doc: &InnerLoroDoc,
+    #[cfg(feature = "low-memory")] cache: &ReadCache,
+) -> JsResult<JsValue> {
     doc.touch_access_tick();
-    if let Some(json) = budget::try_doc_to_json_string(doc)? {
+    #[cfg(feature = "low-memory")]
+    if let Some(value) = cache.read(doc, None)? {
+        return Ok(value);
+    }
+    #[cfg(feature = "low-memory")]
+    if let Some(json) = js_fallback::try_lazy(doc, None, cache)? {
+        return Ok(json);
+    }
+    if let Some(json) = budget::try_doc_to_json_string(
+        doc,
+        #[cfg(feature = "low-memory")]
+        cache,
+    )? {
         return js_sys::JSON::parse(&json);
     }
 
     let snapshot = js_fallback::collect_doc_snapshot(doc)?;
+    #[cfg(feature = "low-memory")]
+    cache.observe(snapshot.containers.len());
     js_fallback::materialize_doc_snapshot(snapshot)
 }
 
@@ -90,20 +112,44 @@ pub(crate) fn doc_to_json_js_value(doc: &InnerLoroDoc) -> JsResult<JsValue> {
 pub(crate) fn container_to_json_js_value(
     doc: &InnerLoroDoc,
     id: &ContainerID,
+    #[cfg(feature = "low-memory")] cache: &ReadCache,
 ) -> JsResult<JsValue> {
     doc.touch_access_tick();
-    if let Some(json) = budget::try_container_to_json_string(doc, id)? {
+    #[cfg(feature = "low-memory")]
+    if let Some(value) = cache.read(doc, Some(id))? {
+        return Ok(value);
+    }
+    #[cfg(feature = "low-memory")]
+    if let Some(json) = js_fallback::try_lazy(doc, Some(id), cache)? {
+        return Ok(json);
+    }
+    if let Some(json) = budget::try_container_to_json_string(
+        doc,
+        id,
+        #[cfg(feature = "low-memory")]
+        cache,
+    )? {
         return js_sys::JSON::parse(&json);
     }
 
     let snapshot = js_fallback::collect_container_snapshot(doc, id)?;
+    #[cfg(feature = "low-memory")]
+    cache.observe(snapshot.containers.len());
     js_fallback::materialize_container_snapshot(snapshot)
 }
 
 /// Convert any container handler (attached or detached) directly into a JS JSON value.
-pub(crate) fn handler_to_json_js_value<H: HandlerTrait>(handler: &H) -> JsResult<JsValue> {
+pub(crate) fn handler_to_json_js_value<H: HandlerTrait>(
+    handler: &H,
+    #[cfg(feature = "low-memory")] cache: &ReadCache,
+) -> JsResult<JsValue> {
     if let Some(doc) = handler.doc() {
-        container_to_json_js_value(&doc, &handler.id())
+        container_to_json_js_value(
+            &doc,
+            &handler.id(),
+            #[cfg(feature = "low-memory")]
+            cache,
+        )
     } else {
         loro_value_to_js_fast(handler.get_deep_value())
     }

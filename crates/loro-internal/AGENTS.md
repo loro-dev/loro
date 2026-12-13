@@ -7,6 +7,8 @@ over graceful degradation.
 
 ## Internal Map
 
+- The [WASM storage policy](../../context/wasm-low-memory.md) covers compact
+  text, transaction storage, history flushes, paged snapshots and JSON reads.
 - Transaction capacity, lock-free user handle counting, shared handler ownership,
   and compact text/list inverse optimizations:
   [../../context/hot-path-prototypes.md](../../context/hot-path-prototypes.md).

@@ -417,6 +417,16 @@ impl DiffCalculator {
             );
         }
 
+        #[cfg(feature = "low-memory")]
+        if is_once
+            && matches!(
+                origin_diff_mode,
+                DiffMode::Import | DiffMode::ImportGreaterUpdates
+            )
+        {
+            self.resolve_recent_map_imports(oplog, before)?;
+        }
+
         // Because we need to get correct `bring_back` value that indicates container is created during this round of diff calc,
         // we need to iterate from parents to children. i.e. from smaller depth to larger depth.
         let mut new_containers = FxHashSet::default();
@@ -563,6 +573,96 @@ impl DiffCalculator {
         });
         entry.last_used_tick = tick;
         &mut entry.inner
+    }
+}
+
+#[cfg(feature = "low-memory")]
+impl DiffCalculator {
+    /// A monotonic import only adds writes. A key changes winner iff the
+    /// highest incoming (lamport, peer) beats every old write to the same
+    /// key. Looking at live state is not sufficient because deleted roots
+    /// and dead maps may no longer have their winning metadata.
+    ///
+    /// Each peer's lamport grows by at least one per counter. Starting at
+    /// its last *old* counter, scan only the suffix that can tie or beat
+    /// the earliest incoming candidate. Check the bound before modifying
+    /// any calculator and fall back to the full index for wide windows.
+    fn resolve_recent_map_imports(
+        &mut self,
+        oplog: &OpLog,
+        before: &VersionVector,
+    ) -> loro_common::LoroResult<()> {
+        let mut earliest = None;
+        for calc in self.calculators.values() {
+            if let ContainerDiffCalculator::Map(map) = &calc.inner.1 {
+                if map.current_mode == DiffMode::Import {
+                    for write in map.changed.values().flatten() {
+                        earliest =
+                            Some(earliest.map_or(write.lamp, |x: Lamport| x.min(write.lamp)));
+                    }
+                }
+            }
+        }
+        let Some(earliest) = earliest else {
+            return Ok(());
+        };
+        if oplog.is_shallow() || before.len() > 256 || oplog.has_history_cache() {
+            return Ok(());
+        }
+        oplog.check_history_parsable()?;
+        let mut spans = Vec::new();
+        let mut remaining = 8192u32;
+        for (&peer, &end) in before.iter() {
+            if end <= 0 {
+                continue;
+            }
+            let Some(last) = oplog.dag.try_get_lamport(&ID::new(peer, end - 1))? else {
+                return Ok(());
+            };
+            if last < earliest {
+                continue;
+            }
+            let count = (last - earliest).saturating_add(1).min(end as u32);
+            if count > remaining {
+                return Ok(());
+            }
+            remaining -= count;
+            spans.push(IdSpan::new(peer, end - count as Counter, end));
+        }
+        for span in spans {
+            for change in oplog.change_store().try_iter_changes(span)? {
+                for op in change.ops.iter() {
+                    if op.counter < span.counter.start || op.counter >= span.counter.end {
+                        continue;
+                    }
+                    let InnerContent::Map(old) = &op.content else {
+                        continue;
+                    };
+                    let Some(calc) = self.calculators.get_mut(&op.container) else {
+                        continue;
+                    };
+                    let ContainerDiffCalculator::Map(map) = &mut calc.inner.1 else {
+                        continue;
+                    };
+                    if map.current_mode != DiffMode::Import {
+                        continue;
+                    }
+                    let Some(Some(incoming)) = map.changed.get(&old.key) else {
+                        continue;
+                    };
+                    let old_lamp = RichOp::new_by_change(&change, op).lamport();
+                    if (old_lamp, change.peer()) >= (incoming.lamp, incoming.peer) {
+                        map.changed.remove(&old.key);
+                    }
+                }
+            }
+        }
+        for calc in self.calculators.values_mut() {
+            if let ContainerDiffCalculator::Map(map) = &mut calc.inner.1 {
+                map.resolved_import = map.current_mode == DiffMode::Import;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -818,14 +918,17 @@ pub(crate) struct MapDiffCalculator {
     container_idx: ContainerIdx,
     /// In `ImportGreaterUpdates`/`Linear` this holds the resolved new value per key.
     ///
-    /// In `Checkout`/`Import` the values come from the history cache instead, so
-    /// only the key set matters (values stay `None`): a key that no op in the
+    /// In `Checkout` and ordinary `Import` the values come from the history
+    /// cache. Low-memory imports also keep candidate winners for a bounded
+    /// suffix scan. Only the key set matters on fallback: a key that no op in the
     /// replayed span writes has the same ops on both sides and therefore the
     /// same winner, so it cannot appear in the diff. Restricting the history
     /// cache lookup to these keys keeps map diffing proportional to the update
     /// instead of to the size of the map.
     changed: FxHashMap<InternalString, Option<MapValue>>,
     current_mode: DiffMode,
+    #[cfg(feature = "low-memory")]
+    resolved_import: bool,
 }
 
 impl MapDiffCalculator {
@@ -834,6 +937,8 @@ impl MapDiffCalculator {
             container_idx,
             changed: Default::default(),
             current_mode: DiffMode::Checkout,
+            #[cfg(feature = "low-memory")]
+            resolved_import: false,
         }
     }
 }
@@ -864,6 +969,10 @@ impl DiffCalculatorTrait for MapDiffCalculator {
     ) {
         self.changed.clear();
         self.current_mode = mode;
+        #[cfg(feature = "low-memory")]
+        {
+            self.resolved_import = false;
+        }
     }
 
     fn apply_change(
@@ -873,7 +982,9 @@ impl DiffCalculatorTrait for MapDiffCalculator {
         _vv: Option<&crate::VersionVector>,
     ) {
         let map = op.raw_op().content.as_map().unwrap();
-        if matches!(self.current_mode, DiffMode::Checkout | DiffMode::Import) {
+        if self.current_mode == DiffMode::Checkout
+            || (!cfg!(feature = "low-memory") && self.current_mode == DiffMode::Import)
+        {
             // The value is resolved from the history cache; only record which
             // keys this span could have changed.
             if !self.changed.contains_key(&map.key) {
@@ -914,6 +1025,18 @@ impl DiffCalculatorTrait for MapDiffCalculator {
         on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         match self.current_mode {
+            #[cfg(feature = "low-memory")]
+            DiffMode::Import if self.resolved_import => {
+                let updated = std::mem::take(&mut self.changed);
+                for write in updated.values().flatten() {
+                    if let Some(LoroValue::Container(id)) = &write.value {
+                        on_new_container(id);
+                    }
+                }
+                // As in the full-index path, update even equal values so
+                // state records their writer while events suppress no-ops.
+                (InternalDiff::Map(MapDelta { updated }), DiffMode::Checkout)
+            }
             DiffMode::Checkout | DiffMode::Import => oplog.with_history_cache(|h| {
                 h.ensure_shallow_map_seeded(self.container_idx);
                 let checkout_index = &h.get_checkout_index().map;
@@ -2601,6 +2724,102 @@ fn assert_single_map_value_diff(
         .as_ref()
         .and_then(|map_value| map_value.value.clone());
     assert_eq!(value, Some(expected));
+}
+
+#[cfg(all(test, feature = "low-memory"))]
+#[test]
+fn checkout_lamport_bound_leaves_cold_endpoints_unparsed() {
+    use crate::{cursor::PosType, LoroDoc};
+    let doc = LoroDoc::new_auto_commit();
+    doc.set_peer_id(1).unwrap();
+    doc.get_map("m")
+        .insert("key", "x".repeat(128 * 1024))
+        .unwrap();
+    doc.get_text("body")
+        .insert(0, "abc", PosType::Unicode)
+        .unwrap();
+    doc.commit_then_renew();
+    doc.compact_change_store();
+    let before = doc.memory_stats().change_cache_bytes;
+    {
+        let oplog = doc.oplog().lock();
+        // A single change with a map op followed by a three-character
+        // insertion. Even inside the insertion the bound uses its first ID.
+        let expected = oplog.get_lamport_at(ID::new(1, 1)).unwrap();
+        for counter in 0..4 {
+            assert_eq!(oplog.get_max_lamport_at(ID::new(1, counter)), expected);
+        }
+    }
+    assert_eq!(doc.memory_stats().change_cache_bytes, before);
+}
+
+#[cfg(all(test, feature = "low-memory"))]
+#[test]
+fn recent_map_import_matches_full_index_for_ties_deletion_and_children() {
+    use crate::{loro::ExportMode, LoroDoc, MapHandler};
+    for (a, b) in [(1, 2), (2, 1)] {
+        let base = LoroDoc::new_auto_commit();
+        base.set_peer_id(99).unwrap();
+        base.get_map("m").insert("race", 1).unwrap();
+        base.commit_then_renew();
+        let left = base.fork();
+        left.set_peer_id(a).unwrap();
+        let right = base.fork();
+        right.set_peer_id(b).unwrap();
+        for (doc, peer) in [(&left, a), (&right, b)] {
+            let m = doc.get_map("m");
+            if peer == a {
+                m.delete("race").unwrap();
+            } else {
+                m.insert("race", 2).unwrap();
+            }
+            m.insert("equal", "same").unwrap();
+            m.insert_container("child", MapHandler::new_detached())
+                .unwrap()
+                .insert("writer", peer as i32)
+                .unwrap();
+            doc.commit_then_renew();
+        }
+        let body = left.export(ExportMode::snapshot()).unwrap();
+        let update = right.export(ExportMode::updates(&left.oplog_vv())).unwrap();
+        let cold = LoroDoc::from_snapshot(&body).unwrap();
+        let indexed = LoroDoc::from_snapshot(&body).unwrap();
+        indexed
+            .oplog()
+            .lock()
+            .with_history_cache(|h| h.ensure_all_caches_exist());
+        assert!(indexed.has_history_cache());
+        cold.import(&update).unwrap();
+        indexed.import(&update).unwrap();
+        assert!(!cold.has_history_cache());
+        assert_eq!(cold.get_state_deep_value(), indexed.get_state_deep_value());
+        assert_eq!(cold.oplog_vv(), indexed.oplog_vv());
+        let m = cold.get_map("m");
+        assert_eq!(m.get_last_editor("equal"), Some(2));
+        assert_eq!(m.get("race"), (a < b).then(|| 2.into()));
+        assert_eq!(m.get("child"), indexed.get_map("m").get("child"));
+    }
+}
+
+#[cfg(all(test, feature = "low-memory"))]
+#[test]
+fn recent_map_import_falls_back_for_a_wide_lamport_window() {
+    use crate::{loro::ExportMode, LoroDoc};
+    let left = LoroDoc::new_auto_commit();
+    left.set_peer_id(1).unwrap();
+    let right = LoroDoc::new_auto_commit();
+    right.set_peer_id(2).unwrap();
+    left.get_map("m").insert("k", "early").unwrap();
+    left.get_text("body")
+        .insert(0, &"a".repeat(9000), crate::cursor::PosType::Unicode)
+        .unwrap();
+    left.get_map("m").insert("k", "late").unwrap();
+    left.commit_then_renew();
+    right.get_map("m").insert("k", "other").unwrap();
+    let update = right.export(ExportMode::all_updates()).unwrap();
+    left.import(&update).unwrap();
+    assert!(left.has_history_cache());
+    assert_eq!(left.get_map("m").get("k"), Some("late".into()));
 }
 
 #[test]

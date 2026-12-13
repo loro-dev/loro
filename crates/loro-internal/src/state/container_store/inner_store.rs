@@ -21,6 +21,12 @@ use std::sync::Arc;
 
 use super::container_wrapper::{ContainerWrapper, ListReadView, MapReadView};
 
+#[cfg(feature = "low-memory")]
+type CachedOverrides<'a> = (
+    &'a crate::kv_store::ReadRevision,
+    &'a dyn Fn(&ContainerID, &Arc<()>) -> bool,
+);
+
 const PAGE_SIZE: usize = 64;
 const REFAULT_WINDOW_EPOCHS: u64 = 4;
 const REFAULT_COOLDOWN_EPOCHS: u64 = 16;
@@ -809,6 +815,85 @@ impl InnerStore {
         }
     }
 
+    /// Copy only resident overrides. Cloning the KV isolates this read from
+    /// reentrant writes without decoding the whole graph under a lock.
+    #[cfg(feature = "low-memory")]
+    pub(crate) fn snapshot_for_large_read(
+        &mut self,
+        cache: bool,
+        single_container: bool,
+        reuse: Option<CachedOverrides<'_>>,
+    ) -> LoroResult<Option<crate::state::SnapshotReader>> {
+        // Small documents are cheaper on the usual fast path. Avoid copying
+        // a large mutable state to service a potentially tiny container read.
+        let threshold = if cache { 256 * 1024 } else { 1024 * 1024 };
+        // A replica bootstrapped from incremental updates can have a
+        // large resident graph and no encoded state at all. Its dirty
+        // wrappers already form a complete overlay. Never flush, commit
+        // or export just to make a read eligible for the JSON cache.
+        if self.kv_estimated_bytes() < threshold
+            && (!cache || self.estimated_state_bytes() < threshold)
+        {
+            return Ok(None);
+        }
+        // A large number of *clean* wrappers is common just after export.
+        // Only modified ones need an overlay. Watch their count rather than
+        // rejecting a read based on sparsely occupied store pages.
+        const MAX_OVERLAY: usize = 8 * 1024;
+        // A whole-document read will visit the graph anyway. Falling
+        // back to an eager snapshot there could load all the cold data.
+        if single_container
+            && self.live_pages > MAX_OVERLAY / PAGE_SIZE
+            && self
+                .iter_entries()
+                .filter(|(_, entry)| !entry.is_flushed())
+                .nth(MAX_OVERLAY)
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let mut overlay = FxHashMap::default();
+        let epoch = if cache { self.kv.read_epoch() } else { None };
+        // After a flush or a new KV generation even entries with an old
+        // stamp may be requested by the consumer. Keep their values then.
+        let already_rendered = reuse.and_then(|(old, predicate)| {
+            epoch
+                .as_ref()?
+                .changes_since(old)?
+                .is_empty()
+                .then_some(predicate)
+        });
+        let stamp = cache.then(|| std::sync::Arc::new(()));
+        let ctx = Self::make_ctx(&self.config, &self.peer);
+        for (slot, entry) in Self::iter_pages_mut(&mut self.pages) {
+            if entry.is_flushed() {
+                continue;
+            }
+            let idx = ContainerIdx::from_index_and_type(slot as u32, entry.kind());
+            let id = self.arena.get_container_id(idx).unwrap();
+            let marker = stamp.as_ref().map(|s| entry.read_stamp(s));
+            let shallow = if already_rendered
+                .zip(marker.as_ref())
+                .is_some_and(|(f, stamp)| f(&id, stamp))
+            {
+                None
+            } else {
+                Some(entry.try_get_shallow_value_shared_ephemeral(idx, ctx)?)
+            };
+            overlay.insert(id, (shallow, marker));
+        }
+        let kv = self.kv.clone();
+        kv.set_block_cache(SharedBlockCache::for_snapshot_read(1024 * 1024));
+        Ok(Some(crate::state::SnapshotReader {
+            epoch,
+            kv,
+            overlay,
+            arena: self.arena.clone(),
+            config: self.config.clone(),
+            peer: ctx.peer,
+        }))
+    }
+
     /// Read a container without retaining a wrapper loaded only for this read.
     fn try_read_ephemeral<R>(
         &mut self,
@@ -1031,6 +1116,12 @@ impl InnerStore {
         })
     }
 
+    #[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
+    pub(crate) fn encode_segments(&mut self) -> Vec<crate::kv_store::SnapshotSlice> {
+        self.flush();
+        self.kv.export_segments()
+    }
+
     pub(crate) fn encode(&mut self) -> Bytes {
         self.flush();
         self.kv.export()
@@ -1105,7 +1196,7 @@ impl InnerStore {
 
     pub(crate) fn decode(
         &mut self,
-        bytes: bytes::Bytes,
+        bytes: impl Into<crate::kv_store::SnapshotInput>,
     ) -> Result<Option<Frontiers>, loro_common::LoroError> {
         assert!(self.kv.is_empty());
         let mut fr = None;
@@ -1638,14 +1729,14 @@ mod tests {
             .unwrap();
         doc.commit_then_renew();
 
-        // Import into a fresh doc so `text` starts as unmaterialized `LazyLoad::Src`.
+        // Import into a fresh doc so the text state starts out unloaded.
         let snapshot = doc.export(crate::encoding::ExportMode::Snapshot).unwrap();
         let loaded = crate::LoroDoc::new_auto_commit();
         loaded.import(&snapshot).unwrap();
         let loaded_map = loaded.get_map("map");
         let loaded_list = loaded.get_list("list");
         let loaded_text = loaded.get_text("text");
-        // Materialize map and list first, leaving text as `LazyLoad::Src` in its wrapper.
+        // Materialize map and list first, leaving the text unloaded in its wrapper.
         assert_eq!(loaded_map.get("v"), Some(42.into()));
         assert_eq!(loaded_list.get(0), Some("item".into()));
         let _ = loaded.memory_stats();

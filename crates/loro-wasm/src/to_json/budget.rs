@@ -337,6 +337,8 @@ pub(super) struct LiveContainer {
 pub(super) struct LiveDocSource<'d> {
     state: &'d mut DocState,
     deep_value_key_order: bool,
+    #[cfg(feature = "low-memory")]
+    visited: usize,
 }
 
 impl LiveDocSource<'_> {
@@ -354,6 +356,10 @@ impl LiveDocSource<'_> {
         cref: LiveContainer,
         sink: &mut BudgetedJsonSink,
     ) -> Result<ContainerData<'static>, JsonStreamErr> {
+        #[cfg(feature = "low-memory")]
+        {
+            self.visited += 1;
+        }
         let kind = cref.id.container_type();
         if cref.shallow_preloaded.is_none()
             && matches!(kind, ContainerType::List | ContainerType::MovableList)
@@ -391,7 +397,10 @@ fn run_json_fast_path(
     }
 }
 
-pub(super) fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String>, LoroError> {
+pub(super) fn try_doc_to_json_string(
+    doc: &InnerLoroDoc,
+    #[cfg(feature = "low-memory")] cache: &super::ReadCache,
+) -> Result<Option<String>, LoroError> {
     run_json_fast_path(|sink| {
         let mut state = doc.app_state().lock();
         let mut visible_roots = state.visible_root_containers()?;
@@ -423,21 +432,29 @@ pub(super) fn try_doc_to_json_string(doc: &InnerLoroDoc) -> Result<Option<String
             .collect();
         let mut source = LiveDocSource {
             state: &mut state,
+            #[cfg(feature = "low-memory")]
+            visited: 0,
             deep_value_key_order: false,
         };
-        walk_budgeted_doc_roots(&mut source, sink, roots)
+        walk_budgeted_doc_roots(&mut source, sink, roots)?;
+        #[cfg(feature = "low-memory")]
+        cache.observe(source.visited);
+        Ok(())
     })
 }
 
 pub(super) fn try_container_to_json_string(
     doc: &InnerLoroDoc,
     id: &ContainerID,
+    #[cfg(feature = "low-memory")] cache: &super::ReadCache,
 ) -> Result<Option<String>, LoroError> {
     run_json_fast_path(|sink| {
         let mut state = doc.app_state().lock();
         let idx = state.register_container_id(id);
         let mut source = LiveDocSource {
             state: &mut state,
+            #[cfg(feature = "low-memory")]
+            visited: 0,
             deep_value_key_order: true,
         };
         walk_budgeted_container(
@@ -448,7 +465,10 @@ pub(super) fn try_container_to_json_string(
                 id: id.clone(),
                 shallow_preloaded: None,
             },
-        )
+        )?;
+        #[cfg(feature = "low-memory")]
+        cache.observe(source.visited);
+        Ok(())
     })
 }
 
