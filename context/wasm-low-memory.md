@@ -64,8 +64,12 @@ disposable. Never transfer a pooled Node buffer or the WASM heap.
   through that space. A large raw value needs only its first byte after that
   pass. A compressed block larger than the window also needs its encoded
   bytes temporarily for frame validation.
-  Opening still reads the full input. The history lookup that validates
-  frontiers uses a temporary one-pass block cache. Obtaining a timestamp
+  Opening still reads the full input. Version-vector validation uses a
+  temporary one-pass block cache. It visits peer ends in key order so peers
+  sharing a normal block reuse the same read. An indexed `get_le` lookup
+  avoids reopening the first block for every peer. The native
+  `paged_open_` tests in `encoding.rs` count source calls and bytes with
+  no contiguous view, including a 3 MiB first value. Obtaining a timestamp
   from a large head change must not pin the decoded block in the regular
   document or shared cache. A paged document starts with a 512 KiB local
   block cache. A shared parent cache or an explicit budget can override

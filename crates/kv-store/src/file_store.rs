@@ -68,6 +68,11 @@ impl FileKvStore {
         self.inner.block_cache()
     }
 
+    /// Last live entry at or before `key`.
+    pub fn get_le(&self, key: &[u8]) -> Option<(Bytes, Bytes)> {
+        self.inner.get_le(key)
+    }
+
     /// Returns the value stored for `key`, if present.
     pub fn get(&self, key: &[u8]) -> Option<Bytes> {
         self.inner.get(key)

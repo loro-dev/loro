@@ -391,6 +391,26 @@ impl MemKvStore {
         }
     }
 
+    /// Last live entry at or before `key`. A newly opened snapshot has a
+    /// single table. Seek directly to the candidate block in its index, so
+    /// a point lookup never initializes the opposite end of a range scan.
+    pub fn get_le(&self, key: &[u8]) -> Option<(Bytes, Bytes)> {
+        if self.mem_table.is_empty() {
+            if let [table] = self.ss_table.as_slice() {
+                let idx = table.find_block_idx(key);
+                let iter = BlockIter::new_back_to_key(table.read_block_cached(idx), key);
+                let value = iter.peek_back_curr_value()?;
+                if !value.is_empty() {
+                    return Some((iter.peek_back_curr_key()?, value));
+                }
+            }
+        }
+        // A tombstone may hide the closest entry. The merged scan already
+        // handles this and gives newer tables precedence.
+        self.scan(Bound::Unbounded, Bound::Included(key))
+            .next_back()
+    }
+
     pub fn get(&self, key: &[u8]) -> Option<Bytes> {
         if let Some(v) = self.mem_table.get(key) {
             if v.is_empty() {
@@ -1002,6 +1022,34 @@ mod tests {
 
     fn new_store() -> MemKvStore {
         MemKvStore::new(encode_none_config())
+    }
+
+    #[test]
+    fn get_le_matches_reverse_scan_across_block_boundaries_and_tombstones() {
+        let mut source = encode_none_config().block_size(64).build();
+        for key in (2..100u8).step_by(2) {
+            source.set(
+                &[key],
+                Bytes::from(vec![key; if key == 20 { 512 } else { 8 }]),
+            );
+        }
+        source.remove(&[42]);
+        let mut store = import_store(encode_none_config(), source.export_all());
+        for overlay in [false, true] {
+            if overlay {
+                store.remove(&[20]);
+                store.set(&[11], Bytes::from_static(b"new"));
+            }
+            for key in 0..=101 {
+                let expected = store
+                    .scan(
+                        std::ops::Bound::Unbounded,
+                        std::ops::Bound::Included(&[key]),
+                    )
+                    .next_back();
+                assert_eq!(store.get_le(&[key]), expected, "{key}, overlay={overlay}");
+            }
+        }
     }
 
     #[test]

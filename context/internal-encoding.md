@@ -166,7 +166,7 @@ and leaves the contents lazy.
   reserved frontiers key is metadata. This check does not decode the rest
   of a wrapper or verify its parent graph.
 - `ChangeStore::import_all` compares the version vector with the frontier
-  counters and checks the last retained block range for other peers. A peer
+  counters and checks the last retained block range for every peer. A peer
   entirely below a shallow cut has no retained block to read. The shared
   `HeaderColumnCursor::read_lengths` rejects empty changes, including the last
   one whose length is implicit. A separate guard in `AppDag::compute_vv_dfs`
@@ -181,13 +181,15 @@ Run `cargo test -p loro --test snapshot_validation` for the seven examples,
 atomic retry and batch import. `cargo test -p loro-internal --lib ensure_vv_for`
 covers cycles and shared dependencies directly.
 
-`ChangeStore::import_all` (`change_store.rs`) validates
-`frontiers` via `validate_frontiers_and_head_summary` +
-`decode_lamport_and_timestamp_at` (`block_encode.rs`, `block_meta_encode.rs`)
-instead of calling `get_change` on each frontier ID. Only the `EncodedBlock`
-header and `change_meta` timestamp delta-of-delta column are read (with a
-single sequential SSTable cursor scan when `frontiers.len() >= 64`), leaving `mem_parsed_kv` empty and `SharedArena`
-untouched while returning `(next_lamport, max_timestamp)` in `BatchDecodeInfo`.
+`ChangeStore::import_all` calls `validate_frontiers_and_head_summary` in
+`change_store.rs`. It visits retained peer ends in SSTable key order. For
+each end, `MemKvStore::get_le` seeks to the candidate block via the index.
+Opening a two-ended range iterator for every peer would also read the first
+block each time, even when that block contains an unrelated large value.
+The header supplies the counter range. Only frontier peers need
+`decode_lamport_and_timestamp_at` to read the `change_meta` timestamp column.
+This leaves `mem_parsed_kv` empty and `SharedArena` untouched while returning
+`(next_lamport, max_timestamp)` in `BatchDecodeInfo`.
 `AppDag` (`loro_dag.rs`) caches `(head_next_lamport, head_max_timestamp)` at
 the current frontiers and updates them incrementally across local transactions,
 remote imports, merged commits (`ChangeStore::insert_change*` returns the

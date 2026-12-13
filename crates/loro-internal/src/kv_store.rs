@@ -43,6 +43,10 @@ impl SnapshotInput {
 
 pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn get(&self, key: &[u8]) -> Option<Bytes>;
+    fn get_le(&self, key: &[u8]) -> Option<(Bytes, Bytes)> {
+        self.scan(Bound::Unbounded, Bound::Included(key))
+            .next_back()
+    }
     fn set(&mut self, key: &[u8], value: Bytes);
     fn compare_and_swap(&mut self, key: &[u8], old: Option<Bytes>, new: Bytes) -> bool;
     fn remove(&mut self, key: &[u8]) -> Option<Bytes>;
@@ -120,6 +124,9 @@ macro_rules! impl_kv_store_common {
         $self
     };
     ($mode:ident) => {
+        fn get_le(&self, key: &[u8]) -> Option<(Bytes, Bytes)> {
+            impl_kv_store_common!(@target self, $mode).get_le(key)
+        }
         fn get(&self, key: &[u8]) -> Option<Bytes> {
             impl_kv_store_common!(@target self, $mode).get(key)
         }

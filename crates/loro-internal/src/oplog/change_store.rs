@@ -2273,44 +2273,6 @@ mod mut_external_kv {
 
             let frontiers = Frontiers::decode(&frontiers_bytes.unwrap_or_default())
                 .map_err(|_| LoroError::DecodeDataCorruptionError)?;
-            // Each frontier is its peer's last op. Its block is checked by
-            // validate_frontiers_and_head_summary below. For the other peers
-            // inspect just the last retained block's range, never its ops.
-            for id in frontiers.iter() {
-                let end = id
-                    .counter
-                    .checked_add(1)
-                    .ok_or(LoroError::DecodeDataCorruptionError)?;
-                if id.counter < 0 || vv.get(&id.peer) != Some(&end) {
-                    return Err(LoroError::DecodeDataCorruptionError);
-                }
-            }
-            {
-                let store = self.external_kv.lock();
-                for (&peer, &end) in vv.iter() {
-                    let start = start_vv.get(&peer).copied().unwrap_or(0);
-                    if start < 0 || end < start {
-                        return Err(LoroError::DecodeDataCorruptionError);
-                    }
-                    if end == start || frontiers.contains(&ID::new(peer, end - 1)) {
-                        continue;
-                    }
-                    let (key, bytes) = find_block_in_kv(&**store, ID::new(peer, end - 1))
-                        .ok_or(LoroError::DecodeDataCorruptionError)?;
-                    if Self::encoded_block_counter_range(&bytes)? != (key.counter, end) {
-                        return Err(LoroError::DecodeDataCorruptionError);
-                    }
-                }
-            }
-            {
-                let mut inner = self.inner.lock();
-                inner.may_have_unparsed_bodies = !vv.is_empty();
-                inner.flushed_meta = Some(Box::new(FlushedMeta {
-                    vv: has_vv_key.then(|| vv.clone()),
-                    frontiers: has_fr_key.then(|| frontiers.clone()),
-                }));
-            }
-            *self.external_vv.lock() = vv.clone();
             let start_frontiers_bytes = start_frontiers_bytes.unwrap_or_default();
             let start_frontiers = if start_frontiers_bytes.is_empty() {
                 Default::default()
@@ -2320,7 +2282,17 @@ mod mut_external_kv {
             };
 
             let (next_lamport, max_timestamp) =
-                self.validate_frontiers_and_head_summary(&frontiers)?;
+                self.validate_frontiers_and_head_summary(&frontiers, &vv, &start_vv)?;
+
+            {
+                let mut inner = self.inner.lock();
+                inner.may_have_unparsed_bodies = !vv.is_empty();
+                inner.flushed_meta = Some(Box::new(FlushedMeta {
+                    vv: has_vv_key.then(|| vv.clone()),
+                    frontiers: has_fr_key.then(|| frontiers.clone()),
+                }));
+            }
+            *self.external_vv.lock() = vv.clone();
 
             Ok(BatchDecodeInfo {
                 vv,
@@ -2341,90 +2313,57 @@ mod mut_external_kv {
         fn validate_frontiers_and_head_summary(
             &self,
             frontiers: &Frontiers,
+            vv: &VersionVector,
+            start_vv: &VersionVector,
         ) -> Result<(Lamport, Timestamp), LoroError> {
-            if frontiers.is_empty() {
-                return Ok((0, Timestamp::default()));
-            }
-            let mut max_next_lamport: Lamport = 0;
-            let mut max_timestamp = Timestamp::default();
-            let mut record = |(lp, ts): (Lamport, Timestamp)| {
-                max_next_lamport = max_next_lamport.max(lp + 1);
-                max_timestamp = max_timestamp.max(ts);
-            };
-            if let Some(id) = frontiers.as_single() {
-                record(
-                    self.get_lamport_and_timestamp_at(id)
-                        .ok_or(LoroError::DecodeDataCorruptionError)?,
-                );
-                return Ok((max_next_lamport, max_timestamp));
-            }
-
-            let mut ids: Vec<ID> = frontiers.iter().collect();
-            loro_common::compact_sort::sort_unstable_by_key(&mut ids, |id| (id.peer, id.counter));
-            if ids.iter().any(|id| id.counter < 0) {
-                return Err(LoroError::DecodeDataCorruptionError);
-            }
-
-            let store = self.external_kv.lock();
-            let inner = self.inner.lock();
-            if inner.retired {
-                return Err(LoroError::DecodeDataCorruptionError);
-            }
-            let has_mem_blocks = !inner.mem_parsed_kv.is_empty();
-            drop(inner);
-
-            if !has_mem_blocks {
-                let decode = |bytes: &[u8], id: ID| {
-                    decode_lamport_and_timestamp_at(bytes, id, None)
-                        .map_err(|_| LoroError::DecodeDataCorruptionError)?
-                        .ok_or(LoroError::DecodeDataCorruptionError)
-                };
-                // Because `ID::to_bytes()` is big-endian `(peer, counter)`, nonnegative IDs sorted
-                // by `(peer, counter)` match the SSTable's byte-lexicographic key order, allowing one
-                // sequential cursor pass instead of N binary searches (even when some peers have counter > 0).
-                if ids.len() >= 64 {
-                    let first_key = ID::new(ids.first().unwrap().peer, 0).to_bytes();
-                    let last_key = ids.last().unwrap().to_bytes();
-                    let mut scan = store
-                        .scan(Bound::Included(&first_key), Bound::Included(&last_key))
-                        .filter(|(k, _)| k.len() == 12);
-                    let mut current = scan.next();
-                    let mut last_le: Option<(Bytes, Bytes)> = None;
-                    for &id in &ids {
-                        let target_key = id.to_bytes();
-                        while current
-                            .as_ref()
-                            .is_some_and(|(k, _)| k.as_ref() <= target_key.as_slice())
-                        {
-                            last_le = current.take();
-                            current = scan.next();
-                        }
-                        let (k, bytes) = last_le
-                            .as_ref()
-                            .ok_or(LoroError::DecodeDataCorruptionError)?;
-                        if ID::from_bytes(k).peer != id.peer {
-                            return Err(LoroError::DecodeDataCorruptionError);
-                        }
-                        record(decode(bytes, id)?);
-                    }
-                } else {
-                    for &id in &ids {
-                        let (_, bytes) = find_block_in_kv(&**store, id)
-                            .ok_or(LoroError::DecodeDataCorruptionError)?;
-                        record(decode(&bytes, id)?);
-                    }
+            const CORRUPT: LoroError = LoroError::DecodeDataCorruptionError;
+            for id in frontiers.iter() {
+                let end = id.counter.checked_add(1).ok_or(CORRUPT)?;
+                if id.counter < 0 || vv.get(&id.peer) != Some(&end) {
+                    return Err(CORRUPT);
                 }
-                return Ok((max_next_lamport, max_timestamp));
             }
-            drop(store);
-
-            for &id in &ids {
-                record(
-                    self.get_lamport_and_timestamp_at(id)
-                        .ok_or(LoroError::DecodeDataCorruptionError)?,
-                );
+            // Big-endian (peer, counter) order keeps peers sharing a normal
+            // block adjacent even with the small one-pass snapshot cache.
+            let mut ends = Vec::with_capacity(vv.len());
+            for (&peer, &end) in vv.iter() {
+                let start = start_vv.get(&peer).copied().unwrap_or(0);
+                if start < 0 || end < start {
+                    return Err(CORRUPT);
+                }
+                if end > start {
+                    ends.push(ID::new(peer, end - 1));
+                } else if end > 0 && frontiers.contains(&ID::new(peer, end - 1)) {
+                    return Err(CORRUPT);
+                }
             }
-            Ok((max_next_lamport, max_timestamp))
+            loro_common::compact_sort::sort_unstable_by_key(&mut ends, |id| id.peer);
+            let mut next_lamport = 0;
+            let mut max_timestamp = Timestamp::default();
+            let store = self.external_kv.lock();
+            for id in ends {
+                // A range iterator also opens the other end of the range.
+                // Seek by index to avoid pulling an unrelated photo into
+                // memory on every peer, or walking every historical block.
+                let (key, bytes) = store.get_le(&id.to_bytes()).ok_or(CORRUPT)?;
+                if key.len() != 12 {
+                    return Err(CORRUPT);
+                }
+                let block = ID::from_bytes(&key);
+                if block.peer != id.peer
+                    || Self::encoded_block_counter_range(&bytes)? != (block.counter, id.counter + 1)
+                {
+                    return Err(CORRUPT);
+                }
+                if frontiers.contains(&id) {
+                    let (lp, ts) = decode_lamport_and_timestamp_at(&bytes, id, None)
+                        .map_err(|_| CORRUPT)?
+                        .ok_or(CORRUPT)?;
+                    next_lamport = next_lamport.max(lp.checked_add(1).ok_or(CORRUPT)?);
+                    max_timestamp = max_timestamp.max(ts);
+                }
+            }
+            Ok((next_lamport, max_timestamp))
         }
 
         /// Flush the cached change to kv_store
@@ -3589,6 +3528,32 @@ mod test {
             .change_store
             .encode_all(oplog.vv(), oplog.dag.frontiers());
         (bytes, end)
+    }
+
+    #[test]
+    fn snapshot_checks_the_retained_end_of_a_non_frontier_peer() {
+        let doc = peer(1);
+        let text = doc.get_text("caption");
+        text.insert_unicode(0, "hi").unwrap();
+        doc.commit_then_renew();
+        doc.set_peer_id(2).unwrap();
+        text.insert_unicode(0, "hi").unwrap();
+        doc.commit_then_renew();
+        let frontiers = doc.oplog_frontiers();
+        assert_eq!(frontiers, Frontiers::from_id(ID::new(2, 1)));
+        let mut vv = doc.oplog_vv();
+        let (bytes, end) = encode_oplog_and_end(&doc);
+        let mut kv = crate::kv_store::MemKvStore::new(Default::default());
+        kv.import_all(bytes).unwrap();
+        for claimed in [end - 1, end + 1] {
+            vv.insert(1, claimed);
+            kv.set(VV_KEY, vv.encode().into());
+            let copy = LoroDoc::new();
+            assert!(matches!(
+                copy.oplog().lock().change_store.import_all(kv.export_all()),
+                Err(LoroError::DecodeDataCorruptionError)
+            ));
+        }
     }
 
     fn kv_only_store_with_truncated_first_block() -> (ChangeStore, Counter) {

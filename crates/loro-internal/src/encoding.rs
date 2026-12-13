@@ -615,6 +615,79 @@ mod paged_snapshot_tests {
         LoroDoc::from_snapshot_source(Arc::new(Bytes::from(bytes)))
     }
 
+    #[derive(Debug)]
+    struct CountedSource {
+        bytes: Vec<u8>,
+        calls: std::sync::atomic::AtomicUsize,
+        total: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::kv_store::SnapshotSource for CountedSource {
+        fn byte_len(&self) -> usize {
+            self.bytes.len()
+        }
+
+        fn read_exact(&self, offset: usize, out: &mut [u8]) {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.calls.fetch_add(1, Relaxed);
+            self.total.fetch_add(out.len(), Relaxed);
+            out.copy_from_slice(&self.bytes[offset..offset + out.len()]);
+        }
+    }
+
+    fn check_paged_open(peers: u64, photo: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let doc = LoroDoc::new_auto_commit();
+        if photo {
+            let mut x = 47u32;
+            let noise = (0..3 * 1024 * 1024)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    x as u8
+                })
+                .collect::<Vec<_>>();
+            doc.set_peer_id(1).unwrap();
+            doc.get_map("album")
+                .insert("photo", LoroValue::Binary(noise.into()))
+                .unwrap();
+            doc.commit_then_renew();
+        }
+        let caption = doc.get_text("caption");
+        for peer in 2..peers + 2 {
+            doc.set_peer_id(peer).unwrap();
+            caption.insert_unicode(0, "hi").unwrap();
+            doc.commit_then_renew();
+        }
+        let source = Arc::new(CountedSource {
+            bytes: doc.export(ExportMode::Snapshot).unwrap(),
+            calls: Default::default(),
+            total: Default::default(),
+        });
+        let copy = LoroDoc::from_snapshot_source(source.clone()).unwrap();
+        let calls = source.calls.load(Relaxed);
+        let total = source.total.load(Relaxed);
+        let size = source.bytes.len();
+        eprintln!("paged open: {peers} peers, {size} bytes, {calls} reads, {total} bytes read");
+        // Allow the envelope and table checksum passes, metadata, and cold block
+        // lookups. Re-reading the first block per peer exceeds both budgets.
+        assert!(calls < 256, "{calls} reads");
+        assert!(total < 5 * size, "{total} bytes read for {size} bytes");
+        assert_eq!(copy.oplog_vv(), doc.oplog_vv());
+        assert_eq!(copy.get_state_deep_value(), doc.get_state_deep_value());
+    }
+
+    #[test]
+    fn paged_open_many_sequential_peers() {
+        check_paged_open(5000, false);
+    }
+
+    #[test]
+    fn paged_open_does_not_reread_large_first_block_for_each_peer() {
+        check_paged_open(50, true);
+    }
+
     #[test]
     fn paged_read_is_pinned_and_sequential_exports_are_independent() {
         let base = LoroDoc::new_auto_commit();
