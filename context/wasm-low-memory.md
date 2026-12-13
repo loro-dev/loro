@@ -100,6 +100,12 @@ disposable. Never transfer a pooled Node buffer or the WASM heap.
 
 ## Document and container reads
 
+`to_json_js_value` chooses the template cache, lazy snapshot, budgeted JSON
+stream or eager snapshot for both kinds of attached reads. `SnapshotRoots`
+keeps a document's sorted roots distinct from an independent container.
+Both `capture_eager` and `SnapshotRoots::capture` return Rust errors so the
+state lock is released before any JS error conversion or materialization.
+
 `InnerStore::snapshot_for_large_read` clones a private KV view, snapshots
 unflushed wrappers and gives the view a 1 MiB block cache. A single-value
 block is consumed directly. Whole-document reads stay on this path even
@@ -133,7 +139,7 @@ can fall back to the normal reader.
 Refresh new, changed and removed overrides and every key written since the
 previous read. `ContainerWrapper::get_state_mut` invalidates its read stamp
 before returning a mutable borrow, including within an uncommitted edit.
-`incremental_snapshot_reader` skips a shallow copy only for a matching
+`SnapshotRead::Incremental` skips a shallow copy only for a matching
 stamp with an existing link and an unchanged KV revision. Its predicate
 only consults Rust data. It must never call JS while holding a state lock.
 The walker borrows decoded maps directly from the immutable overlay.
@@ -266,17 +272,22 @@ common prefix or suffix can still be expensive. The line diff is unchanged.
   its in-memory metadata. Checkout and shallow snapshots still use the
   full index. When the need for the full index is known before replay,
   collect only keys. A wide Lamport window can also force a fallback
-  after the incoming candidates have been collected.
+  after the incoming candidates have been collected. Validate every peer's
+  range before removing any candidate. One result applies to all importing
+  maps and expires at the end of the diff.
 - `MapHistoryCache::resolve_winners` groups reads across all affected
   maps, including the full-index fallback during import. It sorts changed
   winners by peer and Lamport time and fills their original delta tables.
-  This costs one temporary list of map slots, interned keys and entry
-  references. The reader for each peer is dropped before the next peer.
+  The temporary list stores only map slots and history entry references.
+  Each entry names its key in the immutable index. Drop the reader for each
+  peer before the next peer.
   Sorting each map separately would still decode the same blocks repeatedly
   for interleaved writes to many small maps.
 - `ContainerHistoryCache` builds the map, movable-list and tree indexes
-  with `ChangeStore::index_all_changes`. It merges cached and persisted
-  entries in ID order, favoring resident changes. Temporary bodies do not
+  with `ChangeStore::index_all_changes`. It shares `visit_history_blocks`
+  with change counting. This scan merges cached and persisted entries in
+  ID order, favoring resident changes. The callback runs under the external
+  KV and inner locks and must never reenter the store. Temporary bodies do not
   prove that all arena registrations will survive rollback. Keep the
   global unverified-body flag conservative and record corrupt blocks.
 - `ChangeStore::try_iter_change_headers` reads full-history spans one block
@@ -336,6 +347,11 @@ POSIX. The returned constructor implements the subset declared in
 `index.d.cts`. For example, a worker can retain a text handle for each
 open note, commit changes normally, and let the pool evict idle notes.
 Use the [package example](../crates/loro-wasm/README.md#keeping-many-documents-open-in-a-node-worker).
+
+`ResidentDoc._withRaw` protects a synchronous call and all its nested
+callbacks with a counter released in `finally`. Root methods enter the same
+scope through `Root._withHandle`. Never return a promise from these helpers.
+An asynchronous operation would outlive the protection.
 
 `pool.cjs` ranks eligible documents by last use. A document must be attached
 with no open edits and no unresolved updates. Native objects exposed by

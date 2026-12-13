@@ -141,6 +141,13 @@ The nodejs target must load without Node's `require(esm)` support. Convert
 wasm-bindgen snippets to CommonJS during the build and keep the package test's
 `--no-experimental-require-module` smoke check. Other targets retain ESM snippets.
 
+## Node document pool
+
+Keep pooled calls synchronous. Route calls that can run user code through
+`ResidentDoc._withRaw` or `Root._withHandle`. Never park or free the document
+inside a nested call. Publish a replacement record only after a complete write.
+See [Node worker storage](../../context/wasm-low-memory.md#node-worker-storage).
+
 ## `toJSON` Architecture & Invariants
 
 `src/to_json/{mod,budget,walker,js_fallback}.rs` implements `LoroDoc.toJSON()`
@@ -156,8 +163,8 @@ and attached container `toJSON()` (`LoroMap`, `LoroList`, `LoroMovableList`,
   **before** collecting). Drops `DocState` before calling `JSON.parse`.
 - **Two-phase fallback lock invariant (`js_fallback.rs` + `walker.rs`)**: Never
   hold a `DocState` lock while constructing JS values or triggering re-entrant
-  JS/GC work. Separate `collect_*_snapshot` or the low-memory `SnapshotReader`
-  (reads state and drops `DocState` before returning) from `JsValueSink` +
+  JS/GC work. Keep `capture_eager` and `SnapshotRoots::capture` fallible in Rust.
+  Drop the state guard before converting even an error to JS. Only then use `JsValueSink` +
   `SnapshotSource` (builds JS objects iteratively from owned/shared snapshots and
   `ColdPostcard` bytes without touching `DocState`).
 - **Paged reads** in single-threaded WASM may copy bytes under a lock using
