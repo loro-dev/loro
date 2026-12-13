@@ -1,6 +1,6 @@
 # Purging a root container (`delete_root_container`)
 
-Verified against code 2026-12-13 (port of loro-dev/loro#1116).
+Verified against code 2026-12-13 (port of loro-dev/loro#1116, review fixes in #1419).
 
 `LoroDoc::try_delete_root_container` (`crates/loro-internal/src/loro.rs`) empties
 a root and everything nested in it with ordinary deletion ops, and adds the root
@@ -44,12 +44,22 @@ The purge opens the `apply_diff` rollback scope on the transaction it holds
 (`begin_apply_diff_scope_with_txn`), and on failure
 `rollback_transaction_scope` removes its ops while keeping the edits the
 transaction held before; see [apply-diff-atomicity.md](apply-diff-atomicity.md).
-The root is taken out of `deleted_root_containers` again. A container of a type
-this version does not know cannot be emptied (`Handler::clear_with_txn` returns
-`ArgErr`), so a purge that reaches one fails as a whole
-([unknown-containers.md](unknown-containers.md)). If another batch's scope is
-already open on the transaction (another thread inside `apply_diff`), no scope
-is opened and a failure keeps the deletions written so far, as in `apply_diff`.
+Everything that changes the doc happens inside that scope, after the
+transaction (and so writability: a detached doc fails with
+`AutoCommitNotStarted`) is checked: resolving the root materializes a plain
+root's state (`resolve_and_ensure_container`), and the rollback drops it again.
+A failure restores the root's membership in `deleted_root_containers` as it was
+(a root an earlier purge deleted stays deleted).
+
+If another batch's scope is already open on the transaction (another thread
+inside `apply_diff` between two of its ops), the purge returns
+`DuplicatedTransactionError` before changing anything. Its ops would otherwise
+fall into that batch's scope: they could not be rolled back on their own, and
+that batch's own rollback refuses to drop another thread's ops.
+
+A container of a type this version does not know cannot be emptied
+(`Handler::clear_with_txn` returns `ArgErr`), so a purge that reaches one fails
+as a whole ([unknown-containers.md](unknown-containers.md)).
 
 ## Undo and history
 
@@ -63,4 +73,6 @@ is opened and a failure keeps the deletions written so far, as in `apply_diff`.
 ## Tests
 
 `crates/loro/tests/deleted_container_purge.rs`; unwind safety:
-`txn::tests::purge_scope_resets_when_the_purge_panics`.
+`txn::tests::purge_scope_resets_when_the_purge_panics`; scope refusal and
+membership/materialization rollback: `loro::test::purge_is_refused_while_another_rollback_scope_is_open`,
+`failed_purge_restores_deleted_membership_and_materialized_root`.

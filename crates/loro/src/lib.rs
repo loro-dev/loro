@@ -1836,8 +1836,9 @@ impl LoroDoc {
         /// All or nothing: on `Err` the document is as before the call. Errors with
         /// `ArgErr` for a non-root container or a nested container of a type this version
         /// does not know, with `NotFoundError` for a mergeable container the document
-        /// does not have, and with `AutoCommitNotStarted` on a detached document without
-        /// detached editing.
+        /// does not have, with `AutoCommitNotStarted` on a detached document without
+        /// detached editing, and with `DuplicatedTransactionError` while another thread
+        /// is inside `apply_diff` on this document.
         pub fn try_delete_root_container(&self, cid: ContainerID) -> LoroResult<()>;
         /// Set whether to hide empty root containers.
         ///

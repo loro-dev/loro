@@ -700,3 +700,78 @@ fn undo_after_purge_of_unreachable_root() {
     assert_eq!(text.to_string(), "");
     assert!(!contains(&shallow(&doc), SECRET_TEXT));
 }
+
+/// A detached document cannot purge; the refusal must not materialize the root
+/// (review of #1419).
+#[test]
+#[parallel]
+fn detached_purge_of_missing_root_changes_nothing() {
+    let doc = LoroDoc::new();
+    doc.set_hide_empty_root_containers(false);
+    doc.get_text("t").insert(0, "x").unwrap();
+    doc.commit();
+    doc.detach();
+    let before = doc.get_deep_value();
+    let err = doc
+        .try_delete_root_container(ContainerID::new_root("absent", ContainerType::Map))
+        .unwrap_err();
+    assert!(matches!(err, LoroError::AutoCommitNotStarted), "{err:?}");
+    assert_eq!(doc.get_deep_value(), before);
+}
+
+/// Review of #1419: a failing purge that runs while another thread is inside
+/// `apply_diff` must not delete anything, before or after that batch commits.
+#[test]
+#[parallel]
+fn failing_purge_during_concurrent_apply_diff_changes_nothing() {
+    use unknown_container_support::{counter, edited_counter, forge};
+    let src = LoroDoc::new();
+    for i in 0..1000 {
+        src.get_map(format!("x{i}").as_str())
+            .insert("v", i)
+            .unwrap();
+    }
+    src.commit();
+    let batch = src
+        .diff(&loro::Frontiers::default(), &src.oplog_frontiers())
+        .unwrap();
+
+    for _ in 0..20 {
+        let doc = forge(|doc| {
+            let map = doc.get_map("m");
+            map.insert("safe", "kept").unwrap();
+            edited_counter(map.insert_container("u", counter()).unwrap());
+        });
+        let m = doc.get_map("m").id();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let applier = {
+            let doc = doc.clone();
+            let batch = batch.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                doc.apply_diff(batch).unwrap();
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            let err = doc.try_delete_root_container(m.clone()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    LoroError::ArgErr(_) | LoroError::DuplicatedTransactionError
+                ),
+                "{err:?}"
+            );
+        }
+        applier.join().unwrap();
+        doc.commit();
+        assert_eq!(
+            doc.get_map("m").get_deep_value().to_json_value()["safe"],
+            "kept"
+        );
+        assert_eq!(
+            doc.get_map("x999").get_deep_value().to_json_value()["v"],
+            999
+        );
+    }
+}
