@@ -76,11 +76,11 @@ pub fn compress(w: &mut Vec<u8>, data: &[u8], compression_type: CompressionType)
                 // A single independent LZ4 block in a fresh destination.
                 // Leave room for the end mark and the table's checksum.
                 let offset = w.len();
-                let max = lz4_flex::block::get_maximum_output_size(data.len());
+                let max = lz4rip::block::get_maximum_output_size(data.len());
                 w.reserve_exact(4 + max + 8);
                 w.resize(offset + 4 + max, 0);
                 let body = &mut w[offset + 4..];
-                let (len, flag) = match lz4_flex::block::compress_into(data, body) {
+                let (len, flag) = match lz4rip::block::Profile::Ratio.compress_into(data, body) {
                     Ok(n) if n < data.len() => (n, 0),
                     _ => {
                         body[..data.len()].copy_from_slice(data);
@@ -95,9 +95,9 @@ pub fn compress(w: &mut Vec<u8>, data: &[u8], compression_type: CompressionType)
 
             if !data.is_empty() {
                 let first_len = data.len().min(max_block_size);
-                let mut scratch = vec![0u8; lz4_flex::block::get_maximum_output_size(first_len)];
+                let mut scratch = vec![0u8; lz4rip::block::get_maximum_output_size(first_len)];
                 for (index, chunk) in data.chunks(max_block_size).enumerate() {
-                    match lz4_flex::block::compress_into(chunk, &mut scratch) {
+                    match lz4rip::block::Profile::Ratio.compress_into(chunk, &mut scratch) {
                         Ok(comp_len) if comp_len < chunk.len() => {
                             // For a multi-block value, size the destination from
                             // the first compressed block, with room for framing.
@@ -278,7 +278,7 @@ fn read_lz4_ext_len(input: &[u8], p: &mut usize, base: usize, nibble: usize) -> 
 
 /// Compute the exact uncompressed byte length of an LZ4 block by walking its token stream
 /// without allocating or materializing any output bytes. Mirrors every structural check of
-/// `lz4_flex::block::decompress_into` (including rejecting blocks that terminate after a match).
+/// `lz4rip::block::decompress_into` (including rejecting blocks that terminate after a match).
 fn lz4_block_uncompressed_len(
     input: &[u8],
     max_block_size: usize,
@@ -525,7 +525,7 @@ fn try_decompress_independent_lz4_frame_with_limit(
         if block.uncompressed {
             target.copy_from_slice(block.data);
         } else {
-            match lz4_flex::block::decompress_into_with_dict(block.data, target, &[]) {
+            match lz4rip::block::decompress_into(block.data, target) {
                 Ok(written) if written == block.out_len => {}
                 _ => {
                     out.truncate(start);
@@ -676,8 +676,12 @@ fn decompress_lz4_frames_inner(
                 } else {
                     &prev[block_dst - dict_len..block_dst]
                 };
-                let written = lz4_flex::block::decompress_into_with_dict(block, target, dict)
-                    .map_err(|_| err("LZ4 block decompression failed"))?;
+                let written = if dict.is_empty() {
+                    lz4rip::block::decompress_into(block, target)
+                } else {
+                    lz4rip::block::decompress_into_with_dict(block, target, dict)
+                }
+                .map_err(|_| err("LZ4 block decompression failed"))?;
                 if written != block_out_len {
                     return Err(err("LZ4 decoded length mismatch"));
                 }
