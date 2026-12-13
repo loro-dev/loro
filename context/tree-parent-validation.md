@@ -55,7 +55,7 @@ version immediately before the operation. The DAG node supplies the version of
 its dependencies. Setting the author’s exclusive end counter to the operation
 counter includes earlier edits in the same change.
 
-Three ways to answer it, cheapest first:
+Four ways to answer it, cheapest first:
 
 1. A `Create` whose target is its own op id (`is_fresh_create`) under another node
    skips the check only when the node is provably new (`known_new`): absent from
@@ -64,7 +64,16 @@ Three ways to answer it, cheapest first:
    hold a node with that id made by another op, children included
    (`create_reusing_a_legacy_node_id_is_cycle_checked`). Without a usable live state
    such a `Create` gets the full check.
-2. Live state plus overlay (`LiveTreeOverlay`). `LoroDoc::import` passes the
+2. Parents set earlier in the same change (`walk_parents_set_in_change`). A
+   change's ops come after all of its deps in replay order and each earlier op was
+   checked effective, so a parent an earlier op of the change set is current as of
+   the op. Walking up from the proposed parent through those parents to the root or
+   the deleted root proves no cycle, for any target id (legacy ones included);
+   meeting the target proves one. Reaching a node the change did not place leaves
+   the op to the next checks. This keeps a non-empty doc's first tree (no live tree
+   to read) off the history index
+   (`tree_edge_tests::first_tree_in_a_non_empty_doc_is_checked_within_its_change`).
+3. Live state plus overlay (`LiveTreeOverlay`). `LoroDoc::import` passes the
    `DocState` to `validate_op_refs_in_import_scope_with_state` when its frontiers
    equal the oplog's before the import, and an attached `import_batch` passes it in
    `BatchImportGuard::finish` (no snapshot bootstrap). It is used only when its
@@ -84,7 +93,7 @@ Three ways to answer it, cheapest first:
    the change) is still checked. This keeps the common "create a folder and move
    existing nodes into it" change off the history index
    (`tree_edge_tests::sequential_tree_import_checks_cycles_on_live_state`).
-3. Otherwise `TreeOpGroup::checkout` moves the tree's import history cache to that
+4. Otherwise `TreeOpGroup::checkout` moves the tree's import history cache to that
    version through `TreeDiffCalculator::transition_cache`, the same retreat/replay
    that checkout diffs use, and `TreeCacheForDiff::is_ancestor_of` answers. The first
    such check builds the tree op index by parsing the document history (unlike the
