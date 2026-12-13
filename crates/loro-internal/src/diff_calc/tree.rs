@@ -10,8 +10,9 @@ use crate::{
     container::{idx::ContainerIdx, tree::tree_op::TreeOp},
     delta::{TreeDelta, TreeDeltaItem, TreeInternalDiff},
     event::InternalDiff,
-    history_cache::GroupedTreeOpInfo,
+    history_cache::{GroupedTreeOpInfo, TreeOpGroup},
     state::TreeParentId,
+    sync::MutexGuard,
     version::Frontiers,
     OpLog, VersionVector,
 };
@@ -148,21 +149,21 @@ impl TreeDiffCalculator {
             let mut tree_cache = tree_ops.tree().lock();
             tree_cache.init_current_vv(oplog);
             let ops = tree_ops.ops();
-            self.transition_cache(
+            Self::transition_cache(
                 &mut tree_cache,
                 ops,
                 info.from_vv,
-                info.from_frontiers,
+                || self.get_max_lamport_by_frontiers(info.from_frontiers, oplog),
                 oplog,
                 None,
             );
             debug_assert_eq!(&tree_cache.current_vv, info.from_vv);
             let mut diffs = Vec::new();
-            self.transition_cache(
+            Self::transition_cache(
                 &mut tree_cache,
                 ops,
                 info.to_vv,
-                info.to_frontiers,
+                || self.get_max_lamport_by_frontiers(info.to_frontiers, oplog),
                 oplog,
                 Some(&mut diffs),
             );
@@ -181,11 +182,10 @@ impl TreeDiffCalculator {
     /// meet that is not a critical version, and ops concurrent with that meet
     /// can have lower lamports than it. See `context/tree-checkout-window.md`.
     fn transition_cache(
-        &self,
         tree_cache: &mut TreeCacheForDiff,
         ops: &OrderedMap<IdLp, GroupedTreeOpInfo>,
         to: &VersionVector,
-        to_frontiers: &Frontiers,
+        to_max_lamport: impl FnOnce() -> Lamport,
         oplog: &OpLog,
         mut diffs: Option<&mut Vec<TreeDeltaItem>>,
     ) {
@@ -240,9 +240,7 @@ impl TreeDiffCalculator {
         tree_cache.retreated_from(min_lamport);
 
         // `max` keeps the forward range well-formed when `to` only drops ops.
-        let max_lamport = self
-            .get_max_lamport_by_frontiers(to_frontiers, oplog)
-            .max(min_lamport);
+        let max_lamport = to_max_lamport().max(min_lamport);
         // forward, oldest first
         for (idlp, op) in ops.range(IdLp::new(0, min_lamport)..=IdLp::new(PeerID::MAX, max_lamport))
         {
@@ -280,6 +278,28 @@ impl TreeDiffCalculator {
             .map(|id| oplog.get_max_lamport_at(id))
             .max()
             .unwrap_or(Lamport::MAX)
+    }
+}
+
+impl TreeOpGroup {
+    /// Move the shared replay cache to an exact version without producing events.
+    pub(crate) fn checkout(
+        &self,
+        oplog: &OpLog,
+        to: &VersionVector,
+        to_max_lamport: impl FnOnce() -> Lamport,
+    ) -> MutexGuard<'_, TreeCacheForDiff> {
+        let mut tree_cache = self.tree().lock();
+        tree_cache.init_current_vv(oplog);
+        TreeDiffCalculator::transition_cache(
+            &mut tree_cache,
+            self.ops(),
+            to,
+            to_max_lamport,
+            oplog,
+            None,
+        );
+        tree_cache
     }
 }
 
@@ -519,7 +539,10 @@ impl TreeCacheForDiff {
         }
     }
 
-    fn is_ancestor_of(&self, maybe_ancestor: &TreeID, node_id: &TreeParentId) -> bool {
+    pub(crate) fn is_ancestor_of(&self, maybe_ancestor: &TreeID, node_id: &TreeParentId) -> bool {
+        if *node_id == TreeParentId::Node(*maybe_ancestor) {
+            return true;
+        }
         if !self.tree.contains_key(maybe_ancestor) {
             return false;
         }

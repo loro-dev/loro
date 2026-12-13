@@ -1,6 +1,6 @@
 # Tree Parent Validation on Import
 
-Verified against code 2026-11-23 (main `dbe7fc25` plus this change).
+Verified against code 2026-12-13 (main `ad878f98` plus this change).
 
 A tree `Create`/`Move` names its parent as a node id. The import fast path applies
 raw ops with the parent check off (`need_check` is false for `DiffMode::Linear` in
@@ -29,8 +29,8 @@ Two lookups implement it, cheapest first:
 2. By target (`OpLog::is_visible_tree_parent_by_target`), only when (1) fails: every
    `Create`/`Move` on the node in the tree's import cache
    (`ContainerHistoryCache::get_tree`), checked against the op's vv. Building that
-   cache parses the whole history once, so it must stay off the path of valid
-   current-format imports.
+   cache parses the whole history once. The lookup by id avoids scanning its entries
+   for current-format parent references.
 
 It reads only the op's own causal history, never the importing doc's state, so a peer
 that already has a concurrent change creating the parent decides like a peer that
@@ -48,11 +48,42 @@ with another id. The encoding stores such an op as a `Move` (a `Create` is only
 encoded when the target equals the op id), so that node has no op with its id in
 the history, and (1) alone rejected honest children of it.
 
+## Cycles in the author’s version
+
+`OpLog::validate_tree_edge` checks each proposed child-parent edge against the
+version immediately before the operation. The DAG node supplies the version of
+its dependencies. Setting the author’s exclusive end counter to the operation
+counter includes earlier edits in the same change.
+
+Three ways to answer it, cheapest first:
+
+1. A fresh `Create` (its target is its own op id, `is_fresh_create`) under another
+   node cannot close a cycle: the node had no descendants before the op.
+2. When that version equals the live `DocState` version (`LoroDoc` passes the state
+   to `validate_op_refs_in_import_scope_with_state` when its frontiers equal the
+   oplog's before the import), `TreeState::is_ancestor_of_checked` walks the live
+   tree in `O(depth)`. In practice this is the first op of a change that extends the
+   doc's own head.
+3. Otherwise `TreeOpGroup::checkout` moves the tree's import history cache to that
+   version through `TreeDiffCalculator::transition_cache`, the same retreat/replay
+   that checkout diffs use, and `TreeCacheForDiff::is_ancestor_of` answers. The first
+   such check builds the tree op index by parsing the document history (unlike the
+   parent lookup by id). Later checks reuse it. A rejected import frees it with the
+   rest of the history cache (`finish_rollback_tail`).
+
+The cache includes the shallow-root tree state and applies concurrent moves in the
+same order as a checkout. A placement under the target itself or one of its
+descendants returns a decode error before any document state or events are applied,
+and the import rolls back. Opposing moves on different branches can each be valid in
+their own version; the merge still resolves them by the existing replay order.
+`TreeCacheForDiff::is_ancestor_of` treats a node as its own ancestor even before it
+exists, so a replayed self-parent op from an older build is never effective.
+
 ## Where
 
 - `OpLog::insert_new_change` records a `TreeParentRef` for each such op into the open
   `ImportRollback` (not for local commits). A parent created earlier in the same change
-  by an op that has its id needs no lookup.
+  needs no existence lookup. A create or move naming a node still needs a cycle check.
 - `OpLog::validate_tree_parent_refs_in_import_scope` runs with the other op reference
   checks (`validate_op_refs_in_import_scope`), before any state is applied, so it covers
   the same paths as the movable-list and style-end checks: attached and detached
@@ -74,9 +105,10 @@ the history, and (1) alone rejected honest children of it.
   known"), since the arena only links metadata containers created by `Create` ops
   (`InnerContent::visit_created_children`) or by the op with the container's id
   (`creator_resolver`). Linking them for such `Move`s is a follow-up.
-- A `Move` that closes a cycle is not checked here.
 
 ## Tests
 
-- `crates/loro/tests/tree_parent_invalid_ops.rs`.
+- `crates/loro/tests/tree_parent_invalid_ops.rs` (the same-change reparent and cycle
+  pair, concurrent opposing moves, the live-state and history-cache paths).
+- `oplog.rs` `tree_edge_tests`: one proposed edge checked at two positions in one change.
 - `crates/loro-wasm/tests/tree_parent_invalid_ops.test.ts`.

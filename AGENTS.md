@@ -76,7 +76,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   [context/movable-list-op-validation.md](context/movable-list-op-validation.md).
 - Tree `Create`/`Move` parent and `Delete` target validation on import (the op's
   causal history, lookup by id then by target, why a fast-path orphan crashed
-  event conversion):
+  event conversion, and rejecting a placement that closes a cycle in the author's
+  tree):
   [context/tree-parent-validation.md](context/tree-parent-validation.md).
 - Shallow-snapshot dead-style redaction (null-only, both-expand exclusion,
   root-whitelisted latest state):
