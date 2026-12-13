@@ -148,6 +148,61 @@ describe("local insert styles (#1240)", () => {
     ]);
   });
 
+  test("several corrective marks each cover exactly the new text", () => {
+    // Per key, the newer mark ends between `b` and `c` while the older one
+    // covers both, so every key needs an unmark over the new text. Each mark
+    // adds anchors; the next one must still cover exactly the new text.
+    for (const [prefix, typed] of [
+      ["", "X"],
+      ["😀", "s"],
+      ["", "XYZ"],
+      ["😀", "😀t"],
+    ] as const) {
+      const doc = docWith(1, { a: "none", b: "none" });
+      const t = doc.getText("t");
+      t.insert(0, `${prefix}abcd`);
+      doc.commit();
+      const n = prefix.length;
+      for (const key of ["a", "b"]) {
+        t.mark({ start: n, end: n + 4 }, key, 1);
+        t.mark({ start: n, end: n + 2 }, key, 2);
+      }
+      doc.commit();
+      t.insert(n + 2, typed);
+      doc.commit();
+      const expected = [
+        ...(prefix === "" ? [] : [{ insert: prefix }]),
+        { insert: "ab", attributes: { a: 2, b: 2 } },
+        { insert: typed },
+        { insert: "cd", attributes: { a: 1, b: 1 } },
+      ];
+      expect(t.toDelta()).toEqual(expected);
+      const replica = docWith(2, { a: "none", b: "none" });
+      replica.import(doc.export({ mode: "snapshot" }));
+      expect(replica.getText("t").toDelta()).toEqual(expected);
+    }
+  });
+
+  test("corrective mark and unmark together cover exactly the new text", () => {
+    // `s` expands before, so the new text takes `c`'s sup 1 while link
+    // (expand none) must be dropped: one mark and one unmark.
+    const doc = docWith(1, { link: "none", sup: "before" });
+    const t = doc.getText("t");
+    t.insert(0, "abcd");
+    doc.commit();
+    t.mark({ start: 0, end: 4 }, "link", 1);
+    t.mark({ start: 0, end: 2 }, "link", 2);
+    t.mark({ start: 2, end: 4 }, "sup", 1);
+    doc.commit();
+    t.insert(2, "XY");
+    doc.commit();
+    expect(t.toDelta()).toEqual([
+      { insert: "ab", attributes: { link: 2 } },
+      { insert: "XY", attributes: { sup: 1 } },
+      { insert: "cd", attributes: { link: 1, sup: 1 } },
+    ]);
+  });
+
   test("typed text takes what its displayed neighbours imply (random)", () => {
     const styles: [string, Expand][] = [
       ["b", "after"],

@@ -297,6 +297,67 @@ fn insert_after_shadowing_winner_ends_sees_the_older_style() -> LoroResult<()> {
     Ok(())
 }
 
+/// Several keys need a corrective mark. Each mark adds anchors, so every
+/// fix must still cover exactly the new text (multi-character and astral
+/// text included), and a replica must render the same.
+#[test]
+fn several_corrective_marks_each_cover_exactly_the_new_text() -> LoroResult<()> {
+    for (prefix, typed) in [("", "X"), ("😀", "s"), ("", "XYZ"), ("😀", "😀t")] {
+        let doc = doc_with(1, &[("a", ExpandType::None), ("b", ExpandType::None)]);
+        let t = doc.get_text("t");
+        t.insert(0, &format!("{prefix}abcd"))?;
+        doc.commit();
+        let n = prefix.chars().count();
+        for key in ["a", "b"] {
+            t.mark(n..n + 4, key, 1)?;
+            t.mark(n..n + 2, key, 2)?;
+        }
+        doc.commit();
+        t.insert(n + 2, typed)?;
+        doc.commit();
+        let mut expected = Vec::new();
+        if !prefix.is_empty() {
+            expected.push(json!({ "insert": prefix }));
+        }
+        expected.push(json!({ "insert": "ab", "attributes": { "a": 2, "b": 2 } }));
+        expected.push(json!({ "insert": typed }));
+        expected.push(json!({ "insert": "cd", "attributes": { "a": 1, "b": 1 } }));
+        let expected = Value::Array(expected);
+        assert_eq!(delta(&doc), expected, "{prefix:?} {typed:?}");
+        let replica = doc_with(2, &[("a", ExpandType::None), ("b", ExpandType::None)]);
+        replica.import(&doc.export(ExportMode::Snapshot)?)?;
+        assert_eq!(delta(&replica), expected, "{prefix:?} {typed:?}");
+    }
+    Ok(())
+}
+
+/// One key needs a mark and another an unmark over the same new text.
+#[test]
+fn corrective_mark_and_unmark_together_cover_exactly_the_new_text() -> LoroResult<()> {
+    let doc = doc_with(
+        1,
+        &[("link", ExpandType::None), ("sup", ExpandType::Before)],
+    );
+    let t = doc.get_text("t");
+    t.insert(0, "abcd")?;
+    doc.commit();
+    t.mark(0..4, "link", 1)?;
+    t.mark(0..2, "link", 2)?;
+    t.mark(2..4, "sup", 1)?;
+    doc.commit();
+    t.insert(2, "XY")?;
+    doc.commit();
+    assert_eq!(
+        delta(&doc),
+        json!([
+            { "insert": "ab", "attributes": { "link": 2 } },
+            { "insert": "XY", "attributes": { "sup": 1 } },
+            { "insert": "cd", "attributes": { "link": 1, "sup": 1 } },
+        ])
+    );
+    Ok(())
+}
+
 /// The attributes of each displayed character.
 fn per_char_attributes(doc: &LoroDoc) -> Vec<serde_json::Map<String, Value>> {
     let mut ans = Vec::new();

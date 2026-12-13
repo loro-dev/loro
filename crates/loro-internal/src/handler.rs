@@ -2041,12 +2041,34 @@ impl TextHandler {
                     BytesSlice::from_bytes(s.as_bytes()),
                     IdFull::NONE_ID,
                 );
-                if !s.is_empty() {
+                if !s.is_empty() && !style_fixes.is_empty() {
                     // See `insert_with_txn_and_attr` (loro-dev/loro#1240).
-                    let entity_len = s.chars().count();
+                    // Each mark adds anchors, so every fix resolves its
+                    // entity range again from the caller's position.
+                    let (unicode_len, utf16_len) = text_units(s);
+                    let len = match pos_type {
+                        PosType::Bytes => s.len(),
+                        PosType::Unicode => unicode_len,
+                        PosType::Utf16 => utf16_len,
+                        PosType::Event => event_len(s),
+                        PosType::Entity => unreachable!("entity inserts get no style fixes"),
+                    };
                     for fix in style_fixes {
+                        let is_delete = fix.value.is_null();
+                        let Some(range) = Self::prepare_mark_params(
+                            &mut t.value,
+                            &fix.key,
+                            &fix.value,
+                            pos,
+                            pos + len,
+                            pos_type,
+                            is_delete,
+                        )?
+                        else {
+                            continue;
+                        };
                         t.value.mark_with_entity_index(
-                            index..index + entity_len,
+                            range.entity,
                             Arc::new(StyleOp {
                                 lamport: 0,
                                 peer: 0,
@@ -2286,6 +2308,8 @@ impl TextHandler {
                 PosType::Event => event_len,
                 PosType::Entity => unreachable!("entity inserts get no style fixes"),
             };
+            // Each mark adds anchors, so every fix resolves its entity range
+            // again from `pos` (`prepare_mark_params`).
             for fix in style_fixes {
                 self.mark_with_txn_and_flag(
                     txn,

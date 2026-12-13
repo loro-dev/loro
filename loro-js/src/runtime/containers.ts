@@ -1449,10 +1449,13 @@ export class LoroText extends LoroContainer {
     this.#insertAtEntity(entity, text);
     if (fixes.length === 0) return;
     // No position among the anchors gives the text the styles its displayed
-    // neighbors imply; Rust's `insert_with_txn_and_attr` marks it.
-    const start = this.#insertPosition(pos);
-    const end = this.#insertPosition(pos + text.length);
+    // neighbors imply; Rust's `insert_with_txn_and_attr` marks it. Each mark
+    // adds anchors, so every fix resolves its entity range again from the
+    // UTF-16 range, and skips a mark that changes nothing, as `mark` does.
     for (const fix of fixes) {
+      const start = this.#insertPosition(pos);
+      const end = this.#insertPosition(pos + text.length);
+      if (this.#markIsRedundant(start, end, fix.key, fix.value)) continue;
       if (this._doc === undefined) {
         this.#markDetached(start, end, fix.key, fix.value, fix.info);
       } else {

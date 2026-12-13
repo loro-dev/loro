@@ -77,7 +77,10 @@ unlucky order, e.g. `bold` start before `sup` start where only `sup` is
 wanted), it takes the gap with the fewest wrong keys and returns
 `InsertStyleFix`es: after the insert op, the handler writes a mark (the
 desired op's value and expand flag) or an unmark (the wrong op's flag,
-`to_delete`) over exactly the new text (`mark_with_txn_and_flag`). An insert
+`to_delete`) over exactly the new text (`mark_with_txn_and_flag`). Each
+mark adds two anchors, so every fix resolves its entity range again from the
+caller's position and length (`prepare_mark_params`, which also skips a mark
+that changes nothing); a range computed once goes stale after the first fix. An insert
 with attributes (`apply_delta`) sets every key itself and writes no fixes.
 `PosType::Entity` names one exact position and keeps the legacy rule.
 
