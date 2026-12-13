@@ -22,14 +22,21 @@ pub(crate) struct EncodedContainer {
 impl EncodedContainer {
     pub fn as_container_id(&self, arenas: &dyn ValueDecodedArenasTrait) -> LoroResult<ContainerID> {
         if self.is_root {
+            let name = arenas
+                .keys()
+                .get(self.key_idx_or_counter as usize)
+                .ok_or(LoroError::DecodeDataCorruptionError)?
+                .clone();
+            if !loro_common::is_valid_wire_root_container_name(&name) {
+                return Err(LoroError::DecodeError(
+                    "Invalid root container name, it should not be empty or contain '/' or '\\0'"
+                        .into(),
+                ));
+            }
             Ok(ContainerID::Root {
                 container_type: ContainerType::try_from_u8(self.kind)
                     .unwrap_or(ContainerType::Unknown(self.kind)),
-                name: arenas
-                    .keys()
-                    .get(self.key_idx_or_counter as usize)
-                    .ok_or(LoroError::DecodeDataCorruptionError)?
-                    .clone(),
+                name,
             })
         } else {
             Ok(ContainerID::Normal {

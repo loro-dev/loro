@@ -242,6 +242,11 @@ impl<T> LoroMutex<T> {
     }
 
     #[inline]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.lock.is_poisoned()
+    }
+
+    #[inline]
     fn mark_stats_dirty(&self) {
         if let Some(dirty) = self.stats_dirty.get() {
             dirty.mark();

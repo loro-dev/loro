@@ -514,11 +514,19 @@ fn push_mergeable_parent(out: &mut String, parent: &ContainerID) {
     }
 }
 
+/// Return whether the given name is a valid wire-level root container name.
+///
+/// Unlike [`check_root_container_name`], this allows the reserved mergeable container
+/// namespace prefix (`MERGEABLE_NAMESPACE_PREFIX`), because mergeable containers are
+/// encoded as `ContainerID::Root` on the wire.
+#[inline]
+pub fn is_valid_wire_root_container_name(name: &str) -> bool {
+    !name.is_empty() && !name.bytes().any(|b| b == b'/' || b == 0)
+}
+
 /// Return whether the given name is a valid root container name.
 pub fn check_root_container_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with(MERGEABLE_NAMESPACE_PREFIX)
-        && name.char_indices().all(|(_, x)| x != '/' && x != '\0')
+    is_valid_wire_root_container_name(name) && !name.starts_with(MERGEABLE_NAMESPACE_PREFIX)
 }
 
 /// Binary marker stored in a parent map slot to activate a mergeable child.
@@ -745,7 +753,7 @@ pub struct IdFull {
 /// - Normal Container: `<counter>@<client>:<type>`
 ///
 /// Note: It will be encoded into binary format, so the order of its fields should not be changed.
-#[derive(Hash, PartialEq, Eq, Clone, Serialize, Deserialize, EnumAsInner)]
+#[derive(Hash, PartialEq, Eq, Clone, Serialize, EnumAsInner)]
 pub enum ContainerID {
     /// Root container does not need an op to create. It can be created implicitly.
     Root {
@@ -757,6 +765,49 @@ pub enum ContainerID {
         counter: Counter,
         container_type: ContainerType,
     },
+}
+
+impl<'de> Deserialize<'de> for ContainerID {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "ContainerID")]
+        enum RawContainerID {
+            Root {
+                name: InternalString,
+                container_type: ContainerType,
+            },
+            Normal {
+                peer: PeerID,
+                counter: Counter,
+                container_type: ContainerType,
+            },
+        }
+        match RawContainerID::deserialize(deserializer)? {
+            RawContainerID::Root {
+                name,
+                container_type,
+            } => {
+                if !is_valid_wire_root_container_name(&name) {
+                    return Err(serde::de::Error::custom(
+                        "Invalid root container name, it should not be empty or contain '/' or '\\0'",
+                    ));
+                }
+                Ok(ContainerID::Root {
+                    name,
+                    container_type,
+                })
+            }
+            RawContainerID::Normal {
+                peer,
+                counter,
+                container_type,
+            } => Ok(ContainerID::Normal {
+                peer,
+                counter,
+                container_type,
+            }),
+        }
+    }
 }
 
 impl ContainerID {
@@ -820,6 +871,12 @@ impl ContainerID {
             }
 
             let name = std::str::from_utf8(&reader[..name_len]).map_err(|_| decode_err())?;
+            if !is_valid_wire_root_container_name(name) {
+                return Err(LoroError::DecodeError(
+                    "Invalid root container name, it should not be empty or contain '/' or '\\0'"
+                        .into(),
+                ));
+            }
             Ok(Self::Root {
                 name: InternalString::from(name),
                 container_type,
@@ -1071,6 +1128,9 @@ mod container {
                 }
                 let kind = ContainerType::try_from(&s[split + 1..]).map_err(|_| ())?;
                 let name = &s[..split];
+                if !is_valid_wire_root_container_name(name) {
+                    return Err(());
+                }
                 Ok(ContainerID::Root {
                     name: name.into(),
                     container_type: kind,
@@ -1629,6 +1689,38 @@ mod test {
         let mut root_bytes = root.to_bytes();
         root_bytes.push(0);
         assert!(ContainerID::try_from_bytes(&root_bytes).is_err());
+    }
+
+    #[test]
+    fn container_id_decoders_reject_invalid_root_names() {
+        for bad_name in ["", "a/b", "a\0b", "/", "\0"] {
+            let bad = ContainerID::Root {
+                name: bad_name.into(),
+                container_type: ContainerType::Map,
+            };
+            let bytes = bad.to_bytes();
+            assert!(
+                matches!(
+                    ContainerID::try_from_bytes(&bytes),
+                    Err(crate::LoroError::DecodeError(_))
+                ),
+                "try_from_bytes should reject {bad_name:?}"
+            );
+
+            let s = format!("cid:root-{bad_name}:Map");
+            assert!(
+                ContainerID::try_from(s.as_str()).is_err(),
+                "TryFrom<&str> should reject {bad_name:?}"
+            );
+        }
+
+        // Valid mergeable root IDs must still decode cleanly.
+        let parent = ContainerID::new_root("state", ContainerType::Map);
+        let mergeable = ContainerID::new_mergeable(&parent, "a/b\0c", ContainerType::Map);
+        let bytes = mergeable.to_bytes();
+        assert_eq!(ContainerID::try_from_bytes(&bytes).unwrap(), mergeable);
+        let s = mergeable.to_string();
+        assert_eq!(ContainerID::try_from(s.as_str()).unwrap(), mergeable);
     }
 
     #[test]

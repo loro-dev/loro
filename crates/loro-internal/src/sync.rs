@@ -91,6 +91,17 @@ impl<T: ?Sized> Mutex<T> {
     pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         self.inner.try_lock().ok()
     }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        #[cfg(loom)]
+        {
+            false
+        }
+        #[cfg(not(loom))]
+        {
+            self.inner.is_poisoned()
+        }
+    }
 }
 
 impl<T: Default> Default for Mutex<T> {
