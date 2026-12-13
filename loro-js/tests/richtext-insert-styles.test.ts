@@ -285,11 +285,48 @@ describe("local insert styles (#1240)", () => {
     }
   });
 
+  test("a style start without its end covers nothing (forkAt an op-level version)", () => {
+    // Rust's `unclosed_style_start_does_not_cover_insert_gaps`: the fork holds
+    // the unmark's start (op 8) but not its end, so `cd` keeps link 1 and `X`
+    // typed between `b` (link 2) and `c` (link 1) is not linked.
+    const doc = docWith(1, { l: "none" });
+    const t = doc.getText("t");
+    t.insert(0, "abcd");
+    t.mark({ start: 0, end: 4 }, "l", 1);
+    t.mark({ start: 0, end: 2 }, "l", 2);
+    doc.commit();
+    t.unmark({ start: 2, end: 4 }, "l");
+    doc.commit();
+    const fork = doc.forkAt([{ peer: "1", counter: 8 }]);
+    fork.setPeerId(3);
+    fork.configTextStyle({ l: { expand: "none" } });
+    expect(fork.getText("t").toDelta()).toEqual([
+      { insert: "ab", attributes: { l: 2 } },
+      { insert: "cd", attributes: { l: 1 } },
+    ]);
+    fork.getText("t").insert(2, "X");
+    fork.commit();
+    expect(fork.getText("t").toDelta()).toEqual([
+      { insert: "ab", attributes: { l: 2 } },
+      { insert: "X" },
+      { insert: "cd", attributes: { l: 1 } },
+    ]);
+    // Once the unmark's end arrives, the fork converges with the source.
+    fork.import(doc.export({ mode: "update", from: fork.oplogVersion() }));
+    doc.import(fork.export({ mode: "update", from: doc.oplogVersion() }));
+    expect(fork.getText("t").toDelta()).toEqual(doc.getText("t").toDelta());
+    expect(doc.getText("t").toDelta()).toEqual([
+      { insert: "ab", attributes: { l: 2 } },
+      { insert: "Xcd" },
+    ]);
+  });
+
   test("typing next to many anchors is not quadratic in their number", () => {
     // Many marks of one key on `a` leave that many end anchors after it.
     // Typing there resolved every gap's whole cover, which made one
-    // keystroke quadratic in the number of anchors (4x the marks took ~16x
-    // the time).
+    // keystroke quadratic in the number of anchors. 8x the marks: linear
+    // work (inserted text inherits every covering style) takes ~8x the time,
+    // quadratic ~64x.
     const typingMs = (expand: Expand, marks: number, after: string): number => {
       const doc = docWith(1, { k: expand });
       const t = doc.getText("t");
@@ -311,10 +348,10 @@ describe("local insert styles (#1240)", () => {
       ["none", "b"],
       ["before", "b"],
     ] as const) {
-      const small = typingMs(expand, 300, after);
+      const small = typingMs(expand, 150, after);
       const large = typingMs(expand, 1_200, after);
       // `expand` and `after` name the failing case.
-      expect({ expand, after, fast: large / Math.max(small, 0.05) < 8 }).toEqual({
+      expect({ expand, after, fast: large / Math.max(small, 0.05) < 24 }).toEqual({
         expand,
         after,
         fast: true,

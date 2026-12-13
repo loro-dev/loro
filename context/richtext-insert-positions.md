@@ -85,7 +85,9 @@ legacy pick below (ties go left).
 - A start anchor whose end is not in this version (op-level frontiers,
   loro-dev/loro#1165; `StyleRangeMap::unclosed_start_leaf`) adds nothing to
   the cover: the style applies to nothing yet. It still counts as an entity
-  position.
+  position. loro.js checks that the end anchor (`counter + 1`) is in the
+  sequence, since `forkAt` an op-level version rebuilds history with no
+  `_styleVersion` to filter by.
 - A gap between the start and end anchor of one style that both lie in the
   run is never chosen. Such a style covers no displayed character; typing into
   it would revive it, and a shallow snapshot may have redacted its value

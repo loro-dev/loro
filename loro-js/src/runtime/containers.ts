@@ -2227,6 +2227,9 @@ export class LoroText extends LoroContainer {
     let legacy = anchors.findIndex(anchorStaysAfterInsert);
     if (legacy < 0) legacy = n;
     const idOf = (style: TextStyle) => `${style.startId.peer}:${style.startId.counter}`;
+    const hasEnd = (style: TextStyle) =>
+      sequence.findById({ peer: style.startId.peer, counter: style.startId.counter + 1 })
+        ?.anchor?.isEnd === true;
 
     // A gap between the start and end anchor of one style that both lie in
     // the run is never chosen: that style covers no displayed character, and
@@ -2296,6 +2299,10 @@ export class LoroText extends LoroContainer {
       const cross = (anchor: TextAnchor) => {
         const { style, isEnd } = anchor;
         if (!applies(style)) return;
+        // A start whose end is not in this document (a fork at an op-level
+        // version, loro-dev/loro#1165) applies to nothing; it still counts as
+        // an entity position.
+        if (!isEnd && !hasEnd(style)) return;
         const id = idOf(style);
         if (!isEnd) {
           let heap = started.get(style.key);
