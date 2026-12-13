@@ -1,8 +1,6 @@
 # LZ4 frames in current Loro snapshots
 
-Verified against code 2026-07-17 at commit
-`fd5a1fdab79142302f0c0fbceb8807128ec6d9cd` and locked dependency
-`lz4_flex 0.11.5`.
+Verified against code 2026-12-13 and locked dependency `lz4rip 0.12.20`.
 
 LZ4 is used only for individual SSTable block bodies inside mode-3 snapshot
 sections. Mode-4 FastUpdates change blocks are never LZ4-compressed. The
@@ -45,18 +43,19 @@ Equality keeps LZ4. After this choice, Loro appends
 outside the LZ4 frame and must be removed before passing the frame to an LZ4
 decoder.
 
-Compression enum, `FrameEncoder::new`, and `FrameDecoder::new`:
-[`compress.rs`](../crates/kv-store/src/compress.rs#L7-L69).
+Compression enum, `compress`, and `decompress`:
+[`compress.rs`](../crates/kv-store/src/compress.rs#L5-L172).
 Normal/large fallback and outer checksum:
-[`block.rs`](../crates/kv-store/src/block.rs#L25-L116).
+[`block.rs::compress_and_append_checksum`](../crates/kv-store/src/block.rs#L32-L49).
 Outer checksum verification:
-[`SSTable::check_block_checksum`](../crates/kv-store/src/sstable.rs#L489-L518).
+[`SSTable::check_block_checksum`](../crates/kv-store/src/sstable.rs#L1522-L1538).
 
 ## 2. Canonical frame profile written by Loro
 
-Loro calls `lz4_flex::frame::FrameEncoder::new`, performs one `write_all` with
-the whole candidate body, and calls `finish`. With lz4_flex 0.11.5 defaults,
-the resulting frame uses:
+Loro writes the frame itself in `compress.rs::compress`: the frame header,
+the candidate body as data blocks of at most the block maximum, each
+compressed with `lz4rip::block::Profile::Ratio`, and the end mark. The
+resulting frame uses:
 
 | Frame property | Canonical value |
 |---|---|
@@ -67,31 +66,30 @@ the resulting frame uses:
 | LZ4 block checksum | absent |
 | LZ4 content checksum | absent |
 | legacy format | false |
-| block maximum | Auto, resolved from the single write length |
+| block maximum | chosen from the candidate body length |
 
 Therefore canonical `FLG` is always `0x60`: version bits `01`, independent
 blocks set, and every optional flag clear.
 
-Auto resolves the BD byte from the input length used to open the frame:
+`select_block_size` picks the BD byte from the candidate body length:
 
 | Candidate raw length | Max LZ4 data-block size | BD |
 |---:|---:|---:|
 | `<= 64 KiB` | 64 KiB | `0x40` |
 | `64 KiB < len <= 256 KiB` | 256 KiB | `0x50` |
-| `> 256 KiB` | 4 MiB | `0x70` |
+| `256 KiB < len <= 1 MiB` | 1 MiB | `0x60` |
+| `> 1 MiB` | 4 MiB | `0x70` |
 
-Auto does not choose the 1 MiB code `0x60`. Inputs above 4 MiB are split into
-multiple independent data blocks of at most 4 MiB.
+Inputs above 4 MiB are split into multiple independent data blocks of at most
+4 MiB. Older versions, which wrote frames with lz4_flex's `FrameEncoder`, used
+`0x70` for every input above 256 KiB and never `0x60`. Readers accept both.
 
-Dependency pin:
-[`Cargo.lock`](../Cargo.lock#L1938-L1944).
-The crate archive's `.cargo_vcs_info.json` pins source revision
-`4c4ba15a4ce3ba3f0125177a0e4bba39f3d3a1e7`.
-Locked dependency source symbols:
-`lz4_flex-0.11.5/src/frame/header.rs::{BlockSize::from_buf_length,
-FrameInfo::default, FrameInfo::write}` and
-`src/frame/compress.rs::{FrameEncoder::new, begin_frame, Write::write,
-write_block, end_frame}`.
+Writer:
+[`compress.rs::{select_block_size, compress}`](../crates/kv-store/src/compress.rs#L42-L131).
+Block compressor pin:
+[`Cargo.lock`](../Cargo.lock#L2034-L2067).
+The `lz4rip` crate archive's `.cargo_vcs_info.json` pins source revision
+`5cf8526ee6e94cc8edc54bdc52ce321c35e04419`.
 
 ## 3. Exact frame grammar
 
@@ -137,12 +135,12 @@ common 64 KiB header is therefore:
 This seed is zero and the stored value is one byte. It must not be confused
 with Loro's four-byte SSTable checksum using seed `0x4f524f4c`.
 
-Locked source:
-`lz4_flex-0.11.5/src/frame/header.rs::FrameInfo::{write,read}`.
+Source: `compress.rs::compress` (write) and
+`compress.rs::parse_lz4_frame_header` (read).
 
 ### 3.2 Compressed versus raw LZ4 data blocks
 
-For each frame data block, lz4_flex first attempts raw LZ4 block compression.
+For each frame data block, Loro first attempts raw LZ4 block compression.
 It writes compressed data only when:
 
 ```text
@@ -154,8 +152,7 @@ choice is inside an LZ4 frame and is independent of Loro's outer whole-frame
 fallback in section 1. A frame can therefore contain a mixture of compressed
 and raw LZ4 data blocks and still have SSTable compression type 1.
 
-Locked source:
-`lz4_flex-0.11.5/src/frame/compress.rs::FrameEncoder::write_block`.
+Source: `compress.rs::compress`.
 
 ## 4. Raw LZ4 block payload
 
@@ -193,7 +190,7 @@ must reject a zero offset, an offset beyond the available prefix for an
 independent block, truncated extension/literal/offset bytes, integer overflow,
 or output beyond the BD maximum.
 
-The canonical lz4_flex compressor follows the LZ4 terminal restrictions:
+lz4rip's compressor follows the LZ4 terminal restrictions:
 
 - the last sequence contains literals only;
 - the last five uncompressed bytes are literals; and
@@ -203,15 +200,16 @@ Consequently an independent block shorter than 13 bytes cannot be emitted in
 compressed form. It is stored as a raw LZ4 data block, after which Loro may
 still discard the entire frame because of whole-frame overhead.
 
-Locked dependency source:
-`lz4_flex-0.11.5/src/block/{mod.rs,compress.rs,decompress.rs}`, specifically
-`MFLIMIT`, `LAST_LITERALS`, `handle_last_literals`, `read_integer_ptr`, and
-`decompress_internal`.
+Locked dependency source: `lz4rip-core-0.7.2/src/lib.rs::{MFLIMIT,
+LAST_LITERALS}`, `lz4rip-encode-0.10.27/src/compress.rs::handle_last_literals`
+and `lz4rip-decode-0.11.8/src/decompress.rs::{read_integer,
+decompress_internal}`. Loro's reader also walks each block before decoding
+it (`compress.rs::lz4_block_uncompressed_len`).
 
 ## 5. Decoder validation
 
 A decoder for canonical Loro output can require the profile in section 2. A
-decoder intentionally matching the current `FrameDecoder` may accept a wider
+decoder intentionally matching Loro's current reader may accept a wider
 standard LZ4 frame, but that broader input support is not a writer rule.
 
 For a canonical Loro SSTable block:
@@ -230,47 +228,40 @@ For a canonical Loro SSTable block:
 7. Apply the normal- or large-SSTable-block validation from encoding.md to the
    decompressed bytes.
 
-The locked `FrameDecoder` parses optional content size and validates per-block
-checksums while reading each block. Only when it reaches a valid end mark does
-it compare the content size and validate an optional content checksum. It also
-supports linked blocks and rejects dictionary IDs. The early-EOF paths below
-bypass those end-mark content-size and content-checksum checks. These paths
-matter only if an implementation deliberately accepts non-canonical frames.
+Loro decodes frames itself (`compress.rs::decompress_slice`). A single frame
+with independent blocks and no LZ4 checksums, the canonical profile, takes a
+fast path that validates the whole frame and sizes the output before
+decoding. Other frames (linked blocks, block or content checksums, skippable
+frames, more than one frame) take the general reader, which verifies block
+checksums, and at each end mark the content size and content checksum.
+Both reject dictionary IDs. Compressed data blocks are decoded with
+`lz4rip::block::decompress_into`, or `decompress_into_with_dict` with the
+preceding output for linked blocks.
 
-The current dependency reader is wider in the following observable ways:
+The current reader is wider in the following observable ways:
 
-- it accepts legacy magic `0x184c2102` and selects the legacy 8 MiB block
-  profile;
-- an empty stored body is accepted as empty decompressed output. For a slice
-  input of exactly four bytes, all byte values are also accepted as empty
-  output: a non-legacy value reaches EOF while fetching the descriptor before
-  magic validation, while legacy magic is accepted and then reaches EOF before
-  a block;
-- if reading the next four-byte block-info word returns `UnexpectedEof`, it
-  returns decoder EOF. Consequently, after a complete data block it accepts a
-  missing `u32le(0)` end mark, and it also swallows a one- to three-byte partial
-  block-info tail; and
-- any successfully decoded data block that produces zero bytes makes
-  `Read::read` report EOF immediately, so Loro accepts the output and ignores
-  any remaining frame bytes. Examples include uncompressed block-info
-  `0x80000000`, and a compressed block of length one whose sole token is
-  `00..0f`; and
-- after a valid end mark it clears the current frame and returns EOF. Loro's
-  `io::copy` stops at that first EOF and performs no remaining-input check, so
-  arbitrary trailing bytes or a concatenated second frame are ignored.
+- a data block that decodes to zero bytes does not end decoding. Examples
+  include uncompressed block-info `0x80000000`, and a compressed block of
+  length one whose sole token is `00..0f`; and
+- after a valid end mark it reads on: a concatenated second frame is decoded
+  and appended to the output, and skippable frames before or after a frame
+  are skipped.
+
+It rejects an empty body, a body shorter than a frame header (including any
+four-byte body), legacy magic `0x184c2102`, a missing end mark, a one- to
+three-byte partial block-info tail, and trailing bytes after the end mark
+that do not start a frame. lz4_flex 0.11.5's `FrameDecoder`, the reader of
+older versions, accepted all of these. Loro only ever wrote canonical
+frames, so stored data reads the same.
 
 These are current-reader tolerances, not canonical writer rules. A strict
 canonical decoder should still enforce steps 4 through 6 above.
 
-Locked dependency reader source:
-`lz4_flex-0.11.5/src/frame/header.rs::FrameInfo::read` lines 275-300 and
-`src/frame/decompress.rs::{read_frame_info,read_block,read_more,Read::read}`
-lines 109-145, 220-239, and 305-365 at revision
-`4c4ba15a4ce3ba3f0125177a0e4bba39f3d3a1e7`.
-Zero-output compressed-block path:
-`lz4_flex-0.11.5/src/block/decompress.rs` lines 240-365 at the same revision.
+Reader source:
+`compress.rs::{decompress_slice, try_decompress_independent_lz4_frame_with_limit,
+decompress_lz4_frames_inner}`.
 Loro call site:
-[`compress.rs::CompressionType::decompress`](../crates/kv-store/src/compress.rs#L54-L69).
+[`compress.rs::decompress`](../crates/kv-store/src/compress.rs#L133-L172).
 
 ### 5.1 Checksum domains
 
@@ -281,7 +272,8 @@ Loro call site:
 | LZ4 content checksum | no | 0 | concatenated uncompressed frame content |
 | Loro SSTable block checksum | yes | `0x4f524f4c` | the complete stored body: raw bytes or complete LZ4 frame |
 
-The first three are LZ4-frame mechanisms implemented by lz4_flex/twox-hash.
+The first three are LZ4-frame mechanisms; Loro computes and checks them in
+`compress.rs` with xxhash-rust's `xxh32`.
 The last is Loro's xxhash-rust checksum and is specified in
 [encoding-xxhash32.md](./encoding-xxhash32.md).
 
@@ -290,7 +282,8 @@ The last is Loro's xxhash-rust checksum and is specified in
 A writer reproducing the current format should:
 
 1. compress only SSTable block bodies, never FastUpdates blocks;
-2. use one modern independent LZ4 frame with FLG `0x60` and Auto BD selection;
+2. use one modern independent LZ4 frame with FLG `0x60` and the BD selection
+   of section 2;
 3. omit content size, dictionary ID, LZ4 block checksums, and LZ4 content
    checksum;
 4. choose compressed versus raw separately for every LZ4 data block using a
@@ -301,5 +294,7 @@ A writer reproducing the current format should:
 8. append the Loro-seeded checksum over exactly the selected stored body.
 
 For byte-for-byte reproduction rather than wire-compatible output, use the
-locked lz4_flex 0.11.5 compressor; valid LZ4 encoders are free to choose
+locked lz4rip 0.12.20 `Profile::Ratio` block compressor with the block
+splitting of `compress.rs::compress`; valid LZ4 encoders are free to choose
 different matches and therefore need not produce identical compressed bytes.
+Snapshots written by earlier versions used lz4_flex 0.11.5.

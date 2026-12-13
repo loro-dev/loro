@@ -62,5 +62,11 @@ opt-level = 3
 opt-level = 3
 [profile.wasm-release.package.loro_fractional_index]
 opt-level = 3
-[profile.wasm-release.package.lz4_flex]
+[profile.wasm-release.package.lz4rip]
+opt-level = 3
+[profile.wasm-release.package.lz4rip-core]
+opt-level = 3
+[profile.wasm-release.package.lz4rip-encode]
+opt-level = 3
+[profile.wasm-release.package.lz4rip-decode]
 opt-level = 3
