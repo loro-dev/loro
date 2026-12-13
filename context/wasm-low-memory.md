@@ -41,7 +41,10 @@ makes space reusable inside WASM without shrinking the linear memory.
 In single-threaded WASM, `LoroDoc.fromSnapshot` sends
 inputs of 4 MiB or more through `paged_snapshot.rs` before wasm-bindgen
 can copy the entire blob into WASM. Smaller inputs retain the contiguous
-path. `fromSnapshotPaged(input)` opts in for any size. Both copy input
+path. The ordinary JS API still converts plain byte arrays and other
+numeric typed arrays before checking the threshold. The explicit
+`fromSnapshotPaged(input)` requires a Uint8Array and opts in for any size.
+Both paged paths copy input
 bytes into a private JS buffer so the caller may reuse its array.
 `fromSnapshotPaged(input, true)` explicitly takes an entire transferable
 buffer. This requires `ArrayBuffer.prototype.transferToFixedLength`. The
@@ -133,6 +136,9 @@ before returning a mutable borrow, including within an uncommitted edit.
 `incremental_snapshot_reader` skips a shallow copy only for a matching
 stamp with an existing link and an unchanged KV revision. Its predicate
 only consults Rust data. It must never call JS while holding a state lock.
+The walker borrows decoded maps directly from the immutable overlay.
+A deep read still needs a private copy when a full hash table with child
+containers must grow to reproduce the original key order.
 
 A flush can remove an override before the next read. `ReadRevision` tracks
 keys, never values. Rotate the window on a read after at least 512 writes
@@ -258,7 +264,16 @@ common prefix or suffix can still be expensive. The line diff is unchanged.
   `DiffCalculator::resolve_recent_map_imports` compares incoming winners
   with a suffix of the old history, even when a deleted root has lost
   its in-memory metadata. Checkout and shallow snapshots still use the
-  full index.
+  full index. When the need for the full index is known before replay,
+  collect only keys. A wide Lamport window can also force a fallback
+  after the incoming candidates have been collected.
+- `MapHistoryCache::resolve_winners` groups reads across all affected
+  maps, including the full-index fallback during import. It sorts changed
+  winners by peer and Lamport time and fills their original delta tables.
+  This costs one temporary list of map slots, interned keys and entry
+  references. The reader for each peer is dropped before the next peer.
+  Sorting each map separately would still decode the same blocks repeatedly
+  for interleaved writes to many small maps.
 - `ContainerHistoryCache` builds the map, movable-list and tree indexes
   with `ChangeStore::index_all_changes`. It merges cached and persisted
   entries in ID order, favoring resident changes. Temporary bodies do not
@@ -391,3 +406,9 @@ data separately for durability.
   times for checkout and return to latest, plus WASM linear memory.
   `interleaved_replay_shares_budget_across_many_peers` exercises the
   same pressure using smaller blocks and a scaled budget in Rust tests.
+- `node crates/loro-wasm/scripts/bench-replay.cjs <base-nodejs> <new-nodejs> 1,2,40 40000 3 map`
+  overwrites 20,000 keys and returns to the midpoint. Append `1000` to
+  spread writes across 1,000 maps. The script checks every key in both
+  directions outside the timer. The Rust regression test
+  `map_checkout_reads_cold_winners_in_block_order` bounds block parses
+  for both one map and many maps.

@@ -10,4 +10,6 @@ Stream cold history when building indexes, checking out old versions or merging 
 
 Adapt the amount of decoded history retained per peer during checkout. This reduces repeated decoding when many authors take turns editing, while keeping the same estimated replay cache budget.
 
+Read historical map values in storage order across all affected maps during checkout and concurrent imports. Avoid extra copies of decoded maps during large JSON reads. Keep accepting plain byte arrays in the JavaScript `fromSnapshot` API.
+
 Use segmented output for full and shallow snapshots. Avoid decoding superseded large values when saving a snapshot. Allow `text.push()` through the same handle during `text.iter()`.

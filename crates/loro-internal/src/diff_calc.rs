@@ -325,6 +325,8 @@ impl DiffCalculator {
         };
 
         loro_common::debug!("replay_base: {:?} mode={:?}", &replay_base, calc_mode);
+        #[cfg(feature = "low-memory")]
+        let mut can_scan_map_suffix = None;
         let mut affected_set = FxHashSet::default();
         for item in iter {
             let (change, (start_counter, end_counter), vv) = item?;
@@ -370,6 +372,25 @@ impl DiffCalculator {
                             DiffMode::Import
                         } else {
                             calc_mode
+                        };
+                        // If an import already needs the full map index, only
+                        // collect keys. Avoid retaining incoming values as well.
+                        #[cfg(feature = "low-memory")]
+                        let container_mode = if container_mode == DiffMode::Import
+                            && matches!(calculator, ContainerDiffCalculator::Map(_))
+                            && !*can_scan_map_suffix.get_or_insert_with(|| {
+                                is_once
+                                    && matches!(
+                                        origin_diff_mode,
+                                        DiffMode::Import | DiffMode::ImportGreaterUpdates
+                                    )
+                                    && !oplog.is_shallow()
+                                    && before.len() <= 256
+                                    && !oplog.has_history_cache()
+                            }) {
+                            DiffMode::Checkout
+                        } else {
+                            container_mode
                         };
                         calculator.start_tracking(oplog, &replay_base, container_mode);
                     }
@@ -418,12 +439,7 @@ impl DiffCalculator {
         }
 
         #[cfg(feature = "low-memory")]
-        if is_once
-            && matches!(
-                origin_diff_mode,
-                DiffMode::Import | DiffMode::ImportGreaterUpdates
-            )
-        {
+        if can_scan_map_suffix == Some(true) {
             self.resolve_recent_map_imports(oplog, before)?;
         }
 
@@ -432,11 +448,22 @@ impl DiffCalculator {
         let mut new_containers = FxHashSet::default();
         let mut container_id_to_depth = FxHashMap::default();
         let round_tick = self.next_access_tick();
+        let mut maps = SmallVec::<[(ContainerIdx, MapDelta); 1]>::new();
         let mut all: Vec<(Option<NonZeroU32>, ContainerIdx)> = affected_set
             .into_iter()
             .map(|x| {
                 let entry = self.calculators.get_mut(&x).unwrap();
                 entry.last_used_tick = round_tick;
+                if let ContainerDiffCalculator::Map(map) = &mut entry.inner.1 {
+                    if map.needs_index() {
+                        maps.push((
+                            x,
+                            MapDelta {
+                                updated: std::mem::take(&mut map.changed),
+                            },
+                        ));
+                    }
+                }
                 (entry.inner.0, x)
             })
             .collect();
@@ -449,6 +476,35 @@ impl DiffCalculator {
             replay_base_vv: &replay_base,
             replay_base_is_critical,
         };
+        // Resolve map values together, before delivering child notifications
+        // in depth order. Frontier lookups also read cold history blocks.
+        if !maps.is_empty() {
+            use crate::history_cache::VersionLamportBound;
+            let from = VersionLamportBound {
+                vv: before,
+                max_lamport: max_lamport_for_frontiers(oplog, before_frontiers),
+            };
+            let to = VersionLamportBound {
+                vv: after,
+                max_lamport: max_lamport_for_frontiers(oplog, after_frontiers),
+            };
+            oplog.with_history_cache(|h| {
+                for (idx, _) in &maps {
+                    h.ensure_shallow_map_seeded(*idx);
+                }
+                h.get_checkout_index()
+                    .map
+                    .resolve_winners(&mut maps, from, to, oplog);
+            });
+            for (idx, delta) in maps {
+                let ContainerDiffCalculator::Map(map) =
+                    &mut self.calculators.get_mut(&idx).unwrap().inner.1
+                else {
+                    unreachable!()
+                };
+                map.changed = delta.updated;
+            }
+        }
         while !all.is_empty() {
             // sort by depth and lamport, ensure we iterate from top to bottom
             loro_common::compact_sort::sort_by_key(&mut all, |x| x.0);
@@ -546,9 +602,7 @@ impl DiffCalculator {
                 crate::ContainerType::Text => {
                     ContainerDiffCalculator::Richtext(RichtextDiffCalculator::new())
                 }
-                crate::ContainerType::Map => {
-                    ContainerDiffCalculator::Map(MapDiffCalculator::new(idx))
-                }
+                crate::ContainerType::Map => ContainerDiffCalculator::Map(MapDiffCalculator::new()),
                 crate::ContainerType::List => {
                     ContainerDiffCalculator::List(ListDiffCalculator::default())
                 }
@@ -606,9 +660,6 @@ impl DiffCalculator {
         let Some(earliest) = earliest else {
             return Ok(());
         };
-        if oplog.is_shallow() || before.len() > 256 || oplog.has_history_cache() {
-            return Ok(());
-        }
         oplog.check_history_parsable()?;
         let mut spans = Vec::new();
         let mut remaining = 8192u32;
@@ -915,7 +966,6 @@ fn replay_container_ops(
 
 #[derive(Debug)]
 pub(crate) struct MapDiffCalculator {
-    container_idx: ContainerIdx,
     /// In `ImportGreaterUpdates`/`Linear` this holds the resolved new value per key.
     ///
     /// In `Checkout` and ordinary `Import` the values come from the history
@@ -932,9 +982,16 @@ pub(crate) struct MapDiffCalculator {
 }
 
 impl MapDiffCalculator {
-    pub(crate) fn new(container_idx: ContainerIdx) -> Self {
+    fn needs_index(&self) -> bool {
+        #[cfg(feature = "low-memory")]
+        if self.resolved_import {
+            return false;
+        }
+        matches!(self.current_mode, DiffMode::Checkout | DiffMode::Import)
+    }
+
+    fn new() -> Self {
         Self {
-            container_idx,
             changed: Default::default(),
             current_mode: DiffMode::Checkout,
             #[cfg(feature = "low-memory")]
@@ -955,8 +1012,8 @@ impl DiffCalculatorMemory for MapDiffCalculator {
                 .sum::<usize>()
     }
 
-    fn release_transient_memory(&mut self, idx: ContainerIdx) {
-        *self = Self::new(idx);
+    fn release_transient_memory(&mut self, _idx: ContainerIdx) {
+        *self = Self::new();
     }
 }
 
@@ -993,17 +1050,20 @@ impl DiffCalculatorTrait for MapDiffCalculator {
             return;
         }
 
-        let new_value = MapValue {
-            value: map.value.clone(),
-            peer: op.peer,
-            lamp: op.lamport(),
-        };
-        match self.changed.get(&map.key) {
-            Some(Some(old_value)) if old_value > &new_value => {}
-            _ => {
-                self.changed.insert(map.key.clone(), Some(new_value));
+        let lamp = op.lamport();
+        if let Some(Some(old)) = self.changed.get(&map.key) {
+            if (old.lamp, old.peer) > (lamp, op.peer) {
+                return;
             }
         }
+        self.changed.insert(
+            map.key.clone(),
+            Some(MapValue {
+                value: map.value.clone(),
+                peer: op.peer,
+                lamp,
+            }),
+        );
     }
 
     fn finish_this_round(&mut self) {
@@ -1014,79 +1074,20 @@ impl DiffCalculatorTrait for MapDiffCalculator {
     fn calculate_diff(
         &mut self,
         _idx: ContainerIdx,
-        oplog: &super::oplog::OpLog,
-        DiffCalcVersionInfo {
-            from_vv,
-            to_vv,
-            from_frontiers,
-            to_frontiers,
-            ..
-        }: DiffCalcVersionInfo,
+        _oplog: &super::oplog::OpLog,
+        _info: DiffCalcVersionInfo,
         on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         match self.current_mode {
-            #[cfg(feature = "low-memory")]
-            DiffMode::Import if self.resolved_import => {
+            DiffMode::Checkout | DiffMode::Import => {
                 let updated = std::mem::take(&mut self.changed);
                 for write in updated.values().flatten() {
                     if let Some(LoroValue::Container(id)) = &write.value {
                         on_new_container(id);
                     }
                 }
-                // As in the full-index path, update even equal values so
-                // state records their writer while events suppress no-ops.
                 (InternalDiff::Map(MapDelta { updated }), DiffMode::Checkout)
             }
-            DiffMode::Checkout | DiffMode::Import => oplog.with_history_cache(|h| {
-                h.ensure_shallow_map_seeded(self.container_idx);
-                let checkout_index = &h.get_checkout_index().map;
-                let keys = std::mem::take(&mut self.changed);
-                let from_bound = crate::history_cache::VersionLamportBound {
-                    vv: from_vv,
-                    max_lamport: max_lamport_for_frontiers(oplog, from_frontiers),
-                };
-                let to_bound = crate::history_cache::VersionLamportBound {
-                    vv: to_vv,
-                    max_lamport: max_lamport_for_frontiers(oplog, to_frontiers),
-                };
-                // Every key whose winning op differs is emitted, even when both
-                // winners carry the same value: the state keeps the winner's
-                // lamport/peer, and a shallow root state encoded from stale
-                // metadata collides with a retained op in this index and loses
-                // the root entry. The state is at `from` and already holds the
-                // `from` value, so `MapState` tells value changes from
-                // metadata-only updates in the same write, and the `from` value
-                // is never fetched here.
-                let changed = checkout_index.changed_winners_for_keys(
-                    self.container_idx,
-                    from_bound,
-                    to_bound,
-                    keys.into_keys(),
-                    oplog,
-                );
-
-                let mut updated =
-                    FxHashMap::with_capacity_and_hasher(changed.len(), Default::default());
-                for (key, value) in changed {
-                    let value = value.map(|v| {
-                        // A normal container id is minted by one op, so a new
-                        // winner holding a container always changes the value.
-                        if let Some(LoroValue::Container(c)) = &v.value {
-                            on_new_container(c);
-                        }
-
-                        MapValue {
-                            value: v.value,
-                            lamp: v.lamport,
-                            peer: v.peer,
-                        }
-                    });
-
-                    updated.insert(key, value);
-                }
-
-                (InternalDiff::Map(MapDelta { updated }), DiffMode::Checkout)
-            }),
             DiffMode::ImportGreaterUpdates | DiffMode::Linear => {
                 let changed = std::mem::take(&mut self.changed);
                 let mode = self.current_mode;

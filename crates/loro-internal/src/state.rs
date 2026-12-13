@@ -296,8 +296,10 @@ pub enum ContainerShallowValue {
 
 #[cfg(feature = "low-memory")]
 #[derive(Debug)]
-pub enum SnapshotValue<'a> {
-    Text(&'a str),
+pub enum SnapshotValue<'block, 'reader> {
+    Text(&'block str),
+    // Unlike cold text, resident values live for the entire walk.
+    Overlay(&'reader ContainerID, &'reader ContainerShallowValue),
     Container(ContainerShallowValue),
 }
 
@@ -333,14 +335,16 @@ impl SnapshotReader {
             .iter()
             .filter_map(|(id, (_, stamp))| stamp.as_ref().map(|s| (id, s)))
     }
-    pub fn with_value<R>(
-        &self,
+    pub fn with_value<'reader, R>(
+        &'reader self,
         id: &ContainerID,
-        visit: impl FnOnce(SnapshotValue<'_>) -> R,
+        visit: impl FnOnce(SnapshotValue<'_, 'reader>) -> R,
     ) -> LoroResult<R> {
-        if let Some((shallow, _)) = self.overlay.get(id) {
-            let shallow = shallow.as_ref().expect("cached override requested twice");
-            return Ok(visit(SnapshotValue::Container(shallow.clone())));
+        if let Some((id, (shallow, _))) = self.overlay.get_key_value(id) {
+            let shallow = shallow.as_ref().ok_or_else(|| {
+                LoroError::internal("snapshot requested an already rendered override")
+            })?;
+            return Ok(visit(SnapshotValue::Overlay(id, shallow)));
         }
         let Some(bytes) = self.kv.get(&id.to_bytes()) else {
             return Ok(visit(SnapshotValue::Container(

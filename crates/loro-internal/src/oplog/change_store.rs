@@ -4076,6 +4076,55 @@ mod test {
 
     #[cfg(feature = "low-memory")]
     #[test]
+    fn map_checkout_reads_cold_winners_in_block_order() {
+        for count in [1usize, 100] {
+            let doc = peer(1);
+            let maps: Vec<_> = (0..count).map(|n| doc.get_map(format!("m{n}"))).collect();
+            let keys = 2000;
+            for i in 0..keys {
+                maps[i % count].insert(&i.to_string(), i as i64).unwrap();
+                doc.commit_then_renew();
+            }
+            let early = doc.state_frontiers();
+            for i in 0..keys {
+                maps[i % count]
+                    .insert(&i.to_string(), (i + keys) as i64)
+                    .unwrap();
+                doc.commit_then_renew();
+            }
+            let reopened =
+                LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
+            let blocks = {
+                let oplog = reopened.oplog().lock();
+                let store = oplog.change_store();
+                store.inner.lock().mem_parsed_kv.clear();
+                let kv = store.external_kv.lock();
+                kv.scan(Bound::Unbounded, Bound::Unbounded)
+                    .filter(|(key, _)| key.len() == 12)
+                    .count()
+            };
+            let before = BLOCK_PARSES.with(|n| n.get());
+            reopened.checkout(&early).unwrap();
+            let parses = BLOCK_PARSES.with(|n| n.get()) - before;
+            // Includes index construction, causal replay and endpoint lookups.
+            assert!(
+                blocks > 2 && parses <= blocks * 4,
+                "{parses} parses for {blocks} blocks"
+            );
+            let reopened_maps: Vec<_> = (0..count)
+                .map(|n| reopened.get_map(format!("m{n}")))
+                .collect();
+            for i in 0..keys {
+                assert_eq!(
+                    reopened_maps[i % count].get(&i.to_string()),
+                    Some((i as i64).into())
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "low-memory")]
+    #[test]
     fn interleaved_replay_shares_budget_across_many_peers() {
         // A small budget reproduces the release-build pressure with the
         // 128-byte blocks used in unit tests. Each commit spans two IDs.

@@ -477,12 +477,12 @@ impl ContainerWrapper {
     }
 
     #[cfg(feature = "low-memory")]
-    pub(crate) fn with_cold_value<R>(
+    pub(crate) fn with_cold_value<'reader, R>(
         bytes: Bytes,
         id: &ContainerID,
         arena: &SharedArena,
         ctx: ContainerCreationContext,
-        visit: impl FnOnce(crate::state::SnapshotValue<'_>) -> R,
+        visit: impl FnOnce(crate::state::SnapshotValue<'_, 'reader>) -> R,
     ) -> LoroResult<R> {
         use crate::state::SnapshotValue;
         let kind = id.container_type();

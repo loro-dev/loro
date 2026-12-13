@@ -19,6 +19,11 @@ const length = getter(ta, 'byteLength'), offset = getter(ta, 'byteOffset');
 const size = getter(AB.prototype, 'byteLength');
 const linearBuffer = getter(WebAssembly.Memory.prototype, 'buffer');
 const take = AB.prototype.transferToFixedLength && call(AB.prototype.transferToFixedLength);
+// The old Vec<u8> binding also accepted JS arrays and numeric typed arrays.
+// Normalize only on the ordinary copying API, before entering any doc locks.
+export function snapshotBytes(input) {
+  return tag(input) === 'Uint8Array' ? input : U8.from(input);
+}
 export function snapshotLength(input) {
   if (tag(input) !== 'Uint8Array') throw new TypeError('expected a Uint8Array snapshot');
   const n = length(input);
@@ -43,6 +48,8 @@ export function snapshotRead(buffer, offset, length, memory, dest) {
 }
 ")]
 extern "C" {
+    #[wasm_bindgen(catch)]
+    pub(super) fn snapshotBytes(input: &Uint8Array) -> JsResult<Uint8Array>;
     #[wasm_bindgen(catch)]
     fn snapshotLength(input: &Uint8Array) -> JsResult<u32>;
     #[wasm_bindgen(catch)]

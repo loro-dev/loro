@@ -1682,8 +1682,9 @@ impl LoroDoc {
     #[wasm_bindgen(js_name = "fromSnapshot")]
     pub fn from_snapshot(snapshot: &Uint8Array) -> JsResult<LoroDoc> {
         // Decide before wasm-bindgen would allocate an entire input Vec.
-        if paged_snapshot::is_large(snapshot)? {
-            return Self::from_snapshot_paged(snapshot, None);
+        let snapshot = paged_snapshot::snapshotBytes(snapshot)?;
+        if paged_snapshot::is_large(&snapshot)? {
+            return Self::from_snapshot_paged(&snapshot, None);
         }
         let doc = LoroDocInner::from_snapshot_bytes(Bytes::from(snapshot.to_vec()))?;
         doc.start_auto_commit();

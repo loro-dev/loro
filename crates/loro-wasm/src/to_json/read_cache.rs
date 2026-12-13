@@ -371,12 +371,12 @@ pub(super) struct CellWalk<'a> {
     deep: bool,
 }
 
-impl CellWalk<'_> {
+impl<'a> CellWalk<'a> {
     pub(super) fn visit(
         &mut self,
         id: ContainerID,
         sink: &mut JsValueSink,
-    ) -> JsResult<ContainerData<'static>> {
+    ) -> JsResult<ContainerData<'a>> {
         if self.first {
             self.first = false;
             return super::js_fallback::read_snapshot(self.reader, id, self.deep, sink);

@@ -368,17 +368,31 @@ impl JsValueSink {
 }
 
 #[cfg(feature = "low-memory")]
-pub(super) fn read_snapshot(
-    reader: &loro_internal::SnapshotReader,
+pub(super) fn read_snapshot<'a>(
+    reader: &'a loro_internal::SnapshotReader,
     id: ContainerID,
     deep: bool,
     sink: &mut JsValueSink,
-) -> JsResult<ContainerData<'static>> {
+) -> JsResult<ContainerData<'a>> {
     use loro_internal::SnapshotValue;
     reader.with_value(&id, |value| match value {
         SnapshotValue::Text(s) => {
             sink.scalar(ScalarRef::Str(s))?;
             Ok(ContainerData::Emitted)
+        }
+        SnapshotValue::Overlay(id, shallow) => {
+            // Only a full map with children needs an owned table to reproduce
+            // the rehash order of a deep read. Borrow all other decoded maps.
+            if let ContainerShallowValue::SharedMap(map) = shallow {
+                if !deep || map.len() != map.capacity() || !super::map_has_child(id, map.iter()) {
+                    return Ok(ContainerData::Borrowed { id, shallow });
+                }
+            }
+            Ok(ContainerData::Owned {
+                id: id.clone(),
+                shallow: shallow.clone(),
+                deep_value_key_order: deep,
+            })
         }
         SnapshotValue::Container(shallow) => Ok(ContainerData::Owned {
             id: id.clone(),

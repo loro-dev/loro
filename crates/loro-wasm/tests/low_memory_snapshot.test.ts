@@ -9,6 +9,20 @@ import {
   setGlobalMemoryBudget,
 } from "../bundler/index";
 
+it("accepts plain JS byte arrays on the copying snapshot API only", () => {
+  const doc = new LoroDoc();
+  doc.getMap("m").set("key", "value");
+  const bytes = doc.export({ mode: "snapshot" });
+  for (const array of [Array.from(bytes), Uint16Array.from(bytes)]) {
+    const input = array as unknown as Uint8Array;
+    const copy = LoroDoc.fromSnapshot(input);
+    expect(copy.toJSON()).toEqual({ m: { key: "value" } });
+    expect(() => LoroDoc.fromSnapshotPaged(input)).toThrow(TypeError);
+    copy.free();
+  }
+  doc.free();
+});
+
 it("edits several disjoint regions of styled text at Unicode offsets", () => {
   const doc = new LoroDoc();
   const text = doc.getText("text");
