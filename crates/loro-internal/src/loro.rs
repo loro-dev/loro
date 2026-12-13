@@ -1431,7 +1431,10 @@ impl LoroDoc {
         let isolated_batch = isolated_scalar_root_batch(&oplog, &changes).filter(|(_, names)| {
             let mut state = self.state.lock();
             names.iter().all(|name| {
-                let id = ContainerID::new_root(name, ContainerType::Map);
+                let id = ContainerID::Root {
+                    name: name.clone(),
+                    container_type: ContainerType::Map,
+                };
                 !state.store.contains_id(&id)
             })
         });
@@ -4881,7 +4884,7 @@ fn isolated_scalar_root_batch(
                 return None;
             }
             let ContainerID::Root {
-                name,
+                ref name,
                 container_type: ContainerType::Map,
             } = cid
             else {
@@ -4892,17 +4895,12 @@ fn isolated_scalar_root_batch(
             };
             if let Some(value) = &map.value {
                 if value.is_container()
-                    || loro_common::parse_mergeable_marker(
-                        &ContainerID::new_root(&name, ContainerType::Map),
-                        &map.key,
-                        value,
-                    )
-                    .is_some()
+                    || loro_common::parse_mergeable_marker(&cid, &map.key, value).is_some()
                 {
                     return None;
                 }
             }
-            root_names.insert(name);
+            root_names.insert(name.clone());
         }
     }
 

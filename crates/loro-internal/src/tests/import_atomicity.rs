@@ -1335,3 +1335,41 @@ fn quota_rejected_batches_leave_state_and_history_together() {
     assert!(!doc.is_detached());
     assert_usable_after_rejection(&doc, &update);
 }
+
+#[test]
+fn postcard_container_id_rejects_invalid_root_names() {
+    for bad_name in ["", "a/b", "a\0b"] {
+        let bad = loro_common::ContainerID::Root {
+            name: bad_name.into(),
+            container_type: crate::ContainerType::Map,
+        };
+        let bytes = postcard::to_allocvec(&bad).unwrap();
+        assert!(
+            postcard::from_bytes::<loro_common::ContainerID>(&bytes).is_err(),
+            "postcard deserialization should reject {bad_name:?}"
+        );
+    }
+}
+
+#[test]
+fn dropping_doc_with_poisoned_lock_does_not_panic_or_abort() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    // Normal drop after lock poisoning.
+    let doc = LoroDoc::new();
+    doc.get_map("m").insert("k", "v").unwrap(); // uncommitted pending edit
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = doc.oplog().lock();
+        panic!("poison oplog lock");
+    }));
+    drop(doc);
+
+    // Drop during unwinding (would SIGABRT if Drop panicked on the poisoned lock).
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let doc = LoroDoc::new();
+        doc.get_map("m").insert("k", "v").unwrap(); // uncommitted pending edit
+        let _guard = doc.oplog().lock();
+        panic!("panic while holding oplog lock and owning doc");
+    }));
+    assert!(unwound.is_err());
+}
