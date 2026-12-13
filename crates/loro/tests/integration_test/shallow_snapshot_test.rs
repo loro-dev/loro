@@ -907,3 +907,49 @@ fn shallow_export_deleted_root_containers_match_checkout_path() -> anyhow::Resul
 
     Ok(())
 }
+
+/// Regression test for loro-dev/loro#1361 (Section D) at the public `loro` API
+/// layer with >= 65,536 retained ops (the release-build forward-replay threshold).
+#[test]
+fn shallow_export_forward_replay_with_post_root_tree_mergeable_child() -> anyhow::Result<()> {
+    let doc = peer(1);
+    let tree = doc.get_tree("t");
+    let pre_node = tree.create(loro::TreeParentId::Root)?;
+    tree.get_meta(pre_node)?.insert("name", "a")?;
+    doc.commit();
+    let root = doc.oplog_frontiers();
+
+    // Post-root tree node with nested mergeable containers.
+    let post_node = tree.create(loro::TreeParentId::Root)?;
+    let props = tree.get_meta(post_node)?.ensure_mergeable_map("props")?;
+    props.insert("w", 1)?;
+    let nested = props.ensure_mergeable_map("nested")?;
+    nested.insert("h", 2)?;
+    // Push retained ops past 65,536 in a single cheap op to trigger forward replay.
+    doc.get_text("filler").insert(0, &"x".repeat(70_000))?;
+    doc.commit();
+
+    let (fast, slow) = export_fast_and_checkout_shallow(&doc, &root)?;
+    let expected = doc.get_deep_value();
+
+    let fast_doc = import_bytes(&fast)?;
+    let slow_doc = import_bytes(&slow)?;
+    assert_eq!(fast_doc.get_deep_value(), expected);
+    assert_eq!(slow_doc.get_deep_value(), expected);
+    assert_eq!(fast_doc.shallow_since_frontiers(), root);
+    assert_eq!(fast_doc.oplog_vv(), doc.oplog_vv());
+
+    // Source doc stays usable after export.
+    doc.get_map("after").insert("ok", true)?;
+    doc.commit();
+    assert_eq!(
+        doc.get_map("after")
+            .get_deep_value()
+            .as_map()
+            .unwrap()
+            .get("ok"),
+        Some(&LoroValue::Bool(true))
+    );
+
+    Ok(())
+}
