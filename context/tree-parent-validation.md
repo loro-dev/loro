@@ -59,16 +59,25 @@ Three ways to answer it, cheapest first:
 
 1. A fresh `Create` (its target is its own op id, `is_fresh_create`) under another
    node cannot close a cycle: the node had no descendants before the op.
-2. When that version equals the live `DocState` version (`LoroDoc` passes the state
-   to `validate_op_refs_in_import_scope_with_state` when its frontiers equal the
-   oplog's before the import), `TreeState::is_ancestor_of_checked` walks the live
-   tree in `O(depth)`. In practice this is the first op of a change that extends the
-   doc's own head.
+2. Live state plus overlay (`LiveTreeOverlay`). `LoroDoc` passes the `DocState` to
+   `validate_op_refs_in_import_scope_with_state` when its frontiers equal the
+   oplog's before the import. Every tree op of the imported changes is recorded
+   (root moves and deletes too) and replayed, in insertion order, into a per-tree
+   map of parents over the live `TreeState`. While each op's version contains the
+   live version and every op replayed so far, the live tree plus that map is the
+   author's tree, and `TreeState::is_ancestor_with_overlay` answers in `O(depth)`.
+   The first op that breaks the chain (a concurrent import, a tree the state does
+   not hold) closes that tree's overlay for the rest of the import. It never skips
+   a check: an op established only by `check_exists = false` (named node known in
+   the change) is still checked. This keeps the common "create a folder and move
+   existing nodes into it" change off the history index
+   (`tree_edge_tests::sequential_tree_import_checks_cycles_on_live_state`).
 3. Otherwise `TreeOpGroup::checkout` moves the tree's import history cache to that
    version through `TreeDiffCalculator::transition_cache`, the same retreat/replay
    that checkout diffs use, and `TreeCacheForDiff::is_ancestor_of` answers. The first
    such check builds the tree op index by parsing the document history (unlike the
-   parent lookup by id). Later checks reuse it. A rejected import frees it with the
+   parent lookup by id), so it is only for imports that do not extend the live
+   state in one chain. Later checks reuse it. A rejected import frees it with the
    rest of the history cache (`finish_rollback_tail`).
 
 The cache includes the shallow-root tree state and applies concurrent moves in the

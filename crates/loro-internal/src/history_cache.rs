@@ -144,6 +144,11 @@ impl ContainerHistoryCache {
         self.init_cache_by_visit_all_change_slow(record_for_checkout, record_for_importing);
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_importing_caches(&self) -> bool {
+        self.for_importing.is_some()
+    }
+
     pub(crate) fn ensure_importing_caches_exist(&mut self) -> HasImportingCacheMark {
         if self.for_importing.is_some() {
             return HasImportingCacheMark {

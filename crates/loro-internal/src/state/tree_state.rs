@@ -777,38 +777,31 @@ impl TreeState {
         }
     }
 
-    /// Check whether `maybe_ancestor` equals or is an ancestor of `node_id` without
-    /// assuming `node_id` is already present in `self.trees`. Matches
-    /// `TreeCacheForDiff::is_ancestor_of` semantics for import cycle validation.
-    pub(crate) fn is_ancestor_of_checked(
+    /// Whether `maybe_ancestor` is `node` or one of its ancestors, reading a node's
+    /// parent from `overlay` first and from this state otherwise. Used by import cycle
+    /// validation to look at this state plus imported ops not applied yet; matches
+    /// `TreeCacheForDiff::is_ancestor_of`.
+    pub(crate) fn is_ancestor_with_overlay(
         &self,
         maybe_ancestor: &TreeID,
-        node_id: &TreeParentId,
+        node: TreeID,
+        overlay: &FxHashMap<TreeID, TreeParentId>,
     ) -> bool {
-        if *node_id == TreeParentId::Node(*maybe_ancestor) {
-            return true;
-        }
-        if !self.trees.contains_key(maybe_ancestor) {
-            return false;
-        }
-        let mut node = *node_id;
-        let mut remaining = self.trees.len() + 1;
+        let mut node = node;
+        let mut remaining = self.trees.len() + overlay.len() + 1;
         loop {
-            match node {
-                TreeParentId::Node(id) => {
-                    assert!(remaining > 0, "tree parent cycle");
-                    remaining -= 1;
-                    if &id == maybe_ancestor {
-                        return true;
-                    }
-                    let Some(entry) = self.trees.get(&id) else {
-                        return false;
-                    };
-                    node = entry.parent;
-                }
-                TreeParentId::Deleted | TreeParentId::Root | TreeParentId::Unexist => {
-                    return false;
-                }
+            if &node == maybe_ancestor {
+                return true;
+            }
+            assert!(remaining > 0, "tree parent cycle");
+            remaining -= 1;
+            let parent = overlay
+                .get(&node)
+                .copied()
+                .or_else(|| self.trees.get(&node).map(|x| x.parent));
+            match parent {
+                Some(TreeParentId::Node(id)) => node = id,
+                _ => return false,
             }
         }
     }
