@@ -268,13 +268,25 @@ common prefix or suffix can still be expensive. The line diff is unchanged.
   at a time, validating bodies when required. A missing block is an error.
   Shallow history keeps the original range lookup because its prefix can
   be absent.
-- `ChangeStore::replay_reader` keeps the latest block per peer during
-  checkout, replay of paged or large-map documents, and map winner lookups.
-  Alternating peers can otherwise force a full block decode on every change.
-  Each reader evicts the least recently used peer first and retains up to
-  32 blocks totaling at most 2 MiB by the same estimate as the document
-  change cache. Larger blocks bypass this cache. Decoding scratch space
-  and blocks held by callers can exceed this estimate.
+- `ChangeStore::replay_reader` shares a 2 MiB estimated block budget across
+  peers during checkout, replay of paged or large-map documents, and map
+  winner lookups. The former full-block LRU could miss on every change
+  when authors alternated and their decoded blocks just exceeded capacity.
+  `ReplayCache` starts with whole blocks and two inline slots. Additional
+  peers use a hash index. A clock sweep gives reused entries a second
+  chance and advances even after swapping out a victim. Otherwise the
+  same slot can evict every new arrival. There is no fixed peer limit.
+- After the first overflow, the reader divides space by the number of
+  active peers rounded up to a power of two. The number of reads since
+  the previous access to a peer bounds this count when replacing that
+  peer's block. A sequential run can therefore use whole blocks again.
+  `ChangesBlock::retain_replay_window` keeps complete changes starting at
+  the requested change in a privately decoded block. Seeking outside the
+  window reloads the original block. Copy retained text and list slices
+  out of the shared decode buffers so a tracker retaining one op cannot
+  pin a full buffer for every window. Shared blocks remain intact.
+  Blocks larger than the entire budget bypass the cache. The estimate
+  excludes index storage, decoding scratch and blocks held by callers.
   `OpLog::get_max_lamport_at` also reads the endpoint
   with a temporary reader. A regular lookup there would keep each distinct
   visited version in the parsed cache even if replay released it. The bound
@@ -370,3 +382,12 @@ data separately for durability.
   `interleaved_replay_decodes_each_cold_block_once` checks decode counts
   independently of timings. Include the upstream CRDT benchmarks separately.
   Report JS memory and RSS separately from the module's linear memory.
+- `node crates/loro-wasm/scripts/bench-replay.cjs <base-nodejs> <new-nodejs> 16,20,24,32,40,64 24000 5 1`
+  changes author on each commit. The final arguments select peer counts,
+  commit count, samples and characters per commit. Try `256,257,512 24000 3 96`
+  to stress retention of text buffers. Each build runs in a separate
+  process on the same snapshot, with a warm-up followed by fresh opens.
+  The script checks both versions of the text and reports median CPU
+  times for checkout and return to latest, plus WASM linear memory.
+  `interleaved_replay_shares_budget_across_many_peers` exercises the
+  same pressure using smaller blocks and a scaled budget in Rust tests.
