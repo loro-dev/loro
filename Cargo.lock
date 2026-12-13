@@ -1721,7 +1721,7 @@ dependencies = [
  "ctor 0.2.9",
  "enum-as-inner 0.5.1",
  "generic-btree",
- "heapless 0.8.0",
+ "heapless 0.9.1",
  "rand 0.8.5",
  "tracing",
  "tracing-subscriber",
