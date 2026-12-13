@@ -162,9 +162,9 @@ fn convert_pos_matches_prefix_reference_all_coords() {
         );
     }
 
-    // Positions inside a surrogate pair / multi-byte char must be rejected by
-    // the editing API (boundary validation), not silently snapped.
-    // 😀 is at unicode index 1; its utf16 span is [1, 3) and byte span is [1, 5).
+    // Marks expand to cover 😀 (UTF-16 1..3, bytes 1..5). Inserting or
+    // deleting content must still reject the same partial character.
+    text.mark_utf16(2..3, "bold", true).unwrap();
     assert!(text.insert_utf16(2, "x").is_err());
     assert!(text.insert_utf8(2, "x").is_err());
     assert!(text.delete_utf16(2, 1).is_err());

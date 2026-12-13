@@ -320,6 +320,33 @@ describe("mergeable containers (WASM bindings)", () => {
     expect(mirror.toJSON()).toEqual({ m: { t: "hello", c: 7, l: ["keep"] } });
   });
 
+  test("undo restores one list while hiding another in the same map", () => {
+    const d = makeDoc(1);
+    const children = d.getMap("children");
+    const old = children.ensureMergeableMovableList("old");
+    old.insert(0, "a");
+    const sibling = children.ensureMergeableMovableList("sibling");
+    children.ensureMergeableMovableList("empty");
+    d.commit();
+    const before = d.toJSON();
+    const undo = new UndoManager(d, { mergeInterval: 0 });
+
+    children.ensureMergeableMovableList("rest").insert(0, "b");
+    sibling.insert(0, "q");
+    old.delete(0, 1);
+    children.delete("old");
+    d.commit();
+    const after = d.toJSON();
+    const peer = d.fork();
+    for (const action of ["undo", "redo", "undo"] as const) {
+      expect(undo[action]()).toBe(true);
+      const expected = action === "redo" ? after : before;
+      expect(d.toJSON()).toEqual(expected);
+      applyUpdate(d, peer);
+      expect(peer.toJSON()).toEqual(expected);
+    }
+  });
+
   test("a peer can undo its edit after a remote undo re-activates the child", () => {
     const a = makeDoc(1);
     const t = a.getMap("m").ensureMergeableText("s");

@@ -1,6 +1,6 @@
 # Mergeable Container Context
 
-Verified against code 2026-11-12.
+Verified against code 2026-12-13 (mergeable removal order).
 
 Mergeable containers let two peers independently create the same child container
 under a map key and converge to one deterministic container id. The source of
@@ -147,7 +147,7 @@ full-state diff. So the mode is explicit:
   - Tree: by `TreeID` (create/move/delete).
   - Kept children become further full-state targets. A target with no entry is cleared.
 - **Revert and undo** apply `DiffBatch::from_changes` without alignment, recorded with
-  `record_changes_only` (an optimization that skips unused full states). Only the real
+  `Recording::changes_only` (an optimization that skips unused full states). Only the real
   difference is written, keeping char/element/`TreeID` identity.
 - **UndoManager** composes remote events with `ContainerDiff::change()`, so a peer can still
   undo its edit after a remote undo re-activates the child.
@@ -221,19 +221,21 @@ deterministic id, so a later ensure would bring the undone content back.
 
 There are two boundaries in the Rust implementation:
 
-- `DocState::diffs_to_event` keeps hidden changes for internal `record_changes_only`
+- `DocState::diffs_to_event` keeps hidden changes for internal `Recording::changes_only`
   batches (undo/revert), provided every broken edge in the arena chain is
-  mergeable (`is_hidden_only_by_mergeable_edges`). Their paths are unused;
+  mergeable (`DocState::event_target` and `Recovery::Mergeable`). Their paths are unused;
   these batches are ordered by arena depth. A broken ordinary edge still
   omits the entry: its replacement receives full state under a fresh id.
   Public subscription events still omit unreachable containers.
-- `LoroDoc::order_mergeable_removals` orders edits of initially reachable
-  children and descendants before the map entry that removes or replaces
-  their mergeable marker. It runs before unknown-container preflight and
-  application, including undo's early preflight. Other entries keep their
-  order unless a dependency requires moving them. Already hidden containers
-  keep the normal reachability checks. `Transaction::apply_local_op` and
-  handlers still reject writes to deleted containers; no exception is needed.
+- `LoroDoc::order_mergeable_removals` runs before unknown-container preflight
+  and application, including undo's early preflight. A single map edit can
+  hide one child and restore another (#1361). The batch starts in parent-first
+  order. Scheduling from the end pulls edits of the outgoing child ahead of
+  the map while keeping the incoming child after it.
+  Follow arena parents even for hidden descendants. The batch can recreate
+  an item, fill in its content and hide its list. Skipping the item during
+  ordering can leave it empty the next time the list appears. Reachability
+  is checked at application time, so an item that stays hidden is still skipped.
 
 Only actual inverse changes are applied. Pre-existing hidden content and
 concurrent remote edits survive. Ordinary map deletion still hides content;

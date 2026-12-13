@@ -39,6 +39,14 @@ over graceful degradation.
   `decide` runs once per step for every kind of target; `provenance.rs` holds a step's ops and the restore chains, and
   `txn.rs` `RestoreRecorder` logs what each undo op restores when it is written:
   [../../context/undo-log.md](../../context/undo-log.md), "Which ops an undo may revert".
+- Undo recovery invariant in `src/loro.rs` and `src/undo/remap.rs`: collect
+  identities at historical versions, then restore the current version before
+  selecting a target. A live original or copy receives only actual changes.
+  A new copy starts at removal. Record revivals even with no text edit.
+  Write visible marks before list removals and deferred marks after parent
+  recovery, before text positions change. See
+  [Which state comes back](../../context/undo-log.md#the-transform-still-picks-the-value)
+  and `crates/loro/tests/undo_deleted_containers.rs`.
 - `src/undo/remap.rs`: containers and list elements an earlier undo recreated
   are followed lazily (only while the original is dead, and only by older
   steps); nothing prunes them on import:
@@ -103,7 +111,10 @@ over graceful degradation.
   styled text, trees, movable lists, child containers, binary markers, deleted
   or dangling containers, or subscribers. Read `src/state/AGENTS.md` and
   [../../context/mergeable-containers.md](../../context/mergeable-containers.md)
-  before changing mergeable containers.
+  before changing mergeable containers. In `LoroDoc::order_mergeable_removals`,
+  finish outgoing subtree edits (including recreated descendants) before
+  switching markers, then edit restored children. Preflight and application
+  must agree on that order.
 - `src/handler.rs`: typed container handlers, local operation creation, and
   `MapHandler::ensure_mergeable_*`.
   `src/handler/movable_list_apply_delta.rs` applies movable-list diffs for
@@ -120,7 +131,11 @@ over graceful degradation.
   [../../context/undo-tree-revive.md](../../context/undo-tree-revive.md).
 - `src/container/richtext/`: text state with style anchors. Where local inserts
   go next to anchors, the insert cursor cache, delete `start_id`s, and offset
-  lookup within a large `TextChunk`:
+  lookup within a large `TextChunk`. Align partial-character style selections
+  in `prepare_mark_params` for both direct and batched marks. The operation
+  and event must use the same selection. On import, preserve both anchors
+  of [legacy empty marks](../../context/internal-encoding.md#legacy-empty-text-marks)
+  at their recorded positions. See
   [../../context/richtext-insert-positions.md](../../context/richtext-insert-positions.md).
   `StyleRangeMap` Level A + Level B winning-only leaves and active-range index:
   [../../context/style-range-map.md](../../context/style-range-map.md).

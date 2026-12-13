@@ -83,13 +83,19 @@ fn event_diff_helpers_compose_transform_and_report_empty_by_kind() {
 
     #[cfg(feature = "counter")]
     {
-        let counter = Diff::Counter(1.0)
-            .compose(Diff::Counter(2.0))
+        let counter = Diff::Counter(1.0.into())
+            .compose(Diff::Counter(2.0.into()))
             .expect("counter diffs should compose");
-        assert!(matches!(counter, Diff::Counter(3.0)));
-        let mut transformed = Diff::Counter(1.0);
-        transformed.transform(&Diff::Counter(2.0), false);
-        assert!(matches!(transformed, Diff::Counter(1.0)));
-        assert!(Diff::Counter(0.0).is_empty());
+        assert!(matches!(counter, Diff::Counter(sum) if sum.value() == 3.0));
+        let mut transformed = Diff::Counter(1.0.into());
+        transformed.transform(&Diff::Counter(2.0.into()), false);
+        assert!(matches!(transformed, Diff::Counter(sum) if sum.value() == 1.0));
+        assert!(Diff::Counter(0.0.into()).is_empty());
+
+        let big = (1_u64 << 53) as f64;
+        let mut exact = Diff::Counter(big.into());
+        exact.compose_ref(&Diff::Counter(1.0.into()));
+        let exact = exact.compose(Diff::Counter((-big).into())).unwrap();
+        assert!(matches!(exact, Diff::Counter(sum) if sum.value() == 1.0));
     }
 }

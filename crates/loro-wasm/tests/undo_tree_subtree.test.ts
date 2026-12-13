@@ -56,6 +56,60 @@ function read(doc: LoroDoc, node: TreeID) {
 }
 
 describe("undo of a tree deletion", () => {
+  it("undo keeps the winning remote mark when restoring the node", () => {
+    const doc = makeDoc(1);
+    const tree = doc.getTree("tree");
+    const node = tree.createNode();
+    const text = node.data.setContainer("text", new LoroText());
+    text.insert(0, "abc");
+    doc.commit();
+    const remote = roundTripSnapshot(doc, 2);
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    text.mark({ start: 0, end: 3 }, "bold", true);
+    tree.delete(node.id);
+    doc.commit();
+
+    const other = remote.getContainerById(text.id) as LoroText;
+    other.mark({ start: 1, end: 2 }, "bold", "remote");
+    remote.commit();
+    applyUpdate(remote, doc);
+    expect(undo.undo()).toBe(true);
+    expect(text.toDelta()).toEqual([
+      { insert: "a" },
+      { insert: "b", attributes: { bold: "remote" } },
+      { insert: "c" },
+    ]);
+  });
+
+  it.each([3, 4])(
+    "undo rebases typing at UTF-16 position %s over a deletion under a hidden node (#1383)",
+    (position) => {
+      const doc = makeDoc(1);
+      const tree = doc.getTree("tree");
+      const node = tree.createNode();
+      const text = node.data.setContainer("text", new LoroText());
+      text.insert(0, "😀bc");
+      doc.commit();
+
+      const remote = roundTripSnapshot(doc, 2);
+      const undo = new UndoManager(doc, { mergeInterval: 0 });
+      text.insert(position, "X");
+      tree.delete(node.id);
+      doc.commit();
+
+      const remoteText = remote
+        .getTree("tree")
+        .getNodeByID(node.id)!
+        .data.get("text") as LoroText;
+      remoteText.delete(0, 2);
+      remote.commit();
+      applyUpdate(remote, doc);
+
+      expect(undo.undo()).toBe(true);
+      expect(tree.getNodeByID(node.id)!.data.get("text")?.toString()).toBe("bc");
+    },
+  );
+
   it("keeps the containers in the metadata of the nodes below it", () => {
     const doc = makeDoc(1n);
     const tree = doc.getTree("t");

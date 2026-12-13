@@ -1,4 +1,4 @@
-import { Cursor, LoroDoc, LoroMap, UndoManager } from "../bundler/index";
+import { Cursor, LoroDoc, LoroMap, LoroText, UndoManager } from "../bundler/index";
 import { describe, expect, test, vi } from "vitest";
 import {
   applyUpdate,
@@ -59,6 +59,31 @@ function runRemoteGroupTest(sameContainer: boolean) {
 }
 
 describe("undo", () => {
+  test("undo targets a remotely revived original without shifting its copy", () => {
+    const doc = makeDoc(1);
+    const list = doc.getMovableList("list");
+    list.push(1);
+    const text = list.insertContainer(1, new LoroText());
+    text.insert(0, "😀bc");
+    doc.commit();
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    text.insert(3, "X");
+    doc.commit();
+    const remote = roundTripSnapshot(doc, 2);
+    list.delete(1, 1);
+    doc.commit();
+    (remote.getContainerById(text.id) as LoroText).delete(0, 2);
+    remote.commit();
+    applyUpdate(remote, doc);
+    expect(undo.undo()).toBe(true);
+    expect(list.toJSON()).toEqual([1, "😀bXc"]);
+    remote.getMovableList("list").move(1, 0);
+    remote.commit();
+    applyUpdate(remote, doc);
+    expect(undo.undo()).toBe(true);
+    expect(list.toJSON()).toEqual(["bc", 1, "😀bXc"]);
+  });
+
   test.each([false, true])(
     "importBatch preserves undo and redo (redo=%s)",
     (redo) => {

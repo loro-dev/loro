@@ -292,6 +292,24 @@ overflow, and truncated block payloads, then sorts decoded changes by lamport.
 changes, applies newly-unlocked pending changes, and rejects dependencies before
 a shallow root.
 
+### Legacy empty text marks
+
+Verified against code 2026-12-13.
+
+The binary and JSON readers share `InnerListOp::check_positions`. For #1370,
+`list_op::StyleOp::has_replayable_range` also accepts equal positions after
+the start of the text with exactly the flags the affected writers emitted
+(`0x80` plus either or both expansion bits, or neither). The old position
+lookup used the character at `offset - 1` and advanced past it, so a collapsed
+range always had a positive position. Bounds checks, checked length addition
+and `StyleEnd` pairing still apply.
+
+This recognizes a stored shape. An update can precede its dependencies or
+arrive with only one anchor. Decoding cannot infer the user's original
+selection from the receiving document. Keep both anchors, including on
+[checkout](richtext-insert-positions.md#reading-legacy-empty-marks). Re-export
+preserves the history, so older readers that reject it still need to upgrade.
+
 ### Local updates and small blocks
 
 `Transaction::_commit` asks `ChangeStore::insert_change_with_local_update`

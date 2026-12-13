@@ -8,7 +8,7 @@
 //! - the original is dead now;
 //! - the copy was made after the step's own ops;
 //! - the copy sits where the original's holder leads: in the same container,
-//!   or in the copy of it that the step follows.
+//!   or at a hop in the holder's copy chain that the step follows.
 //!
 //! Why: a remote edit can bring an original back (a concurrent move revives a
 //! movable-list element and its child, a tree node returns with everything
@@ -20,9 +20,9 @@
 //! ([`ContainerView`]; for list elements, `movable_list::ElementRemap::resolve`).
 //!
 //! A step that follows a copy is rebased over the changes its undo stack
-//! recorded for the container it writes: the original's until it was copied,
-//! then the copy's ([`copy_recorded_changes`],
-//! [`ContainerView::later_as_the_step_meets_it`]). What reached the document
+//! recorded for the container it writes: the edits included in the copy,
+//! then the copy's (`Stack::copy_recorded_changes`,
+//! [`ContainerView::rebase`]). What reached the document
 //! state without an event (an import while the document was detached) is
 //! read from history and added to the stacks before the next step
 //! (`UndoManager::catch_up`), so it is included too.
@@ -30,7 +30,7 @@
 use loro_common::FxHashMap;
 use loro_common::{ContainerID, HasIdSpan, IdSpan};
 
-use super::DiffBatch;
+use super::{DiffBatch, StepMode};
 use crate::{
     delta::TreeExternalDiff, event::Diff, handler::ValueOrHandler, state::DocState, LoroDoc,
     TreeParentId,
@@ -72,26 +72,6 @@ pub(crate) fn resolve<'a>(
         id = next;
     }
     id
-}
-
-/// A step made `copies` (`original -> copy`): in `recorded`, the changes an
-/// undo stack row recorded, the copy starts with the original's. The copy
-/// holds the original's content, so what happened to the original since the
-/// row's items is what a step that follows the copy must be rebased over;
-/// what is recorded for the copy later composes onto it. The original keeps
-/// its entry, for a step that means the original once it is alive again.
-pub(crate) fn copy_recorded_changes(
-    copies: &[(ContainerID, ContainerID)],
-    recorded: &mut DiffBatch,
-) {
-    for (original, copy) in copies {
-        if recorded.cid_to_events.contains_key(copy) {
-            continue;
-        }
-        if let Some(diff) = recorded.cid_to_events.get(original).cloned() {
-            recorded.upsert(copy.clone(), diff);
-        }
-    }
 }
 
 /// One step's container remap: the stored entries it follows, then the ones
@@ -161,9 +141,9 @@ impl<'a> ContainerView<'a> {
     ///   its creating op's; a mergeable copy has a derived id and no age);
     /// - the original is dead;
     /// - the copy sits where the original's holder leads: in the same
-    ///   container, or in the copy of it that this view follows. When a
-    ///   container is copied, so is everything below it. If the container
-    ///   itself came back, the copies below belong to its copy: a tree node
+    ///   container, or at a hop in the holder's copy chain that this view
+    ///   follows. When a container is copied, so is everything below it. If
+    ///   the container itself came back, the copies below belong to its copy: a tree node
     ///   that a peer deletes in the revived tree is dead, but its copy is a
     ///   node of the other tree
     ///   (`undo_of_an_old_tree_move_after_the_original_tree_was_revived`).
@@ -189,10 +169,25 @@ impl<'a> ContainerView<'a> {
         let (Some(of_original), Some(of_copy)) = (holder(original), holder(copy)) else {
             return true;
         };
-        of_original == of_copy
-            || arena
-                .idx_to_id(of_original)
-                .is_some_and(|id| arena.id_to_idx(resolve(&self.map, &id)) == Some(of_copy))
+        if of_original == of_copy {
+            return true;
+        }
+        let (Some(original_holder), Some(copy_holder)) =
+            (arena.idx_to_id(of_original), arena.idx_to_id(of_copy))
+        else {
+            return false;
+        };
+        let mut holder = &original_holder;
+        // Match each child copy to a holder the view followed, not
+        // just to the final holder. With A -> B -> C for both the child
+        // and holder, the child's A -> B is valid even though B is dead.
+        while let Some(next) = self.map.get(holder) {
+            if next == &copy_holder {
+                return true;
+            }
+            holder = next;
+        }
+        false
     }
 
     /// [`Self::cover`] for every container `diff` names: its entries, the
@@ -242,46 +237,34 @@ impl<'a> ContainerView<'a> {
         }
     }
 
-    /// The containers of `inverse` that the step follows to a copy, with the
-    /// copy.
-    pub(crate) fn followed(&self, inverse: &DiffBatch) -> Vec<(ContainerID, ContainerID)> {
-        if self.map.is_empty() {
-            return Vec::new();
-        }
-        inverse
-            .cid_to_events
-            .keys()
-            .filter_map(|cid| {
-                let copy = resolve(&self.map, cid);
-                (copy != cid).then(|| (cid.clone(), copy.clone()))
-            })
-            .collect()
-    }
-
-    /// `later`, the changes the stack recorded after the step, as the step's
-    /// inverse meets them. The inverse names originals, and both diffs are keyed by
-    /// container. For a container the step follows to a copy (`followed`),
-    /// what counts is `later`'s entry for the copy: it holds what happened to
-    /// the original until it was copied ([`copy_recorded_changes`]) and to the
-    /// copy since. The original's own entry is about another container once
-    /// a copy exists: a remote revival reports the original's whole content
-    /// there, which made the rebase drop every map key of the inverse and
-    /// shift its text positions. `None` when nothing is followed.
-    pub(crate) fn later_as_the_step_meets_it(
-        followed: &[(ContainerID, ContainerID)],
-        later: &DiffBatch,
-    ) -> Option<DiffBatch> {
-        if followed.is_empty() {
-            return None;
-        }
-        let mut ans = later.clone();
-        for (original, copy) in followed {
-            match later.cid_to_events.get(copy) {
-                Some(diff) => ans.upsert(original.clone(), diff.clone()),
-                None => ans.remove_containers(std::slice::from_ref(original)),
+    /// Resolve once, on the latest state, before any writes. Each inverse
+    /// reads the history of its actual target. Save that same choice for
+    /// rebasing the stack over this step (see [`Self::onto_copies`]).
+    pub(crate) fn rebase(
+        &mut self,
+        doc: &LoroDoc,
+        inverse: &mut DiffBatch,
+        later: Option<&DiffBatch>,
+        mode: StepMode,
+    ) -> Vec<(ContainerID, ContainerID)> {
+        self.cover_diff(doc, inverse);
+        let mut followed = Vec::new();
+        inverse.transform_inverse(|id, diff| {
+            let target = resolve(&self.map, id);
+            if target != id {
+                followed.push((id.clone(), target.clone()));
             }
-        }
-        Some(ans)
+            // A dry run must check ownership of every original map key.
+            // A later write on the original may not reach its copy.
+            if mode == StepMode::DryRun && matches!(diff, Diff::Map(_)) {
+                return None;
+            }
+            let later = later?;
+            // A peer's move may have revived the original after this row
+            // closed. Only a new copy excludes edits made while hidden.
+            later.changes_for_target(target, || doc.state.lock().needs_movable_copy(target))
+        });
+        followed
     }
 
     /// `inverse` keyed by the containers the step wrote: for rebasing the

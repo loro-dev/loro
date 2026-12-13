@@ -1,6 +1,6 @@
 # Undo Without Checkouts: Recorded Inverses
 
-Verified against code 2026-11-30; dead steps and the skip window 2026-12-03.
+Verified against code 2026-12-13.
 
 The hot-path optimization stores a text or list insertion run's inverse as
 container ID, event position and length (`CommitInverse::compact_insert`), and
@@ -20,7 +20,7 @@ validation boundaries.
 
 `UndoManager` used to compute each step's inverse by checking the whole
 document out at the step's last op and then at its deps
-(`LoroDoc::undo_internal_with`, the `calc_diff` closure). A user who never
+(now the fallback in `UndoCheckout::inverse`). A user who never
 checks out has no history caches, parsed history or diff trackers; the first
 undo built them and they stayed resident. Measured on documents opened from a
 snapshot (`crates/loro/examples/undo_cold_bench.rs`, before this change):
@@ -200,7 +200,7 @@ at the latest version, before anything is applied:
 ```text
 undo_internal_with
 ├─ remap::ContainerView          which recreated containers the step follows
-├─ undo::undo                    inverse of the step, rebased over the later
+├─ ContainerView::rebase         inverse of the step, rebased over the later
 │                                changes of the containers it writes
 ├─ movable_list::complete_anchors
 ├─ ownership::decide             the rule, once
@@ -213,7 +213,7 @@ undo_internal_with
 │   └─ losing child containers are appended as copies
 ├─ movable_list::prepare         identity plans (Model::undo asks the same
 │                                Ownership for each element it follows)
-├─ apply (native list plans, style marks, then apply_diff)
+├─ apply (visible marks, native list plans, then apply_diff with deferred marks)
 │   └─ Transaction::apply_local_op logs (new op, restored op)   rules 2 and 4
 └─ on success: remaps and Provenance are written; on failure nothing is
 ```
@@ -253,7 +253,7 @@ The pieces:
   (the value is already there) records nothing; a rolled-back scope drops its
   records. Announcing: `Transaction::with_restores` where the step holds the
   transaction (`movable_list::Plan::apply_native`,
-  `text_styles::apply_style_marks`), `LoroDoc::with_undo_restores` from handler
+  `text_styles::apply_marks`), `LoroDoc::with_undo_restores` from handler
   code (the map arm of `Handler::apply_diff`, with the diff entry's `idlp`),
   `LoroDoc::with_undo_tree_restores` in the tree arm (a tree diff item does
   not carry the op it restores, so the stage hands the transaction a table per
@@ -263,8 +263,8 @@ The pieces:
   kind read the state after applying and compared winners before and after.
 - Every value a step restores is logged, also inside a container the step
   recreates: one entry per restored map key, list element, and tree node. The
-  winner check still skips containers that are deleted when the step starts;
-  see below.
+  winner check skips containers recreated from full contents. A hidden
+  container that keeps its state still has winners to check.
 - The `Provenance` tables live in `ElementRemap` (`UndoManager::element_remap`).
   They grow by one entry per restored value and are not part of `undo_bytes`;
   only a checkout while the manager is not paused clears them. Undoing and
@@ -275,7 +275,7 @@ The pieces:
 it there before. So the op that placed a node is noted when the inverse is
 made: `txn.rs` `tree_op_inverse` reads `TreeState::get_last_move_idlp` before
 the op (O(1), kept in `tree_revive::Marks`), and a step that checks out reads
-it at the span's deps (`placed_at_deps` in `undo_internal_with`); verification
+it at the span's deps (`UndoCheckout::placed_at_deps`); verification
 compares the two. The last item of a node in a step's diff is the one that
 puts it where it was at the step's deps, and gets that op as what it restores.
 For a step of several spans the oldest span's deps are used. The stage hands
@@ -283,8 +283,8 @@ the transaction a table per node as the diff names it
 (`ownership::TreeRestores`, `Transaction::record_restores`), and the tree arm
 of `Handler::apply_diff` announces it for the node's move, revival or creation.
 
-A tree that is deleted when the step starts (its holder was deleted) comes back
-whole, like a deleted map: no item is dropped, whoever placed the node
+A tree recreated under a fresh id comes back whole, like a recreated map.
+Every node is included, whoever placed it
 (`undo_of_deleting_a_tree_container_keeps_other_peers_nodes`). Its nodes are
 made anew, by this peer's ops; each is recorded as restoring the placement the
 dead original still has in the state, so a peer's place stays theirs through
@@ -348,9 +348,9 @@ for every move of the node in the step.
 
 ### The transform still picks the value
 
-Step 3 of `undo::undo` rebases the inverse over what happened after the span
-(`DiffBatch::transform_inverse`): later ops between spans, then the stack's
-composed remote diff. Text, list and tree inverses take priority there, but a
+`DiffBatch::transform_inverse` adjusts positions and values for later edits.
+`UndoCheckout::fold` handles the edits between runs. `ContainerView::rebase`
+handles the final changes for both recorded and replayed steps. Text, list and tree inverses take priority there, but a
 map inverse drops every key the later diff wrote. The helper decides *whether*
 a key is written; this rebase decides *which value*. In a grouped item where B
 wrote `k` between two of A's spans and the second span wrote `k` again,
@@ -363,27 +363,58 @@ edits are composed into the stacks as remote changes, so for maps every case
 known so far is also caught by the rebase. The helper is the authoritative
 check, and the provenance record is what later steps need.
 
-**Rebased over what happened to the container the step writes.** Both diffs
-are keyed by container, and the inverse names originals. When the step follows
-an original to a copy ([movable-list-apply-diff.md](movable-list-apply-diff.md),
-"Remaps are followed lazily"), the last rebase uses the stack's recorded
-changes of the *copy* (`ContainerView::later_as_the_step_meets_it`, handed to
-`undo::undo` through `on_last_event_a`, so it is decided before the rebase and
-before the ownership stage). The copy's entry holds what happened to the
-original until it was copied and to the copy since: when a step recreates a
-container, `UndoManager::perform` gives the copy the changes every stack row
-has recorded for the original (`remap::copy_recorded_changes`,
-`ElementRemap::take_new_copies`), and later events on the copy compose onto
-them. The step that makes the copy does not rebase those rows over its
-inverse of the original, which is the original's whole content
-(`recreated` in `undo_internal_with`).
+**Which state comes back.** A child disappearing from public events says
+nothing about whether its contents still exist. `state::Recovery::child`
+classifies a missing parent link. `DocState::recovery` checks the chain up to
+the root. A recreated ancestor also gives its descendants new identities.
 
-The original's own entry is about another container once a copy exists: a
-remote move that revives the original reports its whole content, which dropped
-every map key of the inverse (undo did nothing and returned `false`, while a
-scalar element in the same place was undone) and shifted text positions. The
-followed pairs also re-key the inverse that the stacks' remote rows are rebased
-over afterwards (`ContainerView::onto_copies`).
+| Missing link | What undo uses | Changes used for positions |
+| --- | --- | --- |
+| Tree node or mergeable key | Same child, including edits made while hidden | All actual changes |
+| Ordinary map or list child | Fresh child with the content at removal | Changes included in the copy |
+| Movable-list child | Same original if a move revived it, otherwise a fresh copy | Original and copy have separate histories |
+
+A public event supplies full content when a child returns. `KeptChange`
+says how much of it actually changed. A peer can move a list item back
+without inserting a single character into its text. Both direct events
+and catch-up after detachment must record that return even if the text
+did not change (`DocDiff::changes_for_undo`, `DiffBatch::record_changes`).
+
+**When to choose the target.** `UndoCheckout::inverse` reads each run at
+its historical version with `Recording::History`. Collect list identities
+and tree placements there. Fold runs as they arrive until a revival needs
+the current state. `LoroDoc::with_undo_history` restores the version and
+attachment state on success and error. Only then may
+`UndoCheckout::select_changes` ask which container the step writes.
+If an earlier undo already made a live copy, that copy has the text.
+Applying its full contents again duplicates the text. Resolve through
+the same `ContainerView` as the final transform.
+
+**Rebased over what happened to the container the step writes.** When a
+step follows a copy, `ContainerView::rebase` uses the
+copy's history for the last transform. `ContainerView::onto_copies` also
+re-keys the inverse used to adjust older rows. The step that made a copy
+excludes its full content from that adjustment (`recreated` in
+`undo_internal_with`).
+
+For example, a peer adds P before removal and Q while the movable-list
+child is hidden. The original holds both P and Q. Undo of the removal
+creates a child with only P. `DiffBatch::before_hidden` saves the row's
+changes up to removal on the first hidden edit. `changes_for_target` supplies
+that prefix both when building the copy and when initializing its history
+(`Stack::copy_recorded_changes`). Omitting the first check can drop a
+restored map key that a peer edited on the hidden original. Omitting the
+second can shift the next undo to the wrong character. The original keeps
+the whole row in case a move brings it back.
+
+A peer can bring the original back between two local deletions. On undo
+of the second deletion, the copy includes edits from the first hidden
+interval. All older rows on the performing stack predate this deletion.
+Only the row being undone can have later edits to exclude. Test both a
+single row and a row break, with direct import and detached catch-up
+(`undo_an_older_removal_after_the_revived_item_was_copied`).
+See `undo_deleted_containers.rs` and
+[movable-list-apply-diff.md](movable-list-apply-diff.md).
 
 **Changes that reached the state without an event.** The stacks learn of
 changes from events: local commits and imports. The state can also move with
@@ -587,7 +618,7 @@ decision is taken:
 | A tree move into or out of a deleted parent | `tree_op_inverse` | The node is deleted or revived by the move; its event shape differs from a move |
 | A movable list, counter, nested tree or unknown container edited inside a subtree that the same step deletes | `tree_revive::Marks::resolve` | See undo-tree-revive.md |
 | Rolled-back transaction batches | `Transaction` rollback sets `LocalInverseRecorder::Off` | The recorded ops no longer match the committed ones |
-| Items whose ops are interleaved with other peers' ops (more than one span) | `undo_internal_with` (`spans.len() == 1`) | `undo::undo` transforms each span over the ops between spans, which it reads by checkout |
+| Items whose ops are interleaved with other peers' ops (more than one span) | `undo_internal_with` (`spans.len() == 1`) | `UndoCheckout::fold` transforms each span over the ops between spans, which it reads by checkout |
 
 ## Verification
 

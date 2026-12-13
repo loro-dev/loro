@@ -1331,6 +1331,53 @@ fn undo_mergeable_creation_preserves_concurrent_text_edits() {
     assert_eq!(json(&d), json(&remote));
 }
 
+// #1361: the same map update hides one child and brings back another.
+// The outgoing child needs its edit before that update, the incoming one after.
+#[test]
+fn swap_mergeable_children_and_edit_both() {
+    check(
+        |d| m_mlist(d, "x").insert(0, "a").unwrap(),
+        |d| {
+            m_list(d, "rest").insert(0, "b").unwrap();
+            m_mlist(d, "x").delete(0, 1).unwrap();
+            d.get_map("m").delete("x").unwrap();
+        },
+        false,
+    );
+}
+
+#[test]
+fn undo_restores_nested_content_before_hiding_its_list() {
+    let d = doc();
+    let map = d.get_map("m");
+    m_list(&d, "rest")
+        .insert_container(0, LoroMap::new())
+        .unwrap()
+        .ensure_mergeable_map("data")
+        .unwrap()
+        .insert("value", 1)
+        .unwrap();
+    m_mlist(&d, "x").insert(0, "a").unwrap();
+    d.commit();
+    let original = json(&d);
+    let mut undo = common::undo_mgr(&d);
+    map.delete("rest").unwrap();
+    d.commit();
+    let hidden = json(&d);
+
+    m_list(&d, "rest").delete(0, 1).unwrap();
+    m_mlist(&d, "x").delete(0, 1).unwrap();
+    map.delete("x").unwrap();
+    d.commit();
+
+    // The first undo recreates the item and hides its list in one batch.
+    // Only the second undo makes that item's contents visible again.
+    assert!(undo.undo().unwrap());
+    assert_replays_to(&d, &hidden, "restore x and hide rest");
+    assert!(undo.undo().unwrap());
+    assert_replays_to(&d, &original, "reveal rest");
+}
+
 #[test]
 fn undo_reensure_restores_prior_hidden_content() {
     let d = doc();

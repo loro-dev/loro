@@ -180,7 +180,7 @@ fn convert_diff_inner<'a, 'b>(
         DiffInner::Text(t) => Diff::Text(TextDelta::from_text_diff(t.iter())),
         DiffInner::Tree(t) => Diff::Tree(tree(t)),
         #[cfg(feature = "counter")]
-        DiffInner::Counter(c) => Diff::Counter(*c),
+        DiffInner::Counter(c) => Diff::Counter(c.value()),
         DiffInner::Unknown => Diff::Unknown,
         _ => todo!(),
     }
@@ -220,6 +220,10 @@ pub struct DiffBatch {
     cid_to_events: FxHashMap<ContainerID, Diff<'static>>,
     order: Vec<ContainerID>,
     full_state: bool,
+    // A delta may need several increments. The public Diff::Counter is
+    // still a single number, but passing a batch to apply_diff is lossless.
+    #[cfg(feature = "counter")]
+    counter_sums: Option<Box<FxHashMap<ContainerID, loro_internal::event::CounterSum>>>,
 }
 
 impl std::fmt::Debug for DiffBatch {
@@ -335,14 +339,28 @@ fn validate_diff_for_apply(diff: &Diff<'_>) -> LoroResult<()> {
 
 impl From<InnerDiffBatch> for DiffBatch {
     fn from(value: InnerDiffBatch) -> Self {
+        #[cfg(feature = "counter")]
+        let mut counter_sums = None;
         DiffBatch {
             cid_to_events: value
                 .cid_to_events
                 .into_iter()
-                .map(|(id, diff)| (id, diff.into()))
+                .map(|(id, diff)| {
+                    #[cfg(feature = "counter")]
+                    if let DiffInner::Counter(sum) = &diff {
+                        if sum.needs_multiple_increments() {
+                            counter_sums
+                                .get_or_insert_with(|| Box::new(FxHashMap::default()))
+                                .insert(id.clone(), sum.clone());
+                        }
+                    }
+                    (id, diff.into())
+                })
                 .collect(),
             order: value.order,
             full_state: value.full_state,
+            #[cfg(feature = "counter")]
+            counter_sums,
         }
     }
 }
@@ -398,7 +416,7 @@ impl From<Diff<'static>> for DiffInner {
             }),
             Diff::Tree(cow) => DiffInner::Tree(cow.into_owned()),
             #[cfg(feature = "counter")]
-            Diff::Counter(c) => DiffInner::Counter(c),
+            Diff::Counter(c) => DiffInner::Counter(c.into()),
             Diff::Unknown => DiffInner::Unknown,
         }
     }
@@ -406,11 +424,19 @@ impl From<Diff<'static>> for DiffInner {
 
 impl From<DiffBatch> for InnerDiffBatch {
     fn from(value: DiffBatch) -> Self {
+        #[cfg(feature = "counter")]
+        let mut sums = value.counter_sums;
         InnerDiffBatch::from_parts(
             value
                 .cid_to_events
                 .into_iter()
-                .map(|(id, diff)| (id, diff.into()))
+                .map(|(id, diff)| {
+                    #[cfg(feature = "counter")]
+                    if let Some(sum) = sums.as_mut().and_then(|sums| sums.remove(&id)) {
+                        return (id, DiffInner::Counter(sum));
+                    }
+                    (id, diff.into())
+                })
                 .collect(),
             value.order,
             value.full_state,

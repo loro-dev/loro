@@ -65,23 +65,23 @@ impl DiffCalculatorTrait for CounterDiffCalculator {
         _on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
         self.ensure_sorted();
-        let mut diff = 0.;
+        let mut diff = crate::counter_sum::CounterSum::default();
         let (b, a) = info.from_vv.diff_iter(info.to_vv);
 
-        let sum_span = |sub: loro_common::IdSpan, sign: f64, acc: &mut f64| {
+        let mut sum_span = |sub: loro_common::IdSpan, retreat: bool| {
             let start = self
                 .ops
                 .partition_point(|(id, _)| *id < sub.norm_id_start());
             let end = self.ops.partition_point(|(id, _)| *id < sub.norm_id_end());
             for (_, c) in &self.ops[start..end] {
-                *acc += sign * c;
+                diff.add(*c, retreat);
             }
         };
         for sub in b {
-            sum_span(sub, -1., &mut diff);
+            sum_span(sub, true);
         }
         for sub in a {
-            sum_span(sub, 1., &mut diff);
+            sum_span(sub, false);
         }
 
         (InternalDiff::Counter(diff), DiffMode::Linear)
