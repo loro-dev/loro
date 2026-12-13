@@ -1,5 +1,70 @@
 # loro-crdt-map
 
+## 1.21.0
+
+### Minor Changes
+
+- 1720da5: Use compact plain text pages, smaller transaction buffers and segmented snapshot output in the standard WASM package. Single-threaded WASM reads snapshots of at least 4 MiB in blocks from a private JS buffer. Use `LoroDoc.fromSnapshotPaged(bytes, true)` to transfer a dedicated buffer, or keep using `fromSnapshot(bytes)` to retain ownership.
+
+  Repeated large document and container reads can now reuse private JS templates automatically. This trades JS memory and setup time for faster repeated reads. Each result remains independently mutable. Use `setJsonCacheEnabled(false)` to disable caching on a handle. The experimental Node document pool for keeping inactive documents in a local temporary file remains opt-in. Pooled root reads keep the document resident until nested callbacks return or throw.
+
+  Stream cold history when building indexes, checking out old versions or merging concurrent updates. Resolve recent concurrent map writes from a bounded range of history when possible. Keep newly encoded blocks of paged documents in private JS buffers and move cold state there after bursts of imports. Large string and binary map writes can start a new history block and use host storage even in a new document.
+
+  Adapt the amount of decoded history retained per peer during checkout. This reduces repeated decoding when many authors take turns editing, while keeping the same estimated replay cache budget.
+
+  Read historical map values in storage order across all affected maps during checkout and concurrent imports. Avoid extra copies of decoded maps during large JSON reads. Keep accepting plain byte arrays in the JavaScript `fromSnapshot` API.
+
+  Use segmented output for full and shallow snapshots. Avoid decoding superseded large values when saving a snapshot. Allow `text.push()` through the same handle during `text.iter()`.
+
+- 17b4b40: Shrink `loro-crdt` WASM binary size by nearly 50% while preserving the full public API and `loro-crdt-map` v3 source maps (`bundler/loro_wasm_bg.wasm`: `Raw` 4,270.68 KB -> 2,189.19 KB `-48.74%`, `Gzip` 1,450.69 KB -> 897.88 KB `-38.11%`, `gzip -9` 895.78 KB, `Brotli` 1,008.45 KB -> 719.76 KB `-28.63%`).
+
+  - Configure `[profile.wasm-release]` (`opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`), `cargo rustc --crate-type cdylib`, `wasm-opt -Oz` pass tuning, and DWARF stripping in release builds while preserving `loro-crdt-map` v3 source maps and Safari 16.0–16.3 compatibility (no WebAssembly `reference-types`).
+  - Reduce generic code bloat across `generic-btree`, `loro-common` (`CompactHashMap`/`CompactBTreeMap`/`compact_sort`, inline LEB128 writers), `loro-kv-store` (block-only LZ4 + `xxh32` frame codec), `loro-internal` (persistent HAMT `PersistentVvMap` for `ImVersionVector` under `wasm32 + compact-map`), and `loro-wasm` (removing `serde-wasm-bindgen` / `tracing-wasm` / `flt2dec` in favor of `ryu` `small` + direct JS conversions, lightweight `ConsoleSubscriber`, and caught `JSON` helpers).
+
+### Patch Changes
+
+- c16f356: Keep `applyDelta` style changes in sync when a selection starts or ends inside an emoji. The stored change and the event both cover the complete character, matching `mark` and `unmark` (#1370).
+- eb99398: Reject malformed snapshot blocks, inconsistent container types and invalid version metadata before they can cause a panic on read or export. Stop cyclic history walks with an error. Reject empty operations and incorrect change lengths, and limit normal KV block decompression to the format's maximum size. Dropping a document after a lock was poisoned now skips the implicit commit to avoid a second panic.
+- ad878f9: Fix `ChangeStore::insert_change_inner` panicking with `"counter should be continuous"` when committing or importing changes for a peer that has an older block cached in `mem_parsed_kv` while newer blocks remain cold in `external_kv` (#1382).
+- 25a1f72: `getCursorPos` no longer panics on a document imported from a shallow snapshot when the cursor's character was deleted by the op at the shallow root. It now returns the history-cleared error, as it already did for characters deleted by earlier ops.
+- 5faa434: Reject invalid root container names (empty, containing `/`, or containing NUL) with `DecodeError` during binary and JSON import instead of panicking, avoid calling `ContainerID::new_root` on decoded container IDs inside the import fast path, and guard `LoroDoc::drop` against poisoned locks so unwinding never double-panics.
+- 7fbe747: Fix a panic when exporting a shallow snapshot at an earlier frontier via the forward-replay path if a mergeable container was created after that frontier under a post-root parent (such as a tree node created after the frontier) (#1361).
+- 0e71d33: `UndoManager.resume()` no longer reads the ops of an open transaction as changes that reached the state without an event. Ops written while paused and committed after `resume()` were composed onto the stacks once as missed and once as the commit's own step, so a later undo reverted the wrong positions (typing `X` then `Z` into `hello` and undoing gave `XZello`), and every `resume()` with pending ops read history.
+- 6b31195: Fix the one-line offset in the JavaScript source map for `loro-crdt/web`.
+- a6a06be: `mark`/`unmark` now snap UTF-16 or UTF-8 positions inside a Unicode code point to the enclosing code point boundaries (rounding `start` down and `end` up). Before, such a mark was accepted locally as a zero-length style whose update other peers could not import.
+- 2baa98e: `deleteRootContainer` now also works on a root container that is already
+  unreachable, such as a mergeable root whose owning tree node was deleted, and
+  deletes the visible content of every container nested in it (child containers,
+  tree node metadata and mergeable children, also a mergeable child whose map key
+  was later overwritten or deleted). The deletions are ordinary ops; hiding the
+  root stays local to the document. It does not erase everything: history keeps
+  the original ops, the old child container of an overwritten normal map value is
+  not reached, and a text keeps the style anchors later edits need, with the
+  values of marks whose style expands both ways (`expand: "both"`). A purge that
+  fails changes nothing.
+
+  Snapshots keep the state of a deleted root text that still holds style anchors,
+  so a replica made from the snapshot can import later edits to that text. They
+  used to drop it, and the import failed with "text diff retains 1 items but
+  state only has 0". Such a root is now exported as an empty root.
+
+- c5d8ab4: Recover documents and updates from older Loro versions that recorded an empty style when a selection split a character (#1370). Import keeps the original text, formatting and later edits. Readers that reject the old style still need to upgrade.
+- d0d42a9: Shallow snapshot imports now reject missing history instead of leaving operations pending indefinitely (#1040). A batch can supply the missing history in any order. If the receiving document has trimmed a required dependency, the entire shallow snapshot is rejected. Fresh documents can initialize from another snapshot in the batch if the preferred snapshot fails to load or decode.
+- ad9d0f0: Reject a tree create or move that would form a cycle in the author's version of the tree. The import returns a decode error and rolls back before applying the update. Concurrent moves from different branches still use the existing tree merge rules.
+- 827554e: Fix UndoManager errors when undoing or redoing the removal of a movable-list child that contains marked text (#1394).
+
+  Keep concurrent text deletions when undoing typing in a deleted tree node (#1383).
+
+  Keep older edits in nested children undoable after repeated undo/redo of a parent deletion (#1396).
+
+  Keep the original and its undo-created copy distinct when a remote move brings a movable-list child back. Undoing another removal of that item no longer appends its text twice. Preserve collaborators' text styles when undo restores a tree node or mergeable child.
+
+- 3f66f97: Speed up undo bookkeeping that grew quadratically: rebasing undo items over remote tree moves, and committing one transaction that edits many movable lists while an UndoManager is attached.
+- 6b2e8d7: Fix undo, redo and revert when one map edit hides a mergeable child and restores another. The restored child could lose its contents or an edit could fail with a deleted-container error (#1361).
+- 1720da5: Speed up plain text edits, encoding local updates and importing batches from many peers. Preserve the binary format, synchronous local update notifications and per-blob import results.
+
+  Reduce temporary allocations for `LoroText.update()` by diffing only the changed region of a string.
+
 ## 1.20.0
 
 ### Minor Changes
