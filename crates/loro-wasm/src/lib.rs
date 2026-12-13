@@ -1543,7 +1543,19 @@ delegate_wasm!(LoroDoc {
     fn revert_to(&self, frontiers: Vec<JsID>) -> JsResult<()> => self.doc.revert_to(&ids_to_frontiers(frontiers)?).map_err(Into::into);
     /// Get the pending operations from the current transaction in JSON format
     fn getUncommittedOpsAsJson(&self) -> JsResult<Option<JsJsonSchema>> => self.doc.get_uncommitted_ops_as_json().map(loro_json_schema_to_js_json_schema).transpose();
-    /// Delete all content from a root container and hide it from the document.
+    /// Delete the visible content of a root container and of every container nested
+    /// in it with ordinary deletion ops, and hide the root in this document.
+    ///
+    /// Hiding is local: it is not synced or stored, so another document shows the root
+    /// as empty unless it hides empty roots. State that later edits need stays: a text
+    /// keeps its style anchors and the values of marks with `expand: "both"` (so such a
+    /// root is still exported, empty, and text inserted there later takes the mark).
+    /// History is not erased: a full snapshot keeps the original ops.
+    ///
+    /// Does nothing for a container that is not a root or that the document does not
+    /// have. Other failures (such as a nested container of a type this version does
+    /// not know) leave the document as it was and are not thrown; they only reach a
+    /// `tracing` subscriber, if one is installed.
     fn deleteRootContainer(&self, cid: JsContainerID) -> JsResult<()> => { self.doc.delete_root_container(cid.to_owned().try_into()?); Ok(()) };
     /// Set whether to hide empty root containers.
     fn setHideEmptyRootContainers(&self, hide: bool) -> JsResult<()> => { self.doc.set_hide_empty_root_containers(hide); Ok(()) };

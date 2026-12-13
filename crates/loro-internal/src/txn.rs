@@ -6,8 +6,8 @@ use std::{
 
 use enum_as_inner::EnumAsInner;
 use generic_btree::rle::{HasLength as RleHasLength, Mergeable as GBSliceable};
-use loro_common::FxHashMap;
 use loro_common::{ContainerType, IdLp, IdSpan, LoroResult, TreeID};
+use loro_common::{FxHashMap, FxHashSet};
 use loro_delta::DeltaRopeBuilder;
 use rle::{HasLength, Mergable, RleVec, Sliceable};
 use smallvec::SmallVec;
@@ -205,6 +205,32 @@ use pending_hints::PendingHints;
 #[cfg(not(feature = "low-memory"))]
 type PendingHints = Vec<EventHint>;
 
+/// Admits local ops on the given (possibly deleted) containers in one transaction
+/// until dropped, also while unwinding. Used only by
+/// `LoroDoc::try_delete_root_container`, which holds the transaction lock for the
+/// whole scope, so other writers never see the exemption.
+pub(crate) struct PurgeScope<'a> {
+    txn: &'a mut Transaction,
+}
+
+impl<'a> PurgeScope<'a> {
+    pub(crate) fn new(txn: &'a mut Transaction, containers: FxHashSet<ContainerIdx>) -> Self {
+        assert!(txn.purging_containers.is_none(), "purge scopes do not nest");
+        txn.purging_containers = Some(Box::new(containers));
+        Self { txn }
+    }
+
+    pub(crate) fn txn(&mut self) -> &mut Transaction {
+        self.txn
+    }
+}
+
+impl Drop for PurgeScope<'_> {
+    fn drop(&mut self) {
+        self.txn.purging_containers = None;
+    }
+}
+
 pub struct Transaction {
     peer: PeerID,
     origin: InternalString,
@@ -226,6 +252,9 @@ pub struct Transaction {
     msg: Option<Arc<str>>,
     latest_timestamp: Timestamp,
     pub(super) is_peer_first_appearance: bool,
+    /// Deleted containers whose local ops are admitted; set only by [`PurgeScope`].
+    /// Boxed so that ordinary transactions pay one pointer for it.
+    purging_containers: Option<Box<FxHashSet<ContainerIdx>>>,
     /// The DAG's frontiers when the txn began, before its first op.
     dag_frontiers_at_start: Frontiers,
     /// Active nested rollback scopes on this transaction (`budget_base_scope`
@@ -708,6 +737,7 @@ impl Transaction {
             msg: None,
             latest_timestamp,
             is_peer_first_appearance: false,
+            purging_containers: None,
             dag_frontiers_at_start,
             rollback_scopes: Vec::new(),
             budget_base_scope: None,
@@ -1339,7 +1369,12 @@ impl Transaction {
         }
         let mut oplog = doc.oplog.lock();
         let mut state = doc.state.lock();
-        if state.is_deleted(container) {
+        if state.is_deleted(container)
+            && !self
+                .purging_containers
+                .as_ref()
+                .is_some_and(|set| set.contains(&container))
+        {
             return Err(LoroError::ContainerDeleted {
                 container: Box::new(state.arena.idx_to_id(container).unwrap()),
             });
@@ -2301,5 +2336,25 @@ mod tests {
             LoroError::ConcurrentOpsWithSamePeerID { peer: 7, .. }
         ));
         assert!(!doc.app_state().lock().is_in_txn());
+    }
+
+    #[test]
+    fn purge_scope_resets_when_the_purge_panics() {
+        let doc = LoroDoc::new_auto_commit();
+        let idx = doc
+            .arena
+            .register_container(&loro_common::ContainerID::new_root(
+                "text",
+                loro_common::ContainerType::Text,
+            ));
+        let mut guard = crate::handler::lock_or_start_txn(&doc).unwrap();
+        let txn = guard.as_mut().unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _purge = PurgeScope::new(txn, FxHashSet::from_iter([idx]));
+            panic!("purge failed");
+        }))
+        .is_err();
+        assert!(panicked);
+        assert!(txn.purging_containers.is_none());
     }
 }

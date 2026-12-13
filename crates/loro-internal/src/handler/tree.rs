@@ -360,6 +360,15 @@ impl TreeHandler {
         )
     }
 
+    /// Deletes every live node, descendants before their parents: once a parent
+    /// is deleted, its children no longer have a live index to delete them at.
+    pub(crate) fn clear_with_txn(&self, txn: &mut Transaction) -> LoroResult<()> {
+        for node in self.get_nodes_under(TreeParentId::Root).into_iter().rev() {
+            self.delete_with_txn(txn, node.id)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn delete_with_txn(&self, txn: &mut Transaction, target: TreeID) -> LoroResult<()> {
         let inner = self.inner.try_attached_state()?;
         let index = self
@@ -1052,13 +1061,7 @@ impl TreeHandler {
                 t.value.parent_links.clear();
                 Ok(())
             }
-            MaybeDetached::Attached(_) => {
-                let nodes = self.get_nodes_under(TreeParentId::Root);
-                for node in nodes {
-                    self.delete(node.id)?;
-                }
-                Ok(())
-            }
+            MaybeDetached::Attached(a) => a.with_txn(|txn| self.clear_with_txn(txn)),
         }
     }
 }

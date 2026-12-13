@@ -166,6 +166,9 @@ over graceful degradation.
   and cycle rejection in the author's tree
   (`validate_tree_parent_refs_in_import_scope`, `validate_tree_edge`):
   [../../context/tree-parent-validation.md](../../context/tree-parent-validation.md).
+- `LoroDoc::try_delete_root_container` and `txn.rs` `PurgeScope`: purge
+  admits ops on deleted containers under the held txn lock and rolls back as a
+  whole: [../../context/delete-root-container.md](../../context/delete-root-container.md).
 - Root container visibility after import/checkout (`materialize_touched_roots`):
   [../../context/root-container-visibility.md](../../context/root-container-visibility.md).
 - Imported changes that reuse local op ids are checked against local history

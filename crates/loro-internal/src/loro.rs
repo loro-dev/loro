@@ -49,7 +49,7 @@ use crate::{
 use crate::{lock::LoroMutexGuard, pre_commit::PreCommitCallback};
 use crate::{
     lock::{LoroLockGroup, LoroMutex},
-    txn::Transaction,
+    txn::{PurgeScope, Transaction},
 };
 use bytes::Bytes;
 
@@ -5109,28 +5109,101 @@ impl LoroDoc {
         Ok(containers)
     }
 
+    /// Like [`Self::try_delete_root_container`], but does nothing for a container that
+    /// is not a root or that the document does not have (as it always did), and logs
+    /// every other error with `tracing::warn!`, including the `ArgErr` of a nested
+    /// container of a type this version does not know.
     pub fn delete_root_container(&self, cid: ContainerID) {
         if !cid.is_root() {
             return;
         }
-
-        // Do not treat "not in arena" as non-existence; consult state/kv
-        if !self.has_container(&cid) {
-            return;
+        match self.try_delete_root_container(cid) {
+            Ok(()) | Err(LoroError::NotFoundError(_)) => {}
+            Err(e) => warn!("delete_root_container failed: {e:?}"),
         }
+    }
 
-        let Some(h) = self.get_handler(cid.clone()) else {
-            return;
+    /// Deletes the visible content of a root container and of every container nested
+    /// in it with ordinary ops, and hides the root in this document only
+    /// (`Configure::deleted_root_containers` is neither synced nor stored). State that
+    /// later ops need stays: a text keeps its style anchors, and with them the values
+    /// of both-expand marks. See `context/delete-root-container.md`. The root may already be
+    /// unreachable, such as a mergeable root whose owning tree node was deleted.
+    ///
+    /// All or nothing: on `Err` the document's state, history and transaction are as
+    /// before the call (see `context/apply-diff-atomicity.md`).
+    ///
+    /// Errors with `ArgErr` if `cid` is not a root container or a nested container has
+    /// a type this version does not know, with `NotFoundError` if the document has no
+    /// such mergeable container, and with the error of the first deletion that fails,
+    /// including `AutoCommitNotStarted` on a detached document without detached editing.
+    /// Returns `DuplicatedTransactionError`, changing nothing, while another batch's
+    /// rollback scope is open on the transaction (another thread inside `apply_diff`).
+    pub fn try_delete_root_container(&self, cid: ContainerID) -> LoroResult<()> {
+        if !cid.is_root() {
+            return Err(LoroError::ArgErr(
+                format!("delete_root_container expects a root container, got {cid}")
+                    .into_boxed_str(),
+            ));
+        }
+        let mut guard = crate::handler::lock_or_start_txn(self)?;
+        let txn = guard.as_mut().unwrap();
+        // A rollback checks the state out through the current frontiers; refuse before
+        // writing anything when that history cannot be read.
+        {
+            let oplog = self.oplog.lock();
+            let frontiers = self.state.lock().frontiers.clone();
+            frontiers_to_vv_or_not_found(&oplog, &frontiers)?;
+        }
+        // Without a scope of its own (another thread is inside `apply_diff` on this
+        // transaction) a failure could not be undone, and that batch's rollback would
+        // refuse to drop the purge's ops; refuse before changing anything.
+        let Some(scope) = self.begin_apply_diff_scope_with_txn(txn) else {
+            return Err(LoroError::DuplicatedTransactionError);
         };
-
-        self.config
+        let newly_deleted = self
+            .config
             .deleted_root_containers
             .lock()
             .insert(cid.clone());
-        if let Err(e) = h.clear() {
-            self.config.deleted_root_containers.lock().remove(&cid);
-            eprintln!("Failed to clear handler: {:?}", e);
+        let result = self.purge_root_container_in_scope(txn, &cid);
+        match result {
+            Ok(()) => {
+                txn.end_rollback_scope(scope);
+                self.state.lock().end_local_rollback(scope);
+                Ok(())
+            }
+            Err(e) => {
+                // Also drops the state of a root that resolving it materialized.
+                self.rollback_transaction_scope(txn, scope)?;
+                if newly_deleted {
+                    self.config.deleted_root_containers.lock().remove(&cid);
+                }
+                Err(e)
+            }
         }
+    }
+
+    /// The part of [`Self::try_delete_root_container`] that its rollback scope covers.
+    fn purge_root_container_in_scope(
+        &self,
+        txn: &mut Transaction,
+        cid: &ContainerID,
+    ) -> LoroResult<()> {
+        // `resolve_and_ensure_container` consults the state/kv store, so "not in the
+        // arena" does not count as non-existence. It materializes a plain root, which
+        // is why it runs inside the scope.
+        let Some(root_idx) = self.resolve_and_ensure_container(cid) else {
+            return Err(LoroError::NotFoundError(
+                format!("delete_root_container: no such container {cid}").into_boxed_str(),
+            ));
+        };
+        let containers = self.state.lock().container_and_descendants(root_idx);
+        let mut purge = PurgeScope::new(txn, containers.iter().copied().collect());
+        containers.iter().try_for_each(|&idx| {
+            let id = self.arena.idx_to_id(idx).unwrap();
+            Handler::new_attached_with_idx(id, idx, self.clone()).clear_with_txn(purge.txn())
+        })
     }
 
     pub fn set_hide_empty_root_containers(&self, hide: bool) {
@@ -6439,6 +6512,56 @@ mod test {
 
         assert_eq!(target.get_map("shared").get("value"), Some("remote".into()));
         assert_eq!(super::isolated_fast_path_hits_for_test(), hits);
+    }
+
+    /// Another batch's rollback scope is open on the transaction (another thread
+    /// inside `apply_diff`): the purge could not be undone on its own, so it is
+    /// refused before anything changes (review of #1419).
+    #[test]
+    fn purge_is_refused_while_another_rollback_scope_is_open() {
+        let doc = peer(1);
+        let map = doc.get_map("m");
+        map.insert("safe", "kept").unwrap();
+        let id = crate::HandlerTrait::id(&map);
+        let scope = doc.begin_apply_diff_scope().unwrap();
+        let err = doc.try_delete_root_container(id.clone()).unwrap_err();
+        assert!(
+            matches!(err, crate::LoroError::DuplicatedTransactionError),
+            "{err:?}"
+        );
+        assert!(!doc.config.deleted_root_containers.lock().contains(&id));
+        doc.end_apply_diff_scope(scope);
+        doc.commit_then_renew();
+        assert_eq!(
+            doc.get_deep_value().to_json_value(),
+            serde_json::json!({"m": {"safe": "kept"}})
+        );
+    }
+
+    /// A failed purge keeps the root's earlier membership in `deleted_root_containers`
+    /// and drops the state that resolving the root materialized (review of #1419).
+    #[test]
+    fn failed_purge_restores_deleted_membership_and_materialized_root() {
+        let doc = peer(1);
+        doc.get_text("t").insert(0, "x", PosType::Unicode).unwrap();
+        doc.commit_then_renew();
+        let unknown = ContainerID::new_root("u", ContainerType::Unknown(9));
+        let before = doc.get_deep_value();
+
+        // Never seen before: resolving it creates state, which the rollback drops.
+        let err = doc.try_delete_root_container(unknown.clone()).unwrap_err();
+        assert!(matches!(err, crate::LoroError::ArgErr(_)), "{err:?}");
+        assert!(!doc.config.deleted_root_containers.lock().contains(&unknown));
+        assert_eq!(doc.get_deep_value(), before);
+        assert!(!doc.state.lock().store.contains_id(&unknown));
+
+        // Already deleted (as by an earlier purge): a failed purge keeps it deleted.
+        doc.config
+            .deleted_root_containers
+            .lock()
+            .insert(unknown.clone());
+        doc.try_delete_root_container(unknown.clone()).unwrap_err();
+        assert!(doc.config.deleted_root_containers.lock().contains(&unknown));
     }
 
     #[test]

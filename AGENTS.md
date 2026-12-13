@@ -60,6 +60,9 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
 - `import_batch` force-detach, batch-wide rollback scope, the never-exit-detached
   invariant, partial success and the per-blob outcomes of `import_batch_detailed`:
   [context/import-batch-atomicity.md](context/import-batch-atomicity.md).
+- `delete_root_container` purges (unreachable roots, `PurgeScope`, what is
+  reached, all-or-nothing rollback, lenient vs `try_*`):
+  [context/delete-root-container.md](context/delete-root-container.md).
 - Which root containers are visible (history-touched vs handle-acquired), and
   why replays materialize empty roots:
   [context/root-container-visibility.md](context/root-container-visibility.md).
