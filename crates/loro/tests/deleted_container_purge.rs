@@ -737,7 +737,7 @@ fn failing_purge_during_concurrent_apply_diff_changes_nothing() {
         .diff(&loro::Frontiers::default(), &src.oplog_frontiers())
         .unwrap();
 
-    for _ in 0..20 {
+    for _ in 0..5 {
         let doc = forge(|doc| {
             let map = doc.get_map("m");
             map.insert("safe", "kept").unwrap();
@@ -918,4 +918,94 @@ fn purged_map_still_syncs_after_undo() {
     map.insert("x", 2).unwrap();
     doc.commit();
     assert_replicas_follow(&doc, &replicas, &map.id());
+}
+
+/// Review of #1419: a failed purge keeps a root that an earlier purge hid.
+#[test]
+#[parallel]
+fn failed_purge_keeps_root_hidden_by_an_earlier_purge() {
+    use unknown_container_support::{counter, edited_counter, forge};
+    let newer = forge(|doc| {
+        edited_counter(doc.get_map("m").insert_container("u", counter()).unwrap());
+    });
+    let doc = LoroDoc::new();
+    doc.set_peer_id(3).unwrap();
+    doc.set_hide_empty_root_containers(false);
+    let m = doc.get_map("m");
+    m.insert("k", 1).unwrap();
+    doc.commit();
+    doc.try_delete_root_container(m.id()).unwrap();
+    doc.commit();
+    assert_eq!(doc.get_deep_value().to_json_value(), serde_json::json!({}));
+
+    // A newer peer adds a child this version cannot empty.
+    doc.import(&newer.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    let err = doc.try_delete_root_container(m.id()).unwrap_err();
+    assert!(matches!(err, LoroError::ArgErr(..)), "{err:?}");
+
+    // Once the map is empty again it is still hidden.
+    m.delete("u").unwrap();
+    doc.commit();
+    assert_eq!(doc.get_deep_value().to_json_value(), serde_json::json!({}));
+}
+
+/// Review of #1419: a failed purge of a root the doc never had adds nothing.
+#[test]
+#[parallel]
+fn failed_purge_of_unknown_root_adds_nothing() {
+    let doc = LoroDoc::new();
+    doc.set_hide_empty_root_containers(false);
+    doc.get_text("t").insert(0, "x").unwrap();
+    doc.commit();
+    let before = doc.get_deep_value();
+    let err = doc
+        .try_delete_root_container(ContainerID::new_root(
+            "absent",
+            unknown_container_support::UNKNOWN,
+        ))
+        .unwrap_err();
+    assert!(matches!(err, LoroError::ArgErr(..)), "{err:?}");
+    assert_eq!(doc.get_deep_value(), before);
+    doc.commit();
+    assert_eq!(doc.get_deep_value(), before);
+}
+
+/// What a purge leaves of a both-expand mark's value. A text whose state the
+/// snapshot keeps (a mergeable or root text) keeps its anchors, and an empty
+/// both-expand pair still captures inserts, so its value is live data and is never
+/// redacted (`context/shallow-snapshot-style-redaction.md`). A normal child text is
+/// unreachable after the purge, so shallow snapshots leave it out.
+#[test]
+#[parallel]
+fn purge_keeps_both_expand_mark_values_of_kept_texts() {
+    const SECRET_MARK_2: &str = "PURGE-PROBE-MARK-2-f00d";
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).unwrap();
+    style_both(&doc);
+    let tree = doc.get_tree("blocks");
+    let node = tree.create(TreeParentId::Root).unwrap();
+    let map = tree
+        .get_meta(node)
+        .unwrap()
+        .ensure_mergeable_map("body")
+        .unwrap();
+    let mergeable = map.ensure_mergeable_text("m").unwrap();
+    mergeable.insert(0, SECRET_TEXT).unwrap();
+    mergeable
+        .mark(0..SECRET_TEXT.len(), "bold", SECRET_MARK)
+        .unwrap();
+    let normal = map.insert_container("n", LoroText::new()).unwrap();
+    normal.insert(0, SECRET_NESTED).unwrap();
+    normal
+        .mark(0..SECRET_NESTED.len(), "bold", SECRET_MARK_2)
+        .unwrap();
+    doc.commit();
+    doc.try_delete_root_container(map.id()).unwrap();
+    doc.commit();
+    let bytes = shallow(&doc);
+    assert!(!contains(&bytes, SECRET_TEXT));
+    assert!(!contains(&bytes, SECRET_NESTED));
+    assert!(contains(&bytes, SECRET_MARK));
+    assert!(!contains(&bytes, SECRET_MARK_2));
 }

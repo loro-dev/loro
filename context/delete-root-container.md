@@ -78,10 +78,23 @@ Maps and trees keep the old rule: tests show replicas from full and shallow
 snapshots follow an undo that writes the map's keys again or moves the deleted
 tree nodes back.
 
-## Undo and history
+## What stays
 
 - A full `ExportMode::Snapshot` still carries the original insert ops in its
   history; removing them needs history redaction and is out of scope.
+- The value of a both-expand mark stays in the state of a purged text that
+  snapshots keep: a root text with anchors (above) or a mergeable text (shallow
+  snapshots retain hidden mergeable state, see
+  [mergeable-containers.md](mergeable-containers.md)). An empty both-expand pair
+  still captures inserts, so its value is live data and shallow redaction never
+  nulls it ([shallow-snapshot-style-redaction.md](shallow-snapshot-style-redaction.md),
+  invariant 2). A normal child text is unreachable after the purge and is left
+  out of shallow snapshots. The characters are gone in every case. Test:
+  `purge_keeps_both_expand_mark_values_of_kept_texts`.
+- The old child of an overwritten normal map value (see above).
+
+## Undo
+
 - The purge is a local step for an `UndoManager`. For an unreachable root the
   undo has nothing it may write to: that `undo()` call changes nothing and
   returns `false`, and `can_undo()` stays true. The next call undoes the earlier

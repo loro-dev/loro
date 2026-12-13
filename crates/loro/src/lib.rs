@@ -1833,6 +1833,11 @@ impl LoroDoc {
         /// root whose owning tree node was deleted. The deletions are ordinary ops, so
         /// peers converge when they import them.
         ///
+        /// Not everything is gone afterwards: a full `ExportMode::Snapshot` keeps the
+        /// ops in history, and a root or mergeable text keeps the value of a mark whose
+        /// style expands both ways in its state (and so in snapshots), since an empty
+        /// mark of that kind still applies to text inserted at its place.
+        ///
         /// All or nothing: on `Err` the document is as before the call. Errors with
         /// `ArgErr` for a non-root container or a nested container of a type this version
         /// does not know, with `NotFoundError` for a mergeable container the document

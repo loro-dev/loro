@@ -9,7 +9,9 @@ children, also a mergeable child whose map key was later overwritten or deleted)
 Their content no longer stays in the document state, in state-only exports, or
 in shallow snapshots exported at a frontier after the purge. The old child
 container of a normal (non-mergeable) map value that was overwritten is not
-reached. A purge that fails changes nothing.
+reached, and a root or mergeable text keeps the value of a mark whose style
+expands both ways (`expand: "both"`) in snapshots, since such a mark still
+applies to text inserted at its place. A purge that fails changes nothing.
 
 Snapshots keep the state of a deleted root text that still holds style anchors
 (for example of a mark with `expand: "both"`), so a replica made from the
