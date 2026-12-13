@@ -67,6 +67,10 @@ legacy pick below (ties go left).
   a key, the planner asks the active-range index for the next covering op
   (`StyleRangeMap::highest_covering_below`), and stops at the first op the run
   does not close: that op covers every gap, so lower ones never win.
+- A start anchor whose end is not in this version (op-level frontiers,
+  loro-dev/loro#1165; `StyleRangeMap::unclosed_start_leaf`) adds nothing to
+  the cover: the style applies to nothing yet. It still counts as an entity
+  position.
 - A gap between the start and end anchor of one style that both lie in the
   run is never chosen. Such a style covers no displayed character; typing into
   it would revive it, and a shallow snapshot may have redacted its value

@@ -1813,14 +1813,19 @@ impl RichtextState {
         };
 
         // The styles covering each gap of the run: start from those of the
-        // left neighbour; a start anchor adds its style, an end anchor
-        // removes it.
+        // left neighbour; a start anchor adds its style (unless it is
+        // unclosed), an end anchor removes it.
         let mut cover: Vec<&Arc<StyleOp>> = left_cover.iter().collect();
         let mut best: Option<(usize, usize, Vec<InternalString>, ResolvedStyles)> = None;
         for k in 0..=n {
             if k > 0 {
                 let (style, anchor_type, _) = anchors[k - 1];
                 match anchor_type {
+                    // A start whose end is not in this version (an op-level
+                    // frontier, loro-dev/loro#1165) applies to nothing; it
+                    // still counts as an entity position.
+                    AnchorType::Start if style_ranges.unclosed_start_leaf(style.id()).is_some() => {
+                    }
                     AnchorType::Start => cover.push(style),
                     AnchorType::End => cover.retain(|x| !same_style_op(x, style)),
                 }

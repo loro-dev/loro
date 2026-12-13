@@ -3,7 +3,9 @@
 //! between them (loro-dev/loro#1240). See
 //! `context/richtext-insert-positions.md`.
 
-use loro::{ExpandType, ExportMode, LoroDoc, LoroResult, StyleConfig, StyleConfigMap, ToJson};
+use loro::{
+    ExpandType, ExportMode, Frontiers, LoroDoc, LoroResult, StyleConfig, StyleConfigMap, ToJson, ID,
+};
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
 
@@ -355,6 +357,102 @@ fn corrective_mark_and_unmark_together_cover_exactly_the_new_text() -> LoroResul
             { "insert": "cd", "attributes": { "link": 1, "sup": 1 } },
         ])
     );
+    Ok(())
+}
+
+/// A version addressed by op-level frontiers can hold a style's start anchor
+/// without its end (loro-dev/loro#1165). That style applies to nothing, so the
+/// planner must not count it as covering the gaps after its start; it still
+/// counts as an entity position. Here the unclosed start is an unmark, and
+/// counting it made the gap after it look plain, so `X` took the older link.
+#[test]
+fn unclosed_style_start_does_not_cover_insert_gaps() -> LoroResult<()> {
+    let styles = [("l", ExpandType::None)];
+    let doc = doc_with(1, &styles);
+    let t = doc.get_text("t");
+    t.insert(0, "abcd")?; // ops 0..=3
+    t.mark(0..4, "l", 1)?; // 4, 5
+    t.mark(0..2, "l", 2)?; // 6, 7
+    doc.commit();
+    t.unmark(2..4, "l")?; // start 8, end 9
+    doc.commit();
+    let mid = Frontiers::from_id(ID::new(1, 8));
+    let expected = json!([
+        { "insert": "ab", "attributes": { "l": 2 } },
+        { "insert": "X" },
+        { "insert": "cd", "attributes": { "l": 1 } },
+    ]);
+
+    // A fork at the version, and a shallow snapshot of it.
+    let fork = doc.fork_at(&mid)?;
+    fork.set_peer_id(2)?;
+    fork.config_text_style({
+        let mut c = StyleConfigMap::new();
+        c.insert(
+            "l".into(),
+            StyleConfig {
+                expand: ExpandType::None,
+            },
+        );
+        c
+    });
+    let shallow = doc_with(3, &styles);
+    shallow.import(&fork.export(ExportMode::shallow_snapshot(&fork.oplog_frontiers()))?)?;
+    for (name, d) in [("fork", &fork), ("shallow", &shallow)] {
+        assert_eq!(
+            delta(d),
+            json!([
+                { "insert": "ab", "attributes": { "l": 2 } },
+                { "insert": "cd", "attributes": { "l": 1 } },
+            ]),
+            "{name} before typing"
+        );
+        d.get_text("t").insert(2, "X")?;
+        d.commit();
+        assert_eq!(delta(d), expected, "{name}");
+    }
+
+    // Once the unmark's end arrives, the fork converges with the source and
+    // `X` stays plain. (The shallow replica does not: see
+    // `shallow_replica_with_unclosed_start_applies_tail_after_local_edit`.)
+    fork.import(&doc.export(ExportMode::updates(&fork.oplog_vv()))?)?;
+    doc.import(&fork.export(ExportMode::updates(&doc.oplog_vv()))?)?;
+    assert_eq!(delta(&fork), delta(&doc));
+    assert_eq!(
+        delta(&doc),
+        json!([
+            { "insert": "ab", "attributes": { "l": 2 } },
+            { "insert": "Xcd" },
+        ])
+    );
+    Ok(())
+}
+
+/// Known divergence, also on main before loro-dev/loro#1240's fix (not caused
+/// by the insert planner): a replica loaded from a shallow snapshot whose root
+/// holds an unclosed style start, then edited locally, does not apply that
+/// style's end when the tail arrives, so `cd` keeps the older link while the
+/// source shows the unmark. Without the local edit it converges.
+#[test]
+#[ignore = "pre-existing shallow-root unclosed-style divergence; see doc comment"]
+fn shallow_replica_with_unclosed_start_applies_tail_after_local_edit() -> LoroResult<()> {
+    let styles = [("l", ExpandType::None)];
+    let doc = doc_with(1, &styles);
+    let t = doc.get_text("t");
+    t.insert(0, "abcd")?;
+    t.mark(0..4, "l", 1)?;
+    t.mark(0..2, "l", 2)?;
+    doc.commit();
+    t.unmark(2..4, "l")?;
+    doc.commit();
+    let fork = doc.fork_at(&Frontiers::from_id(ID::new(1, 8)))?;
+    let shallow = doc_with(3, &styles);
+    shallow.import(&fork.export(ExportMode::shallow_snapshot(&fork.oplog_frontiers()))?)?;
+    shallow.get_text("t").insert(2, "X")?;
+    shallow.commit();
+    shallow.import(&doc.export(ExportMode::updates(&shallow.oplog_vv()))?)?;
+    doc.import(&shallow.export(ExportMode::updates(&doc.oplog_vv()))?)?;
+    assert_eq!(delta(&shallow), delta(&doc));
     Ok(())
 }
 
