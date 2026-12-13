@@ -11,6 +11,9 @@ it.each(["web", "browser", "bundler", "nodejs"])(
       JSON.parse(readFileSync(new URL("index.js.map", script), "utf8")),
     );
     const last = sourceMap.findEntry(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+    if (!("generatedLine" in last)) {
+      throw new Error(`${target}/index.js.map did not return a final mapping`);
+    }
     expect(last.generatedLine).toBeGreaterThanOrEqual(0);
     expect(last.generatedLine).toBeLessThan(lines.length);
 
@@ -18,7 +21,7 @@ it.each(["web", "browser", "bundler", "nodejs"])(
       // Look past the end of the line to find its last mapping.
       const entry = sourceMap.findEntry(line, Number.MAX_SAFE_INTEGER);
       // A line without mappings can resolve to an entry on an earlier line.
-      if (entry.generatedLine !== line) continue;
+      if (!("generatedLine" in entry) || entry.generatedLine !== line) continue;
 
       expect(
         entry.generatedColumn,
