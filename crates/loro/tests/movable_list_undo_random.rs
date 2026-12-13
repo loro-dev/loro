@@ -1,10 +1,17 @@
-use loro::LoroMap;
+use loro::{LoroMap, LoroText};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 mod common;
 use common::{from_snapshot, from_updates, peer, send, undo_mgr};
 
-fn run(seed: u64) {
+// Adds no random draws, so each seed keeps its sequence of list actions.
+fn add_marked_text(map: &LoroMap, step: i32) {
+    let text = map.insert_container("text", LoroText::new()).unwrap();
+    text.insert(0, "marked").unwrap();
+    text.mark(0..4, "bold", step).unwrap();
+}
+
+fn run(seed: u64, marked_texts: bool) {
     let docs: Vec<_> = (1..=3).map(peer).collect();
     let first = docs[0].get_movable_list("list");
     for i in 0..4 {
@@ -29,10 +36,13 @@ fn run(seed: u64) {
         match action {
             0 => list.insert(random.gen_range(0..=n), step).unwrap(),
             1 => {
-                list.insert_container(random.gen_range(0..=n), LoroMap::new())
-                    .unwrap()
-                    .insert("value", step)
+                let map = list
+                    .insert_container(random.gen_range(0..=n), LoroMap::new())
                     .unwrap();
+                map.insert("value", step).unwrap();
+                if marked_texts {
+                    add_marked_text(&map, step);
+                }
             }
             2 if n > 0 => list.delete(random.gen_range(0..n), 1).unwrap(),
             3 if n > 0 => list
@@ -40,10 +50,13 @@ fn run(seed: u64) {
                 .unwrap(),
             4 if n > 0 => list.set(random.gen_range(0..n), step).unwrap(),
             5 if n > 0 => {
-                list.set_container(random.gen_range(0..n), LoroMap::new())
-                    .unwrap()
-                    .insert("replacement", step)
+                let map = list
+                    .set_container(random.gen_range(0..n), LoroMap::new())
                     .unwrap();
+                map.insert("replacement", step).unwrap();
+                if marked_texts {
+                    add_marked_text(&map, step);
+                }
             }
             6 if n > 0 => {
                 if let Some(map) = list
@@ -52,6 +65,13 @@ fn run(seed: u64) {
                     .and_then(|c| c.into_map().ok())
                 {
                     map.insert("edit", step).unwrap();
+                    if let Some(text) = map
+                        .get("text")
+                        .and_then(|v| v.into_container().ok())
+                        .and_then(|c| c.into_text().ok())
+                    {
+                        text.mark(1..5, "highlight", step).unwrap();
+                    }
                 }
             }
             7 => {
@@ -96,13 +116,15 @@ fn run(seed: u64) {
 fn three_peer_sync_move_set_undo_redo_with_scalar_and_map_values() {
     if let Ok(count) = std::env::var("LORO_UNDO_RANDOM_SEEDS") {
         for seed in 0..count.parse::<u64>().unwrap() {
-            run(seed);
+            run(seed, false);
+            run(seed, true);
         }
     } else {
         // 740: an earlier undo recreated a map child that was deleted again before
         // this undo wrote to it (see context/undo-atomicity.md).
         for seed in [0, 1, 2, 3, 17, 203, 740, 1340] {
-            run(seed);
+            run(seed, false);
+            run(seed, true);
         }
     }
 }
