@@ -1087,12 +1087,8 @@ impl ChangeStore {
             block.estimated_size = shape.estimated_size;
         }
 
-        // `insert_change_inner` merges a change into the cached block right before it.
-        // A read during the scope (e.g. an lamport lookup) may have cached an older
-        // KV block of a touched peer, and removing the scope's newer blocks leaves it
-        // in front of the next insert with a counter gap ("counter should be
-        // continuous"). Blocks that are flushed are identical to their KV copy, so
-        // evict them; they are reloaded on demand.
+        // Evict flushed blocks of rolled-back peers; they match their KV copy and
+        // reload on demand, keeping the cache clear of blocks read during the failed scope.
         if !touched_peers.is_empty() {
             inner
                 .mem_parsed_kv
@@ -2560,34 +2556,52 @@ mod mut_inner_kv {
             // try to merge with previous block
             if let Some((_id, block)) = inner.mem_parsed_kv.range_mut(..id).next_back() {
                 if block.peer == change.id.peer {
-                    if block.counter_range.1 != change.id.counter {
-                        panic!("counter should be continuous")
-                    }
-
-                    if let Some(rollback) = &mut rollback {
-                        rollback.record_block_before_mutation(*_id, block);
-                    }
-
-                    match block.push_change(
-                        change,
-                        estimated_size,
-                        if is_local {
-                            // local change should try to merge with previous change when
-                            // the timestamp interval <= the `merge_interval`
-                            self.merge_interval
-                                .load(std::sync::atomic::Ordering::Acquire)
-                        } else {
-                            0
-                        },
-                        &self.arena,
-                        encode_update,
-                    ) {
-                        Ok((update, stored_ts)) => {
-                            drop(inner);
-                            debug_assert!(self.get_change(id).is_some());
-                            return (update, stored_ts);
+                    if block.counter_range.1 == change.id.counter {
+                        if let Some(rollback) = &mut rollback {
+                            rollback.record_block_before_mutation(*_id, block);
                         }
-                        Err(c) => change = c,
+
+                        match block.push_change(
+                            change,
+                            estimated_size,
+                            if is_local {
+                                // local change should try to merge with previous change when
+                                // the timestamp interval <= the `merge_interval`
+                                self.merge_interval
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                            } else {
+                                0
+                            },
+                            &self.arena,
+                            encode_update,
+                        ) {
+                            Ok((update, stored_ts)) => {
+                                drop(inner);
+                                debug_assert!(self.get_change(id).is_some());
+                                return (update, stored_ts);
+                            }
+                            Err(c) => change = c,
+                        }
+                    } else {
+                        // `mem_parsed_kv` is a sparse cache of `external_kv` plus unflushed blocks.
+                        // An earlier read may have cached an older block of this peer while newer
+                        // blocks up to `change.id.counter` remain cold in `external_kv`. When the
+                        // persisted frontier reaches `change.id.counter`, skip merging into the
+                        // stale cached block and fall through to start a fresh block at `id`.
+                        let persisted = self
+                            .external_vv
+                            .lock()
+                            .get(&change.id.peer)
+                            .copied()
+                            .unwrap_or(0);
+                        assert!(
+                            block.counter_range.1 < change.id.counter
+                                && persisted == change.id.counter,
+                            "counter should be continuous: cached_end={}, persisted={}, incoming={}",
+                            block.counter_range.1,
+                            persisted,
+                            change.id.counter,
+                        );
                     }
                 }
             }
@@ -4618,6 +4632,95 @@ mod test {
         store.insert_change(next, true, false);
         assert!(store.get_change(ID::new(1, end)).is_some());
         assert!(store.get_change(ID::new(1, 0)).is_some());
+    }
+
+    #[test]
+    fn insert_after_caching_early_block_skips_stale_merge() {
+        let (store, end, next) = kv_only_store_and_next_change();
+        // Caching only an early block leaves middle blocks cold in `external_kv`.
+        assert!(store.get_change(ID::new(1, 0)).is_some());
+        assert_eq!(store.inner.lock().mem_parsed_kv.len(), 1);
+        assert!(
+            store
+                .inner
+                .lock()
+                .mem_parsed_kv
+                .values()
+                .next()
+                .unwrap()
+                .counter_range
+                .1
+                < end
+        );
+
+        store.insert_change(next.clone(), true, false);
+        assert!(store.get_change(ID::new(1, end)).is_some());
+        assert!(store.get_change(ID::new(1, end / 2)).is_some());
+
+        // Flushing and re-encoding skips the already-flushed cached prefix and persists the new block.
+        let mut vv = VersionVector::new();
+        vv.insert(1, end + next.atom_len() as Counter);
+        let frontiers = Frontiers::from_id(next.id_last());
+        let encoded = store.encode_all(&vv, &frontiers);
+
+        let reopened = ChangeStore::new_for_test();
+        let _ = reopened.import_all(encoded).unwrap();
+        assert!(reopened.get_change(ID::new(1, 0)).is_some());
+        assert!(reopened.get_change(ID::new(1, end / 2)).is_some());
+        assert!(reopened.get_change(ID::new(1, end)).is_some());
+    }
+
+    #[test]
+    fn split_insert_and_evict_with_early_cached_block() {
+        let src = peer(1);
+        for i in 0..100 {
+            src.get_text(format!("t{i}").as_str())
+                .insert(0, &"x".repeat(30), PosType::Unicode)
+                .unwrap();
+            src.commit_then_renew();
+        }
+        let end = src.oplog_vv().get(&1).copied().unwrap();
+        let snap = src.export(ExportMode::Snapshot).unwrap();
+
+        let doc = doc_from_snapshot(&snap);
+        doc.set_peer_id(1).unwrap();
+        doc.start_auto_commit();
+        {
+            let oplog = doc.oplog().lock();
+            oplog.change_store.evict_flushed_cached_blocks();
+            assert!(oplog.get_change_at(ID::new(1, 0)).is_some());
+            assert_eq!(oplog.change_store.inner.lock().mem_parsed_kv.len(), 1);
+        }
+
+        // Build a single commit that exceeds `MAX_BLOCK_SIZE` so `split_change_then_insert` runs.
+        for i in 0..8 {
+            doc.get_text(format!("big{i}").as_str())
+                .insert(0, &"z".repeat(40), PosType::Unicode)
+                .unwrap();
+        }
+        doc.commit_then_renew();
+        let big_end = doc.oplog_vv().get(&1).copied().unwrap();
+        assert!(big_end > end);
+
+        {
+            let oplog = doc.oplog().lock();
+            assert!(oplog.change_store.inner.lock().mem_parsed_kv.len() > 2);
+            for c in [0, end / 2, end, (end + big_end) / 2, big_end - 1] {
+                assert!(oplog.get_change_at(ID::new(1, c)).is_some(), "counter {c}");
+            }
+        }
+
+        let reexported = doc.export(ExportMode::Snapshot).unwrap();
+        let reopened = doc_from_snapshot(&reexported);
+        assert_eq!(reopened.get_deep_value(), doc.get_deep_value());
+        assert_eq!(reopened.oplog_vv(), doc.oplog_vv());
+        let oplog = reopened.oplog().lock();
+        for c in [0, end / 2, end, (end + big_end) / 2, big_end - 1] {
+            assert!(
+                oplog.get_change_at(ID::new(1, c)).is_some(),
+                "reopened counter {c}"
+            );
+        }
     }
 
     #[test]
