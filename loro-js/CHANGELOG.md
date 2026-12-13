@@ -1,5 +1,11 @@
 # loro.js
 
+## 0.4.4
+
+### Patch Changes
+
+- c39e5d4: `UndoManager.groupStart()` now always opens a new undo item. Previously the first commit of a group could merge into the undo item before the group, so `undo()` after the group also reverted earlier edits. This matches the Rust implementation.
+
 ## 0.4.3
 
 ### Patch Changes
