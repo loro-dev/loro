@@ -438,10 +438,13 @@ impl DiffCalculator {
             );
         }
 
+        // One suffix scan resolves every importing map or none of them.
+        // Keep that decision local to this round, even for retained calculators.
         #[cfg(feature = "low-memory")]
-        if can_scan_map_suffix == Some(true) {
-            self.resolve_recent_map_imports(oplog, before)?;
-        }
+        let imports_resolved =
+            can_scan_map_suffix == Some(true) && self.resolve_recent_map_imports(oplog, before)?;
+        #[cfg(not(feature = "low-memory"))]
+        let imports_resolved = false;
 
         // Because we need to get correct `bring_back` value that indicates container is created during this round of diff calc,
         // we need to iterate from parents to children. i.e. from smaller depth to larger depth.
@@ -455,7 +458,9 @@ impl DiffCalculator {
                 let entry = self.calculators.get_mut(&x).unwrap();
                 entry.last_used_tick = round_tick;
                 if let ContainerDiffCalculator::Map(map) = &mut entry.inner.1 {
-                    if map.needs_index() {
+                    if map.current_mode == DiffMode::Checkout
+                        || (map.current_mode == DiffMode::Import && !imports_resolved)
+                    {
                         maps.push((
                             x,
                             MapDelta {
@@ -645,7 +650,7 @@ impl DiffCalculator {
         &mut self,
         oplog: &OpLog,
         before: &VersionVector,
-    ) -> loro_common::LoroResult<()> {
+    ) -> loro_common::LoroResult<bool> {
         let mut earliest = None;
         for calc in self.calculators.values() {
             if let ContainerDiffCalculator::Map(map) = &calc.inner.1 {
@@ -658,7 +663,7 @@ impl DiffCalculator {
             }
         }
         let Some(earliest) = earliest else {
-            return Ok(());
+            return Ok(false);
         };
         oplog.check_history_parsable()?;
         let mut spans = Vec::new();
@@ -668,14 +673,14 @@ impl DiffCalculator {
                 continue;
             }
             let Some(last) = oplog.dag.try_get_lamport(&ID::new(peer, end - 1))? else {
-                return Ok(());
+                return Ok(false);
             };
             if last < earliest {
                 continue;
             }
             let count = (last - earliest).saturating_add(1).min(end as u32);
             if count > remaining {
-                return Ok(());
+                return Ok(false);
             }
             remaining -= count;
             spans.push(IdSpan::new(peer, end - count as Counter, end));
@@ -708,12 +713,7 @@ impl DiffCalculator {
                 }
             }
         }
-        for calc in self.calculators.values_mut() {
-            if let ContainerDiffCalculator::Map(map) = &mut calc.inner.1 {
-                map.resolved_import = map.current_mode == DiffMode::Import;
-            }
-        }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -977,25 +977,13 @@ pub(crate) struct MapDiffCalculator {
     /// instead of to the size of the map.
     changed: FxHashMap<InternalString, Option<MapValue>>,
     current_mode: DiffMode,
-    #[cfg(feature = "low-memory")]
-    resolved_import: bool,
 }
 
 impl MapDiffCalculator {
-    fn needs_index(&self) -> bool {
-        #[cfg(feature = "low-memory")]
-        if self.resolved_import {
-            return false;
-        }
-        matches!(self.current_mode, DiffMode::Checkout | DiffMode::Import)
-    }
-
     fn new() -> Self {
         Self {
             changed: Default::default(),
             current_mode: DiffMode::Checkout,
-            #[cfg(feature = "low-memory")]
-            resolved_import: false,
         }
     }
 }
@@ -1026,10 +1014,6 @@ impl DiffCalculatorTrait for MapDiffCalculator {
     ) {
         self.changed.clear();
         self.current_mode = mode;
-        #[cfg(feature = "low-memory")]
-        {
-            self.resolved_import = false;
-        }
     }
 
     fn apply_change(

@@ -250,7 +250,12 @@ impl MemKvStore {
     /// untouched blocks or rewriting their bytes would scale with history.
     #[cfg(feature = "low-memory")]
     fn flush_paged(&mut self) -> bool {
-        let Some(source) = self.ss_table.first().and_then(SsTable::export_source) else {
+        let Some(source) = self
+            .ss_table
+            .first()
+            .filter(|table| table.is_external())
+            .and_then(SsTable::export_source)
+        else {
             return false;
         };
         let Some(write) = source.writer() else {
@@ -667,9 +672,7 @@ impl MemKvStore {
             let data = builder
                 .build_with_cache(self.block_cache.clone())
                 .export_all();
-            if self.mem_table_bytes > 1024 * 1024 {
-                self.seal_buffer();
-            }
+            self.seal_after_export();
             return data;
         }
         self.mem_table.clear();
@@ -726,37 +729,39 @@ impl MemKvStore {
     /// Most small edits only rewrite the last few blocks and the index.
     #[cfg(feature = "low-memory")]
     pub fn export_segments(&mut self) -> Vec<crate::SnapshotSlice> {
-        if let Some(table) = self.ss_table.first() {
-            // Recent history can be sealed into several smaller tables.
-            // Merging those tables into the base here would defeat paging.
-            if table.is_external() || self.ss_table.len() == 1 {
-                if let Some(source) = table.export_source() {
-                    if self.mem_table.is_empty() && self.ss_table.len() == 1 {
-                        return vec![source];
-                    }
-                    let write = source.writer();
-                    let builder = self.segment_builder(source);
-                    if let Some(write) = write {
-                        // Keep the merged index even for a tiny edit. Otherwise
-                        // every subsequent save would merge the same dirty keys
-                        // and check the same unchanged blocks for tombstones.
-                        self.install_paged(builder, write);
-                        return self
-                            .ss_table
-                            .first()
-                            .and_then(SsTable::export_source)
-                            .into_iter()
-                            .collect();
-                    }
-                    let result = builder.finish_segments();
-                    if self.mem_table_bytes > 1024 * 1024 {
-                        self.seal_buffer();
-                    }
-                    return result;
-                }
-            }
+        // A writable base uses the same checkpoint as flush, even for tiny
+        // edits. Otherwise each save rechecks all the same dirty blocks.
+        if self.flush_paged() {
+            return self
+                .ss_table
+                .first()
+                .and_then(SsTable::export_source)
+                .into_iter()
+                .collect();
         }
-        vec![self.export_all().into()]
+
+        // A read-only base can still lend unchanged ranges to this export.
+        let Some(source) = self
+            .ss_table
+            .first()
+            .filter(|table| table.is_external() || self.ss_table.len() == 1)
+            .and_then(SsTable::export_source)
+        else {
+            return vec![self.export_all().into()];
+        };
+        if self.mem_table.is_empty() && self.ss_table.len() == 1 {
+            return vec![source];
+        }
+        let result = self.segment_builder(source).finish_segments();
+        self.seal_after_export();
+        result
+    }
+
+    #[cfg(feature = "low-memory")]
+    fn seal_after_export(&mut self) {
+        if self.mem_table_bytes > 1024 * 1024 {
+            self.seal_buffer();
+        }
     }
 
     #[tracing::instrument(level = "debug", skip(self))]

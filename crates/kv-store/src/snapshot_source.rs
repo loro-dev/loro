@@ -214,14 +214,21 @@ impl SnapshotSlice {
         if scratch.len() < size {
             scratch.resize(size, 0)
         }
-        let mut at = 0;
-        while at < self.len {
-            let n = (self.len - at).min(size);
-            self.source.read_exact(self.start + at, &mut scratch[..n]);
+        self.read_chunks(0..self.len, &mut scratch[..size], visit);
+    }
+
+    fn read_chunks(&self, range: Range<usize>, scratch: &mut [u8], mut visit: impl FnMut(&[u8])) {
+        assert!(range.is_empty() || !scratch.is_empty());
+        let mut start = range.start;
+        while start < range.end {
+            let n = (range.end - start).min(scratch.len());
+            self.source
+                .read_exact(self.start + start, &mut scratch[..n]);
             visit(&scratch[..n]);
-            at += n;
+            start += n;
         }
     }
+
     pub fn read_u32_le(&self, offset: usize) -> u32 {
         assert!(self.len >= 4 && offset <= self.len - 4);
         let mut n = [0; 4];
@@ -232,14 +239,7 @@ impl SnapshotSlice {
     pub fn checksum(&self, range: Range<usize>, seed: u32, scratch: &mut [u8]) -> u32 {
         assert!(!scratch.is_empty() && range.start <= range.end && range.end <= self.len);
         let mut hasher = xxhash_rust::xxh32::Xxh32::new(seed);
-        let mut start = range.start;
-        while start < range.end {
-            let size = (range.end - start).min(scratch.len());
-            self.source
-                .read_exact(self.start + start, &mut scratch[..size]);
-            hasher.update(&scratch[..size]);
-            start += size;
-        }
+        self.read_chunks(range, scratch, |bytes| hasher.update(bytes));
         hasher.digest()
     }
 }

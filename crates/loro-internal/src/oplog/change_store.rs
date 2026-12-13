@@ -1205,15 +1205,9 @@ impl ChangeStore {
         self.inner.lock().may_have_unparsed_bodies
     }
 
-    /// Building an index only borrows an op long enough to record its key
-    /// and counter. Merge the cached (possibly dirty) blocks with persisted
-    /// blocks in ID order. Drop each decoded cold body as soon as it has
-    /// been indexed. The callback must not acquire the change store locks.
     #[cfg(feature = "low-memory")]
     pub(crate) fn index_all_changes(&self, f: &mut dyn FnMut(&Change)) {
-        let kv = self.external_kv.lock();
-        let inner = self.inner.lock();
-        let mut visit = |id, mut block: Arc<ChangesBlock>| {
+        self.visit_history_blocks(|id, mut block: Arc<ChangesBlock>| {
             if let Err(e) = block.ensure_changes(&self.arena) {
                 let _ = self.record_parse_err(id, &e);
                 return;
@@ -1221,7 +1215,16 @@ impl ChangeStore {
             for change in block.content.try_changes().unwrap() {
                 f(change);
             }
-        };
+        });
+    }
+
+    /// Merge in ID order. Resident blocks may be dirty and always win.
+    /// Drop each cold block after visiting it. Callbacks run under both
+    /// locks and must not reenter the store.
+    #[cfg(feature = "low-memory")]
+    fn visit_history_blocks(&self, mut visit: impl FnMut(ID, Arc<ChangesBlock>)) {
+        let kv = self.external_kv.lock();
+        let inner = self.inner.lock();
         let mut cached = inner.mem_parsed_kv.iter().peekable();
         for (key, data) in kv.scan(Bound::Unbounded, Bound::Unbounded) {
             if key.len() != 12 {
@@ -1836,34 +1839,11 @@ impl ChangeStore {
         }
     }
 
-    // Keep newer, in-memory versions authoritative. Scanning the remaining
-    // headers one at a time keeps a count query from making all of a paged
-    // history resident. Match load_blocks_in_range's parse-error reporting.
     #[cfg(feature = "low-memory")]
     pub fn change_num(&self) -> usize {
-        let kv = self.external_kv.lock();
-        let inner = self.inner.lock();
-        let mut n = inner
-            .mem_parsed_kv
-            .values()
-            .map(|b| b.change_num())
-            .sum::<usize>();
-        for (key, bytes) in kv.scan(Bound::Unbounded, Bound::Unbounded) {
-            if key.len() != 12 {
-                continue;
-            }
-            let id = ID::from_bytes(&key);
-            if inner.mem_parsed_kv.contains_key(&id) {
-                continue;
-            }
-            match ChangesBlock::from_bytes(bytes) {
-                Ok(block) => n += block.change_num(),
-                Err(error) => {
-                    let _ = self.record_parse_err(id, &error);
-                }
-            }
-        }
-        n
+        let mut count = 0;
+        self.visit_history_blocks(|_, block| count += block.change_num());
+        count
     }
 
     #[cfg(not(feature = "low-memory"))]
@@ -4036,6 +4016,16 @@ mod test {
     }
 
     #[cfg(feature = "low-memory")]
+    fn stored_block_count(store: &ChangeStore) -> usize {
+        store
+            .external_kv
+            .lock()
+            .scan(Bound::Unbounded, Bound::Unbounded)
+            .filter(|(key, _)| key.len() == 12)
+            .count()
+    }
+
+    #[cfg(feature = "low-memory")]
     #[test]
     fn interleaved_replay_decodes_each_cold_block_once() {
         let a = peer(1);
@@ -4053,12 +4043,7 @@ mod test {
         let oplog = doc.oplog().lock();
         let store = oplog.change_store();
         store.inner.lock().mem_parsed_kv.clear();
-        let blocks = store
-            .external_kv
-            .lock()
-            .scan(Bound::Unbounded, Bound::Unbounded)
-            .filter(|(key, _)| key.len() == 12)
-            .count();
+        let blocks = stored_block_count(store);
         // Feed the alternating causal order directly to the reader. Other
         // checkout work can warm blocks before replay in debug builds.
         let before = BLOCK_PARSES.with(|n| n.get());
@@ -4098,10 +4083,7 @@ mod test {
                 let oplog = reopened.oplog().lock();
                 let store = oplog.change_store();
                 store.inner.lock().mem_parsed_kv.clear();
-                let kv = store.external_kv.lock();
-                kv.scan(Bound::Unbounded, Bound::Unbounded)
-                    .filter(|(key, _)| key.len() == 12)
-                    .count()
+                stored_block_count(store)
             };
             let before = BLOCK_PARSES.with(|n| n.get());
             reopened.checkout(&early).unwrap();
@@ -4144,12 +4126,7 @@ mod test {
             store.inner.lock().mem_parsed_kv.clear();
             let first = store.replay_reader()(ID::new(1, 0)).unwrap();
             let budget = first.block.estimated_memory_bytes() * 16;
-            let blocks = store
-                .external_kv
-                .lock()
-                .scan(Bound::Unbounded, Bound::Unbounded)
-                .filter(|(key, _)| key.len() == 12)
-                .count();
+            let blocks = stored_block_count(&store);
             let before = BLOCK_PARSES.with(|n| n.get());
             let mut read = store.replay_reader_with_budget(budget);
             for i in 0..rounds {

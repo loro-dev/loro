@@ -678,8 +678,7 @@ impl MapHistoryCache {
         oplog: &OpLog,
     ) {
         #[cfg(feature = "low-memory")]
-        let mut pending =
-            smallvec::SmallVec::<[(usize, InternalString, &MapHistoryCacheEntry); 4]>::new();
+        let mut pending = smallvec::SmallVec::<[(usize, &MapHistoryCacheEntry); 4]>::new();
         #[cfg(not(feature = "low-memory"))]
         let mut read = |id| oplog.get_change_at(id);
         #[cfg_attr(not(feature = "low-memory"), allow(clippy::unused_enumerate_index))]
@@ -701,7 +700,7 @@ impl MapHistoryCache {
                         #[cfg(feature = "low-memory")]
                         {
                             *value = None;
-                            pending.push((_slot, key.clone(), entry));
+                            pending.push((_slot, entry));
                         }
                         #[cfg(not(feature = "low-memory"))]
                         {
@@ -718,12 +717,14 @@ impl MapHistoryCache {
             // Within a peer Lamport order is counter order. Sort across maps:
             // interleaved writes to many small maps share the same blocks.
             // The original tables keep their iteration order for callbacks.
-            loro_common::compact_sort::sort_unstable_by_key(&mut pending, |(_, _, e)| {
+            loro_common::compact_sort::sort_unstable_by_key(&mut pending, |(_, e)| {
                 (e.peer, e.lamport)
             });
-            for group in pending.chunk_by(|a, b| a.2.peer == b.2.peer) {
+            for group in pending.chunk_by(|a, b| a.1.peer == b.1.peer) {
                 let mut read = oplog.change_store().replay_reader();
-                for (slot, key, entry) in group {
+                for (slot, entry) in group {
+                    // The immutable index owns the interned keys for this entire read.
+                    let key = &self.keys.vec()[entry.key.1 as usize];
                     let value = maps[*slot].1.updated.get_mut(key).unwrap();
                     *value = Some(Self::entry_info(entry, &mut read));
                 }
