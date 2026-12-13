@@ -1452,7 +1452,15 @@ impl LoroDoc {
             // The preflight enables rollback whenever the imported or unlocked
             // pending changes hold movable-list or text ops, so other imports skip the scan.
             if rollback_enabled {
-                if let Err(e) = oplog.validate_op_refs_in_import_scope() {
+                if oplog.has_tree_parent_refs_in_import_scope() {
+                    let mut state = self.state.lock();
+                    let live_state = (state.frontiers == old_frontiers)
+                        .then_some((&mut *state, old_vv.as_ref()));
+                    if let Err(e) = oplog.validate_op_refs_in_import_scope_with_state(live_state) {
+                        oplog.rollback_import(&mut state);
+                        return Err(e);
+                    }
+                } else if let Err(e) = oplog.validate_op_refs_in_import_scope() {
                     oplog.rollback_import(&mut self.state.lock());
                     return Err(e);
                 }
@@ -5470,9 +5478,25 @@ impl BatchImportGuard<'_> {
         let mut checkout = Ok(());
         if self.was_attached {
             // The blobs were imported while detached inside this scope, so their
-            // op references (movable-list elements, style end anchors) are validated
-            // here, once per batch.
-            let validation = doc.oplog.lock().validate_op_refs_in_import_scope();
+            // op references (movable-list elements, style end anchors, tree parents
+            // and cycles) are validated here, once per batch. Without a snapshot
+            // bootstrap the state is still at the version the scope began at, so tree
+            // cycle checks can read it (`OpLog::validate_tree_edge`).
+            let validation = {
+                let mut oplog = doc.oplog.lock();
+                if self.snapshot_checkpoint.is_none()
+                    && oplog.has_tree_parent_refs_in_import_scope()
+                {
+                    let mut state = doc.state.lock();
+                    match oplog.dag.frontiers_to_vv(&state.frontiers) {
+                        Some(vv) => oplog
+                            .validate_op_refs_in_import_scope_with_state(Some((&mut *state, &vv))),
+                        None => oplog.validate_op_refs_in_import_scope(),
+                    }
+                } else {
+                    oplog.validate_op_refs_in_import_scope()
+                }
+            };
             // A quota may reject the batch after the checkout changed the state;
             // record how to undo it (see `state/undo_log.rs`).
             let record_undo = self.has_doc_budget && self.snapshot_checkpoint.is_none();
@@ -5542,7 +5566,20 @@ impl BatchImportGuard<'_> {
                 }
             }
         } else if self.has_import_rollback {
-            if self.has_doc_budget {
+            // A detached doc with a memory budget opens this scope for the batch, so
+            // each blob skipped its own op reference checks (tree parents and cycles,
+            // movable-list elements, style end anchors): run them once here, before
+            // anything is committed.
+            let validation = doc.oplog.lock().validate_op_refs_in_import_scope();
+            if let Err(e) = validation {
+                let mut oplog = doc.oplog.lock();
+                let mut state = doc.state.lock();
+                oplog.rollback_import(&mut state);
+                drop(state);
+                drop(oplog);
+                *doc.diff_calculator.lock() = DiffCalculator::new(true);
+                checkout = Err(e);
+            } else if self.has_doc_budget {
                 doc.enforce_memory_watermarks_with_txn_bytes(0, false);
                 if let Err(budget_err) = doc.check_doc_budget(Some(self.linear_before), || {
                     doc.memory_stats_with_txn_bytes(0)

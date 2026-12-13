@@ -100,6 +100,14 @@ the state-apply error. Before that checkout, `finish` also validates the movable
 of every blob in the batch ([movable-list-op-validation.md](movable-list-op-validation.md)).
 A failure there rolls the batch back the same way.
 
+A doc that was already detached gets a batch-wide scope only when it has
+`max_doc_bytes` or `max_pending_bytes`. Its blobs then skip their own op reference
+checks too (an enclosing scope exists), so `finish` runs
+`validate_op_refs_in_import_scope` on that branch as well, before the budget check
+and the commit. A failure rolls the batch back and the doc stays detached with no
+event. Regression: `detached_budgeted_import_batch_validates_tree_refs`
+(`crates/loro/tests/tree_parent_invalid_ops.rs`).
+
 Consequences to keep in mind:
 
 - Rollback scopes **cannot nest**: `begin_import_rollback_with_arena` overwrites the

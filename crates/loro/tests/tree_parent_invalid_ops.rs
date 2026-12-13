@@ -13,7 +13,8 @@ use std::sync::Arc;
 use common::send;
 use invalid_ops_support::{
     assert_decode_err, assert_rejected_decode_err, assert_remote_sync, decode_base64,
-    doc_from_snapshot, doc_with_peer, json_op, single_change, DocSnapshot, Victim,
+    doc_from_all_updates, doc_from_snapshot, doc_with_peer, json_op, single_change, DocSnapshot,
+    Victim,
 };
 use loro::{
     ExportMode, IdSpan, ImportStatus, LoroDoc, LoroError, LoroValue, Subscription, TreeID,
@@ -809,5 +810,395 @@ fn deletes_of_known_nodes_are_accepted() {
     assert_eq!(
         doc.get_tree("tree").get_value(),
         editor.get_tree("tree").get_value()
+    );
+}
+
+#[test]
+fn concurrent_moves_that_compete_for_parent_are_accepted() {
+    let left = LoroDoc::new();
+    left.set_peer_id(1).unwrap();
+    let tree = left.get_tree("tree");
+    let a = tree.create(None).unwrap();
+    let b = tree.create(None).unwrap();
+    left.commit();
+    let base = left.oplog_vv();
+    let right = left.fork();
+    right.set_peer_id(2).unwrap();
+    let _left_sub = left.subscribe_root(Arc::new(|_| {}));
+    let _right_sub = right.subscribe_root(Arc::new(|_| {}));
+
+    tree.mov(a, b).unwrap();
+    right.get_tree("tree").mov(b, a).unwrap();
+    let left_update = left.export(ExportMode::updates(&base)).unwrap();
+    let right_update = right.export(ExportMode::updates(&base)).unwrap();
+    left.import(&right_update).unwrap();
+    right.import(&left_update).unwrap();
+    assert_eq!(tree.roots(), vec![b]);
+    assert_eq!(tree.parent(a), Some(TreeParentId::Node(b)));
+    assert_eq!(left.get_deep_value(), right.get_deep_value());
+
+    let fresh = LoroDoc::new();
+    fresh
+        .import(&left.export(ExportMode::all_updates()).unwrap())
+        .unwrap();
+    assert_eq!(fresh.get_deep_value(), left.get_deep_value());
+}
+
+/// Sequential move validation on a large tree history hits the live-state `O(depth)`
+/// fast path (avoiding cold `history_cache` replay) while still rejecting cycles.
+#[test]
+fn sequential_move_on_large_history_validates_fast_and_rejects_cycles() {
+    let source = LoroDoc::new();
+    source.set_peer_id(1).unwrap();
+    let tree = source.get_tree("tree");
+    let root = tree.create(None).unwrap();
+    let mut parent = root;
+    let mut last_child = root;
+    for i in 0..10_000 {
+        let node = tree.create(parent).unwrap();
+        if i < 16 {
+            parent = node;
+        }
+        last_child = node;
+    }
+    source.commit();
+    let snapshot = source.export(ExportMode::Snapshot).unwrap();
+
+    // Replica loads snapshot and warms the tree container.
+    let replica = LoroDoc::new();
+    replica.set_peer_id(2).unwrap();
+    replica.import(&snapshot).unwrap();
+    let _ = replica.get_tree("tree").nodes();
+    let base_vv = replica.oplog_vv();
+
+    // Valid sequential move of `last_child` under `root`.
+    source.get_tree("tree").mov(last_child, root).unwrap();
+    source.commit();
+    let valid_update = source.export(ExportMode::updates(&base_vv)).unwrap();
+    replica.import(&valid_update).unwrap();
+    assert_eq!(
+        replica.get_tree("tree").parent(last_child),
+        Some(TreeParentId::Node(root))
+    );
+
+    // Forged sequential cyclic move (`root` moved under its descendant `parent`).
+    let next_counter = replica.oplog_vv().get(&1).copied().unwrap_or(0);
+    let prev_counter = next_counter - 1;
+    let cyclic_move = single_change(
+        &["1"],
+        &format!("{next_counter}@0"),
+        &[&format!("{prev_counter}@0")],
+        (next_counter as u64) + 100,
+        vec![tree_op(
+            next_counter as i64,
+            json!({
+                "type": "move",
+                "target": format!("{}@0", root.counter),
+                "parent": format!("{}@0", parent.counter),
+                "fractional_index": "80"
+            }),
+        )],
+    );
+    let vv_before = replica.oplog_vv();
+    let err = replica.import_json_updates(cyclic_move).unwrap_err();
+    assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
+    assert_eq!(replica.oplog_vv(), vv_before);
+}
+
+/// Concurrent/out-of-order cyclic moves (where `before != live_vv`) still fall back to
+/// history-cache checkout and are rejected accurately, while forged `Create` ops with
+/// `target != op_id` cannot bypass cycle validation.
+#[test]
+fn concurrent_and_forged_create_cycles_are_rejected_via_fallback() {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(1).unwrap();
+    let tree = doc.get_tree("tree");
+    let a = tree.create(None).unwrap(); // 0@1
+    let b = tree.create(a).unwrap(); // 1@1
+    doc.commit();
+    let base_snapshot = doc.export(ExportMode::Snapshot).unwrap();
+
+    // Advance replica with a concurrent local op so live_vv != hostile op's `before`.
+    let replica = LoroDoc::new();
+    replica.set_peer_id(3).unwrap();
+    replica.import(&base_snapshot).unwrap();
+    replica.get_tree("tree").create(None).unwrap();
+    replica.commit();
+    let before_vv = replica.oplog_vv();
+
+    // Peer 2 (depends only on 1@1, concurrent to peer 3) tries to move `a` under `b`.
+    let concurrent_cycle = single_change(
+        &["1", "2"],
+        "0@1",
+        &["1@0"],
+        5,
+        vec![tree_op(
+            0,
+            json!({
+                "type": "move",
+                "target": format!("{}@0", a.counter),
+                "parent": format!("{}@0", b.counter),
+                "fractional_index": "80"
+            }),
+        )],
+    );
+    let err = replica.import_json_updates(concurrent_cycle).unwrap_err();
+    assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
+    assert_eq!(replica.oplog_vv(), before_vv);
+
+    // Forged `Create` whose target != op_id (`target = a`, `parent = b`, `op_id = 0@2`).
+    let forged_create_cycle = single_change(
+        &["1", "2"],
+        "0@1",
+        &["1@0"],
+        5,
+        vec![tree_op(
+            0,
+            json!({
+                "type": "create",
+                "target": format!("{}@0", a.counter),
+                "parent": format!("{}@0", b.counter),
+                "fractional_index": "80"
+            }),
+        )],
+    );
+    let err = replica
+        .import_json_updates(forged_create_cycle)
+        .unwrap_err();
+    assert!(matches!(err, LoroError::DecodeError(_)), "{err:?}");
+    assert_eq!(replica.oplog_vv(), before_vv);
+}
+
+/// Peer 1's chain `top (0@1) -> middle (1@1) -> bottom (2@1)`.
+fn chain_doc() -> LoroDoc {
+    let doc = doc_with_peer(1);
+    let tree = doc.get_tree("tree");
+    let top = tree.create(None).unwrap();
+    let middle = tree.create(top).unwrap();
+    tree.create(middle).unwrap();
+    doc.commit();
+    doc
+}
+
+/// One change by peer 1 on top of [`chain_doc`]: `ops` are `(target, parent)` moves,
+/// as node counters of peer 1 (`None` = root).
+fn chain_moves(ops: &[(i64, Option<i64>)]) -> String {
+    let ops = ops
+        .iter()
+        .enumerate()
+        .map(|(i, (target, parent))| {
+            tree_op(
+                3 + i as i64,
+                json!({
+                    "type": "move",
+                    "target": format!("{target}@0"),
+                    "parent": parent.map(|p| format!("{p}@0")),
+                    "fractional_index": "80"
+                }),
+            )
+        })
+        .collect();
+    single_change(&["1"], "3@0", &["2@0"], 3, ops)
+}
+
+/// Moving `middle` to the root first makes placing `top` under `bottom` valid in the
+/// same change. Every import path, with and without a subscriber, accepts it, emits
+/// events, and round-trips through a snapshot.
+#[test]
+fn reparent_made_valid_earlier_in_the_same_change_is_accepted() {
+    let doc = chain_doc();
+    let tree = doc.get_tree("tree");
+    let [top, middle, bottom] = [0, 1, 2].map(|c| TreeID::new(1, c));
+    tree.mov(middle, None).unwrap();
+    tree.mov(top, bottom).unwrap();
+    doc.commit();
+    assert_accepted_on_paths(&doc, &[true, false], true, true);
+
+    // The forged JSON form of the same change goes through the validator directly.
+    let v = Victim::from_doc(doc_from_snapshot(3, &chain_doc()), true);
+    v.doc
+        .import_json_updates(chain_moves(&[(1, None), (0, Some(2))]))
+        .unwrap();
+    assert!(v.events.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    let v_tree = v.doc.get_tree("tree");
+    assert_eq!(v_tree.parent(top), Some(TreeParentId::Node(bottom)));
+    assert_eq!(v_tree.parent(middle), Some(TreeParentId::Root));
+    let round_trip = LoroDoc::new();
+    round_trip
+        .import(&v.doc.export(ExportMode::Snapshot).unwrap())
+        .unwrap();
+    assert_eq!(round_trip.get_deep_value(), v.doc.get_deep_value());
+    assert_eq!(round_trip.get_tree("tree").nodes().len(), 3);
+}
+
+/// The same two moves in the opposite order: placing `top` under its grandchild
+/// closes a cycle in the author's tree before `middle` leaves. A subscribed or
+/// detached doc rejects the whole change, fires no event, stays usable, and its
+/// snapshot keeps every node.
+#[test]
+fn cycle_closed_before_a_later_reparent_in_the_same_change_is_rejected() {
+    for subscribed in [true, false] {
+        for detached in [false, true] {
+            let v = Victim::from_doc(doc_from_snapshot(3, &chain_doc()), subscribed);
+            if detached {
+                v.doc.detach();
+            }
+            let before = DocSnapshot::of_victim(&v);
+            let result = v
+                .doc
+                .import_json_updates(chain_moves(&[(0, Some(2)), (1, None)]));
+            assert_rejected(&v, result, &before);
+            let round_trip = LoroDoc::new();
+            round_trip
+                .import(&v.doc.export(ExportMode::Snapshot).unwrap())
+                .unwrap();
+            assert_eq!(round_trip.get_deep_value(), v.doc.get_deep_value());
+        }
+    }
+}
+
+/// [`chain_moves`]`(&[(0, Some(2)), (1, None)])` as a binary update on top of
+/// [`chain_doc`], exported by a build without the cycle check.
+const CHAIN_CYCLE_UPDATE: &str = "bG9ybwAAAAAAAAAAAAAAAMv0xXUABE8DAgMCAREBAQAAAAAAAAAAAQEAAAAAAAUBAAABAAYBBAEDAAAFBHRyZWUJAQICAQADAQGADgEEAgQAAgQAAgQQAgQBAAoAAAAAAAIAAQAB";
+
+/// A detached doc with a memory budget imports a multi-blob batch inside one
+/// batch-wide rollback scope, so the blobs skip their own op reference checks. The
+/// batch must still reject a hostile blob (an unknown parent, a cycle) as a whole,
+/// stay detached and silent, and accept the same batch with a legal blob instead.
+#[test]
+fn detached_budgeted_import_batch_validates_tree_refs() {
+    fn update_from(base: &LoroDoc, peer: u64, edit: impl FnOnce(&LoroDoc)) -> Vec<u8> {
+        let doc = doc_from_snapshot(peer, base);
+        edit(&doc);
+        doc.commit();
+        doc.export(ExportMode::updates(&base.oplog_vv())).unwrap()
+    }
+    let budgets = [
+        loro::MemoryBudget::new().with_max_doc_bytes(1 << 30),
+        loro::MemoryBudget::new().with_max_pending_bytes(1 << 20),
+    ];
+    let chain_legal = {
+        let doc = chain_doc();
+        let tree = doc.get_tree("tree");
+        tree.mov(TreeID::new(1, 1), None).unwrap();
+        tree.mov(TreeID::new(1, 0), TreeID::new(1, 2)).unwrap();
+        doc.commit();
+        doc.export(ExportMode::updates(&chain_doc().oplog_vv()))
+            .unwrap()
+    };
+    let cases: [(LoroDoc, Vec<u8>, Vec<u8>); 2] = [
+        (
+            base(),
+            Shape::MoveSamePeer.blobs().0,
+            update_from(&base(), 10, |d| {
+                d.get_tree("tree").create(None).unwrap();
+            }),
+        ),
+        (chain_doc(), decode_base64(CHAIN_CYCLE_UPDATE), chain_legal),
+    ];
+    for budget in budgets {
+        for (source, hostile, legal) in &cases {
+            let valid = update_from(source, 9, |d| {
+                d.get_tree("tree").create(None).unwrap();
+            });
+            let v = Victim::from_doc(doc_from_snapshot(3, source), true);
+            v.doc.set_memory_budget(budget.clone());
+            v.doc.detach();
+            let before = DocSnapshot::of_victim(&v);
+            let result = v.doc.import_batch(&[valid.clone(), hostile.clone()]);
+            assert_decode_err(result);
+            before.assert_unchanged(&v.doc);
+            assert!(v.doc.is_detached());
+
+            v.doc.import_batch(&[valid, legal.clone()]).unwrap();
+            assert!(v.doc.is_detached());
+            v.doc.checkout_to_latest();
+            let expected = doc_from_snapshot(11, source);
+            expected.import(legal).unwrap();
+            assert_eq!(
+                v.doc.get_tree("tree").nodes().len(),
+                expected.get_tree("tree").nodes().len() + 1
+            );
+            assert_usable(&v.doc);
+        }
+    }
+}
+
+/// Peer 99's change of [`create_reusing_a_legacy_node_id_is_cycle_checked`] that puts
+/// `5@99` under `1@2`, as a binary update on top of [`legacy_reused_target_doc`],
+/// exported by a build without the cycle check.
+const LEGACY_CYCLE_UPDATE: &str = "bG9ybwAAAAAAAAAAAAAAAJHOaY8ABGkABgIGARsCYwAAAAAAAAACAAAAAAAAAAEBAQEBAQIAAAAFAQAAAQAGAQQBAwAABQR0cmVlCQECAgEAAwEBgA4BBAIMAAIMAAIMEAIMAQAaAAAAAQABAAEAAgABAAMAAQAEAAEABQAAAQE=";
+
+/// In [`legacy_reused_target_doc`], node `5@99` exists (made by op `0@2`) with child
+/// `1@2`. Peer 99's op `5@99` is a `Create` whose target is its own id, yet the node
+/// is not new: placing it under its own child closes a cycle and is rejected on every
+/// path, while placing it under the root is accepted.
+#[test]
+fn create_reusing_a_legacy_node_id_is_cycle_checked() {
+    let peer99 = |parent: Option<&str>| {
+        let mut ops: Vec<Value> = (0..5)
+            .map(|c| {
+                tree_op(
+                    c,
+                    json!({"type": "create", "target": format!("{c}@1"), "parent": null,
+                           "fractional_index": "80"}),
+                )
+            })
+            .collect();
+        ops.push(tree_op(
+            5,
+            json!({"type": "create", "target": "5@1", "parent": parent,
+                   "fractional_index": "80"}),
+        ));
+        single_change(&["2", "99"], "0@1", &["1@0"], 2, ops)
+    };
+    let cycle = peer99(Some("1@0"));
+    assert!(legacy_reused_target_doc()
+        .get_tree("tree")
+        .contains(TreeID::new(99, 5)));
+
+    for detached in [false, true] {
+        let doc = legacy_reused_target_doc();
+        if detached {
+            doc.detach();
+        }
+        let before = DocSnapshot::of(&doc);
+        assert_decode_err(doc.import_json_updates(cycle.clone()));
+        before.assert_unchanged(&doc);
+    }
+
+    // The same change in a batch: peer 99's ops arrive as a second blob.
+    let legal = {
+        let doc = legacy_reused_target_doc();
+        doc.import_json_updates(peer99(None)).unwrap();
+        assert_eq!(
+            doc.get_tree("tree").parent(TreeID::new(99, 5)),
+            Some(TreeParentId::Root)
+        );
+        assert_eq!(
+            doc.get_tree("tree").parent(TreeID::new(2, 1)),
+            Some(TreeParentId::Node(TreeID::new(99, 5)))
+        );
+        doc
+    };
+    let base = legacy_reused_target_doc();
+    let update = legal.export(ExportMode::updates(&base.oplog_vv())).unwrap();
+    let other = doc_from_all_updates(12, &base);
+    other.get_tree("tree").create(None).unwrap();
+    other.commit();
+    let other_update = other.export(ExportMode::updates(&base.oplog_vv())).unwrap();
+    let hostile = decode_base64(LEGACY_CYCLE_UPDATE);
+    let doc = legacy_reused_target_doc();
+    let before = DocSnapshot::of(&doc);
+    assert_decode_err(doc.import(&hostile));
+    before.assert_unchanged(&doc);
+    assert_decode_err(doc.import_batch(&[other_update.clone(), hostile]));
+    before.assert_unchanged(&doc);
+    assert!(!doc.is_detached());
+
+    doc.import_batch(&[other_update, update]).unwrap();
+    assert_eq!(
+        doc.get_tree("tree").parent(TreeID::new(99, 5)),
+        Some(TreeParentId::Root)
     );
 }

@@ -1,6 +1,6 @@
 # Tree Parent Validation on Import
 
-Verified against code 2026-11-23 (main `dbe7fc25` plus this change).
+Verified against code 2026-12-13 (main `ad878f98` plus this change).
 
 A tree `Create`/`Move` names its parent as a node id. The import fast path applies
 raw ops with the parent check off (`need_check` is false for `DiffMode::Linear` in
@@ -29,8 +29,8 @@ Two lookups implement it, cheapest first:
 2. By target (`OpLog::is_visible_tree_parent_by_target`), only when (1) fails: every
    `Create`/`Move` on the node in the tree's import cache
    (`ContainerHistoryCache::get_tree`), checked against the op's vv. Building that
-   cache parses the whole history once, so it must stay off the path of valid
-   current-format imports.
+   cache parses the whole history once. The lookup by id avoids scanning its entries
+   for current-format parent references.
 
 It reads only the op's own causal history, never the importing doc's state, so a peer
 that already has a concurrent change creating the parent decides like a peer that
@@ -48,16 +48,79 @@ with another id. The encoding stores such an op as a `Move` (a `Create` is only
 encoded when the target equals the op id), so that node has no op with its id in
 the history, and (1) alone rejected honest children of it.
 
+## Cycles in the author’s version
+
+`OpLog::validate_tree_edge` checks each proposed child-parent edge against the
+version immediately before the operation. The DAG node supplies the version of
+its dependencies. Setting the author’s exclusive end counter to the operation
+counter includes earlier edits in the same change.
+
+Four ways to answer it, cheapest first:
+
+1. A `Create` whose target is its own op id (`is_fresh_create`) under another node
+   skips the check only when the node is provably new (`known_new`): absent from
+   the live tree at the scope's start version and not touched by an earlier op of
+   the import. The id alone is not proof: history from before loro-dev/loro#468 can
+   hold a node with that id made by another op, children included
+   (`create_reusing_a_legacy_node_id_is_cycle_checked`). Without a usable live state
+   such a `Create` gets the full check.
+2. Parents set earlier in the same change (`walk_parents_set_in_change`). A
+   change's ops come after all of its deps in replay order and each earlier op was
+   checked effective, so a parent an earlier op of the change set is current as of
+   the op. Walking up from the proposed parent through those parents to the root or
+   the deleted root proves no cycle, for any target id (legacy ones included);
+   meeting the target proves one. Reaching a node the change did not place leaves
+   the op to the next checks. This keeps a non-empty doc's first tree (no live tree
+   to read) off the history index
+   (`tree_edge_tests::first_tree_in_a_non_empty_doc_is_checked_within_its_change`).
+3. Live state plus overlay (`LiveTreeOverlay`). `LoroDoc::import` passes the
+   `DocState` to `validate_op_refs_in_import_scope_with_state` when its frontiers
+   equal the oplog's before the import, and an attached `import_batch` passes it in
+   `BatchImportGuard::finish` (no snapshot bootstrap). It is used only when its
+   version equals the scope's start version (`ImportRollback::start_vv`). Every tree op of the imported changes is recorded
+   (root moves and deletes too) and replayed, in insertion order, into a per-tree
+   map of parents over the live `TreeState`. While each op's version contains the
+   live version and every op replayed so far, the live tree plus that map is the
+   author's tree, and `TreeState::is_ancestor_with_overlay` answers in `O(depth)`.
+   The first op that breaks the chain (a concurrent import, a tree the state does
+   not hold) closes that tree's overlay for the rest of the import. Building the
+   op's version is `O(peers)`, so two cases skip it: an op that follows the tree's
+   last replayed op in the same DAG node (`continue_run`), and the first op of a
+   tree whose DAG node depends exactly on the live frontiers with no gap in its
+   author's counters (`extend_live`). A change of 10,000 root creates against a doc
+   with 1,000 peers spent 155 ms here without them (`main`: 14 ms). It never skips
+   a check: an op established only by `check_exists = false` (named node known in
+   the change) is still checked. This keeps the common "create a folder and move
+   existing nodes into it" change off the history index
+   (`tree_edge_tests::sequential_tree_import_checks_cycles_on_live_state`).
+4. Otherwise `TreeOpGroup::checkout` moves the tree's import history cache to that
+   version through `TreeDiffCalculator::transition_cache`, the same retreat/replay
+   that checkout diffs use, and `TreeCacheForDiff::is_ancestor_of` answers. The first
+   such check builds the tree op index by parsing the document history (unlike the
+   parent lookup by id), so it is only for imports that do not extend the live
+   state in one chain. Later checks reuse it. A rejected import frees it with the
+   rest of the history cache (`finish_rollback_tail`).
+
+The cache includes the shallow-root tree state and applies concurrent moves in the
+same order as a checkout. A placement under the target itself or one of its
+descendants returns a decode error before any document state or events are applied,
+and the import rolls back. Opposing moves on different branches can each be valid in
+their own version; the merge still resolves them by the existing replay order.
+`TreeCacheForDiff::is_ancestor_of` treats a node as its own ancestor even before it
+exists, so a replayed self-parent op from an older build is never effective.
+
 ## Where
 
 - `OpLog::insert_new_change` records a `TreeParentRef` for each such op into the open
   `ImportRollback` (not for local commits). A parent created earlier in the same change
-  by an op that has its id needs no lookup.
+  needs no existence lookup. A create or move naming a node still needs a cycle check.
 - `OpLog::validate_tree_parent_refs_in_import_scope` runs with the other op reference
   checks (`validate_op_refs_in_import_scope`), before any state is applied, so it covers
   the same paths as the movable-list and style-end checks: attached and detached
   imports, `import_batch`, JSON updates, unlocked pending changes, and snapshots
-  imported into a non-empty doc (they are imported as changes).
+  imported into a non-empty doc (they are imported as changes). A multi-blob
+  `import_batch` with a batch-wide scope runs it once in `BatchImportGuard::finish`,
+  for an attached doc and for a detached doc with a memory budget alike.
 - `import_op_can_reject` opens a scope for detached imports of such ops; attached
   imports already open one for every tree op.
 
@@ -74,9 +137,10 @@ the history, and (1) alone rejected honest children of it.
   known"), since the arena only links metadata containers created by `Create` ops
   (`InnerContent::visit_created_children`) or by the op with the container's id
   (`creator_resolver`). Linking them for such `Move`s is a follow-up.
-- A `Move` that closes a cycle is not checked here.
 
 ## Tests
 
-- `crates/loro/tests/tree_parent_invalid_ops.rs`.
+- `crates/loro/tests/tree_parent_invalid_ops.rs` (the same-change reparent and cycle
+  pair, concurrent opposing moves, the live-state and history-cache paths).
+- `oplog.rs` `tree_edge_tests`: one proposed edge checked at two positions in one change.
 - `crates/loro-wasm/tests/tree_parent_invalid_ops.test.ts`.

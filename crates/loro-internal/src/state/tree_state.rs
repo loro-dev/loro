@@ -777,6 +777,35 @@ impl TreeState {
         }
     }
 
+    /// Whether `maybe_ancestor` is `node` or one of its ancestors, reading a node's
+    /// parent from `overlay` first and from this state otherwise. Used by import cycle
+    /// validation to look at this state plus imported ops not applied yet; matches
+    /// `TreeCacheForDiff::is_ancestor_of`.
+    pub(crate) fn is_ancestor_with_overlay(
+        &self,
+        maybe_ancestor: &TreeID,
+        node: TreeID,
+        overlay: &FxHashMap<TreeID, TreeParentId>,
+    ) -> bool {
+        let mut node = node;
+        let mut remaining = self.trees.len() + overlay.len() + 1;
+        loop {
+            if &node == maybe_ancestor {
+                return true;
+            }
+            assert!(remaining > 0, "tree parent cycle");
+            remaining -= 1;
+            let parent = overlay
+                .get(&node)
+                .copied()
+                .or_else(|| self.trees.get(&node).map(|x| x.parent));
+            match parent {
+                Some(TreeParentId::Node(id)) => node = id,
+                _ => return false,
+            }
+        }
+    }
+
     /// Get the parent of the node, if the node does not exist, return None
     pub fn parent(&self, target: &TreeID) -> Option<TreeParentId> {
         self.trees.get(target).map(|x| x.parent)
