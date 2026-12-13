@@ -1808,14 +1808,37 @@ impl LoroDoc {
         /// doc.commit();
         /// ```
         pub fn subscribe_pre_commit(&self, callback: PreCommitCallback) -> Subscription;
-        /// Delete all content from a root container and hide it from the document.
+        /// Delete all content from a root container and from every container nested in
+        /// it, and hide the root from the document. See
+        /// [`LoroDoc::try_delete_root_container`] for what is reached.
         ///
         /// When a root container is empty and hidden:
         /// - It won't show up in `get_deep_value()` results
-        /// - It won't be included in document snapshots
+        /// - Its state is not included in exported snapshots (a full
+        ///   `ExportMode::Snapshot` still carries its ops in history)
         ///
-        /// Only works on root containers (containers without parents).
+        /// Only works on root containers (containers without parents). Does nothing for
+        /// a container that is not a root or that the document does not have, and only
+        /// logs other errors; use [`LoroDoc::try_delete_root_container`] to see them.
         pub fn delete_root_container(&self, cid: ContainerID);
+        /// Delete all content from a root container and from every container nested in
+        /// it, and hide the root from the document, reporting failures.
+        ///
+        /// Nested containers are the children in each container's current state, the
+        /// metadata maps of all tree nodes (deleted ones too) and every stored mergeable
+        /// child, also one whose map key was later overwritten or deleted. The old child
+        /// container of an overwritten normal (non-mergeable) map value is not reached.
+        ///
+        /// This also works on a root that is already unreachable, such as a mergeable
+        /// root whose owning tree node was deleted. The deletions are ordinary ops, so
+        /// peers converge when they import them.
+        ///
+        /// All or nothing: on `Err` the document is as before the call. Errors with
+        /// `ArgErr` for a non-root container or a nested container of a type this version
+        /// does not know, with `NotFoundError` for a mergeable container the document
+        /// does not have, and with `AutoCommitNotStarted` on a detached document without
+        /// detached editing.
+        pub fn try_delete_root_container(&self, cid: ContainerID) -> LoroResult<()>;
         /// Set whether to hide empty root containers.
         ///
         /// # Example

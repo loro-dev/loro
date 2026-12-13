@@ -1,0 +1,66 @@
+# Purging a root container (`delete_root_container`)
+
+Verified against code 2026-12-13 (port of loro-dev/loro#1116).
+
+`LoroDoc::try_delete_root_container` (`crates/loro-internal/src/loro.rs`) empties
+a root and everything nested in it with ordinary deletion ops, and adds the root
+to `Configure::deleted_root_containers` so the value and snapshots hide it.
+`delete_root_container` keeps its old `()` signature: it ignores `ArgErr` and
+`NotFoundError` (a non-root or missing container, as before) and logs other
+errors. loro-crdt `deleteRootContainer` calls the lenient one.
+
+## Why a purge scope
+
+A mergeable root whose owning tree node was deleted is unreachable, so
+`Transaction::apply_local_op` rejected its clear ops with `ContainerDeleted`
+(main only printed that with `eprintln!`), and the content stayed in the state,
+in `state_only` exports and in shallow snapshots. `PurgeScope` (`txn.rs`) admits
+local ops on exactly the containers being purged while it lives, and resets on
+drop, also while unwinding. The purge holds the transaction lock from start to
+end, so no other writer sees the exemption: concurrent writes to the deleted
+containers still fail with `ContainerDeleted`.
+
+The emitted ops are ordinary CRDT deletions, so a peer that never purges
+converges when it imports them.
+
+## What is reached
+
+`DocState::container_and_descendants` walks, parents first and each container
+once: the children in each container's current state (a tree's are the
+metadata maps of all its nodes, deleted ones too), and every stored mergeable
+container whose id encodes a visited map as its parent, also when the parent map
+no longer holds its marker. The scan for mergeables (`existing_retention_roots`)
+runs only if the walk visits a map.
+
+Not reached: the old child container of an overwritten normal map value, and
+children of deleted list elements. Their content can remain in `state_only`
+exports (shallow snapshots do not carry it).
+
+`TreeHandler::clear_with_txn` deletes descendants before their parents.
+
+## All or nothing
+
+The purge opens the `apply_diff` rollback scope on the transaction it holds
+(`begin_apply_diff_scope_with_txn`), and on failure
+`rollback_transaction_scope` removes its ops while keeping the edits the
+transaction held before; see [apply-diff-atomicity.md](apply-diff-atomicity.md).
+The root is taken out of `deleted_root_containers` again. A container of a type
+this version does not know cannot be emptied (`Handler::clear_with_txn` returns
+`ArgErr`), so a purge that reaches one fails as a whole
+([unknown-containers.md](unknown-containers.md)). If another batch's scope is
+already open on the transaction (another thread inside `apply_diff`), no scope
+is opened and a failure keeps the deletions written so far, as in `apply_diff`.
+
+## Undo and history
+
+- A full `ExportMode::Snapshot` still carries the original insert ops in its
+  history; removing them needs history redaction and is out of scope.
+- The purge is a local step for an `UndoManager`. For an unreachable root the
+  undo has nothing it may write to and is a no-op; undoing the earlier delete of
+  the owning tree node brings the owner back, and with it the (now empty)
+  mergeable container.
+
+## Tests
+
+`crates/loro/tests/deleted_container_purge.rs`; unwind safety:
+`txn::tests::purge_scope_resets_when_the_purge_panics`.

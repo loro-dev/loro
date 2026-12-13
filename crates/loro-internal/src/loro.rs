@@ -49,7 +49,7 @@ use crate::{
 use crate::{lock::LoroMutexGuard, pre_commit::PreCommitCallback};
 use crate::{
     lock::{LoroLockGroup, LoroMutex},
-    txn::Transaction,
+    txn::{PurgeScope, Transaction},
 };
 use bytes::Bytes;
 
@@ -5054,27 +5054,82 @@ impl LoroDoc {
         Ok(containers)
     }
 
+    /// Like [`Self::try_delete_root_container`], but does nothing for a container that
+    /// is not a root or that the document does not have, and logs other errors.
     pub fn delete_root_container(&self, cid: ContainerID) {
+        match self.try_delete_root_container(cid) {
+            // Non-root and missing containers were always ignored here.
+            Ok(()) | Err(LoroError::ArgErr(_) | LoroError::NotFoundError(_)) => {}
+            Err(e) => warn!("delete_root_container failed: {e:?}"),
+        }
+    }
+
+    /// Empties a root container and every container nested in it with deletion ops,
+    /// and hides the root from the document value. The root may already be
+    /// unreachable, such as a mergeable root whose owning tree node was deleted.
+    ///
+    /// All or nothing: on `Err` the document's state, history and transaction are as
+    /// before the call (see `context/apply-diff-atomicity.md`).
+    ///
+    /// Errors with `ArgErr` if `cid` is not a root container or a nested container has
+    /// a type this version does not know, with `NotFoundError` if the document has no
+    /// such mergeable container, and with the error of the first deletion that fails,
+    /// including `AutoCommitNotStarted` on a detached document without detached editing.
+    pub fn try_delete_root_container(&self, cid: ContainerID) -> LoroResult<()> {
         if !cid.is_root() {
-            return;
+            return Err(LoroError::ArgErr(
+                format!("delete_root_container expects a root container, got {cid}")
+                    .into_boxed_str(),
+            ));
         }
-
-        // Do not treat "not in arena" as non-existence; consult state/kv
-        if !self.has_container(&cid) {
-            return;
-        }
-
-        let Some(h) = self.get_handler(cid.clone()) else {
-            return;
+        // `get_handler` consults the state/kv store, so "not in the arena" does not
+        // count as non-existence.
+        let Some(root) = self.get_handler(cid.clone()) else {
+            return Err(LoroError::NotFoundError(
+                format!("delete_root_container: no such container {cid}").into_boxed_str(),
+            ));
         };
+        let root_idx = root.container_idx();
+
+        let mut guard = crate::handler::lock_or_start_txn(self)?;
+        let txn = guard.as_mut().unwrap();
+        // A rollback checks the state out through the current frontiers; refuse before
+        // writing anything when that history cannot be read.
+        {
+            let oplog = self.oplog.lock();
+            let frontiers = self.state.lock().frontiers.clone();
+            frontiers_to_vv_or_not_found(&oplog, &frontiers)?;
+        }
 
         self.config
             .deleted_root_containers
             .lock()
             .insert(cid.clone());
-        if let Err(e) = h.clear() {
-            self.config.deleted_root_containers.lock().remove(&cid);
-            eprintln!("Failed to clear handler: {:?}", e);
+        let scope = self.begin_apply_diff_scope_with_txn(txn);
+        let containers = self.state.lock().container_and_descendants(root_idx);
+        let result = {
+            let mut purge = PurgeScope::new(txn, containers.iter().copied().collect());
+            containers.iter().try_for_each(|&idx| {
+                let id = self.arena.idx_to_id(idx).unwrap();
+                Handler::new_attached_with_idx(id, idx, self.clone()).clear_with_txn(purge.txn())
+            })
+        };
+        match (result, scope) {
+            (Ok(()), Some(scope)) => {
+                txn.end_rollback_scope(scope);
+                self.state.lock().end_local_rollback(scope);
+                Ok(())
+            }
+            (Ok(()), None) => Ok(()),
+            (Err(e), scope) => {
+                if let Some(scope) = scope {
+                    self.rollback_transaction_scope(txn, scope)?;
+                }
+                // Without a scope (another batch's scope is open on this transaction)
+                // the deletions written so far stay, as in `apply_diff`.
+                self.config.deleted_root_containers.lock().remove(&cid);
+                Err(e)
+            }
         }
     }
 

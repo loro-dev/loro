@@ -1687,6 +1687,29 @@ impl Handler {
     pub fn clear(&self) -> LoroResult<()> {
         dispatch_handler!(self, |x| x.clear())
     }
+
+    /// Empties an attached container with deletion ops in `txn`.
+    ///
+    /// Returns `ArgErr` for a container of an unknown type: this version cannot
+    /// write ops to it, so it cannot be emptied.
+    pub(crate) fn clear_with_txn(&self, txn: &mut Transaction) -> LoroResult<()> {
+        match self {
+            Handler::Text(x) => x.clear_with_txn(txn),
+            Handler::Map(x) => x.clear_with_txn(txn),
+            Handler::List(x) => x.clear_with_txn(txn),
+            Handler::MovableList(x) => x.clear_with_txn(txn),
+            Handler::Tree(x) => x.clear_with_txn(txn),
+            #[cfg(feature = "counter")]
+            Handler::Counter(x) => x.clear_with_txn(txn),
+            Handler::Unknown(x) => Err(LoroError::ArgErr(
+                format!(
+                    "cannot empty container {:?} of a type this version of Loro does not know",
+                    x.id()
+                )
+                .into_boxed_str(),
+            )),
+        }
+    }
 }
 
 #[derive(Clone, EnumAsInner, Debug)]
@@ -2764,11 +2787,13 @@ impl TextHandler {
                 }
                 Ok(())
             },
-            |txn| {
-                let len = self.len_unicode();
-                self.delete_with_txn(txn, 0, len, PosType::Unicode)
-            },
+            |txn| self.clear_with_txn(txn),
         )
+    }
+
+    pub(crate) fn clear_with_txn(&self, txn: &mut Transaction) -> LoroResult<()> {
+        let len = self.len_unicode();
+        self.delete_with_txn(txn, 0, len, PosType::Unicode)
     }
 
     /// Convert a position `index` from one coordinate system to another.
@@ -4170,7 +4195,7 @@ impl MapHandler {
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-fn lock_or_start_txn<'a>(
+pub(crate) fn lock_or_start_txn<'a>(
     doc: &'a LoroDoc,
 ) -> LoroResult<crate::lock::LoroMutexGuard<'a, Option<Transaction>>> {
     let mut txn = doc.txn.lock();
@@ -4253,18 +4278,20 @@ pub mod counter {
                     *v = CounterSum::default();
                     Ok(())
                 },
-                |txn| {
-                    let parts = self
-                        .inner
-                        .try_attached_state()?
-                        .with_state(|s| s.as_counter_state().unwrap().value().clone())
-                        .into_increments()?;
-                    for part in parts {
-                        self.increment_with_txn(txn, -part)?;
-                    }
-                    Ok(())
-                },
+                |txn| self.clear_with_txn(txn),
             )
+        }
+
+        pub(crate) fn clear_with_txn(&self, txn: &mut Transaction) -> LoroResult<()> {
+            let parts = self
+                .inner
+                .try_attached_state()?
+                .with_state(|s| s.as_counter_state().unwrap().value().clone())
+                .into_increments()?;
+            for part in parts {
+                self.increment_with_txn(txn, -part)?;
+            }
+            Ok(())
         }
     }
 

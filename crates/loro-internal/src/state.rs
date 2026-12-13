@@ -2622,6 +2622,60 @@ impl DocState {
         LoroValue::List(ans.into())
     }
 
+    /// `idx` and every container nested in it, each once and parents before their
+    /// children: the children in each container's current state (for a tree, the
+    /// metadata maps of all its nodes, deleted ones too), and every stored mergeable
+    /// container whose id encodes a parent in the result, also when the parent map
+    /// no longer holds its marker (the key was overwritten or deleted).
+    ///
+    /// Not reached: the old child container of an overwritten or deleted normal map
+    /// value, and the deleted elements' children of a list.
+    pub(crate) fn container_and_descendants(&mut self, idx: ContainerIdx) -> Vec<ContainerIdx> {
+        // Only maps own mergeables, so a walk that visits no map skips the O(roots) scan.
+        let mut mergeables_by_parent: Option<FxHashMap<ContainerID, Vec<ContainerIdx>>> = None;
+        let mut seen = FxHashSet::default();
+        seen.insert(idx);
+        let mut ans = vec![idx];
+        let mut next = 0;
+        while next < ans.len() {
+            let current = ans[next];
+            next += 1;
+            let children = self
+                .store
+                .get_container(current)
+                .map(|state| state.get_child_containers())
+                .unwrap_or_default();
+            for child in children {
+                let child = self.arena.register_container(&child);
+                if seen.insert(child) {
+                    ans.push(child);
+                }
+            }
+            if current.get_type() == ContainerType::Map {
+                let id = self.arena.idx_to_id(current).unwrap();
+                let by_parent =
+                    mergeables_by_parent.get_or_insert_with(|| self.mergeables_by_parent());
+                for child in by_parent.remove(&id).unwrap_or_default() {
+                    if seen.insert(child) {
+                        ans.push(child);
+                    }
+                }
+            }
+        }
+        ans
+    }
+
+    fn mergeables_by_parent(&mut self) -> FxHashMap<ContainerID, Vec<ContainerIdx>> {
+        let mut ans: FxHashMap<ContainerID, Vec<ContainerIdx>> = FxHashMap::default();
+        for root in self.existing_retention_roots() {
+            let root_id = self.arena.idx_to_id(root).unwrap();
+            if let Some((parent_id, _, _)) = root_id.parse_mergeable() {
+                ans.entry(parent_id).or_default().push(root);
+            }
+        }
+        ans
+    }
+
     pub(crate) fn get_all_alive_containers(&mut self) -> LoroResult<FxHashSet<ContainerID>> {
         Ok(self
             .get_all_alive_container_indices()?
