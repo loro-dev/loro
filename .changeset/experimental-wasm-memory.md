@@ -8,4 +8,6 @@ Repeated large document and container reads can now reuse private JS templates a
 
 Stream cold history when building indexes, checking out old versions or merging concurrent updates. Resolve recent concurrent map writes from a bounded range of history when possible. Keep newly encoded blocks of paged documents in private JS buffers and move cold state there after bursts of imports. Large string and binary map writes can start a new history block and use host storage even in a new document.
 
+Reuse recent history blocks across peers during checkout so that interleaved edits do not require decoding the same blocks repeatedly.
+
 Use segmented output for full and shallow snapshots. Avoid decoding superseded large values when saving a snapshot. Allow `text.push()` through the same handle during `text.iter()`.

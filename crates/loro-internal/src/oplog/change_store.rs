@@ -371,6 +371,8 @@ impl Clone for ParsedBytesCache {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(feature = "low-memory")]
+    static BLOCK_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PARSED_BYTES_RECOMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1685,32 +1687,59 @@ impl ChangeStore {
         )
     }
 
-    /// Read within a single replay while its OpLog is borrowed. Neighboring
-    /// changes often share a block. Keep only that block, never insert cold
-    /// blocks into the document cache or replace an unparsed resident block.
+    /// Replaying concurrent history can switch peers on every change. Keep
+    /// the latest block of each active peer for this replay only. Never add
+    /// cold blocks to the document cache or replace a resident block.
     #[cfg(feature = "low-memory")]
     pub(crate) fn replay_reader(&self) -> impl FnMut(ID) -> Option<BlockChangeRef> + '_ {
-        let mut current: Option<Arc<ChangesBlock>> = None;
+        self.replay_reader_with_budget(2 * 1024 * 1024)
+    }
+
+    #[cfg(feature = "low-memory")]
+    fn replay_reader_with_budget(
+        &self,
+        budget: usize,
+    ) -> impl FnMut(ID) -> Option<BlockChangeRef> + '_ {
+        // Least recently used first. Bound the linear lookup even for many
+        // tiny peers and avoid a heap allocation for the common two-peer case.
+        const MAX_PEERS: usize = 32;
+        let mut recent = smallvec::SmallVec::<[(Arc<ChangesBlock>, usize); 2]>::new();
+        let mut used = 0;
         move |id| {
-            if !current.as_ref().is_some_and(|block| {
-                block.peer == id.peer
-                    && block.counter_range.0 <= id.counter
-                    && id.counter < block.counter_range.1
-            }) {
-                // Drop before reading the next block. Each value can be several MB.
-                current = None;
-                let mut block = self.get_block_that_contains(id)?;
-                if let Err(e) = block.ensure_changes(&self.arena) {
-                    let _ = self.record_parse_err(ID::new(block.peer, block.counter_range.0), &e);
-                    return None;
+            if let Some(i) = recent.iter().rposition(|(block, _)| block.peer == id.peer) {
+                let (block, _) = &recent[i];
+                if (block.counter_range.0..block.counter_range.1).contains(&id.counter) {
+                    let change = BlockChangeRef {
+                        change_index: block.get_change_index_by_counter(id.counter).ok()?,
+                        block: block.clone(),
+                    };
+                    recent[i..].rotate_left(1);
+                    return Some(change);
                 }
-                self.arena.mark_stats_dirty();
-                current = Some(block);
+                // Release the previous block before decoding its replacement.
+                used -= recent.remove(i).1;
             }
-            let block = current.as_ref()?;
+
+            let mut block = self.get_block_that_contains(id)?;
+            if let Err(e) = block.ensure_changes(&self.arena) {
+                let _ = self.record_parse_err(ID::new(block.peer, block.counter_range.0), &e);
+                return None;
+            }
+            self.arena.mark_stats_dirty();
+            let change_index = block.get_change_index_by_counter(id.counter).ok()?;
+            let bytes = block.estimated_memory_bytes();
+            // Oversized values are owned only by the caller. They should
+            // neither displace the other peers nor stay alive between reads.
+            if bytes <= budget {
+                while recent.len() == MAX_PEERS || used > budget - bytes {
+                    used -= recent.remove(0).1;
+                }
+                recent.push((block.clone(), bytes));
+                used += bytes;
+            }
             Some(BlockChangeRef {
-                change_index: block.get_change_index_by_counter(id.counter).ok()?,
-                block: block.clone(),
+                change_index,
+                block,
             })
         }
     }
@@ -1854,28 +1883,7 @@ impl ChangeStore {
         let inner = self.inner.lock();
         let mut change_cache_bytes = 0usize;
         for block in inner.mem_parsed_kv.values() {
-            let base = std::mem::size_of::<ChangesBlock>() + 64;
-            let parsed_bytes = |changes: &Arc<Vec<Change>>| {
-                block
-                    .parsed_bytes
-                    .get_or_compute(changes)
-                    .saturating_add(block.estimated_size)
-            };
-            let raw_bytes = |b: &ChangesBlockBytes| {
-                b.bytes
-                    .len()
-                    .saturating_add(if b.header.get().is_some() { 128 } else { 0 })
-            };
-            let content_bytes = match &block.content {
-                ChangesBlockContent::Changes(changes) => parsed_bytes(changes),
-                ChangesBlockContent::Bytes(b) => raw_bytes(b),
-                ChangesBlockContent::Both(changes, b) => {
-                    parsed_bytes(changes).saturating_add(raw_bytes(b))
-                }
-            };
-            change_cache_bytes = change_cache_bytes
-                .saturating_add(base)
-                .saturating_add(content_bytes);
+            change_cache_bytes = change_cache_bytes.saturating_add(block.estimated_memory_bytes());
         }
         #[cfg(feature = "low-memory")]
         if let Some(scans) = inner.scans.as_ref() {
@@ -3030,6 +3038,29 @@ impl BlockOpRef {
 }
 
 impl ChangesBlock {
+    /// Use the same accounting for resident blocks and temporary replay blocks.
+    fn estimated_memory_bytes(&self) -> usize {
+        let base = std::mem::size_of::<ChangesBlock>() + 64;
+        let parsed_bytes = |changes: &Arc<Vec<Change>>| {
+            self.parsed_bytes
+                .get_or_compute(changes)
+                .saturating_add(self.estimated_size)
+        };
+        let raw_bytes = |b: &ChangesBlockBytes| {
+            b.bytes
+                .len()
+                .saturating_add(if b.header.get().is_some() { 128 } else { 0 })
+        };
+        let content_bytes = match &self.content {
+            ChangesBlockContent::Changes(changes) => parsed_bytes(changes),
+            ChangesBlockContent::Bytes(b) => raw_bytes(b),
+            ChangesBlockContent::Both(changes, b) => {
+                parsed_bytes(changes).saturating_add(raw_bytes(b))
+            }
+        };
+        base.saturating_add(content_bytes)
+    }
+
     /// Every caller keeps the block in `mem_parsed_kv`, so once the header is valid a
     /// small block is copied out of the KV block it was read from (`detach_small_kv_value`).
     fn from_bytes(bytes: Bytes) -> LoroResult<Self> {
@@ -3344,6 +3375,8 @@ impl ChangesBlockBytes {
     }
 
     fn parse(&self, a: &SharedArena) -> LoroResult<Vec<Change>> {
+        #[cfg(all(test, feature = "low-memory"))]
+        BLOCK_PARSES.with(|n| n.set(n.get() + 1));
         self.ensure_header()?;
         let ans: Vec<Change> = decode_block(&self.bytes, a, self.header.get().map(|h| h.as_ref()))?;
         for c in ans.iter() {
@@ -3806,6 +3839,87 @@ mod test {
         assert!(store.inner.lock().mem_parsed_kv.len() > 1);
         truncate_block(&store, ID::new(1, 0));
         assert_corrupt(store.try_iter_changes(IdSpan::new(1, 0, end + 1)));
+    }
+
+    #[cfg(feature = "low-memory")]
+    #[test]
+    fn replay_reader_evicts_by_recency_and_skips_oversized_blocks() {
+        let source = peer(1);
+        for id in 1..=4 {
+            source.set_peer_id(id).unwrap();
+            let value = if id == 4 {
+                "x".repeat(65536)
+            } else {
+                id.to_string()
+            };
+            source.get_map("m").insert("key", value).unwrap();
+            source.commit_then_renew();
+        }
+        let store = ChangeStore::new_for_test();
+        let _ = store.import_all(encode_oplog_and_end(&source).0).unwrap();
+        store.inner.lock().mem_parsed_kv.clear();
+        let id = |peer| ID::new(peer, 0);
+        let sizes = [1, 2, 3].map(|p| {
+            store.replay_reader()(id(p))
+                .unwrap()
+                .block
+                .estimated_memory_bytes()
+        });
+        let budget = sizes[0] + sizes[1].max(sizes[2]);
+        let mut read = store.replay_reader_with_budget(budget);
+        let first = Arc::downgrade(&read(id(1)).unwrap().block);
+        let second = Arc::downgrade(&read(id(2)).unwrap().block);
+        assert!(Arc::ptr_eq(
+            &first.upgrade().unwrap(),
+            &read(id(1)).unwrap().block
+        ));
+        let third = Arc::downgrade(&read(id(3)).unwrap().block);
+        assert!(second.upgrade().is_none());
+        let large = Arc::downgrade(&read(id(4)).unwrap().block);
+        assert!(large.upgrade().is_none());
+        assert!(first.upgrade().is_some() && third.upgrade().is_some());
+        drop(read);
+        assert!(first.upgrade().is_none() && third.upgrade().is_none());
+        assert!(store.inner.lock().mem_parsed_kv.is_empty());
+    }
+
+    #[cfg(feature = "low-memory")]
+    #[test]
+    fn interleaved_replay_decodes_each_cold_block_once() {
+        let a = peer(1);
+        let b = peer(2);
+        let ta = a.get_text("body");
+        let tb = b.get_text("body");
+        for _ in 0..128 {
+            ta.insert_unicode(ta.len_unicode(), "a").unwrap();
+            tb.insert_unicode(tb.len_unicode(), "b").unwrap();
+            a.commit_then_renew();
+            b.commit_then_renew();
+            exchange(&a, &b);
+        }
+        let doc = LoroDoc::from_snapshot(&a.export(ExportMode::Snapshot).unwrap()).unwrap();
+        let oplog = doc.oplog().lock();
+        let store = oplog.change_store();
+        store.inner.lock().mem_parsed_kv.clear();
+        let blocks = store
+            .external_kv
+            .lock()
+            .scan(Bound::Unbounded, Bound::Unbounded)
+            .filter(|(key, _)| key.len() == 12)
+            .count();
+        // Feed the alternating causal order directly to the reader. Other
+        // checkout work can warm blocks before replay in debug builds.
+        let before = BLOCK_PARSES.with(|n| n.get());
+        let mut read = store.replay_reader();
+        for counter in 0..128 {
+            for peer in [1, 2] {
+                let id = ID::new(peer, counter);
+                assert_eq!(read(id).unwrap().id, id);
+            }
+        }
+        assert!(blocks > 2 && blocks < 256);
+        assert_eq!(BLOCK_PARSES.with(|n| n.get()) - before, blocks);
+        assert!(store.inner.lock().mem_parsed_kv.is_empty());
     }
 
     #[cfg(feature = "low-memory")]

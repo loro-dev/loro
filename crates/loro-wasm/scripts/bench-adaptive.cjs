@@ -138,3 +138,51 @@ for (const [label, count, length, n] of [
     doc.free();
   }
 }
+
+// Exchange concurrent edits on every round so causal traversal alternates
+// peers. Reopen for every sample: a second checkout may have warm history.
+function interleavedHistory(rounds) {
+  const { LoroDoc } = builds[0];
+  const a = new LoroDoc();
+  const b = new LoroDoc();
+  a.setPeerId(1);
+  b.setPeerId(2);
+  const left = a.getText("body");
+  const right = b.getText("body");
+  let early, expected;
+  for (let i = 0; i < rounds; i++) {
+    const from = a.version();
+    left.push("a");
+    right.push("b");
+    a.commit();
+    b.commit();
+    const x = a.export({ mode: "update", from });
+    const y = b.export({ mode: "update", from });
+    from.free();
+    a.import(y);
+    b.import(x);
+    if (i === 2) {
+      early = a.frontiers();
+      expected = left.toString();
+    }
+  }
+  assert.equal(left.toString(), right.toString());
+  const bytes = a.export({ mode: "snapshot" });
+  left.free();
+  right.free();
+  a.free();
+  b.free();
+  return { bytes, early, expected };
+}
+
+const history = interleavedHistory(1000);
+measure(
+  "two-peers/open+checkout",
+  1,
+  builds.map(({ LoroDoc }) => () => {
+    const doc = LoroDoc.fromSnapshot(history.bytes);
+    doc.checkout(history.early);
+    assert.equal(doc.toJSON().body, history.expected);
+    doc.free();
+  }),
+);

@@ -267,9 +267,15 @@ common prefix or suffix can still be expensive. The line diff is unchanged.
 - `ChangeStore::try_iter_change_headers` reads full-history spans one block
   at a time, validating bodies when required. A missing block is an error.
   Shallow history keeps the original range lookup because its prefix can
-  be absent. `ChangeStore::replay_reader` reuses one block for adjacent
-  changes during checkout, replay of paged or large-map documents, and
-  map winner lookups. `OpLog::get_max_lamport_at` also reads the endpoint
+  be absent.
+- `ChangeStore::replay_reader` keeps the latest block per peer during
+  checkout, replay of paged or large-map documents, and map winner lookups.
+  Alternating peers can otherwise force a full block decode on every change.
+  Each reader evicts the least recently used peer first and retains up to
+  32 blocks totaling at most 2 MiB by the same estimate as the document
+  change cache. Larger blocks bypass this cache. Decoding scratch space
+  and blocks held by callers can exceed this estimate.
+  `OpLog::get_max_lamport_at` also reads the endpoint
   with a temporary reader. A regular lookup there would keep each distinct
   visited version in the parsed cache even if replay released it. The bound
   uses the start of the change's last op, even for an ID inside a text op.
@@ -359,5 +365,8 @@ data separately for durability.
 - `node --expose-gc crates/loro-wasm/scripts/bench-adaptive.cjs <base-nodejs> <new-nodejs>`
   compares two separately built Node packages using the same input bytes.
   It alternates sample order, reports median CPU time and paired ratios,
-  and checks public results. Include the upstream CRDT benchmarks separately.
+  and checks public results. The two-peer case reopens the same snapshot
+  before every checkout to avoid measuring a warmed document. The Rust test
+  `interleaved_replay_decodes_each_cold_block_once` checks decode counts
+  independently of timings. Include the upstream CRDT benchmarks separately.
   Report JS memory and RSS separately from the module's linear memory.
