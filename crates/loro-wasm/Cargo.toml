@@ -32,6 +32,4 @@ tracing = { workspace = true }
 parking_lot = "0.12.5"
 
 [features]
-# Deprecated no-op: adaptive low-memory storage and reads are always built in.
-low-memory = ["loro-internal/low-memory"]
 default = []

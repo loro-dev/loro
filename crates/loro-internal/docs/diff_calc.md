@@ -60,7 +60,7 @@ metadata of deleted roots and dead containers, so comparing lamports against
 the state is not sound for concurrent ops. Containers with no concurrent old
 ops keep the fast path; they are not marked `source_not_in_op_context`.
 
-With `low-memory`, a single-use forward import can avoid constructing the
+A single-use forward import can avoid constructing the
 full checkout index. `DiffCalculator::resolve_recent_map_imports` uses the
 following property of a forward transition. For each map key the old set
 of writes is a subset of the new set. Keep the greatest incoming

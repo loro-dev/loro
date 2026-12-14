@@ -5,12 +5,11 @@ Verified against code 2026-12-14.
 ## Default behavior
 
 All adaptive storage, compact text, cold history streaming, and segmented
-snapshot paths are built in unconditionally with zero `low-memory` compile-time
-`cfg` gates in Rust sources (`low-memory` remains only as a deprecated no-op
-Cargo feature). Runtime selection (`HistoryPackPolicy`, `ReadCache` policy, and
-`target_arch = "wasm32"` paged JS buffers) keeps native defaults and WASM
-builds unified. The Node document pool and transferring ownership of an input
-buffer remain opt-in.
+snapshot paths are built in unconditionally as the default mode (the old
+`low-memory` Cargo feature flag has been removed). Runtime selection
+(`HistoryPackPolicy`, `ReadCache` policy, and `target_arch = "wasm32"` paged JS
+buffers) keeps native and WASM builds unified. The Node document pool and
+transferring ownership of an input buffer remain opt-in.
 
 `crates/loro-wasm/scripts/build.ts` also accepts `LORO_WASM_MAX_PAGES`
 for release builds. For a targeted test, use `1525` for 99,942,400 bytes
