@@ -38,6 +38,7 @@ class TemporaryStorage {
     };
   }
   put(bytes) {
+    if (this.fd === null) throw new Error("Closed storage");
     const size = bytes.length;
     // A few reusable size classes for short notes. Large documents grow
     // in smaller steps to limit padding while keeping the number of bins bounded.
@@ -65,6 +66,7 @@ class TemporaryStorage {
     return { off, size, block };
   }
   get({ off, size }) {
+    if (this.fd === null) throw new Error("Closed storage");
     const bytes = new Uint8Array(size);
     for (let i = 0; i < size; ) {
       const n = fs.readSync(this.fd, bytes, i, size - i, off + i);

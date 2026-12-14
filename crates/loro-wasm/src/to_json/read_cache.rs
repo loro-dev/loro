@@ -1,9 +1,10 @@
 //! Adaptive JSON materialization cache for hot snapshots.
 //! The private graph contains one *shallow* value per reachable container.
-//! A container edge is a reference, never a copy of the target. Cold values
-//! survive only if the KV store can name every resource changed since
-//! the previous read. Both previous and current mutable overrides are
-//! refreshed when their write stamp changes. User JS receives a fresh deep copy of the resolved graph.
+//! A container edge is a [`PrivateLink`], never a copy of the target. Cold values
+//! survive only if the KV store can name every resource changed since the
+//! previous read (tracked via a lightweight [`ReadCursor`]). Both previous and
+//! current mutable overrides are refreshed when their write stamp changes. User
+//! JS receives a fresh deep copy of the resolved graph.
 
 use super::{
     js_fallback::{JsValueSink, SnapshotRoots, SnapshotSource},
@@ -11,6 +12,7 @@ use super::{
 };
 use crate::JsResult;
 use loro_internal::{
+    kv_store::ReadCursor,
     loro_common::{ContainerID, ContainerType, Counter, PeerID},
     FxHashMap, LoroDoc, SnapshotRead, SnapshotReader,
 };
@@ -36,6 +38,9 @@ export function privateArray(n) {
 }
 export function hiddenWrite(target, key, value) {
   put(target, key, {__proto__:null, value, enumerable:true, writable:true, configurable:true});
+}
+export function hiddenIndex(target, index, value) {
+  put(target, index, {__proto__:null, value, enumerable:true, writable:true, configurable:true});
 }
 // A link retains only a shallow template and the locations of mutable
 // children. Primitive strings may be shared. Never share mutable values
@@ -110,20 +115,24 @@ export function materialize(root, mark) {
     depth++;
     return out;
   }
-  const result = copy(start);
-  while (depth) {
-    const frame = stack[depth-1], edge = frame.edge;
-    if (edge) {
-      frame.edge = edge.next;
-      if (mark) edge.child.live = true;
-      // All keys are own, writable data properties, including __proto__.
-      frame.out[edge.key] = edge.child.kind === 0 ? edge.child.value : copy(edge.child);
-    } else {
-      frame.cell.visiting = false;
-      depth--;
+  try {
+    const result = copy(start);
+    while (depth) {
+      const frame = stack[depth - 1], edge = frame.edge;
+      if (edge) {
+        frame.edge = edge.next;
+        if (mark) edge.child.live = true;
+        // All keys are own, writable data properties, including __proto__.
+        frame.out[edge.key] = edge.child.kind === 0 ? edge.child.value : copy(edge.child);
+      } else {
+        frame.cell.visiting = false;
+        depth--;
+      }
     }
+    return result;
+  } finally {
+    while (depth) stack[--depth].cell.visiting = false;
   }
-  return result;
 }
 ")]
 extern "C" {
@@ -134,37 +143,145 @@ extern "C" {
     #[wasm_bindgen(catch)]
     pub(super) fn hiddenWrite(target: &JsValue, key: &JsValue, value: &JsValue) -> JsResult<()>;
     #[wasm_bindgen(catch)]
+    pub(super) fn hiddenIndex(target: &JsValue, index: u32, value: &JsValue) -> JsResult<()>;
+    #[wasm_bindgen(catch)]
     fn materialize(root: &JsValue, mark: bool) -> JsResult<JsValue>;
     fn takeMark(link: &JsValue) -> bool;
 }
 
+/// Opaque handle to a private JS `Link` template cell.
+///
+/// Wrapping `JsValue` prevents private graph links from accidentally escaping
+/// into user-visible JS values without passing through `materialize`.
+#[derive(Clone)]
+struct PrivateLink(JsValue);
+
+impl PrivateLink {
+    fn new() -> Self {
+        Self(newLink())
+    }
+
+    #[inline]
+    fn as_js(&self) -> &JsValue {
+        &self.0
+    }
+
+    #[inline]
+    fn into_js(self) -> JsValue {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachePolicy {
+    Auto { qualified: bool },
+    ForcedOn,
+    ForcedOff,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        Self::Auto { qualified: false }
+    }
+}
+
+pub(super) enum CacheReadOutcome<'a> {
+    /// Cache hit (or built & materialized via the private template graph).
+    Hit(JsValue),
+    /// Cache is active and captured a `SnapshotReader`, but its KV backend
+    /// does not track read epochs; reuse `(reader, roots)` for a lazy walk.
+    FallbackLazy(SnapshotReader, SnapshotRoots<'a>),
+    /// Cache is active, but the document is below the snapshot-reader threshold
+    /// (or has too many dirty overlays) — skip `try_lazy` and go straight to
+    /// the budgeted JSON string path.
+    SmallDoc,
+    /// Cache is currently disabled or not yet qualified; caller should try
+    /// `try_lazy` first.
+    Bypassed,
+}
+
 #[derive(Default)]
 pub(crate) struct ReadCache {
-    enabled: Cell<Option<bool>>,
-    large_read: Cell<bool>,
+    policy: Cell<CachePolicy>,
     generation: Cell<usize>,
     data: Cell<Option<Box<Cache>>>,
+}
+
+/// RAII checkout guard for [`ReadCache`].
+///
+/// Bumping `generation` on checkout ensures that if a reentrant read or
+/// `clear()` runs while an outer read is in flight, the outer read's `commit`
+/// sees a mismatched generation and drops its stale cache rather than
+/// clobbering the fresher inner cache.
+struct CacheLease<'a> {
+    owner: &'a ReadCache,
+    generation: usize,
+    saved: Option<Box<Cache>>,
+}
+
+impl<'a> CacheLease<'a> {
+    fn checkout(owner: &'a ReadCache) -> Self {
+        let generation = owner.generation.get().wrapping_add(1);
+        owner.generation.set(generation);
+        Self {
+            owner,
+            generation,
+            saved: owner.data.take(),
+        }
+    }
+
+    #[inline]
+    fn is_current(&self) -> bool {
+        self.owner.generation.get() == self.generation
+    }
+
+    fn commit(self, cache: Box<Cache>) {
+        if self.is_current() && self.owner.use_cache() {
+            self.owner.data.set(Some(cache));
+        }
+    }
 }
 
 // A first read visits the whole snapshot. Subsequent reads usually look
 // up only the children of the few changed parents. Keep the original
 // links sorted, grouped by writer and kind. No cloned JS handles, root
 // names, sparse hash slots or 64-bit peer IDs per frozen entry.
-#[derive(Default)]
-struct Links {
+struct Links<V = PrivateLink> {
     len: usize,
-    roots: FxHashMap<ContainerID, JsValue>,
-    normal: FxHashMap<(PeerID, ContainerType), Group>,
+    roots: FxHashMap<ContainerID, V>,
+    normal: FxHashMap<(PeerID, ContainerType), Group<V>>,
 }
 
-#[derive(Default)]
-struct Group {
-    frozen: Box<[(Counter, JsValue)]>,
-    recent: FxHashMap<Counter, JsValue>,
+impl<V> Default for Links<V> {
+    fn default() -> Self {
+        Self {
+            len: 0,
+            roots: FxHashMap::default(),
+            normal: FxHashMap::default(),
+        }
+    }
 }
 
-impl Links {
-    fn get(&self, id: &ContainerID) -> Option<&JsValue> {
+struct Group<V> {
+    frozen: Box<[(Counter, V)]>,
+    recent: FxHashMap<Counter, V>,
+}
+
+impl<V> Default for Group<V> {
+    fn default() -> Self {
+        Self {
+            frozen: Box::new([]),
+            recent: FxHashMap::default(),
+        }
+    }
+}
+
+impl<V> Links<V> {
+    fn contains(&self, id: &ContainerID) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn get(&self, id: &ContainerID) -> Option<&V> {
         match id {
             ContainerID::Normal {
                 peer,
@@ -182,8 +299,8 @@ impl Links {
         }
     }
 
-    fn insert(&mut self, id: &ContainerID, link: JsValue) {
-        debug_assert!(self.get(id).is_none());
+    fn insert(&mut self, id: &ContainerID, link: V) {
+        debug_assert!(!self.contains(id));
         match id {
             ContainerID::Normal {
                 peer,
@@ -203,18 +320,22 @@ impl Links {
         self.len += 1;
     }
 
-    /// Marking piggybacks on the JS copy. Remove unreachable templates
-    /// and merge the recent slots without decoding a growing document again.
-    fn compact(&mut self, marked: bool) {
+    fn compact_with(&mut self, marked: bool, mut is_live: impl FnMut(&V) -> bool) {
         if marked {
-            self.roots.retain(|_, link| takeMark(link));
+            self.roots.retain(|_, link| is_live(link));
         }
         let mut len = self.roots.len();
         self.normal.retain(|_, group| {
+            // Fast path: nothing to sweep and `recent` hasn't reached the freeze threshold.
+            if !marked && group.recent.len() < 64 {
+                let count = group.frozen.len() + group.recent.len();
+                len += count;
+                return count != 0;
+            }
             let mut entries = std::mem::take(&mut group.frozen).into_vec();
             if marked {
-                entries.retain(|(_, link)| takeMark(link));
-                group.recent.retain(|_, link| takeMark(link));
+                entries.retain(|(_, link)| is_live(link));
+                group.recent.retain(|_, link| is_live(link));
             }
             if group.recent.len() >= 64 {
                 entries.extend(std::mem::take(&mut group.recent));
@@ -231,9 +352,17 @@ impl Links {
     }
 }
 
+impl Links<PrivateLink> {
+    /// Marking piggybacks on the JS copy. Remove unreachable templates
+    /// and merge the recent slots without decoding a growing document again.
+    fn compact(&mut self, marked: bool) {
+        self.compact_with(marked, |link| takeMark(link.as_js()));
+    }
+}
+
 struct Cache {
-    epoch: loro_internal::kv_store::ReadRevision,
-    links: Links,
+    epoch: ReadCursor,
+    links: Links<PrivateLink>,
     overrides: FxHashMap<ContainerID, (Arc<()>, bool)>,
     last_size: usize,
     reads: u8,
@@ -250,15 +379,19 @@ impl ReadCache {
     // Measure work already done on the first read. A large document may
     // have tiny views, or just one large string. Neither merits a graph.
     pub(super) fn observe(&self, containers: usize) {
-        self.large_read.set(containers >= 128);
+        if matches!(self.policy.get(), CachePolicy::Auto { .. }) {
+            self.policy.set(CachePolicy::Auto {
+                qualified: containers >= 128,
+            });
+        }
     }
 
     fn use_cache(&self) -> bool {
-        if let Some(enabled) = self.enabled.get() {
-            return enabled;
-        }
-        if !self.large_read.get() {
-            return false;
+        match self.policy.get() {
+            CachePolicy::ForcedOn => return true,
+            CachePolicy::ForcedOff => return false,
+            CachePolicy::Auto { qualified: false } => return false,
+            CachePolicy::Auto { qualified: true } => {}
         }
         // Avoid scanning all live documents on a read. Reserve headroom
         // for an incoming update and for the next materialization.
@@ -276,28 +409,35 @@ impl ReadCache {
 
     pub(crate) fn clear(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
-        self.large_read.set(false);
+        if matches!(self.policy.get(), CachePolicy::Auto { .. }) {
+            self.policy.set(CachePolicy::Auto { qualified: false });
+        }
         self.data.take();
     }
+
     pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.enabled.set(Some(enabled));
-        if !enabled {
-            self.clear()
+        if enabled {
+            self.policy.set(CachePolicy::ForcedOn);
+        } else {
+            self.policy.set(CachePolicy::ForcedOff);
+            self.clear();
         }
     }
-    pub(crate) fn read(
+
+    pub(super) fn read<'a>(
         &self,
         doc: &LoroDoc,
-        container: Option<&ContainerID>,
-    ) -> JsResult<Option<JsValue>> {
+        container: Option<&'a ContainerID>,
+    ) -> JsResult<CacheReadOutcome<'a>> {
         if !self.use_cache() {
-            return Ok(None);
+            return Ok(CacheReadOutcome::Bypassed);
         }
-        let generation = self.generation.get();
-        let saved = self.data.take();
-        // An unlinked override can become visible through an edited
-        // parent. Only skip slots for which a private link already exists.
-        let captured = match &saved {
+        let mut lease = CacheLease::checkout(self);
+        // An unlinked override can become visible through an edited parent.
+        // Only skip slots for which a private link already exists. Note that
+        // `contains` only inspects Rust maps and never calls JS under the
+        // `DocState` lock.
+        let captured = match lease.saved.as_ref() {
             Some(cache) => SnapshotRoots::capture(
                 doc,
                 container,
@@ -308,21 +448,22 @@ impl ReadCache {
                             .overrides
                             .get(id)
                             .is_some_and(|(old, _)| Arc::ptr_eq(old, stamp))
-                            && cache.links.get(id).is_some()
+                            && cache.links.contains(id)
                     },
                 },
             ),
             None => SnapshotRoots::capture(doc, container, SnapshotRead::Cached),
         };
         let Some((reader, roots)) = captured? else {
-            return Ok(None);
+            return Ok(CacheReadOutcome::SmallDoc);
         };
         let Some(epoch) = reader.epoch() else {
-            return Ok(None);
+            return Ok(CacheReadOutcome::FallbackLazy(reader, roots));
         };
         // A checkpoint flushes dirty containers into KV. Refresh exactly
         // those keys, even if the wrappers have since been evicted.
-        let changes = saved
+        let changes = lease
+            .saved
             .as_ref()
             .and_then(|x| epoch.changes_since(&x.epoch))
             .and_then(|keys| {
@@ -330,14 +471,15 @@ impl ReadCache {
                     .map(|k| ContainerID::try_from_bytes(k).ok())
                     .collect::<Option<Vec<_>>>()
             });
-        let (mut cache, changed) = match (saved, changes) {
+        let cursor = epoch.cursor();
+        let (mut cache, changed) = match (lease.saved.take(), changes) {
             (Some(mut cache), Some(keys)) => {
-                cache.epoch = epoch.into_cursor();
+                cache.epoch = cursor;
                 (cache, keys)
             }
             _ => (
                 Box::new(Cache {
-                    epoch: epoch.into_cursor(),
+                    epoch: cursor,
                     links: Links::default(),
                     overrides: FxHashMap::default(),
                     last_size: 0,
@@ -347,18 +489,22 @@ impl ReadCache {
             ),
         };
         let result = cache.render(&reader, roots, changed)?;
-        if self.generation.get() == generation && self.use_cache() {
-            self.data.set(Some(cache));
-        }
-        Ok(Some(result))
+        lease.commit(cache);
+        Ok(CacheReadOutcome::Hit(result))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkStep {
+    ExpandRoot,
+    LinkChild,
 }
 
 pub(super) struct CellWalk<'a> {
     reader: &'a SnapshotReader,
-    slots: &'a mut Links,
-    pending: &'a mut Vec<ContainerID>,
-    first: bool,
+    slots: &'a mut Links<PrivateLink>,
+    pending: &'a mut Vec<(ContainerID, PrivateLink)>,
+    step: WalkStep,
     deep: bool,
 }
 
@@ -368,19 +514,19 @@ impl<'a> CellWalk<'a> {
         id: ContainerID,
         sink: &mut JsValueSink,
     ) -> JsResult<ContainerData<'a>> {
-        if self.first {
-            self.first = false;
+        if self.step == WalkStep::ExpandRoot {
+            self.step = WalkStep::LinkChild;
             return super::js_fallback::read_snapshot(self.reader, id, self.deep, sink);
         }
         let link = if let Some(link) = self.slots.get(&id) {
             link.clone()
         } else {
-            let link = newLink();
+            let link = PrivateLink::new();
             self.slots.insert(&id, link.clone());
-            self.pending.push(id);
+            self.pending.push((id, link.clone()));
             link
         };
-        sink.attach(link)?;
+        sink.attach(link.into_js())?;
         Ok(ContainerData::Emitted)
     }
 }
@@ -394,31 +540,37 @@ impl Cache {
     ) -> JsResult<JsValue> {
         // Dirty wrappers can live for many edits. Rebuild only those whose
         // state was borrowed mutably, replaced, or returned to cold storage.
-        let mut pending = changed;
+        let mut dirty_ids = changed;
         for (id, stamp) in reader.stamped_overrides() {
             match self.overrides.get_mut(id) {
                 Some((prev, seen)) => {
                     if !Arc::ptr_eq(prev, stamp) {
                         *prev = stamp.clone();
-                        pending.push(id.clone());
+                        dirty_ids.push(id.clone());
                     }
                     *seen = true;
                 }
                 None => {
                     self.overrides.insert(id.clone(), (stamp.clone(), true));
-                    pending.push(id.clone());
+                    dirty_ids.push(id.clone());
                 }
             }
         }
         self.overrides.retain(|id, (_, seen)| {
             if !std::mem::take(seen) {
-                pending.push(id.clone());
+                dirty_ids.push(id.clone());
                 return false;
             }
             true
         });
         let mut seen = loro_internal::FxHashSet::default();
-        pending.retain(|id| self.links.get(id).is_some() && seen.insert(id.clone()));
+        let mut pending: Vec<(ContainerID, PrivateLink)> = dirty_ids
+            .into_iter()
+            .filter_map(|id| {
+                let link = self.links.get(&id)?;
+                seen.insert(id.clone()).then(|| (id, link.clone()))
+            })
+            .collect();
         let mut sink = JsValueSink::private();
         let deep = roots.deep();
         let root = {
@@ -426,25 +578,25 @@ impl Cache {
                 reader,
                 slots: &mut self.links,
                 pending: &mut pending,
-                first: false,
+                step: WalkStep::LinkChild,
                 deep,
             });
             roots.walk(&mut src, &mut sink)?;
             std::mem::take(&mut sink.root)
         };
-        while let Some(id) = pending.pop() {
+        while let Some((id, link)) = pending.pop() {
             let mut src = SnapshotSource::Cells(CellWalk {
                 reader,
                 slots: &mut self.links,
                 pending: &mut pending,
-                first: true,
+                step: WalkStep::ExpandRoot,
                 deep,
             });
             walk_snapshot_container(&mut src, &mut sink, Cow::Borrowed(&id))?;
-            setLink(self.links.get(&id).unwrap(), std::mem::take(&mut sink.root))?;
+            setLink(link.as_js(), std::mem::take(&mut sink.root))?;
         }
-        self.reads += 1;
-        let mark = self.reads == 64
+        self.reads = self.reads.saturating_add(1);
+        let mark = self.reads >= 64
             || (self.last_size > 0
                 && self.links.len.saturating_sub(self.last_size)
                     > (self.last_size / 4).clamp(512, 8192));
@@ -455,5 +607,79 @@ impl Cache {
             self.reads = 0;
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_freezes_at_64_sorts_and_sweeps_unreachable_entries() {
+        use loro_internal::ID;
+        let mut links: Links<u32> = Links::default();
+        let root = ContainerID::new_root("r", ContainerType::Map);
+        links.insert(&root, 999);
+        for c in (0..70).rev() {
+            let id = ContainerID::new_normal(ID::new(1, c), ContainerType::Map);
+            links.insert(&id, c as u32);
+        }
+        assert_eq!(links.len, 71);
+        // Unmarked compact freezes the 70-entry group into sorted binary-search storage.
+        links.compact_with(false, |_| true);
+        let group = &links.normal[&(1, ContainerType::Map)];
+        assert!(group.recent.is_empty());
+        assert_eq!(group.frozen.len(), 70);
+        for c in 0..70 {
+            let id = ContainerID::new_normal(ID::new(1, c), ContainerType::Map);
+            assert_eq!(links.get(&id), Some(&(c as u32)));
+        }
+        // Short-circuit path leaves frozen untouched when < 64 recent entries.
+        let extra = ContainerID::new_normal(ID::new(1, 100), ContainerType::Map);
+        links.insert(&extra, 100);
+        let frozen_ptr = links.normal[&(1, ContainerType::Map)].frozen.as_ptr();
+        links.compact_with(false, |_| true);
+        assert_eq!(
+            links.normal[&(1, ContainerType::Map)].frozen.as_ptr(),
+            frozen_ptr
+        );
+        // Mark-sweep retains only even values and drops root.
+        links.compact_with(true, |&v| v % 2 == 0);
+        assert!(!links.contains(&root));
+        assert!(links.contains(&extra));
+        assert_eq!(links.len, 36);
+    }
+
+    #[test]
+    fn cache_policy_and_reentrant_lease_prevent_stale_clobber() {
+        let rc = ReadCache::default();
+        assert!(!rc.use_cache());
+        rc.observe(127);
+        assert!(!rc.use_cache());
+        rc.observe(128);
+        assert!(rc.use_cache());
+        rc.clear();
+        assert!(!rc.use_cache());
+
+        rc.set_enabled(true);
+        assert!(rc.use_cache());
+        // ForcedOn survives clear().
+        rc.clear();
+        assert!(rc.use_cache());
+        rc.set_enabled(false);
+        assert!(!rc.use_cache());
+        // ForcedOff ignores observe().
+        rc.observe(1000);
+        assert!(!rc.use_cache());
+
+        // Reentrant checkout invalidates outer lease so outer cannot clobber inner.
+        rc.set_enabled(true);
+        let outer = CacheLease::checkout(&rc);
+        assert!(outer.is_current());
+        let inner = CacheLease::checkout(&rc);
+        assert!(!outer.is_current());
+        assert!(inner.is_current());
+        rc.clear();
+        assert!(!inner.is_current());
     }
 }

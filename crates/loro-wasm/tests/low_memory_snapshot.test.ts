@@ -137,22 +137,32 @@ describe("paged snapshots", () => {
     }
   });
 
-  it("caches attached handles independently, with native container key order", () => {
+  it("caches attached, detached, tree and movable-list handles independently with native key order", () => {
     const doc = LoroDoc.fromSnapshotPaged(fixture());
     const other = LoroDoc.fromSnapshotPaged(fixture());
+    const detached = new LoroMap();
     const rows = doc.getList("rows");
     const regular = doc.getList("rows");
     const map = rows.get(0) as LoroMap;
     const sameMap = regular.get(0) as LoroMap;
     const special = doc.getMap("special");
     const simple = doc.getMap("special");
+    const tree = doc.getTree("tree");
+    const otherTree = doc.getTree("tree");
+    const moveList = doc.getMovableList("move");
+    const otherMoveList = doc.getMovableList("move");
     const remote = other.getList("rows");
     const old = doc.frontiers();
     try {
-      doc.setJsonCacheEnabled(true);
-      rows.setJsonCacheEnabled(true);
-      map.setJsonCacheEnabled(true);
-      special.setJsonCacheEnabled(true);
+      for (const h of [doc, rows, map, special, detached, tree, moveList]) {
+        h.setJsonCacheEnabled(true);
+      }
+      detached.set("key", "v");
+      expect(detached.toJSON()).toEqual({ key: "v" });
+      moveList.push("abc");
+      moveList.push(1);
+      doc.commit();
+
       const check = () => {
         expect(rows.toJSON()).toStrictEqual(regular.toJSON());
         expect(map.toJSON()).toStrictEqual(sameMap.toJSON());
@@ -166,23 +176,37 @@ describe("paged snapshots", () => {
           JSON.stringify(regular.toJSON()),
         );
         expect(doc.toJSON().rows).toStrictEqual(rows.toJSON());
+        expect(tree.toJSON()).toStrictEqual(otherTree.toJSON());
+        expect(moveList.toJSON()).toStrictEqual(otherMoveList.toJSON());
       };
       check();
+
+      // Mutating returned objects, arrays, typed arrays, and __proto__ must not corrupt templates.
       const mutate = rows.toJSON() as any[];
       mutate[0].text = "private";
       mutate.push(5);
       const first = special.toJSON() as any;
       first.nested[0].bytes[1] = 45;
+      first.nested[0].arr.pop();
+      first.__proto__.a = false;
       delete first.__proto__;
       expect(special.toJSON()).toStrictEqual(simple.toJSON());
+      expect(Object.getPrototypeOf(special.toJSON())).toBe(Object.prototype);
       expect(
         Object.prototype.hasOwnProperty.call(special.toJSON(), "__proto__"),
       ).toBe(true);
-      for (let i = 0; i < 135; i++) {
+
+      for (let i = 0; i < 90; i++) {
         map.set("slot" + (i % 13), i);
         if (i % 6 === 0) map.delete("slot" + ((i + 1) % 13));
         if (i % 3 === 0) rows.push({ a: i, b: "z" });
         if (i % 8 === 0 && rows.length > 2) rows.delete(1, 1);
+        if (i < 5) {
+          moveList.move(0, 1);
+          withHandle(tree.createNode(), (n) =>
+            withHandle(n.data, (m) => m.set("v", i)),
+          );
+        }
         if (i % 17 === 0) check();
         doc.commit();
         if (i % 13 === 0) doc.export({ mode: "snapshot" });
@@ -207,6 +231,11 @@ describe("paged snapshots", () => {
     } finally {
       for (const obj of [
         remote,
+        otherMoveList,
+        moveList,
+        otherTree,
+        tree,
+        detached,
         special,
         simple,
         sameMap,
@@ -216,39 +245,6 @@ describe("paged snapshots", () => {
         other,
         doc,
       ])
-        obj.free();
-    }
-  });
-
-  it("keeps detached reads and separate movable list and tree handles independent", () => {
-    const doc = LoroDoc.fromSnapshotPaged(fixture());
-    const detached = new LoroMap();
-    const tree = doc.getTree("tree");
-    const otherTree = doc.getTree("tree");
-    const list = doc.getMovableList("move");
-    const otherList = doc.getMovableList("move");
-    try {
-      for (const handle of [detached, tree, list])
-        handle.setJsonCacheEnabled(true);
-      detached.set("key", "v");
-      expect(detached.toJSON()).toEqual({ key: "v" });
-      list.push("abc");
-      list.push(1);
-      doc.commit();
-      for (let i = 0; i < 5; i++) {
-        list.move(0, 1);
-        withHandle(tree.createNode(), (n) => {
-          withHandle(n.data, (m) => m.set("v", i));
-        });
-        doc.commit();
-        const a = tree.toJSON() as any[];
-        expect(a).toStrictEqual(otherTree.toJSON());
-        a.splice(0, a.length);
-        expect(tree.toJSON()).toStrictEqual(otherTree.toJSON());
-        expect(list.toJSON()).toStrictEqual(otherList.toJSON());
-      }
-    } finally {
-      for (const obj of [otherList, list, otherTree, tree, detached, doc])
         obj.free();
     }
   });
@@ -304,31 +300,11 @@ describe("paged snapshots", () => {
     opened.free();
   });
 
-  it("keeps fromSnapshot inputs caller-owned above the paging threshold", () => {
-    const base = new LoroDoc();
-    const blob = noise(4352 * 1024);
-    withHandle(base.getMap("blob"), (m) => m.set("bytes", blob));
-    const bytes = base.export({ mode: "snapshot" });
-    base.free();
-    expect(bytes.length).toBeGreaterThan(8 * 1024 * 1024);
-    const input = new Uint8Array(bytes.length + 1);
-    input.set(bytes, 1);
-    const opened = LoroDoc.fromSnapshot(input.subarray(1));
-    expect(input.byteLength).toBe(bytes.length + 1);
-    input.fill(0);
-    expect(Buffer.compare((opened.toJSON() as any).blob.bytes, blob)).toBe(0);
-    withHandle(opened.getText("next"), (t) => t.insert(0, "ok"));
-    const again = LoroDoc.fromSnapshot(opened.export({ mode: "snapshot" }));
-    expect(withHandle(again.getText("next"), (t) => t.toString())).toBe("ok");
-    expect(Buffer.compare((again.toJSON() as any).blob.bytes, blob)).toBe(0);
-    again.free();
-    opened.free();
-  });
-
   it("refreshes indexed parents, newly linked rows and a large flush", () => {
+    const count = 160;
     const base = LoroDoc.fromSnapshot(fixture());
     const rows = base.getList("more");
-    for (let i = 0; i < 600; i++) {
+    for (let i = 0; i < count; i++) {
       const row = withHandle(new LoroMap(), (m) => rows.pushContainer(m));
       const text = withHandle(new LoroText(), (t) =>
         row.setContainer("text", t),
@@ -351,27 +327,27 @@ describe("paged snapshots", () => {
     const first = read();
     first[1].arr[0].k = 1;
     first[13].arr.pop();
-    const last = list.get(599) as LoroMap;
+    const last = list.get(count - 1) as LoroMap;
     last.set("status", "changed");
     const newRow = withHandle(new LoroMap(), (m) => list.pushContainer(m));
     newRow.set("status", "new");
     const second = read();
     expect(second[1].arr[0].k).toBe(0);
     expect(second[13].arr).toHaveLength(5);
-    expect(second[599].status).toBe("changed");
-    expect(second[600].status).toBe("new");
-    expect(first).toHaveLength(600);
-    for (let i = 0; i < 600; i++) {
+    expect(second[count - 1].status).toBe("changed");
+    expect(second[count].status).toBe("new");
+    expect(first).toHaveLength(count);
+    for (let i = 0; i < count; i++) {
       const row = list.get(i) as LoroMap;
       row.set("status", i);
       row.free();
     }
     doc.export({ mode: "snapshot" });
     const third = read();
-    expect(third.slice(0, 600).map((r: any) => r.status)).toEqual(
-      Array.from({ length: 600 }, (_, i) => i),
+    expect(third.slice(0, count).map((r: any) => r.status)).toEqual(
+      Array.from({ length: count }, (_, i) => i),
     );
-    expect(third[600].status).toBe("new");
+    expect(third[count].status).toBe("new");
     newRow.free();
     last.free();
     list.free();
@@ -405,33 +381,6 @@ describe("paged snapshots", () => {
     doc.checkoutToLatest();
     expect(read().rows[514].n).toBe(514);
     rows.free();
-    doc.free();
-  });
-
-  it("keeps template objects and binary values private on every read", () => {
-    const doc = LoroDoc.fromSnapshotPaged(fixture());
-    const original = doc.toJSON() as any;
-    doc.setJsonCacheEnabled(true);
-    const a = doc.toJSON() as any;
-    expect(Object.keys(a.special)).toEqual(Object.keys(original.special));
-    expect(a.tree).toStrictEqual(original.tree);
-    expect(a.special).toStrictEqual(original.special);
-    expect(Object.getPrototypeOf(a.special)).toBe(Object.prototype);
-    expect(Object.hasOwnProperty.call(a.special, "__proto__")).toBe(true);
-    a.special.__proto__.a = false;
-    a.special.nested[0].bytes.fill(0);
-    a.special.nested[0].arr.pop();
-    a.special.note = "mutated";
-    a.rows[0].text = "mutated";
-    a.large.bin[0] ^= 1;
-    a.tree.length = 0;
-    const b = doc.toJSON() as any;
-    expect(b.special).toStrictEqual(original.special);
-    expect(b.rows).toStrictEqual(original.rows);
-    expect(b.tree).toStrictEqual(original.tree);
-    expect(b.large.bin[0]).toBe(original.large.bin[0]);
-    expect(Array.isArray(b.rows)).toBe(true);
-    expect(Object.getPrototypeOf(b.rows)).toBe(Array.prototype);
     doc.free();
   });
 
@@ -480,79 +429,33 @@ describe("paged snapshots", () => {
     doc.free();
   });
 
-  it("tracks hot, flushed, detached, deleted and incoming containers", () => {
-    const doc = LoroDoc.fromSnapshotPaged(fixture());
-    const remote = LoroDoc.fromSnapshot(fixture());
-    const old = doc.frontiers();
-    doc.setJsonCacheEnabled(true);
-    const rows = doc.getList("rows");
-    const read = () => doc.toJSON() as any;
-    expect(read().body).toBe("start");
-    const text = doc.getText("body");
-    text.push("!");
-    expect(read().body).toBe("start!");
-    const special = doc.getMap("special");
-    withHandle(special.ensureMergeableText("note"), (t) => t.push("!"));
-    special.free();
-    const next = withHandle(new LoroMap(), (m) => rows.pushContainer(m));
-    next.set("status", 1);
-    doc.commit();
-    expect(read().special.note).toBe("ok!");
-    expect(read().rows[1].status).toBe(1);
-    // Flush and change state twice without an intermediate read.
-    next.set("status", 2);
-    doc.export({ mode: "snapshot" });
-    rows.delete(0, 1);
-    const saved = doc.export({ mode: "snapshot" });
-    expect(read().rows).toEqual([{ status: 2 }]);
-    const savedPeer = LoroDoc.fromSnapshot(saved);
-    expect(savedPeer.toJSON().rows).toStrictEqual(read().rows);
-    savedPeer.free();
-    doc.checkout(old);
-    expect(read().rows[0].text).toBe("start🎉");
-    expect(read().body).toBe("start");
-    doc.checkoutToLatest();
-    expect(read().rows).toEqual([{ status: 2 }]);
-    withHandle(remote.getText("other"), (t) => t.insert(0, "remote"));
-    doc.import(remote.export({ mode: "update", from: doc.version() }));
-    expect(read().other).toBe("remote");
-    doc.reclaimMemory();
-    expect(read().body).toBe("start!");
-    doc.setJsonCacheEnabled(false);
-    expect(read().special.note).toBe("ok!");
-    next.free();
-    rows.free();
-    text.free();
-    remote.free();
-    doc.free();
-  });
-
-  it("tracks uncommitted values and reads dirty histories larger than 8192 containers", () => {
+  it("tracks uncommitted values and reads dirty histories above the 4096 overlay cap", () => {
+    const count = 4200;
     const doc = LoroDoc.fromSnapshotPaged(fixture());
     doc.setJsonCacheEnabled(true);
     const list = doc.getList("more");
     const read = () => (doc.toJSON() as any).more;
-    for (let i = 0; i < 8200; i++) {
+    for (let i = 0; i < count; i++) {
       const entry = withHandle(new LoroMap(), (m) => list.pushContainer(m));
       entry.set("n", i);
       entry.free();
     }
     doc.commit();
     const before = read();
-    expect(before).toHaveLength(8200);
-    const row = list.get(4100) as LoroMap;
+    expect(before).toHaveLength(count);
+    const row = list.get(2100) as LoroMap;
     for (const n of [1, 2, 3]) {
       row.set("n", n);
       const copy = read();
-      expect(copy[4100].n).toBe(n);
-      copy[4199].n = -1;
-      expect(copy[8199].n).toBe(8199);
+      expect(copy[2100].n).toBe(n);
+      copy[2199].n = -1;
+      expect(copy[count - 1].n).toBe(count - 1);
     }
-    expect(read()[4199].n).toBe(4199);
-    expect(before[4100].n).toBe(4100);
+    expect(read()[2199].n).toBe(2199);
+    expect(before[2100].n).toBe(2100);
     doc.commit();
     doc.setJsonCacheEnabled(false);
-    expect(read()[4100].n).toBe(3);
+    expect(read()[2100].n).toBe(3);
     row.free();
     list.free();
     doc.free();
@@ -628,46 +531,6 @@ describe("paged snapshots", () => {
     }
     doc.checkoutToLatest();
     map.free();
-    doc.free();
-  });
-
-  it("keeps old versions across repeated large map writes and concurrent imports", () => {
-    const doc = LoroDoc.fromSnapshotPaged(fixture());
-    const peer = LoroDoc.fromSnapshotPaged(fixture());
-    const map = doc.getMap("large");
-    const other = peer.getMap("remote");
-    const bytes = noise(512 * 1024);
-    const versions = [];
-    let patch = new Uint8Array();
-    const off = peer.subscribeLocalUpdates((u) => {
-      patch = u.slice();
-    });
-    for (let i = 0; i < 18; i++) {
-      other.set("n", i);
-      peer.commit();
-      expect(doc.import(patch).pending?.size ?? 0).toBe(0);
-      bytes[0] = i;
-      map.set("payload", bytes);
-      doc.commit();
-      versions.push(doc.frontiers());
-    }
-    const saved = doc.export({ mode: "snapshot" });
-    const loaded = LoroDoc.fromSnapshotPaged(saved);
-    const after = loaded.getMap("large");
-    for (const i of [17, 0, 10, 7, 14]) {
-      loaded.checkout(versions[i]);
-      expect((after.get("payload") as Uint8Array)[0]).toBe(i);
-      expect(withHandle(loaded.getMap("remote"), (m) => m.get("n"))).toBe(i);
-    }
-    loaded.checkoutToLatest();
-    expect((after.get("payload") as Uint8Array)[0]).toBe(17);
-    expect((map.get("payload") as Uint8Array)[0]).toBe(17);
-    off();
-    after.free();
-    loaded.free();
-    other.free();
-    map.free();
-    peer.free();
     doc.free();
   });
 

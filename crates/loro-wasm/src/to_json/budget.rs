@@ -38,6 +38,7 @@ fn json_fast_path_byte_cap() -> usize {
     cap
 }
 
+#[derive(Debug)]
 pub(super) enum JsonStreamErr {
     Fallback,
     Loro(LoroError),
@@ -337,7 +338,6 @@ pub(super) struct LiveContainer {
 pub(super) struct LiveDocSource<'d> {
     state: &'d mut DocState,
     deep_value_key_order: bool,
-    #[cfg(feature = "low-memory")]
     visited: usize,
 }
 
@@ -356,10 +356,7 @@ impl LiveDocSource<'_> {
         cref: LiveContainer,
         sink: &mut BudgetedJsonSink,
     ) -> Result<ContainerData<'static>, JsonStreamErr> {
-        #[cfg(feature = "low-memory")]
-        {
-            self.visited += 1;
-        }
+        self.visited += 1;
         let kind = cref.id.container_type();
         if cref.shallow_preloaded.is_none()
             && matches!(kind, ContainerType::List | ContainerType::MovableList)
@@ -400,13 +397,12 @@ fn run_json_fast_path(
 pub(super) fn try_to_json_string(
     doc: &InnerLoroDoc,
     container: Option<&ContainerID>,
-    #[cfg(feature = "low-memory")] cache: &super::ReadCache,
-) -> Result<Option<String>, LoroError> {
-    run_json_fast_path(|sink| {
+) -> Result<Option<(String, usize)>, LoroError> {
+    let mut visited = 0;
+    let json = run_json_fast_path(|sink| {
         let mut state = doc.app_state().lock();
         let mut source = LiveDocSource {
             state: &mut state,
-            #[cfg(feature = "low-memory")]
             visited: 0,
             deep_value_key_order: container.is_some(),
         };
@@ -414,16 +410,13 @@ pub(super) fn try_to_json_string(
             let root = source.make_child_ref(id.clone());
             walk_budgeted_container(&mut source, sink, root)?;
         } else {
-            let mut visible_roots = source.state.visible_root_containers()?;
+            let visible_roots = super::sorted_visible_roots(source.state)?;
             sink.check_min_bytes(visible_roots.len().saturating_mul(5))?;
             sink.check_worklist(
                 visible_roots
                     .len()
                     .saturating_mul(std::mem::size_of::<(InternalString, LiveContainer)>()),
             )?;
-            loro_internal::loro_common::compact_sort::sort_by(&mut visible_roots, |a, b| {
-                a.0.as_str().cmp(b.0.as_str())
-            });
             let roots = visible_roots
                 .into_iter()
                 .map(|(name, idx, id, shallow_preloaded)| {
@@ -439,14 +432,60 @@ pub(super) fn try_to_json_string(
                 .collect();
             walk_budgeted_doc_roots(&mut source, sink, roots)?;
         }
-        #[cfg(feature = "low-memory")]
-        cache.observe(source.visited);
+        visited = source.visited;
         Ok(())
-    })
+    })?;
+    Ok(json.map(|s| (s, visited)))
 }
 
 pub(super) fn try_plain_value_to_json_string(value: &LoroValue) -> Option<String> {
     run_json_fast_path(|sink| walk_budgeted_plain(value, sink))
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budgeted_sink_serializes_nested_values_and_escapes_strings() {
+        let mut sink = BudgetedJsonSink::new(16, 1024);
+        sink.start(true, 2).unwrap();
+        sink.key("msg").unwrap();
+        sink.scalar(ScalarRef::Str("a\"b\\c\n")).unwrap();
+        sink.key("arr").unwrap();
+        sink.start(false, 3).unwrap();
+        sink.scalar(ScalarRef::Null).unwrap();
+        sink.scalar(ScalarRef::Bool(true)).unwrap();
+        sink.scalar(ScalarRef::I64(-42)).unwrap();
+        sink.end(false).unwrap();
+        sink.end(true).unwrap();
+        assert_eq!(
+            sink.into_string().unwrap(),
+            r#"{"msg":"a\"b\\c\n","arr":[null,true,-42]}"#
+        );
+    }
+
+    #[test]
+    fn budgeted_sink_falls_back_on_cap_binary_and_non_finite_float() {
+        let mut small = BudgetedJsonSink::new(4, 8);
+        small.start(false, 1).unwrap();
+        assert!(matches!(
+            small.scalar(ScalarRef::Str("123456789")),
+            Err(JsonStreamErr::Fallback)
+        ));
+
+        let mut bin = BudgetedJsonSink::new(16, 1024);
+        assert!(matches!(
+            bin.scalar(ScalarRef::Binary(&[1, 2, 3])),
+            Err(JsonStreamErr::Fallback)
+        ));
+
+        let mut nan = BudgetedJsonSink::new(16, 1024);
+        assert!(matches!(
+            nan.scalar(ScalarRef::F64(f64::NAN)),
+            Err(JsonStreamErr::Fallback)
+        ));
+    }
 }

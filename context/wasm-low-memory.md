@@ -1,14 +1,16 @@
 # Adaptive WASM storage and reads
 
-Verified against code 2026-12-13.
+Verified against code 2026-12-14.
 
 ## Default behavior
 
-`pnpm release-wasm` and the package development build include both
-the contiguous and paged storage paths. No environment switch is needed.
-The build script selects the internal Cargo feature `low-memory` so that
-unrelated native workspace builds retain their defaults. The Node document
-pool and transferring ownership of an input buffer remain opt-in.
+All adaptive storage, compact text, cold history streaming, and segmented
+snapshot paths are built in unconditionally with zero `low-memory` compile-time
+`cfg` gates in Rust sources (`low-memory` remains only as a deprecated no-op
+Cargo feature). Runtime selection (`HistoryPackPolicy`, `ReadCache` policy, and
+`target_arch = "wasm32"` paged JS buffers) keeps native defaults and WASM
+builds unified. The Node document pool and transferring ownership of an input
+buffer remain opt-in.
 
 `crates/loro-wasm/scripts/build.ts` also accepts `LORO_WASM_MAX_PAGES`
 for release builds. For a targeted test, use `1525` for 99,942,400 bytes
@@ -94,11 +96,12 @@ disposable. Never transfer a pooled Node buffer or the WASM heap.
   range can still retain a larger underlying buffer. The WASM writer
   copies the new immutable chunks to JS under the same rules as a read.
   Even a small edit updates the backing index on segmented export, allowing
-  subsequent saves to reuse the result. Only a locally completed paged
-  builder that stripped tombstones can set `small_blocks_are_live`. A new
-  external table always needs the first check. A dirty block covering a
-  range entirely past `external_vv` also avoids a preceding-block scan
-  in full history. Partial spans and shallow stores keep validating KV.
+  subsequent saves to reuse the result. Only a locally completed builder that
+  stripped tombstones (`!include_none`) can pass `SmallBlocks::VerifiedLive` to
+  `SsTable::from_parts`. Any external table passes `SmallBlocks::Unverified`.
+  A dirty block covering a range entirely past `external_vv` also avoids a
+  preceding-block scan in full history. Partial spans and shallow stores keep
+  validating KV.
 - `compress::large_external_value` handles a single independent LZ4 frame
   with a 2–4 MiB payload in one workspace. It validates the frame before
   decoding, checks every overlap with unread input and falls back to the
@@ -155,10 +158,12 @@ A deep read still needs a private copy when a full hash table with child
 containers must grow to reproduce the original key order.
 
 A flush can remove an override before the next read. `ReadRevision` tracks
-keys, never values. Rotate the window on a read after at least 512 writes
-and retain just a cursor in the JS wrapper's cache. A single sweep of cold
-state can write up to 16,384 keys before forcing a rebuild. A gap, store
-replacement, oversized key or counter overflow also invalidates reuse.
+keys, never values, and exposes a lightweight `ReadCursor` (`generation` +
+`position`). Rotate the window on a read after at least 512 writes and retain
+only a `ReadCursor` (never a cloned `ReadRevision`) in `ReadCache` and
+`SpanContainers`. A single sweep of cold state can write up to 16,384 keys
+before forcing a rebuild. A gap, store replacement, oversized key or counter
+overflow also invalidates reuse.
 The link index groups normal IDs by peer and type, with sorted counters
 for large groups and a map for later additions. During every 64th copy,
 or after 25% growth (512–8,192 new links), mark the links visited by the
@@ -174,11 +179,12 @@ descendant. A document uses document key order instead. Do not share
 templates between readers. During a sweep, mark the starting link as
 well as its children. Losing the root link would invalidate reuse.
 
-The cache is taken out of the wrapper during JS calls. Disabling the
-cache on that wrapper invalidates its generation, so an outer call cannot
-silently reinstall old data. `doc.reclaimMemory()` clears the document's
-own cache. Disable or free independently retained container handles to
-release their templates. There is no registry of live handles.
+The cache is checked out via an RAII `CacheLease` that bumps `generation`
+immediately on checkout. Reentrant reads or `clear()` therefore invalidate any
+outer in-flight lease so an outer call cannot clobber fresher data or reinstall
+cleared templates. `doc.reclaimMemory()` clears the document's own cache.
+Disable or free independently retained container handles to release their
+templates. There is no registry of live handles.
 
 Caching trades first-read work and retained JS memory for cheaper repeated
 reads. Both the encoded input and the templates stay live while the document
@@ -228,26 +234,27 @@ common prefix or suffix can still be expensive. The line diff is unchanged.
   undo steps can keep an earlier allocation alive. One large transaction
   can exceed the target. Imported history and older decoders still follow
   their own allocation paths.
-- `txn/pending_hints.rs` keeps the last event hint available for merging and
-  rollback. The prefix holds compact unstyled text hints until a different
-  kind appears. A listener can attach during pre-commit, so retain positions
-  and lengths until the decision to record events is final.
-- `OpLog::import_local_change` compacts parsed history on crossing each
-  65,536-counter boundary. Every 1,048,576 counters it also asks the
-  KV backend to compress recent writes. A scalar map assignment consumes
-  just one counter. String and binary values of 4 KiB or more fill their
-  history block and trigger both operations each time their cumulative
-  size crosses a 4 MiB boundary. If a transaction exceeds both that
-  window and the preceding cumulative large map payload, defer packing.
-  This lets a first large commit keep sharing its values with the live
-  state. Repeated overwrites of the same size still trigger packing.
-  Pack only after inserting the change, once the DAG is stable. This can
-  change how edits are grouped into changes. The wire operation remains
-  indivisible. `MemKvStore::seal_buffer` uses the
-  paged writer when available. In single-threaded WASM, `LoroDoc::from_inner`
-  gives the log a writer even if the document started without a snapshot.
-  After a large local map payload crosses the window, `seal_to_writer`
-  merges existing tables and the memtable into a first paged table.
+- `txn.rs` keeps `EventHint` compact (`<= 24` bytes on both 64-bit and `wasm32`)
+  by boxing rare/heavy variants (`Mark`, `SetList`, `Move`, `Map`, `Tree`,
+  `TreeRevive`, `InsertText.styles`), eliminating the need for a separate
+  `pending_hints` wrapper. A listener can attach during pre-commit, so retain
+  positions and lengths until the decision to record events is final.
+- `OpLog::import_local_change` delegates local packing and cold streaming
+  decisions to `HistoryPackPolicy` (auto-packing enabled by default on `wasm32`
+  and whenever a paged snapshot or `history_writer` is attached). It compacts
+  parsed history on crossing each 65,536-counter boundary. Every 1,048,576
+  counters it also asks the KV backend to compress recent writes via
+  `MemKvStore::seal_buffer(Option<SnapshotWriter>)`. A scalar map assignment
+  consumes just one counter. String and binary values of 4 KiB or more fill
+  their history block and trigger both operations each time their cumulative
+  size crosses a 4 MiB boundary. If a transaction exceeds both that window and
+  the preceding cumulative large map payload, defer packing so a first large
+  commit keeps sharing its values with live state. Repeated overwrites still
+  trigger packing. Pack only after inserting the change, once the DAG is stable.
+  In single-threaded WASM, `LoroDoc::from_inner` gives the log a writer even if
+  the document started without a snapshot. After a large local map payload
+  crosses the window, `seal_buffer(Some(writer))` merges existing tables and the
+  memtable into a first paged table.
   Subsequent seals replace only edited blocks. This also bounds the
   number of large values a merge iterator has to decode at once.
   For in-memory tables without a writer, sealing leaves old tables
@@ -298,43 +305,45 @@ common prefix or suffix can still be expensive. The line diff is unchanged.
   KV and inner locks and must never reenter the store. Temporary bodies do not
   prove that all arena registrations will survive rollback. Keep the
   global unverified-body flag conservative and record corrupt blocks.
-- `ChangeStore::try_iter_change_headers` reads full-history spans one block
-  at a time, validating bodies when required. A missing block is an error.
-  Shallow history keeps the original range lookup because its prefix can
-  be absent.
-- `ChangeStore::replay_reader` shares a 2 MiB estimated block budget across
-  peers during checkout, replay of paged or large-map documents, and map
-  winner lookups. The former full-block LRU could miss on every change
-  when authors alternated and their decoded blocks just exceeded capacity.
-  `ReplayCache` starts with whole blocks and two inline slots. Additional
-  peers use a hash index. A clock sweep gives reused entries a second
-  chance and advances even after swapping out a victim. Otherwise the
+- `ChangeStore::try_iter_change_headers` and `collect_cold_span` and
+  `DiffCalculator::resolve_recent_map_imports` all stream cold history through
+  `visit_cold_span_blocks_locked` without pinning cold blocks in `mem_parsed_kv`.
+  Full history validates contiguity; shallow history allows an absent prefix.
+- `ChangeStore::replay_reader` (`change_store/replay_cache.rs`) shares a 2 MiB
+  estimated block budget across peers during checkout, replay of paged or
+  large-map documents, and map winner lookups. The former full-block LRU could
+  miss on every change when authors alternated and their decoded blocks just
+  exceeded capacity. `ReplayCache` starts with whole blocks and two inline
+  slots. Additional peers use a hash index. A clock sweep gives reused entries
+  a second chance and advances even after swapping out a victim. Otherwise the
   same slot can evict every new arrival. There is no fixed peer limit.
 - After the first overflow, the reader divides space by the number of
   active peers rounded up to a power of two. The number of reads since
   the previous access to a peer bounds this count when replacing that
   peer's block. A sequential run can therefore use whole blocks again.
-  `ChangesBlock::retain_replay_window` keeps complete changes starting at
-  the requested change in a privately decoded block. Seeking outside the
-  window reloads the original block. Copy retained text and list slices
+  `extract_replay_window` keeps complete changes starting at the requested
+  change as a `BlockOwner::Window(Arc<Vec<Change>>)` (never a `ChangesBlock`,
+  so a trimmed window can never re-enter `SparseBlockCache`). Seeking outside
+  the window reloads the original block. Copy retained text and list slices
   out of the shared decode buffers so a tracker retaining one op cannot
   pin a full buffer for every window. Shared blocks remain intact.
   Blocks larger than the entire budget bypass the cache. The estimate
   excludes index storage, decoding scratch and blocks held by callers.
-  `OpLog::get_max_lamport_at` also reads the endpoint
-  with a temporary reader. A regular lookup there would keep each distinct
-  visited version in the parsed cache even if replay released it. The bound
-  uses the start of the change's last op, even for an ID inside a text op.
-  Returning `BlockChangeRef` keeps that specific block
-  alive for the caller. Dropping the cursor releases its last reference to
-  cold blocks without evicting any dirty or pre-existing resident entries.
+  `OpLog::get_max_lamport_at` reads the endpoint via
+  `ChangeStore::get_change_uncached`, which borrows resident parsed blocks or
+  parses a cold block into a transient `BlockOwner::Window` without pinning
+  `mem_parsed_kv` or allocating a `ReplayCache`. The bound uses the start of
+  the change's last op, even for an ID inside a text op.
+  Returning `BlockChangeRef` keeps that specific block or window alive for the
+  caller. Dropping the cursor releases its last reference to cold blocks
+  without evicting any dirty or pre-existing resident entries.
   This does not change the replay base, DAG traversal, or winning IDs.
-- `fast_snapshot::encode_snapshot_inner_with` encodes attached state first
-  so that merging history can reuse the compression buffers. A detached
+- `fast_snapshot::encode_snapshot_inner` (`trait SnapshotOutput`) encodes
+  attached state first (for both `Bytes` and segmented `Vec<SnapshotSlice>`
+  outputs) so merging history can reuse compression buffers. A detached
   snapshot still needs the checkout before encoding state. With Counter
-  enabled, `counter_snapshot::encode_live` uses the same section encoders
-  for full and segmented output. It writes any precision metadata to a
-  private copy of the history store and leaves live wrappers intact.
+  enabled, `counter_snapshot` writes any precision metadata to a private copy
+  of the history store and leaves live wrappers intact.
   In the KV store,
   an overlapping memtable entry replaces an entire single-value block.
   `export_with_encoded_block` can discard that block without decoding it.
@@ -404,8 +413,9 @@ data separately for durability.
 
 ## Regression checks
 
-- `cargo test -p loro-internal -p loro-kv-store -p loro --features loro-internal/low-memory`
-  covers text IDs, page boundaries, snapshots, undo, import and KV merging.
+- `cargo test -p loro-internal -p loro-kv-store -p loro -p loro-wasm --lib`
+  covers text IDs, page boundaries, snapshots, undo, import, KV merging, and
+  `to_json` cache/budget invariants.
 - `pnpm release-wasm` builds all targets and runs the package tests.
   `scripts/test-node-pool.cjs`
   checks disk errors, callbacks, invalidation and unresolved dependencies.

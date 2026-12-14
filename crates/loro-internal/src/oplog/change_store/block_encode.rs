@@ -94,6 +94,15 @@ use crate::encoding::{
 };
 use crate::op::{InnerContent, Op};
 
+/// Wire layout for an encoded change block (serialized with `postcard`).
+///
+/// # Wire-Layout Invariants (DO NOT REORDER)
+/// - The leading four `u32` fields (`counter_start`, `counter_len`, `lamport_start`,
+///   `lamport_len`) are read directly as LEB128 varints by [`decode_block_range`].
+/// - `values` MUST remain the final field: [`encode_with_value_buffer`] serializes
+///   the prefix with an empty `values`, pops its trailing `0` length byte, appends
+///   the LEB128 byte length, and slides `values` forward in-place to avoid copying
+///   multi-MiB payloads into a second buffer.
 #[derive(Debug, Serialize, Deserialize)]
 struct EncodedBlock<'a> {
     counter_start: u32,
@@ -298,7 +307,6 @@ fn encode_block_inner(
         values: value_bytes.into(),
     };
 
-    #[cfg(feature = "low-memory")]
     if out.values.len() >= 64 * 1024 {
         return (encode_with_value_buffer(out), block_header);
     }
@@ -309,7 +317,6 @@ fn encode_block_inner(
 /// sequence. Preserve the ordinary serializer for all preceding fields,
 /// then slide the values forward in their own allocation. Growing a
 /// second vector one byte at a time otherwise doubles multi-MiB payloads.
-#[cfg(feature = "low-memory")]
 fn encode_with_value_buffer(mut block: EncodedBlock<'_>) -> Vec<u8> {
     let mut values = std::mem::take(&mut block.values).into_owned();
     let mut prefix = postcard::to_allocvec(&block).unwrap();
@@ -1129,7 +1136,6 @@ mod test {
 
     use super::*;
 
-    #[cfg(feature = "low-memory")]
     #[test]
     fn reused_values_buffer_matches_postcard_at_length_boundaries() {
         let source = LoroDoc::new_auto_commit();

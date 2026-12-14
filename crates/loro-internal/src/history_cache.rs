@@ -682,12 +682,8 @@ impl MapHistoryCache {
         to: VersionLamportBound<'_>,
         oplog: &OpLog,
     ) {
-        #[cfg(feature = "low-memory")]
         let mut pending = smallvec::SmallVec::<[(usize, &MapHistoryCacheEntry); 4]>::new();
-        #[cfg(not(feature = "low-memory"))]
-        let mut read = |id| oplog.get_change_at(id);
-        #[cfg_attr(not(feature = "low-memory"), allow(clippy::unused_enumerate_index))]
-        for (_slot, (container, map)) in maps.iter_mut().enumerate() {
+        for (slot, (container, map)) in maps.iter_mut().enumerate() {
             map.updated.retain(|key, value| {
                 let Some(idx) = self.keys.get(key) else {
                     return false;
@@ -702,37 +698,25 @@ impl MapHistoryCache {
                     }
                     (Some(_), None) => *value = None,
                     (_, Some(entry)) => {
-                        #[cfg(feature = "low-memory")]
-                        {
-                            *value = None;
-                            pending.push((_slot, entry));
-                        }
-                        #[cfg(not(feature = "low-memory"))]
-                        {
-                            *value = Some(Self::entry_info(entry, &mut read));
-                        }
+                        *value = None;
+                        pending.push((slot, entry));
                     }
                 }
                 true
             });
         }
 
-        #[cfg(feature = "low-memory")]
-        {
-            // Within a peer Lamport order is counter order. Sort across maps:
-            // interleaved writes to many small maps share the same blocks.
-            // The original tables keep their iteration order for callbacks.
-            loro_common::compact_sort::sort_unstable_by_key(&mut pending, |(_, e)| {
-                (e.peer, e.lamport)
-            });
-            for group in pending.chunk_by(|a, b| a.1.peer == b.1.peer) {
-                let mut read = oplog.change_store().replay_reader();
-                for (slot, entry) in group {
-                    // The immutable index owns the interned keys for this entire read.
-                    let key = &self.keys.vec()[entry.key.1 as usize];
-                    let value = maps[*slot].1.updated.get_mut(key).unwrap();
-                    *value = Some(Self::entry_info(entry, &mut read));
-                }
+        // Within a peer Lamport order is counter order. Sort across maps:
+        // interleaved writes to many small maps share the same blocks.
+        // The original tables keep their iteration order for callbacks.
+        loro_common::compact_sort::sort_unstable_by_key(&mut pending, |(_, e)| (e.peer, e.lamport));
+        for group in pending.chunk_by(|a, b| a.1.peer == b.1.peer) {
+            let mut read = oplog.change_store().replay_reader();
+            for (slot, entry) in group {
+                // The immutable index owns the interned keys for this entire read.
+                let key = &self.keys.vec()[entry.key.1 as usize];
+                let value = maps[*slot].1.updated.get_mut(key).unwrap();
+                *value = Some(Self::entry_info(entry, &mut read));
             }
         }
     }

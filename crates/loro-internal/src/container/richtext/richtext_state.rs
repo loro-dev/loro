@@ -2253,21 +2253,14 @@ impl RichtextState {
                 None
             };
             self.clear_cache();
-            let (start, start_event_index) = if let Some(cursor) = cached {
-                (
-                    Some(generic_btree::QueryResult {
-                        cursor,
-                        found: true,
-                    }),
-                    pos,
-                )
+            let (start_cursor, start_event_index) = if let Some(cursor) = cached {
+                (cursor, pos)
             } else {
                 let (q, finder) = self
                     .tree
                     .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&range.start);
-                (q, finder.event_index)
+                (q.unwrap().cursor(), finder.event_index)
             };
-            let start_cursor = start.unwrap().cursor();
             let elem = self.tree.get_elem(start_cursor.leaf).unwrap();
 
             let mut drained_starts: SmallVec<[Arc<StyleOp>; 2]> = SmallVec::new();
@@ -2330,6 +2323,10 @@ impl RichtextState {
                 let (end, end_f) = self
                     .tree
                     .query_with_finder_return::<EntityIndexQueryWithEventIndex>(&range.end);
+                let start = Some(generic_btree::QueryResult {
+                    cursor: start_cursor,
+                    found: true,
+                });
                 for iter in generic_btree::iter::Drain::new(&mut self.tree, start, end) {
                     if let RichtextStateChunk::Style { style, anchor_type } = &iter {
                         match anchor_type {

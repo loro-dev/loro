@@ -16,6 +16,24 @@ const MAX_CHARS: usize = 1024;
 const MAX_RUNS: usize = 96;
 const STEP: usize = MAX_CHARS / 2;
 
+// Page stores `chars`, `utf16`, and byte offsets in `u16`. A page can hold at
+// most `MAX_CHARS + STEP` scalars before splitting, each at most 4 UTF-8 bytes.
+const _: () = assert!((MAX_CHARS + STEP) * 4 <= u16::MAX as usize);
+
+/// Split `s` (whose total Unicode scalar count is `total_chars`) at `take` scalars.
+#[inline]
+pub(crate) fn split_at_chars(s: &str, total_chars: usize, take: usize) -> (&str, &str) {
+    debug_assert!(take <= total_chars);
+    let byte = if take == total_chars {
+        s.len()
+    } else if total_chars == s.len() {
+        take
+    } else {
+        s.char_indices().nth(take).map_or(s.len(), |(at, _)| at)
+    };
+    s.split_at(byte)
+}
+
 // All operations in one contiguous sequence have the same peer and the
 // same difference between Lamport timestamp and counter. Intern that pair
 // once. A page split can then retain exact operation IDs in eight bytes per
@@ -142,6 +160,11 @@ impl Page {
             return end;
         }
         let mut here = self.cursor;
+        debug_assert!(
+            self.text.is_char_boundary(here.bytes as usize)
+                && here.chars <= self.chars
+                && here.utf16 <= self.utf16
+        );
         let at = here.units(unit);
         if at == pos {
             return here;
@@ -378,13 +401,7 @@ pub(crate) struct PackedText {
 
 impl PackedText {
     pub fn len(&self, ty: PosType) -> usize {
-        let c = self.tree.root_cache();
-        (match ty {
-            PosType::Bytes => c.bytes,
-            PosType::Utf16 => c.utf16_len,
-            PosType::Event => c.event_len(),
-            _ => c.entity_len,
-        }) as usize
+        self.tree.root_cache().get_len(ty) as usize
     }
     /// Return the scalar offset for the op and the event offset for
     /// subscribers. The caller has already checked the bounds in `unit`.
@@ -425,14 +442,7 @@ impl PackedText {
         let mut counter = id.counter;
         while n > 0 {
             let take = n.min(STEP);
-            let b = if take == n {
-                s.len()
-            } else if n == s.len() {
-                take
-            } else {
-                s.char_indices().nth(take).unwrap().0
-            };
-            let (part, rest) = s.split_at(b);
+            let (part, rest) = split_at_chars(s, n, take);
             let run = Run {
                 counter,
                 source,
@@ -472,26 +482,64 @@ impl PackedText {
             self.cache = live.then_some((c.leaf, pos - c.offset));
         }
     }
-    pub fn delete_ranges(&mut self, from: usize, to: usize) -> EntityRanges {
-        let mut out = EntityRanges::new();
+    /// Walk runs covering entity range `[from, to)` in page order, maintaining
+    /// a running byte/utf16 offset per page so non-ASCII pages stay O(page_bytes).
+    fn for_each_run_in_range(
+        &self,
+        from: usize,
+        to: usize,
+        mut on_first_leaf: impl FnMut(LeafIndex, usize),
+        mut visit: impl FnMut(&Page, IdFull, usize, usize, usize, usize),
+    ) {
         let mut at = from;
         while at < to {
             let c = self.find(at, false);
             if at == from {
-                self.cache = Some((c.leaf, at - c.offset))
+                on_first_leaf(c.leaf, at - c.offset);
             }
             let page = self.tree.get_elem(c.leaf).unwrap();
             let (i, mut off) = page.at(c.offset);
-            let mut offset = c.offset;
+            let ascii = page.text.len() == page.chars as usize;
+            let mut byte_pos = if ascii { c.offset } else { page.byte(c.offset) };
             for &r in &page.runs[i..] {
-                let len = (to - at).min(r.len as usize - off);
+                let take = (to - at).min(r.len as usize - off);
+                let byte_end = if ascii {
+                    byte_pos + take
+                } else {
+                    byte_pos + unicode_to_utf8_index(&page.text[byte_pos..], take).unwrap()
+                };
+                visit(
+                    page,
+                    self.sources.id(r).inc(off as i32),
+                    at,
+                    take,
+                    byte_pos,
+                    byte_end,
+                );
+                at += take;
+                if at == to {
+                    return;
+                }
+                off = 0;
+                byte_pos = byte_end;
+            }
+        }
+    }
+
+    pub fn delete_ranges(&mut self, from: usize, to: usize) -> EntityRanges {
+        let mut out = EntityRanges::new();
+        let mut first_leaf = None;
+        self.for_each_run_in_range(
+            from,
+            to,
+            |leaf, base| first_leaf = Some((leaf, base)),
+            |page, id_full, at, len, byte_start, byte_end| {
                 let event_len = if cfg!(feature = "wasm") && page.chars != page.utf16 {
-                    (page.locate(offset + len, PosType::Entity).utf16
-                        - page.locate(offset, PosType::Entity).utf16) as usize
+                    count_utf16(&page.text[byte_start..byte_end], len)
                 } else {
                     len
                 };
-                let id = self.sources.id(r).id().inc(off as i32);
+                let id = id_full.id();
                 match out.last_mut() {
                     Some(x) if x.id_start.inc(x.entity_len() as i32) == id => {
                         x.entity_end += len;
@@ -504,16 +552,14 @@ impl PackedText {
                         event_len,
                     }),
                 }
-                at += len;
-                if at == to {
-                    return out;
-                }
-                off = 0;
-                offset += len;
-            }
+            },
+        );
+        if first_leaf.is_some() {
+            self.cache = first_leaf;
         }
         out
     }
+
     pub fn id_position(&self, id: ID, event: bool) -> Option<usize> {
         let mut index = 0;
         for page in self.tree.iter() {
@@ -527,7 +573,7 @@ impl PackedText {
                     return Some(
                         index
                             + if event && cfg!(feature = "wasm") && page.chars != page.utf16 {
-                                page.text[..page.byte(offset)].encode_utf16().count()
+                                page.locate(offset, PosType::Entity).utf16 as usize
                             } else {
                                 offset
                             },
@@ -614,28 +660,19 @@ impl PackedText {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let mut at = start;
-        let end = start + n;
-        while at < end {
-            let c = self.find(at, false);
-            let p = self.tree.get_elem(c.leaf).unwrap();
-            let (i, mut off) = p.at(c.offset);
-            let mut offset = c.offset;
-            for &r in &p.runs[i..] {
-                let take = (end - at).min(r.len as usize - off);
-                let s = &p.text[p.byte(offset)..p.byte(offset + take)];
+        self.for_each_run_in_range(
+            start,
+            start + n,
+            |_, _| {},
+            |page, id_full, _, _, byte_start, byte_end| {
                 out.push(RichtextStateChunk::new_text(
-                    append_only_bytes::BytesSlice::from_bytes(s.as_bytes()),
-                    self.sources.id(r).inc(off as i32),
+                    append_only_bytes::BytesSlice::from_bytes(
+                        &page.text.as_bytes()[byte_start..byte_end],
+                    ),
+                    id_full,
                 ));
-                at += take;
-                if at == end {
-                    return out;
-                }
-                off = 0;
-                offset += take;
-            }
-        }
+            },
+        );
         out
     }
     pub fn estimated_bytes(&self) -> usize {
@@ -681,14 +718,7 @@ impl PackedBuilder {
                 self.flush()
             }
             let take = n.min(MAX_CHARS - self.page.rle_len());
-            let bytes = if take == n {
-                s.len()
-            } else if n == s.len() {
-                take
-            } else {
-                s.char_indices().nth(take).unwrap().0
-            };
-            let (part, rest) = s.split_at(bytes);
+            let (part, rest) = split_at_chars(s, n, take);
             self.page.insert(
                 self.page.rle_len(),
                 part,
@@ -849,6 +879,22 @@ impl PackedText {
         b: usize,
         t: PosType,
     ) -> loro_common::LoroResult<Vec<(String, crate::delta::StyleMeta)>> {
+        if b < a {
+            return Err(loro_common::LoroError::EndIndexLessThanStartIndex { start: a, end: b });
+        }
+        if a == b {
+            return Ok(Vec::new());
+        }
+        let len = self.len(t);
+        if b > len {
+            return Err(loro_common::LoroError::OutOfBound {
+                pos: b,
+                len,
+                info: format!("Position: {b}, Len: {len}").into_boxed_str(),
+            });
+        }
+        self.validate_boundary(a, t)?;
+        self.validate_boundary(b, t)?;
         Ok(vec![(self.range_string(a, b, t), Default::default())])
     }
     pub(crate) fn to_text_delta(&self) -> Vec<crate::handler::TextDelta> {
@@ -891,6 +937,17 @@ mod tests {
         for page in p.tree.iter() {
             assert_eq!(page.text.chars().count(), page.rle_len());
             assert_eq!(page.text.encode_utf16().count(), page.utf16 as usize);
+            assert!(page.text.is_char_boundary(page.cursor.bytes as usize));
+            assert_eq!(
+                page.text[..page.cursor.bytes as usize].chars().count(),
+                page.cursor.chars as usize
+            );
+            assert_eq!(
+                page.text[..page.cursor.bytes as usize]
+                    .encode_utf16()
+                    .count(),
+                page.cursor.utf16 as usize
+            );
             assert_eq!(
                 page.runs.iter().map(|r| r.len as usize).sum::<usize>(),
                 page.rle_len()

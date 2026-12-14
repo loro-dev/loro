@@ -834,7 +834,6 @@ impl SharedArena {
     }
 
     #[inline]
-    #[cfg(feature = "low-memory")]
     pub(crate) fn convert_txn_op(&self, op: &RawOp, start_counter: Counter) -> Op {
         // A transaction only needs an owning slice. Keep these writes out
         // of the permanently indexed strings used by legacy decoders.
@@ -859,11 +858,10 @@ impl SharedArena {
         self.convert_raw_op(op)
     }
 
-    #[cfg(feature = "low-memory")]
     pub(crate) fn finish_txn_storage(&self, atoms: usize) {
-        // One scalar uses at most four bytes. Avoid touching the arena on
-        // the common short edit path.
-        if atoms >= str_arena::OP_TAIL_BYTES / 4 {
+        // Avoid touching the arena on the common short edit path; check once a
+        // transaction could plausibly have pushed `op_tail` past `OP_TAIL_BYTES`.
+        if atoms >= str_arena::OP_TAIL_FINISH_CHECK_ATOMS {
             self.str_write().finish_large_transaction()
         }
     }

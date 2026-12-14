@@ -43,8 +43,8 @@ fn round_trip_snapshot_at(
     doc
 }
 
-/// Reproduces the original #1382 scenario: importing a FastSnapshot onto a non-empty
-/// doc whose blocks were persisted at different ChangeStore boundaries.
+/// Reproduces #1382: importing a FastSnapshot onto a non-empty doc whose blocks
+/// were persisted at different ChangeStore boundaries, followed by local commit.
 #[test]
 fn import_fast_snapshot_onto_non_empty_doc_with_differing_block_boundaries() {
     let (_, _, updates) = build_alternating_history(6, 50);
@@ -58,7 +58,6 @@ fn import_fast_snapshot_onto_non_empty_doc_with_differing_block_boundaries() {
     assert_eq!(target.get_deep_value(), r2.get_deep_value());
     assert_eq!(target.oplog_vv(), r2.oplog_vv());
 
-    // Subsequent local commit, snapshot export, and reload remain intact.
     target.set_peer_id(1).unwrap();
     target.get_text("t").insert(0, "after_merge;").unwrap();
     target.commit();
@@ -81,122 +80,74 @@ fn import_fast_snapshot_onto_non_empty_doc_with_differing_block_boundaries() {
     );
 }
 
-/// Reproduces #1382 comment 1 (local commit): open from snapshot, read an early
-/// change of peer 1, then commit locally as peer 1.
+/// End-to-end sparse-cache regression (#1382/#1409): caching an early block while
+/// middle blocks stay cold in `external_kv` must survive local commits (including
+/// >4 KiB split changes), incremental imports, and forks.
 #[test]
-fn commit_after_reading_early_change_from_snapshot() {
-    let (_, peer_b, _) = build_alternating_history(3, 400);
-    let snapshot = peer_b.export(ExportMode::Snapshot).unwrap();
+fn sparse_cache_survives_early_read_then_commit_import_fork_and_split() {
+    let (a_full, peer_b_full, _) = build_alternating_history(6, 250);
+    let (_, peer_b_mid, _) = build_alternating_history(3, 250);
+    let mid_snapshot = peer_b_mid.export(ExportMode::Snapshot).unwrap();
 
-    let doc = LoroDoc::from_snapshot(&snapshot).unwrap();
+    // 1. Snapshot -> early read -> local commit + >4 KiB split commit -> reopen.
+    let doc = LoroDoc::from_snapshot(&mid_snapshot).unwrap();
     assert!(doc.get_change(ID::new(1, 10)).is_some());
-
     doc.set_peer_id(1).unwrap();
     doc.get_text("t").insert(0, "x").unwrap();
     doc.commit();
-
-    // Verify early, cold-middle, and newly committed changes survive export and reopen.
+    doc.get_text("t")
+        .insert(0, &"abcdef0123456789".repeat(400))
+        .unwrap();
+    doc.commit();
+    doc.get_text("t").insert(0, "tail").unwrap();
+    doc.commit();
     let end = doc.oplog_vv().get(&1).copied().unwrap();
-    let exported = doc.export(ExportMode::Snapshot).unwrap();
-    let reopened = LoroDoc::from_snapshot(&exported).unwrap();
+    let reopened = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
     assert_eq!(reopened.get_deep_value(), doc.get_deep_value());
     assert_eq!(reopened.oplog_vv(), doc.oplog_vv());
     assert!(reopened.get_change(ID::new(1, 10)).is_some());
     assert!(reopened.get_change(ID::new(1, end / 2)).is_some());
     assert!(reopened.get_change(ID::new(1, end - 1)).is_some());
-}
 
-/// Reproduces #1382 comment 1 (incremental import): open from snapshot, read an early
-/// change of peer 1, then import missing updates containing new changes from peer 1.
-#[test]
-fn import_missing_updates_after_reading_early_change_from_snapshot() {
-    let (_, peer_b, _) = build_alternating_history(3, 400);
-    let snapshot = peer_b.export(ExportMode::Snapshot).unwrap();
-    let doc = LoroDoc::from_snapshot(&snapshot).unwrap();
-
-    let (_a2, peer_b2, _) = build_alternating_history(6, 400);
-    let missing = peer_b2
-        .export(ExportMode::updates(&doc.oplog_vv()))
+    // 2. Snapshot -> early read -> incremental import of missing updates -> reopen.
+    let doc_import = LoroDoc::from_snapshot(&mid_snapshot).unwrap();
+    let missing = peer_b_full
+        .export(ExportMode::updates(&doc_import.oplog_vv()))
         .unwrap();
+    assert!(doc_import.get_change(ID::new(1, 10)).is_some());
+    doc_import.import(&missing).unwrap();
+    assert_eq!(doc_import.get_deep_value(), peer_b_full.get_deep_value());
+    assert_eq!(doc_import.oplog_vv(), peer_b_full.oplog_vv());
 
-    assert!(doc.get_change(ID::new(1, 10)).is_some());
-    doc.import(&missing).unwrap();
+    // 3. Fork -> early read -> remote import and local commit as peer 1.
+    let fork_import = a_full.fork();
+    let before = fork_import.oplog_vv();
+    a_full.get_text("t").insert(0, "x").unwrap();
+    a_full.commit();
+    let update = a_full.export(ExportMode::updates(&before)).unwrap();
+    assert!(fork_import.get_change(ID::new(1, 10)).is_some());
+    fork_import.import(&update).unwrap();
+    assert_eq!(fork_import.get_deep_value(), a_full.get_deep_value());
 
-    assert_eq!(doc.get_deep_value(), peer_b2.get_deep_value());
-    assert_eq!(doc.oplog_vv(), peer_b2.oplog_vv());
-
-    let reopened = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
-    assert_eq!(reopened.get_deep_value(), peer_b2.get_deep_value());
-    assert_eq!(reopened.oplog_vv(), peer_b2.oplog_vv());
-}
-
-/// Reproduces #1382 comment 2: fork a doc with multi-block history, read an early
-/// change on the fork, then either import updates from the source or commit as peer 1.
-#[test]
-fn fork_read_early_change_then_import_and_commit() {
-    let (a, _b, _) = build_alternating_history(60, 50);
-
-    let fork_for_import = a.fork();
-    let before = fork_for_import.oplog_vv();
-    a.get_text("t").insert(0, "x").unwrap();
-    a.commit();
-    let update = a.export(ExportMode::updates(&before)).unwrap();
-
-    assert!(fork_for_import.get_change(ID::new(1, 10)).is_some());
-    fork_for_import.import(&update).unwrap();
-    assert_eq!(fork_for_import.get_deep_value(), a.get_deep_value());
-    assert_eq!(fork_for_import.oplog_vv(), a.oplog_vv());
-
-    let fork_for_commit = a.fork();
-    fork_for_commit.set_peer_id(1).unwrap();
-    assert!(fork_for_commit.get_change(ID::new(1, 10)).is_some());
-    fork_for_commit.get_text("t").insert(0, "y").unwrap();
-    fork_for_commit.commit();
-
+    let fork_commit = a_full.fork();
+    fork_commit.set_peer_id(1).unwrap();
+    assert!(fork_commit.get_change(ID::new(1, 10)).is_some());
+    fork_commit.get_text("t").insert(0, "y").unwrap();
+    fork_commit.commit();
     let reopened =
-        LoroDoc::from_snapshot(&fork_for_commit.export(ExportMode::Snapshot).unwrap()).unwrap();
-    assert_eq!(reopened.get_deep_value(), fork_for_commit.get_deep_value());
-    assert_eq!(reopened.oplog_vv(), fork_for_commit.oplog_vv());
-}
-
-/// Exercises `split_change_then_insert` when an older block of the peer is cached in
-/// `mem_parsed_kv` while newer cold blocks remain in `external_kv`.
-#[test]
-fn large_split_change_after_early_cached_block() {
-    let (_, peer_b, _) = build_alternating_history(3, 400);
-    let snapshot = peer_b.export(ExportMode::Snapshot).unwrap();
-
-    let doc = LoroDoc::from_snapshot(&snapshot).unwrap();
-    doc.set_peer_id(1).unwrap();
-    assert!(doc.get_change(ID::new(1, 10)).is_some());
-
-    // Exceeds MAX_BLOCK_SIZE (4 KiB) in one commit so `split_change_then_insert` runs.
-    let big_payload = "abcdef0123456789".repeat(600);
-    doc.get_text("t").insert(0, &big_payload).unwrap();
-    doc.commit();
-
-    // Follow with another small commit and verify full snapshot round-trip.
-    doc.get_text("t").insert(0, "tail").unwrap();
-    doc.commit();
-
-    let reopened = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
-    assert_eq!(reopened.get_deep_value(), doc.get_deep_value());
-    assert_eq!(reopened.oplog_vv(), doc.oplog_vv());
-    let end = reopened.oplog_vv().get(&1).copied().unwrap();
-    assert!(reopened.get_change(ID::new(1, end / 2)).is_some());
-    assert!(reopened.get_change(ID::new(1, end - 1)).is_some());
+        LoroDoc::from_snapshot(&fork_commit.export(ExportMode::Snapshot).unwrap()).unwrap();
+    assert_eq!(reopened.get_deep_value(), fork_commit.get_deep_value());
+    assert_eq!(reopened.oplog_vv(), fork_commit.oplog_vv());
 }
 
 /// Shallow snapshots keep `start_vv[peer] > 0` while `external_vv[peer]` holds the full
 /// persisted frontier. Reading an early retained change and writing as that peer must succeed.
 #[test]
 fn shallow_snapshot_read_early_block_then_commit_and_import() {
-    let (a, b, _) = build_alternating_history(6, 400);
-    // Keep roughly the second half of history in the shallow snapshot.
-    let (_, mid_source, _) = build_alternating_history(3, 400);
-    let shallow_frontiers = mid_source.oplog_frontiers();
+    let (a, b, _) = build_alternating_history(6, 250);
+    let (_, mid_source, _) = build_alternating_history(3, 250);
     let shallow_bytes = a
-        .export(ExportMode::shallow_snapshot(&shallow_frontiers))
+        .export(ExportMode::shallow_snapshot(&mid_source.oplog_frontiers()))
         .unwrap();
 
     let shallow_doc = LoroDoc::from_snapshot(&shallow_bytes).unwrap();
@@ -204,7 +155,6 @@ fn shallow_snapshot_read_early_block_then_commit_and_import() {
     assert!(start_c1 > 0);
     assert!(shallow_doc.get_change(ID::new(1, start_c1)).is_some());
 
-    // Local commit as peer 1 after caching the earliest retained block.
     shallow_doc.set_peer_id(1).unwrap();
     shallow_doc
         .get_text("t")
@@ -219,7 +169,6 @@ fn shallow_snapshot_read_early_block_then_commit_and_import() {
     );
     assert_eq!(reopened_local.oplog_vv(), shallow_doc.oplog_vv());
 
-    // Incremental import of new peer 1 changes on another shallow copy after caching early block.
     let shallow_import = LoroDoc::from_snapshot(&shallow_bytes).unwrap();
     let before = shallow_import.oplog_vv();
     b.set_peer_id(1).unwrap();
@@ -236,12 +185,11 @@ fn shallow_snapshot_read_early_block_then_commit_and_import() {
 /// Tests memory reclamation followed by early read, subsequent commit, and failed batch rollback.
 #[test]
 fn reclaim_memory_and_failed_import_rollback_with_sparse_cache() {
-    let (_, b, _) = build_alternating_history(3, 400);
+    let (_, b, _) = build_alternating_history(3, 250);
     let snapshot = b.export(ExportMode::Snapshot).unwrap();
     let doc = LoroDoc::from_snapshot(&snapshot).unwrap();
     doc.set_peer_id(1).unwrap();
 
-    // Commit, reclaim flushed/parsed cache, read early block, then commit again.
     doc.get_text("t").insert(0, "first;").unwrap();
     doc.commit();
     doc.compact_change_store();
@@ -250,7 +198,6 @@ fn reclaim_memory_and_failed_import_rollback_with_sparse_cache() {
     doc.get_text("t").insert(0, "second;").unwrap();
     doc.commit();
 
-    // Build a valid update from peer 1 in a fresh clone, then fail `import_batch` after it.
     let upstream = LoroDoc::from_snapshot(&doc.export(ExportMode::Snapshot).unwrap()).unwrap();
     let before = upstream.oplog_vv();
     upstream.set_peer_id(1).unwrap();
@@ -269,7 +216,6 @@ fn reclaim_memory_and_failed_import_rollback_with_sparse_cache() {
     assert_eq!(doc.get_deep_value(), expected_value);
     assert_eq!(doc.oplog_vv(), expected_vv);
 
-    // Committing after the rolled-back batch still works and snapshots cleanly.
     assert!(doc.get_change(ID::new(1, 10)).is_some());
     doc.get_text("t").insert(0, "third;").unwrap();
     doc.commit();

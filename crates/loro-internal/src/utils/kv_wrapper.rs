@@ -60,7 +60,6 @@ impl KvWrapper {
         bytes.into().import(&mut *kv)
     }
 
-    #[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
     pub(crate) fn export_segments(&self) -> Vec<crate::kv_store::SnapshotSlice> {
         self.kv.lock().export_segments()
     }
@@ -188,7 +187,6 @@ impl KvWrapper {
         self.kv.lock().is_empty()
     }
 
-    #[cfg(feature = "low-memory")]
     pub(crate) fn read_epoch(&self) -> Option<crate::kv_store::ReadRevision> {
         self.kv.lock().read_epoch()
     }

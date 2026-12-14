@@ -269,7 +269,6 @@ impl Change {
     /// bytes. A single operation may, however, retain a multi-megabyte
     /// string or binary value. Track large payloads without changing the
     /// rules for splitting a change into wire operations.
-    #[cfg(feature = "low-memory")]
     pub(crate) fn large_map_bytes(&self) -> usize {
         use crate::op::InnerContent;
         use loro_common::LoroValue;

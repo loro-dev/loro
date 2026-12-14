@@ -42,8 +42,111 @@ pub use self::loro_dag::{AppDag, AppDagNode, FrontiersNotIncluded};
 pub(crate) use change_store::{encode_change_block, encode_single_op_update};
 pub use change_store::{BlockChangeRef, ChangeStore};
 
-#[cfg(feature = "low-memory")]
 const MAP_WINDOW: u64 = 4 * 1024 * 1024;
+
+/// Runtime policy controlling automatic history packing, cold streaming, and
+/// paged snapshot offloading.
+///
+/// Local auto-packing defaults to enabled on `wasm32` (or whenever a paged
+/// snapshot / `history_writer` is attached) so native callers keep predictable
+/// edit grouping and memory-budget accounting without any compile-time feature
+/// flags.
+struct HistoryPackPolicy {
+    auto_pack_local: bool,
+    /// Cumulative bytes of large (>= 4 KiB) local map payloads so small spans
+    /// also stream cold history after large values have been flushed.
+    large_map_bytes: u64,
+    history_writer: Option<crate::kv_store::SnapshotWriter>,
+    /// Set only for snapshots that can also store newly encoded blocks.
+    paged_import_bytes: Option<usize>,
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for HistoryPackPolicy {
+    fn default() -> Self {
+        Self {
+            auto_pack_local: cfg!(target_arch = "wasm32"),
+            large_map_bytes: 0,
+            history_writer: None,
+            paged_import_bytes: None,
+        }
+    }
+}
+
+impl HistoryPackPolicy {
+    fn set_history_writer(&mut self, writer: crate::kv_store::SnapshotWriter) {
+        self.history_writer = Some(writer);
+        self.auto_pack_local = true;
+    }
+
+    fn enable_paged_imports(&mut self) {
+        self.paged_import_bytes = Some(0);
+        self.auto_pack_local = true;
+    }
+
+    fn reset_for_empty_doc(&mut self) {
+        self.large_map_bytes = 0;
+        self.paged_import_bytes = None;
+        self.auto_pack_local = cfg!(target_arch = "wasm32") || self.history_writer.is_some();
+    }
+
+    #[inline]
+    fn should_stream_cold(&self) -> bool {
+        self.paged_import_bytes.is_some() || self.large_map_bytes >= MAP_WINDOW
+    }
+
+    fn writer_for_flush(&self) -> Option<crate::kv_store::SnapshotWriter> {
+        self.history_writer
+            .filter(|_| self.large_map_bytes >= MAP_WINDOW)
+    }
+
+    /// Record a local change and decide `(pack_parsed, seal_kv)` before
+    /// inserting it into the DAG.
+    fn plan_local_pack(&mut self, change: &Change) -> (bool, bool) {
+        const PARSED_WINDOW: i32 = 64 * 1024;
+        const KV_WINDOW: i32 = 1024 * 1024;
+        let start = change.id.counter;
+        let end = change.ctr_end();
+        let bytes = change.large_map_bytes() as u64;
+        let before = self.large_map_bytes;
+        self.large_map_bytes = before.saturating_add(bytes);
+        if !self.auto_pack_local {
+            return (false, false);
+        }
+        let large_values = before / MAP_WINDOW != self.large_map_bytes / MAP_WINDOW;
+        // A single transaction larger than the entire preceding map payload
+        // still shares its values with the current state. Do not allocate an
+        // extra encoding of it just because its size crossed the threshold.
+        // Repeated overwrites must still pack old history.
+        let defer = bytes > MAP_WINDOW && bytes > before;
+        (
+            !defer && (large_values || start / PARSED_WINDOW != end / PARSED_WINDOW),
+            large_values || start / KV_WINDOW != end / KV_WINDOW,
+        )
+    }
+
+    /// Accumulate accepted imported bytes on a paged document and return
+    /// whether the packing window was crossed.
+    fn should_pack_imported(&mut self, added: usize, can_pack: bool) -> bool {
+        let Some(bytes) = self.paged_import_bytes.as_mut() else {
+            return false;
+        };
+        *bytes = bytes.saturating_add(added);
+        // Amortize a paged merge across a longer burst when there is room.
+        // Use live allocations: WASM linear memory never shrinks after a spike.
+        let live = crate::memory::tracked_allocated_heap_bytes();
+        let window = if live > 0 && live < 16 * 1024 * 1024 {
+            2 * 1024 * 1024
+        } else {
+            512 * 1024
+        };
+        if *bytes < window || !can_pack {
+            return false;
+        }
+        self.paged_import_bytes = Some(0);
+        true
+    }
+}
 
 /// [OpLog] store all the ops i.e. the history.
 /// It allows multiple [AppState] to attach to it.
@@ -58,15 +161,7 @@ pub struct OpLog {
     visible_op_count: Arc<AtomicUsize>,
     change_store: ChangeStore,
     history_cache: Mutex<ContainerHistoryCache>,
-    #[cfg(feature = "low-memory")]
-    // Cumulative so small spans also use the streaming path after
-    // large local values have been flushed (one counter can be megabytes).
-    large_map_bytes: u64,
-    #[cfg(feature = "low-memory")]
-    history_writer: Option<crate::kv_store::SnapshotWriter>,
-    /// Set only for snapshots that can also store newly encoded blocks.
-    #[cfg(feature = "low-memory")]
-    pub(crate) paged_import_bytes: Option<usize>,
+    pack_policy: HistoryPackPolicy,
     /// Pending changes that haven't been applied to the dag.
     /// A change can be imported only when all its deps are already imported.
     /// Key is the ID of the missing dep
@@ -487,12 +582,7 @@ impl OpLog {
             dag: AppDag::new(change_store.clone()),
             change_store,
             arena,
-            #[cfg(feature = "low-memory")]
-            large_map_bytes: 0,
-            #[cfg(feature = "low-memory")]
-            history_writer: None,
-            #[cfg(feature = "low-memory")]
-            paged_import_bytes: None,
+            pack_policy: HistoryPackPolicy::default(),
             pending_changes: Default::default(),
             batch_importing: false,
             configure: cfg,
@@ -562,9 +652,12 @@ impl OpLog {
 
     /// Let new documents archive large local map values in the same host
     /// storage as a paged snapshot. The writer must never call user code.
-    #[cfg(feature = "low-memory")]
     pub fn set_history_writer(&mut self, writer: crate::kv_store::SnapshotWriter) {
-        self.history_writer = Some(writer);
+        self.pack_policy.set_history_writer(writer);
+    }
+
+    pub(crate) fn enable_paged_imports(&mut self) {
+        self.pack_policy.enable_paged_imports();
     }
 
     pub fn change_store(&self) -> &ChangeStore {
@@ -998,6 +1091,7 @@ impl OpLog {
         self.configure = configure;
         self.uncommitted_change = None;
         self.import_rollback = None;
+        self.pack_policy.reset_for_empty_doc();
         self.visible_op_count
             .store(0, std::sync::atomic::Ordering::Release);
     }
@@ -1044,24 +1138,11 @@ impl OpLog {
     /// Count accepted inputs, not just local counters. A receiving client can
     /// otherwise retain every decoded remote operation indefinitely. Only
     /// pack after the outer import scope has committed.
-    #[cfg(feature = "low-memory")]
     pub(crate) fn pack_imported_bytes(&mut self, added: usize) -> bool {
-        let Some(bytes) = self.paged_import_bytes.as_mut() else {
-            return false;
-        };
-        *bytes = bytes.saturating_add(added);
-        // Amortize a paged merge across a longer burst when there is room.
-        // Use live allocations: WASM linear memory never shrinks after a spike.
-        let live = crate::memory::tracked_allocated_heap_bytes();
-        let window = if live > 0 && live < 16 * 1024 * 1024 {
-            2 * 1024 * 1024
-        } else {
-            512 * 1024
-        };
-        if *bytes < window || self.has_import_rollback() || self.dag.has_pending_txn() {
+        let can_pack = !self.has_import_rollback() && !self.dag.has_pending_txn();
+        if !self.pack_policy.should_pack_imported(added, can_pack) {
             return false;
         }
-        self.paged_import_bytes = Some(0);
         self.change_store
             .pack_edits(self.dag.vv(), self.dag.frontiers());
         self.change_store.seal_buffer(None);
@@ -1138,37 +1219,14 @@ impl OpLog {
         // crossed counter windows so a long insertion cannot skip a flush.
         // Seal cold blocks less often. Never trigger a growing merge of
         // earlier history on a single keystroke.
-        #[cfg(feature = "low-memory")]
-        let (pack, flush) = {
-            const PARSED_WINDOW: i32 = 64 * 1024;
-            const KV_WINDOW: i32 = 1024 * 1024;
-            let start = change.id.counter;
-            let end = change.ctr_end();
-            let bytes = change.large_map_bytes() as u64;
-            let before = self.large_map_bytes;
-            self.large_map_bytes = before.saturating_add(bytes);
-            let large_values = before / MAP_WINDOW != self.large_map_bytes / MAP_WINDOW;
-            // A single transaction larger than the entire preceding map
-            // payload still shares its values with the current state. Do
-            // not allocate an extra encoding of it just because its size
-            // crossed the threshold. Repeated overwrites must still pack
-            // old history. The DAG is only stable *after* insertion.
-            let defer = bytes > MAP_WINDOW && bytes > before;
-            (
-                !defer && (large_values || start / PARSED_WINDOW != end / PARSED_WINDOW),
-                large_values || start / KV_WINDOW != end / KV_WINDOW,
-            )
-        };
+        let (pack, flush) = self.pack_policy.plan_local_pack(&change);
         let update = self.insert_new_change_inner(change, true, encode_update);
-        #[cfg(feature = "low-memory")]
         if pack && !self.has_import_rollback() && !self.dag.has_pending_txn() {
             self.change_store
                 .pack_edits(self.dag.vv(), self.dag.frontiers());
             if flush {
-                self.change_store.seal_buffer(
-                    self.history_writer
-                        .filter(|_| self.large_map_bytes >= MAP_WINDOW),
-                );
+                self.change_store
+                    .seal_buffer(self.pack_policy.writer_for_flush());
             }
         }
         Ok(update)
@@ -1292,14 +1350,11 @@ impl OpLog {
     }
 
     pub(crate) fn get_max_lamport_at(&self, id: ID) -> Lamport {
-        // Each checkout consults both endpoint changes. Looking them up via the
-        // parsed cache would retain every visited version of a large map value.
-        // The bound still uses the last op's start, not the requested counter.
-        #[cfg(feature = "low-memory")]
-        let change = self.change_store.replay_reader()(id);
-        #[cfg(not(feature = "low-memory"))]
-        let change = self.get_change_at(id);
-        change
+        // Each checkout consults both endpoint changes. Reading cold blocks
+        // uncached avoids pinning every visited version of a large map value
+        // in `mem_parsed_kv`.
+        self.change_store
+            .get_change_uncached(id)
             .map(|c| {
                 let change_counter = c.id.counter as u32;
                 c.lamport + c.ops().last().map(|op| op.counter).unwrap_or(0) as u32 - change_counter
@@ -1419,7 +1474,7 @@ impl OpLog {
         decode_oplog(self, data, values)
     }
 
-    fn add_change_containers(
+    pub(crate) fn add_change_containers(
         change: &Change,
         span: IdSpan,
         containers: &mut FxHashSet<ContainerIdx>,
@@ -1456,9 +1511,7 @@ impl OpLog {
         // probe when it hasn't changed.
         let mut last_container = None;
         for span in spans {
-            #[cfg(feature = "low-memory")]
-            let span = if self.paged_import_bytes.is_some()
-                || self.large_map_bytes >= MAP_WINDOW
+            let span = if self.pack_policy.should_stream_cold()
                 || span.counter.end.saturating_sub(span.counter.start) >= 256
             {
                 let span = self.change_store.collect_cold_span(span, &mut containers)?;
@@ -1976,21 +2029,15 @@ impl OpLog {
         let mut last_dag_node_start: Option<ID> = None;
         // A backwards checkout walks the changes being undone. Keeping every
         // discarded value in the parsed change cache defeats history packing.
-        #[cfg(feature = "low-memory")]
         let mut cold = self.change_store.replay_reader();
-        #[cfg(feature = "low-memory")]
+        let stream_cold = diff_mode == DiffMode::Checkout || self.pack_policy.should_stream_cold();
         let mut read_change = move |id| {
-            if diff_mode == DiffMode::Checkout
-                || self.large_map_bytes >= MAP_WINDOW
-                || self.paged_import_bytes.is_some()
-            {
+            if stream_cold {
                 cold(id)
             } else {
                 self.change_store.get_change(id)
             }
         };
-        #[cfg(not(feature = "low-memory"))]
-        let read_change = move |id| self.change_store.get_change(id);
         Ok((
             ReplayBase {
                 vv: replay_base_vv.clone(),

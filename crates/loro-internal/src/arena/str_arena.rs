@@ -4,16 +4,17 @@ use append_only_bytes::{AppendOnlyBytes, BytesSlice};
 
 use crate::container::richtext::richtext_state::unicode_to_utf8_index;
 const INDEX_INTERVAL: u32 = 128;
-#[cfg(feature = "low-memory")]
 pub(super) const OP_TAIL_BYTES: usize = 128 * 1024;
+/// Minimum atom count before `finish_txn_storage` locks `StrArena` to check
+/// whether `op_tail` crossed `OP_TAIL_BYTES` (small enough to catch a
+/// transaction that started on an already-nearly-full slab).
+pub(super) const OP_TAIL_FINISH_CHECK_ATOMS: usize = 4096;
 
 #[derive(Default, Debug, Clone)]
 pub(crate) struct StrArena {
     bytes: AppendOnlyBytes,
     // Owning op slices do not need an ever-growing document-wide string index.
-    #[cfg(feature = "low-memory")]
     op_tail: AppendOnlyBytes,
-    #[cfg(feature = "low-memory")]
     op_transaction: Option<loro_common::ID>,
     unicode_indexes: Vec<Index>,
     len: Index,
@@ -66,14 +67,10 @@ impl StrArena {
     }
 
     pub(super) fn storage_bytes(&self) -> usize {
-        let bytes = self.bytes_len();
-        #[cfg(feature = "low-memory")]
-        let bytes = bytes.saturating_add(self.op_tail.len());
-        bytes
+        self.bytes_len().saturating_add(self.op_tail.len())
     }
     // Outstanding slices keep a sealed slab alive. Discarding the writable
     // handle never invalidates a committed operation, an undo step or an event.
-    #[cfg(feature = "low-memory")]
     pub(super) fn alloc_op(&mut self, text: &str, start_id: loro_common::ID) -> BytesSlice {
         // Only roll the slab at a transaction boundary. Leave room for a
         // burst of adjacent writes: growing an AppendOnlyBytes changes its
@@ -93,7 +90,6 @@ impl StrArena {
         self.op_tail.slice(start..)
     }
 
-    #[cfg(feature = "low-memory")]
     pub(super) fn finish_large_transaction(&mut self) {
         if self.op_tail.len() >= OP_TAIL_BYTES {
             self.op_tail = AppendOnlyBytes::new();
@@ -208,11 +204,8 @@ impl StrArena {
     }
 
     pub(crate) fn rollback(&mut self, checkpoint: StrArenaCheckpoint) {
-        #[cfg(feature = "low-memory")]
-        {
-            self.op_tail = AppendOnlyBytes::new();
-            self.op_transaction = None;
-        }
+        self.op_tail = AppendOnlyBytes::new();
+        self.op_transaction = None;
         if checkpoint.bytes_len == 0 {
             *self = Self::default();
             return;
@@ -239,6 +232,8 @@ impl StrArena {
                 self.bytes = shrunk;
             }
         }
+        self.op_tail = AppendOnlyBytes::new();
+        self.op_transaction = None;
         self.unicode_indexes.shrink_to_fit();
     }
 }
@@ -314,7 +309,6 @@ mod test {
         assert_eq!(slice.deref(), "二34567八九零一".as_bytes());
     }
 
-    #[cfg(feature = "low-memory")]
     #[test]
     fn crossing_op_buffer_limit_keeps_adjacent_inserts_mergeable() {
         use loro_common::ID;
@@ -335,6 +329,10 @@ mod test {
         arena.finish_large_transaction();
         assert_eq!(arena.storage_bytes(), 0);
         assert_eq!(big.len(), super::OP_TAIL_BYTES);
+        let small = arena.alloc_op("retained", ID::new(12, 4));
+        arena.shrink_spare_capacity();
+        assert_eq!(arena.storage_bytes(), 0);
+        assert_eq!(small.as_ref(), b"retained");
     }
 
     #[test]

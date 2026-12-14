@@ -107,17 +107,26 @@ impl<'a> ListReadView<'a> {
     }
 }
 
+/// Persistence and incremental-read tracking state of a [`ContainerWrapper`].
+///
+/// By construction, a flushed wrapper cannot carry a dirty `read_stamp`, and
+/// any mutation transitioning to `Dirty` drops any prior stamp atomically.
+#[derive(Debug, Clone)]
+enum SyncState {
+    Flushed,
+    Dirty,
+    /// One identity per snapshot that first observed this dirty value.
+    /// Unlike an access epoch, this changes across uncommitted writes.
+    DirtyStamped(std::sync::Arc<()>),
+}
+
 #[derive(Debug)]
 pub(crate) struct ContainerWrapper {
     depth: usize,
     kind: ContainerType,
     parent: Option<ContainerID>,
     data: ContainerData,
-    flushed: bool,
-    /// One identity per snapshot that first observed this dirty value.
-    /// Unlike an access epoch this also changes across uncommitted writes.
-    #[cfg(feature = "low-memory")]
-    read_stamp: Option<std::sync::Arc<()>>,
+    sync_state: SyncState,
     /// Whether this wrapper is currently enqueued in the store's bounded
     /// decoded-value cache (`InnerStore::value_cache_queue`).
     in_value_cache_queue: bool,
@@ -317,9 +326,7 @@ impl ContainerWrapper {
             parent,
             kind: idx.get_type(),
             data: ContainerData::State(state),
-            flushed: false,
-            #[cfg(feature = "low-memory")]
-            read_stamp: None,
+            sync_state: SyncState::Dirty,
             in_value_cache_queue: false,
             value_cache_referenced: false,
             state_referenced: true,
@@ -456,14 +463,7 @@ impl ContainerWrapper {
             _ => None,
         };
         if let Some(cold_kind) = cold_kind {
-            let header = Self::decode_header(&bytes)?;
-            if header.kind != expected_kind {
-                return Err(LoroError::DecodeError(
-                    "Decode container state failed: container kind mismatch"
-                        .to_string()
-                        .into_boxed_str(),
-                ));
-            }
+            let header = Self::decode_checked_header(&bytes, expected_kind)?;
             let cold = crate::state::ColdPostcard::parse(bytes, header.payload_offset, cold_kind)?;
             return Ok((
                 header.parent,
@@ -476,7 +476,19 @@ impl ContainerWrapper {
         Ok((parent, crate::state::ContainerShallowValue::Value(value)))
     }
 
-    #[cfg(feature = "low-memory")]
+    fn decode_checked_header(
+        bytes: &[u8],
+        expected_kind: ContainerType,
+    ) -> LoroResult<DecodedHeader> {
+        let header = Self::decode_header(bytes)?;
+        if header.kind != expected_kind {
+            return Err(LoroError::DecodeError(
+                "Decode container state failed: container kind mismatch".into(),
+            ));
+        }
+        Ok(header)
+    }
+
     pub(crate) fn with_cold_value<'reader, R>(
         bytes: Bytes,
         id: &ContainerID,
@@ -489,12 +501,7 @@ impl ContainerWrapper {
         if kind == ContainerType::Text {
             // Borrow the leading postcard string directly from the validated
             // block. The full text can be several MiB for a single container.
-            let header = Self::decode_header(&bytes)?;
-            if header.kind != kind {
-                return Err(LoroError::DecodeError(
-                    "Decode container state failed: container kind mismatch".into(),
-                ));
-            }
+            let header = Self::decode_checked_header(&bytes, kind)?;
             let (text, _) = postcard::take_from_bytes::<&str>(&bytes[header.payload_offset..])
                 .map_err(|_| LoroError::DecodeError("Decode text value failed".into()))?;
             return Ok(visit(SnapshotValue::Text(text)));
@@ -642,7 +649,7 @@ impl ContainerWrapper {
                 ContainerData::Lazy(lazy) => lazy,
                 ContainerData::State(_) => unreachable!(),
             };
-            assert!(self.flushed, "lazy container should be flushed");
+            assert!(self.is_flushed(), "lazy container should be flushed");
             return lazy.bytes.as_ref().unwrap().clone();
         };
 
@@ -650,13 +657,10 @@ impl ContainerWrapper {
         // Depth
         // ParentID
         // StateSnapshot
-        #[cfg(feature = "low-memory")]
         let cap = state
             .as_richtext_state()
             .map(|s| s.encoded_capacity())
             .unwrap_or(0);
-        #[cfg(not(feature = "low-memory"))]
-        let cap = 0usize;
         let mut output = if cap > 64 * 1024 {
             Vec::with_capacity(cap.saturating_add(128))
         } else {
@@ -741,9 +745,7 @@ impl ContainerWrapper {
                 bytes_offset_for_value: Some(header.payload_offset),
                 bytes_offset_for_state: None,
             })),
-            flushed: true,
-            #[cfg(feature = "low-memory")]
-            read_stamp: None,
+            sync_state: SyncState::Flushed,
             in_value_cache_queue: false,
             value_cache_referenced: false,
             state_referenced: false,
@@ -786,7 +788,7 @@ impl ContainerWrapper {
     /// lazy wrapper is a pure cache over the KV bytes, so dropping it loses
     /// nothing (a later read re-creates it from the KV store).
     pub(super) fn is_evictable_cached_value(&self) -> bool {
-        self.flushed && matches!(&self.data, ContainerData::Lazy(lazy) if lazy.value.is_some())
+        self.is_flushed() && matches!(&self.data, ContainerData::Lazy(lazy) if lazy.value.is_some())
     }
 
     pub(super) fn is_in_value_cache_queue(&self) -> bool {
@@ -1042,20 +1044,29 @@ impl ContainerWrapper {
     }
 
     pub(crate) fn is_flushed(&self) -> bool {
-        self.flushed
+        matches!(self.sync_state, SyncState::Flushed)
     }
 
     pub(crate) fn set_flushed(&mut self, flushed: bool) {
-        self.flushed = flushed;
-        #[cfg(feature = "low-memory")]
-        self.read_stamp.take();
+        self.sync_state = if flushed {
+            SyncState::Flushed
+        } else {
+            SyncState::Dirty
+        };
     }
 
-    #[cfg(feature = "low-memory")]
     pub(super) fn read_stamp(&mut self, current: &std::sync::Arc<()>) -> std::sync::Arc<()> {
-        self.read_stamp
-            .get_or_insert_with(|| current.clone())
-            .clone()
+        match &self.sync_state {
+            SyncState::DirtyStamped(stamp) => stamp.clone(),
+            SyncState::Dirty => {
+                self.sync_state = SyncState::DirtyStamped(current.clone());
+                current.clone()
+            }
+            SyncState::Flushed => {
+                debug_assert!(false, "read_stamp requested on a flushed ContainerWrapper");
+                current.clone()
+            }
+        }
     }
 
     pub(crate) fn parent(&self) -> Option<&ContainerID> {

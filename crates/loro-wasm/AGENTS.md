@@ -150,10 +150,10 @@ See [Node worker storage](../../context/wasm-low-memory.md#node-worker-storage).
 
 ## `toJSON` Architecture & Invariants
 
-`src/to_json/{mod,budget,walker,js_fallback}.rs` implements `LoroDoc.toJSON()`
-and attached container `toJSON()` (`LoroMap`, `LoroList`, `LoroMovableList`,
-`LoroTree`) via a single monomorphized walker (`walker.rs`, `JsonSink` +
-`ContainerSource`):
+`src/to_json/{mod,budget,walker,js_fallback,read_cache}.rs` implements
+`LoroDoc.toJSON()` and attached container `toJSON()` (`LoroMap`, `LoroList`,
+`LoroMovableList`, `LoroTree`) via a single iterative walker (`walker.rs`,
+`AnySink` + `AnySource`):
 
 - **Fast JSON path (`budget.rs` + `walker.rs`)**: Pairs `BudgetedJsonSink` with
   private `LiveDocSource` to stream UTF-8 JSON into its staging buffer capped at
@@ -164,16 +164,23 @@ and attached container `toJSON()` (`LoroMap`, `LoroList`, `LoroMovableList`,
 - **Two-phase fallback lock invariant (`js_fallback.rs` + `walker.rs`)**: Never
   hold a `DocState` lock while constructing JS values or triggering re-entrant
   JS/GC work. Keep `capture_eager` and `SnapshotRoots::capture` fallible in Rust.
-  Drop the state guard before converting even an error to JS. Only then use `JsValueSink` +
-  `SnapshotSource` (builds JS objects iteratively from owned/shared snapshots and
-  `ColdPostcard` bytes without touching `DocState`).
-- **Paged reads** in single-threaded WASM may copy bytes under a lock using
-  captured intrinsics only. Never accept user callbacks as a backing source.
-  `to_json/read_cache.rs` keeps private templates. It must return fresh mutable
-  arrays, objects and byte buffers, even when a caller mutates a previous result.
-  Each handle tracks its own reads. A container starts at a
-  single link and uses deep-value key order throughout its subtree.
+  Drop the state guard before converting even an error to JS. Only then use
+  `JsValueSink` + `SnapshotSource` (builds JS objects iteratively from
+  owned/shared snapshots and `ColdPostcard` bytes without touching `DocState`).
+- **Adaptive template cache (`read_cache.rs`)**: Keeps private `PrivateLink`
+  templates per handle, tracked against a lightweight `ReadCursor` (`epoch`).
+  `CacheLease::checkout` bumps `generation` immediately so a reentrant read or
+  `clear()` invalidates any outer in-flight lease and prevents stale clobber.
+  `Links::contains` inspects only Rust maps (never calls JS under the `DocState`
+  lock). `materialize` resets `cell.visiting = false` in a `finally` block and
+  returns fresh mutable arrays, objects, and `Uint8Array` copies. Each container
+  handle starts at one link and preserves deep-value key order throughout its
+  subtree.
+- **Paged snapshot reads (`paged_snapshot.rs`)**: In single-threaded WASM,
+  reads/writes copy bytes under Rust locks using captured JS intrinsics only
+  (never user callbacks). `fromSnapshotPaged(input, true)` detaches the
+  caller's `ArrayBuffer` before decoding/validation.
 - **Key enumeration order**: Independent container `toJSON()` must match
   `DocState::deep_value_of` key order without duplicating map key strings
-  (`SharedMap` exact-capacity reserve / `ColdPostcard::scan_container` single-pass
+  (`map_needs_deep_rehash` / `ColdPostcard::scan_container` single-pass
   borrowed-offset rehash).

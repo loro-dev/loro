@@ -914,31 +914,32 @@ impl LoroDoc {
         origin: InternalString,
         values: ImportedValues,
     ) -> Result<ImportStatus, LoroError> {
-        #[cfg(feature = "low-memory")]
         let input_len = input.as_slice().len();
         let result = self.import_without_emitting_input(input, origin, values, true);
-        #[cfg(feature = "low-memory")]
         if result.as_ref().is_ok_and(|r| !r.success.is_empty()) {
-            let packed = self.oplog().lock().pack_imported_bytes(input_len);
-            if packed {
-                // Demote cold, already committed containers only after a
-                // burst of remote data, without dropping hot query indexes.
-                let mut state = self.app_state().lock();
-                // Avoid immediately serializing a large write again. It
-                // is likely to be hot and can require equally large scratch
-                // space before the state can be dropped.
-                let target = (512usize * 1024).max(input_len.saturating_mul(2));
-                if state.state_estimated_bytes() > target.saturating_mul(2) {
-                    state.demote_cold_states(target, &Default::default(), false);
-                    state.flush_kv();
-                }
-            }
+            self.maybe_pack_after_paged_import(input_len);
         }
         // The import rollback scope has closed, so history compaction is now
         // safe even for budgets that configure only soft watermarks.
         self.enforce_memory_watermarks_with_txn_bytes(0, false);
         self.emit_events();
         result
+    }
+
+    fn maybe_pack_after_paged_import(&self, input_len: usize) {
+        if !self.oplog().lock().pack_imported_bytes(input_len) {
+            return;
+        }
+        // Demote cold, already committed containers only after a burst of
+        // remote data, without dropping hot query indexes.
+        let mut state = self.app_state().lock();
+        // Avoid immediately serializing a large write again: it is likely hot
+        // and can require equally large scratch space before being dropped.
+        let target = (512usize * 1024).max(input_len.saturating_mul(2));
+        if state.state_estimated_bytes() > target.saturating_mul(2) {
+            state.demote_cold_states(target, &Default::default(), false);
+            state.flush_kv();
+        }
     }
 
     fn import_without_emitting_input(
@@ -4692,7 +4693,6 @@ impl LoroDoc {
     }
 
     /// Parts of a single snapshot, to copy directly to the JS heap.
-    #[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
     #[doc(hidden)]
     pub fn export_snapshot_parts(
         &self,

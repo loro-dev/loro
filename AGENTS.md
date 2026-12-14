@@ -11,7 +11,10 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
 - `crates/loro-wasm`: `loro-crdt` WASM/TypeScript package. Read its
   [AGENTS.md](crates/loro-wasm/AGENTS.md) before changing bindings, exports,
   wrappers, or build scripts.
-- `crates/delta`, `crates/rle`, `crates/kv-store`, `crates/fractional_index`,
+- `crates/kv-store`: SSTable-backed KV store, paged snapshots, and compression.
+  Read its [AGENTS.md](crates/kv-store/AGENTS.md) before changing `MemKvStore`,
+  `SsTable`, `SnapshotSlice`, or `ReadRevision`/`ReadCursor`.
+- `crates/delta`, `crates/rle`, `crates/fractional_index`,
   `crates/loro-common`, and `packages/fractional-index`: shared primitives and
   packages.
 

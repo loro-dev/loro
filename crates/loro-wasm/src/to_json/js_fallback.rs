@@ -44,7 +44,6 @@ pub(super) enum SnapshotRoots<'a> {
 impl<'a> SnapshotRoots<'a> {
     // Keep errors as LoroError until the guard is gone. Converting errors
     // into JsValue under the lock could itself reenter the document.
-    #[cfg(feature = "low-memory")]
     pub(super) fn capture(
         doc: &InnerLoroDoc,
         container: Option<&'a ContainerID>,
@@ -68,13 +67,10 @@ impl<'a> SnapshotRoots<'a> {
             }
             return Ok(Self::Container(id));
         }
-        let mut roots = state.visible_root_containers()?;
+        let roots = super::sorted_visible_roots(state)?;
         if let Some(queue) = &mut pending {
             queue.reserve(roots.len());
         }
-        loro_internal::loro_common::compact_sort::sort_by(&mut roots, |a, b| {
-            a.0.as_str().cmp(b.0.as_str())
-        });
         Ok(Self::Document(
             roots
                 .into_iter()
@@ -169,7 +165,12 @@ fn collect_containers_into(
             (ContainerShallowValue::SharedMap(mut map), ContainerType::Map) => {
                 let has_child =
                     collect_map_children(&id, map.iter(), state, containers, &mut pending);
-                if deep_value_key_order && has_child && map.len() == map.capacity() {
+                if super::map_needs_deep_rehash(
+                    deep_value_key_order,
+                    has_child,
+                    map.len(),
+                    map.capacity(),
+                ) {
                     map.reserve(1);
                 }
                 SnapshotContainer::Shallow(ContainerShallowValue::SharedMap(map))
@@ -177,7 +178,12 @@ fn collect_containers_into(
             (ContainerShallowValue::Value(LoroValue::Map(mut map)), ContainerType::Map) => {
                 let has_child =
                     collect_map_children(&id, map.iter(), state, containers, &mut pending);
-                if deep_value_key_order && has_child && map.len() == map.capacity() {
+                if super::map_needs_deep_rehash(
+                    deep_value_key_order,
+                    has_child,
+                    map.len(),
+                    map.capacity(),
+                ) {
                     map.make_mut().reserve(1);
                 }
                 SnapshotContainer::Shallow(ContainerShallowValue::Value(LoroValue::Map(map)))
@@ -289,7 +295,6 @@ enum JsFrame {
 
 pub(super) struct JsValueSink {
     frames: Vec<JsFrame>,
-    #[cfg(feature = "low-memory")]
     private: bool,
     pub(super) root: JsValue,
     keys: KeyCache,
@@ -299,7 +304,6 @@ impl JsValueSink {
     fn new() -> Self {
         Self {
             frames: Vec::with_capacity(16),
-            #[cfg(feature = "low-memory")]
             private: false,
             root: JsValue::NULL,
             keys: KeyCache::default(),
@@ -307,7 +311,6 @@ impl JsValueSink {
     }
 
     #[inline]
-    #[cfg(feature = "low-memory")]
     pub(super) fn private() -> Self {
         Self {
             private: true,
@@ -321,24 +324,20 @@ impl JsValueSink {
                 let key = pending_key
                     .take()
                     .ok_or_else(|| JsValue::from_str("missing object key in toJSON"))?;
-                #[cfg(feature = "low-memory")]
                 if self.private {
-                    return super::read_cache::hiddenWrite(obj, &key, &val);
+                    super::read_cache::hiddenWrite(obj, &key, &val)?;
+                } else {
+                    crate::container_tree::stateSet(obj, &key, &val)?;
                 }
-                crate::container_tree::stateSet(obj, &key, &val)?;
             }
             Some(JsFrame::Array { arr, index }) => {
                 let idx = *index;
                 *index += 1;
-                #[cfg(feature = "low-memory")]
                 if self.private {
-                    return super::read_cache::hiddenWrite(
-                        arr,
-                        &JsValue::from_f64(idx as f64),
-                        &val,
-                    );
+                    super::read_cache::hiddenIndex(arr, idx, &val)?;
+                } else {
+                    crate::container_tree::stateIndex(arr, idx, &val)?;
                 }
-                crate::container_tree::stateIndex(arr, idx, &val)?;
             }
             None => self.root = val,
         }
@@ -349,14 +348,9 @@ impl JsValueSink {
     pub(super) fn start(&mut self, is_map: bool, len: usize) -> JsResult<()> {
         let target: JsValue = if is_map {
             Object::new().into()
+        } else if self.private {
+            super::read_cache::privateArray(len as u32)
         } else {
-            #[cfg(feature = "low-memory")]
-            if self.private {
-                super::read_cache::privateArray(len as u32)
-            } else {
-                Array::new_with_length(len as u32).into()
-            }
-            #[cfg(not(feature = "low-memory"))]
             Array::new_with_length(len as u32).into()
         };
         self.attach(target.clone())?;
@@ -398,7 +392,6 @@ impl JsValueSink {
     }
 }
 
-#[cfg(feature = "low-memory")]
 pub(super) fn read_snapshot<'a>(
     reader: &'a loro_internal::SnapshotReader,
     id: ContainerID,
@@ -415,7 +408,12 @@ pub(super) fn read_snapshot<'a>(
             // Only a full map with children needs an owned table to reproduce
             // the rehash order of a deep read. Borrow all other decoded maps.
             if let ContainerShallowValue::SharedMap(map) = shallow {
-                if !deep || map.len() != map.capacity() || !super::map_has_child(id, map.iter()) {
+                if !super::map_needs_deep_rehash(
+                    deep,
+                    super::map_has_child(id, map.iter()),
+                    map.len(),
+                    map.capacity(),
+                ) {
                     return Ok(ContainerData::Borrowed { id, shallow });
                 }
             }
@@ -435,9 +433,7 @@ pub(super) fn read_snapshot<'a>(
 
 pub(super) enum SnapshotSource<'a> {
     Eager(&'a FxHashMap<ContainerID, SnapshotContainer>),
-    #[cfg(feature = "low-memory")]
     Lazy(&'a loro_internal::SnapshotReader, bool, usize),
-    #[cfg(feature = "low-memory")]
     Cells(super::read_cache::CellWalk<'a>),
 }
 
@@ -450,16 +446,14 @@ impl<'a> SnapshotSource<'a> {
     pub(super) fn fetch(
         &mut self,
         cref: Cow<'a, ContainerID>,
-        _sink: &mut JsValueSink,
+        sink: &mut JsValueSink,
     ) -> JsResult<ContainerData<'a>> {
         let containers = match self {
             Self::Eager(containers) => containers,
-            #[cfg(feature = "low-memory")]
-            Self::Cells(cells) => return cells.visit(cref.into_owned(), _sink),
-            #[cfg(feature = "low-memory")]
+            Self::Cells(cells) => return cells.visit(cref.into_owned(), sink),
             Self::Lazy(reader, deep, visited) => {
                 *visited += 1;
-                return read_snapshot(reader, cref.into_owned(), *deep, _sink);
+                return read_snapshot(reader, cref.into_owned(), *deep, sink);
             }
         };
         let Some((id, entry)) = containers.get_key_value(cref.as_ref()) else {
@@ -479,22 +473,32 @@ impl<'a> SnapshotSource<'a> {
 pub(super) fn materialize(
     doc: &InnerLoroDoc,
     container: Option<&ContainerID>,
-    #[cfg(feature = "low-memory")] cache: &super::ReadCache,
-) -> JsResult<JsValue> {
+) -> JsResult<(JsValue, usize)> {
     let (roots, containers) = capture_eager(doc, container)?;
-    #[cfg(feature = "low-memory")]
-    cache.observe(containers.len());
+    let visited = containers.len();
     let mut sink = JsValueSink::new();
     roots.walk(&mut SnapshotSource::Eager(&containers), &mut sink)?;
-    Ok(sink.root)
+    Ok((sink.root, visited))
 }
 
-#[cfg(feature = "low-memory")]
+pub(super) fn walk_lazy_captured(
+    reader: &loro_internal::SnapshotReader,
+    roots: SnapshotRoots<'_>,
+) -> JsResult<(JsValue, usize)> {
+    let mut source = SnapshotSource::Lazy(reader, roots.deep(), 0);
+    let mut sink = JsValueSink::new();
+    roots.walk(&mut source, &mut sink)?;
+    let visited = match source {
+        SnapshotSource::Lazy(_, _, v) => v,
+        _ => unreachable!(),
+    };
+    Ok((sink.root, visited))
+}
+
 pub(super) fn try_lazy(
     doc: &InnerLoroDoc,
     container: Option<&ContainerID>,
-    cache: &super::ReadCache,
-) -> JsResult<Option<JsValue>> {
+) -> JsResult<Option<(JsValue, usize)>> {
     use loro_internal::SnapshotRead;
     let mode = if container.is_some() {
         SnapshotRead::Container
@@ -504,13 +508,7 @@ pub(super) fn try_lazy(
     let Some((reader, roots)) = SnapshotRoots::capture(doc, container, mode)? else {
         return Ok(None);
     };
-    let mut source = SnapshotSource::Lazy(&reader, roots.deep(), 0);
-    let mut sink = JsValueSink::new();
-    roots.walk(&mut source, &mut sink)?;
-    if let SnapshotSource::Lazy(_, _, visited) = source {
-        cache.observe(visited);
-    }
-    Ok(Some(sink.root))
+    Ok(Some(walk_lazy_captured(&reader, roots)?))
 }
 
 pub(super) fn materialize_plain_value(value: &LoroValue) -> JsResult<JsValue> {

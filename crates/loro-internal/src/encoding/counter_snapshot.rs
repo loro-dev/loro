@@ -76,20 +76,17 @@ fn prepare_section(
     Ok(copy)
 }
 
-pub(super) fn encode_live<T>(
+pub(super) fn encode_live<T: super::fast_snapshot::SnapshotOutput>(
     log: &OpLog,
     state: &KvWrapper,
-    encode_state: impl FnOnce(&KvWrapper) -> T,
-    encode_copy: impl FnOnce(&mut dyn KvStore) -> T,
-    encode_log: impl FnOnce(&OpLog) -> T,
 ) -> Result<Snapshot<T>, LoroEncodeError> {
     let mut records = None;
     let copy = prepare_section(state, false, &mut records)?;
-    let state_bytes = encode_state(copy.as_ref().unwrap_or(state));
+    let state_bytes = T::encode_state(copy.as_ref().unwrap_or(state));
     drop(copy);
     let oplog_bytes = match records {
-        Some(records) => encode_copy(History::Live(log).with_records(records)?.as_mut()),
-        None => encode_log(log),
+        Some(records) => T::encode_kv(History::Live(log).with_records(records)?.as_mut()),
+        None => T::encode_log(log),
     };
     Ok(Snapshot {
         oplog_bytes,
@@ -297,7 +294,6 @@ mod tests {
         doc
     }
 
-    #[cfg(feature = "low-memory")]
     #[test]
     fn segmented_counter_snapshots_preserve_precision_and_checkout() {
         let doc = peer(1);

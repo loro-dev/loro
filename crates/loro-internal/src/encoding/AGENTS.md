@@ -7,8 +7,14 @@ schema, and validation entry points.
 
 ## Local Entry Points
 
-- [Low-memory snapshots](../../../../context/wasm-low-memory.md) documents
-  immutable paged input, segmented WASM output and streaming text columns.
+- [Adaptive snapshots and paged storage](../../../../context/wasm-low-memory.md)
+  documents immutable paged input, segmented WASM output (`trait SnapshotOutput`
+  encoding state before oplog), and streaming text columns.
+- `counter_snapshot.rs`: writes counter precision metadata only to a private
+  snapshot copy of the history KV store, never into live state.
+- `state/richtext_state.rs`: both `decode_plain` and `decode_snapshot_fast`
+  share `validate_text_span_bounds` so untrusted text spans cannot overflow
+  counter/lamport delta columns.
 - `../encoding.rs`: `ExportMode`, `EncodeMode`, 22-byte `loro` header, checksum
   validation, top-level dispatch, and `decode_import_blob_meta`.
 - `fast_snapshot.rs`: current `FastSnapshot` and `FastUpdates` body layouts.

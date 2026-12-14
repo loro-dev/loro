@@ -35,6 +35,6 @@ ctor = "0.2"
 dev-utils = { path = "../dev-utils" }
 
 [features]
-# Experimental small-footprint processing of large documents.
+# Deprecated no-op: low-memory storage and read paths are always compiled in.
 low-memory = []
 compact-map = ["loro-common/compact-map"]

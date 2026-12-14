@@ -294,7 +294,6 @@ pub enum ContainerShallowValue {
     ColdPostcard(ColdPostcard),
 }
 
-#[cfg(feature = "low-memory")]
 #[derive(Debug)]
 pub enum SnapshotValue<'block, 'reader> {
     Text(&'block str),
@@ -305,20 +304,36 @@ pub enum SnapshotValue<'block, 'reader> {
 
 /// Cached reads track dirty wrappers, including reads of a single container.
 /// Only an incremental read can omit values already rendered by the caller.
-#[cfg(feature = "low-memory")]
 pub enum SnapshotRead<'a> {
     Document,
     Container,
     Cached,
     Incremental {
-        previous: &'a crate::kv_store::ReadRevision,
+        previous: &'a crate::kv_store::ReadCursor,
         /// Runs under the state lock. Never call user code here. A positive
         /// answer promises the caller will not request this value again.
         already_rendered: &'a dyn Fn(&ContainerID, &Arc<()>) -> bool,
     },
 }
 
-#[cfg(feature = "low-memory")]
+impl SnapshotRead<'_> {
+    pub(crate) fn uses_cache(&self) -> bool {
+        matches!(self, Self::Cached | Self::Incremental { .. })
+    }
+
+    pub(crate) fn threshold_bytes(&self) -> usize {
+        if self.uses_cache() {
+            256 * 1024
+        } else {
+            1024 * 1024
+        }
+    }
+
+    pub(crate) fn max_overlay(&self) -> Option<usize> {
+        matches!(self, Self::Container).then_some(8 * 1024)
+    }
+}
+
 impl std::fmt::Debug for SnapshotRead<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -330,19 +345,27 @@ impl std::fmt::Debug for SnapshotRead<'_> {
     }
 }
 
+/// A dirty container captured in [`SnapshotReader::overlay`]. By construction,
+/// an omitted value (`AlreadyRendered`) always carries its read stamp.
+pub(crate) enum OverlayEntry {
+    Value {
+        value: ContainerShallowValue,
+        stamp: Option<Arc<()>>,
+    },
+    AlreadyRendered(Arc<()>),
+}
+
 /// A read-only view of state at one point in time. Any callbacks run after
 /// releasing both the state lock and the local clone's KV lock.
-#[cfg(feature = "low-memory")]
 pub struct SnapshotReader {
     epoch: Option<crate::kv_store::ReadRevision>,
     kv: crate::utils::kv_wrapper::KvWrapper,
-    overlay: FxHashMap<ContainerID, (Option<ContainerShallowValue>, Option<Arc<()>>)>,
+    overlay: FxHashMap<ContainerID, OverlayEntry>,
     arena: SharedArena,
     config: Configure,
     peer: PeerID,
 }
 
-#[cfg(feature = "low-memory")]
 impl std::fmt::Debug for SnapshotReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SnapshotReader")
@@ -351,27 +374,31 @@ impl std::fmt::Debug for SnapshotReader {
     }
 }
 
-#[cfg(feature = "low-memory")]
 impl SnapshotReader {
     pub fn epoch(&self) -> Option<crate::kv_store::ReadRevision> {
         self.epoch.clone()
     }
     /// Each stamp remains identical only while the overlay is unmodified.
     pub fn stamped_overrides(&self) -> impl Iterator<Item = (&ContainerID, &Arc<()>)> {
-        self.overlay
-            .iter()
-            .filter_map(|(id, (_, stamp))| stamp.as_ref().map(|s| (id, s)))
+        self.overlay.iter().filter_map(|(id, entry)| match entry {
+            OverlayEntry::Value { stamp: Some(s), .. } | OverlayEntry::AlreadyRendered(s) => {
+                Some((id, s))
+            }
+            OverlayEntry::Value { stamp: None, .. } => None,
+        })
     }
     pub fn with_value<'reader, R>(
         &'reader self,
         id: &ContainerID,
         visit: impl FnOnce(SnapshotValue<'_, 'reader>) -> R,
     ) -> LoroResult<R> {
-        if let Some((id, (shallow, _))) = self.overlay.get_key_value(id) {
-            let shallow = shallow.as_ref().ok_or_else(|| {
-                LoroError::internal("snapshot requested an already rendered override")
-            })?;
-            return Ok(visit(SnapshotValue::Overlay(id, shallow)));
+        if let Some((id, entry)) = self.overlay.get_key_value(id) {
+            return match entry {
+                OverlayEntry::Value { value, .. } => Ok(visit(SnapshotValue::Overlay(id, value))),
+                OverlayEntry::AlreadyRendered(_) => Err(LoroError::internal(
+                    "snapshot requested an already rendered override",
+                )),
+            };
         }
         let Some(bytes) = self.kv.get(&id.to_bytes()) else {
             return Ok(visit(SnapshotValue::Container(
@@ -2405,7 +2432,6 @@ impl DocState {
             .unwrap_or_else(|| ContainerShallowValue::Value(idx.get_type().default_value())))
     }
 
-    #[cfg(feature = "low-memory")]
     pub fn snapshot_reader(
         &mut self,
         read: SnapshotRead<'_>,

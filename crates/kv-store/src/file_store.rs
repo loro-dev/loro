@@ -68,6 +68,11 @@ impl FileKvStore {
         self.inner.block_cache()
     }
 
+    /// Returns a revision tracking keys written since the previous read cursor.
+    pub fn read_epoch(&mut self) -> crate::ReadRevision {
+        self.inner.read_epoch()
+    }
+
     /// Last live entry at or before `key`.
     pub fn get_le(&self, key: &[u8]) -> Option<(Bytes, Bytes)> {
         self.inner.get_le(key)

@@ -86,7 +86,7 @@ doctest = false
 bench = false
 
 [features]
-# Experimental small-footprint processing of large documents.
+# Deprecated no-op: low-memory storage and read paths are always compiled in.
 low-memory = ["loro-kv-store/low-memory"]
 # "wasm" will use utf-16 index by default when using text related stuff; But it'll use utf-8 encoding internally.
 wasm = ["wasm-bindgen", "js-sys", "loro-common/wasm"]

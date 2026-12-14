@@ -39,7 +39,6 @@ export function snapshotCopy(input, transfer) {
   }
   return take(b);
 }
-export function snapshotSize(buffer) { return size(buffer); }
 export function snapshotStore(memory, src, n) {
   return buffer(new U8(new U8(linearBuffer(memory), src, n)));
 }
@@ -54,7 +53,6 @@ extern "C" {
     fn snapshotLength(input: &Uint8Array) -> JsResult<u32>;
     #[wasm_bindgen(catch)]
     fn snapshotCopy(input: &Uint8Array, transfer: bool) -> JsResult<js_sys::ArrayBuffer>;
-    fn snapshotSize(buffer: &js_sys::ArrayBuffer) -> u32;
     fn snapshotStore(memory: &JsValue, src: u32, n: u32) -> js_sys::ArrayBuffer;
     fn snapshotRead(buffer: &JsValue, offset: u32, length: u32, memory: &JsValue, dest: u32);
 }
@@ -110,15 +108,24 @@ pub(super) fn open_auto(snapshot: &Uint8Array) -> JsResult<LoroDocInner> {
     // next import, not just the cost of the initial copy.
     const PAGED_SNAPSHOT_BYTES: u32 = 4 * 1024 * 1024;
     let snapshot = snapshotBytes(snapshot)?;
-    if snapshotLength(&snapshot)? >= PAGED_SNAPSHOT_BYTES {
-        return open_paged(&snapshot, false);
+    let len = snapshotLength(&snapshot)?;
+    if len >= PAGED_SNAPSHOT_BYTES {
+        return open_paged_with_len(&snapshot, len as usize, false);
     }
     Ok(LoroDocInner::from_snapshot_bytes(snapshot.to_vec().into())?)
 }
 
 pub(super) fn open_paged(snapshot: &Uint8Array, transfer: bool) -> JsResult<LoroDocInner> {
+    let len = snapshotLength(snapshot)? as usize;
+    open_paged_with_len(snapshot, len, transfer)
+}
+
+fn open_paged_with_len(
+    snapshot: &Uint8Array,
+    len: usize,
+    transfer: bool,
+) -> JsResult<LoroDocInner> {
     let owned = snapshotCopy(snapshot, transfer)?;
-    let len = snapshotSize(&owned) as usize;
     let data = HostBytes {
         len,
         buffer: SafeJsValue(owned.into()),

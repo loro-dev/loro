@@ -1,0 +1,241 @@
+use std::sync::Arc;
+
+use loro_common::{Counter, FxHashMap, HasCounterSpan, PeerID, ID};
+
+use super::block::{
+    search_change_by_counter, BlockChangeRef, BlockOwner, BlockStorage, ChangesBlock,
+    ParsedBytesCache,
+};
+use super::ChangeStore;
+use crate::{
+    change::Change,
+    container::list::list_op::InnerListOp,
+    op::{InnerContent, ValueSlice},
+};
+
+/// Temporary decoded history shared across the active peers of a single replay.
+/// The byte budget limits the number of cached entries.
+#[derive(Default)]
+struct ReplayCache {
+    entries: smallvec::SmallVec<[ReplayEntry; 2]>,
+    // Stay inline on small replays. After spilling, maintain the index
+    // even if the number of peers later falls below the inline capacity.
+    index: FxHashMap<PeerID, usize>,
+    hand: usize,
+    used: usize,
+    under_pressure: bool,
+    tick: usize,
+}
+
+struct ReplayEntry {
+    peer: PeerID,
+    counter_range: (Counter, Counter),
+    owner: BlockOwner,
+    bytes: usize,
+    referenced: bool,
+    last_read: usize,
+}
+
+impl ReplayCache {
+    fn find(&self, peer: PeerID) -> Option<usize> {
+        if self.index.is_empty() {
+            self.entries.iter().position(|e| e.peer == peer)
+        } else {
+            self.index.get(&peer).copied()
+        }
+    }
+
+    fn remove(&mut self, i: usize) {
+        let old = self.entries.swap_remove(i);
+        self.used -= old.bytes;
+        if !self.index.is_empty() {
+            self.index.remove(&old.peer);
+            if let Some(moved) = self.entries.get(i) {
+                self.index.insert(moved.peer, i);
+            }
+        }
+    }
+
+    fn insert(
+        &mut self,
+        peer: PeerID,
+        counter_range: (Counter, Counter),
+        owner: BlockOwner,
+        bytes: usize,
+        budget: usize,
+    ) {
+        // Give a reused block a second chance without moving a queue on
+        // every hit. Advance even on eviction: swap_remove brings a newer
+        // entry to this slot, which must not become the next victim.
+        while self.used > budget - bytes {
+            if self.hand >= self.entries.len() {
+                self.hand = 0;
+            }
+            let entry = &mut self.entries[self.hand];
+            if entry.referenced {
+                entry.referenced = false;
+            } else {
+                self.remove(self.hand);
+            }
+            self.hand += 1;
+        }
+        let i = self.entries.len();
+        if self.index.is_empty() && i == self.entries.inline_size() {
+            self.index
+                .extend(self.entries.iter().enumerate().map(|(i, e)| (e.peer, i)));
+        }
+        if !self.index.is_empty() {
+            self.index.insert(peer, i);
+        }
+        self.entries.push(ReplayEntry {
+            peer,
+            counter_range,
+            owner,
+            bytes,
+            referenced: false,
+            last_read: self.tick,
+        });
+        self.used += bytes;
+    }
+}
+
+pub(super) struct ReplayWindow {
+    pub(super) counter_range: (Counter, Counter),
+    pub(super) changes: Arc<Vec<Change>>,
+    pub(super) bytes: usize,
+}
+
+/// A causal replay visits a peer in increasing counter order. Other callers
+/// can still seek backwards: the shortened range forces a miss.
+///
+/// Extracts a detached [`Vec<Change>`] window only from privately decoded
+/// cold blocks (`Arc::get_mut` succeeds), never from a block shared with
+/// `SparseBlockCache` or a previous caller. Returning an `Arc<Vec<Change>>`
+/// (rather than a mutated `ChangesBlock`) guarantees by type that a trimmed
+/// window can never re-enter the document store.
+pub(super) fn extract_replay_window(
+    block: &mut Arc<ChangesBlock>,
+    start: usize,
+    share: usize,
+) -> Option<ReplayWindow> {
+    let block = Arc::get_mut(block)?;
+    let BlockStorage::FlushedParsed { changes, .. } = &mut block.storage else {
+        return None;
+    };
+    let changes = Arc::get_mut(changes)?;
+    let overhead = std::mem::size_of::<Vec<Change>>() + 64;
+    let mut remaining = share.saturating_sub(overhead);
+    let mut end = start;
+    let mut payload_bytes = 0usize;
+    for change in &changes[start..] {
+        let bytes = ParsedBytesCache::change_bytes(change);
+        if bytes > remaining {
+            break;
+        }
+        remaining -= bytes;
+        payload_bytes = payload_bytes.saturating_add(bytes);
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let counter_range = (changes[start].id.counter, changes[end - 1].ctr_end());
+    let mut window: Vec<_> = changes.drain(start..end).collect();
+    // A tracker may hold a single insert past the end of the window.
+    // Keeping the original backing buffers pins one full decoded slab
+    // per window when replay visits the same encoded block repeatedly.
+    for change in &mut window {
+        for op in change.ops.iter_mut() {
+            match &mut op.content {
+                InnerContent::List(InnerListOp::InsertText { slice, .. }) => {
+                    *slice = append_only_bytes::BytesSlice::from_bytes(slice.as_bytes());
+                }
+                InnerContent::List(InnerListOp::Insert { slice, .. }) if slice.len() > 1 => {
+                    *slice = ValueSlice::new(slice.as_slice().to_vec());
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(ReplayWindow {
+        counter_range,
+        changes: Arc::new(window),
+        bytes: overhead.saturating_add(payload_bytes),
+    })
+}
+
+impl ChangeStore {
+    /// Replaying concurrent history can switch peers on every change. Keep
+    /// a window of each active peer's history for this replay only. Never
+    /// add cold blocks to the document cache or replace a resident block.
+    pub(crate) fn replay_reader(&self) -> impl FnMut(ID) -> Option<BlockChangeRef> + '_ {
+        self.replay_reader_with_budget(2 * 1024 * 1024)
+    }
+
+    pub(super) fn replay_reader_with_budget(
+        &self,
+        budget: usize,
+    ) -> impl FnMut(ID) -> Option<BlockChangeRef> + '_ {
+        let mut cache = ReplayCache::default();
+        move |id| {
+            cache.tick = cache.tick.wrapping_add(1);
+            let mut active = cache.entries.len() + 1;
+            if let Some(i) = cache.find(id.peer) {
+                let entry = &mut cache.entries[i];
+                if (entry.counter_range.0..entry.counter_range.1).contains(&id.counter) {
+                    entry.referenced = true;
+                    entry.last_read = cache.tick;
+                    let change_index =
+                        search_change_by_counter(entry.owner.changes(), id.counter).ok()?;
+                    return Some(BlockChangeRef {
+                        owner: entry.owner.clone(),
+                        change_index,
+                    });
+                }
+                // At most this many peers could have been read since the
+                // last hit. Let a now-sequential reader use full blocks again.
+                active = (active - 1).min(cache.tick.wrapping_sub(entry.last_read).max(1));
+                cache.remove(i);
+            }
+
+            let mut block = self.get_block_that_contains(id)?;
+            if let Err(e) = block.ensure_changes(&self.arena) {
+                let _ = self.record_parse_err(ID::new(block.peer, block.counter_range.0), &e);
+                return None;
+            }
+            self.arena.mark_stats_dirty();
+            let mut change_index = block.get_change_index_by_counter(id.counter).ok()?;
+            let mut counter_range = block.counter_range;
+            let mut bytes = block.estimated_memory_bytes();
+            let mut owner = BlockOwner::Store(block);
+            // Oversized values are owned only by the caller. They should
+            // neither displace the other peers nor stay alive between reads.
+            if bytes <= budget {
+                // An LRU of full blocks misses on every turn of a round-robin
+                // workload just beyond capacity. On pressure, divide space
+                // among the active peers and keep the next changes of each.
+                cache.under_pressure |= cache.used > budget - bytes;
+                if cache.under_pressure {
+                    let share = budget / active.next_power_of_two();
+                    if bytes > share {
+                        if let BlockOwner::Store(ref mut store_block) = owner {
+                            if let Some(window) =
+                                extract_replay_window(store_block, change_index, share)
+                            {
+                                counter_range = window.counter_range;
+                                change_index = 0;
+                                bytes = window.bytes;
+                                owner = BlockOwner::Window(window.changes);
+                            }
+                        }
+                    }
+                }
+                cache.insert(id.peer, counter_range, owner.clone(), bytes, budget);
+            }
+            Some(BlockChangeRef {
+                owner,
+                change_index,
+            })
+        }
+    }
+}

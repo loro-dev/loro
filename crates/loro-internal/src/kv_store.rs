@@ -4,16 +4,15 @@ use loro_common::OrderedMap;
 pub use loro_kv_store::compress::CompressionType;
 #[cfg(not(target_arch = "wasm32"))]
 pub use loro_kv_store::FileKvStore;
-pub use loro_kv_store::{MemKvConfig, MemKvStore, SharedBlockCache};
+pub use loro_kv_store::{
+    MemKvConfig, MemKvStore, ReadCursor, ReadRevision, SharedBlockCache, SnapshotSlice,
+    SnapshotSource, SnapshotWriter,
+};
 use std::ops::Bound;
 use std::sync::Arc;
 
-#[cfg(feature = "low-memory")]
-pub use loro_kv_store::{mem_store::ReadRevision, SnapshotSlice, SnapshotSource, SnapshotWriter};
-
 pub(crate) enum SnapshotInput {
     Owned(Bytes),
-    #[cfg(feature = "low-memory")]
     External(SnapshotSlice),
 }
 
@@ -27,7 +26,6 @@ impl SnapshotInput {
     pub(crate) fn import(self, store: &mut dyn KvStore) -> Result<(), String> {
         match self {
             Self::Owned(data) => store.import_all(data),
-            #[cfg(feature = "low-memory")]
             Self::External(data) => store.import_snapshot_slice(data),
         }
     }
@@ -35,8 +33,7 @@ impl SnapshotInput {
     pub(crate) fn into_bytes(self) -> Bytes {
         match self {
             Self::Owned(data) => data,
-            #[cfg(feature = "low-memory")]
-            Self::External(data) => data.load(0..data.len()),
+            Self::External(data) => data.load_all(),
         }
     }
 }
@@ -65,14 +62,12 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn is_empty(&self) -> bool;
     fn size(&self) -> usize;
     fn export_all(&mut self) -> Bytes;
-    #[cfg(feature = "low-memory")]
     fn export_segments(&mut self) -> Vec<SnapshotSlice> {
         vec![self.export_all().into()]
     }
     fn import_all(&mut self, bytes: Bytes) -> Result<(), String>;
-    #[cfg(feature = "low-memory")]
     fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
-        self.import_all(bytes.load(0..bytes.len()))
+        self.import_all(bytes.load_all())
     }
     /// Like [`Self::import_all`], but for callers that already guarantee the
     /// blob's integrity via an outer checksum, so per-block checksums may be
@@ -81,8 +76,7 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
         self.import_all(bytes)
     }
-    #[cfg(feature = "low-memory")]
-    fn read_epoch(&mut self) -> Option<crate::kv_store::ReadRevision> {
+    fn read_epoch(&mut self) -> Option<ReadRevision> {
         None
     }
     fn clone_store(&self) -> Arc<Mutex<dyn KvStore>>;
@@ -104,7 +98,6 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn set_block_cache(&mut self, _cache: SharedBlockCache) {}
     fn flush(&mut self) {}
     /// Optionally compress pending writes without merging old tables.
-    #[cfg(feature = "low-memory")]
     fn seal_buffer(&mut self, _writer: Option<SnapshotWriter>) {}
     /// The first failure to write spilled tables to disk since the previous call.
     /// Such tables stay in memory; only out-of-core backends report anything.
@@ -251,6 +244,22 @@ impl KvStore for SharedKvStore {
     fn take_spill_error(&mut self) -> Option<String> {
         self.0.lock().take_spill_error()
     }
+
+    fn export_segments(&mut self) -> Vec<SnapshotSlice> {
+        self.0.lock().export_segments()
+    }
+
+    fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
+        self.0.lock().import_snapshot_slice(bytes)
+    }
+
+    fn read_epoch(&mut self) -> Option<ReadRevision> {
+        self.0.lock().read_epoch()
+    }
+
+    fn seal_buffer(&mut self, writer: Option<SnapshotWriter>) {
+        self.0.lock().seal_buffer(writer)
+    }
 }
 
 fn get_common_prefix_len_and_strip<'a, T: AsRef<[u8]> + ?Sized>(
@@ -270,30 +279,26 @@ fn get_common_prefix_len_and_strip<'a, T: AsRef<[u8]> + ?Sized>(
 }
 
 impl_kv_store_backend!(MemKvStore, {
-    #[cfg(feature = "low-memory")]
     fn export_segments(&mut self) -> Vec<SnapshotSlice> {
         MemKvStore::export_segments(self)
     }
-    #[cfg(feature = "low-memory")]
-    fn read_epoch(&mut self) -> Option<crate::kv_store::ReadRevision> {
+    fn read_epoch(&mut self) -> Option<ReadRevision> {
         Some(MemKvStore::read_epoch(self))
     }
-    #[cfg(feature = "low-memory")]
     fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
         MemKvStore::import_snapshot_slice(self, bytes)
     }
-    #[cfg(feature = "low-memory")]
     fn seal_buffer(&mut self, writer: Option<SnapshotWriter>) {
-        if let Some(write) = writer {
-            self.seal_to_writer(write);
-        } else {
-            MemKvStore::seal_buffer(self);
-        }
+        MemKvStore::seal_buffer(self, writer);
     }
 });
 
 #[cfg(not(target_arch = "wasm32"))]
 impl_kv_store_backend!(FileKvStore, {
+    fn read_epoch(&mut self) -> Option<ReadRevision> {
+        Some(FileKvStore::read_epoch(self))
+    }
+
     fn spilled_disk_bytes(&self) -> usize {
         self.spilled_disk_bytes()
     }

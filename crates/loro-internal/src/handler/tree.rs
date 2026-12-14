@@ -6,7 +6,6 @@ use loro_common::{
     ContainerID, Counter, IdFull, IdLp, LoroError, LoroResult, LoroTreeError, LoroValue, PeerID,
     TreeID, ID,
 };
-use smallvec::smallvec;
 
 use crate::{
     container::tree::tree_op::TreeOp,
@@ -288,7 +287,7 @@ fn apply_tree_op(
     txn.apply_local_op(
         inner.container_idx,
         crate::op::RawOpContent::Tree(Arc::new(op)),
-        EventHint::Tree(smallvec![TreeDiffItem { target, action }]),
+        EventHint::tree(TreeDiffItem { target, action }),
         &inner.doc,
     )
 }
@@ -537,7 +536,7 @@ impl TreeHandler {
                     parent: parent.tree_id(),
                     position: position.clone(),
                 })),
-                EventHint::TreeRevive { items, contents },
+                EventHint::tree_revive(items, contents),
                 &a.doc,
             )
         })?;

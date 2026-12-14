@@ -37,6 +37,16 @@ pub(crate) struct Snapshot<T = Bytes> {
     pub shallow_root_state_bytes: Bytes,
 }
 
+impl<T> Snapshot<T> {
+    pub(super) fn map<U>(self, f: impl Fn(T) -> U) -> Snapshot<U> {
+        Snapshot {
+            oplog_bytes: f(self.oplog_bytes),
+            state_bytes: self.state_bytes.map(f),
+            shallow_root_state_bytes: self.shallow_root_state_bytes,
+        }
+    }
+}
+
 impl Snapshot {
     /// The root may already have an encoded, pruned copy. All root stores
     /// passed here contain the root frontiers key.
@@ -173,7 +183,6 @@ fn snapshot_ranges(
     })
 }
 
-#[cfg(feature = "low-memory")]
 impl LoroDoc {
     /// Open an immutable, paged snapshot. All checksums are verified at open.
     /// Only the complete state and history of a regular snapshot stay paged.
@@ -183,29 +192,32 @@ impl LoroDoc {
         use crate::kv_store::{SnapshotInput, SnapshotSlice};
         let writable = source.writer().is_some();
         let bytes = SnapshotSlice::new(source);
-        let header = bytes.load(0..bytes.len().min(super::MIN_HEADER_SIZE));
-        let (checksum, mode) = super::parse_header_parts(&header, false)?;
+        let mut header_buf = [0u8; super::MIN_HEADER_SIZE];
+        let header_len = bytes.len().min(super::MIN_HEADER_SIZE);
+        bytes.read_exact(0, &mut header_buf[..header_len]);
+        let (checksum, mode) = super::parse_header_parts(&header_buf[..header_len], false)?;
         if !matches!(mode, super::EncodeMode::FastSnapshot) {
             return Err(LoroError::DecodeError("Expected a fast snapshot".into()));
         }
         let mut scratch = vec![0; bytes.len().min(256 * 1024)];
-        let actual = bytes.checksum(20..bytes.len(), super::XXH_SEED, &mut scratch);
+        let actual = bytes.checksum(
+            super::CHECKSUM_BODY_OFFSET..bytes.len(),
+            super::XXH_SEED,
+            &mut scratch,
+        );
         drop(scratch);
-        if actual.to_le_bytes() != checksum[12..16] {
-            return Err(LoroError::DecodeChecksumMismatchError);
-        }
+        super::verify_fast_checksum(&checksum, actual)?;
         let body = bytes.slice(super::MIN_HEADER_SIZE..bytes.len());
         let ranges = snapshot_ranges(body.len(), |i| body.read_u32_le(i))?;
         let state = body.slice(ranges.state);
+        let is_empty_state = state.len() == EMPTY_MARK.len() && {
+            let mut mark = [0u8; EMPTY_MARK.len()];
+            state.read_exact(0, &mut mark);
+            mark == EMPTY_MARK
+        };
         let snapshot = Snapshot {
             oplog_bytes: SnapshotInput::External(body.slice(ranges.oplog)),
-            state_bytes: if state.len() == EMPTY_MARK.len()
-                && &state.load(0..state.len())[..] == EMPTY_MARK
-            {
-                None
-            } else {
-                Some(SnapshotInput::External(state))
-            },
+            state_bytes: (!is_empty_state).then_some(SnapshotInput::External(state)),
             shallow_root_state_bytes: body.load(ranges.shallow),
         };
         let doc = Self::new();
@@ -222,12 +234,8 @@ impl LoroDoc {
                 256 * 1024,
             ));
         doc.with_barrier(|| decode_snapshot_into_empty_doc(snapshot, &doc, Default::default()))?;
-        {
-            let mut oplog = doc.oplog().lock();
-            oplog.set_block_cache(doc.kv_block_cache.clone());
-            if writable {
-                oplog.paged_import_bytes = Some(0);
-            }
+        if writable {
+            doc.oplog().lock().enable_paged_imports();
         }
         Ok(doc)
     }
@@ -457,59 +465,69 @@ impl OpLog {
     }
 }
 
+pub(super) trait SnapshotOutput: Sized {
+    fn encode_state(kv: &KvWrapper) -> Self;
+    #[cfg(feature = "counter")]
+    fn encode_kv(kv: &mut dyn crate::kv_store::KvStore) -> Self;
+    fn encode_log(log: &OpLog) -> Self;
+    fn from_bytes(bytes: Bytes) -> Self;
+}
+
+impl SnapshotOutput for Bytes {
+    fn encode_state(kv: &KvWrapper) -> Self {
+        kv.export()
+    }
+    #[cfg(feature = "counter")]
+    fn encode_kv(kv: &mut dyn crate::kv_store::KvStore) -> Self {
+        kv.export_all()
+    }
+    fn encode_log(log: &OpLog) -> Self {
+        log.encode_change_store()
+    }
+    fn from_bytes(bytes: Bytes) -> Self {
+        bytes
+    }
+}
+
+impl SnapshotOutput for Vec<crate::kv_store::SnapshotSlice> {
+    fn encode_state(kv: &KvWrapper) -> Self {
+        kv.export_segments()
+    }
+    #[cfg(feature = "counter")]
+    fn encode_kv(kv: &mut dyn crate::kv_store::KvStore) -> Self {
+        kv.export_segments()
+    }
+    fn encode_log(log: &OpLog) -> Self {
+        log.change_store().encode_segments(
+            log.dag.vv(),
+            log.dag.frontiers(),
+            !log.has_import_rollback() && !log.dag.has_pending_txn(),
+        )
+    }
+    fn from_bytes(bytes: Bytes) -> Self {
+        vec![bytes.into()]
+    }
+}
+
 pub(crate) fn encode_snapshot_inner(doc: &LoroDoc) -> Result<Snapshot, LoroEncodeError> {
-    encode_snapshot_inner_with(doc, shallow_snapshot::CachedShallowRoot::Prune)
+    encode_sections(doc, shallow_snapshot::CachedShallowRoot::Prune)
 }
 
 /// Snapshot for `LoroDoc::fork`: a shallow doc's cached root is copied
 /// verbatim instead of being filtered.
 pub(crate) fn encode_snapshot_inner_for_fork(doc: &LoroDoc) -> Result<Snapshot, LoroEncodeError> {
-    encode_snapshot_inner_with(doc, shallow_snapshot::CachedShallowRoot::Verbatim)
+    encode_sections(doc, shallow_snapshot::CachedShallowRoot::Verbatim)
 }
 
-fn encode_snapshot_inner_with(
-    doc: &LoroDoc,
-    cached_root: shallow_snapshot::CachedShallowRoot,
-) -> Result<Snapshot, LoroEncodeError> {
-    encode_sections(
-        doc,
-        cached_root,
-        KvWrapper::export,
-        #[cfg(feature = "counter")]
-        |ops| ops.export_all(),
-        OpLog::encode_change_store,
-        |b| b,
-    )
-}
-
-#[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
 pub(super) fn encode_segments(
     doc: &LoroDoc,
 ) -> Result<Snapshot<Vec<crate::kv_store::SnapshotSlice>>, LoroEncodeError> {
-    encode_sections(
-        doc,
-        shallow_snapshot::CachedShallowRoot::Prune,
-        KvWrapper::export_segments,
-        #[cfg(feature = "counter")]
-        |ops| ops.export_segments(),
-        |log| {
-            log.change_store().encode_segments(
-                log.dag.vv(),
-                log.dag.frontiers(),
-                !log.has_import_rollback() && !log.dag.has_pending_txn(),
-            )
-        },
-        |data| vec![data.into()],
-    )
+    encode_sections(doc, shallow_snapshot::CachedShallowRoot::Prune)
 }
 
-fn encode_sections<T>(
+fn encode_sections<T: SnapshotOutput>(
     doc: &LoroDoc,
     cached_root: shallow_snapshot::CachedShallowRoot,
-    encode_state: impl FnOnce(&KvWrapper) -> T,
-    #[cfg(feature = "counter")] encode_copy: impl FnOnce(&mut dyn crate::kv_store::KvStore) -> T,
-    encode_log: impl FnOnce(&OpLog) -> T,
-    wrap: impl Fn(Bytes) -> T,
 ) -> Result<Snapshot<T>, LoroEncodeError> {
     assert!(doc.drop_pending_events().is_empty());
     let old_state_frontiers = doc.state_frontiers();
@@ -523,11 +541,7 @@ fn encode_sections<T>(
         drop(state);
         drop(oplog);
         let (snapshot, _) = shallow_snapshot::export_shallow_snapshot_inner(doc, &f, cached_root)?;
-        return Ok(Snapshot {
-            oplog_bytes: wrap(snapshot.oplog_bytes),
-            state_bytes: snapshot.state_bytes.map(wrap),
-            shallow_root_state_bytes: snapshot.shallow_root_state_bytes,
-        });
+        return Ok(snapshot.map(T::from_bytes));
     }
 
     assert!(!state.is_in_txn());
@@ -555,17 +569,12 @@ fn encode_sections<T>(
     state.store.flush();
     let kv = state.store.kv();
     #[cfg(feature = "counter")]
-    let snapshot =
-        super::counter_snapshot::encode_live(&oplog, kv, encode_state, encode_copy, encode_log);
+    let snapshot = super::counter_snapshot::encode_live::<T>(&oplog, kv);
     #[cfg(not(feature = "counter"))]
     let snapshot = {
-        // Release state compression scratch before merging the history tables.
-        let (oplog_bytes, state_bytes) = if cfg!(feature = "low-memory") {
-            let bytes = encode_state(kv);
-            (encode_log(&oplog), bytes)
-        } else {
-            (encode_log(&oplog), encode_state(kv))
-        };
+        // Encode state first so its compression scratch is released before merging history.
+        let state_bytes = T::encode_state(kv);
+        let oplog_bytes = T::encode_log(&oplog);
         Ok(Snapshot {
             oplog_bytes,
             state_bytes: Some(state_bytes),

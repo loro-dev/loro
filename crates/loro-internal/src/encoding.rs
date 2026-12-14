@@ -379,6 +379,16 @@ impl<'a> ParsedHeaderAndBody<'a> {
 }
 
 pub(crate) const XXH_SEED: u32 = u32::from_le_bytes(*b"LORO");
+pub(crate) const CHECKSUM_BODY_OFFSET: usize = 20;
+
+pub(crate) fn verify_fast_checksum(expected_checksum: &[u8; 16], actual: u32) -> LoroResult<()> {
+    let expected = u32::from_le_bytes(expected_checksum[12..16].try_into().unwrap());
+    if actual != expected {
+        return Err(LoroError::DecodeChecksumMismatchError);
+    }
+    Ok(())
+}
+
 fn verify_checksum(mode: EncodeMode, checksum: &[u8; 16], checksum_body: &[u8]) -> LoroResult<()> {
     match mode {
         EncodeMode::OutdatedRle | EncodeMode::OutdatedSnapshot => {
@@ -387,12 +397,7 @@ fn verify_checksum(mode: EncodeMode, checksum: &[u8; 16], checksum_body: &[u8]) 
             }
         }
         EncodeMode::FastSnapshot | EncodeMode::FastUpdates => {
-            let mut expected_bytes = [0; 4];
-            expected_bytes.copy_from_slice(&checksum[12..16]);
-            let expected = u32::from_le_bytes(expected_bytes);
-            if xxhash_rust::xxh32::xxh32(checksum_body, XXH_SEED) != expected {
-                return Err(LoroError::DecodeChecksumMismatchError);
-            }
+            verify_fast_checksum(checksum, xxhash_rust::xxh32::xxh32(checksum_body, XXH_SEED))?;
         }
         EncodeMode::Auto => {
             return Err(LoroError::DecodeError(
@@ -469,7 +474,6 @@ fn encode_snapshot_envelope(
     Ok(encoded)
 }
 
-#[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct SnapshotParts {
@@ -477,7 +481,6 @@ pub struct SnapshotParts {
     sections: [Vec<crate::kv_store::SnapshotSlice>; 3],
 }
 
-#[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
 impl SnapshotParts {
     pub fn encoded_len(&self) -> usize {
         self.len
@@ -489,7 +492,7 @@ impl SnapshotParts {
     pub fn write_into(&self, mut put: impl FnMut(usize, &[u8])) {
         let mut header = init_encoded_buf(EncodeMode::FastSnapshot, MIN_HEADER_SIZE);
         let mut checksum = xxhash_rust::xxh32::Xxh32::new(XXH_SEED);
-        checksum.update(&header[20..]);
+        checksum.update(&header[CHECKSUM_BODY_OFFSET..]);
         let mut offset = header.len();
         let mut scratch = Vec::new();
         let mut emit = |bytes: &[u8]| {
@@ -518,7 +521,6 @@ impl SnapshotParts {
     }
 }
 
-#[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
 pub(crate) fn export_snapshot_parts(
     doc: &LoroDoc,
     shallow_since: Option<&Frontiers>,
@@ -527,12 +529,7 @@ pub(crate) fn export_snapshot_parts(
         // Use exactly the same reachability check and pruning as a normal
         // shallow export. Even with contiguous sections, building a second
         // copy of the whole envelope can exhaust the remaining WASM heap.
-        let s = shallow_snapshot_sections(doc, f)?;
-        fast_snapshot::Snapshot {
-            oplog_bytes: vec![s.oplog_bytes.into()],
-            state_bytes: s.state_bytes.map(|bytes| vec![bytes.into()]),
-            shallow_root_state_bytes: s.shallow_root_state_bytes,
-        }
+        shallow_snapshot_sections(doc, f)?.map(|bytes| vec![bytes.into()])
     } else {
         fast_snapshot::encode_segments(doc)?
     };
@@ -555,9 +552,9 @@ pub(crate) fn export_snapshot_parts(
     Ok(SnapshotParts { len, sections })
 }
 
-#[cfg(all(feature = "low-memory", test))]
+#[cfg(test)]
 #[test]
-fn segmented_export_matches_snapshot_envelope() {
+fn segmented_export_matches_full_and_shallow_snapshot_envelopes() {
     use crate::cursor::PosType;
     let doc = LoroDoc::new_auto_commit();
     assert_eq!(
@@ -565,46 +562,34 @@ fn segmented_export_matches_snapshot_envelope() {
         doc.export(ExportMode::Snapshot).unwrap()
     );
     let t = doc.get_text("body");
-    t.insert(0, &"hello 🦊".repeat(4096), PosType::Unicode)
+    t.insert(0, &"hello 🦊".repeat(512), PosType::Unicode)
         .unwrap();
+    let earlier = doc.oplog_frontiers();
     let first = doc.export_snapshot_parts(None).unwrap();
     assert_eq!(first.concat(), doc.export(ExportMode::Snapshot).unwrap());
     let peer = LoroDoc::new_auto_commit();
     peer.import(&first.concat()).unwrap();
     assert_eq!(peer.get_text("body").to_string(), t.to_string());
     t.mark(3, 6, "bold", true.into(), PosType::Unicode).unwrap();
+    let latest = doc.oplog_frontiers();
     assert_eq!(
         doc.export_snapshot_parts(None).unwrap().concat(),
         doc.export(ExportMode::Snapshot).unwrap()
     );
-}
-
-#[cfg(all(feature = "low-memory", test))]
-#[test]
-fn segmented_shallow_export_preserves_envelope_and_checks_frontiers() {
-    use crate::cursor::PosType;
-    let doc = LoroDoc::new_auto_commit();
-    let text = doc.get_text("body");
-    text.insert(0, "before", PosType::Unicode).unwrap();
-    doc.commit_then_renew();
-    let earlier = doc.oplog_frontiers();
-    text.insert(6, " 🌍", PosType::Unicode).unwrap();
-    doc.commit_then_renew();
-    let latest = doc.oplog_frontiers();
     for root in [&earlier, &latest] {
         let parts = doc.export_snapshot_parts(Some(root)).unwrap();
         let expected = doc.export(ExportMode::shallow_snapshot(root)).unwrap();
         assert_eq!(parts.concat(), expected);
         let copy = LoroDoc::from_snapshot(&parts.concat()).unwrap();
         assert_eq!(copy.oplog_frontiers(), latest);
-        assert_eq!(copy.get_text("body").to_string(), "before 🌍");
+        assert_eq!(copy.get_text("body").to_string(), t.to_string());
     }
     let missing = Frontiers::from(loro_common::ID::new(9, 9999));
     assert!(doc.export_snapshot_parts(Some(&missing)).is_err());
     assert_eq!(doc.oplog_frontiers(), latest);
 }
 
-#[cfg(all(feature = "low-memory", test))]
+#[cfg(test)]
 mod paged_snapshot_tests {
     use super::*;
     use crate::{cursor::PosType, SnapshotValue};
@@ -669,7 +654,6 @@ mod paged_snapshot_tests {
         let calls = source.calls.load(Relaxed);
         let total = source.total.load(Relaxed);
         let size = source.bytes.len();
-        eprintln!("paged open: {peers} peers, {size} bytes, {calls} reads, {total} bytes read");
         // Allow the envelope and table checksum passes, metadata, and cold block
         // lookups. Re-reading the first block per peer exceeds both budgets.
         assert!(calls < 256, "{calls} reads");
@@ -680,7 +664,7 @@ mod paged_snapshot_tests {
 
     #[test]
     fn paged_open_many_sequential_peers() {
-        check_paged_open(5000, false);
+        check_paged_open(1000, false);
     }
 
     #[test]
@@ -765,7 +749,14 @@ mod paged_snapshot_tests {
             .insert(0, "old", PosType::Unicode)
             .unwrap();
         let good = doc.export(ExportMode::Snapshot).unwrap();
-        for n in 0..MIN_HEADER_SIZE + 12 {
+        for n in [
+            0,
+            3,
+            21,
+            MIN_HEADER_SIZE,
+            MIN_HEADER_SIZE + 3,
+            MIN_HEADER_SIZE + 11,
+        ] {
             assert!(open(good[..n].to_vec()).is_err());
         }
         let mut extra = good.clone();

@@ -8,8 +8,15 @@ before changing mergeable child behavior.
 
 ## Local Entry Points
 
-- `richtext_state.rs` and `../container/richtext/packed.rs`: optional plain
-  text pages, ID and position invariants and style fallback.
+- `richtext_state.rs` and `../container/richtext/packed.rs`: `TextStorage`
+  (`Loader` / `Packed` / `Rich`) is fully encapsulated inside
+  `state::RichtextState` — callers (`handler.rs`, `txn.rs`, `container_tree.rs`)
+  use its unified methods instead of branching on storage variants so plain text
+  never accidentally unpacks `Packed -> Rich` (and `Loader` promotes to `Rich`
+  on >65,535-source exhaustion). `Page::cursor` must stay on a UTF-8 scalar
+  boundary; note that on `wasm32` `len_event` is UTF-16 while `len_unicode` and
+  `len_entity` are Unicode scalars (`len_event != len_unicode` for astral
+  characters).
   See [compact text storage and snapshot reads](../../../../context/wasm-low-memory.md).
 - `value_decode.rs`: iterative postcard map/list value reader. Its layout,
   destruction and WASM conversion contracts are in
@@ -17,9 +24,12 @@ before changing mergeable child behavior.
 
 - `../state.rs`: `DocState`, checkout/path/deep-value traversal, state replay,
   lifecycle, and alive-container discovery.
-- `SnapshotRead::Incremental` can omit a dirty value only for an unchanged KV
-  revision, a matching stamp and a rendered link. Its predicate runs under
-  the state lock and must never call JS. See [document and container reads](../../../../context/wasm-low-memory.md#document-and-container-reads).
+- `SnapshotRead::Incremental` (keyed by `&ReadCursor`) can omit a dirty value
+  (`OverlayEntry::AlreadyRendered`) only for an unchanged KV revision, a
+  matching `SyncState::DirtyStamped` stamp, and a rendered link. Its predicate
+  runs under the state lock and must never call JS. `InnerStore::snapshot_for_large_read`
+  uses `iter_pages_mut_preserve_stats` so read-only snapshotting never invalidates
+  `StorePage::cached_state_bytes`. See [document and container reads](../../../../context/wasm-low-memory.md#document-and-container-reads).
 - `container_store/`: persisted KV-backed container snapshots and
   `ContainerWrapper` encoding. The decoded-value cache in `InnerStore` is
   bounded and evicted wrappers must stay re-creatable from KV; read

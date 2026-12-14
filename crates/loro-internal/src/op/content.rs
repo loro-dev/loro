@@ -136,10 +136,7 @@ impl InnerContent {
                     }
                     fixed.saturating_add(value_payload_bytes_capped(&style.value, cap - fixed))
                 }
-                #[cfg(feature = "low-memory")]
                 InnerListOp::InsertText { slice, .. } => slice.len(),
-                #[cfg(not(feature = "low-memory"))]
-                InnerListOp::InsertText { .. } => 0,
                 InnerListOp::Delete(_) | InnerListOp::Move { .. } | InnerListOp::StyleEnd => 0,
             },
             InnerContent::Future(f) => match f {

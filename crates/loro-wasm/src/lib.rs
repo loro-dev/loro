@@ -52,7 +52,7 @@ macro_rules! impl_wasm_container_common {
     (
         $ty:ident,
         handler = $handler:path,
-        $(read_cache = $cache_ty:ty,)?
+        $(read_cache $(=> $rc:tt)?,)?
         kind = $kind_str:literal => $kind_ty:ty,
         attached = $attached_ty:ty,
         subscribe = $sub_mode:ident
@@ -63,8 +63,8 @@ macro_rules! impl_wasm_container_common {
                 Self {
                     handler,
                     $(
-                        #[cfg(feature = "low-memory")]
-                        read_cache: <$cache_ty>::default(),
+                        $(let _ = $rc;)?
+                        read_cache: Default::default(),
                     )?
                 }
             }
@@ -156,17 +156,12 @@ macro_rules! impl_wasm_container_common {
             /// Get the JSON representation of the container, resolving child containers recursively.
             #[wasm_bindgen(js_name = "toJSON")]
             pub fn to_json(&self) -> crate::JsResult<wasm_bindgen::JsValue> {
-                crate::to_json::handler_to_json_js_value(
-                    &self.handler,
-                    #[cfg(feature = "low-memory")]
-                    &self.read_cache,
-                )
+                crate::to_json::handler_to_json_js_value(&self.handler, &self.read_cache)
             }
 
             /// Override automatic caching for this attached handle. Results are
             /// independent. Disable or free the handle to drop its private cache.
             /// The document and other handles have independent settings.
-            #[cfg(feature = "low-memory")]
             #[wasm_bindgen(js_name = "setJsonCacheEnabled")]
             pub fn set_json_cache_enabled(&self, enabled: bool) {
                 self.read_cache.set_enabled(enabled)
@@ -257,11 +252,7 @@ macro_rules! delegate_wasm {
 }
 
 mod container_tree;
-#[cfg(all(
-    feature = "low-memory",
-    target_arch = "wasm32",
-    not(target_feature = "atomics")
-))]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 mod paged_snapshot;
 mod to_json;
 
@@ -579,7 +570,6 @@ struct RootEventSubState {
 
 #[wasm_bindgen]
 pub struct LoroDoc {
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
     doc: LoroDocInner,
     root_event_sub: Arc<Mutex<Option<RootEventSubState>>>,
@@ -1578,29 +1568,18 @@ fn clear_empty_root_sub(slot: &Mutex<Option<RootEventSubState>>) {
 
 impl LoroDoc {
     fn read_json(&self) -> JsResult<JsValue> {
-        to_json::to_json_js_value(
-            &self.doc,
-            None,
-            #[cfg(feature = "low-memory")]
-            &self.read_cache,
-        )
+        to_json::to_json_js_value(&self.doc, None, &self.read_cache)
     }
 
     fn forget_json(&self) {
-        #[cfg(feature = "low-memory")]
         self.read_cache.clear();
     }
 
     fn from_inner(doc: LoroDocInner) -> Self {
-        #[cfg(all(
-            feature = "low-memory",
-            target_arch = "wasm32",
-            not(target_feature = "atomics")
-        ))]
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         doc.oplog().lock().set_history_writer(paged_snapshot::store);
         Self {
             doc,
-            #[cfg(feature = "low-memory")]
             read_cache: Default::default(),
             root_event_sub: Arc::new(Mutex::new(None)),
         }
@@ -1622,7 +1601,6 @@ impl LoroDoc {
     /// Override automatic caching for repeated large document reads.
     /// Each toJSON() result is still mutable and independent. Reclaiming
     /// memory drops the cache. Pass false to prevent caching on this handle.
-    #[cfg(feature = "low-memory")]
     #[wasm_bindgen(js_name = "setJsonCacheEnabled")]
     pub fn set_json_cache_enabled(&self, enabled: bool) {
         self.read_cache.set_enabled(enabled)
@@ -1672,11 +1650,7 @@ impl LoroDoc {
     }
 
     /// Create a loro document from the snapshot.
-    #[cfg(not(all(
-        feature = "low-memory",
-        target_arch = "wasm32",
-        not(target_feature = "atomics")
-    )))]
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     #[wasm_bindgen(js_name = "fromSnapshot")]
     pub fn from_snapshot(snapshot: Vec<u8>) -> JsResult<LoroDoc> {
         let doc = LoroDocInner::from_snapshot_bytes(Bytes::from(snapshot))?;
@@ -1687,11 +1661,7 @@ impl LoroDoc {
     /// Create a Loro document from the snapshot. In single-threaded WASM,
     /// compressed snapshots of 4 MiB or more use a private JS backing
     /// buffer. Small snapshots keep the contiguous WASM fast path.
-    #[cfg(all(
-        feature = "low-memory",
-        target_arch = "wasm32",
-        not(target_feature = "atomics")
-    ))]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     #[wasm_bindgen(js_name = "fromSnapshot")]
     pub fn from_snapshot(snapshot: &Uint8Array) -> JsResult<LoroDoc> {
         let doc = paged_snapshot::open_auto(snapshot)?;
@@ -1704,11 +1674,7 @@ impl LoroDoc {
     /// Pass true only for a whole, transferable ArrayBuffer you own. This
     /// detaches all views of the buffer, even if decoding subsequently fails.
     /// Requires ArrayBuffer.prototype.transferToFixedLength for transfer.
-    #[cfg(all(
-        feature = "low-memory",
-        target_arch = "wasm32",
-        not(target_feature = "atomics")
-    ))]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     #[wasm_bindgen(js_name = "fromSnapshotPaged")]
     pub fn from_snapshot_paged(snapshot: &Uint8Array, transfer: Option<bool>) -> JsResult<LoroDoc> {
         let doc = paged_snapshot::open_paged(snapshot, transfer.unwrap_or(false))?;
@@ -1903,15 +1869,6 @@ impl LoroDoc {
         })
     }
 
-    #[cfg(not(feature = "low-memory"))]
-    /// Export the document based on the specified ExportMode.
-    pub fn export(&self, mode: JsExportMode) -> JsResult<Vec<u8>> {
-        let export_mode = js_to_export_mode(mode)
-            .map_err(|e| JsValue::from_str(&format!("Invalid export mode. Error: {:?}", e)))?;
-        Ok(self.doc.export(export_mode)?)
-    }
-
-    #[cfg(feature = "low-memory")]
     /// Export the document based on the specified ExportMode.
     pub fn export(&self, mode: JsExportMode) -> JsResult<js_sys::Uint8Array> {
         let export_mode = js_to_export_mode(mode)
@@ -2974,14 +2931,13 @@ impl LoroText {
 #[wasm_bindgen]
 pub struct LoroMap {
     handler: MapHandler,
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
 }
 
 impl_wasm_container_common!(
     LoroMap,
     handler = MapHandler,
-    read_cache = to_json::ReadCache,
+    read_cache,
     kind = "Map" => JsMapStr,
     attached = JsLoroMapOrUndefined,
     subscribe = skip_ts,
@@ -3195,14 +3151,13 @@ macro_rules! impl_wasm_list_common {
 #[wasm_bindgen]
 pub struct LoroList {
     handler: ListHandler,
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
 }
 
 impl_wasm_container_common!(
     LoroList,
     handler = ListHandler,
-    read_cache = to_json::ReadCache,
+    read_cache,
     kind = "List" => JsListStr,
     attached = JsLoroListOrUndefined,
     subscribe = skip_ts,
@@ -3225,14 +3180,13 @@ delegate_wasm!(LoroList {
 #[wasm_bindgen]
 pub struct LoroMovableList {
     handler: MovableListHandler,
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
 }
 
 impl_wasm_container_common!(
     LoroMovableList,
     handler = MovableListHandler,
-    read_cache = to_json::ReadCache,
+    read_cache,
     kind = "MovableList" => JsMovableListStr,
     attached = JsLoroListOrUndefined,
     subscribe = skip_ts,
@@ -3299,7 +3253,6 @@ impl LoroMovableList {
 #[wasm_bindgen]
 pub struct LoroTree {
     handler: TreeHandler,
-    #[cfg(feature = "low-memory")]
     read_cache: to_json::ReadCache,
 }
 
@@ -3486,7 +3439,7 @@ impl LoroTreeNode {
 impl_wasm_container_common!(
     LoroTree,
     handler = TreeHandler,
-    read_cache = to_json::ReadCache,
+    read_cache,
     kind = "Tree" => JsTreeStr,
     attached = JsLoroTreeOrUndefined,
     subscribe = skip_ts,

@@ -367,6 +367,23 @@ impl InnerStore {
             })
     }
 
+    /// Like `iter_pages_mut`, but does not invalidate `StorePage::cached_state_bytes`.
+    /// Callers must not change any wrapper's materialized state size.
+    fn iter_pages_mut_preserve_stats(
+        pages: &mut [Option<Box<StorePage>>],
+    ) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
+        pages
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(page_idx, page)| page.as_mut().map(|p| (page_idx * PAGE_SIZE, p)))
+            .flat_map(|(base, page)| {
+                page.slots
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(move |(offset, entry)| entry.as_mut().map(|c| (base + offset, c)))
+            })
+    }
+
     fn iter_pages_mut(
         pages: &mut [Option<Box<StorePage>>],
     ) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
@@ -811,19 +828,15 @@ impl InnerStore {
 
     /// Copy only resident overrides. Cloning the KV isolates this read from
     /// reentrant writes without decoding the whole graph under a lock.
-    #[cfg(feature = "low-memory")]
     pub(crate) fn snapshot_for_large_read(
         &mut self,
         read: crate::SnapshotRead<'_>,
     ) -> LoroResult<Option<crate::state::SnapshotReader>> {
-        use crate::SnapshotRead;
-        let cache = matches!(
-            read,
-            SnapshotRead::Cached | SnapshotRead::Incremental { .. }
-        );
+        use crate::state::OverlayEntry;
+        let cache = read.uses_cache();
         // Small documents are cheaper on the usual fast path. Avoid copying
         // a large mutable state to service a potentially tiny container read.
-        let threshold = if cache { 256 * 1024 } else { 1024 * 1024 };
+        let threshold = read.threshold_bytes();
         // A replica bootstrapped from incremental updates can have a
         // large resident graph and no encoded state at all. Its dirty
         // wrappers already form a complete overlay. Never flush, commit
@@ -836,25 +849,23 @@ impl InnerStore {
         // A large number of *clean* wrappers is common just after export.
         // Only modified ones need an overlay. Watch their count rather than
         // rejecting a read based on sparsely occupied store pages.
-        const MAX_OVERLAY: usize = 8 * 1024;
-        // A whole-document read will visit the graph anyway. Falling
-        // back to an eager snapshot there could load all the cold data.
-        if matches!(read, SnapshotRead::Container)
-            && self.live_pages > MAX_OVERLAY / PAGE_SIZE
-            && self
-                .iter_entries()
-                .filter(|(_, entry)| !entry.is_flushed())
-                .nth(MAX_OVERLAY)
-                .is_some()
-        {
-            return Ok(None);
+        if let Some(max_overlay) = read.max_overlay() {
+            if self.live_pages > max_overlay / PAGE_SIZE
+                && self
+                    .iter_entries()
+                    .filter(|(_, entry)| !entry.is_flushed())
+                    .nth(max_overlay)
+                    .is_some()
+            {
+                return Ok(None);
+            }
         }
         let mut overlay = FxHashMap::default();
         let epoch = if cache { self.kv.read_epoch() } else { None };
         // After a flush or a new KV generation even entries with an old
         // stamp may be requested by the consumer. Keep their values then.
         let already_rendered = match read {
-            SnapshotRead::Incremental {
+            crate::SnapshotRead::Incremental {
                 previous,
                 already_rendered,
             } if epoch
@@ -868,22 +879,27 @@ impl InnerStore {
         };
         let stamp = cache.then(|| std::sync::Arc::new(()));
         let ctx = Self::make_ctx(&self.config, &self.peer);
-        for (slot, entry) in Self::iter_pages_mut(&mut self.pages) {
+        // Only dirty wrappers are read or stamped here; no wrapper transitions
+        // to/from materialized `State`, so page state byte caches stay valid.
+        for (slot, entry) in Self::iter_pages_mut_preserve_stats(&mut self.pages) {
             if entry.is_flushed() {
                 continue;
             }
             let idx = ContainerIdx::from_index_and_type(slot as u32, entry.kind());
             let id = self.arena.get_container_id(idx).unwrap();
             let marker = stamp.as_ref().map(|s| entry.read_stamp(s));
-            let shallow = if already_rendered
-                .zip(marker.as_ref())
-                .is_some_and(|(f, stamp)| f(&id, stamp))
+            let value = if let Some(s) = marker
+                .as_ref()
+                .filter(|s| already_rendered.is_some_and(|f| f(&id, s)))
             {
-                None
+                OverlayEntry::AlreadyRendered(s.clone())
             } else {
-                Some(entry.try_get_shallow_value_shared_ephemeral(idx, ctx)?)
+                OverlayEntry::Value {
+                    value: entry.try_get_shallow_value_shared_ephemeral(idx, ctx)?,
+                    stamp: marker,
+                }
             };
-            overlay.insert(id, (shallow, marker));
+            overlay.insert(id, value);
         }
         let kv = self.kv.clone();
         kv.set_block_cache(SharedBlockCache::for_snapshot_read(1024 * 1024));

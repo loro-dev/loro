@@ -32,6 +32,6 @@ tracing = { workspace = true }
 parking_lot = "0.12.5"
 
 [features]
-# Enabled by the WASM package scripts. Keep native workspace builds independent.
+# Deprecated no-op: adaptive low-memory storage and reads are always built in.
 low-memory = ["loro-internal/low-memory"]
 default = []
