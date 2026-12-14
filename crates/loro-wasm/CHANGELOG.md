@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.21.1
+
+### Patch Changes
+
+- 1291075: Unify the low-memory snapshot, text, history, and JSON read paths as the default build (removing the `low-memory` Cargo feature flag), and fix edge cases in reentrant JSON cache reads, `SharedKvStore` forwarding, cold-span streaming, failed `park()` eviction in the experimental Node pool, and `PackedText` unpacking on no-op unmarks and undo deletes.
+
 ## 1.21.0
 
 ### Minor Changes
