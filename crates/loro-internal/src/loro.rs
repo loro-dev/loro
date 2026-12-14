@@ -6772,8 +6772,6 @@ struct GlobalMemoryPool {
     soft_backoff: SoftBackoff,
 }
 
-/// Skips soft sweeps that recently failed to reach their target or triggered
-/// Stage 1 cache-rebuild thrashing between consecutive sweeps: one global
 #[derive(Debug, Default)]
 struct SoftBackoffState {
     /// Usage left by the last sweep that could not reach its target (or the
@@ -6786,17 +6784,23 @@ struct SoftBackoffState {
     last_cleared_cache: Option<(u64, u64)>,
 }
 
+/// Skips soft sweeps that recently failed to reach their target or triggered
+/// Stage 1 cache-rebuild thrashing between consecutive sweeps: one global
 /// (`GlobalMemoryPool::soft_backoff`) and one per document
 /// (`LoroDocInner::soft_backoff`, used by `enforce_watermarks_with_budget_locked`).
+///
+/// Uses `parking_lot::Mutex` (not `crate::sync::Mutex`) because
+/// `GlobalMemoryPool` lives in a process-wide static initialized and configured
+/// outside `loom::model::Builder::check`.
 #[derive(Debug)]
 pub(crate) struct SoftBackoff {
-    state: crate::sync::Mutex<SoftBackoffState>,
+    state: parking_lot::Mutex<SoftBackoffState>,
 }
 
 impl SoftBackoff {
     pub(crate) fn new() -> Self {
         Self {
-            state: crate::sync::Mutex::new(SoftBackoffState::default()),
+            state: parking_lot::Mutex::new(SoftBackoffState::default()),
         }
     }
 

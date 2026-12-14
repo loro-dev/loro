@@ -18,8 +18,10 @@ use tracing::{info_span, warn};
 #[cfg(debug_assertions)]
 use self::block::{dag_nodes_from_header, debug_dag_nodes_of_block};
 use self::block::{search_change_by_counter, BlockStorage, ChangesBlock};
+#[cfg(debug_assertions)]
+use self::block_encode::decode_header;
 use self::block_encode::{
-    decode_block, decode_block_bytes_once, decode_block_cids, decode_block_range, decode_header,
+    decode_block, decode_block_bytes_once, decode_block_cids, decode_block_range,
     decode_lamport_and_timestamp_at, encode_block,
 };
 use self::span_containers::SpanContainers;
