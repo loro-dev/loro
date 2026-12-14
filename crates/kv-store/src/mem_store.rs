@@ -1866,7 +1866,9 @@ mod tests {
             current.changes_since(&previous),
             Some(&[Bytes::from_static(b"key")][..])
         );
-        assert!(current.changes_since(&ReadRevision::default()).is_none());
+        assert!(current
+            .changes_since(&super::ReadRevision::default())
+            .is_none());
     }
 
     #[test]
