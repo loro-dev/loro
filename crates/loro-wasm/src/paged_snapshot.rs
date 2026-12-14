@@ -20,18 +20,21 @@ const size = getter(AB.prototype, 'byteLength');
 const linearBuffer = getter(WebAssembly.Memory.prototype, 'buffer');
 const take = AB.prototype.transferToFixedLength && call(AB.prototype.transferToFixedLength);
 // The old Vec<u8> binding also accepted JS arrays and numeric typed arrays.
-// Normalize only on the ordinary copying API, before entering any doc locks.
-export function snapshotBytes(input) {
-  return tag(input) === 'Uint8Array' ? input : U8.from(input);
+// Normalize once on the copying API: return an ArrayBuffer when `>= minPaged`
+// (reusing the freshly normalized buffer without a second copy), or a
+// Uint8Array for small snapshots.
+export function snapshotAuto(input, minPaged) {
+  const fresh = tag(input) !== 'Uint8Array';
+  const view = fresh ? U8.from(input) : input;
+  const n = length(view);
+  if (n > 0xffffffff) throw new RangeError('snapshot exceeds 32-bit offset range');
+  if (n >= minPaged) return fresh ? buffer(view) : buffer(new U8(view));
+  return view;
 }
-export function snapshotLength(input) {
+export function snapshotCopy(input, transfer) {
   if (tag(input) !== 'Uint8Array') throw new TypeError('expected a Uint8Array snapshot');
   const n = length(input);
   if (n > 0xffffffff) throw new RangeError('snapshot exceeds 32-bit offset range');
-  return n;
-}
-export function snapshotCopy(input, transfer) {
-  const n = snapshotLength(input);
   if (!transfer) return buffer(new U8(input));
   const b = buffer(input);
   if (!take || offset(input) !== 0 || n !== size(b)) {
@@ -48,9 +51,7 @@ export function snapshotRead(buffer, offset, length, memory, dest) {
 ")]
 extern "C" {
     #[wasm_bindgen(catch)]
-    fn snapshotBytes(input: &Uint8Array) -> JsResult<Uint8Array>;
-    #[wasm_bindgen(catch)]
-    fn snapshotLength(input: &Uint8Array) -> JsResult<u32>;
+    fn snapshotAuto(input: &Uint8Array, min_paged: u32) -> JsResult<JsValue>;
     #[wasm_bindgen(catch)]
     fn snapshotCopy(input: &Uint8Array, transfer: bool) -> JsResult<js_sys::ArrayBuffer>;
     fn snapshotStore(memory: &JsValue, src: u32, n: u32) -> js_sys::ArrayBuffer;
@@ -102,34 +103,31 @@ impl SnapshotSource for HostBytes {
     }
 }
 
-pub(super) fn open_auto(snapshot: &Uint8Array) -> JsResult<LoroDocInner> {
-    // Several mid-size documents can be hot in the same WASM instance.
-    // Account for the decoded state and scratch buffers used by their
-    // next import, not just the cost of the initial copy.
-    const PAGED_SNAPSHOT_BYTES: u32 = 4 * 1024 * 1024;
-    let snapshot = snapshotBytes(snapshot)?;
-    let len = snapshotLength(&snapshot)?;
-    if len >= PAGED_SNAPSHOT_BYTES {
-        return open_paged_with_len(&snapshot, len as usize, false);
-    }
-    Ok(LoroDocInner::from_snapshot_bytes(snapshot.to_vec().into())?)
-}
-
-pub(super) fn open_paged(snapshot: &Uint8Array, transfer: bool) -> JsResult<LoroDocInner> {
-    let len = snapshotLength(snapshot)? as usize;
-    open_paged_with_len(snapshot, len, transfer)
-}
-
-fn open_paged_with_len(
-    snapshot: &Uint8Array,
-    len: usize,
-    transfer: bool,
-) -> JsResult<LoroDocInner> {
-    let owned = snapshotCopy(snapshot, transfer)?;
+fn open_buffer(owned: js_sys::ArrayBuffer) -> JsResult<LoroDocInner> {
+    let len = owned.byte_length() as usize;
     let data = HostBytes {
         len,
         buffer: SafeJsValue(owned.into()),
         memory: SafeJsValue(wasm_bindgen::memory()),
     };
     Ok(LoroDocInner::from_snapshot_source(Arc::new(data))?)
+}
+
+pub(super) fn open_auto(snapshot: &Uint8Array) -> JsResult<LoroDocInner> {
+    // Several mid-size documents can be hot in the same WASM instance.
+    // Account for the decoded state and scratch buffers used by their
+    // next import, not just the cost of the initial copy.
+    const PAGED_SNAPSHOT_BYTES: u32 = 4 * 1024 * 1024;
+    match snapshotAuto(snapshot, PAGED_SNAPSHOT_BYTES)?.dyn_into::<js_sys::ArrayBuffer>() {
+        Ok(buf) => open_buffer(buf),
+        Err(view) => {
+            let view = Uint8Array::from(view);
+            Ok(LoroDocInner::from_snapshot_bytes(view.to_vec().into())?)
+        }
+    }
+}
+
+pub(super) fn open_paged(snapshot: &Uint8Array, transfer: bool) -> JsResult<LoroDocInner> {
+    let owned = snapshotCopy(snapshot, transfer)?;
+    open_buffer(owned)
 }

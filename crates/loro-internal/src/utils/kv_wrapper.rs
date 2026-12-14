@@ -60,10 +60,6 @@ impl KvWrapper {
         bytes.into().import(&mut *kv)
     }
 
-    pub(crate) fn export_segments(&self) -> Vec<crate::kv_store::SnapshotSlice> {
-        self.kv.lock().export_segments()
-    }
-
     pub fn export(&self) -> Bytes {
         let mut kv = self.kv.lock();
         kv.export_all()
@@ -185,6 +181,11 @@ impl KvWrapper {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.kv.lock().is_empty()
+    }
+
+    pub(crate) fn export_with<T>(&self, f: impl FnOnce(&mut dyn KvStore) -> T) -> T {
+        let mut kv = self.kv.lock();
+        f(&mut *kv)
     }
 
     pub(crate) fn read_epoch(&self) -> Option<crate::kv_store::ReadRevision> {

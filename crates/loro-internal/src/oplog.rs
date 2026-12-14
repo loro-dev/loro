@@ -44,6 +44,14 @@ pub use change_store::{BlockChangeRef, ChangeStore};
 
 const MAP_WINDOW: u64 = 4 * 1024 * 1024;
 
+pub(crate) const MIN_PAGED_IMPORT_PACK_WINDOW: usize = 512 * 1024;
+
+enum LocalPackAction {
+    None,
+    PackParsed,
+    PackAndSeal(Option<crate::kv_store::SnapshotWriter>),
+}
+
 /// Runtime policy controlling automatic history packing, cold streaming, and
 /// paged snapshot offloading.
 ///
@@ -95,14 +103,9 @@ impl HistoryPackPolicy {
         self.paged_import_bytes.is_some() || self.large_map_bytes >= MAP_WINDOW
     }
 
-    fn writer_for_flush(&self) -> Option<crate::kv_store::SnapshotWriter> {
-        self.history_writer
-            .filter(|_| self.large_map_bytes >= MAP_WINDOW)
-    }
-
-    /// Record a local change and decide `(pack_parsed, seal_kv)` before
-    /// inserting it into the DAG.
-    fn plan_local_pack(&mut self, change: &Change) -> (bool, bool) {
+    /// Record a local change and decide what compaction/sealing step (if any)
+    /// to run after inserting it into the DAG.
+    fn plan_local_pack(&mut self, change: &Change) -> LocalPackAction {
         const PARSED_WINDOW: i32 = 64 * 1024;
         const KV_WINDOW: i32 = 1024 * 1024;
         let start = change.id.counter;
@@ -111,7 +114,7 @@ impl HistoryPackPolicy {
         let before = self.large_map_bytes;
         self.large_map_bytes = before.saturating_add(bytes);
         if !self.auto_pack_local {
-            return (false, false);
+            return LocalPackAction::None;
         }
         let large_values = before / MAP_WINDOW != self.large_map_bytes / MAP_WINDOW;
         // A single transaction larger than the entire preceding map payload
@@ -119,15 +122,24 @@ impl HistoryPackPolicy {
         // extra encoding of it just because its size crossed the threshold.
         // Repeated overwrites must still pack old history.
         let defer = bytes > MAP_WINDOW && bytes > before;
-        (
-            !defer && (large_values || start / PARSED_WINDOW != end / PARSED_WINDOW),
-            large_values || start / KV_WINDOW != end / KV_WINDOW,
-        )
+        if defer {
+            return LocalPackAction::None;
+        }
+        if large_values || start / KV_WINDOW != end / KV_WINDOW {
+            let writer = self
+                .history_writer
+                .filter(|_| self.large_map_bytes >= MAP_WINDOW);
+            LocalPackAction::PackAndSeal(writer)
+        } else if start / PARSED_WINDOW != end / PARSED_WINDOW {
+            LocalPackAction::PackParsed
+        } else {
+            LocalPackAction::None
+        }
     }
 
     /// Accumulate accepted imported bytes on a paged document and return
-    /// whether the packing window was crossed.
-    fn should_pack_imported(&mut self, added: usize, can_pack: bool) -> bool {
+    /// whether the packing window was crossed (resetting the accumulator).
+    fn record_imported_bytes(&mut self, added: usize, can_pack: bool) -> bool {
         let Some(bytes) = self.paged_import_bytes.as_mut() else {
             return false;
         };
@@ -138,7 +150,7 @@ impl HistoryPackPolicy {
         let window = if live > 0 && live < 16 * 1024 * 1024 {
             2 * 1024 * 1024
         } else {
-            512 * 1024
+            MIN_PAGED_IMPORT_PACK_WINDOW
         };
         if *bytes < window || !can_pack {
             return false;
@@ -1135,25 +1147,25 @@ impl OpLog {
         self.change_store.install_kv_backend(new_backend);
     }
 
-    /// Count accepted inputs, not just local counters. A receiving client can
-    /// otherwise retain every decoded remote operation indefinitely. Only
-    /// pack after the outer import scope has committed.
+    /// Count accepted inputs on a paged document and flush/seal history once
+    /// the burst window is crossed (only after the outer import scope commits).
+    /// Returns `true` when packing ran, signalling `LoroDoc` that it may also
+    /// demote cold state containers.
     pub(crate) fn pack_imported_bytes(&mut self, added: usize) -> bool {
         let can_pack = !self.has_import_rollback() && !self.dag.has_pending_txn();
-        if !self.pack_policy.should_pack_imported(added, can_pack) {
+        if !self.pack_policy.record_imported_bytes(added, can_pack) {
             return false;
         }
         self.change_store
-            .pack_edits(self.dag.vv(), self.dag.frontiers());
-        self.change_store.seal_buffer(None);
+            .flush_and_compact_cache(self.dag.vv(), self.dag.frontiers(), false);
+        self.change_store.seal_buffer();
         true
     }
 
     pub(crate) fn compact_history(&self) {
         if self.import_rollback.is_none() && !self.dag.has_pending_txn() {
             self.change_store
-                .flush_and_compact(self.dag.vv(), self.dag.frontiers());
-            self.change_store.compact_parsed_blocks();
+                .flush_and_compact_cache(self.dag.vv(), self.dag.frontiers(), true);
         }
     }
 
@@ -1219,14 +1231,30 @@ impl OpLog {
         // crossed counter windows so a long insertion cannot skip a flush.
         // Seal cold blocks less often. Never trigger a growing merge of
         // earlier history on a single keystroke.
-        let (pack, flush) = self.pack_policy.plan_local_pack(&change);
+        let action = self.pack_policy.plan_local_pack(&change);
         let update = self.insert_new_change_inner(change, true, encode_update);
-        if pack && !self.has_import_rollback() && !self.dag.has_pending_txn() {
-            self.change_store
-                .pack_edits(self.dag.vv(), self.dag.frontiers());
-            if flush {
-                self.change_store
-                    .seal_buffer(self.pack_policy.writer_for_flush());
+        if !self.has_import_rollback() && !self.dag.has_pending_txn() {
+            match action {
+                LocalPackAction::None => {}
+                LocalPackAction::PackParsed => {
+                    self.change_store.flush_and_compact_cache(
+                        self.dag.vv(),
+                        self.dag.frontiers(),
+                        false,
+                    );
+                }
+                LocalPackAction::PackAndSeal(writer) => {
+                    self.change_store.flush_and_compact_cache(
+                        self.dag.vv(),
+                        self.dag.frontiers(),
+                        false,
+                    );
+                    if let Some(writer) = writer {
+                        self.change_store.seal_to_paged(writer);
+                    } else {
+                        self.change_store.seal_buffer();
+                    }
+                }
             }
         }
         Ok(update)
@@ -1474,30 +1502,6 @@ impl OpLog {
         decode_oplog(self, data, values)
     }
 
-    pub(crate) fn add_change_containers(
-        change: &Change,
-        span: IdSpan,
-        containers: &mut FxHashSet<ContainerIdx>,
-        last_container: &mut Option<ContainerIdx>,
-    ) {
-        let start_counter = span.counter.min().max(change.id.counter);
-        let end_counter = span.counter.norm_end();
-        let start = change
-            .ops
-            .binary_search_by(|op| op.ctr_last().cmp(&start_counter))
-            .unwrap_or_else(|e| e);
-        for op in &change.ops.vec()[start..] {
-            if op.counter >= end_counter {
-                break;
-            }
-
-            if *last_container != Some(op.container) {
-                containers.insert(op.container);
-                *last_container = Some(op.container);
-            }
-        }
-    }
-
     /// Containers that have at least one op inside `spans`.
     ///
     /// Only `op.container` is needed, so this scans the borrowed changes
@@ -1510,21 +1514,16 @@ impl OpLog {
         // Consecutive ops overwhelmingly share a container; skip the hash
         // probe when it hasn't changed.
         let mut last_container = None;
+        let force_cold = self.pack_policy.should_stream_cold();
         for span in spans {
-            let span = if self.pack_policy.should_stream_cold()
-                || span.counter.end.saturating_sub(span.counter.start) >= 256
-            {
-                let span = self.change_store.collect_cold_span(span, &mut containers)?;
-                if span.counter.start == span.counter.end {
-                    continue;
-                }
-                span
-            } else {
-                span
-            };
-            for change in self.change_store.try_iter_changes(span)? {
-                Self::add_change_containers(&change, span, &mut containers, &mut last_container);
-            }
+            let stream_cold =
+                force_cold || span.counter.end.saturating_sub(span.counter.start) >= 256;
+            self.change_store.collect_span_containers(
+                span,
+                stream_cold,
+                &mut containers,
+                &mut last_container,
+            )?;
         }
 
         Ok(containers)
@@ -2657,10 +2656,12 @@ impl OpLog {
 
     #[inline]
     pub fn compact_change_store(&mut self) {
-        self.change_store
-            .flush_and_compact(self.dag.vv(), self.dag.frontiers());
         if !self.has_import_rollback() {
-            self.change_store.compact_parsed_blocks();
+            self.change_store
+                .flush_and_compact_cache(self.dag.vv(), self.dag.frontiers(), true);
+        } else {
+            self.change_store
+                .flush_dirty(self.dag.vv(), self.dag.frontiers());
         }
     }
 
@@ -2672,6 +2673,14 @@ impl OpLog {
     pub fn encode_change_store(&self) -> bytes::Bytes {
         self.change_store
             .encode_all(self.dag.vv(), self.dag.frontiers())
+    }
+
+    pub(crate) fn encode_change_store_segments(&self) -> Vec<crate::kv_store::SnapshotSlice> {
+        self.change_store.encode_segments(
+            self.dag.vv(),
+            self.dag.frontiers(),
+            !self.has_import_rollback() && !self.dag.has_pending_txn(),
+        )
     }
 
     pub fn check_dag_correctness(&self) {

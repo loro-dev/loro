@@ -93,19 +93,13 @@ impl BlockStorage {
             BlockStorage::Dirty(c) | BlockStorage::FlushedParsed { changes: c, .. } => {
                 dag_nodes_from_changes(c)
             }
-            BlockStorage::FlushedBytes(b) => {
-                b.ensure_header().unwrap();
-                dag_nodes_from_header(b.header.get().unwrap()).unwrap()
-            }
+            BlockStorage::FlushedBytes(b) => dag_nodes_from_header(&b.header).unwrap(),
         }
     }
 
     /// Transition into `Dirty` and return a mutable handle to its changes.
     /// Callers must only invoke this once committed to mutating the block.
-    pub(super) fn make_dirty_changes_mut(
-        &mut self,
-        arena: &SharedArena,
-    ) -> LoroResult<&mut Arc<Vec<Change>>> {
+    fn make_dirty_changes_mut(&mut self, arena: &SharedArena) -> LoroResult<&mut Arc<Vec<Change>>> {
         match self {
             BlockStorage::Dirty(changes) => Ok(changes),
             BlockStorage::FlushedParsed { changes, .. } => {
@@ -132,29 +126,31 @@ impl BlockStorage {
 #[derive(Clone)]
 pub(crate) struct ChangesBlockBytes {
     pub(super) bytes: Bytes,
-    pub(super) header: OnceCell<Arc<ChangesBlockHeader>>,
+    pub(super) header: Arc<ChangesBlockHeader>,
     pub(super) body_verified: Arc<AtomicBool>,
 }
 
 impl ChangesBlockBytes {
-    pub(super) fn new(bytes: Bytes) -> Self {
-        Self {
-            header: OnceCell::new(),
-            bytes,
-            body_verified: Arc::new(AtomicBool::new(false)),
+    pub(super) fn decode(bytes: Bytes) -> LoroResult<Self> {
+        let header = decode_header(&bytes)?;
+        if header.counters.len() != header.n_changes + 1
+            || header.lamports.len() != header.n_changes
+            || header.deps_groups.len() != header.n_changes
+        {
+            return Err(LoroError::DecodeDataCorruptionError);
         }
-    }
-
-    pub(super) fn ensure_header(&self) -> LoroResult<()> {
-        self.header
-            .get_or_try_init(|| decode_header(&self.bytes).map(Arc::new))?;
-        Ok(())
+        // Detach small blocks after decoding the header so retaining the block
+        // never pins a larger SSTable data block.
+        let bytes = crate::utils::detach_small_kv_value(bytes);
+        Ok(Self {
+            bytes,
+            header: Arc::new(header),
+            body_verified: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     pub(super) fn ensure_cids(&self) -> LoroResult<&[ContainerID]> {
-        self.ensure_header()?;
-        let header = self.header.get().unwrap();
-        decode_cids_in_header(&self.bytes, header)
+        decode_cids_in_header(&self.bytes, &self.header)
     }
 
     pub(super) fn verify_body(&self, arena: &SharedArena) -> LoroResult<()> {
@@ -168,9 +164,7 @@ impl ChangesBlockBytes {
     pub(super) fn parse(&self, arena: &SharedArena) -> LoroResult<Vec<Change>> {
         #[cfg(test)]
         BLOCK_PARSES.with(|n| n.set(n.get() + 1));
-        self.ensure_header()?;
-        let ans: Vec<Change> =
-            decode_block(&self.bytes, arena, self.header.get().map(|h| h.as_ref()))?;
+        let ans: Vec<Change> = decode_block(&self.bytes, arena, Some(self.header.as_ref()))?;
         for c in ans.iter() {
             // PERF: This can be made faster (low priority)
             register_container_and_parent_link(arena, c);
@@ -183,14 +177,13 @@ impl ChangesBlockBytes {
         let (bytes, header) = encode_block_with_header(changes, arena);
         Self {
             bytes: Bytes::from(bytes),
-            header: OnceCell::with_value(Arc::new(header)),
+            header: Arc::new(header),
             body_verified: Arc::new(AtomicBool::new(true)),
         }
     }
 
     pub(super) fn len_changes(&self) -> usize {
-        self.ensure_header().unwrap();
-        self.header.get().unwrap().n_changes
+        self.header.n_changes
     }
 }
 
@@ -245,6 +238,20 @@ impl Clone for ParsedBytesCache {
     }
 }
 
+/// What an unflushed block looked like before an import appended to it.
+///
+/// Imports only append to a block (`ChangesBlock::push_change`): they push changes,
+/// or push ops onto its last change, where an op may merge into the last op.
+#[derive(Debug)]
+pub(super) struct BlockCheckpoint {
+    counter_end: Counter,
+    lamport_end: Lamport,
+    estimated_size: usize,
+    n_changes: usize,
+    /// `(merged op count, last op)` of the last change.
+    last_change_ops: Option<(usize, Option<Op>)>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ChangesBlock {
     pub(super) peer: PeerID,
@@ -252,7 +259,7 @@ pub(crate) struct ChangesBlock {
     pub(super) lamport_range: (Lamport, Lamport),
     /// Estimated size of the block in bytes.
     pub(super) estimated_size: usize,
-    pub(super) storage: BlockStorage,
+    storage: BlockStorage,
     /// Memory of the parsed changes in `storage`. Every mutation of `storage`
     /// goes through [`ChangesBlock::storage_mut`], which clears it.
     parsed_bytes: ParsedBytesCache,
@@ -274,18 +281,11 @@ impl ChangesBlock {
         }
     }
 
-    /// Decode the block header and wrap the wire bytes as a flushed lazy block.
-    /// Once the header is valid, a small block is copied out of its backing KV
-    /// block (`detach_small_kv_value`) so retaining the block cannot pin a
-    /// larger SSTable data block.
+    /// Decode and validate the block header, wrapping the wire bytes as a flushed lazy block.
     pub(super) fn from_bytes(bytes: Bytes) -> LoroResult<Self> {
         let len = bytes.len();
-        let mut bytes = ChangesBlockBytes::new(bytes);
-        bytes.ensure_header()?;
-        let header = bytes
-            .header
-            .get()
-            .expect("header should be initialized after ensure_header");
+        let bytes = ChangesBlockBytes::decode(bytes)?;
+        let header = &bytes.header;
         let block_err = |msg: &'static str| LoroError::DecodeError(msg.into());
         let peer = header.peer;
         let counter_range = (
@@ -317,8 +317,6 @@ impl ChangesBlock {
                 .checked_add(last_change_len as Lamport)
                 .ok_or_else(|| block_err("Decode block error: lamport overflow"))?,
         );
-        // The decoded header owns its data, so it does not borrow the bytes being replaced.
-        bytes.bytes = crate::utils::detach_small_kv_value(std::mem::take(&mut bytes.bytes));
         Ok(Self {
             peer,
             estimated_size: len,
@@ -330,14 +328,96 @@ impl ChangesBlock {
     }
 
     #[inline]
+    pub(super) fn contains(&self, id: loro_common::ID) -> bool {
+        self.peer == id.peer
+            && self.counter_range.0 <= id.counter
+            && id.counter < self.counter_range.1
+    }
+
+    #[inline]
     pub(super) fn is_flushed(&self) -> bool {
         self.storage.is_flushed()
+    }
+
+    #[inline]
+    pub(super) fn storage(&self) -> &BlockStorage {
+        &self.storage
     }
 
     /// The only way to change `storage`: clears the cached parsed-change bytes.
     pub(super) fn storage_mut(&mut self) -> &mut BlockStorage {
         self.parsed_bytes.invalidate();
         &mut self.storage
+    }
+
+    /// Capture an unflushed block's shape so a failed import can undo appends
+    /// without cloning the whole change vector. Returns `None` for flushed blocks
+    /// (their KV copy already holds the pre-scope version).
+    pub(super) fn checkpoint(&self) -> Option<BlockCheckpoint> {
+        match &self.storage {
+            BlockStorage::FlushedBytes(_) | BlockStorage::FlushedParsed { .. } => None,
+            BlockStorage::Dirty(changes) => Some(BlockCheckpoint {
+                counter_end: self.counter_range.1,
+                lamport_end: self.lamport_range.1,
+                estimated_size: self.estimated_size,
+                n_changes: changes.len(),
+                last_change_ops: changes.last().map(|c| (c.ops.len(), c.ops.last().cloned())),
+            }),
+        }
+    }
+
+    /// Restore an unflushed block to a [`BlockCheckpoint`] taken before failed appends.
+    pub(super) fn restore_checkpoint(&mut self, checkpoint: BlockCheckpoint, arena: &SharedArena) {
+        let changes = Arc::make_mut(
+            self.storage_mut()
+                .make_dirty_changes_mut(arena)
+                .expect("an unflushed block always holds parsed changes"),
+        );
+        changes.truncate(checkpoint.n_changes);
+        if let Some((n_ops, last_op)) = checkpoint.last_change_ops {
+            let ops = changes.last_mut().unwrap().ops.vec_mut();
+            ops.truncate(n_ops);
+            if let Some(last_op) = last_op {
+                *ops.last_mut().unwrap() = last_op;
+            }
+        }
+        self.counter_range.1 = checkpoint.counter_end;
+        self.lamport_range.1 = checkpoint.lamport_end;
+        self.estimated_size = checkpoint.estimated_size;
+    }
+
+    /// If `self` is `FlushedParsed` and `pred(parsed_extent)` holds, drop the
+    /// parsed changes and keep only `FlushedBytes`. Returns whether it downgraded.
+    pub(super) fn downgrade_parsed_if(
+        self: &mut Arc<Self>,
+        pred: impl FnOnce(ArenaExtent) -> bool,
+    ) -> bool {
+        let BlockStorage::FlushedParsed {
+            bytes,
+            parsed_extent,
+            ..
+        } = &self.storage
+        else {
+            return false;
+        };
+        if !pred(*parsed_extent) {
+            return false;
+        }
+        let bytes = bytes.clone();
+        *Arc::make_mut(self).storage_mut() = BlockStorage::FlushedBytes(bytes);
+        true
+    }
+
+    /// Borrow mutable parsed changes of an exclusively owned `FlushedParsed`
+    /// cold block (for replay window extraction) while invalidating cached stats.
+    pub(super) fn take_unique_flushed_changes_mut(
+        self: &mut Arc<Self>,
+    ) -> Option<&mut Vec<Change>> {
+        let block = Arc::get_mut(self)?;
+        let BlockStorage::FlushedParsed { changes, .. } = block.storage_mut() else {
+            return None;
+        };
+        Arc::get_mut(changes)
     }
 
     /// Use the same accounting for resident blocks and temporary replay blocks.
@@ -348,11 +428,7 @@ impl ChangesBlock {
                 .get_or_compute(changes)
                 .saturating_add(self.estimated_size)
         };
-        let raw_bytes = |b: &ChangesBlockBytes| {
-            b.bytes
-                .len()
-                .saturating_add(if b.header.get().is_some() { 128 } else { 0 })
-        };
+        let raw_bytes = |b: &ChangesBlockBytes| b.bytes.len().saturating_add(128);
         let content_bytes = match &self.storage {
             BlockStorage::Dirty(changes) => parsed_bytes(changes),
             BlockStorage::FlushedBytes(b) => raw_bytes(b),
@@ -405,8 +481,7 @@ impl ChangesBlock {
         let next_counter = change.id.counter + atom_len as Counter;
 
         let this = Arc::make_mut(self);
-        this.parsed_bytes.invalidate();
-        let changes = Arc::make_mut(this.storage.make_dirty_changes_mut(arena).unwrap());
+        let changes = Arc::make_mut(this.storage_mut().make_dirty_changes_mut(arena).unwrap());
         let mut added_size = 0usize;
         let (update, stored_ts) = if can_merge {
             let last = changes.last_mut().unwrap();
@@ -468,9 +543,11 @@ impl ChangesBlock {
         bytes
     }
 
-    pub(super) fn ensure_changes(self: &mut Arc<Self>, arena: &SharedArena) -> LoroResult<()> {
+    /// Ensure parsed changes are resident. Returns `Ok(true)` if this call
+    /// actually parsed `FlushedBytes -> FlushedParsed`.
+    pub(super) fn ensure_changes(self: &mut Arc<Self>, arena: &SharedArena) -> LoroResult<bool> {
         match &self.storage {
-            BlockStorage::Dirty(_) | BlockStorage::FlushedParsed { .. } => Ok(()),
+            BlockStorage::Dirty(_) | BlockStorage::FlushedParsed { .. } => Ok(false),
             BlockStorage::FlushedBytes(bytes) => {
                 let changes = bytes.parse(arena)?;
                 let bytes = bytes.clone();
@@ -480,7 +557,7 @@ impl ChangesBlock {
                     bytes,
                     parsed_extent: arena.extent(),
                 };
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -536,7 +613,7 @@ impl ChangesBlock {
 /// Ownership backing a [`BlockChangeRef`] or [`BlockOpRef`].
 ///
 /// Separating `Store` blocks from transient `Window` slices guarantees by type
-/// that a trimmed replay window can never be inserted into `SparseBlockCache`.
+/// that a trimmed replay window can never be inserted into `mem_parsed_kv`.
 #[derive(Clone, Debug)]
 pub(super) enum BlockOwner {
     Store(Arc<ChangesBlock>),

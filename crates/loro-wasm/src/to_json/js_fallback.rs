@@ -296,7 +296,7 @@ enum JsFrame {
 pub(super) struct JsValueSink {
     frames: Vec<JsFrame>,
     private: bool,
-    pub(super) root: JsValue,
+    root: JsValue,
     keys: KeyCache,
 }
 
@@ -316,6 +316,11 @@ impl JsValueSink {
             private: true,
             ..Self::new()
         }
+    }
+
+    #[inline]
+    pub(super) fn take_root(&mut self) -> JsValue {
+        std::mem::take(&mut self.root)
     }
 
     pub(super) fn attach(&mut self, val: JsValue) -> JsResult<()> {
@@ -406,16 +411,24 @@ pub(super) fn read_snapshot<'a>(
         }
         SnapshotValue::Overlay(id, shallow) => {
             // Only a full map with children needs an owned table to reproduce
-            // the rehash order of a deep read. Borrow all other decoded maps.
+            // the rehash order of a deep read. Borrow all other decoded maps,
+            // and rehash once here so the walker does not rescan `map_has_child`.
             if let ContainerShallowValue::SharedMap(map) = shallow {
-                if !super::map_needs_deep_rehash(
+                if super::map_needs_deep_rehash(
                     deep,
                     super::map_has_child(id, map.iter()),
                     map.len(),
                     map.capacity(),
                 ) {
-                    return Ok(ContainerData::Borrowed { id, shallow });
+                    let mut owned = map.clone();
+                    owned.reserve(1);
+                    return Ok(ContainerData::Owned {
+                        id: id.clone(),
+                        shallow: ContainerShallowValue::SharedMap(owned),
+                        deep_value_key_order: false,
+                    });
                 }
+                return Ok(ContainerData::Borrowed { id, shallow });
             }
             Ok(ContainerData::Owned {
                 id: id.clone(),
@@ -433,7 +446,11 @@ pub(super) fn read_snapshot<'a>(
 
 pub(super) enum SnapshotSource<'a> {
     Eager(&'a FxHashMap<ContainerID, SnapshotContainer>),
-    Lazy(&'a loro_internal::SnapshotReader, bool, usize),
+    Lazy {
+        reader: &'a loro_internal::SnapshotReader,
+        deep: bool,
+        visited: &'a mut usize,
+    },
     Cells(super::read_cache::CellWalk<'a>),
 }
 
@@ -451,8 +468,12 @@ impl<'a> SnapshotSource<'a> {
         let containers = match self {
             Self::Eager(containers) => containers,
             Self::Cells(cells) => return cells.visit(cref.into_owned(), sink),
-            Self::Lazy(reader, deep, visited) => {
-                *visited += 1;
+            Self::Lazy {
+                reader,
+                deep,
+                visited,
+            } => {
+                **visited += 1;
                 return read_snapshot(reader, cref.into_owned(), *deep, sink);
             }
         };
@@ -478,21 +499,22 @@ pub(super) fn materialize(
     let visited = containers.len();
     let mut sink = JsValueSink::new();
     roots.walk(&mut SnapshotSource::Eager(&containers), &mut sink)?;
-    Ok((sink.root, visited))
+    Ok((sink.take_root(), visited))
 }
 
 pub(super) fn walk_lazy_captured(
     reader: &loro_internal::SnapshotReader,
     roots: SnapshotRoots<'_>,
 ) -> JsResult<(JsValue, usize)> {
-    let mut source = SnapshotSource::Lazy(reader, roots.deep(), 0);
+    let mut visited = 0;
+    let mut source = SnapshotSource::Lazy {
+        reader,
+        deep: roots.deep(),
+        visited: &mut visited,
+    };
     let mut sink = JsValueSink::new();
     roots.walk(&mut source, &mut sink)?;
-    let visited = match source {
-        SnapshotSource::Lazy(_, _, v) => v,
-        _ => unreachable!(),
-    };
-    Ok((sink.root, visited))
+    Ok((sink.take_root(), visited))
 }
 
 pub(super) fn try_lazy(

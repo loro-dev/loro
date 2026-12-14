@@ -12,9 +12,8 @@ pub(crate) type EntryCheck = fn(&[u8], Option<u8>) -> loro_common::LoroResult<()
 
 /// Lightweight saved cursor for a consumer of [`ReadRevision`].
 ///
-/// Never retains the written key list, so keeping a cursor across reads neither
-/// leaks keys nor forces `Arc::make_mut` to clone `ReadRevision::keys` on the
-/// next write.
+/// Retaining a `ReadCursor` across reads never holds onto the mutated key
+/// list, so subsequent writes do not keep old keys alive or copy key history.
 #[derive(Clone, Debug)]
 pub struct ReadCursor {
     generation: std::sync::Arc<()>,
@@ -24,7 +23,7 @@ pub struct ReadCursor {
 /// A bounded list of keys written since a snapshot reader subscribed.
 /// Never holds values. A different generation (including an import, clone,
 /// or overflow) asks the consumer to rebuild all of its derived data.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
 pub struct ReadRevision {
     generation: std::sync::Arc<()>,
     position: usize,
@@ -32,7 +31,23 @@ pub struct ReadRevision {
 }
 
 impl ReadRevision {
-    /// Extract a compact cursor (16 bytes, zero retained keys) to store across reads.
+    fn new_empty() -> Self {
+        Self {
+            generation: std::sync::Arc::new(()),
+            position: 0,
+            keys: std::sync::Arc::new(Vec::new()),
+        }
+    }
+
+    fn snapshot(&self) -> Self {
+        Self {
+            generation: self.generation.clone(),
+            position: self.position,
+            keys: self.keys.clone(),
+        }
+    }
+
+    /// Extract a compact cursor with no retained keys to store across reads.
     pub fn cursor(&self) -> ReadCursor {
         ReadCursor {
             generation: self.generation.clone(),
@@ -151,6 +166,13 @@ impl MemKvStore {
     const MEM_ENTRY_OVERHEAD: usize = 64;
     const MAX_SS_TABLES: usize = 6;
     const MAX_SEALED_TABLES: usize = 32;
+    /// Minimum in-memory table size to lend unchanged ranges on segmented export.
+    const SEGMENTED_MEMORY_EXPORT_MIN_BYTES: usize = 8 * 1024 * 1024;
+    /// Rotate the read-epoch key list after a batch of keys while keeping the
+    /// same generation so small multi-read windows stay valid.
+    const READ_EPOCH_ROTATE_KEYS: usize = 512;
+    const READ_EPOCH_MAX_KEYS: usize = 16 * 1024;
+    const READ_EPOCH_MAX_KEY_LEN: usize = 128;
 
     pub fn new(config: MemKvConfig) -> Self {
         Self {
@@ -236,34 +258,40 @@ impl MemKvStore {
         self.maybe_compact_sstables();
     }
 
-    /// Compress recent history without a synchronous rewrite of older
-    /// payloads. When `writer` is provided on a store that does not yet have a
-    /// paged base, builds its first paged table once; subsequent seals reuse
-    /// unchanged blocks. For in-memory tables without a writer, stops adding
-    /// delta tables at `MAX_SEALED_TABLES` until the next explicit flush/export.
-    pub fn seal_buffer(&mut self, writer: Option<crate::SnapshotWriter>) {
+    /// Compress recent writes without a synchronous rewrite of older payloads.
+    /// For paged writable bases, incrementally checkpoints into the existing
+    /// base writer; for in-memory tables, appends a bounded delta table up to
+    /// `MAX_SEALED_TABLES` until the next explicit flush/export.
+    pub fn seal_buffer(&mut self) {
         if self.flush_paged() {
-            return;
-        }
-        if let Some(write) = writer {
-            if self.mem_table.is_empty() && self.ss_table.is_empty() {
-                return;
-            }
-            let mut builder = SsTableBuilder::new_segmented(
-                self.block_size,
-                self.compression_type,
-                self.should_encode_none,
-                None,
-            );
-            for (k, v) in self.merge_from(0) {
-                builder.add(k, v);
-            }
-            self.install_paged(builder, write);
             return;
         }
         if self.ss_table.len() < Self::MAX_SEALED_TABLES {
             self.flush_buffer();
         }
+    }
+
+    /// Ensure this store is backed by a paged external table. If a writable
+    /// paged base already exists, checkpoints into that existing writer;
+    /// otherwise merges all current entries once into a fresh paged table using
+    /// `writer`.
+    pub fn seal_to_paged(&mut self, writer: crate::SnapshotWriter) {
+        if self.flush_paged() {
+            return;
+        }
+        if self.mem_table.is_empty() && self.ss_table.is_empty() {
+            return;
+        }
+        let mut builder = SsTableBuilder::new_segmented(
+            self.block_size,
+            self.compression_type,
+            self.should_encode_none,
+            None,
+        );
+        for (k, v) in self.merge_from(0) {
+            builder.add(k, v);
+        }
+        self.install_paged(builder, writer);
     }
 
     /// Keep only the index resident for a writable, paged base. Reading
@@ -272,8 +300,8 @@ impl MemKvStore {
         let Some(source) = self
             .ss_table
             .first()
-            .filter(|table| table.is_external())
-            .and_then(SsTable::export_source)
+            .and_then(SsTable::external_source)
+            .cloned()
         else {
             return false;
         };
@@ -428,11 +456,11 @@ impl MemKvStore {
     }
 
     pub fn read_epoch(&mut self) -> ReadRevision {
-        let current = self.read_epoch.get_or_insert_with(Default::default);
-        let out = current.clone();
+        let current = self.read_epoch.get_or_insert_with(ReadRevision::new_empty);
+        let out = current.snapshot();
         // Preserve a small multi-read window, but handle a whole batch of
         // cold state evictions without invalidating every snapshot link.
-        if current.keys.len() >= 512 {
+        if current.keys.len() >= Self::READ_EPOCH_ROTATE_KEYS {
             current.keys = Default::default();
         }
         out
@@ -443,9 +471,9 @@ impl MemKvStore {
             return;
         };
         if std::sync::Arc::strong_count(&revision.generation) == 1
-            || revision.keys.len() >= 16 * 1024
+            || revision.keys.len() >= Self::READ_EPOCH_MAX_KEYS
             || revision.position == usize::MAX
-            || key.len() > 128
+            || key.len() > Self::READ_EPOCH_MAX_KEY_LEN
         {
             self.read_epoch = None;
         } else {
@@ -727,14 +755,13 @@ impl MemKvStore {
             return Ok(());
         }
 
-        let ss_table = SsTable::import_all_with(
-            bytes,
-            validate,
-            validate,
-            self.block_cache.clone(),
-            self.entry_check,
-        )
-        .map_err(|e| e.to_string())?;
+        let validation = if validate {
+            crate::sstable::BlockValidation::Full(self.entry_check)
+        } else {
+            crate::sstable::BlockValidation::None
+        };
+        let ss_table = SsTable::import_all_with(bytes, validation, self.block_cache.clone())
+            .map_err(|e| e.to_string())?;
         self.read_epoch.take();
         self.ss_table.push(ss_table);
         Ok(())
@@ -766,7 +793,8 @@ impl MemKvStore {
             return self
                 .ss_table
                 .first()
-                .and_then(SsTable::export_source)
+                .and_then(SsTable::external_source)
+                .cloned()
                 .into_iter()
                 .collect();
         }
@@ -776,7 +804,7 @@ impl MemKvStore {
             .ss_table
             .first()
             .filter(|table| table.is_external() || self.ss_table.len() == 1)
-            .and_then(SsTable::export_source)
+            .and_then(|table| table.segmented_source(Self::SEGMENTED_MEMORY_EXPORT_MIN_BYTES))
         else {
             return vec![self.export_all().into()];
         };
@@ -790,7 +818,7 @@ impl MemKvStore {
 
     fn seal_after_export(&mut self) {
         if self.mem_table_bytes > 1024 * 1024 {
-            self.seal_buffer(None);
+            self.seal_buffer();
         }
     }
 
@@ -1423,7 +1451,7 @@ mod tests {
         let mut store = MemKvConfig::default().build();
         store.set(b"removed", Bytes::from_static(b"old"));
         store.set(b"retained", Bytes::from_static(b"first"));
-        store.seal_buffer(None);
+        store.seal_buffer();
         let base_size = store.ss_table[0].data_size();
         store.remove(b"removed");
         for i in 1..=MemKvStore::MAX_SEALED_TABLES {
@@ -1432,7 +1460,7 @@ mod tests {
                 format!("key-{i}").as_bytes(),
                 Bytes::from(vec![i as u8; 4097]),
             );
-            store.seal_buffer(None);
+            store.seal_buffer();
             assert_eq!(store.ss_table[0].data_size(), base_size);
         }
         // The last update is still in the memtable. A normal flush must

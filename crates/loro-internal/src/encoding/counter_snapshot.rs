@@ -82,7 +82,7 @@ pub(super) fn encode_live<T: super::fast_snapshot::SnapshotOutput>(
 ) -> Result<Snapshot<T>, LoroEncodeError> {
     let mut records = None;
     let copy = prepare_section(state, false, &mut records)?;
-    let state_bytes = T::encode_state(copy.as_ref().unwrap_or(state));
+    let state_bytes = copy.as_ref().unwrap_or(state).export_with(T::encode_kv);
     drop(copy);
     let oplog_bytes = match records {
         Some(records) => T::encode_kv(History::Live(log).with_records(records)?.as_mut()),

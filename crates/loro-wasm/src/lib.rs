@@ -60,13 +60,7 @@ macro_rules! impl_wasm_container_common {
     ) => {
         impl $ty {
             pub(crate) fn from_handler(handler: $handler) -> Self {
-                Self {
-                    handler,
-                    $(
-                        $(let _ = $rc;)?
-                        read_cache: Default::default(),
-                    )?
-                }
+                impl_wasm_container_common!(@init Self, handler $(, read_cache $(=> $rc)?)?)
             }
         }
 
@@ -114,6 +108,16 @@ macro_rules! impl_wasm_container_common {
 
         impl_wasm_container_common!(@subscribe $ty, $sub_mode);
         $( impl_wasm_container_common!(@extra $ty, $extra $(= $extra_ty)?); )*
+    };
+
+    (@init $ty:ident, $handler:ident, read_cache) => {
+        $ty {
+            handler: $handler,
+            read_cache: Default::default(),
+        }
+    };
+    (@init $ty:ident, $handler:ident) => {
+        $ty { handler: $handler }
     };
 
     (@subscribe $ty:ident, skip_ts) => {
@@ -1501,13 +1505,13 @@ delegate_wasm!(LoroDoc {
     /// Aggressively reclaim caches and demote cold container states, returning estimated freed bytes.
     #[wasm_bindgen(js_name = "reclaimMemory")]
     fn reclaim_memory(&self) -> f64 => {
-        self.forget_json();
+        self.read_cache.clear();
         self.doc.reclaim_memory() as f64
     };
     /// Reclaim memory and throw `MemoryLimitExceededError` if usage still exceeds `maxDocBytes`.
     #[wasm_bindgen(js_name = "tryReclaimToBudget")]
     fn try_reclaim_to_budget(&self) -> JsResult<JsDocMemoryStats> => {
-        self.forget_json();
+        self.read_cache.clear();
         Ok(doc_memory_stats_to_js(&self.doc.try_reclaim_to_budget()?)?.into())
     };
     /// Get the shallow json format of the document state.
@@ -1515,7 +1519,7 @@ delegate_wasm!(LoroDoc {
     fn get_shallow_value(&self) -> JsResult<JsLoroRootShallowValue> => Ok(JsValue::from(self.doc.get_value()).into());
     /// Get the json format of the entire document state.
     #[wasm_bindgen(js_name = "toJSON")]
-    fn to_json(&self) -> JsResult<JsValue> => self.read_json();
+    fn to_json(&self) -> JsResult<JsValue> => to_json::to_json_js_value(&self.doc, None, &self.read_cache);
     /// Debug the size of the history
     #[wasm_bindgen(js_name = "debugHistory")]
     fn debug_history(&self) => {
@@ -1567,14 +1571,6 @@ fn clear_empty_root_sub(slot: &Mutex<Option<RootEventSubState>>) {
 }
 
 impl LoroDoc {
-    fn read_json(&self) -> JsResult<JsValue> {
-        to_json::to_json_js_value(&self.doc, None, &self.read_cache)
-    }
-
-    fn forget_json(&self) {
-        self.read_cache.clear();
-    }
-
     fn from_inner(doc: LoroDocInner) -> Self {
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         doc.oplog().lock().set_history_writer(paged_snapshot::store);

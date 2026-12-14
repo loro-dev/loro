@@ -62,10 +62,12 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn is_empty(&self) -> bool;
     fn size(&self) -> usize;
     fn export_all(&mut self) -> Bytes;
+    #[doc(hidden)]
     fn export_segments(&mut self) -> Vec<SnapshotSlice> {
         vec![self.export_all().into()]
     }
     fn import_all(&mut self, bytes: Bytes) -> Result<(), String>;
+    #[doc(hidden)]
     fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
         self.import_all(bytes.load_all())
     }
@@ -76,6 +78,7 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn import_all_unchecked(&mut self, bytes: Bytes) -> Result<(), String> {
         self.import_all(bytes)
     }
+    #[doc(hidden)]
     fn read_epoch(&mut self) -> Option<ReadRevision> {
         None
     }
@@ -98,7 +101,11 @@ pub trait KvStore: std::fmt::Debug + Send + Sync {
     fn set_block_cache(&mut self, _cache: SharedBlockCache) {}
     fn flush(&mut self) {}
     /// Optionally compress pending writes without merging old tables.
-    fn seal_buffer(&mut self, _writer: Option<SnapshotWriter>) {}
+    #[doc(hidden)]
+    fn seal_buffer(&mut self) {}
+    /// Ensure this store is backed by a paged table using `writer`.
+    #[doc(hidden)]
+    fn seal_to_paged(&mut self, _writer: SnapshotWriter) {}
     /// The first failure to write spilled tables to disk since the previous call.
     /// Such tables stay in memory; only out-of-core backends report anything.
     fn take_spill_error(&mut self) -> Option<String> {
@@ -200,6 +207,10 @@ macro_rules! impl_kv_store_backend {
                 Box::new(self.empty_like())
             }
 
+            fn read_epoch(&mut self) -> Option<ReadRevision> {
+                Some(<$ty>::read_epoch(self))
+            }
+
             $($($extra)*)?
         }
     };
@@ -257,8 +268,12 @@ impl KvStore for SharedKvStore {
         self.0.lock().read_epoch()
     }
 
-    fn seal_buffer(&mut self, writer: Option<SnapshotWriter>) {
-        self.0.lock().seal_buffer(writer)
+    fn seal_buffer(&mut self) {
+        self.0.lock().seal_buffer()
+    }
+
+    fn seal_to_paged(&mut self, writer: SnapshotWriter) {
+        self.0.lock().seal_to_paged(writer)
     }
 }
 
@@ -282,23 +297,19 @@ impl_kv_store_backend!(MemKvStore, {
     fn export_segments(&mut self) -> Vec<SnapshotSlice> {
         MemKvStore::export_segments(self)
     }
-    fn read_epoch(&mut self) -> Option<ReadRevision> {
-        Some(MemKvStore::read_epoch(self))
-    }
     fn import_snapshot_slice(&mut self, bytes: SnapshotSlice) -> Result<(), String> {
         MemKvStore::import_snapshot_slice(self, bytes)
     }
-    fn seal_buffer(&mut self, writer: Option<SnapshotWriter>) {
-        MemKvStore::seal_buffer(self, writer);
+    fn seal_buffer(&mut self) {
+        MemKvStore::seal_buffer(self);
+    }
+    fn seal_to_paged(&mut self, writer: SnapshotWriter) {
+        MemKvStore::seal_to_paged(self, writer);
     }
 });
 
 #[cfg(not(target_arch = "wasm32"))]
 impl_kv_store_backend!(FileKvStore, {
-    fn read_epoch(&mut self) -> Option<ReadRevision> {
-        Some(FileKvStore::read_epoch(self))
-    }
-
     fn spilled_disk_bytes(&self) -> usize {
         self.spilled_disk_bytes()
     }

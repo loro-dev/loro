@@ -190,7 +190,10 @@ fn ordinary_export_preserves_warm_parsed_blocks_and_lazy_metadata() {
     let before = block_of(&store.get_change(id).unwrap()).clone();
     let first = store.encode_all(oplog.vv(), oplog.frontiers());
     let after = block_of(&store.get_change(id).unwrap()).clone();
-    assert!(matches!(after.storage, BlockStorage::FlushedParsed { .. }));
+    assert!(matches!(
+        after.storage(),
+        BlockStorage::FlushedParsed { .. }
+    ));
     let second = store.encode_all(oplog.vv(), oplog.frontiers());
     assert!(Arc::ptr_eq(
         &after,
@@ -222,7 +225,7 @@ fn pushing_to_full_flushed_block_keeps_it_flushed() {
         "rejected append on full flushed block must not strip wire bytes or dirty the block"
     );
     assert!(matches!(
-        tail.storage,
+        tail.storage(),
         BlockStorage::FlushedBytes(_) | BlockStorage::FlushedParsed { .. }
     ));
 }
@@ -284,14 +287,10 @@ fn identical_encoded_block_stays_lazy_and_dirty_cache_shadows_kv() {
     let mut dirty = block_of(&original).as_ref().clone();
     // Model an unflushed mutation. Its stale KV copy must not authorize a
     // shortcut, even if the imported bytes match that old copy exactly.
-    let mut changes = dirty.storage.try_changes().unwrap().clone();
+    let mut changes = dirty.storage().try_changes().unwrap().clone();
     changes[0].deps = Frontiers::from_id(ID::new(9, 0));
     *dirty.storage_mut() = BlockStorage::Dirty(Arc::new(changes));
-    store
-        .inner
-        .lock()
-        .mem_parsed_kv
-        .insert_dirty(id, Arc::new(dirty));
+    store.inner.lock().mem_parsed_kv.insert(id, Arc::new(dirty));
     assert!(!store.contains_encoded_block(id, &block_bytes));
     assert!(!store
         .decode_update_block(block_bytes, &source.oplog_vv())
@@ -459,8 +458,8 @@ fn rollback_drops_only_blocks_parsed_after_the_checkpoint() {
     let (store, end, _) = kv_only_store_and_next_change();
     let is_parsed = |id: ID| {
         let inner = store.inner.lock();
-        let (_, block) = inner.mem_parsed_kv.block_containing(id).unwrap();
-        matches!(block.storage, BlockStorage::FlushedParsed { .. })
+        let (_, block) = inner.block_containing(id).unwrap();
+        matches!(block.storage(), BlockStorage::FlushedParsed { .. })
     };
     let early = ID::new(1, 0);
     let late = ID::new(1, end - 1);
@@ -720,7 +719,7 @@ fn replay_window_detaches_insert_buffers_and_preserves_positions() {
     let mut block = store.get_block_that_contains(ID::new(1, 5)).unwrap();
     block.ensure_changes(&store.arena).unwrap();
     let i = block.get_change_index_by_counter(5).unwrap();
-    let original = block.storage.try_changes().unwrap()[i].clone();
+    let original = block.storage().try_changes().unwrap()[i].clone();
     let limit = std::mem::size_of::<Vec<Change>>() + 64 + ParsedBytesCache::change_bytes(&original);
     let shared = block.clone();
     assert!(extract_replay_window(&mut block, i, limit).is_none());
@@ -775,7 +774,7 @@ fn streamed_index_matches_history_order_and_keeps_only_resident_changes() {
     assert!(store.get_change(ID::new(3, 2)).is_some());
     let before = store.inner.lock().mem_parsed_kv.len();
     let mut indexed = Vec::new();
-    store.index_all_changes(&mut |c| indexed.push((c.id, c.ctr_end())));
+    store.visit_all_changes_cold(&mut |c| indexed.push((c.id, c.ctr_end())));
     assert_eq!(before, store.inner.lock().mem_parsed_kv.len());
     assert!(store.may_have_unparsed_bodies());
     let mut expected = Vec::new();
@@ -783,7 +782,7 @@ fn streamed_index_matches_history_order_and_keeps_only_resident_changes() {
     assert_eq!(indexed, expected);
     assert_eq!(indexed.len(), 25);
     truncate_block(store, ID::new(7, 3));
-    store.index_all_changes(&mut |_| {});
+    store.visit_all_changes_cold(&mut |_| {});
     assert_corrupt(store.corrupt_block_error());
 }
 
@@ -810,14 +809,14 @@ fn cold_spans_project_only_overlapping_ops_and_do_not_pin_history() {
     );
     assert_eq!(found.len(), 44);
     assert_eq!(store.inner.lock().mem_parsed_kv.len(), before);
-    assert_eq!(store.inner.lock().scans.as_ref().unwrap().spans.len(), 1);
+    assert_eq!(store.inner.lock().scans.as_ref().unwrap().span_count(), 1);
     assert_eq!(
         oplog
             .try_containers_in_spans(std::iter::once(span))
             .unwrap(),
         found
     );
-    assert_eq!(store.inner.lock().scans.as_ref().unwrap().spans.len(), 1);
+    assert_eq!(store.inner.lock().scans.as_ref().unwrap().span_count(), 1);
 
     for s in [
         IdSpan::new(1, 2000, 1000),
@@ -836,7 +835,7 @@ fn cold_spans_project_only_overlapping_ops_and_do_not_pin_history() {
         .unwrap();
     assert_eq!(extended.len(), 46);
     assert!(extended.is_superset(&found));
-    assert_eq!(store.inner.lock().scans.as_ref().unwrap().entries, 46);
+    assert_eq!(store.inner.lock().scans.as_ref().unwrap().entry_count(), 46);
     let suffix = store
         .collect_cold_span(IdSpan::new(1, 51, 512 * 48 + 8), &mut FxHashSet::default())
         .unwrap();
@@ -887,14 +886,14 @@ fn legacy_block_iteration_skips_only_the_broken_block() {
         }];
         truncate_block(&store, broken);
         let span = IdSpan::new(1, 0, end);
-        let blocks = store.iter_blocks(span);
+        let blocks = store.iter_blocks_inner(span, false).unwrap();
         assert_eq!(blocks.len(), ids.len() - 1, "position={position}");
         assert!(blocks
             .iter()
             .all(|(block, _, _)| block.counter_range.0 != broken.counter));
         assert_corrupt(store.corrupt_block_error());
         assert!(store.iter_changes(span).count() > 0);
-        assert_corrupt(store.try_iter_blocks(span));
+        assert_corrupt(store.iter_blocks_inner(span, true));
     }
 }
 

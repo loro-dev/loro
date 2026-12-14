@@ -58,7 +58,7 @@ enum Backing {
     Single(Arc<dyn SnapshotSource>),
     Segments {
         pieces: Arc<[Piece]>,
-        writer: Option<SnapshotWriter>,
+        writer: SnapshotWriter,
     },
 }
 
@@ -134,7 +134,7 @@ impl SnapshotSlice {
     pub(crate) fn writer(&self) -> Option<SnapshotWriter> {
         match &self.source {
             Backing::Single(s) => s.writer(),
-            Backing::Segments { writer, .. } => *writer,
+            Backing::Segments { writer, .. } => Some(*writer),
         }
     }
 
@@ -189,7 +189,7 @@ impl SnapshotSlice {
         Self {
             source: Backing::Segments {
                 pieces: pieces.into(),
-                writer: Some(write),
+                writer: write,
             },
             start: 0,
             len: offset,
@@ -232,20 +232,17 @@ impl SnapshotSlice {
         self.source.read_exact(self.start + offset, out);
     }
 
+    pub(crate) const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+
     pub fn load(&self, range: Range<usize>) -> Bytes {
-        let part = self.slice(range);
-        let mut out = vec![0; part.len()];
-        part.read_into(&mut out);
+        assert!(range.start <= range.end && range.end <= self.len);
+        let mut out = vec![0; range.len()];
+        self.read_exact(range.start, &mut out);
         Bytes::from(out)
     }
 
     pub fn load_all(&self) -> Bytes {
         self.load(0..self.len)
-    }
-
-    pub(crate) fn read_into(&self, out: &mut [u8]) {
-        assert_eq!(self.len, out.len());
-        self.source.read_exact(self.start, out);
     }
 
     /// Visit borrowed native bytes directly or read bounded chunks from the host.
@@ -254,7 +251,7 @@ impl SnapshotSlice {
             visit(data);
             return;
         }
-        let size = self.len.min(256 * 1024);
+        let size = self.len.min(Self::DEFAULT_CHUNK_SIZE);
         if scratch.len() < size {
             scratch.resize(size, 0);
         }
@@ -279,9 +276,27 @@ impl SnapshotSlice {
         u32::from_le_bytes(n)
     }
 
-    /// The same hash as on a contiguous byte slice, with bounded scratch space.
-    /// Contiguous sources hash directly without touching `scratch`.
-    pub fn checksum(&self, range: Range<usize>, seed: u32, scratch: &mut [u8]) -> u32 {
+    /// Compute XXH32 over `range`, hashing contiguous sources directly and
+    /// streaming non-contiguous sources through a bounded scratch buffer.
+    pub fn checksum(&self, range: Range<usize>, seed: u32) -> u32 {
+        assert!(range.start <= range.end && range.end <= self.len);
+        if let Some(data) = self.contiguous() {
+            return xxhash_rust::xxh32::xxh32(&data[range], seed);
+        }
+        if range.is_empty() {
+            return xxhash_rust::xxh32::xxh32(&[], seed);
+        }
+        let mut scratch = vec![0; range.len().min(Self::DEFAULT_CHUNK_SIZE)];
+        self.checksum_with_scratch(range, seed, &mut scratch)
+    }
+
+    /// Streaming XXH32 reusing a caller-owned scratch buffer.
+    pub(crate) fn checksum_with_scratch(
+        &self,
+        range: Range<usize>,
+        seed: u32,
+        scratch: &mut [u8],
+    ) -> u32 {
         assert!(range.start <= range.end && range.end <= self.len);
         if let Some(data) = self.contiguous() {
             return xxhash_rust::xxh32::xxh32(&data[range], seed);
@@ -351,10 +366,10 @@ mod tests {
         assert_eq!(collect(&loaded.export_segments()), data);
         loaded.set(b"b", Bytes::from_static(b"new"));
         loaded.remove(b"c");
-        loaded.seal_buffer(None);
+        loaded.seal_buffer();
         let snapshot = loaded.export_segments();
         loaded.remove(b"a");
-        loaded.seal_buffer(None);
+        loaded.seal_buffer();
         loaded.set(b"b", Bytes::from_static(b"later"));
         let mut before = store();
         before.import_all(collect(&snapshot)).unwrap();
@@ -396,16 +411,16 @@ mod tests {
         live.flush();
         live.remove(b"b");
         live.set(b"a", Bytes::from_static(b"new"));
-        live.seal_buffer(None);
+        live.seal_buffer();
         live.set(b"d", Bytes::from(vec![7; 512 * 1024]));
-        live.seal_buffer(Some(|s| Arc::new(Writable(Bytes::copy_from_slice(s)))));
+        live.seal_to_paged(|s| Arc::new(Writable(Bytes::copy_from_slice(s))));
         assert_eq!(live.ss_table_count(), 1);
         let prior = live.export_segments();
         assert_eq!(prior.len(), 1);
         assert!(prior[0].writer().is_some());
         live.remove(b"d");
         live.set(b"a", Bytes::from_static(b"last"));
-        live.seal_buffer(None);
+        live.seal_buffer();
         assert_eq!(live.get(b"a").as_deref(), Some(&b"last"[..]));
         assert_eq!(live.get(b"d"), None);
         let mut old = store();
@@ -478,7 +493,7 @@ mod tests {
             loaded.set(b"b", data.clone());
             loaded.set(b"d", Bytes::from(vec![x]));
             if x % 2 == 0 {
-                loaded.seal_buffer(None);
+                loaded.seal_buffer();
             } else {
                 loaded.flush();
             }
@@ -486,14 +501,14 @@ mod tests {
             assert_eq!(loaded.get(b"b"), Some(data));
             let snapshot = loaded.export_segments();
             assert_eq!(snapshot.len(), 1);
-            let Backing::Segments { pieces, writer } = &snapshot[0].source else {
+            let Backing::Segments { pieces, .. } = &snapshot[0].source else {
                 panic!("expected paged bytes")
             };
             assert!(
                 pieces.len() <= 5,
                 "replaced block ranges must not accumulate"
             );
-            assert!(writer.is_some());
+            assert!(snapshot[0].writer().is_some());
             assert!(pieces.iter().all(|p| p.source.writer().is_some()));
             if x == 3 {
                 held = Some(snapshot);
@@ -515,7 +530,11 @@ mod tests {
         let tail = snapshot.slice(3..snapshot.len() - 2);
         assert_eq!(tail.load_all(), whole.slice(3..whole.len() - 2));
         assert_eq!(
-            tail.checksum(0..tail.len(), 17, &mut [0u8; 97]),
+            tail.checksum_with_scratch(0..tail.len(), 17, &mut [0u8; 97]),
+            xxhash_rust::xxh32::xxh32(&whole[3..whole.len() - 2], 17)
+        );
+        assert_eq!(
+            tail.checksum(0..tail.len(), 17),
             xxhash_rust::xxh32::xxh32(&whole[3..whole.len() - 2], 17)
         );
         let mut reopened = store();

@@ -9,7 +9,7 @@ use loro_common::LoroResult;
 use once_cell::sync::OnceCell;
 
 use crate::{
-    compress::{compress, decompress_slice, decompress_with_limit, CompressionType},
+    compress::{decompress_slice, decompress_with_limit, CompressionType},
     sstable::{get_common_prefix_len_and_strip, SIZE_OF_U32, XXH_SEED},
 };
 
@@ -40,10 +40,10 @@ fn compress_and_append_checksum(
     fallback_cov: &'static str,
 ) -> CompressionType {
     let origin_len = w.len();
-    compress(w, raw, compression_type);
+    crate::compress::compress_with_trailer_cap(w, raw, compression_type, SIZE_OF_U32);
     if !compression_type.is_none() && w.len() - origin_len > raw.len() {
         w.truncate(origin_len);
-        compress(w, raw, CompressionType::None);
+        crate::compress::compress_with_trailer_cap(w, raw, CompressionType::None, SIZE_OF_U32);
         ensure_cov::notify_cov(fallback_cov);
         compression_type = CompressionType::None;
     }
@@ -470,6 +470,11 @@ impl BlockBuilder {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_large_value(block_size: usize, value_len: usize) -> bool {
+        value_len > block_size || value_len > MAX_NORMAL_BLOCK_DATA_LEN
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.is_large && self.offsets.is_empty()
     }
@@ -492,7 +497,7 @@ impl BlockBuilder {
 
         debug_assert!(!key.is_empty(), "key cannot be empty");
         if self.first_key.is_empty() {
-            if value.len() > self.block_size || value.len() > MAX_NORMAL_BLOCK_DATA_LEN {
+            if Self::is_large_value(self.block_size, value.len()) {
                 self.data.extend_from_slice(value);
                 self.is_large = true;
                 self.first_key = Bytes::copy_from_slice(key);
@@ -862,7 +867,7 @@ mod tests {
 
     fn lz4(data: &[u8]) -> Bytes {
         let mut out = Vec::new();
-        compress(&mut out, data, CompressionType::LZ4);
+        crate::compress::compress(&mut out, data, CompressionType::LZ4);
         out.into()
     }
 

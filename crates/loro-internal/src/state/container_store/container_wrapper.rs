@@ -369,7 +369,7 @@ impl ContainerWrapper {
         ctx: ContainerCreationContext,
     ) -> &mut State {
         self.decode_state(idx, ctx).unwrap();
-        self.set_flushed(false);
+        self.sync_state = SyncState::Dirty;
         self.state_referenced = true;
         match &mut self.data {
             ContainerData::State(state) => state,
@@ -1047,24 +1047,25 @@ impl ContainerWrapper {
         matches!(self.sync_state, SyncState::Flushed)
     }
 
-    pub(crate) fn set_flushed(&mut self, flushed: bool) {
-        self.sync_state = if flushed {
-            SyncState::Flushed
-        } else {
-            SyncState::Dirty
-        };
+    pub(super) fn mark_flushed(&mut self) {
+        self.sync_state = SyncState::Flushed;
     }
 
-    pub(super) fn read_stamp(&mut self, current: &std::sync::Arc<()>) -> std::sync::Arc<()> {
+    /// Return the read stamp for a dirty wrapper (assigning `current` on first
+    /// observation), or `None` if the wrapper is already flushed.
+    pub(super) fn dirty_read_stamp(
+        &mut self,
+        current: Option<&std::sync::Arc<()>>,
+    ) -> Option<Option<std::sync::Arc<()>>> {
         match &self.sync_state {
-            SyncState::DirtyStamped(stamp) => stamp.clone(),
+            SyncState::Flushed => None,
+            SyncState::DirtyStamped(stamp) => Some(current.map(|_| stamp.clone())),
             SyncState::Dirty => {
-                self.sync_state = SyncState::DirtyStamped(current.clone());
-                current.clone()
-            }
-            SyncState::Flushed => {
-                debug_assert!(false, "read_stamp requested on a flushed ContainerWrapper");
-                current.clone()
+                let assigned = current.cloned();
+                if let Some(s) = &assigned {
+                    self.sync_state = SyncState::DirtyStamped(s.clone());
+                }
+                Some(assigned)
             }
         }
     }

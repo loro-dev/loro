@@ -109,3 +109,32 @@ pub enum PosType {
     /// The index is based on the entity index.
     Entity,
 }
+
+impl PosType {
+    #[inline]
+    pub(crate) fn normalize(self) -> Self {
+        match self {
+            Self::Event if cfg!(feature = "wasm") => Self::Utf16,
+            Self::Event => Self::Unicode,
+            other => other,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_event(self) -> bool {
+        self.normalize() == Self::Event.normalize()
+    }
+
+    #[track_caller]
+    pub(crate) fn boundary_error(self, pos: usize) -> loro_common::LoroError {
+        match self.normalize() {
+            Self::Bytes => loro_common::LoroError::UTF8InUnicodeCodePoint { pos },
+            Self::Utf16 => loro_common::LoroError::UTF16InUnicodeCodePoint { pos },
+            _ => {
+                let loc = std::panic::Location::caller();
+                let info = crate::utils::source_position_info!(loc.file(), loc.line());
+                loro_common::LoroError::OutOfBound { pos, len: 0, info }
+            }
+        }
+    }
+}

@@ -46,7 +46,46 @@ enum TextStorage {
     Rich(InnerState),
 }
 
+enum StorageMut<'a> {
+    Packed(&'a mut PackedText),
+    Rich(&'a mut InnerState),
+}
+
 impl TextStorage {
+    /// Materialize `Loader` into `Packed` (for plain text within `u16` source
+    /// limits) or `Rich` (for styled text or >65,535 distinct sources).
+    fn materialize_mut(&mut self) -> StorageMut<'_> {
+        if let Self::Loader(loader) = self {
+            if !loader.has_style_anchors() {
+                let mut p = crate::container::richtext::packed::PackedBuilder::default();
+                let mut ok = true;
+                for x in &loader.elements {
+                    let RichtextStateChunk::Text(t) = x else {
+                        unreachable!()
+                    };
+                    if !p.push(t.as_str(), t.unicode_len() as usize, t.id_full()) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    *self = Self::Packed(Box::new(p.finish()));
+                } else {
+                    let rich = InnerState::from(std::mem::take(loader));
+                    *self = Self::Rich(rich);
+                }
+            } else {
+                let rich = InnerState::from(std::mem::take(loader));
+                *self = Self::Rich(rich);
+            }
+        }
+        match self {
+            Self::Packed(p) => StorageMut::Packed(p),
+            Self::Rich(d) => StorageMut::Rich(d),
+            Self::Loader(_) => unreachable!(),
+        }
+    }
+
     fn get_mut(&mut self) -> &mut InnerState {
         let dst = match self {
             Self::Rich(d) => return d,
@@ -59,6 +98,15 @@ impl TextStorage {
         };
         dst
     }
+}
+
+macro_rules! dispatch_storage {
+    ($self:expr, |$s:ident| $body:expr) => {
+        match $self.state.materialize_mut() {
+            StorageMut::Packed($s) => $body,
+            StorageMut::Rich($s) => $body,
+        }
+    };
 }
 #[derive(Debug, Clone)]
 pub struct RichtextState {
@@ -102,9 +150,7 @@ impl RichtextState {
         !matches!(self.state, TextStorage::Loader(_))
     }
 
-    /// Get the text content of the richtext
-    ///
-    /// This uses `mut` because we may need to build the state from snapshot
+    /// Get the plain text content without materializing a lazy snapshot loader.
     #[inline]
     pub fn to_string_mut(&mut self) -> String {
         match &self.state {
@@ -433,61 +479,12 @@ impl RichtextState {
     fn try_apply_packed(
         &mut self,
         richtext: &DeltaRope<RichtextStateChunk, ()>,
-        mut out: Option<&mut TextDiff>,
+        out: Option<&mut TextDiff>,
     ) -> bool {
-        let Some(p) = self.try_packed() else {
-            return false;
-        };
-        // Do not change text until all insertions can use the compact tree.
-        if !richtext.iter().all(|item| match item {
-            loro_delta::DeltaItem::Retain { .. } => true,
-            loro_delta::DeltaItem::Replace { value, .. } => match value {
-                RichtextStateChunk::Text(t) => t.unicode_len() == 0 || p.register(t.id_full()),
-                _ => false,
-            },
-        }) {
-            return false;
+        match self.state.materialize_mut() {
+            StorageMut::Packed(p) => p.try_apply_delta(richtext, out),
+            StorageMut::Rich(_) => false,
         }
-
-        let (mut at, mut event) = (0, 0);
-        for e in richtext.iter() {
-            match e {
-                loro_delta::DeltaItem::Retain { len, .. } => at += len,
-                loro_delta::DeltaItem::Replace { value, delete, .. } => {
-                    let RichtextStateChunk::Text(t) = value else {
-                        unreachable!()
-                    };
-                    let n = t.unicode_len() as usize;
-                    if let Some(ans) = out.as_deref_mut() {
-                        if n == 0 && *delete == 0 {
-                            continue;
-                        }
-                        let start = p.entity_index_to_event_index(at);
-                        if start > event {
-                            ans.push_retain(start - event, Default::default());
-                        }
-                        if *delete != 0 {
-                            ans.push_delete(p.entity_index_to_event_index(at + delete) - start);
-                        }
-                        if n > 0 {
-                            ans.push_insert(
-                                StringSlice::from(t.bytes().clone()),
-                                Default::default(),
-                            );
-                        }
-                        event = start + t.event_len() as usize;
-                    }
-                    if *delete != 0 {
-                        p.delete(at, *delete);
-                    }
-                    if n > 0 {
-                        assert!(p.insert(at, t.as_str(), n, t.id_full()));
-                        at += n;
-                    }
-                }
-            }
-        }
-        true
     }
 
     fn apply_delta_incremental(
@@ -1154,27 +1151,9 @@ impl RichtextState {
 
     #[inline]
     fn try_packed(&mut self) -> Option<&mut PackedText> {
-        if let TextStorage::Loader(loader) = &mut self.state {
-            if !loader.has_style_anchors() {
-                let mut p = crate::container::richtext::packed::PackedBuilder::default();
-                for x in &loader.elements {
-                    let RichtextStateChunk::Text(t) = x else {
-                        unreachable!()
-                    };
-                    if !p.push(t.as_str(), t.unicode_len() as usize, t.id_full()) {
-                        // Source table exhausted (>65,535 distinct sources): promote to
-                        // `Rich` once so future calls don't repeat this O(N) scan.
-                        let rich = InnerState::from(std::mem::take(loader));
-                        self.state = TextStorage::Rich(rich);
-                        return None;
-                    }
-                }
-                self.state = TextStorage::Packed(Box::new(p.finish()));
-            }
-        }
-        match &mut self.state {
-            TextStorage::Packed(p) => Some(p),
-            _ => None,
+        match self.state.materialize_mut() {
+            StorageMut::Packed(p) => Some(p),
+            StorageMut::Rich(_) => None,
         }
     }
 
@@ -1187,59 +1166,35 @@ impl RichtextState {
 
     #[inline]
     pub(crate) fn len(&mut self, ty: PosType) -> usize {
-        if let Some(p) = self.try_packed() {
-            return p.len(ty);
-        }
-        self.state.get_mut().len(ty)
+        dispatch_storage!(self, |s| s.len(ty))
     }
 
     pub(crate) fn validate_boundary(&mut self, pos: usize, ty: PosType) -> LoroResult<()> {
-        if let Some(p) = self.try_packed() {
-            return p.validate_boundary(pos, ty);
-        }
-        self.state.get_mut().validate_boundary(pos, ty)
+        dispatch_storage!(self, |s| s.validate_boundary(pos, ty))
     }
 
     pub(crate) fn text_spans(&mut self) -> (String, Vec<usize>) {
-        if let Some(p) = self.try_packed() {
-            return p.text_spans();
-        }
-        self.state.get_mut().text_spans()
+        dispatch_storage!(self, |s| s.text_spans())
     }
 
     pub(crate) fn index_to_event_index(&mut self, pos: usize, ty: PosType) -> usize {
-        if let Some(p) = self.try_packed() {
-            return p.index_to_event_index(pos, ty);
-        }
-        self.state.get_mut().index_to_event_index(pos, ty)
+        dispatch_storage!(self, |s| s.index_to_event_index(pos, ty))
     }
 
     pub(crate) fn event_index_to_index(&mut self, pos: usize, ty: PosType) -> usize {
-        if let Some(p) = self.try_packed() {
-            return p.event_index_to_index(pos, ty);
-        }
-        self.state.get_mut().event_index_to_index(pos, ty)
+        dispatch_storage!(self, |s| s.event_index_to_index(pos, ty))
     }
 
     pub(crate) fn event_index_to_unicode_index(&mut self, pos: usize) -> usize {
-        if let Some(p) = self.try_packed() {
-            return p.event_index_to_unicode_index(pos);
-        }
-        self.state.get_mut().event_index_to_unicode_index(pos)
+        dispatch_storage!(self, |s| s.event_index_to_unicode_index(pos))
     }
 
     pub(crate) fn entity_index_to_event_index(&mut self, pos: usize) -> usize {
-        if let Some(p) = self.try_packed() {
-            return p.entity_index_to_event_index(pos);
-        }
-        self.state.get_mut().entity_index_to_event_index(pos)
+        dispatch_storage!(self, |s| s.entity_index_to_event_index(pos))
     }
 
     pub(crate) fn get_char_by_event_index(&mut self, pos: usize) -> Result<char, ()> {
-        if let Some(p) = self.try_packed() {
-            return p.get_char_by_event_index(pos);
-        }
-        self.state.get_mut().get_char_by_event_index(pos)
+        dispatch_storage!(self, |s| s.get_char_by_event_index(pos))
     }
 
     pub(crate) fn get_text_slice_by_event_index(
@@ -1247,12 +1202,7 @@ impl RichtextState {
         start: usize,
         len: usize,
     ) -> LoroResult<String> {
-        if let Some(p) = self.try_packed() {
-            return p.get_text_slice_by_event_index(start, len);
-        }
-        self.state
-            .get_mut()
-            .get_text_slice_by_event_index(start, len)
+        dispatch_storage!(self, |s| s.get_text_slice_by_event_index(start, len))
     }
 
     pub(crate) fn slice_delta(
@@ -1261,10 +1211,7 @@ impl RichtextState {
         end: usize,
         ty: PosType,
     ) -> LoroResult<Vec<(String, StyleMeta)>> {
-        if let Some(p) = self.try_packed() {
-            return p.slice_delta(start, end, ty);
-        }
-        self.state.get_mut().slice_delta(start, end, ty)
+        dispatch_storage!(self, |s| s.slice_delta(start, end, ty))
     }
 
     pub(crate) fn get_stable_position_at_event_index(
@@ -1272,86 +1219,65 @@ impl RichtextState {
         index: usize,
         ty: PosType,
     ) -> Option<ID> {
-        if let Some(p) = self.try_packed() {
-            return p.get_stable_position_at_event_index(index, ty);
-        }
-        self.state
-            .get_mut()
-            .get_stable_position_at_event_index(index, ty)
+        dispatch_storage!(self, |s| s.get_stable_position_at_event_index(index, ty))
     }
 
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn to_text_delta(&mut self) -> Vec<crate::handler::TextDelta> {
-        if let Some(p) = self.try_packed() {
-            return p.to_text_delta();
-        }
-        self.state.get_mut().to_text_delta()
+        dispatch_storage!(self, |s| s.to_text_delta())
     }
 
     /// Resolve entity/event coordinates and active styles for a local text insert
-    /// without materializing `Packed` storage on unstyled inserts.
+    /// without materializing `Packed` storage.
     pub(crate) fn prepare_insert(
         &mut self,
         pos: usize,
         pos_type: PosType,
-        has_attr: bool,
     ) -> LoroResult<(usize, usize, StyleMeta)> {
-        if !has_attr {
-            if let Some(p) = self.try_packed() {
+        match self.state.materialize_mut() {
+            StorageMut::Packed(p) => {
                 let n = p.len(pos_type);
                 if pos > n {
-                    return Err(loro_common::LoroError::OutOfBound {
-                        pos,
-                        len: n,
-                        info: format!("Position: {pos}, Len: {n}").into_boxed_str(),
-                    });
+                    return Err(text_out_of_bound(pos, n));
                 }
                 let (entity, event) = p
                     .edit_position(pos, pos_type)
-                    .ok_or_else(|| text_boundary_error(pos, pos_type))?;
-                return Ok((entity, event, StyleMeta::default()));
+                    .ok_or_else(|| pos_type.boundary_error(pos))?;
+                Ok((entity, event, StyleMeta::default()))
+            }
+            StorageMut::Rich(rt) => {
+                let len = rt.len(pos_type);
+                if pos > len {
+                    return Err(text_out_of_bound(pos, len));
+                }
+                rt.validate_boundary(pos, pos_type)?;
+                if !rt.has_style_anchors() && pos_type.is_event() {
+                    if rt.len_event() == rt.len_unicode() {
+                        return Ok((pos, pos, StyleMeta::default()));
+                    }
+                    let (entity_index, _) = rt
+                        .get_entity_index_for_text_insert(pos, pos_type)
+                        .map_err(|_| pos_type.boundary_error(pos))?;
+                    return Ok((entity_index, pos, StyleMeta::default()));
+                }
+                let (entity_index, cursor) = rt
+                    .get_entity_index_for_text_insert(pos, pos_type)
+                    .map_err(|_| pos_type.boundary_error(pos))?;
+                let event_index = if let Some(cursor) = cursor {
+                    if pos_type == PosType::Event {
+                        debug_assert_eq!(rt.cursor_to_event_index_cached(cursor), pos);
+                        pos
+                    } else {
+                        rt.cursor_to_event_index_cached(cursor)
+                    }
+                } else {
+                    assert_eq!(entity_index, 0);
+                    0
+                };
+                let styles = rt.get_styles_at_entity_index_for_insert(entity_index);
+                Ok((entity_index, event_index, styles))
             }
         }
-        let rt = self.state.get_mut();
-        if pos_type != PosType::Entity {
-            let len = rt.len(pos_type);
-            if pos > len {
-                return Err(loro_common::LoroError::OutOfBound {
-                    pos,
-                    len,
-                    info: format!("Position: {pos}, Len: {len}").into_boxed_str(),
-                });
-            }
-        }
-        rt.validate_boundary(pos, pos_type)?;
-        let is_event = pos_type == PosType::Event
-            || (cfg!(feature = "wasm") && pos_type == PosType::Utf16)
-            || (!cfg!(feature = "wasm") && pos_type == PosType::Unicode);
-        if !has_attr && !rt.has_style_anchors() && is_event {
-            if rt.len_event() == rt.len_unicode() {
-                return Ok((pos, pos, StyleMeta::default()));
-            }
-            let (entity_index, _) = rt
-                .get_entity_index_for_text_insert(pos, pos_type)
-                .map_err(|_| loro_common::LoroError::UTF16InUnicodeCodePoint { pos })?;
-            return Ok((entity_index, pos, StyleMeta::default()));
-        }
-        let (entity_index, cursor) = rt
-            .get_entity_index_for_text_insert(pos, pos_type)
-            .map_err(|_| text_boundary_error(pos, pos_type))?;
-        let event_index = if let Some(cursor) = cursor {
-            if pos_type == PosType::Event {
-                debug_assert_eq!(rt.cursor_to_event_index_cached(cursor), pos);
-                pos
-            } else {
-                rt.cursor_to_event_index_cached(cursor)
-            }
-        } else {
-            assert_eq!(entity_index, 0);
-            0
-        };
-        let styles = rt.get_styles_at_entity_index_for_insert(entity_index);
-        Ok((entity_index, event_index, styles))
     }
 
     /// Resolve event span and entity deletion ranges for a local text delete
@@ -1361,54 +1287,71 @@ impl RichtextState {
         pos: usize,
         len: usize,
         pos_type: PosType,
-        pre_validated: bool,
     ) -> LoroResult<(usize, usize, EntityRanges)> {
-        if let Some(p) = self.try_packed() {
-            let text_len = p.len(pos_type);
-            let end = pos
-                .checked_add(len)
-                .filter(|&e| e <= text_len)
-                .ok_or_else(|| loro_common::LoroError::OutOfBound {
-                    pos: pos.saturating_add(len),
-                    len: text_len,
-                    info: format!("Position: {}, Len: {}", pos.saturating_add(len), text_len)
-                        .into_boxed_str(),
-                })?;
-            let (a, start_event) = p
-                .edit_position(pos, pos_type)
-                .ok_or_else(|| text_boundary_error(pos, pos_type))?;
-            let (b, end_event) = p
-                .edit_position(end, pos_type)
-                .ok_or_else(|| text_boundary_error(end, pos_type))?;
-            return Ok((start_event, end_event - start_event, p.delete_ranges(a, b)));
+        match self.state.materialize_mut() {
+            StorageMut::Packed(p) => {
+                let text_len = p.len(pos_type);
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= text_len)
+                    .ok_or_else(|| text_out_of_bound(pos.saturating_add(len), text_len))?;
+                let (a, start_event) = p
+                    .edit_position(pos, pos_type)
+                    .ok_or_else(|| pos_type.boundary_error(pos))?;
+                let (b, end_event) = p
+                    .edit_position(end, pos_type)
+                    .ok_or_else(|| pos_type.boundary_error(end))?;
+                Ok((start_event, end_event - start_event, p.delete_ranges(a, b)))
+            }
+            StorageMut::Rich(rt) => {
+                let text_len = rt.len(pos_type);
+                let end = pos
+                    .checked_add(len)
+                    .filter(|&e| e <= text_len)
+                    .ok_or_else(|| text_out_of_bound(pos.saturating_add(len), text_len))?;
+                rt.validate_boundary(pos, pos_type)?;
+                rt.validate_boundary(end, pos_type)?;
+                let (event_pos, event_len) = if pos_type.is_event() {
+                    (pos, len)
+                } else {
+                    let event_pos = rt.index_to_event_index(pos, pos_type);
+                    let event_end = rt.index_to_event_index(end, pos_type);
+                    (event_pos, event_end - event_pos)
+                };
+                let ranges = rt.text_ranges_for_delete(event_pos, event_len)?;
+                Ok((event_pos, event_len, ranges))
+            }
         }
-        let rt = self.state.get_mut();
-        let text_len = rt.len(pos_type);
-        let end = pos
-            .checked_add(len)
-            .filter(|&e| e <= text_len)
-            .ok_or_else(|| loro_common::LoroError::OutOfBound {
-                pos: pos.saturating_add(len),
-                len: text_len,
-                info: format!("Position: {}, Len: {}", pos.saturating_add(len), text_len)
-                    .into_boxed_str(),
-            })?;
-        if !pre_validated {
-            rt.validate_boundary(pos, pos_type)?;
-            rt.validate_boundary(end, pos_type)?;
+    }
+
+    /// Validate and align a mark/unmark range without unpacking `Packed` storage
+    /// on a no-op unmark. Returns `None` when the mark is already applied or
+    /// the unmark targets an absent key.
+    pub(crate) fn prepare_mark(
+        &mut self,
+        key: &InternalString,
+        value: &LoroValue,
+        start: usize,
+        end: usize,
+        pos_type: PosType,
+        is_delete: bool,
+    ) -> LoroResult<Option<crate::handler::MarkRange>> {
+        if is_delete && !self.has_styles() {
+            let len = self.len(pos_type);
+            if end > len {
+                return Err(text_out_of_bound(end, len));
+            }
+            return Ok(None);
         }
-        let is_event = pos_type == PosType::Event
-            || (cfg!(feature = "wasm") && pos_type == PosType::Utf16)
-            || (!cfg!(feature = "wasm") && pos_type == PosType::Unicode);
-        let (event_pos, event_len) = if is_event {
-            (pos, len)
-        } else {
-            let event_pos = rt.index_to_event_index(pos, pos_type);
-            let event_end = rt.index_to_event_index(end, pos_type);
-            (event_pos, event_end - event_pos)
-        };
-        let ranges = rt.text_ranges_for_delete(event_pos, event_len)?;
-        Ok((event_pos, event_len, ranges))
+        crate::handler::prepare_mark_params(
+            self.state.get_mut(),
+            key,
+            value,
+            start,
+            end,
+            pos_type,
+            is_delete,
+        )
     }
 
     pub(crate) fn inner_mut(&mut self) -> &mut InnerState {
@@ -1416,10 +1359,11 @@ impl RichtextState {
     }
 }
 
-fn text_boundary_error(pos: usize, pos_type: PosType) -> loro_common::LoroError {
-    match pos_type {
-        PosType::Bytes => loro_common::LoroError::UTF8InUnicodeCodePoint { pos },
-        _ => loro_common::LoroError::UTF16InUnicodeCodePoint { pos },
+fn text_out_of_bound(pos: usize, len: usize) -> loro_common::LoroError {
+    loro_common::LoroError::OutOfBound {
+        pos,
+        len,
+        info: format!("Position: {pos}, Len: {len}").into_boxed_str(),
     }
 }
 
@@ -1824,18 +1768,22 @@ mod snapshot {
         Ok(Some((out, redacted)))
     }
 
+    const ENCODED_TEXT_FIELD_COUNT: usize = 3;
+    const ENCODED_SPAN_COL_COUNT: usize = 4;
+
     // Read all four columns in lockstep. With no marks, every row consumes
     // at least one scalar from the already decoded value. No row vector or
     // second copy of the whole string is needed.
     fn decode_plain(
         bytes: &[u8],
         text: &str,
+        total_scalars: usize,
         peers: &[PeerID],
     ) -> LoroResult<Option<super::PackedText>> {
         const CTX: &str = "Decode richtext state failed";
         let mut rest = bytes;
-        if take_postcard::<usize>(&mut rest, CTX)? != 3
-            || take_postcard::<usize>(&mut rest, CTX)? != 4
+        if take_postcard::<usize>(&mut rest, CTX)? != ENCODED_TEXT_FIELD_COUNT
+            || take_postcard::<usize>(&mut rest, CTX)? != ENCODED_SPAN_COL_COUNT
         {
             return Err(state_decode_error(format!("{CTX}: invalid column count")));
         }
@@ -1850,7 +1798,7 @@ mod snapshot {
 
         let mut packed = crate::container::richtext::packed::PackedBuilder::default();
         let mut left = text;
-        let mut remaining = super::snapshot_scalar_count(text);
+        let mut remaining = total_scalars;
         loop {
             match (
                 who.next().transpose()?,
@@ -1861,8 +1809,7 @@ mod snapshot {
                 (Some(peer), Some(ctr), Some(bias), Some(len)) => {
                     let id = decode_id_full(peers, peer, ctr, bias, CTX)?;
                     let n = validate_text_span_bounds(id, len, remaining, CTX)?;
-                    let (chunk, next) =
-                        crate::container::richtext::packed::split_at_chars(left, remaining, n);
+                    let (chunk, next) = crate::utils::utf16::split_at_chars(left, remaining, n);
                     if !packed.push(chunk, n, id) {
                         return Ok(None);
                     }
@@ -1916,8 +1863,8 @@ mod snapshot {
                 }
                 write_peer_table(peers.vec(), &mut w);
                 // Same layout as EncodedText::encode: three fields, four DeltaRle columns.
-                postcard::to_io(&3usize, &mut w).unwrap();
-                postcard::to_io(&4usize, &mut w).unwrap();
+                postcard::to_io(&ENCODED_TEXT_FIELD_COUNT, &mut w).unwrap();
+                postcard::to_io(&ENCODED_SPAN_COL_COUNT, &mut w).unwrap();
                 for col in cols {
                     let bytes = col.finish().unwrap();
                     postcard::to_io(&bytes.len(), &mut w).unwrap();
@@ -2014,7 +1961,8 @@ mod snapshot {
             let string = string
                 .into_string()
                 .map_err(|_| err("value is not a string"))?;
-            if let Some(p) = decode_plain(bytes, &string, &peers)? {
+            let total_scalars = super::snapshot_scalar_count(&string);
+            if let Some(p) = decode_plain(bytes, &string, total_scalars, &peers)? {
                 text.state = TextStorage::Packed(Box::new(p));
                 text.version_id = 1;
                 return Ok(text);
@@ -2029,7 +1977,7 @@ mod snapshot {
             let span_iter = iters.spans.into_iter();
             let mut mark_iter = iters.marks.into_iter();
             let mut id_to_style = FxHashMap::default();
-            let mut remaining_scalars = super::snapshot_scalar_count(&string);
+            let mut remaining_scalars = total_scalars;
             for span in span_iter {
                 let EncodedTextSpan {
                     peer_idx,
@@ -2070,11 +2018,8 @@ mod snapshot {
                     len => {
                         let n = validate_text_span_bounds(id_full, len, remaining_scalars, CTX)?;
                         let rest = &string[byte_offset..];
-                        let (part, _) = crate::container::richtext::packed::split_at_chars(
-                            rest,
-                            remaining_scalars,
-                            n,
-                        );
+                        let (part, _) =
+                            crate::utils::utf16::split_at_chars(rest, remaining_scalars, n);
                         remaining_scalars -= n;
                         let rel_end = part.len();
                         let new = bytes_slice.slice_clone(byte_offset..byte_offset + rel_end);
@@ -2150,7 +2095,10 @@ mod snapshot {
                 keys: vec![],
             };
             let original = columns.encode();
-            let packed = decode_plain(&original, &text, &[PEER]).unwrap().unwrap();
+            let total_scalars = super::super::snapshot_scalar_count(&text);
+            let packed = decode_plain(&original, &text, total_scalars, &[PEER])
+                .unwrap()
+                .unwrap();
             assert_eq!(packed.plain_string(), text);
             let mut rt = RichtextState::new(idx);
             rt.state = TextStorage::Packed(Box::new(packed));
@@ -2165,7 +2113,7 @@ mod snapshot {
             // streaming path. An unrecognized suffix uses the full decoder.
             for i in 0..original.len() {
                 let short = &original[..i];
-                assert!(match decode_plain(short, &text, &[PEER]) {
+                assert!(match decode_plain(short, &text, total_scalars, &[PEER]) {
                     Ok(None) => EncodedText::decode(short).is_err(),
                     Err(_) => true,
                     Ok(Some(_)) => false,
@@ -2189,9 +2137,9 @@ mod snapshot {
                     keys: vec![],
                 }
                 .encode();
-                assert!(decode_plain(&data, &text, &[PEER]).is_err());
+                assert!(decode_plain(&data, &text, total_scalars, &[PEER]).is_err());
             }
-            assert!(decode_plain(&original, &text, &[]).is_err());
+            assert!(decode_plain(&original, &text, total_scalars, &[]).is_err());
         }
 
         #[test]

@@ -71,7 +71,7 @@ over graceful degradation.
 - `src/oplog/` and `src/dag/`: change storage (`src/oplog/change_store/`),
   dependency ordering, pending changes, version vectors/frontiers, shallow
   roots, and history traversal. Read `src/oplog/AGENTS.md` before changing
-  `ChangeStore`, `SparseBlockCache`, `ReplayCache`, `SpanContainers`, or
+  `ChangeStore`, `ReplayCache`, `SpanContainers`, or
   `HistoryPackPolicy`. Frontiers and version vectors from callers:
   [../../context/version-input-contract.md](../../context/version-input-contract.md).
   `ChangeStore` is also read without the op log lock, so keep its lock order:

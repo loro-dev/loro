@@ -78,6 +78,7 @@ class TemporaryStorage {
     return bytes;
   }
   release({ off, block }) {
+    if (this.fd === null) return;
     const list = this._free.get(block);
     if (list) list.push(off);
     else this._free.set(block, [off]);

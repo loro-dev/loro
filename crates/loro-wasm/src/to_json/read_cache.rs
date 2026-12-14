@@ -185,19 +185,13 @@ impl Default for CachePolicy {
     }
 }
 
-pub(super) enum CacheReadOutcome<'a> {
-    /// Cache hit (or built & materialized via the private template graph).
+pub(super) enum CacheReadOutcome {
+    /// Satisfied from the private template cache (or its captured lazy walk).
     Hit(JsValue),
-    /// Cache is active and captured a `SnapshotReader`, but its KV backend
-    /// does not track read epochs; reuse `(reader, roots)` for a lazy walk.
-    FallbackLazy(SnapshotReader, SnapshotRoots<'a>),
-    /// Cache is active, but the document is below the snapshot-reader threshold
-    /// (or has too many dirty overlays) — skip `try_lazy` and go straight to
-    /// the budgeted JSON string path.
-    SmallDoc,
-    /// Cache is currently disabled or not yet qualified; caller should try
-    /// `try_lazy` first.
-    Bypassed,
+    /// Cache did not produce a value. `try_lazy` is `false` when the document
+    /// was already confirmed below the snapshot-reader threshold so the caller
+    /// can skip `try_lazy` and go directly to the budgeted JSON string path.
+    Miss { try_lazy: bool },
 }
 
 #[derive(Default)]
@@ -236,7 +230,7 @@ impl<'a> CacheLease<'a> {
     }
 
     fn commit(self, cache: Box<Cache>) {
-        if self.is_current() && self.owner.use_cache() {
+        if self.is_current() && self.owner.is_cache_eligible() {
             self.owner.data.set(Some(cache));
         }
     }
@@ -363,7 +357,7 @@ impl Links<PrivateLink> {
 struct Cache {
     epoch: ReadCursor,
     links: Links<PrivateLink>,
-    overrides: FxHashMap<ContainerID, (Arc<()>, bool)>,
+    overrides: FxHashMap<ContainerID, Arc<()>>,
     last_size: usize,
     reads: u8,
 }
@@ -386,7 +380,9 @@ impl ReadCache {
         }
     }
 
-    fn use_cache(&self) -> bool {
+    /// Pure eligibility check (no state mutation): returns whether the policy
+    /// allows caching and live heap stays below the cache headroom ceiling.
+    fn is_cache_eligible(&self) -> bool {
         match self.policy.get() {
             CachePolicy::ForcedOn => return true,
             CachePolicy::ForcedOff => return false,
@@ -400,11 +396,7 @@ impl ReadCache {
             .effective_high_watermark()
             .unwrap_or(u64::MAX)
             .min(64 * 1024 * 1024);
-        if live >= limit {
-            self.clear();
-            return false;
-        }
-        true
+        live < limit
     }
 
     pub(crate) fn clear(&self) {
@@ -424,13 +416,18 @@ impl ReadCache {
         }
     }
 
-    pub(super) fn read<'a>(
+    pub(super) fn read(
         &self,
         doc: &LoroDoc,
-        container: Option<&'a ContainerID>,
-    ) -> JsResult<CacheReadOutcome<'a>> {
-        if !self.use_cache() {
-            return Ok(CacheReadOutcome::Bypassed);
+        container: Option<&ContainerID>,
+    ) -> JsResult<CacheReadOutcome> {
+        if !self.is_cache_eligible() {
+            if matches!(self.policy.get(), CachePolicy::Auto { qualified: true }) {
+                // Memory headroom exceeded: drop any cached templates once here
+                // rather than mutating inside `is_cache_eligible()`.
+                self.clear();
+            }
+            return Ok(CacheReadOutcome::Miss { try_lazy: true });
         }
         let mut lease = CacheLease::checkout(self);
         // An unlinked override can become visible through an edited parent.
@@ -447,7 +444,7 @@ impl ReadCache {
                         cache
                             .overrides
                             .get(id)
-                            .is_some_and(|(old, _)| Arc::ptr_eq(old, stamp))
+                            .is_some_and(|old| Arc::ptr_eq(old, stamp))
                             && cache.links.contains(id)
                     },
                 },
@@ -455,10 +452,14 @@ impl ReadCache {
             None => SnapshotRoots::capture(doc, container, SnapshotRead::Cached),
         };
         let Some((reader, roots)) = captured? else {
-            return Ok(CacheReadOutcome::SmallDoc);
+            return Ok(CacheReadOutcome::Miss { try_lazy: false });
         };
         let Some(epoch) = reader.epoch() else {
-            return Ok(CacheReadOutcome::FallbackLazy(reader, roots));
+            // Backend lacks read epochs; reuse the captured `(reader, roots)`
+            // directly instead of leaking them back to `mod.rs`.
+            let (value, visited) = super::js_fallback::walk_lazy_captured(&reader, roots)?;
+            self.observe(visited);
+            return Ok(CacheReadOutcome::Hit(value));
         };
         // A checkpoint flushes dirty containers into KV. Refresh exactly
         // those keys, even if the wrappers have since been evicted.
@@ -541,28 +542,21 @@ impl Cache {
         // Dirty wrappers can live for many edits. Rebuild only those whose
         // state was borrowed mutably, replaced, or returned to cold storage.
         let mut dirty_ids = changed;
+        let mut next_overrides = FxHashMap::default();
         for (id, stamp) in reader.stamped_overrides() {
-            match self.overrides.get_mut(id) {
-                Some((prev, seen)) => {
-                    if !Arc::ptr_eq(prev, stamp) {
-                        *prev = stamp.clone();
-                        dirty_ids.push(id.clone());
-                    }
-                    *seen = true;
-                }
-                None => {
-                    self.overrides.insert(id.clone(), (stamp.clone(), true));
-                    dirty_ids.push(id.clone());
-                }
-            }
-        }
-        self.overrides.retain(|id, (_, seen)| {
-            if !std::mem::take(seen) {
+            let unchanged = self
+                .overrides
+                .remove(id)
+                .is_some_and(|prev| Arc::ptr_eq(&prev, stamp));
+            if !unchanged {
                 dirty_ids.push(id.clone());
-                return false;
             }
-            true
-        });
+            next_overrides.insert(id.clone(), stamp.clone());
+        }
+        // Any previously overridden container no longer in the dirty overlay
+        // returned to cold KV (or was evicted/flushed) and must be refreshed.
+        dirty_ids.extend(self.overrides.drain().map(|(id, _)| id));
+        self.overrides = next_overrides;
         let mut seen = loro_internal::FxHashSet::default();
         let mut pending: Vec<(ContainerID, PrivateLink)> = dirty_ids
             .into_iter()
@@ -582,7 +576,7 @@ impl Cache {
                 deep,
             });
             roots.walk(&mut src, &mut sink)?;
-            std::mem::take(&mut sink.root)
+            sink.take_root()
         };
         while let Some((id, link)) = pending.pop() {
             let mut src = SnapshotSource::Cells(CellWalk {
@@ -593,7 +587,7 @@ impl Cache {
                 deep,
             });
             walk_snapshot_container(&mut src, &mut sink, Cow::Borrowed(&id))?;
-            setLink(link.as_js(), std::mem::take(&mut sink.root))?;
+            setLink(link.as_js(), sink.take_root())?;
         }
         self.reads = self.reads.saturating_add(1);
         let mark = self.reads >= 64
@@ -653,24 +647,24 @@ mod tests {
     #[test]
     fn cache_policy_and_reentrant_lease_prevent_stale_clobber() {
         let rc = ReadCache::default();
-        assert!(!rc.use_cache());
+        assert!(!rc.is_cache_eligible());
         rc.observe(127);
-        assert!(!rc.use_cache());
+        assert!(!rc.is_cache_eligible());
         rc.observe(128);
-        assert!(rc.use_cache());
+        assert!(rc.is_cache_eligible());
         rc.clear();
-        assert!(!rc.use_cache());
+        assert!(!rc.is_cache_eligible());
 
         rc.set_enabled(true);
-        assert!(rc.use_cache());
+        assert!(rc.is_cache_eligible());
         // ForcedOn survives clear().
         rc.clear();
-        assert!(rc.use_cache());
+        assert!(rc.is_cache_eligible());
         rc.set_enabled(false);
-        assert!(!rc.use_cache());
+        assert!(!rc.is_cache_eligible());
         // ForcedOff ignores observe().
         rc.observe(1000);
-        assert!(!rc.use_cache());
+        assert!(!rc.is_cache_eligible());
 
         // Reentrant checkout invalidates outer lease so outer cannot clobber inner.
         rc.set_enabled(true);

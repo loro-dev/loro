@@ -298,16 +298,17 @@ common prefix or suffix can still be expensive. The line diff is unchanged.
   Sorting each map separately would still decode the same blocks repeatedly
   for interleaved writes to many small maps.
 - `ContainerHistoryCache` builds the map, movable-list and tree indexes
-  with `ChangeStore::index_all_changes`. It shares `visit_history_blocks`
+  with `ChangeStore::visit_all_changes_cold`. It shares `visit_history_blocks`
   with change counting. This scan merges cached and persisted entries in
   ID order, favoring resident changes. The callback runs under the external
   KV and inner locks and must never reenter the store. Temporary bodies do not
   prove that all arena registrations will survive rollback. Keep the
   global unverified-body flag conservative and record corrupt blocks.
-- `ChangeStore::try_iter_change_headers` and `collect_cold_span` and
-  `DiffCalculator::resolve_recent_map_imports` all stream cold history through
-  `visit_cold_span_blocks_locked` without pinning cold blocks in `mem_parsed_kv`.
-  Full history validates contiguity; shallow history allows an absent prefix.
+- `ChangeStore::try_iter_change_headers`, `collect_span_containers` (via
+  `collect_cold_span`), and `DiffCalculator::resolve_recent_map_imports` all
+  stream cold history through `visit_cold_span_blocks_locked` without pinning
+  cold blocks in `mem_parsed_kv`. Full history validates contiguity; shallow
+  history allows an absent prefix.
 - `ChangeStore::replay_reader` (`change_store/replay_cache.rs`) shares a 2 MiB
   estimated block budget across peers during checkout, replay of paged or
   large-map documents, and map winner lookups. The former full-block LRU could
@@ -322,7 +323,7 @@ common prefix or suffix can still be expensive. The line diff is unchanged.
   peer's block. A sequential run can therefore use whole blocks again.
   `extract_replay_window` keeps complete changes starting at the requested
   change as a `BlockOwner::Window(Arc<Vec<Change>>)` (never a `ChangesBlock`,
-  so a trimmed window can never re-enter `SparseBlockCache`). Seeking outside
+  so a trimmed window can never re-enter `mem_parsed_kv`). Seeking outside
   the window reloads the original block. Copy retained text and list slices
   out of the shared decode buffers so a tracker retaining one op cannot
   pin a full buffer for every window. Shared blocks remain intact.

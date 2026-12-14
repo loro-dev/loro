@@ -316,24 +316,6 @@ pub enum SnapshotRead<'a> {
     },
 }
 
-impl SnapshotRead<'_> {
-    pub(crate) fn uses_cache(&self) -> bool {
-        matches!(self, Self::Cached | Self::Incremental { .. })
-    }
-
-    pub(crate) fn threshold_bytes(&self) -> usize {
-        if self.uses_cache() {
-            256 * 1024
-        } else {
-            1024 * 1024
-        }
-    }
-
-    pub(crate) fn max_overlay(&self) -> Option<usize> {
-        matches!(self, Self::Container).then_some(8 * 1024)
-    }
-}
-
 impl std::fmt::Debug for SnapshotRead<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -375,8 +357,8 @@ impl std::fmt::Debug for SnapshotReader {
 }
 
 impl SnapshotReader {
-    pub fn epoch(&self) -> Option<crate::kv_store::ReadRevision> {
-        self.epoch.clone()
+    pub fn epoch(&self) -> Option<&crate::kv_store::ReadRevision> {
+        self.epoch.as_ref()
     }
     /// Each stamp remains identical only while the overlay is unmodified.
     pub fn stamped_overrides(&self) -> impl Iterator<Item = (&ContainerID, &Arc<()>)> {

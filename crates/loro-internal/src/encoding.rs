@@ -379,9 +379,10 @@ impl<'a> ParsedHeaderAndBody<'a> {
 }
 
 pub(crate) const XXH_SEED: u32 = u32::from_le_bytes(*b"LORO");
-pub(crate) const CHECKSUM_BODY_OFFSET: usize = 20;
+const FAST_CHECKSUM_RANGE: std::ops::Range<usize> = 16..20;
+const CHECKSUM_BODY_OFFSET: usize = 20;
 
-pub(crate) fn verify_fast_checksum(expected_checksum: &[u8; 16], actual: u32) -> LoroResult<()> {
+fn verify_fast_checksum(expected_checksum: &[u8; 16], actual: u32) -> LoroResult<()> {
     let expected = u32::from_le_bytes(expected_checksum[12..16].try_into().unwrap());
     if actual != expected {
         return Err(LoroError::DecodeChecksumMismatchError);
@@ -430,9 +431,27 @@ fn parse_header_parts(
         ));
     }
     if check_checksum {
-        verify_checksum(mode, &checksum, &bytes[20..])?;
+        verify_checksum(mode, &checksum, &bytes[CHECKSUM_BODY_OFFSET..])?;
     }
     Ok((checksum, mode))
+}
+
+/// Validate a [`SnapshotSlice`]'s 22-byte Loro envelope, require
+/// `EncodeMode::FastSnapshot`, verify its streaming XXH32 checksum, and return
+/// the body slice.
+pub(crate) fn parse_fast_snapshot_slice_body(
+    bytes: &crate::kv_store::SnapshotSlice,
+) -> LoroResult<crate::kv_store::SnapshotSlice> {
+    let mut header_buf = [0u8; MIN_HEADER_SIZE];
+    let header_len = bytes.len().min(MIN_HEADER_SIZE);
+    bytes.read_exact(0, &mut header_buf[..header_len]);
+    let (checksum, mode) = parse_header_parts(&header_buf[..header_len], false)?;
+    if !matches!(mode, EncodeMode::FastSnapshot) {
+        return Err(LoroError::DecodeError("Expected a fast snapshot".into()));
+    }
+    let actual = bytes.checksum(CHECKSUM_BODY_OFFSET..bytes.len(), XXH_SEED);
+    verify_fast_checksum(&checksum, actual)?;
+    Ok(bytes.slice(MIN_HEADER_SIZE..bytes.len()))
 }
 
 pub(crate) fn parse_header_and_body_blob(
@@ -510,7 +529,7 @@ impl SnapshotParts {
             }
         }
         debug_assert_eq!(offset, self.len);
-        header[16..20].copy_from_slice(&checksum.digest().to_le_bytes());
+        header[FAST_CHECKSUM_RANGE].copy_from_slice(&checksum.digest().to_le_bytes());
         put(0, &header)
     }
 
@@ -525,7 +544,7 @@ pub(crate) fn export_snapshot_parts(
     doc: &LoroDoc,
     shallow_since: Option<&Frontiers>,
 ) -> Result<SnapshotParts, LoroEncodeError> {
-    let s = if let Some(f) = shallow_since {
+    let snapshot = if let Some(f) = shallow_since {
         // Use exactly the same reachability check and pruning as a normal
         // shallow export. Even with contiguous sections, building a second
         // copy of the whole envelope can exhaust the remaining WASM heap.
@@ -533,22 +552,10 @@ pub(crate) fn export_snapshot_parts(
     } else {
         fast_snapshot::encode_segments(doc)?
     };
-    let sections = [
-        s.oplog_bytes,
-        s.state_bytes
-            .unwrap_or_else(|| vec![Bytes::from_static(fast_snapshot::EMPTY_MARK).into()]),
-        vec![s.shallow_root_state_bytes.into()],
-    ];
-    let mut len = MIN_HEADER_SIZE + 3 * std::mem::size_of::<u32>();
-    let overflow = || LoroEncodeError::internal("snapshot length overflow");
-    for section in &sections {
-        let n = section
-            .iter()
-            .try_fold(0usize, |n, v| n.checked_add(v.len()))
-            .ok_or_else(overflow)?;
-        u32::try_from(n).map_err(|_| overflow())?;
-        len = len.checked_add(n).ok_or_else(overflow)?;
-    }
+    let (body_len, sections) = snapshot.into_framed_sections()?;
+    let len = MIN_HEADER_SIZE
+        .checked_add(body_len)
+        .ok_or_else(|| LoroEncodeError::internal("snapshot length overflow"))?;
     Ok(SnapshotParts { len, sections })
 }
 
@@ -964,9 +971,9 @@ fn init_encoded_buf(mode: EncodeMode, capacity: usize) -> Vec<u8> {
 }
 
 fn finish_encoded_checksum(ans: &mut [u8]) {
-    let checksum_body = &ans[20..];
+    let checksum_body = &ans[CHECKSUM_BODY_OFFSET..];
     let checksum = xxhash_rust::xxh32::xxh32(checksum_body, XXH_SEED);
-    ans[16..20].copy_from_slice(&checksum.to_le_bytes());
+    ans[FAST_CHECKSUM_RANGE].copy_from_slice(&checksum.to_le_bytes());
 }
 
 fn encode_with_capacity(

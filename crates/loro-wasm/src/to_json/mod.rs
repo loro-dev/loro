@@ -105,18 +105,13 @@ pub(crate) fn to_json_js_value(
     doc.touch_access_tick();
     match cache.read(doc, container)? {
         read_cache::CacheReadOutcome::Hit(value) => return Ok(value),
-        read_cache::CacheReadOutcome::FallbackLazy(reader, roots) => {
-            let (value, visited) = js_fallback::walk_lazy_captured(&reader, roots)?;
-            cache.observe(visited);
-            return Ok(value);
-        }
-        read_cache::CacheReadOutcome::SmallDoc => {}
-        read_cache::CacheReadOutcome::Bypassed => {
+        read_cache::CacheReadOutcome::Miss { try_lazy: true } => {
             if let Some((value, visited)) = js_fallback::try_lazy(doc, container)? {
                 cache.observe(visited);
                 return Ok(value);
             }
         }
+        read_cache::CacheReadOutcome::Miss { try_lazy: false } => {}
     }
     // Small graphs normally need only one JSON.parse. Binary values,
     // non-finite numbers or the memory cap require the JS object builder.

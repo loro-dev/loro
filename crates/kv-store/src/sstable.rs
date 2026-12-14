@@ -291,17 +291,34 @@ pub(crate) struct SsTableBuilder {
 #[derive(Debug)]
 enum TableOutput {
     Contiguous,
-    Segmented(Box<ExportSegments>),
+    SegmentedFresh(Box<ExportSegments>),
+    SegmentedFromBase(Box<ExportSegments>, crate::SnapshotSlice),
+}
+
+impl TableOutput {
+    fn segments_mut(&mut self) -> Option<&mut ExportSegments> {
+        match self {
+            TableOutput::Contiguous => None,
+            TableOutput::SegmentedFresh(out) | TableOutput::SegmentedFromBase(out, _) => Some(out),
+        }
+    }
 }
 
 /// For incremental export, preserve long runs of unchanged blocks as
 /// ranges of the immutable base `SnapshotSlice`. `data` only holds newly
 /// encoded bytes.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ExportSegments {
-    source: Option<crate::SnapshotSlice>,
     len: usize,
     parts: Vec<crate::snapshot_source::Segment>,
+}
+
+const SSTABLE_HEADER_SIZE: usize = MAGIC_BYTES.len() + SIZE_OF_U8;
+
+fn shrink_excess_capacity(buf: &mut Vec<u8>) {
+    if buf.capacity() - buf.len() > 128 * 1024 {
+        buf.shrink_to_fit();
+    }
 }
 
 impl ExportSegments {
@@ -316,7 +333,6 @@ impl ExportSegments {
     }
 
     fn extend(&mut self, range: std::ops::Range<usize>) {
-        debug_assert!(self.source.is_some());
         self.len += range.len();
         if let Some(crate::snapshot_source::Segment::Reused(prev)) = self.parts.last_mut() {
             if prev.end == range.start {
@@ -333,12 +349,14 @@ impl SsTableBuilder {
     fn data_len(&self) -> usize {
         match &self.output {
             TableOutput::Contiguous => self.data.len(),
-            TableOutput::Segmented(out) => out.len + self.data.len(),
+            TableOutput::SegmentedFresh(out) | TableOutput::SegmentedFromBase(out, _) => {
+                out.len + self.data.len()
+            }
         }
     }
 
-    fn is_segmented(&self) -> bool {
-        matches!(self.output, TableOutput::Segmented(_))
+    fn has_base_source(&self) -> bool {
+        matches!(self.output, TableOutput::SegmentedFromBase(_, _))
     }
 
     pub(crate) fn new_segmented(
@@ -348,11 +366,10 @@ impl SsTableBuilder {
         source: Option<crate::SnapshotSlice>,
     ) -> Self {
         let mut builder = Self::with_capacity(block_size, compression_type, include_none, 0);
-        builder.output = TableOutput::Segmented(Box::new(ExportSegments {
-            source,
-            len: 0,
-            parts: vec![],
-        }));
+        builder.output = match source {
+            Some(base) => TableOutput::SegmentedFromBase(Box::default(), base),
+            None => TableOutput::SegmentedFresh(Box::default()),
+        };
         builder
     }
 
@@ -364,23 +381,26 @@ impl SsTableBuilder {
         meta_offset as usize
     }
 
-    fn complete_segments(&mut self) -> (Box<ExportSegments>, usize) {
+    fn complete_segments(&mut self) -> (Option<crate::SnapshotSlice>, Box<ExportSegments>, usize) {
         let meta_offset = self.finish_footer();
-        let TableOutput::Segmented(mut output) =
-            std::mem::replace(&mut self.output, TableOutput::Contiguous)
-        else {
-            panic!("complete_segments called on non-segmented SsTableBuilder");
+        let (base, mut output) = match std::mem::replace(&mut self.output, TableOutput::Contiguous)
+        {
+            TableOutput::SegmentedFresh(output) => (None, output),
+            TableOutput::SegmentedFromBase(output, base) => (Some(base), output),
+            TableOutput::Contiguous => {
+                panic!("complete_segments called on non-segmented SsTableBuilder")
+            }
         };
         output.flush(&mut self.data);
-        (output, meta_offset)
+        (base, output, meta_offset)
     }
 
     pub(crate) fn finish_segments(mut self) -> Vec<crate::SnapshotSlice> {
         if self.is_empty() {
             return vec![];
         }
-        let (output, _) = self.complete_segments();
-        crate::SnapshotSlice::into_parts(output.source.as_ref(), output.parts)
+        let (base, output, _) = self.complete_segments();
+        crate::SnapshotSlice::into_parts(base.as_ref(), output.parts)
     }
 
     pub(crate) fn finish_paged(
@@ -388,41 +408,37 @@ impl SsTableBuilder {
         write: crate::SnapshotWriter,
         cache: SharedBlockCache,
     ) -> SsTable {
-        let (output, meta_offset) = self.complete_segments();
-        let source = crate::SnapshotSlice::persist(output.source.as_ref(), output.parts, write);
-        let liveness = if self.include_none {
-            SmallBlocks::Unverified
-        } else {
-            SmallBlocks::VerifiedLive
-        };
+        let (base, output, meta_offset) = self.complete_segments();
+        let source = crate::SnapshotSlice::persist(base.as_ref(), output.parts, write);
         SsTable::from_parts(
             SsTableBacking::External(source),
             self.meta.into(),
             meta_offset,
             cache,
             None,
-            liveness,
+            SmallBlocks::from_include_none(self.include_none),
         )
     }
 
     pub(crate) fn finish_bytes(mut self) -> Bytes {
-        debug_assert!(!self.is_segmented());
+        assert!(
+            matches!(self.output, TableOutput::Contiguous),
+            "finish_bytes called on segmented SsTableBuilder"
+        );
         self.finish_footer();
-        if self.data.capacity() - self.data.len() > 128 * 1024 {
-            self.data.shrink_to_fit();
-        }
+        shrink_excess_capacity(&mut self.data);
         Bytes::from(self.data)
     }
 
     fn reuse_block(&mut self, table: &SsTable, idx: usize) -> bool {
-        if !self.is_segmented() {
+        if !self.has_base_source() {
             return false;
         }
         self.finish_current_block();
         let meta = &table.meta[idx];
         let offset = self.data_len();
         let range = table.block_range(idx);
-        let TableOutput::Segmented(output) = &mut self.output else {
+        let TableOutput::SegmentedFromBase(output, _) = &mut self.output else {
             unreachable!();
         };
         output.flush(&mut self.data);
@@ -457,8 +473,7 @@ impl SsTableBuilder {
         include_none: bool,
         data_capacity: usize,
     ) -> Self {
-        let header_size = MAGIC_BYTES.len() + SIZE_OF_U8;
-        let mut data = Vec::with_capacity(data_capacity.max(header_size));
+        let mut data = Vec::with_capacity(data_capacity.max(SSTABLE_HEADER_SIZE));
         data.put_u32_le(u32::from_le_bytes(MAGIC_BYTES));
         data.put_u8(CURRENT_SCHEMA_VERSION);
         Self {
@@ -494,14 +509,14 @@ impl SsTableBuilder {
 
         // A large block owns exactly one value. Reuse its Bytes until
         // compression completes instead of first copying into BlockBuilder.
-        if value.len() > self.block_size || value.len() > crate::block::MAX_NORMAL_BLOCK_DATA_LEN {
+        if BlockBuilder::is_large_value(self.block_size, value.len()) {
             self.finish_current_block();
             // Isolate large frames. This lets compression use its output as
             // scratch, and avoids growing a multi-megabyte Vec for the
             // checksum or later small blocks.
             let separate = value.len() >= crate::compress::DIRECT_COMPRESS_MIN_LEN;
             if separate {
-                if let TableOutput::Segmented(parts) = &mut self.output {
+                if let Some(parts) = self.output.segments_mut() {
                     parts.flush(&mut self.data);
                 }
             }
@@ -512,10 +527,8 @@ impl SsTableBuilder {
                 encoded_bytes: Default::default(),
             }));
             if separate {
-                if let TableOutput::Segmented(parts) = &mut self.output {
-                    if self.data.capacity() - self.data.len() > 128 * 1024 {
-                        self.data.shrink_to_fit();
-                    }
+                if let Some(parts) = self.output.segments_mut() {
+                    shrink_excess_capacity(&mut self.data);
                     parts.flush(&mut self.data);
                 }
             }
@@ -577,7 +590,7 @@ impl SsTableBuilder {
             // An incremental export needn't pack every small block from the
             // base. Repacking can otherwise copy most of a sparse document.
             // Still strip tombstones whenever the result must omit them.
-            if self.is_segmented()
+            if self.has_base_source()
                 && compression_compatible
                 && (self.include_none || !block.has_empty_value())
                 && self.reuse_block(table, block_idx)
@@ -664,28 +677,24 @@ impl SsTableBuilder {
     }
 
     pub fn build_with_cache(mut self, block_cache: SharedBlockCache) -> SsTable {
-        debug_assert!(!self.is_segmented());
+        assert!(
+            matches!(self.output, TableOutput::Contiguous),
+            "build_with_cache called on segmented SsTableBuilder"
+        );
         let meta_offset = self.finish_footer();
-        if self.data.capacity() - self.data.len() > 128 * 1024 {
-            self.data.shrink_to_fit();
-        }
+        shrink_excess_capacity(&mut self.data);
         let meta: Arc<[BlockMeta]> = Arc::from(self.meta);
         let bloom = self
             .bloom_hashes
             .filter(|hashes| !hashes.is_empty())
             .map(|hashes| Arc::new(BloomFilter::from_hashes(&hashes)));
-        let liveness = if self.include_none {
-            SmallBlocks::Unverified
-        } else {
-            SmallBlocks::VerifiedLive
-        };
         SsTable::from_parts(
             SsTableBacking::Memory(Bytes::from(self.data)),
             meta,
             meta_offset,
             block_cache,
             bloom,
-            liveness,
+            SmallBlocks::from_include_none(self.include_none),
         )
     }
 }
@@ -808,13 +817,11 @@ impl TableCacheScope {
         is_large: bool,
         decode: impl FnOnce() -> Arc<Block>,
     ) -> Arc<Block> {
-        if !self.block_cache.should_cache_block(is_large) {
-            return decode();
-        }
         self.block_cache.get_or_insert_tracked(
             self.table_id,
             block_idx,
             self.num_blocks,
+            is_large,
             decode,
             || self.cached_blocks.mark(block_idx),
         )
@@ -911,18 +918,6 @@ impl SharedBlockCache {
         Self::new_with_options(BLOCK_CACHE_MAX_BYTES as usize, false, CachePolicy::Standard)
     }
 
-    fn should_cache_block(&self, is_large: bool) -> bool {
-        if !is_large {
-            return true;
-        }
-        if self.is_delegating_to_parent() {
-            if let Some(parent) = read_opt_lock(&self.inner.parent) {
-                return parent.policy != CachePolicy::OnePass;
-            }
-        }
-        self.inner.policy != CachePolicy::OnePass
-    }
-
     pub fn max_bytes(&self) -> usize {
         self.inner.max_bytes.load(Ordering::Relaxed)
     }
@@ -1015,7 +1010,7 @@ impl SharedBlockCache {
         table_blocks_hint: usize,
         decode: impl FnOnce() -> Arc<Block>,
     ) -> Arc<Block> {
-        self.get_or_insert_tracked(table_id, block_idx, table_blocks_hint, decode, || {})
+        self.get_or_insert_tracked(table_id, block_idx, table_blocks_hint, false, decode, || {})
     }
 
     fn get_or_insert_tracked(
@@ -1023,6 +1018,7 @@ impl SharedBlockCache {
         table_id: u64,
         block_idx: usize,
         table_blocks_hint: usize,
+        is_large: bool,
         decode: impl FnOnce() -> Arc<Block>,
         on_cached: impl FnOnce(),
     ) -> Arc<Block> {
@@ -1033,6 +1029,7 @@ impl SharedBlockCache {
                     table_id,
                     block_idx,
                     table_blocks_hint,
+                    is_large,
                     decode,
                     on_cached,
                 );
@@ -1043,6 +1040,7 @@ impl SharedBlockCache {
             table_id,
             block_idx,
             table_blocks_hint,
+            is_large,
             decode,
             on_cached,
         )
@@ -1078,10 +1076,13 @@ impl SharedBlockCache {
         table_id: u64,
         block_idx: usize,
         table_blocks_hint: usize,
+        is_large: bool,
         decode: impl FnOnce() -> Arc<Block>,
         on_cached: impl FnOnce(),
     ) -> Arc<Block> {
-        if inner.max_bytes.load(Ordering::Acquire) == 0 {
+        if (is_large && inner.policy == CachePolicy::OnePass)
+            || inner.max_bytes.load(Ordering::Acquire) == 0
+        {
             return decode();
         }
         let existing = read_opt_lock(&inner.cache);
@@ -1247,6 +1248,24 @@ enum SmallBlocks {
     VerifiedLive,
 }
 
+impl SmallBlocks {
+    #[inline]
+    fn from_include_none(include_none: bool) -> Self {
+        if include_none {
+            Self::Unverified
+        } else {
+            Self::VerifiedLive
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BlockValidation {
+    None,
+    ChecksumsOnly,
+    Full(Option<EntryCheck>),
+}
+
 #[derive(Debug)]
 pub struct SsTable {
     backing: SsTableBacking,
@@ -1344,9 +1363,7 @@ impl SsTable {
                     &bytes,
                     &self.meta,
                     self.meta_offset,
-                    true,
-                    false,
-                    None,
+                    BlockValidation::ChecksumsOnly,
                 )
                 .expect(SPILLED_BLOCK_CORRUPT);
                 bytes
@@ -1414,13 +1431,12 @@ impl SsTable {
     ///    - "Invalid magic number"
     ///    - "Invalid schema version"
     pub fn import_all(bytes: Bytes, validate_blocks: bool) -> LoroResult<Self> {
-        Self::import_all_with(
-            bytes,
-            validate_blocks,
-            true,
-            SharedBlockCache::default_per_doc(),
-            None,
-        )
+        let validation = if validate_blocks {
+            BlockValidation::Full(None)
+        } else {
+            BlockValidation::ChecksumsOnly
+        };
+        Self::import_all_with(bytes, validation, SharedBlockCache::default_per_doc())
     }
 
     /// Import without per-block checksum verification (and without eager block
@@ -1433,10 +1449,8 @@ impl SsTable {
     pub fn import_all_unchecked(bytes: Bytes) -> LoroResult<Self> {
         Self::import_all_with(
             bytes,
-            false,
-            false,
+            BlockValidation::None,
             SharedBlockCache::default_per_doc(),
-            None,
         )
     }
 
@@ -1444,19 +1458,20 @@ impl SsTable {
         bytes: &[u8],
         meta: &[BlockMeta],
         meta_offset: usize,
-        check_checksum: bool,
-        validate_blocks: bool,
-        check: Option<EntryCheck>,
+        validation: BlockValidation,
     ) -> LoroResult<()> {
+        if matches!(validation, BlockValidation::None) {
+            return Ok(());
+        }
         for i in 0..meta.len() {
             let range = Self::block_range_in(meta, meta_offset, i);
             let Some(raw) = bytes.get(range) else {
                 return Err(invalid_bytes());
             };
-            if check_checksum && !block_checksum_ok(raw) {
+            if !block_checksum_ok(raw) {
                 return Err(LoroError::DecodeChecksumMismatchError);
             }
-            if validate_blocks {
+            if let BlockValidation::Full(check) = validation {
                 Self::validate_block(meta, i, raw, check)?;
             }
         }
@@ -1465,25 +1480,16 @@ impl SsTable {
 
     pub(crate) fn import_all_with(
         bytes: Bytes,
-        validate_blocks: bool,
-        check_checksum: bool,
+        validation: BlockValidation,
         block_cache: SharedBlockCache,
-        check: Option<EntryCheck>,
     ) -> LoroResult<Self> {
         let (meta, meta_offset) = Self::parse_index(
             bytes.len(),
-            &bytes[..bytes.len().min(5)],
+            &bytes[..bytes.len().min(SSTABLE_HEADER_SIZE)],
             |i| (&bytes[i..]).get_u32_le() as usize,
             |range| bytes.slice(range),
         )?;
-        Self::validate_contiguous_blocks(
-            &bytes,
-            &meta,
-            meta_offset,
-            check_checksum,
-            validate_blocks,
-            check,
-        )?;
+        Self::validate_contiguous_blocks(&bytes, &meta, meta_offset, validation)?;
         Ok(Self::from_parts(
             SsTableBacking::Memory(bytes),
             meta,
@@ -1501,7 +1507,7 @@ impl SsTable {
         read_meta: impl FnOnce(std::ops::Range<usize>) -> Bytes,
     ) -> LoroResult<(Arc<[BlockMeta]>, usize)> {
         // magic number + schema version + meta offset
-        if data_len < SIZE_OF_U32 + SIZE_OF_U8 + SIZE_OF_U32 {
+        if data_len < SSTABLE_HEADER_SIZE + SIZE_OF_U32 {
             return Err(LoroError::DecodeError("Invalid sstable bytes".into()));
         }
         let magic_number = u32::from_le_bytes((&bytes[..SIZE_OF_U32]).try_into().unwrap());
@@ -1536,8 +1542,8 @@ impl SsTable {
         cache: SharedBlockCache,
         check: Option<EntryCheck>,
     ) -> LoroResult<Self> {
-        let mut prefix_buf = [0u8; 5];
-        let prefix_len = bytes.len().min(5);
+        let mut prefix_buf = [0u8; SSTABLE_HEADER_SIZE];
+        let prefix_len = bytes.len().min(SSTABLE_HEADER_SIZE);
         bytes.read_exact(0, &mut prefix_buf[..prefix_len]);
         let (meta, meta_offset) = Self::parse_index(
             bytes.len(),
@@ -1546,11 +1552,16 @@ impl SsTable {
             |range| bytes.load(range),
         )?;
         // Check every inner checksum and block structure before installing the
-        // table, matching `import_all_with(..., validate_blocks=true, check_checksum=true)`.
+        // table, matching `import_all_with(..., BlockValidation::Full(check), ...)`.
         if let Some(raw) = bytes.contiguous() {
-            Self::validate_contiguous_blocks(raw, &meta, meta_offset, true, true, check)?;
+            Self::validate_contiguous_blocks(
+                raw,
+                &meta,
+                meta_offset,
+                BlockValidation::Full(check),
+            )?;
         } else {
-            let mut scratch = vec![0; bytes.len().min(256 * 1024)];
+            let mut scratch = vec![0; bytes.len().min(crate::SnapshotSlice::DEFAULT_CHUNK_SIZE)];
             // Fetch whole adjacent blocks together. In WASM two host calls per
             // small block (body and checksum) can dominate opening a snapshot.
             // The index has already been checked for ordered, non-overlapping
@@ -1560,7 +1571,7 @@ impl SsTable {
                 let range = Self::block_range_in(&meta, meta_offset, i);
                 if range.len() > scratch.len() {
                     let body_end = range.end - SIZE_OF_U32;
-                    if bytes.checksum(range.start..body_end, XXH_SEED, &mut scratch)
+                    if bytes.checksum_with_scratch(range.start..body_end, XXH_SEED, &mut scratch)
                         != bytes.read_u32_le(body_end)
                     {
                         return Err(LoroError::DecodeChecksumMismatchError);
@@ -1605,7 +1616,7 @@ impl SsTable {
 
         for i in 0..meta.len() {
             let range = Self::block_range_in(meta, meta_offset, i);
-            if range.start < SIZE_OF_U32 + SIZE_OF_U8
+            if range.start < SSTABLE_HEADER_SIZE
                 || range.end > meta_offset
                 || range.start >= range.end
                 || range.len() < SIZE_OF_U32
@@ -1912,10 +1923,17 @@ impl SsTable {
         })
     }
 
-    pub(crate) fn export_source(&self) -> Option<crate::SnapshotSlice> {
+    pub(crate) fn external_source(&self) -> Option<&crate::SnapshotSlice> {
+        match &self.backing {
+            SsTableBacking::External(source) => Some(source),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn segmented_source(&self, min_memory_bytes: usize) -> Option<crate::SnapshotSlice> {
         match &self.backing {
             SsTableBacking::External(source) => Some(source.clone()),
-            SsTableBacking::Memory(data) if data.len() >= 8 * 1024 * 1024 => {
+            SsTableBacking::Memory(data) if data.len() >= min_memory_bytes => {
                 Some(data.clone().into())
             }
             _ => None,
@@ -2647,7 +2665,9 @@ mod test {
         doc_cache.set_parent(Some(&parent_cache));
 
         let (owned, dropped) = tracked_bytes(raw_table);
-        let table = SsTable::import_all_with(owned, false, true, doc_cache.clone(), None).unwrap();
+        let table =
+            SsTable::import_all_with(owned, BlockValidation::ChecksumsOnly, doc_cache.clone())
+                .unwrap();
         assert!(
             table.meta_len() > 64,
             "expected >64 blocks, got {}",

@@ -21,14 +21,16 @@ shared block caching, and LZ4 block compression.
   `from_snapshot_slice` validates block structure and tombstones.
 - **`ReadRevision` vs `ReadCursor` (`mem_store.rs`)**:
   - `ReadRevision` owns an `Arc<Vec<Bytes>>` of recent mutated keys (capped at
-    16,384 keys; rotated at >= 512 writes on read).
+    `READ_EPOCH_MAX_KEYS` = 16,384 keys; rotated at >= `READ_EPOCH_ROTATE_KEYS`
+    = 512 writes on read). It intentionally does not implement `Clone` or
+    `Default` so callers cannot accidentally retain a full revision handle.
   - Callers storing a checkpoint across reads (e.g. `SpanContainers`,
-    `ReadCache`) **must** store the lightweight `ReadCursor` (`generation` +
-    `position`) obtained via `revision.cursor()`, never a cloned `ReadRevision`,
-    or every mutation will clone the changelog via `Arc::make_mut` and retain
-    stale key buffers.
-  - Any store replacement, gap, oversized key, or counter overflow invalidates
-    the generation so `changes_since(&cursor)` returns `None`.
+    `ReadCache`) obtain the lightweight `ReadCursor` (`generation` +
+    `position`) via `revision.cursor()`, avoiding `Arc::make_mut` changelog
+    cloning on subsequent mutations.
+  - Any store replacement, gap, oversized key (`READ_EPOCH_MAX_KEY_LEN`), or
+    counter overflow invalidates the generation so `changes_since(&cursor)`
+    returns `None`.
 - **`CachePolicy::OnePass` (`sstable.rs`)**: Snapshot head validation uses a
   temporary `SharedBlockCache::for_snapshot_read(...)` (`CachePolicy::OnePass`)
   via `TableCacheScope::read_cached` so one-shot validation reads never pin
@@ -36,12 +38,19 @@ shared block caching, and LZ4 block compression.
 - **In-place LZ4 decompression (`compress.rs`)**: `large_external_value` decodes
   an independent 2–4 MiB LZ4 frame in one workspace. Every copy must verify
   non-overlap with unread input and fall back to the standard decoder whenever
-  the frame layout does not match. Keep `DIRECT_COMPRESS_MIN_LEN` (256 KiB) and
-  `CANONICAL_BLOCK_DATA_OFFSET` (`7 + 4`) in sync with `sstable.rs` (`+8`
-  checksum / footer framing).
-- **`SsTableBuilder::add_raw_block`**: Always record block offsets using
-  `self.data_len()` (never `self.data.len()`), because segmented builders flush
-  chunks out of `self.data` into `ExportSegments`.
+  the frame layout does not match. `compress_with_trailer_cap` takes the
+  caller's trailer length explicitly (and `decode_one_at_end` derives the frame
+  data offset from the parsed `lz4_flex` block pointer), so `compress.rs` has no
+  hardcoded block-framing offsets.
+- **`SsTableBuilder` output modes (`sstable.rs`)**: `TableOutput` distinguishes
+  `Contiguous`, `SegmentedFresh`, and `SegmentedFromBase` so only builders with
+  an explicit base `SnapshotSlice` can reuse blocks. Always record block offsets
+  using `self.data_len()` (never `self.data.len()`), because segmented builders
+  flush chunks out of `self.data` into `ExportSegments`.
+- **Import validation (`sstable.rs`)**: `BlockValidation::{None, ChecksumsOnly,
+  Full(Option<EntryCheck>)}` governs block verification during `import_all_with`.
+- **Sealing (`mem_store.rs`)**: Use `seal_buffer()` for in-memory SSTable
+  sealing and `seal_to_paged(writer)` for paged snapshot sealing.
 
 ## Validation
 

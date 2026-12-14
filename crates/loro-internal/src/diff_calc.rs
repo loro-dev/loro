@@ -325,14 +325,16 @@ impl DiffCalculator {
         };
 
         loro_common::debug!("replay_base: {:?} mode={:?}", &replay_base, calc_mode);
-        let allow_map_suffix_scan = is_once
+        let eligible_for_map_suffix_scan = is_once
             && matches!(
                 origin_diff_mode,
                 DiffMode::Import | DiffMode::ImportGreaterUpdates
             )
             && !oplog.is_shallow()
-            && before.len() <= 256
-            && !oplog.has_history_cache();
+            && before.len() <= 256;
+        // Lazily check `has_history_cache` only if a Map container actually
+        // enters `DiffMode::Import`, avoiding its mutex on non-map diffs.
+        let mut allow_map_suffix_scan: Option<bool> = None;
         let mut affected_set = FxHashSet::default();
         for item in iter {
             let (change, (start_counter, end_counter), vv) = item?;
@@ -382,12 +384,19 @@ impl DiffCalculator {
                         if let ContainerDiffCalculator::Map(map) = calculator {
                             let track_mode = match container_mode {
                                 DiffMode::Checkout => MapTrackMode::KeysOnly,
-                                DiffMode::Import if allow_map_suffix_scan => {
-                                    MapTrackMode::ImportCandidates
+                                DiffMode::Import => {
+                                    let allow = *allow_map_suffix_scan.get_or_insert_with(|| {
+                                        eligible_for_map_suffix_scan && !oplog.has_history_cache()
+                                    });
+                                    if allow {
+                                        MapTrackMode::ImportCandidates
+                                    } else {
+                                        MapTrackMode::KeysOnly
+                                    }
                                 }
-                                DiffMode::Import => MapTrackMode::KeysOnly,
-                                DiffMode::ImportGreaterUpdates | DiffMode::Linear => {
-                                    MapTrackMode::Direct(container_mode)
+                                DiffMode::Linear => MapTrackMode::DirectLinear,
+                                DiffMode::ImportGreaterUpdates => {
+                                    MapTrackMode::DirectGreaterUpdates
                                 }
                             };
                             map.start_tracking_mode(track_mode);
@@ -620,12 +629,12 @@ impl DiffCalculator {
                 continue;
             };
             if let ContainerDiffCalculator::Map(map) = &calc.inner.1 {
-                if map.track_mode == MapTrackMode::ImportCandidates {
+                if let Some(map_earliest) = map.earliest_import_candidate_lamport() {
                     has_import_candidates = true;
-                    for write in map.changed.values().flatten() {
-                        earliest =
-                            Some(earliest.map_or(write.lamp, |x: Lamport| x.min(write.lamp)));
-                    }
+                    earliest =
+                        Some(earliest.map_or(map_earliest, |x: Lamport| x.min(map_earliest)));
+                } else if map.has_import_candidates_mode() {
+                    has_import_candidates = true;
                 }
             }
         }
@@ -638,18 +647,8 @@ impl DiffCalculator {
         for &idx in affected {
             let entry = self.calculators.get_mut(&idx).unwrap();
             if let ContainerDiffCalculator::Map(map) = &mut entry.inner.1 {
-                let needs_history_cache = match map.track_mode {
-                    MapTrackMode::KeysOnly => true,
-                    MapTrackMode::ImportCandidates => !imports_resolved,
-                    MapTrackMode::Direct(_) => false,
-                };
-                if needs_history_cache {
-                    maps.push((
-                        idx,
-                        MapDelta {
-                            updated: std::mem::take(&mut map.changed),
-                        },
-                    ));
+                if let Some(delta) = map.take_for_history_cache(imports_resolved) {
+                    maps.push((idx, delta));
                 }
             }
         }
@@ -680,7 +679,7 @@ impl DiffCalculator {
             else {
                 unreachable!()
             };
-            map.changed = delta.updated;
+            map.set_resolved_delta(delta);
         }
         Ok(())
     }
@@ -723,7 +722,7 @@ impl DiffCalculator {
         for span in spans {
             oplog
                 .change_store()
-                .visit_cold_span_changes(span, true, |change| {
+                .visit_cold_span_changes(span, |change| {
                     let start = change
                         .ops
                         .binary_search_by(|op| op.ctr_last().cmp(&span.counter.start))
@@ -744,16 +743,8 @@ impl DiffCalculator {
                         let ContainerDiffCalculator::Map(map) = &mut calc.inner.1 else {
                             continue;
                         };
-                        if map.track_mode != MapTrackMode::ImportCandidates {
-                            continue;
-                        }
-                        let Some(Some(incoming)) = map.changed.get(&old.key) else {
-                            continue;
-                        };
                         let old_lamp = RichOp::new_by_change(change, op).lamport();
-                        if (old_lamp, change.peer()) >= (incoming.lamp, incoming.peer) {
-                            map.changed.remove(&old.key);
-                        }
+                        map.suppress_candidate_if_beaten(&old.key, old_lamp, change.peer());
                     }
                 })?;
         }
@@ -1015,14 +1006,16 @@ enum MapTrackMode {
     /// Collect highest incoming `(lamport, peer)` per key for a bounded cold
     /// suffix scan; falls back to `MapHistoryCache` if the window is too wide.
     ImportCandidates,
-    /// Directly accumulate winning writes (`Linear` or `ImportGreaterUpdates`).
-    Direct(DiffMode),
+    /// Directly accumulate winning writes for linear forward diffs.
+    DirectLinear,
+    /// Directly accumulate winning writes for strictly greater updates.
+    DirectGreaterUpdates,
 }
 
 #[derive(Debug)]
 pub(crate) struct MapDiffCalculator {
     /// Touched keys (with `None` in `KeysOnly`, or candidate winning writes in
-    /// `ImportCandidates` / `Direct`). Restricting history-cache lookups to
+    /// `ImportCandidates` / `Direct*`). Restricting history-cache lookups to
     /// touched keys keeps map diffing proportional to the update size.
     changed: FxHashMap<InternalString, Option<MapValue>>,
     track_mode: MapTrackMode,
@@ -1039,6 +1032,52 @@ impl MapDiffCalculator {
     fn start_tracking_mode(&mut self, mode: MapTrackMode) {
         self.changed.clear();
         self.track_mode = mode;
+    }
+
+    fn has_import_candidates_mode(&self) -> bool {
+        self.track_mode == MapTrackMode::ImportCandidates
+    }
+
+    fn earliest_import_candidate_lamport(&self) -> Option<Lamport> {
+        if self.track_mode != MapTrackMode::ImportCandidates {
+            return None;
+        }
+        self.changed
+            .values()
+            .flatten()
+            .map(|write| write.lamp)
+            .min()
+    }
+
+    fn suppress_candidate_if_beaten(
+        &mut self,
+        key: &InternalString,
+        old_lamp: Lamport,
+        peer: PeerID,
+    ) {
+        if self.track_mode != MapTrackMode::ImportCandidates {
+            return;
+        }
+        if let Some(Some(incoming)) = self.changed.get(key) {
+            if (old_lamp, peer) >= (incoming.lamp, incoming.peer) {
+                self.changed.remove(key);
+            }
+        }
+    }
+
+    fn take_for_history_cache(&mut self, imports_resolved: bool) -> Option<MapDelta> {
+        let needs_history_cache = match self.track_mode {
+            MapTrackMode::KeysOnly => true,
+            MapTrackMode::ImportCandidates => !imports_resolved,
+            MapTrackMode::DirectLinear | MapTrackMode::DirectGreaterUpdates => false,
+        };
+        needs_history_cache.then(|| MapDelta {
+            updated: std::mem::take(&mut self.changed),
+        })
+    }
+
+    fn set_resolved_delta(&mut self, delta: MapDelta) {
+        self.changed = delta.updated;
     }
 }
 
@@ -1068,7 +1107,8 @@ impl DiffCalculatorTrait for MapDiffCalculator {
     ) {
         let track_mode = match mode {
             DiffMode::Checkout | DiffMode::Import => MapTrackMode::KeysOnly,
-            DiffMode::ImportGreaterUpdates | DiffMode::Linear => MapTrackMode::Direct(mode),
+            DiffMode::Linear => MapTrackMode::DirectLinear,
+            DiffMode::ImportGreaterUpdates => MapTrackMode::DirectGreaterUpdates,
         };
         self.start_tracking_mode(track_mode);
     }
@@ -1115,9 +1155,10 @@ impl DiffCalculatorTrait for MapDiffCalculator {
         _info: DiffCalcVersionInfo,
         on_new_container: &mut dyn FnMut(&ContainerID),
     ) -> (InternalDiff, DiffMode) {
-        match self.track_mode {
+        let mode = std::mem::replace(&mut self.track_mode, MapTrackMode::KeysOnly);
+        let updated = std::mem::take(&mut self.changed);
+        match mode {
             MapTrackMode::KeysOnly | MapTrackMode::ImportCandidates => {
-                let updated = std::mem::take(&mut self.changed);
                 for write in updated.values().flatten() {
                     if let Some(LoroValue::Container(id)) = &write.value {
                         on_new_container(id);
@@ -1125,12 +1166,13 @@ impl DiffCalculatorTrait for MapDiffCalculator {
                 }
                 (InternalDiff::Map(MapDelta { updated }), DiffMode::Checkout)
             }
-            MapTrackMode::Direct(mode) => {
-                let changed = std::mem::take(&mut self.changed);
-                // Reset so a retained calculator defaults to `KeysOnly` next round.
-                self.track_mode = MapTrackMode::KeysOnly;
-                (InternalDiff::Map(MapDelta { updated: changed }), mode)
+            MapTrackMode::DirectLinear => {
+                (InternalDiff::Map(MapDelta { updated }), DiffMode::Linear)
             }
+            MapTrackMode::DirectGreaterUpdates => (
+                InternalDiff::Map(MapDelta { updated }),
+                DiffMode::ImportGreaterUpdates,
+            ),
         }
     }
 }

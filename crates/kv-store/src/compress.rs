@@ -37,11 +37,12 @@ impl From<CompressionType> for u8 {
 }
 
 const MAX_DICT_SIZE: usize = 64 * 1024;
+const MAX_LZ4_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 
 #[inline]
 fn select_block_size(len: usize) -> (usize, u8) {
     if len > 1024 * 1024 {
-        (4 * 1024 * 1024, 7 << 4)
+        (MAX_LZ4_BLOCK_SIZE, 7 << 4)
     } else if len > 256 * 1024 {
         (1024 * 1024, 6 << 4)
     } else if len > 64 * 1024 {
@@ -52,11 +53,21 @@ fn select_block_size(len: usize) -> (usize, u8) {
 }
 
 /// Minimum single-block payload length that compresses directly into an empty
-/// destination buffer (and is isolated into its own segment on export) to avoid
-/// allocating an extra scratch buffer or growing a multi-megabyte `Vec`.
+/// destination buffer to avoid allocating an extra scratch buffer.
 pub(crate) const DIRECT_COMPRESS_MIN_LEN: usize = 256 * 1024;
 
 pub fn compress(w: &mut Vec<u8>, data: &[u8], compression_type: CompressionType) {
+    compress_with_trailer_cap(w, data, compression_type, 0);
+}
+
+/// Like [`compress`], but reserves space for `trailer_bytes` of caller-appended
+/// framing when taking the direct single-block fast path into an empty buffer.
+pub(crate) fn compress_with_trailer_cap(
+    w: &mut Vec<u8>,
+    data: &[u8],
+    compression_type: CompressionType,
+    trailer_bytes: usize,
+) {
     match compression_type {
         CompressionType::None => {
             w.extend_from_slice(data);
@@ -77,11 +88,11 @@ pub fn compress(w: &mut Vec<u8>, data: &[u8], compression_type: CompressionType)
             w.push(hc);
 
             if direct {
-                // A single independent LZ4 block in a fresh destination.
-                // Reserve +8 for the 4-byte EndMark and the 4-byte block checksum (`block.rs`).
+                // Single independent LZ4 block in a fresh destination: reserve
+                // 4B block-length + compressed body + 4B EndMark + caller trailer.
                 let offset = w.len();
                 let max = lz4_flex::block::get_maximum_output_size(data.len());
-                w.reserve_exact(4 + max + 8);
+                w.reserve_exact(4 + max + 4 + trailer_bytes);
                 w.resize(offset + 4 + max, 0);
                 let body = &mut w[offset + 4..];
                 let (len, flag) = match lz4_flex::block::compress_into(data, body) {
@@ -446,44 +457,36 @@ pub(crate) fn lz4_frame_tag(data: &[u8]) -> Option<Option<u8>> {
 // If any step would overwrite unread input, drop the workspace and use
 // the regular decoder on a new read from the immutable source.
 pub(crate) fn large_external_value(payload: &crate::SnapshotSlice) -> Option<Bytes> {
-    const MAX: usize = 4 * 1024 * 1024;
-    if !(MAX / 2..=MAX).contains(&payload.len()) {
+    if !(MAX_LZ4_BLOCK_SIZE / 2..=MAX_LZ4_BLOCK_SIZE).contains(&payload.len()) {
         return None;
     }
     // A long literal tail takes a length byte per 255 literal bytes.
     // Slack is just a hint. The cursor checks below enforce disjointness.
-    let mut workspace = vec![0; MAX + 32 * 1024];
+    let mut workspace = vec![0; MAX_LZ4_BLOCK_SIZE + 32 * 1024];
     let from = workspace.len() - payload.len();
-    payload.read_into(&mut workspace[from..]);
+    payload.read_exact(0, &mut workspace[from..]);
     let len = decode_one_at_end(&mut workspace, from)?;
     workspace.truncate(len);
     Some(Bytes::from(workspace.into_boxed_slice()))
 }
 
 fn decode_one_at_end(buffer: &mut [u8], from: usize) -> Option<usize> {
-    // 7-byte canonical LZ4 frame header (no content size / dict id) + 4-byte block length.
-    const CANONICAL_BLOCK_DATA_OFFSET: usize = 7 + 4;
     let frame = buffer.get(from..)?;
-    // Restrict this path to the canonical single-block form produced by
-    // compress(). Use the existing validator for the whole frame, including
-    // its header checksum, match ranges, output length and EndMark.
-    if frame.len() < CANONICAL_BLOCK_DATA_OFFSET + 4
-        || frame[4] != (FLG_SUPPORTED_VERSION_BITS | FLG_INDEPENDENT_BLOCKS)
-    {
-        return None;
-    }
-    let mut one = None;
+    let frame_base = frame.as_ptr() as usize;
+    let mut block_range = None;
     let len = visit_independent_lz4_frame_with_limit(frame, buffer.len() as u64, |b| {
-        if one.is_some() || b.uncompressed {
+        if block_range.is_some() || b.uncompressed {
             return Err(FastLz4Result::Fallback);
         }
-        one = Some(b.data.len());
+        let rel_start = b.data.as_ptr() as usize - frame_base;
+        block_range = Some((rel_start, b.data.len()));
         Ok(())
     })
     .ok()? as usize;
-    let mut src = from + CANONICAL_BLOCK_DATA_OFFSET;
-    let end = src + one?;
-    if end != buffer.len() - 4 {
+    let (rel_start, block_len) = block_range?;
+    let mut src = from + rel_start;
+    let end = src + block_len;
+    if end > buffer.len() {
         return None;
     }
     let mut dst = 0usize;

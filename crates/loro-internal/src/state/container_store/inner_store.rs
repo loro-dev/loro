@@ -367,16 +367,18 @@ impl InnerStore {
             })
     }
 
-    /// Like `iter_pages_mut`, but does not invalidate `StorePage::cached_state_bytes`.
-    /// Callers must not change any wrapper's materialized state size.
-    fn iter_pages_mut_preserve_stats(
+    fn iter_pages_mut_inner(
         pages: &mut [Option<Box<StorePage>>],
+        invalidate_stats: bool,
     ) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
         pages
             .iter_mut()
             .enumerate()
             .filter_map(|(page_idx, page)| page.as_mut().map(|p| (page_idx * PAGE_SIZE, p)))
-            .flat_map(|(base, page)| {
+            .flat_map(move |(base, page)| {
+                if invalidate_stats {
+                    page.cached_state_bytes.set(None);
+                }
                 page.slots
                     .iter_mut()
                     .enumerate()
@@ -387,17 +389,7 @@ impl InnerStore {
     fn iter_pages_mut(
         pages: &mut [Option<Box<StorePage>>],
     ) -> impl Iterator<Item = (usize, &mut ContainerWrapper)> {
-        pages
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(page_idx, page)| page.as_mut().map(|p| (page_idx * PAGE_SIZE, p)))
-            .flat_map(|(base, page)| {
-                page.cached_state_bytes.set(None);
-                page.slots
-                    .iter_mut()
-                    .enumerate()
-                    .filter_map(move |(offset, entry)| entry.as_mut().map(|c| (base + offset, c)))
-            })
+        Self::iter_pages_mut_inner(pages, true)
     }
 
     fn iter_entries(&self) -> impl Iterator<Item = (usize, &ContainerWrapper)> {
@@ -833,10 +825,20 @@ impl InnerStore {
         read: crate::SnapshotRead<'_>,
     ) -> LoroResult<Option<crate::state::SnapshotReader>> {
         use crate::state::OverlayEntry;
-        let cache = read.uses_cache();
+        const CACHED_READ_THRESHOLD_BYTES: usize = 256 * 1024;
+        const LARGE_READ_THRESHOLD_BYTES: usize = 1024 * 1024;
+        const CONTAINER_READ_MAX_OVERLAY: usize = 8 * 1024;
+        let cache = matches!(
+            read,
+            crate::SnapshotRead::Cached | crate::SnapshotRead::Incremental { .. }
+        );
         // Small documents are cheaper on the usual fast path. Avoid copying
         // a large mutable state to service a potentially tiny container read.
-        let threshold = read.threshold_bytes();
+        let threshold = if cache {
+            CACHED_READ_THRESHOLD_BYTES
+        } else {
+            LARGE_READ_THRESHOLD_BYTES
+        };
         // A replica bootstrapped from incremental updates can have a
         // large resident graph and no encoded state at all. Its dirty
         // wrappers already form a complete overlay. Never flush, commit
@@ -849,16 +851,15 @@ impl InnerStore {
         // A large number of *clean* wrappers is common just after export.
         // Only modified ones need an overlay. Watch their count rather than
         // rejecting a read based on sparsely occupied store pages.
-        if let Some(max_overlay) = read.max_overlay() {
-            if self.live_pages > max_overlay / PAGE_SIZE
-                && self
-                    .iter_entries()
-                    .filter(|(_, entry)| !entry.is_flushed())
-                    .nth(max_overlay)
-                    .is_some()
-            {
-                return Ok(None);
-            }
+        if matches!(read, crate::SnapshotRead::Container)
+            && self.live_pages > CONTAINER_READ_MAX_OVERLAY / PAGE_SIZE
+            && self
+                .iter_entries()
+                .filter(|(_, entry)| !entry.is_flushed())
+                .nth(CONTAINER_READ_MAX_OVERLAY)
+                .is_some()
+        {
+            return Ok(None);
         }
         let mut overlay = FxHashMap::default();
         let epoch = if cache { self.kv.read_epoch() } else { None };
@@ -881,13 +882,12 @@ impl InnerStore {
         let ctx = Self::make_ctx(&self.config, &self.peer);
         // Only dirty wrappers are read or stamped here; no wrapper transitions
         // to/from materialized `State`, so page state byte caches stay valid.
-        for (slot, entry) in Self::iter_pages_mut_preserve_stats(&mut self.pages) {
-            if entry.is_flushed() {
+        for (slot, entry) in Self::iter_pages_mut_inner(&mut self.pages, false) {
+            let Some(marker) = entry.dirty_read_stamp(stamp.as_ref()) else {
                 continue;
-            }
+            };
             let idx = ContainerIdx::from_index_and_type(slot as u32, entry.kind());
             let id = self.arena.get_container_id(idx).unwrap();
-            let marker = stamp.as_ref().map(|s| entry.read_stamp(s));
             let value = if let Some(s) = marker
                 .as_ref()
                 .filter(|s| already_rendered.is_some_and(|f| f(&id, s)))
@@ -1160,7 +1160,7 @@ impl InnerStore {
                 let cid = arena.get_container_id(idx).unwrap();
                 if cid.is_root() && deleted.contains(&cid) && c.is_deleted_root_value_cleared() {
                     deleted_roots.push(cid.to_bytes());
-                    c.set_flushed(true);
+                    c.mark_flushed();
                     continue;
                 }
 
@@ -1170,7 +1170,7 @@ impl InnerStore {
 
                 let cid: Bytes = cid.to_bytes().into();
                 let value = c.encode();
-                c.set_flushed(true);
+                c.mark_flushed();
                 updates.push((cid, value));
             }
         }

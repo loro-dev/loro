@@ -174,7 +174,7 @@ impl ContainerHistoryCache {
 
         let (for_checkout_cache, for_importing_cache) =
             (&mut self.for_checkout, &mut self.for_importing);
-        self.change_store.index_all_changes(&mut |c| {
+        self.change_store.visit_all_changes_cold(&mut |c| {
             Self::insert_change_ops(
                 for_checkout_cache,
                 for_importing_cache,

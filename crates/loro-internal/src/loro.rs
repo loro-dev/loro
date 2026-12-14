@@ -935,7 +935,7 @@ impl LoroDoc {
         let mut state = self.app_state().lock();
         // Avoid immediately serializing a large write again: it is likely hot
         // and can require equally large scratch space before being dropped.
-        let target = (512usize * 1024).max(input_len.saturating_mul(2));
+        let target = crate::oplog::MIN_PAGED_IMPORT_PACK_WINDOW.max(input_len.saturating_mul(2));
         if state.state_estimated_bytes() > target.saturating_mul(2) {
             state.demote_cold_states(target, &Default::default(), false);
             state.flush_kv();

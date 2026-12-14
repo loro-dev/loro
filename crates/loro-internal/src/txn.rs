@@ -4,7 +4,6 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use enum_as_inner::EnumAsInner;
 use generic_btree::rle::{HasLength as RleHasLength, Mergeable as GBSliceable};
 use loro_common::{ContainerType, IdLp, IdSpan, LoroResult, TreeID};
 use loro_common::{FxHashMap, FxHashSet};
@@ -198,8 +197,6 @@ impl crate::LoroDoc {
     }
 }
 
-type PendingHints = Vec<EventHint>;
-
 /// Admits local ops on the given (possibly deleted) containers in one transaction
 /// until dropped, also while unwinding. Used only by
 /// `LoroDoc::try_delete_root_container`, which holds the transaction lock for the
@@ -239,7 +236,7 @@ pub struct Transaction {
     /// Sum of [`Op::payload_heap_bytes`] over `local_ops`, kept as ops are pushed
     /// and rolled back so budget checks never walk the transaction.
     local_ops_payload_bytes: usize,
-    event_hints: FxHashMap<ContainerIdx, PendingHints>,
+    event_hints: FxHashMap<ContainerIdx, Vec<EventHint>>,
     pub(super) arena: SharedArena,
     finished: bool,
     emit_on_commit: bool,
@@ -518,49 +515,48 @@ impl std::fmt::Debug for Transaction {
     }
 }
 
-/// We can infer local events directly from the local behavior. This enum is used to
-/// record them, so that we can avoid recalculate them when we commit the transaction.
-///
-/// For example, when we insert a text in wasm, users use the utf16 index to send the
 #[derive(Debug, Clone)]
 pub(super) struct MarkHint {
-    pub start: u32,
-    pub end: u32,
-    pub style: Style,
+    start: u32,
+    end: u32,
+    style: Style,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct SetListHint {
-    pub index: usize,
-    pub value: LoroValue,
+    index: usize,
+    value: LoroValue,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct MoveHint {
-    pub value: LoroValue,
-    pub from: u32,
-    pub to: u32,
+    value: LoroValue,
+    from: u32,
+    to: u32,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct MapHint {
-    pub key: InternalString,
-    pub value: Option<LoroValue>,
+    key: InternalString,
+    value: Option<LoroValue>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct TreeReviveHint {
-    pub items: Vec<TreeDiffItem>,
-    pub contents: Vec<(ContainerIdx, Diff)>,
+    items: Vec<TreeDiffItem>,
+    contents: Vec<(ContainerIdx, Diff)>,
 }
 
-/// command. However, internally loro will convert it to unicode index. But the users
-/// still need events that are in utf16 index. To avoid the round trip, we record the
-/// events here.
+/// We can infer local events directly from local operations so we can avoid
+/// recalculating diffs when committing a transaction.
 ///
-/// Rare/large variants are boxed so `EventHint` stays compact (<= 24 bytes on
-/// both 64-bit and wasm32) without a separate compact-prefix wrapper.
-#[derive(Debug, Clone, EnumAsInner)]
+/// For example, when inserting text in WASM, callers pass UTF-16 indices while
+/// Loro converts them internally to Unicode indices; recording the event-unit
+/// indices here avoids a round-trip conversion on commit.
+///
+/// Large/rare variants are boxed so `EventHint` stays compact (`<= 24` bytes on
+/// both 64-bit and `wasm32`).
+#[derive(Debug, Clone)]
 pub(super) enum EventHint {
     Mark(Box<MarkHint>),
     InsertText {
@@ -597,6 +593,32 @@ pub(super) enum EventHint {
 const _: () = assert!(std::mem::size_of::<EventHint>() <= 24);
 
 impl EventHint {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Mark(_) => std::mem::size_of::<MarkHint>(),
+            Self::InsertText {
+                styles: Some(_), ..
+            } => std::mem::size_of::<StyleMeta>(),
+            Self::SetList(s) => {
+                std::mem::size_of::<SetListHint>() + s.value.estimated_extra_heap_bytes()
+            }
+            Self::Move(m) => std::mem::size_of::<MoveHint>() + m.value.estimated_extra_heap_bytes(),
+            Self::Map(m) => {
+                std::mem::size_of::<MapHint>()
+                    + m.value
+                        .as_ref()
+                        .map_or(0, LoroValue::estimated_extra_heap_bytes)
+            }
+            Self::Tree(_) => std::mem::size_of::<TreeDiffItem>(),
+            Self::TreeRevive(r) => {
+                std::mem::size_of::<TreeReviveHint>()
+                    + r.items.capacity() * std::mem::size_of::<TreeDiffItem>()
+                    + r.contents.capacity() * std::mem::size_of::<(ContainerIdx, Diff)>()
+            }
+            _ => 0,
+        }
+    }
+
     pub(super) fn insert_text(
         pos: u32,
         event_len: u32,
@@ -1038,7 +1060,7 @@ impl Transaction {
             return Ok((Some(self.take_options()), post_commit));
         }
 
-        self.arena.finish_txn_storage(self.len());
+        self.arena.finish_txn_storage();
         let ops = std::mem::take(&mut self.local_ops);
         self.local_ops_payload_bytes = 0;
         let deps = take(&mut self.frontiers);
@@ -1167,11 +1189,14 @@ impl Transaction {
         let ops_bytes = (self.local_ops.len() * std::mem::size_of::<Op>())
             .saturating_add(self.local_ops_payload_bytes);
         let hints_bytes = self.event_hints.capacity()
-            * (std::mem::size_of::<ContainerIdx>() + std::mem::size_of::<PendingHints>() + 8)
+            * (std::mem::size_of::<ContainerIdx>() + std::mem::size_of::<Vec<EventHint>>() + 8)
             + self
                 .event_hints
                 .values()
-                .map(|v| v.capacity() * std::mem::size_of::<EventHint>())
+                .map(|v| {
+                    v.capacity() * std::mem::size_of::<EventHint>()
+                        + v.iter().map(EventHint::heap_bytes).sum::<usize>()
+                })
                 .sum::<usize>();
         let inverse_bytes = match &self.local_inverse {
             LocalInverseRecorder::Compact(inserts) => {
@@ -1622,7 +1647,7 @@ pub(crate) struct TxnContainerDiff {
 fn change_to_diff(
     change: &Change,
     doc: Arc<LoroDocInner>,
-    event_hints: FxHashMap<ContainerIdx, PendingHints>,
+    event_hints: FxHashMap<ContainerIdx, Vec<EventHint>>,
 ) -> Vec<TxnContainerDiff> {
     let mut ans: Vec<TxnContainerDiff> = Vec::with_capacity(event_hints.len());
     let peer = change.id.peer;

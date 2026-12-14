@@ -121,6 +121,9 @@ struct InnerSharedArena {
     // inconsistent orders.
     containers: RwLock<ArenaContainers>,
     str: Arc<Mutex<StrArena>>,
+    /// Set whenever `StrArena::alloc_op` pushes `op_tail` to or past
+    /// `OP_TAIL_BYTES`, so `finish_txn_storage` only locks `str` when needed.
+    op_tail_oversized: std::sync::atomic::AtomicBool,
     /// The owning document's statistics flag; see [`crate::loro::DocStatsDirty`].
     /// The arena changes without the document's locks (handlers register
     /// containers, the creator resolver parses changes), so its writers mark it.
@@ -414,6 +417,7 @@ impl SharedArena {
                     }
                 }),
                 str: self.inner.str.clone(),
+                op_tail_oversized: std::sync::atomic::AtomicBool::new(false),
                 stats_dirty: std::sync::OnceLock::new(),
             }),
         }
@@ -492,6 +496,9 @@ impl SharedArena {
             }
         }
 
+        self.inner
+            .op_tail_oversized
+            .store(false, std::sync::atomic::Ordering::Release);
         self.str_write().rollback(checkpoint.str);
     }
 
@@ -500,6 +507,9 @@ impl SharedArena {
     }
 
     pub(crate) fn rollback_str(&self, checkpoint: StrArenaCheckpoint) {
+        self.inner
+            .op_tail_oversized
+            .store(false, std::sync::atomic::Ordering::Release);
         self.str_write().rollback(checkpoint);
     }
 
@@ -842,9 +852,14 @@ impl SharedArena {
             pos,
         }) = &op.content
         {
-            let slice = self
+            let (slice, oversized) = self
                 .str_write()
                 .alloc_op(str, ID::new(op.id.peer, start_counter));
+            if oversized {
+                self.inner
+                    .op_tail_oversized
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             return Op {
                 counter: op.id.counter,
                 container: op.container,
@@ -858,11 +873,13 @@ impl SharedArena {
         self.convert_raw_op(op)
     }
 
-    pub(crate) fn finish_txn_storage(&self, atoms: usize) {
-        // Avoid touching the arena on the common short edit path; check once a
-        // transaction could plausibly have pushed `op_tail` past `OP_TAIL_BYTES`.
-        if atoms >= str_arena::OP_TAIL_FINISH_CHECK_ATOMS {
-            self.str_write().finish_large_transaction()
+    pub(crate) fn finish_txn_storage(&self) {
+        if self
+            .inner
+            .op_tail_oversized
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.str_write().finish_large_transaction();
         }
     }
 
@@ -1066,6 +1083,9 @@ impl SharedArena {
             c.top_level_root_c_idx.shrink_to_fit();
             c.top_level_roots_by_name.shrink_to_fit();
         }
+        self.inner
+            .op_tail_oversized
+            .store(false, std::sync::atomic::Ordering::Release);
         self.str_write().shrink_spare_capacity();
     }
 }

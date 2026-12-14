@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
-use loro_common::{Counter, FxHashMap, FxHashSet, Lamport, ID};
+use loro_common::{FxHashMap, FxHashSet, ID};
 
-use super::block::{BlockStorage, ChangesBlock};
+use super::block::{BlockCheckpoint, ChangesBlock};
 use super::{ChangeStore, ChangeStoreInner};
 use crate::{
     arena::{SharedArena, SharedArenaRollback},
-    op::Op,
     VersionVector,
 };
 
@@ -15,25 +14,7 @@ pub(crate) struct ChangeStoreRollback {
     old_vv: Arc<VersionVector>,
     /// Pre-scope blocks that an import appended to, keyed by block id. `None` means the
     /// block was flushed, so its KV copy is the pre-scope version.
-    blocks_before_mutation: FxHashMap<ID, Option<BlockShape>>,
-}
-
-/// What an unflushed block looked like before an import appended to it.
-///
-/// Imports only append to a block (`ChangesBlock::push_change`): they push changes,
-/// or push ops onto its last change, where an op may merge into the last op. So the
-/// shape only needs the change count, the last change's op count and its last op.
-/// Keeping an `Arc` of the whole block instead made the next append copy the block's
-/// changes, and cloning the last change costs as much once remote changes keep
-/// merging into it.
-#[derive(Debug)]
-struct BlockShape {
-    counter_end: Counter,
-    lamport_end: Lamport,
-    estimated_size: usize,
-    n_changes: usize,
-    /// `(merged op count, last op)` of the last change.
-    last_change_ops: Option<(usize, Option<Op>)>,
+    blocks_before_mutation: FxHashMap<ID, Option<BlockCheckpoint>>,
 }
 
 impl ChangeStoreRollback {
@@ -57,16 +38,7 @@ impl ChangeStoreRollback {
 
         self.blocks_before_mutation
             .entry(id)
-            .or_insert_with(|| match &block.storage {
-                BlockStorage::FlushedBytes(_) | BlockStorage::FlushedParsed { .. } => None,
-                BlockStorage::Dirty(changes) => Some(BlockShape {
-                    counter_end: block.counter_range.1,
-                    lamport_end: block.lamport_range.1,
-                    estimated_size: block.estimated_size,
-                    n_changes: changes.len(),
-                    last_change_ops: changes.last().map(|c| (c.ops.len(), c.ops.last().cloned())),
-                }),
-            });
+            .or_insert_with(|| block.checkpoint());
     }
 }
 
@@ -110,9 +82,9 @@ impl ChangeStore {
             keep
         });
 
-        for (id, shape) in rollback.blocks_before_mutation {
+        for (id, checkpoint) in rollback.blocks_before_mutation {
             touched_peers.insert(id.peer);
-            let Some(shape) = shape else {
+            let Some(checkpoint) = checkpoint else {
                 // Flushed before the scope: the KV copy is the pre-scope block.
                 inner.mem_parsed_kv.remove(&id);
                 continue;
@@ -121,24 +93,7 @@ impl ChangeStore {
                 .mem_parsed_kv
                 .get_mut(&id)
                 .expect("a block appended to during the scope stays cached");
-            let block = Arc::make_mut(block);
-            let changes = Arc::make_mut(
-                block
-                    .storage_mut()
-                    .make_dirty_changes_mut(arena)
-                    .expect("an unflushed block always holds parsed changes"),
-            );
-            changes.truncate(shape.n_changes);
-            if let Some((n_ops, last_op)) = shape.last_change_ops {
-                let ops = changes.last_mut().unwrap().ops.vec_mut();
-                ops.truncate(n_ops);
-                if let Some(last_op) = last_op {
-                    *ops.last_mut().unwrap() = last_op;
-                }
-            }
-            block.counter_range.1 = shape.counter_end;
-            block.lamport_range.1 = shape.lamport_end;
-            block.estimated_size = shape.estimated_size;
+            Arc::make_mut(block).restore_checkpoint(checkpoint, arena);
         }
 
         // Evict flushed blocks of rolled-back peers; they match their KV copy and
@@ -176,18 +131,7 @@ impl ChangeStore {
         inner.invalidate_scans();
         let mut dropped_body = false;
         for block in inner.mem_parsed_kv.values_mut() {
-            if let BlockStorage::FlushedParsed {
-                bytes,
-                parsed_extent,
-                ..
-            } = &block.storage
-            {
-                if !arena.keeps(*parsed_extent) {
-                    let bytes = bytes.clone();
-                    *Arc::make_mut(block).storage_mut() = BlockStorage::FlushedBytes(bytes);
-                    dropped_body = true;
-                }
-            }
+            dropped_body |= block.downgrade_parsed_if(|extent| !arena.keeps(extent));
         }
         inner.may_have_unparsed_bodies |= dropped_body;
         self.arena.rollback(arena);

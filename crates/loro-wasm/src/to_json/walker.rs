@@ -31,6 +31,13 @@ impl From<LoroError> for WalkErr {
     }
 }
 
+impl From<super::budget::BudgetFallback> for WalkErr {
+    #[inline]
+    fn from(_: super::budget::BudgetFallback) -> Self {
+        Self::Fallback
+    }
+}
+
 impl From<JsonStreamErr> for WalkErr {
     #[inline]
     fn from(e: JsonStreamErr) -> Self {
@@ -443,11 +450,15 @@ fn open_cold<'a>(
             index: 0,
         }
     } else if rehash_if_map && is_map {
-        let est_rehash_bytes = len.saturating_mul(
-            std::mem::size_of::<(&str, usize, usize, usize)>()
-                + 3 * (std::mem::size_of::<(&str, ColdMapEntryOffsets)>() + 2)
-                + std::mem::size_of::<ColdMapEntryOffsets>(),
-        );
+        let est_rehash_bytes = len
+            .saturating_mul(
+                std::mem::size_of::<(&str, usize, usize, usize)>()
+                    + std::mem::size_of::<ColdMapEntryOffsets>(),
+            )
+            .saturating_add(BudgetedJsonSink::hash_table_bytes::<
+                &str,
+                ColdMapEntryOffsets,
+            >(len, true));
         sink.check_worklist(stack_cap_bytes(stack).saturating_add(est_rehash_bytes))?;
         match cold.rehash_map_for_deep_value(&id)? {
             Some(entries) => ColdRoot::Reordered {
@@ -557,14 +568,17 @@ fn open_container_data<'a>(
             (ContainerShallowValue::SharedMap(mut map), ContainerType::Map) => {
                 let len = map.len();
                 if len > 0
-                    && deep_value_key_order
-                    && len == map.capacity()
-                    && map_has_child(&id, map.iter())
+                    && super::map_needs_deep_rehash(
+                        deep_value_key_order,
+                        map_has_child(&id, map.iter()),
+                        len,
+                        map.capacity(),
+                    )
                 {
-                    let realloc = map
-                        .capacity()
-                        .saturating_mul(3)
-                        .saturating_mul(std::mem::size_of::<(InternalString, LoroValue)>() + 2);
+                    let realloc = BudgetedJsonSink::hash_table_bytes::<InternalString, LoroValue>(
+                        map.capacity(),
+                        true,
+                    );
                     sink.check_worklist(stack_cap_bytes(stack).saturating_add(realloc))?;
                     map.reserve(1);
                 }
@@ -577,9 +591,12 @@ fn open_container_data<'a>(
                 )
             }
             (ContainerShallowValue::Value(LoroValue::Map(map)), ContainerType::Map) => {
-                let rehash = deep_value_key_order
-                    && map.len() == map.capacity()
-                    && map_has_child(&id, map.iter());
+                let rehash = super::map_needs_deep_rehash(
+                    deep_value_key_order,
+                    map_has_child(&id, map.iter()),
+                    map.len(),
+                    map.capacity(),
+                );
                 open_owned_map(map, rehash, MapMode::Container(Cow::Owned(id)), sink, stack)
             }
             (ContainerShallowValue::Value(v), kind) => open_value(

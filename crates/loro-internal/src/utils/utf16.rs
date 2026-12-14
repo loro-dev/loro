@@ -40,6 +40,20 @@ pub fn count_unicode_chars(s: &[u8]) -> usize {
     std::str::from_utf8(s).unwrap().chars().count()
 }
 
+/// Split `s` (whose total Unicode scalar count is `total_chars`) at `take` scalars.
+#[inline]
+pub(crate) fn split_at_chars(s: &str, total_chars: usize, take: usize) -> (&str, &str) {
+    debug_assert!(take <= total_chars);
+    let byte = if take == total_chars {
+        s.len()
+    } else if total_chars == s.len() {
+        take
+    } else {
+        s.char_indices().nth(take).map_or(s.len(), |(at, _)| at)
+    };
+    s.split_at(byte)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

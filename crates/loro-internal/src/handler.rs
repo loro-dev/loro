@@ -806,9 +806,45 @@ pub struct TextHandler {
 }
 
 /// The operation and its event must describe the same aligned selection.
-struct MarkRange {
-    entity: Range<usize>,
-    event: Range<usize>,
+pub(crate) struct MarkRange {
+    pub(crate) entity: Range<usize>,
+    pub(crate) event: Range<usize>,
+}
+
+pub(crate) fn prepare_mark_params(
+    state: &mut RichtextState,
+    key: &InternalString,
+    value: &LoroValue,
+    start: usize,
+    end: usize,
+    pos_type: PosType,
+    is_delete: bool,
+) -> LoroResult<Option<MarkRange>> {
+    let len = state.len(pos_type);
+    if end > len {
+        return Err(out_of_bound(end, len));
+    }
+    let Range { start, end } = state.align_mark_range(start..end, pos_type);
+    let (entity_range, styles) =
+        state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
+    // `styles` is None when the range spans multiple style ranges; fall
+    // back to scanning them so redundant marks are still skipped instead
+    // of accumulating style anchors.
+    let already_applied = match styles.map(|styles| styles.has_key_value(key, value)) {
+        Some(applied) => applied,
+        None => state.range_has_style_key_value(entity_range.clone(), key, value),
+    };
+    if already_applied
+        || (is_delete
+            && !state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone())))
+    {
+        return Ok(None);
+    }
+    Ok(Some(MarkRange {
+        entity: entity_range,
+        event: state.index_to_event_index(start, pos_type)
+            ..state.index_to_event_index(end, pos_type),
+    }))
 }
 
 impl HandlerTrait for TextHandler {
@@ -1841,7 +1877,7 @@ impl TextHandler {
     /// if `wasm` feature is enabled, it is a UTF-16 length
     /// otherwise, it is a Unicode length
     pub fn len_event(&self) -> usize {
-        self.len(normalize_pos_type(PosType::Event))
+        self.len(PosType::Event.normalize())
     }
 
     fn len(&self, pos_type: PosType) -> usize {
@@ -1855,7 +1891,7 @@ impl TextHandler {
 
     fn validate_text_boundary(&self, pos: usize, pos_type: PosType) -> LoroResult<()> {
         with_richtext_or_cached_str!(self, false, |s| s.validate_boundary(pos, pos_type), |a| {
-            let norm = normalize_pos_type(pos_type);
+            let norm = pos_type.normalize();
             if !matches!(norm, PosType::Bytes | PosType::Utf16) {
                 return Ok(());
             }
@@ -1990,12 +2026,16 @@ impl TextHandler {
             return Ok(Vec::new());
         }
 
-        let len = self.len(pos_type);
-        if end_index > len {
-            return Err(out_of_bound(end_index, len));
+        if let MaybeDetached::Attached(a) = &self.inner {
+            if !a.has_decoded_state() {
+                let len = self.len(pos_type);
+                if end_index > len {
+                    return Err(out_of_bound(end_index, len));
+                }
+                self.validate_text_boundary(start_index, pos_type)?;
+                self.validate_text_boundary(end_index, pos_type)?;
+            }
         }
-        self.validate_text_boundary(start_index, pos_type)?;
-        self.validate_text_boundary(end_index, pos_type)?;
 
         let ans = with_richtext_or_cached_str!(self, |s| s.slice_delta(
             start_index,
@@ -2159,12 +2199,11 @@ impl TextHandler {
         }
 
         let inner = self.inner.try_attached_state()?;
-        let has_attr = attr.is_some_and(|a| !a.is_empty());
         let (entity_index, event_index, styles) = inner.with_state(|state| {
             state
                 .as_richtext_state_mut()
                 .unwrap()
-                .prepare_insert(pos, pos_type, has_attr)
+                .prepare_insert(pos, pos_type)
         })?;
 
         let mut override_styles = Vec::new();
@@ -2231,8 +2270,7 @@ impl TextHandler {
         }
 
         let inner = self.inner.try_attached_state()?;
-        let pre_validated = !inner.has_decoded_state();
-        if pre_validated {
+        if !inner.has_decoded_state() {
             let text_len = self.len(pos_type);
             let end = checked_range_end(pos, len, text_len)
                 .inspect_err(|_| error!("pos={} len={} len={}", pos, len, text_len))?;
@@ -2243,7 +2281,7 @@ impl TextHandler {
             state
                 .as_richtext_state_mut()
                 .unwrap()
-                .prepare_delete(pos, len, pos_type, pre_validated)
+                .prepare_delete(pos, len, pos_type)
         })?;
 
         //debug_assert_eq!(ranges.iter().map(|x| x.event_len).sum::<usize>(), len);
@@ -2292,42 +2330,6 @@ impl TextHandler {
         )
     }
 
-    fn prepare_mark_params(
-        state: &mut RichtextState,
-        key: &InternalString,
-        value: &LoroValue,
-        start: usize,
-        end: usize,
-        pos_type: PosType,
-        is_delete: bool,
-    ) -> LoroResult<Option<MarkRange>> {
-        let len = state.len(pos_type);
-        if end > len {
-            return Err(out_of_bound(end, len));
-        }
-        let Range { start, end } = state.align_mark_range(start..end, pos_type);
-        let (entity_range, styles) =
-            state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
-        // `styles` is None when the range spans multiple style ranges; fall
-        // back to scanning them so redundant marks are still skipped instead
-        // of accumulating style anchors.
-        let already_applied = match styles.map(|styles| styles.has_key_value(key, value)) {
-            Some(applied) => applied,
-            None => state.range_has_style_key_value(entity_range.clone(), key, value),
-        };
-        if already_applied
-            || (is_delete
-                && !state.range_has_style_key(entity_range.clone(), &StyleKey::Key(key.clone())))
-        {
-            return Ok(None);
-        }
-        Ok(Some(MarkRange {
-            entity: entity_range,
-            event: state.index_to_event_index(start, pos_type)
-                ..state.index_to_event_index(end, pos_type),
-        }))
-    }
-
     fn validate_mark_args(start: usize, end: usize, value: &LoroValue) -> LoroResult<bool> {
         if start >= end {
             return Err(loro_common::LoroError::ArgErr(
@@ -2349,8 +2351,7 @@ impl TextHandler {
     ) -> Result<(), LoroError> {
         let key: InternalString = key.into();
         let is_delete = Self::validate_mark_args(start, end, value)?;
-        let Some(range) =
-            Self::prepare_mark_params(state, &key, value, start, end, pos_type, is_delete)?
+        let Some(range) = prepare_mark_params(state, &key, value, start, end, pos_type, is_delete)?
         else {
             return Ok(());
         };
@@ -2399,23 +2400,10 @@ impl TextHandler {
 
         let mut doc_state = inner.doc.state.lock();
         let Some(range) = doc_state.with_state_mut(inner.container_idx, |state| {
-            let rt = state.as_richtext_state_mut().unwrap();
-            if is_delete && !rt.has_styles() {
-                let len = rt.len(pos_type);
-                if end > len {
-                    return Err(out_of_bound(end, len));
-                }
-                return Ok(None);
-            }
-            Self::prepare_mark_params(
-                rt.inner_mut(),
-                &key,
-                &value,
-                start,
-                end,
-                pos_type,
-                is_delete,
-            )
+            state
+                .as_richtext_state_mut()
+                .unwrap()
+                .prepare_mark(&key, &value, start, end, pos_type, is_delete)
         })?
         else {
             return Ok(());
@@ -2766,21 +2754,12 @@ impl TextHandler {
     }
 }
 
-#[inline]
-fn normalize_pos_type(pos_type: PosType) -> PosType {
-    match pos_type {
-        PosType::Event if cfg!(feature = "wasm") => PosType::Utf16,
-        PosType::Event => PosType::Unicode,
-        other => other,
-    }
-}
-
 fn event_len(s: &str) -> usize {
     text_len(s, PosType::Event).unwrap()
 }
 
 fn text_len(s: &str, pos_type: PosType) -> Option<usize> {
-    Some(match normalize_pos_type(pos_type) {
+    Some(match pos_type.normalize() {
         PosType::Bytes => s.len(),
         PosType::Unicode => s.chars().count(),
         PosType::Utf16 => count_utf16_len(s.as_bytes()),
@@ -2797,7 +2776,7 @@ struct StrPosMetrics {
 
 impl StrPosMetrics {
     fn pos(&self, pos_type: PosType) -> Option<usize> {
-        Some(match normalize_pos_type(pos_type) {
+        Some(match pos_type.normalize() {
             PosType::Bytes => self.byte,
             PosType::Unicode => self.unicode,
             PosType::Utf16 => self.utf16,
@@ -2811,7 +2790,7 @@ impl StrPosMetrics {
 /// exact Unicode scalar boundary. Returns `None` if `pos` is out of bounds or
 /// `pos_type` is `Entity`.
 fn str_pos_metrics(s: &str, pos: usize, pos_type: PosType) -> Option<StrPosMetrics> {
-    let norm = normalize_pos_type(pos_type);
+    let norm = pos_type.normalize();
     if matches!(norm, PosType::Entity | PosType::Event) {
         return None;
     }
@@ -2863,11 +2842,7 @@ fn str_pos_metrics(s: &str, pos: usize, pos_type: PosType) -> Option<StrPosMetri
 
 #[track_caller]
 fn text_boundary_error(pos: usize, pos_type: PosType) -> LoroError {
-    match normalize_pos_type(pos_type) {
-        PosType::Bytes => LoroError::UTF8InUnicodeCodePoint { pos },
-        PosType::Utf16 => LoroError::UTF16InUnicodeCodePoint { pos },
-        _ => out_of_bound(pos, 0),
-    }
+    pos_type.boundary_error(pos)
 }
 
 // These read from the cached string value and only scan up to the requested

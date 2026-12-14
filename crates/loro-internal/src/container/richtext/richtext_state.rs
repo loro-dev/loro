@@ -2189,6 +2189,17 @@ impl RichtextState {
             return Ok(Vec::new());
         }
 
+        let len = self.len(pos_type);
+        if end_index > len {
+            return Err(LoroError::OutOfBound {
+                pos: end_index,
+                len,
+                info: format!("Position: {end_index}, Len: {len}").into_boxed_str(),
+            });
+        }
+        self.validate_boundary(start_index, pos_type)?;
+        self.validate_boundary(end_index, pos_type)?;
+
         self.check_cache();
         let (start_cursor, end_cursor) = self.query_range_cursors(start_index, end_index, pos_type);
         let out_of_bound = |pos| LoroError::OutOfBound {
