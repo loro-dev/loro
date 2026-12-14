@@ -113,6 +113,17 @@ impl Backing {
             at += len;
         });
     }
+
+    #[cfg(test)]
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Single(a), Self::Single(b)) => Arc::ptr_eq(a, b),
+            (Self::Segments { pieces: a, .. }, Self::Segments { pieces: b, .. }) => {
+                Arc::ptr_eq(a, b)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -432,6 +443,28 @@ mod tests {
     }
 
     #[test]
+    fn paged_export_checkpoints_a_small_edit_once() {
+        let mut base = store();
+        base.set(b"key", Bytes::from_static(b"original"));
+        let mut doc = store();
+        doc.import_snapshot_slice(SnapshotSlice::new(Arc::new(Writable(base.export_all()))))
+            .unwrap();
+        doc.set(b"key", Bytes::from_static(b"first"));
+        let first = doc.export_segments();
+        let again = doc.export_segments();
+        assert_eq!(first.len(), 1);
+        assert_eq!(again.len(), 1);
+        assert!(first[0].source.same(&again[0].source));
+        doc.set(b"key", Bytes::from_static(b"second"));
+        let second = doc.export_segments();
+        for (sections, expected) in [(first, "first"), (second, "second")] {
+            let mut reopened = store();
+            reopened.import_all(collect(&sections)).unwrap();
+            assert_eq!(reopened.get(b"key").as_deref(), Some(expected.as_bytes()));
+        }
+    }
+
+    #[test]
     fn paged_flush_reuses_only_verified_small_blocks() {
         use crate::sstable::{reset_test_block_reads, test_block_decodes};
 
@@ -488,7 +521,7 @@ mod tests {
         loaded.import_snapshot_slice(source).unwrap();
         loaded.remove(b"c");
         let mut held = None;
-        for x in 0..8u8 {
+        for x in 0..48u8 {
             let data = Bytes::from(vec![x; 64 * 1024]);
             loaded.set(b"b", data.clone());
             loaded.set(b"d", Bytes::from(vec![x]));
@@ -555,6 +588,126 @@ mod tests {
             held.get(b"c").unwrap(),
             Bytes::from(vec![7; 2 * 1024 * 1024])
         );
+    }
+
+    #[test]
+    fn importing_paged_slice_over_unflushed_writes_stays_paged_and_avoids_materializing() {
+        use crate::sstable::{reset_test_block_reads, test_block_decodes};
+
+        let mut base = store();
+        base.set(b"large_untouched", Bytes::from(vec![0x5a; 256 * 1024]));
+        base.set(b"shared", Bytes::from_static(b"from_snapshot"));
+        base.set(b"z_base", Bytes::from_static(b"base_tail"));
+        let base_bytes = base.export_all();
+
+        // 1) Writable paged snapshot imported over unflushed local writes:
+        // later import shadows earlier local writes, and repeated set/seal/export
+        // stays on the paged path without decoding untouched large blocks.
+        let mut writable_doc = store();
+        writable_doc.set(b"a_local_only", Bytes::from_static(b"local_v0"));
+        writable_doc.set(b"shared", Bytes::from_static(b"stale_local"));
+        writable_doc.set(b"large_untouched", Bytes::from_static(b"stale_large"));
+        writable_doc
+            .import_snapshot_slice(SnapshotSlice::new(Arc::new(Writable(base_bytes.clone()))))
+            .unwrap();
+        assert_eq!(
+            writable_doc.get(b"shared").as_deref(),
+            Some(b"from_snapshot".as_slice())
+        );
+
+        for i in 0..6u8 {
+            writable_doc.set(format!("zz_edit_{i}").as_bytes(), Bytes::from(vec![i; 64]));
+            reset_test_block_reads();
+            if i % 2 == 0 {
+                writable_doc.seal_buffer();
+            } else {
+                writable_doc.flush();
+            }
+            assert_eq!(writable_doc.ss_table_count(), 1);
+            // After the first checkpoint, untouched blocks (including the large
+            // value) are reused directly without decoding.
+            if i > 0 {
+                assert_eq!(test_block_decodes(), 0);
+            }
+            let segs = writable_doc.export_segments();
+            assert_eq!(segs.len(), 1);
+            assert!(segs[0].writer().is_some());
+        }
+
+        let exported = collect(&writable_doc.export_segments());
+        let mut reopened = store();
+        reopened.import_all(exported).unwrap();
+        assert_eq!(
+            reopened.get(b"a_local_only").as_deref(),
+            Some(b"local_v0".as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"shared").as_deref(),
+            Some(b"from_snapshot".as_slice())
+        );
+        assert_eq!(
+            reopened.get(b"large_untouched").unwrap(),
+            Bytes::from(vec![0x5a; 256 * 1024])
+        );
+        assert_eq!(
+            reopened.get(b"z_base").as_deref(),
+            Some(b"base_tail".as_slice())
+        );
+        for i in 0..6u8 {
+            assert_eq!(
+                reopened.get(format!("zz_edit_{i}").as_bytes()).unwrap(),
+                Bytes::from(vec![i; 64])
+            );
+        }
+
+        // 2) Read-only paged snapshot imported over unflushed local writes:
+        // exceeding MAX_SS_TABLES compacts only in-memory delta tables above
+        // the external table (never materializing it), and export_segments()
+        // still reuses its untouched large range.
+        let mut ro_doc = store();
+        ro_doc.set(b"a_local_only", Bytes::from_static(b"local_v0"));
+        ro_doc.set(b"shared", Bytes::from_static(b"stale_local"));
+        let counted = Arc::new(Counted {
+            data: base_bytes,
+            max_read: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        });
+        let ro_source = SnapshotSlice::new(counted.clone());
+        ro_doc.import_snapshot_slice(ro_source.clone()).unwrap();
+        let reads_after_import = counted.reads.load(Ordering::Relaxed);
+        reset_test_block_reads();
+        for i in 0..10u8 {
+            ro_doc.set(format!("zz_ro_{i}").as_bytes(), Bytes::from(vec![i; 64]));
+            ro_doc.flush();
+        }
+        // Compaction only touches in-memory delta tables above the external base
+        // and never reads or materializes the external table from its host source.
+        assert_eq!(counted.reads.load(Ordering::Relaxed), reads_after_import);
+        let segs = ro_doc.export_segments();
+        assert!(
+            segs.iter().any(|s| s.source.same(&ro_source.source)),
+            "expected export_segments to reuse untouched ranges from read-only external base"
+        );
+        let mut reopened_ro = store();
+        reopened_ro.import_all(collect(&segs)).unwrap();
+        assert_eq!(
+            reopened_ro.get(b"a_local_only").as_deref(),
+            Some(b"local_v0".as_slice())
+        );
+        assert_eq!(
+            reopened_ro.get(b"shared").as_deref(),
+            Some(b"from_snapshot".as_slice())
+        );
+        assert_eq!(
+            reopened_ro.get(b"large_untouched").unwrap(),
+            Bytes::from(vec![0x5a; 256 * 1024])
+        );
+        for i in 0..10u8 {
+            assert_eq!(
+                reopened_ro.get(format!("zz_ro_{i}").as_bytes()).unwrap(),
+                Bytes::from(vec![i; 64])
+            );
+        }
     }
 
     #[test]

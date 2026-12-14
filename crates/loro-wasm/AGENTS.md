@@ -143,53 +143,26 @@ wasm-bindgen snippets to CommonJS during the build and keep the package test's
 
 ## Node document pool
 
-Keep pooled calls synchronous. Route calls that can run user code through
-`ResidentDoc._withRaw` or `Root._withHandle`. `ResidentDoc._state` is an
-explicit tagged FSM (`unopened | resident | parked | freed`); complete all JS
-state transitions (`_state`, `hot.delete`, `_releaseRecord`) **before** calling
-`raw.free()`, guard `free()` against busy re-entry, and re-check `_state` after
-`makeRoom()`/`trim()`. `disk.cjs` tracks released records in a `WeakSet` so
-double-release cannot alias recycled offsets. Never park or free the document
-inside a nested call. Publish a replacement record only after a complete write.
-See [Node worker storage](../../context/wasm-low-memory.md#node-worker-storage).
+Keep pooled calls synchronous, route user-code paths through
+`ResidentDoc._withRaw` / `Root._withHandle`, never park or free inside nested
+calls, and preserve the `ResidentDoc._state` FSM and `disk.cjs` release
+invariants in
+[Node worker storage](../../context/wasm-low-memory.md#node-worker-storage).
 
 ## `toJSON` Architecture & Invariants
 
 `src/to_json/{mod,budget,walker,js_fallback,read_cache}.rs` implements
-`LoroDoc.toJSON()` and attached container `toJSON()` (`LoroMap`, `LoroList`,
-`LoroMovableList`, `LoroTree`) via a single iterative walker (`walker.rs`,
-`AnySink` + `AnySource`):
+`LoroDoc.toJSON()` and attached container `toJSON()` via one iterative walker
+(`AnySink` + `AnySource`). Full `read_cache.rs`, `paged_snapshot.rs`, and
+upfront `importBatch` normalization invariants live in
+[context/wasm-low-memory.md](../../context/wasm-low-memory.md):
 
-- **Fast JSON path (`budget.rs` + `walker.rs`)**: Pairs `BudgetedJsonSink` with
-  private `LiveDocSource` to stream UTF-8 JSON into its staging buffer capped at
-  `headroom / 8` before every reserve, write, escape, cold-map rehash, and
-  refcount>1 map clone (`SharedMap` streams via owned `IntoIter` without a
-  temporary `Vec`, and refcount>1 `LoroValue::Map` checks `check_cloned_map`
-  **before** collecting). Drops `DocState` before calling `JSON.parse`.
-- **Two-phase fallback lock invariant (`js_fallback.rs` + `walker.rs`)**: Never
-  hold a `DocState` lock while constructing JS values or triggering re-entrant
-  JS/GC work. Keep `capture_eager` and `SnapshotRoots::capture` fallible in Rust.
-  Drop the state guard before converting even an error to JS. Only then use
-  `JsValueSink` + `SnapshotSource` (builds JS objects iteratively from
-  owned/shared snapshots and `ColdPostcard` bytes without touching `DocState`).
-- **Adaptive template cache (`read_cache.rs`)**: Keeps private `PrivateLink`
-  templates per handle, tracked against a lightweight `ReadCursor` (`epoch`).
-  `CacheLease::checkout` bumps `generation` immediately so a reentrant read or
-  `clear()` invalidates any outer in-flight lease and prevents stale clobber.
-  `Links::contains` inspects only Rust maps (never calls JS under the `DocState`
-  lock). `materialize` resets `cell.visiting = false` in a `finally` block and
-  returns fresh mutable arrays, objects, and `Uint8Array` copies. Each container
-  handle starts at one link and preserves deep-value key order throughout its
-  subtree.
-- **Paged snapshot reads (`paged_snapshot.rs`)**: In single-threaded WASM,
-  reads/writes copy bytes under Rust locks using captured JS intrinsics only
-  (never user callbacks), with `#[wasm_bindgen(catch)]` on host FFI helpers and
-  bounds checks on `HostBytes::read_exact`. `importBatch` /
-  `importBatchDetailed` normalize and length-snapshot all JS byte views up front
-  **before** taking the document `txn` lock or opening `BatchImportGuard`.
-  `fromSnapshotPaged(input, true)` detaches the caller's `ArrayBuffer` before
-  decoding/validation.
-- **Key enumeration order**: Independent container `toJSON()` must match
-  `DocState::deep_value_of` key order without duplicating map key strings
-  (`map_needs_deep_rehash` / `ColdPostcard::scan_container` single-pass
-  borrowed-offset rehash).
+- **Fast JSON path (`budget.rs`)**: Caps staging buffer at `headroom / 8` before
+  allocations/copies and drops `DocState` before `JSON.parse`.
+- **Two-phase fallback (`js_fallback.rs`)**: Never hold `DocState` while
+  constructing JS values or converting errors; capture fallibly in Rust first.
+- **Paged reads (`paged_snapshot.rs`)**: Copy bytes under locks via captured JS
+  intrinsics only (never user callbacks), and normalize batch inputs before
+  taking locks.
+- **Key order**: Independent container `toJSON()` matches
+  `DocState::deep_value_of` order without duplicating map key strings.

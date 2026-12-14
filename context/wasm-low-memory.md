@@ -54,9 +54,14 @@ disposable. Never transfer a pooled Node buffer or the WASM heap.
 
 - `SnapshotSource` and `SnapshotSlice` in `crates/kv-store` require stable,
   immutable bytes and infallible in-range reads. The WASM source keeps the
-  buffer private and captures intrinsic accessors for bounded copies. KV
-  reads can run inside locks. No callbacks, dynamically looked-up methods
+  buffer private, captures intrinsic accessors for bounded copies, marks host
+  FFI helpers `#[wasm_bindgen(catch)]`, and bounds-checks `HostBytes::read_exact`.
+  KV reads can run inside locks. No callbacks, dynamically looked-up methods
   on the input or escaping views of linear memory are allowed there.
+  `LoroDoc::import`, `importBatch`, and `importBatchDetailed` likewise normalize
+  and length-snapshot all JS byte views (`Uint8Array`, `ArrayBuffer`, sparse
+  holes, etc.) up front via `snapshotNormalizeView` (`new U8(input)`) **before**
+  taking the `txn` lock or opening `BatchImportGuard`.
 - `encoding/fast_snapshot.rs::from_snapshot_source` checks the envelope
   and section ranges. `SsTable::from_snapshot_slice` checks the index
   and every block checksum. It checks block structure and state type tags
@@ -111,10 +116,24 @@ disposable. Never transfer a pooled Node buffer or the WASM heap.
 ## Document and container reads
 
 `to_json_js_value` chooses the template cache, lazy snapshot, budgeted JSON
-stream or eager snapshot for both kinds of attached reads. `SnapshotRoots`
+stream or eager snapshot for both kinds of attached reads via a single iterative
+walker (`to_json/walker.rs`, `AnySink` + `AnySource`). `SnapshotRoots`
 keeps a document's sorted roots distinct from an independent container.
 Both `capture_eager` and `SnapshotRoots::capture` return Rust errors so the
 state lock is released before any JS error conversion or materialization.
+`to_json/read_cache.rs` keeps private `PrivateLink` templates per handle keyed
+against a lightweight `ReadCursor` (`epoch`); `CacheLease::checkout` bumps
+`generation` immediately so reentrant reads or `clear()` invalidate any outer
+in-flight lease, `Links::contains` inspects only Rust maps (never calling JS
+under the `DocState` lock), and `materialize` resets `cell.visiting = false` in
+a `finally` block. `SnapshotRead::Incremental` (`OverlayEntry::AlreadyRendered`
++ `SyncState::DirtyStamped`) and `InnerStore::snapshot_for_large_read`
+(`iter_pages_mut_preserve_stats`, preserving `StorePage::cached_state_bytes`)
+keep read-only snapshots from invalidating cached memory stats.
+`TextStorage` (`Loader` / `Packed` / `Rich`) stays encapsulated inside
+`state::RichtextState` so plain text never accidentally unpacks `Packed -> Rich`
+(`Page::cursor` stays on UTF-8 boundaries; on `wasm32` `len_event` is UTF-16
+while `len_unicode` and `len_entity` are Unicode scalars).
 
 `InnerStore::snapshot_for_large_read` clones a private KV view, snapshots
 unflushed wrappers and gives the view a 1 MiB block cache. A single-value
@@ -400,7 +419,13 @@ Treat serialized bytes as opaque. As with manually reopening a snapshot,
 the iteration order of a multi-peer dependency set can change on reload.
 Compare version frontiers as sets, and compare logical state after syncing.
 
-`disk.cjs` uses a private temporary file, unlinked at creation. At capacity,
+`disk.cjs` uses a private temporary file, unlinked at creation, tracks released
+records in a `WeakSet` so duplicate `release` calls cannot alias recycled disk
+offsets, and nulls `this.fd` before `fs.closeSync`. `ResidentDoc._state` is an
+explicit 4-state FSM (`unopened | resident | parked | freed`): all JS state
+transitions (`_state`, `hot.delete`, `_releaseRecord`) complete **before**
+`raw.free()`, `free()` is guarded against busy re-entry, and `_acquire()`
+re-checks `_state` after `makeRoom()`/`trim()`. At capacity,
 a large, full snapshot of a committed document can be written to its backing
 file during export. The caller owns the returned buffer. A subsequent edit
 invalidates the disk copy and forces a new write before eviction. Replacement

@@ -59,10 +59,12 @@ caching, and LZ4 block compression.
   large blocks in the long-lived cache.
 - **Import & compaction safety (`mem_store.rs`)**: `import_all_inner` and
   `import_snapshot_slice` flush `mem_table` before pushing a newer table so old
-  local writes cannot shadow imported keys. `maybe_compact_sstables` keeps a
-  read-only external base table at `ss_table[0]` out of in-memory compaction.
-  Use `seal_buffer()` for in-memory sealing and `seal_to_paged(writer)` for
-  paged snapshot sealing.
+  local writes cannot shadow imported keys. `flush_paged`, `export_segments`,
+  and `maybe_compact_sstables` locate external (paged) tables at any `ss_table`
+  index (`min_start = last_external + 1`) and `add_encoded_blocks_at` merges
+  `older < base < newer` while reusing untouched blocks of the external table
+  without materializing it. Use `seal_buffer()` for in-memory sealing and
+  `seal_to_paged(writer)` for paged snapshot sealing.
 - **In-place LZ4 decompression (`compress.rs`)**: `large_external_value` decodes
   an independent 2–4 MiB LZ4 frame in one workspace. Every copy must verify
   non-overlap with unread input and fall back to the standard decoder whenever

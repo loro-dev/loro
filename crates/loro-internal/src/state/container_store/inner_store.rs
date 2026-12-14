@@ -1123,12 +1123,16 @@ impl InnerStore {
 
     pub(crate) fn iter_and_decode_all(&mut self) -> impl Iterator<Item = &mut State> {
         self.load_all();
-        // Every entry in `pages` transitions to `ContainerData::State` below.
-        self.value_cache_queue.clear();
-        self.value_cache_bytes = 0;
         let ctx = Self::make_ctx(&self.config, &self.peer);
+        let value_cache_bytes = &mut self.value_cache_bytes;
+        let value_cache_queue = &mut self.value_cache_queue;
         Self::iter_pages_mut(&mut self.pages).map(move |(slot, c)| {
             let idx = ContainerIdx::from_index_and_type(slot as u32, c.kind());
+            let dropped = c.decode_state(idx, ctx).unwrap();
+            *value_cache_bytes = value_cache_bytes.saturating_sub(dropped);
+            if *value_cache_bytes == 0 {
+                value_cache_queue.clear();
+            }
             c.get_state_mut(idx, ctx)
         })
     }

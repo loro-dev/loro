@@ -297,33 +297,35 @@ impl MemKvStore {
     /// Keep only the index resident for a writable, paged base. Reading
     /// untouched blocks or rewriting their bytes would scale with history.
     fn flush_paged(&mut self) -> bool {
-        let Some(source) = self
-            .ss_table
-            .first()
-            .and_then(SsTable::external_source)
-            .cloned()
+        let Some((base_idx, source, write)) =
+            self.ss_table
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(idx, table)| {
+                    let source = table.external_source()?;
+                    let write = source.writer()?;
+                    Some((idx, source.clone(), write))
+                })
         else {
             return false;
         };
-        let Some(write) = source.writer() else {
-            return false;
-        };
-        if self.mem_table.is_empty() && self.ss_table.len() == 1 {
+        if base_idx == 0 && self.mem_table.is_empty() && self.ss_table.len() == 1 {
             return true;
         }
-        let builder = self.segment_builder(source);
+        let builder = self.segment_builder_at(base_idx, source);
         self.install_paged(builder, write);
         true
     }
 
-    fn segment_builder(&self, source: crate::SnapshotSlice) -> SsTableBuilder {
+    fn segment_builder_at(&self, base_idx: usize, source: crate::SnapshotSlice) -> SsTableBuilder {
         let mut builder = SsTableBuilder::new_segmented(
             self.block_size,
             self.compression_type,
             self.should_encode_none,
             Some(source),
         );
-        self.add_encoded_blocks(&mut builder, self.merge_from(1));
+        self.add_encoded_blocks_at(base_idx, &mut builder);
         builder
     }
 
@@ -356,10 +358,15 @@ impl MemKvStore {
     }
 
     fn maybe_compact_sstables(&mut self) {
-        // Keep an external (paged) base table at index 0 out of memory compaction.
+        // Keep every external (paged) table out of in-memory compaction, even
+        // when an unflushed memtable was flushed below a newly imported slice.
         // Writable paged bases already checkpoint via `flush_paged()`; read-only
-        // paged bases only compact their in-memory delta tables above index 0.
-        let min_start = usize::from(self.ss_table.first().is_some_and(SsTable::is_external));
+        // paged bases only compact the in-memory delta tables above them.
+        let min_start = self
+            .ss_table
+            .iter()
+            .rposition(SsTable::is_external)
+            .map_or(0, |idx| idx + 1);
         while self.ss_table.len() > min_start + 1 {
             let mut ratio_start = None;
             let mut suffix_bytes = 0usize;
@@ -805,19 +812,30 @@ impl MemKvStore {
                 .collect();
         }
 
-        // A read-only base can still lend unchanged ranges to this export.
-        let Some(source) = self
+        // A read-only external base (at any index, e.g. imported over an
+        // unflushed memtable) or a sole resident table can still lend unchanged
+        // ranges to this export without materializing untouched blocks.
+        let base = self
             .ss_table
-            .first()
-            .filter(|table| table.is_external() || self.ss_table.len() == 1)
-            .and_then(|table| table.segmented_source(Self::SEGMENTED_MEMORY_EXPORT_MIN_BYTES))
-        else {
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, table)| {
+                (table.is_external() || self.ss_table.len() == 1)
+                    .then(|| {
+                        table
+                            .segmented_source(Self::SEGMENTED_MEMORY_EXPORT_MIN_BYTES)
+                            .map(|source| (idx, source))
+                    })
+                    .flatten()
+            });
+        let Some((base_idx, source)) = base else {
             return vec![self.export_all().into()];
         };
         if self.mem_table.is_empty() && self.ss_table.len() == 1 {
             return vec![source];
         }
-        let result = self.segment_builder(source).finish_segments();
+        let result = self.segment_builder_at(base_idx, source).finish_segments();
         self.seal_after_export();
         result
     }
@@ -832,94 +850,124 @@ impl MemKvStore {
     fn export_with_encoded_block(&mut self) -> Bytes {
         ensure_cov::notify_cov("kv-store::mem_store::export_with_encoded_block");
         let mut builder = self.new_export_builder();
-        self.add_encoded_blocks(
-            &mut builder,
-            self.mem_table.iter().map(|(k, v)| (k.clone(), v.clone())),
-        );
+        self.add_encoded_blocks_at(0, &mut builder);
         self.finish_export_builder(builder)
     }
 
-    fn add_encoded_blocks(
-        &self,
-        builder: &mut SsTableBuilder,
-        newer: impl Iterator<Item = (Bytes, Bytes)>,
-    ) {
-        let table = &self.ss_table[0];
-        let mut mem_iter = newer.peekable();
+    /// Merge `older` (`ss_table[..base_idx]`) < `ss_table[base_idx]` < `newer`
+    /// (`ss_table[base_idx + 1..]` + `mem_table`), reusing untouched blocks of
+    /// `ss_table[base_idx]` without decoding them.
+    fn add_encoded_blocks_at(&self, base_idx: usize, builder: &mut SsTableBuilder) {
+        let table = &self.ss_table[base_idx];
+        let mut newer = self.merge_from(base_idx + 1).peekable();
+        let mut older = MergeIterator::new(
+            self.ss_table[..base_idx]
+                .iter()
+                .rev()
+                .map(|t| SsTableIter::new_scan_uncached(t, Bound::Unbounded, Bound::Unbounded))
+                .collect(),
+        )
+        .peekable();
+
+        fn emit_delta_until(
+            newer: &mut std::iter::Peekable<impl Iterator<Item = (Bytes, Bytes)>>,
+            older: &mut std::iter::Peekable<impl Iterator<Item = (Bytes, Bytes)>>,
+            limit: Option<(&[u8], bool)>,
+            builder: &mut SsTableBuilder,
+        ) {
+            let within = |k: &[u8]| match limit {
+                None => true,
+                Some((bound, false)) => k < bound,
+                Some((bound, true)) => k <= bound,
+            };
+            loop {
+                let n = newer.peek().filter(|(k, _)| within(k.as_ref()));
+                let o = older.peek().filter(|(k, _)| within(k.as_ref()));
+                match (n, o) {
+                    (Some((nk, _)), Some((ok, _))) => match nk.as_ref().cmp(ok.as_ref()) {
+                        Ordering::Less => {
+                            let (k, v) = newer.next().unwrap();
+                            builder.add(k, v);
+                        }
+                        Ordering::Equal => {
+                            let (k, v) = newer.next().unwrap();
+                            let _ = older.next();
+                            builder.add(k, v);
+                        }
+                        Ordering::Greater => {
+                            let (k, v) = older.next().unwrap();
+                            builder.add(k, v);
+                        }
+                    },
+                    (Some(_), None) => {
+                        let (k, v) = newer.next().unwrap();
+                        builder.add(k, v);
+                    }
+                    (None, Some(_)) => {
+                        let (k, v) = older.next().unwrap();
+                        builder.add(k, v);
+                    }
+                    (None, None) => break,
+                }
+            }
+        }
 
         for (block_idx, meta) in table.meta.iter().enumerate() {
-            while let Some((mem_k, _)) = mem_iter.peek() {
-                if mem_k.as_ref() >= meta.first_key().as_ref() {
-                    break;
-                }
-                let (key, value) = mem_iter.next().unwrap();
-                builder.add(key, value);
-            }
+            let block_first = meta.first_key().as_ref();
+            let block_last = meta.last_key().as_ref();
+            emit_delta_until(&mut newer, &mut older, Some((block_first, false)), builder);
 
-            let block_last = meta.last_key();
-            let overlaps_mem = mem_iter
-                .peek()
-                .is_some_and(|(mem_k, _)| mem_k.as_ref() <= block_last.as_ref());
+            let newer_overlaps = newer.peek().is_some_and(|(k, _)| k.as_ref() <= block_last);
+            let older_overlaps = older.peek().is_some_and(|(k, _)| k.as_ref() <= block_last);
 
-            if !overlaps_mem {
+            if !newer_overlaps && !older_overlaps {
                 builder.copy_block_from_table(table, block_idx);
                 continue;
             }
 
-            // A large block contains just its first key. An overlapping
-            // write replaces it entirely, including a tombstone. Decoding
-            // the old value here can briefly duplicate the whole document.
+            // A large block contains just its first key. `table` shadows `older`
+            // and `newer` shadows both, so neither overlap requires decoding the
+            // old multi-megabyte payload.
             if meta.is_large() {
-                let (key, value) = mem_iter.next().unwrap();
-                debug_assert_eq!(key, *meta.first_key());
-                builder.add(key, value);
+                if older.peek().is_some_and(|(k, _)| k.as_ref() == block_first) {
+                    let _ = older.next();
+                }
+                if newer_overlaps {
+                    let (key, value) = newer.next().unwrap();
+                    debug_assert_eq!(key.as_ref(), block_first);
+                    builder.add(key, value);
+                } else {
+                    builder.copy_block_from_table(table, block_idx);
+                }
                 continue;
             }
 
             let block = table.read_block(block_idx);
-
             let mut iter = BlockIter::new(block);
             while let Some(k) = iter.peek_next_key() {
-                loop {
-                    match mem_iter.peek() {
-                        Some((mem_k, mem_v)) => match k.as_ref().cmp(mem_k.as_ref()) {
-                            Ordering::Greater => {
-                                builder.add(mem_k.clone(), mem_v.clone());
-                                mem_iter.next();
-                            }
-                            Ordering::Equal => {
-                                builder.add(k, mem_v.clone());
-                                mem_iter.next();
-                                iter.next();
-                                break;
-                            }
-                            Ordering::Less => {
-                                builder.add(k, iter.peek_next_value().unwrap());
-                                iter.next();
-                                break;
-                            }
-                        },
-                        None => {
-                            builder.add(k, iter.peek_next_value().unwrap());
-                            iter.next();
-                            break;
-                        }
-                    }
+                emit_delta_until(&mut newer, &mut older, Some((k.as_ref(), false)), builder);
+                if older
+                    .peek()
+                    .is_some_and(|(ok, _)| ok.as_ref() == k.as_ref())
+                {
+                    let _ = older.next();
                 }
+                if newer
+                    .peek()
+                    .is_some_and(|(nk, _)| nk.as_ref() == k.as_ref())
+                {
+                    let (_, mem_v) = newer.next().unwrap();
+                    builder.add(k, mem_v);
+                } else {
+                    builder.add(k, iter.peek_next_value().unwrap());
+                }
+                iter.next();
             }
 
-            while let Some((mem_k, _)) = mem_iter.peek() {
-                if mem_k.as_ref() > block_last.as_ref() {
-                    break;
-                }
-                let (key, value) = mem_iter.next().unwrap();
-                builder.add(key, value);
-            }
+            emit_delta_until(&mut newer, &mut older, Some((block_last, true)), builder);
         }
 
-        for (mem_k, mem_v) in mem_iter {
-            builder.add(mem_k, mem_v);
-        }
+        emit_delta_until(&mut newer, &mut older, None, builder);
     }
 }
 

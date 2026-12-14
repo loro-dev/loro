@@ -9,37 +9,23 @@ before changing mergeable child behavior.
 ## Local Entry Points
 
 - `richtext_state.rs` and `../container/richtext/packed.rs`: `TextStorage`
-  (`Loader` / `Packed` / `Rich`) is fully encapsulated inside
-  `state::RichtextState` — callers (`handler.rs`, `txn.rs`, `container_tree.rs`)
-  use its unified methods instead of branching on storage variants so plain text
-  never accidentally unpacks `Packed -> Rich` (and `Loader` promotes to `Rich`
-  on >65,535-source exhaustion). `Page::cursor` must stay on a UTF-8 scalar
-  boundary; note that on `wasm32` `len_event` is UTF-16 while `len_unicode` and
-  `len_entity` are Unicode scalars (`len_event != len_unicode` for astral
-  characters).
-  See [compact text storage and snapshot reads](../../../../context/wasm-low-memory.md).
+  (`Loader` / `Packed` / `Rich`) stays encapsulated inside `RichtextState`;
+  keep `Page::cursor` on UTF-8 boundaries. See
+  [compact text storage and snapshot reads](../../../../context/wasm-low-memory.md).
 - `value_decode.rs`: iterative postcard map/list value reader. Its layout,
   destruction and WASM conversion contracts are in
   [../../../../context/deep-value-stack-safety.md](../../../../context/deep-value-stack-safety.md).
 
 - `../state.rs`: `DocState`, checkout/path/deep-value traversal, state replay,
   lifecycle, and alive-container discovery.
-- `SnapshotRead::Incremental` (keyed by `&ReadCursor`) can omit a dirty value
-  (`OverlayEntry::AlreadyRendered`) only for an unchanged KV revision, a
-  matching `SyncState::DirtyStamped` stamp, and a rendered link. Its predicate
-  runs under the state lock and must never call JS. `InnerStore::snapshot_for_large_read`
-  uses `iter_pages_mut_preserve_stats` so read-only snapshotting never invalidates
-  `StorePage::cached_state_bytes`. See [document and container reads](../../../../context/wasm-low-memory.md#document-and-container-reads).
-- `container_store/`: persisted KV-backed container snapshots and
-  `ContainerWrapper` encoding. `ContainerData::State` owns `(state, sync_state,
-  referenced)` and `LazyContainerData::{Encoded, ValueDecoded { cache, .. }}`
-  eliminates invalid half-decoded states; `LoadState::AllLoaded { complete }`
-  tracks post-eviction completeness; `InnerStore::flush()` skips containers in
-  `created_journal_stack` so active rollback journals stay out of `kv`. The
-  decoded-value cache in `InnerStore` is bounded and evicted wrappers must stay
-  re-creatable from KV; read
+- `SnapshotRead::Incremental` (keyed by `&ReadCursor`) omits dirty values only
+  for an unchanged KV revision, matching stamp, and rendered link without
+  calling JS under the state lock. See
+  [document and container reads](../../../../context/wasm-low-memory.md#document-and-container-reads).
+- `container_store/`: persisted KV-backed container snapshots and explicit
+  `ContainerWrapper` / `LoadState` invariants. Read
   [../../../../context/container-value-cache.md](../../../../context/container-value-cache.md)
-  before changing read/caching paths there.
+  before changing read, flush, or caching paths there.
 - `map_state.rs`, `list_state.rs`, `richtext_state.rs`, `tree_state.rs`,
   `movable_list_state.rs`, `counter_state.rs`: per-container state and snapshot
   codecs. `richtext_state.rs` also hosts `redact_dead_style_values`, used by

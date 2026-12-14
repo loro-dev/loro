@@ -1,6 +1,6 @@
 # Container Value Cache (InnerStore)
 
-Verified against code 2026-11-18.
+Verified against code 2026-12-14.
 
 ## The funnel
 
@@ -70,13 +70,23 @@ speedups for the issue author's unavailable document fixtures.
 
 ## Eviction safety contract
 
-Only `flushed && Lazy && value.is_some()` wrappers are evictable
-(`ContainerWrapper::is_evictable_cached_value`): a flushed lazy wrapper is a
-pure cache over the KV bytes, so dropping it loses nothing. Once a container
-is mutated, `get_state_mut` converts the wrapper to `State` and clears
-`flushed`; `State` wrappers are never evicted, so unflushed edits can never be
-lost. Evicted entries are re-created from KV on the next read — eviction only
-costs a re-decode.
+`ContainerWrapper` encodes its storage state explicitly: `ContainerData::State {
+state, sync_state, referenced }` owns materialized state, while
+`ContainerData::Lazy(Box<LazyContainerData>)` is always flushed and split into
+`Encoded { bytes, payload_offset }` vs `ValueDecoded { bytes, value,
+state_offset, cache: ValueCacheMeta }` (eliminating half-decoded states).
+
+Only `Lazy(ValueDecoded)` wrappers are evictable
+(`ContainerWrapper::is_evictable_cached_value`): a lazy wrapper is always
+flushed and backed by KV, so dropping it loses nothing. Once a container is
+mutated, `get_state_mut` converts the wrapper to `State` with `SyncState::Dirty`
+and `decode_state` returns the dropped `accounted_bytes` for immediate
+subtraction from `InnerStore::value_cache_bytes` (including per-element inside
+the lazy `iter_and_decode_all` iterator so early exit never leaks accounting).
+`State` wrappers are never evicted, so unflushed edits can never be lost;
+`InnerStore::flush()` also skips containers in `created_journal_stack` so active
+rollback journals stay out of `kv`. Evicted entries are re-created from KV on
+the next read — eviction only costs a re-decode.
 
 Because of eviction, `pages` is strictly a cache over `kv`: all lookup paths
 (`get_or_insert_with`, `ensure_container`, `get_mut`, `with_container_for_read`,
@@ -87,18 +97,16 @@ store in `AllLoaded` mode; `decode_twice` starts in `Lazy` mode, and evicted ent
 
 ## What `AllLoaded` means with eviction
 
-`LoadState::AllLoaded` now means "every `kv` entry was materialized into
-`pages` at some point", NOT "`pages` is complete right now". Eviction can
-remove entries afterwards, so `load_all()` tracks `evicted_since_full_load`
-(set on every eviction, cleared by `decode`/`decode_twice`/a full `load_all`
-scan) and re-scans `kv` when it is set instead of short-circuiting on
-`AllLoaded`. Without this, `iter_all_container_ids()` /
-`iter_all_containers_mut()` silently miss evicted containers; the shallow
-snapshot re-export path (`encoding/shallow_snapshot.rs`) enumerates containers
-that way and dropped them from the latest-state overlay — a silent data-loss
-on re-import. The "content in `pages` is newer than `kv`" skip inside
-`load_all` stays sound: evicted entries are absent from `pages`, so they are
-rebuilt from `kv`.
+`LoadState::AllLoaded { complete: bool }` tracks whether `pages` is still
+complete (`complete: true`) or has had entries evicted/demoted (`complete:
+false`, set via `LoadState::mark_evicted()`). `load_all()` short-circuits only
+when `LoadState::AllLoaded { complete: true }` and otherwise re-scans `kv`.
+Without this, `iter_all_container_ids()` / `iter_all_containers_mut()` silently
+miss evicted containers; the shallow snapshot re-export path
+(`encoding/shallow_snapshot.rs`) enumerates containers that way and dropped them
+from the latest-state overlay — a silent data-loss on re-import. The "content in
+`pages` is newer than `kv`" skip inside `load_all` stays sound: evicted entries
+are absent from `pages`, so they are rebuilt from `kv`.
 
 Cost: one bool check per `load_all()` call, plus at most one `kv` re-scan
 after the first eviction following a full load (the scan's per-entry

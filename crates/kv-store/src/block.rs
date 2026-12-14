@@ -896,6 +896,23 @@ mod tests {
     }
 
     #[test]
+    fn decompression_stops_at_the_limit() {
+        let frame = lz4(&vec![0; 16 << 20]);
+        assert!(frame.len() < 128 << 10, "{}", frame.len());
+        let mut out = Vec::new();
+        assert!(decompress_with_limit(&mut out, &frame, CompressionType::LZ4, 1000).is_err());
+        assert!(out.len() <= 1001, "{}", out.len());
+
+        let mut out = Vec::new();
+        decompress_with_limit(&mut out, &lz4(&[7; 1000]), CompressionType::LZ4, 1000).unwrap();
+        assert_eq!(out, [7; 1000]);
+
+        let mut out = Vec::new();
+        let raw = Bytes::from(vec![7; 1001]);
+        assert!(decompress_with_limit(&mut out, &raw, CompressionType::None, 1000).is_err());
+    }
+
+    #[test]
     fn normal_block_larger_than_the_format_allows_is_rejected() {
         let mut raw = lz4(&vec![0; MAX_NORMAL_BLOCK_DECODED_LEN + 1]).to_vec();
         raw.extend_from_slice(&[0; SIZE_OF_U32]);
@@ -918,5 +935,20 @@ mod tests {
             Block::try_decode_slice(&encoded, false, block.first_key(), compression_type).unwrap();
         assert_eq!(decoded.data(), block.data());
         assert_eq!(decoded.len(), block.len());
+    }
+
+    #[test]
+    fn large_value_block_round_trips_through_lz4() {
+        let value = vec![1; 4 << 20];
+        let mut builder = BlockBuilder::new(4096);
+        assert!(builder.add(b"k", &value));
+        let block = builder.build();
+        assert!(block.is_large());
+        let mut encoded = Vec::new();
+        let compression_type = block.encode(&mut encoded, CompressionType::LZ4);
+        assert_eq!(compression_type, CompressionType::LZ4);
+        let decoded =
+            Block::try_decode_slice(&encoded, true, block.first_key(), compression_type).unwrap();
+        assert_eq!(decoded.data(), value);
     }
 }

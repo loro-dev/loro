@@ -18,7 +18,8 @@ or `ReadRevision`/`ReadCursor`.
   `SmallBlocks::VerifiedLive` for external/imported tables.
 - **Single-lock `SharedBlockCache` & compaction**: keep cache delegation under
   one `RwLock<SharedCacheState>`, flush `mem_table` before pushing imported
-  tables, and keep read-only external bases at `ss_table[0]` out of compaction.
+  tables, and keep external (paged) tables at any index out of compaction while
+  preserving paged export/checkpoint paths.
 - **Checkpoints use `ReadCursor`**: never retain `ReadRevision` across reads;
   use `seal_buffer()` / `seal_to_paged(writer)` for sealing and `self.data_len()`
   for segmented builder offsets.

@@ -772,6 +772,30 @@ mod tests {
     }
 
     #[test]
+    fn separate_frame_and_appended_frame_are_identical() {
+        for n in [256 * 1024, 1024 * 1024 + 1, 4 * 1024 * 1024] {
+            let mut input = vec![b'a'; n];
+            for noise in [false, true] {
+                if noise {
+                    let mut x = 73u32;
+                    for byte in &mut input {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        *byte = x as u8;
+                    }
+                }
+                let mut normal = vec![42];
+                compress(&mut normal, &input, CompressionType::LZ4);
+                let direct = compress_lz4(&input);
+                assert_eq!(direct.len(), normal.len() - 1);
+                assert!(direct == normal[1..]);
+                assert!(decode_ref(&direct) == input);
+            }
+        }
+    }
+
+    #[test]
     fn one_block_reuses_the_input_space_and_matches_the_standard_decoder() {
         // Both short overlapping matches and long, nearly incompressible
         // literal runs, covering extended lengths, multi-window matches, and
